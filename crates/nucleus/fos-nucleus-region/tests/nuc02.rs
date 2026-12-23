@@ -9541,6 +9541,157 @@ fn a_path_follows_the_allowed_number_of_links_and_no_more() {
     );
 }
 
+/// A path that starts at an open directory may go up from there, and never out of its root. In a
+/// directory that was removed there is nothing (`fos-wzf29`).
+#[test]
+fn a_path_goes_up_from_where_it_starts_and_never_out_of_its_root() {
+    use fos_nucleus_region::vfs::{NodeKind, VfsError, VfsRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut vfs = VfsRuntime::new();
+    let top = vfs.mount_zone_root(1, 1, &mut alloc).unwrap();
+    let mut inode = 100;
+    let mut make = |parent, name, kind, target: Option<&str>| {
+        inode += 1;
+        let made = vfs.create_entry(
+            parent, name, inode, kind, target, 0, 0, 0o755, 0, &mut alloc,
+        );
+        made.unwrap()
+    };
+    make(top, "secret", NodeKind::File, None);
+    let zone = make(top, "zone", NodeKind::Directory, None);
+    let file = make(zone, "file", NodeKind::File, None);
+    let dir = make(zone, "dir", NodeKind::Directory, None);
+    let deep = make(dir, "deep", NodeKind::Directory, None);
+    let link = make(dir, "link", NodeKind::Symlink, Some("../file"));
+    let [outside, root, from, below, plain] = [top, zone, dir, deep, file].map(|node| {
+        let opened = vfs.open_node(1, 1, node, Rights::READ, 0, None, &mut alloc);
+        opened.unwrap()
+    });
+
+    let above = Err(VfsError::EscapeAboveCapability);
+    for (start, path, want) in [
+        (from, "deep", Ok(deep)),
+        (from, "..", Ok(zone)),
+        (from, "../file", Ok(file)),
+        (from, "../dir/deep/..", Ok(dir)),
+        (from, "link", Ok(file)),
+        (below, "../../file", Ok(file)),
+        (from, "../none", Err(VfsError::NotFound)),
+        (root, "..", above),
+        (from, "../..", above),
+        (from, "../../secret", above),
+        (below, "../../../zone/file", above),
+        (outside, "secret", above),
+        (plain, "file", Err(VfsError::NotDirectory)),
+    ] {
+        assert_eq!(vfs.resolve_from(root, start, path, true), want, "{path}");
+    }
+    assert_eq!(vfs.resolve_from(root, from, "link", false), Ok(link));
+    // One that is its own root lets nothing out.
+    assert_eq!(vfs.resolve_beneath(from, ".."), above);
+
+    vfs.unlink(dir, "deep").unwrap();
+    let none = Err(VfsError::NotFound);
+    assert_eq!(vfs.resolve_from(root, below, "file", true), none);
+}
+
+/// Every change takes the moment that the runtime was told, for the times it moves and for no
+/// others. What is refused moves none (`fos-k2d41`).
+#[test]
+fn fos_k2d41_each_change_moves_the_times_it_should() {
+    use fos_nucleus_region::vfs::{FileTimes, Moment, NodeKey, NodeKind, PosixCred, VfsRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut vfs = VfsRuntime::new();
+    // Before 1970, so that a time that nobody set cannot be mistaken for one.
+    let at = |nanos| Moment { seconds: -1, nanos };
+    let times = |[read, modified, changed]: [u32; 3]| FileTimes {
+        read: at(read),
+        modified: at(modified),
+        changed: at(changed),
+    };
+    let mut make = |vfs: &mut VfsRuntime, date, dir, name, kind, inode| {
+        vfs.set_date(at(date));
+        let made = vfs.create_entry(dir, name, inode, kind, None, 0, 0, 0o755, 0, &mut alloc);
+        let node = vfs.node(made.unwrap()).unwrap();
+        assert_eq!((node.times, node.born), (times([date; 3]), at(date)));
+        node.key
+    };
+    vfs.set_date(at(1));
+    let top = vfs.mount_zone_root(1, 1, &mut AllocBudget::unlimited());
+    let top = top.unwrap();
+    let from = make(&mut vfs, 2, top, "from", NodeKind::Directory, 101);
+    let to = make(&mut vfs, 3, top, "to", NodeKind::Directory, 102);
+    let file = make(&mut vfs, 4, from, "file", NodeKind::File, 103);
+    let old = make(&mut vfs, 5, to, "old", NodeKind::File, 104);
+    let both = Rights::READ.union(Rights::WRITE);
+    let [open, read_only] = [both, Rights::READ].map(|rights| {
+        let opened = vfs.open_node(1, 1, file, rights, 0, None, &mut alloc);
+        opened.unwrap()
+    });
+    let nodes = [top, from, to, file, old];
+    // What each of them says of its access, its modification and its last change by now.
+    let mut want = [[1, 3, 3], [2, 4, 4], [3, 5, 5], [4; 3], [5; 3]];
+
+    let mut date = 6;
+    vfs.set_date(at(date));
+    // `data` and `about` are the nodes whose data the last step changed, or something else about
+    // them. The next step is a moment later.
+    let mut moved = |vfs: &mut VfsRuntime, data: &[NodeKey], about: &[NodeKey]| {
+        for (node, want) in nodes.iter().zip(&mut want) {
+            if data.contains(node) {
+                want[1] = date;
+            }
+            if data.contains(node) || about.contains(node) {
+                want[2] = date;
+            }
+            let now = vfs.node(*node).unwrap().times;
+            assert_eq!(now, times(*want), "{node:?} at {date}");
+        }
+        date += 1;
+        vfs.set_date(at(date));
+    };
+    // The second time the bytes are the ones that are there.
+    for _ in 0..2 {
+        vfs.write_file(open, 0, b"ab").unwrap();
+        moved(&mut vfs, &[file], &[]);
+    }
+    vfs.write_file(open, 0, b"").unwrap();
+    vfs.write_file(read_only, 0, b"x").unwrap_err();
+    vfs.read_file(open, 0, &mut [0]).unwrap();
+    moved(&mut vfs, &[], &[]);
+    // The second time it has that length.
+    for _ in 0..2 {
+        vfs.truncate_file(open, 1).unwrap();
+        moved(&mut vfs, &[file], &[]);
+    }
+    vfs.set_mode(file, 0o600).unwrap();
+    moved(&mut vfs, &[], &[file]);
+    vfs.set_owner(file, PosixCred { uid: 7, gid: 7 }).unwrap();
+    moved(&mut vfs, &[], &[file]);
+    vfs.rename(from, "file", from, "file").unwrap();
+    vfs.rename(from, "none", to, "old").unwrap_err();
+    vfs.unlink(top, "from").unwrap_err();
+    moved(&mut vfs, &[], &[]);
+    vfs.rename(from, "file", to, "old").unwrap();
+    moved(&mut vfs, &[from, to], &[file, old]);
+    vfs.unlink(to, "old").unwrap();
+    moved(&mut vfs, &[to], &[file]);
+    // It has no name any more, and is open still.
+    vfs.write_file(open, 0, b"c").unwrap();
+    moved(&mut vfs, &[file], &[]);
+
+    // A time that is set is taken as it is, and the change itself has the moment it has.
+    vfs.set_date(at(90));
+    vfs.set_times(file, [Some(at(70)), Some(at(80))]).unwrap();
+    assert_eq!(vfs.node(file).unwrap().times, times([70, 80, 90]));
+    vfs.set_date(at(91));
+    vfs.set_times(file, [None, Some(at(81))]).unwrap();
+    assert_eq!(vfs.node(file).unwrap().times, times([70, 81, 91]));
+    vfs.set_date(at(92));
+    vfs.set_times(file, [Some(at(71)), None]).unwrap();
+    assert_eq!(vfs.node(file).unwrap().times, times([71, 81, 92]));
+}
+
 /// A page that a device still holds when its file is cut short is fenced until the device lets
 /// go of it (`fos-gmu0o.7`).
 #[test]

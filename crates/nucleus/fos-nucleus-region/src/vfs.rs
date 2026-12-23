@@ -140,6 +140,40 @@ pub struct VfsMount {
     pub root_key: NodeKey,
 }
 
+/// A moment on the date clock: the whole seconds since the start of 1970, which are
+/// below zero before it, and the nanoseconds after them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Moment {
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
+/// When a file was read last, when its data changed, and when anything about it did
+/// (`fos-k2d41`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileTimes {
+    pub read: Moment,
+    pub modified: Moment,
+    pub changed: Moment,
+}
+
+impl FileTimes {
+    /// Those of a file that is made at `date`.
+    pub const fn new(date: Moment) -> Self {
+        Self {
+            read: date,
+            modified: date,
+            changed: date,
+        }
+    }
+
+    /// The data of the file changes at `date`, or the names in a directory.
+    pub const fn wrote(&mut self, date: Moment) {
+        self.modified = date;
+        self.changed = date;
+    }
+}
+
 /// Kernel VFS node (`§18.4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VfsNode {
@@ -155,6 +189,9 @@ pub struct VfsNode {
     pub trunc_epoch: u64,
     pub unlinked: bool,
     pub symlink_target: Option<FixedName>,
+    pub times: FileTimes,
+    /// When it was made.
+    pub born: Moment,
     pub data: [u8; VFS_FILE_MAX_BYTES],
 }
 
@@ -268,6 +305,8 @@ pub struct VfsRuntime {
     next_lock_id: u64,
     outside_nodes_consulted: u64,
     seqlock_retries: u64,
+    /// The moment that every change takes.
+    date: Moment,
 }
 
 impl VfsRuntime {
@@ -289,6 +328,29 @@ impl VfsRuntime {
             next_lock_id: 1,
             outside_nodes_consulted: 0,
             seqlock_retries: 0,
+            date: Moment {
+                seconds: 0,
+                nanos: 0,
+            },
+        }
+    }
+
+    /// Say what time it is for the changes from here on. The runtime has no clock.
+    pub const fn set_date(&mut self, date: Moment) {
+        self.date = date;
+    }
+
+    /// `key` has changed just now, and with `data` its bytes have, or the names in it.
+    fn touch(&mut self, key: NodeKey, data: bool) {
+        let date = self.date;
+        if let Ok(at) = self.node_pos(key)
+            && let Some(node) = self.nodes.get_mut(at)
+        {
+            if data {
+                node.times.wrote(date);
+            } else {
+                node.times.changed = date;
+            }
         }
     }
 
@@ -356,10 +418,59 @@ impl VfsRuntime {
             return Err(VfsError::StaleMountGeneration);
         }
         let n = self.node(h.node_key)?;
-        if n.unlinked {
+        // An open file outlives its last name (plan §18.4), until its number is given to another.
+        // Nothing can be found in a directory that was removed.
+        let gone = |n: &VfsNode| n.kind == NodeKind::Directory || self.is_recycled(n.key);
+        if n.unlinked && gone(&n) {
             return Err(VfsError::StaleHandle);
         }
         Ok((h, n))
+    }
+
+    /// Whether the inode number of `key` belongs to a later node by now.
+    fn is_recycled(&self, key: NodeKey) -> bool {
+        self.nodes.as_slice().iter().any(|n| {
+            (n.key.mount_id, n.key.mount_gen, n.key.inode_id)
+                == (key.mount_id, key.mount_gen, key.inode_id)
+                && n.key.inode_gen > key.inode_gen
+        })
+    }
+
+    /// What `name` is in the directory `dir`, without following it.
+    pub fn child(&self, dir: NodeKey, name: &str) -> Result<Option<VfsNode>, VfsError> {
+        let name = FixedName::try_from_str(name)?;
+        let entry = self
+            .entries
+            .as_slice()
+            .iter()
+            .find(|e| e.parent == dir && e.name == name);
+        entry.map(|e| self.node(e.child)).transpose()
+    }
+
+    /// Whether `node` is `above`, or somewhere beneath it.
+    pub fn is_beneath(&self, node: NodeKey, above: NodeKey) -> bool {
+        self.depth_under(above, node).is_ok()
+    }
+
+    /// How many names `key` has. A directory has one more for its own `.`, and one for
+    /// the `..` of each directory in it.
+    pub fn links(&self, key: NodeKey) -> u32 {
+        let node = |key| self.node(key).ok();
+        let is_dir = |key| node(key).is_some_and(|node| node.kind == NodeKind::Directory);
+        let within = |entry: &&DirEntry| entry.parent == key && is_dir(entry.child);
+        match node(key) {
+            None => 0,
+            Some(node) if node.unlinked => 0,
+            Some(node) if node.kind == NodeKind::Directory => {
+                2 + self.entries.as_slice().iter().filter(within).count() as u32
+            }
+            Some(_) => 1,
+        }
+    }
+
+    /// Whether nothing is in the directory `dir`.
+    pub fn is_empty(&self, dir: NodeKey) -> bool {
+        self.entries.as_slice().iter().all(|e| e.parent != dir)
     }
 
     /// `fos-9koh`: Mount a filesystem for `zone_id` with a fresh root directory node `(mount_id, gen=1, inode=1, gen=1)`!
@@ -412,6 +523,8 @@ impl VfsRuntime {
                     trunc_epoch: 0,
                     unlinked: false,
                     symlink_target: None,
+                    times: FileTimes::new(self.date),
+                    born: self.date,
                     data: [0u8; VFS_FILE_MAX_BYTES],
                 },
                 budget,
@@ -430,6 +543,32 @@ impl VfsRuntime {
         let at = self.node_pos(key)?;
         let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
         (node.uid, node.gid) = (owner.uid, owner.gid);
+        self.touch(key, false);
+        Ok(())
+    }
+
+    /// Set when the live node `key` was read and modified last, where a moment is given.
+    pub fn set_times(
+        &mut self,
+        key: NodeKey,
+        [read, modified]: [Option<Moment>; 2],
+    ) -> Result<(), VfsError> {
+        self.node(key)?;
+        let at = self.node_pos(key)?;
+        let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
+        node.times.read = read.unwrap_or(node.times.read);
+        node.times.modified = modified.unwrap_or(node.times.modified);
+        self.touch(key, false);
+        Ok(())
+    }
+
+    /// Give the live node `key` another mode. What is open already stays open.
+    pub fn set_mode(&mut self, key: NodeKey, mode: u16) -> Result<(), VfsError> {
+        self.node(key)?;
+        let at = self.node_pos(key)?;
+        let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
+        node.mode = mode;
+        self.touch(key, false);
         Ok(())
     }
 
@@ -643,6 +782,8 @@ impl VfsRuntime {
                     trunc_epoch: 0,
                     unlinked: false,
                     symlink_target: sym,
+                    times: FileTimes::new(self.date),
+                    born: self.date,
                     data: [0u8; VFS_FILE_MAX_BYTES],
                 },
                 budget,
@@ -663,6 +804,7 @@ impl VfsRuntime {
             let _ = self.nodes.pop();
             return Err(VfsError::OutOfMemory);
         }
+        self.touch(parent_key, true);
         // Coherently invalidate any cached negative miss for `(parent_key, fname)` (`fos-izui`)!
         self.invalidate_name_cache_entry(parent_key, fname);
         if let Ok(mp) = self.mount_pos(parent_key.mount_id)
@@ -716,6 +858,8 @@ impl VfsRuntime {
         {
             nm.unlinked = true;
         }
+        self.touch(parent_key, true);
+        self.touch(child_key, false);
         self.invalidate_name_cache_entry(parent_key, fname);
         self.invalidate_leases_for_node(child_key);
         if let Ok(mp) = self.mount_pos(parent_key.mount_id)
@@ -808,6 +952,7 @@ impl VfsRuntime {
                 {
                     nm.unlinked = true;
                 }
+                self.touch(overwritten, false);
                 self.invalidate_leases_for_node(overwritten);
                 if let Some(dm) = self.entries.get_mut(dpos) {
                     dm.child = moved_key;
@@ -830,6 +975,12 @@ impl VfsRuntime {
             && let Some(nm) = self.nodes.get_mut(npos)
         {
             nm.parent = Some(dst_parent);
+        }
+        // A name that gets itself again has not moved.
+        if (src_parent, sname) != (dst_parent, dname) {
+            self.touch(src_parent, true);
+            self.touch(dst_parent, true);
+            self.touch(moved_key, false);
         }
         self.invalidate_name_cache_entry(src_parent, sname);
         self.invalidate_name_cache_entry(dst_parent, dname);
@@ -958,20 +1109,46 @@ impl VfsRuntime {
     /// `dir_handle`! Any `/` prefix, `..` climbing above depth 0, or nested symlink escaping the
     /// capability subtree is REFUSED BEFORE consulting any outside node!
     pub fn resolve_beneath(&mut self, dir_handle: u64, path: &str) -> Result<NodeKey, VfsError> {
-        self.resolve_last_beneath(dir_handle, path, true)
+        self.resolve_from(dir_handle, dir_handle, path, true)
     }
 
-    /// As [`Self::resolve_beneath`]. Without `follow_last`, a symbolic link that is
-    /// the last part of `path` is the answer itself.
-    pub fn resolve_last_beneath(
+    /// As [`Self::resolve_beneath`], for a path that starts at the directory that
+    /// `from` has open. It may go up from there, but never out of `dir_handle`.
+    /// Without `follow_last`, a symbolic link that is the last part of `path` is
+    /// the answer itself.
+    pub fn resolve_from(
         &mut self,
         dir_handle: u64,
+        from: u64,
+        path: &str,
+        follow_last: bool,
+    ) -> Result<NodeKey, VfsError> {
+        let from = self.validate_live_handle(from);
+        let (from, _) = from.map_err(|error| match error {
+            // Nothing is in a directory that was removed.
+            VfsError::StaleHandle => VfsError::NotFound,
+            other => other,
+        })?;
+        let start = (from.node_key, from.max_conf);
+        self.resolve_in(dir_handle, start, path, follow_last)
+    }
+
+    /// As [`Self::resolve_from`], for a path that starts at the directory `from`,
+    /// which was found before and has no handle. No more is found from there than
+    /// `max_conf` covers.
+    pub fn resolve_in(
+        &mut self,
+        dir_handle: u64,
+        (from, max_conf): (NodeKey, u64),
         path: &str,
         follow_last: bool,
     ) -> Result<NodeKey, VfsError> {
         let (h, root_node) = self.validate_live_handle(dir_handle)?;
-        if root_node.kind != NodeKind::Directory {
-            return Err(VfsError::NotDirectory);
+        let from_node = self.node(from)?;
+        for node in [&root_node, &from_node] {
+            if node.kind != NodeKind::Directory {
+                return Err(VfsError::NotDirectory);
+            }
         }
         if path.is_empty() {
             return Err(VfsError::InvalidName);
@@ -980,11 +1157,11 @@ impl VfsRuntime {
             return Err(VfsError::EscapeAboveCapability);
         }
         let mut hops = 0usize;
-        let start = (h.node_key, 0);
+        let start = (from, self.depth_under(h.node_key, from)?);
         self.resolve_beneath_inner(
             h.node_key,
             start,
-            h.max_conf,
+            h.max_conf & max_conf,
             (path, follow_last),
             &mut hops,
         )
@@ -1163,6 +1340,9 @@ impl VfsRuntime {
         if size_changed {
             self.invalidate_leases_for_node(n.key);
         }
+        if !src.is_empty() {
+            self.touch(n.key, true);
+        }
         Ok(src.len())
     }
 
@@ -1227,6 +1407,8 @@ impl VfsRuntime {
         if size_changed {
             self.invalidate_leases_for_node(n.key);
         }
+        // Also if it had that length already.
+        self.touch(n.key, true);
         Ok(())
     }
 
@@ -1477,6 +1659,8 @@ impl VfsRuntime {
                     trunc_epoch: 0,
                     unlinked: false,
                     symlink_target: None,
+                    times: FileTimes::new(self.date),
+                    born: self.date,
                     data: [0u8; VFS_FILE_MAX_BYTES],
                 },
                 budget,

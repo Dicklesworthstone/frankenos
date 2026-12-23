@@ -29,6 +29,7 @@ fn armv81_max_ids() -> RawArmIds {
         id_aa64mmfr1_el1: 0x2 << 20,                 // PAN supported
         id_aa64isar0_el1: (0x2 << 20) | (0x1 << 60), // LSE + RNDR
         id_aa64pfr0_el1: 0x1 << 24,                  // GICv3 sysregs
+        midr_el1: 0,
     }
 }
 

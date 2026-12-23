@@ -40,10 +40,10 @@ use fos_nucleus_region::cx::{
     LabelSet, PrincipalKind, PrincipalRef, reference_derive_limits,
 };
 use fos_nucleus_region::elf_loader::{
-    AT_ENTRY, AT_NULL, AT_PAGESZ, AT_SYSINFO_EHDR, DEFAULT_PIE_LOAD_BIAS, ET_DYN, ET_EXEC,
-    ElfError, LoaderResourceLedger, PF_R, PF_W, PF_X, TargetIsa, TlsThreadRuntime,
-    build_initial_stack, build_minimal_elf64_image, load_static_elf64, release_staged_elf,
-    verify_vdso_elf64_image,
+    AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_GID, AT_NULL, AT_PAGESZ, AT_SYSINFO_EHDR, AT_UID,
+    DEFAULT_PIE_LOAD_BIAS, ET_DYN, ET_EXEC, ElfError, LoaderResourceLedger, PF_R, PF_W, PF_X,
+    ProgramStart, TargetIsa, TlsThreadRuntime, build_initial_stack, build_minimal_elf64_image,
+    load_static_elf64, release_staged_elf, verify_vdso_elf64_image,
 };
 use fos_nucleus_region::evidence::{
     AUDIT_RECORD_BYTES, AuditKind, EffectClass, EnumerationCut, EvidenceError, EvidenceRuntime,
@@ -10886,8 +10886,13 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                         let stk = build_initial_stack(
                             &staged,
                             0x0000_7FFF_FFFE_0000,
-                            argv,
-                            &["PATH=/bin"],
+                            ProgramStart {
+                                argv,
+                                envp: &["PATH=/bin"],
+                                name: b"/bin/started",
+                                uid: 1000,
+                                gid: 1001,
+                            },
                             0x0000_7FFF_E000_0000,
                             [0x55; 16],
                             &mut alloc,
@@ -10911,7 +10916,26 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                                 a.tag == AT_SYSINFO_EHDR && a.val == 0x0000_7FFF_E000_0000
                             });
                         let last_null = stk.auxv.as_slice().last().map(|a| (a.tag, a.val));
+                        // As on Linux: the name lies right after the last string, and the IDs
+                        // are those of the user and the group.
+                        let after = stk.envp_ptrs.as_slice()[0] + "PATH=/bin\0".len() as u64;
+                        let told = [
+                            (AT_EXECFN, after),
+                            (AT_UID, 1000),
+                            (AT_EUID, 1000),
+                            (AT_GID, 1001),
+                            (AT_EGID, 1001),
+                        ];
+                        let has_told = told.iter().all(|&(tag, val)| {
+                            stk.auxv
+                                .as_slice()
+                                .iter()
+                                .any(|a| (a.tag, a.val) == (tag, val))
+                        });
+                        let name_fits = after + "/bin/started\0".len() as u64 <= stk.random_va;
                         if !stk.initial_sp.is_multiple_of(16)
+                            || !has_told
+                            || !name_fits
                             || words[0] != argv.len() as u64
                             || words[argv_null_idx] != 0
                             || words[envp_null_idx] != 0
@@ -12926,20 +12950,22 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
             let f_dup = rt
                 .dup_fd(producer, f_fd, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
+            // Both only keep writers out: one that writes excludes the other kind.
             let posix_lk = rt
-                .acquire_file_lock(producer, f_fd, false, &mut alloc)
+                .lock_file(producer, f_fd, (false, false), &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let ofd_lk = rt
-                .acquire_file_lock(producer, f_fd, true, &mut alloc)
+                .lock_file(producer, f_fd, (true, false), &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let c_fd = rt
                 .pass_fd(producer, f_fd, consumer, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             // Close duplicate in producer -> POSIX lock drops immediately, OFD lock SURVIVES!
+            let both_held = rt.holds_lock(posix_lk) && rt.holds_lock(ofd_lk);
             rt.sys_close(producer, f_dup)
                 .map_err(|e| format!("{e:?}"))?;
-            let posix_dropped_on_dup_close = !rt.is_lock_active(posix_lk);
-            let ofd_survived_dup_close = rt.is_lock_active(ofd_lk);
+            let posix_dropped_on_dup_close = !rt.holds_lock(posix_lk);
+            let ofd_survived_dup_close = rt.holds_lock(ofd_lk);
 
             // Nested epoll readiness (`inner_ep` watches pipe read-end, `outer_ep` watches `inner_ep`)!
             let (r_fd, w_fd) = rt
@@ -12968,12 +12994,13 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
             let nested_hup_propagated = outer_ev.len() == 1
                 && outer_ev.as_slice()[0].0 == inner_ep
                 && (outer_ev.as_slice()[0].1 & POLLIN) != 0;
-            let ofd_still_alive = rt.is_lock_active(ofd_lk);
+            let ofd_still_alive = rt.holds_lock(ofd_lk);
             rt.sys_close(consumer, c_fd).map_err(|e| format!("{e:?}"))?;
-            let ofd_dropped_on_final_close = !rt.is_lock_active(ofd_lk);
+            let ofd_dropped_on_final_close = !rt.holds_lock(ofd_lk);
             let _ = w_fd;
             rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
-            if !(posix_dropped_on_dup_close
+            if !(both_held
+                && posix_dropped_on_dup_close
                 && ofd_survived_dup_close
                 && ofd_still_alive
                 && ofd_dropped_on_final_close

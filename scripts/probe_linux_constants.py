@@ -22,6 +22,9 @@ independent witness agrees:
   for tcgetattr() and for the window-size query, and the numbers of a thread exit and a process exit.
   The raw requests must then behave as ioctl_tty(2) says on a pseudo-terminal and fail with ENOTTY on
   a regular file. The exit status must carry the exit_group argument.
+- requests for any descriptor: the trace recorder names them in a scan that no kernel handler sees.
+  Two must then change exactly the close-on-exec flag that fcntl() reports, one the non-blocking flag,
+  and one must count the bytes that wait in a pipe.
 - syscall numbers: a strace fault-injection scan names every assigned syscall number on this ISA
   without executing any kernel handler, and each retained syscall number is then confirmed by a live
   behavioral check on the running kernel (while x86_64-only legacy calls are verified absent on
@@ -42,6 +45,20 @@ independent witness agrees:
   changed by the handler, and the program must go on with exactly that change once it returns.
 - sends and timers: a send to a closed peer ends its caller by SIGPIPE but for the one flag, a receive
   waits but for the other, and of the three interval timers one alone ends a sleeping child by SIGALRM.
+- limits, file times, locks and file types: a limit is the one whose line changes in a child's /proc/<pid>/limits, and
+  only one value reads there as none. Of all counts of nanoseconds near a power of two outside a second, utimensat()
+  takes two. What one open file locks decides what another gets. A second thread closes its own copy of a descriptor
+  with one flag of close_range(), and openat2() refuses four paths differently for each of its flags. The versions of
+  capget() read like dates, and it takes three of all dates. The trace recorder names every one of these numbers.
+- record locks: two processes and two openings of one file tell the commands and the kinds of lock apart. The trace recorder
+  shows which word of the structure is which, and the process that holds a lock reads where the answer names it. No test
+  can fill the lock table, so the recorder puts that one error in place of an answer.
+- memory advice, futexes, shared maps and received messages: a second thread that waits tells the futex operations apart,
+  and a write through the map tells whether a file is shared. One kind of advice empties a page at once and two show in
+  /proc/self/smaps. Each flag of a receive changes what is left, how much is counted or what comes with it.
+- places in statx, statfs, rusage and msghdr: a field is where the bytes read, for several files, mounts or children, as
+  what the C library tells of each. The trace recorder shows which word of a message header a changed byte is in. A length
+  is how far the kernel writes over two different fills, or how much it has to be able to read.
 - socket options: the trace recorder names the numbers that the C library's names stand for. The type is
   what the socket was made with, the pending error is told once, two sockets share an address only when
   both allow it, and a TCP option means nothing to a UDP socket.
@@ -51,6 +68,7 @@ Run as root on Linux with strace and devpts mounted: `python3 -IB scripts/probe_
 Exit 0 with one JSON observation, 1 when a witness disagrees or a check fails, and 2 when the host
 cannot run the probe.
 """
+import array
 import ctypes
 import errno
 import fcntl
@@ -81,7 +99,7 @@ EXIT_STATUS = 23
 WINDOW = (37, 91)
 # How long one step may take, in seconds. An emulated guest on a busy host is
 # slow, and a step that is cut short says nothing about Linux.
-PATIENCE = 180
+PATIENCE = 1200
 # The documented condition behind each name: manual page and section.
 ERRNO = (
     ("EPERM", "setuid.2#ERRORS"),
@@ -128,6 +146,13 @@ ERRNO = (
     ("ELOOP", "open.2#ERRORS"),
     ("ENOPROTOOPT", "setsockopt.2#ERRORS"),
     ("EXDEV", "rename.2#ERRORS"),
+    ("ENODEV", "mmap.2#ERRORS"),
+    ("EOVERFLOW", "mmap.2#ERRORS"),
+    ("EADDRNOTAVAIL", "bind.2#ERRORS"),
+    ("EDEADLK", "fcntl.2#ERRORS"),
+    ("ENOLCK", "flock.2#ERRORS"),
+    ("EINPROGRESS", "connect.2#ERRORS"),
+    ("EBUSY", "rmdir.2#ERRORS"),
 )
 OPEN_SCANNED = ("O_CREAT", "O_TRUNC", "O_APPEND", "O_NONBLOCK", "O_DIRECTORY", "O_CLOEXEC", "O_EXCL",
                 "O_NOFOLLOW", "O_NOATIME", "O_NOCTTY", "O_DIRECT", "O_PATH")
@@ -135,10 +160,20 @@ OPEN = (*OPEN_SCANNED, "O_DSYNC", "O_LARGEFILE")
 # Each of these is more than one bit.
 OPEN_WHOLE = ("O_SYNC", "O_TMPFILE")
 DIRFD = ("AT_FDCWD",)
-AT = ("AT_REMOVEDIR", "AT_EMPTY_PATH")
+AT = ("AT_SYMLINK_NOFOLLOW", "AT_REMOVEDIR", "AT_EMPTY_PATH", "AT_SYMLINK_FOLLOW", "AT_NO_AUTOMOUNT")
+# Only faccessat2 knows this one. Its number means something else to other calls.
+AT_ACCESS = ("AT_EACCESS",)
+ACCESS_MODE = ("R_OK", "W_OK", "X_OK")
+RENAME_FLAG = ("RENAME_NOREPLACE", "RENAME_EXCHANGE", "RENAME_WHITEOUT")
+AT_STATX = ("AT_STATX_FORCE_SYNC", "AT_STATX_DONT_SYNC")
+# The last one is our name for the bit that statx(2) calls reserved (ERRORS).
+STATX = ("STATX_BASIC_STATS", "STATX_BTIME", "STATX_MNT_ID", "STATX_RESERVED")
+GRND = ("GRND_NONBLOCK", "GRND_RANDOM", "GRND_INSECURE")
 SEEK = ("SEEK_SET", "SEEK_CUR", "SEEK_END")
 POLL = ("POLLIN", "POLLOUT", "POLLERR", "POLLHUP", "POLLNVAL")
-IOCTL = ("TCGETS", "TIOCGWINSZ")
+IOCTL_TTY = ("TCGETS", "TIOCGWINSZ")
+IOCTL_ANY = ("FIONREAD", "FIONBIO", "FIONCLEX", "FIOCLEX")
+IOCTL = (*IOCTL_TTY, *IOCTL_ANY)
 AF = ("AF_UNIX", "AF_INET")
 SOCK = ("SOCK_STREAM", "SOCK_DGRAM", "SOCK_SEQPACKET")
 SOCKOPT_LEVEL = ("SOL_SOCKET", "IPPROTO_TCP")
@@ -150,7 +185,8 @@ CLOCK = ("CLOCK_REALTIME", "CLOCK_MONOTONIC", "CLOCK_MONOTONIC_RAW", "CLOCK_REAL
          "CLOCK_MONOTONIC_COARSE", "CLOCK_BOOTTIME")
 TIMER_FLAG = ("TIMER_ABSTIME",)
 TIMERFD_FLAG = ("TFD_TIMER_ABSTIME",)
-PRCTL = ("PR_GET_SECCOMP", "PR_SET_SECCOMP", "PR_SET_NO_NEW_PRIVS", "PR_GET_NO_NEW_PRIVS")
+PRCTL = ("PR_SET_NAME", "PR_GET_NAME", "PR_GET_SECCOMP", "PR_SET_SECCOMP", "PR_SET_NO_NEW_PRIVS",
+         "PR_GET_NO_NEW_PRIVS")
 SECCOMP = ("SECCOMP_SET_MODE_FILTER", "SECCOMP_MODE_FILTER")
 SECCOMP_FLAG = ("SECCOMP_FILTER_FLAG_TSYNC",)
 AUDIT = ("AUDIT_ARCH",)
@@ -168,13 +204,62 @@ LANDLOCK_ACCESS_FS = (
     "LANDLOCK_ACCESS_FS_REFER",
     "LANDLOCK_ACCESS_FS_TRUNCATE",
 )
-DIRENT = ("DT_CHR", "DT_DIR", "DT_REG")
+DIRENT = ("DT_CHR", "DT_DIR", "DT_REG", "DT_LNK")
 FCNTL = ("F_DUPFD", "F_GETFD", "F_SETFD", "F_GETFL", "F_SETFL", "F_DUPFD_CLOEXEC")
 FD_FLAG = ("FD_CLOEXEC",)
-WAIT = ("WNOHANG", "WUNTRACED", "WCONTINUED")
-MSG = ("MSG_DONTWAIT", "MSG_NOSIGNAL")
+WAIT_KINDS = ("__WNOTHREAD", "__WALL", "__WCLONE")
+WAIT = ("WNOHANG", "WUNTRACED", "WCONTINUED", *WAIT_KINDS)
+MSG_RECEIVE = ("MSG_OOB", "MSG_PEEK", "MSG_TRUNC", "MSG_WAITALL", "MSG_CMSG_CLOEXEC")
+MSG = ("MSG_DONTWAIT", "MSG_NOSIGNAL", *MSG_RECEIVE)
 ITIMER = ("ITIMER_REAL",)
 CLONE = ("CLONE_VM", "CLONE_VFORK")
+# Each limit and its line in /proc/<pid>/limits (getrlimit(2), proc(5)).
+RLIMIT_LINES = {
+    "RLIMIT_CPU": "Max cpu time", "RLIMIT_FSIZE": "Max file size", "RLIMIT_DATA": "Max data size",
+    "RLIMIT_STACK": "Max stack size", "RLIMIT_CORE": "Max core file size", "RLIMIT_RSS": "Max resident set",
+    "RLIMIT_NPROC": "Max processes", "RLIMIT_NOFILE": "Max open files", "RLIMIT_MEMLOCK": "Max locked memory",
+    "RLIMIT_AS": "Max address space", "RLIMIT_LOCKS": "Max file locks", "RLIMIT_SIGPENDING": "Max pending signals",
+    "RLIMIT_MSGQUEUE": "Max msgqueue size", "RLIMIT_NICE": "Max nice priority",
+    "RLIMIT_RTPRIO": "Max realtime priority", "RLIMIT_RTTIME": "Max realtime timeout",
+}
+RLIMIT = tuple(RLIMIT_LINES)
+RLIM = ("RLIM_INFINITY",)
+UTIME = ("UTIME_NOW", "UTIME_OMIT")
+SYNC_RANGE = ("SYNC_FILE_RANGE_WAIT_BEFORE", "SYNC_FILE_RANGE_WRITE", "SYNC_FILE_RANGE_WAIT_AFTER")
+FLOCK = ("LOCK_SH", "LOCK_EX", "LOCK_NB", "LOCK_UN")
+RECORD_LOCK = ("F_GETLK", "F_SETLK", "F_SETLKW", "F_OFD_GETLK", "F_OFD_SETLK", "F_OFD_SETLKW")
+LOCK_TYPE = ("F_RDLCK", "F_WRLCK", "F_UNLCK")
+LOCK_PLACE = ("L_TYPE", "L_WHENCE", "L_START", "L_LEN", "L_PID", "FLOCK_BYTES")
+CLOSE_RANGE = ("CLOSE_RANGE_UNSHARE", "CLOSE_RANGE_CLOEXEC")
+RESOLVE = ("RESOLVE_NO_XDEV", "RESOLVE_NO_MAGICLINKS", "RESOLVE_NO_SYMLINKS", "RESOLVE_BENEATH", "RESOLVE_IN_ROOT",
+           "RESOLVE_CACHED")
+CAPABILITY = ("_LINUX_CAPABILITY_VERSION_1", "_LINUX_CAPABILITY_VERSION_2", "_LINUX_CAPABILITY_VERSION_3")
+FILE_TYPE = ("S_IFSOCK", "S_IFLNK", "S_IFREG", "S_IFBLK", "S_IFDIR", "S_IFCHR", "S_IFIFO")
+FILE_TYPE_MASK = ("S_IFMT",)
+FS_MAGIC = ("PROC_SUPER_MAGIC", "SYSFS_MAGIC", "TMPFS_MAGIC", "PIPEFS_MAGIC", "SOCKFS_MAGIC", "ANON_INODE_FS_MAGIC")
+# Each flag of statfs(2) and the mount option that sets it. The first is there without any.
+ST_ATIMES = {"ST_NOATIME": "noatime", "ST_RELATIME": "relatime"}
+ST_OPTIONS = {"ST_RDONLY": "ro", "ST_NOSUID": "nosuid", "ST_NODEV": "nodev", "ST_NOEXEC": "noexec", **ST_ATIMES}
+ST_FLAG = ("ST_VALID", *ST_OPTIONS)
+ADVICE = ("MADV_NORMAL", "MADV_RANDOM", "MADV_SEQUENTIAL", "MADV_WILLNEED", "MADV_DONTNEED", "MADV_FREE")
+FUTEX = ("FUTEX_WAIT", "FUTEX_WAKE", "FUTEX_REQUEUE", "FUTEX_CMP_REQUEUE", "FUTEX_WAIT_BITSET", "FUTEX_WAKE_BITSET")
+FUTEX_FLAG = ("FUTEX_PRIVATE_FLAG", "FUTEX_CLOCK_REALTIME")
+# Where stat(2) puts the words that the probe of layouts leaves out, and how wide each is.
+STAT_WIDTHS = {"STAT_DEV": 8, "STAT_INO": 8, "STAT_RDEV": 8, "STAT_BLKSIZE": 4, "STAT_BLOCKS": 8, "STAT_CTIME": 8, "STAT_CTIME_NSEC": 8}
+STAT = tuple(STAT_WIDTHS)
+# Where the words of four structures are, and how long each is. For statx also how wide each word is.
+STX_WIDTHS = {
+    "STX_BLKSIZE": 4, "STX_NLINK": 4, "STX_UID": 4, "STX_GID": 4, "STX_MODE": 2, "STX_INO": 8, "STX_SIZE": 8, "STX_BLOCKS": 8,
+    "STX_ATIME": 8, "STX_ATIME_NSEC": 4, "STX_MTIME": 8, "STX_MTIME_NSEC": 4, "STX_CTIME": 8, "STX_CTIME_NSEC": 4,
+    "STX_RDEV_MAJOR": 4, "STX_RDEV_MINOR": 4, "STX_DEV_MINOR": 4, "STX_MNT_ID": 8,
+}
+STX = ("STX_MASK", *STX_WIDTHS, "STX_BTIME", "STX_BTIME_NSEC", "STX_BYTES")
+STATFS = ("STATFS_TYPE", "STATFS_BSIZE", "STATFS_BLOCKS", "STATFS_BFREE", "STATFS_BAVAIL", "STATFS_FILES", "STATFS_FFREE",
+          "STATFS_FSID", "STATFS_NAMELEN", "STATFS_FRSIZE", "STATFS_FLAGS", "STATFS_BYTES")
+RU = ("RU_UTIME", "RU_STIME", "RU_MAXRSS", "RU_BYTES")
+MSGHDR = ("MSGHDR_NAME", "MSGHDR_NAMELEN", "MSGHDR_IOV", "MSGHDR_IOVLEN", "MSGHDR_CONTROL", "MSGHDR_CONTROLLEN",
+          "MSGHDR_FLAGS", "MSGHDR_BYTES")
+SENTINELS = (0xA5, 0x5A)
 SIGNAL_IGNORED = ("SIGCHLD", "SIGCONT", "SIGURG", "SIGWINCH")
 SIGNAL_STOPS = ("SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU")
 SIGNAL = ("SIGKILL", "SIGSEGV", "SIGPIPE", "SIGALRM", *SIGNAL_IGNORED, *SIGNAL_STOPS)
@@ -195,9 +280,11 @@ FRAME_REGS = tuple(n for n in range(16) if n != 4)
 SIGNAL_FRAME = ("FRAME_INFO", "FRAME_CONTEXT", "FRAME_STACK", "FRAME_MASK",
                 *(f"FRAME_R{n}" for n in FRAME_REGS), "FRAME_SP", "FRAME_PC", "FRAME_FLAGS", "FRAME_FP")
 SIGNAL_FP_ARM = ("FPSIMD_MAGIC", "FPSIMD_SIZE", "FPSIMD_FPSR", "FPSIMD_FPCR", "FPSIMD_VREGS")
-ARCH_PRCTL_X86 = ("ARCH_SET_FS", "ARCH_GET_FS")
+ARCH_PRCTL_X86 = ("ARCH_SET_GS", "ARCH_SET_FS", "ARCH_GET_FS", "ARCH_GET_GS")
 PROT = ("PROT_READ", "PROT_WRITE", "PROT_EXEC")
-MAP = ("MAP_PRIVATE", "MAP_FIXED", "MAP_ANONYMOUS")
+MAP = ("MAP_PRIVATE", "MAP_FIXED", "MAP_ANONYMOUS", "MAP_SHARED", "MAP_FIXED_NOREPLACE")
+# This one is more than one bit.
+MAP_WHOLE = ("MAP_SHARED_VALIDATE",)
 
 # Syscalls observed via probe:constants-v1 (the 22 core Tier 0 calls remain on probe:graft-v1).
 SYSCALLS_DUAL = (
@@ -511,7 +598,10 @@ def provoke(name, tmp, lib):
         os.chmod(path, 0o700)
         return failure(lambda: os.execv(path, [path]))
     if name == "ENFILE":
-        # Root passes the system-wide limit, so an unprivileged child meets it. The old limit returns.
+        # Root passes the system-wide limit, so an unprivileged child meets it. The old limit returns. Just after a boot
+        # the kernel counts no open file at all, and one more than the limit then opens. So this process holds many.
+        for _ in range(512):
+            os.open(path, os.O_RDONLY)
         limit = Path("/proc/sys/fs/file-max")
         old = limit.read_text(encoding="ascii")
         os.chmod(tmp, 0o755)
@@ -559,6 +649,42 @@ def provoke(name, tmp, lib):
         return failure(lambda: sock.setsockopt(socket.SOL_SOCKET, 1 << 20, 1))
     if name == "EXDEV":
         return failure(lambda: os.rename(path, "/proc/fos-probe"))
+    if name == "EBUSY":
+        # A file system is mounted there, so no directory goes, whoever asks.
+        return failure(lambda: os.rmdir("/proc"))
+    if name in ("ENODEV", "EOVERFLOW"):
+        # A pipe cannot be mapped, and no file reaches as far as the last page of all offsets.
+        lib.mmap.restype = ctypes.c_long
+        fd, offset = (os.pipe()[0], 0) if name == "ENODEV" else (os.open(path, os.O_RDONLY), -mmap.PAGESIZE)
+        return raw_failure(lib.mmap(None, ctypes.c_size_t(mmap.PAGESIZE), ctypes.c_int(mmap.PROT_READ),
+                                    ctypes.c_int(mmap.MAP_PRIVATE), ctypes.c_int(fd), ctypes.c_long(offset)))
+    if name == "EADDRNOTAVAIL":
+        # 192.0.2.0/24 is kept for documentation (RFC 5737), so no machine has it.
+        return failure(lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM).bind(("192.0.2.1", 0)))
+    if name == "EINPROGRESS":
+        listener = socket.create_server(("127.0.0.1", 0))
+        caller = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
+        return failure(lambda: caller.connect(listener.getsockname()))
+    if name == "EDEADLK":
+        # Each of two processes holds a byte and waits for the other's.
+        with open(path, "r+b") as file:
+            fcntl.lockf(file, fcntl.LOCK_EX, 1, 0)
+            pid = os.fork()
+            if pid == 0:
+                fcntl.lockf(file, fcntl.LOCK_EX, 1, 1)
+                fcntl.lockf(file, fcntl.LOCK_EX, 1, 0)
+                os._exit(0)
+            while not re.search(rf"-> POSIX +\w+ +\w+ {pid} ", Path("/proc/locks").read_text(encoding="ascii")):
+                time.sleep(0.01)
+            value = failure(lambda: fcntl.lockf(file, fcntl.LOCK_EX, 1, 1))
+        os.waitpid(pid, 0)
+        return value
+    if name == "ENOLCK":
+        # The trace recorder answers in the kernel's place, and only this call: Python itself calls fcntl().
+        code = "import fcntl, os\ntry: fcntl.flock(0, fcntl.LOCK_SH)\nexcept OSError as error: os.write(1, b'%d' % error.errno)\n"
+        told = subprocess.run(["strace", "-qq", "-o", "/dev/null", "-e", f"inject=flock:error={name}", sys.executable, "-ISB", "-c", code],
+                              capture_output=True, text=True, timeout=PATIENCE)
+        return integer(told.stdout)
     raise ProbeError("unknown_case")
 
 
@@ -1000,7 +1126,7 @@ def parse_trace(output):
             "process_exit")
     numbers = dict(exit=thread[0][1], exit_group=final[0][1])
     require(numbers["exit"] != numbers["exit_group"], "exit_collision")
-    return dict(zip(IOCTL, requests, strict=True)), numbers
+    return dict(zip(IOCTL_TTY, requests, strict=True)), numbers
 
 
 def observe_traced():
@@ -1176,7 +1302,40 @@ def observe_dirfd_and_at(lib, table, errnos):
     require(len(ep_bits) == 1, "at_empty_path_ambiguous")
     at_empty_path = ep_bits[0]
 
-    # Second witness: strace symbolically decodes AT_FDCWD, AT_REMOVEDIR, AT_EMPTY_PATH.
+    # AT_SYMLINK_NOFOLLOW: only a call that asks about the link itself finds one that leads nowhere.
+    nf_bits = []
+    with tempfile.TemporaryDirectory() as td:
+        link = os.path.join(td, "nowhere")
+        os.symlink("missing", link)
+        for b in range(30):
+            bit = 1 << b
+            rc = lib.syscall(
+                ctypes.c_long(table["newfstatat"]), ctypes.c_long(at_fdcwd), ctypes.c_char_p(link.encode()),
+                ctypes.c_void_p(ctypes.addressof(buf)), ctypes.c_long(bit),
+            )
+            if rc == 0:
+                nf_bits.append(bit)
+    require(len(nf_bits) == 1, "at_symlink_nofollow_ambiguous")
+    at_symlink_nofollow = nf_bits[0]
+
+    # AT_SYMLINK_FOLLOW: linkat gives the link another name, or with one flag the file that it leads to.
+    sf_bits = []
+    with tempfile.TemporaryDirectory() as td:
+        target, link = os.path.join(td, "target"), os.path.join(td, "link")
+        Path(target).write_bytes(b"ok")
+        os.symlink("target", link)
+        for b in range(30):
+            new = os.path.join(td, f"new{b}")
+            rc = lib.syscall(
+                ctypes.c_long(table["linkat"]), ctypes.c_long(at_fdcwd), ctypes.c_char_p(link.encode()),
+                ctypes.c_long(at_fdcwd), ctypes.c_char_p(new.encode()), ctypes.c_long(1 << b),
+            )
+            if rc == 0 and os.path.samestat(os.lstat(new), os.lstat(target)):
+                sf_bits.append(1 << b)
+    require(len(sf_bits) == 1, "at_symlink_follow_ambiguous")
+    at_symlink_follow = sf_bits[0]
+
+    # Second witness: strace symbolically decodes AT_FDCWD and these flags.
     verify_code = (
         f"import ctypes, os, tempfile\n"
         f"lib = ctypes.CDLL(None, use_errno=True); lib.syscall.restype = ctypes.c_long\n"
@@ -1186,10 +1345,16 @@ def observe_dirfd_and_at(lib, table, errnos):
         f"  buf = (ctypes.c_ubyte * 256)()\n"
         f"  with tempfile.TemporaryFile() as tf:\n"
         f"    assert lib.syscall(ctypes.c_long({table['newfstatat']}), ctypes.c_long(tf.fileno()), ctypes.c_char_p(b''), ctypes.c_void_p(ctypes.addressof(buf)), ctypes.c_long({at_empty_path})) == 0\n"
+        f"  assert lib.syscall(ctypes.c_long({table['newfstatat']}), ctypes.c_long({at_fdcwd}), ctypes.c_char_p(b'.'), ctypes.c_void_p(ctypes.addressof(buf)), ctypes.c_long({at_symlink_nofollow})) == 0\n"
+        f"  open('one', 'w').close()\n"
+        f"  assert lib.syscall(ctypes.c_long({table['linkat']}), ctypes.c_long({at_fdcwd}), ctypes.c_char_p(b'one'), ctypes.c_long({at_fdcwd}), ctypes.c_char_p(b'two'), ctypes.c_long({at_symlink_follow})) == 0\n"
     )
-    _, serr = strace_run("unlinkat,newfstatat", verify_code)
-    require("AT_FDCWD" in serr and "AT_REMOVEDIR" in serr and "AT_EMPTY_PATH" in serr, "at_strace_witness")
-    return {"AT_FDCWD": at_fdcwd}, {"AT_REMOVEDIR": at_removedir, "AT_EMPTY_PATH": at_empty_path}
+    _, serr = strace_run("unlinkat,newfstatat,linkat", verify_code)
+    found = {"AT_SYMLINK_NOFOLLOW": at_symlink_nofollow, "AT_REMOVEDIR": at_removedir, "AT_EMPTY_PATH": at_empty_path,
+             "AT_SYMLINK_FOLLOW": at_symlink_follow}
+    require("AT_FDCWD" in serr and all(re.search(rf"\b{name}\b", serr) for name in found), "at_strace_witness")
+    require(len(set(found.values())) == len(found), "at_distinct")
+    return {"AT_FDCWD": at_fdcwd}, found
 
 
 def observe_socket_constants(lib, table, errnos):
@@ -1477,6 +1642,50 @@ def observe_clock(lib, table):
     return [{name: found[name] for name in group} for group in (CLOCK, TIMER_FLAG, TIMERFD_FLAG)]
 
 
+def observe_ioctl_any(lib, table, enotty):
+    """The requests that any descriptor takes, by name and by what each one does."""
+    first, count = 0x5400, 0x100
+    code = (
+        f"import ctypes\n"
+        f"lib = ctypes.CDLL(None, use_errno=True); lib.syscall.restype = ctypes.c_long\n"
+        f"for request in range({first}, {first + count}):\n"
+        f"  lib.syscall(ctypes.c_long({table['ioctl']}), ctypes.c_long(-1), ctypes.c_long(request), ctypes.c_void_p(0))\n"
+    )
+    proc = subprocess.run(
+        ["strace", "-n", "-qq", "-e", "trace=ioctl", "-e", "inject=ioctl:error=ENOSYS",
+         sys.executable, "-ISB", "-c", code],
+        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=PATIENCE,
+    )
+    require(proc.returncode == 0, "ioctl_scan_failed")
+    lines = [ln for ln in proc.stderr.splitlines() if "(INJECTED)" in ln and "ioctl(-1," in ln]
+    require(len(lines) == count, "ioctl_scan_count")
+    found = {}
+    for name in IOCTL_ANY:
+        at = [first + i for i, ln in enumerate(lines) if re.search(rf"ioctl\(-1, (?:[A-Z]+ or )?{name}\b", ln)]
+        require(len(at) == 1, f"ioctl_scan_{name}")
+        found[name] = at[0]
+    r, w = os.pipe()
+    try:
+        state = lambda: (fcntl.fcntl(r, fcntl.F_GETFD), os.get_blocking(r))  # noqa: E731
+        require(state() == (fcntl.FD_CLOEXEC, True), "ioctl_pipe_state")
+        # The two flags, each changed alone and changed back. FIONBIO reads an int.
+        for name, arg, after in (("FIONCLEX", 0, (0, True)), ("FIOCLEX", 0, (fcntl.FD_CLOEXEC, True)),
+                                 ("FIONBIO", struct.pack("i", 1), (fcntl.FD_CLOEXEC, False)),
+                                 ("FIONBIO", struct.pack("i", 0), (fcntl.FD_CLOEXEC, True))):
+            fcntl.ioctl(r, found[name], arg)
+            require(state() == after, f"ioctl_effect_{name}")
+        for waiting in (0, 7, 300):
+            os.write(w, bytes(waiting - struct.unpack("i", fcntl.ioctl(r, found["FIONREAD"], bytes(4)))[0]))
+            require(struct.unpack("i", fcntl.ioctl(r, found["FIONREAD"], bytes(4)))[0] == waiting, "ioctl_effect_FIONREAD")
+        require(failure(lambda: fcntl.ioctl(r, found["FIONREAD"] ^ 0x8000, bytes(4))) == enotty, "ioctl_unknown")
+    finally:
+        os.close(r)
+        os.close(w)
+    for name, value in found.items():
+        require(getattr(termios, name) == value, f"ioctl_witness_{name}")
+    return found
+
+
 def observe_prctl_seccomp_audit(lib, table, errnos):
     # Discover PR_* option numbers via strace symbolic decode on safe probing of 0..64 in isolated child.
     probe_code = (
@@ -1502,6 +1711,20 @@ def observe_prctl_seccomp_audit(lib, table, errnos):
             opt_idx += 1
     require(all(name in pr_opts for name in PRCTL), "prctl_missing")
     pr_map = {name: pr_opts[name] for name in PRCTL}
+
+    # The name of a thread is what `/proc` calls it, and the 16 bytes that hold it end in a zero (prctl(2)).
+    def confirm_name():
+        call = lambda option, at: lib.syscall(  # noqa: E731
+            ctypes.c_long(table["prctl"]), ctypes.c_long(pr_map[option]), at, ctypes.c_long(0), ctypes.c_long(0),
+            ctypes.c_long(0))
+        for given, kept in ((b"fos", b"fos"), (b"0123456789abcdefgh", b"0123456789abcde"), (b"", b"")):
+            require(call("PR_SET_NAME", ctypes.c_char_p(given)) == 0, "name_set")
+            got = ctypes.create_string_buffer(b"\xff" * 24, 24)
+            require(call("PR_GET_NAME", got) == 0 and got.raw == kept.ljust(16, b"\0") + b"\xff" * 8, "name_get")
+            require(Path("/proc/thread-self/comm").read_bytes() == kept + b"\n", "name_comm")
+        return 1
+
+    require(isolated(confirm_name) == 1, "name_live_failed")
 
     # Discover SECCOMP_SET_MODE_FILTER and SECCOMP_FILTER_FLAG_TSYNC via strace inject on seccomp.
     sec_code = (
@@ -1872,15 +2095,18 @@ def observe_dirent(lib, table):
     with tempfile.TemporaryDirectory() as td:
         os.mkdir(os.path.join(td, "sub"))
         Path(os.path.join(td, "reg")).write_bytes(b"hi")
+        os.symlink("reg", os.path.join(td, "lnk"))
         seen = read_d_types(td)
         require(stat.S_ISDIR(os.lstat(os.path.join(td, "sub")).st_mode), "dirent_dir_stat")
         require(stat.S_ISREG(os.lstat(os.path.join(td, "reg")).st_mode), "dirent_reg_stat")
-        dt_dir, dt_reg = seen["sub"], seen["reg"]
+        require(stat.S_ISLNK(os.lstat(os.path.join(td, "lnk")).st_mode), "dirent_lnk_stat")
+        dt_dir, dt_reg, dt_lnk = seen["sub"], seen["reg"], seen["lnk"]
     dev_seen = read_d_types("/dev")
     require("null" in dev_seen and stat.S_ISCHR(os.lstat("/dev/null").st_mode), "dirent_chr_stat")
     dt_chr = dev_seen["null"]
-    require(len({dt_chr, dt_dir, dt_reg}) == 3 and all(0 < v < 256 for v in (dt_chr, dt_dir, dt_reg)), "dirent_distinct")
-    return {"DT_CHR": dt_chr, "DT_DIR": dt_dir, "DT_REG": dt_reg}
+    found = {"DT_CHR": dt_chr, "DT_DIR": dt_dir, "DT_REG": dt_reg, "DT_LNK": dt_lnk}
+    require(len(set(found.values())) == len(found) and all(0 < v < 256 for v in found.values()), "dirent_distinct")
+    return found
 
 
 def observe_fcntl(lib, table):
@@ -2535,14 +2761,34 @@ def observe_arch_prctl(lib, table, isa):
     require(len(lines) == 16, "arch_prctl_count")
     set_fs = next((0x1000 + i for i, ln in enumerate(lines) if "ARCH_SET_FS" in ln), None)
     get_fs = next((0x1000 + i for i, ln in enumerate(lines) if "ARCH_GET_FS" in ln), None)
-    require(set_fs is not None and get_fs is not None, "arch_prctl_missing")
+    set_gs = next((0x1000 + i for i, ln in enumerate(lines) if "ARCH_SET_GS" in ln), None)
+    get_gs = next((0x1000 + i for i, ln in enumerate(lines) if "ARCH_GET_GS" in ln), None)
+    require(None not in (set_fs, get_fs, set_gs, get_gs), "arch_prctl_missing")
     # Second witness: live ARCH_GET_FS returns nonzero TLS base, ARCH_SET_FS restores it identically.
     val = ctypes.c_uint64(0)
     require(lib.syscall(ctypes.c_long(table["arch_prctl"]), ctypes.c_long(get_fs), ctypes.byref(val)) == 0 and val.value != 0,
             "arch_get_fs_live")
     require(lib.syscall(ctypes.c_long(table["arch_prctl"]), ctypes.c_long(set_fs), ctypes.c_uint64(val.value)) == 0,
             "arch_set_fs_live")
-    return {"ARCH_SET_FS": set_fs, "ARCH_GET_FS": get_fs}
+
+    # GS starts at zero, takes any address below the canonical hole, and leaves FS alone.
+    def confirm_gs():
+        def get(option):
+            at = ctypes.c_uint64(1)
+            require(lib.syscall(ctypes.c_long(table["arch_prctl"]), ctypes.c_long(option), ctypes.byref(at)) == 0,
+                    "arch_get_live")
+            return at.value
+
+        fs = get(get_fs)
+        require(get(get_gs) == 0, "arch_gs_start")
+        for base in (0x1234_5678_9000, 1, 0):
+            require(lib.syscall(ctypes.c_long(table["arch_prctl"]), ctypes.c_long(set_gs), ctypes.c_uint64(base)) == 0,
+                    "arch_set_gs_live")
+            require((get(get_gs), get(get_fs)) == (base, fs), "arch_get_gs_live")
+        return 1
+
+    require(isolated(confirm_gs) == 1, "arch_gs_failed")
+    return {"ARCH_SET_GS": set_gs, "ARCH_SET_FS": set_fs, "ARCH_GET_FS": get_fs, "ARCH_GET_GS": get_gs}
 
 
 def observe_mmap_constants(lib, table):
@@ -2690,6 +2936,902 @@ def confirm_syscalls(lib, table, isa, errnos, at_fdcwd):
     return {name: table[name] for name in wanted}
 
 
+def named(call, pattern, code):
+    """What the trace recorder prints for the arguments of each `call` that `code` makes, in order."""
+    start = ("import ctypes, os\n"
+             "lib = ctypes.CDLL(None)\n"
+             "def call(number, *args):\n"
+             "  lib.syscall(ctypes.c_long(number), *(ctypes.c_long(a) if isinstance(a, int) else a for a in args))\n")
+    return re.findall(rf"\b{call}\({pattern}", strace_run(call, start + code)[1])
+
+
+def places(samples, width):
+    """Where a number of `width` bytes reads as told in every one of the (answer, told) pairs."""
+    step = min(width, 8)
+    return [at for at in range(0, len(samples[0][0]) - width + 1, step)
+            if all(int.from_bytes(answer[at:at + width], "little") == told for answer, told in samples)]
+
+
+def place(samples, width, what):
+    found = places(samples, width)
+    require(len(found) == 1, f"place_{what}_{len(found)}")
+    return found[0]
+
+
+def filled(ask):
+    """The answer of `ask(buffer)` over two different fills, and how many bytes it is long."""
+    answers = []
+    for fill in SENTINELS:
+        buffer = (ctypes.c_ubyte * 512)(*[fill] * 512)
+        ask(buffer)
+        answers.append(bytes(buffer))
+    changed = [at for answer, fill in zip(answers, SENTINELS) for at, byte in enumerate(answer) if byte != fill]
+    require(changed and changed[-1] < 511, "answer_length")
+    return answers[0], max(changed) + 1
+
+
+def observe_wait_kinds(lib, table):
+    """Three more options of wait4(2) say which children count: a clone that ends without a signal, all, or only one's own."""
+    def wait(pid, options):
+        status = ctypes.c_int(0)
+        done = lib.syscall(ctypes.c_long(table["wait4"]), ctypes.c_long(pid), ctypes.byref(status), ctypes.c_long(options), None)
+        return done if done >= 0 else -ctypes.get_errno()
+
+    def child(sent):
+        pid = lib.syscall(ctypes.c_long(table["clone"]), *(ctypes.c_long(a) for a in (sent, 0, 0, 0, 0)))
+        if pid == 0:
+            os._exit(0)
+        return pid
+
+    taken = [bit for bit in (1 << b for b in range(32)) if wait(os.getpid(), bit) != -errno.EINVAL]
+    told = named("wait4", r"\d+, NULL, (\w+), NULL\)", f"for bit in {taken}: call({table['wait4']}, os.getpid(), 0, bit, 0)\n")
+    require(len(told) == len(taken), "wait_kinds")
+    found = dict(zip(told, taken))
+    # The trace recorder calls WUNTRACED by its name in waitid(2).
+    require(set(found) == {"WNOHANG", "WSTOPPED", "WCONTINUED", *WAIT_KINDS}, "wait_kind_names")
+    own, every, clone = (found[name] for name in WAIT_KINDS)
+    for option, counts in ((0, (True, False)), (clone, (False, True)), (every, (True, True))):
+        for sent, expected in zip((signal.SIGCHLD, 0), counts):
+            pid = child(sent)
+            require(wait(pid, option) == (pid if expected else -errno.ECHILD), "wait_kind")
+            require(expected or wait(pid, every) == pid, "wait_all")
+    pid, answers = child(signal.SIGCHLD), []
+    thread = threading.Thread(target=lambda: answers.extend((wait(pid, own), wait(pid, 0))))
+    thread.start()
+    thread.join()
+    require(answers == [-errno.ECHILD, pid], "wait_own")
+    return {name: found[name] for name in WAIT_KINDS}
+
+
+def observe_map_kinds(lib, table, fixed):
+    """Two ways to share a file and the flag that takes no place away: what the file holds after a write, and EEXIST."""
+    def ask(at, flags, fd=-1):
+        return lib.syscall(ctypes.c_long(table["mmap"]), ctypes.c_long(at), ctypes.c_long(mmap.PAGESIZE),
+                           ctypes.c_long(mmap.PROT_READ | mmap.PROT_WRITE), ctypes.c_long(flags), ctypes.c_long(fd), ctypes.c_long(0))
+
+    def drop(at):
+        require(lib.syscall(ctypes.c_long(table["munmap"]), ctypes.c_long(at), ctypes.c_long(mmap.PAGESIZE)) == 0, "map_drop")
+
+    shares, unknown = {}, 1 << 25  # Means nothing. The strict way refuses it, the others ignore it.
+    with tempfile.TemporaryFile() as file:
+        for how in range(1, 16):
+            file.truncate(0)
+            file.truncate(mmap.PAGESIZE)
+            at = ask(0, how, file.fileno())
+            if at > 0:
+                ctypes.memset(at, 0x5A, 1)
+                strict = ask(0, how | unknown, file.fileno())
+                shares[how] = (os.pread(file.fileno(), 1, 0) == b"\x5a", strict == -1 and ctypes.get_errno() == errno.EOPNOTSUPP)
+                drop(at)
+                if strict > 0:
+                    drop(strict)
+    told = named("mmap", r"NULL, 4096, PROT_NONE, (\w+), -1, 0\)",
+                 f"for how in {list(shares)}: call({table['mmap']}, 0, 4096, 0, how, -1, 0)\n")
+    found = dict(zip(told, shares.items()))
+    require({name: does for name, (_, does) in found.items()} == {
+        "MAP_SHARED": (True, False), "MAP_PRIVATE": (False, False), "MAP_SHARED_VALIDATE": (True, True)}, "map_share")
+    anon = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+    taken = ask(0, anon)
+    keeps = []
+    for bit in (1 << b for b in range(4, 31)):
+        if not bit & (anon | fixed):
+            at = ask(taken, anon | bit)
+            if at > 0:
+                drop(at)
+            elif ctypes.get_errno() == errno.EEXIST:
+                keeps.append(bit)
+    require(len(keeps) == 1, "map_keeps")
+    drop(taken)
+    require(ask(taken, anon | keeps[0]) == taken, "map_free_place")
+    drop(taken)
+    told = named("mmap", r"NULL, 4096, PROT_NONE, MAP_PRIVATE\|MAP_ANONYMOUS\|(\w+), -1, 0\)",
+                 f"call({table['mmap']}, 0, 4096, 0, {anon | keeps[0]}, -1, 0)\n")
+    require(told == ["MAP_FIXED_NOREPLACE"], "map_keeps_witness")
+    return (dict(MAP_SHARED=found["MAP_SHARED"][0], MAP_FIXED_NOREPLACE=keeps[0]),
+            dict(MAP_SHARED_VALIDATE=found["MAP_SHARED_VALIDATE"][0]))
+
+
+def observe_advice(lib, table):
+    """madvise(2): two kinds of advice show in /proc/self/smaps, one empties a page, and one is only for private memory."""
+    page = mmap.PAGESIZE
+
+    def ask(at, advice):
+        return lib.syscall(ctypes.c_long(table["madvise"]), ctypes.c_long(at), ctypes.c_long(page), ctypes.c_long(advice)) == 0
+
+    def flags(at):
+        inside = False
+        for line in Path("/proc/self/smaps").read_text(encoding="utf-8").splitlines():
+            if m := re.match(r"([0-9a-f]+)-([0-9a-f]+) ", line):
+                inside = int(m[1], 16) <= at < int(m[2], 16)
+            elif inside and line.startswith("VmFlags:"):
+                return line.split()[1:]
+        raise ProbeError("advice_flags")
+
+    memory = mmap.mmap(-1, 4 * page, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    with tempfile.TemporaryFile() as file:
+        file.truncate(page)
+        shared = mmap.mmap(file.fileno(), page)
+        at, of_file = (ctypes.addressof(ctypes.c_char.from_buffer(m)) for m in (memory, shared))
+        taken = [advice for advice in range(9) if ask(at, advice)]
+        told = named("madvise", r"NULL, 0, (\w+)\)", f"for advice in {taken}: call({table['madvise']}, 0, 0, advice)\n")
+        require(len(told) == len(taken), "advice")
+        found = dict(zip(told, taken))
+        require(set(found) == set(ADVICE), "advice_names")
+        shows = {}
+        for name, advice in found.items():
+            require(ask(at, found["MADV_NORMAL"]), "advice_normal")
+            ctypes.memset(at, 0x55, page)
+            require(ask(at, advice), "advice_again")
+            now = flags(at)
+            shows[name] = ("rr" in now, "sr" in now, ctypes.string_at(at, 1) == b"\0", ask(of_file, advice))
+    require(shows == {
+        "MADV_NORMAL": (False, False, False, True), "MADV_RANDOM": (True, False, False, True),
+        "MADV_SEQUENTIAL": (False, True, False, True), "MADV_WILLNEED": (False, False, False, True),
+        "MADV_DONTNEED": (False, False, True, True), "MADV_FREE": (False, False, False, False)}, "advice_shows")
+    return {name: found[name] for name in ADVICE}
+
+
+def observe_futex(lib, table):
+    """futex(2) with a second thread that waits: who is woken, who is moved to another word, and by which clock."""
+    names = (*FUTEX, "FUTEX_WAIT_PRIVATE", "FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME")
+    tries = [*range(16), *(1 << b for b in range(4, 31)), *(9 | 1 << b for b in range(4, 31))]
+    told = named("futex", r"0x[0-9a-f]+, ([\w|]+)", f"for op in {tries}:\n"
+                 f"  call({table['futex']}, ctypes.byref(ctypes.c_uint32(0)), op, 1, 0, ctypes.byref(ctypes.c_uint32(0)), 5)\n")
+    require(len(told) == len(tries), "futex_calls")
+    found = {name: op for name, op in zip(told, tries) if name in names}
+    require(set(found) == set(names), "futex_names")
+    wait, wake, requeue, compare, wait_bits, wake_bits = (found[name] for name in FUTEX)
+    private = found["FUTEX_WAIT_PRIVATE"] ^ wait
+    realtime = found["FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME"] ^ wait_bits
+    words = (ctypes.c_uint32 * 2)(7, 7)
+    first, second = (ctypes.byref(words, at) for at in (0, 4))
+    past = (ctypes.c_long * 2)(int(time.time()) - 5, 0)
+
+    def ask(word, op, value, extra=None, other=None, last=0):
+        done = lib.syscall(ctypes.c_long(table["futex"]), word, ctypes.c_long(op), ctypes.c_long(value),
+                           ctypes.c_long(extra) if isinstance(extra, int) else extra, other, ctypes.c_long(last))
+        return done if done >= 0 else -ctypes.get_errno()
+
+    def with_waiter(op, bits, *steps):
+        """The answers of `steps` while another thread waits. The last step has to wake it."""
+        answers = []
+        thread = threading.Thread(target=lambda: answers.append(ask(first, op, 7, None, None, bits)))
+        thread.start()
+        time.sleep(0.3)
+        require(thread.is_alive(), "futex_waits")
+        given = [ask(*step) for step in steps]
+        thread.join(5)
+        require(not thread.is_alive() and answers == [0], "futex_woken")
+        return given
+
+    require(ask(first, wait, 8) == -errno.EAGAIN, "futex_other_value")
+    require(ask(first, wait, 7, (ctypes.c_long * 2)(0, 1000)) == -errno.ETIMEDOUT, "futex_time")
+    require(with_waiter(wait, 0, (second, wake, 1), (first, wake, 1)) == [0, 1], "futex_wake")
+    require(with_waiter(wait_bits, 4, (first, wake_bits, 1, None, None, 3), (first, wake_bits, 1, None, None, 6)) == [0, 1], "futex_bits")
+    # A waiter that was moved counts too.
+    require(with_waiter(wait, 0, (first, requeue, 0, 1, second), (first, wake, 1), (second, wake, 1)) == [1, 0, 1], "futex_requeue")
+    require(with_waiter(wait, 0, (first, compare, 0, 1, second, 8), (first, compare, 0, 1, second, 7), (first, wake, 1),
+                        (second, wake, 1)) == [-errno.EAGAIN, 1, 0, 1], "futex_compare")
+    require(with_waiter(wait | private, 0, (first, wake, 1), (first, wake | private, 1)) == [0, 1], "futex_private")
+    require(ask(first, wait_bits | realtime, 7, past, None, 1) == -errno.ETIMEDOUT, "futex_realtime")
+    ends = threading.Timer(0.3, ask, (first, wake, 1))
+    ends.start()
+    require(ask(first, wait_bits, 7, past, None, 1) == 0, "futex_monotonic")
+    return dict(zip(FUTEX, (wait, wake, requeue, compare, wait_bits, wake_bits))), dict(
+        FUTEX_PRIVATE_FLAG=private, FUTEX_CLOCK_REALTIME=realtime)
+
+
+def observe_receive_flags(table):
+    """What each flag of recvmsg(2) changes: bytes that stay, the whole length, a wait for all, the flag of a descriptor."""
+    bits = [1 << b for b in range(32)]
+    told = named("recvfrom", r"-1, NULL, 0, (\w+)[^,]*, NULL, NULL\)", f"for bit in {bits}: call({table['recvfrom']}, -1, 0, 0, bit, 0, 0)\n")
+    require(len(told) == len(bits), "receive_flags")
+    found = {name: bit for name, bit in zip(told, bits) if name in MSG_RECEIVE}
+    require(set(found) == set(MSG_RECEIVE), "receive_names")
+    urgent, peek, cut, every, closes = (found[name] for name in MSG_RECEIVE)
+    room = bytearray(2)
+    near, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    for flag, taken in ((peek, [2, 2]), (cut, [5]), (0, [])):
+        far.send(b"hello")
+        for count in taken:
+            require(near.recv_into(room, 2, flag) == count, "receive_datagram")
+        require(flag == cut or near.recv_into(room, 2) == 2, "receive_left")
+    require(failure(lambda: near.recv(1, urgent)) == errno.EOPNOTSUPP, "receive_urgent_datagram")
+    near.close()
+    far.close()
+    near, far = socket.socketpair()
+    for flag, count in ((0, 2), (every, 4)):
+        far.send(b"he")
+        later = threading.Timer(0.3, far.send, (b"ll",))
+        later.start()
+        require(len(near.recv(4, flag)) == count, "receive_all")
+        later.join()
+        require(count == 4 or near.recv(4) == b"ll", "receive_rest")
+    far.send(b"u", urgent)
+    require(near.recv(1, urgent) == b"u", "receive_urgent")
+    for flag in (0, closes):
+        socket.send_fds(far, [b"x"], [0])
+        fds = array.array("i")
+        _, control, _, _ = near.recvmsg(1, socket.CMSG_SPACE(4), flag)
+        fds.frombytes(control[0][2][:4])
+        require(os.get_inheritable(fds[0]) == (flag == 0), "receive_closes")
+        os.close(fds[0])
+    near.close()
+    far.close()
+    return {name: found[name] for name in MSG_RECEIVE}
+
+
+def observe_message_header(lib, table):
+    """Which word of a msghdr the trace recorder shows changed, and how much of one the call has to be able to read."""
+    def shown(tries):
+        code = f"for words in {tries}: call({table['sendmsg']}, -1, (ctypes.c_uint32 * 32)(*words), 0)\n"
+        return [dict(re.findall(r"(msg_\w+)=([^,}]+)", line)) for line in named("sendmsg", r"-1, (\{[^}]*\})", code)]
+
+    def words(*set_to_one):
+        return [int(at in set_to_one) for at in range(32)]
+
+    def changes(*always):
+        plain, *others = shown([words(*always), *(words(*always, at) for at in range(32))])
+        first = {}
+        for at, line in enumerate(others):
+            for name, value in line.items():
+                if value != plain.get(name):
+                    first.setdefault(name, 4 * at)
+        return first
+
+    # The control bytes are shown only when there are some.
+    found = changes()
+    found |= changes(found["msg_controllen"] // 4)
+    spots = {name: found.get(name.replace("MSGHDR_", "msg_").lower()) for name in MSGHDR[:-1]}
+    require(None not in spots.values() and len(set(spots.values())) == len(spots), "message_words")
+    memory = mmap.mmap(-1, 2 * mmap.PAGESIZE)
+    end = ctypes.addressof(ctypes.c_char.from_buffer(memory)) + mmap.PAGESIZE
+    require(lib.mprotect(ctypes.c_void_p(end), ctypes.c_size_t(mmap.PAGESIZE), ctypes.c_int(0)) == 0, "message_guard")
+    near, far = socket.socketpair()
+    sizes = [size for size in range(4, 132, 4)
+             if lib.syscall(ctypes.c_long(table["sendmsg"]), ctypes.c_long(near.fileno()), ctypes.c_long(end - size), ctypes.c_long(0)) == 0]
+    near.close()
+    far.close()
+    require(sizes and sizes == list(range(sizes[0], 132, 4)), "message_length")
+    return dict(spots, MSGHDR_BYTES=sizes[0])
+
+
+def observe_stat_places(lib, table, at_fdcwd, known):
+    """Where stat(2) and statx(2) put each fact that stat() has too, for four files that differ in all of them, and where
+    statx(2) puts the time of birth: the moment between two looks at the clock while the file was made."""
+    samples, masks, lengths = {name: [] for name in (*STAT_WIDTHS, *STX_WIDTHS)}, [], set()
+    every = sum(value for name, value in known.items() if name != "STATX_RESERVED")
+    made, births = {}, []
+
+    def make(path, how):
+        before = time.time_ns()
+        how()
+        made[path] = (before - 20_000_000, time.time_ns())  # Files are dated by a clock that is up to a tick behind.
+
+    with tempfile.TemporaryDirectory() as folder:
+        file, node = os.path.join(folder, "file"), os.path.join(folder, "node")
+        time.sleep((0.5 - time.time()) % 1)  # Far from the parts of a second that the file is given below.
+        make(file, lambda: Path(file).touch(exist_ok=False))
+        Path(file).write_bytes(bytes(70001))
+        time.sleep(1.1)  # The time of its birth is not that of its last change.
+        os.link(file, os.path.join(folder, "other"))
+        os.chmod(file, 0o741)
+        os.chown(file, 0x1A1B, 0x2C2D)
+        os.utime(file, ns=(1_111_111_111_222_222_222, 1_333_333_333_444_444_444))
+        make(node, lambda: os.mknod(node, stat.S_IFCHR | 0o620, os.makedev(0x35, 0x47)))
+        for path in (file, node, "/proc/version", "/sys"):
+            def ask(buffer):
+                done = lib.syscall(ctypes.c_long(table["statx"]), ctypes.c_long(at_fdcwd), path.encode(), ctypes.c_long(0),
+                                   ctypes.c_long(every), buffer)
+                require(done == 0, "statx_place")
+
+            def ask_old(buffer):
+                done = lib.syscall(ctypes.c_long(table["newfstatat"]), ctypes.c_long(at_fdcwd), path.encode(), buffer, ctypes.c_long(0))
+                require(done == 0, "stat_place")
+
+            answer, length = filled(ask)
+            old, _ = filled(ask_old)
+            births += [(answer, *made[path])] if path in made else []
+            lengths.add(length)
+            masks.append(answer)
+            fd = os.open(path, os.O_PATH)
+            mount = int(re.search(r"(?m)^mnt_id:\s+(\d+)$", Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="ascii"))[1])
+            os.close(fd)
+            st = os.stat(path)
+            times = [part for ns in (st.st_atime_ns, st.st_mtime_ns, st.st_ctime_ns) for part in divmod(ns, 1_000_000_000)]
+            told = (st.st_blksize, st.st_nlink, st.st_uid, st.st_gid, st.st_mode, st.st_ino, st.st_size, st.st_blocks, *times,
+                    os.major(st.st_rdev), os.minor(st.st_rdev), os.minor(st.st_dev), mount)
+            for name, value in zip(STX_WIDTHS, told, strict=True):
+                samples[name].append((answer, value))
+            told = (st.st_dev, st.st_ino, st.st_rdev, st.st_blksize, st.st_blocks, *times[4:])
+            for name, value in zip(STAT_WIDTHS, told, strict=True):
+                samples[name].append((old, value))
+    basic = known["STATX_BASIC_STATS"]
+    mask = [at for at in range(0, 256, 4) if all(
+        (value := int.from_bytes(answer[at:at + 4], "little")) & basic == basic and value & ~every == 0 for answer in masks)]
+    require(len(mask) == 1 and len(lengths) == 1, "statx_mask")
+    length = lengths.pop()
+
+    def moment(answer, seconds, nanos):
+        return int.from_bytes(answer[seconds:seconds + 8], "little") * 1_000_000_000 + int.from_bytes(answer[nanos:nanos + 4], "little")
+
+    born = [(at, nanos) for at in range(0, length - 7, 8) for nanos in range(0, length - 3, 4)
+            if all(before <= moment(answer, at, nanos) <= after for answer, before, after in births)]
+    require(len(births) == 2 and len(born) == 1, f"statx_birth_place_{len(born)}")
+    found = {name: place(samples[name], width, name) for name, width in (STAT_WIDTHS | STX_WIDTHS).items()}
+    return ({name: found[name] for name in STAT},
+            dict(STX_MASK=mask[0], **{name: found[name] for name in STX_WIDTHS}, STX_BTIME=born[0][0], STX_BTIME_NSEC=born[0][1],
+                 STX_BYTES=length))
+
+
+def observe_statfs_places(lib, table, magic):
+    """Where statfs(2) puts what statvfs() tells of three file systems, and the flag that each mount option sets."""
+    def ask(path):
+        def one(buffer):
+            require(lib.syscall(ctypes.c_long(table["statfs"]), path.encode(), buffer) == 0, "statfs")
+        return (*filled(one), os.statvfs(path))
+
+    def mounted(options, size=0):
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(["/bin/busybox", "mount", "-t", "tmpfs", "-o", options, "tmpfs", folder], check=True)
+            try:
+                if size:
+                    Path(folder, "file").write_bytes(bytes(size))
+                shown = named("statfs", r'"[^"]+", \{.*f_flags=([\w|]+)\}',
+                              f"call({table['statfs']}, {folder.encode()}, (ctypes.c_uint64 * 32)())\n")
+                return (*ask(folder), shown[0].split("|"))
+            finally:
+                subprocess.run(["/bin/busybox", "umount", folder], check=True)
+
+    small = mounted("size=400k,nr_inodes=55", 3 * mmap.PAGESIZE)
+    large = mounted("size=800k,nr_inodes=77", 9 * mmap.PAGESIZE)
+    proc = ask("/proc")
+    require(small[1] == large[1] == proc[1], "statfs_length")
+
+    def spots(told, count, what):
+        found = places([(one[0], told(one[2])) for one in (small, large, proc)], 8)
+        require(len(found) == count, f"statfs_{what}")
+        return found
+
+    blocks, = spots(lambda v: v.f_blocks, 1, "blocks")
+    files, = spots(lambda v: v.f_files, 1, "files")
+    files_free, = spots(lambda v: v.f_ffree, 1, "ffree")
+    name, = spots(lambda v: v.f_namemax, 1, "namelen")
+    # Free and available, and block and fragment, are the same numbers here. Their order is that of statfs(2), DESCRIPTION.
+    free, available = spots(lambda v: v.f_bfree, 2, "bfree")
+    block, fragment = spots(lambda v: v.f_bsize, 2, "bsize")
+    kind = place([(small[0], magic["TMPFS_MAGIC"]), (large[0], magic["TMPFS_MAGIC"]), (proc[0], magic["PROC_SUPER_MAGIC"])], 8, "statfs")
+    base = mounted("strictatime")
+    again = mounted("strictatime")
+    differs = [at for at in range(0, base[1], 8) if base[0][at:at + 8] != again[0][at:at + 8]]
+    require(len(differs) == 1, "statfs_fsid")
+
+    def flags(one, at):
+        return int.from_bytes(one[0][at:at + 8], "little")
+
+    marks, spot = {}, set()
+    for flag, option in ST_OPTIONS.items():
+        one = mounted(option if flag in ST_ATIMES else f"strictatime,{option}")
+        changed = [at for at in range(0, base[1], 8) if at not in differs and base[0][at:at + 8] != one[0][at:at + 8]]
+        require(len(changed) == 1 and set(one[3]) == {*base[3], flag}, f"statfs_{option}")
+        spot.add(changed[0])
+        marks[flag] = flags(one, changed[0]) ^ flags(base, changed[0])
+    require(len(spot) == 1 and base[3] == ["ST_VALID"], "statfs_flags")
+    marks = dict(ST_VALID=flags(base, *spot), **marks)
+    return marks, dict(STATFS_TYPE=kind, STATFS_BSIZE=block, STATFS_BLOCKS=blocks, STATFS_BFREE=free, STATFS_BAVAIL=available,
+                       STATFS_FILES=files, STATFS_FFREE=files_free, STATFS_FSID=differs[0], STATFS_NAMELEN=name,
+                       STATFS_FRSIZE=fragment, STATFS_FLAGS=spot.pop(), STATFS_BYTES=small[1])
+
+
+def observe_rusage(lib, table):
+    """Where getrusage(2) puts the times and the memory of the children, which the C library tells too, and that wait4(2) agrees."""
+    def spend(user):
+        """A child that runs for a while: in its own code, or in the kernel with more memory."""
+        pid = os.fork()
+        if pid == 0:
+            kept = None if user else bytearray(os.urandom(64 << 20))
+            begun = time.process_time()
+            while time.process_time() - begun < (0.5 if user else 0.2):
+                sum(range(1000)) if user else os.pread(zero, 1 << 20, 0)
+            os._exit(len(kept or b"") & 1)
+        return pid
+
+    def ask(call, *args):
+        return filled(lambda buffer: require(lib.syscall(ctypes.c_long(table[call]), *(
+            buffer if a is None else ctypes.c_long(a) for a in args)) >= 0, call))
+
+    zero = os.open("/dev/zero", os.O_RDONLY)
+    samples = {name: [] for name in RU[:-1]}
+    for user in (True, False):
+        os.waitpid(spend(user), 0)
+        answer, length = ask("getrusage", -1, None)
+        told = resource.getrusage(resource.RUSAGE_CHILDREN)
+        for name, value in zip(samples, (told.ru_utime, told.ru_stime)):
+            samples[name].append((answer, int(value) | round(value % 1 * 1_000_000) << 64))
+        samples["RU_MAXRSS"].append((answer, told.ru_maxrss))
+    os.close(zero)
+    found = {name: place(samples[name], 8 if name == "RU_MAXRSS" else 16, name) for name in samples}
+    one, hold = sleeper()
+    other, hold_other = sleeper()
+    os.close(hold)
+    os.close(hold_other)
+    ended = iter((one, other))
+    _, waited = filled(lambda buffer: require(lib.syscall(ctypes.c_long(table["wait4"]), ctypes.c_long(next(ended)), None, ctypes.c_long(0),
+                                                          buffer) > 0, "rusage_wait"))
+    require(waited == length, "rusage_length")
+    return dict(found, RU_BYTES=length)
+
+
+def observe_limits(lib, table):
+    """prlimit64(2) sets each limit of a waiting child. The line of /proc/<pid>/limits that changes says which it is."""
+    pid, hold = sleeper()
+
+    def put(which, value):
+        return lib.syscall(ctypes.c_long(table["prlimit64"]), ctypes.c_long(pid), ctypes.c_long(which),
+                           (ctypes.c_uint64 * 2)(value, value), None)
+
+    def soft():
+        text = Path(f"/proc/{pid}/limits").read_text(encoding="ascii")
+        return dict(re.findall(r"(?m)^(Max [a-z ]+?) {2,}(\S+)", text))
+
+    found, endless = {}, []
+    try:
+        for which in range(64):
+            before = soft()
+            if put(which, 4321) == 0:
+                after = soft()
+                changed = [line for line in after if after[line] != before[line]]
+                require(len(changed) == 1 and after[changed[0]] == "4321", f"limit_{which}")
+                found[changed[0]] = which
+        require(sorted(found) == sorted(RLIMIT_LINES.values()), "limit_lines")
+        for value in sorted({(1 << n) + d for n in range(31, 65) for d in (-2, -1, 0)} - {1 << 64}):
+            require(put(found[RLIMIT_LINES["RLIMIT_CORE"]], value) == 0, "limit_value")
+            if soft()[RLIMIT_LINES["RLIMIT_CORE"]] == "unlimited":
+                endless.append(value)
+    finally:
+        os.close(hold)
+        os.waitpid(pid, 0)
+    limits = {name: found[line] for name, line in RLIMIT_LINES.items()}
+    told = named("prlimit64", r"0, (RLIMIT_\w+), NULL, NULL\)",
+                 f"for which in {list(limits.values())}: call({table['prlimit64']}, 0, which, 0, 0)\n")
+    require(told == list(limits), "limit_witness")
+    # The C library's number for "no limit" is the same 64 bits, with a sign.
+    require(len(endless) == 1 and endless[0] - (1 << 64) == resource.RLIM_INFINITY, "limit_none")
+    return limits, dict(RLIM_INFINITY=resource.RLIM_INFINITY)
+
+
+def observe_utime(lib, table, at_fdcwd):
+    """utimensat(2) takes two counts of nanoseconds that no time has: one stands for now, one leaves the time alone."""
+    old, found = 1_000_000_000, {}
+    with tempfile.NamedTemporaryFile() as file:
+        path = file.name.encode()
+        for count in sorted({(1 << n) + d for n in range(30, 63) for d in range(-2, 3)}):
+            os.utime(path, (old, old))
+            both = (ctypes.c_long * 4)(5, count, 5, count)
+            if lib.syscall(ctypes.c_long(table["utimensat"]), ctypes.c_long(at_fdcwd), path, both, ctypes.c_long(0)) == 0:
+                after = os.stat(path)
+                name = "UTIME_OMIT" if after.st_mtime == old else "UTIME_NOW"
+                require(name not in found and after.st_atime_ns == after.st_mtime_ns, "utime_ambiguous")
+                require(name == "UTIME_OMIT" or abs(after.st_mtime - time.time()) < PATIENCE, "utime_now")
+                found[name] = count
+    require(set(found) == set(UTIME), "utime_missing")
+    told = named("utimensat", r'AT_FDCWD, "\.", \[(\w+), \{', "".join(
+        f"call({table['utimensat']}, {at_fdcwd}, b'.', (ctypes.c_long * 4)(5, {found[name]}, 5, 6), 0)\n" for name in UTIME))
+    require(told == list(UTIME), "utime_witness")
+    return {name: found[name] for name in UTIME}
+
+
+def observe_sync_range(lib, table):
+    """No flag of sync_file_range(2) shows from the outside. The call takes three bits, and the trace recorder names them."""
+    with tempfile.TemporaryFile() as file:
+        bits = [1 << b for b in range(32)
+                if lib.syscall(ctypes.c_long(table["sync_file_range"]), ctypes.c_long(file.fileno()), ctypes.c_long(0),
+                               ctypes.c_long(0), ctypes.c_long(1 << b)) == 0]
+    told = named("sync_file_range", r"-1, 0, 0, (\w+)\)",
+                 f"for bit in {bits}: call({table['sync_file_range']}, -1, 0, 0, bit)\n")
+    require(sorted(told) == sorted(SYNC_RANGE), "sync_range")
+    return {name: bits[told.index(name)] for name in SYNC_RANGE}
+
+
+def observe_flock(lib, table):
+    """flock(2) from two open files: what one holds decides what the other gets."""
+    share, alone, at_once, undo = (int(getattr(fcntl, name)) for name in FLOCK)
+    with tempfile.NamedTemporaryFile() as first, open(first.name, "rb") as second:
+        def ask(file, how):
+            done = lib.syscall(ctypes.c_long(table["flock"]), ctypes.c_long(file.fileno()), ctypes.c_long(how))
+            return 0 if done == 0 else ctypes.get_errno()
+
+        for file, how, want in ((first, share, 0), (second, share | at_once, 0), (second, alone | at_once, errno.EAGAIN),
+                                (first, undo, 0), (second, alone | at_once, 0), (first, share | at_once, errno.EAGAIN),
+                                (first, alone | at_once, errno.EAGAIN)):
+            require(ask(file, how) == want, "flock_holds")
+        begun = time.monotonic()
+        threading.Timer(0.3, ask, (second, undo)).start()
+        require(ask(first, alone) == 0 and time.monotonic() - begun >= 0.3, "flock_waits")
+    told = named("flock", r"-1, ([\w|]+)\)",
+                 f"for how in {[share, alone, undo, share | at_once]}: call({table['flock']}, -1, how)\n")
+    require(told == ["LOCK_SH", "LOCK_EX", "LOCK_UN", "LOCK_SH|LOCK_NB"], "flock_witness")
+    return dict(zip(FLOCK, (share, alone, at_once, undo)))
+
+
+def observe_record_lock(lib, table):
+    """fcntl(2)'s locks. The structure first: which word the trace recorder shows changed, where an answer names the
+    holder, and how much of one the call has to be able to read. Then what each command and each kind of lock does."""
+    get, put, wait, open_get, open_put, open_wait = commands = [int(getattr(fcntl, name)) for name in RECORD_LOCK]
+    share, alone, undo = kinds = [int(getattr(fcntl, name)) for name in LOCK_TYPE]
+    tries = [[0] * 32, *([int(at == one) for at in range(32)] for one in range(32))]
+    plain, *others = [dict(re.findall(r"(l_\w+)=([^,}]+)", line)) for line in named(
+        "fcntl", r"-1, \w+, (\{[^}]*\})", f"for words in {tries}: call({table['fcntl']}, -1, {put}, (ctypes.c_uint16 * 32)(*words))\n")]
+    found = {}
+    for at, line in enumerate(others):
+        for name, value in line.items():
+            if value != plain[name]:
+                found.setdefault(name.upper(), 2 * at)
+    require(set(found) == {"L_TYPE", "L_WHENCE", "L_START", "L_LEN"} and len(set(found.values())) == 4, "lock_words")
+
+    def raw(file, command, at):
+        done = lib.syscall(ctypes.c_long(table["fcntl"]), ctypes.c_long(file.fileno()), ctypes.c_long(command), at)
+        return 0 if done == 0 else ctypes.get_errno()
+
+    def ask(file, command, kind, start=0, length=0, fill=0):
+        """The error or 0, and the structure afterwards."""
+        words = bytearray([fill] * 64)
+        for name, value, width in (("L_TYPE", kind, 2), ("L_WHENCE", os.SEEK_SET, 2), ("L_START", start, 8), ("L_LEN", length, 8)):
+            words[found[name]:found[name] + width] = value.to_bytes(width, "little")
+        buffer = (ctypes.c_ubyte * 64)(*words)
+        return raw(file, command, buffer), bytes(buffer)
+
+    def told(answer, name, width):
+        return int.from_bytes(answer[found[name]:found[name] + width], "little", signed=True)
+
+    with tempfile.NamedTemporaryFile() as first, open(first.name, "r+b") as second:
+        near, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        pid = os.fork()
+        if pid == 0:
+            # The other process: it asks what it is told to, and says when it is about to and when it has the answer.
+            near.close()
+            with open(first.name, "r+b") as mine:
+                while request := far.recv(64):
+                    far.send(b"now")
+                    wrong, _ = ask(mine, *struct.unpack("4q", request))
+                    far.send(struct.pack("qd", wrong, time.monotonic()))
+            os._exit(0)
+        far.close()
+
+        def other(command, kind, start=0, length=0, meanwhile=None):
+            """Its error or 0, and whether it had that only after what went on here meanwhile."""
+            near.send(struct.pack("4q", command, kind, start, length))
+            near.recv(64)
+            began = 0.0
+            if meanwhile:
+                time.sleep(0.3)
+                began = time.monotonic()
+                meanwhile()
+            wrong, done = struct.unpack("qd", near.recv(64))
+            return wrong, done >= began
+
+        # Who holds a lock, told by two holders in turn over two fills.
+        samples = []
+        require(other(put, alone, 5, 7)[0] == 0, "lock_other")
+        for fill in SENTINELS:
+            wrong, answer = ask(first, get, alone, fill=fill)
+            require(wrong == 0 and told(answer, "L_TYPE", 2) == alone and told(answer, "L_START", 8) == 5
+                    and told(answer, "L_LEN", 8) == 7, "lock_told")
+            samples.append((answer, pid))
+        found["L_PID"] = place(samples, 4, "l_pid")
+        require(other(put, undo)[0] == 0, "lock_undo")
+        # Two processes. What one may hold beside the other tells the kinds apart.
+        require(other(put, share)[0] == 0 and ask(first, put, share)[0] == 0, "lock_shared")
+        require(ask(first, put, alone)[0] == errno.EAGAIN and told(ask(first, get, alone)[1], "L_TYPE", 2) == share, "lock_refused")
+        require(ask(first, put, undo)[0] == 0 and other(put, alone)[0] == 0, "lock_alone")
+        require(ask(first, put, share)[0] == errno.EAGAIN and told(ask(first, get, share)[1], "L_TYPE", 2) == alone, "lock_kept_out")
+        require(other(put, undo)[0] == 0 and told(ask(first, get, alone)[1], "L_TYPE", 2) == undo, "lock_none")
+        require(ask(first, put, alone)[0] == 0, "lock_mine")
+        require(other(wait, alone, meanwhile=lambda: ask(first, put, undo)) == (0, True), "lock_waits")
+        require(other(put, undo)[0] == 0, "lock_undone")
+        # Two openings in one process: a record lock does not mind the other one, a lock of the opening does.
+        require(ask(first, put, alone)[0] == ask(second, put, alone)[0] == ask(second, put, undo)[0] == 0, "lock_one_process")
+        require(ask(first, open_put, alone)[0] == 0 and ask(second, open_put, alone)[0] == errno.EAGAIN, "lock_two_openings")
+        wrong, answer = ask(second, open_get, share)
+        require(wrong == 0 and told(answer, "L_TYPE", 2) == alone and told(answer, "L_PID", 4) == -1, "lock_opening_told")
+        begun = time.monotonic()
+        threading.Timer(0.3, ask, (first, open_put, undo)).start()
+        require(ask(second, open_wait, alone)[0] == 0 and time.monotonic() - begun >= 0.3, "lock_opening_waits")
+        near.close()
+        os.waitpid(pid, 0)
+        memory = mmap.mmap(-1, 2 * mmap.PAGESIZE)
+        end = ctypes.addressof(ctypes.c_char.from_buffer(memory)) + mmap.PAGESIZE
+        require(lib.mprotect(ctypes.c_void_p(end), ctypes.c_size_t(mmap.PAGESIZE), ctypes.c_int(0)) == 0, "lock_guard")
+        sizes = [size for size in range(2, 66, 2) if raw(second, get, ctypes.c_long(end - size)) == 0]
+        require(sizes and sizes == list(range(sizes[0], 66, 2)), "lock_length")
+        found["FLOCK_BYTES"] = sizes[0]
+    code = f"for command in {commands}: call({table['fcntl']}, -1, command, (ctypes.c_uint16 * 32)())\n"
+    require(named("fcntl", r"-1, (\w+), ", code) == list(RECORD_LOCK), "lock_command_witness")
+    at = found["L_TYPE"] // 2
+    code = f"for kind in {kinds}: call({table['fcntl']}, -1, {put}, (ctypes.c_uint16 * 32)(*[0] * {at}, kind))\n"
+    require(named("fcntl", r"-1, \w+, \{l_type=(\w+)", code) == list(LOCK_TYPE), "lock_kind_witness")
+    return dict(zip(RECORD_LOCK, commands)), dict(zip(LOCK_TYPE, kinds)), {name: found[name] for name in LOCK_PLACE}
+
+
+def observe_close_range(lib, table):
+    """close_range(2) from a second thread: one flag closes only that thread's copy, the other closes at the next exec."""
+    found = {}
+    for bit in (1 << b for b in range(32)):
+        fd = os.open("/dev/null", os.O_RDONLY)
+        os.set_inheritable(fd, True)
+        answer = []
+        thread = threading.Thread(target=lambda: answer.append(lib.syscall(
+            ctypes.c_long(table["close_range"]), ctypes.c_long(fd), ctypes.c_long(fd), ctypes.c_long(bit))))
+        thread.start()
+        thread.join()
+        after = fcntl.fcntl(fd, fcntl.F_GETFD)
+        os.close(fd)
+        if answer == [0]:
+            name = "CLOSE_RANGE_CLOEXEC" if after == fcntl.FD_CLOEXEC else "CLOSE_RANGE_UNSHARE"
+            require(name not in found, "close_range_ambiguous")
+            found[name] = bit
+    require(set(found) == set(CLOSE_RANGE), "close_range_missing")
+    told = named("close_range", r"900, 900, (\w+)\)",
+                 f"for bit in {[found[name] for name in CLOSE_RANGE]}: call({table['close_range']}, 900, 900, bit)\n")
+    require(told == list(CLOSE_RANGE), "close_range_witness")
+    return {name: found[name] for name in CLOSE_RANGE}
+
+
+def observe_access(lib, table, at_fdcwd):
+    """access(2): what the owner of a file is told decides each mode. One flag asks for the effective user instead."""
+    def ask(path, mode, flags=0):
+        done = lib.syscall(ctypes.c_long(table["faccessat2"]), ctypes.c_long(at_fdcwd), ctypes.c_char_p(path.encode()),
+                           ctypes.c_long(mode), ctypes.c_long(flags))
+        return 0 if done == 0 else ctypes.get_errno()
+
+    bits = [1 << b for b in range(31)]
+    with tempfile.TemporaryDirectory() as folder:
+        os.chmod(folder, 0o755)
+        files = {name: os.path.join(folder, name) for name in ACCESS_MODE}
+        for path, mode in zip(files.values(), (0o400, 0o200, 0o100)):
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+            os.chown(path, NOBODY, NOBODY)
+            os.chmod(path, mode)
+        mine = os.path.join(folder, "mine")
+        os.close(os.open(mine, os.O_WRONLY | os.O_CREAT, 0o600))
+
+        def modes():
+            drop_privileges()
+            known = [bit for bit in bits if ask(files["R_OK"], bit) != errno.EINVAL]
+            require(len(known) == len(ACCESS_MODE), "access_modes")
+            allowed = [[bit for bit in known if ask(path, bit) == 0] for path in files.values()]
+            require(all(len(one) == 1 for one in allowed), "access_ambiguous")
+            return sum(bit << 8 * at for at, (bit,) in enumerate(allowed))
+
+        def effective():
+            # The file is root's alone, and only the effective user is root.
+            os.setresuid(NOBODY, 0, 0)
+            told = [bit for bit in bits if ask(mine, read, bit) == 0]
+            require(ask(mine, read) == errno.EACCES and len(told) == 1, "access_effective")
+            return told[0]
+
+        packed = isolated(modes)
+        read, write, run = (packed >> 8 * at & 0xFF for at in range(len(ACCESS_MODE)))
+        as_effective = isolated(effective)
+    told = named("faccessat2", r'AT_FDCWD, "\.", (\w+), (\w+)\)',
+                 f"for mode in {[read, write, run]}: call({table['faccessat2']}, {at_fdcwd}, b'.', mode, {as_effective})\n")
+    require(told == [(name, AT_ACCESS[0]) for name in ACCESS_MODE], "access_witness")
+    return dict(zip(ACCESS_MODE, (read, write, run))), {AT_ACCESS[0]: as_effective}
+
+
+def observe_rename_flags(lib, table, at_fdcwd):
+    """renameat2(2) with each flag from one file to another: what both names are afterwards tells the flags apart."""
+    found = {}
+    for bit in (1 << b for b in range(31)):
+        with tempfile.TemporaryDirectory() as folder:
+            old, new = (Path(folder, name) for name in ("old", "new"))
+            old.write_bytes(b"old")
+            new.write_bytes(b"new")
+            done = lib.syscall(ctypes.c_long(table["renameat2"]), ctypes.c_long(at_fdcwd), ctypes.c_char_p(bytes(old)),
+                               ctypes.c_long(at_fdcwd), ctypes.c_char_p(bytes(new)), ctypes.c_long(bit))
+            told = 0 if done == 0 else ctypes.get_errno()
+            if told == errno.EINVAL:
+                continue
+            if told == errno.EEXIST:
+                name = "RENAME_NOREPLACE"
+                require((old.read_bytes(), new.read_bytes()) == (b"old", b"new"), "rename_changed")
+            else:
+                require(told == 0 and new.read_bytes() == b"old", "rename_flag")
+                left = old.lstat()
+                hidden = stat.S_ISCHR(left.st_mode) and left.st_rdev == 0
+                require(hidden or old.read_bytes() == b"new", "rename_left")
+                name = "RENAME_WHITEOUT" if hidden else "RENAME_EXCHANGE"
+            require(name not in found, "rename_ambiguous")
+            found[name] = bit
+    require(set(found) == set(RENAME_FLAG), "rename_missing")
+    told = named("renameat2", r'-1, "old", -1, "new", (\w+)\)',
+                 f"for bit in {[found[name] for name in RENAME_FLAG]}: call({table['renameat2']}, -1, b'old', -1, b'new', bit)\n")
+    require(told == list(RENAME_FLAG), "rename_witness")
+    return {name: found[name] for name in RENAME_FLAG}
+
+
+def observe_resolve(lib, table, at_fdcwd):
+    """What openat2(2) says to four paths tells its flags apart: a link, the parent, a link of /proc and a file to make."""
+    found = {}
+    with tempfile.TemporaryDirectory() as folder:
+        inner = os.path.join(folder, "in")
+        os.mkdir(inner)
+        Path(inner, "file").write_bytes(b"x")
+        os.symlink("file", os.path.join(inner, "link"))
+        base = os.open(inner, os.O_RDONLY | os.O_DIRECTORY)
+        file = os.open(os.path.join(inner, "file"), os.O_RDONLY)
+        proc = os.open("/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY)
+        paths = ((base, "link", os.O_RDONLY), (base, "..", os.O_RDONLY), (proc, str(file), os.O_RDONLY),
+                 (base, "file", os.O_RDONLY | os.O_CREAT))
+
+        def ask(where, path, flags, resolve):
+            how = (ctypes.c_uint64 * 3)(flags, 0, resolve)
+            fd = lib.syscall(ctypes.c_long(table["openat2"]), ctypes.c_long(where), path.encode(), how, ctypes.c_long(24))
+            if fd < 0:
+                return errno.errorcode[ctypes.get_errno()]
+            same = os.path.samestat(os.fstat(fd), os.fstat(base))
+            os.close(fd)
+            return "itself" if same else "other"
+
+        require([ask(*path, 0) for path in paths] == ["other"] * 4, "resolve_plain")
+        for bit in (1 << b for b in range(64)):
+            if ask(base, ".", os.O_RDONLY, bit) == "EINVAL":
+                continue
+            link, parent, magic, make = (ask(*path, bit) for path in paths)
+            name = ("RESOLVE_CACHED" if make == "EAGAIN" else "RESOLVE_BENEATH" if parent == "EXDEV"
+                    else "RESOLVE_IN_ROOT" if parent == "itself" else "RESOLVE_NO_SYMLINKS" if link == "ELOOP"
+                    else "RESOLVE_NO_MAGICLINKS" if magic == "ELOOP" else "RESOLVE_NO_XDEV" if magic == "EXDEV" else None)
+            require(name and name not in found, f"resolve_{bit:#x}")
+            found[name] = bit
+        for fd in (base, file, proc):
+            os.close(fd)
+    require(set(found) == set(RESOLVE), "resolve_missing")
+    told = named("openat2", r'AT_FDCWD, "\.", \{flags=[\w|]+, resolve=(\w+)\}', "".join(
+        f"call({table['openat2']}, {at_fdcwd}, b'.', (ctypes.c_uint64 * 3)(0, 0, {found[name]}), 24)\n" for name in RESOLVE))
+    require(told == list(RESOLVE), "resolve_witness")
+    return {name: found[name] for name in RESOLVE}
+
+
+def observe_statx(lib, table, at_fdcwd):
+    """statx(2): the trace recorder names each flag and the set of fields that every stat has. The answer holds that set."""
+    answer = (ctypes.c_uint32 * 64)()
+
+    def ask(flags, mask):
+        return lib.syscall(ctypes.c_long(table["statx"]), ctypes.c_long(at_fdcwd), b".", ctypes.c_long(flags),
+                           ctypes.c_long(mask), answer)
+
+    flags = [1 << b for b in range(32) if ask(1 << b, 0) == 0]
+    told = named("statx", r'AT_FDCWD, "\.", (?:AT_STATX_SYNC_AS_STAT\|)?(\w+), 0,', f"for bit in {flags}: "
+                 f"call({table['statx']}, {at_fdcwd}, b'.', bit, 0, (ctypes.c_uint32 * 64)())\n")
+    taken = dict(zip(told, flags))
+    require(len(told) == len(flags) == len(taken), "statx_flags")
+    require(all(name in taken for name in (*AT_STATX, "AT_NO_AUTOMOUNT")), "statx_flag_names")
+    require(ask(sum(taken[name] for name in AT_STATX), 0) == -1 and ctypes.get_errno() == errno.EINVAL, "statx_two_syncs")
+    masks = [(1 << n) - 1 for n in range(1, 31)]
+    told = named("statx", r'AT_FDCWD, "\.", AT_STATX_SYNC_AS_STAT, ([\w|]+), \{', f"for mask in {masks}: "
+                 f"call({table['statx']}, {at_fdcwd}, b'.', 0, mask, (ctypes.c_uint32 * 64)())\n")
+    require(len(told) == len(masks) and told.count("STATX_BASIC_STATS") == 1, "statx_basic_witness")
+    basic = masks[told.index("STATX_BASIC_STATS")]
+    require(ask(0, basic) == 0 and answer[0] & basic == basic, "statx_basic")
+    # The time of birth comes only when it is asked for, the number of the mount always.
+    bits = [1 << b for b in range(31)]
+    told = named("statx", r'AT_FDCWD, "\.", AT_STATX_SYNC_AS_STAT, (\w+)[^,]*, \{', f"for mask in {bits}: "
+                 f"call({table['statx']}, {at_fdcwd}, b'.', 0, mask, (ctypes.c_uint32 * 64)())\n")
+    single = dict(zip(told, bits))
+    require(len(told) == len(bits), "statx_bits")
+    birth, mount = single["STATX_BTIME"], single["STATX_MNT_ID"]
+    require(ask(0, basic) == 0 and answer[0] == basic | mount, "statx_mount")
+    require(ask(0, basic | birth) == 0 and answer[0] == basic | mount | birth, "statx_birth")
+    # One bit is refused, whatever the kernel knows of the others. The trace recorder has no name for it and shows the refusal.
+    refused = [bit for bit in (1 << b for b in range(32)) if ask(0, bit) == -1 and ctypes.get_errno() == errno.EINVAL]
+    told = named("statx", r'AT_FDCWD, "\.", AT_STATX_SYNC_AS_STAT, (0x\w+)[^,]*, 0x\w+\) += -1 EINVAL', "for bit in range(32): "
+                 f"call({table['statx']}, {at_fdcwd}, b'.', 0, 1 << bit, (ctypes.c_uint32 * 64)())\n")
+    require(len(refused) == 1 and [int(mask, 16) for mask in told] == refused, "statx_reserved")
+    return ({name: taken[name] for name in AT_STATX},
+            dict(STATX_BASIC_STATS=basic, STATX_BTIME=birth, STATX_MNT_ID=mount, STATX_RESERVED=refused[0]), taken["AT_NO_AUTOMOUNT"])
+
+
+def observe_getrandom(lib, table):
+    """getrandom(2) takes three flags, asked for no bytes at all. The trace recorder names them. Two of them exclude each other."""
+    def ask(flags):
+        return lib.syscall(ctypes.c_long(table["getrandom"]), ctypes.create_string_buffer(8), ctypes.c_long(0), ctypes.c_long(flags))
+
+    bits = [bit for bit in (1 << b for b in range(32)) if ask(bit) == 0]
+    told = named("getrandom", r'[^,]+, 0, (\w+)\)', f"for bit in {bits}: call({table['getrandom']}, b'', 0, bit)\n")
+    found = dict(zip(told, bits))
+    require(len(told) == len(bits) and set(found) == set(GRND), "getrandom_flags")
+    require([bit for bit in bits if ask(bit | found["GRND_RANDOM"]) == -1] == [found["GRND_INSECURE"]], "getrandom_pair")
+    return {name: found[name] for name in GRND}
+
+
+def observe_capability(lib, table):
+    """The versions of capget(2) read like dates, and the call takes three of all dates. An unknown one gets the newest."""
+    found, data = [], (ctypes.c_uint32 * 6)()
+    for day in (f"{y}{m:02}{d:02}" for y in range(1990, 2030) for m in range(1, 13) for d in range(1, 32)):
+        head = (ctypes.c_uint32 * 2)(int(day, 16), 0)
+        if lib.syscall(ctypes.c_long(table["capget"]), head, data) == 0:
+            found.append(int(day, 16))
+    head = (ctypes.c_uint32 * 2)(0, 0)
+    require(lib.syscall(ctypes.c_long(table["capget"]), head, None) == 0 and [head[0]] == found[-1:], "capability_newest")
+    told = named("capget", r"\{version=(\w+), pid=0\}", f"for version in {found}: "
+                 f"call({table['capget']}, (ctypes.c_uint32 * 2)(version, 0), (ctypes.c_uint32 * 6)())\n")
+    require(told == list(CAPABILITY), "capability_witness")
+    return dict(zip(CAPABILITY, found))
+
+
+def observe_file_type():
+    """The bits of st_mode above the permissions, for one file of each kind (inode(7)), and all of them together."""
+    with tempfile.TemporaryDirectory() as folder:
+        at = {name: os.path.join(folder, name) for name in FILE_TYPE}
+        Path(at["S_IFREG"]).write_bytes(b"")
+        os.mkdir(at["S_IFDIR"])
+        os.symlink("nowhere", at["S_IFLNK"])
+        os.mkfifo(at["S_IFIFO"])
+        os.mknod(at["S_IFCHR"], stat.S_IFCHR | 0o600, os.stat("/dev/null").st_rdev)
+        os.mknod(at["S_IFBLK"], stat.S_IFBLK | 0o600, os.makedev(7, 0))
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(at["S_IFSOCK"])
+        found = {name: os.lstat(path).st_mode & ~0o7777 for name, path in at.items()}
+        _, trace = strace_run("?newfstatat,?lstat", "import os\n" + "".join(f"os.lstat({path!r})\n" for path in at.values()))
+    told = [re.search(r"st_mode=(\w+)", line)[1] for line in trace.splitlines() if folder in line]
+    require(told == list(FILE_TYPE) and len(set(found.values())) == len(found), "file_type_witness")
+    whole = 0
+    for value in found.values():
+        whole |= value
+    require(whole == stat.S_IFMT(0xFFFF), "file_type_mask")
+    return found, dict(S_IFMT=whole)
+
+
+def observe_fs_magic(lib, table):
+    """The number that statfs(2) gives for the file system of a path."""
+    found = {}
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run(["/bin/busybox", "mount", "-t", "tmpfs", "tmpfs", folder], check=True)
+        try:
+            for name, path in zip(FS_MAGIC[:3], ("/proc", "/sys", folder)):
+                answer = (ctypes.c_uint64 * 32)()
+                require(lib.syscall(ctypes.c_long(table["statfs"]), path.encode(), answer) == 0, "fs_magic")
+                found[name] = answer[0]
+            told = named("statfs", r'"[^"]+", \{f_type=(\w+)', f"for path in {[b'/proc', b'/sys', folder.encode()]}: "
+                         f"call({table['statfs']}, path, (ctypes.c_uint64 * 32)())\n")
+        finally:
+            subprocess.run(["/bin/busybox", "umount", folder], check=True)
+    require(told == list(FS_MAGIC[:3]), "fs_magic_witness")
+    pipe, link, waits = os.pipe(), socket.socket(), select.epoll()
+    for name, fd in zip(FS_MAGIC[3:], (pipe[0], link.fileno(), waits.fileno())):
+        answer = (ctypes.c_uint64 * 32)()
+        require(lib.syscall(ctypes.c_long(table["fstatfs"]), ctypes.c_long(fd), answer) == 0, "fs_magic_fd")
+        found[name] = answer[0]
+    for fd in pipe:
+        os.close(fd)
+    link.close()
+    waits.close()
+    told = named("fstatfs", r"\d+, \{f_type=(\w+)", "import select, socket\nlink, waits = socket.socket(), select.epoll()\n"
+                 f"for fd in (os.pipe()[0], link.fileno(), waits.fileno()): call({table['fstatfs']}, fd, (ctypes.c_uint64 * 32)())\n")
+    require(told == list(FS_MAGIC[3:]), "fs_magic_fd_witness")
+    return found
+
+
 def observe():
     isa = os.uname().machine
     if (sys.platform != "linux" or isa not in ARCHES or sys.maxsize != 2**63 - 1 or os.geteuid() != 0
@@ -2707,7 +3849,10 @@ def observe():
     table = scan_syscall_table(lib)
     require(table.get("exit") == exit_numbers["exit"] and table.get("exit_group") == exit_numbers["exit_group"],
             "exit_scan_mismatch")
+    requests |= observe_ioctl_any(lib, table, errnos["ENOTTY"])
     dirfd_vals, at_vals = observe_dirfd_and_at(lib, table, errnos)
+    at_statx_vals, statx_vals, at_vals["AT_NO_AUTOMOUNT"] = observe_statx(lib, table, dirfd_vals["AT_FDCWD"])
+    require(len(set(at_vals.values())) == len(AT), "at_distinct")
     syscalls = confirm_syscalls(lib, table, isa, errnos, dirfd_vals["AT_FDCWD"])
     af_vals, sock_vals = observe_socket_constants(lib, table, errnos)
     sockopt_level_vals, sockopt_vals, tcpopt_vals = observe_socket_options(lib, table, errnos, sock_vals)
@@ -2725,6 +3870,15 @@ def observe():
     msg_vals, itimer_vals = observe_send_and_timer(lib, table, signal_vals)
     arch_prctl_vals = observe_arch_prctl(lib, table, isa)
     prot_vals, map_vals = observe_mmap_constants(lib, table)
+    map_more, map_whole_vals = observe_map_kinds(lib, table, map_vals["MAP_FIXED"])
+    futex_vals, futex_flag_vals = observe_futex(lib, table)
+    fs_magic_vals = observe_fs_magic(lib, table)
+    st_flag_vals, statfs_vals = observe_statfs_places(lib, table, fs_magic_vals)
+    stat_vals, stx_vals = observe_stat_places(lib, table, dirfd_vals["AT_FDCWD"], statx_vals)
+    rlimit_vals, rlim_vals = observe_limits(lib, table)
+    file_type_vals, file_type_mask_vals = observe_file_type()
+    record_lock_vals, lock_type_vals, lock_place_vals = observe_record_lock(lib, table)
+    access_mode_vals, at_access_vals = observe_access(lib, table, dirfd_vals["AT_FDCWD"])
     return dict(
         source=f"probe:constants-v1-{isa}",
         isa=isa,
@@ -2759,7 +3913,7 @@ def observe():
         dirent=dirent_vals,
         fcntl=fcntl_vals,
         fd_flag=fd_flag_vals,
-        wait=wait_vals,
+        wait=wait_vals | observe_wait_kinds(lib, table),
         clone=clone_vals,
         signal=signal_vals,
         sigmask=sigmask_vals,
@@ -2772,11 +3926,41 @@ def observe():
         altstack=altstack_vals,
         signal_frame=signal_frame_vals,
         signal_fp=signal_fp_vals,
-        msg=msg_vals,
+        msg=msg_vals | observe_receive_flags(table),
         itimer=itimer_vals,
         arch_prctl=arch_prctl_vals,
         prot=prot_vals,
-        map=map_vals,
+        map=map_vals | map_more,
+        at_statx=at_statx_vals,
+        statx=statx_vals,
+        rlimit=rlimit_vals,
+        rlim=rlim_vals,
+        utime=observe_utime(lib, table, dirfd_vals["AT_FDCWD"]),
+        sync_range=observe_sync_range(lib, table),
+        flock=observe_flock(lib, table),
+        record_lock=record_lock_vals,
+        lock_type=lock_type_vals,
+        lock_place=lock_place_vals,
+        close_range=observe_close_range(lib, table),
+        resolve=observe_resolve(lib, table, dirfd_vals["AT_FDCWD"]),
+        capability=observe_capability(lib, table),
+        file_type=file_type_vals,
+        file_type_mask=file_type_mask_vals,
+        fs_magic=fs_magic_vals,
+        map_whole=map_whole_vals,
+        advice=observe_advice(lib, table),
+        futex=futex_vals,
+        futex_flag=futex_flag_vals,
+        st_flag=st_flag_vals,
+        stx=stx_vals,
+        statfs=statfs_vals,
+        rusage=observe_rusage(lib, table),
+        msghdr=observe_message_header(lib, table),
+        access_mode=access_mode_vals,
+        at_access=at_access_vals,
+        rename_flag=observe_rename_flags(lib, table, dirfd_vals["AT_FDCWD"]),
+        stat=stat_vals,
+        grnd=observe_getrandom(lib, table),
     )
 
 

@@ -11,28 +11,59 @@
 use super::linux_abi::{
     self, Syscall,
     common::{
+        access_mode::{R_OK, W_OK, X_OK},
+        advice::{
+            MADV_DONTNEED, MADV_FREE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED,
+        },
         af::{AF_INET, AF_UNIX},
-        at::AT_REMOVEDIR,
+        at::{AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW},
+        at_access::AT_EACCESS,
+        at_statx::{AT_STATX_DONT_SYNC, AT_STATX_FORCE_SYNC},
+        capability::{
+            _LINUX_CAPABILITY_VERSION_1, _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3,
+        },
         clock::{
             CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
             CLOCK_REALTIME, CLOCK_REALTIME_COARSE,
         },
+        close_range::{CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE},
         dirfd::AT_FDCWD,
         errno::{
-            EAGAIN, EBADF, ECHILD, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENOENT, ENOTCONN,
-            ENOTDIR, EOPNOTSUPP, EPERM, ERANGE, ESPIPE, ESRCH,
+            EACCES, EAGAIN, EBADF, EBUSY, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, EISDIR, ELOOP,
+            EMFILE, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTCONN, ENOTDIR, ENOTEMPTY, EOPNOTSUPP,
+            EOVERFLOW, EPERM, ERANGE, EROFS, ESPIPE, ESRCH, ETIMEDOUT, EXDEV,
         },
+        fcntl::{F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL},
+        file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG},
+        file_type_mask::S_IFMT,
+        flock::{LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN},
+        futex::{FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET},
+        futex_flag::{FUTEX_CLOCK_REALTIME, FUTEX_PRIVATE_FLAG},
+        grnd::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
+        lock_place::{FLOCK_BYTES, L_LEN, L_PID, L_START, L_TYPE, L_WHENCE},
+        lock_type::{F_RDLCK, F_UNLCK, F_WRLCK},
+        map::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE},
         open::{
-            O_ACCMODE, O_CREAT, O_DSYNC, O_EXCL, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC,
-            O_WRONLY,
+            O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NOATIME, O_NOCTTY,
+            O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
         },
         open_whole::O_SYNC,
+        prot::{PROT_EXEC, PROT_READ, PROT_WRITE},
+        record_lock::{F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW},
+        rename_flag::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT},
+        rlimit::{RLIMIT_CORE, RLIMIT_NOFILE},
         seek::{SEEK_CUR, SEEK_END, SEEK_SET},
         sigmask::SIG_BLOCK,
         signal::SIGCHLD,
         sock::SOCK_STREAM,
+        statx::{STATX_BASIC_STATS, STATX_BTIME, STATX_MNT_ID, STATX_RESERVED},
+        stx::{
+            STX_ATIME, STX_BLOCKS, STX_BTIME, STX_BYTES, STX_CTIME, STX_GID, STX_INO, STX_MASK,
+            STX_MODE, STX_MTIME, STX_NLINK, STX_RDEV_MAJOR, STX_SIZE, STX_UID,
+        },
         timer_flag::TIMER_ABSTIME,
-        wait::{WCONTINUED, WNOHANG, WUNTRACED},
+        utime::{UTIME_NOW, UTIME_OMIT},
+        wait::{__WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WNOHANG, WUNTRACED},
     },
 };
 use crate::elf_loader::TargetIsa;
@@ -92,6 +123,8 @@ enum Arg {
     Child(usize),
     /// A process group with the number of this child, which has none.
     ChildGroup(usize),
+    /// What this earlier call answered, and this more.
+    Got(usize, i64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +135,10 @@ enum Want {
     Uid,
     Gid,
     Child(usize),
+    /// What this earlier call answered, and this more.
+    Got(usize, i64),
+    /// The address of a page. Which one is up to the kernel.
+    Page,
     /// It depends on what ran before the program.
     Any,
 }
@@ -109,13 +146,19 @@ enum Want {
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
     pub call: Syscall,
-    args: [Arg; 4],
+    args: [Arg; 6],
     want: Want,
 }
 
+/// What the call number `row` answered and `more`, if it was made already.
+fn got(answers: &[i64], row: usize, more: i64) -> i64 {
+    answers.get(row).copied().unwrap_or(0).wrapping_add(more)
+}
+
 impl Row {
-    /// The call's arguments, for a program whose data is at `data_va`.
-    pub fn args(&self, data_va: u64, who: Who) -> [u64; 6] {
+    /// The call's arguments, for a program whose data is at `data_va` and that
+    /// got these `answers` before.
+    pub fn args(&self, data_va: u64, who: Who, answers: &[i64]) -> [u64; 6] {
         let mut args = [0; 6];
         for (to, arg) in args.iter_mut().zip(self.args) {
             *to = match (arg, self.call) {
@@ -126,13 +169,14 @@ impl Row {
                 (Arg::Group, _) => who.pid.wrapping_neg(),
                 (Arg::Child(i), _) => who.children[i],
                 (Arg::ChildGroup(i), _) => who.children[i].wrapping_neg(),
+                (Arg::Got(row, more), _) => got(answers, row, more) as u64,
             };
         }
         args
     }
 
-    /// The answer, unless any will do.
-    pub fn want(&self, who: Who) -> Option<i64> {
+    /// The answer after these `answers`, unless more than one will do.
+    pub fn want(&self, who: Who, answers: &[i64]) -> Option<i64> {
         Some(match self.want {
             Want::Is(value) => value,
             Want::Pid => who.pid as i64,
@@ -140,7 +184,8 @@ impl Row {
             Want::Uid => i64::from(who.uid),
             Want::Gid => i64::from(who.gid),
             Want::Child(i) => who.children[i] as i64,
-            Want::Any => return None,
+            Want::Got(row, more) => got(answers, row, more),
+            Want::Page | Want::Any => return None,
         })
     }
 }
@@ -151,8 +196,282 @@ enum Left {
     /// A name and some times, which nobody can know before.
     NameAndTimes,
     /// These bytes at these places. Every other byte is as it was.
-    Bytes(Vec<(u64, Vec<u8>)>),
+    Bytes(Vec<(u64, Fill)>),
 }
+
+#[derive(Clone, Debug)]
+enum Fill {
+    These(Vec<u8>),
+    /// The caller's own user, or its group.
+    Uid,
+    Gid,
+    /// The caller.
+    Pid,
+    /// The bits that are set in the first number are as in the second one, both with as
+    /// many bytes as this. Nothing is said of the others.
+    Bits(u64, u64, usize),
+    /// The same as that many bytes at another place.
+    As(u64, usize),
+    /// What the date clock shows.
+    Date,
+    /// A moment of the date clock from the one at the first place to the one at the
+    /// second.
+    Within(u64, u64),
+    /// This many bytes, whatever they are.
+    Any(usize),
+    /// The same, but none of each eight of them as they were.
+    New(usize),
+}
+
+impl Fill {
+    /// What is at `place` if the calls did right, where `got` is all of the data after
+    /// them.
+    fn bytes(&self, who: Who, got: &[u8], place: u64) -> Vec<u8> {
+        let at = |place: u64, len: usize| got[place as usize..][..len].to_vec();
+        let moment = |place: u64| {
+            let (seconds, nanos) = (word(got, place as usize), word(got, place as usize + 8));
+            (0..1_000_000_000)
+                .contains(&nanos)
+                .then_some((seconds, nanos))
+        };
+        match *self {
+            Self::These(ref bytes) => bytes.clone(),
+            Self::Uid => who.uid.to_le_bytes().to_vec(),
+            Self::Gid => who.gid.to_le_bytes().to_vec(),
+            Self::Pid => (who.pid as u32).to_le_bytes().to_vec(),
+            Self::Bits(which, are, len) => {
+                let mut bytes = at(place, len);
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    let (which, are) = (which.to_le_bytes()[i], are.to_le_bytes()[i]);
+                    *byte = *byte & !which | are & which;
+                }
+                bytes
+            }
+            Self::As(other, len) => at(other, len),
+            Self::Date if moment(place) >= Some((YOUNGER_THAN, 0)) => at(place, 16),
+            Self::Date => i128::from(YOUNGER_THAN).to_le_bytes().to_vec(),
+            Self::Within(from, to) => match moment(place) {
+                Some(it) if moment(from) <= Some(it) && Some(it) <= moment(to) => at(place, 16),
+                _ => at(from, 16),
+            },
+            Self::Any(len) => at(place, len),
+            Self::New(len) => {
+                let mut bytes = at(place, len);
+                for word in bytes.chunks_mut(8) {
+                    if word.iter().all(|&byte| byte == UNTOUCHED) {
+                        word.fill(!UNTOUCHED);
+                    }
+                }
+                bytes
+            }
+        }
+    }
+
+    /// Whether another lowest bit in byte `at` of them is always a mistake.
+    #[cfg(test)]
+    const fn is_sure(&self, at: usize) -> bool {
+        match *self {
+            Self::Bits(which, _, _) => which >> (8 * at) & 1 != 0,
+            Self::Date | Self::Any(_) | Self::New(_) => false,
+            _ => true,
+        }
+    }
+}
+
+/// In seconds since 1970. This file was written after that.
+const YOUNGER_THAN: i64 = 1_766_000_000;
+
+/// One of the three times of a file.
+#[derive(Clone, Copy, Debug)]
+enum Time {
+    /// These seconds and nanoseconds.
+    Is(i64, i64),
+    /// The one at that place.
+    As(u64),
+    /// One between the moments at these two places.
+    Within(u64, u64),
+}
+
+/// What a file is, as far as every file system says the same.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    /// Where the data has the number that this file showed before.
+    file: Option<u64>,
+    mode: u16,
+    /// Each file system has its own idea of these two of a directory.
+    links: Option<u32>,
+    size: Option<u64>,
+    /// When it was read, modified and changed.
+    times: [Time; 3],
+}
+
+/// Where `struct stat` has what [`Seen`] and `struct statx` name, and what is always
+/// zero there for a file that is no device.
+struct StatPlaces {
+    len: u64,
+    file: u64,
+    mode: u64,
+    links: (u64, usize),
+    uid: u64,
+    gid: u64,
+    size: u64,
+    sectors: u64,
+    times: [u64; 3],
+    zeros: &'static [(u64, usize)],
+}
+
+impl StatPlaces {
+    const fn of(isa: TargetIsa) -> Self {
+        use linux_abi::{aarch64, common::stat as both, x86_64};
+        let (file, sectors) = (both::STAT_INO as u64, both::STAT_BLOCKS as u64);
+        let changed = both::STAT_CTIME as u64;
+        match isa {
+            TargetIsa::X86_64 => {
+                use x86_64::{layout::stat as at, stat::STAT_RDEV};
+                const { assert!(STAT_RDEV == 40) };
+                Self {
+                    len: at::STRIDE as u64,
+                    file,
+                    mode: at::ST_MODE_OFFSET as u64,
+                    links: (at::ST_NLINK_OFFSET as u64, 8),
+                    uid: at::ST_UID_OFFSET as u64,
+                    gid: at::ST_GID_OFFSET as u64,
+                    size: at::ST_SIZE_OFFSET as u64,
+                    sectors,
+                    times: [
+                        at::ST_ATIME_OFFSET as u64,
+                        at::ST_MTIME_OFFSET as u64,
+                        changed,
+                    ],
+                    zeros: &[(36, 12), (120, 24)],
+                }
+            }
+            TargetIsa::Aarch64 => {
+                use aarch64::{layout::stat as at, stat::STAT_RDEV};
+                const { assert!(STAT_RDEV == 32) };
+                Self {
+                    len: at::STRIDE as u64,
+                    file,
+                    mode: at::ST_MODE_OFFSET as u64,
+                    links: (at::ST_NLINK_OFFSET as u64, 4),
+                    uid: at::ST_UID_OFFSET as u64,
+                    gid: at::ST_GID_OFFSET as u64,
+                    size: at::ST_SIZE_OFFSET as u64,
+                    sectors,
+                    times: [
+                        at::ST_ATIME_OFFSET as u64,
+                        at::ST_MTIME_OFFSET as u64,
+                        changed,
+                    ],
+                    zeros: &[(32, 16), (60, 4), (120, 8)],
+                }
+            }
+        }
+    }
+}
+
+/// A file that the calls of [`Calls::times`] look at after each step.
+struct Watched {
+    /// The descriptor that has it open, or a directory and its name there.
+    at: (Arg, Option<Arg>),
+    mode: u16,
+    links: Option<u32>,
+    size: Option<u64>,
+    /// Where the data has what it was the last time.
+    last: Option<u64>,
+}
+
+impl Watched {
+    const fn file(at: (Arg, Option<Arg>), mode: u16) -> Self {
+        Self {
+            at,
+            mode: S_IFREG as u16 | mode,
+            links: Some(1),
+            size: Some(0),
+            last: None,
+        }
+    }
+
+    const fn dir(at: (Arg, Option<Arg>), mode: u16) -> Self {
+        Self {
+            at,
+            mode: S_IFDIR as u16 | mode,
+            links: None,
+            size: None,
+            last: None,
+        }
+    }
+}
+
+/// Steps with a pause after each, so that a time tells which step it is of.
+struct Steps {
+    isa: TargetIsa,
+    calls: Calls,
+    /// A nap that is longer than the clock of a file system stands still.
+    nap: Arg,
+    /// Where the data has the moment before the step that comes next.
+    before: u64,
+}
+
+impl Steps {
+    fn new(isa: TargetIsa) -> Self {
+        let mut calls = Calls::new(Left::Bytes(Vec::new()));
+        for fd in 3..=12 {
+            calls.ask_for(Syscall::Close, &[Arg::Is(fd)], Want::Any);
+        }
+        let nap = calls.time(0, NAP_NS);
+        let before = calls.moment(nap);
+        Self {
+            isa,
+            calls,
+            nap,
+            before,
+        }
+    }
+
+    fn ask(&mut self, call: Syscall, args: &[Arg], want: i64) {
+        self.calls.ask(call, args, want);
+    }
+
+    /// Make a call and then look at each of these files, which shows in its three times
+    /// what the call has moved: `n` is the time of this step, `=` the same as the first
+    /// one, `-` what it was, and `!` the one of [`SET`].
+    fn step(
+        &mut self,
+        (call, args, want): (Syscall, &[Arg], i64),
+        files: &mut [(&mut Watched, &str)],
+    ) {
+        self.ask(call, args, want);
+        let (before, after) = (self.before, self.calls.moment(self.nap));
+        self.before = after;
+        let places = StatPlaces::of(self.isa).times;
+        for (file, moved) in files {
+            let start = self.calls.next();
+            let time = |i: usize| match moved.as_bytes()[i] {
+                b'n' => Time::Within(before, after),
+                b'=' => Time::As(start + places[0]),
+                b'!' => Time::Is(SET[i].0, SET[i].1),
+                _ => Time::As(file.last.expect("it was looked at") + places[i]),
+            };
+            let seen = Seen {
+                file: file.last,
+                mode: file.mode,
+                links: file.links,
+                size: file.size,
+                times: [time(0), time(1), time(2)],
+            };
+            assert_eq!(self.calls.sees(self.isa, file.at, seen), start);
+            file.last = Some(start);
+        }
+    }
+}
+
+/// The access and the modification that the steps set.
+const SET: [(i64, i64); 2] = [(5, 6), (7, 8)];
+
+/// A `struct flock`: the kind of lock, what its start counts from, the start, the
+/// length, and the process.
+type RawLock = (u64, u64, i64, i64, u32);
 
 /// Calls to make in this order, and the data of the program that makes them.
 #[derive(Clone, Debug)]
@@ -192,6 +511,8 @@ const NULL: Arg = Arg::Is(0);
 /// Bits that the kernel does not look at in an `int`.
 const HIGH: u64 = 1 << 32;
 const NO_CLOCK: u64 = 99;
+/// Of `fcntl`.
+const NO_COMMAND: u64 = 99;
 /// Everything that a call may fill starts as this.
 const UNTOUCHED: u8 = 0xA5;
 
@@ -237,7 +558,18 @@ const OTHERS: [u64; 6] = [DEV_NULL, EVENT, TIMER, EPOLL, SOCKET, UNCONNECTED];
 /// In place of an answer: this was never asked of a Linux.
 const UNASKED: i64 = i64::MIN;
 
+/// The ends of the pipe in [`Calls::memory`].
+const OUT_OF: Arg = Arg::Is(3);
+const INTO: Arg = Arg::Is(4);
+
 const DIGITS: &[u8] = b"0123456789";
+
+const PAGE: u64 = super::USER_PAGE_SIZE;
+
+/// A soft limit and a hard one, as a program keeps them.
+fn soft_and_hard(soft: u64, hard: u64) -> [u8; 16] {
+    (u128::from(hard) << 64 | u128::from(soft)).to_le_bytes()
+}
 
 impl Calls {
     fn new(left: Left) -> Self {
@@ -262,7 +594,7 @@ impl Calls {
     }
 
     fn ask_for(&mut self, call: Syscall, args: &[Arg], want: Want) {
-        let mut all = [Arg::Is(0); 4];
+        let mut all = [Arg::Is(0); 6];
         all[..args.len()].copy_from_slice(args);
         self.rows.push(Row {
             call,
@@ -306,13 +638,106 @@ impl Calls {
         Arg::At(place as u64)
     }
 
+    /// Bytes that the program starts with, and what the calls make of them.
+    fn changes(&mut self, before: &[u8], after: &[u8]) -> Arg {
+        let changing = self.put(before);
+        if let (Arg::At(place), Left::Bytes(left)) = (changing, &mut self.left) {
+            left.push((place, Fill::These(after.to_vec())));
+        }
+        changing
+    }
+
     /// Room for `len` bytes, which start with `bytes` once every call was made.
     fn room(&mut self, len: usize, bytes: &[u8]) -> Arg {
+        self.room_for(len, Fill::These(bytes.to_vec()))
+    }
+
+    fn room_for(&mut self, len: usize, fill: Fill) -> Arg {
         let room = self.put(&vec![UNTOUCHED; len]);
         if let (Arg::At(place), Left::Bytes(left)) = (room, &mut self.left) {
-            left.push((place, bytes.to_vec()));
+            left.push((place, fill));
         }
         room
+    }
+
+    /// Where the next bytes go that the data gets.
+    fn next(&self) -> u64 {
+        self.data.len().next_multiple_of(8) as u64
+    }
+
+    /// Say what is in a part of some room that was made already.
+    fn holds(&mut self, place: u64, fill: Fill) {
+        if let Left::Bytes(left) = &mut self.left {
+            left.push((place, fill));
+        }
+    }
+
+    /// A `struct timespec`.
+    fn time(&mut self, seconds: i64, nanos: i64) -> Arg {
+        self.put(&[seconds.to_le_bytes(), nanos.to_le_bytes()].concat())
+    }
+
+    /// Two of them, as `utimensat` takes them.
+    fn two_times(&mut self, times: [(i64, i64); 2]) -> Arg {
+        let words = times.map(|(seconds, nanos)| [seconds.to_le_bytes(), nanos.to_le_bytes()]);
+        self.put(&words.concat().concat())
+    }
+
+    /// Sleep for a moment, and then ask the clock that files get their times from. The
+    /// answer is where the data has what it said.
+    fn moment(&mut self, nap: Arg) -> u64 {
+        self.ask(Syscall::Nanosleep, &[nap, NULL], 0);
+        let place = self.next();
+        let room = self.room_for(16, Fill::Date);
+        let clock = Arg::Is(CLOCK_REALTIME_COARSE);
+        self.ask(Syscall::ClockGettime, &[clock, room], 0);
+        place
+    }
+
+    /// Ask what a file is: the one that a descriptor has open, or the one that a name in
+    /// a directory has. The answer is where the data has the `struct stat`.
+    fn sees(&mut self, isa: TargetIsa, at: (Arg, Option<Arg>), seen: Seen) -> u64 {
+        let place = self.next();
+        let room = self.put(&vec![UNTOUCHED; StatPlaces::of(isa).len as usize]);
+        self.holds_stat(isa, place, seen);
+        match at {
+            (fd, None) => self.ask(Syscall::Fstat, &[fd, room], 0),
+            (dir, Some(name)) => self.ask(Syscall::Newfstatat, &[dir, name, room], 0),
+        }
+        place
+    }
+
+    /// Say that the `struct stat` of this file is at `place`.
+    fn holds_stat(&mut self, isa: TargetIsa, place: u64, seen: Seen) {
+        let at = StatPlaces::of(isa);
+        self.holds(place, Fill::Any(at.len as usize));
+        for &(zeros, len) in at.zeros {
+            self.holds(place + zeros, Fill::These(vec![0; len]));
+        }
+        if let Some(before) = seen.file {
+            self.holds(place + at.file, Fill::As(before + at.file, 8));
+        }
+        let mode = u32::from(seen.mode).to_le_bytes();
+        self.holds(place + at.mode, Fill::These(mode.to_vec()));
+        self.holds(place + at.uid, Fill::Uid);
+        self.holds(place + at.gid, Fill::Gid);
+        if let Some(links) = seen.links {
+            let links = u64::from(links).to_le_bytes()[..at.links.1].to_vec();
+            self.holds(place + at.links.0, Fill::These(links));
+        }
+        if let Some(size) = seen.size {
+            self.holds(place + at.size, Fill::These(size.to_le_bytes().to_vec()));
+        }
+        for (at, time) in at.times.into_iter().zip(seen.times) {
+            let fill = match time {
+                Time::Is(seconds, nanos) => {
+                    Fill::These([seconds.to_le_bytes(), nanos.to_le_bytes()].concat())
+                }
+                Time::As(place) => Fill::As(place, 16),
+                Time::Within(from, to) => Fill::Within(from, to),
+            };
+            self.holds(place + at, fill);
+        }
     }
 
     /// The parts of one read or write, as the program keeps them.
@@ -443,7 +868,255 @@ impl Calls {
         calls.ask(nap, &[mono, Arg::Is(TIMER_ABSTIME << 1), NAP], 0);
         calls.ask(nap, &[mono, Arg::Is(!0), NAP], 0);
         calls.ask(nap, &[mono, Arg::Is(HIGH), SHORT], 0);
+        calls.futexes();
         calls.ask(get, &[mono, Arg::At(AFTER)], 0);
+        calls
+    }
+
+    /// A word that no other thread or process shares, so that only its time
+    /// ends a wait on it, and nobody waits to be woken (`fos-pi7oj`). The time
+    /// is looked at before the word, and the word before what it holds.
+    fn futexes(&mut self) {
+        let word = self.put(&7u64.to_le_bytes());
+        let at = |by: u64| match word {
+            Arg::At(place) => Arg::At(place + by),
+            other => other,
+        };
+        let futex = Syscall::Futex;
+        let (wait, wake, is) = (FUTEX_WAIT, FUTEX_WAKE, Arg::Is);
+        self.ask(futex, &[word, is(wait), is(8), NULL], -EAGAIN);
+        self.ask(futex, &[word, is(wait), is(7), ZERO], -ETIMEDOUT);
+        self.ask(futex, &[word, is(wait), is(7), SHORT], -ETIMEDOUT);
+        self.ask(futex, &[word, is(wait), is(7), SECOND_IN_NS], -EINVAL);
+        self.ask(futex, &[word, is(wait), is(8), SEC_BELOW_ZERO], -EINVAL);
+        self.ask(futex, &[word, is(wait), is(8), NOWHERE], -EFAULT);
+        self.ask(futex, &[at(1), is(wait), is(7), SHORT], -EINVAL);
+        self.ask(futex, &[NOWHERE, is(wait), is(7), SHORT], -EFAULT);
+        self.ask(futex, &[NULL, is(wait), is(7), SHORT], -EFAULT);
+        // Only the low half of the value counts, and of the operation.
+        let private = wait | FUTEX_PRIVATE_FLAG;
+        self.ask(futex, &[word, is(private), is(HIGH | 7), SHORT], -ETIMEDOUT);
+        self.ask(futex, &[word, is(HIGH | wait), is(8), SHORT], -EAGAIN);
+        let date = wait | FUTEX_CLOCK_REALTIME;
+        self.ask(futex, &[word, is(date), is(7), SHORT], -ENOSYS);
+        self.ask(futex, &[word, is(wake), is(1)], 0);
+        self.ask(futex, &[at(2), is(wake), is(1)], -EINVAL);
+        self.ask(futex, &[NOWHERE, is(wake), is(1)], -EFAULT);
+        // A private wake does not look at the word.
+        self.ask(futex, &[NOWHERE, is(wake | FUTEX_PRIVATE_FLAG), is(1)], 0);
+        // The bits that it is about are none.
+        self.ask(futex, &[word, is(FUTEX_WAKE_BITSET), is(1)], -EINVAL);
+        self.ask(futex, &[word, is(FUTEX_WAIT_BITSET), is(8), ZERO], -EINVAL);
+        self.ask(futex, &[word, is(NO_CLOCK), is(7), ZERO], -ENOSYS);
+    }
+
+    /// The calls of the same group that leave something behind which is known
+    /// before. How many groups the caller is in, how fine the coarse clocks are
+    /// and what the date is depend on the machine, so no row here says it.
+    pub fn ids_and_clocks(isa: TargetIsa) -> Self {
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let nothing = calls.room(16, &[]);
+
+        for (call, fill) in [
+            (Syscall::Getresuid, Fill::Uid),
+            (Syscall::Getresgid, Fill::Gid),
+        ] {
+            // In turn, up to the first that cannot be written.
+            for good in (0..=3).rev() {
+                let mut all = [nothing; 3];
+                for room in &mut all[..good] {
+                    *room = calls.room_for(8, fill.clone());
+                }
+                if let Some(first) = all.get_mut(good) {
+                    *first = NOWHERE;
+                }
+                calls.ask(call, &all, if good == 3 { 0 } else { F });
+            }
+            calls.ask(call, &[NULL, NULL, NULL], F);
+        }
+        // The room for a list is looked at before the list.
+        let groups = Syscall::Getgroups;
+        for size in [u64::MAX, 1 << 31] {
+            calls.ask(groups, &[is(size), nothing], I);
+            calls.ask(groups, &[is(size), NOWHERE], I);
+        }
+        // With no room at all the list stays as it is.
+        calls.ask_for(groups, &[is(0), nothing], Want::Any);
+        calls.ask_for(groups, &[is(HIGH), nothing], Want::Any);
+
+        let step = Syscall::ClockGetres;
+        for clock in [
+            CLOCK_REALTIME,
+            CLOCK_MONOTONIC,
+            CLOCK_MONOTONIC_RAW,
+            CLOCK_BOOTTIME,
+            CLOCK_MONOTONIC | HIGH,
+        ] {
+            let one = calls.room(16, &(1u128 << 64).to_le_bytes());
+            calls.ask(step, &[is(clock), one], 0);
+        }
+        for clock in [
+            CLOCK_REALTIME,
+            CLOCK_REALTIME_COARSE,
+            CLOCK_MONOTONIC_COARSE,
+        ] {
+            calls.ask(step, &[is(clock), NULL], 0);
+            calls.ask(step, &[is(clock), NOWHERE], F);
+        }
+        for clock in [NO_CLOCK, u64::MAX] {
+            for into in [nothing, NULL, NOWHERE] {
+                calls.ask(step, &[is(clock), into], I);
+            }
+        }
+
+        // A time zone is eight bytes, all of them zero.
+        let date = Syscall::Gettimeofday;
+        let zone = calls.room(16, &[0; 8]);
+        calls.ask(date, &[NULL, zone], 0);
+        calls.ask(date, &[NULL, NULL], 0);
+        calls.ask(date, &[NOWHERE, nothing], F);
+        calls.ask(date, &[NULL, NOWHERE], F);
+        if isa == TargetIsa::X86_64 {
+            calls.ask(Syscall::Time, &[NOWHERE], F);
+        }
+        calls
+    }
+
+    /// What a process may do and how much of it. How much the program may at first
+    /// depends on who started it, so it lowers its limits before it looks at them.
+    pub fn rights_and_limits() -> Self {
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const P: i64 = -EPERM;
+        const N: i64 = -ESRCH;
+        // No process has a number as high as this one (`proc(5)`, `pid_max`).
+        const NOBODY: u64 = (1 << 22) + 5;
+        const ALL: Arg = Arg::Is(u64::MAX);
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let nothing = calls.room(32, &[]);
+
+        // The version and the process, then how many bytes the sets take.
+        let caps = Syscall::Capget;
+        let head = |version: u64, pid: u64| (version | pid << 32).to_le_bytes();
+        let newest = _LINUX_CAPABILITY_VERSION_3;
+        for (version, size) in [
+            (_LINUX_CAPABILITY_VERSION_1, 12),
+            (_LINUX_CAPABILITY_VERSION_2, 24),
+            (newest, 24),
+        ] {
+            for (pid, want) in [(0, 0), (u64::from(u32::MAX), I), (NOBODY, N)] {
+                let head = calls.put(&head(version, pid));
+                let sets = if want == 0 { size } else { 0 };
+                let sets = calls.room(32, &[0; 24][..sets]);
+                calls.ask(caps, &[head, sets], want);
+                calls.ask(caps, &[head, NULL], 0);
+                calls.ask(caps, &[head, NOWHERE], if want == 0 { F } else { want });
+            }
+        }
+        // A program that names another version is told the newest, here and in a
+        // head of its own each time.
+        for version in [0, newest + 1] {
+            for pid in [0, NOBODY] {
+                for (sets, want) in [(nothing, I), (NOWHERE, I), (NULL, 0)] {
+                    let other = calls.changes(&head(version, pid), &head(newest, pid));
+                    calls.ask(caps, &[other, sets], want);
+                }
+            }
+        }
+        calls.ask(caps, &[NOWHERE, nothing], F);
+        calls.ask(caps, &[NULL, NULL], F);
+
+        let (get, set, both) = (Syscall::Getrlimit, Syscall::Setrlimit, Syscall::Prlimit64);
+        let files = is(RLIMIT_NOFILE);
+        let new = calls.put(&soft_and_hard(8, 12));
+        calls.ask(set, &[files, new], 0);
+        let old = calls.room(24, &soft_and_hard(8, 12));
+        calls.ask(get, &[is(RLIMIT_NOFILE | HIGH), old], 0);
+        let (new, old) = (
+            calls.put(&soft_and_hard(7, 11)),
+            calls.room(24, &soft_and_hard(8, 12)),
+        );
+        calls.ask(both, &[NULL, files, new, old], 0);
+        let old = calls.room(24, &soft_and_hard(7, 11));
+        calls.ask(both, &[is(HIGH), files, NULL, old], 0);
+        // None of these changes anything, and the last limit was not written.
+        for (soft, hard, want) in [(12, 11, I), (13, 12, I), (7, 12, P), (12, 12, P)] {
+            let new = calls.put(&soft_and_hard(soft, hard));
+            calls.ask(set, &[files, new], want);
+            calls.ask(both, &[NULL, files, new, nothing], want);
+            calls.ask(both, &[NULL, files, new, NOWHERE], want);
+        }
+        let old = calls.room(24, &soft_and_hard(7, 11));
+        calls.ask(get, &[files, old], 0);
+        // A new limit counts even if the last one has no place to go.
+        let new = calls.put(&soft_and_hard(6, 10));
+        calls.ask(both, &[NULL, files, new, NOWHERE], F);
+        let old = calls.room(24, &soft_and_hard(6, 10));
+        calls.ask(get, &[files, old], 0);
+        // As far up as the hard limit.
+        let new = calls.put(&soft_and_hard(10, 10));
+        calls.ask(set, &[files, new], 0);
+        let old = calls.room(24, &soft_and_hard(10, 10));
+        calls.ask(both, &[NULL, files, new, old], 0);
+
+        let core = is(RLIMIT_CORE);
+        let zero = calls.put(&soft_and_hard(0, 0));
+        calls.ask(both, &[NULL, core, zero, NULL], 0);
+        let one = calls.put(&soft_and_hard(0, 1));
+        calls.ask(set, &[core, one], P);
+        let old = calls.room(24, &soft_and_hard(0, 0));
+        calls.ask(get, &[core, old], 0);
+
+        // What is looked at first: the new limit, the process, the resource.
+        for resource in [is(16), ALL, is(HIGH - 1)] {
+            for into in [nothing, NOWHERE, NULL] {
+                calls.ask(get, &[resource, into], I);
+                calls.ask(both, &[NULL, resource, NULL, into], I);
+            }
+            calls.ask(set, &[resource, zero], I);
+            calls.ask(set, &[resource, NOWHERE], F);
+            calls.ask(both, &[NULL, resource, NOWHERE, NULL], F);
+        }
+        for nobody in [is(NOBODY), ALL] {
+            calls.ask(both, &[nobody, files, NULL, nothing], N);
+            calls.ask(both, &[nobody, is(16), NULL, NULL], N);
+            calls.ask(both, &[nobody, files, NOWHERE, nothing], F);
+        }
+        for bad in [NOWHERE, NULL] {
+            calls.ask(get, &[files, bad], F);
+            calls.ask(set, &[files, bad], F);
+        }
+        calls.ask(both, &[NULL, files, NULL, NOWHERE], F);
+        calls.ask(both, &[NULL, files, NULL, NULL], 0);
+
+        // The list of locks: nobody looks at where it is, only at its size.
+        let (set, get) = (Syscall::SetRobustList, Syscall::GetRobustList);
+        let size = 24u64.to_le_bytes();
+        for start in [8u64, 0] {
+            calls.ask(set, &[is(start), is(24)], 0);
+            for wrong in [0, 23, 25, HIGH | 24] {
+                calls.ask(set, &[is(start), is(wrong)], I);
+                calls.ask(set, &[NOWHERE, is(wrong)], I);
+            }
+            for own in [NULL, is(HIGH)] {
+                let head = calls.room(16, &start.to_le_bytes());
+                let len = calls.room(16, &size);
+                calls.ask(get, &[own, head, len], 0);
+            }
+        }
+        let len = calls.room(16, &size);
+        calls.ask(get, &[NULL, NOWHERE, len], F);
+        calls.ask(get, &[NULL, nothing, NOWHERE], F);
+        for nobody in [is(NOBODY), ALL] {
+            calls.ask(get, &[nobody, nothing, nothing], N);
+            calls.ask(get, &[nobody, NOWHERE, NOWHERE], N);
+        }
+
+        calls.ask(Syscall::RestartSyscall, &[], -EINTR);
         calls
     }
 
@@ -572,6 +1245,54 @@ impl Calls {
             calls.each(writev, FILES, &[nothing, count], [I, B, I, B, B, I, B]);
         }
 
+        // Many parts at a place, which only a file has. The count is not an
+        // `int` here in Linux 6.12, and is one in 7.0, so no row tells them
+        // apart.
+        let preadv = Syscall::Preadv;
+        let pwritev = Syscall::Pwritev;
+        for list in [nothing, NOWHERE] {
+            let start = [list, is(0), is(0)];
+            calls.each(preadv, FILES, &start, [0, 0, B, 0, S, S, B]);
+            calls.each(pwritev, FILES, &start, [0, B, 0, B, S, S, B]);
+            for call in [preadv, pwritev] {
+                calls.each(call, FILES, &[list, is(0), ALL], [I; 7]);
+                calls.each(call, FILES, &[list, is(1), ALL], [I; 7]);
+            }
+        }
+        let far = [NOWHERE, is(1), is(300)];
+        calls.each(preadv, FILES, &far, [F, F, B, F, S, S, B]);
+        calls.each(pwritev, FILES, &far, [F, B, F, B, S, S, B]);
+        for count in [ALL, is(1025)] {
+            let start = [nothing, count, is(0)];
+            calls.each(preadv, FILES, &start, [I, I, B, I, S, S, B]);
+            calls.each(pwritev, FILES, &start, [I, B, I, B, S, S, B]);
+        }
+        let list = calls.list(&[(nothing, 2), (nothing, 3)]);
+        for (place, moved) in [(limit, I), (near, I), (is(300), 0)] {
+            let dir = if moved == 0 { D } else { I };
+            let at = [list, is(2), place];
+            calls.each(preadv, FILES, &at, [moved, moved, B, dir, S, S, B]);
+            let refused = if moved == 0 { UNASKED } else { I };
+            let wants = [refused, B, refused, B, S, S, B];
+            calls.each(pwritev, FILES, &at, wants);
+        }
+        // Each part starts where the one before it ended, and the next read
+        // starts where it would have.
+        let parts = [
+            (calls.room(8, b"45"), 2),
+            (NOWHERE, 0),
+            (calls.room(8, b"678"), 3),
+        ];
+        let list = calls.list(&parts);
+        calls.ask(preadv, &[is(READ_ONLY | HIGH), list, is(3), is(4)], 5);
+        let parts = [(calls.room(8, b"89"), 5), (nothing, 2)];
+        let list = calls.list(&parts);
+        calls.ask(preadv, &[is(READ_WRITE), list, is(2), is(8)], 2);
+        let parts = [(calls.room(8, b"01"), 2), (NOWHERE, 2)];
+        let list = calls.list(&parts);
+        calls.ask(preadv, &[is(READ_WRITE), list, is(2), is(0)], 2);
+        calls.each(seek, FILES, &stay, [0, 0, 0, 0, S, S, B]);
+
         // Parts that fill in turn, up to the first that cannot.
         let parts = [
             (calls.room(8, b"01"), 2),
@@ -596,7 +1317,8 @@ impl Calls {
         calls.ask(seek, &[is(READ_WRITE), is(0), is(SEEK_CUR)], 7);
         let parts = [(calls.room(8, b"7"), 1), (calls.room(8, b"8"), 1)];
         let list = calls.list(&parts);
-        calls.ask(readv, &[is(READ_WRITE | HIGH), list, is(HIGH | 2)], 2);
+        // The count is an `int` here in Linux 6.12, and is none in 7.3.
+        calls.ask(readv, &[is(READ_WRITE | HIGH), list, is(2)], 2);
         let last = calls.room(8, b"9");
         calls.ask(read, &[is(READ_WRITE | HIGH), last, is(8)], 1);
         calls.ask(read, &[is(READ_WRITE), nothing, is(8)], 0);
@@ -613,6 +1335,13 @@ impl Calls {
         calls.ask(seek, &[is(WRITE_ONLY), is(0), is(SEEK_CUR)], 0);
         let whole = calls.room(16, b"0178956789012345");
         calls.ask(pread, &[is(READ_ONLY), whole, is(16), is(0)], 16);
+        let list = calls.list(&[(from(4), 2), (from(8), 2), (NOWHERE, 1)]);
+        calls.ask(pwritev, &[is(WRITE_ONLY), list, is(3), is(3)], 4);
+        calls.ask(seek, &[is(WRITE_ONLY), is(0), is(SEEK_CUR)], 0);
+        let whole = calls.room(16, b"017458978901");
+        calls.ask(pread, &[is(READ_ONLY), whole, is(12), is(0)], 12);
+        calls.ask(pwrite, &[is(WRITE_ONLY), from(8), is(2), is(3)], 2);
+        calls.ask(pwrite, &[is(WRITE_ONLY), from(5), is(3), is(5)], 3);
         let size = Syscall::Ftruncate;
         calls.each(size, FILES, &[ALL], [I; 7]);
         let no = [UNASKED, I, UNASKED, I, I, I, B];
@@ -648,6 +1377,27 @@ impl Calls {
         for sync in [Syscall::Fsync, Syscall::Fdatasync] {
             calls.each(sync, FILES, &[], [0, 0, 0, 0, I, I, B]);
         }
+        // Not of the files, and no `sync`: on a Linux host they would wait for
+        // the disk of everybody else.
+        let few = [PIPE_OUT, PIPE_IN, CLOSED];
+        calls.each(Syscall::Syncfs, few, &[], [0, 0, B]);
+        // A part of a file: where it starts, how long it is, and three flags.
+        let sync = Syscall::SyncFileRange;
+        let max = i64::MAX as u64;
+        for (start, len) in [(0, 0), (4, 4), (max, 0), (0, max), (1 << 40, 1 << 40)] {
+            for flags in [0, 1, 2, 4, 7, HIGH | 7] {
+                let part = [is(start), is(len), is(flags)];
+                calls.each(sync, FILES, &part, [0, 0, 0, 0, S, S, B]);
+            }
+            let part = [is(start), is(len), is(8)];
+            calls.each(sync, FILES, &part, [I, I, I, I, I, I, B]);
+        }
+        for (start, len) in [(u64::MAX, 0), (0, u64::MAX), (1, max), (max, 1)] {
+            for flags in [0, 7] {
+                let part = [is(start), is(len), is(flags)];
+                calls.each(sync, FILES, &part, [I, I, I, I, I, I, B]);
+            }
+        }
 
         let cwd = Syscall::Getcwd;
         let root = calls.room(8, b"/\0");
@@ -668,6 +1418,25 @@ impl Calls {
         calls.ask(Syscall::Pipe2, &[NOWHERE, is(0)], F);
         calls.ask(Syscall::Pipe2, &[nothing, is(1)], I);
         calls.ask(Syscall::Pipe2, &[NOWHERE, is(1)], I);
+        // No descriptor from the soft limit up, not even for one end of a pipe.
+        // Those that were open before stay so.
+        let allow = |calls: &mut Self, soft| {
+            let new = calls.put(&soft_and_hard(soft, 12));
+            calls.ask(Syscall::Setrlimit, &[is(RLIMIT_NOFILE), new], 0);
+        };
+        let again = [here, file, is(O_RDONLY)];
+        let [first, _] = FREE.map(u64::from);
+        for soft in [0, first] {
+            allow(&mut calls, soft);
+            calls.ask(Syscall::Openat, &again, -EMFILE);
+            calls.ask(Syscall::Pipe2, &[nothing, is(0)], -EMFILE);
+            calls.each(seek, FILES, &start, [0, 0, 0, 0, S, S, B]);
+        }
+        allow(&mut calls, first + 1);
+        calls.ask(Syscall::Pipe2, &[nothing, is(0)], -EMFILE);
+        calls.ask(Syscall::Openat, &again, first as i64);
+        calls.ask(Syscall::Close, &[is(first)], 0);
+        allow(&mut calls, first + 2);
         let mut made = vec![(Syscall::Pipe2, is(HIGH))];
         if isa == TargetIsa::X86_64 {
             calls.ask(Syscall::Pipe, &[NOWHERE], F);
@@ -682,6 +1451,323 @@ impl Calls {
         }
         for want in [[0, 0, 0, 0, 0, 0, B], [B; 7]] {
             calls.each(Syscall::Close, FILES, &[], want);
+        }
+
+        // Several at once, whether they are open or not.
+        let range = Syscall::CloseRange;
+        calls.ask(Syscall::Openat, &again, 3);
+        let pair = calls.room(8, [4, 5].map(u32::to_le_bytes).as_flattened());
+        calls.ask(Syscall::Pipe2, &[pair, is(0)], 0);
+        calls.ask(range, &[is(5), is(3), is(0)], I);
+        calls.ask(range, &[is(3), is(5), is(1)], I);
+        calls.ask(range, &[is(6), is(4000), is(0)], 0);
+        calls.ask(range, &[is(HIGH | 4), is(HIGH | 4), is(HIGH)], 0);
+        calls.each(Syscall::Close, [4, 5], &[], [B, 0]);
+        calls.each(seek, [3], &stay, [0]);
+        calls.ask(range, &[is(3), ALL, is(0)], 0);
+        calls.each(Syscall::Close, FILES, &[], [B; 7]);
+        calls
+    }
+
+    /// The descriptors themselves: copies of them, how many there may be, and
+    /// which of them close when the process runs another program. `file` is one
+    /// that the user may make, or read and write.
+    pub fn descriptors(isa: TargetIsa, file: &str) -> Self {
+        const B: i64 = -EBADF;
+        const I: i64 = -EINVAL;
+        const M: i64 = -EMFILE;
+        const ALL: u64 = u64::MAX;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let file = calls.put(format!("{file}\0").as_bytes());
+        let allow = |calls: &mut Self, soft| {
+            let new = calls.put(&soft_and_hard(soft, 64));
+            calls.ask(Syscall::Setrlimit, &[is(RLIMIT_NOFILE), new], 0);
+        };
+        let control = |calls: &mut Self, fd, command, value, want| {
+            let args = [is(fd), is(command), is(value)];
+            calls.ask(Syscall::Fcntl, &args, want);
+        };
+        // Whether each of these closes on `execve`.
+        let close = |calls: &mut Self, asked: &[(u64, i64)]| {
+            for &(fd, want) in asked {
+                control(calls, fd, F_GETFD, 0, want);
+            }
+        };
+
+        calls.ask(Syscall::CloseRange, &[is(3), is(ALL), is(0)], 0);
+        allow(&mut calls, 64);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let open = |flags| [here, file, is(O_RDWR | O_CREAT | flags), is(0o600)];
+        calls.ask(Syscall::Openat, &open(0), 3);
+        // The lowest free number, from the start or from another one up.
+        for (old, want) in [(3, 4), (HIGH | 3, 5), (CLOSED, B)] {
+            calls.ask(Syscall::Dup, &[is(old)], want);
+        }
+        calls.ask(Syscall::Close, &[is(4)], 0);
+        calls.ask(Syscall::Dup, &[is(3)], 4);
+        for (from, want) in [
+            (0, 6),
+            (HIGH, 7),
+            (63, 63),
+            (63, M),
+            (HIGH | 62, 62),
+            (62, M),
+            (64, I),
+            (65, I),
+            (1 << 31, I),
+            (ALL, I),
+        ] {
+            control(&mut calls, 3, F_DUPFD, from, want);
+        }
+        control(&mut calls, CLOSED, F_DUPFD, 0, B);
+        control(&mut calls, 3, F_DUPFD_CLOEXEC, 30, 30);
+        // A number that the program chooses.
+        for (old, new, flags, want) in [
+            (CLOSED, CLOSED, 0, I),
+            (3, 3, 0, I),
+            (3, 3, O_CLOEXEC, I),
+            (3, 20, 1, I),
+            (CLOSED, 20, 1, I),
+            (3, 64, 0, B),
+            (CLOSED, 64, 0, B),
+            (64, 64, 0, I),
+            (3, ALL, 0, B),
+            (HIGH | 3, HIGH | 20, HIGH, 20),
+            (3, 21, O_CLOEXEC, 21),
+            (3, 22, O_CLOEXEC, 22),
+            (3, 22, 0, 22),
+        ] {
+            calls.ask(Syscall::Dup3, &[is(old), is(new), is(flags)], want);
+        }
+        close(
+            &mut calls,
+            &[(20, 0), (21, 1), (22, 0), (30, 1), (CLOSED, B)],
+        );
+        if isa == TargetIsa::X86_64 {
+            for (old, new, want) in [
+                (CLOSED, CLOSED, B),
+                (21, 21, 21),
+                (3, 64, B),
+                (CLOSED, 64, B),
+                (3, ALL, B),
+                (CLOSED, ALL, B),
+                (3, 30, 30),
+            ] {
+                calls.ask(Syscall::Dup2, &[is(old), is(new)], want);
+            }
+            close(&mut calls, &[(21, 1), (30, 0)]);
+        }
+        // A copy does not take that over, and it can be set later. Only the lowest
+        // bit counts.
+        calls.ask(Syscall::Dup, &[is(21)], 8);
+        close(&mut calls, &[(8, 0)]);
+        for value in [1, 0, 3, 2, 1, HIGH] {
+            control(&mut calls, 8, F_SETFD, value, 0);
+            close(&mut calls, &[(3, 0), (8, (value & 1) as i64)]);
+        }
+        calls.ask(Syscall::Openat, &open(O_CLOEXEC), 9);
+        close(&mut calls, &[(9, 1)]);
+
+        // Under a lower limit nothing new gets a number from there up. What is
+        // open there stays open.
+        allow(&mut calls, 32);
+        control(&mut calls, 3, F_DUPFD, 32, I);
+        control(&mut calls, 3, F_DUPFD, 31, 31);
+        control(&mut calls, 3, F_DUPFD, 31, M);
+        calls.ask(Syscall::Dup3, &[is(3), is(63), is(0)], B);
+        calls.ask(Syscall::Dup3, &[is(63), is(10), is(0)], 10);
+        if isa == TargetIsa::X86_64 {
+            calls.ask(Syscall::Dup2, &[is(63), is(63)], 63);
+            calls.ask(Syscall::Dup2, &[is(3), is(63)], B);
+        }
+        close(&mut calls, &[(63, 0)]);
+        calls.ask(Syscall::Close, &[is(63)], 0);
+        close(&mut calls, &[(63, B)]);
+
+        // A range of them: the first one, the last one, and two flags.
+        let unshare = CLOSE_RANGE_UNSHARE;
+        for (first, last, flags) in [(6, 3, 0), (6, 3, 1), (3, 6, 1), (3, 6, 8), (3, 6, ALL)] {
+            let range = [is(first), is(last), is(flags)];
+            calls.ask(Syscall::CloseRange, &range, I);
+        }
+        close(&mut calls, &[(3, 0), (4, 0), (5, 0), (6, 0)]);
+        for (first, last, flags, left) in [
+            (4, 4, CLOSE_RANGE_CLOEXEC, [0, 1, 0, 0]),
+            (5, 5, unshare | CLOSE_RANGE_CLOEXEC, [0, 1, 1, 0]),
+            (HIGH | 5, HIGH | 5, HIGH, [0, 1, B, 0]),
+            (4, 4, unshare, [0, B, B, 0]),
+            (100, 200, 0, [0, B, B, 0]),
+            (2000, 3000, CLOSE_RANGE_CLOEXEC, [0, B, B, 0]),
+            (4, ALL, 0, [0, B, B, B]),
+        ] {
+            let range = [is(first), is(last), is(flags)];
+            calls.ask(Syscall::CloseRange, &range, 0);
+            for (fd, want) in (3..).zip(left) {
+                close(&mut calls, &[(fd, want)]);
+            }
+        }
+        close(&mut calls, &[(20, B), (31, B), (62, B)]);
+        // One that is not open keeps no mark for whatever opens there next.
+        for want in 4..7 {
+            calls.ask(Syscall::Dup, &[is(3)], want);
+            close(&mut calls, &[(want as u64, 0)]);
+        }
+        calls
+    }
+
+    /// What `F_GETFL` tells of an open file, what `F_SETFL` changes, and what the
+    /// copies of a descriptor share. `dir` is a directory of the user. `file` is one
+    /// that the user may make. It is left closed, with 14 bytes.
+    pub fn flags(isa: TargetIsa, file: &str, dir: &str) -> Self {
+        const B: i64 = -EBADF;
+        let (directory, nofollow) = open_bits(isa);
+        let large = super::file_calls::largefile(isa);
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let file = calls.put(format!("{file}\0").as_bytes());
+        let dir = calls.put(format!("{dir}\0").as_bytes());
+        let digits = calls.put(DIGITS);
+        let nothing = calls.room(8, &[]);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let open = |calls: &mut Self, path, flags, fd: i64| {
+            let args = [here, path, is(flags), is(0o600)];
+            calls.ask(Syscall::Openat, &args, fd);
+        };
+        let control = |calls: &mut Self, fd, command, value, want: u64| {
+            let args = [is(fd), is(command), is(value)];
+            calls.ask(Syscall::Fcntl, &args, want as i64);
+        };
+        let place = |calls: &mut Self, fd, want| {
+            calls.ask(Syscall::Lseek, &[is(fd), is(0), is(SEEK_CUR)], want);
+        };
+        let write = |calls: &mut Self, fd, len: u64| {
+            calls.ask(Syscall::Write, &[is(fd), digits, is(len)], len as i64);
+        };
+        let close = |calls: &mut Self, fd| calls.ask(Syscall::Close, &[is(fd)], 0);
+        for fd in 3..=12 {
+            calls.ask_for(Syscall::Close, &[is(fd)], Want::Any);
+        }
+        for command in [F_GETFL, F_SETFL, F_SETFD] {
+            control(&mut calls, CLOSED, command, 0, B as u64);
+        }
+
+        // What lasts of the flags of `open`.
+        let once = O_CREAT | O_TRUNC | O_CLOEXEC;
+        let waits_not = O_APPEND | O_NONBLOCK;
+        for (path, flags, shown) in [
+            (file, O_WRONLY | once, O_WRONLY | large),
+            (file, O_RDWR | waits_not, O_RDWR | waits_not | large),
+            (file, O_EXCL | O_NOCTTY | nofollow, nofollow | large),
+            (file, O_ACCMODE | O_DSYNC, O_ACCMODE | O_DSYNC | large),
+            (file, O_NOATIME, O_NOATIME | large),
+            (dir, O_RDONLY, large),
+            (dir, directory | O_NONBLOCK, directory | O_NONBLOCK | large),
+            (
+                file,
+                O_PATH | O_RDWR | waits_not | nofollow,
+                O_PATH | nofollow,
+            ),
+            (dir, O_PATH | O_CLOEXEC | directory, O_PATH | directory),
+        ] {
+            open(&mut calls, path, flags, 3);
+            control(&mut calls, 3, F_GETFL, 0, shown);
+            close(&mut calls, 3);
+        }
+
+        // They can change for a file and all its copies, but not for another
+        // opening. The rest of what `F_SETFL` is told counts for nothing.
+        open(&mut calls, file, O_RDWR | O_DSYNC, 3);
+        calls.ask(Syscall::Dup, &[is(3)], 4);
+        open(&mut calls, file, O_RDONLY, 5);
+        let stays = O_RDWR | O_DSYNC | large;
+        let rest = O_WRONLY | O_EXCL | O_NOCTTY | once | directory | nofollow;
+        for (value, shown) in [
+            (O_APPEND, O_APPEND),
+            (O_NONBLOCK, O_NONBLOCK),
+            (O_NOATIME, O_NOATIME),
+            (waits_not | rest, waits_not),
+            (rest, 0),
+        ] {
+            control(&mut calls, 4, F_SETFL, value, 0);
+            control(&mut calls, HIGH | 3, HIGH | F_GETFL, 0, stays | shown);
+        }
+        control(&mut calls, 5, F_GETFL, 0, large);
+
+        // So does the place in the file.
+        write(&mut calls, 3, 10);
+        place(&mut calls, 4, 10);
+        place(&mut calls, 5, 0);
+        calls.ask(Syscall::Lseek, &[is(4), is(4), is(SEEK_SET)], 4);
+        let heard = calls.room(8, b"456");
+        calls.ask(Syscall::Read, &[is(3), heard, is(3)], 3);
+        // What appends goes to the end, also if it says where (`pwrite(2)`).
+        control(&mut calls, 4, F_SETFL, O_APPEND, 0);
+        write(&mut calls, 3, 2);
+        place(&mut calls, 4, 12);
+        calls.ask(Syscall::Pwrite64, &[is(3), digits, is(1), is(5)], 1);
+        place(&mut calls, 4, 12);
+        control(&mut calls, 3, F_SETFL, 0, 0);
+        calls.ask(Syscall::Lseek, &[is(4), is(1), is(SEEK_SET)], 1);
+        write(&mut calls, 4, 1);
+        place(&mut calls, 3, 2);
+        let heard = calls.room(16, b"0023456789010");
+        calls.ask(Syscall::Read, &[is(5), heard, is(16)], 13);
+        // It stays open for as long as it has a descriptor.
+        close(&mut calls, 3);
+        control(&mut calls, 3, F_GETFL, 0, B as u64);
+        write(&mut calls, 4, 1);
+        place(&mut calls, 5, 13);
+        calls.ask(Syscall::Dup3, &[is(4), is(5), is(0)], 5);
+        place(&mut calls, 5, 3);
+        control(&mut calls, 5, F_GETFL, 0, stays);
+        close(&mut calls, 4);
+        close(&mut calls, 5);
+        open(&mut calls, file, O_WRONLY | O_APPEND, 3);
+        place(&mut calls, 3, 0);
+        calls.ask(Syscall::Pwrite64, &[is(3), digits, is(1), is(0)], 1);
+        place(&mut calls, 3, 0);
+        open(&mut calls, file, O_RDONLY, 4);
+        let heard = calls.room(16, b"00034567890100");
+        let args = [is(4), heard, is(16), is(0)];
+        calls.ask(Syscall::Pread64, &args, 14);
+        close(&mut calls, 3);
+        close(&mut calls, 4);
+
+        // Each end of a pipe has its own, and a reader is at the end once the
+        // last copy of the other one is gone.
+        let ends = [3u32, 4].map(u32::to_le_bytes);
+        let pair = calls.room(8, ends.as_flattened());
+        let closing = is(O_NONBLOCK | O_CLOEXEC);
+        calls.ask(Syscall::Pipe2, &[pair, closing], 0);
+        control(&mut calls, 3, F_GETFL, 0, O_NONBLOCK);
+        control(&mut calls, 4, F_GETFL, 0, O_WRONLY | O_NONBLOCK);
+        control(&mut calls, 4, F_GETFD, 0, 1);
+        control(&mut calls, 4, F_SETFL, 0, 0);
+        control(&mut calls, 4, F_GETFL, 0, O_WRONLY);
+        control(&mut calls, 3, F_GETFL, 0, O_NONBLOCK);
+        calls.ask(Syscall::Dup, &[is(4)], 5);
+        close(&mut calls, 4);
+        write(&mut calls, 5, 3);
+        let heard = calls.room(8, b"012");
+        calls.ask(Syscall::Read, &[is(3), heard, is(8)], 3);
+        calls.ask(Syscall::Read, &[is(3), nothing, is(8)], -EAGAIN);
+        close(&mut calls, 5);
+        calls.ask(Syscall::Read, &[is(3), nothing, is(8)], 0);
+        close(&mut calls, 3);
+
+        // A path alone can be copied, and its copies are paths too.
+        open(&mut calls, dir, O_PATH, 3);
+        calls.ask(Syscall::Dup, &[is(3)], 4);
+        control(&mut calls, 3, F_DUPFD, 6, 6);
+        control(&mut calls, 4, F_SETFD, 1, 0);
+        for (fd, closes) in [(3, 0), (4, 1), (6, 0)] {
+            control(&mut calls, fd, F_GETFD, 0, closes);
+            control(&mut calls, fd, F_GETFL, 0, O_PATH);
+            control(&mut calls, fd, F_SETFL, 0, B as u64);
+            control(&mut calls, fd, NO_COMMAND, 0, B as u64);
+            calls.ask(Syscall::Lseek, &[is(fd), is(0), is(SEEK_SET)], B);
+            close(&mut calls, fd);
         }
         calls
     }
@@ -723,6 +1809,8 @@ impl Calls {
         let (new, new_slash, beneath_new) = (path("/new"), path("/new/"), path("/new/x"));
         let (none_slash, beneath_none) = (path("/none/"), path("/none/x"));
         let beneath_none_slash = path("/none/x/");
+        // By way of the directory above.
+        let up_new = format!("../{}/new\0", dir.rsplit('/').next().unwrap_or(dir));
         let (dir, dir_slash) = (path(""), path("/"));
         let (empty, name) = (calls.put(b"\0"), calls.put(b"new\0"));
 
@@ -813,6 +1901,8 @@ impl Calls {
         const NEXT: i64 = 5;
         let (here_name, none) = (calls.put(b"./new\0"), calls.put(b"none\0"));
         let beneath_name = calls.put(b"new/x\0");
+        let (up, up_new) = (calls.put(b"..\0"), calls.put(up_new.as_bytes()));
+        let up_none = calls.put(b"../none/x\0");
         for flags in [O_RDONLY, O_PATH] {
             calls.ask(Syscall::Openat, &[here, dir, is(flags)], PLACE as i64);
             calls.ask(Syscall::Openat, &[here, new, is(O_RDONLY)], FILE as i64);
@@ -820,6 +1910,10 @@ impl Calls {
                 (PLACE, name, NEXT),
                 (PLACE, here_name, NEXT),
                 (PLACE, new, NEXT),
+                (PLACE, up, NEXT),
+                (PLACE, up_new, NEXT),
+                (PLACE, up_none, N),
+                (FILE, up, T),
                 (FILE, new, NEXT),
                 (CLOSED, new, NEXT),
                 (PLACE, none, N),
@@ -836,11 +1930,23 @@ impl Calls {
             calls.ask(Syscall::Close, &[is(PLACE)], 0);
             calls.ask(Syscall::Close, &[is(FILE)], 0);
         }
+        // Nor does one start at a pipe.
+        let ends = [3u32, 4].map(u32::to_le_bytes);
+        let pair = calls.room(8, ends.as_flattened());
+        calls.ask(Syscall::Pipe2, &[pair, is(0)], 0);
+        for end in [3, 4] {
+            calls.ask(Syscall::Openat, &[is(end), name, is(O_RDONLY)], T);
+            calls.ask(Syscall::Openat, &[is(end), new, is(O_RDONLY)], NEXT);
+            calls.ask(Syscall::Close, &[is(NEXT as u64)], 0);
+        }
+        calls.each(Syscall::Close, [3, 4], &[], [0, 0]);
         calls
     }
 
     /// Flags of `open` that Linux honours and nothing here does. Such a call
-    /// does not make the file `file`, which is not there.
+    /// does not make the file `file`, which is not there. One of them cannot be
+    /// set later either. Of a command that nothing here knows, nobody can say
+    /// whether Linux does.
     pub fn flags_refused_here(isa: TargetIsa, file: &str) -> Self {
         use linux_abi::{aarch64, x86_64};
         let (direct, tmpfile) = match isa {
@@ -859,12 +1965,35 @@ impl Calls {
             calls.refuses(Syscall::Openat, &open(flags), -errno);
         }
         calls.ask(Syscall::Openat, &open(O_RDWR), -ENOENT);
+        for flags in [
+            RENAME_EXCHANGE,
+            RENAME_WHITEOUT,
+            RENAME_WHITEOUT | RENAME_NOREPLACE,
+        ] {
+            let args = [here, path, here, path, Arg::Is(flags)];
+            calls.refuses(Syscall::Renameat2, &args, -EINVAL);
+        }
+
+        let ends = [3u32, 4].map(u32::to_le_bytes);
+        let pair = calls.room(8, ends.as_flattened());
+        calls.ask(Syscall::Pipe2, &[pair, Arg::Is(0)], 0);
+        let control = |fd, command, value| [Arg::Is(fd), Arg::Is(command), Arg::Is(value)];
+        let set = control(3, F_SETFL, direct | O_NONBLOCK);
+        calls.refuses(Syscall::Fcntl, &set, -EINVAL);
+        calls.ask(Syscall::Fcntl, &control(3, F_GETFL, 0), 0);
+        calls.refuses(Syscall::Fcntl, &control(3, NO_COMMAND, 0), -EINVAL);
+        calls.ask(Syscall::Fcntl, &control(CLOSED, NO_COMMAND, 0), -EBADF);
+        // The mode and the times of a pipe, which Linux changes.
+        calls.refuses(Syscall::Fchmod, &control(3, 0o600, 0), -EINVAL);
+        let now = [Arg::Is(3), NULL, NULL, NULL];
+        calls.refuses(Syscall::Utimensat, &now, -EINVAL);
+        calls.each(Syscall::Close, [3, 4], &[], [0, 0]);
         calls
     }
 
     /// Make, rename and remove a tree by way of its open directories, as `rm -r`
-    /// and `tar` do. The lab has no calls for that. `dir` is a directory of the
-    /// user, who finds neither `tree` nor `other` nor `moved` in it, and leaves none.
+    /// and `tar` do. `dir` is a directory of the user, who finds neither `tree` nor
+    /// `other` nor `moved` in it, and leaves none.
     pub fn trees(isa: TargetIsa, dir: &str) -> Self {
         const B: i64 = -EBADF;
         const E: i64 = -EEXIST;
@@ -945,6 +2074,600 @@ impl Calls {
         calls
     }
 
+    /// The calls on names in directories, by an ordinary user, in a directory that
+    /// the program makes in `dir`. Nothing there is called `names` before or
+    /// afterwards.
+    pub fn names(isa: TargetIsa, dir: &str) -> Self {
+        const A: i64 = -EACCES;
+        const B: i64 = -EBADF;
+        const D: i64 = -EISDIR;
+        const E: i64 = -EEXIST;
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const M: i64 = -ENOTEMPTY;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        const U: i64 = -EBUSY;
+        const TOP: u64 = 3;
+        const IN: u64 = 4;
+        const NEXT: u64 = 5;
+        const AFTER: u64 = 6;
+        const KEEP: u64 = RENAME_NOREPLACE;
+        const READ_AND_WRITE: u64 = R_OK | W_OK;
+        const ALL: u64 = READ_AND_WRITE | X_OK;
+        use Syscall::{
+            Access, Chmod, Close, Faccessat, Faccessat2, Fchmod, Fchmodat, Lseek, Mkdir, Mkdirat,
+            Openat, Pread64, Rename, Renameat, Renameat2, Rmdir, Umask, Unlink, Unlinkat, Write,
+        };
+        let (directory, _) = open_bits(isa);
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let digits = calls.put(DIGITS);
+        let mut known: Vec<(String, Arg)> = Vec::new();
+        let mut path = |calls: &mut Self, name: &str| {
+            if let Some((_, place)) = known.iter().find(|(one, _)| one == name) {
+                return *place;
+            }
+            let place = calls.put(format!("{name}\0").as_bytes());
+            known.push((name.to_string(), place));
+            place
+        };
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (top, within, next, after) = (is(TOP), is(IN), is(NEXT), is(AFTER));
+        let (private, open, rmdir) = (is(0o700), is(directory), is(AT_REMOVEDIR));
+
+        // A new directory gets no permission that the mask takes away, and no more
+        // bits than the permissions and the sticky one.
+        calls.ask_for(Umask, &[is(0o22)], Want::Any);
+        let dir_of_all = path(&mut calls, dir);
+        let names = path(&mut calls, "names");
+        calls.ask(Openat, &[here, dir_of_all, open], TOP as i64);
+        calls.ask(Mkdirat, &[top, names, private], 0);
+        calls.ask(Openat, &[top, names, open], IN as i64);
+        let (u, v) = (path(&mut calls, "u"), path(&mut calls, "v"));
+        let create = is(O_WRONLY | O_CREAT | O_EXCL);
+        for (mask, old, mode, may) in [
+            (0o7777, 0o22, 0o777, 0),
+            (0, 0o777, 0o700, ALL),
+            (HIGH | 0o277, 0, 0o700, R_OK | X_OK),
+            (0o477, 0o277, 0o700, W_OK | X_OK),
+            (0o22, 0o477, HIGH | 0o7000, 0),
+            (0o22, 0o22, 0o7300, W_OK | X_OK),
+        ] {
+            calls.ask(Umask, &[is(mask)], old);
+            calls.ask(Mkdirat, &[within, u, is(mode)], 0);
+            calls.ask(Openat, &[within, v, create, is(mode)], NEXT as i64);
+            calls.ask(Close, &[next], 0);
+            for bit in [R_OK, W_OK, X_OK] {
+                let want = if may & bit != 0 { 0 } else { A };
+                calls.ask(Faccessat, &[within, u, is(bit)], want);
+                calls.ask(Faccessat, &[within, v, is(bit)], want);
+            }
+            calls.ask(Unlinkat, &[within, u, rmdir], 0);
+            calls.ask(Unlinkat, &[within, v, is(0)], 0);
+        }
+
+        // Two files and four directories. Nobody may change what is in `shut`, and
+        // nobody can look a name up in `dark`.
+        for name in ["d", "e", "e/x", "shut", "shut/empty", "dark"] {
+            let name = path(&mut calls, name);
+            calls.ask(Mkdirat, &[within, name, private], 0);
+        }
+        for (name, len) in [("f", 0), ("g", 4), ("shut/f", 0), ("dark/f", 0)] {
+            let name = path(&mut calls, name);
+            calls.ask(Openat, &[within, name, create, is(0o600)], NEXT as i64);
+            calls.ask(Write, &[next, digits, is(len)], len as i64);
+            calls.ask(Close, &[next], 0);
+        }
+        for (name, mode) in [("shut", 0o500), ("dark", 0o600)] {
+            let name = path(&mut calls, name);
+            calls.ask(Fchmodat, &[within, name, is(mode)], 0);
+        }
+
+        for (name, want) in [
+            ("d", E),
+            ("d/", E),
+            ("f", E),
+            ("f/", E),
+            (".", E),
+            ("..", E),
+            ("/", E),
+            ("", N),
+            ("none/x", N),
+            ("none/../x", N),
+            ("f/x", T),
+            ("f/../x", T),
+            ("shut/f", E),
+            ("shut/x", A),
+            ("dark/f", A),
+            ("dark/.", A),
+        ] {
+            let name = path(&mut calls, name);
+            calls.ask(Mkdirat, &[within, name, private], want);
+        }
+        for (name, as_file, as_dir) in [
+            (".", D, I),
+            ("..", D, M),
+            ("/", D, U),
+            ("//", D, U),
+            ("", N, N),
+            ("none", N, N),
+            ("none/", N, N),
+            ("none/.", N, N),
+            ("none/x", N, N),
+            ("none/../f", N, N),
+            ("f/", T, T),
+            ("f/.", T, T),
+            ("f/x", T, T),
+            ("e", D, M),
+            ("e/", D, M),
+            ("e/.", D, I),
+            ("e/..", D, M),
+            ("e/x/..", D, M),
+            ("shut/f", A, A),
+            ("shut/f/", T, A),
+            ("shut/empty", A, A),
+            ("shut/none", N, N),
+            ("dark/f", A, A),
+        ] {
+            let name = path(&mut calls, name);
+            calls.ask(Unlinkat, &[within, name, is(0)], as_file);
+            calls.ask(Unlinkat, &[within, name, rmdir], as_dir);
+        }
+        let (f, d) = (path(&mut calls, "f"), path(&mut calls, "d"));
+        calls.ask(Unlinkat, &[within, f, rmdir], T);
+        // The flags come before the path, and only the low half of them counts.
+        calls.ask(Unlinkat, &[within, NOWHERE, is(1)], I);
+        calls.ask(Unlinkat, &[within, NOWHERE, is(AT_REMOVEDIR | 1)], I);
+        calls.ask(Unlinkat, &[within, d, is(HIGH)], D);
+
+        // What may be done, and how else it can be asked.
+        for (name, mode, want) in [
+            ("f", 0, 0),
+            ("f", READ_AND_WRITE, 0),
+            ("f", X_OK, A),
+            ("f", ALL, A),
+            ("f", HIGH | R_OK, 0),
+            ("f", ALL + 1, I),
+            ("f/", 0, T),
+            ("d/", ALL, 0),
+            ("d/..", ALL, 0),
+            ("e/../f", READ_AND_WRITE, 0),
+            ("e/x/../../f", X_OK, A),
+            ("none", 0, N),
+            ("none/../f", 0, N),
+            ("", 0, N),
+            ("shut", R_OK | X_OK, 0),
+            ("shut", W_OK, A),
+            ("shut/f", READ_AND_WRITE, 0),
+            ("dark", READ_AND_WRITE, 0),
+            ("dark", X_OK, A),
+            ("dark/", 0, 0),
+            ("dark/.", 0, A),
+            ("dark/f", 0, A),
+        ] {
+            let name = path(&mut calls, name);
+            calls.ask(Faccessat, &[within, name, is(mode)], want);
+        }
+        let empty = path(&mut calls, "");
+        // The older call takes no flags, and does not say so.
+        calls.ask(Faccessat, &[within, f, is(R_OK), is(1)], 0);
+        for (name, mode, flags, want) in [
+            (f, R_OK, 0, 0),
+            (f, X_OK, AT_EACCESS, A),
+            (f, R_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW, 0),
+            (f, X_OK, AT_EMPTY_PATH, A),
+            (f, R_OK, 1, I),
+            (NOWHERE, R_OK, 1, I),
+            (NOWHERE, ALL + 1, 0, I),
+            (NOWHERE, R_OK, 0, F),
+            (empty, R_OK, 0, N),
+            (empty, ALL, AT_EMPTY_PATH, 0),
+        ] {
+            calls.ask(Faccessat2, &[within, name, is(mode), is(flags)], want);
+        }
+        let all_of = [is(CLOSED), empty, is(0), is(AT_EMPTY_PATH)];
+        calls.ask(Faccessat2, &all_of, B);
+
+        for (name, mode, want) in [
+            ("", 0o600, N),
+            ("none", 0o600, N),
+            ("none/../f", 0o600, N),
+            ("f/", 0o600, T),
+            ("f/x", 0o600, T),
+            ("dark/f", 0o600, A),
+            ("d/.", HIGH | 0o10_500, 0),
+            ("shut/f", 0o400, 0),
+        ] {
+            let name = path(&mut calls, name);
+            calls.ask(Fchmodat, &[within, name, is(mode)], want);
+        }
+        let shut_f = path(&mut calls, "shut/f");
+        for (name, bit, want) in [
+            (d, R_OK, 0),
+            (d, W_OK, A),
+            (shut_f, R_OK, 0),
+            (shut_f, W_OK, A),
+        ] {
+            calls.ask(Faccessat, &[within, name, is(bit)], want);
+        }
+        // This one takes no flags either.
+        calls.ask(Fchmodat, &[within, d, private, is(1)], 0);
+        calls.ask(Faccessat, &[within, d, is(ALL)], 0);
+        for flags in [O_RDONLY, O_PATH] {
+            calls.ask(Openat, &[within, f, is(flags)], NEXT as i64);
+            let (want, may) = if flags == O_PATH { (B, 0) } else { (0, A) };
+            calls.ask(Fchmod, &[next, is(0o200)], want);
+            calls.ask(Faccessat, &[within, f, is(R_OK)], may);
+            calls.ask(Fchmodat, &[within, f, is(0o600)], 0);
+            calls.ask(Close, &[next], 0);
+        }
+        calls.ask(Fchmod, &[is(CLOSED), private], B);
+
+        for (old, new, flags, want) in [
+            // The way of either, and last names that nothing can have.
+            ("none", "x", 0, N),
+            ("", "x", 0, N),
+            ("f", "", 0, N),
+            ("none/x", "f/x", 0, N),
+            ("f/x", "none/x", 0, T),
+            ("f", "none/x", 0, N),
+            ("f", "f/x", 0, T),
+            ("none/../f", "x", 0, N),
+            (".", "x", 0, U),
+            ("e/..", "x", 0, U),
+            ("none", ".", 0, U),
+            ("f", "..", 0, U),
+            ("f", "d/.", KEEP, E),
+            ("none", "..", KEEP, E),
+            // What is there, and slashes, which only directories have.
+            ("none", "g", KEEP, N),
+            ("f", "g", KEEP, E),
+            ("f", "f", KEEP, E),
+            ("d", "e", KEEP, E),
+            ("f/", "x", 0, T),
+            ("f", "x/", 0, T),
+            ("f", "f/", 0, T),
+            ("f", "d/", 0, T),
+            // Into itself, and over what it is in.
+            ("d", "d/x", 0, I),
+            ("e", "e/x/y", 0, I),
+            ("e", "e/x", 0, I),
+            // It is seen before the mode and the kind of what is there.
+            ("shut", "shut/f", 0, I),
+            ("e/x", "e", 0, M),
+            ("shut/f", "shut", 0, M),
+            // The same file.
+            ("f", "f", 0, 0),
+            ("d/", "d", 0, 0),
+            ("shut/f", "shut/f", 0, 0),
+            // The modes come before the kinds.
+            ("shut/f", "x", 0, A),
+            ("shut/none", "x", 0, N),
+            ("f", "shut/x", 0, A),
+            ("f", "shut/f", 0, A),
+            ("f", "shut/f", KEEP, E),
+            ("f", "shut/empty", 0, A),
+            ("d", "shut/f", 0, A),
+            ("dark/f", "x", 0, A),
+            ("f", "dark/x", 0, A),
+            // The kinds, and a directory that nobody may change, which says where
+            // it is.
+            ("d", "f", 0, T),
+            ("f", "d", 0, D),
+            ("d", "e", 0, M),
+            ("shut", "f", 0, T),
+            ("shut", "d/shut", 0, A),
+            ("shut", "e/x", 0, A),
+            ("shut", "d", 0, 0),
+            ("d", "shut", 0, 0),
+        ] {
+            let (old, new) = (path(&mut calls, old), path(&mut calls, new));
+            calls.ask(Renameat2, &[within, old, within, new, is(flags)], want);
+        }
+        let (g, x) = (path(&mut calls, "g"), path(&mut calls, "x"));
+        for flags in [8, 3, 5 + 1, HIGH | 8] {
+            let args = [within, NOWHERE, within, NOWHERE, is(flags)];
+            calls.ask(Renameat2, &args, I);
+        }
+        // The first path is read and its way is found before the second is read.
+        for (old_dir, old, new_dir, new, want) in [
+            (within, NOWHERE, is(CLOSED), x, F),
+            (is(CLOSED), f, within, NOWHERE, B),
+            (within, f, within, NOWHERE, F),
+            (within, f, is(CLOSED), NOWHERE, F),
+            (within, f, is(CLOSED), x, B),
+        ] {
+            calls.ask(Renameat, &[old_dir, old, new_dir, new], want);
+        }
+        let mkdir = |calls: &mut Self, name: Arg, want: i64| {
+            calls.ask(Mkdirat, &[within, name, private], want);
+        };
+        // Of a file in another directory the kind comes first, and then the mode of the
+        // directory that would move.
+        let (shut, in_e) = (path(&mut calls, "shut"), path(&mut calls, "e/f"));
+        calls.ask(Openat, &[within, in_e, create, is(0o600)], NEXT as i64);
+        calls.ask(Close, &[next], 0);
+        calls.ask(Renameat, &[within, shut, within, in_e], T);
+        calls.ask(Unlinkat, &[within, in_e, is(0)], 0);
+        // What moves, and what it replaces. `shut` was in the place of `d`.
+        mkdir(&mut calls, d, 0);
+        calls.ask(Renameat2, &[within, f, within, x, is(KEEP)], 0);
+        calls.ask(Faccessat, &[within, f, is(0)], N);
+        calls.ask(Renameat, &[within, x, within, f, is(8)], 0);
+        calls.ask(Renameat, &[within, g, within, f], 0);
+        calls.ask(Faccessat, &[within, g, is(0)], N);
+        calls.ask(Openat, &[within, f, is(O_RDONLY)], NEXT as i64);
+        calls.ask(Lseek, &[next, is(0), is(SEEK_END)], 4);
+        calls.ask(Close, &[next], 0);
+        for (old, new) in [("e/x", "d/x"), ("d/x/", "e/x/"), ("e", "d"), ("d", "e")] {
+            let (old, new) = (path(&mut calls, old), path(&mut calls, new));
+            calls.ask(Renameat, &[within, old, within, new], 0);
+        }
+        let in_e = path(&mut calls, "e/x");
+        calls.ask(Faccessat, &[within, in_e, is(ALL)], 0);
+
+        // A file stays as it is for whoever has it open, whatever is made of its
+        // name, once by removing it and once by replacing it.
+        let heard = calls.room(8, &DIGITS[..4]);
+        let make = is(O_RDWR | O_CREAT | O_EXCL);
+        for replaced in [false, true] {
+            calls.ask(Openat, &[within, x, make, is(0o600)], NEXT as i64);
+            calls.ask(Write, &[next, digits, is(4)], 4);
+            if replaced {
+                calls.ask(Renameat, &[within, f, within, x], 0);
+            } else {
+                calls.ask(Unlinkat, &[within, x, is(0)], 0);
+                calls.ask(Faccessat, &[within, x, is(0)], N);
+                calls.ask(Openat, &[within, x, make, is(0o600)], AFTER as i64);
+                calls.ask(Lseek, &[after, is(0), is(SEEK_END)], 0);
+                calls.ask(Close, &[after], 0);
+                calls.ask(Unlinkat, &[within, x, is(0)], 0);
+            }
+            calls.ask(Pread64, &[next, heard, is(4), is(0)], 4);
+            calls.ask(Write, &[next, digits, is(3)], 3);
+            calls.ask(Lseek, &[next, is(0), is(SEEK_END)], 7);
+            calls.ask(Fchmod, &[next, is(0o400)], 0);
+            for (bit, want) in [(R_OK, 0), (W_OK, A)] {
+                let args = [next, empty, is(bit), is(AT_EMPTY_PATH)];
+                calls.ask(Faccessat2, &args, want);
+            }
+            calls.ask(Close, &[next], 0);
+        }
+        calls.ask(Faccessat, &[within, x, is(READ_AND_WRITE)], 0);
+
+        // The calls that take no directory.
+        if isa == TargetIsa::X86_64 {
+            let mut full = |name: &str| calls.put(format!("{dir}/names/{name}\0").as_bytes());
+            let (o, p) = (full("o"), full("p"));
+            for (call, args, want) in [
+                (Mkdir, [o, is(0o500)], 0),
+                (Mkdir, [o, private], E),
+                (Access, [o, is(R_OK | X_OK)], 0),
+                (Access, [o, is(W_OK)], A),
+                (Access, [o, is(ALL + 1)], I),
+                (Chmod, [o, private], 0),
+                (Access, [o, is(ALL)], 0),
+                (Rename, [o, p], 0),
+                (Rename, [o, p], N),
+                (Unlink, [p, is(0)], D),
+                (Rmdir, [p, is(0)], 0),
+                (Rmdir, [p, is(0)], N),
+                (Unlink, [p, is(0)], N),
+                (Mkdir, [NOWHERE, private], F),
+                (Rmdir, [NOWHERE, is(0)], F),
+                (Unlink, [NOWHERE, is(0)], F),
+                (Access, [NOWHERE, is(0)], F),
+                (Chmod, [NOWHERE, is(0)], F),
+                (Rename, [NOWHERE, NOWHERE], F),
+            ] {
+                calls.ask(call, &args, want);
+            }
+        }
+
+        for name in ["shut", "dark"] {
+            let name = path(&mut calls, name);
+            calls.ask(Fchmodat, &[within, name, private], 0);
+        }
+        for name in ["x", "shut/f", "dark/f"] {
+            let name = path(&mut calls, name);
+            calls.ask(Unlinkat, &[within, name, is(0)], 0);
+        }
+        for name in ["shut/empty", "shut", "dark", "e/x", "e/"] {
+            let name = path(&mut calls, name);
+            calls.ask(Unlinkat, &[within, name, rmdir], 0);
+        }
+        calls.ask(Unlinkat, &[top, names, rmdir], 0);
+        for fd in [within, top] {
+            calls.ask(Close, &[fd], 0);
+        }
+        calls
+    }
+
+    /// The same where nothing can be written. `file` is there in the directory `fixed`,
+    /// whose file system takes no changes, and nobody may write or execute it. `dir` is a
+    /// directory of the user on another one. Nothing is called `none` in either.
+    pub fn fixed_names(isa: TargetIsa, dir: &str, fixed: &str, file: &str) -> Self {
+        const A: i64 = -EACCES;
+        const N: i64 = -ENOENT;
+        const R: i64 = -EROFS;
+        const X: i64 = -EXDEV;
+        const EVERY: u64 = R_OK | W_OK | X_OK;
+        use Syscall::{
+            Faccessat, Fchmodat, Mkdirat, Openat, Renameat, Renameat2, Unlinkat, Utimensat,
+        };
+        let (directory, _) = open_bits(isa);
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let (none, other) = (path(&format!("{fixed}/none")), path(&format!("{dir}/none")));
+        let (file, fixed) = (path(&format!("{fixed}/{file}")), path(fixed));
+        let set = calls.two_times([(1, 2), (3, 4)]);
+
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let rmdir = is(AT_REMOVEDIR);
+        // What is there is found before the file system is asked, but only by `mkdir`.
+        calls.ask(Mkdirat, &[here, file, is(0o700)], -EEXIST);
+        calls.ask(Mkdirat, &[here, none, is(0o700)], R);
+        for name in [file, none] {
+            calls.ask(Unlinkat, &[here, name, is(0)], R);
+            calls.ask(Unlinkat, &[here, name, rmdir], R);
+            for flags in [0, RENAME_NOREPLACE] {
+                let args = [here, name, here, file, is(flags)];
+                calls.ask(Renameat2, &args, R);
+            }
+            calls.ask(Renameat, &[here, name, here, none], R);
+            // From one file system to another, whether anything is there or not.
+            calls.ask(Renameat, &[here, name, here, other], X);
+            calls.ask(Renameat, &[here, other, here, name], X);
+        }
+        for (name, mode, want) in [
+            (file, 0, 0),
+            (file, R_OK, 0),
+            (file, X_OK, A),
+            (file, W_OK, R),
+            (file, EVERY, R),
+            (fixed, W_OK, R),
+            (none, W_OK, N),
+        ] {
+            calls.ask(Faccessat, &[here, name, is(mode)], want);
+        }
+        for (name, want) in [(file, R), (fixed, R), (none, N)] {
+            calls.ask(Fchmodat, &[here, name, is(0o600)], want);
+            calls.ask(Utimensat, &[here, name, NULL, NULL], want);
+            calls.ask(Utimensat, &[here, name, set, NULL], want);
+        }
+        let make = is(O_RDWR | O_CREAT);
+        calls.ask(Openat, &[here, file, is(O_RDWR)], R);
+        calls.ask(Openat, &[here, none, make, is(0o600)], R);
+        calls.ask(Openat, &[here, none, is(directory)], N);
+        calls
+    }
+
+    /// The same of what every Linux has beside its disks, by an ordinary user, whose
+    /// directory `dir` is on none of these. Nothing is called `none` anywhere. `/dev/shm`
+    /// can be written if `keeps`.
+    pub fn names_elsewhere(dir: &str, keeps: bool) -> Self {
+        use Syscall::{Faccessat2, Mkdirat, Openat, Renameat, Unlinkat};
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let own = path(&format!("{dir}/none"));
+        // No file is made in any of these. That its directory is missing comes first,
+        // and then that the name can only be a directory's.
+        let made = [
+            ("/dev/none", -EACCES),
+            ("/sys/none", -EACCES),
+            ("/proc/none", -ENOENT),
+            ("/dev/none/", -EISDIR),
+            ("/dev/shm/none/", -EISDIR),
+            ("/proc/none/", -EISDIR),
+            ("/none/", -EISDIR),
+            ("/dev/none/x", -ENOENT),
+            ("/dev/shm/none/x", -ENOENT),
+            ("/none/x", -ENOENT),
+            ("/none/x/", -ENOENT),
+            ("/dev/null/x", -ENOTDIR),
+        ]
+        .map(|(name, want)| (path(name), want));
+        let others = ["/dev/none", "/dev/shm/none", "/proc/none"].map(&mut path);
+        let [dev, shm, _] = others;
+        let links = ["/proc/self", "/proc/self/exe"].map(&mut path);
+
+        let here = is(i64::from(AT_FDCWD) as u64);
+        for other in others {
+            calls.ask(Renameat, &[here, own, here, other], -EXDEV);
+            calls.ask(Renameat, &[here, other, here, own], -EXDEV);
+        }
+        calls.ask(Renameat, &[here, dev, here, shm], -EXDEV);
+        calls.ask(Mkdirat, &[here, dev, is(0o700)], -EACCES);
+        let gone = if keeps { -ENOENT } else { -EROFS };
+        calls.ask(Unlinkat, &[here, shm, is(0)], gone);
+        for (name, want) in made {
+            for flags in [O_CREAT, O_RDWR | O_CREAT | O_EXCL] {
+                calls.ask(Openat, &[here, name, is(flags), is(0o600)], want);
+            }
+        }
+        // Everybody may do everything with a link itself, whatever it leads to.
+        for link in links {
+            for mode in [W_OK, R_OK | W_OK | X_OK] {
+                let itself = [here, link, is(mode), is(AT_SYMLINK_NOFOLLOW)];
+                calls.ask(Faccessat2, &itself, 0);
+            }
+        }
+        calls
+    }
+
+    /// The same of names that are symbolic links, which are those of [`Self::links`].
+    /// They are all there afterwards.
+    pub fn names_of_links(dir: &str) -> Self {
+        const E: i64 = -EEXIST;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        const EVERY: u64 = R_OK | W_OK | X_OK;
+        use Syscall::{Faccessat, Faccessat2, Fchmodat, Mkdirat, Renameat, Renameat2, Unlinkat};
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{dir}/{name}\0").as_bytes());
+        let (one, none) = (path("to-one"), path("to-none"));
+        let (one_slash, none_slash) = (path("to-one/"), path("to-none/"));
+        let (to_dir, dir_slash) = (path("to-dir"), path("to-dir/"));
+        let (in_one, in_none) = (path("to-one/x"), path("to-none/x"));
+        let (none_by_dir, x_by_dir) = (path("to-dir/to-none"), path("to-dir/x"));
+        let (x, x_slash) = (path("x"), path("x/"));
+
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (private, rmdir) = (is(0o700), is(AT_REMOVEDIR));
+        for (name, want) in [
+            (none, E),
+            (none_slash, E),
+            (one, E),
+            (one_slash, E),
+            (dir_slash, E),
+            (in_none, N),
+            (in_one, T),
+        ] {
+            calls.ask(Mkdirat, &[here, name, private], want);
+        }
+        for name in [one_slash, dir_slash, none_slash] {
+            calls.ask(Unlinkat, &[here, name, is(0)], T);
+        }
+        for name in [one, to_dir, dir_slash, none] {
+            calls.ask(Unlinkat, &[here, name, rmdir], T);
+        }
+        for (name, want, itself) in [
+            (one, 0, 0),
+            (one_slash, T, T),
+            (to_dir, 0, 0),
+            (none, N, 0),
+            (none_by_dir, N, 0),
+            (in_none, N, N),
+        ] {
+            calls.ask(Faccessat, &[here, name, is(R_OK)], want);
+            let args = [here, name, is(R_OK), is(AT_SYMLINK_NOFOLLOW)];
+            calls.ask(Faccessat2, &args, itself);
+        }
+        let itself = [here, none, is(EVERY), is(AT_SYMLINK_NOFOLLOW)];
+        calls.ask(Faccessat2, &itself, 0);
+        calls.ask(Fchmodat, &[here, none, is(0o600)], N);
+        for (old, new, flags, want) in [
+            (dir_slash, x, 0, T),
+            (one, x_slash, 0, T),
+            (one, none, RENAME_NOREPLACE, E),
+            (one, one, 0, 0),
+        ] {
+            calls.ask(Renameat2, &[here, old, here, new, is(flags)], want);
+        }
+        calls.ask(Renameat, &[here, none_by_dir, here, x_by_dir], 0);
+        calls.ask(Faccessat2, &itself, N);
+        calls.ask(Renameat, &[here, x, here, none], 0);
+        calls.ask(Faccessat2, &itself, 0);
+        calls
+    }
+
     /// The same of symbolic links in `dir`: `to-one` to its file `one`, which has
     /// one byte, `to-dir` to `dir` itself, and `to-none` to nothing.
     pub fn links(isa: TargetIsa, dir: &str) -> Self {
@@ -994,11 +2717,725 @@ impl Calls {
         calls
     }
 
+    /// What each call moves of the times of a file and of the directory that it is in
+    /// (`fos-k2d41`). No file is read without `O_NOATIME`: whether that moves a time is up
+    /// to how the file system is mounted. `dir` is as it was afterwards.
+    pub fn times(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{
+            Close, Fchmod, Fchmodat, Fsync, Ftruncate, Lseek, Mkdirat, Openat, Pwrite64, Read,
+            Renameat, Umask, Unlinkat, Write,
+        };
+        const IN: i64 = 4;
+        const FILE: i64 = 5;
+        const READER: i64 = 6;
+        const NEXT: i64 = 7;
+        const LATE: i64 = 8;
+        const STILL: &str = "---";
+        const WRITTEN: &str = "-nn";
+        const CHANGED: &str = "--n";
+        const MADE: &str = "n==";
+        let is = Arg::Is;
+        let to = |fd: i64| Arg::Is(fd as u64);
+        let mut steps = Steps::new(isa);
+        let mut path = |name: &str| steps.calls.put(format!("{name}\0").as_bytes());
+        let (dir_of_all, names) = (path(dir), path("times"));
+        let (f, g, d, e, x) = (path("f"), path("g"), path("d"), path("e"), path("x"));
+        let (in_d, in_e) = (path("d/g"), path("e/g"));
+        let digits = steps.calls.put(DIGITS);
+        let some = steps.calls.room(8, &DIGITS[..3]);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (open, rmdir, private) = (is(directory), is(AT_REMOVEDIR), is(0o700));
+        let (top, within) = (is(3), to(IN));
+        let (file, reader) = (to(FILE), to(READER));
+
+        steps.calls.ask_for(Umask, &[is(0o22)], Want::Any);
+        steps.ask(Openat, &[here, dir_of_all, open], 3);
+        steps.ask(Mkdirat, &[top, names, private], 0);
+        let mut dir = Watched::dir((within, None), 0o700);
+        steps.step((Openat, &[top, names, open], IN), &mut [(&mut dir, MADE)]);
+
+        let mut one = Watched::file((file, None), 0o640);
+        let create = is(O_RDWR | O_CREAT | O_EXCL | O_NOATIME);
+        steps.step(
+            (Openat, &[within, f, create, is(0o640)], FILE),
+            &mut [(&mut one, MADE), (&mut dir, WRITTEN)],
+        );
+        steps.step(
+            (Openat, &[within, f, is(O_RDONLY | O_NOATIME)], READER),
+            &mut [(&mut one, STILL), (&mut dir, STILL)],
+        );
+        for (call, args, want, size, moved) in [
+            (Write, vec![file, digits, is(3)], 3, 3, WRITTEN),
+            // The same bytes again, and none.
+            (Pwrite64, vec![file, digits, is(3), is(0)], 3, 3, WRITTEN),
+            (Write, vec![file, digits, is(0)], 0, 3, STILL),
+            (Pwrite64, vec![file, digits, is(2), is(10)], 2, 12, WRITTEN),
+            (Write, vec![reader, digits, is(1)], -EBADF, 12, STILL),
+            (Read, vec![reader, some, is(3)], 3, 12, STILL),
+            (Lseek, vec![reader, is(0), is(SEEK_END)], 12, 12, STILL),
+            (Fsync, vec![file], 0, 12, STILL),
+            (Ftruncate, vec![file, is(5)], 0, 5, WRITTEN),
+            (Ftruncate, vec![file, is(5)], 0, 5, WRITTEN),
+            (Ftruncate, vec![file, is(9)], 0, 9, WRITTEN),
+            (Ftruncate, vec![reader, is(1)], -EINVAL, 9, STILL),
+        ] {
+            one.size = Some(size);
+            steps.step(
+                (call, &args, want),
+                &mut [(&mut one, moved), (&mut dir, STILL)],
+            );
+        }
+        // One that is emptied, and then one that is empty.
+        one.size = Some(0);
+        for _ in 0..2 {
+            steps.step(
+                (Openat, &[within, f, is(O_WRONLY | O_TRUNC)], NEXT),
+                &mut [(&mut one, WRITTEN), (&mut dir, STILL)],
+            );
+            steps.ask(Close, &[to(NEXT)], 0);
+        }
+        for (call, args, mode) in [
+            (Fchmod, [file, is(0o600), is(0)], 0o600),
+            (Fchmod, [file, is(0o600), is(0)], 0o600),
+            // The set-user-ID bit and the sticky bit stay. The one for the group is not
+            // asked for: who is not in the file's group cannot set it (`chmod(2)`).
+            (Fchmodat, [within, f, is(HIGH | 0o15_700)], 0o5700),
+            (Fchmodat, [within, f, is(0o440)], 0o440),
+        ] {
+            one.mode = S_IFREG as u16 | mode;
+            steps.step(
+                (call, &args, 0),
+                &mut [(&mut one, CHANGED), (&mut dir, STILL)],
+            );
+        }
+        dir.mode = S_IFDIR as u16 | 0o710;
+        steps.step(
+            (Fchmodat, &[top, names, is(0o710)], 0),
+            &mut [(&mut one, STILL), (&mut dir, CHANGED)],
+        );
+
+        // Names. A file changes with its own name, and so does a directory. Of the bits
+        // above the permissions, a new directory gets only the sticky one.
+        let mut sub = Watched::dir((within, Some(d)), 0o1700);
+        steps.step(
+            (Mkdirat, &[within, d, is(0o7700)], 0),
+            &mut [(&mut one, STILL), (&mut dir, WRITTEN), (&mut sub, MADE)],
+        );
+        for (call, args, want) in [
+            (Mkdirat, [within, d, private], -EEXIST),
+            (Unlinkat, [within, g, is(0)], -ENOENT),
+        ] {
+            steps.step(
+                (call, &args, want),
+                &mut [(&mut one, STILL), (&mut dir, STILL), (&mut sub, STILL)],
+            );
+        }
+        steps.step(
+            (Renameat, &[within, f, within, g], 0),
+            &mut [(&mut one, CHANGED), (&mut dir, WRITTEN), (&mut sub, STILL)],
+        );
+        steps.step(
+            (Renameat, &[within, g, within, g], 0),
+            &mut [(&mut one, STILL), (&mut dir, STILL)],
+        );
+        steps.step(
+            (Renameat, &[within, g, within, in_d], 0),
+            &mut [
+                (&mut one, CHANGED),
+                (&mut dir, WRITTEN),
+                (&mut sub, WRITTEN),
+            ],
+        );
+        sub.at = (within, Some(e));
+        steps.step(
+            (Renameat, &[within, d, within, e], 0),
+            &mut [(&mut one, STILL), (&mut dir, WRITTEN), (&mut sub, CHANGED)],
+        );
+        // One that takes the place of another, which is open still.
+        let mut other = Watched::file((to(NEXT), None), 0o640);
+        steps.step(
+            (Openat, &[within, x, create, is(0o640)], NEXT),
+            &mut [(&mut other, MADE), (&mut dir, WRITTEN)],
+        );
+        other.links = Some(0);
+        steps.step(
+            (Renameat, &[within, in_e, within, x], 0),
+            &mut [
+                (&mut one, CHANGED),
+                (&mut other, CHANGED),
+                (&mut dir, WRITTEN),
+                (&mut sub, WRITTEN),
+            ],
+        );
+        one.links = Some(0);
+        steps.step(
+            (Unlinkat, &[within, x, is(0)], 0),
+            &mut [(&mut one, CHANGED), (&mut dir, WRITTEN)],
+        );
+        // It has no name any more, and is a file as before.
+        one.size = Some(2);
+        steps.step(
+            (Pwrite64, &[file, digits, is(2), is(0)], 2),
+            &mut [(&mut one, WRITTEN), (&mut dir, STILL)],
+        );
+        // A directory that has changed since it was opened, and loses its name to another one,
+        // which then loses it for good.
+        for is_replaced in [true, false] {
+            sub.at = (to(LATE), None);
+            steps.step((Openat, &[within, e, open], LATE), &mut [(&mut sub, STILL)]);
+            for (call, how) in [(Mkdirat, private), (Unlinkat, rmdir)] {
+                steps.step((call, &[to(LATE), d, how], 0), &mut [(&mut sub, WRITTEN)]);
+            }
+            sub.links = Some(0);
+            let mut next = Watched::dir((within, Some(d)), 0o700);
+            if is_replaced {
+                steps.step(
+                    (Mkdirat, &[within, d, private], 0),
+                    &mut [(&mut next, MADE), (&mut dir, WRITTEN)],
+                );
+                next.at = (within, Some(e));
+                steps.step(
+                    (Renameat, &[within, d, within, e], 0),
+                    &mut [
+                        (&mut sub, CHANGED),
+                        (&mut next, CHANGED),
+                        (&mut dir, WRITTEN),
+                    ],
+                );
+            } else {
+                steps.step(
+                    (Unlinkat, &[within, e, rmdir], 0),
+                    &mut [(&mut sub, CHANGED), (&mut dir, WRITTEN)],
+                );
+            }
+            steps.ask(Close, &[to(LATE)], 0);
+            sub = next;
+        }
+
+        steps.ask(Unlinkat, &[top, names, rmdir], 0);
+        for fd in [NEXT, READER, FILE, IN, 3] {
+            steps.ask(Close, &[to(fd)], 0);
+        }
+        steps.calls
+    }
+
+    /// What a file is, asked in every way there is, and what is refused. `dir` is as it
+    /// was afterwards.
+    pub fn stats(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{
+            Close, Fstat, Lstat, Mkdirat, Newfstatat, Openat, Pipe2, Stat, Statx, Unlinkat, Write,
+        };
+        const B: i64 = -EBADF;
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        const IN: u64 = 4;
+        const FILE: u64 = 5;
+        const PATH: u64 = 6;
+        const KNOWN: u64 = AT_SYMLINK_NOFOLLOW
+            | AT_NO_AUTOMOUNT
+            | AT_EMPTY_PATH
+            | AT_STATX_FORCE_SYNC
+            | AT_STATX_DONT_SYNC;
+        const ASKED: u64 = STATX_BASIC_STATS | STATX_BTIME | STATX_MNT_ID;
+        let is = Arg::Is;
+        let places = StatPlaces::of(isa);
+        let len = places.len as usize;
+        let mut steps = Steps::new(isa);
+        let mut path = |name: &str| steps.calls.put(format!("{name}\0").as_bytes());
+        let (dir_of_all, names) = (path(dir), path("stats"));
+        let (f, none, empty) = (path("f"), path("none"), path(""));
+        let (slash, beyond) = (path("f/"), path("none/../f"));
+        let full = path(&format!("{dir}/stats/f"));
+        let digits = steps.calls.put(DIGITS);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (top, within, closed) = (is(3), is(IN), is(CLOSED));
+        let (file, by_path, with) = (is(FILE), is(PATH), is(AT_EMPTY_PATH));
+
+        steps.ask(Openat, &[here, dir_of_all, is(directory)], 3);
+        steps.ask(Mkdirat, &[top, names, is(0o700)], 0);
+        let mut dir = Watched::dir((within, None), 0o700);
+        let open = [top, names, is(directory)];
+        steps.step((Openat, &open, IN as i64), &mut [(&mut dir, "n==")]);
+        let made = steps.before;
+        let create = [within, f, is(O_WRONLY | O_CREAT | O_EXCL), is(0o604)];
+        let mut one = Watched::file((within, Some(f)), 0o604);
+        steps.step((Openat, &create, FILE as i64), &mut [(&mut one, "n==")]);
+        one.size = Some(10);
+        let write = [file, digits, is(10)];
+        steps.step((Write, &write, 10), &mut [(&mut one, "-nn")]);
+        steps.ask(Openat, &[within, f, is(O_PATH)], PATH as i64);
+        let (seen, dir_seen) = (one.last.unwrap_or(0), dir.last.unwrap_or(0));
+        let (born, mut calls) = (steps.before, steps.calls);
+
+        // The same of the file, however it is asked.
+        let same = calls.room_for(len, Fill::As(seen, len));
+        for flags in (0..32).map(|bit| 1 << bit) {
+            let want = if flags & KNOWN != 0 { 0 } else { I };
+            calls.ask(Newfstatat, &[within, f, same, is(flags)], want);
+        }
+        let either = AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC;
+        for args in [
+            [within, f, same, is(HIGH)],
+            [within, f, same, is(either)],
+            [closed, full, same, is(0)],
+            [by_path, empty, same, with],
+            [file, empty, same, with],
+        ] {
+            calls.ask(Newfstatat, &args, 0);
+        }
+        for fd in [file, by_path] {
+            let same = calls.room_for(len, Fill::As(seen, len));
+            calls.ask(Fstat, &[fd, same], 0);
+        }
+        let same = calls.sees(
+            isa,
+            (within, None),
+            Seen {
+                file: dir.last,
+                mode: dir.mode,
+                links: None,
+                size: None,
+                times: [
+                    Time::As(dir_seen + places.times[0]),
+                    Time::Within(made, born),
+                    Time::Within(made, born),
+                ],
+            },
+        );
+        let same = calls.room_for(len, Fill::As(same, len));
+        calls.ask(Newfstatat, &[within, empty, same, with], 0);
+        if isa == TargetIsa::X86_64 {
+            for call in [Stat, Lstat] {
+                let same = calls.room_for(len, Fill::As(seen, len));
+                calls.ask(call, &[full, same], 0);
+                for (args, want) in [
+                    ([NOWHERE, NOWHERE], F),
+                    ([full, NOWHERE], F),
+                    ([none, NOWHERE], N),
+                    ([empty, same], N),
+                    ([NULL, same], F),
+                ] {
+                    calls.ask(call, &args, want);
+                }
+            }
+        }
+
+        // What is refused, and what is looked at first.
+        for (args, want) in [
+            ([within, NOWHERE, NOWHERE, is(1)], I),
+            ([within, NOWHERE, NOWHERE, is(0)], F),
+            ([within, NULL, NOWHERE, is(0)], F),
+            ([within, empty, NOWHERE, is(0)], N),
+            ([within, none, NOWHERE, is(0)], N),
+            ([within, beyond, NOWHERE, is(0)], N),
+            ([within, slash, NOWHERE, is(0)], T),
+            ([file, f, NOWHERE, is(0)], T),
+            ([closed, f, NOWHERE, is(0)], B),
+            ([closed, empty, NOWHERE, with], B),
+            ([here, NULL, NOWHERE, with], F),
+            ([within, f, NOWHERE, is(0)], F),
+        ] {
+            calls.ask(Newfstatat, &args, want);
+            let [fd, path, to, flags] = args;
+            calls.ask(Statx, &[fd, path, flags, is(ASKED), to], want);
+        }
+        for (fd, want) in [(closed, B), (here, B), (file, F)] {
+            calls.ask(Fstat, &[fd, NOWHERE], want);
+        }
+
+        // The same in the other structure, with the time of its birth.
+        let place = calls.next();
+        let room = calls.put(&[UNTOUCHED; STX_BYTES]);
+        for flags in (0..32).map(|bit| 1 << bit).chain([either, HIGH, 0]) {
+            let is_known = flags as u32 as u64 & !KNOWN == 0 && flags != either;
+            let want = if is_known { 0 } else { I };
+            let args = [within, f, is(flags), is(HIGH | ASKED), room];
+            calls.ask(Statx, &args, want);
+        }
+        // This bit of the mask is for later, and is refused before the path is read.
+        let args = [within, NOWHERE, is(0), is(STATX_RESERVED), NOWHERE];
+        calls.ask(Statx, &args, I);
+        calls.holds(place, Fill::Any(STX_BYTES));
+        for (at, bits, are, len) in [
+            (STX_MASK, ASKED, ASKED, 4),
+            (STX_NLINK, u64::MAX, 1, 4),
+            (STX_MODE, u64::MAX, S_IFREG | 0o604, 4),
+            (STX_RDEV_MAJOR, u64::MAX, 0, 8),
+        ] {
+            calls.holds(place + at as u64, Fill::Bits(bits, are, len));
+        }
+        calls.holds(place + STX_UID as u64, Fill::Uid);
+        calls.holds(place + STX_GID as u64, Fill::Gid);
+        for (at, of, len) in [
+            (STX_INO, places.file, 8),
+            (STX_SIZE, places.size, 8),
+            (STX_BLOCKS, places.sectors, 8),
+            (STX_ATIME, places.times[0], 16),
+            (STX_MTIME, places.times[1], 16),
+            (STX_CTIME, places.times[2], 16),
+            // It was read last when it was made.
+            (STX_BTIME, places.times[0], 16),
+        ] {
+            calls.holds(place + at as u64, Fill::As(seen + of, len));
+        }
+
+        // Both ends of a pipe are one file.
+        let ends = calls.room(8, &[7, 0, 0, 0, 8, 0, 0, 0]);
+        calls.ask(Pipe2, &[ends, is(0)], 0);
+        let place = calls.next();
+        for (i, fd) in [7, 8].into_iter().enumerate() {
+            let room = calls.put(&vec![UNTOUCHED; len]);
+            calls.ask(Fstat, &[is(fd), room], 0);
+            if i > 0 {
+                calls.holds(place + places.len, Fill::As(place, len));
+                continue;
+            }
+            calls.holds(place, Fill::Any(len));
+            let mode = S_IFIFO | 0o600;
+            calls.holds(place + places.mode, Fill::Bits(u64::MAX, mode, 4));
+            let (links, links_len) = places.links;
+            calls.holds(place + links, Fill::Bits(u64::MAX, 1, links_len));
+            calls.holds(place + places.uid, Fill::Uid);
+            calls.holds(place + places.gid, Fill::Gid);
+            calls.holds(place + places.size, Fill::These(vec![0; 8]));
+        }
+
+        calls.ask(Unlinkat, &[within, f, is(0)], 0);
+        calls.ask(Unlinkat, &[top, names, is(AT_REMOVEDIR)], 0);
+        for fd in [8, 7, PATH, FILE, IN, 3] {
+            calls.ask(Close, &[is(fd)], 0);
+        }
+        calls
+    }
+
+    /// No path at all with `AT_EMPTY_PATH`, which Linux takes for an empty one since
+    /// 6.11, and symbolic links, which are those of [`Self::links`].
+    pub fn stats_of_links(isa: TargetIsa, dir: &str, since_6_11: bool) -> Self {
+        use Syscall::{Close, Newfstatat, Openat, Statx};
+        let is = Arg::Is;
+        let places = StatPlaces::of(isa);
+        let len = places.len as usize;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let dir_of_all = path(dir);
+        let (one, to_one, to_dir) = (path("one"), path("to-one"), path("to-dir/"));
+        let (to_none, beneath) = (path("to-none"), path("to-dir/to-one"));
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (top, nofollow) = (is(3), is(AT_SYMLINK_NOFOLLOW));
+        calls.ask(Openat, &[here, dir_of_all, is(directory)], 3);
+
+        let place = calls.next();
+        let room = calls.room_for(len, Fill::Any(len));
+        calls.ask(Newfstatat, &[top, one, room, is(0)], 0);
+        for name in [to_one, beneath] {
+            let same = calls.room_for(len, Fill::As(place, len));
+            calls.ask(Newfstatat, &[top, name, same, is(0)], 0);
+        }
+        // A link has every permission, and is as long as the path in it.
+        for (name, size) in [(to_one, 3), (beneath, 3), (to_none, 4)] {
+            let place = calls.next();
+            let room = calls.room_for(len, Fill::Any(len));
+            calls.ask(Newfstatat, &[top, name, room, nofollow], 0);
+            let mode = S_IFLNK | 0o777;
+            calls.holds(place + places.mode, Fill::Bits(u64::MAX, mode, 4));
+            calls.holds(place + places.size, Fill::Bits(u64::MAX, size, 8));
+        }
+        calls.ask(Newfstatat, &[top, to_none, NOWHERE, is(0)], -ENOENT);
+        // The slash follows the link.
+        let place = calls.next();
+        let room = calls.room_for(len, Fill::Any(len));
+        calls.ask(Newfstatat, &[top, to_dir, room, nofollow], 0);
+        let kind = Fill::Bits(S_IFMT, S_IFDIR, 4);
+        calls.holds(place + places.mode, kind);
+
+        if since_6_11 {
+            let same = calls.room_for(len, Fill::As(place, len));
+            let with = is(AT_EMPTY_PATH);
+            calls.ask(Newfstatat, &[top, NULL, same, with], 0);
+            calls.ask(Statx, &[top, NULL, with, is(0), NOWHERE], -EFAULT);
+            calls.ask(Newfstatat, &[is(CLOSED), NULL, same, with], -EBADF);
+        }
+        calls.ask(Close, &[top], 0);
+        calls
+    }
+
+    /// Random bytes: as many as asked for, and what is refused.
+    pub fn random() -> Self {
+        use Syscall::Getrandom;
+        const BOTH: u64 = GRND_RANDOM | GRND_INSECURE;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        for (len, flags) in [
+            (2000, 0),
+            (256, HIGH),
+            (264, GRND_NONBLOCK),
+            (8, GRND_RANDOM),
+            (8, GRND_INSECURE | GRND_NONBLOCK),
+        ] {
+            let room = calls.room_for(len, Fill::New(len));
+            calls.ask(Getrandom, &[room, is(len as u64), is(flags)], len as i64);
+        }
+        // The last byte that is asked for is the last one that is written.
+        let room = calls.room(16, &[]);
+        if let Arg::At(place) = room {
+            calls.holds(place, Fill::Any(5));
+        }
+        calls.ask(Getrandom, &[room, is(5), is(0)], 5);
+        for (args, want) in [
+            ([NOWHERE, is(0), is(0)], 0),
+            ([NOWHERE, is(8), is(0)], -EFAULT),
+            ([NOWHERE, is(8), is(8)], -EINVAL),
+            ([NOWHERE, is(8), is(BOTH)], -EINVAL),
+        ] {
+            calls.ask(Getrandom, &args, want);
+        }
+        calls
+    }
+
+    /// The times that a program gives a file, and what is refused. `dir` is as it was
+    /// afterwards.
+    pub fn times_to_set(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{Close, Futimesat, Mkdirat, Openat, Unlinkat, Utime, Utimensat, Utimes};
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const N: i64 = -ENOENT;
+        const B: i64 = -EBADF;
+        const STILL: &str = "---";
+        const BOTH: &str = "!!n";
+        const IN: u64 = 4;
+        const FILE: u64 = 5;
+        const READER: u64 = 6;
+        const PATH: u64 = 7;
+        const EMPTY_PATH: u64 = AT_EMPTY_PATH;
+        const NOW: i64 = UTIME_NOW as i64;
+        const OMIT: i64 = UTIME_OMIT as i64;
+        let is = Arg::Is;
+        let mut steps = Steps::new(isa);
+        let mut path = |name: &str| steps.calls.put(format!("{name}\0").as_bytes());
+        let (dir_of_all, names) = (path(dir), path("set"));
+        let (f, none, empty, slash) = (path("f"), path("none"), path(""), path("f/"));
+        let full = path(&format!("{dir}/set/f"));
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (top, within, closed) = (is(3), is(IN), is(CLOSED));
+        let (file, reader, by_path) = (is(FILE), is(READER), is(PATH));
+
+        steps.ask(Openat, &[here, dir_of_all, is(directory)], 3);
+        steps.ask(Mkdirat, &[top, names, is(0o700)], 0);
+        let mut dir = Watched::dir((within, None), 0o700);
+        let open = [top, names, is(directory)];
+        steps.step((Openat, &open, IN as i64), &mut [(&mut dir, "n==")]);
+        let mut one = Watched::file((within, Some(f)), 0o600);
+        let create = [within, f, is(O_WRONLY | O_CREAT | O_EXCL), is(0o600)];
+        steps.step(
+            (Openat, &create, FILE as i64),
+            &mut [(&mut one, "n=="), (&mut dir, "-nn")],
+        );
+        for (flags, fd) in [(O_RDONLY, READER), (O_PATH, PATH)] {
+            steps.ask(Openat, &[within, f, is(flags)], fd as i64);
+        }
+
+        // What the call makes of each pair, and what of the seconds beside a word that
+        // means something else. A refused one changes nothing.
+        for (times, want, moved) in [
+            (SET, 0, BOTH),
+            ([(0, NOW), (0, NOW)], 0, "nnn"),
+            ([(5, 6), (0, OMIT)], 0, "!-n"),
+            ([(0, OMIT), (7, 8)], 0, "-!n"),
+            ([(0, NOW), (0, OMIT)], 0, "n-n"),
+            ([(0, OMIT), (0, NOW)], 0, "-nn"),
+            ([(5, 6), (0, NOW)], 0, "!nn"),
+            ([(-9, NOW), (1 << 40, OMIT)], 0, "n-n"),
+            ([(0, OMIT), (0, OMIT)], 0, STILL),
+            (SET, 0, BOTH),
+            (SET, 0, "--n"),
+            ([(5, 6), (7, 1_000_000_000)], I, STILL),
+            ([(5, -1), (7, 8)], I, STILL),
+            ([(5, 1_000_000_000), (0, OMIT)], I, STILL),
+            ([(0, NOW), (7, -1)], I, STILL),
+        ] {
+            let times = steps.calls.two_times(times);
+            steps.step(
+                (Utimensat, &[within, f, times, is(0)], want),
+                &mut [(&mut one, moved), (&mut dir, STILL)],
+            );
+        }
+        steps.step(
+            (Utimensat, &[within, f, NULL, is(0)], 0),
+            &mut [(&mut one, "nnn"), (&mut dir, STILL)],
+        );
+
+        // Which file is meant.
+        let set = steps.calls.two_times(SET);
+        for args in [
+            [file, NULL, set, is(0)],
+            [reader, NULL, set, is(0)],
+            [by_path, empty, set, is(EMPTY_PATH)],
+            [reader, empty, set, is(EMPTY_PATH)],
+            [closed, full, set, is(0)],
+            [within, f, set, is(AT_SYMLINK_NOFOLLOW | HIGH)],
+            [within, f, set, is(EMPTY_PATH)],
+        ] {
+            steps.step((Utimensat, &args, 0), &mut [(&mut one, BOTH)]);
+            steps.step(
+                (Utimensat, &[within, f, NULL, is(0)], 0),
+                &mut [(&mut one, "nnn")],
+            );
+        }
+        for args in [
+            [within, empty, set, is(EMPTY_PATH)],
+            [within, NULL, set, is(0)],
+            [top, names, set, is(0)],
+        ] {
+            steps.step(
+                (Utimensat, &args, 0),
+                &mut [(&mut dir, BOTH), (&mut one, STILL)],
+            );
+            steps.step(
+                (Utimensat, &[within, NULL, NULL, is(0)], 0),
+                &mut [(&mut dir, "nnn")],
+            );
+        }
+
+        // What is refused, and what is looked at first.
+        let neither = steps.calls.two_times([(0, OMIT), (0, OMIT)]);
+        let bad = steps.calls.two_times([(0, -1), (0, 0)]);
+        for (args, want) in [
+            ([within, NOWHERE, NOWHERE, is(1)], F),
+            ([closed, NOWHERE, neither, is(1)], 0),
+            ([closed, NULL, neither, is(0)], 0),
+            ([within, NOWHERE, bad, is(1)], I),
+            ([within, NOWHERE, bad, is(AT_REMOVEDIR)], I),
+            ([within, NOWHERE, bad, is(0)], F),
+            ([within, none, bad, is(0)], N),
+            ([within, empty, set, is(0)], N),
+            ([within, slash, set, is(0)], -ENOTDIR),
+            ([file, f, set, is(0)], -ENOTDIR),
+            ([closed, f, set, is(0)], B),
+            ([closed, empty, set, is(EMPTY_PATH)], B),
+            ([here, NULL, set, is(0)], F),
+            ([here, NULL, set, is(1)], I),
+            ([file, NULL, set, is(EMPTY_PATH)], I),
+            ([closed, NULL, bad, is(AT_SYMLINK_NOFOLLOW)], I),
+            ([closed, NULL, bad, is(0)], B),
+            ([by_path, NULL, bad, is(0)], B),
+            ([file, NULL, bad, is(0)], I),
+        ] {
+            steps.ask(Utimensat, &args, want);
+        }
+
+        // Every time that the inode of an ext4 has room for (`fos-k2d41` asked for them).
+        for (seconds, nanos) in [
+            (-(1 << 31), 999_999_999),
+            (-2, 1),
+            (0, 0),
+            ((1 << 31) - 1, 999_999_999),
+            (1 << 31, 0),
+            ((1 << 32) + 5, 6),
+            (15_032_385_535, 999_999_999),
+        ] {
+            let times = [(seconds, nanos), (-seconds.min(1 << 31), nanos)];
+            let to = steps.calls.two_times(times);
+            steps.ask(Utimensat, &[within, f, to, is(0)], 0);
+            let changed = steps.calls.moment(steps.nap);
+            let seen = Seen {
+                file: one.last,
+                mode: one.mode,
+                links: one.links,
+                size: one.size,
+                times: [
+                    Time::Is(times[0].0, nanos),
+                    Time::Is(times[1].0, nanos),
+                    Time::Within(steps.before, changed),
+                ],
+            };
+            steps.calls.sees(isa, one.at, seen);
+            steps.before = changed;
+        }
+
+        if isa == TargetIsa::X86_64 {
+            // These take whole seconds, or microseconds, which they look at first.
+            steps.step(
+                (Utimensat, &[within, f, NULL, is(0)], 0),
+                &mut [(&mut one, "nnn")],
+            );
+            let whole = [i64::to_le_bytes(9), i64::to_le_bytes(-9)].concat();
+            let whole = steps.calls.put(&whole);
+            let micros = [
+                [(5, 6), (7, 8)],
+                [(5, 1_000_000), (7, 8)],
+                [(5, 6), (7, -1)],
+            ];
+            let [micros, too_many, too_few] = micros.map(|times| steps.calls.two_times(times));
+            for (call, args, times) in [
+                (Utime, [full, whole, is(0)], [(9, 0), (-9, 0)]),
+                (Utimes, [full, micros, is(0)], [(5, 6000), (7, 8000)]),
+                (Utime, [full, whole, is(0)], [(9, 0), (-9, 0)]),
+                (Futimesat, [within, f, micros], [(5, 6000), (7, 8000)]),
+                (Utime, [full, whole, is(0)], [(9, 0), (-9, 0)]),
+                (Futimesat, [file, NULL, micros], [(5, 6000), (7, 8000)]),
+            ] {
+                steps.ask(call, &args, 0);
+                let changed = steps.calls.moment(steps.nap);
+                let [read, modified] = times.map(|(seconds, nanos)| Time::Is(seconds, nanos));
+                let seen = Seen {
+                    file: one.last,
+                    mode: one.mode,
+                    links: one.links,
+                    size: one.size,
+                    times: [read, modified, Time::Within(steps.before, changed)],
+                };
+                one.last = Some(steps.calls.sees(isa, one.at, seen));
+                steps.before = changed;
+            }
+            for (call, args) in [
+                (Utime, [full, NULL, is(0)]),
+                (Utimes, [full, NULL, is(0)]),
+                (Futimesat, [within, f, NULL]),
+                (Futimesat, [file, NULL, NULL]),
+            ] {
+                steps.step((call, &args, 0), &mut [(&mut one, "nnn")]);
+            }
+            for (call, args, want) in [
+                (Utime, [NOWHERE, NOWHERE, is(0)], F),
+                (Utime, [NULL, whole, is(0)], F),
+                (Utime, [none, whole, is(0)], N),
+                (Utimes, [NOWHERE, too_many, is(0)], I),
+                (Utimes, [NOWHERE, too_few, is(0)], I),
+                (Utimes, [NOWHERE, micros, is(0)], F),
+                (Utimes, [NULL, micros, is(0)], F),
+                (Futimesat, [closed, NOWHERE, too_many], I),
+                (Futimesat, [closed, NULL, micros], B),
+                (Futimesat, [closed, f, micros], B),
+                (Futimesat, [within, empty, micros], N),
+            ] {
+                steps.ask(call, &args, want);
+            }
+        }
+
+        let mut calls = steps.calls;
+        calls.ask(Unlinkat, &[within, f, is(0)], 0);
+        calls.ask(Unlinkat, &[top, names, is(AT_REMOVEDIR)], 0);
+        for fd in [PATH, READER, FILE, IN, 3] {
+            calls.ask(Close, &[is(fd)], 0);
+        }
+        calls
+    }
+
     /// The same calls on the kinds of open file that the lab does not have. A
     /// program that writes to an unconnected socket would get a signal that ends
     /// it, so nothing here does.
-    pub fn other_files() -> Self {
+    pub fn other_files(isa: TargetIsa) -> Self {
         const F: i64 = -EFAULT;
+        const P: i64 = -EPERM;
         const I: i64 = -EINVAL;
         const S: i64 = -ESPIPE;
         const A: i64 = -EAGAIN;
@@ -1030,6 +3467,21 @@ impl Calls {
         let args = [inet, stream, is(0)];
         calls.ask(Syscall::Socket, &args, UNCONNECTED as i64);
 
+        // The flags that each has, and those that only the owner of a file may
+        // set: nobody without privilege owns the first four.
+        const BOTH: i64 = O_RDWR as i64;
+        const N: i64 = (O_RDWR | O_NONBLOCK) as i64;
+        const O: i64 = N | O_NOATIME as i64;
+        let large = super::file_calls::largefile(isa) as i64;
+        let (fcntl, flags) = (Syscall::Fcntl, [is(F_GETFL)]);
+        let set = |flags| [is(F_SETFL), is(flags)];
+        calls.each(fcntl, OTHERS, &flags, [BOTH | large, N, N, BOTH, N, N]);
+        let both = set(O_NOATIME | O_NONBLOCK);
+        calls.each(fcntl, OTHERS, &both, [P, P, P, P, 0, 0]);
+        calls.each(fcntl, OTHERS, &flags, [BOTH | large, N, N, BOTH, O, O]);
+        calls.each(fcntl, OTHERS, &set(O_NONBLOCK), [0; 6]);
+        calls.each(fcntl, OTHERS, &flags, [N | large, N, N, N, N, N]);
+
         let read = Syscall::Read;
         calls.each(read, OTHERS, &[nothing, is(8)], [0, A, A, I, A, C]);
         calls.each(read, OTHERS, &[nothing, is(0)], [0, I, I, I, 0, 0]);
@@ -1057,6 +3509,11 @@ impl Calls {
         calls.ask(seek, &back, 0);
         calls.each(Syscall::Ftruncate, OTHERS, &[is(8)], [I; 6]);
         calls.each(Syscall::Fsync, OTHERS, &[], [I; 6]);
+        calls.each(Syscall::Syncfs, OTHERS, &[], [0; 6]);
+        let part = Syscall::SyncFileRange;
+        calls.each(part, OTHERS, &[is(0), is(0), is(7)], [S; 6]);
+        calls.each(part, OTHERS, &[is(0), is(0), is(8)], [I; 6]);
+        calls.each(part, OTHERS, &[ALL, is(0), is(0)], [I; 6]);
 
         let empty = calls.list(&[(nothing, 0)]);
         let halves = calls.list(&[(nothing, 4), (nothing, 4)]);
@@ -1071,6 +3528,9 @@ impl Calls {
         calls.each(writev, OTHERS, &[nothing, is(0)], [0, 0, I, I, 0, 0]);
         calls.each(writev, OTHERS, &[empty, is(1)], [U, 0, I, I, 0, 0]);
         calls.each(writev, OTHERS, &[below, is(1)], [U, I, I, I, I, I]);
+        let start = [halves, is(2), is(0)];
+        calls.each(Syscall::Preadv, OTHERS, &start, [0, S, S, S, S, S]);
+        calls.each(Syscall::Pwritev, OTHERS, &start, [8, S, S, S, S, S]);
 
         let write = Syscall::Write;
         calls.each(write, OTHERS, &[digits, is(0)], [0, I, I, I, 0, U]);
@@ -1105,6 +3565,921 @@ impl Calls {
         calls
     }
 
+    /// Ask for memory, and get it.
+    fn maps(&mut self, args: [Arg; 6]) -> usize {
+        self.ask_for(Syscall::Mmap, &args, Want::Page);
+        self.rows.len() - 1
+    }
+
+    /// The program puts eight bytes in its memory, by way of its pipe.
+    fn takes(&mut self, to: Arg, bytes: Arg) {
+        self.ask(Syscall::Write, &[INTO, bytes, Arg::Is(8)], 8);
+        self.ask(Syscall::Read, &[OUT_OF, to, Arg::Is(8)], 8);
+    }
+
+    /// There are these eight bytes in its memory.
+    fn shows(&mut self, from: Arg, bytes: &[u8; 8]) {
+        self.ask(Syscall::Write, &[INTO, from, Arg::Is(8)], 8);
+        let room = self.room(8, bytes);
+        self.ask(Syscall::Read, &[OUT_OF, room, Arg::Is(8)], 8);
+    }
+
+    /// It cannot read there.
+    fn hides(&mut self, from: Arg) {
+        self.ask(Syscall::Write, &[INTO, from, Arg::Is(8)], -EFAULT);
+    }
+
+    /// Whether it can write there. If so, it does.
+    fn writes(&mut self, to: Arg, can: bool) {
+        let clock = Arg::Is(CLOCK_MONOTONIC);
+        let want = if can { 0 } else { -EFAULT };
+        self.ask(Syscall::ClockGettime, &[clock, to], want);
+    }
+
+    /// `/dev/zero` as memory, which the lab does not have. No other device of
+    /// that kind can be mapped.
+    pub fn zeros() -> Self {
+        const ZERO: u64 = 5;
+        const WRITES: u64 = 6;
+        const NULL_DEVICE: u64 = 7;
+        const NOTHING: [u8; 8] = [0; 8];
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let zero = calls.put(b"/dev/zero\0");
+        let null = calls.put(b"/dev/null\0");
+        let mine = calls.put(b"my bytes");
+        for fd in 3..=12 {
+            calls.ask_for(Syscall::Close, &[is(fd)], Want::Any);
+        }
+        let ends = [3u32, 4].map(u32::to_le_bytes);
+        let pair = calls.room(8, ends.as_flattened());
+        calls.ask(Syscall::Pipe2, &[pair, NULL], 0);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        for (path, flags, fd) in [
+            (zero, O_RDONLY, ZERO),
+            (zero, O_WRONLY, WRITES),
+            (null, O_RDWR, NULL_DEVICE),
+        ] {
+            calls.ask(Syscall::Openat, &[here, path, is(flags)], fd as i64);
+        }
+        let map = |fd: u64, length: u64, flags: u64, offset: u64| {
+            [0, length, PROT_READ | PROT_WRITE, flags, fd, offset].map(Arg::Is)
+        };
+        for (fd, length, flags, offset, errno) in [
+            (ZERO, PAGE, MAP_PRIVATE, 1, EINVAL),
+            (ZERO, 0, MAP_PRIVATE, 0, EINVAL),
+            (ZERO, PAGE, 0, 0, EINVAL),
+            (WRITES, PAGE, MAP_PRIVATE, 0, EACCES),
+            (NULL_DEVICE, PAGE, MAP_PRIVATE, 0, ENODEV),
+        ] {
+            let args = map(fd, length, flags, offset);
+            calls.ask(Syscall::Mmap, &args, -errno);
+        }
+        let page = calls.maps(map(ZERO, 2 * PAGE, MAP_PRIVATE, 5 * PAGE));
+        let at = |more: u64| Arg::Got(page, more as i64);
+        for (more, advice) in [(0, MADV_DONTNEED), (PAGE, MADV_FREE)] {
+            calls.shows(at(more), &NOTHING);
+            calls.takes(at(more), mine);
+            calls.shows(at(more), b"my bytes");
+            calls.ask(Syscall::Madvise, &[at(more), is(PAGE), is(advice)], 0);
+        }
+        calls.shows(at(0), &NOTHING);
+        // It is no longer about the device: that and any other mapping of it
+        // have no bytes of this one.
+        calls.takes(at(0), mine);
+        let other = calls.maps(map(ZERO, PAGE, MAP_PRIVATE, 0));
+        calls.shows(Arg::Got(other, 0), &NOTHING);
+        let room = calls.room(8, &NOTHING);
+        calls.ask(Syscall::Read, &[is(ZERO), room, is(8)], 8);
+        calls.each(Syscall::Close, [ZERO, WRITES, NULL_DEVICE], &[], [0; 3]);
+        calls.shows(at(0), b"my bytes");
+        for (page, length) in [(at(0), 2 * PAGE), (Arg::Got(other, 0), PAGE)] {
+            calls.ask(Syscall::Munmap, &[page, is(length)], 0);
+        }
+        calls.each(Syscall::Close, [3, 4], &[], [0, 0]);
+        calls
+    }
+
+    /// The calls about memory. The file `file` is made new and stays, and `dir`
+    /// is a directory that the program can read. The file gets a second page if it
+    /// is to be `long`, which no file in the lab can be. Nothing here asks for
+    /// memory that can be executed or that is shared. Linux gives out both.
+    pub fn memory(file: &str, dir: &str, long: bool) -> Self {
+        const FILE: u64 = 5;
+        const READS: u64 = 6;
+        const WRITES: u64 = 7;
+        const PLACE: u64 = 8;
+        const A_DIR: u64 = 9;
+        const FAR: u64 = 1 << 62;
+        const ALL: u64 = u64::MAX;
+        const TOP: u64 = PAGE.wrapping_neg();
+        const RW: u64 = PROT_READ | PROT_WRITE;
+        const ANON: u64 = MAP_PRIVATE | MAP_ANONYMOUS;
+        const FIXED: u64 = ANON | MAP_FIXED;
+        const NO_KIND: u64 = MAP_ANONYMOUS | MAP_FIXED;
+        const ALONE: u64 = ANON | MAP_FIXED_NOREPLACE;
+        const P: i64 = PAGE as i64;
+        const NOTHING: [u8; 8] = [0; 8];
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let path = calls.put(format!("{file}\0").as_bytes());
+        let dir = calls.put(format!("{dir}\0").as_bytes());
+        let (head, tail) = (calls.put(b"the head"), calls.put(b"the tail"));
+        let mine = calls.put(b"my bytes");
+        for fd in 3..=12 {
+            calls.ask_for(Syscall::Close, &[is(fd)], Want::Any);
+        }
+        let ends = [3u32, 4].map(u32::to_le_bytes);
+        let pair = calls.room(8, ends.as_flattened());
+        calls.ask(Syscall::Pipe2, &[pair, NULL], 0);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        for (path, flags, fd) in [
+            (path, O_RDWR | O_CREAT | O_TRUNC, FILE),
+            (path, O_RDONLY, READS),
+            (path, O_WRONLY, WRITES),
+            (path, O_PATH, PLACE),
+            (dir, O_RDONLY, A_DIR),
+        ] {
+            let args = [here, path, is(flags), is(0o600)];
+            calls.ask(Syscall::Openat, &args, fd as i64);
+        }
+        for (bytes, at) in [(head, 0), (tail, PAGE)] {
+            if at == 0 || long {
+                let args = [is(FILE), bytes, is(8), is(at)];
+                calls.ask(Syscall::Pwrite64, &args, 8);
+            }
+        }
+
+        // What `mmap` refuses, and which wrong argument it finds first: where,
+        // how much, the flags, the offset.
+        for (at, length, flags, offset, errno) in [
+            (0, 0, ANON, 0, EINVAL),
+            (0, FAR, ANON, 0, ENOMEM),
+            (0, ALL, ANON, 0, ENOMEM),
+            (0, PAGE, ANON, 1, EINVAL),
+            (0, PAGE, ANON, ALL, EINVAL),
+            (0, FAR, ANON, 1, EINVAL),
+            (0, PAGE, MAP_ANONYMOUS, 0, EINVAL),
+            (0, PAGE, MAP_ANONYMOUS | 4, 0, EINVAL),
+            (0, PAGE, ANON | 1, 0, EINVAL),
+            (0, PAGE, ANON | 4, 0, EINVAL),
+            (0, PAGE, ANON | 8, 0, EINVAL),
+            (0, 0, MAP_ANONYMOUS, 0, EINVAL),
+            (0, FAR, MAP_ANONYMOUS, 0, ENOMEM),
+            (1, PAGE, FIXED, 0, EINVAL),
+            (1, 0, FIXED, 0, EINVAL),
+            (1, FAR, FIXED, 0, ENOMEM),
+            (1, PAGE, NO_KIND, 0, EINVAL),
+            (0, PAGE, FIXED, 0, EPERM),
+            (0, 0, FIXED, 0, EINVAL),
+            (0, FAR, FIXED, 0, ENOMEM),
+            (0, PAGE, NO_KIND, 0, EPERM),
+            (TOP, PAGE, FIXED, 0, ENOMEM),
+            (TOP, PAGE, NO_KIND, 0, ENOMEM),
+            (TOP - 2 * PAGE + 1, PAGE, FIXED, 0, ENOMEM),
+            (0, PAGE, ALONE, 0, EPERM),
+            (1, PAGE, ALONE, 0, EINVAL),
+            (0, 0, ALONE, 0, EINVAL),
+            (TOP, PAGE, ALONE, 0, ENOMEM),
+        ] {
+            let args = [at, length, RW, flags, ALL, offset].map(Arg::Is);
+            calls.ask(Syscall::Mmap, &args, -errno);
+        }
+        // The same of a file: where, how much, the flags, the file, the offset.
+        const COPY: u64 = MAP_PRIVATE;
+        const THERE: u64 = MAP_PRIVATE | MAP_FIXED;
+        for (at, length, flags, fd, offset, errno) in [
+            (0, PAGE, COPY, CLOSED, 1, EINVAL),
+            (0, PAGE, COPY, CLOSED, 0, EBADF),
+            (0, PAGE, COPY, PLACE, 0, EBADF),
+            (0, 0, COPY, CLOSED, 0, EBADF),
+            (0, PAGE, 0, CLOSED, 0, EBADF),
+            (1, PAGE, THERE, CLOSED, 0, EBADF),
+            (0, PAGE, 0, READS, 0, EINVAL),
+            (0, 0, COPY, READS, 0, EINVAL),
+            (0, FAR, COPY, READS, 0, ENOMEM),
+            (1, PAGE, THERE, READS, 0, EINVAL),
+            (0, PAGE, THERE, READS, 0, EPERM),
+            (0, PAGE, COPY, WRITES, 0, EACCES),
+            (0, 0, COPY, WRITES, 0, EINVAL),
+            (0, PAGE, 0, WRITES, 0, EINVAL),
+            (0, PAGE, THERE, WRITES, 0, EPERM),
+            (0, PAGE, COPY, WRITES, TOP, EOVERFLOW),
+            (0, PAGE, COPY, A_DIR, 0, ENODEV),
+            (0, PAGE, 0, A_DIR, 0, EINVAL),
+            (0, PAGE, COPY, A_DIR, TOP, EOVERFLOW),
+            (0, PAGE, COPY, 3, 0, ENODEV),
+            (0, PAGE, COPY, 4, 0, EACCES),
+            (0, PAGE, COPY, READS, 1, EINVAL),
+            (0, PAGE, COPY, READS, TOP, EOVERFLOW),
+            (0, PAGE, 0, READS, TOP, EOVERFLOW),
+            (0, FAR, COPY, READS, TOP, ENOMEM),
+            (0, 0, COPY, READS, TOP, EINVAL),
+            (1, PAGE, THERE, READS, TOP, EINVAL),
+            (0, PAGE, THERE, READS, TOP, EPERM),
+            (0, PAGE, COPY, READS, 1 << 63, EOVERFLOW),
+            (0, PAGE, COPY, READS, (1 << 63) - PAGE, EOVERFLOW),
+        ] {
+            let args = [at, length, PROT_READ, flags, fd, offset].map(Arg::Is);
+            calls.ask(Syscall::Mmap, &args, -errno);
+        }
+        for prot in [0, PROT_WRITE, RW] {
+            let args = [0, PAGE, prot, COPY, WRITES, 0].map(Arg::Is);
+            calls.ask(Syscall::Mmap, &args, -EACCES);
+        }
+
+        // Memory of no file. The file and the bits that `prot` does not have do
+        // not matter, and what can be written can be read.
+        for (prot, fd, offset, reads, writes) in [
+            (RW, ALL, 0, true, true),
+            (RW, CLOSED, TOP, true, true),
+            (PROT_WRITE, 0, 0, true, true),
+            (PROT_READ, ALL, 0, true, false),
+            (0, ALL, 0, false, false),
+            (RW | HIGH | 1 << 20, ALL, PAGE, true, true),
+        ] {
+            let args = [0, PAGE + 1, prot, ANON, fd, offset].map(Arg::Is);
+            let page = calls.maps(args);
+            for at in [0, P] {
+                if reads {
+                    calls.shows(Arg::Got(page, at), &NOTHING);
+                } else {
+                    calls.hides(Arg::Got(page, at));
+                }
+                calls.writes(Arg::Got(page, at), writes);
+            }
+            let all = [Arg::Got(page, 0), is(2 * PAGE)];
+            calls.ask(Syscall::Munmap, &all, 0);
+            calls.hides(Arg::Got(page, 0));
+        }
+
+        // Where it goes. A hint counts if its page is free.
+        let anon = |at: Arg, pages: u64, flags: u64| {
+            [at, is(pages * PAGE), is(RW), is(flags), is(ALL), NULL]
+        };
+        let some = calls.maps(anon(NULL, 4, ANON));
+        let at = |page: i64| Arg::Got(some, page * P);
+        for page in 0..4 {
+            calls.takes(at(page), mine);
+        }
+        let unmap = Syscall::Munmap;
+        calls.ask(unmap, &[at(1), is(1)], 0);
+        calls.hides(at(1));
+        calls.shows(at(0), b"my bytes");
+        calls.shows(at(2), b"my bytes");
+        let hint = anon(Arg::Got(some, P + 1), 1, ANON);
+        calls.ask_for(Syscall::Mmap, &hint, Want::Got(some, P));
+        calls.shows(at(1), &NOTHING);
+        for hint in [at(0), is(1), is(TOP)] {
+            let other = calls.maps(anon(hint, 1, ANON));
+            calls.takes(Arg::Got(other, 0), head);
+            calls.shows(at(0), b"my bytes");
+            calls.ask(unmap, &[Arg::Got(other, 0), is(PAGE)], 0);
+        }
+        // Room that is too small for all of it does not count.
+        calls.ask(unmap, &[at(1), is(PAGE)], 0);
+        let other = calls.maps(anon(at(1), 2, ANON));
+        calls.takes(Arg::Got(other, 0), head);
+        calls.shows(at(2), b"my bytes");
+        calls.ask(unmap, &[Arg::Got(other, 0), is(2 * PAGE)], 0);
+        // With `MAP_FIXED_NOREPLACE` it goes there if all of it is free, and
+        // nowhere else.
+        for (page, pages, flags) in [
+            (0, 1, ALONE),
+            (0, 2, ALONE),
+            (1, 2, ALONE),
+            (2, 1, ALONE | MAP_FIXED),
+            (2, 1, MAP_ANONYMOUS | MAP_FIXED_NOREPLACE),
+        ] {
+            let taken = anon(at(page), pages, flags);
+            calls.ask(Syscall::Mmap, &taken, -EEXIST);
+        }
+        let flags = is(COPY | MAP_FIXED_NOREPLACE);
+        let taken = [at(0), is(PAGE), is(PROT_READ), flags, is(WRITES), is(TOP)];
+        calls.ask(Syscall::Mmap, &taken, -EEXIST);
+        let there = anon(at(1), 1, ALONE);
+        calls.ask_for(Syscall::Mmap, &there, Want::Got(some, P));
+        for (page, bytes) in [(0, b"my bytes"), (1, &NOTHING), (2, b"my bytes")] {
+            calls.shows(at(page), bytes);
+        }
+        // With `MAP_FIXED` it goes there and nowhere else, over what there is.
+        let over = anon(at(1), 2, FIXED);
+        calls.ask_for(Syscall::Mmap, &over, Want::Got(some, P));
+        for (page, bytes) in [(0, b"my bytes"), (1, &NOTHING), (2, &NOTHING)] {
+            calls.shows(at(page), bytes);
+        }
+        calls.shows(at(3), b"my bytes");
+        // One that is refused leaves everything as it was.
+        for (fd, errno) in [(WRITES, EACCES), (A_DIR, ENODEV), (CLOSED, EBADF)] {
+            let args = [at(0), is(PAGE), is(PROT_READ), is(THERE), is(fd), NULL];
+            calls.ask(Syscall::Mmap, &args, -errno);
+        }
+        calls.shows(at(0), b"my bytes");
+
+        // What `munmap` refuses. That there is nothing is no reason.
+        for (from, length) in [
+            (Arg::Got(some, 1), is(PAGE)),
+            (Arg::Got(some, 1), NULL),
+            (at(0), NULL),
+            (at(0), is(ALL)),
+            (at(0), is(TOP)),
+            (at(0), is(FAR)),
+            (is(TOP), is(PAGE)),
+        ] {
+            calls.ask(unmap, &[from, length], -EINVAL);
+        }
+        calls.shows(at(0), b"my bytes");
+        calls.ask(unmap, &[at(2), is(PAGE)], 0);
+        calls.ask(unmap, &[at(2), is(PAGE)], 0);
+        calls.ask(unmap, &[at(1), is(3 * PAGE)], 0);
+        calls.hides(at(1));
+        calls.hides(at(3));
+        calls.ask(unmap, &[NULL, is(PAGE)], 0);
+
+        // `mprotect` keeps the bytes. It goes up to the first page that is not
+        // there, and says so then.
+        let four = calls.maps(anon(NULL, 4, ANON));
+        let at = |page: i64| Arg::Got(four, page * P);
+        let protect = Syscall::Mprotect;
+        for page in 0..4 {
+            calls.takes(at(page), mine);
+        }
+        for (prot, reads, writes) in [
+            (PROT_READ, true, false),
+            (0, false, false),
+            (PROT_WRITE, true, true),
+            (0, false, false),
+            (RW, true, true),
+        ] {
+            calls.ask(protect, &[at(1), is(1), is(prot)], 0);
+            if reads {
+                calls.shows(at(1), b"my bytes");
+            } else {
+                calls.hides(at(1));
+            }
+            calls.writes(at(1), writes);
+            calls.takes(at(2), mine);
+            if writes {
+                calls.takes(at(1), mine);
+            }
+        }
+        for (from, length, prot, errno) in [
+            (Arg::Got(four, 1), PAGE, PROT_READ, EINVAL),
+            (Arg::Got(four, 1), 0, PROT_READ, EINVAL),
+            (at(0), PAGE, 1 << 5, EINVAL),
+            (at(0), PAGE, 1 << 20 | PROT_READ, EINVAL),
+            (at(0), PAGE, HIGH, EINVAL),
+            (at(0), PAGE, ALL, EINVAL),
+            (at(0), ALL, PROT_READ, ENOMEM),
+            (at(0), ALL, 1 << 5, ENOMEM),
+            (at(0), TOP, PROT_READ, ENOMEM),
+            (NULL, PAGE, PROT_READ, ENOMEM),
+            (NULL, PAGE, 1 << 5, EINVAL),
+            (is(FAR), PAGE, PROT_READ, ENOMEM),
+        ] {
+            calls.ask(protect, &[from, is(length), is(prot)], -errno);
+        }
+        for from in [at(0), NULL] {
+            calls.ask(protect, &[from, NULL, is(PROT_READ)], 0);
+        }
+        calls.writes(at(0), true);
+        calls.ask(unmap, &[at(1), is(PAGE)], 0);
+        let three = [at(0), is(3 * PAGE), is(PROT_READ)];
+        calls.ask(protect, &three, -ENOMEM);
+        calls.writes(at(0), false);
+        calls.writes(at(2), true);
+        calls.ask(protect, &[at(1), is(2 * PAGE), is(PROT_READ)], -ENOMEM);
+        calls.writes(at(2), true);
+        calls.ask(protect, &[at(2), is(FAR), is(PROT_READ)], -ENOMEM);
+        calls.writes(at(2), false);
+        calls.ask(unmap, &[at(0), is(4 * PAGE)], 0);
+
+        // `madvise` changes bytes only when they are given up.
+        let five = calls.maps(anon(NULL, 5, ANON));
+        let at = |page: i64| Arg::Got(five, page * P);
+        let advise = Syscall::Madvise;
+        for page in 0..5 {
+            calls.takes(at(page), mine);
+        }
+        for (from, length, advice, errno) in [
+            (Arg::Got(five, 1), PAGE, MADV_DONTNEED, EINVAL),
+            (Arg::Got(five, 1), 0, MADV_NORMAL, EINVAL),
+            (at(0), PAGE, 1 << 20, EINVAL),
+            (at(0), 0, 1 << 20, EINVAL),
+            (NULL, PAGE, 1 << 20, EINVAL),
+            (at(0), PAGE, ALL, EINVAL),
+            (at(0), ALL, MADV_DONTNEED, EINVAL),
+            (at(0), TOP, MADV_DONTNEED, EINVAL),
+            (is(TOP), PAGE, MADV_DONTNEED, EINVAL),
+            (is(FAR), PAGE, MADV_DONTNEED, ENOMEM),
+            (NULL, PAGE, MADV_NORMAL, ENOMEM),
+            (NULL, PAGE, MADV_RANDOM, ENOMEM),
+            (NULL, PAGE, MADV_SEQUENTIAL, ENOMEM),
+            (NULL, PAGE, MADV_WILLNEED, ENOMEM),
+            (NULL, PAGE, MADV_DONTNEED, ENOMEM),
+            (NULL, PAGE, MADV_FREE, ENOMEM),
+        ] {
+            calls.ask(advise, &[from, is(length), is(advice)], -errno);
+        }
+        for from in [at(0), NULL] {
+            calls.ask(advise, &[from, NULL, is(MADV_DONTNEED)], 0);
+        }
+        for advice in [MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED] {
+            calls.ask(advise, &[at(0), is(5 * PAGE), is(advice)], 0);
+        }
+        for page in 0..5 {
+            calls.shows(at(page), b"my bytes");
+        }
+        // A part of a page is the page, and the number has 32 bits.
+        calls.ask(advise, &[at(1), is(1), is(MADV_DONTNEED)], 0);
+        calls.shows(at(0), b"my bytes");
+        calls.shows(at(1), &NOTHING);
+        calls.shows(at(2), b"my bytes");
+        let two = [at(2), is(PAGE + 1), is(HIGH | MADV_DONTNEED)];
+        calls.ask(advise, &two, 0);
+        for (page, bytes) in [(2, &NOTHING), (3, &NOTHING), (4, b"my bytes")] {
+            calls.shows(at(page), bytes);
+        }
+        // It does not matter what the program may do with the page.
+        for prot in [PROT_READ, 0] {
+            calls.takes(at(1), mine);
+            calls.ask(protect, &[at(1), is(PAGE), is(prot)], 0);
+            calls.ask(advise, &[at(1), is(PAGE), is(MADV_DONTNEED)], 0);
+            calls.writes(at(1), false);
+            calls.ask(protect, &[at(1), is(PAGE), is(RW)], 0);
+            calls.shows(at(1), &NOTHING);
+        }
+        calls.ask(protect, &[at(2), is(PAGE), is(PROT_READ)], 0);
+        calls.ask(advise, &[at(1), is(3 * PAGE), is(MADV_DONTNEED)], 0);
+        for (page, can) in [(1, true), (2, false), (3, true)] {
+            calls.writes(at(page), can);
+        }
+        // It goes on after a hole, and then says that there was one.
+        for page in [1, 3] {
+            calls.takes(at(page), mine);
+        }
+        calls.ask(unmap, &[at(2), is(PAGE)], 0);
+        for advice in [MADV_WILLNEED, MADV_DONTNEED] {
+            calls.ask(advise, &[at(1), is(3 * PAGE), is(advice)], -ENOMEM);
+        }
+        calls.hides(at(2));
+        for (page, bytes) in [(0, b"my bytes"), (1, &NOTHING), (3, &NOTHING)] {
+            calls.shows(at(page), bytes);
+        }
+        calls.shows(at(4), b"my bytes");
+        // What is written after `MADV_FREE` stays.
+        calls.ask(advise, &[at(3), is(2 * PAGE), is(MADV_FREE)], 0);
+        calls.takes(at(3), mine);
+        calls.takes(at(4), head);
+        calls.shows(at(3), b"my bytes");
+        calls.shows(at(4), b"the head");
+        calls.ask(unmap, &[at(0), is(5 * PAGE)], 0);
+
+        // A private mapping of a file. What is past its end in its last page is
+        // zero, and no page after that can be used.
+        let of_file = |at: Arg, pages: u64, prot: u64, flags: u64, offset: u64| {
+            let length = is(pages * PAGE);
+            [at, length, is(prot), is(flags), is(READS), is(offset)]
+        };
+        let copy = calls.maps(of_file(NULL, 3, RW, COPY, 0));
+        let at = |more: i64| Arg::Got(copy, more);
+        calls.ask(advise, &[at(0), is(PAGE), is(MADV_WILLNEED)], 0);
+        calls.ask(advise, &[at(0), is(PAGE), is(MADV_FREE)], -EINVAL);
+        for (more, bytes) in [
+            (0, b"the head"),
+            (8, &NOTHING),
+            (P - 8, &NOTHING),
+            (P, b"the tail"),
+            (P + 8, &NOTHING),
+            (2 * P - 8, &NOTHING),
+        ] {
+            if more < P || long {
+                calls.shows(at(more), bytes);
+            } else {
+                calls.hides(at(more));
+            }
+        }
+        calls.hides(at(2 * P));
+        calls.writes(at(2 * P), false);
+        // Its own bytes do not reach the file, and it outlives the descriptor.
+        calls.takes(at(0), mine);
+        let room = calls.room(8, b"the head");
+        calls.ask(Syscall::Pread64, &[is(FILE), room, is(8), NULL], 8);
+        let later = calls.maps(of_file(NULL, 1, PROT_READ, COPY, PAGE));
+        let tail_shows = |calls: &mut Self| {
+            if long {
+                calls.shows(Arg::Got(later, 0), b"the tail");
+            } else {
+                calls.hides(Arg::Got(later, 0));
+            }
+        };
+        tail_shows(&mut calls);
+        calls.writes(Arg::Got(later, 0), false);
+        let past = calls.maps(of_file(NULL, 1, PROT_READ, COPY, 2 * PAGE));
+        calls.hides(Arg::Got(past, 0));
+        let far = calls.maps(of_file(NULL, 1, PROT_READ, COPY, FAR));
+        calls.hides(Arg::Got(far, 0));
+        // Over a page of another one.
+        let over = of_file(at(P), 1, PROT_READ, THERE, 0);
+        calls.ask_for(Syscall::Mmap, &over, Want::Got(copy, P));
+        for fd in FILE..=A_DIR {
+            calls.ask(Syscall::Close, &[is(fd)], 0);
+        }
+        calls.shows(at(0), b"my bytes");
+        calls.shows(at(P), b"the head");
+        calls.writes(at(P), false);
+        calls.ask(protect, &[at(P), is(PAGE), is(RW)], 0);
+        calls.takes(at(P), mine);
+        calls.shows(at(P), b"my bytes");
+        tail_shows(&mut calls);
+        for (map, pages) in [(copy, 3), (later, 1), (past, 1), (far, 1)] {
+            calls.ask(unmap, &[Arg::Got(map, 0), is(pages * PAGE)], 0);
+        }
+
+        // The heap, which may end within a page. Whatever is refused is told
+        // where it ends now.
+        let brk = Syscall::Brk;
+        calls.ask_for(brk, &[NULL], Want::Any);
+        let start = calls.rows.len() - 1;
+        let heap = |more: i64| Arg::Got(start, more);
+        let goes = |calls: &mut Self, to: Arg, end: i64| {
+            calls.ask_for(brk, &[to], Want::Got(start, end));
+        };
+        goes(&mut calls, heap(1), 1);
+        goes(&mut calls, heap(4 * P + 8), 4 * P + 8);
+        for more in [0, P, 4 * P] {
+            calls.shows(heap(more), &NOTHING);
+            calls.takes(heap(more), mine);
+        }
+        for to in [heap(-1), NULL, is(1), is(FAR), is(ALL), is(TOP)] {
+            goes(&mut calls, to, 4 * P + 8);
+        }
+        goes(&mut calls, heap(P + 8), P + 8);
+        calls.shows(heap(P), b"my bytes");
+        calls.hides(heap(4 * P));
+        goes(&mut calls, heap(4 * P + 8), 4 * P + 8);
+        calls.shows(heap(P), b"my bytes");
+        calls.shows(heap(4 * P), &NOTHING);
+        // It ends a page before the next mapping, and does not go around it.
+        let wall = calls.maps(anon(heap(12 * P), 1, ANON));
+        let near = |more: i64| Arg::Got(wall, more);
+        let near_it = |calls: &mut Self, to: i64, end: i64| {
+            calls.ask_for(brk, &[near(to)], Want::Got(wall, end));
+        };
+        near_it(&mut calls, -2 * P, -2 * P);
+        for to in [1 - P, 0, P, 3 * P] {
+            near_it(&mut calls, to, -2 * P);
+        }
+        near_it(&mut calls, -P, -P);
+        // A page of it that is gone stays so, wherever the heap ends.
+        calls.ask(unmap, &[near(-3 * P), is(PAGE)], 0);
+        calls.ask_for(brk, &[NULL], Want::Got(wall, -P));
+        calls.hides(near(-3 * P));
+        calls.shows(near(-2 * P), &NOTHING);
+        calls.takes(near(-2 * P), mine);
+        let gone = [near(-2 * P), is(PAGE), is(MADV_DONTNEED)];
+        calls.ask(advise, &gone, 0);
+        calls.shows(near(-2 * P), &NOTHING);
+        near_it(&mut calls, -4 * P, -4 * P);
+        calls.hides(near(-2 * P));
+        near_it(&mut calls, -P, -P);
+        calls.shows(near(-3 * P), &NOTHING);
+        calls.ask(protect, &[near(-2 * P), is(PAGE), is(PROT_READ)], 0);
+        calls.writes(near(-2 * P), false);
+        calls.ask(unmap, &[near(0), is(PAGE)], 0);
+        goes(&mut calls, heap(0), 0);
+        calls.hides(near(-2 * P));
+        for fd in [3, 4] {
+            calls.ask(Syscall::Close, &[is(fd)], 0);
+        }
+        calls
+    }
+
+    /// What Linux gives and nothing here does: memory that the program can
+    /// execute and that did not come with it (`FOS-INV-11`), 16 MiB at once, and
+    /// the bytes of a file back that a page had. It runs code of its own in the
+    /// page at `code_va`. The file `file` is made new and stays.
+    pub fn refused_here(code_va: u64, file: &str) -> Self {
+        const FILE: u64 = 5;
+        const RW: u64 = PROT_READ | PROT_WRITE;
+        const ANON: u64 = MAP_PRIVATE | MAP_ANONYMOUS;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let path = calls.put(format!("{file}\0").as_bytes());
+        let head = calls.put(b"the head");
+        let data = calls.put(b"my bytes");
+        let ends = [3u32, 4].map(u32::to_le_bytes);
+        let pair = calls.room(8, ends.as_flattened());
+        calls.ask(Syscall::Pipe2, &[pair, NULL], 0);
+        let anon = |prot| [0, PAGE, prot, ANON, u64::MAX, 0].map(Arg::Is);
+        let page = Arg::Got(calls.maps(anon(RW)), 0);
+        calls.takes(page, data);
+        for more in [0, PROT_READ, PROT_WRITE, RW] {
+            let prot = PROT_EXEC | more;
+            calls.refuses(Syscall::Mmap, &anon(prot), -EACCES);
+            calls.refuses(Syscall::Mprotect, &[page, is(PAGE), is(prot)], -EACCES);
+            // Its own code stays as it is.
+            let own = [is(code_va), is(PAGE), is(prot)];
+            if more & PROT_WRITE == 0 {
+                calls.ask(Syscall::Mprotect, &own, 0);
+            } else {
+                calls.refuses(Syscall::Mprotect, &own, -EACCES);
+            }
+        }
+        let much = [0, 4096 * PAGE, RW, ANON, u64::MAX, 0].map(Arg::Is);
+        calls.ask(Syscall::Mmap, &much, -ENOMEM);
+        calls.shows(page, b"my bytes");
+        calls.takes(page, data);
+
+        // Three pages, of which the middle one is of a file.
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let make = [here, path, is(O_RDWR | O_CREAT | O_TRUNC), is(0o600)];
+        calls.ask(Syscall::Openat, &make, FILE as i64);
+        calls.ask(Syscall::Pwrite64, &[is(FILE), head, is(8), NULL], 8);
+        let three = calls.maps([0, 3 * PAGE, RW, ANON, u64::MAX, 0].map(Arg::Is));
+        let at = |page: i64| Arg::Got(three, page * PAGE as i64);
+        for page in [0, 2] {
+            calls.takes(at(page), data);
+        }
+        let flags = is(MAP_PRIVATE | MAP_FIXED);
+        let middle = [at(1), is(PAGE), is(RW), flags, is(FILE), NULL];
+        calls.ask_for(Syscall::Mmap, &middle, Want::Got(three, PAGE as i64));
+        for (from, pages) in [(at(1), 1), (at(0), 3), (is(code_va), 1)] {
+            let gives_up = [from, is(pages * PAGE), is(MADV_DONTNEED)];
+            calls.refuses(Syscall::Madvise, &gives_up, -EINVAL);
+        }
+        for (page, bytes) in [(0, b"my bytes"), (1, b"the head"), (2, b"my bytes")] {
+            calls.shows(at(page), bytes);
+        }
+        // Pages that came empty are so again where the file was.
+        let over = [at(1), is(PAGE), is(RW), is(ANON | MAP_FIXED), NULL, NULL];
+        calls.ask_for(Syscall::Mmap, &over, Want::Got(three, PAGE as i64));
+        calls.takes(at(1), data);
+        let gives_up = [at(0), is(3 * PAGE), is(MADV_DONTNEED)];
+        calls.ask(Syscall::Madvise, &gives_up, 0);
+        for page in 0..3 {
+            calls.shows(at(page), &[0; 8]);
+        }
+        calls
+    }
+
+    /// Locks on a file, by a program that has it open more than once. The calls
+    /// make the files `file` and `second` new and leave them closed, the first
+    /// with 10 bytes.
+    pub fn locks(file: &str, second: &str) -> Self {
+        const A: i64 = -EAGAIN;
+        const B: i64 = -EBADF;
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const O: i64 = -EOVERFLOW;
+        const ONE: u64 = READ_WRITE;
+        const OTHER: u64 = READ_ONLY;
+        const PATH: u64 = 6;
+        const FAR: i64 = i64::MAX;
+        const NO_KIND: u64 = 3;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let file = calls.put(format!("{file}\0").as_bytes());
+        let digits = calls.put(DIGITS);
+        // Whoever started the program may have left it some of these.
+        for fd in 3..=12 {
+            calls.ask_for(Syscall::Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        for (flags, fd) in [
+            (O_RDWR | O_CREAT | O_TRUNC, ONE),
+            (O_RDONLY, OTHER),
+            (O_WRONLY, WRITE_ONLY),
+            (O_PATH, PATH),
+        ] {
+            let args = [here, file, is(flags), is(0o600)];
+            calls.ask(Syscall::Openat, &args, fd as i64);
+        }
+        calls.ask(Syscall::Write, &[is(ONE), digits, is(10)], 10);
+        calls.ask(Syscall::Lseek, &[is(ONE), is(4), is(SEEK_SET)], 4);
+
+        // `flock`. An opening that asks for the other sort gives up its own first,
+        // even if it is then refused.
+        let whole = |calls: &mut Self, asked: &[(u64, u64, i64)]| {
+            for &(fd, operation, want) in asked {
+                calls.ask(Syscall::Flock, &[is(fd), is(operation)], want);
+            }
+        };
+        whole(
+            &mut calls,
+            &[
+                (CLOSED, LOCK_SH, B),
+                (PATH, LOCK_SH, B),
+                (CLOSED, 0, I),
+                (ONE, 0, I),
+                (ONE, LOCK_NB, I),
+                (ONE, LOCK_SH | LOCK_EX, I),
+                (ONE, LOCK_EX, 0),
+                (OTHER, LOCK_SH | LOCK_NB, A),
+                (OTHER, LOCK_UN, 0),
+                (OTHER, LOCK_EX | LOCK_NB, A),
+                (HIGH | ONE, HIGH | LOCK_SH, 0),
+                (OTHER, LOCK_SH | LOCK_NB, 0),
+                (ONE, LOCK_EX | LOCK_NB, A),
+                (OTHER, LOCK_EX | LOCK_NB, 0),
+                (ONE, LOCK_SH | LOCK_NB, A),
+                (OTHER, LOCK_UN | LOCK_NB, 0),
+            ],
+        );
+
+        // The bytes of a file. Which error is told first, of several.
+        let all = [F_GETLK, F_SETLK, F_SETLKW];
+        let all = all
+            .into_iter()
+            .chain([F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW]);
+        for command in all {
+            for (fd, want) in [(CLOSED, B), (PATH, B), (ONE, F)] {
+                calls.ask(Syscall::Fcntl, &[is(fd), is(command), NOWHERE], want);
+            }
+        }
+        let (read, write, none) = (F_RDLCK, F_WRLCK, F_UNLCK);
+        let (set, cur, end) = (SEEK_SET, SEEK_CUR, SEEK_END);
+        for (fd, command, lock, want) in [
+            (ONE, F_GETLK, (none, set, 0, 1, 0), I),
+            (ONE, F_GETLK, (NO_KIND, set, FAR, 2, 0), I),
+            (ONE, F_GETLK, (read, set, FAR, 2, 0), O),
+            (ONE, F_SETLK, (NO_KIND, set, FAR, 2, 0), O),
+            (ONE, F_SETLK, (NO_KIND, set, 0, 1, 0), I),
+            (ONE, F_SETLK, (read, 3, 0, 1, 0), I),
+            (ONE, F_SETLK, (read, set, -1, 1, 0), I),
+            (ONE, F_SETLK, (read, set, 0, -1, 0), I),
+            (ONE, F_SETLK, (read, cur, -5, 1, 0), I),
+            (ONE, F_SETLK, (read, end, -11, 1, 0), I),
+            (ONE, F_SETLK, (read, cur, FAR, 1, 0), O),
+            (WRITE_ONLY, F_SETLK, (read, set, 0, 1, 0), B),
+            (OTHER, F_SETLK, (write, set, 0, 1, 0), B),
+            (OTHER, F_SETLK, (write, set, -1, 1, 0), I),
+            (OTHER, F_OFD_SETLK, (write, set, 0, 1, 1), B),
+            (ONE, F_OFD_SETLK, (write, set, 0, 1, 1), I),
+            (ONE, F_OFD_GETLK, (write, set, 0, 1, 1), I),
+            // The opening holds bytes 2 to 4.
+            (ONE, F_OFD_SETLK, (write, set, 2, 3, 0), 0),
+            (OTHER, F_OFD_SETLK, (read, set, 4, 1, 0), A),
+            (OTHER, F_OFD_SETLK, (read, set, 5, 1, 0), 0),
+            (OTHER, F_OFD_SETLK, (none, set, 5, 1, 0), 0),
+            (OTHER, F_SETLK, (read, set, 0, 0, 0), A),
+        ] {
+            calls.locks_bytes(fd, command, lock, want);
+        }
+        // Who is in the way. No process holds what an opening does.
+        let nobody = Fill::These(vec![0xFF; 4]);
+        calls.tells_lock(OTHER, F_GETLK, (read, 0, 0), (write, 2, 3), &nobody);
+        calls.tells_lock(ONE, F_OFD_GETLK, (none, 0, 0), (write, 2, 3), &nobody);
+        for (fd, command, lock) in [
+            (ONE, F_OFD_GETLK, (read, 3, 1)),
+            (OTHER, F_OFD_GETLK, (none, 0, 0)),
+            (OTHER, F_GETLK, (write, 5, 0)),
+        ] {
+            calls.tells_free(fd, command, lock);
+        }
+        // The process holds 8, then 6 too, and then what lies between.
+        calls.locks_bytes(ONE, F_SETLK, (write, end, -2, 1, 1), 0);
+        calls.tells_free(OTHER, F_GETLK, (read, 8, 1));
+        calls.tells_lock(OTHER, F_OFD_GETLK, (read, 0, 0), (write, 2, 3), &nobody);
+        let asks = (read, 5, 0);
+        calls.tells_lock(OTHER, F_OFD_GETLK, asks, (write, 8, 1), &Fill::Pid);
+        calls.locks_bytes(ONE, F_SETLK, (write, cur, 3, -1, 0), 0);
+        calls.tells_lock(OTHER, F_OFD_GETLK, asks, (write, 6, 1), &Fill::Pid);
+        calls.locks_bytes(HIGH | ONE, HIGH | F_SETLK, (write, set, 7, 1, 0), 0);
+        calls.tells_lock(OTHER, F_OFD_GETLK, asks, (write, 6, 3), &Fill::Pid);
+        calls.locks_bytes(OTHER, F_SETLK, (none, set, 7, 1, 0), 0);
+        calls.tells_lock(OTHER, F_OFD_GETLK, asks, (write, 6, 1), &Fill::Pid);
+        calls.locks_bytes(ONE, F_SETLKW, (read, set, 100, 0, 0), 0);
+        let last = (read, 100, 0);
+        calls.tells_lock(OTHER, F_OFD_GETLK, (write, 99, 0), last, &Fill::Pid);
+        // The two sorts do not see each other.
+        whole(
+            &mut calls,
+            &[(OTHER, LOCK_EX | LOCK_NB, 0), (OTHER, LOCK_UN, 0)],
+        );
+
+        // Any other descriptor of the file ends what the process holds, unless it
+        // is for the path alone.
+        calls.ask(Syscall::Close, &[is(PATH)], 0);
+        calls.tells_lock(OTHER, F_OFD_GETLK, asks, (write, 6, 1), &Fill::Pid);
+        calls.ask(Syscall::Close, &[is(WRITE_ONLY)], 0);
+        calls.tells_free(OTHER, F_OFD_GETLK, (write, 5, 0));
+        calls.locks_bytes(OTHER, F_OFD_SETLK, (read, set, 2, 1, 0), A);
+        calls.locks_bytes(OTHER, F_OFD_SETLKW, (read, set, 60, 1, 0), 0);
+        calls.locks_bytes(ONE, F_OFD_SETLK, (write, set, 60, 1, 0), A);
+        // The last descriptor of an opening ends what it holds.
+        whole(
+            &mut calls,
+            &[(ONE, LOCK_EX, 0), (OTHER, LOCK_SH | LOCK_NB, A)],
+        );
+        calls.ask(Syscall::Close, &[is(ONE)], 0);
+        whole(&mut calls, &[(OTHER, LOCK_SH | LOCK_NB, 0)]);
+        calls.locks_bytes(OTHER, F_OFD_SETLK, (read, set, 2, 1, 0), 0);
+        calls.ask(Syscall::Close, &[is(OTHER)], 0);
+
+        // A lock on another file is in nobody's way, and closing that file ends
+        // no other lock.
+        const SECOND: u64 = 5;
+        let second = calls.put(format!("{second}\0").as_bytes());
+        for (path, flags, fd) in [
+            (file, O_RDWR, ONE),
+            (file, O_RDWR, OTHER),
+            (second, O_RDWR | O_CREAT | O_TRUNC, SECOND),
+        ] {
+            let args = [here, path, is(flags), is(0o600)];
+            calls.ask(Syscall::Openat, &args, fd as i64);
+        }
+        whole(
+            &mut calls,
+            &[
+                (ONE, LOCK_EX | LOCK_NB, 0),
+                (SECOND, LOCK_EX | LOCK_NB, 0),
+                (OTHER, LOCK_SH | LOCK_NB, A),
+            ],
+        );
+        calls.locks_bytes(ONE, F_SETLK, (write, set, 0, 0, 0), 0);
+        calls.locks_bytes(SECOND, F_OFD_SETLK, (write, set, 0, 0, 0), 0);
+        calls.ask(Syscall::Close, &[is(SECOND)], 0);
+        let held = (write, 0, 0);
+        calls.tells_lock(OTHER, F_OFD_GETLK, (read, 3, 1), held, &Fill::Pid);
+        for fd in [ONE, OTHER] {
+            calls.ask(Syscall::Close, &[is(fd)], 0);
+        }
+
+        // The two ends of a pipe are one file, and two pipes are two.
+        let mut pipe = |out: u32| {
+            let ends = [out, out + 1].map(u32::to_le_bytes);
+            let pair = calls.room(8, ends.as_flattened());
+            calls.ask(Syscall::Pipe2, &[pair, is(0)], 0);
+        };
+        pipe(3);
+        pipe(5);
+        whole(
+            &mut calls,
+            &[
+                (3, LOCK_EX, 0),
+                (4, LOCK_SH | LOCK_NB, A),
+                (5, LOCK_EX | LOCK_NB, 0),
+                (6, LOCK_EX | LOCK_NB, A),
+                (3, LOCK_UN, 0),
+                (4, LOCK_EX | LOCK_NB, 0),
+            ],
+        );
+        for fd in 3..=6 {
+            calls.ask(Syscall::Close, &[is(fd)], 0);
+        }
+        calls
+    }
+
+    /// A `struct flock` in the data, and what is in it after the call.
+    fn flock(&mut self, (kind, whence, start, len, pid): RawLock, left: Option<RawLock>) -> Arg {
+        let raw = |(kind, whence, start, len, pid): RawLock| {
+            let mut raw = [UNTOUCHED; FLOCK_BYTES];
+            raw[L_TYPE..][..2].copy_from_slice(&(kind as u16).to_le_bytes());
+            raw[L_WHENCE..][..2].copy_from_slice(&(whence as u16).to_le_bytes());
+            raw[L_START..][..8].copy_from_slice(&start.to_le_bytes());
+            raw[L_LEN..][..8].copy_from_slice(&len.to_le_bytes());
+            raw[L_PID..][..4].copy_from_slice(&pid.to_le_bytes());
+            raw
+        };
+        let at = self.put(&raw((kind, whence, start, len, pid)));
+        if let (Arg::At(place), Some(after), Left::Bytes(left)) = (at, left, &mut self.left) {
+            left.push((place, Fill::These(raw(after).to_vec())));
+        }
+        at
+    }
+
+    /// The call `command` with this lock, which it leaves as it is.
+    fn locks_bytes(&mut self, fd: u64, command: u64, lock: RawLock, want: i64) {
+        let at = self.flock(lock, None);
+        self.ask(Syscall::Fcntl, &[Arg::Is(fd), Arg::Is(command), at], want);
+    }
+
+    /// `command` asks what is in the way of a lock of this kind, start and length,
+    /// and is told of `found`, which `holder` holds.
+    fn tells_lock(
+        &mut self,
+        fd: u64,
+        command: u64,
+        (kind, start, len): (u64, i64, i64),
+        found: (u64, i64, i64),
+        holder: &Fill,
+    ) {
+        let after = (found.0, SEEK_SET, found.1, found.2, 0);
+        let at = self.flock((kind, SEEK_SET, start, len, 0), Some(after));
+        if let (Arg::At(place), Left::Bytes(left)) = (at, &mut self.left) {
+            left.push((place + L_PID as u64, holder.clone()));
+        }
+        self.ask(Syscall::Fcntl, &[Arg::Is(fd), Arg::Is(command), at], 0);
+    }
+
+    /// The same, and nothing is in the way. Only the kind says so.
+    fn tells_free(&mut self, fd: u64, command: u64, (kind, start, len): (u64, i64, i64)) {
+        let after = (F_UNLCK, SEEK_SET, start, len, 0);
+        let at = self.flock((kind, SEEK_SET, start, len, 0), Some(after));
+        self.ask(Syscall::Fcntl, &[Arg::Is(fd), Arg::Is(command), at], 0);
+    }
+
     /// `wait4` without a child, and with several of which some have ended.
     pub fn families() -> [Self; 7] {
         let any = Arg::Is(u64::MAX);
@@ -1124,7 +4499,15 @@ impl Calls {
         // Nobody, so nothing is waited for, and no address is looked at.
         let mut nobody = family(&[]);
         let untouched = nobody.room(8, &[]);
-        for options in [NULL, now, Arg::Is(HIGH), Arg::Is(WUNTRACED | WCONTINUED)] {
+        for options in [
+            NULL,
+            now,
+            Arg::Is(HIGH),
+            Arg::Is(WUNTRACED | WCONTINUED),
+            Arg::Is(__WNOTHREAD),
+            Arg::Is(__WALL),
+            Arg::Is(__WCLONE),
+        ] {
             for want in [any, NULL, Arg::Group, Arg::Is(999_999_999), Arg::Is(HIGH)] {
                 wait(&mut nobody, &[want, untouched, options, NULL], -ECHILD);
             }
@@ -1135,8 +4518,8 @@ impl Calls {
         }
         for bit in 0..32 {
             let option = 1 << bit;
-            // Linux also takes the three highest (`fos-v32sw`).
-            if option & (WNOHANG | WUNTRACED | WCONTINUED) == 0 && bit < 29 {
+            let known = WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE;
+            if option & known == 0 {
                 let option = Arg::Is(option | WNOHANG);
                 wait(&mut nobody, &[any, NOWHERE, option, NOWHERE], -EINVAL);
                 let none = Arg::Is(1 << 31);
@@ -1147,8 +4530,14 @@ impl Calls {
         // One that has not ended.
         let mut running = family(&[Kid::Stays]);
         let untouched = running.room(8, &[]);
-        let same_options = Arg::Is(HIGH | WNOHANG | WUNTRACED | WCONTINUED);
-        for options in [now, same_options] {
+        for more in [
+            0,
+            HIGH | WUNTRACED | WCONTINUED,
+            __WNOTHREAD,
+            __WALL,
+            __WALL | __WCLONE,
+        ] {
+            let options = Arg::Is(WNOHANG | more);
             for (want, answer) in [
                 (any, 0),
                 (Arg::Is(0xFFFF_FFFF), 0),
@@ -1165,6 +4554,19 @@ impl Calls {
             }
         }
 
+        // No child is of the kind that `__WCLONE` alone asks for, so nothing is
+        // waited for.
+        for options in [__WCLONE, WNOHANG | __WCLONE | __WNOTHREAD] {
+            for (want, answer) in [
+                (any, -ECHILD),
+                (Arg::Child(0), -ECHILD),
+                (Arg::Is(1 << 31), -ESRCH),
+            ] {
+                let args = [want, NOWHERE, Arg::Is(options), NOWHERE];
+                wait(&mut running, &args, answer);
+            }
+        }
+
         // Each is waited for once, and tells its own code in four bytes. One that
         // still runs does not hide those that were made after it.
         let mut mixed = family(&[Kid::Stays, Kid::Ends(7), Kid::Ends(255)]);
@@ -1172,9 +4574,14 @@ impl Calls {
         let first = mixed.room(8, &[0, 7, 0, 0]);
         let untouched = mixed.room(8, &[]);
         wait(&mut mixed, &[Arg::Child(0), untouched, now, NULL], 0);
-        gets(&mut mixed, &[Arg::Child(2), second, NULL, NULL], 2);
+        let clones = Arg::Is(__WCLONE);
+        for want in [any, Arg::Child(2)] {
+            wait(&mut mixed, &[want, untouched, clones, NULL], -ECHILD);
+        }
+        let all = Arg::Is(__WALL | __WCLONE);
+        gets(&mut mixed, &[Arg::Child(2), second, all, NULL], 2);
         wait(&mut mixed, &[Arg::Child(2), untouched, NULL, NULL], -ECHILD);
-        gets(&mut mixed, &[any, first, NULL, NULL], 1);
+        gets(&mut mixed, &[any, first, Arg::Is(__WNOTHREAD), NULL], 1);
         wait(&mut mixed, &[any, untouched, now, NULL], 0);
         wait(&mut mixed, &[Arg::Child(1), untouched, now, NULL], -ECHILD);
 
@@ -1244,12 +4651,14 @@ impl Calls {
         data
     }
 
-    /// The same data after the last call, but for a name and the times.
-    fn data_after(&self, data_va: u64) -> Vec<u8> {
+    /// The same data after the last call, but for a name and the times in it. It is `got`
+    /// that is there now, and what that has may decide what else is right.
+    fn data_after(&self, data_va: u64, who: Who, got: &[u8]) -> Vec<u8> {
         let mut data = self.data(data_va);
         if let Left::Bytes(left) = &self.left {
-            for (place, bytes) in left {
-                data[*place as usize..][..bytes.len()].copy_from_slice(bytes);
+            for (place, fill) in left {
+                let bytes = fill.bytes(who, got, *place);
+                data[*place as usize..][..bytes.len()].copy_from_slice(&bytes);
             }
         }
         data
@@ -1272,7 +4681,12 @@ impl Calls {
             wrong.push(format!("{} answers to {asked} calls", answers.len()));
         }
         for (i, (row, &got)) in self.rows.iter().zip(answers).enumerate() {
-            if let Some(want) = row.want(who).filter(|&want| want != got) {
+            let is_page = got > 0 && (got as u64).is_multiple_of(PAGE);
+            if matches!(row.want, Want::Page) && !is_page {
+                wrong.push(format!("call {i}: {:?} answers {got}, no page", row.call));
+            }
+            let want = row.want(who, answers);
+            if let Some(want) = want.filter(|&want| want != got) {
                 wrong.push(format!(
                     "call {i}: {:?}{:?} answers {got}, not {want}",
                     row.call, row.args
@@ -1281,11 +4695,12 @@ impl Calls {
         }
         match &self.left {
             Left::NameAndTimes => wrong_name_and_times(data, isa, release, &mut wrong),
+            Left::Bytes(_) if data.len() != self.data.len() => {
+                let want = self.data.len();
+                wrong.push(format!("{} bytes of data, not {want}", data.len()));
+            }
             Left::Bytes(_) => {
-                let want = self.data_after(data_va);
-                if want.len() != data.len() {
-                    wrong.push(format!("{} bytes of data, not {}", data.len(), want.len()));
-                }
+                let want = self.data_after(data_va, who, data);
                 for (at, (want, got)) in want.chunks(8).zip(data.chunks(8)).enumerate() {
                     if want != got {
                         wrong.push(format!("data at {}: {got:x?}, not {want:x?}", 8 * at));
@@ -1326,17 +4741,20 @@ impl Calls {
             self.make_children(&mut code, DATA_VA + answers, room);
         }
         for (i, row) in self.rows.iter().enumerate() {
-            let values = row.args(DATA_VA, who);
-            let mut args = [0, 1, 2, 3].map(|i: usize| Value::Is(values[i]));
+            let mut args = row.args(DATA_VA, who, &[]).map(Value::Is);
             for (to, arg) in args.iter_mut().zip(row.args) {
                 let place = match arg {
                     Arg::Group => 0,
                     Arg::ChildGroup(child) => 16 * (1 + child),
                     Arg::Child(child) => 16 * (1 + child) + 8,
+                    Arg::Got(row, more) => {
+                        *to = Value::Kept(8 * row, more);
+                        continue;
+                    }
                     Arg::Is(_) | Arg::At(_) | Arg::Own(_) => continue,
                 };
                 if forks {
-                    *to = Value::Kept(self.learned() + place);
+                    *to = Value::Kept(self.learned() + place, 0);
                 }
             }
             code.call(row.call, args);
@@ -1414,8 +4832,8 @@ impl Calls {
 #[derive(Clone, Copy)]
 enum Value {
     Is(u64),
-    /// What the program kept at this place.
-    Kept(usize),
+    /// What the program kept at this place, and this more, which must fit 32 bits.
+    Kept(usize, i64),
 }
 
 /// Machine code. What a call returns stays at hand until the next one.
@@ -1465,40 +4883,53 @@ impl Code {
                     self.put(base | part << 21 | bits << 5 | register);
                 }
             }
-            // ldr register, [x19, place]
-            Value::Kept(place) => {
+            // ldr register, [x19, place], then add register, register, x9
+            Value::Kept(place, more) => {
                 self.put(0xF940_0000 | (place as u32 / 8) << 10 | 19 << 5 | register);
+                if more != 0 {
+                    self.load(9, Value::Is(more as u64));
+                    self.put(0x8B09_0000 | register << 5 | register);
+                }
             }
         }
     }
 
     fn ask(&mut self, call: Syscall, args: [u64; 4]) {
-        self.call(call, args.map(Value::Is));
+        let [a, b, c, d] = args;
+        self.call(call, [a, b, c, d, 0, 0].map(Value::Is));
     }
 
-    fn call(&mut self, call: Syscall, args: [Value; 4]) {
+    fn call(&mut self, call: Syscall, args: [Value; 6]) {
         let number = number(self.isa, call);
         match self.isa {
-            // rdi, rsi, rdx, r10 and rax, syscall
+            // rdi, rsi, rdx, r10, r8, r9 and rax, syscall. Each is given a value, or
+            // what is kept at a place, and then more.
             TargetIsa::X86_64 => {
-                for ((set, get), value) in [
-                    ([0x48, 0xBF], [0x48, 0x8B, 0xBB]),
-                    ([0x48, 0xBE], [0x48, 0x8B, 0xB3]),
-                    ([0x48, 0xBA], [0x48, 0x8B, 0x93]),
-                    ([0x49, 0xBA], [0x4C, 0x8B, 0x93]),
+                for ((set, get, add), value) in [
+                    ([0x48, 0xBF], [0x48, 0x8B, 0xBB], [0x48, 0x81, 0xC7]),
+                    ([0x48, 0xBE], [0x48, 0x8B, 0xB3], [0x48, 0x81, 0xC6]),
+                    ([0x48, 0xBA], [0x48, 0x8B, 0x93], [0x48, 0x81, 0xC2]),
+                    ([0x49, 0xBA], [0x4C, 0x8B, 0x93], [0x49, 0x81, 0xC2]),
+                    ([0x49, 0xB8], [0x4C, 0x8B, 0x83], [0x49, 0x81, 0xC0]),
+                    ([0x49, 0xB9], [0x4C, 0x8B, 0x8B], [0x49, 0x81, 0xC1]),
                 ]
                 .into_iter()
                 .zip(args)
                 {
                     match value {
                         Value::Is(value) => self.wide(set, value),
-                        Value::Kept(place) => self.at(get, place),
+                        Value::Kept(place, more) => {
+                            self.at(get, place);
+                            if more != 0 {
+                                self.at(add, more as usize);
+                            }
+                        }
                     }
                 }
                 self.set(number);
                 self.bytes.extend_from_slice(&[0x0F, 0x05]);
             }
-            // x0 to x3 and x8, svc 0
+            // x0 to x5 and x8, svc 0
             TargetIsa::Aarch64 => {
                 for (register, value) in (0..).zip(args) {
                     self.load(register, value);
@@ -1629,8 +5060,7 @@ fn wrong_name_and_times(
     {
         wrong.push(format!("a nap of {NAP_NS} ns from {before:?} to {after:?}"));
     }
-    // This file is younger than that date.
-    if date.is_none_or(|date| date < 1_766_000_000 * 1_000_000_000) {
+    if date.is_none_or(|date| date < i128::from(YOUNGER_THAN) * 1_000_000_000) {
         wrong.push(format!("the date is {date:?}"));
     }
 }
@@ -1646,7 +5076,7 @@ pub fn number(isa: TargetIsa, call: Syscall) -> u64 {
         .unwrap_or_else(|| panic!("no number for {call:?} on {isa:?}"))
 }
 
-const CODE_VA: u64 = 0x40_0000;
+pub(super) const CODE_VA: u64 = 0x40_0000;
 /// Where the code is in the file. The headers come before it.
 const CODE_AT: u64 = 0x1000;
 /// Where the program's data is once it runs. Its answers come after it.
@@ -1715,12 +5145,30 @@ impl Calls {
             self.wrong(answers, (DATA_VA, data), who, TargetIsa::Aarch64, release)
                 .len()
         };
-        let wants = self.rows.iter().map(|row| row.want(who).unwrap_or(0));
-        let right: Vec<i64> = wants.collect();
-        let left = self.data_after(DATA_VA);
+        let mut right: Vec<i64> = Vec::new();
+        for (i, row) in (1..).zip(&self.rows) {
+            let any = if matches!(row.want, Want::Page) {
+                i * PAGE as i64
+            } else {
+                0
+            };
+            right.push(row.want(who, &right).unwrap_or(any));
+        }
+        // Bytes that are to be like others are right once those are.
+        let mut left = self.data(DATA_VA);
+        loop {
+            let next = self.data_after(DATA_VA, who, &left);
+            if next == left {
+                break;
+            }
+            left = next;
+        }
         assert_eq!(count(&right, &left), base);
         for (i, row) in self.rows.iter().enumerate() {
-            let more = usize::from(row.want(who).is_some());
+            // An answer that others are measured by puts those in the wrong too.
+            let mut more = usize::from(!matches!(row.want, Want::Any));
+            let by = |other: &&Row| matches!(other.want, Want::Got(of, _) if of == i);
+            more += self.rows.iter().filter(by).count();
             for other in [right[i] + 1, right[i] - 1] {
                 let mut answers = right.clone();
                 answers[i] = other;
@@ -1730,11 +5178,19 @@ impl Calls {
         }
         assert!(count(&right[1..], &left) > base);
         let mut other = left.clone();
-        match self.left {
-            Left::Bytes(_) => {
-                for at in 0..left.len() {
+        match &self.left {
+            Left::Bytes(fills) => {
+                let mut is_sure = vec![true; left.len()];
+                for (place, fill) in fills {
+                    let len = fill.bytes(who, &left, *place).len();
+                    for at in 0..len {
+                        is_sure[*place as usize + at] = fill.is_sure(at);
+                    }
+                }
+                for at in (0..left.len()).filter(|&at| is_sure[at]) {
                     other[at] ^= 1;
-                    assert_eq!(count(&right, &other), base + 1, "byte {at} is another");
+                    // It may put others in the wrong that are to be like it.
+                    assert!(count(&right, &other) > base, "byte {at} is another");
                     other[at] = left[at];
                 }
             }
@@ -1747,6 +5203,47 @@ impl Calls {
                 assert_eq!(count(&right, &other), base);
             }
         }
+    }
+
+    /// Why the lab stops a program that waits for a lock (`flock` if `whole`)
+    /// which it holds itself through another opening. Linux lets it wait for ever.
+    pub(super) fn stopped_by_its_own_lock(
+        isa: TargetIsa,
+        whole: bool,
+    ) -> Option<super::GraftExecFault> {
+        use fos_frame_sync::AllocBudget;
+        use fos_nucleus_object::Rights;
+
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let file = calls.put(b"/calls\0");
+        let here = is(i64::from(AT_FDCWD) as u64);
+        for fd in [3, 4] {
+            let args = [here, file, is(O_RDWR | O_CREAT), is(0o600)];
+            calls.ask(Syscall::Openat, &args, fd);
+        }
+        if whole {
+            calls.ask(Syscall::Flock, &[is(3), is(LOCK_EX)], 0);
+            calls.ask(Syscall::Flock, &[is(4), is(LOCK_SH)], 0);
+        } else {
+            let all = (F_WRLCK, SEEK_SET, 0, 0, 0);
+            calls.locks_bytes(3, F_OFD_SETLK, all, 0);
+            calls.locks_bytes(4, F_OFD_SETLKW, all, 0);
+        }
+        let who = Who {
+            pid: 1,
+            ppid: 0,
+            uid: 1000,
+            gid: 1000,
+            children: [0; MOST_CHILDREN],
+        };
+        let program = calls.program(isa, who, false);
+        let (rights, mut budget) = (Rights::READ.union(Rights::WRITE), AllocBudget::unlimited());
+        super::GraftZoneExec::try_new_confined_zone(rights, 100, 1_000_000, &mut budget)
+            .expect("a zone")
+            .exec_static_elf64(&program, isa, &["calls"], &[], b"", 100_000, &mut budget)
+            .expect("the program starts")
+            .fault
     }
 
     /// What the lab answers that Linux does not. The program is the first
@@ -1804,15 +5301,16 @@ impl Calls {
         let mut wrong = self.wrong(&answers, (DATA_VA, data), who, isa, Some(RELEASE));
         wrong.extend(self.wrong_code(report.exit_code));
         // The lab's clock moves only while a call waits, by whole milliseconds: 20 for the nap and
-        // one for each of six waits for a nanosecond. A wait until a time long past takes none.
+        // one for each of eight waits for a nanosecond, six naps and two on a futex. A wait until a
+        // time long past takes none, nor does a wait of no time.
         let waited = zone.graft.now_ms() - started;
-        if matches!(self.left, Left::NameAndTimes) && waited != 26 {
-            wrong.push(format!("the calls waited {waited} ms, not 26"));
+        if matches!(self.left, Left::NameAndTimes) && waited != 28 {
+            wrong.push(format!("the calls waited {waited} ms, not 28"));
         }
         // What nothing here can do is written down, with what the program was told (plan §14.12).
         let gaps = self.gaps.iter().map(|&row| &self.rows[row]);
         let gaps: Vec<_> = gaps
-            .map(|row| (number(isa, row.call), row.want(who)))
+            .map(|row| (number(isa, row.call), row.want(who, &answers)))
             .collect();
         let left = zone.graft.gap_records().iter();
         let left: Vec<_> = left

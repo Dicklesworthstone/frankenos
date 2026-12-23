@@ -214,9 +214,9 @@ fn fos_3w5y_fos_u9oa_cross_zone_isolation_and_object_identity_magic_links() {
     {
         use fos_frame_sync::AllocBudget;
         use fos_nucleus_region::elf_loader::{
-            DEFAULT_PIE_LOAD_BIAS, ET_EXEC, ElfError, LoaderResourceLedger, PF_R, PF_X, TargetIsa,
-            TlsTemplate, TlsThreadRuntime, build_initial_stack, build_minimal_elf64_image,
-            load_static_elf64, release_staged_elf,
+            DEFAULT_PIE_LOAD_BIAS, ET_EXEC, ElfError, LoaderResourceLedger, PF_R, PF_X,
+            ProgramStart, TargetIsa, TlsTemplate, TlsThreadRuntime, build_initial_stack,
+            build_minimal_elf64_image, load_static_elf64, release_staged_elf,
         };
 
         let mut alloc = AllocBudget::unlimited();
@@ -244,13 +244,19 @@ fn fos_3w5y_fos_u9oa_cross_zone_isolation_and_object_identity_magic_links() {
             &mut alloc,
         )
         .unwrap();
+        let start = ProgramStart {
+            argv: &["/bin/sh"],
+            envp: &[],
+            name: b"/bin/sh",
+            uid: 1000,
+            gid: 1000,
+        };
         // Kernel-half stack_top must be refused.
         assert_eq!(
             build_initial_stack(
                 &staged,
                 0xFFFF_8000_0000_0000,
-                &["/bin/sh"],
-                &[],
+                start,
                 0x0000_7FFF_E000_0000,
                 [0xAA; 16],
                 &mut alloc,
@@ -263,8 +269,7 @@ fn fos_3w5y_fos_u9oa_cross_zone_isolation_and_object_identity_magic_links() {
             build_initial_stack(
                 &staged,
                 4096,
-                &["/bin/sh"],
-                &[],
+                start,
                 0x0000_7FFF_E000_0000,
                 [0xAA; 16],
                 &mut alloc,

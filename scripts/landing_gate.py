@@ -40,6 +40,7 @@ import test_gov09_g2_e2e as mir_g2_fixtures
 import test_lab02_e2e as lab02
 import check_lab10 as models
 import test_lab10_e2e as lab10
+import test_tier0_e2e as tier0
 
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # rch keeps a job it lost contact with for recovery and exits 1 (fos-xstdl). Such a
@@ -436,6 +437,31 @@ ISOLATED = {
                 "graft_tier0::calls::tests::fos_gmu0o_3_7_the_lab_ends_a_program_as_linux_does",
                 "graft_tier0::calls::tests::fos_gmu0o_3_7_this_linux_answers_as_recorded",
                 "graft_tier0::calls::tests::fos_gmu0o_3_7_this_linux_ends_a_program_as_recorded",
+                "graft_tier0::calls::tests::fos_pi7oj_futex_answers_as_linux_does",
+                "graft_tier0::calls::tests::fos_pi7oj_the_date_the_coarse_clocks_and_no_groups",
+                "graft_tier0::calls::tests::fos_pi7oj_the_limits_of_the_machine_and_of_a_child",
+                "graft_tier0::memory_calls::tests::fos_gmu0o_3_7_the_check_notices_each_wrong_answer_on_memory",
+                "graft_tier0::memory_calls::tests::fos_gmu0o_3_7_the_lab_answers_on_memory_as_linux_does",
+                "graft_tier0::memory_calls::tests::fos_gmu0o_3_7_the_lab_refuses_new_code_and_too_much_memory",
+                "graft_tier0::memory_calls::tests::fos_gmu0o_3_7_this_linux_answers_on_memory_as_recorded",
+                "graft_tier0::lock_calls::tests::fos_gmu0o_3_10_a_lock_that_finds_no_room_changes_nothing",
+                "graft_tier0::lock_calls::tests::fos_gmu0o_3_10_a_lock_that_gets_no_memory_changes_nothing",
+                "graft_tier0::lock_calls::tests::fos_gmu0o_3_10_each_recorded_answer_can_fail",
+                "graft_tier0::lock_calls::tests::fos_gmu0o_3_10_locks_are_as_linux_recorded_them",
+                "graft_tier0::lock_calls::tests::fos_gmu0o_3_10_the_check_notices_each_wrong_answer_on_locks",
+                "graft_tier0::lock_calls::tests::fos_gmu0o_3_10_the_lab_answers_on_locks_as_linux_does",
+                "graft_tier0::lock_calls::tests::fos_gmu0o_3_10_the_lab_stops_a_program_that_waits_for_a_lock",
+                "graft_tier0::lock_calls::tests::fos_gmu0o_3_10_the_other_arguments",
+                "graft_tier0::lock_calls::tests::fos_gmu0o_3_10_this_linux_answers_on_locks_as_recorded",
+                "graft_tier0::name_calls::tests::a_path_is_a_way_and_a_last_name",
+                "graft_tier0::name_calls::tests::fos_gmu0o_3_7_the_check_notices_each_wrong_answer_on_names",
+                "graft_tier0::name_calls::tests::fos_gmu0o_3_7_the_lab_changes_names_as_linux_does",
+                "graft_tier0::name_calls::tests::fos_gmu0o_3_7_this_linux_changes_names_as_recorded",
+                "graft_tier0::stat_calls::tests::fos_k2d41_both_structures_say_the_same_of_a_device",
+                "graft_tier0::stat_calls::tests::fos_k2d41_the_check_notices_each_wrong_answer_on_files",
+                "graft_tier0::stat_calls::tests::fos_k2d41_the_lab_tells_what_a_file_is_as_linux_does",
+                "graft_tier0::stat_calls::tests::fos_k2d41_this_linux_tells_what_a_file_is_as_recorded",
+                "graft_tier0::stat_calls::tests::fos_k2d41_who_may_set_the_times_of_a_file",
                 "graft_tier0::process_calls::tests::fos_v32sw_a_caller_waits_until_the_child_it_asked_for_ends",
                 "graft_tier0::process_calls::tests::fos_v32sw_a_child_whose_use_is_asked_for_is_not_lost",
                 "graft_tier0::process_calls::tests::fos_v32sw_a_group_is_waited_for_by_its_number",
@@ -450,6 +476,7 @@ ISOLATED = {
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_answers_on_other_files_as_recorded",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_decides_each_open_the_same",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_opens_paths_as_recorded",
+                "graft_tier0::file_calls::tests::fos_pi7oj_openat2_refuses_what_it_does_not_know",
             ],
             "rtm07_route": [
                 "a_request_reaches_only_the_instance_that_is_ready",
@@ -505,6 +532,8 @@ ISOLATED = {
                 "nuc08_fos_9qmnm_1_ten_million_ops_constant_memory_and_oom_completion",
                 "an_allowed_sink_leaves_an_audit_record",
                 "a_path_follows_the_allowed_number_of_links_and_no_more",
+                "a_path_goes_up_from_where_it_starts_and_never_out_of_its_root",
+                "fos_k2d41_each_change_moves_the_times_it_should",
                 "a_pinned_page_is_fenced_when_its_file_is_truncated",
                 "two_leases_never_share_a_number",
                 "a_finished_transfer_releases_its_own_bytes",
@@ -835,6 +864,7 @@ ISOLATED = {
                 "fos_1njuo_x86_fixed_program_takes_the_hole_on_any_run",
                 "fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact",
                 "fos_lsuqz_x86_thread_state_starts_clear_and_takes_only_user_fs_bases",
+                "fos_9xdjs_2_x86_thread_state_takes_only_user_gs_bases",
                 "fos_3k4gv_x86_tick_goes_on_where_it_was",
                 "fos_rl8q_msi_and_msix_vectors_allocate_through_irq_line_and_deliver",
                 "fos_bezq_x86_seam_vectors_and_unsupported_classification",
@@ -939,9 +969,24 @@ ISOLATED = {
                 "nucleus::tests::fos_gmu0o_17_a_cut_while_a_directory_is_renamed_leaves_it_a_name",
                 "nucleus::tests::fos_gmu0o_17_a_name_without_room_changes_nothing",
                 "nucleus::tests::fos_gmu0o_17_what_a_name_costs",
+                "nucleus::tests::fos_k2d41_an_inode_has_the_times_where_linux_puts_them",
                 "nucleus::tests::fos_sqciw_leave_is_for_one_change_only",
                 "nucleus::tests::fos_sqciw_native_programs_ask_the_policy_for_the_disk",
                 "nucleus::tests::fos_sqciw_a_signed_policy_counts_whole_or_not_at_all",
+                "nucleus::tests::fos_pi7oj_statfs_counts_the_data_blocks_of_the_volume",
+                "nucleus::tests::fos_pi7oj_an_empty_file_has_no_block",
+                "nucleus::zone_files::tests::fos_9xdjs_2_stat_line_is_the_recorded_one",
+                "nucleus::zone_files::tests::fos_9xdjs_2_status_has_the_recorded_lines",
+                "nucleus::zone_files::tests::fos_9xdjs_2_maps_follow_the_memory_of_the_process",
+                "nucleus::zone_files::tests::fos_9xdjs_2_cpuinfo_is_that_of_the_machine",
+                "nucleus::zone_files::tests::fos_9xdjs_2_meminfo_adds_up",
+                "nucleus::zone_files::tests::fos_9xdjs_2_processor_sets_and_lists",
+                "nucleus::zone_files::tests::fos_9xdjs_2_every_tier_0_path_is_there",
+                "nucleus::zone_files::tests::fos_9xdjs_2_what_is_not_the_zones_is_not_there",
+                "nucleus::zone_files::tests::fos_9xdjs_2_a_program_has_its_strings_in_one_piece",
+                "nucleus::zone_files::tests::fos_6e1q9_a_pinned_program_learns_where_it_finds_itself",
+                "nucleus::zone_files::tests::fos_9xdjs_2_affinity_is_the_grant",
+                "nucleus::zone_files::tests::fos_kz7jx_sysinfo_says_what_proc_says",
                 "nucleus::tests::fos_axctx_boot_cfg_probe_overrides_refused_for_granted_executables",
                 "nucleus::pair::tests::a_client_is_served_through_the_route_by_the_ready_run",
                 "nucleus::pair::tests::a_run_stopped_before_the_console_is_told_as_not_performed_and_the_next_serves",
@@ -4207,25 +4252,56 @@ def nic_row(line, manifest, arch):
     return row
 
 
-def nic_verdict(log, rc, manifest, arch, efi):
-    """One closing row from the verified EFI. Without that EFI or the row, the lane did not run."""
+def closing_verdict(log, rc, prefix, parse, inputs):
+    """One closing row from this run's verified `inputs`. Without each of them or the row, the lane did not run."""
     interrupted = rc is None or rc in (2, 102, 103, 120, 124) or rc < 0
     if not interrupted and rc != 0:
         return FAIL
     rows = []
     lines = log.splitlines()
     if interrupted:
-        lines = [line for line in lines if line.startswith("row=nic ")]
+        lines = [line for line in lines if line.startswith(prefix)]
     for line in lines:
         try:
-            rows.append(nic_row(line, manifest, arch))
+            rows.append(parse(line))
         except ValueError:
             return FAIL
-    if len(rows) > 1 or (efi and rows and rows[0]["efi_sha256"] != efi):
+    if len(rows) > 1 or (rows and any(digest and rows[0][key] != digest for key, digest in inputs.items())):
         return FAIL
     if interrupted:
         return MISSING
-    return PASS if efi and rows else MISSING
+    return PASS if rows and all(inputs.values()) else MISSING
+
+
+def nic_verdict(log, rc, manifest, arch, efi):
+    return closing_verdict(log, rc, "row=nic ", lambda line: nic_row(line, manifest, arch), {"efi_sha256": efi})
+
+
+def tier0_row(line, manifest, arch):
+    if not line.startswith("row=tier0 "):
+        raise ValueError("row prefix")
+    try:
+        row = decode(line.removeprefix("row=tier0 "))
+    except (ValueError, RecursionError):
+        raise ValueError("row encoding") from None
+    frame.tier0_observation(row, manifest, arch, tier0.planned(arch, ROOT))
+    return row
+
+
+def tier0_changed(line, arch):
+    """The rows of a refused run that no longer fit the list, by their committed names only."""
+    try:
+        row = decode(line.removeprefix("row=tier0 "))
+    except (ValueError, RecursionError):
+        return ""
+    changed = row.get("changed") if isinstance(row, dict) else None
+    known = [name for name in tier0.reference(ROOT)[arch]["rows"] if isinstance(changed, list) and name in changed]
+    return " changed=" + ",".join(known) if known else ""
+
+
+def tier0_verdict(log, rc, manifest, arch, efi, builder):
+    return closing_verdict(log, rc, "row=tier0 ", lambda line: tier0_row(line, manifest, arch),
+                           {"efi_sha256": efi, "builder_sha256": builder})
 
 
 def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
@@ -4272,7 +4348,7 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         for name, v in active_verifiers.items()
     }
     lab02_result, lab02_binaries = ("", None), None
-    frame_logs, nic_logs, rel_logs, efi = {}, {}, {}, {}
+    frame_logs, nic_logs, rel_logs, tier0_logs, efi = {}, {}, {}, {}, {}
     rel01_builder = None
     programs = {}
     seen = set()
@@ -4294,7 +4370,7 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
             # A local QEMU lane runs exported files and is bound to the verified EFI instead.
             needs_source = (
                 target not in ("fmt", mir.G2_LANE) and target not in frame.NIC_LANES
-                and target not in frame.REL_LANES
+                and target not in frame.REL_LANES and target not in frame.TIER0_LANES
                 and (target not in lanes or target in (mir.LANE, gov02.LANE, agt01.LANE))
             )
         if (needs_source
@@ -4307,6 +4383,8 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
             nic_logs[target] = (log, rc)
         elif target in frame.REL_LANES:
             rel_logs[target] = (log, rc)
+        elif target in frame.TIER0_LANES:
+            tier0_logs[target] = (log, rc)
         elif target in frame.BUILDS:
             hashes = [line for line in log.splitlines() if line.startswith("row=")]
             if rc is None or rc in (102, 103, 120, 124) or rc < 0:
@@ -4413,6 +4491,9 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         suite = {isa: lane for lane, isa in frame.LANES.items()}[arch]
         results[name] = rel_verdict(log, rc, expected, arch, efi.get(arch), rel01_builder,
                                     results.get(suite, MISSING), programs.get(arch))
+    for name, (log, rc) in tier0_logs.items():
+        arch = frame.TIER0_LANES[name]
+        results[name] = tier0_verdict(log, rc, expected, arch, efi.get(arch), rel01_builder)
     if (results.get(nuc_diff.OBLIGATION) == PASS
             and lanes.get(nuc_diff.OBLIGATION, {}).get("checker") == nuc_diff.CHECKER):
         results[nuc_diff.OBLIGATION] = lab11_executions(expected, results)
@@ -4475,6 +4556,14 @@ def record(manifest, target, rc, log):
                 lines.append("row=rel01 " + json.dumps(row, sort_keys=True))
             except ValueError as exc:
                 lines.append(f"row=invalid-rel01 step={step} mismatch={exc}{rel_diagnostic(line)}")
+        elif target in frame.TIER0_LANES:
+            if not line.startswith("row="):
+                continue
+            arch = frame.TIER0_LANES[target]
+            try:
+                lines.append("row=tier0 " + json.dumps(tier0_row(line, manifest, arch), sort_keys=True))
+            except ValueError as exc:
+                lines.append(f"row=invalid-tier0 mismatch={exc}{tier0_changed(line, arch)}")
         elif target == LAB10_LANE:
             if rc is None and (line == "runner timeout" or not line.startswith("row=lab10 ")):
                 continue
@@ -4654,7 +4743,8 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
     verified_rel01 = None
     verified_programs = {}
     # Every QEMU lane boots the EFI this run built and verified, from the export.
-    guests = frame.LANES | frame.NIC_LANES | frame.REL_LANES
+    guests = frame.LANES | frame.NIC_LANES | frame.REL_LANES | frame.TIER0_LANES
+    disks = frame.REL_LANES | frame.TIER0_LANES
 
     def is_local(name):
         return (name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE)
@@ -4698,7 +4788,7 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
                     if not verified_lab02 or verified_lab02 != lab02_products(bin_dir):
                         raise OSError("LAB.02 products unavailable or changed")
                     cwd = bin_dir
-            if name in frame.REL_LANES and (
+            if name in disks and (
                     not verified_rel01 or rel01_product(manifest["lab02_target"]) != verified_rel01):
                 raise OSError("fos-image unavailable or changed")
             if name in frame.REL_LANES and (
@@ -4728,8 +4818,9 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
                     log += "\nrow=efi " + digest
             if name in guests and efi_product(arch) != verified_efi[arch]:
                 rc = 1
-            if name in frame.REL_LANES and (rel01_product(manifest["lab02_target"]) != verified_rel01
-                                            or program_product(arch) != verified_programs[arch]):
+            if name in disks and rel01_product(manifest["lab02_target"]) != verified_rel01:
+                rc = 1
+            if name in frame.REL_LANES and program_product(arch) != verified_programs[arch]:
                 rc = 1
             if name in frame.PROGRAMS and rc == 0:
                 digest = program_product(arch)
@@ -4985,6 +5076,9 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
     for name, isa in frame.REL_LANES.items():
         commands[name] = ["python3", "-IB", frame.REL_SCRIPT, "--bin", rel01_bin(lab02_target),
                           "--arch", isa, "--efi", frame.product(isa), "--program", frame.program(isa)]
+    for name, isa in frame.TIER0_LANES.items():
+        commands[name] = ["python3", "-IB", frame.TIER0_SCRIPT, "--bin", rel01_bin(lab02_target),
+                          f"--efi-{isa}", frame.product(isa)]
     # This isolated package has its own workspace and lock. Gate every target
     # and clippy, leaving only the kit-dependent live GenMC test ignored.
     commands["fos-mir-gate-clippy"] = remote + [

@@ -3362,8 +3362,8 @@ reason = "Scheduled weekly."
         walk_rs(&root, &root.join("crates"), &mut live_rs);
         let rep = check_script_dispositions(&live_disp, &live_scripts, &live_rs, "2026-12-22")
             .expect("live workspace script dispositions must pass");
-        assert_eq!(rep.total, 165);
-        assert_eq!(rep.gated, 123);
+        assert_eq!(rep.total, 166);
+        assert_eq!(rep.gated, 124);
         assert_eq!(rep.scheduled, 34);
         assert_eq!(rep.superseded, 8);
         assert!(rep.overdue_scheduled.is_empty());

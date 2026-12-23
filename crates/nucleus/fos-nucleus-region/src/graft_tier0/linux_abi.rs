@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: cd1a0195eb48bbe59d34ba352eb4fbaee2d6f8fb0bfd2df136a7c6225ea5a878
+//! Registry SHA-256: b3580acb304f0afcb09b5251b9b8b1c0ca0992adac4fc677eef46d3054ebf510
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -1301,8 +1301,10 @@ pub mod x86_64 {
     }
 
     pub mod arch_prctl {
+        pub const ARCH_SET_GS: u64 = 4097;
         pub const ARCH_SET_FS: u64 = 4098;
         pub const ARCH_GET_FS: u64 = 4099;
+        pub const ARCH_GET_GS: u64 = 4100;
     }
 
     pub mod altstack {
@@ -1333,6 +1335,10 @@ pub mod x86_64 {
         pub const FRAME_PC: usize = 176;
         pub const FRAME_FLAGS: usize = 184;
         pub const FRAME_FP: usize = 232;
+    }
+
+    pub mod stat {
+        pub const STAT_RDEV: usize = 40;
     }
 
     pub mod layout {
@@ -1769,6 +1775,10 @@ pub mod aarch64 {
         pub const FPSIMD_VREGS: u32 = 16;
     }
 
+    pub mod stat {
+        pub const STAT_RDEV: usize = 32;
+    }
+
     pub mod layout {
         pub mod stat {
             pub const STRIDE: usize = 128;
@@ -1882,6 +1892,13 @@ pub mod common {
         pub const ELOOP: i64 = 40;
         pub const ENOPROTOOPT: i64 = 92;
         pub const EXDEV: i64 = 18;
+        pub const ENODEV: i64 = 19;
+        pub const EOVERFLOW: i64 = 75;
+        pub const EADDRNOTAVAIL: i64 = 99;
+        pub const EDEADLK: i64 = 35;
+        pub const ENOLCK: i64 = 37;
+        pub const EINPROGRESS: i64 = 115;
+        pub const EBUSY: i64 = 16;
     }
 
     pub mod open_whole {
@@ -1893,8 +1910,11 @@ pub mod common {
     }
 
     pub mod at {
+        pub const AT_SYMLINK_NOFOLLOW: u64 = 256;
         pub const AT_REMOVEDIR: u64 = 512;
         pub const AT_EMPTY_PATH: u64 = 4096;
+        pub const AT_SYMLINK_FOLLOW: u64 = 1024;
+        pub const AT_NO_AUTOMOUNT: u64 = 2048;
     }
 
     pub mod seek {
@@ -1914,6 +1934,10 @@ pub mod common {
     pub mod ioctl {
         pub const TCGETS: u64 = 21505;
         pub const TIOCGWINSZ: u64 = 21523;
+        pub const FIONREAD: u64 = 21531;
+        pub const FIONBIO: u64 = 21537;
+        pub const FIONCLEX: u64 = 21584;
+        pub const FIOCLEX: u64 = 21585;
     }
 
     pub mod af {
@@ -1970,6 +1994,8 @@ pub mod common {
     }
 
     pub mod prctl {
+        pub const PR_SET_NAME: u64 = 15;
+        pub const PR_GET_NAME: u64 = 16;
         pub const PR_GET_SECCOMP: u64 = 21;
         pub const PR_SET_SECCOMP: u64 = 22;
         pub const PR_SET_NO_NEW_PRIVS: u64 = 38;
@@ -2011,6 +2037,7 @@ pub mod common {
         pub const DT_CHR: u8 = 2;
         pub const DT_DIR: u8 = 4;
         pub const DT_REG: u8 = 8;
+        pub const DT_LNK: u8 = 10;
     }
 
     pub mod fcntl {
@@ -2032,6 +2059,8 @@ pub mod common {
         pub const MAP_PRIVATE: u64 = 2;
         pub const MAP_FIXED: u64 = 16;
         pub const MAP_ANONYMOUS: u64 = 32;
+        pub const MAP_SHARED: u64 = 1;
+        pub const MAP_FIXED_NOREPLACE: u64 = 1048576;
     }
 
     pub mod fd_flag {
@@ -2042,6 +2071,9 @@ pub mod common {
         pub const WNOHANG: u64 = 1;
         pub const WUNTRACED: u64 = 2;
         pub const WCONTINUED: u64 = 8;
+        pub const __WNOTHREAD: u64 = 536870912;
+        pub const __WALL: u64 = 1073741824;
+        pub const __WCLONE: u64 = 2147483648;
     }
 
     pub mod clone {
@@ -2124,9 +2156,260 @@ pub mod common {
     pub mod msg {
         pub const MSG_DONTWAIT: u64 = 64;
         pub const MSG_NOSIGNAL: u64 = 16384;
+        pub const MSG_OOB: u64 = 1;
+        pub const MSG_PEEK: u64 = 2;
+        pub const MSG_TRUNC: u64 = 32;
+        pub const MSG_WAITALL: u64 = 256;
+        pub const MSG_CMSG_CLOEXEC: u64 = 1073741824;
     }
 
     pub mod itimer {
         pub const ITIMER_REAL: u64 = 0;
+    }
+
+    pub mod at_statx {
+        pub const AT_STATX_FORCE_SYNC: u64 = 8192;
+        pub const AT_STATX_DONT_SYNC: u64 = 16384;
+    }
+
+    pub mod statx {
+        pub const STATX_BASIC_STATS: u64 = 2047;
+        pub const STATX_BTIME: u64 = 2048;
+        pub const STATX_MNT_ID: u64 = 4096;
+        pub const STATX_RESERVED: u64 = 2147483648;
+    }
+
+    pub mod rlimit {
+        pub const RLIMIT_CPU: u64 = 0;
+        pub const RLIMIT_FSIZE: u64 = 1;
+        pub const RLIMIT_DATA: u64 = 2;
+        pub const RLIMIT_STACK: u64 = 3;
+        pub const RLIMIT_CORE: u64 = 4;
+        pub const RLIMIT_RSS: u64 = 5;
+        pub const RLIMIT_NPROC: u64 = 6;
+        pub const RLIMIT_NOFILE: u64 = 7;
+        pub const RLIMIT_MEMLOCK: u64 = 8;
+        pub const RLIMIT_AS: u64 = 9;
+        pub const RLIMIT_LOCKS: u64 = 10;
+        pub const RLIMIT_SIGPENDING: u64 = 11;
+        pub const RLIMIT_MSGQUEUE: u64 = 12;
+        pub const RLIMIT_NICE: u64 = 13;
+        pub const RLIMIT_RTPRIO: u64 = 14;
+        pub const RLIMIT_RTTIME: u64 = 15;
+    }
+
+    pub mod rlim {
+        pub const RLIM_INFINITY: i64 = -1;
+    }
+
+    pub mod utime {
+        pub const UTIME_NOW: u64 = 1073741823;
+        pub const UTIME_OMIT: u64 = 1073741822;
+    }
+
+    pub mod sync_range {
+        pub const SYNC_FILE_RANGE_WAIT_BEFORE: u64 = 1;
+        pub const SYNC_FILE_RANGE_WRITE: u64 = 2;
+        pub const SYNC_FILE_RANGE_WAIT_AFTER: u64 = 4;
+    }
+
+    pub mod flock {
+        pub const LOCK_SH: u64 = 1;
+        pub const LOCK_EX: u64 = 2;
+        pub const LOCK_NB: u64 = 4;
+        pub const LOCK_UN: u64 = 8;
+    }
+
+    pub mod record_lock {
+        pub const F_GETLK: u64 = 5;
+        pub const F_SETLK: u64 = 6;
+        pub const F_SETLKW: u64 = 7;
+        pub const F_OFD_GETLK: u64 = 36;
+        pub const F_OFD_SETLK: u64 = 37;
+        pub const F_OFD_SETLKW: u64 = 38;
+    }
+
+    pub mod lock_type {
+        pub const F_RDLCK: u64 = 0;
+        pub const F_WRLCK: u64 = 1;
+        pub const F_UNLCK: u64 = 2;
+    }
+
+    pub mod lock_place {
+        pub const L_TYPE: usize = 0;
+        pub const L_WHENCE: usize = 2;
+        pub const L_START: usize = 8;
+        pub const L_LEN: usize = 16;
+        pub const L_PID: usize = 24;
+        pub const FLOCK_BYTES: usize = 32;
+    }
+
+    pub mod close_range {
+        pub const CLOSE_RANGE_UNSHARE: u64 = 2;
+        pub const CLOSE_RANGE_CLOEXEC: u64 = 4;
+    }
+
+    pub mod resolve {
+        pub const RESOLVE_NO_XDEV: u64 = 1;
+        pub const RESOLVE_NO_MAGICLINKS: u64 = 2;
+        pub const RESOLVE_NO_SYMLINKS: u64 = 4;
+        pub const RESOLVE_BENEATH: u64 = 8;
+        pub const RESOLVE_IN_ROOT: u64 = 16;
+        pub const RESOLVE_CACHED: u64 = 32;
+    }
+
+    pub mod capability {
+        pub const _LINUX_CAPABILITY_VERSION_1: u64 = 429392688;
+        pub const _LINUX_CAPABILITY_VERSION_2: u64 = 537333798;
+        pub const _LINUX_CAPABILITY_VERSION_3: u64 = 537396514;
+    }
+
+    pub mod file_type {
+        pub const S_IFSOCK: u64 = 49152;
+        pub const S_IFLNK: u64 = 40960;
+        pub const S_IFREG: u64 = 32768;
+        pub const S_IFBLK: u64 = 24576;
+        pub const S_IFDIR: u64 = 16384;
+        pub const S_IFCHR: u64 = 8192;
+        pub const S_IFIFO: u64 = 4096;
+    }
+
+    pub mod file_type_mask {
+        pub const S_IFMT: u64 = 61440;
+    }
+
+    pub mod fs_magic {
+        pub const PROC_SUPER_MAGIC: u64 = 40864;
+        pub const SYSFS_MAGIC: u64 = 1650812274;
+        pub const TMPFS_MAGIC: u64 = 16914836;
+        pub const PIPEFS_MAGIC: u64 = 1346981957;
+        pub const SOCKFS_MAGIC: u64 = 1397703499;
+        pub const ANON_INODE_FS_MAGIC: u64 = 151263540;
+    }
+
+    pub mod map_whole {
+        pub const MAP_SHARED_VALIDATE: u64 = 3;
+    }
+
+    pub mod advice {
+        pub const MADV_NORMAL: u64 = 0;
+        pub const MADV_RANDOM: u64 = 1;
+        pub const MADV_SEQUENTIAL: u64 = 2;
+        pub const MADV_WILLNEED: u64 = 3;
+        pub const MADV_DONTNEED: u64 = 4;
+        pub const MADV_FREE: u64 = 8;
+    }
+
+    pub mod futex {
+        pub const FUTEX_WAIT: u64 = 0;
+        pub const FUTEX_WAKE: u64 = 1;
+        pub const FUTEX_REQUEUE: u64 = 3;
+        pub const FUTEX_CMP_REQUEUE: u64 = 4;
+        pub const FUTEX_WAIT_BITSET: u64 = 9;
+        pub const FUTEX_WAKE_BITSET: u64 = 10;
+    }
+
+    pub mod futex_flag {
+        pub const FUTEX_PRIVATE_FLAG: u64 = 128;
+        pub const FUTEX_CLOCK_REALTIME: u64 = 256;
+    }
+
+    pub mod st_flag {
+        pub const ST_VALID: u64 = 32;
+        pub const ST_RDONLY: u64 = 1;
+        pub const ST_NOSUID: u64 = 2;
+        pub const ST_NODEV: u64 = 4;
+        pub const ST_NOEXEC: u64 = 8;
+        pub const ST_RELATIME: u64 = 4096;
+        pub const ST_NOATIME: u64 = 1024;
+    }
+
+    pub mod stx {
+        pub const STX_MASK: usize = 0;
+        pub const STX_BLKSIZE: usize = 4;
+        pub const STX_NLINK: usize = 16;
+        pub const STX_UID: usize = 20;
+        pub const STX_GID: usize = 24;
+        pub const STX_MODE: usize = 28;
+        pub const STX_INO: usize = 32;
+        pub const STX_SIZE: usize = 40;
+        pub const STX_BLOCKS: usize = 48;
+        pub const STX_ATIME: usize = 64;
+        pub const STX_ATIME_NSEC: usize = 72;
+        pub const STX_MTIME: usize = 112;
+        pub const STX_MTIME_NSEC: usize = 120;
+        pub const STX_CTIME: usize = 96;
+        pub const STX_CTIME_NSEC: usize = 104;
+        pub const STX_RDEV_MAJOR: usize = 128;
+        pub const STX_RDEV_MINOR: usize = 132;
+        pub const STX_DEV_MINOR: usize = 140;
+        pub const STX_MNT_ID: usize = 144;
+        pub const STX_BYTES: usize = 256;
+        pub const STX_BTIME: usize = 80;
+        pub const STX_BTIME_NSEC: usize = 88;
+    }
+
+    pub mod statfs {
+        pub const STATFS_TYPE: usize = 0;
+        pub const STATFS_BSIZE: usize = 8;
+        pub const STATFS_BLOCKS: usize = 16;
+        pub const STATFS_BFREE: usize = 24;
+        pub const STATFS_BAVAIL: usize = 32;
+        pub const STATFS_FILES: usize = 40;
+        pub const STATFS_FFREE: usize = 48;
+        pub const STATFS_FSID: usize = 56;
+        pub const STATFS_NAMELEN: usize = 64;
+        pub const STATFS_FRSIZE: usize = 72;
+        pub const STATFS_FLAGS: usize = 80;
+        pub const STATFS_BYTES: usize = 120;
+    }
+
+    pub mod rusage {
+        pub const RU_UTIME: usize = 0;
+        pub const RU_STIME: usize = 16;
+        pub const RU_MAXRSS: usize = 32;
+        pub const RU_BYTES: usize = 144;
+    }
+
+    pub mod msghdr {
+        pub const MSGHDR_NAME: usize = 0;
+        pub const MSGHDR_NAMELEN: usize = 8;
+        pub const MSGHDR_IOV: usize = 16;
+        pub const MSGHDR_IOVLEN: usize = 24;
+        pub const MSGHDR_CONTROL: usize = 32;
+        pub const MSGHDR_CONTROLLEN: usize = 40;
+        pub const MSGHDR_FLAGS: usize = 48;
+        pub const MSGHDR_BYTES: usize = 56;
+    }
+
+    pub mod access_mode {
+        pub const R_OK: u64 = 4;
+        pub const W_OK: u64 = 2;
+        pub const X_OK: u64 = 1;
+    }
+
+    pub mod at_access {
+        pub const AT_EACCESS: u64 = 512;
+    }
+
+    pub mod rename_flag {
+        pub const RENAME_NOREPLACE: u64 = 1;
+        pub const RENAME_EXCHANGE: u64 = 2;
+        pub const RENAME_WHITEOUT: u64 = 4;
+    }
+
+    pub mod stat {
+        pub const STAT_DEV: usize = 0;
+        pub const STAT_INO: usize = 8;
+        pub const STAT_BLKSIZE: usize = 56;
+        pub const STAT_BLOCKS: usize = 64;
+        pub const STAT_CTIME: usize = 104;
+        pub const STAT_CTIME_NSEC: usize = 112;
+    }
+
+    pub mod grnd {
+        pub const GRND_NONBLOCK: u64 = 1;
+        pub const GRND_RANDOM: u64 = 2;
+        pub const GRND_INSECURE: u64 = 4;
     }
 }

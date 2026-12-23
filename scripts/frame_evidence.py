@@ -282,6 +282,30 @@ def nic_observation(row, manifest, arch):
             raise ValueError(key)
 
 
+# fos-pi7oj: one program makes every call of the frozen Tier 0 list in the guest, and each answer is
+# compared with a recorded run on stock Linux.
+TIER0_SCRIPT = "scripts/test_tier0_e2e.py"
+TIER0_LANES = {"GFT.03 QEMU Tier 0 x86_64": "x86_64", "GFT.03 QEMU Tier 0 aarch64": "aarch64"}
+
+
+def tier0_observation(row, manifest, arch, planned):
+    """One closing row for this run. `planned` is what the committed Linux record and its list of open
+    rows leave: a call that breaks and an open one that starts to work both miss it."""
+    if not isinstance(row, dict):
+        raise ValueError("unexpected row")
+    expected = dict(planned, arch=arch, run="tier0-" + uuid.UUID(manifest["run"]).hex, tree=manifest["tree"],
+                    embedding="Native", status="passed", changed=[])
+    digests = {"efi_sha256", "builder_sha256"}
+    if set(row) != expected.keys() | digests:
+        raise ValueError("row schema")
+    for key, value in expected.items():
+        if type(row[key]) is not type(value) or row[key] != value:
+            raise ValueError(key)
+    for key in sorted(digests):
+        if not isinstance(row[key], str) or not re.fullmatch("[0-9a-f]{64}", row[key]) or row[key] == "0" * 64:
+            raise ValueError(key)
+
+
 # fos-h47gg.1: REL.01's generated validation disks, built by this run's fos-image around the EFI
 # this run verified, then booted as FRM.02/FRM.03 boot it.
 REL_SCRIPT = "scripts/test_rel01_e2e.py"

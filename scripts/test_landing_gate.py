@@ -3096,6 +3096,95 @@ class Landing(unittest.TestCase):
             results = gate.judge(expected, dict(manifest=expected, receipts=receipts))
             self.assertEqual((results["efi-" + arch], results[name]), (build_verdict, lane_verdict))
 
+    def test_tier0_lane_binds_the_verified_inputs_and_the_committed_record(self):
+        """fos-pi7oj: the closing row has to be this run's, from its EFI and fos-image, and say what the
+        Linux record and its list of open rows leave."""
+        manifest = dict(self.expected, run=str(uuid.uuid4()))
+        stale = dict(manifest, run=str(uuid.uuid4()))
+        efi, builder = "c" * 64, "b" * 64
+        self.assertEqual(set(gate.frame.TIER0_LANES.values()), {"x86_64", "aarch64"})
+
+        def passing(arch):
+            return dict(gate.tier0.planned(arch), arch=arch, run="tier0-" + uuid.UUID(manifest["run"]).hex,
+                        tree="a", embedding="Native", status="passed", changed=[], efi_sha256=efi,
+                        builder_sha256=builder)
+
+        for name, arch in gate.frame.TIER0_LANES.items():
+            row = passing(arch)
+            line = "row=tier0 " + json.dumps(row)
+            safe = gate.record(manifest, name, 0, "x86_64 getpid: as Linux\n/private/path\n" + line)["log"]
+            self.assertEqual(safe, "row=tier0 " + json.dumps(row, sort_keys=True))
+            self.assertEqual(gate.tier0_verdict(safe, 0, manifest, arch, efi, builder), gate.PASS)
+            for log, rc, image, tool in ((safe, None, efi, builder), (safe, 2, efi, builder), (safe, -9, efi, builder),
+                                         (safe, 0, None, builder), (safe, 0, efi, None), ("", 0, efi, builder)):
+                self.assertEqual(gate.tier0_verdict(log, rc, manifest, arch, image, tool), gate.MISSING)
+            for log, rc, image, tool in ((safe, 1, efi, builder), (safe, 0, "d" * 64, builder),
+                                         (safe, 0, efi, "d" * 64), (safe + "\n" + safe, 0, efi, builder)):
+                self.assertEqual(gate.tier0_verdict(log, rc, manifest, arch, image, tool), gate.FAIL)
+            other = "aarch64" if arch == "x86_64" else "x86_64"
+            for damaged, judged_as, context in (
+                (row | dict(tree="old"), arch, manifest), (row | dict(status="failed"), arch, manifest),
+                (row | dict(embedding="Simulated"), arch, manifest), (row | dict(calls=row["calls"] - 1), arch, manifest),
+                (row | dict(calls_as_linux=row["calls_as_linux"] + 1), arch, manifest),
+                (row | dict(rows_as_linux=row["rows_as_linux"] - 1), arch, manifest),
+                (row | dict(program_sha256="e" * 64), arch, manifest), (row | dict(linux="7.0"), arch, manifest),
+                (row | dict(efi_sha256="0" * 64), arch, manifest), (row | dict(extra=1), arch, manifest),
+                (row, other, manifest), (row, arch, stale),
+            ):
+                log = "row=tier0 " + json.dumps(damaged)
+                self.assertEqual(gate.tier0_verdict(log, 0, context, judged_as, efi, builder), gate.FAIL)
+                lane = {isa: lane for lane, isa in gate.frame.TIER0_LANES.items()}[judged_as]
+                self.assertTrue(gate.record(context, lane, 0, log)["log"].startswith("row=invalid-tier0"))
+            # A refused run says which committed rows moved, and nothing else it was handed.
+            moved = "row=tier0 " + json.dumps(row | dict(status="failed", changed=["/private/path", "getpid"]))
+            self.assertRegex(gate.record(manifest, name, 1, moved)["log"],
+                             r"^row=invalid-tier0 mismatch=\w+ changed=getpid$")
+
+    def test_tier0_table_and_its_rule(self):
+        """fos-pi7oj: the frozen list is the denominator, a row that breaks and an open one that starts to
+        work both fail, and probes that changed no longer fit the Linux record."""
+        tier0 = gate.tier0
+        rows = tier0.registry(gate.ROOT)
+        self.assertEqual(tier0.verdict({}, []), ["no rows"])
+        self.assertEqual(tier0.verdict({"a": None, "b": "wrong"}, ["b"]), [])
+        self.assertEqual(len(tier0.verdict({"a": "wrong", "b": "wrong"}, ["b"])), 1)
+        self.assertEqual(len(tier0.verdict({"a": None, "b": None}, ["b"])), 1)
+        for arch in tier0.ARCHES:
+            entry = tier0.reference(gate.ROOT)[arch]
+            program = tier0.build(arch, rows)
+            self.assertIsNone(tier0.record_defect(arch, program, entry, rows))
+            calls = tier0.tier0_calls(arch, rows)
+            self.assertEqual(len(calls), {"x86_64": 148, "aarch64": 119}[arch])
+            whole = {name: None for name in entry["rows"]}
+            self.assertEqual(tier0.counts(arch, whole, rows)["calls_as_linux"], len(calls))
+            # A call counts only if all of its rows are right, and a path is not a call.
+            for name, lost in (("mmap:file", 1), ("ioctl:FIONREAD", 1), ("path:/dev/null", 0)):
+                found = tier0.counts(arch, whole | {name: "wrong"}, rows)
+                self.assertEqual((found["calls_as_linux"], found["rows_as_linux"]), (len(calls) - lost, len(whole) - 1))
+            # Without a probe, with another one, or with an open row that does not exist, nothing is judged.
+            for damaged, record in (
+                (tier0.build(arch, rows, leave_out="getpid"), entry),
+                (program._replace(elf=program.elf[:-1] + b"\1"), entry),
+                (program, entry | dict(open=["getpit"])),
+                (program, entry | dict(rows={name: row for name, row in entry["rows"].items() if name != "getpid"})),
+            ):
+                self.assertIsNotNone(tier0.record_defect(arch, damaged, record, rows))
+            self.assertIsNotNone(tier0.record_defect(arch, program, entry, {"syscalls": []}))
+            # What a program says that made no call at all is not taken for Linux.
+            silent = tier0.answers(program, bytes(program.end - tier0.TABLE_AT))
+            quiet = [name for name, row in program.table.rows.items()
+                     if tier0.difference(row, entry["rows"][name], silent[name]) is None]
+            self.assertLess(len(quiet), len(whole) // 10, quiet)
+            with self.assertRaises(ValueError):
+                tier0.answers(program, bytes(8))
+            # One other result and one other byte are both seen.
+            name, row = next((n, r) for n, r in program.table.rows.items() if entry["rows"][n][1] and entry["rows"][n][1][0])
+            results, buffers = entry["rows"][name]
+            self.assertIsNone(tier0.difference(row, [results, buffers], [results, buffers]))
+            self.assertIn("call 1", tier0.difference(row, [results, buffers], [[results[0] + 1, *results[1:]], buffers]))
+            flipped = f"{int(buffers[0][:2], 16) ^ 1:02x}" + buffers[0][2:]
+            self.assertIn("buffer 1 at 0", tier0.difference(row, [results, buffers], [results, [flipped, *buffers[1:]]]))
+
     def test_rel01_program_selection_and_guest_denominator(self):
         """fos-g7zzo. Inspect the CLI dispatch without executing or crediting any workload."""
         import io
@@ -3430,8 +3519,30 @@ class Landing(unittest.TestCase):
         for at, kind, lba in ((1024, test_frm02_e2e.ESP_TYPE, 32), (1024 + 128, test_frm02_e2e.DATA_TYPE, 56)):
             struct.pack_into("<16s16xQQ", disk, at, kind, lba, lba + 1)
         disk[64 * 512:] = test_rel01_e2e.ext4_volume(140, "bin/hello", content, many)
+        # fos-k2d41: the times that go with it are those of the disk that the guest leaves, here of the file 060
+        # and of the directory. One that it did not set, or one out of order, is refused; no other is taken over.
+        node = 64 * 512 + 4 * 4096 + 12 * 256
+        places = ((node + 61 * 256 + 12, node + 61 * 256 + 132), (node + 16, node + 136), (node + 12, node + 132))
+        left = bytearray(disk)
+        for second, (low, more) in enumerate(places):
+            struct.pack_into("<I", left, low, 1_766_000_001 + second)
+            struct.pack_into("<I", left, more, 5 << 2)
+        struct.pack_into("<I", left, node + 8, 1_766_000_009)
+        gone = test_rel01_e2e.emptied(bytes(disk), bytes(left))
+        volume = 64 * 512
+        self.assertEqual([test_rel01_e2e.ext4_dates(gone, node)[at] for at in (1, 2)],
+                         [1_766_000_002 * 10**9 + 5, 1_766_000_003 * 10**9 + 5])
+        self.assertEqual(test_rel01_e2e.ext4_dates(gone, node)[0], test_rel01_e2e.ext4_dates(disk, node)[0])
+        for low, more in places:
+            late = bytearray(left)
+            struct.pack_into("<I", late, low, 1_766_000_004)
+            for wrong in (left[:low] + disk[low:low + 4] + left[low + 4:], late):
+                if wrong is late and low == places[2][0]:
+                    continue
+                with self.subTest(low=low), self.assertRaisesRegex(ValueError, "a name went at"):
+                    test_rel01_e2e.emptied(bytes(disk), bytes(wrong))
         for data, names, spare, mode in ((bytes(disk), many, (19, 14), 0o40755),
-                                         (test_rel01_e2e.emptied(bytes(disk)), kept, (20, 15), 0o40705)):
+                                         (gone, kept, (20, 15), 0o40705)):
             volume = data[64 * 512:]
             table = 4 * 4096
             modes = [struct.unpack_from("<H", volume, table + number * 256)[0] for number in range(128)]
@@ -3483,17 +3594,45 @@ class Landing(unittest.TestCase):
         struct.pack_into("<Q", disk, 1024 + 128 + 40, len(disk) // 512 - 1)
         self.assertIn("wrong files ['many/gone', 'many/moved', 'many/new', 'many/old'], new=None",
                       test_rel01_e2e.lost_divergence("power cut", bytes(disk), bytes(disk), 3, b"new"))
-        # fos-wzf29: that same disk is right for a program that takes away all it made. One where a file
-        # from before has other bytes or another name, or where a free block is in use, is not.
+        # fos-wzf29: that same disk is right for a program that takes away all it made, but for the file
+        # that the last part leaves. One where a file from before has other bytes, another name or another
+        # time, or where a free block is in use, is not.
         whole = bytes(disk)
-        self.assertIsNone(test_rel01_e2e.tree_divergence(whole, whole))
+        self.assertEqual(test_rel01_e2e.tree_divergence(whole, whole), "no file `dated`")
         old = 64 * 512 + test_rel01_e2e.ext4_tree(lost)["many/old"].blocks[0] * 4096
         many_at = 64 * 512 + test_rel01_e2e.ext4_tree(lost)["many"].blocks[0] * 4096
+        file_at = 64 * 512 + 4 * 4096 + 14 * 256
         for at, says in ((old, r"wrong files \['many/old'\]"), (many_at + 24 + 8, r"wrong files .*'many/old'"),
+                         (file_at + 8, "wrong files .*'many/"), (file_at + 136, "wrong files .*'many/"),
                          (64 * 512 + 2 * 4096 + 3, "bitmap in block 2")):
             with self.subTest(at=at):
                 self.assertRegex(test_rel01_e2e.tree_divergence(
                     whole, whole[:at] + bytes([whole[at] ^ 2]) + whole[at + 1:]), says)
+        # fos-k2d41: an inode as Linux 6.12 left it after `utimensat` with 4589934592, at 11:40:28.629 on
+        # 2026-12-23. And what that part of the program may leave: each time but its own is wrong.
+        inode = bytearray(256)
+        for at, value in ((8, 0x1194D800), (12, 0x6B2BB32C), (16, 0x1194D800), (128, 32), (132, 0x95F71D00),
+                          (136, 1), (140, 1), (144, 0x6B2BB32C), (148, 0x95F71D00)):
+            struct.pack_into("<I", inode, at, value)
+        at_629 = 1798026028_629000000
+        self.assertEqual(test_rel01_e2e.ext4_dates(inode, 0), (4589934592 * 10**9,) * 2 + (at_629,) * 2)
+        inode[128] = 4
+        with self.assertRaises(ValueError):
+            test_rel01_e2e.ext4_dates(inode, 0)
+        made = 1_766_000_003 * 10**9
+        good = [-86399_999999999, 4589934592_999999999, made + 1, made]
+        dated = test_rel01_e2e.Ext4Node(0o100644, 1, [], b"", tuple(good))
+        top = (0, made, made, 0)
+        self.assertIsNone(test_rel01_e2e.dates_divergence(dated, top))
+        for index, value, says in ((0, good[0] - 1, "was read at"), (1, good[1] - 999_999_999, "was read at"),
+                                   (2, made, "was made at"), (3, 0, "was made at"), (2, made + 10**13, "was made at")):
+            with self.subTest(index=index, value=value):
+                dates = tuple(value if at == index else good[at] for at in range(4))
+                self.assertIn(says, test_rel01_e2e.dates_divergence(dated._replace(dates=dates), top))
+        for other in ({"mode": 0o100600}, {"links": 2}, {"data": b"x"}):
+            self.assertIn("`dated` is", test_rel01_e2e.dates_divergence(dated._replace(**other), top))
+        for wrong in ((0, 0, made, 0), (0, made, 0, 0)):
+            self.assertIn("the directory", test_rel01_e2e.dates_divergence(dated, wrong))
         # fos-gmu0o.17: one rename, sector by sector. The guest's order leaves a good disk at every cut.
         # The old order loses the file, a link not counted could free it, and a new record with its start
         # first is no record yet.

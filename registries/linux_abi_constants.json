@@ -3,7 +3,7 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "bdbf49821b8b9767bae5d9463329dc4fcc942bbc97f8c0388ff351f37e5a15a1",
+    "observer_sha256": "4b53620dbb665b40f392c67f9ae4f5ba0de78352ada8702b3dde23fee72506d8",
     "syscalls": {
       "exit": 60,
       "exit_group": 231,
@@ -113,7 +113,14 @@
       "ENXIO": 6,
       "ELOOP": 40,
       "ENOPROTOOPT": 92,
-      "EXDEV": 18
+      "EXDEV": 18,
+      "ENODEV": 19,
+      "EOVERFLOW": 75,
+      "EADDRNOTAVAIL": 99,
+      "EDEADLK": 35,
+      "ENOLCK": 37,
+      "EINPROGRESS": 115,
+      "EBUSY": 16
     },
     "open": {
       "O_CREAT": 64,
@@ -139,8 +146,11 @@
       "AT_FDCWD": -100
     },
     "at": {
+      "AT_SYMLINK_NOFOLLOW": 256,
       "AT_REMOVEDIR": 512,
-      "AT_EMPTY_PATH": 4096
+      "AT_EMPTY_PATH": 4096,
+      "AT_SYMLINK_FOLLOW": 1024,
+      "AT_NO_AUTOMOUNT": 2048
     },
     "seek": {
       "SEEK_SET": 0,
@@ -156,7 +166,11 @@
     },
     "ioctl": {
       "TCGETS": 21505,
-      "TIOCGWINSZ": 21523
+      "TIOCGWINSZ": 21523,
+      "FIONREAD": 21531,
+      "FIONBIO": 21537,
+      "FIONCLEX": 21584,
+      "FIOCLEX": 21585
     },
     "af": {
       "AF_UNIX": 1,
@@ -202,6 +216,8 @@
       "TFD_TIMER_ABSTIME": 1
     },
     "prctl": {
+      "PR_SET_NAME": 15,
+      "PR_GET_NAME": 16,
       "PR_GET_SECCOMP": 21,
       "PR_SET_SECCOMP": 22,
       "PR_SET_NO_NEW_PRIVS": 38,
@@ -239,7 +255,8 @@
     "dirent": {
       "DT_CHR": 2,
       "DT_DIR": 4,
-      "DT_REG": 8
+      "DT_REG": 8,
+      "DT_LNK": 10
     },
     "fcntl": {
       "F_DUPFD": 0,
@@ -255,7 +272,10 @@
     "wait": {
       "WNOHANG": 1,
       "WUNTRACED": 2,
-      "WCONTINUED": 8
+      "WCONTINUED": 8,
+      "__WNOTHREAD": 536870912,
+      "__WALL": 1073741824,
+      "__WCLONE": 2147483648
     },
     "clone": {
       "CLONE_VM": 256,
@@ -353,14 +373,21 @@
     "signal_fp": {},
     "msg": {
       "MSG_DONTWAIT": 64,
-      "MSG_NOSIGNAL": 16384
+      "MSG_NOSIGNAL": 16384,
+      "MSG_OOB": 1,
+      "MSG_PEEK": 2,
+      "MSG_TRUNC": 32,
+      "MSG_WAITALL": 256,
+      "MSG_CMSG_CLOEXEC": 1073741824
     },
     "itimer": {
       "ITIMER_REAL": 0
     },
     "arch_prctl": {
+      "ARCH_SET_GS": 4097,
       "ARCH_SET_FS": 4098,
-      "ARCH_GET_FS": 4099
+      "ARCH_GET_FS": 4099,
+      "ARCH_GET_GS": 4100
     },
     "prot": {
       "PROT_READ": 1,
@@ -370,14 +397,233 @@
     "map": {
       "MAP_PRIVATE": 2,
       "MAP_FIXED": 16,
-      "MAP_ANONYMOUS": 32
+      "MAP_ANONYMOUS": 32,
+      "MAP_SHARED": 1,
+      "MAP_FIXED_NOREPLACE": 1048576
+    },
+    "at_statx": {
+      "AT_STATX_FORCE_SYNC": 8192,
+      "AT_STATX_DONT_SYNC": 16384
+    },
+    "statx": {
+      "STATX_BASIC_STATS": 2047,
+      "STATX_BTIME": 2048,
+      "STATX_MNT_ID": 4096,
+      "STATX_RESERVED": 2147483648
+    },
+    "rlimit": {
+      "RLIMIT_CPU": 0,
+      "RLIMIT_FSIZE": 1,
+      "RLIMIT_DATA": 2,
+      "RLIMIT_STACK": 3,
+      "RLIMIT_CORE": 4,
+      "RLIMIT_RSS": 5,
+      "RLIMIT_NPROC": 6,
+      "RLIMIT_NOFILE": 7,
+      "RLIMIT_MEMLOCK": 8,
+      "RLIMIT_AS": 9,
+      "RLIMIT_LOCKS": 10,
+      "RLIMIT_SIGPENDING": 11,
+      "RLIMIT_MSGQUEUE": 12,
+      "RLIMIT_NICE": 13,
+      "RLIMIT_RTPRIO": 14,
+      "RLIMIT_RTTIME": 15
+    },
+    "rlim": {
+      "RLIM_INFINITY": -1
+    },
+    "utime": {
+      "UTIME_NOW": 1073741823,
+      "UTIME_OMIT": 1073741822
+    },
+    "sync_range": {
+      "SYNC_FILE_RANGE_WAIT_BEFORE": 1,
+      "SYNC_FILE_RANGE_WRITE": 2,
+      "SYNC_FILE_RANGE_WAIT_AFTER": 4
+    },
+    "flock": {
+      "LOCK_SH": 1,
+      "LOCK_EX": 2,
+      "LOCK_NB": 4,
+      "LOCK_UN": 8
+    },
+    "record_lock": {
+      "F_GETLK": 5,
+      "F_SETLK": 6,
+      "F_SETLKW": 7,
+      "F_OFD_GETLK": 36,
+      "F_OFD_SETLK": 37,
+      "F_OFD_SETLKW": 38
+    },
+    "lock_type": {
+      "F_RDLCK": 0,
+      "F_WRLCK": 1,
+      "F_UNLCK": 2
+    },
+    "lock_place": {
+      "L_TYPE": 0,
+      "L_WHENCE": 2,
+      "L_START": 8,
+      "L_LEN": 16,
+      "L_PID": 24,
+      "FLOCK_BYTES": 32
+    },
+    "close_range": {
+      "CLOSE_RANGE_UNSHARE": 2,
+      "CLOSE_RANGE_CLOEXEC": 4
+    },
+    "resolve": {
+      "RESOLVE_NO_XDEV": 1,
+      "RESOLVE_NO_MAGICLINKS": 2,
+      "RESOLVE_NO_SYMLINKS": 4,
+      "RESOLVE_BENEATH": 8,
+      "RESOLVE_IN_ROOT": 16,
+      "RESOLVE_CACHED": 32
+    },
+    "capability": {
+      "_LINUX_CAPABILITY_VERSION_1": 429392688,
+      "_LINUX_CAPABILITY_VERSION_2": 537333798,
+      "_LINUX_CAPABILITY_VERSION_3": 537396514
+    },
+    "file_type": {
+      "S_IFSOCK": 49152,
+      "S_IFLNK": 40960,
+      "S_IFREG": 32768,
+      "S_IFBLK": 24576,
+      "S_IFDIR": 16384,
+      "S_IFCHR": 8192,
+      "S_IFIFO": 4096
+    },
+    "file_type_mask": {
+      "S_IFMT": 61440
+    },
+    "fs_magic": {
+      "PROC_SUPER_MAGIC": 40864,
+      "SYSFS_MAGIC": 1650812274,
+      "TMPFS_MAGIC": 16914836,
+      "PIPEFS_MAGIC": 1346981957,
+      "SOCKFS_MAGIC": 1397703499,
+      "ANON_INODE_FS_MAGIC": 151263540
+    },
+    "map_whole": {
+      "MAP_SHARED_VALIDATE": 3
+    },
+    "advice": {
+      "MADV_NORMAL": 0,
+      "MADV_RANDOM": 1,
+      "MADV_SEQUENTIAL": 2,
+      "MADV_WILLNEED": 3,
+      "MADV_DONTNEED": 4,
+      "MADV_FREE": 8
+    },
+    "futex": {
+      "FUTEX_WAIT": 0,
+      "FUTEX_WAKE": 1,
+      "FUTEX_REQUEUE": 3,
+      "FUTEX_CMP_REQUEUE": 4,
+      "FUTEX_WAIT_BITSET": 9,
+      "FUTEX_WAKE_BITSET": 10
+    },
+    "futex_flag": {
+      "FUTEX_PRIVATE_FLAG": 128,
+      "FUTEX_CLOCK_REALTIME": 256
+    },
+    "st_flag": {
+      "ST_VALID": 32,
+      "ST_RDONLY": 1,
+      "ST_NOSUID": 2,
+      "ST_NODEV": 4,
+      "ST_NOEXEC": 8,
+      "ST_NOATIME": 1024,
+      "ST_RELATIME": 4096
+    },
+    "stx": {
+      "STX_MASK": 0,
+      "STX_BLKSIZE": 4,
+      "STX_NLINK": 16,
+      "STX_UID": 20,
+      "STX_GID": 24,
+      "STX_MODE": 28,
+      "STX_INO": 32,
+      "STX_SIZE": 40,
+      "STX_BLOCKS": 48,
+      "STX_ATIME": 64,
+      "STX_ATIME_NSEC": 72,
+      "STX_MTIME": 112,
+      "STX_MTIME_NSEC": 120,
+      "STX_CTIME": 96,
+      "STX_CTIME_NSEC": 104,
+      "STX_RDEV_MAJOR": 128,
+      "STX_RDEV_MINOR": 132,
+      "STX_DEV_MINOR": 140,
+      "STX_MNT_ID": 144,
+      "STX_BTIME": 80,
+      "STX_BTIME_NSEC": 88,
+      "STX_BYTES": 256
+    },
+    "statfs": {
+      "STATFS_TYPE": 0,
+      "STATFS_BSIZE": 8,
+      "STATFS_BLOCKS": 16,
+      "STATFS_BFREE": 24,
+      "STATFS_BAVAIL": 32,
+      "STATFS_FILES": 40,
+      "STATFS_FFREE": 48,
+      "STATFS_FSID": 56,
+      "STATFS_NAMELEN": 64,
+      "STATFS_FRSIZE": 72,
+      "STATFS_FLAGS": 80,
+      "STATFS_BYTES": 120
+    },
+    "rusage": {
+      "RU_UTIME": 0,
+      "RU_STIME": 16,
+      "RU_MAXRSS": 32,
+      "RU_BYTES": 144
+    },
+    "msghdr": {
+      "MSGHDR_NAME": 0,
+      "MSGHDR_NAMELEN": 8,
+      "MSGHDR_IOV": 16,
+      "MSGHDR_IOVLEN": 24,
+      "MSGHDR_CONTROL": 32,
+      "MSGHDR_CONTROLLEN": 40,
+      "MSGHDR_FLAGS": 48,
+      "MSGHDR_BYTES": 56
+    },
+    "access_mode": {
+      "R_OK": 4,
+      "W_OK": 2,
+      "X_OK": 1
+    },
+    "at_access": {
+      "AT_EACCESS": 512
+    },
+    "rename_flag": {
+      "RENAME_NOREPLACE": 1,
+      "RENAME_EXCHANGE": 2,
+      "RENAME_WHITEOUT": 4
+    },
+    "stat": {
+      "STAT_DEV": 0,
+      "STAT_INO": 8,
+      "STAT_RDEV": 40,
+      "STAT_BLKSIZE": 56,
+      "STAT_BLOCKS": 64,
+      "STAT_CTIME": 104,
+      "STAT_CTIME_NSEC": 112
+    },
+    "grnd": {
+      "GRND_NONBLOCK": 1,
+      "GRND_RANDOM": 2,
+      "GRND_INSECURE": 4
     }
   },
   "aarch64": {
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "bdbf49821b8b9767bae5d9463329dc4fcc942bbc97f8c0388ff351f37e5a15a1",
+    "observer_sha256": "4b53620dbb665b40f392c67f9ae4f5ba0de78352ada8702b3dde23fee72506d8",
     "syscalls": {
       "exit": 93,
       "exit_group": 94,
@@ -475,7 +721,14 @@
       "ENXIO": 6,
       "ELOOP": 40,
       "ENOPROTOOPT": 92,
-      "EXDEV": 18
+      "EXDEV": 18,
+      "ENODEV": 19,
+      "EOVERFLOW": 75,
+      "EADDRNOTAVAIL": 99,
+      "EDEADLK": 35,
+      "ENOLCK": 37,
+      "EINPROGRESS": 115,
+      "EBUSY": 16
     },
     "open": {
       "O_CREAT": 64,
@@ -501,8 +754,11 @@
       "AT_FDCWD": -100
     },
     "at": {
+      "AT_SYMLINK_NOFOLLOW": 256,
       "AT_REMOVEDIR": 512,
-      "AT_EMPTY_PATH": 4096
+      "AT_EMPTY_PATH": 4096,
+      "AT_SYMLINK_FOLLOW": 1024,
+      "AT_NO_AUTOMOUNT": 2048
     },
     "seek": {
       "SEEK_SET": 0,
@@ -518,7 +774,11 @@
     },
     "ioctl": {
       "TCGETS": 21505,
-      "TIOCGWINSZ": 21523
+      "TIOCGWINSZ": 21523,
+      "FIONREAD": 21531,
+      "FIONBIO": 21537,
+      "FIONCLEX": 21584,
+      "FIOCLEX": 21585
     },
     "af": {
       "AF_UNIX": 1,
@@ -564,6 +824,8 @@
       "TFD_TIMER_ABSTIME": 1
     },
     "prctl": {
+      "PR_SET_NAME": 15,
+      "PR_GET_NAME": 16,
       "PR_GET_SECCOMP": 21,
       "PR_SET_SECCOMP": 22,
       "PR_SET_NO_NEW_PRIVS": 38,
@@ -601,7 +863,8 @@
     "dirent": {
       "DT_CHR": 2,
       "DT_DIR": 4,
-      "DT_REG": 8
+      "DT_REG": 8,
+      "DT_LNK": 10
     },
     "fcntl": {
       "F_DUPFD": 0,
@@ -617,7 +880,10 @@
     "wait": {
       "WNOHANG": 1,
       "WUNTRACED": 2,
-      "WCONTINUED": 8
+      "WCONTINUED": 8,
+      "__WNOTHREAD": 536870912,
+      "__WALL": 1073741824,
+      "__WCLONE": 2147483648
     },
     "clone": {
       "CLONE_VM": 256,
@@ -721,7 +987,12 @@
     },
     "msg": {
       "MSG_DONTWAIT": 64,
-      "MSG_NOSIGNAL": 16384
+      "MSG_NOSIGNAL": 16384,
+      "MSG_OOB": 1,
+      "MSG_PEEK": 2,
+      "MSG_TRUNC": 32,
+      "MSG_WAITALL": 256,
+      "MSG_CMSG_CLOEXEC": 1073741824
     },
     "itimer": {
       "ITIMER_REAL": 0
@@ -735,7 +1006,226 @@
     "map": {
       "MAP_PRIVATE": 2,
       "MAP_FIXED": 16,
-      "MAP_ANONYMOUS": 32
+      "MAP_ANONYMOUS": 32,
+      "MAP_SHARED": 1,
+      "MAP_FIXED_NOREPLACE": 1048576
+    },
+    "at_statx": {
+      "AT_STATX_FORCE_SYNC": 8192,
+      "AT_STATX_DONT_SYNC": 16384
+    },
+    "statx": {
+      "STATX_BASIC_STATS": 2047,
+      "STATX_BTIME": 2048,
+      "STATX_MNT_ID": 4096,
+      "STATX_RESERVED": 2147483648
+    },
+    "rlimit": {
+      "RLIMIT_CPU": 0,
+      "RLIMIT_FSIZE": 1,
+      "RLIMIT_DATA": 2,
+      "RLIMIT_STACK": 3,
+      "RLIMIT_CORE": 4,
+      "RLIMIT_RSS": 5,
+      "RLIMIT_NPROC": 6,
+      "RLIMIT_NOFILE": 7,
+      "RLIMIT_MEMLOCK": 8,
+      "RLIMIT_AS": 9,
+      "RLIMIT_LOCKS": 10,
+      "RLIMIT_SIGPENDING": 11,
+      "RLIMIT_MSGQUEUE": 12,
+      "RLIMIT_NICE": 13,
+      "RLIMIT_RTPRIO": 14,
+      "RLIMIT_RTTIME": 15
+    },
+    "rlim": {
+      "RLIM_INFINITY": -1
+    },
+    "utime": {
+      "UTIME_NOW": 1073741823,
+      "UTIME_OMIT": 1073741822
+    },
+    "sync_range": {
+      "SYNC_FILE_RANGE_WAIT_BEFORE": 1,
+      "SYNC_FILE_RANGE_WRITE": 2,
+      "SYNC_FILE_RANGE_WAIT_AFTER": 4
+    },
+    "flock": {
+      "LOCK_SH": 1,
+      "LOCK_EX": 2,
+      "LOCK_NB": 4,
+      "LOCK_UN": 8
+    },
+    "record_lock": {
+      "F_GETLK": 5,
+      "F_SETLK": 6,
+      "F_SETLKW": 7,
+      "F_OFD_GETLK": 36,
+      "F_OFD_SETLK": 37,
+      "F_OFD_SETLKW": 38
+    },
+    "lock_type": {
+      "F_RDLCK": 0,
+      "F_WRLCK": 1,
+      "F_UNLCK": 2
+    },
+    "lock_place": {
+      "L_TYPE": 0,
+      "L_WHENCE": 2,
+      "L_START": 8,
+      "L_LEN": 16,
+      "L_PID": 24,
+      "FLOCK_BYTES": 32
+    },
+    "close_range": {
+      "CLOSE_RANGE_UNSHARE": 2,
+      "CLOSE_RANGE_CLOEXEC": 4
+    },
+    "resolve": {
+      "RESOLVE_NO_XDEV": 1,
+      "RESOLVE_NO_MAGICLINKS": 2,
+      "RESOLVE_NO_SYMLINKS": 4,
+      "RESOLVE_BENEATH": 8,
+      "RESOLVE_IN_ROOT": 16,
+      "RESOLVE_CACHED": 32
+    },
+    "capability": {
+      "_LINUX_CAPABILITY_VERSION_1": 429392688,
+      "_LINUX_CAPABILITY_VERSION_2": 537333798,
+      "_LINUX_CAPABILITY_VERSION_3": 537396514
+    },
+    "file_type": {
+      "S_IFSOCK": 49152,
+      "S_IFLNK": 40960,
+      "S_IFREG": 32768,
+      "S_IFBLK": 24576,
+      "S_IFDIR": 16384,
+      "S_IFCHR": 8192,
+      "S_IFIFO": 4096
+    },
+    "file_type_mask": {
+      "S_IFMT": 61440
+    },
+    "fs_magic": {
+      "PROC_SUPER_MAGIC": 40864,
+      "SYSFS_MAGIC": 1650812274,
+      "TMPFS_MAGIC": 16914836,
+      "PIPEFS_MAGIC": 1346981957,
+      "SOCKFS_MAGIC": 1397703499,
+      "ANON_INODE_FS_MAGIC": 151263540
+    },
+    "map_whole": {
+      "MAP_SHARED_VALIDATE": 3
+    },
+    "advice": {
+      "MADV_NORMAL": 0,
+      "MADV_RANDOM": 1,
+      "MADV_SEQUENTIAL": 2,
+      "MADV_WILLNEED": 3,
+      "MADV_DONTNEED": 4,
+      "MADV_FREE": 8
+    },
+    "futex": {
+      "FUTEX_WAIT": 0,
+      "FUTEX_WAKE": 1,
+      "FUTEX_REQUEUE": 3,
+      "FUTEX_CMP_REQUEUE": 4,
+      "FUTEX_WAIT_BITSET": 9,
+      "FUTEX_WAKE_BITSET": 10
+    },
+    "futex_flag": {
+      "FUTEX_PRIVATE_FLAG": 128,
+      "FUTEX_CLOCK_REALTIME": 256
+    },
+    "st_flag": {
+      "ST_VALID": 32,
+      "ST_RDONLY": 1,
+      "ST_NOSUID": 2,
+      "ST_NODEV": 4,
+      "ST_NOEXEC": 8,
+      "ST_NOATIME": 1024,
+      "ST_RELATIME": 4096
+    },
+    "stx": {
+      "STX_MASK": 0,
+      "STX_BLKSIZE": 4,
+      "STX_NLINK": 16,
+      "STX_UID": 20,
+      "STX_GID": 24,
+      "STX_MODE": 28,
+      "STX_INO": 32,
+      "STX_SIZE": 40,
+      "STX_BLOCKS": 48,
+      "STX_ATIME": 64,
+      "STX_ATIME_NSEC": 72,
+      "STX_MTIME": 112,
+      "STX_MTIME_NSEC": 120,
+      "STX_CTIME": 96,
+      "STX_CTIME_NSEC": 104,
+      "STX_RDEV_MAJOR": 128,
+      "STX_RDEV_MINOR": 132,
+      "STX_DEV_MINOR": 140,
+      "STX_MNT_ID": 144,
+      "STX_BTIME": 80,
+      "STX_BTIME_NSEC": 88,
+      "STX_BYTES": 256
+    },
+    "statfs": {
+      "STATFS_TYPE": 0,
+      "STATFS_BSIZE": 8,
+      "STATFS_BLOCKS": 16,
+      "STATFS_BFREE": 24,
+      "STATFS_BAVAIL": 32,
+      "STATFS_FILES": 40,
+      "STATFS_FFREE": 48,
+      "STATFS_FSID": 56,
+      "STATFS_NAMELEN": 64,
+      "STATFS_FRSIZE": 72,
+      "STATFS_FLAGS": 80,
+      "STATFS_BYTES": 120
+    },
+    "rusage": {
+      "RU_UTIME": 0,
+      "RU_STIME": 16,
+      "RU_MAXRSS": 32,
+      "RU_BYTES": 144
+    },
+    "msghdr": {
+      "MSGHDR_NAME": 0,
+      "MSGHDR_NAMELEN": 8,
+      "MSGHDR_IOV": 16,
+      "MSGHDR_IOVLEN": 24,
+      "MSGHDR_CONTROL": 32,
+      "MSGHDR_CONTROLLEN": 40,
+      "MSGHDR_FLAGS": 48,
+      "MSGHDR_BYTES": 56
+    },
+    "access_mode": {
+      "R_OK": 4,
+      "W_OK": 2,
+      "X_OK": 1
+    },
+    "at_access": {
+      "AT_EACCESS": 512
+    },
+    "rename_flag": {
+      "RENAME_NOREPLACE": 1,
+      "RENAME_EXCHANGE": 2,
+      "RENAME_WHITEOUT": 4
+    },
+    "stat": {
+      "STAT_DEV": 0,
+      "STAT_INO": 8,
+      "STAT_RDEV": 32,
+      "STAT_BLKSIZE": 56,
+      "STAT_BLOCKS": 64,
+      "STAT_CTIME": 104,
+      "STAT_CTIME_NSEC": 112
+    },
+    "grnd": {
+      "GRND_NONBLOCK": 1,
+      "GRND_RANDOM": 2,
+      "GRND_INSECURE": 4
     }
   }
 }

@@ -203,8 +203,9 @@ so its bytes stay on the ext4 DATA volume, which is writable and unsigned.
 The slot pins which bytes may run, and with what arguments. The file is mode
 r-- and one page. It holds `path=` with a relative path of at most 64 bytes,
 then `sha256=` with 64 lower-case hex digits, then at most eight `arg=` lines
-of printable ASCII, 256 bytes in all. The program's `argv` is the path and
-those arguments; its environment is empty. Under a grant, a present but
+of printable ASCII, 256 bytes in all. The program's `argv` is the path with
+`/data/` in front, where the zone has the volume (`fos-6e1q9`), and those
+arguments; its environment is empty. Under a grant, a present but
 malformed file fails the boot (`reason=raw_program`); it never falls back
 to `/sbin/init`. Without a grant it is not read, and the linked program
 runs.

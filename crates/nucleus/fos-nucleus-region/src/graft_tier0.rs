@@ -10,19 +10,26 @@
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
+use self::linux_abi::common::access_mode::{R_OK, W_OK, X_OK};
+use self::linux_abi::common::file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG};
+use self::lock_calls::{Lock, Locks, Opened, Owner};
+use self::memory_calls::{Access, Heap};
+use self::name_calls::{At, Change, Entry, FileSystem, There};
+use self::stat_calls::{About, FileTimes, Moment};
 use crate::Budget;
 use crate::cx::LabelSet;
 use crate::elf_loader::{
-    DEFAULT_PIE_LOAD_BIAS, ElfError, LoaderResourceLedger, PF_R, PF_W, PF_X, TargetIsa,
-    TlsThreadRuntime, build_initial_stack, load_static_elf64, release_staged_elf,
+    DEFAULT_PIE_LOAD_BIAS, ElfError, LoaderResourceLedger, PF_R, PF_W, PF_X, ProgramStart,
+    TargetIsa, TlsThreadRuntime, build_initial_stack, load_static_elf64, release_staged_elf,
 };
 use crate::gateway::Personality;
 use crate::vfs::{NodeKey, NodeKind, PosixCred, VFS_FILE_MAX_BYTES, VfsError, VfsNode, VfsRuntime};
 use crate::zone::{
     ChildZoneSpec, NetworkCapKind, ZoneCapGrant, ZoneError, ZoneId, ZoneManager, ZoneRole,
 };
+use core::ops::Range;
 use fos_frame_sync::AllocBudget;
-use fos_nucleus_collections::FallibleVec;
+use fos_nucleus_collections::{CollectionError, FallibleVec};
 use fos_nucleus_object::Rights;
 
 /// Linux ABI tables generated from `registries/linux_abi.toml` (GOV.07, plan §32.7). Every
@@ -31,7 +38,11 @@ pub mod linux_abi;
 
 pub mod calls;
 pub mod file_calls;
+pub mod lock_calls;
+pub mod memory_calls;
+pub mod name_calls;
 pub mod process_calls;
+pub mod stat_calls;
 
 #[cfg(any(test, feature = "linux-calls"))]
 pub mod linux_calls;
@@ -40,14 +51,15 @@ pub mod linux_calls;
 pub use linux_abi::common::dirfd::AT_FDCWD;
 /// errno magnitudes; syscalls return `-errno`.
 pub use linux_abi::common::errno::{
-    EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EFAULT, EFBIG, EINTR, EINVAL, EISDIR, ELOOP, ENOENT,
-    ENOMEM, ENOSYS, ENOTDIR, ENOTTY, EPERM, EPIPE, ERANGE, ESPIPE,
+    EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EFAULT, EFBIG, EINTR, EINVAL, EISDIR, ELOOP, EMFILE,
+    ENOENT, ENOLCK, ENOMEM, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, EPERM, EPIPE, ERANGE, ESPIPE,
 };
 /// TTY ioctl requests.
 pub use linux_abi::common::ioctl::{TCGETS as IOCTL_TCGETS, TIOCGWINSZ as IOCTL_TIOCGWINSZ};
 /// `openat(2)` flags.
 pub use linux_abi::common::open::{
-    O_ACCMODE, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC,
+    O_WRONLY,
 };
 /// poll and epoll readiness bits.
 pub use linux_abi::common::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
@@ -152,20 +164,6 @@ struct WatchEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GraftLockFamily {
-    PosixProcess { pid: u64 },
-    OpenFileDescription { ofd_id: u64 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GraftLock {
-    lock_id: u64,
-    file_id: u64,
-    family: GraftLockFamily,
-    active: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AnonPage {
     pid: u64,
     va_page: u64,
@@ -228,7 +226,13 @@ pub struct GraftProcess {
     pub sp: u64,
     pub sigmask: u64,
     pub active_signal_frame: Option<SignalFrame>,
+    pub settings: calls::Settings,
 }
+
+/// How many descriptors a program that the lab runs may have.
+const LAB_DESCRIPTORS: u64 = 256;
+/// The user and the group that every program runs as, as in the guest.
+const PROGRAM_ID: u32 = 1000;
 
 /// A lab process for [`calls::answer`] and [`process_calls::wait4`], with its
 /// memory where the caller has it.
@@ -236,6 +240,7 @@ struct LabCaller<'a> {
     process: GraftProcess,
     procs: &'a mut FallibleVec<GraftProcess>,
     now_ms: &'a mut u64,
+    dice: &'a mut u64,
     mem: Option<&'a mut UserAddressSpace>,
 }
 
@@ -267,6 +272,20 @@ impl calls::Caller for LabCaller<'_> {
         }
     }
 
+    /// The lab has no limit of its own on processes.
+    fn built(&self) -> calls::Built {
+        calls::Built {
+            stack: DEFAULT_ZONE_STACK_PAGES * USER_PAGE_SIZE,
+            processes: calls::UNLIMITED,
+        }
+    }
+
+    fn settings(&mut self, pid: u32) -> Option<&mut calls::Settings> {
+        let runs = |of: &GraftProcess| of.pid == u64::from(pid) && of.state == ProcState::Running;
+        let at = self.procs.as_slice().iter().position(runs)?;
+        self.procs.get_mut(at).map(|of| &mut of.settings)
+    }
+
     fn now(&mut self) -> Result<u64, Self::Stop> {
         Ok(self.now_ms.saturating_mul(1_000_000))
     }
@@ -276,10 +295,26 @@ impl calls::Caller for LabCaller<'_> {
     }
 
     /// The lab runs a program to its end before anything else in its zone, so
-    /// nothing happens during a wait but that the time passes.
-    fn wait(&mut self, until: u64) -> i64 {
-        *self.now_ms = until.div_ceil(1_000_000).max(*self.now_ms);
-        0
+    /// nothing happens during a wait but that the time passes, and nothing
+    /// ends one that names no time.
+    fn wait(&mut self, until: Option<u64>) -> Option<i64> {
+        *self.now_ms = until?.div_ceil(1_000_000).max(*self.now_ms);
+        None
+    }
+
+    /// The next bytes of a sequence that is the same in every run of the lab, so
+    /// that a run can be repeated. Nobody may use them for a secret.
+    fn random(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        for byte in bytes {
+            // One step of a xorshift generator (Marsaglia, 2003), never at zero.
+            let mut next = *self.dice;
+            next ^= next << 13;
+            next ^= next >> 7;
+            next ^= next << 17;
+            *self.dice = next;
+            *byte = (next >> 32) as u8;
+        }
+        Ok(())
     }
 }
 
@@ -325,17 +360,18 @@ impl process_calls::Parent for LabCaller<'_> {
 /// `GFT.03 G1` Tier 0 Linux Personality Runtime (`FOS-INV-10`, `FOS-INV-12`, `FOS-INV-14`, `FOS-INV-16`).
 pub struct GraftTier0Runtime {
     now_ms: u64,
+    /// Where the lab's random bytes are.
+    dice: u64,
     next_pid: u64,
     next_ofd_id: u64,
     next_pipe_id: u64,
     next_file_id: u64,
-    next_lock_id: u64,
     procs: FallibleVec<GraftProcess>,
     ofds: FallibleVec<GraftOfd>,
     pipes: FallibleVec<PipeChannel>,
     fds: FallibleVec<FdSlot>,
     watches: FallibleVec<WatchEntry>,
-    locks: FallibleVec<GraftLock>,
+    locks: Locks,
     anon_pages: FallibleVec<AnonPage>,
     gap_records: FallibleVec<UnsupportedCallGapRecord>,
 }
@@ -344,17 +380,17 @@ impl GraftTier0Runtime {
     pub const fn new() -> Self {
         Self {
             now_ms: 1_000,
+            dice: 0x5EED,
             next_pid: 1,
             next_ofd_id: 1,
             next_pipe_id: 1,
             next_file_id: 1,
-            next_lock_id: 1,
             procs: FallibleVec::new(),
             ofds: FallibleVec::new(),
             pipes: FallibleVec::new(),
             fds: FallibleVec::new(),
             watches: FallibleVec::new(),
-            locks: FallibleVec::new(),
+            locks: Locks::new(),
             anon_pages: FallibleVec::new(),
             gap_records: FallibleVec::new(),
         }
@@ -362,6 +398,11 @@ impl GraftTier0Runtime {
 
     pub const fn now_ms(&self) -> u64 {
         self.now_ms
+    }
+
+    /// What `clock_gettime` says is the date.
+    pub const fn date(&self) -> Moment {
+        stat_calls::date_at(self.now_ms.saturating_mul(1_000_000))
     }
 
     pub fn advance_clock(&mut self, delta_ms: u64) {
@@ -397,14 +438,15 @@ impl GraftTier0Runtime {
                     ppid,
                     isa,
                     persona,
-                    uid: 1000,
-                    gid: 1000,
+                    uid: PROGRAM_ID,
+                    gid: PROGRAM_ID,
                     image_id,
                     state: ProcState::Running,
                     pc: 0x40_1000,
                     sp: 0x7FFF_0000,
                     sigmask: 0,
                     active_signal_frame: None,
+                    settings: calls::Settings::new(LAB_DESCRIPTORS),
                 },
                 budget,
             )
@@ -460,6 +502,7 @@ impl GraftTier0Runtime {
             process,
             procs: &mut self.procs,
             now_ms: &mut self.now_ms,
+            dice: &mut self.dice,
             mem,
         })
     }
@@ -837,17 +880,7 @@ impl GraftTier0Runtime {
                             pm.readers_open = pm.readers_open.saturating_sub(1);
                         }
                     }
-                    OfdKind::RegularFile { .. } => {
-                        for i in 0..self.locks.len() {
-                            let lk = self.locks.as_slice()[i];
-                            if lk.active
-                                && lk.family == (GraftLockFamily::OpenFileDescription { ofd_id })
-                                && let Some(lm) = self.locks.get_mut(i)
-                            {
-                                lm.active = false;
-                            }
-                        }
-                    }
+                    OfdKind::RegularFile { .. } => self.locks.ended(ofd_id),
                     _ => {}
                 }
             }
@@ -957,16 +990,7 @@ impl GraftTier0Runtime {
         if let Ok(ofd) = self.find_ofd(slot.ofd_id)
             && let OfdKind::RegularFile { file_id } = ofd.kind
         {
-            for i in 0..self.locks.len() {
-                let lk = self.locks.as_slice()[i];
-                if lk.active
-                    && lk.file_id == file_id
-                    && lk.family == (GraftLockFamily::PosixProcess { pid })
-                    && let Some(lm) = self.locks.get_mut(i)
-                {
-                    lm.active = false;
-                }
-            }
+            self.locks.closed(pid, file_id);
         }
         self.bump_ofd_ref(slot.ofd_id, -1);
         Ok(())
@@ -1090,48 +1114,42 @@ impl GraftTier0Runtime {
         Ok(ready)
     }
 
-    /// `fos-0wt7`: Acquire POSIX process lock or OFD lock on a regular-file FD!
-    pub fn acquire_file_lock(
+    /// `fos-0wt7`: Take a record lock on all of a regular file, for the process
+    /// or, if `of_the_opening`, for the opening that `fd` shares with others.
+    pub fn lock_file(
         &mut self,
         pid: u64,
         fd: i32,
-        is_ofd: bool,
+        (of_the_opening, writes): (bool, bool),
         budget: &mut AllocBudget,
-    ) -> Result<u64, GraftError> {
+    ) -> Result<Owner, GraftError> {
         let slot = self.find_open_fd(pid, fd)?;
         let ofd = self.find_ofd(slot.ofd_id)?;
         let OfdKind::RegularFile { file_id } = ofd.kind else {
             return Err(GraftError::Errno(EINVAL));
         };
-        let family = if is_ofd {
-            GraftLockFamily::OpenFileDescription {
-                ofd_id: slot.ofd_id,
-            }
+        let owner = if of_the_opening {
+            Owner::Opening(slot.ofd_id)
         } else {
-            GraftLockFamily::PosixProcess { pid }
+            Owner::Process(pid)
         };
-        let lid = self.next_lock_id;
-        self.locks
-            .try_push(
-                GraftLock {
-                    lock_id: lid,
-                    file_id,
-                    family,
-                    active: true,
-                },
-                budget,
-            )
-            .map_err(|_| GraftError::OutOfMemory)?;
-        self.next_lock_id += 1;
-        Ok(lid)
+        let wanted = Lock {
+            file: file_id,
+            owner,
+            whole: false,
+            writes,
+            first: 0,
+            last: i64::MAX as u64,
+        };
+        match self.locks.take(wanted, budget) {
+            Ok(None) => Ok(owner),
+            Ok(Some(_)) => Err(GraftError::Errno(EAGAIN)),
+            Err(_) => Err(GraftError::Errno(ENOLCK)),
+        }
     }
 
-    pub fn is_lock_active(&self, lock_id: u64) -> bool {
-        self.locks
-            .as_slice()
-            .iter()
-            .find(|l| l.lock_id == lock_id)
-            .is_some_and(|l| l.active)
+    pub fn holds_lock(&self, owner: Owner) -> bool {
+        self.locks.as_slice().iter().any(|lock| lock.owner == owner)
     }
 
     /// `fos-onbj`: Write private anonymous page `(pid, va_page)`!
@@ -1227,6 +1245,10 @@ impl GraftTier0Runtime {
             parent.image_id,
             budget,
         )?;
+        let last = self.procs.len().saturating_sub(1);
+        if let Some(child) = self.procs.get_mut(last) {
+            child.settings = parent.settings.anew();
+        }
         for &pf in parent_fds.as_slice() {
             if self
                 .fds
@@ -1292,6 +1314,7 @@ impl GraftTier0Runtime {
             .ok_or(GraftError::InvalidProcess)?;
         if let Some(pm) = self.procs.get_mut(ppos) {
             pm.image_id = new_image_id;
+            pm.settings = pm.settings.anew();
         }
         while let Some(fd) = self
             .fds
@@ -1452,12 +1475,12 @@ impl GraftTier0Runtime {
     }
 
     pub fn verify_invariants(&self) -> Result<(), GraftError> {
-        // Every active OFD lock must reference an OFD with `ref_count > 0`!
-        for lk in self.locks.as_slice() {
-            if !lk.active {
-                continue;
-            }
-            if let GraftLockFamily::OpenFileDescription { ofd_id } = lk.family {
+        // Every active OFD lock must reference an OFD with `ref_count > 0`! Those
+        // of a program that the lab runs are its own.
+        for lock in self.locks.as_slice() {
+            if let Owner::Opening(ofd_id) = lock.owner
+                && ofd_id < LAB_OPENING
+            {
                 let alive = self
                     .ofds
                     .as_slice()
@@ -1525,14 +1548,31 @@ pub struct PagePerm {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraftExecFault {
-    Unmapped { va: u64 },
-    ReadProtected { va: u64 },
-    WriteProtected { va: u64 },
-    ExecProtected { va: u64 },
-    UnalignedInstructionFetch { pc: u64 },
-    IllegalInstruction { pc: u64, opcode: u32 },
-    StepBudgetExhausted { steps: u64 },
+    Unmapped {
+        va: u64,
+    },
+    ReadProtected {
+        va: u64,
+    },
+    WriteProtected {
+        va: u64,
+    },
+    ExecProtected {
+        va: u64,
+    },
+    UnalignedInstructionFetch {
+        pc: u64,
+    },
+    IllegalInstruction {
+        pc: u64,
+        opcode: u32,
+    },
+    StepBudgetExhausted {
+        steps: u64,
+    },
     WaitsForChild,
+    /// Another process holds the lock that it wants.
+    WaitsForLock,
     Elf(ElfError),
     Zone(ZoneError),
     Vfs(VfsError),
@@ -1543,6 +1583,8 @@ pub enum GraftExecFault {
 struct MappedPage {
     base_va: u64,
     perm: PagePerm,
+    /// It is from `brk` or `mmap`, and has nothing of a file.
+    came_empty: bool,
     data: FallibleVec<u8>,
 }
 
@@ -1550,6 +1592,10 @@ struct MappedPage {
 pub struct UserAddressSpace {
     page_size: u64,
     pages: FallibleVec<MappedPage>,
+    /// Where `brk` and `mmap` can give out pages. It is empty until a program
+    /// is loaded.
+    room: Range<u64>,
+    heap: Heap,
 }
 
 impl UserAddressSpace {
@@ -1568,6 +1614,32 @@ impl UserAddressSpace {
         Self {
             page_size,
             pages: FallibleVec::new(),
+            room: 0..0,
+            heap: Heap { start: 0, now: 0 },
+        }
+    }
+
+    /// Let `brk` and `mmap` give out pages in `room`. The heap starts there.
+    fn give_room(&mut self, room: Range<u64>) {
+        self.heap = Heap {
+            start: room.start,
+            now: room.start,
+        };
+        self.room = room;
+    }
+
+    /// The address of each page, in no order.
+    fn bases(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pages.as_slice().iter().map(|page| page.base_va)
+    }
+
+    /// Take away the pages at `at`.
+    fn unmap(&mut self, at: &Range<u64>) {
+        let mut i = 0;
+        while let Some(page) = self.pages.as_slice().get(i) {
+            if !at.contains(&page.base_va) || self.pages.try_swap_remove(i).is_err() {
+                i += 1;
+            }
         }
     }
 
@@ -1628,6 +1700,7 @@ impl UserAddressSpace {
                 MappedPage {
                     base_va,
                     perm,
+                    came_empty: false,
                     data,
                 },
                 budget,
@@ -1838,14 +1911,15 @@ enum ZoneFdKind {
         offset: usize,
         can_read: bool,
         can_write: bool,
-        /// Opened with `O_PATH`: no call that takes an open file takes this one.
-        path_only: bool,
     },
+    /// Both ends have the number of their pipe, which no other pipe gets.
     GraftPipeRead {
         graft_fd: i32,
+        pipe: u64,
     },
     GraftPipeWrite {
         graft_fd: i32,
+        pipe: u64,
     },
     Memfd {
         data: FallibleVec<u8>,
@@ -1853,9 +1927,57 @@ enum ZoneFdKind {
     },
 }
 
+/// From here up are the openings of the programs that the lab runs, and below it
+/// those of [`GraftTier0Runtime`]. Both count from 1.
+const LAB_OPENING: u64 = 1 << 62;
+
+impl ZoneFdKind {
+    /// What locks on this open file are about, number `at` of those of process
+    /// `pid`. What is in the VFS is the same file for two openings, and so are the
+    /// two ends of a pipe. Nothing else is.
+    fn opened(&self, pid: u64, at: usize) -> Opened {
+        let own = LAB_OPENING << 1 | pid << 16 | at as u64;
+        match self {
+            Self::VfsFile {
+                vfs_handle,
+                node_key: node,
+                ..
+            } => {
+                // The lab's mounts, nodes and generations are counted too.
+                let file = node.mount_id << 48 | node.inode_gen << 32 | node.inode_id;
+                Opened {
+                    file: LAB_OPENING | file,
+                    opening: LAB_OPENING | *vfs_handle,
+                }
+            }
+            Self::GraftPipeRead { pipe, .. } | Self::GraftPipeWrite { pipe, .. } => Opened {
+                file: LAB_OPENING << 1 | LAB_OPENING | *pipe,
+                opening: own,
+            },
+            _ => Opened {
+                file: own,
+                opening: own,
+            },
+        }
+    }
+}
+
+/// A descriptor of the process: a number, and the open file that it names.
 struct ZoneFdSlot {
     fd: i32,
-    open: bool,
+    /// Whether it closes when the process runs another program.
+    closes: bool,
+    /// Where in [`ZoneProcIo::openings`] that file is.
+    opening: usize,
+}
+
+/// An open file. All descriptors that name it share its place and its flags.
+struct ZoneOpening {
+    /// How many do. It closes with the last one, and the next file that opens
+    /// takes its place in the list.
+    names: usize,
+    /// What `F_GETFL` reports.
+    flags: u64,
     kind: ZoneFdKind,
 }
 
@@ -1867,10 +1989,13 @@ struct ZoneProcIo<'a> {
     zone_root_dir_handle: u64,
     uid: u32,
     gid: u32,
+    /// The permissions that a new file does not get.
+    umask: u16,
     stdin: &'a [u8],
     stdout: FallibleVec<u8>,
     stderr: FallibleVec<u8>,
     fds: FallibleVec<ZoneFdSlot>,
+    openings: FallibleVec<ZoneOpening>,
     next_inode_id: u64,
     exited: Option<i32>,
     syscalls_executed: u64,
@@ -1889,21 +2014,25 @@ impl<'a> ZoneProcIo<'a> {
         stdin: &'a [u8],
         budget: &mut AllocBudget,
     ) -> Result<Self, GraftExecFault> {
-        let mut fds = FallibleVec::new();
-        for (fd, kind) in [
-            (0, ZoneFdKind::Stdin { offset: 0 }),
-            (1, ZoneFdKind::Stdout),
-            (2, ZoneFdKind::Stderr),
+        let (mut fds, mut openings) = (FallibleVec::new(), FallibleVec::new());
+        for (fd, flags, kind) in [
+            (0, O_RDONLY, ZoneFdKind::Stdin { offset: 0 }),
+            (1, O_WRONLY, ZoneFdKind::Stdout),
+            (2, O_WRONLY, ZoneFdKind::Stderr),
         ] {
-            fds.try_push(
-                ZoneFdSlot {
-                    fd,
-                    open: true,
-                    kind,
-                },
-                budget,
-            )
-            .map_err(|_| GraftExecFault::OutOfMemory)?;
+            let slot = ZoneFdSlot {
+                fd,
+                closes: false,
+                opening: fd as usize,
+            };
+            let opening = ZoneOpening {
+                names: 1,
+                flags,
+                kind,
+            };
+            fds.try_push(slot, budget)
+                .and_then(|()| openings.try_push(opening, budget))
+                .map_err(|_| GraftExecFault::OutOfMemory)?;
         }
         Ok(Self {
             pid,
@@ -1913,10 +2042,12 @@ impl<'a> ZoneProcIo<'a> {
             zone_root_dir_handle,
             uid: 1000,
             gid: 1000,
+            umask: 0o022,
             stdin,
             stdout: FallibleVec::new(),
             stderr: FallibleVec::new(),
             fds,
+            openings,
             next_inode_id,
             exited: None,
             syscalls_executed: 0,
@@ -1924,50 +2055,30 @@ impl<'a> ZoneProcIo<'a> {
         })
     }
 
-    fn alloc_lowest_fd(&self) -> i32 {
-        let mut cand = 0i32;
-        loop {
-            let used = self.fds.as_slice().iter().any(|f| f.open && f.fd == cand);
-            if !used {
-                return cand;
-            }
-            cand += 1;
-        }
+    /// Every descriptor that the process may get is below this one.
+    fn fds_end(&self, graft: &GraftTier0Runtime) -> i32 {
+        let process = graft.process(self.pid);
+        let limit = process.map_or(0, |of| of.settings.files.soft);
+        i32::try_from(limit).unwrap_or(i32::MAX)
     }
 
-    fn find_open_fd_pos(&self, fd: i32) -> Option<usize> {
-        self.fds
-            .as_slice()
-            .iter()
-            .position(|f| f.open && f.fd == fd)
+    fn slot(&self, fd: i32) -> Option<&ZoneFdSlot> {
+        self.fds.as_slice().iter().find(|slot| slot.fd == fd)
+    }
+
+    fn slot_mut(&mut self, fd: i32) -> Option<&mut ZoneFdSlot> {
+        let at = self.fds.as_slice().iter().position(|slot| slot.fd == fd)?;
+        self.fds.get_mut(at)
+    }
+
+    /// Where in `openings` the file is that descriptor `fd` names.
+    fn opening_of(&self, fd: i32) -> Option<usize> {
+        self.slot(fd).map(|slot| slot.opening)
     }
 
     fn close_all(&mut self, vfs: &mut VfsRuntime, graft: &mut GraftTier0Runtime) {
-        for i in 0..self.fds.len() {
-            if !self.fds.as_slice()[i].open {
-                continue;
-            }
-            if let Some(slot) = self.fds.get_mut(i) {
-                slot.open = false;
-                match slot.kind {
-                    ZoneFdKind::VfsFile { vfs_handle, .. } => {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "tearing down all open VFS handles during process exit cleanup"
-                        )]
-                        let _ = vfs.close_handle(vfs_handle);
-                    }
-                    ZoneFdKind::GraftPipeRead { graft_fd }
-                    | ZoneFdKind::GraftPipeWrite { graft_fd } => {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "tearing down all open Graft pipe handles during process exit cleanup"
-                        )]
-                        let _ = graft.sys_close(self.pid, graft_fd);
-                    }
-                    _ => {}
-                }
-            }
+        while let Some(&ZoneFdSlot { fd, .. }) = self.fds.as_slice().last() {
+            self.close_fd(fd, vfs, graft);
         }
     }
 
@@ -1993,7 +2104,7 @@ impl<'a> ZoneProcIo<'a> {
         graft: &mut GraftTier0Runtime,
         budget: &mut AllocBudget,
     ) -> i64 {
-        let Some(slot_pos) = self.find_open_fd_pos(fd) else {
+        let Some(at) = self.opening_of(fd) else {
             return -EBADF;
         };
         let pid = self.pid;
@@ -2004,7 +2115,7 @@ impl<'a> ZoneProcIo<'a> {
             Pipe { graft_fd: i32 },
             Memfd,
         }
-        let action = match &self.fds.as_slice()[slot_pos].kind {
+        let action = match &self.openings.as_slice()[at].kind {
             ZoneFdKind::Stdin { .. } | ZoneFdKind::GraftPipeRead { .. } => return -EBADF,
             ZoneFdKind::Stdout => Action::Stdout,
             ZoneFdKind::Stderr => Action::Stderr,
@@ -2014,7 +2125,7 @@ impl<'a> ZoneProcIo<'a> {
                 vfs_handle: *vfs_handle,
                 offset: pos_override.unwrap_or(*offset),
             },
-            ZoneFdKind::GraftPipeWrite { graft_fd } => Action::Pipe {
+            ZoneFdKind::GraftPipeWrite { graft_fd, .. } => Action::Pipe {
                 graft_fd: *graft_fd,
             },
             ZoneFdKind::Memfd { .. } => Action::Memfd,
@@ -2039,8 +2150,8 @@ impl<'a> ZoneProcIo<'a> {
             Action::Vfs { vfs_handle, offset } => match vfs.write_file(vfs_handle, offset, src) {
                 Ok(n) => {
                     if pos_override.is_none()
-                        && let Some(slot) = self.fds.get_mut(slot_pos)
-                        && let ZoneFdKind::VfsFile { offset: off, .. } = &mut slot.kind
+                        && let Some(opening) = self.openings.get_mut(at)
+                        && let ZoneFdKind::VfsFile { offset: off, .. } = &mut opening.kind
                     {
                         *off = off.saturating_add(n);
                     }
@@ -2055,8 +2166,8 @@ impl<'a> ZoneProcIo<'a> {
                 Err(_) => -EINVAL,
             },
             Action::Memfd => {
-                if let Some(slot) = self.fds.get_mut(slot_pos)
-                    && let ZoneFdKind::Memfd { data, offset } = &mut slot.kind
+                if let Some(opening) = self.openings.get_mut(at)
+                    && let ZoneFdKind::Memfd { data, offset } = &mut opening.kind
                 {
                     let start = pos_override.unwrap_or(*offset);
                     let end = start.saturating_add(src.len());
@@ -2092,7 +2203,7 @@ impl<'a> ZoneProcIo<'a> {
         vfs: &VfsRuntime,
         graft: &mut GraftTier0Runtime,
     ) -> i64 {
-        let Some(slot_pos) = self.find_open_fd_pos(fd) else {
+        let Some(at) = self.opening_of(fd) else {
             return -EBADF;
         };
         let pid = self.pid;
@@ -2102,7 +2213,7 @@ impl<'a> ZoneProcIo<'a> {
             Pipe { graft_fd: i32 },
             Memfd,
         }
-        let action = match &self.fds.as_slice()[slot_pos].kind {
+        let action = match &self.openings.as_slice()[at].kind {
             ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
                 return -EBADF;
             }
@@ -2113,7 +2224,7 @@ impl<'a> ZoneProcIo<'a> {
                 vfs_handle: *vfs_handle,
                 offset: pos_override.unwrap_or(*offset),
             },
-            ZoneFdKind::GraftPipeRead { graft_fd } => Action::Pipe {
+            ZoneFdKind::GraftPipeRead { graft_fd, .. } => Action::Pipe {
                 graft_fd: *graft_fd,
             },
             ZoneFdKind::Memfd { .. } => Action::Memfd,
@@ -2123,8 +2234,8 @@ impl<'a> ZoneProcIo<'a> {
                 let avail = self.stdin.len().saturating_sub(offset);
                 let n = dst.len().min(avail);
                 dst[..n].copy_from_slice(&self.stdin[offset..offset + n]);
-                if let Some(slot) = self.fds.get_mut(slot_pos)
-                    && let ZoneFdKind::Stdin { offset: off } = &mut slot.kind
+                if let Some(opening) = self.openings.get_mut(at)
+                    && let ZoneFdKind::Stdin { offset: off } = &mut opening.kind
                 {
                     *off = off.saturating_add(n);
                 }
@@ -2138,8 +2249,8 @@ impl<'a> ZoneProcIo<'a> {
                     Err(_) => return -EBADF,
                 };
                 if pos_override.is_none()
-                    && let Some(slot) = self.fds.get_mut(slot_pos)
-                    && let ZoneFdKind::VfsFile { offset: off, .. } = &mut slot.kind
+                    && let Some(opening) = self.openings.get_mut(at)
+                    && let ZoneFdKind::VfsFile { offset: off, .. } = &mut opening.kind
                 {
                     *off = off.saturating_add(n);
                 }
@@ -2151,8 +2262,8 @@ impl<'a> ZoneProcIo<'a> {
                 Err(_) => -EINVAL,
             },
             Action::Memfd => {
-                if let Some(slot) = self.fds.get_mut(slot_pos)
-                    && let ZoneFdKind::Memfd { data, offset } = &mut slot.kind
+                if let Some(opening) = self.openings.get_mut(at)
+                    && let ZoneFdKind::Memfd { data, offset } = &mut opening.kind
                 {
                     let start = pos_override.unwrap_or(*offset);
                     let avail = data.len().saturating_sub(start);
@@ -2180,12 +2291,12 @@ impl<'a> ZoneProcIo<'a> {
         vfs: &VfsRuntime,
         graft: &GraftTier0Runtime,
     ) -> Result<usize, i64> {
-        let slot_pos = self.find_open_fd_pos(fd).ok_or(-EBADF)?;
-        let (size, place) = match &self.fds.as_slice()[slot_pos].kind {
+        let at = self.opening_of(fd).ok_or(-EBADF)?;
+        let (size, place) = match &self.openings.as_slice()[at].kind {
             ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
                 return Err(-EBADF);
             }
-            ZoneFdKind::GraftPipeRead { graft_fd } => {
+            ZoneFdKind::GraftPipeRead { graft_fd, .. } => {
                 return graft
                     .pipe_ready(self.pid, *graft_fd)
                     .map_err(|error| match error {
@@ -2202,30 +2313,69 @@ impl<'a> ZoneProcIo<'a> {
         Ok(size.saturating_sub(pos_override.unwrap_or(place)))
     }
 
-    /// Give `kind` the lowest free descriptor.
-    fn open_fd(&mut self, kind: ZoneFdKind, budget: &mut AllocBudget) -> Result<i32, i64> {
-        let fd = self.alloc_lowest_fd();
+    /// Give `kind` the lowest free descriptor. `flags` has what `F_GETFL` is to
+    /// report, and `O_CLOEXEC` if the descriptor closes on `execve`.
+    fn open_fd(
+        &mut self,
+        kind: ZoneFdKind,
+        flags: u64,
+        graft: &GraftTier0Runtime,
+        budget: &mut AllocBudget,
+    ) -> Result<i32, i64> {
+        let mut numbers = 0..self.fds_end(graft);
+        let fd = numbers.find(|&fd| self.slot(fd).is_none()).ok_or(-EMFILE)?;
+        let mut openings = self.openings.as_slice().iter();
+        let free = openings.position(|opening| opening.names == 0);
         let slot = ZoneFdSlot {
             fd,
-            open: true,
+            closes: flags & O_CLOEXEC != 0,
+            opening: free.unwrap_or(self.openings.len()),
+        };
+        let opening = ZoneOpening {
+            names: 1,
+            flags: flags & !O_CLOEXEC,
             kind,
         };
-        match self.fds.try_push(slot, budget) {
-            Ok(()) => Ok(fd),
-            Err(_) => Err(-ENOMEM),
+        self.fds.try_push(slot, budget).map_err(|_| -ENOMEM)?;
+        let kept = match free.and_then(|at| self.openings.get_mut(at)) {
+            Some(free) => {
+                *free = opening;
+                Ok(())
+            }
+            None => self.openings.try_push(opening, budget),
+        };
+        if kept.is_err() {
+            let _ = self.fds.pop();
+            return Err(-ENOMEM);
         }
+        Ok(fd)
     }
 
+    /// Give up descriptor `fd`, and its file with the last one.
     fn close_fd(
         &mut self,
         fd: i32,
         vfs: &mut VfsRuntime,
         graft: &mut GraftTier0Runtime,
     ) -> Option<i64> {
-        let at = self.find_open_fd_pos(fd)?;
-        let slot = self.fds.get_mut(at)?;
-        slot.open = false;
-        match slot.kind {
+        let at = self.opening_of(fd)?;
+        self.fds.retain(|slot| slot.fd != fd);
+        let opening = self.openings.get_mut(at)?;
+        opening.names = opening.names.saturating_sub(1);
+        let Opened {
+            file,
+            opening: number,
+        } = opening.kind.opened(self.pid, at);
+        // Any descriptor of a file ends the locks of the process on it, but not one
+        // for its path alone.
+        if opening.flags & O_PATH == 0 {
+            graft.locks.closed(self.pid, file);
+        }
+        if opening.names > 0 {
+            return Some(0);
+        }
+        graft.locks.ended(number);
+        match opening.kind {
             ZoneFdKind::VfsFile { vfs_handle, .. } => {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -2233,7 +2383,8 @@ impl<'a> ZoneProcIo<'a> {
                 )]
                 let _ = vfs.close_handle(vfs_handle);
             }
-            ZoneFdKind::GraftPipeRead { graft_fd } | ZoneFdKind::GraftPipeWrite { graft_fd } => {
+            ZoneFdKind::GraftPipeRead { graft_fd, .. }
+            | ZoneFdKind::GraftPipeWrite { graft_fd, .. } => {
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "close(2) retires the FD slot; Graft pipe close only fails if the peer handle was already retired"
@@ -2256,6 +2407,7 @@ impl<'a> ZoneProcIo<'a> {
         budget: &mut AllocBudget,
     ) -> Result<i64, GraftExecFault> {
         self.syscalls_executed += 1;
+        vfs.set_date(graft.date());
         let Some(call) = decode_probed_syscall(self.isa, nr) else {
             // Unfiltered unknown syscall -> record gap via GraftTier0Runtime and return -ENOSYS!
             let res = graft
@@ -2275,19 +2427,40 @@ impl<'a> ZoneProcIo<'a> {
             return Ok(answer);
         }
         let mut files = LabFiles {
+            nr,
             io: self,
             mem,
             vfs,
             graft,
             budget,
         };
+        // First, as `fcntl` does more than lock.
+        let Ok(shared) = lock_calls::answer(&mut files, call, args);
+        match shared {
+            Some(lock_calls::Outcome::Return(answer)) => return Ok(answer),
+            // The lab runs nothing else until this program has ended.
+            Some(lock_calls::Outcome::Wait(_)) => return Err(GraftExecFault::WaitsForLock),
+            None => {}
+        }
         let Ok(shared) = file_calls::answer(&mut files, call, args);
+        if let Some(answer) = shared {
+            return Ok(answer);
+        }
+        let Ok(shared) = name_calls::answer(&mut files, call, args);
+        if let Some(answer) = shared {
+            return Ok(answer);
+        }
+        let Ok(shared) = stat_calls::answer(&mut files, call, args);
+        if let Some(answer) = shared {
+            return Ok(answer);
+        }
+        let Ok(shared) = memory_calls::answer(&mut files, call, args);
         if let Some(answer) = shared {
             return Ok(answer);
         }
 
         match call {
-            Tier0Call::Openat => Ok(files.openat(nr, args)),
+            Tier0Call::Openat => Ok(files.openat(args)),
 
             Tier0Call::Wait4 => {
                 let waited = graft.sys_wait4(self.pid, args, mem);
@@ -2320,7 +2493,9 @@ impl<'a> ZoneProcIo<'a> {
                     data: FallibleVec::new(),
                     offset: 0,
                 };
-                Ok(self.open_fd(kind, budget).map_or_else(|e| e, i64::from))
+                let flags = O_RDWR | file_calls::largefile(self.isa);
+                let opened = self.open_fd(kind, flags, graft, budget);
+                Ok(opened.map_or_else(|e| e, i64::from))
             }
 
             _ => graft
@@ -2330,8 +2505,8 @@ impl<'a> ZoneProcIo<'a> {
     }
 }
 
-/// The mode bits that a new file does not get. No program in the lab changes them.
-const UMASK: u16 = 0o022;
+/// The longest path that the lab takes, with its NUL.
+const MAX_LAB_PATH: usize = 256;
 
 /// What a program is told for an error that stopped its call on a path.
 fn vfs_errno(error: VfsError) -> i64 {
@@ -2347,8 +2522,11 @@ fn vfs_errno(error: VfsError) -> i64 {
     }
 }
 
-/// The open files of a program that the lab runs, for [`file_calls::answer`].
+/// The open files and the memory of a program that the lab runs, for
+/// [`file_calls::answer`] and [`memory_calls::answer`].
 struct LabFiles<'a, 'b> {
+    /// The number of the call that it makes.
+    nr: u64,
     io: &'a mut ZoneProcIo<'b>,
     mem: &'a mut UserAddressSpace,
     vfs: &'a mut VfsRuntime,
@@ -2357,28 +2535,46 @@ struct LabFiles<'a, 'b> {
 }
 
 impl LabFiles<'_, '_> {
-    fn kind(&self, fd: u32) -> Option<&ZoneFdKind> {
-        let slot = self.io.find_open_fd_pos(fd as i32)?;
-        self.io.fds.as_slice().get(slot).map(|slot| &slot.kind)
+    fn opening(&self, fd: u32) -> Option<&ZoneOpening> {
+        let at = self.io.opening_of(fd as i32)?;
+        self.io.openings.as_slice().get(at)
     }
 
-    /// `openat`, whose number is `nr`: find what the path names in the zone, and
-    /// do with it what [`file_calls::Opening`] says.
-    fn openat(&mut self, nr: u64, [dirfd, path_va, flags, mode, ..]: [u64; 6]) -> i64 {
+    fn opening_mut(&mut self, fd: u32) -> Option<&mut ZoneOpening> {
+        let at = self.io.opening_of(fd as i32)?;
+        self.io.openings.get_mut(at)
+    }
+
+    fn kind(&self, fd: u32) -> Option<&ZoneFdKind> {
+        self.opening(fd).map(|opening| &opening.kind)
+    }
+
+    /// The page that `at` is in.
+    fn page(&self, at: u64) -> Option<&MappedPage> {
+        self.mem.pages.as_slice().get(self.mem.find_page(at)?)
+    }
+
+    /// Record that the program asked for something that it would get from Linux,
+    /// and that it is told `errno`. This says what it is told.
+    fn missing(&mut self, errno: i64) -> i64 {
+        let gap = UnsupportedCallGapRecord {
+            pid: self.io.pid,
+            isa: self.io.isa,
+            syscall_nr: self.nr,
+            in_part: true,
+            returned_errno: errno,
+        };
+        let recorded = self.graft.record_gap(gap, self.budget);
+        recorded.map_or(-ENOMEM, |()| errno)
+    }
+
+    /// `openat`: find what the path names in the zone, and do with it what
+    /// [`file_calls::Opening`] says.
+    fn openat(&mut self, [dirfd, path_va, flags, mode, ..]: [u64; 6]) -> i64 {
         let opening = match file_calls::Opening::new(self.io.isa, flags) {
             Ok(opening) => opening,
             Err(file_calls::BadFlags::Refused(errno)) => return errno,
-            Err(file_calls::BadFlags::Missing { errno, .. }) => {
-                let gap = UnsupportedCallGapRecord {
-                    pid: self.io.pid,
-                    isa: self.io.isa,
-                    syscall_nr: nr,
-                    in_part: true,
-                    returned_errno: errno,
-                };
-                let recorded = self.graft.record_gap(gap, self.budget);
-                return recorded.map_or(-ENOMEM, |()| errno);
-            }
+            Err(file_calls::BadFlags::Missing { errno, .. }) => return self.missing(errno),
         };
         let opened = self.open_path(opening, dirfd as u32, path_va, mode);
         opened.map_or_else(|errno| errno, i64::from)
@@ -2392,33 +2588,22 @@ impl LabFiles<'_, '_> {
         mode: u64,
     ) -> Result<i32, i64> {
         use file_calls::{Found, Step};
-        let raw = self.mem.read_cstr(path_va, 256, self.budget);
-        let raw = raw.map_err(|_| -EFAULT)?;
+        let raw = self.path_at(path_va)?;
         let path = core::str::from_utf8(raw.as_slice()).map_err(|_| -EINVAL)?;
         let opening = opening.at(path.as_bytes())?;
-        // The root of the zone is the working directory too. No `..` leaves the
-        // directory that a path starts from.
-        let from = if path.starts_with('/') || dirfd as i32 == AT_FDCWD {
-            self.io.zone_root_dir_handle
-        } else {
-            match self.kind(dirfd).ok_or(-EBADF)? {
-                ZoneFdKind::VfsFile { vfs_handle, .. } => *vfs_handle,
-                _ => return Err(-ENOTDIR),
-            }
-        };
+        let from = self.start_of(dirfd, path)?;
         let rel = path.trim_matches('/');
-        let rel = if rel.is_empty() { "." } else { rel };
         let (dir, name) = rel.rsplit_once('/').unwrap_or((".", rel));
 
         // What is there, or the directory that a new file would be in.
-        let there = self.vfs.resolve_last_beneath(from, rel, opening.follows());
+        let there = self.resolve(from, rel, opening.follows());
         let is_new = there == Err(VfsError::NotFound);
         let key = if is_new {
-            self.vfs.resolve_beneath(from, dir)
+            self.resolve(from, dir, true)
         } else {
             there
         };
-        let key = key.map_err(vfs_errno)?;
+        let key = key.map_err(|error| self.unresolved(error))?;
         let node = self.vfs.node(key).map_err(vfs_errno)?;
         let (reads, writes) = (self.may(&node, 0o4), self.may(&node, 0o2));
         let found = match node.kind {
@@ -2451,22 +2636,9 @@ impl LabFiles<'_, '_> {
                 (key, Some(user))
             }
             Step::Create => {
-                let ino = self.io.next_inode_id;
-                self.io.next_inode_id += 1;
-                let new = self.vfs.create_entry(
-                    key,
-                    name,
-                    ino,
-                    NodeKind::File,
-                    None,
-                    user.uid,
-                    user.gid,
-                    mode as u16 & 0o7777 & !UMASK,
-                    0,
-                    self.budget,
-                );
+                let mode = mode as u16 & 0o7777 & !self.io.umask;
                 // Its mode is for whoever opens it next.
-                (new.map_err(vfs_errno)?, None)
+                (self.create(key, name, NodeKind::File, mode)?, None)
             }
         };
         let vfs_handle = self.open_node(key, rights, cred)?;
@@ -2476,13 +2648,107 @@ impl LabFiles<'_, '_> {
             offset: 0,
             can_read: opening.reads(),
             can_write: opening.writes(),
-            path_only: opening.path_only(),
         };
-        let opened = self.io.open_fd(kind, self.budget);
+        let flags = opening.kept() | opening.flags() & (O_NONBLOCK | O_CLOEXEC);
+        let opened = self.io.open_fd(kind, flags, self.graft, self.budget);
         if opened.is_err() {
             self.vfs.close_handle(vfs_handle).map_err(vfs_errno)?;
         }
         opened
+    }
+
+    /// The path at `va`. One that is longer than the lab takes, or that is not text,
+    /// is a gap.
+    fn path_at(&mut self, va: u64) -> Result<FallibleVec<u8>, i64> {
+        match self.mem.read_cstr(va, MAX_LAB_PATH, self.budget) {
+            Ok(path) if core::str::from_utf8(path.as_slice()).is_ok() => Ok(path),
+            Ok(_) => Err(self.missing(-EINVAL)),
+            Err(GraftExecFault::OutOfMemory) => Err(-ENOMEM),
+            Err(_) => {
+                let is_long = self.mem.read_bytes(va, &mut [0; MAX_LAB_PATH]).is_ok();
+                Err(if is_long {
+                    self.missing(-EINVAL)
+                } else {
+                    -EFAULT
+                })
+            }
+        }
+    }
+
+    /// The directory in which `path` starts. The root of the zone is the working
+    /// directory too.
+    fn start_of(&self, fd: u32, path: &str) -> Result<u64, i64> {
+        if path.starts_with('/') || fd as i32 == AT_FDCWD {
+            return Ok(self.io.zone_root_dir_handle);
+        }
+        match self.kind(fd).ok_or(-EBADF)? {
+            ZoneFdKind::VfsFile { vfs_handle, .. } => Ok(*vfs_handle),
+            _ => Err(-ENOTDIR),
+        }
+    }
+
+    /// What `path` leads to from `from`. No `..` leaves the zone.
+    fn resolve(&mut self, from: u64, path: &str, follows: bool) -> Result<NodeKey, VfsError> {
+        let path = path.trim_start_matches('/');
+        let path = if path.is_empty() { "." } else { path };
+        let root = self.io.zone_root_dir_handle;
+        self.vfs.resolve_from(root, from, path, follows)
+    }
+
+    /// What a program is told whose path led nowhere. A name that is longer than the
+    /// lab takes is a gap.
+    fn unresolved(&mut self, error: VfsError) -> i64 {
+        match error {
+            VfsError::InvalidName => self.missing(-EINVAL),
+            other => vfs_errno(other),
+        }
+    }
+
+    /// What is at a name, which is a gap if it is longer than the lab takes.
+    fn node_at(&mut self, at: At<'_, NodeKey>) -> Result<Option<VfsNode>, i64> {
+        let node = self.vfs.child(*at.dir, name_of(at)?);
+        node.map_err(|error| self.unresolved(error))
+    }
+
+    /// The file whose mode or times a call changes. Doctrine C12: that is as much a
+    /// change of the zone's files as any other. The lab keeps neither for a pipe.
+    fn changing(&mut self, node: &LabNode) -> Result<NodeKey, i64> {
+        match *node {
+            _ if !self.io.zone_root_rights.contains(Rights::WRITE) => Err(-EACCES),
+            LabNode::File(key) => Ok(key),
+            LabNode::Pipe(_) => Err(self.missing(-EINVAL)),
+        }
+    }
+
+    /// What the user may do with the file `key`.
+    fn there(&self, key: NodeKey) -> Result<There<LabNode>, i64> {
+        let node = self.vfs.node(key).map_err(vfs_errno)?;
+        let each = [R_OK, W_OK, X_OK].into_iter();
+        Ok(There {
+            node: LabNode::File(key),
+            may: each
+                .filter(|&bit| self.may(&node, bit as u16).is_ok())
+                .sum(),
+            is_read_only: false,
+            is_own: node.uid == self.io.uid,
+        })
+    }
+
+    /// Put something new into the directory `dir`, which belongs to the user then.
+    fn create(
+        &mut self,
+        dir: NodeKey,
+        name: &str,
+        kind: NodeKind,
+        mode: u16,
+    ) -> Result<NodeKey, i64> {
+        let ino = self.io.next_inode_id;
+        self.io.next_inode_id += 1;
+        let (uid, gid) = (self.io.uid, self.io.gid);
+        let new = self
+            .vfs
+            .create_entry(dir, name, ino, kind, None, uid, gid, mode, 0, self.budget);
+        new.map_err(vfs_errno)
     }
 
     fn open_node(
@@ -2563,14 +2829,16 @@ impl LabFiles<'_, '_> {
     }
 
     fn write_piece(&mut self, fd: u32, at: Option<u64>, (va, len): file_calls::Part) -> i64 {
-        let at = at.map(|at| at as usize);
+        use file_calls::Files;
+        let (place, size) = self.place(fd);
+        let flags = self.opening(fd).map_or(0, |opening| opening.flags);
+        // `pwrite(2)`: on Linux a call that names a place appends as well.
+        let appends = flags & O_APPEND != 0;
+        let end = size.filter(|_| appends);
+        let start = end.or(at).unwrap_or(place);
         let room = match self.kind(fd) {
-            Some(ZoneFdKind::VfsFile { offset, .. }) => {
-                VFS_FILE_MAX_BYTES.saturating_sub(at.unwrap_or(*offset))
-            }
-            Some(ZoneFdKind::Memfd { offset, .. }) => {
-                MEMFD_MAX_BYTES.saturating_sub(at.unwrap_or(*offset))
-            }
+            Some(ZoneFdKind::VfsFile { .. }) => VFS_FILE_MAX_BYTES.saturating_sub(start as usize),
+            Some(ZoneFdKind::Memfd { .. }) => MEMFD_MAX_BYTES.saturating_sub(start as usize),
             _ => VFS_FILE_MAX_BYTES,
         };
         if room == 0 {
@@ -2581,6 +2849,10 @@ impl LabFiles<'_, '_> {
         if self.mem.read_bytes(va, bytes).is_err() {
             return -EFAULT;
         }
+        if at.is_none() {
+            self.set_place(fd, start);
+        }
+        let at = at.map(|_| start as usize);
         self.io
             .write_fd_bytes(fd as i32, bytes, at, self.vfs, self.graft, self.budget)
     }
@@ -2605,16 +2877,17 @@ impl calls::Program for LabFiles<'_, '_> {
 impl file_calls::Files for LabFiles<'_, '_> {
     fn open(&self, fd: u32) -> Option<file_calls::Open> {
         use file_calls::{Kind, Open};
-        Some(match self.kind(fd)? {
+        let opening = self.opening(fd)?;
+        if opening.flags & O_PATH != 0 {
+            return None;
+        }
+        Some(match &opening.kind {
             ZoneFdKind::Stdin { .. } | ZoneFdKind::GraftPipeRead { .. } => {
                 Open::new(Kind::Stream, true, false)
             }
             ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
                 Open::new(Kind::Stream, false, true)
             }
-            ZoneFdKind::VfsFile {
-                path_only: true, ..
-            } => return None,
             ZoneFdKind::VfsFile {
                 node_key,
                 can_read,
@@ -2633,7 +2906,7 @@ impl file_calls::Files for LabFiles<'_, '_> {
         })
     }
 
-    fn place(&self, fd: u32) -> (u64, u64) {
+    fn place(&self, fd: u32) -> (u64, Option<u64>) {
         let (place, size) = match self.kind(fd) {
             Some(ZoneFdKind::VfsFile {
                 node_key, offset, ..
@@ -2644,14 +2917,13 @@ impl file_calls::Files for LabFiles<'_, '_> {
             Some(ZoneFdKind::Memfd { data, offset }) => (*offset, data.len()),
             _ => (0, 0),
         };
-        (place as u64, size as u64)
+        (place as u64, Some(size as u64))
     }
 
     fn set_place(&mut self, fd: u32, place: u64) {
-        let slot = self.io.find_open_fd_pos(fd as i32);
-        if let Some(slot) = slot.and_then(|slot| self.io.fds.get_mut(slot))
+        if let Some(opening) = self.opening_mut(fd)
             && let ZoneFdKind::VfsFile { offset, .. } | ZoneFdKind::Memfd { offset, .. } =
-                &mut slot.kind
+                &mut opening.kind
         {
             *offset = place as usize;
         }
@@ -2664,16 +2936,16 @@ impl file_calls::Files for LabFiles<'_, '_> {
         at: Option<u64>,
         parts: &[file_calls::Part],
     ) -> Result<i64, Self::Stop> {
-        file_calls::part_by_part(parts, |part| Ok(self.move_part(fd, way, at, part)))
+        file_calls::part_by_part(at, parts, |at, part| Ok(self.move_part(fd, way, at, part)))
     }
 
     fn resize(&mut self, fd: u32, size: u64) -> Result<i64, Self::Stop> {
         let size = size as usize;
-        let slot = self.io.find_open_fd_pos(fd as i32);
-        let Some(slot) = slot.and_then(|slot| self.io.fds.get_mut(slot)) else {
+        let at = self.io.opening_of(fd as i32);
+        let Some(opening) = at.and_then(|at| self.io.openings.get_mut(at)) else {
             return Ok(-EBADF);
         };
-        Ok(match &mut slot.kind {
+        Ok(match &mut opening.kind {
             ZoneFdKind::VfsFile { .. } if size > VFS_FILE_MAX_BYTES => -EFBIG,
             ZoneFdKind::VfsFile { vfs_handle, .. } => {
                 match self.vfs.truncate_file(*vfs_handle, size) {
@@ -2704,6 +2976,71 @@ impl file_calls::Files for LabFiles<'_, '_> {
         Ok(0)
     }
 
+    fn sync_all(&mut self) -> Result<i64, Self::Stop> {
+        self.io.fsync_calls += 1;
+        Ok(0)
+    }
+
+    /// No program of the lab runs another one, so nothing here closes that way.
+    /// `F_GETFD` tells what would.
+    fn close_range(&mut self, range: core::ops::RangeInclusive<u32>, on_exec: bool) {
+        let mut at = 0;
+        while let Some(&ZoneFdSlot { fd, .. }) = self.io.fds.as_slice().get(at) {
+            // One that closes is not in the list any more, and the next one is here.
+            if !range.contains(&(fd as u32)) {
+                at += 1;
+            } else if on_exec {
+                self.set_closes(fd as u32, true);
+                at += 1;
+            } else {
+                self.io.close_fd(fd, self.vfs, self.graft);
+            }
+        }
+    }
+
+    fn limit(&self) -> u32 {
+        self.io.fds_end(self.graft) as u32
+    }
+
+    fn flags(&self, fd: u32) -> Option<u64> {
+        self.opening(fd).map(|opening| opening.flags)
+    }
+
+    fn set_flags(&mut self, fd: u32, flags: u64) {
+        if let Some(opening) = self.opening_mut(fd) {
+            opening.flags = flags;
+        }
+    }
+
+    fn closes(&self, fd: u32) -> bool {
+        self.io.slot(fd as i32).is_some_and(|slot| slot.closes)
+    }
+
+    fn set_closes(&mut self, fd: u32, closes: bool) {
+        if let Some(slot) = self.io.slot_mut(fd as i32) {
+            slot.closes = closes;
+        }
+    }
+
+    fn copy(&mut self, old: u32, new: u32) -> Result<(), i64> {
+        let opening = self.io.opening_of(old as i32).ok_or(-EBADF)?;
+        let slot = ZoneFdSlot {
+            fd: new as i32,
+            closes: false,
+            opening,
+        };
+        let named = self.io.fds.try_push(slot, self.budget);
+        named.map_err(|_| -ENOMEM)?;
+        if let Some(opening) = self.io.openings.get_mut(opening) {
+            opening.names += 1;
+        }
+        Ok(())
+    }
+
+    fn refuse_control(&mut self, _: u64) -> Result<i64, Self::Stop> {
+        Ok(self.missing(-EINVAL))
+    }
+
     fn directory(&self, into: &mut [u8; file_calls::MAX_DIRECTORY]) -> usize {
         into[0] = b'/';
         1
@@ -2711,22 +3048,34 @@ impl file_calls::Files for LabFiles<'_, '_> {
 
     fn open_pipe(&mut self, flags: u64) -> Result<[u32; 2], i64> {
         let cloexec = flags & O_CLOEXEC != 0;
-        let pipe = self.graft.sys_pipe2(self.io.pid, cloexec, self.budget);
-        let (read, write) = pipe.map_err(|error| match error {
+        let pipe = self.graft.next_pipe_id;
+        let made = self.graft.sys_pipe2(self.io.pid, cloexec, self.budget);
+        let (read, write) = made.map_err(|error| match error {
             GraftError::OutOfMemory => -ENOMEM,
             _ => -EINVAL,
         })?;
         let ends = [
-            ZoneFdKind::GraftPipeRead { graft_fd: read },
-            ZoneFdKind::GraftPipeWrite { graft_fd: write },
+            ZoneFdKind::GraftPipeRead {
+                graft_fd: read,
+                pipe,
+            },
+            ZoneFdKind::GraftPipeWrite {
+                graft_fd: write,
+                pipe,
+            },
         ];
+        let flags = flags & (O_NONBLOCK | O_CLOEXEC);
         let mut fds = [0; 2];
         for (at, end) in ends.into_iter().enumerate() {
-            match self.io.open_fd(end, self.budget) {
+            let access = if at == 0 { O_RDONLY } else { O_WRONLY };
+            let opened = self
+                .io
+                .open_fd(end, access | flags, self.graft, self.budget);
+            match opened {
                 Ok(fd) => fds[at] = fd as u32,
                 Err(errno) => {
                     if at > 0 {
-                        let _ = self.io.fds.pop();
+                        self.io.close_fd(fds[0] as i32, self.vfs, self.graft);
                     }
                     self.io.rollback_pipe_fds(self.graft, read, write);
                     return Err(errno);
@@ -2742,6 +3091,342 @@ impl file_calls::Files for LabFiles<'_, '_> {
 
     fn budget(&mut self) -> &mut AllocBudget {
         self.budget
+    }
+}
+
+/// The most pages that a program in the lab can have. It is what a program in
+/// the booted guest has in its window.
+const MOST_PAGES: usize = 4095;
+
+/// What a page gets for `access`.
+const fn page_perm(access: Access) -> PagePerm {
+    PagePerm {
+        read: !matches!(access, Access::None),
+        write: matches!(access, Access::ReadWrite),
+        exec: matches!(access, Access::ReadExecute),
+    }
+}
+
+impl lock_calls::Locking for LabFiles<'_, '_> {
+    fn process(&self) -> u64 {
+        self.io.pid
+    }
+
+    fn opened(&self, fd: u32) -> Opened {
+        let at = self.io.opening_of(fd as i32).unwrap_or(0);
+        let kind = self.kind(fd).unwrap_or(&ZoneFdKind::Stdout);
+        kind.opened(self.io.pid, at)
+    }
+
+    fn locks(&mut self) -> (&mut Locks, &mut AllocBudget) {
+        (&mut self.graft.locks, &mut *self.budget)
+    }
+
+    /// No other program of the lab waits while this one runs.
+    fn is_deadlock(&mut self, wanted: &Lock) -> Result<bool, CollectionError> {
+        let waits = core::iter::empty();
+        self.graft.locks.is_deadlock(wanted, waits, self.budget)
+    }
+}
+
+/// What a path or a descriptor leads to in the lab.
+#[derive(Clone, Copy, Debug)]
+enum LabNode {
+    File(NodeKey),
+    /// The pipe with this number, whichever of its ends the descriptor has.
+    Pipe(u64),
+}
+
+/// The names of a zone in the lab, which are all in one file system.
+impl name_calls::Names for LabFiles<'_, '_> {
+    type Dir = NodeKey;
+    type Node = LabNode;
+
+    fn path(&mut self, va: u64) -> Result<Result<FallibleVec<u8>, i64>, Self::Stop> {
+        Ok(self.path_at(va))
+    }
+
+    fn directory(&mut self, fd: u32, way: &[u8]) -> Result<NodeKey, i64> {
+        let way = core::str::from_utf8(way).map_err(|_| -EINVAL)?;
+        let from = self.start_of(fd, way)?;
+        let found = self.resolve(from, way, true);
+        let dir = found.map_err(|error| self.unresolved(error))?;
+        let node = self.vfs.node(dir).map_err(vfs_errno)?;
+        self.may(&node, 0o1)?;
+        Ok(dir)
+    }
+
+    fn file_system(&mut self, _dir: &NodeKey) -> Result<FileSystem, i64> {
+        Ok(FileSystem {
+            id: 0,
+            is_read_only: false,
+        })
+    }
+
+    fn find(&mut self, at: At<'_, NodeKey>) -> Result<Option<Entry>, i64> {
+        let node = self.node_at(at)?;
+        Ok(node.map(|node| Entry {
+            file: node.key.inode_id,
+            is_dir: node.kind == NodeKind::Directory,
+            writes: self.may(&node, 0o2).is_ok(),
+        }))
+    }
+
+    fn is_beneath(&mut self, dir: &NodeKey, above: At<'_, NodeKey>) -> bool {
+        let above = self.node_at(above).ok().flatten();
+        above.is_some_and(|above| self.vfs.is_beneath(*dir, above.key))
+    }
+
+    fn may_change(&mut self, dir: &NodeKey) -> Result<(), i64> {
+        let node = self.vfs.node(*dir).map_err(vfs_errno)?;
+        self.may(&node, 0o3)
+    }
+
+    /// Doctrine C12: no change here goes beyond what the zone was granted.
+    fn allows(&mut self, _change: &Change<'_, NodeKey>) -> Result<(), i64> {
+        if self.io.zone_root_rights.contains(Rights::WRITE) {
+            Ok(())
+        } else {
+            Err(-EACCES)
+        }
+    }
+
+    fn apply(&mut self, change: &Change<'_, NodeKey>) -> Result<(), i64> {
+        let gone = match *change {
+            Change::Remove { at, is_dir: true }
+            | Change::Rename {
+                to: at,
+                over: Some(true),
+                ..
+            } => self.node_at(at)?,
+            _ => None,
+        };
+        if gone.is_some_and(|dir| !self.vfs.is_empty(dir.key)) {
+            return Err(-ENOTEMPTY);
+        }
+        let done = match *change {
+            Change::MakeDir { at, mode } => {
+                let name = name_of(at)?;
+                return self
+                    .create(*at.dir, name, NodeKind::Directory, mode)
+                    .map(|_| ());
+            }
+            Change::Remove { at, .. } => self.vfs.unlink(*at.dir, name_of(at)?),
+            Change::Rename { from, to, .. } => {
+                let (old, new) = (name_of(from)?, name_of(to)?);
+                self.vfs.rename(*from.dir, old, *to.dir, new)
+            }
+        };
+        done.map(|_| ()).map_err(vfs_errno)
+    }
+
+    fn look(&mut self, dir: &NodeKey, last: &[u8], follows: bool) -> Result<There<LabNode>, i64> {
+        if last.is_empty() {
+            return self.there(*dir);
+        }
+        let last = core::str::from_utf8(last).map_err(|_| -EINVAL)?;
+        let (root, start) = (self.io.zone_root_dir_handle, (*dir, u64::MAX));
+        let found = self.vfs.resolve_in(root, start, last, follows);
+        let key = found.map_err(|error| self.unresolved(error))?;
+        self.there(key)
+    }
+
+    fn look_at(&mut self, fd: u32) -> Result<There<LabNode>, i64> {
+        let key = if fd as i32 == AT_FDCWD {
+            let root = self.vfs.handle(self.io.zone_root_dir_handle);
+            root.map_err(vfs_errno)?.node_key
+        } else {
+            match self.kind(fd).ok_or(-EBADF)? {
+                ZoneFdKind::VfsFile { node_key, .. } => *node_key,
+                ZoneFdKind::GraftPipeRead { pipe, .. }
+                | ZoneFdKind::GraftPipeWrite { pipe, .. } => {
+                    return Ok(There {
+                        node: LabNode::Pipe(*pipe),
+                        may: R_OK | W_OK,
+                        is_read_only: false,
+                        is_own: true,
+                    });
+                }
+                // The lab knows no mode for the others.
+                _ => return Err(self.missing(-EINVAL)),
+            }
+        };
+        self.there(key)
+    }
+
+    fn set_mode(&mut self, node: &LabNode, mode: u16) -> Result<(), i64> {
+        let key = self.changing(node)?;
+        self.vfs.set_mode(key, mode).map_err(vfs_errno)
+    }
+
+    fn umask(&mut self) -> &mut u16 {
+        &mut self.io.umask
+    }
+
+    fn refuse_rename(&mut self, _flags: u64) -> i64 {
+        self.missing(-EINVAL)
+    }
+}
+
+impl stat_calls::Stats for LabFiles<'_, '_> {
+    fn about(&mut self, node: &LabNode) -> Result<About, i64> {
+        let key = match *node {
+            LabNode::File(key) => key,
+            LabNode::Pipe(pipe) => {
+                return Ok(About {
+                    device: 2,
+                    file: pipe,
+                    mode: S_IFIFO as u16 | 0o600,
+                    links: 1,
+                    uid: self.io.uid,
+                    gid: self.io.gid,
+                    special: (0, 0),
+                    size: 0,
+                    sectors: 0,
+                    block: LAB_BLOCK,
+                    times: FileTimes::new(stat_calls::date_at(0)),
+                    born: None,
+                    mount: 2,
+                });
+            }
+        };
+        let node = self.vfs.node(key).map_err(vfs_errno)?;
+        let kind = match node.kind {
+            NodeKind::File => S_IFREG,
+            NodeKind::Directory => S_IFDIR,
+            NodeKind::Symlink => S_IFLNK,
+        };
+        let size = match node.symlink_target {
+            Some(target) => u64::from(target.len),
+            None => node.size_bytes as u64,
+        };
+        Ok(About {
+            device: 1,
+            file: key.inode_id,
+            mode: kind as u16 | node.mode,
+            links: self.vfs.links(key),
+            uid: node.uid,
+            gid: node.gid,
+            special: (0, 0),
+            size,
+            sectors: size.div_ceil(u64::from(LAB_BLOCK)) * u64::from(LAB_BLOCK / SECTOR),
+            block: LAB_BLOCK,
+            times: node.times,
+            born: Some(node.born),
+            mount: 1,
+        })
+    }
+
+    fn date(&mut self) -> Result<Moment, Self::Stop> {
+        Ok(self.graft.date())
+    }
+
+    fn set_times(
+        &mut self,
+        node: &LabNode,
+        times: [Option<Moment>; 2],
+        date: Moment,
+    ) -> Result<(), i64> {
+        let key = self.changing(node)?;
+        self.vfs.set_date(date);
+        self.vfs.set_times(key, times).map_err(vfs_errno)
+    }
+}
+
+/// What `stat` counts the size of a file on a disk in.
+const SECTOR: u32 = 512;
+/// The bytes that a file of the lab takes up at least, unless it is empty.
+const LAB_BLOCK: u32 = 8 * SECTOR;
+
+/// A name that [`LabFiles::path_at`] let through is text.
+fn name_of<'a>(at: At<'a, NodeKey>) -> Result<&'a str, i64> {
+    core::str::from_utf8(at.name).map_err(|_| -EINVAL)
+}
+
+impl memory_calls::Memory for LabFiles<'_, '_> {
+    fn page_size(&self) -> u64 {
+        self.mem.page_size()
+    }
+
+    fn room(&self) -> Range<u64> {
+        self.mem.room.clone()
+    }
+
+    fn page_from(&self, from: u64) -> Option<u64> {
+        self.mem.bases().filter(|&page| page >= from).min()
+    }
+
+    fn page_before(&self, before: u64) -> Option<u64> {
+        self.mem.bases().filter(|&page| page < before).max()
+    }
+
+    fn access(&self, at: u64) -> Access {
+        match self.page(at).map(|page| page.perm) {
+            Some(PagePerm { exec: true, .. }) => Access::ReadExecute,
+            Some(PagePerm { write: true, .. }) => Access::ReadWrite,
+            Some(PagePerm { read: true, .. }) => Access::Read,
+            _ => Access::None,
+        }
+    }
+
+    fn came_empty(&self, at: u64) -> bool {
+        self.page(at).is_some_and(|page| page.came_empty)
+    }
+
+    fn map(
+        &mut self,
+        at: Range<u64>,
+        access: Access,
+        for_file: bool,
+    ) -> Result<Result<(), i64>, Self::Stop> {
+        let kept = self.mem.bases().filter(|page| !at.contains(page)).count();
+        let more = (at.end - at.start) / self.mem.page_size;
+        if more > MOST_PAGES.saturating_sub(kept) as u64 {
+            return Ok(Err(-ENOMEM));
+        }
+        self.mem.unmap(&at);
+        for page in at.clone().step_by(self.mem.page_size as usize) {
+            let mapped = self.mem.map_page(page, page_perm(access), self.budget);
+            if mapped.is_err() {
+                self.mem.unmap(&at);
+                return Ok(Err(-ENOMEM));
+            }
+            let made = self.mem.find_page(page);
+            if let Some(made) = made.and_then(|made| self.mem.pages.get_mut(made)) {
+                made.came_empty = !for_file;
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn unmap(&mut self, at: Range<u64>) -> Result<Result<(), i64>, Self::Stop> {
+        self.mem.unmap(&at);
+        Ok(Ok(()))
+    }
+
+    fn protect(&mut self, at: Range<u64>, access: Access) -> Result<Result<(), i64>, Self::Stop> {
+        for page in 0..self.mem.pages.len() {
+            if let Some(page) = self.mem.pages.get_mut(page)
+                && at.contains(&page.base_va)
+            {
+                page.perm = page_perm(access);
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn heap(&mut self) -> &mut Heap {
+        &mut self.mem.heap
+    }
+
+    fn refuse_code(&mut self, _: Tier0Call, _: u64) -> Result<Result<(), i64>, Self::Stop> {
+        let told = self.missing(-EACCES);
+        Ok(if told == -EACCES { Ok(()) } else { Err(told) })
+    }
+
+    fn refuse_discard(&mut self) -> Result<Result<(), i64>, Self::Stop> {
+        let told = self.missing(-EINVAL);
+        Ok(if told == -EINVAL { Ok(()) } else { Err(told) })
     }
 }
 
@@ -3747,7 +4432,9 @@ impl GraftZoneExec {
             )
             .map_err(GraftExecFault::Zone)?;
 
+        let graft = GraftTier0Runtime::new();
         let mut vfs = VfsRuntime::new();
+        vfs.set_date(graft.date());
         let mount_id = 10;
         let zone_root_key = vfs
             .mount_zone_root(mount_id, zone_id.0 as u64, budget)
@@ -3774,7 +4461,7 @@ impl GraftZoneExec {
         Ok(Self {
             zones,
             vfs,
-            graft: GraftTier0Runtime::new(),
+            graft,
             ledger: LoaderResourceLedger::default(),
             zone_id,
             mount_id,
@@ -3965,11 +4652,18 @@ impl GraftZoneExec {
         let entry_va = staged.entry_va;
 
         // 2. Build real 16-byte-aligned System V initial stack via `elf_loader::build_initial_stack`.
+        // The bytes come from no file here, so `argv[0]` is the only path there is.
+        let name = argv.first().copied().unwrap_or("");
         let init_stack = match build_initial_stack(
             &staged,
             DEFAULT_ZONE_STACK_TOP,
-            argv,
-            envp,
+            ProgramStart {
+                argv,
+                envp,
+                name: name.as_bytes(),
+                uid: PROGRAM_ID,
+                gid: PROGRAM_ID,
+            },
             DEFAULT_ZONE_VDSO_BASE,
             [0xA5; 16],
             budget,
@@ -3984,6 +4678,7 @@ impl GraftZoneExec {
         // 3. Map all PT_LOAD segments (enforcing strict W^X!) + non-exec RW stack into UserAddressSpace.
         let mut mem = UserAddressSpace::new();
         let map_res: Result<Option<u64>, GraftExecFault> = (|| {
+            let mut image_end = 0;
             for seg in staged.segments.as_slice() {
                 let perm = PagePerm {
                     read: (seg.flags & PF_R) != 0,
@@ -3996,6 +4691,7 @@ impl GraftZoneExec {
                     .checked_add(USER_PAGE_SIZE - 1)
                     .ok_or(GraftExecFault::Elf(ElfError::InvalidSegmentBounds))?)
                     & !(USER_PAGE_SIZE - 1);
+                image_end = end_pg.max(image_end);
                 let mut pg = start_pg;
                 while pg < end_pg {
                     mem.map_page(pg, perm, budget)?;
@@ -4011,6 +4707,8 @@ impl GraftZoneExec {
                     mem.stage_write(seg.va_start.wrapping_add(sub_page_off), slice)?;
                 }
             }
+
+            mem.give_room(image_end..DEFAULT_ZONE_TLS_BASE.max(image_end));
 
             // Map strictly non-executable RW stack pages without clobbering any PT_LOAD page!
             let stack_perm = PagePerm {
@@ -4035,6 +4733,8 @@ impl GraftZoneExec {
                 mem.stage_write(va, s.as_bytes())?;
                 mem.stage_write(va + s.len() as u64, &[0])?;
             }
+            mem.stage_write(init_stack.name_va, name.as_bytes())?;
+            mem.stage_write(init_stack.name_va + name.len() as u64, &[0])?;
             for (idx, &w) in init_stack.words.as_slice().iter().enumerate() {
                 mem.stage_write(init_stack.initial_sp + (idx as u64) * 8, &w.to_le_bytes())?;
             }

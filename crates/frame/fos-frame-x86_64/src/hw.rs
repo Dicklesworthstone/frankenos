@@ -21,7 +21,7 @@ use crate::user::{self, TaskState, Tss, UserImage, UserStep, UserTrap};
 use fos_frame_api::time::{CpuTimerCaps, IrqController, IrqCx, IrqLine, WrappingClock};
 use fos_frame_api::trap::{
     BlockPiece, DebugRegs, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage, LoadedRecord, LoadedStep,
-    LoadedStop, LoadedWindow, THREAD_YIELD_ID, UserReturnPlan, UserStop, all_zero,
+    LoadedStop, LoadedWindow, Machine, Processor, THREAD_YIELD_ID, UserReturnPlan, UserStop, X86Processor, all_zero,
 };
 use fos_frame_mm::{BootPages, BootStacks};
 const COM1_DATA: u16 = 0x3F8;
@@ -2205,6 +2205,7 @@ fn run_workers(
     // outside it (`fos-tak1`). The pool set them all aside before it lent any
     // frame, and takes none of them back.
     let mut loaded = LoadedRun::over(cfg);
+    loaded.listed = cfg.smp.map_or(1, |plan| plan.listed() as u16);
     let entered = enter(
         cfg.frames,
         &mut |id| {
@@ -2420,11 +2421,12 @@ fn enter_ring3(
     regs: &[u64; 16],
     thread: &mut user::ThreadState,
 ) -> UserTrap {
-    enter_ring3_with_gs(cpu, plan, regs, thread, 0)
+    let gs_base = thread.gs_base();
+    enter_ring3_with_gs(cpu, plan, regs, thread, gs_base)
 }
 
-/// [`enter_ring3`] with a GS base other than zero, which only a probe gives a
-/// program. It is a canonical address.
+/// [`enter_ring3`] with a GS base that need not be the program's own, which
+/// only a probe gives it. It is a canonical address.
 #[allow(unsafe_code)]
 fn enter_ring3_with_gs(
     cpu: &'static UserCpu,
@@ -2433,7 +2435,7 @@ fn enter_ring3_with_gs(
     thread: &mut user::ThreadState,
     gs_base: u64,
 ) -> UserTrap {
-    // `ThreadState::set_fs_base` took only lower-half canonical addresses.
+    // `ThreadState` took only lower-half canonical addresses for its bases.
     wrmsr(MSR_IA32_FS_BASE, thread.fs_base());
     wrmsr(MSR_IA32_GS_BASE, gs_base);
     // Only a program with watchpoints pays for them, before and after.
@@ -2545,6 +2547,8 @@ struct LoadedRun {
     parked: [Option<Parked>; LOADED_SPARES],
     /// Whether the pool set the fixed window's frames aside (`fos-1njuo`).
     hole: bool, boot_file: bool, bootstrap_retired: bool, kept: Option<KeptImage>,
+    /// How many processors the firmware lists.
+    listed: u16,
 }
 
 impl LoadedRun {
@@ -4602,12 +4606,87 @@ pub fn ap_join_and_frame_work(slot: u32, generation: u32) -> Option<usize> {
 /// has. The pool takes them back when it has no other.
 type KeptImage = (LoadedWindow, [Option<u64>; LOADED_BLOCKS]);
 
+/// What this processor says it is, for programs that ask (`fos-9xdjs.2`).
+fn probe_processor() -> X86Processor {
+    let (level, ebx, ecx, edx) = cpuid_query(0, 0);
+    let last = cpuid_query(0x8000_0000, 0).0;
+    let ask = |leaf: u32| {
+        let most = if leaf < 0x8000_0000 { level } else { last };
+        if leaf <= most { cpuid_query(leaf, 0) } else { (0, 0, 0, 0) }
+    };
+    let mut vendor = [0; 12];
+    for (to, word) in vendor.as_chunks_mut::<4>().0.iter_mut().zip([ebx, edx, ecx]) {
+        *to = word.to_le_bytes();
+    }
+    let name = [0x8000_0002, 0x8000_0003, 0x8000_0004].map(|leaf| {
+        let (a, b, c, d) = ask(leaf);
+        let mut part = [0; 16];
+        for (to, word) in part.as_chunks_mut::<4>().0.iter_mut().zip([a, b, c, d]) {
+            *to = word.to_le_bytes();
+        }
+        part
+    });
+    let (version, sizes, one_ecx, one_edx) = ask(1);
+    let (_, _, more_ecx, more_edx) = ask(0x8000_0001);
+    X86Processor {
+        level,
+        vendor,
+        version,
+        sizes,
+        leaf1: [one_edx, one_ecx],
+        leaf7: ask(7).1,
+        extended: [more_edx, more_ecx],
+        name,
+        address_bits: ask(0x8000_0008).0,
+    }
+}
+
 impl LoadedRun {
     fn step_kept(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
         match step {
             LoadedStep::Keep => self.keep(),
             LoadedStep::Kept => self.stage_kept(),
+            LoadedStep::SetGsBase(addr) => self.set_gs_base(addr),
+            LoadedStep::Machine(to) => {
+                *to = self.machine();
+                Ok(LoadedStop::MemoryOk(0))
+            }
             _ => Err(Self::ORDER),
+        }
+    }
+
+    /// The next entry loads GS base from `thread`.
+    fn set_gs_base(&mut self, addr: u64) -> Result<LoadedStop, &'static str> {
+        let Some((_, LoadedStop::LinuxSyscall { .. })) = self.last else {
+            return Err(Self::ORDER);
+        };
+        Ok(if self.thread.set_gs_base(addr) {
+            LoadedStop::MemoryOk(0)
+        } else {
+            LoadedStop::MemoryDenied
+        })
+    }
+
+    /// What programs may know of the machine (`fos-9xdjs.2`).
+    #[inline(never)]
+    fn machine(&self) -> Machine {
+        let generation = AP_GENERATION.load(Ordering::Relaxed);
+        let joined = AP_REPORTS.iter().filter(|report| {
+            let word = report.load(Ordering::Acquire);
+            smp::slot::id(word, generation).is_some()
+        });
+        let online = 1 + joined.count() as u16;
+        let count = |runs: &[Option<u64>]| runs.iter().flatten().count() as u16;
+        let parked = self.parked.iter().flatten();
+        let held: u16 = parked.map(|parked| count(&parked.runs)).sum();
+        let spare = self.kept.map_or(0, |kept| count(&kept.1));
+        let free = count(&self.free);
+        Machine {
+            listed: self.listed.max(online),
+            online,
+            runs: free + spare + held + count(&self.runs),
+            spare,
+            processor: Processor::X86(probe_processor()),
         }
     }
 

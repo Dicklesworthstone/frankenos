@@ -147,6 +147,26 @@ on Linux. Each value needs a second witness before the probe keeps it:
   holds its register's value. After the handler changes the bytes there, the
   return must change that register and no other.
 
+- The places in `statx`, `statfs`, `rusage` and `msghdr` (`fos-pi7oj`) are where
+  the bytes read, for several files, mounts or children, as what the C library
+  tells of each. For `msghdr` the trace recorder shows which field a changed
+  word belongs to. A place must be the only one that fits, except that
+  `statfs(2)` gives the order of two pairs whose numbers were equal here.
+- A futex operation is what it does to a second thread that waits, a kind of
+  memory advice what it leaves in the page and in `/proc/self/smaps`, and a
+  receive flag what it changes in the bytes that stay, the count or the
+  descriptor. The trace recorder names each of them too.
+- The commands and kinds of record locks (`fos-gmu0o.3.10`) are what two
+  processes and two openings of one file may hold beside each other. The trace
+  recorder names them and shows which field of the structure a changed word
+  belongs to. The process that holds a lock is where the answer names it. No
+  test can fill the lock table, so for `ENOLCK` the recorder puts that error in
+  place of an answer: it shows the number, not when Linux gives it.
+- A kind of access (`R_OK` and its like) is the one that a file with only that mode
+  grants. `AT_EACCESS` is the flag that asks for the effective user. The flags of
+  `renameat2` are what they do to two names. The trace recorder names each of them
+  too. `EBUSY` is the answer to removing the root of a mounted file system.
+
 In either case the C library's constant must name the same value.
 `registries/linux_abi_constants.json` retains one observation per ISA, from two
 runs on each of two boots. Rows sourced `probe:constants-v1-<isa>` must equal
@@ -194,11 +214,13 @@ including after debugger substitution. Only on allowance look up the number,
 decode, check the zone grant and dispatch. Linearize at the underlying
 capability operation. A denied filter action performs no lookup or gap write.
 
-The lab and the boot kernel decide five groups of calls with the same code
+The lab and the boot kernel decide these groups of calls with the same code
 (`fos-gmu0o.3.7`), and neither decides a call of these groups itself:
 
-- Time and identity: `graft_tier0::calls::answer`. Each embedding supplies its
-  memory, clock and way to wait through the `Caller` trait.
+- Time, identity and random bytes (`getrandom`): `graft_tier0::calls::answer`. Each
+  embedding supplies its memory, clock, way to wait and source of random bytes
+  through the `Caller` trait. `getrandom` gives all the bytes that it is asked for,
+  in pieces of 256.
 - The end of a process (`exit` and `exit_group`): `graft_tier0::calls::exit_code`.
   The parent is told the low eight bits of the argument.
 - Waiting for a child (`wait4`, `fos-v32sw`): `graft_tier0::process_calls::wait4`.
@@ -209,10 +231,20 @@ The lab and the boot kernel decide five groups of calls with the same code
   the one made first comes first. A child is gone once a `wait4` found it, even
   if the address for its status is bad.
 - Calls on open files (`read`, `write`, `pread64`, `pwrite64`, `readv`,
-  `writev`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getcwd`, `pipe`, `pipe2`
-  and `close`): `graft_tier0::file_calls::answer`. It decides what is refused and
-  in which order. Each embedding supplies its files through the `Files` trait and
+  `writev`, `preadv`, `pwritev`, `lseek`, `ftruncate`, `fsync`, `fdatasync`,
+  `sync`, `syncfs`, `getcwd`, `pipe`, `pipe2` and `close`):
+  `graft_tier0::file_calls::answer`. It decides what is refused and in
+  which order. Each embedding supplies its files through the `Files` trait and
   moves the bytes.
+- Descriptors and their copies (`dup`, `dup2`, `dup3`, `close_range`, and `fcntl`
+  with `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL` and
+  `F_SETFL`): the same function. A descriptor has its own mark for closing when
+  another program starts. The place in the file and the flags that `F_GETFL`
+  reports belong to the open file, so all copies share them and another opening
+  does not. `F_SETFL` changes `O_APPEND`, `O_NONBLOCK` and `O_NOATIME`, and ignores
+  the access mode and the flags that count only while opening. A write to a file
+  that appends goes to its end, also one that names a place. With a descriptor
+  for the path alone, only copying it and asking for its flags work.
 - Opening a path (`openat`, and the older `open` and `creat` where the boot kernel
   has them): `graft_tier0::file_calls::Opening`. It decides which flags count,
   whether the last name in the path may be a link, and what happens with what is
@@ -221,36 +253,217 @@ The lab and the boot kernel decide five groups of calls with the same code
   does what it is told. A policy of the zone or of Landlock is asked after that.
 - A relative path starts at the working directory, or at the directory that the
   call's descriptor has open. The boot kernel has one function for this,
-  `linux_start_of_path`, and every call that takes a path goes through it. The
-  open directory follows a rename. After its removal nothing is in it.
+  `linux_start_of_path`, and every call that takes a path goes through it. In the
+  lab `openat` and the calls on names take one, and `VfsRuntime::resolve_from`
+  starts it. A path may go up with `..` from where it starts, and never out of the
+  zone. The open directory follows a rename. After its removal nothing is in it.
+- Names in directories and modes (`mkdir`, `rmdir`, `unlink`, `rename`, `access`,
+  `chmod`, their `at` forms, `renameat2`, `faccessat2`, `fchmod` and `umask`):
+  `graft_tier0::name_calls::answer`.
+  It takes a path apart into the way to a directory and the last name, and decides
+  what is refused and in which order: unknown flags, the path, the way to the
+  directory, a last name that is `.`, `..` or the root, another or a read-only file
+  system, what is there, slashes after the name, a directory that would move into
+  itself, a policy, the modes, and last what kinds of file meet. For `rename` the way
+  of the old path comes before anything about the new one. Each embedding supplies
+  its directories through the `Names` trait: it finds the directory and what is in
+  it, says whether a policy (of the zone, or of Landlock) or a mode is in the way,
+  and then makes the one change that it is told. Only the embedding knows whether a
+  directory that is to go still has something in it. A file whose last name is
+  removed stays as it is for whoever has it open. In the boot kernel the Warden
+  decides on each change that gets this far and has a record of it.
+- What a file is, and its times (`stat`, `lstat`, `fstat`, `newfstatat`, `statx`,
+  `utimensat`, `utime`, `utimes` and `futimesat`, `fos-k2d41`):
+  `graft_tier0::stat_calls::answer`. It finds the file as the calls on names do,
+  through the same `Names` trait, and asks the embedding through the `Stats` trait
+  what it is. The structures are written here, with every field from the generated
+  tables. Two files have two inode numbers, a file keeps its number, and `fstat` and
+  `stat` say the same of it: a new file that is not on the volume yet goes there
+  before anybody is told its number. A call that sets times is refused in this
+  order: times that cannot be read, an unknown flag, the path, nanoseconds that are
+  no part of a second, a read-only file system, and a file of somebody else. Nobody
+  but the owner sets a time of choice. Who may write the file may set both to now.
+  If both times are to stay (`UTIME_OMIT`), nothing else is looked at.
+- When the times change is the embedding's part, and the rows hold both to it. A
+  write of at least a byte, a new length and `O_TRUNC` change the modification and
+  the change time of the file, also if it is the same afterwards. A new, a removed
+  and a renamed name change both times of the directory that it is in. A new mode, a
+  new or lost name and a call that sets times change the change time. A new file has
+  the same moment for all of its times, and that is its time of birth for `statx`.
+  A time is taken when the program makes the call, not when the bytes go to the disk.
+- Memory (`mmap`, `munmap`, `mprotect`, `madvise` and `brk`):
+  `graft_tier0::memory_calls::answer`. It decides what is refused and in which
+  order, where a mapping goes, how far the heap reaches, and which bytes of a file
+  a mapping gets. Each embedding supplies its pages through the `Memory` trait:
+  which ones the program has, and how to give, take or protect a run of them. A
+  mapping without a usable hint goes to the highest free place. A private mapping
+  of a file is a copy of the file as it is at the call. `mprotect` over a hole
+  changes the pages before it and answers `ENOMEM`. `madvise` with `MADV_DONTNEED`
+  over a hole empties the pages on both sides and answers `ENOMEM`; `MADV_FREE`
+  and the advice about reading ahead change nothing. No page becomes executable
+  that is not so already (`FOS-INV-11`): the program is told `EACCES`, and the
+  boot kernel records it in the Witness, the lab as a gap.
+- File locks (`flock` and the six lock commands of `fcntl`, `fos-gmu0o.3.10`):
+  `graft_tier0::lock_calls::answer`. One table, `Locks`, holds the record locks of
+  processes, the byte ranges of open files (`F_OFD_*`) and the locks of `flock`.
+  The first two exclude each other, `flock` meets only itself. The table decides
+  what is in the way, how a new range splits or joins the owner's others, and
+  what a close ends: any descriptor of a file that a process closes ends the
+  process's record locks on it, unless the descriptor is for the path alone, and
+  the last descriptor of an opening ends the locks of that opening. Each embedding
+  says through the `Locking` trait which file and which opening a descriptor has,
+  and tells the table about each close. A call that has to wait gives
+  `Outcome::Wait` with the lock it wants. The boot kernel parks the process until
+  nothing is in the way, a signal comes or it is told of a deadlock.
 
 `graft_tier0/linux_calls.rs` holds the calls at their edges with the answers of
 a running Linux. The lab, the boot kernel's host tests and the Linux host that
-runs the tests of these two modules are all held to those rows. The lab has no
-devices, counters, timers, `epoll` or sockets, and no calls that make, rename or
-remove a directory, so only the boot kernel and the Linux host answer the rows
-about those.
+runs the tests of these modules are all held to those rows. The lab has no
+devices, counters, timers, `epoll` or sockets, so only the boot kernel and the
+Linux host answer the rows about those.
 
 These differences from Linux remain. The CPU-time, alarm and TAI clocks are
 refused with `EINVAL`, because the registry has no value for them; `SEEK_DATA`
 and `SEEK_HOLE` likewise. Where a program can reach only the first bytes of its
 buffer, Linux moves those and returns their number, and both embeddings return
-`EFAULT`. How large a file may get, and so where `EFBIG` starts and which offsets
+`EFAULT`; `getrandom` gives the whole pieces before the first byte that cannot be
+reached. How large a file may get, and so where `EFBIG` starts and which offsets
 `lseek` accepts, depends on the filesystem on Linux too; the rows leave it out.
+Linux 6.12 takes the count of `preadv` and `pwritev` as a whole word and Linux
+7.0 as an `int`. The count of `readv` is an `int` in Linux 6.12 and a whole word in
+7.3. Both embeddings do as 6.12, and no row asks. `syncfs` writes back every file of
+the zone, whichever file system its descriptor is from.
 An `openat` that creates through a link to nothing makes the target on Linux and
 answers `EEXIST` in the lab. The boot kernel does not follow a symbolic link on
 its volume and answers `EIO`; only the lab and the Linux host answer the rows
-about links. In the lab an open directory is a capability, so `..` does not leave
-it (`EPERM`); on Linux and in the boot kernel it does. On Linux `.` and `..` of an
-open directory that was removed can still be opened, and the boot kernel answers
-`ENOENT`. Nothing measures what a child used, so a `wait4` that finds an ended
+about links. On Linux `.` and `..` of an open directory that was removed can still
+be opened, and both embeddings answer `ENOENT`. At the root of the zone Linux
+stays where it is for `..`; the lab answers `EPERM`, and the boot kernel answers
+`ENOENT` and records the attempt in the audit log, except in the calls on names,
+where it stays at the root too. Those calls go along a path step by step. All
+others of the boot kernel first take each `..` out of the text together with the
+name before it, so `none/../file` leads them to the file, and Linux and the lab
+answer `ENOENT`. `renameat2` with `RENAME_EXCHANGE` or `RENAME_WHITEOUT` is a gap
+with `EINVAL`. So are a path and a name that are longer than the embedding takes,
+where Linux takes 4,095 and 255 bytes and answers `ENAMETOOLONG` beyond that, and
+in the boot kernel a name on the volume with other characters than letters, digits,
+`.`, `_` and `-`, or one that is more than four names deep. `fchmod` on a pipe or a
+socket changes its mode on Linux and is a gap with `EINVAL` here. A zone has one
+user, so no row asks who may remove what in a directory with the sticky bit.
+Times come from the date clock that `clock_gettime` shows, which starts at one fixed
+date with each start of the machine until `DRV.09` reads the real one, so a file can
+be younger than the present. Reading a file or listing a directory leaves its access
+time alone, as on a Linux file system that is mounted with `noatime`, and `statfs`
+says so. What is not on the volume (devices, pipes, `/proc`, the boot image) shows
+the start of the machine for all of its times, and to set them is a gap with
+`EINVAL`. The three streams that a program starts with in the lab have no `stat`,
+which is a gap too. A write of a whole file by a native program gives it one moment
+for all three times. The volume
+keeps what ext4 keeps: from 2^31 seconds before 1970 to 15,032,385,535 after it, and
+an earlier or later time becomes the nearest of these. An inode without room for the
+rest of its times keeps whole seconds, the same range up to 2038 only, and no time of
+birth. A `write` that answers `EFAULT` changes the times on Linux and does not here,
+and `truncate` of an empty file to nothing does so on ext4 and here and not on tmpfs.
+`statx` always gives the fields that `stat` has and the mount, as Linux 6.12 does;
+7.3 leaves out the times that nobody asked for. A path of `NULL` counts as an empty
+one if the call allows that and names a descriptor.
+`F_SETFL` that newly asks for `O_DIRECT` or `O_ASYNC`, and any other command of
+`fcntl`, is a gap with `EINVAL` (`F_GETOWN`, `F_GETPIPE_SZ`, `F_GET_SEALS` and the
+leases among them). The boot kernel carries no control bytes in `sendmsg`
+(descriptors, credentials) and no UDP datagram in more than one part: both are gaps
+(`EOPNOTSUPP`). Nothing measures what a child used, so a `wait4` that finds an ended
 child and asks for its usage answers `ENOSYS`, and the child can still be waited
-for without that. Linux also takes the `wait4` options `__WNOTHREAD`, `__WALL` and
-`__WCLONE`; both embeddings refuse them with `EINVAL`, because the registry has no
-value for them. The lab runs one program at a time, so its programs make no
+for without that. The lab runs one program at a time, so its programs make no
 children: a test makes them first, and a program that would have to wait for one
-stops with a fault. The lab has no handlers for the memory and socket groups, so
-there is nothing to share there yet.
+stops with a fault. The lab has no handlers for the socket group, so there is
+nothing to share there yet.
+
+About file locks these remain. Linux tells a process of a deadlock only if it asks
+for a record lock. Both embeddings do the same and look at every ring that its wait
+would close, also at those that Linux 6.12 lets pass. Processes that wait for each
+other with `F_OFD_SETLKW` alone wait for ever on Linux; the boot kernel gives one of
+them `EDEADLK` once nothing in the instance can end any wait. `flock` refuses an
+operation with an unknown bit, and Linux ignores the bit 32. The two ends of a pipe
+are one file, as on Linux. Two openings of a file that is neither on the volume nor a
+memory device, such as one of `/proc`, do not see each other's locks; on Linux they do.
+The boot kernel knows a file on the volume by its path, so two
+hard links to one file are two files for locks. A zone holds at most 512 locks, and
+the next one gets `ENOLCK`.
+The lab runs one program at a time, so one that would have to wait for a lock stops
+with a fault.
+
+About memory these remain. A shared mapping is refused with `EINVAL`, for a file
+and without one. Linux
+gives executable memory; here only the program's own code is executable, and code
+that `mprotect` made otherwise does not become so again. A whole page past the end
+of a mapped file raises `SIGSEGV`, where Linux raises `SIGBUS`; through a system
+call both answer `EFAULT`. Linux takes the `mprotect` bits 8 and 16, and both
+embeddings refuse them with `EINVAL`. `MAP_FIXED` works only between the program's
+image and its stack. The boot kernel keeps a program in one window of 16 MiB, so
+`ENOMEM` comes sooner there, also when the program's memory would be in more than
+`LOADED_SPANS` pieces. It does not take away the program's stack or the page that
+its signal handlers return through (`munmap`: `EINVAL`), and the program's own
+pages keep some access: `mprotect` to none, or any other access for those two, is a
+gap with `EACCES`. After `MADV_DONTNEED` a page of a file has the
+file's bytes again on Linux. Both embeddings refuse that with `EINVAL`, record a
+gap and change no page, for a mapping of a file and for the program's image and
+stack; `MADV_FREE` of the image and the stack likewise, without a record. Linux
+takes more advice than the six kinds here, which answer `EINVAL` for the others.
+In the boot kernel `/proc/self/maps` shows a mapping of a file as anonymous memory.
+
+### Synthetic files and controls of Tier 0
+
+One resolver in `crates/frame/fos-boot/src/nucleus/zone_files.rs` says what a
+path under `/proc`, `/sys` or `/dev` names (`fos-9xdjs.2`). `open`, `stat`,
+`access`, `readlink`, `chdir`, `execve` and directory listings all use it, so
+they cannot disagree. One generator writes each text. GFT.06 adds nodes to the
+same tree.
+
+- The tree holds the paths of Appendix B.4. `/proc/<pid>` and
+  `/proc/<pid>/task/<tid>` exist for the instance's own processes only. Another
+  number gives `ENOENT` and no gap record, since asking for it is no missing
+  feature.
+- An open file keeps the text of its first read. A read at offset 0 makes it
+  again. A listing is made again when its offset returns to 0.
+- `comm` can be written, by the process itself, and `PR_SET_NAME` sets the same
+  name. Fifteen bytes remain. `status` escapes a newline and a backslash in it,
+  `stat` and `comm` do not.
+- `maps` lists what the program maps, by ascending address. The program's own
+  file, the heap and the stack are named. A file that the program maps itself is
+  not: its pages are a copy, and `maps` shows them without a name, where Linux
+  names the file.
+- `/proc/cpuinfo` and the `/sys` lists describe the machine, and the affinity
+  set and `Cpus_allowed` the zone's grant. A feature that Frame does not save
+  for a program, such as AVX, is not listed.
+- A value that nothing counts is 0, as Linux writes it. A line whose 0 would be
+  a false claim is left out: `VmPeak`, `VmHWM`, `VmPTE`, `SigQ`, `THP_enabled`,
+  `untag_mask` and the speculation lines.
+- An unlisted name gives `ENOENT`, an unlisted `ioctl` `ENOTTY` and an unlisted
+  `prctl` option `EINVAL`. Each leaves one gap record per instance and name. The
+  table holds 32 names, and the last one stands for all that follow.
+
+`sysinfo` (`fos-kz7jx`) takes its memory figures from the same place as
+`/proc/meminfo`, in bytes. It gives the time since the start, where a second that
+has begun counts, and the number of processes with those that ended and that
+nobody waited for. Load averages, swap and high memory are 0. `sysinfo(2)` gives
+the order and the types of the fields. A Linux 6.12 guest on each ISA and Linux
+7.0 on x86_64 showed the rest: 112 bytes written, the units, the rounding, what
+counts as a process, and `EFAULT` if one byte does not fit.
+
+`getrlimit`, `setrlimit` and `prlimit64` (`fos-pi7oj`) report what the kernel
+keeps to. `RLIMIT_NOFILE` starts at 256, and no new descriptor reaches the soft
+limit. `RLIMIT_CORE` can be lowered too, since no core file is ever written. The
+stack and the number of processes have the size that the kernel is built for, and
+the rest are unlimited or 0. A program that lowers one of those gets `EPERM`. Linux
+would allow it, but here nothing would keep to the new limit. A program can hold
+256 descriptors, but all processes of a zone together 16 open files. The next
+`open` gives `ENFILE`. `capget` reports no capability, and a list of robust locks
+is kept and read back but never walked, because no process shares memory with
+another.
+
+The formats come from a Linux 6.12 guest on each ISA that printed its own files.
+The errors, modes, owners, sizes and positions come from small programs run on
+Linux 7.0. The host tests `fos_9xdjs_2_*` hold the recorded lines.
 
 ## Invariants
 

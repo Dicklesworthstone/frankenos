@@ -138,6 +138,8 @@ landlock rename none>other = ENOENT
 landlock rename file>none/none = ENOENT
 landlock rename file>far/none = ok+file=gone+far/none=abcdef EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_DIR|REMOVE_DIR|REFER EACCES:MAKE_REG|REMOVE_FILE
 landlock rename dir>far/none = ok+dir=gone+far/none=dir EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_REG|REMOVE_FILE|REFER EACCES:MAKE_DIR|REMOVE_DIR
+landlock rename file>file = ok EACCES:MAKE_REG|REMOVE_FILE
+landlock rename dir>dir = ok EACCES:MAKE_DIR|REMOVE_DIR
 landlock far:READ_FILE RDONLY far/in = ok
 landlock far:READ_FILE RDONLY file = EACCES
 landlock far:READ_DIR RDONLY far = ok

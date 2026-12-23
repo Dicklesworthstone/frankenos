@@ -144,12 +144,14 @@ pub const R11: usize = 11;
 
 /// What a loaded program keeps across its calls besides the integer registers
 /// (`fos-lsuqz`): the x87 and SSE state as `FXSAVE64` stores it, FS base, the
-/// thread pointer of the System V ABI, and its watchpoints (`fos-zpsb`).
+/// thread pointer of the System V ABI, GS base (`fos-9xdjs.2`) and its
+/// watchpoints (`fos-zpsb`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(16))]
 pub struct ThreadState {
     fx: [u8; 512],
     fs_base: u64,
+    gs_base: u64,
     watch: DebugRegs,
 }
 
@@ -163,6 +165,7 @@ impl ThreadState {
         Self {
             fx,
             fs_base: 0,
+            gs_base: 0,
             watch: DebugRegs::empty(false),
         }
     };
@@ -200,6 +203,19 @@ impl ThreadState {
         let taken = is_user_canonical(addr, AddrWidth::Bits48);
         if taken {
             self.fs_base = addr;
+        }
+        taken
+    }
+
+    pub const fn gs_base(&self) -> u64 {
+        self.gs_base
+    }
+
+    /// Take a new GS base, on the terms of [`Self::set_fs_base`].
+    pub const fn set_gs_base(&mut self, addr: u64) -> bool {
+        let taken = is_user_canonical(addr, AddrWidth::Bits48);
+        if taken {
+            self.gs_base = addr;
         }
         taken
     }

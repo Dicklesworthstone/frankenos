@@ -701,7 +701,7 @@ def launch(args, event):
     event.update(case="dev-linux", attempt="desk-" + secrets.token_hex(6), boots=[],
                  builder_sha256=hashlib.sha256(args.bin.read_bytes()).hexdigest())
     guest = rel.prepare_guest(args.bin.resolve(), args.efi.read_bytes(), event, secrets.token_hex(16),
-                              args.program.resolve(), console=True)
+                              args.program.resolve(), launch=("bin/desk", ("console",)))
     # A snapshot-backed variable store is unchanged by each QEMU process.
     variables = frame.firmware_vars(args.arch, guest.firmware, guest.image, guest.selector)
     if args.tour:

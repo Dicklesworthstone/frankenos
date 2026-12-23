@@ -133,11 +133,12 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   bytes of the wrong length, or nonzero bytes in a page the image does not
   name.
 * Under the Linux personality, every page between the program and the
-  stack's guard is the program's anonymous memory, given out by `mmap` and
-  taken back by `munmap`. None of it is mapped until `mmap` gives it out
-  (`fos-1njuo`), so a block that holds only such pages has no run until then.
-  `brk` reports the pool's base and never grows, so a program allocates
-  through `mmap`.
+  stack's guard is memory that the program can ask for, with `mmap` or `brk`.
+  None of it is mapped until it is given out (`fos-1njuo`), so a block that
+  holds only such pages has no run until then. The heap of `brk` starts at the
+  pool's base and grows upwards, and `mmap` gives out the highest free pages
+  unless the program names others. `graft_tier0::memory_calls` decides both, for
+  the lab too (`graft.md`).
 * `mprotect` gives pages of that memory any access but that to execute, or
   none at all (`fos-m9w0`). The program's own pages keep some access, and the
   stack the one it has. Nucleus composes the new spans and Frame maps them
@@ -471,15 +472,25 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   mask, what waits and what is ignored, and drops the handlers and the stack.
 * A Linux program is funded for 2^40 calls and a native one for 512. The
   grant is charged per call, and a program that spends it is ended.
-* The initial stack holds `argc` 1 and `argv[0]` `"init"`, or a [pinned
-  program's](boot.md#a-pinned-linux-program-on-the-data-volume) path and
-  arguments, no environment and the auxiliary vector from
-  `build_initial_stack`. One that `execve` starts gets its caller's strings. `AT_PAGESZ` is 4096 and `AT_ENTRY` is the entry.
+* The initial stack holds `argc` 1 and `argv[0]` `"init"`, or the path and
+  the arguments of a [pinned
+  program](boot.md#a-pinned-linux-program-on-the-data-volume), no environment
+  and the auxiliary vector from `build_initial_stack`. The path is the one
+  under which the program finds itself, `/data/bin/hello` for the pin's
+  `bin/hello`, so that it can start itself again by it (`fos-6e1q9`).
+  `/proc/self/exe` and `/proc/self/cmdline` say the same. One that `execve`
+  starts gets its caller's strings.
+* `AT_EXECFN` is the path by which the program was started, as the caller of
+  `execve` wrote it, whatever `argv[0]` says. It lies right after the last
+  string. `AT_UID`, `AT_EUID`, `AT_GID` and `AT_EGID` are the IDs that
+  `getuid` and the others give. Linux 6.12.115 (aarch64), 6.12.123 and 7.3.9
+  (x86_64) do both. `AT_PAGESZ` is 4096 and `AT_ENTRY` is the entry.
   `AT_SYSINFO_EHDR` is zero: there is no vDSO.
 * `AT_RANDOM` names 16 bytes from the instance's own generator
   (`fos-4954o`), which Nucleus derives from a one-shot boot seed that it
   wipes on use. `getrandom` draws from the same generator. Without a boot
-  seed it returns `EAGAIN`; it never falls back to a predictable stream.
+  seed it returns `EAGAIN`, also to a program that asks for no bytes; it never
+  falls back to a predictable stream.
 * Frame checks that the window is zero before the first staged byte. At the
   start it removes its own identity block over the run and links the
   program's table, then flushes the TLB. So no frame is writable through

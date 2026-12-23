@@ -8,8 +8,11 @@
 use super::calls::Program;
 use super::linux_abi::common::{
     errno::{ECHILD, EINVAL, ENOSYS, ESRCH},
-    wait::{WCONTINUED, WNOHANG, WUNTRACED},
+    wait::{__WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WNOHANG, WUNTRACED},
 };
+
+/// The options that `wait4` knows.
+const OPTIONS: u64 = WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE;
 
 /// A process that its parent has not waited for yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,16 +93,21 @@ pub fn find(children: impl Iterator<Item = Child>, group: u64, want: i32) -> Fou
 }
 
 /// `wait4`. No child ever stops, so nothing comes of the options that ask for
-/// those that did or that went on.
+/// those that did or that went on. A program has one thread, so `__WNOTHREAD`
+/// leaves out nobody. The end of every child is told with `SIGCHLD`, so none is
+/// what `__WCLONE` asks for, unless `__WALL` asks for all.
 #[inline(never)]
 pub fn wait4<P: Parent>(parent: &mut P, args: [u64; 6]) -> Result<Outcome, P::Stop> {
     // Both are an `int`.
     let (want, options) = (args[0] as i32, u64::from(args[2] as u32));
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
+    if options & !OPTIONS != 0 {
         return Ok(Outcome::Return(-EINVAL));
     }
     if want == i32::MIN {
         return Ok(Outcome::Return(-ESRCH));
+    }
+    if options & (__WALL | __WCLONE) == __WCLONE {
+        return Ok(Outcome::Return(-ECHILD));
     }
     let (pid, status) = match find(parent.children(), parent.group(), want) {
         Found::Nobody => return Ok(Outcome::Return(-ECHILD)),

@@ -1,0 +1,468 @@
+# What Linux told processes that locked files. Each part is a sequence of calls
+# on two new, empty files, a and b, by up to four processes, 0 to 3. A line is a
+# process, its call and " = " what came of it, and after each "|" who stopped
+# waiting because of it, and with what. The calls:
+#   open FILE r|w|rw [cloexec]    dup FD    dup2 FD FD    close FD    seek FD TO
+#   size FD BYTES    fork PROCESS    exit    exec    flock FD OPERATION
+#   fcntl FD COMMAND TYPE WHENCE START LEN PID
+#   signal: the process that waits gets one, and restarts nothing
+# After ":" is what F_GETLK (5) or F_OFD_GETLK (36) left in the struct flock. A
+# process shows as 100 and its number.
+# Linux 6.12.115 on aarch64 and 7.3.9 on x86_64 gave the same answers.
+
+# Two wait for each other.
+0 open a rw = 3
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+1 fcntl 3 6 1 0 1 1 0 = 0
+0 fcntl 3 7 1 0 1 1 0 = waits
+1 fcntl 3 7 1 0 0 1 0 = -35
+1 fcntl 3 6 2 0 0 0 0 = 0 | 0 = 0
+
+# Three wait in a ring.
+0 open a rw = 3
+0 fork 1 = 0
+0 fork 2 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+1 fcntl 3 6 1 0 1 1 0 = 0
+2 fcntl 3 6 1 0 2 1 0 = 0
+0 fcntl 3 7 1 0 1 1 0 = waits
+1 fcntl 3 7 1 0 2 1 0 = waits
+2 fcntl 3 7 1 0 0 1 0 = -35
+2 exit = 0 | 1 = 0
+
+# To wait behind one that waits is none.
+0 open a rw = 3
+0 fork 1 = 0
+0 fork 2 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+1 fcntl 3 6 1 0 1 1 0 = 0
+1 fcntl 3 7 1 0 0 1 0 = waits
+2 fcntl 3 7 1 0 1 1 0 = waits
+0 exit = 0 | 1 = 0
+1 exit = 0 | 2 = 0
+
+# Nobody is told for the lock of an open file.
+0 open a rw = 3
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+1 open a rw = 4
+1 fcntl 4 37 1 0 1 1 0 = 0
+0 fcntl 3 7 1 0 1 1 0 = waits
+1 fcntl 4 38 1 0 0 1 0 = waits
+1 signal = -4
+1 close 4 = 0 | 0 = 0
+
+# Of two with one opening, each is in the way of the other by process and not by opening.
+0 open a rw = 3
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 4 0 = 0
+1 fcntl 3 6 1 0 2 1 0 = -11
+0 fcntl 3 37 1 0 0 1 0 = -11
+0 fcntl 3 37 1 0 8 1 0 = 0
+1 fcntl 3 37 1 0 8 1 0 = 0
+1 fcntl 3 6 0 0 8 1 0 = -11
+0 fcntl 3 5 1 0 8 1 0 = 0 : 1 0 8 1 -1
+
+# Closing any descriptor of the file ends the record locks, and only them.
+0 open a rw = 3
+0 open a r = 4
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+0 fcntl 3 37 1 0 1 1 0 = 0
+0 flock 3 2 = 0
+0 close 4 = 0
+1 fcntl 3 6 1 0 0 1 0 = 0
+1 fcntl 3 6 1 0 1 1 0 = -11
+1 open a rw = 5
+1 flock 5 6 = -11
+
+# A copy keeps the lock of an open file, and the last one ends it.
+0 open a rw = 3
+0 fcntl 3 37 1 0 0 0 0 = 0
+0 flock 3 2 = 0
+0 fork 1 = 0
+0 exit = 0
+1 open a rw = 4
+1 fcntl 4 37 0 0 0 1 0 = -11
+1 flock 4 5 = -11
+1 close 3 = 0
+1 fcntl 4 37 0 0 0 1 0 = 0
+1 flock 4 5 = 0
+
+# Another program keeps record locks, unless a descriptor of the file closes with the old one.
+0 open a rw = 3
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+0 exec = 0
+1 fcntl 3 6 1 0 0 1 0 = -11
+0 open a r cloexec = 4
+0 exec = 0
+1 fcntl 3 6 1 0 0 1 0 = 0
+
+# One descriptor put over another closes that one, but not itself.
+0 open a rw = 3
+0 open b rw = 4
+0 dup 3 = 5
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+0 dup2 3 3 = 3
+1 fcntl 3 6 1 0 0 1 0 = -11
+0 dup2 4 5 = 5
+1 fcntl 3 6 1 0 0 1 0 = 0
+
+# A lock that waits is of the bytes that were named when it was asked for.
+0 open a rw = 3
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 0 0 = 0
+0 seek 3 2 = 2
+1 fcntl 3 7 1 1 0 1 0 = waits
+0 seek 3 7 = 7
+0 fcntl 3 6 2 0 0 0 0 = 0 | 1 = 0
+0 fcntl 3 5 1 0 0 0 0 = 0 : 1 0 2 1 101
+
+# From the end of the file, forwards and backwards.
+0 open a rw = 3
+0 size 3 8 = 0
+0 fork 1 = 0
+0 fcntl 3 6 1 2 -2 1 0 = 0
+0 fcntl 3 6 0 2 0 -1 0 = 0
+0 fcntl 3 6 1 2 3 0 0 = 0
+0 fcntl 3 6 1 2 -9 1 0 = -22
+0 fcntl 3 6 1 2 -4 -5 0 = -22
+1 fcntl 3 5 1 0 0 0 0 = 0 : 1 0 6 1 100
+1 fcntl 3 5 1 0 7 1 0 = 0 : 0 0 7 1 100
+1 fcntl 3 5 1 0 8 0 0 = 0 : 1 0 11 0 100
+
+# A lock in the middle of another sort leaves both ends.
+0 open a rw = 3
+0 fork 1 = 0
+0 fcntl 3 6 0 0 0 9 0 = 0
+0 fcntl 3 6 1 0 3 2 0 = 0
+1 fcntl 3 5 1 0 0 0 0 = 0 : 0 0 0 3 100
+1 fcntl 3 5 1 0 3 0 0 = 0 : 1 0 3 2 100
+1 fcntl 3 5 1 0 5 0 0 = 0 : 0 0 5 4 100
+0 fcntl 3 6 0 0 3 2 0 = 0
+1 fcntl 3 5 1 0 4 1 0 = 0 : 0 0 0 9 100
+
+# What is wrong is told in this order.
+0 open a r = 3
+0 fcntl 3 5 2 9 -1 0 0 = -22
+0 fcntl 3 5 1 9 -1 0 0 = -22
+0 fcntl 3 5 1 0 -1 0 0 = -22
+0 fcntl 3 5 9 0 0 0 0 = -22
+0 fcntl 3 6 9 9 0 0 0 = -22
+0 fcntl 3 6 9 0 9223372036854775807 2 0 = -75
+0 fcntl 3 6 9 0 0 0 0 = -22
+0 fcntl 3 6 1 0 -1 0 0 = -22
+0 fcntl 3 6 1 0 0 0 5 = -9
+0 fcntl 3 37 1 0 0 0 5 = -9
+0 fcntl 3 37 0 0 0 0 5 = -22
+0 fcntl 3 36 0 0 0 0 5 = -22
+0 fcntl 3 36 2 0 0 0 0 = 0 : 2 0 0 0 0
+0 fcntl 3 5 1 0 0 0 5 = 0 : 2 0 0 0 5
+0 fcntl 7 5 9 9 -1 0 5 = -9
+0 flock 7 3 = -22
+0 flock 7 1 = -9
+0 flock 7 12 = -9
+
+# A signal ends the waiting for each kind.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+0 fcntl 3 37 1 0 1 1 0 = 0
+0 flock 3 2 = 0
+1 fcntl 4 7 1 0 0 1 0 = waits
+1 signal = -4
+1 fcntl 4 38 1 0 1 1 0 = waits
+1 signal = -4
+1 flock 4 2 = waits
+1 signal = -4
+0 exit = 0
+
+# Whoever unlocks lets the one that waits have it.
+0 open a rw = 3
+0 fork 1 = 0
+0 fcntl 3 6 0 0 2 6 0 = 0
+1 fcntl 3 7 1 0 4 1 0 = waits
+0 fcntl 3 6 2 0 5 1 0 = 0
+0 fcntl 3 6 2 0 4 1 0 = 0 | 1 = 0
+0 fcntl 3 6 0 0 4 1 0 = -11
+0 fcntl 3 5 0 0 4 1 0 = 0 : 1 0 4 1 101
+
+# An owner is not in its own way.
+0 open b rw = 3
+0 fork 1 = 0
+1 fcntl 3 6 1 0 1 1 0 = 0
+1 fcntl 3 6 1 0 1 1 0 = 0
+
+# Readers do not keep out readers.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 1 = 0
+0 fork 2 = 0
+1 fcntl 4 7 0 0 1 3 0 = 0
+2 fcntl 3 7 0 0 1 1 0 = 0
+
+# The last byte counts.
+0 open b rw = 3
+0 fork 1 = 0
+1 fcntl 3 7 1 0 0 1 0 = 0
+0 fcntl 3 6 1 0 0 1 0 = -11
+
+# A flock does not meet the others.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 1 = 0
+1 open a rw = 5
+0 fork 2 = 0
+2 flock 3 6 = 0
+1 fcntl 5 38 1 0 5 2 0 = 0
+
+# Another file has its own locks.
+0 open a rw = 3
+0 open b rw = 4
+0 fork 1 = 0
+0 fork 3 = 0
+1 fcntl 4 6 1 0 1 1 0 = 0
+3 fcntl 4 7 1 0 1 1 0 = waits
+1 fcntl 3 6 2 0 0 0 0 = 0
+
+# A conversion that is refused gives up the old lock.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 2 = 0
+0 fork 3 = 0
+0 flock 4 1 = 0
+0 flock 3 1 = 0
+3 flock 3 6 = -11
+2 flock 4 2 = 0
+
+# A longer one stays where its owner began.
+0 open a rw = 3
+0 open b rw = 4
+0 fcntl 4 37 1 0 7 4 0 = 0
+0 fcntl 4 37 0 1 5 3 0 = 0
+0 fcntl 4 5 1 1 1 0 0 = 0 : 0 0 5 3 -1
+
+# The locks of an owner are shown by where they start.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 2 = 0
+2 fcntl 3 7 0 0 1 -1 0 = 0
+2 fcntl 3 7 1 0 5 2 0 = 0
+0 fcntl 4 36 1 0 0 0 0 = 0 : 0 0 0 1 102
+
+# It becomes one with the one in front.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 3 = 0
+0 fcntl 4 38 1 0 2 0 0 = 0
+3 fcntl 4 38 1 0 3 2 0 = 0
+3 open a rw cloexec = 5
+3 fcntl 5 36 1 0 1 2 0 = 0 : 1 0 2 0 -1
+
+# It becomes one with the one behind.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 3 = 0
+0 fcntl 4 7 1 0 1 0 0 = 0
+0 fcntl 4 7 1 0 4 3 0 = 0
+3 fcntl 4 36 0 0 5 0 0 = 0 : 1 0 1 0 100
+
+# Neighbours of two sorts stay two.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 2 = 0
+0 fork 3 = 0
+3 open a rw = 5
+3 fcntl 4 7 1 0 0 0 0 = 0
+2 fcntl 4 7 0 0 5 2 0 = waits
+3 fcntl 5 7 0 0 4 -1 0 = 0
+
+# What lies behind a cut stays.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 3 = 0
+0 fcntl 4 38 1 0 2 0 0 = 0
+3 fcntl 4 38 1 0 3 2 0 = 0
+0 fcntl 3 6 1 0 5 0 0 = -11
+
+# A cut ends right before it.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 1 = 0
+1 fcntl 4 7 0 0 1 3 0 = 0
+0 fcntl 3 7 1 0 0 2 0 = waits
+1 fcntl 3 6 2 0 3 3 0 = 0
+
+# A cut goes on right behind it.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 2 = 0
+2 open a rw = 5
+2 fcntl 5 7 1 0 0 0 0 = 0
+2 fcntl 5 6 1 0 0 1 0 = 0
+2 fcntl 3 36 1 0 0 2 0 = 0 : 1 0 0 0 102
+
+# Unlocking a flock lets another have it.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 1 = 0
+0 fork 3 = 0
+1 open a rw = 5
+3 open a rw cloexec = 5
+3 flock 5 6 = 0
+3 flock 5 8 = 0
+1 flock 5 2 = 0
+
+# Closing ends the record locks on that file only.
+0 open a rw = 3
+0 open b rw = 4
+0 fork 2 = 0
+0 fork 3 = 0
+2 fork 1 = 0
+3 fcntl 3 7 1 0 7 5 0 = 0
+3 close 4 = 0
+1 fcntl 3 5 0 0 8 1 0 = 0 : 1 0 7 5 103
+
+# A process that ends gives up its record locks.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 1 = 0
+1 fcntl 3 6 1 0 1 -1 0 = 0
+0 fcntl 4 7 1 0 3 -3 0 = waits
+1 exit = 0 | 0 = 0
+
+# The last descriptor ends a flock.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 3 = 0
+3 open a rw = 5
+0 fork 1 = 0
+3 flock 5 1 = 0
+3 exit = 0
+1 flock 4 2 = 0
+
+# Bytes before the start end right before it.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 2 = 0
+2 open a rw = 5
+2 fcntl 5 7 1 0 3 3 0 = 0
+0 fcntl 4 7 1 0 3 -3 0 = 0
+
+# A length below zero is known.
+0 fork 3 = 0
+3 open a rw = 3
+3 fcntl 3 38 1 0 2 -1 0 = 0
+
+# A range that ends too far.
+0 open a rw = 3
+0 fcntl 3 6 0 1 9223372036854775806 5 0 = -75
+
+# An opening asks for its own locks only.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 1 = 0
+0 fork 2 = 0
+1 fcntl 3 7 1 0 4 1 0 = 0
+2 fcntl 4 36 2 0 4 0 0 = 0 : 2 0 4 0 0
+
+# A bad operation comes before a bad descriptor.
+0 flock 5 9 = -22
+
+# LOCK_NB does not wait.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 1 = 0
+1 open a rw = 5
+0 fork 3 = 0
+3 flock 4 1 = 0
+1 flock 5 6 = -11
+
+# To read needs an opening to read.
+0 open a rw = 3
+0 open b rw = 4
+0 fork 2 = 0
+2 open a w = 5
+2 fcntl 5 7 0 0 5 1 0 = -9
+
+# To write needs an opening to write.
+0 open a rw = 3
+0 open a rw = 4
+0 open b r = 5
+0 fcntl 5 7 1 0 4 4 0 = -9
+
+# The process has to be zero for an opening.
+0 open a rw = 3
+0 open b rw = 4
+0 fcntl 4 37 0 0 4 3 -1 = -22
+
+# From the place in the file.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 1 = 0
+0 seek 4 4 = 4
+1 dup 4 = 5
+1 fcntl 5 5 1 1 3 9223372036854775804 0 = -75
+
+# From the end of the file.
+0 open a rw = 3
+0 open b rw = 4
+0 open a rw = 5
+0 open b w = 6
+0 size 6 6 = 0
+0 fcntl 4 38 0 2 9223372036854775803 0 0 = -75
+
+# A lock up to the end is shown with length zero.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 3 = 0
+0 fcntl 4 7 1 0 1 0 0 = 0
+3 fcntl 4 36 0 0 5 0 0 = 0 : 1 0 1 0 100
+
+# No process holds the lock of an opening.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 3 = 0
+3 open a rw = 5
+0 fcntl 4 38 1 0 2 0 0 = 0
+3 fcntl 5 36 1 0 1 2 0 = 0 : 1 0 2 0 -1
+
+# A record lock belongs to the process.
+0 open b rw = 3
+0 fork 1 = 0
+1 fcntl 3 7 1 0 0 1 0 = 0
+0 fcntl 3 6 1 0 0 1 0 = -11
+
+# Asking takes nothing.
+0 open a rw = 3
+0 open a rw = 4
+0 fork 2 = 0
+2 open a rw = 5
+2 fcntl 5 5 1 0 0 3 0 = 0 : 2 0 0 3 0
+
+# The lock of an open file can be in the ring, too.
+0 open a rw = 3
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+1 open a rw = 4
+1 fcntl 4 37 1 0 1 1 0 = 0
+1 fcntl 4 38 1 0 0 1 0 = waits
+0 fcntl 3 7 1 0 1 1 0 = -35
+1 signal = -4
+1 close 4 = 0
+
+# Even if another process that shares the file could end it.
+0 open a rw = 3
+0 fork 1 = 0
+0 fcntl 3 6 1 0 0 1 0 = 0
+1 open a rw = 4
+1 fork 2 = 0
+1 fcntl 4 37 1 0 1 1 0 = 0
+1 fcntl 4 38 1 0 0 1 0 = waits
+0 fcntl 3 7 1 0 1 1 0 = -35
+2 fcntl 4 37 2 0 1 1 0 = 0
+0 fcntl 3 7 1 0 1 1 0 = 0

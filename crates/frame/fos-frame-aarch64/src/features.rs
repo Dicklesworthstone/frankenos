@@ -96,6 +96,7 @@ pub struct RawArmIds {
     pub id_aa64mmfr1_el1: u64,
     pub id_aa64isar0_el1: u64,
     pub id_aa64pfr0_el1: u64,
+    pub midr_el1: u64,
 }
 
 /// Decoded aarch64 architectural feature profile (§6.6, §6.8).

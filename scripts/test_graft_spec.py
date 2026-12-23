@@ -27,6 +27,7 @@ LAYOUTS = ROOT / "registries/linux_abi_layouts.json"
 CONSTANTS = ROOT / "registries/linux_abi_constants.json"
 CENSUS = ROOT / "registries/linux_abi_census.json"
 TIER0 = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0.rs"
+STAT_CALLS = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/stat_calls.rs"
 CONSUMER = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs"
 BOOT_SRC = ROOT / "crates/frame/fos-boot/src"
 BOOT_NUCLEUS = BOOT_SRC / "nucleus.rs"
@@ -79,6 +80,36 @@ def constant_flags(isa):
         "arch_prctl": constant_probe.expected_arch_prctl(isa),
         "prot": constant_probe.PROT,
         "map": constant_probe.MAP,
+        "at_statx": constant_probe.AT_STATX,
+        "statx": constant_probe.STATX,
+        "rlimit": constant_probe.RLIMIT,
+        "rlim": constant_probe.RLIM,
+        "utime": constant_probe.UTIME,
+        "sync_range": constant_probe.SYNC_RANGE,
+        "flock": constant_probe.FLOCK,
+        "record_lock": constant_probe.RECORD_LOCK,
+        "lock_type": constant_probe.LOCK_TYPE,
+        "lock_place": constant_probe.LOCK_PLACE,
+        "close_range": constant_probe.CLOSE_RANGE,
+        "resolve": constant_probe.RESOLVE,
+        "capability": constant_probe.CAPABILITY,
+        "file_type": constant_probe.FILE_TYPE,
+        "file_type_mask": constant_probe.FILE_TYPE_MASK,
+        "fs_magic": constant_probe.FS_MAGIC,
+        "map_whole": constant_probe.MAP_WHOLE,
+        "advice": constant_probe.ADVICE,
+        "futex": constant_probe.FUTEX,
+        "futex_flag": constant_probe.FUTEX_FLAG,
+        "st_flag": constant_probe.ST_FLAG,
+        "stx": constant_probe.STX,
+        "statfs": constant_probe.STATFS,
+        "rusage": constant_probe.RU,
+        "msghdr": constant_probe.MSGHDR,
+        "access_mode": constant_probe.ACCESS_MODE,
+        "at_access": constant_probe.AT_ACCESS,
+        "rename_flag": constant_probe.RENAME_FLAG,
+        "stat": constant_probe.STAT,
+        "grnd": constant_probe.GRND,
     }
 
 
@@ -129,6 +160,36 @@ CONSTANT_TYPES = {
     "arch_prctl": "u64",
     "prot": "u64",
     "map": "u64",
+    "at_statx": "u64",
+    "statx": "u64",
+    "rlimit": "u64",
+    "rlim": "i64",
+    "utime": "u64",
+    "sync_range": "u64",
+    "flock": "u64",
+    "record_lock": "u64",
+    "lock_type": "u64",
+    "lock_place": "usize",
+    "close_range": "u64",
+    "resolve": "u64",
+    "capability": "u64",
+    "file_type": "u64",
+    "file_type_mask": "u64",
+    "fs_magic": "u64",
+    "map_whole": "u64",
+    "advice": "u64",
+    "futex": "u64",
+    "futex_flag": "u64",
+    "st_flag": "u64",
+    "stx": "usize",
+    "statfs": "usize",
+    "rusage": "usize",
+    "msghdr": "usize",
+    "access_mode": "u64",
+    "at_access": "u64",
+    "rename_flag": "u64",
+    "stat": "usize",
+    "grnd": "u64",
 }
 ABI_NAME = re.compile(
     r"^(?:LINUX_\w+|E(?:PERM|NOENT|SRCH|INTR|IO|NXIO|2BIG|NOEXEC|BADF|CHILD|AGAIN|NOMEM|ACCES|FAULT|"
@@ -145,6 +206,9 @@ ABI_NAME = re.compile(
     r"(?:TFD_)?TIMER_ABSTIME|FD_CLOEXEC|WNOHANG|WUNTRACED|WCONTINUED|CLONE_\w+|"
     r"SIG(?:KILL|SEGV|PIPE|ALRM|CHLD|CONT|URG|WINCH|STOP|TSTP|TTIN|TTOU|_\w+|ACTION_\w+|INFO_\w+)|"
     r"SA_\w+|SI_(?:USER|TKILL)|CLD_\w+|SS_\w+|MINSIGSTKSZ|FPSIMD_\w+|MSG_\w+|ITIMER_\w+|"
+    r"RLIMIT_\w+|RLIM_INFINITY|UTIME_(?:NOW|OMIT)|SYNC_FILE_RANGE_\w+|LOCK_(?:SH|EX|NB|UN)|F_(?:OFD_)?(?:GETLK|SETLKW?)|F_(?:RD|WR|UN)LCK|L_(?:TYPE|WHENCE|START|LEN|PID)|FLOCK_BYTES|CLOSE_RANGE_\w+|[RWX]_OK|RENAME_(?:NOREPLACE|EXCHANGE|WHITEOUT)|"
+    r"RESOLVE_\w+|STATX_\w+|_LINUX_CAPABILITY_\w+|S_IF\w+|(?:PROC_SUPER|SYSFS|TMPFS|PIPEFS|SOCKFS|ANON_INODE_FS)_MAGIC|"
+    r"__W(?:NOTHREAD|ALL|CLONE)|ST_\w+|STAT_\w+|GRND_\w+|MADV_\w+|FUTEX_\w+|STX_\w+|STATFS_\w+|RU_\w+|MSGHDR_\w+|"
     r"MAP_(?:SHARED\w*|PRIVATE|FIXED\w*|ANONYMOUS|ANON|NORESERVE|POPULATE|STACK|LOCKED|"
     r"GROWSDOWN|DENYWRITE|EXECUTABLE|FILE|HUGETLB|SYNC))$"
 )
@@ -379,6 +443,12 @@ def boot_file_bypasses(label, text):
     return found
 
 
+def stat_bypasses(text):
+    """fos-k2d41: the lab and fos-boot have `struct stat` and `struct statx` written in one place, from the generated layouts."""
+    needles = ("linux_abi::x86_64::{layout::stat as at,", "linux_abi::aarch64::{layout::stat as at,")
+    return boot_file_bypasses("stat_calls.rs", text) + [f"missing {needle}" for needle in needles if needle not in text]
+
+
 def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
     """Every way fos-boot could hold a Linux ABI constant, layout, or dispatch outside linux_abi."""
     found = []
@@ -394,8 +464,7 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
         "linux_abi::aarch64::open::O_DIRECTORY",
         "linux_abi::x86_64::layout::epoll_event::STRIDE",
         "linux_abi::aarch64::layout::epoll_event::STRIDE",
-        "linux_abi::x86_64::layout::stat",
-        "linux_abi::aarch64::layout::stat",
+        "stat_calls::answer(",
         "linux_abi::x86_64::audit::AUDIT_ARCH",
         "linux_abi::aarch64::audit::AUDIT_ARCH",
         "landlock_access_fs::{",
@@ -1203,8 +1272,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 219)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 216)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 403)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 402)
             finally:
                 gen.CONSTANT_OBSERVATIONS = saved
 
@@ -1277,6 +1346,15 @@ class GraftSpec(unittest.TestCase):
                         "linux_abi::aarch64::layout::pipefd_pair"):
             bypass = text.replace(removed, "/* removed */")
             self.assertIn(f"missing {removed}", consumer_bypasses(bypass))
+        text = STAT_CALLS.read_text()
+        self.assertEqual(stat_bypasses(text), [])
+        for injected, needle in (("\nconst STAT_SIZE: usize = 48;\n", "STAT_SIZE"),
+                                 ("\nconst STX_ATIME: usize = 64;\n", "STX_ATIME"),
+                                 ("\nconst AT_EMPTY_PATH: u64 = 0x1000;\n", "AT_EMPTY_PATH")):
+            self.assertTrue(any(needle in f for f in stat_bypasses(text + injected)), needle)
+        for isa in ARCHES:
+            removed = f"linux_abi::{isa}::{{layout::stat as at,"
+            self.assertIn(f"missing {removed}", stat_bypasses(text.replace(removed, "")))
         # A status change on a non-refused call or Tier 4 refusal is rejected by the inventory check.
         rows = copy.deepcopy(self.rows)
         next(r for r in rows["syscalls"] if r["name"] == "exit_group").update(
@@ -1425,6 +1503,7 @@ class GraftSpec(unittest.TestCase):
             "linux_abi::aarch64::lookup(nr)",
             "linux_abi::aarch64::open::O_DIRECTORY",
             "linux_abi::aarch64::layout::epoll_event::STRIDE",
+            "stat_calls::answer(",
             "landlock_access_fs::{",
         ):
             hits = boot_consumer_bypasses(nucleus_override=text.replace(removed, "0"))

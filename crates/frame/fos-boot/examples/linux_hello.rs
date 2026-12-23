@@ -5,10 +5,10 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The directory this program was loaded from, the first bytes of its own
 /// file, and whether the last one is where its length says.
@@ -145,7 +145,9 @@ fn naps() -> std::io::Result<String> {
     let first = child.try_wait()?.is_none();
     let code = child.wait()?.code();
     let later = begun.elapsed() >= Duration::from_secs(1);
-    let mut child = Command::new("/data/bin/hello").arg("sleep").spawn()?;
+    // By the name that this program was given at its own start (`fos-6e1q9`).
+    let own = std::env::args_os().next().unwrap_or_default();
+    let mut child = Command::new(own).arg("sleep").spawn()?;
     child.kill()?;
     let signal = child.wait()?.signal();
     Command::new("/data/bin/hello").arg("sleep").spawn()?;
@@ -311,6 +313,40 @@ fn tree() -> std::io::Result<String> {
     Ok(format!("read={read} gone={}", !top.try_exists()?))
 }
 
+/// Give a new file one time before 1970 and one after 2038 and read them back
+/// (`fos-k2d41`). It stays, so that the host can read the same ones from the
+/// disk. The clock that Linux takes times from moves only every few
+/// milliseconds, hence the naps.
+fn dates() -> std::io::Result<String> {
+    let nap = || std::thread::sleep(Duration::from_millis(20));
+    let changed = |of: &std::fs::Metadata| (of.ctime(), of.ctime_nsec());
+    let above = std::fs::metadata("/data")?;
+    nap();
+    let file = std::fs::File::create("/data/dated")?;
+    let new = file.metadata()?;
+    nap();
+    let early = SystemTime::UNIX_EPOCH - Duration::from_secs(86_400) + Duration::from_nanos(1);
+    let late = SystemTime::UNIX_EPOCH + Duration::new(4_589_934_592, 999_999_999);
+    let times = std::fs::FileTimes::new();
+    file.set_times(times.set_accessed(early).set_modified(late))?;
+    let now = std::fs::metadata("/data/dated")?;
+    let (read, written) = (
+        (new.atime(), new.atime_nsec()),
+        (new.mtime(), new.mtime_nsec()),
+    );
+    Ok(format!(
+        "new={} read={}+{} written={}+{} later={} same={} above={}",
+        read == written && written == changed(&new),
+        now.atime(),
+        now.atime_nsec(),
+        now.mtime(),
+        now.mtime_nsec(),
+        changed(&new) < changed(&now),
+        new.ino() == now.ino(),
+        changed(&above) < changed(&std::fs::metadata("/data")?),
+    ))
+}
+
 /// Under a policy that counts the changes to files and names no place to send
 /// to (`fos-sqciw`). Nothing on this machine keeps an intent through a crash,
 /// so each of these is refused before anything happens, and the file still
@@ -396,6 +432,330 @@ fn killed() -> std::io::Result<String> {
     ))
 }
 
+const LOCKED: &str = "/data/locked";
+
+/// This file again, as a child that does `what` with the locked file.
+fn locker(what: &str) -> Command {
+    let mut command = Command::new("/data/bin/hello");
+    command.args(["locker", what]).stdin(Stdio::piped());
+    command
+}
+
+/// What [`locker`] starts. A lock that somebody else holds is exit code 9.
+fn lock_as(what: &str) -> std::io::Result<u8> {
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(LOCKED)?;
+    match what {
+        "try" => match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(9),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        },
+        "wait" => file.lock()?,
+        // Until its input ends. Then its end gives the lock back.
+        "hold" => {
+            file.lock()?;
+            println!("held");
+            std::io::stdin().read_to_end(&mut Vec::new())?;
+        }
+        // Its child has the locked file as its output, and outlives it.
+        _ => {
+            file.lock()?;
+            Command::new("/data/bin/hello")
+                .arg("child")
+                .env("ADD", "1")
+                .stdout(file)
+                .spawn()?;
+        }
+    }
+    Ok(7)
+}
+
+/// Locks between processes, which the standard library takes with `flock`
+/// (`fos-gmu0o.3.10`). While this program holds the file, a child is refused.
+/// One that waits gets it when the holder unlocks, closes the file or ends.
+/// The lock stays while any process has the open file, also after the one
+/// that took it has ended.
+fn locks() -> std::io::Result<String> {
+    let open = || std::fs::File::options().read(true).write(true).open(LOCKED);
+    let tried = || -> std::io::Result<_> { Ok(locker("try").spawn()?.wait()?.code()) };
+    drop(std::fs::File::create(LOCKED)?);
+    let free = tried()?;
+    let held = open()?;
+    held.lock()?;
+    // It closes the same file, but not what holds the lock.
+    drop(open()?);
+    let refused = tried()?;
+
+    // Each waiter has to be asleep before the lock is given back.
+    let waits = |give_back: &mut dyn FnMut() -> std::io::Result<()>| -> std::io::Result<_> {
+        let mut child = locker("wait").spawn()?;
+        let slept = becomes(child.id(), 'S') && child.try_wait()?.is_none();
+        give_back()?;
+        Ok((slept, child.wait()?.code()))
+    };
+    let unlocked = waits(&mut || held.unlock())?;
+    let mut again = Some(open()?);
+    again.as_ref().map_or(Ok(()), std::fs::File::lock)?;
+    let closed = waits(&mut || {
+        drop(again.take());
+        Ok(())
+    })?;
+    let mut holder = locker("hold").stdout(Stdio::piped()).spawn()?;
+    let mut said = [0; 5];
+    let mut out = holder.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+    out.read_exact(&mut said)?;
+    let ended = waits(&mut || {
+        drop(holder.stdin.take());
+        holder.wait().map(|_| ())
+    })?;
+
+    let mut parent = locker("leave").spawn()?;
+    let mut to = parent.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+    let left = parent.wait()?.code();
+    let kept = tried()?;
+    to.write_all(b"knbj")?;
+    drop(to);
+    held.lock()?;
+    let wrote = std::fs::read_to_string(LOCKED)?;
+    std::fs::remove_file(LOCKED)?;
+    Ok(format!(
+        "free={free:?} refused={refused:?} unlocked={unlocked:?} closed={closed:?} \
+         ended={ended:?} left={left:?} kept={kept:?} wrote={wrote}"
+    ))
+}
+
+/// The state of process `id` in its `stat`, or none once it is gone.
+fn state(id: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+    stat.rsplit_once(") ")?.1.chars().next()
+}
+
+/// Whether process `id` gets into `wanted` within ten seconds.
+fn becomes(id: u32, wanted: char) -> bool {
+    (0..2_000).any(|_| {
+        let there = state(id) == Some(wanted);
+        if !there {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        there
+    })
+}
+
+/// The line of `/proc/self/maps` for the memory at `at`.
+fn mapping(at: usize) -> std::io::Result<Option<String>> {
+    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let hex = |text: &str| usize::from_str_radix(text, 16).unwrap_or(0);
+    let holds = |line: &&str| {
+        let range = line
+            .split(' ')
+            .next()
+            .and_then(|range| range.split_once('-'));
+        range.is_some_and(|(from, to)| (hex(from)..hex(to)).contains(&at))
+    };
+    Ok(maps.lines().find(holds).map(str::to_string))
+}
+
+/// What `/proc`, `/sys` and `/dev` say, against what this program knows of
+/// itself (`fos-9xdjs.2`). Every Linux gives this file the same answer, and
+/// what does not hold is named.
+fn zone() -> std::io::Result<String> {
+    use std::fs::{File, read, read_dir, read_link, read_to_string};
+    use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
+    let (mut right, mut wrong) = (0, Vec::new());
+    let mut check = |name: &'static str, holds: bool| {
+        if holds {
+            right += 1;
+        } else {
+            wrong.push(name);
+        }
+    };
+    let field = |text: &str, name: &str| -> String {
+        let line = text.lines().find_map(|line| line.strip_prefix(name));
+        let value = line.and_then(|rest| rest.split_once(':'));
+        value.map_or(String::new(), |(_, value)| value.trim().to_string())
+    };
+    let count = |list: &str| -> usize {
+        let number = |text: &str| text.parse::<usize>().unwrap_or(0);
+        let part = |part: &str| match part.split_once('-') {
+            Some((from, to)) => number(to) + 1 - number(from),
+            None => 1,
+        };
+        list.trim().split(',').map(part).sum()
+    };
+    let id = std::process::id();
+
+    let exe = std::env::current_exe()?;
+    let args: Vec<String> = std::env::args().collect();
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
+    check("exe", exe.as_os_str() == args[0].as_str());
+    let line: Vec<u8> = args.iter().flat_map(|arg| arg.bytes().chain([0])).collect();
+    check("cmdline", read("/proc/self/cmdline")? == line);
+
+    // A file more, then a file less.
+    let open = || Ok::<_, std::io::Error>(read_dir("/proc/self/fd")?.count());
+    let before = open()?;
+    let null = File::open("/dev/null")?;
+    check("fd opened", open()? == before + 1);
+    let link = read_link(format!("/proc/self/fd/{}", null.as_raw_fd()))?;
+    check("fd link", link.as_os_str() == "/dev/null");
+    drop(null);
+    check("fd closed", open()? == before);
+
+    let heap = std::hint::black_box(vec![1u8; 1 << 20]);
+    let at = heap.as_ptr().addr();
+    let line = mapping(at)?.unwrap_or_default();
+    check("heap mapped", line.contains(" rw-p "));
+    drop(heap);
+    check("heap unmapped", mapping(at)?.is_none());
+    let line = mapping((zone as *const ()).addr())?.unwrap_or_default();
+    let code = line.contains(" r-xp ") && line.ends_with(&args[0]);
+    check("code", code);
+    let here = 0u8;
+    let line = mapping((&raw const here).addr())?.unwrap_or_default();
+    check(
+        "stack",
+        line.contains(" rw-p ") && line.ends_with("[stack]"),
+    );
+    let auxv = read("/proc/self/auxv")?;
+    let word = |bytes: &[u8]| usize::from_ne_bytes(bytes.try_into().unwrap_or_default());
+    let entries = || {
+        let pairs = auxv.as_chunks::<16>().0.iter();
+        pairs.map(|pair| (word(&pair[..8]), word(&pair[8..])))
+    };
+    let entry = |tag: usize| entries().find_map(|(own, value)| (own == tag).then_some(value));
+    check(
+        "auxv",
+        entry(6) == Some(4096) && entries().next_back() == Some((0, 0)),
+    );
+    check(
+        "entry",
+        mapping(entry(9).unwrap_or(0))?.is_some_and(|line| line.contains(" r-xp ")),
+    );
+
+    // Its name, which it can change, and fifteen bytes of that stay.
+    check(
+        "comm",
+        read_to_string("/proc/self/comm")?.trim_end() == name,
+    );
+    std::fs::write("/proc/self/comm", "renamed by itself")?;
+    let renamed = "renamed by itse";
+    check(
+        "renamed",
+        read_to_string("/proc/self/comm")? == format!("{renamed}\n"),
+    );
+    let status = read_to_string("/proc/self/status")?;
+    let parent = std::os::unix::process::parent_id();
+    let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self/comm")?);
+    check("status name", field(&status, "Name") == renamed);
+    check("status state", field(&status, "State") == "R (running)");
+    check("status pid", field(&status, "Pid") == id.to_string());
+    check("status ppid", field(&status, "PPid") == parent.to_string());
+    check("status threads", field(&status, "Threads") == "1");
+    let uids = field(&status, "Uid");
+    check(
+        "status uid",
+        uids.split_whitespace().all(|uid| uid == owner.to_string()),
+    );
+    let stat = read_to_string("/proc/self/stat")?;
+    let rest = stat.strip_prefix(&format!("{id} ({renamed}) R {parent} "));
+    check(
+        "stat",
+        rest.is_some_and(|rest| rest.split(' ').count() == 48),
+    );
+
+    // The processors that this program may use, and those of the machine.
+    let allowed = count(&field(&status, "Cpus_allowed_list"));
+    check(
+        "affinity",
+        std::thread::available_parallelism()?.get() == allowed,
+    );
+    let cpus = |set: &str| {
+        let list = read_to_string(format!("/sys/devices/system/cpu/{set}"))?;
+        Ok::<_, std::io::Error>(count(&list))
+    };
+    let (online, present, possible) = (cpus("online")?, cpus("present")?, cpus("possible")?);
+    check(
+        "cpu lists",
+        allowed <= online && online <= present && present <= possible,
+    );
+    let info = read_to_string("/proc/cpuinfo")?;
+    let blocks = info.lines().filter(|line| line.starts_with("processor"));
+    check("cpuinfo", blocks.count() == online);
+    let info = read_to_string("/proc/meminfo")?;
+    let bytes = |name: &str| -> u64 {
+        let value = field(&info, name);
+        value.trim_end_matches(" kB").parse().unwrap_or(0)
+    };
+    check(
+        "meminfo",
+        bytes("MemTotal") > bytes("MemFree") && bytes("MemFree") > 0,
+    );
+    let release = read_to_string("/proc/sys/kernel/osrelease")?;
+    check(
+        "osrelease",
+        release.starts_with(|c: char| c.is_ascii_digit()) && release.ends_with('\n'),
+    );
+
+    let kind = |found: std::io::Result<()>| found.err().map(|error| error.kind());
+    let none = kind(read("/proc/self/nothing").map(drop));
+    check("not there", none == Some(ErrorKind::NotFound));
+    let none = kind(read_dir("/proc/self/maps").map(drop));
+    check("no directory", none == Some(ErrorKind::NotADirectory));
+    let mut write = File::options();
+    let none = kind(write.write(true).open("/proc/self/maps").map(drop));
+    check(
+        "not to be written",
+        none == Some(ErrorKind::PermissionDenied),
+    );
+
+    let mut some = [1; 8];
+    File::open("/dev/zero")?.read_exact(&mut some)?;
+    check("zero", some == [0; 8]);
+    let full = kind(write.open("/dev/full")?.write_all(b"x"));
+    check("full", full == Some(ErrorKind::StorageFull));
+    let mut other = [0; 8];
+    File::open("/dev/random")?.read_exact(&mut some)?;
+    File::open("/dev/urandom")?.read_exact(&mut other)?;
+    check("random", some != other && some != [0; 8]);
+    check(
+        "shm",
+        std::fs::metadata("/dev/shm")?.permissions().mode() == 0o41777,
+    );
+    check(
+        "dev fd",
+        read_link("/dev/fd")?.as_os_str() == "/proc/self/fd",
+    );
+    let (mut near, _far) = std::os::unix::net::UnixStream::pair()?;
+    near.set_nonblocking(true)?;
+    let empty = kind(near.read(&mut some).map(drop));
+    check("nonblocking", empty == Some(ErrorKind::WouldBlock));
+
+    // A child has files of its own, and they go with it. It waits for input.
+    let mut child = Command::new(&exe);
+    let mut child = child.arg("child").stdin(Stdio::piped()).spawn()?;
+    let of = |file: &str| read_to_string(format!("/proc/{}/{file}", child.id()));
+    check("child waits", becomes(child.id(), 'S'));
+    check("child comm", of("comm")?.trim_end() == name);
+    check(
+        "child cmdline",
+        of("cmdline")? == format!("{}\0child\0", args[0]),
+    );
+    check(
+        "child ppid",
+        field(&of("status")?, "PPid") == id.to_string(),
+    );
+    let child_id = child.id();
+    child.kill()?;
+    check("child ended", becomes(child_id, 'Z'));
+    child.wait()?;
+    check("child gone", state(child_id).is_none());
+    Ok(format!("right={right} wrong={wrong:?}"))
+}
+
 fn child() -> std::io::Result<()> {
     let add: u8 = std::env::var("ADD")
         .ok()
@@ -423,6 +783,10 @@ fn part(name: &str, found: std::io::Result<String>) -> bool {
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("child") => return ExitCode::from(if child().is_ok() { 7 } else { 8 }),
+        Some("locker") => {
+            let what = std::env::args().nth(2).unwrap_or_default();
+            return ExitCode::from(lock_as(&what).unwrap_or(8));
+        }
         Some("sleep") => {
             std::thread::sleep(Duration::from_secs(1));
             return ExitCode::from(7);
@@ -439,7 +803,11 @@ fn main() -> ExitCode {
         Some("files") => {
             let files = part("many files", many_files());
             let time = part("naps", naps()) & part("busy", busy());
-            return ExitCode::from(u8::from(!(files && time)));
+            let zone = part("zone", zone());
+            return ExitCode::from(u8::from(!(files && time && zone)));
+        }
+        Some("zone") => {
+            return ExitCode::from(u8::from(!part("zone", zone())));
         }
         Some("lost") => {
             return ExitCode::from(u8::from(!part("lost", lost())));
@@ -448,7 +816,9 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(!part("cut", cut())));
         }
         Some("tree") => {
-            return ExitCode::from(u8::from(!part("tree", tree())));
+            let tree = part("tree", tree());
+            let locks = part("locks", locks());
+            return ExitCode::from(u8::from(!(part("dates", dates()) && locks && tree)));
         }
         Some("limited") => {
             return ExitCode::from(u8::from(!part("limited", limited())));

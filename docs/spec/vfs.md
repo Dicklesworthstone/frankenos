@@ -11,9 +11,10 @@ Fixes the `STO.03 G1` contract (`fos-sukll`: `fos-9koh`, `fos-qlbo`, `fos-izui`,
 ## Objects and transitions
 
 1. **Mount & Node identity (`VfsMount`, `NodeKey`).** Owned per zone; keyed by `(mount_id, mount_gen, inode_id, inode_gen)`. Unlink + recycle bumps `inode_gen`; server loss + remount bumps `mount_gen`.
-2. **Directory capability (`VfsHandle`) & Open File Description (`OpenFileDesc`).** Carries capability rights, label ceiling, zone ID, owning PID, OFD ID, and pinned `NodeKey`. Every path lookup begins at a `DirHandle` with `depth_below_cap == 0` and fails closed on any escape.
+2. **Directory capability (`VfsHandle`) & Open File Description (`OpenFileDesc`).** Carries capability rights, label ceiling, zone ID, owning PID, OFD ID, and pinned `NodeKey`. Every path lookup is bounded by a `DirHandle` and starts at it, or at a directory beneath it that is open or was found before; `depth_below_cap` counts from the `DirHandle`, and a lookup fails closed on any escape. The label ceiling of both directories applies. An open file outlives its last name (plan §18.4): its handle still reads, writes and locks it. Once the inode number belongs to a later node the handle is `StaleHandle`, and so is that of a removed directory at once; a lookup from a removed directory is `NotFound`.
 3. **Name cache (`NameCacheEntry`) & Attribute lease (`AttributeLease`).** Caches only `Present` and `ProvenAbsent` (never `Unknown`), validated by `mount.rename_seq`. Server kill invalidates all leases for that mount immediately.
-4. **File locks (`FileLock`).** `PosixProcess` locks release when the owning PID closes ANY descriptor to that `NodeKey`; `OpenFileDescription` locks persist until `ofd.ref_count` drops to `0`.
+4. **Times (`FileTimes`, `fos-k2d41`).** A node keeps when it was read, modified and changed last, and when it was made. The runtime has no clock: its owner says what time it is (`set_date`) before it asks for a change, and every change that succeeds takes that moment. Data and length change `modified` and `changed` of the file; a name that comes, goes or moves changes both of each directory concerned, and `changed` of the file it names; mode and owner change `changed`. A change that is refused leaves all times alone. Reading changes none.
+5. **File locks (`FileLock`).** `PosixProcess` locks release when the owning PID closes ANY descriptor to that `NodeKey`; `OpenFileDescription` locks persist until `ofd.ref_count` drops to `0`.
 
 ## Invariants
 

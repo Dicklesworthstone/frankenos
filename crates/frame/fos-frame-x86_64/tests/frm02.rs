@@ -6255,6 +6255,33 @@ fn fos_lsuqz_x86_thread_state_starts_clear_and_takes_only_user_fs_bases() {
     }
 }
 
+/// `fos-9xdjs.2`: GS base takes what FS base takes, and neither moves the
+/// other or anything else that the program keeps.
+#[test]
+fn fos_9xdjs_2_x86_thread_state_takes_only_user_gs_bases() {
+    let mut state = user::ThreadState::FRESH;
+    assert_eq!(state.gs_base(), 0);
+    assert!(state.set_fs_base(0x20_1000));
+    for addr in [0x0000_7FFF_FFFF_FFFF, 0, 0x20_2000] {
+        assert!(state.set_gs_base(addr));
+        assert_eq!((state.gs_base(), state.fs_base()), (addr, 0x20_1000));
+    }
+    for addr in [
+        0x0000_8000_0000_0000,
+        0xFFFF_7FFF_FFFF_FFFF,
+        u64::MAX << 47,
+        u64::MAX,
+    ] {
+        assert!(!state.set_gs_base(addr), "{addr:#x}");
+        assert_eq!((state.gs_base(), state.fs_base()), (0x20_2000, 0x20_1000));
+    }
+    assert!(state.set_fs_base(0x20_3000));
+    assert_eq!(state.gs_base(), 0x20_2000);
+    let mut same = user::ThreadState::FRESH;
+    assert!(same.set_fs_base(0x20_3000) && same.set_gs_base(0x20_2000));
+    assert_eq!(state, same);
+}
+
 /// `fos-jotdz`: the loaded program enters at its entry with only RDI set,
 /// resumes from a yield with every saved register, and only `SYSCALL` at an
 /// exact call-gateway stub with its own flags is a call.

@@ -1099,6 +1099,62 @@ impl LoadedImage {
     }
 }
 
+/// What programs may know of the machine they run on: how many processors it
+/// has, what they are, and how much memory all programs share. No address and
+/// no serial number is in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Machine {
+    /// The processors that the firmware lists as enabled, and those of them
+    /// that run the kernel, the boot processor included in both.
+    pub listed: u16,
+    pub online: u16,
+    /// The 2 MiB runs that all programs share, and those of them that Frame
+    /// gives up when a program needs them.
+    pub runs: u16,
+    pub spare: u16,
+    pub processor: Processor,
+}
+
+/// What the boot processor says it is. The others count as the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Processor {
+    #[default]
+    Unknown,
+    X86(X86Processor),
+    Arm(ArmProcessor),
+}
+
+/// What `CPUID` answers, each word as it came. A leaf that the processor does
+/// not have is zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86Processor {
+    /// The highest basic leaf.
+    pub level: u32,
+    pub vendor: [u8; 12],
+    /// EAX and EBX of leaf 1: the family, model and stepping, and the size of a
+    /// `CLFLUSH` line.
+    pub version: u32,
+    pub sizes: u32,
+    /// EDX and ECX of leaf 1, EBX of leaf 7, and EDX and ECX of 0x8000_0001.
+    pub leaf1: [u32; 2],
+    pub leaf7: u32,
+    pub extended: [u32; 2],
+    /// Leaves 0x8000_0002 to 0x8000_0004: the name, up to a zero byte.
+    pub name: [[u8; 16]; 3],
+    /// EAX of leaf 0x8000_0008: how many bits addresses have.
+    pub address_bits: u32,
+}
+
+/// The identification registers, each as it reads at EL1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArmProcessor {
+    pub midr: u64,
+    pub isar0: u64,
+    pub pfr0: u64,
+    /// How often a second the generic timer counts.
+    pub timer_hz: u64,
+}
+
 /// Where a loaded program enters: at its entry, or back from `thread_yield`
 /// with every register restored and a zero result.
 #[derive(Debug, PartialEq, Eq)]
@@ -1161,6 +1217,11 @@ pub enum LoadedStep<'a> {
     /// or [`LoadedStop::MemoryDenied`] for an address outside the canonical
     /// lower half. EL0 writes TPIDR_EL0 itself, so aarch64 refuses the step.
     SetThreadPointer(u64),
+    /// Set the stopped Linux program's GS base, as [`Self::SetThreadPointer`]
+    /// sets FS base (`arch_prctl(ARCH_SET_GS)`).
+    SetGsBase(u64),
+    /// Say what programs may know of the machine, at any time (`fos-9xdjs.2`).
+    Machine(&'a mut Machine),
     /// Copy the stopped Linux program, its memory and its registers, into the
     /// empty spare `slot`: a child that waits to return from the same call
     /// (`fos-tak1`). It wakes with its stack pointer at `stack`, unless that

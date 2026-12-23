@@ -173,6 +173,19 @@ impl Actions {
     pub(super) fn end(&mut self, pid: u64) {
         self.0.retain(|own| own.0 != pid);
     }
+
+    /// The signals that `pid` ignores, and those it catches.
+    pub(super) fn shown(&self, pid: u64) -> [u64; 2] {
+        let mut sets = [0; 2];
+        for (_, signal, action) in self.0.iter().filter(|own| own.0 == pid) {
+            match action.handler {
+                SIG_DFL => {}
+                SIG_IGN => sets[0] |= bit(*signal),
+                _ => sets[1] |= bit(*signal),
+            }
+        }
+        sets
+    }
 }
 
 /// What a handler may learn about a signal's origin.
@@ -258,6 +271,11 @@ impl Signals {
         self.stack = OtherStack::default();
     }
 
+    /// The signals that wait, and those that are blocked.
+    pub(super) fn shown(&self) -> [u64; 2] {
+        [self.pending, self.mask]
+    }
+
     fn add(&mut self, signal: u64, info: Info) {
         if self.pending & bit(signal) == 0
             && let Some(room) = self.infos.iter_mut().find(|info| info.is_none())
@@ -282,7 +300,7 @@ impl Signals {
 }
 
 impl LinuxProcState {
-    fn task_of(&mut self, pid: u64) -> Option<&mut LinuxTask> {
+    fn task_of_mut(&mut self, pid: u64) -> Option<&mut LinuxTask> {
         let parked = self.parked.iter_mut().map(|parked| &mut parked.task);
         core::iter::once(&mut self.task)
             .chain(parked)
@@ -302,7 +320,7 @@ impl LinuxProcState {
     /// unless the process blocks it: it may yet change its mind.
     fn send(&mut self, pid: u64, signal: u64, info: Info) {
         let ignores = self.ignores(pid, signal);
-        if let Some(task) = self.task_of(pid)
+        if let Some(task) = self.task_of_mut(pid)
             && (!ignores || task.signals.mask & bit(signal) != 0)
         {
             task.signals.add(signal, info);
@@ -729,21 +747,51 @@ fn block_meanwhile(
     Ok(Ok(()))
 }
 
+/// How long a call may wait that names a time of its own, or without end if it
+/// names none.
+pub(super) fn linux_wait_time(
+    enter: &mut LoadedEntry<'_>,
+    va: u64,
+) -> Result<Result<Option<u64>, i64>, &'static str> {
+    if va == 0 {
+        return Ok(Ok(None));
+    }
+    let mut wire = [0; 16];
+    Ok(match linux_read_user(enter, va, &mut wire)? {
+        Ok(()) => calls::from_timespec(&wire).map(Some).ok_or(-LINUX_EINVAL),
+        Err(errno) => Err(errno),
+    })
+}
+
 /// Block what a poll that takes a mask says, unless it did when the call was
-/// first made.
+/// first made. One that also names a time has to name a good one first.
 pub(super) fn linux_wait_mask(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     call: LinuxSyscall,
     args: &[u64; 6],
 ) -> Result<Result<(), i64>, &'static str> {
-    let (va, size) = match call {
-        LinuxSyscall::Ppoll => (args[3], args[4]),
-        LinuxSyscall::EpollPwait => (args[4], args[5]),
+    let (time_va, va, size) = match call {
+        LinuxSyscall::Ppoll => (args[2], args[3], args[4]),
+        LinuxSyscall::EpollPwait => (0, args[4], args[5]),
+        LinuxSyscall::EpollPwait2 => (args[3], args[4], args[5]),
+        // The mask and its size are at an address of their own.
+        LinuxSyscall::Pselect6 if args[5] != 0 && proc.task.signals.before.is_none() => {
+            let mut wire = [0; 16];
+            if let Err(errno) = linux_read_user(enter, args[5], &mut wire)? {
+                return Ok(Err(errno));
+            }
+            let (va, size) = wire.split_at(8);
+            let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap_or_default());
+            (args[4], word(va), word(size))
+        }
         _ => return Ok(Ok(())),
     };
     if va == 0 || proc.task.signals.before.is_some() {
         return Ok(Ok(()));
+    }
+    if let Err(errno) = linux_wait_time(enter, time_va)? {
+        return Ok(Err(errno));
     }
     block_meanwhile(enter, proc, va, size)
 }
@@ -789,7 +837,7 @@ pub(super) fn linux_interrupt(
 ) -> Result<LoadedStop, &'static str> {
     let (call, until) = match wake {
         LinuxWake::Files(call, wait) => (call, wait.until),
-        LinuxWake::Child(call, _) => (call, None),
+        LinuxWake::Child(call, _) | LinuxWake::Lock(call, _) => (call, None),
         _ => return Err("reason=loaded_process"),
     };
     let &LoadedStop::LinuxSyscall { nr, args, .. } = call else {
@@ -818,8 +866,11 @@ pub(super) fn linux_interrupt(
                 | LinuxSyscall::ClockNanosleep
                 | LinuxSyscall::Poll
                 | LinuxSyscall::Ppoll
+                | LinuxSyscall::Select
+                | LinuxSyscall::Pselect6
                 | LinuxSyscall::EpollWait
                 | LinuxSyscall::EpollPwait
+                | LinuxSyscall::EpollPwait2
                 | LinuxSyscall::RtSigsuspend
                 | LinuxSyscall::Pause
         )

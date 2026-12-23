@@ -14,7 +14,7 @@ This specification covers work item `GFT.03` (`fos-lu7j1`, first gate `G1`, deci
 * **`GraftProcess`:** Per-zone Linux or Hybrid process (`ProcessPersona::PureLinux` or `ProcessPersona::Hybrid`) with `pid`, `ppid`, `isa` (`X86_64` / `Aarch64`), FD table (`fd -> ofd_id, cloexec`), private anonymous page table, signal mask, saved signal frame, and exit state (`Running` → `Zombie(code)` → `Reaped`).
 * **`GraftOfd`:** Open file description (`PipeRead`, `PipeWrite`, `RegularFile`, `ConsoleTty`, `EpollInstance`) with exact `ref_count`, `ofd_gen`, and peer linkage so closing one descriptor never invalidates surviving duplicates or child holders.
 * **`WatchEntry`:** Epoll/poll readiness watch bound to `(epoll_ofd_id, watched_fd, target_ofd_id, target_ofd_gen)` supporting nested epoll propagation (`inner_epoll` watched by `outer_epoll`) while severing stale readiness on FD close/reuse.
-* **`GraftLock`:** Lock table enforcing both POSIX process-scoped locks (dropped on any FD close of the file by that PID) and OFD locks (surviving duplicate close until the final OFD reference closes).
+* **`Locks`:** The one table of `graft_tier0::lock_calls` that the boot kernel uses too. A record lock belongs to a process and ends when that process closes any descriptor of the file. A lock of an OFD outlives duplicate closes and ends with the final OFD reference. One that conflicts is refused with `EAGAIN`.
 * **`UnsupportedCallGapRecord`:** Append-only telemetry row recording `(isa, syscall_nr, pid)` on every unfiltered unsupported syscall returning `-ENOSYS`.
 
 ## Invariants

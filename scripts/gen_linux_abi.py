@@ -179,8 +179,18 @@ SINGLE_BIT_GROUPS = frozenset({
     "msg",
     "prot",
     "map",
+    "at_statx",
+    "sync_range",
+    "close_range",
+    "resolve",
+    "futex_flag",
+    "st_flag",
+    "access_mode",
+    "at_access",
+    "rename_flag",
+    "grnd",
 })
-SIGNED_FLAG_GROUPS = frozenset({"dirfd", "si_code"})
+SIGNED_FLAG_GROUPS = frozenset({"dirfd", "si_code", "rlim"})
 OPTIONAL_ISA_FLAGS = frozenset({("aarch64", "arch_prctl"), ("x86_64", "signal_fp")})
 
 
@@ -233,6 +243,36 @@ def constant_groups(target: str) -> dict[str, tuple[str, ...]]:
         "arch_prctl": constant_probe.expected_arch_prctl(target),
         "prot": constant_probe.PROT,
         "map": constant_probe.MAP,
+        "at_statx": constant_probe.AT_STATX,
+        "statx": constant_probe.STATX,
+        "rlimit": constant_probe.RLIMIT,
+        "rlim": constant_probe.RLIM,
+        "utime": constant_probe.UTIME,
+        "sync_range": constant_probe.SYNC_RANGE,
+        "flock": constant_probe.FLOCK,
+        "record_lock": constant_probe.RECORD_LOCK,
+        "lock_type": constant_probe.LOCK_TYPE,
+        "lock_place": constant_probe.LOCK_PLACE,
+        "close_range": constant_probe.CLOSE_RANGE,
+        "resolve": constant_probe.RESOLVE,
+        "capability": constant_probe.CAPABILITY,
+        "file_type": constant_probe.FILE_TYPE,
+        "file_type_mask": constant_probe.FILE_TYPE_MASK,
+        "fs_magic": constant_probe.FS_MAGIC,
+        "map_whole": constant_probe.MAP_WHOLE,
+        "advice": constant_probe.ADVICE,
+        "futex": constant_probe.FUTEX,
+        "futex_flag": constant_probe.FUTEX_FLAG,
+        "st_flag": constant_probe.ST_FLAG,
+        "stx": constant_probe.STX,
+        "statfs": constant_probe.STATFS,
+        "rusage": constant_probe.RU,
+        "msghdr": constant_probe.MSGHDR,
+        "access_mode": constant_probe.ACCESS_MODE,
+        "at_access": constant_probe.AT_ACCESS,
+        "rename_flag": constant_probe.RENAME_FLAG,
+        "stat": constant_probe.STAT,
+        "grnd": constant_probe.GRND,
     }
 
 
@@ -252,6 +292,13 @@ CONSUMER_TYPES = {
     "altstack": "usize",
     "signal_frame": "usize",
     "signal_fp": "u32",
+    "rlim": "i64",
+    "stat": "usize",
+    "stx": "usize",
+    "statfs": "usize",
+    "rusage": "usize",
+    "msghdr": "usize",
+    "lock_place": "usize",
 }
 PROC_SOURCE = "crates/tools/registry-check/tests/graft.rs#proc_"
 PROC_TIERS = {"status": 0, "limits": 1, "statm": 2, "uid_map": 3}

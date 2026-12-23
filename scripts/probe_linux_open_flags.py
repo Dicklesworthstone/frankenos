@@ -79,7 +79,7 @@ CONFINED = (
     ("mkdir", "file none none/none file/none"),
     ("unlink", "file dir none"),
     ("rmdir", "file dir none"),
-    ("rename", "file>none file>other dir>none none>other file>none/none file>far/none dir>far/none"),
+    ("rename", "file>none file>other dir>none none>other file>none/none file>far/none dir>far/none file>file dir>dir"),
 )
 # What is tried under policies that handle all rights for paths and have rules. `a;b` is `a` and then `b`.
 MOVES = "MAKE_REG|REMOVE_FILE|REFER"

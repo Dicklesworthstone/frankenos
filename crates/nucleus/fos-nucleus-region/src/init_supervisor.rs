@@ -11,8 +11,8 @@ use crate::bootfs::{
 };
 use crate::cx::LabelSet;
 use crate::elf_loader::{
-    ElfError, InitialUserStack, LoaderResourceLedger, PF_W, StagedElfImage, TargetIsa,
-    build_initial_stack, load_static_elf64, release_staged_elf,
+    ElfError, InitialUserStack, LoaderResourceLedger, PF_W, ProgramStart, StagedElfImage,
+    TargetIsa, build_initial_stack, load_static_elf64, release_staged_elf,
 };
 use crate::gateway::{Personality, encode_handle};
 use crate::process::{
@@ -1377,8 +1377,14 @@ impl KernelServiceSupervisor {
         let stack = match build_initial_stack(
             &staged,
             spec.stack_top,
-            spec.argv,
-            spec.envp,
+            // A native service has no user: its authority is its handles.
+            ProgramStart {
+                argv: spec.argv,
+                envp: spec.envp,
+                name: spec.bootfs_path.as_bytes(),
+                uid: 0,
+                gid: 0,
+            },
             spec.vdso_base,
             spec.random_bytes,
             budget,

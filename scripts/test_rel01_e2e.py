@@ -154,6 +154,7 @@ DEV_ROOT_CASES = ("dev-root", "dev-root-init", *SERVED_CASES)
 # fos-gmu0o.17: `dev-linux-cut` runs its `cut` part. QEMU logs each write, and the harness looks at the disk
 # as a power cut after any of them would leave it.
 # fos-wzf29: `dev-linux-tree` runs its `tree` part, which makes directories in each other and removes them all.
+# fos-gmu0o.3.10: then processes lock one file against each other, and the file goes too.
 # fos-sqciw: `dev-linux-limited` runs its `limited` part in a slot whose signed limits count the changes to files
 # and name no place to send to. Nothing in the guest keeps an intent through a crash, so each effect is refused.
 # The machine then starts again from the disk it has written. `dev-linux-killed` runs its `killed` part, which kills
@@ -202,7 +203,8 @@ def big_line() -> bytes:
 PROGRAM_OUTPUT = (
     b'hello from std: [("blue", 1), ("fish", 4), ("one", 1), ("red", 1), ("two", 1)] '
     + f"roots={sum(math.sqrt(n) for n in range(1, 65)):.6f} ".encode("ascii")
-    + f"args={json.dumps([PROGRAM_PATH, *PROGRAM_ARGS])}\n".encode("ascii")
+    # fos-6e1q9: its name is the path under which it finds itself, not the one from the volume's root.
+    + f"args={json.dumps(['/data/' + PROGRAM_PATH, *PROGRAM_ARGS])}\n".encode("ascii")
     + b"heap sum=134209536 monotonic=true\n"
     + big_line()
     + f'own file: {json.dumps([PROGRAM_PATH.rpartition("/")[2]])} magic={list(MAGIC)} whole=true\n'.encode("ascii")
@@ -215,7 +217,10 @@ FILES_OUTPUT = (b'many files: all=true right=3 long=[65, 255] still=199 rmdir="d
     # fos-mgrdz: a nap while a child sleeps. fos-m9w0: the next child is killed in its sleep.
     b"naps: woke first=true child=Some(7) later=true killed=Some(9)\n"
     # fos-3k4gv: a nap while a child computes for ever, then two at work at the same time.
-    b"busy: woke first=true killed=Some(9) same=[true, true]\n")
+    b"busy: woke first=true killed=Some(9) same=[true, true]\n"
+    # fos-9xdjs.2: what /proc, /sys and /dev say about the program, against what it knows of itself. The
+    # same file prints this line on Linux too, when it is started with `zone`.
+    b"zone: right=40 wrong=[]\n")
 
 
 def tcp_args(gateway: str, observer: milestones.LiveObserver | None = None) -> list[str]:
@@ -313,8 +318,12 @@ TCP_AUDIT = ((5, 1, 0, b"10.0.2.2:7"), (10, 1, 0, b"taint=net_raw"),
              (5, 1, 0, b"10.0.2.2:8"), (7, 2, 13, b"10.0.2.99:7"), (7, 2, 13, b"10.0.2.2:9"))
 # Each file that goes leaves one too, with as much of its name as fits. fos-bsitw: so does each of the
 # 70 times that the directory then gets other permissions, up to MANY_MODE.
-FILES_AUDIT = (*((3, 1, 0, f"many/{name}".encode("ascii")[:16]) for name in MANY_REMOVED), *[(15, 1, 0, b"many")] * 70)
+FILES_AUDIT = (*((3, 1, 0, f"many/{name}".encode("ascii")[:16]) for name in MANY_REMOVED), *[(15, 1, 0, b"many")] * 70,
+               # fos-9xdjs.2: the two files under /proc/self that the program asks for and nobody has yet.
+               (16, 2, 2, b"proc/self/cgroup"), (16, 2, 2, b"proc/self/nothing"[:16]))
 MANY_MODE = 0o40000 | 0o700 | 69 % 64
+# The guest's clock starts at the same date with each boot (`calls::WALL_CLOCK_START`), in nanoseconds.
+WALL_CLOCK_START = 1_766_000_000 * 10**9
 # fos-9xdjs.1: the files in /data/many, those whose blocks the disk refuses, and what the program says of
 # them. The first three records are there before it writes to those: a file with another name, one that is
 # gone, and a new one that `fsync` of the directory put on the disk. The others name the lost bytes, of
@@ -349,11 +358,19 @@ CUT_AUDIT = tuple((kind, 1, int(gone == ("bin/dir",)), next(iter((*added, *gone)
                   for gone, added, kind in CUT_STEPS)
 CUT_OUTPUT = b"cut: names=22 kept=saved\n"
 # fos-wzf29: what the program makes in /data and takes away again, a directory after all that it holds.
-TREE_OUTPUT = b"tree: read=a/b/leaf gone=true\n"
+TREE_OUTPUT = (b"tree: read=a/b/leaf gone=true\n"
+               # A child exits with 7 if it got the lock and with 9 if it was refused. `true` says that it waited.
+               b"locks: free=Some(7) refused=Some(9) unlocked=(true, Some(7)) closed=(true, Some(7)) "
+               b"ended=(true, Some(7)) left=Some(7) kept=Some(9) wrote=lock\n"
+               # fos-k2d41: seconds since 1970 and nanoseconds. The file stays for `dates_divergence`.
+               b"dates: new=true read=-86400+1 written=4589934592+999999999 later=true same=true above=true\n")
 TREE_AUDIT = ((2, 1, 0, b"tree"), (2, 1, 0, b"tree/a"), (2, 1, 0, b"tree/a/b"),
               (1, 1, 0, b"tree/leaf"), (1, 1, 0, b"tree/a/leaf"), (1, 1, 0, b"tree/a/b/leaf"),
               (3, 1, 0, b"tree/a/b/leaf"), (3, 1, 1, b"tree/a/b"), (3, 1, 0, b"tree/a/leaf"),
-              (3, 1, 1, b"tree/a"), (3, 1, 0, b"tree/leaf"), (3, 1, 1, b"tree"))
+              (3, 1, 1, b"tree/a"), (3, 1, 0, b"tree/leaf"), (3, 1, 1, b"tree"),
+              # Once when it is made, and once for what the child writes that outlives its parent.
+              (1, 1, 0, b"locked"), (1, 1, 0, b"locked"), (3, 1, 0, b"locked"),
+              (1, 1, 0, b"dated"), (19, 1, 0, b"dated"))
 # fos-sqciw: the program may do none of this. Closing the file tries once more to write it, and names the bytes
 # that are lost. Everything on the disk but these records stays as it was.
 LIMITED = {"old": 0, "kept": 1}
@@ -640,11 +657,13 @@ def ext4_volume(blocks: int, path: str, data: bytes, many: dict[str, int] | None
     return bytes(image)
 
 
-def emptied(before: bytes) -> bytes:
+def emptied(before: bytes, after: bytes) -> bytes:
     """The image once the program has removed MANY_REMOVED, in their order, and changed the directory's
     permissions. A record joins the one before it in its block, and the first of a block loses its
     inode number. A file with no name left is all zero in the inode table; it and its block are free.
-    Another one has one link less. Nothing else changes."""
+    Another one has one link less. Nothing else changes but the times that go with it, fos-k2d41: when
+    that file lost a name, when the directory last lost one, and when it last got other permissions.
+    Those are taken from `after`, and have to be times of this boot in this order."""
     import test_frm02_e2e as frame
     size, own = 4096, 12 + PROGRAM_PATH.count("/")
     volume = (frame.data_volume(before)[0] + 8) * 512
@@ -654,8 +673,14 @@ def emptied(before: bytes) -> bytes:
         inode = volume + 4 * size + (number - 1) * 256
         return inode, *struct.unpack_from("<I", before, inode + 60)
 
+    def date(inode: int, which: int, *fields: int) -> int:
+        for at in fields:
+            image[inode + at:inode + at + 4] = after[inode + at:inode + at + 4]
+        return ext4_dates(image, inode)[which]
+
     inode, first = block_of(own)
     struct.pack_into("<H", image, inode, MANY_MODE)
+    times = [date(inode, 1, 16, 136), date(inode, 2, 12, 132)]
     for start in range(volume + first * size, volume + (first + 3) * size, size):
         at = last = start
         while at < start + size:
@@ -675,6 +700,7 @@ def emptied(before: bytes) -> bytes:
         inode, block = block_of(number)
         if file not in gone:
             struct.pack_into("<H", image, inode + 26, 1)
+            times.insert(0, date(inode, 2, 12, 132))
             continue
         image[inode:inode + 256] = bytes(256)
         for bitmap, bit in ((2, block), (3, number - 1)):
@@ -682,6 +708,9 @@ def emptied(before: bytes) -> bytes:
     for form, at in (("<II", 1024 + 12), ("<HH", size + 12)):
         free = struct.unpack_from(form, before, volume + at)
         struct.pack_into(form, image, volume + at, *(count + len(gone) for count in free))
+    lost, written, changed = times
+    if not WALL_CLOCK_START <= lost < written < changed < WALL_CLOCK_START + 3600 * 10**9:
+        raise ValueError(f"a name went at {lost}, the last one at {written}, and permissions changed at {changed}")
     return bytes(image)
 
 
@@ -690,6 +719,21 @@ class Ext4Node(NamedTuple):
     links: int
     blocks: list[int]
     data: bytes
+    dates: tuple[int, ...]
+
+
+def ext4_dates(volume: bytes | memoryview, at: int) -> tuple[int, ...]:
+    """When the 256-byte inode at byte `at` was last read, written and changed, and when it was made, in
+    nanoseconds since 1970. Each time has 32 signed bits of seconds and, elsewhere, two bits above them
+    below 30 bits of nanoseconds."""
+    if struct.unpack_from("<H", volume, at + 128)[0] < 24:
+        raise ValueError(f"ext4 volume: no room for whole times in the inode at byte {at}")
+    found = []
+    for low, more in ((8, 140), (16, 136), (12, 132), (144, 148)):
+        seconds, = struct.unpack_from("<i", volume, at + low)
+        rest, = struct.unpack_from("<I", volume, at + more)
+        found.append((seconds + ((rest & 3) << 32)) * 10**9 + (rest >> 2))
+    return tuple(found)
 
 
 def ext4_tree(volume: bytes | memoryview, cut: bool = False) -> dict[str, Ext4Node]:
@@ -725,7 +769,8 @@ def ext4_tree(volume: bytes | memoryview, cut: bool = False) -> dict[str, Ext4No
                     f"extent {extent} of inode {number}")
             own += range(start, start + run)
         require(-(-length // size) <= len(own), f"length of inode {number}")
-        return Ext4Node(mode, links, own, b"".join(volume[b * size:(b + 1) * size] for b in own)[:length])
+        return Ext4Node(mode, links, own, b"".join(volume[b * size:(b + 1) * size] for b in own)[:length],
+                        ext4_dates(volume, at))
 
     names: dict[str, Ext4Node] = {}
     nodes, links = {2: node(2)}, Counter()
@@ -803,16 +848,36 @@ def lost_divergence(what: str, before: bytes, image: bytes, records: int, new: b
     return problem and f"{what}: {problem}"
 
 
+def dates_divergence(node: Ext4Node | None, top: tuple[int, ...]) -> str | None:
+    """What is wrong with the file `dated` that the program left in the top directory, whose times are
+    `top`."""
+    if node is None:
+        return "no file `dated`"
+    if (node.mode, node.links, node.data) != (0o100644, 1, b""):
+        return f"`dated` is {node}"
+    read, written, changed, made = node.dates
+    if (read, written) != (-86400 * 10**9 + 1, 4589934592 * 10**9 + 999_999_999):
+        return f"`dated` was read at {read} and written at {written}"
+    if not WALL_CLOCK_START <= made < changed < WALL_CLOCK_START + 3600 * 10**9:
+        return f"`dated` was made at {made} and changed at {changed}"
+    if top[1:3] != (made, made):
+        return f"the directory that got `dated` at {made} has the times {top}"
+    return None
+
+
 def tree_divergence(before: bytes, after: bytes) -> str | None:
     """What is wrong with the volume that `dev-linux-tree` leaves: every file and directory from before
-    is there with all that it had, and nothing else is there or in use."""
+    is there with all that it had, its times too, and nothing else is there or in use but `dated`."""
     volume = ext4_place(before)
     try:
         was, now = (ext4_tree(disk[volume]) for disk in (before, after))
+        table, = struct.unpack_from("<I", after, volume.start + 4096 + 8)
+        top = ext4_dates(after[volume], table * 4096 + 256)
     except (ValueError, struct.error) as error:
         return str(error)
+    dated = now.pop("dated", None)
     wrong = sorted(name for name in was.keys() | now.keys() if was.get(name) != now.get(name))
-    return f"wrong files {wrong}" if wrong else None
+    return f"wrong files {wrong}" if wrong else dates_divergence(dated, top)
 
 
 def cut_divergence(before: bytes, writes: list[tuple[int, bytes] | None], after: bytes,
@@ -1102,8 +1167,9 @@ class PreparedGuest(NamedTuple):
 
 
 def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str,
-                  program: Path | None, *, console: bool = False) -> PreparedGuest:
-    """Share the full signed disk checks with RUN.01. No preparation earns a boot verdict."""
+                  program: Path | None, *, launch: tuple[str, tuple[str, ...]] | None = None) -> PreparedGuest:
+    """Share the full signed disk checks with RUN.01 and the Tier 0 table, which `launch` another path with
+    its arguments. No preparation earns a boot verdict."""
     import test_frm02_e2e as frame
     from test_frm03_e2e import VIRT_INVENTORY
 
@@ -1111,10 +1177,9 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
 
     arch, attempt = event["arch"], event["attempt"]
     case = event["case"]
-    if console and case != "dev-linux":
-        raise ValueError("the console requires a granted Linux disk")
-    path, arguments = (("bin/desk", ("console",)) if console else
-                       (PROGRAM_PATH, PROGRAM_RUNS[case].args if case in PROGRAM_RUNS else PROGRAM_ARGS))
+    if launch and case != "dev-linux":
+        raise ValueError("another program requires a granted Linux disk")
+    path, arguments = launch or (PROGRAM_PATH, PROGRAM_RUNS[case].args if case in PROGRAM_RUNS else PROGRAM_ARGS)
     qemu = shutil.which(f"qemu-system-{arch}")
     firmware = frame.lab06.find_edk2_firmware(arch)
     if not qemu or not firmware:
@@ -1390,8 +1455,6 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         expected_slot.append(f"FOS_SLOT:program arch={arch} attempt={attempt} path={PROGRAM_PATH} "
                              f"sha256={event['program_sha256']} ok")
     expected = audited(before, PROGRAM_RUNS[case].audit) if case in PROGRAM_RUNS else before
-    if case == "dev-linux-files":
-        expected = emptied(expected)
     if observer is not None:
         record_milestones(observer, event, result, linux, expected, after, expected_slot)
     # A signal this harness did not send means the host stopped QEMU early: the guest was never
@@ -1449,6 +1512,8 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         problem = wrong or problem
     if case == "dev-linux-tree":
         problem = problem or tree_divergence(before, after)
+    if case == "dev-linux-files":
+        expected = emptied(expected, after)
     if case in ("dev-linux-cut", "dev-linux-tree"):
         # Its own judge has read the volume. Everything around it must still be exact.
         volume = ext4_place(before)

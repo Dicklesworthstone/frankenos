@@ -93,7 +93,7 @@ FROZEN_INPUT_PATHS: tuple[str, ...] = (
 CASES: tuple[tuple[str, int, str], ...] = (
     ("gov04-core-three-specs", 0, "specs=3/3 sections=7/7 links=ok"),
     ("gov04-all-package-contracts", 0, "contracts=ok defects=0"),
-    ("gft01-spec-and-abi-tables", 0, "spec=graft.md arches=x86_64,aarch64 syscalls=379 flags=221"),
+    ("gft01-spec-and-abi-tables", 0, "spec=graft.md arches=x86_64,aarch64 syscalls=379 flags=407"),
     ("sec01-spec-and-threat-matrix", 0, "spec=security.md actors=10 families=8 boundaries=15"),
     ("frm18-spec-and-sync-contract", 0, "spec=locking.md crate=fos-frame-sync ledger=ok"),
     ("neg-omit-failures-nerve", 1, "incomplete_contract=docs/spec/nerve.md reason=missing_failures"),

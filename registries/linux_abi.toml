@@ -419,6 +419,62 @@ aarch64_value = 18
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "errno"
+name = "ENODEV"
+x86_64_value = 19
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 19
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EOVERFLOW"
+x86_64_value = 75
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 75
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EADDRNOTAVAIL"
+x86_64_value = 99
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 99
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EDEADLK"
+x86_64_value = 35
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 35
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOLCK"
+x86_64_value = 37
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 37
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EINPROGRESS"
+x86_64_value = 115
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 115
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EBUSY"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "open"
 name = "O_CREAT"
 x86_64_value = 64
@@ -556,6 +612,14 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "at"
+name = "AT_SYMLINK_NOFOLLOW"
+x86_64_value = 256
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 256
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "at"
 name = "AT_REMOVEDIR"
 x86_64_value = 512
 x86_64_source = "probe:constants-v1-x86_64"
@@ -568,6 +632,22 @@ name = "AT_EMPTY_PATH"
 x86_64_value = 4096
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 4096
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "at"
+name = "AT_SYMLINK_FOLLOW"
+x86_64_value = 1024
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1024
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "at"
+name = "AT_NO_AUTOMOUNT"
+x86_64_value = 2048
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2048
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -648,6 +728,38 @@ name = "TIOCGWINSZ"
 x86_64_value = 21523
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 21523
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "ioctl"
+name = "FIONREAD"
+x86_64_value = 21531
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 21531
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "ioctl"
+name = "FIONBIO"
+x86_64_value = 21537
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 21537
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "ioctl"
+name = "FIONCLEX"
+x86_64_value = 21584
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 21584
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "ioctl"
+name = "FIOCLEX"
+x86_64_value = 21585
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 21585
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -832,6 +944,22 @@ name = "TFD_TIMER_ABSTIME"
 x86_64_value = 1
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "prctl"
+name = "PR_SET_NAME"
+x86_64_value = 15
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 15
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "prctl"
+name = "PR_GET_NAME"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -1027,6 +1155,14 @@ aarch64_value = 8
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "dirent"
+name = "DT_LNK"
+x86_64_value = 10
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 10
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "fcntl"
 name = "F_DUPFD"
 x86_64_value = 0
@@ -1076,6 +1212,13 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "arch_prctl"
+name = "ARCH_SET_GS"
+x86_64_value = 4097
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/arch_prctl.2.html#CONFORMING_TO"
+
+[[flags]]
+group = "arch_prctl"
 name = "ARCH_SET_FS"
 x86_64_value = 4098
 x86_64_source = "probe:constants-v1-x86_64"
@@ -1085,6 +1228,13 @@ aarch64_source = "https://man7.org/linux/man-pages/man2/arch_prctl.2.html#CONFOR
 group = "arch_prctl"
 name = "ARCH_GET_FS"
 x86_64_value = 4099
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_source = "https://man7.org/linux/man-pages/man2/arch_prctl.2.html#CONFORMING_TO"
+
+[[flags]]
+group = "arch_prctl"
+name = "ARCH_GET_GS"
+x86_64_value = 4100
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_source = "https://man7.org/linux/man-pages/man2/arch_prctl.2.html#CONFORMING_TO"
 
@@ -1134,6 +1284,22 @@ name = "MAP_ANONYMOUS"
 x86_64_value = 32
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "map"
+name = "MAP_SHARED"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "map"
+name = "MAP_FIXED_NOREPLACE"
+x86_64_value = 1048576
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1048576
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -1198,6 +1364,30 @@ name = "WCONTINUED"
 x86_64_value = 8
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "wait"
+name = "__WNOTHREAD"
+x86_64_value = 536870912
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 536870912
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "wait"
+name = "__WALL"
+x86_64_value = 1073741824
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1073741824
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "wait"
+name = "__WCLONE"
+x86_64_value = 2147483648
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2147483648
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -1788,11 +1978,1307 @@ aarch64_value = 16384
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "msg"
+name = "MSG_OOB"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msg"
+name = "MSG_PEEK"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msg"
+name = "MSG_TRUNC"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msg"
+name = "MSG_WAITALL"
+x86_64_value = 256
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 256
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msg"
+name = "MSG_CMSG_CLOEXEC"
+x86_64_value = 1073741824
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1073741824
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "itimer"
 name = "ITIMER_REAL"
 x86_64_value = 0
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "at_statx"
+name = "AT_STATX_FORCE_SYNC"
+x86_64_value = 8192
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8192
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "at_statx"
+name = "AT_STATX_DONT_SYNC"
+x86_64_value = 16384
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16384
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statx"
+name = "STATX_BASIC_STATS"
+x86_64_value = 2047
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2047
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statx"
+name = "STATX_BTIME"
+x86_64_value = 2048
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2048
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statx"
+name = "STATX_MNT_ID"
+x86_64_value = 4096
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4096
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statx"
+name = "STATX_RESERVED"
+x86_64_value = 2147483648
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2147483648
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_CPU"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_FSIZE"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_DATA"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_STACK"
+x86_64_value = 3
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_CORE"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_RSS"
+x86_64_value = 5
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 5
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_NPROC"
+x86_64_value = 6
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 6
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_NOFILE"
+x86_64_value = 7
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 7
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_MEMLOCK"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_AS"
+x86_64_value = 9
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 9
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_LOCKS"
+x86_64_value = 10
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 10
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_SIGPENDING"
+x86_64_value = 11
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 11
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_MSGQUEUE"
+x86_64_value = 12
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 12
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_NICE"
+x86_64_value = 13
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 13
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_RTPRIO"
+x86_64_value = 14
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 14
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlimit"
+name = "RLIMIT_RTTIME"
+x86_64_value = 15
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 15
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rlim"
+name = "RLIM_INFINITY"
+x86_64_value = -1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = -1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "utime"
+name = "UTIME_NOW"
+x86_64_value = 1073741823
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1073741823
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "utime"
+name = "UTIME_OMIT"
+x86_64_value = 1073741822
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1073741822
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sync_range"
+name = "SYNC_FILE_RANGE_WAIT_BEFORE"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sync_range"
+name = "SYNC_FILE_RANGE_WRITE"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sync_range"
+name = "SYNC_FILE_RANGE_WAIT_AFTER"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "flock"
+name = "LOCK_SH"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "flock"
+name = "LOCK_EX"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "flock"
+name = "LOCK_NB"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "flock"
+name = "LOCK_UN"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "record_lock"
+name = "F_GETLK"
+x86_64_value = 5
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 5
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "record_lock"
+name = "F_SETLK"
+x86_64_value = 6
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 6
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "record_lock"
+name = "F_SETLKW"
+x86_64_value = 7
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 7
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "record_lock"
+name = "F_OFD_GETLK"
+x86_64_value = 36
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 36
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "record_lock"
+name = "F_OFD_SETLK"
+x86_64_value = 37
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 37
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "record_lock"
+name = "F_OFD_SETLKW"
+x86_64_value = 38
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 38
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "lock_type"
+name = "F_RDLCK"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "lock_type"
+name = "F_WRLCK"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "lock_type"
+name = "F_UNLCK"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "lock_place"
+name = "L_TYPE"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "lock_place"
+name = "L_WHENCE"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "lock_place"
+name = "L_START"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "lock_place"
+name = "L_LEN"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "lock_place"
+name = "L_PID"
+x86_64_value = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 24
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "lock_place"
+name = "FLOCK_BYTES"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "close_range"
+name = "CLOSE_RANGE_UNSHARE"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "close_range"
+name = "CLOSE_RANGE_CLOEXEC"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "resolve"
+name = "RESOLVE_NO_XDEV"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "resolve"
+name = "RESOLVE_NO_MAGICLINKS"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "resolve"
+name = "RESOLVE_NO_SYMLINKS"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "resolve"
+name = "RESOLVE_BENEATH"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "resolve"
+name = "RESOLVE_IN_ROOT"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "resolve"
+name = "RESOLVE_CACHED"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "capability"
+name = "_LINUX_CAPABILITY_VERSION_1"
+x86_64_value = 429392688
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 429392688
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "capability"
+name = "_LINUX_CAPABILITY_VERSION_2"
+x86_64_value = 537333798
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 537333798
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "capability"
+name = "_LINUX_CAPABILITY_VERSION_3"
+x86_64_value = 537396514
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 537396514
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "file_type"
+name = "S_IFSOCK"
+x86_64_value = 49152
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 49152
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "file_type"
+name = "S_IFLNK"
+x86_64_value = 40960
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 40960
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "file_type"
+name = "S_IFREG"
+x86_64_value = 32768
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32768
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "file_type"
+name = "S_IFBLK"
+x86_64_value = 24576
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 24576
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "file_type"
+name = "S_IFDIR"
+x86_64_value = 16384
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16384
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "file_type"
+name = "S_IFCHR"
+x86_64_value = 8192
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8192
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "file_type"
+name = "S_IFIFO"
+x86_64_value = 4096
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4096
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "file_type_mask"
+name = "S_IFMT"
+x86_64_value = 61440
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 61440
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fs_magic"
+name = "PROC_SUPER_MAGIC"
+x86_64_value = 40864
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 40864
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fs_magic"
+name = "SYSFS_MAGIC"
+x86_64_value = 1650812274
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1650812274
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fs_magic"
+name = "TMPFS_MAGIC"
+x86_64_value = 16914836
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16914836
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fs_magic"
+name = "PIPEFS_MAGIC"
+x86_64_value = 1346981957
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1346981957
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fs_magic"
+name = "SOCKFS_MAGIC"
+x86_64_value = 1397703499
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1397703499
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "fs_magic"
+name = "ANON_INODE_FS_MAGIC"
+x86_64_value = 151263540
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 151263540
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "map_whole"
+name = "MAP_SHARED_VALIDATE"
+x86_64_value = 3
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "advice"
+name = "MADV_NORMAL"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "advice"
+name = "MADV_RANDOM"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "advice"
+name = "MADV_SEQUENTIAL"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "advice"
+name = "MADV_WILLNEED"
+x86_64_value = 3
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "advice"
+name = "MADV_DONTNEED"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "advice"
+name = "MADV_FREE"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "futex"
+name = "FUTEX_WAIT"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "futex"
+name = "FUTEX_WAKE"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "futex"
+name = "FUTEX_REQUEUE"
+x86_64_value = 3
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "futex"
+name = "FUTEX_CMP_REQUEUE"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "futex"
+name = "FUTEX_WAIT_BITSET"
+x86_64_value = 9
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 9
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "futex"
+name = "FUTEX_WAKE_BITSET"
+x86_64_value = 10
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 10
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "futex_flag"
+name = "FUTEX_PRIVATE_FLAG"
+x86_64_value = 128
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 128
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "futex_flag"
+name = "FUTEX_CLOCK_REALTIME"
+x86_64_value = 256
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 256
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "st_flag"
+name = "ST_VALID"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "st_flag"
+name = "ST_RDONLY"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "st_flag"
+name = "ST_NOSUID"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "st_flag"
+name = "ST_NODEV"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "st_flag"
+name = "ST_NOEXEC"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "st_flag"
+name = "ST_RELATIME"
+x86_64_value = 4096
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4096
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "st_flag"
+name = "ST_NOATIME"
+x86_64_value = 1024
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1024
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_MASK"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_BLKSIZE"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_NLINK"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_UID"
+x86_64_value = 20
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 20
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_GID"
+x86_64_value = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 24
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_MODE"
+x86_64_value = 28
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 28
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_INO"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_SIZE"
+x86_64_value = 40
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 40
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_BLOCKS"
+x86_64_value = 48
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 48
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_ATIME"
+x86_64_value = 64
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 64
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_ATIME_NSEC"
+x86_64_value = 72
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 72
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_MTIME"
+x86_64_value = 112
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 112
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_MTIME_NSEC"
+x86_64_value = 120
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 120
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_CTIME"
+x86_64_value = 96
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 96
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_CTIME_NSEC"
+x86_64_value = 104
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 104
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_RDEV_MAJOR"
+x86_64_value = 128
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 128
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_RDEV_MINOR"
+x86_64_value = 132
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 132
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_DEV_MINOR"
+x86_64_value = 140
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 140
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_MNT_ID"
+x86_64_value = 144
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 144
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_BYTES"
+x86_64_value = 256
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 256
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_BTIME"
+x86_64_value = 80
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 80
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stx"
+name = "STX_BTIME_NSEC"
+x86_64_value = 88
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 88
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_TYPE"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_BSIZE"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_BLOCKS"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_BFREE"
+x86_64_value = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 24
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_BAVAIL"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_FILES"
+x86_64_value = 40
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 40
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_FFREE"
+x86_64_value = 48
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 48
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_FSID"
+x86_64_value = 56
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 56
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_NAMELEN"
+x86_64_value = 64
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 64
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_FRSIZE"
+x86_64_value = 72
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 72
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_FLAGS"
+x86_64_value = 80
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 80
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "statfs"
+name = "STATFS_BYTES"
+x86_64_value = 120
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 120
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rusage"
+name = "RU_UTIME"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rusage"
+name = "RU_STIME"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rusage"
+name = "RU_MAXRSS"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rusage"
+name = "RU_BYTES"
+x86_64_value = 144
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 144
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msghdr"
+name = "MSGHDR_NAME"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msghdr"
+name = "MSGHDR_NAMELEN"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msghdr"
+name = "MSGHDR_IOV"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msghdr"
+name = "MSGHDR_IOVLEN"
+x86_64_value = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 24
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msghdr"
+name = "MSGHDR_CONTROL"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msghdr"
+name = "MSGHDR_CONTROLLEN"
+x86_64_value = 40
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 40
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msghdr"
+name = "MSGHDR_FLAGS"
+x86_64_value = 48
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 48
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msghdr"
+name = "MSGHDR_BYTES"
+x86_64_value = 56
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 56
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "access_mode"
+name = "R_OK"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "access_mode"
+name = "W_OK"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "access_mode"
+name = "X_OK"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "at_access"
+name = "AT_EACCESS"
+x86_64_value = 512
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 512
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rename_flag"
+name = "RENAME_NOREPLACE"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rename_flag"
+name = "RENAME_EXCHANGE"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rename_flag"
+name = "RENAME_WHITEOUT"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stat"
+name = "STAT_DEV"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stat"
+name = "STAT_INO"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stat"
+name = "STAT_RDEV"
+x86_64_value = 40
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stat"
+name = "STAT_BLKSIZE"
+x86_64_value = 56
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 56
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stat"
+name = "STAT_BLOCKS"
+x86_64_value = 64
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 64
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stat"
+name = "STAT_CTIME"
+x86_64_value = 104
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 104
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "stat"
+name = "STAT_CTIME_NSEC"
+x86_64_value = 112
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 112
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "grnd"
+name = "GRND_NONBLOCK"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "grnd"
+name = "GRND_RANDOM"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "grnd"
+name = "GRND_INSECURE"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
 aarch64_source = "probe:constants-v1-aarch64"
 
 # Syscall numbers observed on Linux 6.12.121 (x86_64 and aarch64) via clean-room probes.

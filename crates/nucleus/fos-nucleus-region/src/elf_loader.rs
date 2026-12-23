@@ -65,6 +65,8 @@ pub const AT_GID: u64 = 13;
 pub const AT_EGID: u64 = 14;
 pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
+/// The path under which the program was started (`getauxval(3)`).
+pub const AT_EXECFN: u64 = 31;
 pub const AT_SYSINFO_EHDR: u64 = 33;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,6 +456,8 @@ pub struct InitialUserStack {
     pub argc: u64,
     pub random_va: u64,
     pub random_bytes: [u8; 16],
+    /// Where the path of `AT_EXECFN` goes.
+    pub name_va: u64,
     pub argv_ptrs: FallibleVec<u64>,
     pub envp_ptrs: FallibleVec<u64>,
     pub auxv: FallibleVec<AuxvEntry>,
@@ -484,19 +488,31 @@ impl InitialUserStack {
 /// while allowing high-user stacks above `USER_VA_LIMIT` such as `0x0000_7FFF_FFFE_0000`).
 const USER_STACK_MAX_VA: u64 = 0x0000_8000_0000_0000;
 
+/// What whoever starts a program tells it, beside the facts of its own file.
+#[derive(Clone, Copy, Debug)]
+pub struct ProgramStart<'s, S> {
+    pub argv: &'s [S],
+    pub envp: &'s [S],
+    /// `AT_EXECFN`: the path by which it is started, as given. It need not be `argv[0]`.
+    pub name: &'s [u8],
+    /// `AT_UID` and `AT_EUID`, and the same for the group: nothing here has two different ones.
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// `fos-9wgp`: Build the exact System V initial user stack (`argc`, `argv`, `NULL`, `envp`, `NULL`,
 /// `auxv`, `AT_NULL`), handling empty argument entries cleanly and guaranteeing `initial_sp % 16 == 0`!
-#[allow(clippy::too_many_arguments)]
 pub fn build_initial_stack<S: AsRef<[u8]>>(
     staged: &StagedElfImage,
     stack_top: u64,
-    argv: &[S],
-    envp: &[S],
+    start: ProgramStart<'_, S>,
     vdso_base: u64,
     random_bytes: [u8; 16],
     budget: &mut AllocBudget,
 ) -> Result<InitialUserStack, ElfError> {
-    if !stack_top.is_multiple_of(16) || !(staged.page_size..=USER_STACK_MAX_VA).contains(&stack_top) {
+    let ProgramStart { argv, envp, .. } = start;
+    if !stack_top.is_multiple_of(16) || !(staged.page_size..=USER_STACK_MAX_VA).contains(&stack_top)
+    {
         return Err(ElfError::StackOverflow);
     }
     let mut sp = stack_top;
@@ -505,28 +521,36 @@ pub fn build_initial_stack<S: AsRef<[u8]>>(
     let random_va = sp;
 
     // Place argv & envp NUL-terminated string bytes (empty strings still get a valid 1-byte NUL VA!).
+    // They follow each other upwards without a gap, as on Linux: `/proc/<pid>/cmdline` is the
+    // bytes from the first argument on, and programs that set their own title write over them.
+    // The program's name comes right after the last of them, on Linux too (`fos-6e1q9`).
+    let strings = argv.iter().chain(envp).map(S::as_ref);
+    for string in strings.chain([start.name]) {
+        let sz = (string.len() as u64) + 1;
+        sp = sp.checked_sub(sz).ok_or(ElfError::StackOverflow)?;
+    }
+    let mut string_va = sp;
     let mut argv_ptrs =
         FallibleVec::try_with_capacity(argv.len(), budget).map_err(|_| ElfError::OutOfMemory)?;
     for a in argv {
-        let sz = (a.as_ref().len() as u64) + 1;
-        sp = sp.checked_sub(sz).ok_or(ElfError::StackOverflow)?;
         argv_ptrs
-            .try_push(sp, budget)
+            .try_push(string_va, budget)
             .map_err(|_| ElfError::OutOfMemory)?;
+        string_va += (a.as_ref().len() as u64) + 1;
     }
     let mut envp_ptrs =
         FallibleVec::try_with_capacity(envp.len(), budget).map_err(|_| ElfError::OutOfMemory)?;
     for e in envp {
-        let sz = (e.as_ref().len() as u64) + 1;
-        sp = sp.checked_sub(sz).ok_or(ElfError::StackOverflow)?;
         envp_ptrs
-            .try_push(sp, budget)
+            .try_push(string_va, budget)
             .map_err(|_| ElfError::OutOfMemory)?;
+        string_va += (e.as_ref().len() as u64) + 1;
     }
+    let name_va = string_va;
     // Align string area down to 16 bytes before computing exact word frame!
     sp &= !15;
 
-    let auxv_pairs: [AuxvEntry; 14] = [
+    let auxv_pairs: [AuxvEntry; 15] = [
         AuxvEntry {
             tag: AT_PHDR,
             val: staged.phdr_va,
@@ -557,19 +581,19 @@ pub fn build_initial_stack<S: AsRef<[u8]>>(
         },
         AuxvEntry {
             tag: AT_UID,
-            val: 0,
+            val: u64::from(start.uid),
         },
         AuxvEntry {
             tag: AT_EUID,
-            val: 0,
+            val: u64::from(start.uid),
         },
         AuxvEntry {
             tag: AT_GID,
-            val: 0,
+            val: u64::from(start.gid),
         },
         AuxvEntry {
             tag: AT_EGID,
-            val: 0,
+            val: u64::from(start.gid),
         },
         AuxvEntry {
             tag: AT_SECURE,
@@ -578,6 +602,10 @@ pub fn build_initial_stack<S: AsRef<[u8]>>(
         AuxvEntry {
             tag: AT_RANDOM,
             val: random_va,
+        },
+        AuxvEntry {
+            tag: AT_EXECFN,
+            val: name_va,
         },
         AuxvEntry {
             tag: AT_SYSINFO_EHDR,
@@ -652,6 +680,7 @@ pub fn build_initial_stack<S: AsRef<[u8]>>(
         argc: argv.len() as u64,
         random_va,
         random_bytes,
+        name_va,
         argv_ptrs,
         envp_ptrs,
         auxv,

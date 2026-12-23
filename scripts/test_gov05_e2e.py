@@ -439,6 +439,13 @@ def build_nic_log(manifest, arch, efi_digest):
     return "row=nic " + json.dumps(row, sort_keys=True)
 
 
+def build_tier0_log(manifest, arch, efi_digest, builder):
+    row = dict(gate.tier0.planned(arch), arch=arch, run="tier0-" + uuid.UUID(manifest["run"]).hex,
+               tree=manifest["tree"], embedding="Native", status="passed", changed=[],
+               efi_sha256=efi_digest, builder_sha256=builder)
+    return "row=tier0 " + json.dumps(row, sort_keys=True)
+
+
 def build_lab02_log(manifest, binaries):
     tree, run, target = manifest["tree"], manifest["run"], manifest["lab02_target"]
     slots = []
@@ -514,6 +521,10 @@ def build_complete_positive_receipts(manifest, verifiers, lab10_stdout):
         elif name in gate.frame.REL_LANES:
             arch = gate.frame.REL_LANES[name]
             log = build_rel_log(manifest, arch, efi_digests[arch], rel01_builder, programs[arch])
+            receipts.append(gate.record(manifest, name, 0, log))
+        elif name in gate.frame.TIER0_LANES:
+            arch = gate.frame.TIER0_LANES[name]
+            log = build_tier0_log(manifest, arch, efi_digests[arch], rel01_builder)
             receipts.append(gate.record(manifest, name, 0, log))
         elif name == gate.mir.LANE:
             g0_text, g1_text = build_mir_rows(manifest)

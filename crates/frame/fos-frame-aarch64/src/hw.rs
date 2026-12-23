@@ -19,8 +19,8 @@ use crate::mmu::{EarlyArmTables, LOADED, MAIR_VALUE, MmuError, TCR_VALUE_4K_39BI
 use crate::smp;
 use crate::vectors::{EntryPlan, ExceptionClass, UserTrap, decode_esr_el1, is_valid_vbar_el1};
 use fos_frame_api::trap::{
-    BlockPiece, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage, LoadedRecord, LoadedStep,
-    LoadedStop, LoadedWindow, PageAccess, THREAD_YIELD_ID, all_zero,
+    ArmProcessor, BlockPiece, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage, LoadedRecord, LoadedStep,
+    LoadedStop, LoadedWindow, Machine, PageAccess, Processor, THREAD_YIELD_ID, all_zero,
 };
 use fos_frame_mm::{BootPages, BootStacks};
 const DEFAULT_PL011_BASE: u64 = 0x0900_0000;
@@ -364,6 +364,7 @@ pub fn probe_arm_ids() -> RawArmIds {
     let id_aa64mmfr1_el1: u64;
     let id_aa64isar0_el1: u64;
     let id_aa64pfr0_el1: u64;
+    let midr_el1: u64;
     // SAFETY: Reading architectural EL1 ID system registers is read-only and side-effect free.
     unsafe {
         asm!("mrs {}, CurrentEL", out(reg) current_el_raw, options(nomem, nostack));
@@ -371,6 +372,7 @@ pub fn probe_arm_ids() -> RawArmIds {
         asm!("mrs {}, id_aa64mmfr1_el1", out(reg) id_aa64mmfr1_el1, options(nomem, nostack));
         asm!("mrs {}, id_aa64isar0_el1", out(reg) id_aa64isar0_el1, options(nomem, nostack));
         asm!("mrs {}, id_aa64pfr0_el1", out(reg) id_aa64pfr0_el1, options(nomem, nostack));
+        asm!("mrs {}, midr_el1", out(reg) midr_el1, options(nomem, nostack));
     }
     RawArmIds {
         current_el_raw,
@@ -378,6 +380,7 @@ pub fn probe_arm_ids() -> RawArmIds {
         id_aa64mmfr1_el1,
         id_aa64isar0_el1,
         id_aa64pfr0_el1,
+        midr_el1,
     }
 }
 
@@ -1350,6 +1353,7 @@ fn run_workers(
     // outside it (`fos-tak1`). The pool set them all aside before it lent any
     // frame, and takes none of them back.
     let mut loaded = LoadedRun::over(cfg.frames, timer.frequency_hz, cfg.boot.is_some());
+    loaded.listed = cfg.smp.map_or(1, |plan| plan.listed() as u16);
     let entered = enter(
         cfg.frames,
         &mut |id| {
@@ -1821,6 +1825,9 @@ struct LoadedRun {
     tick: u64,
     free: [Option<u64>; LOADED_POOL],
     parked: [Option<Parked>; LOADED_SPARES], boot_file: bool, bootstrap_retired: bool, kept: Option<KeptImage>,
+    /// How many processors the firmware lists.
+    listed: u16,
+    timer_hz: u64,
 }
 
 impl LoadedRun {
@@ -2777,7 +2784,7 @@ impl LoadedRun {
         Self {
             free,
             clock: BootTimer::clock(frequency, fos_frame_api::Provenance::Native).ok(),
-            tick: crate::vectors::tick_count(frequency), boot_file,
+            tick: crate::vectors::tick_count(frequency), boot_file, timer_hz: frequency,
             ..Self::default()
         }
     }
@@ -3821,7 +3828,40 @@ impl LoadedRun {
         match step {
             LoadedStep::Keep => self.keep(),
             LoadedStep::Kept => self.stage_kept(),
+            LoadedStep::Machine(to) => {
+                *to = self.machine();
+                Ok(LoadedStop::MemoryOk(0))
+            }
             _ => Err(Self::ORDER),
+        }
+    }
+
+    /// What programs may know of the machine (`fos-9xdjs.2`).
+    #[inline(never)]
+    fn machine(&self) -> Machine {
+        let generation = AP_GENERATION.load(Ordering::Relaxed);
+        let joined = AP_REPORTS.iter().filter(|report| {
+            let word = report.load(Ordering::Acquire);
+            fos_frame_api::smp::slot::id(word, generation).is_some()
+        });
+        let online = 1 + joined.count() as u16;
+        let count = |runs: &[Option<u64>]| runs.iter().flatten().count() as u16;
+        let parked = self.parked.iter().flatten();
+        let held: u16 = parked.map(|parked| count(&parked.runs)).sum();
+        let spare = self.kept.map_or(0, |kept| count(&kept.1));
+        let free = count(&self.free);
+        let ids = probe_arm_ids();
+        Machine {
+            listed: self.listed.max(online),
+            online,
+            runs: free + spare + held + count(&self.runs),
+            spare,
+            processor: Processor::Arm(ArmProcessor {
+                midr: ids.midr_el1,
+                isar0: ids.id_aa64isar0_el1,
+                pfr0: ids.id_aa64pfr0_el1,
+                timer_hz: self.timer_hz,
+            }),
         }
     }
 
