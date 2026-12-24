@@ -156,8 +156,8 @@ first_gate = "G1 hosted, G2 native"
 owner = "STA.02"
 role = "Atlas engine; `sqld`"
 audited = true
-admitted_commit = "0f117e377f13675c463ae1f0b894af3a1063d6fd"
-observed_commit = "0f117e377f13675c463ae1f0b894af3a1063d6fd"
+admitted_commit = "cc14415eca53e100e6b66348020397706d486112"
+observed_commit = "cc14415eca53e100e6b66348020397706d486112"
 observed_lock_sha256 = "01e7a8517096eed723fa5b7a2368f33b91fa0dc8dc970ace32ac645a00b89725"
 asupersync_line = "0.7.0"
 raptorq_source = "asupersync-builtin"
@@ -2738,9 +2738,9 @@ consumers = ["STA.02", "STA.03"]
 issue_urls = ["https://github.com/Dicklesworthstone/frankensqlite/issues/545"]
 summary = "Close the open P0 lost-update report; publish a harness-backed contract at Atlas's writer count"
 fallback = "gate-blocked-unless-explicit-plan-fallback"
-producer_commit = "dea1854622cce9d295db4259ca993b527e009a93"
-producer_lock_sha256 = "4b0c4fa8553bcfeb89e87f9ad6ac8b5148ed6a683879d6a8e1b49680657ace0b"
-producer_evidence = "fos-1ncan closed: live RCH mac-mini-max (aarch64-apple-darwin, TMPDIR=/tmp) verification of frankensqlite/bd-fos-ucr-07-ay6 (ancestor 78e0ccb3f): fsqlite async-api concurrent stress + atlas_projector 5/5 PASS (j-30158497307954760), fsqlite-core bd_b5j26 2/2 + gh410 11/11 PASS (j-30158497307954818); Darwin caveat: gh534_sigkill_unpublished_wal_tail uses Linux-only F_OFD_GETLK (upstream verified 12/12 Linux in j-30153581499777621). STA.02/STA.03 remain separate."
+producer_commit = "cc14415eca53e100e6b66348020397706d486112"
+producer_lock_sha256 = "01e7a8517096eed723fa5b7a2368f33b91fa0dc8dc970ace32ac645a00b89725"
+producer_evidence = "fos-q8ii, Hosted, 2026-12-24, all at producer_commit in a debug build: fsqlite --features async-api --lib, concurrent_ and atlas_projector, 9/9 PASS (x86_64 Linux, rch build 30167843600685926); fsqlite-core bd_b5j26_update_from_rowid_oracle 2/2, gh410_lock_byte_freelist 11/11 and gh534_sigkill_unpublished_wal_tail 5/5 PASS, both on x86_64 Linux (rch build 30167843600686059) and in an aarch64 Linux 6.12.115 guest (program sha256 72a32c9c0e7f0eca..., d6accc45dde39e7f..., bc38f7d1eab57ba9...). The gh534 cases behind the fault-injection feature did not run at this commit. First verified at dea185462 by fos-1ncan. STA.02/STA.03 remain separate."
 
 [[ucr]]
 id = "UCR-08"
@@ -2972,9 +2972,9 @@ consumers = ["STA.02"]
 issue_urls = ["https://github.com/Dicklesworthstone/frankensqlite/issues/546"]
 summary = "A strict mode that fails on unknown `PRAGMA` statements; virtual tables and recursive common table expressions in the qualification corpus"
 fallback = "gate-blocked-unless-explicit-plan-fallback"
-producer_commit = "dea1854622cce9d295db4259ca993b527e009a93"
-producer_lock_sha256 = "4b0c4fa8553bcfeb89e87f9ad6ac8b5148ed6a683879d6a8e1b49680657ace0b"
-producer_evidence = "fos-yrif3 closed: live RCH mac-mini-max (aarch64-apple-darwin, TMPDIR=/tmp) verification of frankensqlite/bd-fos-ucr-31-c2t: fsqlite gh419_recursive_cte_unbounded (sha256 d43ff762...) 5/5 PASS (j-30158497307954638), fsqlite-core test_strict_pragmas 1/1 PASS (j-30158497307954640). STA.02/STA.03 remain separate."
+producer_commit = "cc14415eca53e100e6b66348020397706d486112"
+producer_lock_sha256 = "01e7a8517096eed723fa5b7a2368f33b91fa0dc8dc970ace32ac645a00b89725"
+producer_evidence = "fos-q8ii, Hosted, 2026-12-24, all at producer_commit in a debug build: fsqlite gh419_recursive_cte_unbounded 5/5 PASS in an aarch64 Linux 6.12.115 guest (program sha256 a3b87823c881f23f...); fsqlite-core test_strict_pragmas 1/1 PASS (x86_64 Linux, rch build 30167843600685754). First verified at dea185462 by fos-yrif3. STA.02/STA.03 remain separate."
 
 [[ucr]]
 id = "UCR-32"

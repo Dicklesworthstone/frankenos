@@ -149,6 +149,20 @@ def linked_revisions(manifest: str, lock: str) -> dict[str, set[str]]:
     return {"named": named, "resolved": resolved}
 
 
+def verified_elsewhere(pin: dict[str, Any]) -> list[str]:
+    """The requests that count as verified, but not with evidence from exactly the pinned revision."""
+    return [
+        uid
+        for uid, detail in sorted(pin["ucr_details"].items())
+        if detail["state"] == "verified"
+        and not (
+            detail["producer_evidence"].strip()
+            and detail["producer_commit"] == pin["observed_commit"]
+            and detail["producer_lock_sha256"] == pin["observed_lock_sha256"]
+        )
+    ]
+
+
 def pin_agrees(pin: dict[str, Any], linked: dict[str, set[str]]) -> bool:
     """One full revision everywhere, and every verified request verified at exactly that one."""
     commit = pin["observed_commit"]
@@ -157,13 +171,7 @@ def pin_agrees(pin: dict[str, Any], linked: dict[str, set[str]]) -> bool:
         and re.fullmatch(r"[0-9a-f]{64}", pin["observed_lock_sha256"]) is not None
         and linked["named"] == {commit}
         and linked["resolved"] == {commit}
-        and all(
-            detail["producer_evidence"].strip()
-            and detail["producer_commit"] == commit
-            and detail["producer_lock_sha256"] == pin["observed_lock_sha256"]
-            for detail in pin["ucr_details"].values()
-            if detail["state"] == "verified"
-        )
+        and not verified_elsewhere(pin)
     )
 
 
@@ -609,7 +617,10 @@ def case_pin() -> dict[str, Any]:
     report = engine("settings")
     problem = judge_settings(report)
     if problem is None and not pin_agrees(pin, linked):
-        problem = f"constellation.lock pins {pin['observed_commit']}, atlasd links {linked}"
+        problem = (
+            f"constellation.lock pins {pin['observed_commit']}, atlasd links {linked}, "
+            f"verified at another revision: {verified_elsewhere(pin)}"
+        )
     silent = dict(report, unknown=None)
     return {
         "unit": "fos-q8ii",

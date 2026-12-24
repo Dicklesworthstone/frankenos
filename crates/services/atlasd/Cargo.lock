@@ -683,7 +683,7 @@ dependencies = [
 [[package]]
 name = "fsqlite"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "asupersync",
  "bitflags",
@@ -702,7 +702,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-ast"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "fsqlite-types",
  "smallvec",
@@ -711,7 +711,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-btree"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "foldhash",
  "fsqlite-error",
@@ -728,7 +728,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-core"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "asupersync",
  "blake3",
@@ -761,7 +761,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-error"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "thiserror",
 ]
@@ -769,7 +769,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-func"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "chrono",
  "fsqlite-error",
@@ -781,7 +781,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-mvcc"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "asupersync",
  "blake3",
@@ -807,7 +807,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-observability"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "fsqlite-types",
  "parking_lot 0.13.0",
@@ -818,7 +818,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-pager"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "argon2",
  "asupersync",
@@ -844,7 +844,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-parser"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "fsqlite-ast",
  "fsqlite-error",
@@ -857,7 +857,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-planner"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "blake3",
  "fsqlite-ast",
@@ -874,7 +874,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-types"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "asupersync",
  "bitflags",
@@ -893,7 +893,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-vdbe"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "asupersync",
  "crossbeam-deque",
@@ -916,7 +916,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-vfs"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "advisory-lock",
  "asupersync",
@@ -935,7 +935,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-wal"
 version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=0f117e377f13675c463ae1f0b894af3a1063d6fd#0f117e377f13675c463ae1f0b894af3a1063d6fd"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=cc14415eca53e100e6b66348020397706d486112#cc14415eca53e100e6b66348020397706d486112"
 dependencies = [
  "asupersync",
  "blake3",

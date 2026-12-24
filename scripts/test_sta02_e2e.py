@@ -76,6 +76,7 @@ class Sta02UnitTests(unittest.TestCase):
             for wrong in ({"producer_commit": other}, {"producer_lock_sha256": "0" * 64}, {"producer_evidence": " "}):
                 details = dict(pin["ucr_details"], **{uid: dict(verified, **wrong)})
                 self.assertFalse(sta02.pin_agrees(dict(pin, ucr_details=details), same), (uid, wrong))
+                self.assertEqual(sta02.verified_elsewhere(dict(pin, ucr_details=details)), [uid])
 
     def test_a_missing_engine_is_no_pass(self) -> None:
         # Nothing given, no such file, a directory, and a file that is no program.
