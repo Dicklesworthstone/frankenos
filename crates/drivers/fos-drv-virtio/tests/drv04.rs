@@ -739,7 +739,11 @@ fn drv04_refusals_change_nothing() {
     cfg[6..8].copy_from_slice(&1u16.to_le_bytes());
     cfg[8..10].copy_from_slice(&2u16.to_le_bytes());
     cfg[10..12].copy_from_slice(&1500u16.to_le_bytes());
-    let mut info = NicInfo::new(F_VERSION_1 | NET_F_CTRL_VQ | NET_F_MQ | NET_F_STATUS | NET_F_MTU, &cfg).unwrap();
+    let mut info = NicInfo::new(
+        F_VERSION_1 | NET_F_CTRL_VQ | NET_F_MQ | NET_F_STATUS | NET_F_MTU,
+        &cfg,
+    )
+    .unwrap();
     info.max_pairs = 0x8000;
     assert_eq!(info.control_queue(), None);
     assert_eq!(info.pair_queues(0x8000), None);
