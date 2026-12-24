@@ -46,6 +46,22 @@ PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # rch keeps a job it lost contact with for recovery and exits 1 (fos-xstdl). Such a
 # run has no terminal result, so its exit status is not the command's.
 RCH_UNCONFIRMED = re.compile(r"(?m)^\[RCH\] remote \S+ completion unconfirmed; ")
+# How a request to the build workers ended, in rch's own words (fos-p0qo6). Only `completed` makes the exit status the
+# command's. `refused` has started nothing. After the two unconfirmed ends rch keeps the attempt, and nobody knows yet
+# what became of it. The gate leaves what it cannot place `unrecognized`, and the exit status then counts as it stands.
+OFFLOAD_ENDS = ("completed", "refused", "selection_unconfirmed", "completion_unconfirmed", "unrecognized")
+OFFLOAD_UNCONFIRMED = ("selection_unconfirmed", "completion_unconfirmed")
+RCH_ATTEMPT = r"rchw-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+RCH_SELECTION = re.compile(rf"selection remains unconfirmed for ({RCH_ATTEMPT}); lease retained for inspection or "
+                           "same-identity cancellation; command will not be replayed(?:: |$)")
+RCH_RELEASE = re.compile(r"Ownership on \S+ remains uncertain and the command must not be replayed\. "
+                         rf"(?:Worker reported \S+\. )?Inspect build \d+ with `rch jobs show ({RCH_ATTEMPT})`(?:: |$)")
+RCH_LOST = re.compile(r"(?m)^\[RCH\] remote \S+ completion unconfirmed; ownership retained for recovery "
+                      rf"\(no local fallback\)\. .*Inspect build \d+ with `rch jobs show ({RCH_ATTEMPT})`$")
+# A request without a worker has printed none of these. A lost job may have, but not that its command failed.
+WORKER_SPOKE = re.compile(r"(?m)^\s*(?:Compiling|Checking|Finished|Running|Doc-tests) |^error(?:\[E\d+\])?: "
+                          r"|^test (?:result: |.+ \.\.\. )|^\[RCH\] (?:remote \S+ \(|source content receipt: )")
+COMMAND_FAILED = re.compile(r"(?m)^error: (?:could not compile|test failed)\b")
 # How long the command ran on its worker, without the queue and the transfer.
 RCH_RAN = re.compile(r"(?m)^\[RCH\] remote \S+ \((\d+(?:\.\d+)?)s\)")
 GOV01_LANE = "GOV.01 workspace lint"
@@ -486,6 +502,13 @@ ISOLATED = {
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_decides_each_open_the_same",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_opens_paths_as_recorded",
                 "graft_tier0::file_calls::tests::fos_pi7oj_openat2_refuses_what_it_does_not_know",
+                "mail_leases::tests::a_pin_at_epoch_zero_retains_later_keys_and_cannot_be_evicted_for_a_new_session",
+                "mail_leases::tests::a_receipt_cannot_move_between_inboxes_with_the_same_sequence_and_digest",
+                "mail_leases::tests::access_is_rechecked_before_reading_a_pending_receipt_or_advancing_a_cursor",
+                "mail_leases::tests::delivery_identity_outlives_compaction_and_detects_a_duplicate_in_another_slot",
+                "mail_leases::tests::funding_failures_leave_no_delivery_admission_probe_or_session",
+                "mail_leases::tests::repair_and_unknown_outcomes_pin_only_their_own_session",
+                "mail_leases::tests::retired_prefix_survives_restart_and_does_not_consume_a_live_slot",
             ],
             "rtm07_route": [
                 "a_request_reaches_only_the_instance_that_is_ready",
@@ -1336,6 +1359,9 @@ ISOLATED = {
                 "fos_ilfr_fos_6ybf_python_e2e_harness_passes",
             ],
             "hst02": [
+                "fos_3a9uy_rebuild_rejects_inconsistent_mail_at_the_first_bad_record",
+                "fos_3a9uy_recipient_sequences_survive_a_lost_sender_ack_and_restart",
+                "fos_3a9uy_unresolved_mail_keeps_its_key_across_restart_and_transports",
                 "fos_b327_isolated_witness_depot_and_empty_atlas_rebuild",
                 "fos_m58s_mismatched_request_id_rejected_on_both_unix_clients",
                 "fos_p7br_lost_mail_ack_lease_conflict_honest_posture_and_redaction",
@@ -4422,15 +4448,20 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     programs = {}
     seen = set()
     for receipt in report["receipts"]:
-        require(isinstance(receipt, dict) and set(receipt) == {"target", "binding", "log", "exit"},
-                "malformed receipt")
+        require(isinstance(receipt, dict)
+                and set(receipt) - {"offload"} == {"target", "binding", "log", "exit"}, "malformed receipt")
         target = receipt["target"]
         require(target in expected["commands"] and target not in seen, "duplicate or foreign receipt")
         seen.add(target)
         rc, log = receipt["exit"], receipt["log"]
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
-        require(receipt["binding"] == binding(expected, target, rc, log), "stale receipt")
-        if RCH_UNCONFIRMED.search(log) or (rc and networked(target) and log.endswith(UNFETCHED)):
+        ended = receipt.get("offload")
+        require(receipt["binding"] == binding(expected, target, rc, log, ended), "stale receipt")
+        remote = (expected["commands"][target] or [])[:2] == ["rch", "exec"]
+        if "offload" in receipt:
+            require(remote, "offload end of a local lane")
+            check_end(ended, rc, log)
+        if (remote and not settled(rc, ended, log)) or (rc and networked(target) and log.endswith(UNFETCHED)):
             # Did not run; each branch still fails a counterexample the log already holds.
             rc = None
         if target in verifier_by_producer:
@@ -4580,12 +4611,12 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     return {name: results[name] for name in dict.fromkeys([*order, *results])}
 
 
-def binding(manifest, target, rc, log):
-    data = json.dumps([manifest, target, rc, log], sort_keys=True).encode()
+def binding(manifest, target, rc, log, ended=None):
+    data = json.dumps([manifest, target, rc, log] + ([ended] if ended else []), sort_keys=True).encode()
     return hashlib.sha256(data).hexdigest()
 
 
-def record(manifest, target, rc, log):
+def record(manifest, target, rc, log, ended=None):
     # Keep the worker's exact content receipt and named terminal evidence.
     # Drop environment dumps, assertion payloads and host tool chatter.
     keep = re.compile(
@@ -4684,7 +4715,8 @@ def record(manifest, target, rc, log):
     if rc and fetch_failed(target, log):
         lines.append(UNFETCHED)
     safe = "\n".join(lines)
-    return dict(target=target, binding=binding(manifest, target, rc, safe), log=safe, exit=rc)
+    receipt = dict(target=target, binding=binding(manifest, target, rc, safe, ended), log=safe, exit=rc)
+    return dict(receipt, offload=ended) if ended else receipt
 
 
 def unique(pairs):
@@ -4778,20 +4810,124 @@ def tell_times(name, since, ran):
     print("times=" + json.dumps(dict(lane=name, ran_s=round(ran), waited_s=round(waited))), flush=True)
 
 
+def attempt_state(attempt):
+    """What rch's journal says about an attempt, or None. Asking only reads: it starts, ends and frees nothing."""
+    try:
+        p = subprocess.run(["rch", "--json", "jobs", "show", attempt], timeout=30, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL)
+        answer = decode(p.stdout.decode())
+        known = answer["data"]
+        if (answer["success"] is True and known["local_wrapper_id"] == attempt
+                and all(re.fullmatch("[a-z_]{1,40}", known[key]) for key in ("state", "phase"))):
+            return dict(state=known["state"], phase=known["phase"], exit=known["exit_code"])
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def offload_end(said, log, rc):
+    """Which of OFFLOAD_ENDS a request to rch had. `said` is rch's own receipt, `log` what came from the worker.
+
+    A record, an attempt or a contradiction that is not exactly as rch writes it leaves the end unrecognized."""
+    def ended(end, attempt, seen=None):
+        seen = seen or dict(state=None, phase=None)
+        return dict(end=end, attempt=attempt, state=seen["state"], phase=seen["phase"])
+
+    unknown = ended("unrecognized", None)
+    try:
+        receipt = decode(said.decode())
+        if receipt.get("command") == "exec" and receipt.get("success") is False:
+            details = receipt["error"]["details"]
+            if found := RCH_SELECTION.match(details):
+                # It has no worker, so there is no output and no exit status either.
+                seen = attempt_state(found[1])
+                if rc == 1 and seen and seen["exit"] is None and not WORKER_SPOKE.search(log):
+                    return ended("selection_unconfirmed", found[1], seen)
+            elif (found := RCH_RELEASE.match(details)) and rc == 1 and not COMMAND_FAILED.search(log):
+                return ended("completion_unconfirmed", found[1], attempt_state(found[1]))
+            return unknown
+        outcome, where = receipt.get("outcome"), receipt.get("location")
+        if outcome == "refused":
+            refusal = receipt["refusal"]
+            if (rc and refusal["command_started"] is False and refusal["evidence_conflict"] is False
+                    and re.fullmatch(RCH_ATTEMPT, refusal["local_wrapper_id"])):
+                return ended("refused", refusal["local_wrapper_id"])
+            return unknown
+        attempt = receipt["admission"]["local_wrapper_id"]
+        if where != "remote" or not re.fullmatch(RCH_ATTEMPT, attempt):
+            return unknown
+        if outcome == "completed" and type(receipt["remote_exit_code"]) is int and receipt["remote_exit_code"] == rc:
+            return ended("completed", attempt)
+        # The journal keeps rch's own exit status here, not the command's, so only the log can contradict.
+        if (outcome == "transport_error" and rc == 1 and RCH_LOST.findall(log)[-1:] == [attempt]
+                and not COMMAND_FAILED.search(log)):
+            return ended("completion_unconfirmed", attempt, attempt_state(attempt))
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    return unknown
+
+
+def check_end(ended, rc, log):
+    """Refuse a saved end that offload_end cannot have written for this exit status and this log."""
+    require(isinstance(ended, dict) and set(ended) == {"end", "attempt", "state", "phase"}
+            and ended["end"] in OFFLOAD_ENDS, "malformed offload end")
+    end, attempt, seen = ended["end"], ended["attempt"], [ended["state"], ended["phase"]]
+    require(attempt is None if end == "unrecognized"
+            else isinstance(attempt, str) and re.fullmatch(RCH_ATTEMPT, attempt) is not None, "invalid offload attempt")
+    looked = all(isinstance(word, str) and re.fullmatch("[a-z_]{1,40}", word) for word in seen)
+    require(looked if end == "selection_unconfirmed"
+            else looked and end == "completion_unconfirmed" or seen == [None, None], "invalid offload state")
+    require(rc is None or end in ("completed", "unrecognized") or (rc == 1 if end in OFFLOAD_UNCONFIRMED else rc != 0),
+            "offload end contradicts the exit status")
+    require(end != "selection_unconfirmed" or not WORKER_SPOKE.search(log), "offload end contradicts the log")
+
+
+def settled(rc, ended, log):
+    """Whether the exit status is the command's own, as far as rch has said how the request ended."""
+    if ended is None:
+        return not RCH_UNCONFIRMED.search(log)
+    return ended["end"] == "completed" or (ended["end"] == "unrecognized" and rc != 0)
+
+
+def run_rch(command, timeout, env=None, cwd=None):
+    """Run one `rch exec`: the output of the command, the exit status, and how rch says the request ended.
+
+    With --json rch's receipt is all that its standard output carries. The command's output comes on the other stream,
+    so nothing that a compiler or a test prints can pass for an end (fos-p0qo6)."""
+    require(command[:2] == ["rch", "exec"], "expected an rch exec command")
+    try:
+        p = subprocess.run(["rch", "exec", "--json", *command[2:]], timeout=timeout, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd)
+    except subprocess.TimeoutExpired as exc:
+        raise subprocess.TimeoutExpired(exc.cmd, exc.timeout, output=exc.stderr) from None
+    log = p.stderr.decode(errors="replace")
+    return log, p.returncode, offload_end(p.stdout, log, p.returncode)
+
+
+def unresolved(report):
+    """A line for each lane that rch still owes an end: what was known when the lane ended, and how to ask again.
+
+    Asking only reads. Whatever the answer is, this report and its verdict stay as they are."""
+    return [f"inspect {row['target']}: {ended['end']}, state={ended['state']} phase={ended['phase']} then; "
+            f"now `rch --json jobs show {ended['attempt']}`"
+            for row in report["receipts"] if (ended := row.get("offload")) and ended["end"] in OFFLOAD_UNCONFIRMED]
+
+
 def offload(name, command, manifest, paths, timeout, since=None):
-    """Run one lane on the build workers. A refusal has started nothing, so it is asked again, up to OFFLOAD_TRIES."""
+    """Run one lane on the build workers. A refusal has started nothing, so it is asked again, up to OFFLOAD_TRIES.
+
+    Only rch can say that nothing has started. Whatever else has no result stays as it is, and is not asked again."""
     env = build_environment(name, manifest)
     since = time.monotonic() if since is None else since
     for attempt in range(1, OFFLOAD_TRIES + 1):
         if not matching_overlay(paths):
             raise OSError("working overlay differs from staged tree")
         began = time.monotonic()
-        p = subprocess.run(command, timeout=timeout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        log, rc, ended = run_rch(command, timeout, env)
         took = time.monotonic() - began
-        log, rc = p.stdout.decode(errors="replace"), p.returncode
-        refused = rc in OFFLOAD_REFUSED and not RCH_UNCONFIRMED.search(log)
+        refused = rc in OFFLOAD_REFUSED and ended["end"] == "refused"
         said = [line for line in log.splitlines() if refused and line.startswith("[RCH] ")]
-        print(f"offloaded {name} try={attempt} exit={rc} {took:.0f}s", *said[-1:], flush=True)
+        print(f"offloaded {name} try={attempt} exit={rc} {took:.0f}s {ended['end']}", *said[-1:], flush=True)
         if not refused or attempt == OFFLOAD_TRIES:
             break
         if "requires a probe after budget release" in log:
@@ -4804,8 +4940,8 @@ def offload(name, command, manifest, paths, timeout, since=None):
     ran = RCH_RAN.findall(log)
     tell_times(name, since, float(ran[-1]) if ran else 0 if refused else took)
     if not matching_overlay(paths):
-        return log + "\nworking overlay changed during transfer", None
-    return log, rc
+        return log + "\nworking overlay changed during transfer", None, ended
+    return log, rc, ended
 
 
 def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=False, agt01_only=False):
@@ -4843,6 +4979,7 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
         if reason := skipped(name):
             records.append(record(manifest, name, None, reason))
             continue
+        ended = None
         try:
             # unittest owns stderr. Diagnostic stdout, including a partial
             # line at interruption, must never create or obscure a verdict.
@@ -4870,7 +5007,7 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
                 env = {**os.environ, "FOS_GENMC_RUN": manifest["run"],
                        "RCH_BUILD_SOURCE": manifest["tree"]}
             if name in offloaded:
-                log, rc = offloaded[name].result()
+                log, rc, ended = offloaded[name].result()
             else:
                 print(f"running {name}", flush=True)
                 began = time.monotonic()
@@ -4922,7 +5059,7 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
             log, rc = (output or b"").decode(errors="replace") + "\nrunner timeout", None
         except OSError as exc:
             log, rc = str(exc), None
-        records.append(record(manifest, name, rc, log))
+        records.append(record(manifest, name, rc, log, ended))
         if rc != 0:
             print(f"{name} exit={rc}", file=sys.stderr)
     pool.shutdown()
@@ -5259,6 +5396,8 @@ def main():
             json.dump(report, f)
         print(f"report={dest}")
     results = judge(manifest, report)
+    for line in unresolved(report):
+        print(line)
     for name, isa in frame.LANES.items():
         if results[name] == PASS:
             print(f"{name} native guests={len(frame.CASES[isa])} passed={len(frame.CASES[isa])}")

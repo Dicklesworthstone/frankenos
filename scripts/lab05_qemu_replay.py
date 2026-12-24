@@ -553,7 +553,7 @@ class BuildUnavailable(Exception):
 
 
 def offload_build(role: str, compiler: list[str], env: dict[str, str], scratch: Path,
-                  overlay: list[str]) -> tuple[int, str]:
+                  overlay: list[str]) -> tuple[int, str, dict]:
     """Run one build on a worker. A refusal has started nothing, so it is asked again as the landing gate does."""
     import landing_gate as gate
 
@@ -561,18 +561,17 @@ def offload_build(role: str, compiler: list[str], env: dict[str, str], scratch: 
         if not gate.matching_overlay(overlay):
             raise BuildUnavailable(f"{role} overlay changed before transfer")
         began = time.monotonic()
-        path = scratch / f"{role}-{attempt}.log"
-        with path.open("xb") as stream:
+        with (scratch / f"{role}-{attempt}.log").open("x", encoding="utf-8") as stream:
             try:
-                rc = subprocess.run(compiler, stdout=stream, stderr=subprocess.STDOUT, env=env,
-                                    stdin=subprocess.DEVNULL, timeout=900, check=False).returncode
+                log, rc, ended = gate.run_rch(compiler, 900, env)
             except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+                stream.write((getattr(exc, "stdout", None) or b"").decode(errors="replace"))
                 raise BuildUnavailable(f"{role} {type(exc).__name__}") from exc
-        log = path.read_text(errors="replace")
-        if rc not in gate.OFFLOAD_REFUSED or gate.RCH_UNCONFIRMED.search(log) or attempt == gate.OFFLOAD_TRIES:
+            stream.write(log)
+        if rc not in gate.OFFLOAD_REFUSED or ended["end"] != "refused" or attempt == gate.OFFLOAD_TRIES:
             break
         time.sleep(max(0, gate.OFFLOAD_PAUSE - (time.monotonic() - began)))
-    return rc, log
+    return rc, log, ended
 
 
 def build_from_export(selection: list[str], scratch: Path, run: str) -> tuple[dict, dict[str, Path]]:
@@ -628,8 +627,10 @@ def build_from_export(selection: list[str], scratch: Path, run: str) -> tuple[di
     for role, (target, compiler) in commands.items():
         spec = REQUIRED_PRODUCER_ROLES[role]
         directory = scratch / role
-        rc, log = waiting[role].result()
-        if (rc in (102, 103, 120, 124) or gate.RCH_UNCONFIRMED.search(log)
+        rc, log, ended = waiting[role].result()
+        if ended["end"] in gate.OFFLOAD_UNCONFIRMED:
+            raise BuildUnavailable(f"{role} {ended['end']} {ended['attempt']}")
+        if (rc in (102, 103, 120, 124) or not gate.settled(rc, ended, log)
                 or not gate.matching_overlay(overlay)):
             reason = re.search(r"\bRCH-[A-Z][0-9]{3}\b", log)
             raise BuildUnavailable(f"{role} {reason[0] if reason else 'no remote confirmation'}")
@@ -4433,37 +4434,53 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
     def test_only_a_refused_build_is_asked_for_again(self) -> None:
         import landing_gate as gate
 
-        unconfirmed = "[RCH] remote ts1 completion unconfirmed; job 7\n"
+        attempt = "rchw-0b9f5a3c-7c1d-4e0a-9b55-3f2a1c4d5e6f"
+
+        def said(rc: int, last: bool, clear: bool) -> bytes:
+            """rch's receipt: the command ended with this status, or nothing has started, or nobody knows."""
+            if rc in (0, 101):
+                body = dict(outcome="completed", location="remote", remote_exit_code=rc,
+                            admission=dict(local_wrapper_id=attempt))
+            else:
+                started = False if clear or not last else None
+                body = dict(outcome="refused", location="local", refusal=dict(
+                    local_wrapper_id=attempt, command_started=started, evidence_conflict=False))
+            return json.dumps(body).encode()
+
         held = tempfile.TemporaryDirectory()
         self.addCleanup(held.cleanup)
         folder = Path(held.name)
-        # What rch exits with at each try, what it says, and the tries that are made.
-        for number, (exits, said, tries) in enumerate((
-            ([0], "", 1), ([103, 120, 0], "", 3), ([103, 101], "", 2), ([101, 0], "", 1), ([102, 0], "", 1),
-            ([103, 0], unconfirmed, 1), ([103] * 20, "", gate.OFFLOAD_TRIES),
+        # What rch exits with at each try, whether its last refusal is certain, and the tries that are made.
+        for number, (exits, clear, tries) in enumerate((
+            ([0], True, 1), ([103, 120, 0], True, 3), ([103, 101], True, 2), ([101, 0], True, 1), ([102, 0], True, 1),
+            ([103, 0], False, 1), ([103, 103, 0], False, 2), ([103] * 20, True, gate.OFFLOAD_TRIES),
         )):
             calls: list[list[str]] = []
 
-            def invoke(command: list[str], *, stdout: Any, calls=calls, exits=exits, said=said, **_: Any) -> Any:
+            def invoke(command: list[str], *, calls=calls, exits=exits, clear=clear, tries=tries, **_: Any) -> Any:
                 calls.append(command)
-                stdout.write(f"{said}try {len(calls)}".encode())
-                return subprocess.CompletedProcess(command, exits[len(calls) - 1])
+                rc = exits[len(calls) - 1]
+                return subprocess.CompletedProcess(command, rc, said(rc, len(calls) == tries, clear),
+                                                   f"try {len(calls)}".encode())
 
             logs = folder / f"logs-{number}"
             logs.mkdir()
             with mock.patch.object(subprocess, "run", side_effect=invoke), \
                     mock.patch.object(gate, "matching_overlay", return_value=True), \
                     mock.patch.object(time, "sleep") as pause:
-                rc, log = offload_build("fos-lab", ["rch"], {}, logs, [])
-            self.assertEqual((len(calls), rc, log), (tries, exits[tries - 1], f"{said}try {tries}"))
+                rc, log, ended = offload_build("fos-lab", ["rch", "exec", "--"], {}, logs, [])
+            self.assertEqual((len(calls), rc, log), (tries, exits[tries - 1], f"try {tries}"))
             self.assertEqual((pause.call_count, len(list(logs.iterdir()))), (tries - 1, tries))
+            self.assertEqual((logs / f"fos-lab-{tries}.log").read_text(), log)
+            self.assertEqual(ended["end"], "completed" if rc in (0, 101) else "refused" if clear else "unrecognized")
         # The worker must get what was staged, and a build that nobody ends has no result.
-        for overlay, run in ((False, None), (True, subprocess.TimeoutExpired(["rch"], 900))):
+        for overlay, run in ((False, None), (True, subprocess.TimeoutExpired(["rch"], 900, stderr=b"so far"))):
             with mock.patch.object(gate, "matching_overlay", return_value=overlay), \
                     mock.patch.object(subprocess, "run", side_effect=run) as started, \
                     self.assertRaises(BuildUnavailable):
-                offload_build(f"fos-lab-{overlay}", ["rch"], {}, folder, [])
+                offload_build(f"fos-lab-{overlay}", ["rch", "exec", "--"], {}, folder, [])
             self.assertEqual(started.call_count, int(overlay))
+        self.assertEqual((folder / "fos-lab-True-1.log").read_text(), "so far")
 
     def test_the_report_counts_by_guest_and_names_the_first_divergence(self) -> None:
         run, tree = self.drill["run"], self.drill["tree"]

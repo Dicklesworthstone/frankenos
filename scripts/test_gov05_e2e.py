@@ -18,9 +18,13 @@ runs and offline `--verify` replays:
   5. Runs live committed and staged `scripts/check.sh --static-only` and replays
      identical inputs via `--verify`, proving parity, independent reporting of actual
      unresolved lanes, and that `--staged` / `--static-only` cannot confer landing.
+  6. Runs committed `scripts/check.sh --frame-only` and `--verify` against an rch that
+     answers from a plan (fos-p0qo6): each way in which a request to the build workers
+     can end, one completed build among them, and one real failure beside open ones.
 
 Usage:
     python3 -IB scripts/test_gov05_e2e.py
+    python3 -IB scripts/test_gov05_e2e.py --offload-ends    # only part 6
 """
 import copy
 import hashlib
@@ -632,10 +636,13 @@ def parse_invariant_join_lines(stdout: str):
     return rows, summary
 
 
-def run_check_sh(args_list, *, cwd=ROOT):
+def run_check_sh(args_list, *, cwd=ROOT, first_on_path=None):
+    env = None if cwd == ROOT else gate.fixture_git_env()
+    if first_on_path:
+        env["PATH"] = f"{first_on_path}{os.pathsep}{env['PATH']}"
     proc = subprocess.run(
         ["bash", "scripts/check.sh", *args_list],
-        env=None if cwd == ROOT else gate.fixture_git_env(),
+        env=env,
         cwd=cwd, capture_output=True, text=True, timeout=600,
     )
     report_path = None
@@ -674,7 +681,116 @@ def make_controlled_committed_repo(scratch: Path, staged_tree: str):
     return repo, ctrl_commit, ctrl_tree
 
 
-def main():
+def planned_rch(plan_path, argv):
+    """In place of rch: end each request as the plan says, on the streams that rch 2.1.50 uses, and keep a list of requests."""
+    import test_landing_gate as units
+
+    plan = json.loads(Path(plan_path).read_text())
+    with Path(plan["requests"]).open("a") as fh:
+        fh.write(json.dumps(argv) + "\n")
+    if argv[:3] == ["--json", "jobs", "show"]:
+        lane = next(name for name, attempt in plan["attempts"].items() if attempt == argv[3])
+        sys.stdout.write(units.journal(argv[3], **plan["journal"][lane]).decode())
+        return 0
+    if argv[:3] != ["exec", "--json", "--require-remote"]:
+        return 64
+    target = Path(os.environ["CARGO_TARGET_DIR"])
+    lane = {"target-frame-x86_64": "efi-x86_64", "target-frame-aarch64": "efi-aarch64",
+            "target-program-x86_64": "linux-program-x86_64", "target-program-aarch64": "linux-program-aarch64",
+            gate.REL01_DIR: gate.REL01_BUILD}[target.name]
+    attempt, end = plan["attempts"][lane], plan["ends"][lane]
+    if end == "built":
+        product = target.parent / gate.frame.program(lane.rpartition("-")[2])
+        product.parent.mkdir(parents=True)
+        product.write_bytes(b"the product of the one build that ended")
+        rc, said = 0, units.receipt("completed", 0, attempt)
+        log = signed_rch_log(argv, "    Finished `release` profile [optimized] target(s) in 1.0s\n", plan["files"])
+    elif end == "compiler error":
+        rc, said = 101, units.receipt("completed", 101, attempt)
+        log = "error: could not compile `linux-programs` due to 1 previous error\n"
+    elif end == "refused":
+        rc, said, log = 1, units.receipt("refused", attempt=attempt), "[RCH] remote required; refusing local fallback (no worker)\n"
+    elif end == "selection":
+        rc, said, log = 1, units.broken_off(units.selection(attempt)), f"Error: {units.selection(attempt)}\n"
+    else:
+        rc, said, log = 1, units.receipt("transport_error", attempt=attempt), "   Compiling fos-abi\n" + units.lost_completion(attempt)
+    sys.stdout.write(said.decode())
+    sys.stderr.write(log)
+    return rc
+
+
+def offload_ends(ctrl_repo, scratch, record_event):
+    """fos-p0qo6: an uncertain end is no failure and no second request, live and offline, and it hides no failure."""
+    with mock.patch.object(gate, "ROOT", ctrl_repo):
+        files = {name: row for name, row in gate.exported_files().items() if not name.startswith(".git/")}
+    lanes = (*gate.frame.BUILDS, *gate.frame.PROGRAMS, gate.REL01_BUILD)
+    attempts = {name: f"rchw-{uuid.uuid4()}" for name in lanes}
+    guests = {*gate.frame.LANES, *gate.frame.NIC_LANES, *gate.frame.REL_LANES, *gate.frame.TIER0_LANES}
+    open_ends = {"efi-x86_64": "selection_unconfirmed", "efi-aarch64": "completion_unconfirmed",
+                 gate.REL01_BUILD: "completion_unconfirmed"}
+    ends = {"efi-x86_64": "selection", "efi-aarch64": "lost", gate.REL01_BUILD: "lost", "linux-program-x86_64": "built"}
+    waiting = dict.fromkeys(lanes, dict(state="running", phase="remote_execution")) | {
+        "efi-x86_64": dict(state="queued", phase="selection_unconfirmed")}
+    # What the journal says long after the run. Nothing that was saved may move by it.
+    closed = dict.fromkeys(lanes, dict(state="finished", phase="finished", exit_code=0, terminal_acknowledged=True))
+    for case, arm, exit_code, failed in (("offload-ends-uncertain", "refused", 2, []),
+                                         ("offload-ends-beside-a-failure", "compiler error", 1, ["linux-program-aarch64"])):
+        home = scratch / case
+        (home / "bin").mkdir(parents=True)
+        plan_path, requests = home / "plan.json", home / "requests"
+        plan = dict(ends=ends | {"linux-program-aarch64": arm}, attempts=attempts, files=files, journal=waiting, requests=str(requests))
+        plan_path.write_text(json.dumps(plan))
+        stand_in = home / "bin/rch"
+        stand_in.write_text(f"#!/bin/sh\nexec '{sys.executable}' -IB '{Path(__file__).resolve()}' --planned-rch '{plan_path}' \"$@\"\n")
+        stand_in.chmod(0o755)
+        rc, out, err, saved = run_check_sh(["--frame-only"], cwd=ctrl_repo, first_on_path=home / "bin")
+        verdicts = parse_verdict_lines(out)
+        asked = [json.loads(line) for line in requests.read_text().splitlines()] if requests.exists() else []
+        inspect = sorted(line for line in out.splitlines() if line.startswith("inspect "))
+        plan_path.write_text(json.dumps(plan | dict(journal=closed)))
+        again_rc, again_out, _, _ = run_check_sh(["--verify", str(saved)], cwd=ctrl_repo, first_on_path=home / "bin")
+        later = [json.loads(line) for line in requests.read_text().splitlines()]
+        report = json.loads(saved.read_text())
+
+        def refused(tag, **changed):
+            """A report that does not fit its run or its tree gives no verdict at all."""
+            path = home / tag / saved.name
+            path.parent.mkdir()
+            path.write_text(json.dumps(report | changed))
+            code, said, why, _ = run_check_sh(["--verify", str(path)], cwd=ctrl_repo, first_on_path=home / "bin")
+            return code, len(parse_verdict_lines(said)), why.strip().rpartition("invalid gate inputs: ")[2]
+
+        milder = [dict(row, offload=dict(row["offload"], end="refused", state=None, phase=None))
+                  if row["target"] == "efi-x86_64" else row for row in report["receipts"]]
+        observed = dict(
+            live_exit=rc, verify_exit=again_rc, same_verdicts=verdicts == parse_verdict_lines(again_out),
+            passed=sorted(k for k, v in verdicts.items() if v == gate.PASS),
+            failed=sorted(k for k, v in verdicts.items() if v == gate.FAIL),
+            guests_unrun=sorted(guests) == sorted(k for k in guests if verdicts.get(k) == gate.MISSING),
+            unnamed=sorted({*report["manifest"]["subjects"], *report["manifest"]["commands"]} - set(verdicts)),
+            counted="  ".join(f"{state}={sum(v == state for v in verdicts.values())}"
+                              for state in (gate.PASS, gate.FAIL, gate.MISSING)) in out.splitlines(),
+            builds_asked=len([a for a in asked if a[0] == "exec"]),
+            lookups=sorted(a[3] for a in asked if a[0] == "--json"), asked_by_verify=len(later) - len(asked),
+            inspect=inspect, inspect_offline=sorted(line for line in again_out.splitlines() if line.startswith("inspect ")) == inspect,
+            changed_receipt=refused("changed-receipt", receipts=milder),
+            other_tree=refused("other-tree", manifest=report["manifest"] | dict(tree="0" * 40)),
+        )
+        expected = dict(
+            live_exit=exit_code, verify_exit=exit_code, same_verdicts=True, passed=["linux-program-x86_64"], failed=failed,
+            guests_unrun=True, unnamed=[], counted=True, builds_asked=len(lanes), lookups=sorted(attempts[name] for name in open_ends),
+            asked_by_verify=0, inspect_offline=True,
+            inspect=sorted(f"inspect {name}: {end}, state={waiting[name]['state']} phase={waiting[name]['phase']} then; "
+                           f"now `rch --json jobs show {attempts[name]}`" for name, end in open_ends.items()),
+            changed_receipt=(1, 0, "stale receipt"), other_tree=(1, 0, "foreign or incomplete manifest"),
+        )
+        record_event(case, expected, observed, observed == expected,
+                     "each uncertain or refused build is did-not-run after one request, live and offline; a failed build still decides"
+                     + ("" if observed == expected else f"; stderr: {err.strip()[-300:]}"),
+                     "python3 -IB scripts/test_gov05_e2e.py --offload-ends")
+
+
+def main(only_offload_ends=False):
     run_id = str(uuid.uuid4())
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     committed_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True).strip()
@@ -701,6 +817,14 @@ def main():
         events.append(ev)
         with events_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
+
+    if only_offload_ends:
+        ctrl_repo, _, _ = make_controlled_committed_repo(scratch, staged_tree)
+        offload_ends(ctrl_repo, scratch, record_event)
+        failed = [e["case"] for e in events if not e["matched"]]
+        print(json.dumps(dict(run=run_id, tree=staged_tree, events_jsonl=str(events_path), expected=len(events),
+                              passed=len(events) - len(failed), failed=failed), indent=2, sort_keys=True))
+        return 0 if events and not failed else 1
 
     # 1. Verify independently pinned obligations and all five qualified G0 product verifiers.
     pending_names = [row[0] for row in INDEPENDENT_PENDING_G0]
@@ -1104,6 +1228,9 @@ def main():
         f"bash scripts/check.sh --verify {c_report}",
     )
 
+    # 5a. fos-p0qo6: the ends of requests to the build workers, through the same entry point.
+    offload_ends(ctrl_repo, scratch, record_event)
+
     # 5b. fos-z4qz1.1 saved-report offline --verify on the real committed snapshot (`ctrl_repo`):
     # verify genuine passing product join vs omitted bound harness vs ignored bound test vs
     # truncated campaign vs staged zero-promotion-credit via actual `scripts/check.sh --verify`.
@@ -1387,4 +1514,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:2] == ["--planned-rch"]:
+        sys.exit(planned_rch(sys.argv[2], sys.argv[3:]))
+    sys.exit(main(sys.argv[1:] == ["--offload-ends"]))

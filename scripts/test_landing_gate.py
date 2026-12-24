@@ -71,6 +71,50 @@ def signed(command, body, worker="worker"):
     return f"{body}[RCH] remote {worker} (1.0s)\n[RCH] source content receipt: {json.dumps(source)}\n"
 
 
+ATTEMPT = "rchw-0b9f5a3c-7c1d-4e0a-9b55-3f2a1c4d5e6f"
+
+
+def receipt(outcome, rc=0, attempt=ATTEMPT, **changed):
+    """What rch 2.1.50 writes on its standard output at the end of one `rch exec --json`, without its measurements."""
+    body = dict(api_version="1.0", command="cargo", outcome=outcome, location="remote", worker_id="worker")
+    if outcome == "refused":
+        body.update(location="local", refusal=dict(
+            schema_version=1, source="capacity", disposition="transient", incident_code=None, local_wrapper_id=attempt,
+            command_started=False, evidence_conflict=False, attempts=[]))
+    else:
+        body["admission"] = dict(local_wrapper_id=attempt, remote_build_id="7", worker_id="worker")
+        if outcome == "completed":
+            body["remote_exit_code"] = rc
+    return json.dumps(body | changed).encode()
+
+
+def broken_off(details):
+    """What it writes when a request breaks off with an error that has no outcome of its own."""
+    return json.dumps(dict(api_version="1.0", timestamp=1, command="exec", success=False, error=dict(
+        code="RCH-E504", category="internal", message="Internal state error", details=details))).encode()
+
+
+def selection(attempt=ATTEMPT):
+    return (f"selection remains unconfirmed for {attempt}; lease retained for inspection or same-identity cancellation; "
+            "command will not be replayed: worker selection outcome is unconfirmed; do not retry selection or execute "
+            "locally: daemon disconnected without a response")
+
+
+def lost_completion(attempt=ATTEMPT):
+    return ("[RCH] remote worker completion unconfirmed; ownership retained for recovery (no local fallback). "
+            f"Inspect build 7 with `rch jobs show {attempt}`\n")
+
+
+def journal(attempt=ATTEMPT, **changed):
+    """What `rch --json jobs show` answers about an attempt."""
+    return json.dumps(dict(api_version="1.0", command="jobs show", success=True, data=dict(
+        local_wrapper_id=attempt, remote_build_id=None, worker_id=None, state="queued", phase="selection_unconfirmed",
+        owner_presence="absent", exit_code=None, terminal_acknowledged=False) | changed)).encode()
+
+
+NO_JOURNAL = json.dumps(dict(api_version="1.0", command="jobs show", success=False, error=dict(code="RCH-E332"))).encode()
+
+
 RUST_RAW = re.compile(r'b?r(#*)"')
 
 
@@ -3269,9 +3313,10 @@ class Landing(unittest.TestCase):
 
             def invoke(command, **options):
                 calls.append(command)
-                if command == build:
+                if command[:3] == ["rch", "exec", "--json"]:
+                    calls[-1] = command[:2] + command[3:]
                     self.assertEqual(Path(options["env"]["CARGO_TARGET_DIR"]), gate.ROOT / gate.LAB02_DIR)
-                    return subprocess.CompletedProcess(command, 0, log.encode())
+                    return subprocess.CompletedProcess(command, 0, receipt("completed"), log.encode())
                 script = options["cwd"] / command[2]
                 self.assertEqual(script.resolve(), gate.ROOT / "scripts/test_lab02_e2e.py")
                 return subprocess.CompletedProcess(command, 2, b"")
@@ -3285,56 +3330,301 @@ class Landing(unittest.TestCase):
             self.assertEqual(gate.judge(manifest, report)[gate.LAB02_LANE], gate.MISSING)
 
     def test_only_a_refused_lane_is_offloaded_again(self):
-        unconfirmed = "[RCH] remote ts1 completion unconfirmed; job 7\n"
-        # What rch exits with at each try and says at the last one, and the tries that are made.
-        for exits, said, tries in (
-            ([0], "", 1),
-            ([103, 120, 0], "", 3),
-            ([103, 101], "", 2),
-            ([101, 0], "", 1),
-            ([102, 0], "", 1),
-            ([124, 0], "", 1),
-            ([103, 0], unconfirmed, 1),
-            ([103] * 20, "", gate.OFFLOAD_TRIES),
+        started = json.loads(receipt("refused"))["refusal"] | dict(command_started=None)
+        # What rch exits with at each try, the receipt of the last one, and the tries that are made.
+        for exits, last, tries in (
+            ([0], receipt("completed"), 1),
+            ([103, 120, 0], receipt("completed"), 3),
+            ([103, 101], receipt("completed", 101), 2),
+            ([101, 0], receipt("completed", 101), 1),
+            ([102, 0], receipt("transport_error"), 1),
+            ([124, 0], receipt("deadline_exceeded"), 1),
+            ([103] * 20, receipt("refused"), gate.OFFLOAD_TRIES),
+            # Something may have started, or nobody says that nothing has: it is not asked for a second time.
+            ([103, 0], receipt("refused", refusal=started), 1),
+            ([120, 0], receipt("transport_error"), 1),
+            ([103, 0], b"", 1),
+            ([1, 0], broken_off(selection()), 1),
+            ([1, 0], receipt("transport_error"), 1),
+            # A refusal for good says so with another status.
+            ([1, 0], receipt("refused"), 1),
         ):
             calls = []
 
             def invoke(command, **options):
+                if command[:4] == ["rch", "--json", "jobs", "show"]:
+                    return subprocess.CompletedProcess(command, 0, journal())
                 calls.append(command)
-                return subprocess.CompletedProcess(command, exits[len(calls) - 1], said.encode())
+                said = last if len(calls) == tries else receipt("refused")
+                return subprocess.CompletedProcess(command, exits[len(calls) - 1], said, lost_completion().encode())
 
             with mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
                     mock.patch.object(gate, "matching_overlay", return_value=True), \
                     mock.patch.object(gate.time, "sleep") as pause, mock.patch("builtins.print"):
-                log, rc = gate.offload("fos-abi", ["rch", "exec"], self.expected, [], 5)
-            self.assertEqual((len(calls), rc, log), (tries, exits[tries - 1], said))
-            self.assertEqual(pause.call_count, tries - 1)
+                log, rc, ended = gate.offload("fos-abi", ["rch", "exec", "--require-remote"], self.expected, [], 5)
+            self.assertEqual((len(calls), rc, log), (tries, exits[tries - 1], lost_completion()), last)
+            self.assertEqual((pause.call_count, calls[-1]), (tries - 1, ["rch", "exec", "--json", "--require-remote"]))
+            self.assertIn(ended["end"], gate.OFFLOAD_ENDS)
+
+    def test_a_lane_ends_as_rch_says_and_never_as_its_own_output_says(self):
+        # fos-p0qo6: rch exits 1 for a request whose worker it does not know yet, and also for a refusal for good. The gate
+        # took both for a failed build. Every row runs through the capture, the saved report and the offline verdict.
+        done = "    Finished `release` profile [optimized] target(s) in 1.0s\n"
+        broke = "error: could not compile `fos-boot` (lib) due to 1 previous error\n"
+        other = ATTEMPT[:-1] + "0"
+        refusal = json.loads(receipt("refused"))["refusal"]
+        released = (f"Ownership on worker remains uncertain and the command must not be replayed. "
+                    f"Inspect build 7 with `rch jobs show {ATTEMPT}`: remote execution completion is unconfirmed")
+        good, bad = gate.PASS, gate.FAIL
+        rows = (
+            # name, exit, rch's receipt, output, what the journal answers, the end, the verdict
+            ("success", 0, receipt("completed"), done, None, "completed", good),
+            ("compiler error", 101, receipt("completed", 101), broke, None, "completed", bad),
+            ("own exit 1", 1, receipt("completed", 1), "", None, "completed", bad),
+            ("queue full", 103, receipt("refused"), "", None, "refused", None),
+            ("refused for good", 1, receipt("refused"), "", None, "refused", None),
+            ("no worker known", 1, broken_off(selection()), "", journal(), "selection_unconfirmed", None),
+            ("ended before admission", 1, broken_off(selection()), "",
+             journal(state="failed_before_admission", phase="failed_before_admission", terminal_acknowledged=True),
+             "selection_unconfirmed", None),
+            ("lost completion", 1, receipt("transport_error"), done + lost_completion(),
+             journal(state="running", phase="remote_execution"), "completion_unconfirmed", None),
+            ("lost completion, no journal", 1, receipt("transport_error"), lost_completion(), NO_JOURNAL,
+             "completion_unconfirmed", None),
+            # The journal keeps rch's own status here, so it cannot turn the lost job into a failed command.
+            ("lost completion, closed later", 1, receipt("transport_error"), lost_completion(),
+             journal(state="finished", phase="finished", exit_code=1), "completion_unconfirmed", None),
+            ("release not confirmed", 1, broken_off(released), "", journal(), "completion_unconfirmed", None),
+            # The command writes what rch would write. rch says that the command has ended.
+            ("imitated selection", 1, receipt("completed", 1), f"Error: {selection()}\n", journal(), "completed", bad),
+            ("imitated receipt", 1, receipt("completed", 1), broken_off(selection()).decode() + "\n", journal(),
+             "completed", bad),
+            ("imitated loss", 1, receipt("completed", 1), lost_completion(), journal(), "completed", bad),
+            ("imitated success", 0, b"", done, None, "unrecognized", None),
+            ("success of another status", 0, receipt("completed", 101), done, None, "unrecognized", None),
+            ("local run", 0, receipt("completed", location="local"), done, None, "unrecognized", None),
+            # An attempt that is not named, not known, another one, or already ended says nothing about this lane.
+            ("no attempt", 1, broken_off(selection("an attempt")), "", journal(), "unrecognized", bad),
+            ("no journal", 1, broken_off(selection()), "", NO_JOURNAL, "unrecognized", bad),
+            ("no answer", 1, broken_off(selection()), "", None, "unrecognized", bad),
+            ("other attempt", 1, broken_off(selection()), "", journal(other), "unrecognized", bad),
+            ("attempt with an exit", 1, broken_off(selection()), "", journal(exit_code=101), "unrecognized", bad),
+            ("free text in the journal", 1, broken_off(selection()), "", journal(phase="/private/path"),
+             "unrecognized", bad),
+            ("other lost attempt", 1, receipt("transport_error"), lost_completion(other), journal(), "unrecognized", bad),
+            # What the compiler has said counts, whatever became of the request.
+            ("no worker, but a compiler error", 1, broken_off(selection()), broke, journal(), "unrecognized", bad),
+            ("no worker, but a worker", 1, broken_off(selection()), "[RCH] remote worker (1.0s)\n", journal(),
+             "unrecognized", bad),
+            ("lost after a compiler error", 1, receipt("transport_error"), broke + lost_completion(), journal(),
+             "unrecognized", bad),
+            ("not released after a compiler error", 1, broken_off(released), broke, journal(), "unrecognized", bad),
+            # Nothing else is made milder.
+            ("no receipt", 1, b"", "", None, "unrecognized", bad),
+            ("damaged receipt", 1, broken_off(selection())[:-9], "", journal(), "unrecognized", bad),
+            ("two receipts", 1, receipt("refused") * 2, "", None, "unrecognized", bad),
+            ("a list", 1, b"[]", "", None, "unrecognized", bad),
+            ("text before the diagnostic", 1, broken_off("x " + selection()), "", journal(), "unrecognized", bad),
+            ("another exit", 2, broken_off(selection()), "", journal(), "unrecognized", bad),
+            ("perhaps started", 1, receipt("refused", refusal=refusal | dict(command_started=None)), "", None,
+             "unrecognized", bad),
+            ("started", 1, receipt("refused", refusal=refusal | dict(command_started=True)), "", None, "unrecognized", bad),
+            ("contradictory refusal", 1, receipt("refused", refusal=refusal | dict(evidence_conflict=True)), "", None,
+             "unrecognized", bad),
+            ("transport", 1, receipt("transport_error"), "", journal(), "unrecognized", bad),
+            ("lost line beside another end", 1, receipt("completed", 101), lost_completion(), journal(), "unrecognized", bad),
+            ("lost line beside a cancellation", 1, receipt("cancelled"), lost_completion(), journal(), "unrecognized", bad),
+            ("cancelled", 1, receipt("cancelled"), "", journal(), "unrecognized", bad),
+        )
+        self.assertEqual(len({row[0] for row in rows}), len(rows))
+        digest = "c" * 64
+        manifest = dict(self.expected, fixtures=self.expected["fixtures"], commands={
+            "efi-aarch64": ["rch", "exec", "--require-remote", "--", "cargo", "build"],
+            "clippy": ["rch", "exec", "--require-remote", "--", "cargo", "clippy"],
+            "cargo-test": ["rch", "exec", "--require-remote", "--", "cargo", "test"]})
+        for name, rc, said, output, answer, end, verdict in rows:
+            def invoke(command, **options):
+                if command[:4] == ["rch", "--json", "jobs", "show"]:
+                    self.assertEqual(command[4:], [ATTEMPT])
+                    if answer is None:
+                        raise subprocess.TimeoutExpired(command, options["timeout"])
+                    return subprocess.CompletedProcess(command, 0, answer)
+                # Each lane is asked for once, and rch keeps its receipt apart from what the command prints.
+                asked.append(command[-1])
+                self.assertEqual(command[:3], ["rch", "exec", "--json"])
+                self.assertIs(options["stderr"], subprocess.PIPE)
+                log = output
+                if rc == 0:
+                    log = signed(command, self.log.split("[RCH]")[0] + output if command[-1] == "test" else output)
+                return subprocess.CompletedProcess(command, rc, said, log.encode())
+
+            asked = []
+            with mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                    mock.patch.object(gate, "matching_overlay", return_value=True), \
+                    mock.patch.object(gate, "efi_product", return_value=digest), \
+                    mock.patch.object(gate.time, "sleep"), mock.patch("builtins.print"), \
+                    mock.patch.object(gate, "OFFLOAD_TRIES", 1), \
+                    mock.patch.object(gate.sys, "stderr", io.StringIO()):
+                report = gate.execute(manifest, [])
+            self.assertEqual(sorted(asked), ["build", "clippy", "test"])
+            live = gate.judge(manifest, report)
+            saved = gate.decode(json.dumps(report))
+            self.assertEqual(gate.judge(manifest, saved), live)
+            for kept in saved["receipts"]:
+                with self.subTest(name, lane=kept["target"]):
+                    self.assertEqual((kept["offload"]["end"], live[kept["target"]]),
+                                     (end, gate.MISSING if verdict is None else verdict))
+                    self.assertNotIn("private", json.dumps(kept["offload"]))
+                    # What an open lane waits for can be looked up, and nothing else is offered.
+                    waits = [line for line in gate.unresolved(saved) if kept["target"] in line]
+                    self.assertEqual([line.endswith(f"`rch --json jobs show {ATTEMPT}`") for line in waits],
+                                     [True] if end in gate.OFFLOAD_UNCONFIRMED else [])
+            self.assertEqual(gate.verdict(live.values()), {None: 2, good: 0, bad: 1}[verdict])
+
+    def test_every_script_that_asks_rch_goes_by_its_word(self):
+        # fos-p0qo6: four other runners ask rch themselves. For each: did the command run, what did it return, how often was it
+        # asked for, and is the open attempt named where the runner has a place for a reason.
+        import test_agt14_e2e as agt14
+        import test_gov02_page_size_e2e as pages
+        import test_lab01_e2e as seams
+
+        remote = ["rch", "exec", "--require-remote", "--", "cargo"]
+
+        def service():
+            rc, _, reason, _ = hosted.exercise("linux", remote, [], {}, Path("."), set())
+            return rc, reason
+
+        def seam():
+            rc, _, _, reason = seams.run_rch(remote, {}, max_attempts=2)
+            return rc, reason
+
+        def history():
+            try:
+                agt14.lab_history("a" * 40)
+            except OSError as exc:
+                return None, str(exc)
+            except ValueError as exc:
+                return 1, str(exc)
+            self.fail("a run without a result was accepted")
+
+        def page_size():
+            return pages.run_rch_nucleus_command("cargo test")[0], None
+
+        lost = lost_completion()
+        rows = (
+            # rch's exit, its receipt, the output, the exit status that the runner may use, whether it may ask again
+            (1, receipt("completed", 1), "", 1, False), (101, receipt("completed", 101), "", 101, False),
+            (1, receipt("completed", 1), f"Error: {selection()}\n{lost}", 1, False),
+            (103, receipt("refused"), "", None, True), (1, receipt("refused"), "", None, True),
+            (1, broken_off(selection()), "", None, False), (1, receipt("transport_error"), lost, None, False),
+            # A source receipt that fits does not replace the missing word that the command has ended.
+            (0, b"", signed(remote, ""), None, False), (0, receipt("completed", 101), signed(remote, ""), None, False),
+        )
+        for runner in (service, seam, history, page_size):
+            for exits, said, output, usable, again in rows:
+                asked = []
+
+                def invoke(command, **options):
+                    if command[:4] == ["rch", "--json", "jobs", "show"]:
+                        return subprocess.CompletedProcess(command, 0, journal())
+                    asked.append(command)
+                    self.assertEqual(command[:4], ["rch", "exec", "--json", "--require-remote"])
+                    return subprocess.CompletedProcess(command, exits, said, output.encode())
+
+                with self.subTest(runner=runner.__name__, exits=exits, said=said[:200], output=output[:60]), \
+                        mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                        mock.patch.object(gate, "matching_overlay", return_value=True), \
+                        mock.patch.object(gate, "git", return_value="a" * 40), \
+                        mock.patch.object(gate, "remote_cargo", return_value=(remote, [])), \
+                        mock.patch.object(gate, "verify_source", return_value=True), \
+                        mock.patch.object(gate.time, "sleep"):
+                    rc, reason = runner()
+                    # AGT.14 tells only whether its lab test failed.
+                    self.assertEqual(rc, usable and 1 if runner is history else usable)
+                    self.assertEqual(len(asked), 2 if again and runner is seam else 1)
+                    if usable is None and not again and exits and runner in (service, seam):
+                        self.assertIn(ATTEMPT, reason)
+
+    def test_a_saved_end_must_fit_its_lane(self):
+        manifest = dict(self.expected, commands={
+            name: ["rch", "exec", "--", "cargo", name] for name in ("clippy", "efi-x86_64", "fos-abi-test")})
+        waiting = dict(end="selection_unconfirmed", attempt=ATTEMPT, state="queued", phase="selection_unconfirmed")
+        refused = dict(end="refused", attempt=ATTEMPT, state=None, phase=None)
+        unknown = dict(end="unrecognized", attempt=None, state=None, phase=None)
+
+        def judged(*rows, manifest=manifest):
+            report = dict(manifest=manifest, receipts=[gate.record(manifest, *row) for row in rows])
+            return gate.judge(manifest, gate.decode(json.dumps(report)))
+
+        # Counts of a run with open lanes: the ones that nobody ran, and one failure among them that still decides.
+        results = judged(("clippy", 1, "", waiting), ("efi-x86_64", 103, "", refused))
+        self.assertEqual([results[name] for name in manifest["commands"]], [gate.MISSING] * 3)
+        self.assertEqual(gate.verdict(results.values()), 2)
+        results = judged(("clippy", 1, "", waiting), ("efi-x86_64", 1, "", unknown))
+        self.assertEqual([results[name] for name in manifest["commands"]], [gate.MISSING, gate.FAIL, gate.MISSING])
+        self.assertEqual(gate.verdict(results.values()), 1)
+        # A job that ends later changes neither the report nor its verdict: only `inspect` would tell.
+        for ended, rc, log in (
+            ({}, 1, ""), ([], 1, ""), (dict(waiting, more=1), 1, ""), (dict(waiting, end="passed"), 1, ""),
+            (dict(waiting, attempt="rchw-1"), 1, ""), (dict(waiting, attempt=None), 1, ""),
+            (dict(waiting, state=None), 1, ""), (dict(waiting, phase="two words"), 1, ""), (waiting, 101, ""), (waiting, 0, ""),
+            (waiting, 1, "test refuse ... FAILED\ntest result: FAILED. 0 passed; 1 failed;"),
+            (waiting, 1, "[RCH] remote worker (1.0s)"), (refused, 0, ""), (dict(refused, state="queued"), 103, ""),
+            (dict(unknown, attempt=ATTEMPT), 1, ""), (dict(unknown, end=None), 1, ""), (dict(refused, end="passed"), 1, ""),
+        ):
+            row = gate.record(manifest, "clippy", rc, log)
+            row = dict(row, offload=ended, binding=gate.binding(manifest, "clippy", rc, row["log"], ended))
+            with self.subTest(ended=ended, rc=rc), self.assertRaises(ValueError):
+                gate.judge(manifest, dict(manifest=manifest, receipts=[row]))
+        # The end is bound to the lane, the run and the tree as the exit status is.
+        row = gate.record(manifest, "clippy", 1, "", waiting)
+        for changed in (dict(row, offload=dict(waiting, attempt=ATTEMPT[:-1] + "0")), dict(row, offload=refused), dict(row, exit=2),
+                        dict(row, target="fos-abi-test"), {k: v for k, v in row.items() if k != "offload"}):
+            with self.assertRaisesRegex(ValueError, "stale receipt"):
+                gate.judge(manifest, dict(manifest=manifest, receipts=[changed]))
+        with self.assertRaisesRegex(ValueError, "foreign or incomplete manifest"):
+            gate.judge(dict(manifest, tree="another"), dict(manifest=manifest, receipts=[row]))
+        # A lane that never asked rch has no such end, and cannot get one by printing rch's words.
+        here = dict(manifest, commands={"fmt": ["cargo", "fmt", "--all", "--check"]})
+        for log in ("", lost_completion(), f"Error: {selection()}\n"):
+            self.assertEqual(judged(("fmt", 1, log), manifest=here)["fmt"], gate.FAIL)
+        with self.assertRaisesRegex(ValueError, "offload end of a local lane"):
+            judged(("fmt", 1, "", waiting), manifest=here)
+        # A counterexample that the log holds is kept when contact was lost afterwards.
+        lost = dict(waiting, end="completion_unconfirmed", state=None, phase=None)
+        failing = self.log.replace("test refuse ... ok", "test refuse ... FAILED").replace(
+            "ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed")
+        for log, verdict in ((failing, gate.FAIL), (self.log, gate.MISSING)):
+            report = dict(manifest=self.expected, receipts=[gate.record(self.expected, "cargo-test", 1, log, lost)])
+            self.assertEqual(gate.judge(self.expected, report)["cargo-test"], verdict)
 
     def test_offloaded_lanes_run_side_by_side_and_are_reported_in_order(self):
         names = [f"lane-{at}" for at in range(gate.OFFLOAD_AT_ONCE)]
-        manifest = dict(self.expected, commands={name: ["rch", name] for name in names})
+        manifest = dict(self.expected, commands={name: ["rch", "exec", name] for name in names})
         # Each lane waits until all of them are running, and the last one ends first.
         together = threading.Barrier(len(names), timeout=30)
         ended = [threading.Event() for _ in range(len(names) + 1)]
         ended[-1].set()
 
         def invoke(command, **options):
-            at = names.index(command[1])
+            at = names.index(command[-1])
             together.wait()
             self.assertTrue(ended[at + 1].wait(30))
             ended[at].set()
             if at == 1:
-                raise subprocess.TimeoutExpired(command, options["timeout"], output=b"partial")
-            return subprocess.CompletedProcess(command, 101 if at == 2 else 0, command[1].encode())
+                raise subprocess.TimeoutExpired(command, options["timeout"], stderr=b"partial")
+            rc = 101 if at == 2 else 0
+            return subprocess.CompletedProcess(command, rc, receipt("completed", rc), names[at].encode())
 
         with mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
                 mock.patch.object(gate, "matching_overlay", return_value=True), \
                 mock.patch.object(gate, "record", side_effect=lambda manifest, *receipt: receipt), \
                 mock.patch("builtins.print"):
             receipts = gate.execute(manifest, [])["receipts"]
-        want = [(name, 0, name) for name in names]
-        want[1] = (names[1], None, "partial\nrunner timeout")
-        want[2] = (names[2], 101, names[2])
+        done = dict(end="completed", attempt=ATTEMPT, state=None, phase=None)
+        want = [(name, 0, name, done) for name in names]
+        want[1] = (names[1], None, "partial\nrunner timeout", None)
+        want[2] = (names[2], 101, names[2], done)
         self.assertEqual(receipts, want)
 
     def test_frame_rechecks_guest_identity_and_first_divergence(self):
@@ -3448,6 +3738,127 @@ class Landing(unittest.TestCase):
         line = "row=frame " + json.dumps(arm)
         safe = gate.record(manifest, "FRM.03 QEMU aarch64", 0, line + "\nprivate path")
         self.assertEqual(safe["log"], "row=invalid-frame step=1 mismatch=trap identity")
+
+    def test_a_gap_in_a_guest_suite_keeps_its_place_and_hides_no_failure(self):
+        # fos-p0qo6: from the end of each harness through the saved report to the offline verdict, for both rosters. A guest
+        # that never got from its firmware to the loader did not run, and the guests after it keep their places.
+        import test_frm02_e2e as frm02
+        import test_frm03_e2e as frm03
+
+        digest = "c" * 64
+        for arch, suite, clean, omitted in (("x86_64", frm02, 0, "trap"), ("aarch64", frm03, None, "timer")):
+            roster = gate.frame.CASES[arch]
+            if clean is None:
+                clean = next(i for i, row in enumerate(roster) if row[0] == "fos-typ-hoi-acpi-gicv3-max")
+            lane = next(name for name, isa in gate.frame.LANES.items() if isa == arch)
+            build = ["rch", "exec", "--require-remote", "--", "cargo", "build", "--target", arch + "-unknown-uefi"]
+            manifest = dict(self.expected, run=str(uuid.uuid4()), fixtures={}, subjects={lane: dict(checker="frame")},
+                            commands={"efi-" + arch: build, lane: ["python3", "-IB", gate.frame.script(arch)]})
+            built = gate.record(manifest, "efi-" + arch, 0, signed(
+                build, "    Finished `release` profile [optimized] target(s) in 1.0s\n") + "row=efi " + digest)
+            run = gate.frame.PREFIX[arch] + "-" + uuid.UUID(manifest["run"]).hex
+
+            def guest(at):
+                case, suffix, machine, cpu, refusal = roster[at]
+                attempt, markers = f"{gate.frame.PREFIX[arch]}-{suffix}-{run}", []
+                for stage, fields in gate.frame.stages(arch, machine, cpu, case):
+                    prefix = f"FOS_BOOT:{stage} arch={arch} attempt={attempt} "
+                    if refusal and stage == refusal[0]:
+                        markers.append(prefix + refusal[1] + " fail")
+                        break
+                    fields = (fields.replace("[12]", "2").replace("[01]", "0")
+                              .replace(r"frames=([1-9][0-9]{0,5}) restored=\1", "frames=7153 restored=7153"))
+                    markers.append(prefix + fields + " ok")
+                    if stage == "trap":
+                        markers.extend(gate.frame.component_lines(arch, attempt))
+                return dict(run=run, step=at + 1, case=case, tree="a", arch=arch, machine=machine, cpu=cpu, attempt=attempt,
+                            efi_sha256=digest, image_sha256=hashlib.sha256(f"{arch} {at}".encode()).hexdigest(),
+                            returncode=0, mode="pass", judged_verdict="passed", error_code=None, marker_lines=markers,
+                            unreached=False, first_divergence=None)
+
+            def close(gaps=(), **changed):
+                """The harness's own end of the suite: its counts, its exit status and the lines it sends to the gate."""
+                events = [guest(at) for at in range(len(roster))]
+                for at in gaps:
+                    events[at].update(unreached=True, returncode=None, judged_verdict="failed", marker_lines=[])
+                for at, fields in changed.items():
+                    events[int(at[1:])].update(fields)
+                markers = [line for line in events[clean]["marker_lines"] if line.startswith("FOS_BOOT:")]
+                said = io.StringIO()
+                with tempfile.TemporaryDirectory() as home, mock.patch.object(suite, "current_git_tree", return_value="a"), \
+                        mock.patch.object(frm02, "current_git_tree", return_value="a"), \
+                        mock.patch.dict(os.environ, FOS_FRAME_RUN=manifest["run"]), mock.patch.object(sys, "stdout", said):
+                    counts = suite.finish_suite(Path(home) / "events.jsonl", events, suite.EXPECTED, run, "a", arch,
+                                                events[clean]["attempt"], markers, omitted)
+                return counts, frm02.suite_status(counts)[1], said.getvalue()
+
+            def judged(rc, output):
+                report = dict(manifest=manifest, receipts=[built, gate.record(manifest, lane, rc, output)])
+                results = gate.judge(manifest, report)
+                saved = gate.decode(json.dumps(report))
+                self.assertEqual(gate.judge(manifest, saved), results)
+                self.assertEqual(results["efi-" + arch], gate.PASS)
+                return results[lane], [gate.decode(line.partition(" ")[2]) for line in saved["receipts"][1]["log"].splitlines()
+                                       if line.startswith("row=frame ")]
+
+            last, middle = len(roster) - 1, len(roster) // 2
+            total = len(suite.EXPECTED)
+            for gaps in ((), (0,), (0, 1, 2), (middle,), (last,), (0, middle, last), (clean,), tuple(range(last + 1)),
+                         tuple(at for at in range(last + 1) if at != middle)):
+                counts, code, output = close(gaps)
+                # Without the clean capture its two replays did not run either. The third replay needs none.
+                unrun = len(gaps) + 2 * (clean in gaps)
+                with self.subTest(arch=arch, gaps=gaps):
+                    self.assertEqual((counts["cases_passed"], counts["cases_failed"], counts["cases_unrun"], code),
+                                     (total - unrun, 0, unrun, 2 if gaps else 0))
+                    verdict, rows = judged(code, output)
+                    self.assertEqual(verdict, gate.MISSING if gaps else gate.PASS)
+                    self.assertEqual([(row["case"], row["step"], row["attempt"]) for row in rows],
+                                     [(row[0], at + 1, guest(at)["attempt"]) for at, row in enumerate(roster)])
+                    self.assertEqual(tuple(at for at, row in enumerate(rows) if row.get("unreached")), gaps)
+            whole = close()[2].splitlines()
+            _, _, output = close((0, middle))
+            lines = output.splitlines()
+            # A suite that is stopped has fewer rows. One that ends well has all of them, and no gap.
+            for rc, kept, verdict in ((None, lines[:middle], gate.MISSING), (None, [*lines[:middle], lines[middle][:50]], gate.MISSING),
+                                      (2, lines[:-1], gate.MISSING), (2, [], gate.MISSING), (0, lines, gate.FAIL), (1, lines, gate.FAIL),
+                                      (0, whole, gate.PASS), (1, whole, gate.FAIL), (2, whole, gate.MISSING)):
+                self.assertEqual(judged(rc, "\n".join(kept))[0], verdict)
+            # The gaps of a stopped suite do not fit a suite that ended well, whoever writes the exit status into the report.
+            kept = gate.record(manifest, lane, 2, output)
+            for rc in (0, 1):
+                kept.update(exit=rc, binding=gate.binding(manifest, lane, rc, kept["log"]))
+                self.assertEqual(gate.judge(manifest, dict(manifest=manifest, receipts=[built, kept]))[lane], gate.FAIL)
+            # A guest that failed decides, wherever the gaps are: a wrong end, or silence after the firmware's handoff.
+            silent = dict(returncode=None, judged_verdict="failed", marker_lines=[], first_divergence="deadline after handoff")
+            for gaps in ((0,), (last,), (0, last)):
+                counts, code, output = close(gaps, **{f"_{middle}": silent})
+                self.assertEqual((counts["cases_failed"], code, judged(code, output)[0]), (1, 1, gate.FAIL))
+                # The same rows do not get milder by calling the suite incomplete.
+                self.assertEqual(judged(2, output)[0], gate.FAIL)
+
+            def row(at, **changed):
+                body = gate.decode(lines[at].removeprefix("row=frame ")) | changed
+                return "row=frame " + json.dumps({k: v for k, v in body.items() if v != "drop"})
+
+            reached = gate.decode(lines[1].removeprefix("row=frame "))
+            wrong = [reached["marker_lines"][0].replace("slot=0", "slot=1"), *reached["marker_lines"][1:]]
+            for at, new in (
+                # Invented gaps, and gaps that do not say so.
+                (0, row(0, marker_lines=reached["marker_lines"][:1])), (0, row(0, returncode=0)), (0, row(0, returncode=-9)),
+                (0, row(0, unreached="drop")), (0, row(0, unreached=1)), (0, row(0, unreached=False)), (1, row(1, unreached=True)),
+                (1, row(1, returncode=None)), (1, row(1, returncode="drop")),
+                # Another guest, another run, another image, another record, a place that is not its own.
+                (1, row(1, marker_lines=wrong)), (0, row(0, run=run[:-1] + "x")), (0, row(0, tree="b")), (0, row(0, attempt="x")),
+                (middle, row(middle, image_sha256=reached["image_sha256"])), (1, row(1, efi_sha256="d" * 64)),
+                (0, row(0, step=2)), (0, row(0, case=roster[1][0])), (1, lines[0]), (middle, None), (1, lines[1][:-9]),
+                (last, lines[last][:-9]), (last, row(last, returncode=1)),
+            ):
+                damaged = [*lines[:at], *([] if new is None else [new]), *lines[at + 1:]]
+                with self.subTest(arch=arch, at=at, new=(new or "")[:300]):
+                    self.assertEqual(judged(2, "\n".join(damaged))[0], gate.FAIL)
+            for swapped in ([lines[1], lines[0], *lines[2:]], [*lines[:middle], lines[middle + 1], lines[middle], *lines[middle + 2:]]):
+                self.assertEqual(judged(2, "\n".join(swapped))[0], gate.FAIL)
 
     def test_nic_lane_binds_the_verified_efi_run_and_both_cases(self):
         manifest = dict(self.expected, run=str(uuid.uuid4()))

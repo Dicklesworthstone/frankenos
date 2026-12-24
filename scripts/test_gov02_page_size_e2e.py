@@ -278,21 +278,18 @@ def verify_receipt_file(
     return "pass", f"verified RCH receipt worker={worker} job_id={job_id} rc={rc}", ""
 
 
-def run_rch_nucleus_command(shell_cmd: str, timeout_s: int = 900) -> tuple[int, str, str, str]:
-    """Run a Cargo test command remotely via single-slot RCH `--job` (never local cargo)."""
+def run_rch_nucleus_command(shell_cmd: str, timeout_s: int = 900) -> tuple[int | None, str, str, str]:
+    """Run a Cargo test command remotely via single-slot RCH `--job` (never local cargo).
+
+    Without rch's word that the command ended there is no exit status (fos-p0qo6)."""
+    import landing_gate as gate
     env = os.environ.copy()
     env["RCH_PRIORITY"] = "high"
     env["RCH_REQUIRE_REMOTE"] = "1"
     env["RCH_BUILD_SLOTS"] = "1"
-    proc = subprocess.run(
-        ["rch", "exec", "--require-remote", "--job", "--", "sh", "-c", shell_cmd],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
-    combined = (proc.stdout + "\n" + proc.stderr).strip()
+    log, rc, ended = gate.run_rch(["rch", "exec", "--require-remote", "--job", "--", "sh", "-c", shell_cmd],
+                                  timeout_s, env, ROOT)
+    combined = log.strip()
     worker = ""
     job_id = ""
     for line in combined.splitlines():
@@ -316,7 +313,7 @@ def run_rch_nucleus_command(shell_cmd: str, timeout_s: int = 900) -> tuple[int, 
                 if clean.startswith("j-") and clean[2:].isdigit():
                     job_id = clean
                     break
-    return proc.returncode, combined, worker or "rch-remote", job_id or "rch-job"
+    return rc if gate.settled(rc, ended, log) else None, combined, worker or "rch-remote", job_id or "rch-job"
 
 
 def run_e2e(args: argparse.Namespace) -> int:
@@ -601,7 +598,7 @@ def run_e2e(args: argparse.Namespace) -> int:
             elif rch_bin and args.run_rch:
                 rc, out, worker, job_id = run_rch_nucleus_command(cmd_str)
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
-                rc_ok = (rc == 0) if expect_rc == 0 else (rc != 0)
+                rc_ok = (rc == 0) if expect_rc == 0 else (rc not in (0, None))
                 markers_ok = all(m in out for m in markers)
                 ok = rc_ok and markers_ok
                 if not ok:
@@ -619,7 +616,7 @@ def run_e2e(args: argparse.Namespace) -> int:
                     fixture_digest=tree,
                     expected=f"rc={expect_rc}" if expect_rc == 0 else "nonzero_rc_seeded_failure",
                     observed=f"rc={rc}",
-                    status="pass" if ok else "fail",
+                    status="did-not-run" if rc is None else "pass" if ok else "fail",
                     reason=f"worker={worker} job_id={job_id} rc={rc}",
                     elapsed_ms=elapsed_ms,
                     first_divergence=None if ok else f"rc={rc} markers_ok={markers_ok}",

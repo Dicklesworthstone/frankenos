@@ -307,13 +307,11 @@ def lab_history(tree: str) -> tuple[list[Any], str]:
     cargo_args = ["test", "--manifest-path", "crates/tools/nervec/Cargo.toml",
                   "--locked", "--offline", "-j", "1", "--test", "agt14",
                   "--", "--test-threads=1", "--show-output"]
-    proc = subprocess.run(["rch", *remote[1:], *cargo_args], cwd=ROOT, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, timeout=600, check=False)
-    log = proc.stdout.decode("utf-8", errors="replace")
+    log, rc, ended = gate.run_rch([*remote, *cargo_args], 600, cwd=ROOT)
     if "PRIVATE_AGT14" in log or "src/recovery" in log or "FORBIDDEN_SECRET_CANARY_9918" in log:
         raise ValueError("foreign text escaped")
     tests = gate.ISOLATED["nervec"]["cases"]["agt14"]
-    verdict = gate.tests(log, proc.returncode, {"agt14": dict(cases=tests)},
+    verdict = gate.tests(log, rc if gate.settled(rc, ended, log) else None, {"agt14": dict(cases=tests)},
                          {"tests/agt14.rs agt14": "agt14"})["cargo-test"]
     if verdict == gate.FAIL:
         raise ValueError("lab test failure")

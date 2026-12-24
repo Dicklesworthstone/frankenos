@@ -586,20 +586,13 @@ def run_rch(
         if candidates:
             run_env["RCH_WORKER"] = candidates[(attempt - 1) % len(candidates)]
         try:
-            proc = subprocess.run(
-                ["rch", "exec", "--require-remote", *cmd[3:]],
-                cwd=str(ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=timeout_s,
-                env=run_env,
-                check=False,
-            )
+            log, rc, ended = gate.run_rch(cmd, timeout_s, run_env, str(ROOT))
         except (OSError, subprocess.TimeoutExpired) as exc:
             out = getattr(exc, "stdout", b"") or b""
             return None, out.decode(errors="replace"), None, f"rch_{type(exc).__name__}"
-        log = proc.stdout.decode(errors="replace")
-        if proc.returncode == 0:
+        if ended["end"] in gate.OFFLOAD_UNCONFIRMED:
+            return None, log, None, f"{ended['end']}:{ended['attempt']}"
+        if rc == 0 and gate.settled(rc, ended, log):
             try:
                 ok = gate.verify_source(log, cmd, expected_files)
             except Exception as exc:  # noqa: BLE001
@@ -617,14 +610,11 @@ def run_rch(
             }
             return 0, log, source_meta, "ok"
         code = re.search(r"\bRCH-[A-Z][0-9]{3}\b", log)
-        last_rc = proc.returncode
+        last_rc = rc if gate.settled(rc, ended, log) else None
         last_log = log
-        last_reason = code[0] if code else f"rch_exit_{proc.returncode}"
-        transient = (
-            proc.returncode in (102, 103, 120, 124)
-            or last_reason in ("RCH-E330", "RCH-I001", "RCH-E100", "RCH-E301")
-        )
-        if transient and attempt < attempts:
+        last_reason = code[0] if code else f"rch_exit_{rc}"
+        # Only what rch says never started may be asked for again.
+        if ended["end"] == "refused" and attempt < attempts:
             time.sleep(2)
             continue
         break

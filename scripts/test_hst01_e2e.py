@@ -91,15 +91,15 @@ def exercise(host, remote, paths, files, scratch, builds):
         return None, "", "changed overlay", None
     gate.require(cmd[:3] == ["rch", "exec", "--require-remote"], "expected remote build")
     try:
-        proc = subprocess.run(["rch", "exec", "--require-remote", *cmd[3:]],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=600, env=env, check=False)
+        log, rc, ended = gate.run_rch(cmd, 600, env)
     except subprocess.TimeoutExpired as exc:
         return None, (exc.stdout or b"").decode(errors="replace"), "remote timeout", None
-    log = proc.stdout.decode(errors="replace")
-    if proc.returncode:
+    if not gate.settled(rc, ended, log):
+        # Without rch's word that the command ended there is no result, only an attempt to look up.
+        return None, log, " ".join(filter(None, (ended["end"], ended["attempt"]))), None
+    if rc:
         code = re.search(r"\bRCH-[A-Z][0-9]{3}\b", log)
-        return proc.returncode, log, code[0] if code else "remote command", None
+        return rc, log, code[0] if code else "remote command", None
     if not gate.matching_overlay(paths) or not gate.verify_source(log, cmd, files):
         return None, log, "missing source confirmation", None
     source = gate.decode(re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)[1])
