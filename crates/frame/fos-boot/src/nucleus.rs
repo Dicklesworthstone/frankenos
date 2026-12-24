@@ -15480,8 +15480,8 @@ enum LinuxGap {
     OpenFlag = 4,
     /// An option of a socket that it does not have.
     SocketOption = 8,
-    /// What a message of a socket carries that this kernel does not.
-    Message = 16,
+    /// Ancillary data on sendmsg, for any socket family.
+    MessageControl = 16,
     /// Pages of the program's own image or stack, or a copy of a file, that
     /// `madvise` was asked to discard: only anonymous ones from `mmap` can be.
     Discard = 32,
@@ -15492,6 +15492,8 @@ enum LinuxGap {
     StreamCork = 512,
     StreamPeekWindow = 1024,
     StreamFlags = 2048,
+    UnixMessageFlags = 4096,
+    DatagramCork = 8192,
 }
 
 impl LinuxProcState {
@@ -17285,24 +17287,13 @@ fn linux_read_fd<I: LoadedIo>(
         Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
-    let read_pipe_idx = match proc.fds[idx] {
-        Some(LinuxFd::PipeRead(p_idx)) => Some(p_idx),
-        Some(LinuxFd::UnixSocket { rx_pipe, .. }) => Some(rx_pipe),
-        _ => None,
-    };
-    if let Some(p_idx) = read_pipe_idx {
+    if let Some(LinuxFd::PipeRead(p_idx)) = proc.fds[idx] {
         if want == 0 {
             return Ok(0);
         }
         let Some(pipe) = proc.pipes.get_mut(p_idx).and_then(Option::as_mut) else {
             return Ok(-LINUX_EBADF);
         };
-        let ready = pipe.buf.len().saturating_sub(pipe.pos);
-        if let Some(end) = &mut pipe.stream
-            && let Some(n) = end.read(want, ready)
-        {
-            return Ok(n);
-        }
         if pipe.pos < pipe.buf.len() {
             let next = pipe.next_read();
             let take = want.min(next.len());
@@ -17334,11 +17325,6 @@ fn linux_read_fd<I: LoadedIo>(
         return zone_files::read(enter, proc, services, idx, place, budget);
     }
     let degraded = proc.audit_degraded;
-    let turn = proc.network_turn(
-        proc.may_wait
-            && proc.nonblock >> idx & 1 == 0
-            && matches!(proc.fds[idx], Some(LinuxFd::TcpSocket { .. })),
-    );
     let warden = &mut proc.warden;
     let Some(entry) = proc.fds[idx].as_mut() else {
         return Ok(-LINUX_EBADF);
@@ -17375,7 +17361,6 @@ fn linux_read_fd<I: LoadedIo>(
         LinuxFd::Dir { .. }
         | LinuxFd::PipeWrite(_)
         | LinuxFd::PipeRead(_)
-        | LinuxFd::UnixSocket { .. }
         | LinuxFd::EventFd { .. }
         | LinuxFd::TimerFd { .. }
         | LinuxFd::Zone { .. }
@@ -17438,48 +17423,10 @@ fn linux_read_fd<I: LoadedIo>(
             }
             Ok(take as i64)
         }
-        LinuxFd::TcpSocket { is, stream, .. } => {
-            let mut services = services;
-            let mut looked = false;
-            let ready = loop {
-                let wire = linux_wire(stream);
-                match is.read(want, wire) {
-                    Some(ret) => return Ok(ret),
-                    None if wire.ready > 0 => break wire.ready,
-                    // The program waits between two of these steps, not in one, so that the
-                    // others run and a signal ends it: `linux_file_wait`.
-                    None if looked => return Ok(-LINUX_EAGAIN),
-                    None => looked = true,
-                }
-                let call = if is.asks() {
-                    StreamCall::Connect
-                } else {
-                    StreamCall::Receive
-                };
-                let Some((stream, svc)) = stream.first_mut().zip(services.as_deref_mut()) else {
-                    return Ok(-LINUX_EIO);
-                };
-                if let Err(errno) =
-                    linux_stream_step(warden, svc, (is, stream), (call, turn), budget)
-                {
-                    return Ok(errno);
-                }
-            };
-            let take = want.min(ready);
-            if let Err(errno) = label_before_read(warden, services, LabelSource::Net, budget) {
-                return Ok(errno);
-            }
-            let Some(LinuxStream { tcp, .. }) = stream.first_mut() else {
-                return Ok(-LINUX_EIO);
-            };
-            if let Err(errno) = linux_write_user(enter, buf_va, &tcp.ready()[..take])? {
-                return Ok(errno);
-            }
-            tcp.consume(take);
-            Ok(take as i64)
-        }
         // `Files::transfer` has them.
-        LinuxFd::UdpSocket { .. } => Ok(-LINUX_EIO),
+        LinuxFd::TcpSocket { .. } | LinuxFd::UnixSocket { .. } | LinuxFd::UdpSocket { .. } => {
+            Ok(-LINUX_EIO)
+        }
     }
 }
 
@@ -17624,14 +17571,15 @@ fn linux_read_parts(
     Ok(Ok(()))
 }
 
-/// Write after the prefix of `skip` bytes, counting only the bytes copied
-/// now. A fault after the first successful copy returns that short count.
+/// Write after the prefix already delivered in earlier turns. On a fault,
+/// keep the errno and the length of the completed vectors in this turn.
+/// The open file determines which of the two to return.
 fn linux_fill_parts(
     enter: &mut LoadedEntry<'_>,
     parts: &[Part],
     skip: usize,
     bytes: &[u8],
-) -> Result<Result<usize, i64>, &'static str> {
+) -> Result<Result<usize, (i64, usize)>, &'static str> {
     let mut skip = skip as u64;
     let mut done = 0;
     for &(va, len) in parts {
@@ -17645,18 +17593,18 @@ fn linux_fill_parts(
         let left = &bytes[done..];
         let take = usize::try_from(len - skip).map_or(left.len(), |len| len.min(left.len()));
         let Some(va) = va.checked_add(skip) else {
-            return Ok(Err(-LINUX_EFAULT));
+            return Ok(Err((-LINUX_EFAULT, done)));
         };
         skip = 0;
         if let Err(errno) = linux_write_user(enter, va, &left[..take])? {
-            return Ok(if done > 0 { Ok(done) } else { Err(errno) });
+            return Ok(Err((errno, done)));
         }
         done += take;
     }
     Ok(Ok(done))
 }
 
-/// Read an `eventfd` or a `timerfd`, which give eight bytes or nothing.
+/// The read takes one counter value, even if its output address faults.
 #[inline(never)]
 fn linux_read_counter(
     enter: &mut LoadedEntry<'_>,
@@ -17667,7 +17615,8 @@ fn linux_read_counter(
     if parts.iter().map(|part| part.1).fold(0, u64::saturating_add) < 8 {
         return Ok(-LINUX_EINVAL);
     }
-    if matches!(proc.fds[file], Some(LinuxFd::TimerFd { .. })) {
+    let timer = matches!(proc.fds[file], Some(LinuxFd::TimerFd { .. }));
+    if timer {
         proc.read_clock(enter, 0)?;
     }
     let now = proc.now;
@@ -17690,9 +17639,7 @@ fn linux_read_counter(
     let Some(value) = value else {
         return Ok(-LINUX_EAGAIN);
     };
-    if let Err(errno) = linux_fill_parts(enter, parts, 0, &value.to_le_bytes())? {
-        return Ok(errno);
-    }
+    let copied = linux_fill_parts(enter, parts, 0, &value.to_le_bytes())?;
     match &mut proc.fds[file] {
         Some(LinuxFd::EventFd { counter, .. }) => *counter -= value,
         Some(LinuxFd::TimerFd { next, interval, .. }) => {
@@ -17701,7 +17648,11 @@ fn linux_read_counter(
         }
         _ => {}
     }
-    Ok(8)
+    Ok(match copied {
+        Ok(n) => n as i64,
+        Err((_, n)) if timer && n > 0 => n as i64,
+        Err((errno, _)) => errno,
+    })
 }
 
 #[inline(never)]
@@ -18847,9 +18798,18 @@ impl<I: LoadedIo> Datagrams for GuestDatagrams<'_, '_, I> {
         self.proc.may_wait && self.proc.nonblock >> self.socket.0 & 1 == 0
     }
 
-    fn refuse(&mut self, what: &'static str) -> Result<i64, Self::Stop> {
-        let (services, gap) = (Some(&mut *self.services), LinuxGap::Message);
-        Ok(linux_gap(self.proc, services, gap, -LINUX_EOPNOTSUPP, what))
+    fn refuse(&mut self, what: datagram_calls::Gap) -> Result<i64, Self::Stop> {
+        let gap = match what {
+            datagram_calls::Gap::Control => LinuxGap::MessageControl,
+            datagram_calls::Gap::Cork => LinuxGap::DatagramCork,
+        };
+        Ok(linux_gap(
+            self.proc,
+            Some(&mut *self.services),
+            gap,
+            -LINUX_EOPNOTSUPP,
+            what.reason(),
+        ))
     }
 }
 
@@ -19019,7 +18979,7 @@ fn linux_stream_receive<I: LoadedIo>(
         let Some(slice) = bytes.get(piece.offset..piece.offset + piece.count) else {
             return Ok(Err(-LINUX_EIO));
         };
-        linux_fill_parts(enter, parts, done, slice)
+        linux_fill_parts(enter, parts, done, slice).map(|copy| copy.map_err(|(errno, _)| errno))
     };
     let local = match proc.fds[file] {
         Some(LinuxFd::UnixSocket { rx_pipe, .. }) => Some(rx_pipe),
@@ -19162,9 +19122,9 @@ fn linux_recvfrom<I: LoadedIo>(
             let n = linux_gap(
                 proc,
                 services,
-                LinuxGap::Message,
+                LinuxGap::UnixMessageFlags,
                 -LINUX_EOPNOTSUPP,
-                "unix:message-flags",
+                "unix:msg-flags",
             );
             return Ok((n, 0));
         }
@@ -19235,7 +19195,7 @@ fn linux_message<I: LoadedIo>(
     );
     let namelen_va = msg_va.wrapping_add(LINUX_MSGHDR_NAMELEN as u64);
     if sends && word(LINUX_MSGHDR_CONTROLLEN) != 0 {
-        let (gap, errno) = (LinuxGap::Message, -LINUX_EOPNOTSUPP);
+        let (gap, errno) = (LinuxGap::MessageControl, -LINUX_EOPNOTSUPP);
         return Ok(linux_gap(proc, services, gap, errno, "sendmsg:control"));
     }
     // POSIX `sendmsg` and `recvmsg`: more parts than `IOV_MAX`.
@@ -20773,11 +20733,30 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
             Some(Some(LinuxFd::EventFd { .. } | LinuxFd::TimerFd { .. })) => {
                 return linux_read_counter(enter, proc, index, parts);
             }
-            Some(&Some(LinuxFd::UnixSocket { rx_pipe, .. })) => {
-                let pipe = proc.pipes.get(rx_pipe).and_then(Option::as_ref);
-                if pipe.is_some_and(|pipe| pipe.messages) && parts.iter().any(|part| part.1 > 0) {
-                    return linux_read_message(enter, proc, rx_pipe, parts);
+            Some(&Some(LinuxFd::UnixSocket { rx_pipe, .. }))
+                if proc
+                    .pipes
+                    .get(rx_pipe)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|pipe| pipe.messages) =>
+            {
+                if parts.iter().all(|part| part.1 == 0) {
+                    return Ok(0);
                 }
+                return linux_read_message(enter, proc, rx_pipe, parts);
+            }
+            Some(Some(LinuxFd::UnixSocket { .. } | LinuxFd::TcpSocket { .. })) => {
+                // One readv takes one prefix, even across several iovecs.
+                // A fault in a later vector must leave the stream intact.
+                return linux_stream_receive(
+                    enter,
+                    proc,
+                    services.as_deref_mut(),
+                    index,
+                    parts,
+                    messages::Receive::default(),
+                    budget,
+                );
             }
             _ => {}
         }
@@ -23448,17 +23427,17 @@ fn linux_read_message(
     let Some(message) = pipe.buf.get(next) else {
         return Ok(-LINUX_EIO);
     };
-    let got = match linux_fill_parts(enter, parts, 0, message)? {
-        Ok(got) => got,
-        Err(errno) => return Ok(errno),
-    };
-    // What is left of the message is lost.
+    let copied = linux_fill_parts(enter, parts, 0, message)?;
+    // The pair loses the rest of this message even on a copy fault.
     pipe.pos = end;
     if pipe.pos >= pipe.buf.len() {
         pipe.buf = Vec::new();
         pipe.pos = 0;
     }
-    Ok(got as i64)
+    Ok(match copied {
+        Ok(n) => n as i64,
+        Err((errno, _)) => errno,
+    })
 }
 
 impl LinuxProcState {
@@ -31560,8 +31539,8 @@ mod tests {
             .unwrap()
         }
 
-        /// Two iovecs with a guard between them and room for five bytes.
-        fn vector(&mut self, fd: u64, flags: u64) -> [u64; 6] {
+        /// Two iovecs. Offset 96 puts the second just beyond writable memory.
+        fn parts(&mut self, first: u64, second: (u64, u64)) -> u64 {
             use linux_abi::{aarch64::layout::iovec as arm, x86_64::layout::iovec as x86};
             let (stride, base, len) = match self.proc.isa {
                 TargetIsa::X86_64 => (x86::STRIDE, x86::IOV_BASE_OFFSET, x86::IOV_LEN_OFFSET),
@@ -31577,9 +31556,14 @@ mod tests {
             put(LINUX_MSGHDR_IOV, WINDOW.base + iov as u64);
             put(LINUX_MSGHDR_IOVLEN, 2);
             put(iov + base, WINDOW.base + 88);
-            put(iov + len, 2);
-            put(iov + stride + base, WINDOW.base + 92);
-            put(iov + stride + len, 3);
+            put(iov + len, first);
+            put(iov + stride + base, WINDOW.base + second.0);
+            put(iov + stride + len, second.1);
+            WINDOW.base + iov as u64
+        }
+
+        fn vector(&mut self, fd: u64, flags: u64) -> [u64; 6] {
+            self.parts(2, (92, 3));
             [fd, WINDOW.base, flags, 0, 0, 0]
         }
 
@@ -31590,8 +31574,13 @@ mod tests {
         fn open(&mut self, family: &str) -> (u64, u64) {
             let stream = LINUX_SOCK_STREAM | LINUX_O_NONBLOCK;
             let addr = WINDOW.base;
-            if family == "unix" {
-                let args = [u64::from(LINUX_AF_UNIX), stream, 0, addr, 0, 0];
+            if let Some(kind) = match family {
+                "unix" => Some(stream),
+                "DGRAM" => Some(LINUX_SOCK_DGRAM | LINUX_O_NONBLOCK),
+                "SEQPACKET" => Some(LINUX_SOCK_SEQPACKET | LINUX_O_NONBLOCK),
+                _ => None,
+            } {
+                let args = [u64::from(LINUX_AF_UNIX), kind, 0, addr, 0, 0];
                 assert_eq!(self.call(LinuxSyscall::Socketpair, args), 0);
                 let fd = |b: &[u8]| u64::from(u32::from_le_bytes(b.try_into().unwrap()));
                 return (fd(&self.memory[..4]), fd(&self.memory[4..8]));
@@ -31856,6 +31845,124 @@ mod tests {
     }
 
     #[test]
+    fn fos_kd6q3_a_fault_in_the_second_vector_keeps_the_whole_stream() {
+        use linux_abi::common::msg::{MSG_PEEK, MSG_TRUNC, MSG_WAITALL};
+        let rows = include_str!("../../../nucleus/fos-nucleus-region/tests/linux_stream_flags.txt");
+        let io = SimLoadedIo::new(b"");
+        let budget = &mut AllocBudget::unlimited();
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut count = 0;
+            for row in rows
+                .lines()
+                .filter(|s| s.contains(" fault recvmsg ") && !s.starts_with('#'))
+            {
+                let mut words = row.split_ascii_whitespace();
+                let family = words.next().unwrap();
+                let flags = match words.nth(2).unwrap() {
+                    "plain" => 0,
+                    "PEEK" => MSG_PEEK,
+                    "WAITALL" => MSG_WAITALL,
+                    "TRUNC" => MSG_TRUNC,
+                    "PEEK+TRUNC" => MSG_PEEK | MSG_TRUNC,
+                    _ => panic!("{row}"),
+                };
+                let proc = &mut lone_linux_proc(&io, budget)[0];
+                proc.isa = isa;
+                let mut pair = PairCalls {
+                    proc,
+                    memory: [0; 96],
+                };
+                let (fd, peer) = pair.open(family);
+                assert_eq!(pair.send(peer, b"abcde"), 5);
+                pair.parts(2, (96, 3));
+                let args = [fd, WINDOW.base, flags, 0, 0, 0];
+                let got = pair.call(LinuxSyscall::Recvmsg, args);
+                let (expected, buffer) = match words.next().unwrap() {
+                    "EFAULT/61622e2e2e" => (-LINUX_EFAULT, b"ab......"),
+                    "5/2e2e2e2e2e" => (5, b"........"),
+                    _ => panic!("{row}"),
+                };
+                assert_eq!(got, expected, "{isa:?} {row}");
+                assert_eq!(&pair.memory[88..], buffer);
+                let read = pair.read(fd, LinuxSyscall::Read, 8);
+                match words.next().unwrap() {
+                    "EAGAIN" => assert_eq!(read, -LINUX_EAGAIN),
+                    "6162636465" => {
+                        assert_eq!(read, 5);
+                        assert_eq!(&pair.memory[..5], b"abcde");
+                    }
+                    _ => panic!("{row}"),
+                }
+                let error = words.next().unwrap().parse::<i64>().unwrap();
+                assert_eq!(pair.error(fd), error);
+                assert_eq!(words.next(), None);
+                count += 1;
+            }
+            assert_eq!(count, 10);
+        }
+    }
+
+    /// scripts/probe_linux_connections.py --readv, three Linux runs on each ISA.
+    #[test]
+    fn fos_kd6q3_readv_faults_distinguish_streams_messages_and_counters() {
+        let io = SimLoadedIo::new(b"");
+        let budget = &mut AllocBudget::unlimited();
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            for source in ["tcp", "unix", "DGRAM", "SEQPACKET", "eventfd", "timerfd"] {
+                for size in [0, 2] {
+                    let proc = &mut lone_linux_proc(&io, budget)[0];
+                    proc.isa = isa;
+                    let mut pair = PairCalls {
+                        proc,
+                        memory: [0; 96],
+                    };
+                    let (fd, first) = match source {
+                        "eventfd" => {
+                            let args = [0x1234, LINUX_O_NONBLOCK, 0, 0, 0, 0];
+                            let fd = pair.call(LinuxSyscall::Eventfd2, args);
+                            (u64::try_from(fd).unwrap(), [0x34, 0x12])
+                        }
+                        "timerfd" => {
+                            let args = [LINUX_CLOCK_MONOTONIC, LINUX_O_NONBLOCK, 0, 0, 0, 0];
+                            let fd = pair.call(LinuxSyscall::TimerfdCreate, args);
+                            let fd = u64::try_from(fd).unwrap();
+                            pair.memory[..32].copy_from_slice(&linux_timer_spec(Some(1), 0, 0));
+                            let args = [fd, LINUX_TFD_TIMER_ABSTIME, WINDOW.base, 0, 0, 0];
+                            assert_eq!(pair.call(LinuxSyscall::TimerfdSettime, args), 0);
+                            (fd, [1, 0])
+                        }
+                        _ => {
+                            let (fd, peer) = pair.open(source);
+                            assert_eq!(pair.send(peer, b"abcdefgh"), 8);
+                            (fd, *b"ab")
+                        }
+                    };
+                    let iov = pair.parts(size, (96, 8 - size));
+                    let got = pair.call(LinuxSyscall::Readv, [fd, iov, 2, 0, 0, 0]);
+                    let want = if source == "timerfd" && size == 2 {
+                        2
+                    } else {
+                        -LINUX_EFAULT
+                    };
+                    assert_eq!(got, want, "{isa:?} {source} {size}");
+                    let mut buffer = [b'.'; 8];
+                    if size == 2 {
+                        buffer[..2].copy_from_slice(&first);
+                    }
+                    assert_eq!(pair.memory[88..], buffer);
+                    let read = pair.read(fd, LinuxSyscall::Read, 8);
+                    if matches!(source, "tcp" | "unix") {
+                        assert_eq!(read, 8);
+                        assert_eq!(&pair.memory[..8], b"abcdefgh");
+                    } else {
+                        assert_eq!(read, -LINUX_EAGAIN, "{isa:?} {source} {size}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fos_kd6q3_refusals_neither_send_nor_take_ordinary_data() {
         use linux_abi::common::msg::{MSG_ERRQUEUE, MSG_MORE, MSG_OOB};
         let io = SimLoadedIo::new(b"");
@@ -32075,7 +32182,7 @@ mod tests {
             let recv = LinuxSyscall::Recvmsg;
             let cases = [
                 (recv, MSG_OOB, "stream:urgent"),
-                (recv, MSG_ERRQUEUE, "stream:error-queue"),
+                (recv, MSG_ERRQUEUE, "stream:errqueue"),
                 (send, MSG_MORE, "stream:more"),
                 (send, MSG_TRUNC, "stream:flags"),
             ];
@@ -32102,7 +32209,7 @@ mod tests {
                 let log = said(&mut io);
                 let gaps = log.iter().filter(|line| line.starts_with("kind=linux_gap"));
                 let wanted = cases.iter().map(|case| case.2);
-                let wanted = wanted.chain(core::iter::once("stream:peek-window"));
+                let wanted = wanted.chain(core::iter::once("stream:peek-cap"));
                 let wanted = wanted.map(|target| {
                     std::format!("kind=linux_gap dec=DENY out={LINUX_EOPNOTSUPP} target={target}")
                 });
@@ -32112,6 +32219,52 @@ mod tests {
             assert_eq!(pair.read(fd, LinuxSyscall::Read, 10), 10);
             assert_eq!(&pair.memory[..10], b"still here");
         }
+    }
+
+    #[test]
+    fn fos_kd6q3_message_gaps_cannot_silence_each_other() {
+        use linux_abi::common::msg::{MSG_MORE, MSG_PEEK};
+        let mut io = SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(&io, &mut AllocBudget::unlimited())[0];
+        let mut pair = PairCalls {
+            proc,
+            memory: [0; 96],
+        };
+        let (fd, peer) = pair.open("DGRAM");
+        assert_eq!(pair.send(peer, b"abc"), 3);
+        let udp = u64::try_from(linux_open_datagrams(pair.proc, Some(&mut io))).unwrap();
+        let file = pair.proc.file_of(udp).unwrap();
+        let (_, number) = pair.proc.datagram_socket(file as u64).unwrap();
+        io.datagrams()
+            .bind(number, (LOOPBACK_IP, 8080), || unreachable!())
+            .unwrap();
+        for _ in 0..2 {
+            let args = pair.vector(fd, 0);
+            pair.memory[LINUX_MSGHDR_CONTROLLEN] = 1;
+            let answer = pair.turn(&mut io, LinuxSyscall::Sendmsg, args, None);
+            assert!(matches!(answer, LinuxTurn::Return(n) if n == -LINUX_EOPNOTSUPP));
+            let args = pair.vector(fd, MSG_PEEK);
+            let answer = pair.turn(&mut io, LinuxSyscall::Recvmsg, args, None);
+            assert!(matches!(answer, LinuxTurn::Return(n) if n == -LINUX_EOPNOTSUPP));
+            assert_eq!(&pair.memory[88..], b"........");
+            pair.memory[..2].copy_from_slice(&LINUX_AF_INET.to_le_bytes());
+            pair.memory[2..4].copy_from_slice(&8080u16.to_be_bytes());
+            pair.memory[4..8].copy_from_slice(&LOOPBACK_IP);
+            let args = [udp, WINDOW.base + 88, 1, MSG_MORE, WINDOW.base, 16];
+            let answer = pair.turn(&mut io, LinuxSyscall::Sendto, args, None);
+            assert!(matches!(answer, LinuxTurn::Return(n) if n == -LINUX_EOPNOTSUPP));
+        }
+        assert!(io.datagrams().first(number).unwrap().is_none());
+        assert_eq!(pair.read(peer, LinuxSyscall::Read, 1), -LINUX_EAGAIN);
+        assert_eq!(pair.read(fd, LinuxSyscall::Read, 8), 3);
+        assert_eq!(&pair.memory[..3], b"abc");
+        let log = said(&mut io);
+        let gaps = log.iter().filter(|line| line.starts_with("kind=linux_gap"));
+        let targets = ["sendmsg:control", "unix:msg-flags", "datagram:more"];
+        let wanted = targets.map(|target| {
+            std::format!("kind=linux_gap dec=DENY out={LINUX_EOPNOTSUPP} target={target}")
+        });
+        assert!(gaps.cloned().eq(wanted), "{log:?}");
     }
 
     #[test]
