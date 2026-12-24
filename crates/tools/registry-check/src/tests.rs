@@ -549,6 +549,12 @@ mod gov02_tests {
                 "fos-frame-aarch64",
                 "lib",
                 "fos_frame_aarch64",
+                "crates/frame/fos-frame-aarch64/src/hw/component.rs",
+            ),
+            (
+                "fos-frame-aarch64",
+                "lib",
+                "fos_frame_aarch64",
                 "crates/frame/fos-frame-aarch64/src/lib.rs",
             ),
             (
@@ -580,6 +586,12 @@ mod gov02_tests {
                 "lib",
                 "fos_frame_x86_64",
                 "crates/frame/fos-frame-x86_64/src/hw.rs",
+            ),
+            (
+                "fos-frame-x86_64",
+                "lib",
+                "fos_frame_x86_64",
+                "crates/frame/fos-frame-x86_64/src/hw/component.rs",
             ),
             (
                 "fos-frame-x86_64",
@@ -626,8 +638,8 @@ mod gov02_tests {
         .expect("live workspace + freestanding registries must pass");
         assert_eq!(report.invariants, 57);
         assert_eq!(report.allowlist, 16);
-        assert_eq!(report.ledger_sites, 186);
-        assert_eq!(report.unsafe_sites, 186);
+        assert_eq!(report.ledger_sites, 199);
+        assert_eq!(report.unsafe_sites, 199);
         assert_eq!(report.models, 22);
         assert_eq!(report.abi_paths, 4);
 
@@ -3064,14 +3076,14 @@ notes = "Hosted Sync two-barrier witness append with MMR frontier and dual-slot 
             g1.missing_by_owner.get("AGT.02").map(Vec::as_slice),
             Some(
                 &[
-                    ("FOS-INV-21".to_owned(), "fos-zckc7.5".to_owned()),
-                    ("FOS-INV-38".to_owned(), "fos-zckc7.5".to_owned()),
+                    ("FOS-INV-21".to_owned(), "fos-im684".to_owned()),
+                    ("FOS-INV-38".to_owned(), "fos-im684".to_owned()),
                 ][..]
             )
         );
         assert_eq!(
             g1.missing_by_owner.get("STO.10").map(Vec::as_slice),
-            Some(&[("FOS-INV-17".to_owned(), "fos-3uj6m.1".to_owned())][..])
+            Some(&[("FOS-INV-17".to_owned(), "fos-3uj6m".to_owned())][..])
         );
         assert_eq!(g1.missing_by_owner.len(), 2);
 
@@ -3152,7 +3164,7 @@ notes = "Hosted Sync two-barrier witness append with MMR frontier and dual-slot 
         assert_eq!(err.reason, RegistryReason::CheckerNotLive);
 
         // 10. Missing checker without a bead link fails with MissingCheckerBead.
-        let no_bead = inv_text.replacen("bead = \"fos-3uj6m.1\"\n", "", 1);
+        let no_bead = inv_text.replacen("bead = \"fos-3uj6m\"\n", "", 1);
         assert_ne!(no_bead, inv_text);
         let err = check_invariants_for_gate(&no_bead, Some(&plan_text), "G1", reader)
             .expect_err("missing checker without bead must fail");
