@@ -13734,6 +13734,9 @@ mod recorded_tests {
                 full();
                 let refused = plane.call("ann", "workspace.promote", promote());
                 assert_eq!(code(&refused), "CHANGES_REFUSED", "{nth}: {refused:?}");
+                // Another process wrote to the main log.
+                fail(&[]);
+                plane.state.reload_log().unwrap();
                 let lost = BTreeMap::from([(recorded_as.to_owned(), nth)]);
                 assert_eq!(log(&plane), (before.clone(), lost), "{nth}");
             }
