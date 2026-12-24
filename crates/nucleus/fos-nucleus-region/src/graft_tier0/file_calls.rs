@@ -926,20 +926,20 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             extern crate std;
-            use crate::graft_tier0::linux_calls::this_isa;
+            use crate::graft_tier0::linux_calls::{place_to_work, this_isa};
 
-            let dir = std::env::temp_dir();
-            let file = dir.join(std::format!("fos-linux-file-{}", std::process::id()));
-            let path = |path: &std::path::Path| path.to_str().map(alloc::string::String::from);
-            let (at, dir) = (path(&file).unwrap(), path(&dir).unwrap());
-            let calls = Calls::open_files(this_isa(), &at, &dir);
+            let place = place_to_work("files", |_| true);
+            let file = place.join("file");
+            let (at, dir) = (file.to_str().unwrap(), place.to_str().unwrap());
+            let calls = Calls::open_files(this_isa(), at, dir);
             let wrong = calls.wrong_on_this_linux("file-calls");
+            assert!(wrong.is_empty(), "{wrong:#?}");
             assert_eq!(std::fs::read(&file).unwrap(), b"01789567\0\0\0\0\0\0");
             std::fs::remove_file(&file).unwrap();
+            let wrong = Calls::flags(this_isa(), at, dir).wrong_on_this_linux("file-flags");
             assert!(wrong.is_empty(), "{wrong:#?}");
-            let wrong = Calls::flags(this_isa(), &at, &dir).wrong_on_this_linux("file-flags");
             std::fs::remove_file(&file).unwrap();
-            assert!(wrong.is_empty(), "{wrong:#?}");
+            std::fs::remove_dir(&place).unwrap();
         }
     }
 
@@ -1046,17 +1046,11 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             extern crate std;
-            use crate::graft_tier0::linux_calls::this_isa;
+            use crate::graft_tier0::linux_calls::{place_to_work, this_isa};
             use std::fs;
             use std::os::unix::fs::{PermissionsExt, symlink};
 
-            let dir = std::env::temp_dir().join(std::format!("fos-paths-{}", std::process::id()));
-            let mode = |path: &std::path::Path, mode| {
-                fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
-            };
-            fs::create_dir(&dir).unwrap();
-            // The program may have to run as another user than this test.
-            mode(&dir, 0o777);
+            let dir = place_to_work("paths", |_| true);
             let at = dir.to_str().unwrap();
             let wrong = Calls::paths(this_isa(), at).wrong_on_this_linux("paths");
             assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1065,7 +1059,8 @@ mod tests {
             assert!(wrong.is_empty(), "{wrong:#?}");
 
             fs::write(dir.join("one"), b"1").unwrap();
-            mode(&dir.join("one"), 0o666);
+            // The program may have to run as another user than this test.
+            fs::set_permissions(dir.join("one"), PermissionsExt::from_mode(0o666)).unwrap();
             let links = [("to-one", "one"), ("to-dir", "."), ("to-none", "none")];
             for (link, target) in links {
                 symlink(target, dir.join(link)).unwrap();
@@ -1090,7 +1085,7 @@ mod tests {
         {
             extern crate std;
             use super::super::linux_abi::common::errno::{EACCES, EROFS};
-            use crate::graft_tier0::linux_calls::this_isa;
+            use crate::graft_tier0::linux_calls::{place_to_work, this_isa};
             use std::fs::{self, OpenOptions};
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
             use std::{format, vec::Vec};
@@ -1108,11 +1103,11 @@ mod tests {
             // The last flag is `O_PATH`. musl counts it as part of the access mode, and std then leaves
             // it out of the call.
             let kinds = if cfg!(target_env = "musl") { 32 } else { 64 };
-            let dir = std::env::temp_dir().join(format!("fos-opens-{}", std::process::id()));
+            let dir = place_to_work("opens", |_| true);
             let mode = |name: &str, mode| {
                 fs::set_permissions(dir.join(name), PermissionsExt::from_mode(mode)).unwrap();
             };
-            for name in ["", "dir", "closed"] {
+            for name in ["dir", "closed"] {
                 fs::create_dir(dir.join(name)).unwrap();
             }
             fs::write(dir.join("closed/file"), b"abcdef").unwrap();

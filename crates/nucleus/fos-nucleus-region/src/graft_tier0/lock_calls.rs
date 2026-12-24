@@ -885,15 +885,16 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             extern crate std;
-            // Not the name of the program that makes the calls.
-            let name = std::format!("fos-locked-{}", std::process::id());
-            let file = std::env::temp_dir().join(name);
-            let second = file.with_extension("second");
-            let calls = Calls::locks(file.to_str().unwrap(), second.to_str().unwrap());
+            use crate::graft_tier0::linux_calls::place_to_work;
+
+            let place = place_to_work("locks", |_| true);
+            let [first, second] = ["first", "second"].map(|name| place.join(name));
+            let calls = Calls::locks(first.to_str().unwrap(), second.to_str().unwrap());
             let wrong = calls.wrong_on_this_linux("locks");
-            let removed = [file, second].map(|made| std::fs::remove_file(made).is_ok());
             assert!(wrong.is_empty(), "{wrong:#?}");
+            let removed = [first, second].map(|made| std::fs::remove_file(made).is_ok());
             assert_eq!(removed, [true; 2], "the program makes both files");
+            std::fs::remove_dir(&place).unwrap();
         }
     }
 

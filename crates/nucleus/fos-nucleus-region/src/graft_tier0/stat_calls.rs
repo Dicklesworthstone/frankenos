@@ -542,17 +542,16 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             extern crate std;
-            use crate::graft_tier0::linux_calls::this_isa;
+            use crate::graft_tier0::linux_calls::{place_to_work, this_isa};
             use std::fs;
-            use std::os::unix::fs::{PermissionsExt, symlink};
-            use std::path::{Path, PathBuf};
+            use std::os::unix::fs::symlink;
+            use std::path::Path;
             use std::time::{Duration, UNIX_EPOCH};
 
             let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
             let mut numbers = release.split(|c: char| !c.is_ascii_digit()).map(str::parse);
             let mut number = || numbers.next().unwrap().unwrap();
-            let since_6_11 = (number(), number()) >= (6, 11);
-            let own = std::format!("fos-stats-{}", std::process::id());
+            let version: (u32, u32) = (number(), number());
             // In the first and the last second that an ext4 holds, Linux 7.0 drops the
             // nanoseconds and 6.12 keeps them. Where there is room for more, both keep them.
             let nanos = Duration::from_nanos(999_999_999);
@@ -561,7 +560,7 @@ mod tests {
                 UNIX_EPOCH + Duration::from_secs(15_032_385_535) + nanos,
             ];
             let keeps_times = |place: &Path| {
-                let path = place.join(&own);
+                let path = place.join("times");
                 let file = fs::File::create_new(&path).unwrap();
                 let kept = ends.iter().all(|end| {
                     file.set_modified(*end).unwrap();
@@ -570,20 +569,19 @@ mod tests {
                 fs::remove_file(&path).unwrap();
                 kept
             };
-            let places = [std::env::temp_dir(), PathBuf::from("/dev/shm")];
-            let place = places.iter().find(|place| keeps_times(place));
-            let place = place.expect("a file system that keeps every time that an ext4 can");
-            let dir = place.join(&own);
-            fs::create_dir(&dir).unwrap();
-            // The program may have to run as another user than this test.
-            fs::set_permissions(&dir, PermissionsExt::from_mode(0o777)).unwrap();
+            let dir = place_to_work("stats", keeps_times);
             fs::write(dir.join("one"), b"1").unwrap();
             let links = [("to-one", "one"), ("to-dir", "."), ("to-none", "none")];
             for (link, target) in links {
                 symlink(target, dir.join(link)).unwrap();
             }
             let (isa, at) = (this_isa(), dir.to_str().unwrap());
-            let without_path = ("without-path", Calls::stats_without_path(isa, at));
+            // 6.12 and 7.0 were asked. Before 6.11 a path has to be there.
+            let without_path = match version {
+                (7.., _) => Some(Calls::stats_with_no_path_as_empty(isa, at)),
+                (6, 11..) => Some(Calls::stats_without_path(isa, at)),
+                _ => None,
+            };
             for (name, calls) in [
                 ("stats", Calls::stats(isa, at)),
                 ("links", Calls::stats_of_links(isa, at)),
@@ -597,7 +595,7 @@ mod tests {
                 ("times-to-set", Calls::times_to_set(isa, at)),
             ]
             .into_iter()
-            .chain(since_6_11.then_some(without_path))
+            .chain(without_path.map(|calls| ("without-path", calls)))
             {
                 let wrong = calls.wrong_on_this_linux(name);
                 assert!(wrong.is_empty(), "{name}: {wrong:#?}");
@@ -617,6 +615,7 @@ mod tests {
             Calls::stats(TargetIsa::X86_64, "/files"),
             Calls::stats_of_links(TargetIsa::Aarch64, "/files"),
             Calls::stats_without_path(TargetIsa::X86_64, "/files"),
+            Calls::stats_with_no_path_as_empty(TargetIsa::Aarch64, "/files"),
             Calls::file_systems(TargetIsa::X86_64, "/files"),
             Calls::file_systems(TargetIsa::Aarch64, "/files"),
             Calls::file_systems_of_no_disk(true),

@@ -3693,9 +3693,58 @@ impl Calls {
         calls
     }
 
-    /// No path at all with `AT_EMPTY_PATH`, which Linux takes for an empty one since 6.11,
-    /// but not for the working directory. No other flag may be there for `newfstatat`, and
-    /// for `statx` all but `AT_SYMLINK_NOFOLLOW`.
+    /// No path at all with `AT_EMPTY_PATH`, as Linux 7.0 answers it, unlike 6.12 in
+    /// [`Self::stats_without_path`]: it is an empty one, whatever other flag is there, and
+    /// also for the working directory.
+    pub fn stats_with_no_path_as_empty(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{Close, Newfstatat, Openat, Statx};
+        let is = Arg::Is;
+        let len = StatPlaces::of(isa).len as usize;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let dir = calls.put(format!("{dir}\0").as_bytes());
+        let empty = calls.put(b"\0");
+        calls.ask_for(Close, &[is(3)], Want::Any);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (top, closed, basic) = (is(3), is(CLOSED), is(STATX_BASIC_STATS));
+        calls.ask(Openat, &[here, dir, is(directory)], 3);
+        let with = is(AT_EMPTY_PATH);
+        let stat = calls.next();
+        let room = calls.room_for(len, Fill::Any(len));
+        calls.ask(Newfstatat, &[top, empty, room, with], 0);
+        let more = calls.next();
+        let room = calls.room_for(STX_BYTES, Fill::Any(STX_BYTES));
+        calls.ask(Statx, &[top, empty, with, basic, room], 0);
+
+        // Nothing comes there.
+        let none = calls.put(&[UNTOUCHED; STX_BYTES]);
+        for flags in [
+            0,
+            AT_SYMLINK_NOFOLLOW,
+            AT_NO_AUTOMOUNT,
+            AT_STATX_FORCE_SYNC,
+            AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_DONT_SYNC,
+        ] {
+            let flags = is(AT_EMPTY_PATH | flags);
+            let room = calls.room_for(len, Fill::As(stat, len));
+            calls.ask(Newfstatat, &[top, NULL, room, flags], 0);
+            let room = calls.room_for(STX_BYTES, Fill::As(more, STX_BYTES));
+            calls.ask(Statx, &[top, NULL, flags, basic, room], 0);
+            // Another program may change that directory between two calls.
+            let room = calls.room_for(len, Fill::Any(len));
+            calls.ask(Newfstatat, &[here, NULL, room, flags], 0);
+            let room = calls.room_for(STX_BYTES, Fill::Any(STX_BYTES));
+            calls.ask(Statx, &[here, NULL, flags, basic, room], 0);
+            calls.ask(Newfstatat, &[closed, NULL, none, flags], -EBADF);
+            calls.ask(Statx, &[closed, NULL, flags, basic, none], -EBADF);
+        }
+        calls.ask(Close, &[top], 0);
+        calls
+    }
+
+    /// No path at all with `AT_EMPTY_PATH`, as Linux 6.12 answers it, which takes it for an
+    /// empty one since 6.11, but not for the working directory. No other flag may be there
+    /// for `newfstatat`, and for `statx` all but `AT_SYMLINK_NOFOLLOW`.
     pub fn stats_without_path(isa: TargetIsa, dir: &str) -> Self {
         use Syscall::{Close, Newfstatat, Openat, Statx};
         let is = Arg::Is;
@@ -4417,7 +4466,9 @@ impl Calls {
         self.rows.len() - 1
     }
 
-    /// The program puts eight bytes in its memory, by way of its pipe.
+    /// The program puts eight bytes in its memory, by way of its pipe. That does not block, so
+    /// that a call that was refused before shows as wrong and does not end in a wait for bytes
+    /// that never went in.
     fn takes(&mut self, to: Arg, bytes: Arg) {
         self.ask(Syscall::Write, &[INTO, bytes, Arg::Is(8)], 8);
         self.ask(Syscall::Read, &[OUT_OF, to, Arg::Is(8)], 8);
@@ -4459,7 +4510,7 @@ impl Calls {
         }
         let ends = [3u32, 4].map(u32::to_le_bytes);
         let pair = calls.room(8, ends.as_flattened());
-        calls.ask(Syscall::Pipe2, &[pair, NULL], 0);
+        calls.ask(Syscall::Pipe2, &[pair, is(O_NONBLOCK)], 0);
         let here = is(i64::from(AT_FDCWD) as u64);
         for (path, flags, fd) in [
             (zero, O_RDONLY, ZERO),
@@ -4537,7 +4588,7 @@ impl Calls {
         }
         let ends = [3u32, 4].map(u32::to_le_bytes);
         let pair = calls.room(8, ends.as_flattened());
-        calls.ask(Syscall::Pipe2, &[pair, NULL], 0);
+        calls.ask(Syscall::Pipe2, &[pair, is(O_NONBLOCK)], 0);
         let here = is(i64::from(AT_FDCWD) as u64);
         for (path, flags, fd) in [
             (path, O_RDWR | O_CREAT | O_TRUNC, FILE),
@@ -5016,7 +5067,7 @@ impl Calls {
         let data = calls.put(b"my bytes");
         let ends = [3u32, 4].map(u32::to_le_bytes);
         let pair = calls.room(8, ends.as_flattened());
-        calls.ask(Syscall::Pipe2, &[pair, NULL], 0);
+        calls.ask(Syscall::Pipe2, &[pair, is(O_NONBLOCK)], 0);
         let anon = |prot| [0, PAGE, prot, ANON, u64::MAX, 0].map(Arg::Is);
         let page = Arg::Got(calls.maps(anon(RW)), 0);
         calls.takes(page, data);
@@ -6211,12 +6262,16 @@ impl Calls {
     pub(super) fn wrong_on_this_linux(&self, name: &str) -> Vec<String> {
         extern crate std;
         use std::fs::{OpenOptions, Permissions};
-        use std::io::{ErrorKind, Write};
+        use std::io::{ErrorKind, Read, Write};
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         use std::sync::{Mutex, PoisonError};
+        use std::thread;
+        use std::time::{Duration, Instant};
 
+        /// Each program ends within seconds, also on a machine that is busy.
+        const PATIENCE: Duration = Duration::from_secs(120);
         // Linux does not start a program while anybody has its file open to
         // write, not even a child that another test is just starting.
         static STARTING: Mutex<()> = Mutex::new(());
@@ -6240,7 +6295,7 @@ impl Calls {
         };
         let program = self.program(isa, who, true);
         // Root's own directory for such files may be closed to everybody else,
-        // and nothing may be started from some others.
+        // one in memory may be full, and nothing may be started from some others.
         let places = [std::env::temp_dir(), "/var/tmp".into(), "/tmp".into()];
         let mut refused = Vec::new();
         let started = places.iter().find_map(|place| {
@@ -6260,34 +6315,80 @@ impl Calls {
                     return None;
                 }
             };
-            file.write_all(&program).expect("write the program");
-            file.set_permissions(Permissions::from_mode(0o755))
-                .expect("make it one");
+            let written = file
+                .write_all(&program)
+                .and_then(|()| file.set_permissions(Permissions::from_mode(0o755)));
             drop(file);
-            let child = command.spawn();
+            let child = written.and_then(|()| command.spawn());
             drop(one);
             match child {
                 Ok(child) => Some((child, path)),
                 Err(error) => {
                     std::fs::remove_file(&path).expect("remove the program");
-                    let kind = error.kind();
-                    assert_eq!(kind, ErrorKind::PermissionDenied, "{error}");
+                    let closed_or_full = matches!(
+                        error.kind(),
+                        ErrorKind::PermissionDenied
+                            | ErrorKind::StorageFull
+                            | ErrorKind::QuotaExceeded
+                    );
+                    assert!(closed_or_full, "{error}");
                     refused.push(format!("{}: {error}", path.display()));
                     None
                 }
             }
         });
-        let Some((child, path)) = started else {
+        let Some((mut child, path)) = started else {
             panic!("Linux does not start the program from any of {refused:#?}");
         };
         who.pid = u64::from(child.id());
-        let ended = child.wait_with_output().expect("the program ends");
+        let mut said = child.stdout.take().expect("its output");
+        let said = thread::spawn(move || {
+            let mut all = Vec::new();
+            said.read_to_end(&mut all).map(|_| all)
+        });
+        let since = Instant::now();
+        let ended = loop {
+            if let Some(ended) = child.try_wait().expect("the program ends") {
+                break Some(ended);
+            }
+            if since.elapsed() > PATIENCE {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
         std::fs::remove_file(&path).expect("remove the program");
-        let output = self.output(&ended.stdout, Some(&mut who));
+        let Some(ended) = ended else {
+            // One that waits for ever would hold the machine that the test runs on.
+            child.kill().expect("stop the program");
+            child.wait().expect("the program ends");
+            panic!("{name}: a call still waits after {PATIENCE:?}, so an earlier one was refused");
+        };
+        let said = said.join().expect("a thread that only reads");
+        let said = said.expect("its output");
+        let output = self.output(&said, Some(&mut who));
         let (answers, data) = output.expect("all of its output");
         let mut wrong = self.wrong(&answers, (DATA_VA, data), who, isa, None);
-        wrong.extend(self.wrong_code(ended.status.code()));
+        wrong.extend(self.wrong_code(ended.code()));
         wrong
+    }
+
+    /// Make a file at `path`, let a page of bytes into it and remove it.
+    #[cfg(target_os = "linux")]
+    fn tries(path: &str) -> Self {
+        const FILE: Arg = Arg::Is(3);
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let path = calls.put(format!("{path}\0").as_bytes());
+        let page = calls.put(&[b'x'; PAGE as usize]);
+        let here = Arg::Is(i64::from(AT_FDCWD) as u64);
+        for fd in 3..=12 {
+            calls.ask_for(Syscall::Close, &[Arg::Is(fd)], Want::Any);
+        }
+        let new = Arg::Is(O_RDWR | O_CREAT | O_EXCL);
+        calls.ask(Syscall::Openat, &[here, path, new, Arg::Is(0o600)], 3);
+        calls.ask(Syscall::Write, &[FILE, page, Arg::Is(PAGE)], PAGE as i64);
+        calls.ask(Syscall::Close, &[FILE], 0);
+        calls.ask(Syscall::Unlinkat, &[here, path, Arg::Is(0)], 0);
+        calls
     }
 
     /// `got` is what the parent was told, if the program ended by itself.
@@ -6296,6 +6397,55 @@ impl Calls {
         (got != Some(i32::from(want)))
             .then(|| format!("{call:?}({argument:#x}) ends with {got:?}, not {want}"))
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+extern crate std;
+
+/// A new directory for the files of a program that [`Calls::wrong_on_this_linux`] starts, in the
+/// first place that `suits` the test and where such a program can keep a file. A machine that
+/// builds for others may have a temporary directory that only root can enter, and one in memory
+/// that has no room left. The path has no links, as `/proc` shows it.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn place_to_work(
+    name: &str,
+    suits: impl Fn(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut refused = Vec::new();
+    let own = format!("fos-{name}-{}", std::process::id());
+    for place in [
+        std::env::temp_dir(),
+        "/var/tmp".into(),
+        "/tmp".into(),
+        "/dev/shm".into(),
+    ] {
+        let dir = fs::canonicalize(&place).map(|place| place.join(&own));
+        let made = dir.and_then(|dir| fs::create_dir(&dir).map(|()| dir));
+        let dir = match made {
+            Ok(dir) => dir,
+            Err(error) => {
+                refused.push(format!("{}: {error}", place.display()));
+                continue;
+            }
+        };
+        // The program may have to run as another user than this test.
+        fs::set_permissions(&dir, PermissionsExt::from_mode(0o777)).expect("open it to all");
+        let file = dir.join("try");
+        let wrong = Calls::tries(file.to_str().expect("a plain path")).wrong_on_this_linux("tries");
+        let why = if !wrong.is_empty() {
+            format!("{wrong:?}")
+        } else if suits(&dir) {
+            return dir;
+        } else {
+            "does not suit this test".into()
+        };
+        fs::remove_dir(&dir).expect("nothing is left there");
+        refused.push(format!("{}: {why}", place.display()));
+    }
+    panic!("the program has no place for its files: {refused:#?}");
 }
 
 /// The architecture that this runs on.

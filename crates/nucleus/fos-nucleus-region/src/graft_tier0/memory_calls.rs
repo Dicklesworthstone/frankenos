@@ -435,15 +435,17 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             extern crate std;
+            use crate::graft_tier0::linux_calls::place_to_work;
 
-            let dir = std::env::temp_dir();
-            let file = dir.join(std::format!("fos-linux-pages-{}", std::process::id()));
-            let (at, dir) = (file.to_str().unwrap(), dir.to_str().unwrap());
+            let place = place_to_work("memory", |_| true);
+            let file = place.join("pages");
+            let (at, dir) = (file.to_str().unwrap(), place.to_str().unwrap());
             for long in [true, false] {
                 let wrong = Calls::memory(at, dir, long).wrong_on_this_linux("memory");
-                std::fs::remove_file(&file).unwrap();
                 assert!(wrong.is_empty(), "{long}: {wrong:#?}");
+                std::fs::remove_file(&file).unwrap();
             }
+            std::fs::remove_dir(&place).unwrap();
             let wrong = Calls::zeros().wrong_on_this_linux("zeros");
             assert!(wrong.is_empty(), "{wrong:#?}");
         }

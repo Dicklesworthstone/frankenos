@@ -604,19 +604,11 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             extern crate std;
-            use crate::graft_tier0::linux_calls::this_isa;
+            use crate::graft_tier0::linux_calls::{place_to_work, this_isa};
             use std::fs;
-            use std::os::unix::fs::{PermissionsExt, symlink};
+            use std::os::unix::fs::symlink;
 
-            // `/proc` shows the path without links.
-            let dir = fs::canonicalize(std::env::temp_dir()).unwrap();
-            let dir = dir.join(std::format!("fos-names-{}", std::process::id()));
-            let mode = |path: &std::path::Path, mode| {
-                fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
-            };
-            fs::create_dir(&dir).unwrap();
-            // The program may have to run as another user than this test.
-            mode(&dir, 0o777);
+            let dir = place_to_work("names", |_| true);
             let at = dir.to_str().unwrap();
             let wrong = Calls::names(this_isa(), at).wrong_on_this_linux("names");
             assert!(wrong.is_empty(), "{wrong:#?}");
