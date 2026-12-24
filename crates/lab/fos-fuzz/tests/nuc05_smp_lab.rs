@@ -1,0 +1,171 @@
+//! `NUC.05` G1 (`fos-i2be`): address spaces that several CPUs change at the same time
+//! (`docs/spec/vm.md`, lab scenario 16).
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fos_fuzz::nuc05::{Campaign, PARTS, Slip, crowded_region, run};
+
+/// Run a campaign without a mistake. The first broken rule stops it and names the seed.
+fn sound(campaign: Campaign, seeds: u64) -> BTreeMap<&'static str, u64> {
+    let mut total = BTreeMap::new();
+    for seed in 0..seeds {
+        let ran = run(campaign, seed, Slip::None).unwrap();
+        assert_eq!(ran.fault, None, "{campaign:?} seed {seed}: {:?}", ran.tally);
+        for (class, count) in ran.tally {
+            *total.entry(class).or_default() += count;
+        }
+    }
+    println!("Simulated {campaign:?}: {seeds} seeds, {total:?}");
+    total
+}
+
+/// Run every case of a small campaign once for each step before which CPU 0 can stop.
+fn every_stop(campaign: Campaign) -> BTreeMap<&'static str, u64> {
+    let cases = campaign.cases().unwrap();
+    let (next, total) = (AtomicU64::new(0), Mutex::new(BTreeMap::new()));
+    let work = || {
+        loop {
+            let case = next.fetch_add(1, Ordering::Relaxed);
+            if case >= cases {
+                break;
+            }
+            for stop in 0.. {
+                let seed = case + stop * cases;
+                let ran = run(campaign, seed, Slip::None).unwrap();
+                assert_eq!(ran.fault, None, "{campaign:?} seed {seed}: {:?}", ran.tally);
+                let stopped = ran.tally.contains_key("stopped");
+                let mut total = total.lock().unwrap();
+                for (class, count) in ran.tally {
+                    *total.entry(class).or_default() += count;
+                }
+                if !stopped {
+                    break;
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(work);
+        }
+    });
+    let total = total.into_inner().unwrap();
+    println!("Simulated {campaign:?}: {cases} cases, {total:?}");
+    total
+}
+
+fn reached(total: &BTreeMap<&'static str, u64>, classes: &[&str]) {
+    for class in classes {
+        let seen = total.get(class).copied().unwrap_or(0);
+        assert_ne!(seen, 0, "no seed reached {class:?}");
+    }
+}
+
+#[test]
+fn fos_i2be_lab_cpus_that_share_address_spaces_agree_with_the_reference() {
+    let total = sound(Campaign::Mixed, 192);
+    reached(
+        &total,
+        &[
+            "access",
+            "map",
+            "unmap",
+            "protect",
+            "region closed",
+            "space destroyed",
+            "object destroyed",
+            "busy",
+            "too many root slots",
+            "fault without a mapping",
+            "fault without the right",
+            "shootdown",
+            "shootdown without a translation of its own",
+            "walk that starts again",
+            "wait for a lock",
+        ],
+    );
+    let [first, again] = [(); 2].map(|()| run(Campaign::Mixed, 5, Slip::None));
+    assert_eq!(first, again, "one seed gave two histories");
+}
+
+#[test]
+fn fos_i2be_lab_refusals_for_lack_of_memory_change_nothing() {
+    let total = sound(Campaign::Short, 192);
+    reached(&total, &["no memory", "access", "map", "unmap", "busy"]);
+}
+
+/// Two CPUs take a page for the same place, and one of them goes back.
+#[test]
+fn fos_i2be_lab_racing_faults_commit_one_page() {
+    let mut both = 0;
+    for seed in 0..96 {
+        let ran = run(Campaign::OnePage, seed, Slip::None).unwrap();
+        assert_eq!(ran.fault, None, "seed {seed}: {:?}", ran.tally);
+        let taken = ran.tally["page taken"];
+        assert_eq!(taken, ran.tally["page given back"]);
+        both += u64::from(taken > 1);
+    }
+    assert_ne!(both, 0, "no seed had two pages for one place");
+}
+
+/// Every pair of operations around one mapping, with one CPU stopped before each of its steps in turn.
+/// Among them: the region that pays for a page ends while another CPU is just getting that page.
+#[test]
+fn fos_i2be_lab_any_two_operations_agree_with_the_reference() {
+    let total = every_stop(Campaign::Pairs);
+    let classes = ["access", "map", "unmap", "protect", "region closed"];
+    reached(&total, &classes);
+    reached(&total, &["space destroyed", "fault without a mapping"]);
+    reached(&total, &["busy with a part"]);
+}
+
+/// Calls in different root slots, with different objects, have no lock in common.
+#[test]
+fn fos_i2be_lab_separate_root_slots_share_no_lock() {
+    let apart = sound(Campaign::Apart, 48);
+    reached(&apart, &["map", "unmap", "protect", "shootdown"]);
+    assert_eq!(apart.get("wait for a lock"), None);
+    reached(&sound(Campaign::Together, 48), &["wait for a lock"]);
+}
+
+/// Each rule of the judge has to find, by its own words, the mistake that was planted for it. In
+/// other seeds another rule can come first.
+#[test]
+fn fos_i2be_lab_judge_catches_each_planted_mistake() {
+    // The parts of the two CPUs that show it, so none depends on a lucky seed.
+    let planted = [
+        (Slip::NoShootdown, [1, 9], "still reaches"),
+        (Slip::IdleShootdown, [1, 1], "one still reaches"),
+        (Slip::Masked, [1, 9], "with interrupts masked"),
+        (Slip::EarlyTable, [1, 10], "through a table of the pool"),
+        (Slip::TwoSteps, [1, 0], "gave Ok"),
+        (Slip::EarlyClose, [1, 6], "gave Ok"),
+        (Slip::TwoPages, [7, 7], "gave Ok(3)"),
+    ];
+    for (slip, [first, second], words) in planted {
+        let (mut stops, mut found) = (0, Vec::new());
+        loop {
+            let seed = first + second * PARTS + stops * PARTS * PARTS;
+            let ran = run(Campaign::Pairs, seed, slip).unwrap();
+            stops += 1;
+            found.extend(ran.fault.filter(|fault| fault.contains(words)));
+            if !ran.tally.contains_key("stopped") {
+                break;
+            }
+        }
+        let shown = found.first();
+        let shown = shown.unwrap_or_else(|| panic!("nobody found {slip:?} in {stops} stops"));
+        let count = found.len();
+        println!("Simulated control {slip:?}: {count} of {stops} stops, {shown:.200}");
+    }
+}
+
+/// Spaces and objects cannot use up the counts of a region. A call needs one while it has a page.
+#[test]
+fn fos_i2be_lab_a_region_full_of_objects_still_pays_for_a_page() {
+    // It is home to the space too.
+    assert_eq!(crowded_region(), Ok((8190, true)));
+}

@@ -9,6 +9,7 @@ pub mod handle_ops;
 pub mod minimize;
 pub mod nuc03;
 pub mod nuc03_smp;
+pub mod nuc05;
 pub mod nuc10;
 pub mod sec03;
 pub mod sha256;

@@ -45,9 +45,10 @@ Use stable object keys for identity, never host pointer order.
   lets every processor pass once at most. The holder can stand still too. Then
   everybody waits, so keep the work under the lock short. The lock records
   acquisition, contention and spin counts so locked cost can be audited
-  directly. No handler takes VM, queue or sleeping locks. NMI takes no locks and never waits. Never nest a second
-  `IrqSpinLock`, never take an `IrqSpinLock` beneath `RunQueue`, and never
-  deliver an unmasked interrupt while an `IrqSpinLock` is held.
+  directly. No handler takes VM, queue or sleeping locks. NMI takes no locks and
+  never waits. Except for the address spaces below, never nest a second
+  `IrqSpinLock`. Never take one beneath `RunQueue`, and never deliver an
+  unmasked interrupt while an `IrqSpinLock` is held.
   The physical frame allocator (`fos-frame-mm::BootFrames`) places its shared
   free-frame bitmap and frame-state tables behind one dedicated leaf
   `IrqSpinLock` (`FRAME_ALLOC_LOCK_ID`) until per-CPU caches pass the census
@@ -76,6 +77,15 @@ Use stable object keys for identity, never host pointer order.
   `fos-lwt2`), one for each thread (`CELL_LOCK_BASE + place`), one for the list
   of threads and one for the balance pass. No CPU ever holds two of them. The
   race campaign of [sched.md](sched.md) checks that on every path that it takes.
+  The address spaces that several CPUs change (`fos-nucleus-vm::shared::VmCore`,
+  `fos-i2be`, [vm.md](vm.md)) are the one place where a CPU holds several of
+  these locks. There is one for each root slot of a space
+  (`ROOT_LOCK_BASE + 256 * place + slot`) and one for each object
+  (`OBJECT_LOCK_BASE + place`). A CPU takes the root slots of one space in
+  ascending order, at most eight, and then at most one object. It gives them
+  back in the opposite order, because each guard restores the mask that it
+  found. They are leaves for everything else: nothing is allocated or freed
+  below them, the frame allocator's lock included, and no other lock is taken.
   To transfer a ready thread, the destination CPU may try the source
   queue, reserve its own next hold and detach the entry. It releases the
   source before taking the local queue. An unavailable source or a failed

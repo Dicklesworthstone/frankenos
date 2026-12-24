@@ -253,6 +253,29 @@ impl Vm {
         }
     }
 
+    /// Give the pages of `[start, end)`, which one mapping has, to `owner`. The
+    /// boundaries must already be materialized. Every table stays, because the
+    /// pages stay mapped.
+    pub(crate) fn rename(&mut self, table: usize, start: u64, end: u64, owner: MappingId) {
+        let Some(t) = self.table(table) else { return };
+        let (base, width) = (t.base, slot_span_for(t.granule, t.level));
+        let limit = base + t.granule.fanout() as u64 * width;
+        if end <= base || limit <= start {
+            return;
+        }
+        let first = (start.max(base) - base) / width;
+        let last = (end.min(limit) - base).div_ceil(width);
+        for i in first as usize..last as usize {
+            let Some(slot) = self.slot_mut(table, i) else {
+                return;
+            };
+            match slot.child {
+                Some(child) => self.rename(child, start, end, owner),
+                None => slot.mapping = Some(owner),
+            }
+        }
+    }
+
     fn empty(&self, table: usize) -> bool {
         self.table(table)
             .is_some_and(|t| t.slots.as_slice().iter().all(|s| *s == Slot::default()))

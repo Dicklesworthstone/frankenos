@@ -15,6 +15,7 @@ fos-lab = { path = "../fos-lab" }
 fos-nucleus-collections = { path = "../../nucleus/fos-nucleus-collections" }
 fos-nucleus-region = { path = "../../nucleus/fos-nucleus-region" }
 fos-nucleus-sched = { path = "../../nucleus/fos-nucleus-sched" }
+fos-nucleus-vm = { path = "../../nucleus/fos-nucleus-vm" }
 fos-reference = { path = "../fos-reference" }
 
 [lints.rust]

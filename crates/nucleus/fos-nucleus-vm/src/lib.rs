@@ -7,6 +7,9 @@
 //! generation-validated reverse walks, separate execute publication, safe
 //! pinned/unpinned cloning, and the `FrameEpoch` COW freeze protocol.
 //!
+//! [`Vm`] is the sequential model. [`shared::VmCore`] is what several CPUs run at
+//! the same time (`fos-i2be`), and [`Vm`] judges it.
+//!
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external
 //! crates, fallible allocation through `AllocBudget`. Every operation checks
 //! everything before it changes anything, so a refusal leaves the model as it
@@ -24,6 +27,7 @@ mod exec_pub;
 mod fault;
 mod locking;
 mod reverse;
+pub mod shared;
 mod table;
 
 pub use cow::{ActiveWritableTlb, FrameEpoch, FrameMeta};
@@ -831,6 +835,25 @@ impl Vm {
         }
     }
 
+    /// Destroy an object that nothing maps, with its pages. `Busy` while a
+    /// mapping needs it or somebody outside holds one of its pages.
+    pub fn vmo_destroy(&mut self, object: ObjectId) -> Result<(), VmError> {
+        self.object(object).ok_or(VmError::Stale)?;
+        let mapped = self.mappings().any(|(_, m)| m.object == object);
+        let pages = self.committed.as_slice().iter();
+        let mut frames = pages.filter(|((o, _), _)| *o == object.0);
+        let pinned = |frame| {
+            self.frames
+                .get(frame)
+                .is_some_and(|meta| meta.pin_count != 0)
+        };
+        if mapped || frames.any(|(_, frame)| pinned(frame)) {
+            return Err(VmError::Busy);
+        }
+        self.destroy_unmapped_object(object);
+        Ok(())
+    }
+
     /// `vmo_create`: a 4 KiB-granule anonymous or physical object. Sealed
     /// objects come only from [`Vm::vmo_seal`].
     pub fn vmo_create(
@@ -1380,7 +1403,7 @@ impl Vm {
                     return Err(err);
                 }
                 self.next_mapping_gen = right_gen;
-                self.assign(sp.table, e, m.end, Some(right));
+                self.rename(sp.table, e, m.end, right);
                 // The split right half carries a new `right_gen`; invalidate any
                 // execute-publication proofs stamped with the pre-split `m.generation`.
                 self.invalidate_exec_range(space, e, m.end);

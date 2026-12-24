@@ -13,7 +13,8 @@ This specification covers the `NUC.05` G1 virtual-memory model (`fos-ovzy`, `fos
   * two-phase generation-revalidated reverse walks outside mapping locks (`reverse.rs`, `fos-5z37`);
   * separate per-CPU execute publication (`exec_pub.rs`, `sync_icache_for_exec`, `fos-bjud`) with parked-CPU exclusion and re-entry barriers;
   * frame pin/external-writer tracking, `FrameEpoch` COW freeze with delayed-writer shootdown and competing-fault parking (`cow.rs`, `fos-molk`), and safe pinned/unpinned cloning (`clone.rs`, `vmo_clone`, `as_clone`, `WIPE_ON_CLONE`, monotone `NO_DUMP`, `fos-urkl`);
-  * interleaved protect, unmap, move, fault, region-close and teardown histories checked against an independent flat reference at both 4 KiB and 16 KiB granules (`fos-71g2`).
+  * interleaved protect, unmap, move, fault, region-close and teardown histories checked against an independent flat reference at both 4 KiB and 16 KiB granules (`fos-71g2`);
+  * address spaces that several CPUs change at the same time (`shared.rs`, `VmCore`, `fos-i2be`): map, unmap, protect, fault, region close and teardown behind one lock per root slot, with the TLB shootdown outside the locks.
 * **Exclusions:** These remain outside this model or deferred to their own work items:
   * hardware `CR3`/`TTBR0` programming, real SMP IPI delivery, and the QEMU G1 boot fault/clone stress suite (`FRM.05`, `fos-pcex`, `fos-rsvl8` native verification);
   * pager-backed objects (`NUC.09`);
@@ -22,7 +23,9 @@ This specification covers the `NUC.05` G1 virtual-memory model (`fos-ovzy`, `fos
   * second-stage guest mappings (`VMM.01`);
   * the loaded program of `fos-jotdz` ([trap and user](trap-and-user.md)). Frame maps its segments `R`, `RX` or `RW`, user, non-global and never writable and executable, in one fixed 2 MiB range of its own over frames it holds for that purpose, not through an area or mapping of this model.
 
-  This crate models deterministic single-threaded and interleaved multi-CPU protocol histories in `Simulated` evidence. It makes no claim about live hardware TLBs, SMP cache-coherence timing, or the `PL-vm` hypothesis.
+  `Vm` is a sequential model: every operation has the whole model to itself, and `LockOracle` records which locks it would take. `VmCore` is the code that several CPUs run at once. It follows the rules of `Vm`, and `Vm` is the reference that judges it. These parts of `Vm` have no counterpart in `VmCore` yet, so a kernel that uses `VmCore` must refuse them: areas below the root area (`fos-ovzy`), `vm_move` (`fos-r0w8`), sealing, pins, cloning and copy-on-write (`fos-urkl`, `fos-molk`), reverse walks (`fos-5z37`) and the publication of instructions (`fos-bjud`).
+
+  All evidence is `Simulated`. It makes no claim about live hardware TLBs, SMP cache-coherence timing, or the `PL-vm` hypothesis.
 
 ## Objects and transitions
 
@@ -103,6 +106,21 @@ This specification covers the `NUC.05` G1 virtual-memory model (`fos-ovzy`, `fos
     * *Pinned private frames:* cloning while `pin_count > 0 && external_writers > 0` refuses with `Busy` before any state mutation. Once drained/stabilized, `vmo_clone` eagerly copies the pinned frame into a new private frame charged to `child_home`, leaving the parent's pinned frame untouched so later device writes stay directed to the parent.
     * *Unpinned private, shared, and `WIPE_ON_CLONE`:* unpinned private frames enter `begin_cow_freeze` and share COW; `Sharing::Shared` mappings stay shared against the same object; `wipe_on_clone` mappings receive a fresh zeroed anonymous object in the child; `no_dump` propagates monotonically to cloned objects and copied frames. Any allocation or budget failure rolls back all newly created spaces, objects, frames, and charges cleanly.
 
+12. **Address spaces that several CPUs change (`shared.rs`, `VmCore`, §9.5 & §9.6, `fos-i2be`).**
+    * *Places:* a `VmCore` is made with a fixed number of places for address spaces, objects and regions, and no lock covers more than one root slot or one object. An id names a place and its generation, so an old id is `Stale` for ever. Each place has one atomic word with its state, its generation and its counts: the mappings that need it, and what else holds it. Whoever has something charged to a region is counted in it, from before the charge until after the refund: a mapping, a space, an object, and also a call that has a page at hand and has not used it yet. So a region ends when nobody is counted in it any more, and then it has no charge. A region is home to at most 8,191 spaces and objects, which leaves room for the calls. A map raises the counts of mappings, which fails once the place is closing. A fault raises none in its space or its object. It reads the word of its space under the lock of its root slot. A teardown changes the word first and takes every lock after that, so one of the two sees the other.
+    * *What a lock covers:* each root slot of a space has its own lock. Behind it are the slot's page tables with their companions, its mapping records and its fences. A mapping that reaches over several root slots has a record in each of them, and each record names the whole range of the mapping. A fault takes the lock of one root slot, and beneath it the lock of one object.
+    * *Order:* root slots of one space in ascending order, then one object. Locks are given back in the opposite order, because each one restores the interrupt mask that it found. One operation reaches over at most eight root slots, 4 TiB with 4 KiB pages (`Limit`). An unmap that finds a mapping reaching further gives all locks back and starts again with the larger set, so it can be refused with `Limit` for the mapping's sake.
+    * *Nothing is allocated or freed under these locks.* An operation first looks at what it lacks: page tables, a frame, room for a record. It gives the locks back, gets that, takes the locks and checks everything again. What it does not need in the end goes back to the pool.
+    * *Linearization point:* the moment in which an operation holds all its locks and has everything it needs. A map, an unmap or a protect takes effect in all its root slots there, so no fault sees a part of it. Region close and the teardown of a space are no single step. Nothing new gets in from the moment in which the word says `Closing`. Then the mappings go one after the other, each in one step.
+    * *Fence:* an unmap does not empty the tables in that step. It puts a fence over its range in each root slot. From then on a fault there is a `NoMapping` event, and a new mapping there is refused with `Busy` until the fence is gone. The record of a mapping that goes as a whole becomes its own fence, so that needs no memory. This fence holds the object and the region until the end. If a mapping only loses a part, the unmap itself holds the object once more.
+    * *End of an unmap:* it empties the range in steps of at most one page table for each time that it takes the lock, and unlinks each table that has nothing left. If two operations empty one table together, the one that takes its last entry unlinks it. Then it holds no lock and has every CPU drop its translations. Only after that do the unlinked tables go back to the pool, the fences disappear, and the object and the region lose the references.
+    * *Protect* changes the records in its step, then clears the translations in the same small steps and has every CPU drop its own. It returns after that. It needs no fence, because the pages behind the range stay the same. A protect that finds no mapping does nothing. It does not wait for an unmap that is still running there.
+    * *The hardware tables are a cache of the companions.* An operation may drop an entry at any time under the slot's lock. So two operations over the same range may both clear it. An entry that is present is only ever replaced by one for the same frame, so Arm needs no break-before-make here.
+    * *Shootdown:* `Hardware::flush` returns when no CPU uses a translation or walks a table that was taken out before the call. It waits for other CPUs, so it is called with no lock held and interrupts open. An operation always calls it, also when it found nothing to clear: another one may have cleared the entry and not flushed yet.
+    * *Fault:* the page is committed under the object's lock. Two CPUs that fault on one page both bring a frame if there is none yet. The second one finds the page committed, uses it and gives its own frame back, so one page is charged in the end. If the region that has to pay is gone when the fault asks for a frame, then so is the mapping. The fault looks again and is a `NoMapping` event. The nodes of the object's index are not charged. There are at most a few for each page.
+    * *Region close and teardown of a space:* the word says `Closing` first, and no new mapping gets in. Then every mapping goes as with an unmap of its whole range, which allocates nothing. If an operation of another CPU still holds something at the end, the answer is `Busy` and the place stays closed. The caller lets others run and calls again. Whoever finds no record left ends it, exactly once.
+    * *Time under a lock:* a split gives one half of the mapping a new record and renames its entries in the companions, on the side with fewer pages. That time grows with the number of page tables there. `NUC.06` replaces the one lock per root slot, and this with it.
+
 **Mapping rules (`FOS-INV-11`, `DEC-25`).** These hold per memory object page, across every address space:
 
 1. `RX` requires a sealed object and `EXECUTE` on the handle.
@@ -135,6 +153,10 @@ These are G1 values for the bootstrap image and the lab, chosen so the limit ref
 | Execute publication (`FOS-INV-11`, `fos-bjud`) | `fault_on_cpu` gates `Access::Execute` on matching per-CPU `exec_gen`; `sync_icache_for_exec` verifies no writable alias, no pending freeze writers, and non-parked CPU | `census_exec_publication`: no CPU retains a sync proof for a parked CPU, missing/non-executable mapping, mismatched `exec_gen`/`mapping_gen`, or writable alias |
 | COW freeze & frame lifecycle (`FOS-INV-27`, `fos-molk`, `fos-urkl`) | `begin_cow_freeze` publishes `Freezing` before downgrading translations and seals `Frozen` only after all matching-generation shootdown ACKs and `external_writers == 0`; last-ref COW break reclaims old frozen frames | `census_frames`: every `Frozen` frame has zero active writable TLBs, zero external writers, and `frozen_content == content`; no external writer exists without a pin; no orphaned `Model` frame remains unreferenced |
 
+| Shared index (`fos-i2be`) | Every change of a root slot happens under its lock; a multi-root step holds all of them | `VmCore::census`, with every CPU at rest: each companion slot names a live record that covers it, each record's slots cover exactly its pages, no empty table and no fence is left, each present hardware entry agrees with its record and object, and every count and charge follows from the records |
+| One step for all (`fos-i2be`) | One linearization point under the whole lock set | The history in the order of those points, run through `Vm`, gives every answer again, and the same mappings, charges and page tables at the end |
+| No use after return (`FOS-INV-27`, `fos-i2be`) | Shootdown before `vm_unmap`, `vm_protect`, a close or a teardown returns, and before a table or a frame goes back to the pool | The reference, changed at each linearization point. It marks each translation in a TLB or a table that it no longer has. A CPU uses a marked one only while the operation that revoked it still runs. When an operation returns, no translation in its range is left that was marked up to its own point. No CPU reads a table or a frame that is in the pool |
+
 ## Failures
 
 * **Refusal:** each operation returns one typed error and changes nothing:
@@ -145,9 +167,10 @@ These are G1 values for the bootstrap image and the lab, chosen so the limit ref
   * `Limit`;
   * `NoMemory`: budget or allocation failure;
   * `Stale`: an unknown or destroyed area, object or region;
-  * `Busy`: region close while the region still homes an address space or a memory object, which need their own teardown first.
+  * `Busy`: region close while the region still homes an address space or a memory object, which need their own teardown first. In `VmCore` also: a map into a range that another CPU is still emptying, the end of an object that a mapping or an unfinished unmap needs, and a close or a teardown while another CPU still holds something of it. The caller lets others run and calls again. The other CPU holds nothing that this one has to give.
+* **Refusals under contention:** `VmCore` may refuse with `Limit` or `NoMemory` because of room that another operation has reserved and then does not use. Without a limit in reach, it gives the same answers as `Vm`. If several rules refuse one operation, either may name another of them.
 * **Cancellation:** operations are short and synchronous (kind S) in this increment and have no wait. Cancellation is observed before the operation starts.
-* **Interruption:** none. A future preemptible bulk unmap must keep the commit-or-abort rule of §9.5.
+* **Interruption:** `Vm` has none. In `VmCore` an unmap, a protect, a close and a teardown can be interrupted between their steps, but only after their linearization point. They have to be carried to the end by the same thread. Until then the fence keeps the range closed.
 * **Ambiguity:** none. The caller observes either the full effect or none.
 * **Retry:** a refused operation may be retried unchanged after its cause is removed. A retry of a successful `vm_map` creates a second mapping only if its range is free, so a duplicate retry at a fixed address is refused with `Overlap`.
 
@@ -196,6 +219,7 @@ The model test `nuc05` fixes these cases before execution. Each has an expected 
 7. **Page-table companions:**
    * A 4 MiB reservation at a 2 MiB-aligned address allocates one level-3 and one level-2 table and no leaf table. The first fault adds exactly one leaf table; a second fault in the same 2 MiB adds none.
    * An unaligned one-page mapping needs a leaf table at once; unmapping it releases that table. Removing every mapping releases every table below the root.
+   * An unmap in the middle of a mapping keeps the tables of the pages that stay mapped. A space pays the same whether a fault beside the hole came before the unmap or after it.
    * An allocation failure while creating tables leaves no table, mapping or charge behind.
    * A fault that installs nothing leaves no table and no charge behind. This covers a write to a 2 MiB `R` reservation, a commit the home region cannot pay once the leaf table is charged, and an allocation failure at each growth site. It also covers a fault under a 1 GiB owner, refused either part way through the split or at commit after both new tables.
    * *Seeded fault:* an area destroy that leaves its slots behind fails the table census.
@@ -239,10 +263,22 @@ The model test `nuc05` fixes these cases before execution. Each has an expected 
     * A processor that parks or comes back has no instruction-sync proof. A reverse walk removes the translations of what it protects.
     * *Seeded faults:* `ForgetMappingCount` fails only the count census and `ForgetReverseUnlink` only the reverse-index census.
 
-*Stopping rule:* every case runs once, deterministically. *Evidence boundary:* this is Simulated evidence about the model only. It makes no claim about hardware translations, live SMP concurrency, or the `PL-vm` hypothesis.
+16. **Several CPUs in one address space (`fos-i2be`):**
+    * `crates/lab/fos-fuzz/tests/nuc05_smp_lab.rs` drives `VmCore` on two to four `fos-lab` CPUs. Each has a TLB. A page walk reads one table at a time, and other CPUs run between two reads. A shootdown is a request that each CPU answers with interrupts open.
+    * *Race of two faults:* a sparse range of two root slots is reserved, and no leaf table exists. Two CPUs fault on the same page. Both get the same frame, one page is charged, and a frame that was too many is back in the pool.
+    * *Pairs:* two CPUs, one mapping over the border of two root slots, and on each CPU one of twelve operations. Both have used two of its pages before, so each has their translations and remembers their leaf tables. The operations: read these two pages with their translations, with the tables alone or with neither, touch a new page, unmap all or the middle, protect, put a mapping of another region in the place of this one, close the region of the mapping, destroy the space, resolve a fault while no thread is there, or take away the object with the region that pays for its pages and make a new region in that place. All 144 pairs run, once for each step before which the first CPU can stop: before each lock, under it, before each supply, each release of a count and each shootdown. Then the second CPU runs to its end or until it has to wait, and from there on the two change at every step. A region with a page at hand waits until the page is back, the next region there starts with nothing charged, and the fault finds no mapping.
+    * *Mixed campaign:* seeded maps, unmaps, protects, faults, reads, writes, region closes and teardowns in two spaces that share objects. Ranges lie across the border of two root slots, share leaf tables or cover whole tables. The checks are the three rows above. After each run nothing is left in any pool, count or budget.
+    * *Lock sets:* two CPUs in different root slots, with different objects, have no lock in common, and no operation holds a lock while it waits for a shootdown.
+    * *Short supply:* the same campaign with few frames and small budgets. Refusals change nothing.
+    * *Full region:* a region that is home to a space and 8,190 objects refuses one more with `Limit`, and still pays for the page of a fault.
+    * *Seeded faults:* the machine or a caller makes a mistake that the judge has to find by the rule meant for it: no shootdown; none when nothing was cleared; a call with interrupts masked, as under another lock; a table back in the pool before the shootdown; a step for each root slot instead of one for all; `Busy` taken for the end of a close; a second page counted for one place.
+
+*Stopping rule:* cases 1 to 15 run once, deterministically. Case 16 runs a fixed set of seeds, and each seed gives the same history again. *Evidence boundary:* this is Simulated evidence about the model only. It makes no claim about hardware translations, live SMP concurrency, or the `PL-vm` hypothesis.
 
 ## Open questions
 
+* **Eight root slots for one operation:** programs that reserve more than 4 TiB in one piece are refused by `VmCore`, among them those built with AddressSanitizer on x86_64. *Owner:* `NUC.06`. *Safe default:* the refusal with `Limit`.
+* **Memory for an object's index:** nobody is charged for the nodes that find the pages of an object, or for the records of a root slot beyond `MAPPING_BYTES`. *Owner:* `NUC.06`. *Safe default:* uncharged, because there are at most a few nodes for each committed page.
 * **Limit values:** the G1 values above are placeholders sized for tests. *Owner:* `NUC.05`. *Safe default:* the values above, refused with `Limit`.
 * **Payer for area records:** the address space's home region versus the creating caller. *Owner:* `NUC.05` with `NUC.02`. *Safe default:* the home region, as §9.10 charges page tables there.
 * **Root area rights after bootstrap:** whether the kernel-placed gateway and control pages (§10.1) sit in a separate area without `UNMAP` or `PROTECT`. *Owner:* `NUC.17`. *Safe default:* yes, a child area with `MAP` only, created at spawn.

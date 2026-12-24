@@ -4183,3 +4183,36 @@ fn nuc05_a_reverse_walk_takes_translations_away() {
     };
     assert_eq!(w.vm.census(), Err(fault));
 }
+
+/// What a space pays for its tables does not depend on whether a fault or a split came first.
+#[test]
+fn fos_i2be_a_split_keeps_the_tables_of_the_pages_that_stay() {
+    const TWO_MIB: u64 = 512 * PAGE;
+    let paid = [false, true].map(|split_first| {
+        let mut w = world();
+        let object =
+            w.vm.vmo_create(w.home, 1536, ObjectKind::Anonymous, false, &mut alloc())
+                .unwrap();
+        let request = req(BASE, 1536, Perm::RW, w.owner);
+        w.vm.vm_map(w.root, object, request, &mut alloc()).unwrap();
+        let touch = |vm: &mut Vm, part: u64| {
+            let page = BASE + part * TWO_MIB;
+            vm.fault(w.space, page, Access::Write, &mut alloc())
+                .unwrap();
+        };
+        touch(&mut w.vm, 0);
+        touch(&mut w.vm, 1);
+        if !split_first {
+            touch(&mut w.vm, 2);
+        }
+        w.vm.vm_unmap(w.root, BASE + TWO_MIB, TWO_MIB, &mut alloc())
+            .unwrap();
+        if split_first {
+            touch(&mut w.vm, 2);
+        }
+        assert_eq!(w.vm.tables_at(w.space, 1), 2, "split first: {split_first}");
+        assert_eq!(w.vm.census(), Ok(()));
+        w.vm.region_charged(w.home)
+    });
+    assert_eq!(paid[0], paid[1]);
+}
