@@ -201,9 +201,17 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
             &[
                 "wake before the block",
                 "slot left in two steps",
+                "slot left after the next dispatch",
                 "refused by a full inbox",
                 "budget spent",
                 "no memory",
+                "region refused",
+                "region without a place",
+                "region that takes its place along",
+                "region cleaned by its own CPU",
+                "region cleaned by another CPU",
+                "region left half clean",
+                "region left half clean while its CPU sleeps",
             ]
         };
         for class in ["switch", "thread that changes its CPU"]
@@ -229,6 +237,8 @@ fn fos_8jmrg_lab_race_catches_each_planted_mistake() {
         (false, Slip::Slot, "run, cap"),
         (false, Slip::Grant, ""),
         (false, Slip::Mask, "locks at once"),
+        (false, Slip::Rest, "is not clean"),
+        (false, Slip::Help, "is not clean"),
         (true, Slip::Clock, "waited"),
     ];
     for (crowd, slip, words) in planted {

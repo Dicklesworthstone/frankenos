@@ -7,10 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use fos_frame_sync::{AllocBudget, AtomicIrqMask, LockClass, NoopYield, SyncError, YieldHook};
 use fos_nucleus_region::{Budget, CancelKind, RegionError, RegionOp, RegionReply, RegionRuntime};
+use fos_nucleus_sched::finalizers::{
+    FINALIZER_SLICE_NS, FinalizerRun, FinalizerTicket, FinalizerWork,
+};
 use fos_nucleus_sched::shared::{At, CpuPort, CpuSet, SchedCore};
 use fos_nucleus_sched::{
     BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CpuTopology, DEFAULT_TIMESLICE_NS,
-    DispatchAction, ExhaustionPolicy, FinalizerWork, LaneKind, OracleFault, SchedError, Scheduler,
+    DispatchAction, ExhaustionPolicy, LaneKind, OracleFault, SchedError, Scheduler,
     SchedulerOracle, ThreadSpec, ThreadState, TickOutcome,
 };
 
@@ -50,7 +53,7 @@ fn spec(
 #[test]
 fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
     check_capacity_clock();
-    check_yield_commit(false);
+    check_yield_commit();
     check_timer_retries();
     check_reclaimed_timer_destinations();
     check_timer_ports();
@@ -245,8 +248,8 @@ fn check_capacity_clock() {
 }
 
 // Start each cut with the same capacity. A refusal must be retryable
-// by the original caller, even when a finalizer would have won.
-fn check_yield_commit(finalizer: bool) {
+// by the original caller.
+fn check_yield_commit() {
     for nth in 1..=5 {
         let mut budget = AllocBudget::unlimited();
         let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut budget).unwrap();
@@ -261,23 +264,6 @@ fn check_yield_commit(finalizer: bool) {
         }
         s.dispatch_cpu(0, &mut budget, &NoopYield).unwrap();
         s.on_timer_tick(0, 17, &mut budget, &NoopYield).unwrap();
-        if finalizer {
-            s.admit_finalizer(
-                0,
-                FinalizerWork {
-                    region: 1,
-                    group: 1,
-                    inherited_priority: 7,
-                    protected_ticket_id: 42,
-                    work_ns: 5,
-                    deadline_ns: 100,
-                    debited: false,
-                },
-                &mut budget,
-                &NoopYield,
-            )
-            .unwrap();
-        }
         let caller = s.thread(1).unwrap().clone();
         let slot = s.group(1).unwrap().slots.slots.as_slice()[0];
         let deadline = s.cpu(0).unwrap().slice_deadline_ns;
@@ -289,8 +275,6 @@ fn check_yield_commit(finalizer: bool) {
             assert_eq!(rq.slice_deadline_ns, deadline);
             assert_eq!(rq.now_ns, 17);
             assert_eq!(rq.local_threads.as_slice(), &[2]);
-            assert_eq!(rq.finalizers.len(), usize::from(finalizer));
-            assert!(s.debited_tickets().is_empty());
             assert_eq!(s.thread(1).unwrap(), &caller);
             assert_eq!(s.group(1).unwrap().slots.slots.as_slice()[0], slot);
             SchedulerOracle::verify(&s).unwrap();
@@ -298,38 +282,15 @@ fn check_yield_commit(finalizer: bool) {
         } else {
             attempt.unwrap()
         };
-        if finalizer {
-            assert!(
-                matches!(
-                    action,
-                    DispatchAction::RunFinalizer {
-                        from: Some(1),
-                        ticket_id: 42,
-                        next_deadline_ns: Some(22),
-                        ..
-                    }
-                ),
-                "{action:?}"
-            );
-            assert_eq!(s.cpu(0).unwrap().now_ns, 22);
-            assert_eq!(s.debited_tickets(), &[42]);
-            assert!(s.cpu(0).unwrap().finalizers.is_empty());
-            assert!(s.group(1).unwrap().slots.has_free_slot());
-            assert!(matches!(
-                s.dispatch_cpu(0, &mut budget, &NoopYield),
-                Ok(DispatchAction::Switch { to: 2, .. })
-            ));
-        } else {
-            assert!(matches!(
-                action,
-                DispatchAction::Switch {
-                    from: Some(1),
-                    to: 2,
-                    ..
-                }
-            ));
-            assert_eq!(s.cpu(0).unwrap().now_ns, 17);
-        }
+        assert!(matches!(
+            action,
+            DispatchAction::Switch {
+                from: Some(1),
+                to: 2,
+                ..
+            }
+        ));
+        assert_eq!(s.cpu(0).unwrap().now_ns, 17);
         assert_eq!(s.cpu(0).unwrap().local_threads.as_slice(), &[1]);
         assert_eq!(s.thread(1).unwrap().total_runtime_ns, 17);
         SchedulerOracle::verify(&s).unwrap();
@@ -1095,20 +1056,34 @@ fn loads_with(cpus: usize, weights: &[u64], slots: Option<usize>) -> [Box<dyn Lo
         .collect();
     let mut b = AllocBudget::unlimited();
     let mut whole = Scheduler::try_new(&cpus, 64, &mut b).unwrap();
-    let mut core = SchedCore::try_new(&cpus, 128, 128, &mut b).unwrap();
     for (group, &weight) in (1..).zip(weights) {
         whole.add_group(group, weight, slots, &mut b).unwrap();
+    }
+    [
+        Box::new(whole),
+        Box::new(shared_turns(cpus.len(), weights, slots)),
+    ]
+}
+
+fn shared_turns(cpus: usize, weights: &[u64], slots: Option<usize>) -> SharedTurns {
+    let mut b = AllocBudget::unlimited();
+    let cpus: Vec<_> = (0..cpus)
+        .map(|cpu| CpuTopology::uniform(cpu, 0, 0))
+        .collect();
+    let mut core = SchedCore::try_new(&cpus, 128, 128, &mut b).unwrap();
+    for (group, &weight) in (1..).zip(weights) {
         core.add_group(group, weight, slots, &mut b).unwrap();
     }
+    core.add_finalizer_places(16, &mut b).unwrap();
     let ports = (0..cpus.len()).map(|cpu| core.open_port(cpu, 0, &mut b).unwrap());
-    let shared = SharedTurns {
+    SharedTurns {
         ports: ports.collect(),
         core,
         filler: 0,
         now: 0,
+        due: None,
         mask: AtomicIrqMask::new(false),
-    };
-    [Box::new(whole), Box::new(shared)]
+    }
 }
 
 /// The clocks divide the machine, and not each CPU. No group may wait for ever for that.
@@ -1245,120 +1220,346 @@ fn check_far_weights() {
     }
 }
 
-/// `fos-lwt2`: Saturate a CPU during simultaneous closes alongside critical service threads;
-/// verify finalizer floor (>= 10%), contention ceiling (<= 60%), overcommit refusal, and
-/// single debit per protected ticket.
+/// One scheduler with one CPU, as a finalizer sees it.
+trait Cleans {
+    fn reserve(&mut self, work: FinalizerWork) -> Result<FinalizerTicket, SchedError>;
+    fn close(&mut self, ticket: FinalizerTicket, priority: u8) -> Result<(), SchedError>;
+    fn next(&mut self) -> Option<FinalizerRun>;
+    fn ran(&mut self, run: FinalizerRun, ran_ns: u64, done: bool) -> Result<(), SchedError>;
+    /// A dispatch at this time, and when the next one is due.
+    fn at(&mut self, now_ns: u64) -> Option<u64>;
+    /// What the running thread has had.
+    fn served_ns(&mut self) -> u64;
+}
+
+fn deadline_of(action: DispatchAction) -> Option<u64> {
+    match action {
+        DispatchAction::Continue {
+            next_deadline_ns, ..
+        }
+        | DispatchAction::Switch {
+            next_deadline_ns, ..
+        }
+        | DispatchAction::Idle {
+            next_deadline_ns, ..
+        } => next_deadline_ns,
+    }
+}
+
+impl Cleans for Scheduler<'_> {
+    fn reserve(&mut self, work: FinalizerWork) -> Result<FinalizerTicket, SchedError> {
+        self.reserve_finalizer(0, work, &mut AllocBudget::unlimited())
+    }
+
+    fn close(&mut self, ticket: FinalizerTicket, priority: u8) -> Result<(), SchedError> {
+        self.close_finalizer(ticket, priority)
+    }
+
+    fn next(&mut self) -> Option<FinalizerRun> {
+        self.next_finalizer(0).unwrap()
+    }
+
+    fn ran(&mut self, run: FinalizerRun, ran_ns: u64, done: bool) -> Result<(), SchedError> {
+        self.finalizer_ran(0, run, ran_ns, done, &mut AllocBudget::unlimited())
+    }
+
+    fn at(&mut self, now_ns: u64) -> Option<u64> {
+        let mut budget = AllocBudget::unlimited();
+        let tick = self.on_timer_tick(0, now_ns, &mut budget, &NoopYield);
+        SchedulerOracle::verify(self).unwrap();
+        deadline_of(tick.unwrap().action)
+    }
+
+    fn served_ns(&mut self) -> u64 {
+        let id = self.cpu(0).unwrap().current.unwrap();
+        self.thread(id).unwrap().total_runtime_ns
+    }
+}
+
+impl Cleans for SharedTurns {
+    fn reserve(&mut self, work: FinalizerWork) -> Result<FinalizerTicket, SchedError> {
+        self.core
+            .reserve_finalizer(work, 0, self.now, quiet(0, &self.mask))
+    }
+
+    fn close(&mut self, ticket: FinalizerTicket, priority: u8) -> Result<(), SchedError> {
+        let at = quiet(0, &self.mask);
+        let kicks = self.core.close_finalizer(ticket, priority, self.now, at)?;
+        assert_eq!(kicks, 1);
+        Ok(())
+    }
+
+    fn next(&mut self) -> Option<FinalizerRun> {
+        let at = quiet(0, &self.mask);
+        self.core.next_finalizer(&mut self.ports[0], at).unwrap()
+    }
+
+    fn ran(&mut self, run: FinalizerRun, ran_ns: u64, done: bool) -> Result<(), SchedError> {
+        let at = quiet(0, &self.mask);
+        let port = &mut self.ports[0];
+        let kicks = self.core.finalizer_ran(port, run, ran_ns, done, at)?;
+        assert_eq!(kicks, 0);
+        Ok(())
+    }
+
+    fn at(&mut self, now_ns: u64) -> Option<u64> {
+        self.look(0, now_ns);
+        self.due
+    }
+
+    fn served_ns(&mut self) -> u64 {
+        self.ports[0].current().unwrap().total_runtime_ns
+    }
+}
+
+/// `fos-lwt2`: ten regions close at once beside a critical service (e.g. `witnessd`) that never
+/// stops. `tests/finalizers.rs` has the rules of the lane. This is about both schedulers.
 #[test]
 fn fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit() {
     check_funded_stop();
-    check_finalizer_windows();
-    check_yield_commit(true);
     check_finalizer_timer();
+    check_finalizer_help();
+    for priority in [7, 6, 2] {
+        let mut budget = AllocBudget::unlimited();
+        let cpus = [CpuTopology::uniform(0, 0, 0)];
+        let mut whole = Scheduler::try_new(&cpus, 16, &mut budget).unwrap();
+        whole.add_group(1, 100, None, &mut budget).unwrap();
+        whole.arrives(spec(1, 1, 6, LaneKind::Ready, 0, None));
+        let mut shared = shared_turns(1, &[100], None);
+        shared.arrives(spec(1, 1, 6, LaneKind::Ready, 0, None));
+        check_closes(whole, priority);
+        check_closes(shared, priority);
+    }
+    check_lent_cpu();
+}
+
+/// CPU 1 is lent to another group. It cleans nothing for CPU 0, which calls CPU 2 instead.
+fn check_lent_cpu() {
     let mut budget = AllocBudget::unlimited();
-    let hook = NoopYield;
-    let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
-    sched.add_group(1, 100, None, &mut budget).unwrap();
-    // Critical service thread (e.g., witnessd) at priority 6.
-    sched
-        .spawn_thread(spec(1, 1, 6, LaneKind::Ready, 0, None), &mut budget, &hook)
-        .unwrap();
-
-    // Admit 10 bounded finalizers (1 ms each, deadline 200 ms -> floor budget = 20 ms >= 10 ms).
-    for ticket in 1..=10u64 {
-        sched
-            .admit_finalizer(
-                0,
-                FinalizerWork {
-                    region: ticket as usize,
-                    group: 1,
-                    inherited_priority: 7,
-                    protected_ticket_id: ticket,
-                    work_ns: 1_000_000,
-                    deadline_ns: 200_000_000,
-                    debited: false,
-                },
-                &mut budget,
-                &hook,
-            )
-            .unwrap();
-    }
-
-    // Duplicate admission of an already-queued ticket is rejected fail-closed immediately.
-    assert_eq!(
-        sched.admit_finalizer(
-            0,
-            FinalizerWork {
-                region: 1,
-                group: 1,
-                inherited_priority: 7,
-                protected_ticket_id: 1,
-                work_ns: 1_000_000,
-                deadline_ns: 200_000_000,
-                debited: false,
-            },
-            &mut budget,
-            &hook,
-        ),
-        Err(SchedError::DuplicateTicketDebit)
-    );
-
-    // Overcommitting finalizer whose deadline window cannot fit inside 10% floor is refused!
-    let over = sched.admit_finalizer(
-        0,
-        FinalizerWork {
-            region: 99,
-            group: 1,
-            inherited_priority: 7,
-            protected_ticket_id: 99,
-            work_ns: 5_000_000,
-            deadline_ns: 20_000_000, // floor = 2 ms < 15 ms pending
-            debited: false,
-        },
-        &mut budget,
-        &hook,
-    );
-    assert_eq!(over, Err(SchedError::FinalizerOvercommitted));
-
-    // Run interleaved dispatches under saturation: finalizers run but NEVER starve critical service!
-    let mut fin_runs = 0u64;
-    let mut crit_runs = 0u64;
-    for _ in 0..20 {
-        match sched.dispatch_cpu(0, &mut budget, &hook).unwrap() {
-            DispatchAction::RunFinalizer { .. } => fin_runs += 1,
-            DispatchAction::Switch { to: 1, .. } | DispatchAction::Continue { thread: 1, .. } => {
-                crit_runs += 1;
-                let now = sched.cpu(0).unwrap().now_ns + 1_000_000;
-                sched.cpu_mut(0).unwrap().now_ns = now;
-                let _ = sched.charge_running(0, 1_000_000).unwrap();
-            }
-            other => panic!("unexpected action under close storm: {other:?}"),
+    let mut cpus = [0, 1, 2].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+    cpus[1].leased_to = Some(2);
+    let mut core = SchedCore::try_new(&cpus, 8, 8, &mut budget).unwrap();
+    core.add_group(1, 100, None, &mut budget).unwrap();
+    core.add_group(2, 100, None, &mut budget).unwrap();
+    core.add_finalizer_places(4, &mut budget).unwrap();
+    let mut ports = [0, 1, 2].map(|cpu| core.open_port(cpu, 0, &mut budget).unwrap());
+    let mask = AtomicIrqMask::new(false);
+    let mut busy = spec(1, 1, 6, LaneKind::Ready, 0, None);
+    busy.pinned = true;
+    core.spawn(&busy, quiet(0, &mask)).unwrap();
+    for (cpu, port) in ports.iter_mut().enumerate() {
+        core.tick(port, 1, &mut budget, quiet(cpu, &mask)).unwrap();
+        if cpu == 0 {
+            core.switched(port, quiet(cpu, &mask)).unwrap();
         }
-        SchedulerOracle::verify(&sched).unwrap();
     }
-    assert!(fin_runs >= 2, "finalizer floor not met: fin={fin_runs}");
-    assert!(
-        crit_runs >= 8,
-        "critical service starved past C_max=60%: crit={crit_runs}, fin={fin_runs}"
-    );
-    // Re-admitting an already-debited ticket is rejected fail-closed.
-    let debited_ticket = sched.debited_tickets()[0];
+    let tickets = [1, 2].map(|region| {
+        let work = FinalizerWork {
+            region,
+            group: Some(1),
+            work_ns: 10_000,
+            window: 0,
+            pinned: false,
+        };
+        let at = quiet(0, &mask);
+        let ticket = core.reserve_finalizer(work, 0, 1, at).unwrap();
+        assert_eq!(core.close_finalizer(ticket, 1, 1, at), Ok(1 << 0));
+        ticket
+    });
+    let mut next = |cpu: usize| {
+        let port = &mut ports[cpu];
+        let _ = port.take_kicks();
+        let run = core.next_finalizer(port, quiet(cpu, &mask)).unwrap();
+        (run.map(|run| run.ticket), port.take_kicks())
+    };
+    assert_eq!(next(0), (Some(tickets[0]), 1 << 2));
+    assert_eq!(next(1), (None, 0));
+    assert_eq!(next(2), (Some(tickets[1]), 0));
+}
+
+fn check_closes(mut s: impl Cleans, priority: u8) {
+    const WORK_NS: u64 = 500_000;
+    let region = |region, work_ns| FinalizerWork {
+        region,
+        group: Some(1),
+        work_ns,
+        window: 3,
+        pinned: false,
+    };
+    // Three quarters of a tenth of 80 ms, without 5.05 ms for the start, are 5.62 ms.
+    let tickets: Vec<_> = (1..=10)
+        .map(|id| s.reserve(region(id, WORK_NS)).unwrap())
+        .collect();
     assert_eq!(
-        sched.admit_finalizer(
-            0,
-            FinalizerWork {
-                region: 1,
-                group: 1,
-                inherited_priority: 7,
-                protected_ticket_id: debited_ticket,
-                work_ns: 1_000_000,
-                deadline_ns: u64::MAX,
-                debited: false,
-            },
-            &mut budget,
-            &hook,
-        ),
+        s.reserve(region(11, 700_000)),
+        Err(SchedError::FinalizerOvercommitted)
+    );
+    let mut now = 10;
+    s.at(now);
+    let before = s.served_ns();
+    for &ticket in &tickets {
+        s.close(ticket, priority).unwrap();
+        assert_eq!(
+            s.close(ticket, priority),
+            Err(SchedError::DuplicateTicketDebit)
+        );
+    }
+    let (start, mut cleaned, mut clean) = (now, 0, Vec::new());
+    let mut due = Some(now);
+    while clean.len() < tickets.len() {
+        now = due.expect("closed regions wait");
+        due = s.at(now);
+        while let Some(run) = s.next() {
+            s.ran(run, run.run_ns, true).unwrap();
+            assert_eq!(s.ran(run, 1, true), Err(SchedError::DuplicateTicketDebit));
+            clean.push(run.region);
+            cleaned += run.run_ns;
+            now += run.run_ns;
+            due = s.at(now);
+        }
+        // Otherwise the CPU would look for ever and get nowhere.
+        assert!(due > Some(now), "{due:?} at {now}");
+        // The thread has every ns that no finalizer had.
+        assert_eq!(s.served_ns() - before, now - start - cleaned);
+    }
+    clean.sort_unstable();
+    assert_eq!(clean, (1..=10).collect::<Vec<_>>());
+    let took = now - start;
+    assert!(took <= 80_000_000, "{took}");
+    if priority < 6 {
+        // Only the floor: ten slices, and nine rests between them. The first slice began a few
+        // ns after the clock did. A late interrupt could be why, so its rest began with the clock.
+        assert_eq!(now, 9 * 10 * FINALIZER_SLICE_NS + WORK_NS);
+    } else {
+        // At most 6/10 and a slice, so the service keeps its 4/10.
+        assert!(10 * cleaned <= 6 * took + 10 * FINALIZER_SLICE_NS, "{took}");
+        assert!(took <= 10_000_000, "{took}");
+    }
+}
+
+/// Who helps, who does not, and where reservations go in the shared core.
+fn check_finalizer_help() {
+    let work = |region, group, work_ns, pinned| FinalizerWork {
+        region,
+        group,
+        work_ns,
+        window: 0,
+        pinned,
+    };
+    let mut s = shared_turns(3, &[100, 100], None);
+    let mask = AtomicIrqMask::new(false);
+    let reserve = |s: &SharedTurns, asked, home| {
+        s.core
+            .reserve_finalizer(asked, home, s.now, quiet(home, &mask))
+    };
+    for cpu in [0, 2] {
+        let mut t = spec(1 + cpu as u64, 1, 6, LaneKind::Ready, cpu, None);
+        t.pinned = true;
+        s.spawn(cpu, &t);
+    }
+    s.tick(1);
+    let mut b = AllocBudget::unlimited();
+    // Half of three quarters of a tenth of 4.95 ms.
+    const FULL: u64 = 185_625;
+    let homes: Vec<_> = (0..4)
+        .map(|_| reserve(&s, work(1, Some(1), FULL, false), 0).map(|ticket| ticket.cpu))
+        .collect();
+    let over = Err(SchedError::FinalizerOvercommitted);
+    assert_eq!(homes, [Ok(0), Ok(1), Ok(2), over]);
+    // The other group has its own part. Pinned work stays, and so does what fits at home.
+    let stays = reserve(&s, work(2, Some(2), FULL - 1_000, true), 0).unwrap();
+    assert_eq!(stays.cpu, 0);
+    assert_eq!(
+        reserve(&s, work(2, Some(2), FULL, true), 0),
+        Err(SchedError::FinalizerOvercommitted)
+    );
+    let goes = reserve(&s, work(3, None, 50_000, false), 0).unwrap();
+    // One that moves has a place there first. A refusal leaves it where it was.
+    let at = quiet(0, &mask);
+    let moves = |s: &SharedTurns, ticket, to| s.core.move_finalizer(ticket, to, s.now, at);
+    assert_eq!(moves(&s, stays, 1), Err(SchedError::WrongState));
+    assert_eq!(moves(&s, goes, 3), Err(SchedError::InvalidCpu));
+    let full = reserve(&s, work(4, None, 100_000, true), 2).unwrap();
+    assert_eq!(moves(&s, goes, 2), Err(SchedError::FinalizerOvercommitted));
+    let went = moves(&s, goes, 1).unwrap();
+    assert_eq!(moves(&s, goes, 1), Err(SchedError::DuplicateTicketDebit));
+    let back = moves(&s, went, 0).unwrap();
+    s.core.release_finalizer(full, at).unwrap();
+
+    // Both close on CPU 0, which is busy.
+    let close = |s: &SharedTurns, ticket| s.core.close_finalizer(ticket, 1, s.now, at).unwrap();
+    assert_eq!(close(&s, stays), 0b01);
+    assert_eq!(close(&s, back), 0b01);
+    let next = |s: &mut SharedTurns, cpu: usize| {
+        let port = &mut s.ports[cpu];
+        let _ = port.take_kicks();
+        s.core.next_finalizer(port, quiet(cpu, &mask)).unwrap()
+    };
+    // It takes the call like every interrupt: it dispatches, and then it asks. One region is
+    // left that others may clean, so it calls CPU 1, which has no thread.
+    s.tick(0);
+    let own = next(&mut s, 0).unwrap();
+    assert_eq!(own.ticket, stays);
+    assert_eq!(s.ports[0].take_kicks(), 0b10);
+    let run = next(&mut s, 1).unwrap();
+    assert_eq!((run.ticket, run.run_ns), (back, 50_000));
+    assert_eq!(next(&mut s, 1), None);
+    assert_eq!(next(&mut s, 2), None);
+    let ran = |s: &mut SharedTurns, cpu: usize, run: FinalizerRun, done| {
+        let port = &mut s.ports[cpu];
+        let at = quiet(cpu, &mask);
+        s.core.finalizer_ran(port, run, run.run_ns, done, at)
+    };
+    // It is not clean yet, so CPU 0 has to know that it waits there again.
+    assert_eq!(ran(&mut s, 1, run, false), Ok(0b01));
+    let more = next(&mut s, 1).unwrap();
+    assert_eq!(more.ticket, back);
+    assert_eq!(ran(&mut s, 1, more, true), Ok(0));
+    assert_eq!(ran(&mut s, 0, own, true), Ok(0));
+    assert_eq!(
+        ran(&mut s, 0, own, true),
         Err(SchedError::DuplicateTicketDebit)
     );
+    for cpu in 0..3 {
+        assert_eq!(next(&mut s, cpu), None);
+    }
+
+    // Without a place there is no reservation, and none for a CPU that has not started.
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut core = SchedCore::try_new(&cpus, 8, 8, &mut b).unwrap();
+    core.add_group(1, 100, None, &mut b).unwrap();
+    let _port = core.open_port(0, 0, &mut b).unwrap();
+    let asked = work(1, Some(1), 1, true);
+    for (home, why) in [(0, SchedError::OutOfMemory), (1, SchedError::InvalidCpu)] {
+        let got = core.reserve_finalizer(asked, home, 0, quiet(0, &mask));
+        assert_eq!(got, Err(why));
+    }
+
+    // The same in the scheduler with one caller, which finds its own room.
+    let cpus: Vec<_> = (0..3).map(|cpu| CpuTopology::uniform(cpu, 0, 0)).collect();
+    let mut whole = Scheduler::try_new(&cpus, 8, &mut b).unwrap();
+    whole.add_group(1, 100, None, &mut b).unwrap();
+    whole.arrives(spec(1, 1, 6, LaneKind::Ready, 0, None));
+    whole.at(1);
+    let asked = work(5, Some(1), 1_000, false);
+    assert_eq!(
+        whole.reserve_finalizer(0, asked, &mut AllocBudget::fail_on(1)),
+        Err(SchedError::OutOfMemory)
+    );
+    let first = whole.reserve_finalizer(0, asked, &mut b).unwrap();
+    let there = whole.move_finalizer(first, 1, &mut b).unwrap();
+    assert_eq!(
+        whole.release_finalizer(first),
+        Err(SchedError::DuplicateTicketDebit)
+    );
+    whole.close_finalizer(there, 1).unwrap();
+    whole.raise_finalizer(there, 5).unwrap();
+    assert_eq!(whole.next_finalizer(0), Ok(None));
+    let run = whole.next_finalizer(2).unwrap().unwrap();
+    assert_eq!((run.ticket, run.region), (there, 5));
+    whole.finalizer_ran(2, run, 1_000, true, &mut b).unwrap();
+    assert_eq!(whole.next_finalizer(1), Ok(None));
+    SchedulerOracle::verify(&whole).unwrap();
 }
 
 fn check_funded_stop() {
@@ -1426,130 +1627,34 @@ fn check_funded_stop() {
     }
 }
 
-fn check_finalizer_windows() {
-    let close = |ticket, priority, work, deadline| FinalizerWork {
-        region: 1,
-        group: 1,
-        inherited_priority: priority,
-        protected_ticket_id: ticket,
-        work_ns: work,
-        deadline_ns: deadline,
-        debited: false,
-    };
-    // After three wall ns at double capacity and one ns of cleanup,
-    // another six would consume 7/10 of the CPU. Counting six work
-    // units as wall time instead would admit the same ticket at 7/13.
-    let mut b = AllocBudget::unlimited();
-    let cpu = CpuTopology {
-        capacity: 2048,
-        ..CpuTopology::uniform(0, 0, 0)
-    };
-    let mut s = Scheduler::try_new(&[cpu], 2, &mut b).unwrap();
-    s.add_group(1, 100, None, &mut b).unwrap();
-    s.spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
-        .unwrap();
-    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
-    s.admit_finalizer(0, close(1, 7, 1, 100), &mut b, &NoopYield)
-        .unwrap();
-    s.admit_finalizer(0, close(2, 7, 6, 100), &mut b, &NoopYield)
-        .unwrap();
-    let tick = s.on_timer_tick(0, 3, &mut b, &NoopYield).unwrap();
-    assert_eq!(tick.charged_ns, 6);
-    assert!(matches!(
-        tick.action,
-        DispatchAction::RunFinalizer { ticket_id: 1, .. }
-    ));
-    assert!(matches!(
-        s.dispatch_cpu(0, &mut b, &NoopYield),
-        Ok(DispatchAction::Switch { to: 1, .. })
-    ));
-    assert_eq!(s.debited_tickets(), &[1]);
-    SchedulerOracle::verify(&s).unwrap();
-
-    // At t=100 the floor funds 10 ns through t=200. A later deadline
-    // cannot displace the existing 8 ns reservation by more than 2 ns.
-    for reverse in [false, true] {
-        let mut b = AllocBudget::unlimited();
-        let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
-        s.on_timer_tick(0, 100, &mut b, &NoopYield).unwrap();
-        let early = close(4, 3, 8, 200);
-        let late = close(3, 3, 20, 500);
-        let orders = if reverse {
-            [late, early]
-        } else {
-            [early, late]
-        };
-        for item in orders {
-            s.admit_finalizer(0, item, &mut b, &NoopYield).unwrap();
-        }
-        let pending = s.cpu(0).unwrap().finalizers.clone();
-        for deadline in [500, u64::MAX] {
-            assert_eq!(
-                s.admit_finalizer(0, close(2, 7, 3, deadline), &mut b, &NoopYield),
-                Err(SchedError::FinalizerOvercommitted)
-            );
-            assert_eq!(s.cpu(0).unwrap().finalizers, pending);
-            assert!(s.debited_tickets().is_empty());
-        }
-        // The two equal-rank tickets exactly fill the window. Their IDs
-        // run backwards to distinguish a FIFO tie from ticket ordering.
-        for ticket in [2, 1] {
-            s.admit_finalizer(0, close(ticket, 7, 1, 500), &mut b, &NoopYield)
-                .unwrap();
-        }
-        assert_eq!(s.compute_next_deadline(0), Ok(Some(200)));
-        for (expected, finish) in [(2, 101), (1, 102), (4, 110), (3, 130)] {
-            assert!(matches!(
-                s.dispatch_cpu(0, &mut b, &NoopYield),
-                Ok(DispatchAction::RunFinalizer { ticket_id, .. }) if ticket_id == expected
-            ));
-            assert_eq!(s.cpu(0).unwrap().now_ns, finish);
-        }
-        assert_eq!(s.debited_tickets(), &[2, 1, 4, 3]);
-        SchedulerOracle::verify(&s).unwrap();
-    }
-}
-
 fn check_finalizer_timer() {
     let mut budget = AllocBudget::unlimited();
     let mut regions = timer_regions(&mut budget);
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).unwrap();
     sched.bind_regions(&mut regions).unwrap();
     sched.arm_timer(0, 1, 73, 5, 0, &mut budget).unwrap();
-    sched
-        .admit_finalizer(
-            0,
-            FinalizerWork {
-                region: 2,
-                group: 1,
-                inherited_priority: 7,
-                protected_ticket_id: 44,
-                work_ns: 10,
-                deadline_ns: 100,
-                debited: false,
-            },
-            &mut budget,
-            &NoopYield,
-        )
-        .unwrap();
-    // A refusal in either output reservation or the debit log must not
-    // consume work, an expiry, or elapsed time. Keep the same queue on retry.
-    for nth in 1..=2 {
-        assert_eq!(
-            sched.dispatch_cpu(0, &mut AllocBudget::fail_on(nth), &NoopYield),
-            Err(SchedError::OutOfMemory)
-        );
-        assert_eq!(sched.cpu(0).unwrap().now_ns, 0);
-        assert_eq!(sched.regions().unwrap().now(), 0);
-        assert_eq!(sched.compute_next_deadline(0), Ok(Some(5)));
-        assert_eq!(sched.take_timer_packet(0, 1), Ok(None));
-        assert!(sched.debited_tickets().is_empty());
-        assert_eq!(sched.cpu(0).unwrap().finalizers.len(), 1);
-    }
-    assert!(matches!(
-        sched.dispatch_cpu(0, &mut budget, &NoopYield),
-        Ok(DispatchAction::RunFinalizer { ticket_id: 44, .. })
-    ));
+    let work = FinalizerWork {
+        region: 2,
+        group: None,
+        work_ns: 10,
+        window: 0,
+        pinned: false,
+    };
+    let ticket = sched.reserve_finalizer(0, work, &mut budget).unwrap();
+    assert_eq!(sched.compute_next_deadline(0), Ok(Some(5)));
+    sched.close_finalizer(ticket, 7).unwrap();
+    assert_eq!(sched.compute_next_deadline(0), Ok(Some(0)));
+    let run = sched.next_finalizer(0).unwrap().unwrap();
+    // A refusal of the room for the packet must not consume work, an expiry, or time.
+    assert_eq!(
+        sched.finalizer_ran(0, run, 10, true, &mut AllocBudget::fail_on(1)),
+        Err(SchedError::OutOfMemory)
+    );
+    assert_eq!(sched.cpu(0).unwrap().now_ns, 0);
+    assert_eq!(sched.regions().unwrap().now(), 0);
+    assert_eq!(sched.compute_next_deadline(0), Ok(Some(5)));
+    assert_eq!(sched.take_timer_packet(0, 1), Ok(None));
+    sched.finalizer_ran(0, run, 10, true, &mut budget).unwrap();
     assert_eq!(sched.cpu(0).unwrap().now_ns, 10);
     assert_eq!(sched.regions().unwrap().now(), 10);
     assert_eq!(
@@ -1559,7 +1664,6 @@ fn check_finalizer_timer() {
     sched.on_timer_tick(0, 10, &mut budget, &NoopYield).unwrap();
     assert_eq!(sched.take_timer_packet(0, 1), Ok(None));
     assert_eq!(sched.compute_next_deadline(0), Ok(None));
-    assert_eq!(sched.debited_tickets(), &[44]);
 }
 
 /// The oracle names each way in which a slot can have a wrong owner.
@@ -2526,6 +2630,8 @@ struct SharedTurns {
     ports: Vec<CpuPort>,
     filler: u64,
     now: u64,
+    /// When the CPU that looked last wants to look again.
+    due: Option<u64>,
     mask: AtomicIrqMask,
 }
 
@@ -2552,6 +2658,7 @@ impl SharedTurns {
         let (port, at) = (&mut self.ports[cpu], quiet(cpu, &self.mask));
         let mut budget = AllocBudget::unlimited();
         let next = self.core.tick(port, self.now, &mut budget, at).unwrap();
+        self.due = deadline_of(next.action);
         // A CPU that had nothing to do and still has nothing saves no registers.
         if !matches!(
             next.action,
@@ -2717,6 +2824,7 @@ fn one_cpu(slots: Option<usize>) -> [Box<dyn Turns>; 2] {
         core,
         filler: 1000,
         now: 0,
+        due: None,
         mask: AtomicIrqMask::new(false),
     };
     shared.fill(0);
@@ -2913,6 +3021,7 @@ fn check_thief_turns_of_both() {
             ports: ports.into(),
             filler: 1000,
             now: 0,
+            due: None,
             mask: AtomicIrqMask::new(false),
         };
         s.fill(0);
@@ -3729,36 +3838,30 @@ fn check_cutoff_retry() {
             let sibling = s
                 .arm_periodic_timer(0, 2, 7, periodic(at, period), &mut b)
                 .unwrap();
-            if finalizer {
-                s.admit_finalizer(
-                    0,
-                    FinalizerWork {
-                        region: 0,
-                        group: 0,
-                        inherited_priority: 1,
-                        protected_ticket_id: 42,
-                        work_ns: at,
-                        deadline_ns: u64::MAX,
-                        debited: false,
-                    },
-                    &mut b,
-                    &NoopYield,
-                )
-                .unwrap();
-            }
-            let sample = |s: &mut Scheduler, b: &mut AllocBudget| {
-                if finalizer {
-                    s.dispatch_cpu(0, b, &NoopYield)
-                } else {
-                    s.on_timer_tick(0, at, b, &NoopYield)
-                        .map(|tick| tick.action)
+            let run = finalizer.then(|| {
+                let work = FinalizerWork {
+                    region: 0,
+                    group: None,
+                    work_ns: 1,
+                    window: 0,
+                    pinned: false,
+                };
+                let ticket = s.reserve_finalizer(0, work, &mut b).unwrap();
+                s.close_finalizer(ticket, 1).unwrap();
+                s.next_finalizer(0).unwrap().unwrap()
+            });
+            let sample = |s: &mut Scheduler, b: &mut AllocBudget| match run {
+                Some(run) => s.finalizer_ran(0, run, at, true, b),
+                None => {
+                    let tick = s.on_timer_tick(0, at, b, &NoopYield)?;
+                    assert!(matches!(tick.action, DispatchAction::Idle { .. }));
+                    Ok(())
                 }
             };
-            let action = match sample(&mut s, &mut AllocBudget::fail_on(cut)) {
-                Ok(action) => {
+            match sample(&mut s, &mut AllocBudget::fail_on(cut)) {
+                Ok(()) => {
                     assert!(cut > 1);
                     completed = true;
-                    action
                 }
                 Err(err) => {
                     assert_eq!(err, SchedError::OutOfMemory);
@@ -3767,19 +3870,8 @@ fn check_cutoff_retry() {
                     assert_eq!(s.compute_next_deadline(0), Ok(Some(at)));
                     assert_eq!(s.take_timer_packet(0, 1), Ok(None));
                     assert_eq!(s.take_timer_packet(0, 2), Ok(None));
-                    assert_eq!(s.cpu(0).unwrap().finalizers.len(), usize::from(finalizer));
-                    assert!(s.debited_tickets().is_empty());
-                    sample(&mut s, &mut b).unwrap()
+                    sample(&mut s, &mut b).unwrap();
                 }
-            };
-            if finalizer {
-                assert!(matches!(
-                    action,
-                    DispatchAction::RunFinalizer { ticket_id: 42, .. }
-                ));
-                assert_eq!(s.debited_tickets(), &[42]);
-            } else {
-                assert!(matches!(action, DispatchAction::Idle { .. }));
             }
             assert_eq!(s.regions().unwrap().now(), at);
             assert_eq!(
@@ -4432,68 +4524,8 @@ fn verify_n35_sched_hardening() {
         SchedulerOracle::verify(&s).unwrap();
     }
 
-    // Bug 2.1b: Deferred FinalizerWork past fin.deadline_ns must advance the timer
-    // to the exact future instant when floor_owed flips true (strictly > now_ns).
-    {
-        let mut s = Scheduler::try_new(&topo, 8, &mut budget).unwrap();
-        s.add_group(1, 100, None, &mut budget).unwrap();
-        s.admit_finalizer(
-            0,
-            FinalizerWork {
-                region: 1,
-                group: 1,
-                inherited_priority: 7,
-                protected_ticket_id: 10,
-                work_ns: 200,
-                deadline_ns: 2_000,
-                debited: false,
-            },
-            &mut budget,
-            &hook,
-        )
-        .unwrap();
-        assert!(matches!(
-            s.dispatch_cpu(0, &mut budget, &hook).unwrap(),
-            DispatchAction::RunFinalizer { ticket_id: 10, .. }
-        ));
-        s.spawn_thread(spec(1, 1, 7, LaneKind::Ready, 0, None), &mut budget, &hook)
-            .unwrap();
-        s.dispatch_cpu(0, &mut budget, &hook).unwrap();
-        s.admit_finalizer(
-            0,
-            FinalizerWork {
-                region: 1,
-                group: 1,
-                inherited_priority: 3,
-                protected_ticket_id: 11,
-                work_ns: 1,
-                deadline_ns: 1_000,
-                debited: false,
-            },
-            &mut budget,
-            &hook,
-        )
-        .unwrap();
-        let tick = s.on_timer_tick(0, 1_000, &mut budget, &hook).unwrap();
-        match tick.action {
-            DispatchAction::Continue {
-                next_deadline_ns: Some(dl),
-                ..
-            } => {
-                assert!(dl > 1_000, "deferred finalizer must not livelock at now_ns");
-                let next = s.on_timer_tick(0, dl, &mut budget, &hook).unwrap();
-                assert!(matches!(
-                    next.action,
-                    DispatchAction::RunFinalizer { ticket_id: 11, .. }
-                ));
-            }
-            other => panic!("expected Continue with future deadline, got {other:?}"),
-        }
-        SchedulerOracle::verify(&s).unwrap();
-    }
-
     // Bug 2.2: Bound Scheduler refuses spawning into non-existent/closed regions AND
-    // refuses Finalize/Close while a region still owns live threads or queued finalizers.
+    // refuses Finalize/Close while a region still owns live threads or cleanup that is not done.
     {
         let mut regions = timer_regions(&mut budget);
         let mut s = Scheduler::try_new(&topo, 8, &mut budget).unwrap();
@@ -4520,33 +4552,25 @@ fn verify_n35_sched_hardening() {
             s.spawn_thread(spec(2, 1, 4, LaneKind::Ready, 0, None), &mut budget, &hook),
             Err(SchedError::Region(_))
         ));
-        // Once thread 1 exits, Finalize succeeds, but a queued finalizer for region 1 still blocks Close!
+        // Once thread 1 exits, Finalize succeeds, but cleanup of region 1 still blocks Close!
         s.dispatch_cpu(0, &mut budget, &hook).unwrap();
         s.exit_current(0, &mut budget, &hook).unwrap();
         s.region_step(RegionOp::Finalize(1), &mut budget).unwrap();
-        s.admit_finalizer(
-            0,
-            FinalizerWork {
-                region: 1,
-                group: 1,
-                inherited_priority: 6,
-                protected_ticket_id: 91,
-                work_ns: 10,
-                deadline_ns: 1_000,
-                debited: false,
-            },
-            &mut budget,
-            &hook,
-        )
-        .unwrap();
+        let work = FinalizerWork {
+            region: 1,
+            group: Some(1),
+            work_ns: 10,
+            window: 0,
+            pinned: false,
+        };
+        let ticket = s.reserve_finalizer(0, work, &mut budget).unwrap();
+        s.close_finalizer(ticket, 6).unwrap();
         assert_eq!(
             s.region_step(RegionOp::Close(1), &mut budget),
             Err(SchedError::Region(RegionError::Busy))
         );
-        assert!(matches!(
-            s.dispatch_cpu(0, &mut budget, &hook).unwrap(),
-            DispatchAction::RunFinalizer { ticket_id: 91, .. }
-        ));
+        let run = s.next_finalizer(0).unwrap().unwrap();
+        s.finalizer_ran(0, run, 10, true, &mut budget).unwrap();
         s.region_step(RegionOp::Close(1), &mut budget).unwrap();
         SchedulerOracle::verify(&s).unwrap();
     }
@@ -5300,6 +5324,182 @@ fn fos_8jmrg_a_cpu_that_does_not_use_its_slot_passes_it_on() {
         (Some(3), 0),
         "CPU 2 has no slot"
     );
+    check_free_slots();
+    check_held_queue();
+}
+
+/// The thread on CPU 3 leaves the only slot of its group, at once or in two steps. Other
+/// CPUs with a thread of the group run something more urgent. An idle CPU has to use the
+/// slot, in whatever order the interrupts come.
+fn check_free_slots() {
+    let new = |id, group, prio, cpu, pinned| ThreadSpec {
+        pinned,
+        ..spec(id, group, prio, LaneKind::Ready, cpu, None)
+    };
+    let left = new(3, 1, 4, 3, true);
+    let elsewhere = [
+        left,
+        new(10, 2, 5, 0, true),
+        new(1, 1, 4, 0, false),
+        new(12, 2, 5, 2, true),
+        new(2, 1, 4, 2, true),
+    ];
+    let own = [left, new(4, 1, 4, 3, true)];
+    // Afterwards CPU 3 has something else to do.
+    let both = [&elsewhere[..], &[own[1], new(13, 2, 3, 3, true)]].concat();
+    for (threads, keeps) in [
+        (&elsewhere[..], &[false][..]),
+        (&elsewhere[..], &[true]),
+        (&own[..], &[true]),
+        (&both[..], &[false, true]),
+    ] {
+        // Which of the interrupted CPUs comes next, and of how many.
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        let mut orders = 0;
+        loop {
+            leave_slot_in_order(threads, keeps, &mut order);
+            orders += 1;
+            while let Some((choice, of)) = order.pop() {
+                if choice + 1 < of {
+                    order.push((choice + 1, of));
+                    break;
+                }
+            }
+            if order.is_empty() {
+                break;
+            }
+        }
+        println!(
+            "Simulated: a slot is left, {} threads, keeps {keeps:?}: {orders} orders",
+            threads.len()
+        );
+    }
+}
+
+/// One order of [`check_free_slots`]. What `order` does not say yet is the first choice.
+fn leave_slot_in_order(threads: &[ThreadSpec], keeps: &[bool], order: &mut Vec<(usize, usize)>) {
+    /// Not a CPU: CPU 3 confirms that the thread has left the slot.
+    const CONFIRMS: usize = 4;
+    let mut budget = AllocBudget::unlimited();
+    let topologies = [0, 1, 2, 3].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+    let mut core = SchedCore::try_new(&topologies, 8, 8, &mut budget).unwrap();
+    core.add_group(1, 100, Some(1), &mut budget).unwrap();
+    core.add_group(2, 100, None, &mut budget).unwrap();
+    let mut ports = [0, 1, 2, 3].map(|cpu| core.open_port(cpu, 0, &mut budget).unwrap());
+    let mask = AtomicIrqMask::new(false);
+    for thread in threads {
+        core.spawn(thread, quiet(thread.initial_cpu, &mask))
+            .unwrap();
+    }
+    let mut runs = [None; 4];
+    // The answer is who has to dispatch now.
+    let dispatch = |port: &mut CpuPort, runs: &mut [Option<u64>; 4]| {
+        let (cpu, mut budget) = (port.cpu(), AllocBudget::unlimited());
+        let action = core.tick(port, 1, &mut budget, quiet(cpu, &mask));
+        let action = action.unwrap().action;
+        let next = port.current().map(|t| t.id);
+        if runs[cpu] != next {
+            runs[cpu] = next;
+            core.switched(port, quiet(cpu, &mask)).unwrap();
+        }
+        let again = CpuSet::from(deadline_of(action) == Some(1)) << cpu;
+        port.take_kicks() | again
+    };
+    for cpu in [3, 0, 2, 1] {
+        dispatch(&mut ports[cpu], &mut runs);
+    }
+    assert_eq!((runs[3], runs[1]), (Some(3), None));
+
+    let mut step = 0;
+    for &keep in keeps {
+        // In some orders another CPU has got the slot.
+        let Some(id) = runs[3].filter(|id| *id < 10) else {
+            break;
+        };
+        let seen = core.wakes_of(id, quiet(3, &mask)).unwrap();
+        let left = core.block(&mut ports[3], 1, seen, keep, quiet(3, &mask));
+        let mut token = left.unwrap().1;
+        let mut called = 1 << 3 | ports[3].take_kicks() | CpuSet::from(keep) << CONFIRMS;
+        while called != 0 {
+            if step == order.len() {
+                order.push((0, called.count_ones() as usize));
+            }
+            let mut each = (0..=CONFIRMS).filter(|who| called >> who & 1 != 0);
+            let who = each.nth(order[step].0).unwrap();
+            called &= !(1 << who);
+            called |= match ports.get_mut(who) {
+                Some(port) => dispatch(port, &mut runs),
+                None => core.ack_slot_relinquish(token.take().unwrap(), 3).unwrap(),
+            };
+            step += 1;
+            assert!(step < 64, "they call each other for ever: {order:?}");
+        }
+        assert!(
+            runs.iter().flatten().any(|id| *id < 10),
+            "the slot is free and nobody uses it, keeps {keeps:?}, {order:?}: {runs:?}"
+        );
+    }
+}
+
+/// Something else happens at a point inside a call.
+struct Meanwhile<'a>(&'a dyn Fn(&'static str));
+
+impl YieldHook for Meanwhile<'_> {
+    fn yield_at(&self, point: &'static str) {
+        (self.0)(point);
+    }
+}
+
+/// CPU 2 is called for a thread. CPU 1 has the queue just then, and takes nothing because
+/// it is too far away. CPU 2 must not go to sleep.
+fn check_held_queue() {
+    let mut budget = AllocBudget::unlimited();
+    let topologies = [(0, 0), (1, 1), (2, 0)].map(|(cpu, at)| CpuTopology::uniform(cpu, at, at));
+    let mut core = SchedCore::try_new(&topologies, 8, 4, &mut budget).unwrap();
+    core.add_group(1, 100, None, &mut budget).unwrap();
+    let ports = [0, 1, 2].map(|cpu| core.open_port(cpu, 0, &mut budget).unwrap());
+    let [mut owner, mut far, mut near] = ports;
+    let mask = AtomicIrqMask::new(false);
+    for (id, prio, pinned) in [(10, 5, true), (1, 4, false), (2, 4, false)] {
+        let thread = ThreadSpec {
+            pinned,
+            ..spec(id, 1, prio, LaneKind::Ready, 0, None)
+        };
+        core.spawn(&thread, quiet(0, &mask)).unwrap();
+    }
+    let tick = |port: &mut CpuPort, at: At<'_, AtomicIrqMask>| {
+        let action = core.tick(port, 1, &mut AllocBudget::unlimited(), at);
+        let action = action.unwrap().action;
+        if !matches!(action, DispatchAction::Idle { from: None, .. }) {
+            core.switched(port, at).unwrap();
+        }
+        (port.current().map(|t| t.id), deadline_of(action))
+    };
+    assert_eq!(tick(&mut near, quiet(2, &mask)), (None, None));
+    assert_eq!(tick(&mut owner, quiet(0, &mask)).0, Some(10));
+    assert_eq!(owner.take_kicks(), 1 << 2, "two threads are ready");
+
+    let others = std::cell::RefCell::new((owner, near, None));
+    let meanwhile = |point: &'static str| {
+        let (owner, near, slept) = &mut *others.borrow_mut();
+        if point == "sched_steal" && owner.current().is_some_and(|t| t.id == 10) {
+            let seen = core.wakes_of(10, quiet(0, &mask)).unwrap();
+            core.block(owner, 1, seen, false, quiet(0, &mask)).unwrap();
+            assert_eq!(tick(owner, quiet(0, &mask)).0, Some(1));
+        } else if point == "sched_steal_held" && slept.is_none() {
+            *slept = Some(tick(near, quiet(2, &mask)));
+        }
+    };
+    let own_mask = AtomicIrqMask::new(false);
+    let at = At {
+        cpu: 1,
+        mask: &own_mask,
+        hook: &Meanwhile(&meanwhile),
+    };
+    assert_eq!(tick(&mut far, at).0, None, "one thread stays on its node");
+    let (_, mut near, slept) = others.into_inner();
+    assert_eq!(slept, Some((None, Some(1))), "CPU 2 has to look again");
+    assert_eq!(tick(&mut near, quiet(2, &mask)).0, Some(2));
 }
 
 /// Two CPUs want the last slot of a group at the same time. One of them gets it.

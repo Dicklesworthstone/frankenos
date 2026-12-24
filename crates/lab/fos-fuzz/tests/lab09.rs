@@ -1128,49 +1128,48 @@ fn check_idle_timer_wakeups() {
     }
 }
 
-// All four tickets fit exactly through the last deadline. Drive each
-// completion on the virtual clock and vary the arrival order independently.
+// An idle CPU cleans four regions. The floor takes the earliest deadline, and after that the
+// highest priority comes first, then the earlier deadline. Drive each completion on the
+// virtual clock and vary the arrival order independently.
 fn check_finalizer_order() {
-    use fos_frame_sync::{AllocBudget, NoopYield};
-    use fos_nucleus_sched::{CpuTopology, DispatchAction, FinalizerWork, SchedError, Scheduler};
+    use fos_frame_sync::AllocBudget;
+    use fos_nucleus_sched::finalizers::FinalizerWork;
+    use fos_nucleus_sched::{CpuTopology, SchedError, Scheduler};
 
     for seed in 0..4 {
         let trace = fos_lab::cpu::run(1, &[0; 5], |cpu| {
             let mut b = AllocBudget::unlimited();
             let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
-            let mut batch = [(1, 2, 40), (2, 2, 30), (3, 4, 60), (4, 3, 20)];
+            let mut batch = [(1, 2, 2), (2, 2, 1), (3, 4, 3), (4, 3, 0)];
             batch.rotate_left(seed);
-            for (ticket, priority, deadline) in batch {
-                let item = FinalizerWork {
-                    region: 1,
-                    group: 1,
-                    protected_ticket_id: ticket,
-                    inherited_priority: priority,
-                    deadline_ns: deadline,
+            let mut refused = 0;
+            for (region, priority, window) in batch {
+                let work = FinalizerWork {
+                    region,
+                    group: None,
                     work_ns: 1,
-                    debited: false,
+                    window,
+                    pinned: false,
                 };
-                if s.cpu(0).unwrap().finalizers.is_empty() {
-                    assert_eq!(
-                        s.admit_finalizer(0, item, &mut AllocBudget::fail_on(2), &NoopYield),
-                        Err(SchedError::OutOfMemory)
-                    );
-                    assert!(s.cpu(0).unwrap().finalizers.is_empty());
-                }
-                s.admit_finalizer(0, item, &mut b, &NoopYield).unwrap();
+                // The lane makes room for several regions at once.
+                let ticket = match s.reserve_finalizer(0, work, &mut AllocBudget::fail_on(1)) {
+                    Err(SchedError::OutOfMemory) => {
+                        refused += 1;
+                        s.reserve_finalizer(0, work, &mut b).unwrap()
+                    }
+                    got => got.unwrap(),
+                };
+                s.close_finalizer(ticket, priority).unwrap();
             }
-            for (ticket, finish) in [(3, 1), (4, 2), (2, 3), (1, 4)] {
-                assert!(
-                    matches!(
-                        s.dispatch_cpu(0, &mut b, &NoopYield),
-                        Ok(DispatchAction::RunFinalizer { ticket_id, .. }) if ticket_id == ticket
-                    ),
-                    "seed={seed} expected ticket {ticket}"
-                );
+            assert_ne!(refused, 0, "seed={seed}: nothing needed memory");
+            for (region, finish) in [(4, 1), (3, 2), (2, 3), (1, 4)] {
+                let run = s.next_finalizer(0).unwrap().unwrap();
+                assert_eq!(run.region, region, "seed={seed}");
+                s.finalizer_ran(0, run, run.run_ns, true, &mut b).unwrap();
                 cpu.sleep_until(finish)?;
                 assert_eq!(s.cpu(0).unwrap().now_ns, cpu.tick());
             }
-            assert_eq!(s.debited_tickets(), &[3, 4, 2, 1]);
+            assert_eq!(s.next_finalizer(0), Ok(None));
             Ok(())
         })
         .unwrap();
@@ -1480,7 +1479,8 @@ fn check_region_timer_retirement() {
                     // Under Plan §7.7 severity ordering, Deadline (severity 1) strengthens earlier
                     // User (severity 0) on region 1, while ParentCancelled (severity 4) on child 2
                     // outranks Deadline (severity 1).
-                    for (id, cause) in [(2, CancelKind::ParentCancelled), (1, CancelKind::Deadline)] {
+                    for (id, cause) in [(2, CancelKind::ParentCancelled), (1, CancelKind::Deadline)]
+                    {
                         let tree = sched.regions().unwrap();
                         let expected_cause = if explicit {
                             cause
@@ -2055,9 +2055,9 @@ fn pass1_fresh_eyes_regressions_boot_info_and_handle_ops() {
         None
     );
     assert_eq!(
-        fos_fuzz::nuc10::to_ref_timer_err(fos_nucleus_sched::timer::TimerError::InvariantViolation(
-            "boom"
-        )),
+        fos_fuzz::nuc10::to_ref_timer_err(
+            fos_nucleus_sched::timer::TimerError::InvariantViolation("boom")
+        ),
         None
     );
     assert_eq!(

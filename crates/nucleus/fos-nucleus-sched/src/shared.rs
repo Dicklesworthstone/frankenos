@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use fos_frame_sync::{AllocBudget, IrqMask, IrqSpinMutex, IrqSpinMutexGuard, MpscInbox, YieldHook};
 use fos_nucleus_collections::FallibleVec;
 
+use crate::finalizers::{FinalizerLane, FinalizerRun, FinalizerTicket, FinalizerWork};
 use crate::timer::TimerError;
 use crate::{
     Ahead, BALANCE_INTERVAL_NS, BudgetEvent, BudgetMode, CpuId, CpuLoad, CpuTopology,
@@ -27,6 +28,8 @@ use crate::{
 pub const QUEUE_LOCK_BASE: u64 = 0x4E55_4330_3310_0000;
 /// The lock of a thread's cell has this id plus the place of the cell.
 pub const CELL_LOCK_BASE: u64 = 0x4E55_4330_4000_0000;
+/// The lock of a CPU's finalizers has this id plus the number of the CPU.
+pub const FINALIZER_LOCK_BASE: u64 = 0x4E55_4330_3312_0000;
 const ROSTER_LOCK: u64 = 0x4E55_4330_3311_0000;
 const BALANCE_LOCK: u64 = 0x4E55_4330_3311_0001;
 
@@ -116,6 +119,9 @@ struct GroupShared {
     slots: FallibleVec<Slot>,
     /// CPUs with a ready thread of this group that found no slot.
     waiting: CpuBits,
+    /// Idle CPUs that could take a ready thread of this group from another CPU, had
+    /// there been a slot.
+    helpers: CpuBits,
     /// Machine clock at the last balancing pass, low half first.
     clock_ns: [AtomicU64; 2],
     /// At the last pass it had more to come than the CPUs where it has threads
@@ -180,6 +186,27 @@ impl GroupShared {
                 Ok(_) | Err(_) => 1 << next,
             }
         })
+    }
+
+    /// An idle CPU has found no slot. It enters itself as a helper and looks once more, in
+    /// the order that [`Self::give_back`] relies on. The answer is whether there is one now.
+    fn gets_helper(&self, cpu: CpuId) -> bool {
+        if self.helpers.read() >> cpu & 1 != 0 {
+            return false;
+        }
+        self.helpers.add(cpu);
+        fence(Ordering::SeqCst);
+        self.has_slot_for(cpu)
+    }
+
+    /// If a slot is free now, an idle CPU that wanted one has to look again. It calls the
+    /// next one if it does not use the slot either.
+    fn call_helper(&self, cpu: CpuId) -> CpuSet {
+        let free = |slot: &Slot| slot.occupant.load(Ordering::Relaxed) == FREE;
+        if self.helpers.read() == 0 || !self.slots.as_slice().iter().any(free) {
+            return 0;
+        }
+        self.helpers.take_next(cpu).map_or(0, |next| 1 << next)
     }
 }
 
@@ -310,6 +337,9 @@ struct CpuShared {
     inbox: MpscInbox,
     queue: IrqSpinMutex<RunQueue>,
     count: ReadyCount,
+    finalizers: IrqSpinMutex<FinalizerLane>,
+    /// Closed regions that wait there. Changes under that lock.
+    unclean: AtomicUsize,
     /// What runs, or is about to: [`IDLE`], [`OFFLINE`] or the priority plus one.
     runs: AtomicU64,
     /// The thread whose registers are on this CPU, plus one. It is not saved.
@@ -531,6 +561,11 @@ impl SchedCore {
                 inbox,
                 queue: IrqSpinMutex::new(QUEUE_LOCK_BASE + cpu as u64, queue),
                 count: ReadyCount::default(),
+                finalizers: IrqSpinMutex::new(
+                    FINALIZER_LOCK_BASE + cpu as u64,
+                    FinalizerLane::new(cpu),
+                ),
+                unclean: AtomicUsize::new(0),
                 runs: AtomicU64::new(OFFLINE),
                 loaded: AtomicU64::new(FREE),
                 parts: FallibleVec::new(),
@@ -589,6 +624,8 @@ impl SchedCore {
             let shared = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
             shared.parts.try_reserve(1, budget)?;
             shared.queue.get_mut().history.try_reserve(1, budget)?;
+            let finalizers = shared.finalizers.get_mut();
+            finalizers.admits_group(weight, 0, budget)?;
         }
         let group = GroupShared {
             id,
@@ -596,6 +633,7 @@ impl SchedCore {
             cap,
             slots,
             waiting: CpuBits::default(),
+            helpers: CpuBits::default(),
             clock_ns: Default::default(),
             short: AtomicBool::new(false),
         };
@@ -606,6 +644,20 @@ impl SchedCore {
             shared.parts.try_insert(place, part, budget)?;
             let history = &mut shared.queue.get_mut().history;
             history.try_insert(place, TurnHistory::NONE, budget)?;
+            shared.finalizers.get_mut().add_group(id, weight, 0);
+        }
+        Ok(())
+    }
+
+    /// Each CPU can accept the cleanup of so many more regions. Without this it accepts none.
+    pub fn add_finalizer_places(
+        &mut self,
+        count: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), SchedError> {
+        for cpu in 0..self.cpus.len() {
+            let shared = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
+            shared.finalizers.get_mut().add_places(count, budget)?;
         }
         Ok(())
     }
@@ -898,7 +950,8 @@ impl SchedCore {
     }
 
     /// Confirm on this CPU that a thread has left its slot (`fos-5gru`). The
-    /// answer is the CPU that gets it, if one waits.
+    /// answer is who has to dispatch now: the CPU that gets the slot, or an idle one,
+    /// and this CPU too if it has looked for a slot since the thread left.
     pub fn ack_slot_relinquish(
         &self,
         (group, id, generation): SlotRelinquishToken,
@@ -920,7 +973,9 @@ impl SchedCore {
         {
             return Err(SchedError::StaleSlotHandoff);
         }
-        Ok(group.give_back(slot, cpu))
+        let others = group.give_back(slot, cpu) | group.call_helper(cpu);
+        let looked = group.waiting.read() | group.helpers.read();
+        Ok(others | (looked & (1 << cpu)))
     }
 
     /// Nominal service of a group on all CPUs.
@@ -1029,6 +1084,203 @@ impl SchedCore {
         while free(place) {
             place = place.wrapping_sub(1) & (cells.len() - 1);
         }
+    }
+
+    // Finalizers (§8.2, `fos-lwt2`). The rules are those of `FinalizerLane`.
+
+    /// Time for the cleanup of a region that opens: on its own CPU, or on the nearest one that
+    /// has some left. Pinned work can only go to its own CPU.
+    pub fn reserve_finalizer<M: IrqMask>(
+        &self,
+        work: FinalizerWork,
+        home: CpuId,
+        now_ns: u64,
+        at: At<'_, M>,
+    ) -> Result<FinalizerTicket, SchedError> {
+        let here = &self.cpu(home)?.topology;
+        let near = |far: u8| {
+            let others = self.cpus.as_slice().iter();
+            others.filter(move |cpu| {
+                cpu.topology.cpu != home && !work.pinned && distance(here, &cpu.topology) == far
+            })
+        };
+        let mut refusal = SchedError::InvalidCpu;
+        let own = self.cpus.get(home).into_iter();
+        for (step, cpu) in own.chain((0..=2).flat_map(near)).enumerate() {
+            let lent = work.group.is_some_and(|group| !cpu.topology.admits(group));
+            let got = if lent || cpu.runs.load(Ordering::Relaxed) == OFFLINE {
+                Err(SchedError::InvalidCpu)
+            } else {
+                locked(&cpu.finalizers, at).reserve(work, now_ns)
+            };
+            match got {
+                Ok(ticket) => return Ok(ticket),
+                Err(why @ (SchedError::InvalidCapacity | SchedError::InvalidGroup)) => {
+                    return Err(why);
+                }
+                Err(why) if step == 0 => refusal = why,
+                Err(_) => {}
+            }
+        }
+        Err(refusal)
+    }
+
+    /// The region needs no cleanup.
+    pub fn release_finalizer<M: IrqMask>(
+        &self,
+        ticket: FinalizerTicket,
+        at: At<'_, M>,
+    ) -> Result<(), SchedError> {
+        let owner = self.cpu(ticket.cpu)?;
+        locked(&owner.finalizers, at).release(ticket)?;
+        Ok(())
+    }
+
+    /// The work of an open region goes to another CPU. That one has time for it first. A
+    /// refusal leaves the old ticket as it was. One caller at a time moves or closes a region.
+    pub fn move_finalizer<M: IrqMask>(
+        &self,
+        ticket: FinalizerTicket,
+        to: CpuId,
+        now_ns: u64,
+        at: At<'_, M>,
+    ) -> Result<FinalizerTicket, SchedError> {
+        let work = locked(&self.cpu(ticket.cpu)?.finalizers, at).held(ticket)?;
+        if work.pinned || to == ticket.cpu {
+            return Err(SchedError::WrongState);
+        }
+        let only_there = FinalizerWork {
+            pinned: true,
+            ..work
+        };
+        let there = self.reserve_finalizer(only_there, to, now_ns, at)?;
+        locked(&self.cpu(to)?.finalizers, at).unpin(there);
+        self.release_finalizer(ticket, at)?;
+        Ok(there)
+    }
+
+    /// The region closes. `priority` is the highest among the region, the closer and those
+    /// who wait for the end. The answer is who has to be interrupted: the CPU that has the
+    /// work. That one calls for help if it needs some.
+    pub fn close_finalizer<M: IrqMask>(
+        &self,
+        ticket: FinalizerTicket,
+        priority: u8,
+        now_ns: u64,
+        at: At<'_, M>,
+    ) -> Result<CpuSet, SchedError> {
+        let owner = self.cpu(ticket.cpu)?;
+        let mut lane = locked(&owner.finalizers, at);
+        lane.close(ticket, priority, now_ns)?;
+        owner.unclean.store(lane.waiting(), Ordering::Relaxed);
+        Ok(1 << ticket.cpu)
+    }
+
+    /// Someone of this priority waits for the cleanup. The answer is who has to look.
+    pub fn raise_finalizer<M: IrqMask>(
+        &self,
+        ticket: FinalizerTicket,
+        priority: u8,
+        at: At<'_, M>,
+    ) -> Result<CpuSet, SchedError> {
+        locked(&self.cpu(ticket.cpu)?.finalizers, at).raise(ticket, priority)?;
+        Ok(1 << ticket.cpu)
+    }
+
+    /// A slice of cleanup for this CPU to run now, on the thread that it has. That one does not
+    /// pay for it. Ask after each dispatch and after [`Self::switched`], and then
+    /// [`CpuPort::take_kicks`]. After the slice report [`Self::finalizer_ran`] and dispatch
+    /// again. A CPU without a thread helps another one.
+    pub fn next_finalizer<M: IrqMask>(
+        &self,
+        port: &mut CpuPort,
+        at: At<'_, M>,
+    ) -> Result<Option<FinalizerRun>, SchedError> {
+        let me = self.cpu(port.cpu)?;
+        if port.switching {
+            return Err(SchedError::WrongState);
+        }
+        let level = port.current.as_ref().map(ThreadRecord::effective_priority);
+        if me.unclean.load(Ordering::Relaxed) != 0 {
+            let mut lane = locked(&me.finalizers, at);
+            let run = lane.next(port.now_ns, level);
+            self.leave_cleanup(port, me, lane, at);
+            if run.is_some() {
+                return Ok(run);
+            }
+        }
+        if level.is_some() || me.topology.leased_to.is_some() {
+            return Ok(None);
+        }
+        let here = &me.topology;
+        let near = |far: u8| {
+            let others = self.cpus.as_slice().iter();
+            others.filter(move |cpu| {
+                cpu.topology.cpu != here.cpu
+                    && cpu.unclean.load(Ordering::Relaxed) != 0
+                    && distance(here, &cpu.topology) == far
+            })
+        };
+        for owner in (0..=2).flat_map(near) {
+            at.hook.yield_at("sched_help");
+            let mut lane = locked(&owner.finalizers, at);
+            let run = lane.next_for_idle(port.now_ns);
+            self.leave_cleanup(port, owner, lane, at);
+            if run.is_some() {
+                return Ok(run);
+            }
+        }
+        Ok(None)
+    }
+
+    /// This CPU has taken from the lane of `owner` what it does now. If more is left that
+    /// others may do, it calls the nearest CPU without a thread.
+    fn leave_cleanup<M: IrqMask>(
+        &self,
+        port: &mut CpuPort,
+        owner: &CpuShared,
+        lane: IrqSpinMutexGuard<'_, FinalizerLane, M>,
+        at: At<'_, M>,
+    ) {
+        owner.unclean.store(lane.waiting(), Ordering::Relaxed);
+        let more = lane.has_work_for_others();
+        drop(lane);
+        if !more {
+            return;
+        }
+        at.hook.yield_at("sched_unclean");
+        // A CPU that becomes idle says so and then looks for work like this.
+        fence(Ordering::SeqCst);
+        let idle = self.idle.read();
+        let free = self.cpus.as_slice().iter().filter(|cpu| {
+            let id = cpu.topology.cpu;
+            let other = id != port.cpu && id != owner.topology.cpu;
+            other && idle >> id & 1 != 0
+        });
+        let nearest = free.min_by_key(|cpu| distance(&owner.topology, &cpu.topology));
+        if let Some(helper) = nearest {
+            port.kicks |= self.idle.take(1 << helper.topology.cpu);
+        }
+    }
+
+    /// The slice is over after `ran_ns`. `done` means that the region is clean. The answer is
+    /// who has to be interrupted: the CPU that has the rest of the work, if this one helped.
+    pub fn finalizer_ran<M: IrqMask>(
+        &self,
+        port: &mut CpuPort,
+        run: FinalizerRun,
+        ran_ns: u64,
+        done: bool,
+        at: At<'_, M>,
+    ) -> Result<CpuSet, SchedError> {
+        let owner = self.cpu(run.ticket.cpu)?;
+        let mut lane = locked(&owner.finalizers, at);
+        lane.ran(run, ran_ns, done)?;
+        owner.unclean.store(lane.waiting(), Ordering::Relaxed);
+        drop(lane);
+        port.now_ns = port.now_ns.saturating_add(ran_ns);
+        let helped = run.ticket.cpu != port.cpu;
+        Ok(CpuSet::from(helped && !done) << run.ticket.cpu)
     }
 
     // What a CPU does for itself.
@@ -1196,11 +1448,17 @@ impl SchedCore {
             let slice = t.wall_slice_ns(me.topology.capacity);
             (t.id, t.lane.kind(), port.now_ns.saturating_add(slice))
         });
-        let soon = |deadline_ns| {
+        let cleanup = if me.unclean.load(Ordering::Relaxed) == 0 {
+            None
+        } else {
+            let level = port.current.as_ref().map(ThreadRecord::effective_priority);
+            locked(&me.finalizers, at).next_look_ns(port.now_ns, level)
+        };
+        let soon = |deadline_ns: Option<u64>| {
             if port.again {
                 Some(port.now_ns)
             } else {
-                deadline_ns
+                deadline_ns.into_iter().chain(cleanup).min()
             }
         };
         let action = match next {
@@ -1234,6 +1492,9 @@ impl SchedCore {
     fn leave_idle(&self, port: &mut CpuPort) {
         if mem::take(&mut port.idle) {
             self.idle.take(1 << port.cpu);
+            for group in self.groups.as_slice() {
+                group.helpers.take(1 << port.cpu);
+            }
         }
     }
 
@@ -1566,7 +1827,8 @@ impl SchedCore {
         }
     }
 
-    /// A slot that waits for this CPU and that it does not use goes to the next.
+    /// A slot that waits for this CPU and that it does not use goes to the next. If
+    /// none waits, an idle CPU can use it for a thread that is ready elsewhere.
     fn pass_on_slots(&self, port: &mut CpuPort) {
         for group in self.groups.as_slice() {
             for slot in group.slots.as_slice() {
@@ -1574,6 +1836,7 @@ impl SchedCore {
                     port.kicks |= group.give_back(slot, port.cpu);
                 }
             }
+            port.kicks |= group.call_helper(port.cpu);
         }
     }
 
@@ -1659,6 +1922,8 @@ impl SchedCore {
 
     /// Take a ready thread from another CPU, the nearest first (§8.5). The other
     /// queue is free again before this one touches anything of its own (DEC-19).
+    /// A CPU that has said that it is idle must not miss anything: it dispatches
+    /// again if someone else had the queue or was faster at a slot.
     fn steal<M: IrqMask>(&self, port: &mut CpuPort, me: &CpuShared, at: At<'_, M>) -> bool {
         if me.topology.leased_to.is_some() {
             return false;
@@ -1690,6 +1955,7 @@ impl SchedCore {
     ) -> bool {
         at.hook.yield_at("sched_steal");
         let Some(mut queue) = other.queue.try_lock(at.cpu, at.mask) else {
+            port.again |= port.idle;
             return false;
         };
         at.hook.yield_at("sched_steal_held");
@@ -1699,12 +1965,13 @@ impl SchedCore {
         }
         let loaded = other.loaded.load(Ordering::Acquire);
         let movable = |t: &ThreadRecord| t.is_stealable() && t.id + 1 != loaded;
+        let (cpu, idle) = (port.cpu, port.idle);
         let facts = |id: GroupId| {
             let (place, group) = self.group(id)?;
             Some(GroupTurn {
                 id,
                 one_slot: group.cap == Some(1),
-                open: group.has_slot_for(port.cpu),
+                open: group.has_slot_for(cpu) || idle && group.gets_helper(cpu),
                 vruntime_ns: 0,
                 total_service_ns: 0,
                 cancel_streaks: queue.history.get(place)?.streaks(group.cap != Some(1)),
@@ -1725,6 +1992,7 @@ impl SchedCore {
             return false;
         };
         let Some(slot) = group.enter(choice.tid, port.cpu) else {
+            port.again |= port.idle;
             return false;
         };
         let Some(mut t) = queue.take(choice.tid, &other.count) else {

@@ -13,12 +13,14 @@
 
 extern crate alloc;
 
+pub mod finalizers;
 pub mod port;
 pub mod shared;
 pub mod smp;
 pub mod timer;
 
 use core::cmp::Reverse;
+use finalizers::{FinalizerLane, FinalizerRun, FinalizerTicket, FinalizerWork};
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, MpscInbox, SyncError, YieldHook};
 use fos_nucleus_collections::{CollectionError, FallibleMap, FallibleVec};
 use fos_nucleus_region::{ProcessAccess, RegionError, RegionOp, RegionReply, RegionRuntime};
@@ -60,6 +62,7 @@ pub const FINALIZER_FLOOR_NUM: u64 = 1;
 pub const FINALIZER_FLOOR_DEN: u64 = 10;
 
 /// Contention ceiling for aggregate finalizer service (6/10 = 60%, leaving >= 40% R_crit).
+/// It and the floor hold over a few slices, not over the time since the boot.
 pub const FINALIZER_CEILING_NUM: u64 = 6;
 pub const FINALIZER_CEILING_DEN: u64 = 10;
 
@@ -600,24 +603,6 @@ impl ThreadSpec {
     }
 }
 
-/// Kernel finalizer work item carrying a protected ticket (§8.2, `fos-lwt2`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FinalizerWork {
-    pub region: RegionId,
-    pub group: GroupId,
-    pub inherited_priority: u8,
-    pub protected_ticket_id: u64,
-    pub work_ns: u64,
-    pub deadline_ns: u64,
-    pub debited: bool,
-}
-
-impl FinalizerWork {
-    fn rank(&self) -> (u8, Reverse<u64>) {
-        (self.inherited_priority, Reverse(self.deadline_ns))
-    }
-}
-
 /// Exclusive virtual-CPU slot state (`fos-5gru`, `fos-2pri`, DEC-60).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VcpuSlot {
@@ -924,9 +909,7 @@ pub struct CpuRunQueue {
     // Allocated on the first arm. CPUs with no timers never need the
     // wheel's 1024 buckets, including during early boot.
     timers: Option<TimerPort>,
-    /// Reverse dispatch order, so removing the next ticket never shifts its peers.
-    pub finalizers: FallibleVec<FinalizerWork>,
-    pub finalizer_served_ns: u64,
+    finalizers: FinalizerLane,
     pub total_dispatched_ns: u64,
     pub local_threads: FallibleVec<ThreadId>,
     pub deferred_irqs: FallibleVec<u64>,
@@ -953,8 +936,7 @@ impl CpuRunQueue {
             slice_deadline_ns: None,
             pending_budget_event: BudgetEvent::None,
             timers: None,
-            finalizers: FallibleVec::new(),
-            finalizer_served_ns: 0,
+            finalizers: FinalizerLane::new(topology.cpu),
             total_dispatched_ns: 0,
             local_threads: FallibleVec::new(),
             deferred_irqs: FallibleVec::new(),
@@ -990,13 +972,6 @@ pub enum DispatchAction {
         from: Option<ThreadId>,
         to: ThreadId,
         lane: LaneKind,
-        next_deadline_ns: Option<u64>,
-    },
-    RunFinalizer {
-        from: Option<ThreadId>,
-        region: RegionId,
-        ticket_id: u64,
-        work_ns: u64,
         next_deadline_ns: Option<u64>,
     },
     Idle {
@@ -1327,7 +1302,6 @@ pub struct Scheduler<'r> {
     cpus: FallibleVec<CpuRunQueue>,
     groups: FallibleMap<GroupId, SchedulingGroup>,
     threads: FallibleMap<ThreadId, ThreadRecord>,
-    debited_finalizer_tickets: FallibleVec<u64>,
     next_seq: u64,
     last_rebalance_ns: u64,
 }
@@ -1354,7 +1328,6 @@ impl<'r> Scheduler<'r> {
             cpus,
             groups: FallibleMap::new(),
             threads: FallibleMap::new(),
-            debited_finalizer_tickets: FallibleVec::new(),
             next_seq: 1,
             last_rebalance_ns: 0,
         })
@@ -1390,10 +1363,6 @@ impl<'r> Scheduler<'r> {
         self.threads.get_mut(&tid).ok_or(SchedError::InvalidThread)
     }
 
-    pub fn debited_tickets(&self) -> &[u64] {
-        self.debited_finalizer_tickets.as_slice()
-    }
-
     pub fn threads_slice(&self) -> &[(ThreadId, ThreadRecord)] {
         self.threads.as_slice()
     }
@@ -1421,6 +1390,10 @@ impl<'r> Scheduler<'r> {
             return Err(SchedError::DuplicateId);
         }
         let cpu_count = self.cpus.len();
+        for cpu in 0..cpu_count {
+            let rq = self.cpu_mut(cpu)?;
+            rq.finalizers.admits_group(weight, rq.now_ns, budget)?;
+        }
         let slots = GroupSlotPool::try_new(slot_cap, budget)?;
         let mut per_cpu_share = FallibleVec::try_with_capacity(cpu_count, budget)?;
         for _ in 0..cpu_count {
@@ -1458,6 +1431,10 @@ impl<'r> Scheduler<'r> {
             queues,
         };
         let _ = self.groups.try_insert(id, group, budget)?;
+        for cpu in 0..cpu_count {
+            let rq = self.cpu_mut(cpu)?;
+            rq.finalizers.add_group(id, weight, rq.now_ns);
+        }
         Ok(())
     }
 
@@ -1842,62 +1819,107 @@ impl<'r> Scheduler<'r> {
         Ok(admitted)
     }
 
-    /// Admit a kernel finalizer work item with bounded floor-deadline admission check (§8.2, `fos-lwt2`).
-    pub fn admit_finalizer(
+    // Finalizers (§8.2, `fos-lwt2`). The rules are those of `FinalizerLane`.
+
+    /// Reserve time on a CPU for the cleanup of a region that opens.
+    pub fn reserve_finalizer(
         &mut self,
         cpu: CpuId,
-        item: FinalizerWork,
+        work: FinalizerWork,
         budget: &mut AllocBudget,
-        hook: &dyn YieldHook,
+    ) -> Result<FinalizerTicket, SchedError> {
+        let rq = self.cpu_mut(cpu)?;
+        if work.group.is_some_and(|group| !rq.topology.admits(group)) {
+            return Err(SchedError::WrongState);
+        }
+        rq.finalizers.make_room(budget)?;
+        rq.finalizers.reserve(work, rq.now_ns)
+    }
+
+    /// The region needs no cleanup.
+    pub fn release_finalizer(&mut self, ticket: FinalizerTicket) -> Result<(), SchedError> {
+        self.cpu_mut(ticket.cpu)?.finalizers.release(ticket)?;
+        Ok(())
+    }
+
+    /// The work of an open region goes to another CPU. That one has time for it first. A
+    /// refusal leaves the old ticket as it was.
+    pub fn move_finalizer(
+        &mut self,
+        ticket: FinalizerTicket,
+        to: CpuId,
+        budget: &mut AllocBudget,
+    ) -> Result<FinalizerTicket, SchedError> {
+        let work = self.cpu(ticket.cpu)?.finalizers.held(ticket)?;
+        if work.pinned || to == ticket.cpu {
+            return Err(SchedError::WrongState);
+        }
+        let there = self.reserve_finalizer(to, work, budget)?;
+        self.release_finalizer(ticket)?;
+        Ok(there)
+    }
+
+    /// The region closes. `priority` is the highest among the region, the closer and those
+    /// who wait for the end.
+    pub fn close_finalizer(
+        &mut self,
+        ticket: FinalizerTicket,
+        priority: u8,
     ) -> Result<(), SchedError> {
-        if item.inherited_priority > MAX_PRIORITY || item.work_ns == 0 {
-            return Err(SchedError::InvalidCapacity);
+        let rq = self.cpu_mut(ticket.cpu)?;
+        rq.finalizers.close(ticket, priority, rq.now_ns)
+    }
+
+    pub fn raise_finalizer(
+        &mut self,
+        ticket: FinalizerTicket,
+        priority: u8,
+    ) -> Result<(), SchedError> {
+        self.cpu_mut(ticket.cpu)?.finalizers.raise(ticket, priority)
+    }
+
+    /// Ask this after each dispatch, before the CPU goes to its thread or sleeps. The thread
+    /// stays where it is meanwhile and does not pay. A CPU without a thread helps another one.
+    pub fn next_finalizer(&mut self, cpu: CpuId) -> Result<Option<FinalizerRun>, SchedError> {
+        let rq = self.before_dispatch(cpu)?;
+        let (now_ns, here) = (rq.now_ns, rq.topology);
+        let current = rq.current.map(|tid| self.thread(tid)).transpose()?;
+        let level = current.map(ThreadRecord::effective_priority);
+        let own = self.cpu_mut(cpu)?.finalizers.next(now_ns, level);
+        if own.is_some() || level.is_some() || here.leased_to.is_some() {
+            return Ok(own);
         }
-        if item.debited
-            || self
-                .debited_finalizer_tickets
-                .as_slice()
-                .contains(&item.protected_ticket_id)
-            || self.cpus.as_slice().iter().any(|rq| {
-                rq.finalizers
-                    .as_slice()
-                    .iter()
-                    .any(|f| f.protected_ticket_id == item.protected_ticket_id)
-            })
-        {
-            return Err(SchedError::DuplicateTicketDebit);
-        }
-        let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-        rq.lock_state
-            .acquire(LockClass::RunQueue(cpu), budget, hook)?;
-        // Insert before equal ranks so popping from the end serves ties FIFO.
-        // Check the prospective order without allocating or publishing a ticket.
-        let queue = rq.finalizers.as_slice();
-        let index = queue.partition_point(|f| f.rank() < item.rank());
-        let (later, earlier) = queue.split_at(index);
-        let mut pending_ns = 0u128;
-        let fits = earlier
-            .iter()
-            .rev()
-            .chain(core::iter::once(&item))
-            .chain(later.iter().rev())
-            .all(|f| {
-                pending_ns += u128::from(f.work_ns);
-                let window = u128::from(f.deadline_ns.saturating_sub(rq.now_ns));
-                f.deadline_ns == u64::MAX
-                    || pending_ns
-                        <= window * u128::from(FINALIZER_FLOOR_NUM)
-                            / u128::from(FINALIZER_FLOOR_DEN)
-            });
-        let admitted = if fits {
-            rq.finalizers
-                .try_insert(index, item, budget)
-                .map_err(SchedError::from)
-        } else {
-            Err(SchedError::FinalizerOvercommitted)
+        let others = self.cpus.as_slice().iter();
+        let nearest = others
+            .filter(|rq| rq.topology.cpu != cpu && rq.finalizers.has_work_for_others())
+            .min_by_key(|rq| (distance(&here, &rq.topology), rq.topology.cpu));
+        let Some(owner) = nearest.map(|rq| rq.topology.cpu) else {
+            return Ok(None);
         };
-        rq.lock_state.release(LockClass::RunQueue(cpu), hook)?;
-        admitted
+        Ok(self.cpu_mut(owner)?.finalizers.next_for_idle(now_ns))
+    }
+
+    /// The slice on `cpu` is over after `ran_ns`. A refusal changes nothing. If `cpu` helped
+    /// and the region is not clean, the CPU of the ticket has to look again too.
+    pub fn finalizer_ran(
+        &mut self,
+        cpu: CpuId,
+        run: FinalizerRun,
+        ran_ns: u64,
+        done: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<(), SchedError> {
+        self.cpu(run.ticket.cpu)?.finalizers.takes(run)?;
+        let end_ns = self.cpu(cpu)?.now_ns.saturating_add(ran_ns);
+        let sample = self.prepare_time(cpu, end_ns, budget)?;
+        self.publish_time(cpu, sample, budget)?;
+        let owner = self.cpu_mut(run.ticket.cpu)?;
+        owner.finalizers.ran(run, ran_ns, done)?;
+        let rq = self.cpu_mut(cpu)?;
+        rq.total_dispatched_ns = rq.total_dispatched_ns.saturating_add(ran_ns);
+        // The thread has as much of its slice left as before.
+        rq.slice_deadline_ns = rq.slice_deadline_ns.map(|end| end.saturating_add(ran_ns));
+        Ok(())
     }
 
     /// The balancing pass (§8.3, `fos-htx4`). Divide each group's weight among
@@ -2114,7 +2136,7 @@ impl<'r> Scheduler<'r> {
                     .cpus
                     .as_slice()
                     .iter()
-                    .any(|rq| rq.finalizers.as_slice().iter().any(|f| f.region == id)) =>
+                    .any(|rq| rq.finalizers.cleans(id)) =>
             {
                 return Err(SchedError::Region(fos_nucleus_region::RegionError::Busy));
             }
@@ -2218,8 +2240,7 @@ impl<'r> Scheduler<'r> {
         }
     }
 
-    /// Both ticks and bounded finalizers advance the same local wheel.
-    /// Reserve before a finalizer can preempt or consume its ticket.
+    /// Both ticks and finalizers advance the same local wheel.
     fn prepare_time(
         &mut self,
         cpu: CpuId,
@@ -2369,16 +2390,6 @@ impl<'r> Scheduler<'r> {
             turn_over: expired || prev_cur.is_none(),
         };
         let candidate = self.pick_from_queue(cpu, turn)?;
-        let priority = candidate
-            .as_ref()
-            .map(|c| self.thread(c.tid))
-            .transpose()?
-            .map(ThreadRecord::effective_priority)
-            .max(runnable.map(ThreadRecord::effective_priority));
-        if let Some(fin_action) = self.try_dispatch_finalizer(cpu, priority, budget, hook)? {
-            return Ok(fin_action);
-        }
-
         if let Some(choice) = candidate
             && (expired || prev_cur.is_none_or(|cur| self.should_preempt(cur, choice.tid)))
         {
@@ -2510,76 +2521,6 @@ impl<'r> Scheduler<'r> {
             t.lane.requeue(&mut self.next_seq);
         }
         Ok(())
-    }
-
-    fn try_dispatch_finalizer(
-        &mut self,
-        cpu: CpuId,
-        top_thread_prio: Option<u8>,
-        budget: &mut AllocBudget,
-        hook: &dyn YieldHook,
-    ) -> Result<Option<DispatchAction>, SchedError> {
-        let rq = self.cpu(cpu)?;
-        let Some(item) = rq.finalizers.as_slice().last() else {
-            return Ok(None);
-        };
-        let prev_cur = rq.current;
-        if let Some(priority) = top_thread_prio {
-            let served = u128::from(rq.finalizer_served_ns);
-            let total = u128::from(rq.total_dispatched_ns);
-            let work = u128::from(item.work_ns);
-            let floor_owed =
-                served * u128::from(FINALIZER_FLOOR_DEN) <= total * u128::from(FINALIZER_FLOOR_NUM);
-            let under_ceiling = (served + work) * u128::from(FINALIZER_CEILING_DEN)
-                <= (total + work) * u128::from(FINALIZER_CEILING_NUM);
-            if !floor_owed && (!under_ceiling || item.inherited_priority < priority) {
-                return Ok(None);
-            }
-        }
-
-        let cand_ticket = item.protected_ticket_id;
-        if item.debited
-            || self
-                .debited_finalizer_tickets
-                .as_slice()
-                .contains(&cand_ticket)
-        {
-            return Err(SchedError::DuplicateTicketDebit);
-        }
-        let finish = rq.now_ns.saturating_add(item.work_ns);
-        let sample = self.prepare_time(cpu, finish, budget)?;
-        // No second lock admission after displacing the caller. The debit
-        // is funded and requeue leaves the selected ticket at the tail.
-        self.debited_finalizer_tickets.try_reserve(1, budget)?;
-        let lock = LockClass::RunQueue(cpu);
-        self.cpu_mut(cpu)?.lock_state.acquire(lock, budget, hook)?;
-        let result = (|| {
-            self.requeue_current_locked(cpu, budget)?;
-            let item = self
-                .cpu_mut(cpu)?
-                .finalizers
-                .pop()
-                .ok_or(SchedError::WrongState)?;
-            self.debited_finalizer_tickets
-                .try_push(cand_ticket, budget)?;
-            Ok::<_, SchedError>(item)
-        })();
-        self.cpu_mut(cpu)?.lock_state.release(lock, hook)?;
-        let item = result?;
-        self.publish_time(cpu, sample, budget)?;
-        {
-            let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            rq.finalizer_served_ns = rq.finalizer_served_ns.saturating_add(item.work_ns);
-            rq.total_dispatched_ns = rq.total_dispatched_ns.saturating_add(item.work_ns);
-            rq.idle = false;
-        }
-        Ok(Some(DispatchAction::RunFinalizer {
-            from: prev_cur,
-            region: item.region,
-            ticket_id: item.protected_ticket_id,
-            work_ns: item.work_ns,
-            next_deadline_ns: Some(finish),
-        }))
     }
 
     /// Only a slot held by this CPU can be returned as part of a local
@@ -2917,32 +2858,8 @@ impl<'r> Scheduler<'r> {
             .current
             .and_then(|cur| self.threads.get(&cur))
             .map(ThreadRecord::effective_priority);
-        let served = u128::from(rq.finalizer_served_ns);
-        let total = u128::from(rq.total_dispatched_ns);
-        let floor_owed =
-            served * u128::from(FINALIZER_FLOOR_DEN) <= total * u128::from(FINALIZER_FLOOR_NUM);
-        for fin in rq.finalizers.as_slice() {
-            if fin.deadline_ns < u64::MAX {
-                let target = if let Some(priority) = cur_prio {
-                    let work = u128::from(fin.work_ns);
-                    let under_ceiling = (served + work) * u128::from(FINALIZER_CEILING_DEN)
-                        <= (total + work) * u128::from(FINALIZER_CEILING_NUM);
-                    let deferred =
-                        !floor_owed && (!under_ceiling || fin.inherited_priority < priority);
-                    if deferred && fin.deadline_ns <= rq.now_ns {
-                        let need = (served * u128::from(FINALIZER_FLOOR_DEN))
-                            .saturating_sub(total * u128::from(FINALIZER_FLOOR_NUM))
-                            .div_ceil(u128::from(FINALIZER_FLOOR_NUM));
-                        rq.now_ns
-                            .saturating_add(u64::try_from(need).unwrap_or(u64::MAX))
-                    } else {
-                        fin.deadline_ns
-                    }
-                } else {
-                    fin.deadline_ns
-                };
-                earliest = Some(earliest.map_or(target, |e| e.min(target)));
-            }
+        if let Some(at) = rq.finalizers.next_look_ns(rq.now_ns, cur_prio) {
+            earliest = Some(earliest.map_or(at, |e| e.min(at)));
         }
         Ok(earliest.map(|deadline| deadline.max(rq.now_ns)))
     }
@@ -2962,7 +2879,7 @@ pub enum OracleFault {
     SlotExclusivityViolation(GroupId, SlotId),
     SlotOwnershipMismatch(GroupId, SlotId),
     RelinquishingSlotOccupied(GroupId, SlotId),
-    DuplicateFinalizerDebit(u64),
+    FinalizerAccount(CpuId),
     DonatedBudgetThrottled(ThreadId),
     LeaseMismatch(ThreadId, CpuId),
 }
@@ -2970,7 +2887,7 @@ pub enum OracleFault {
 pub struct SchedulerOracle;
 
 impl SchedulerOracle {
-    /// Independently audit every CPU queue, slot pool, thread record, and debited ticket.
+    /// Independently audit every CPU queue, slot pool, thread record and finalizer place.
     pub fn verify(sched: &Scheduler) -> Result<(), OracleFault> {
         // 1. No leaked locks at quiescent boundary (DEC-19).
         for rq in sched.cpus_slice() {
@@ -2979,11 +2896,10 @@ impl SchedulerOracle {
             }
         }
 
-        // 2. Duplicate finalizer ticket debit check (fos-lwt2).
-        let tickets = sched.debited_tickets();
-        for (i, &t) in tickets.iter().enumerate() {
-            if tickets[i + 1..].contains(&t) {
-                return Err(OracleFault::DuplicateFinalizerDebit(t));
+        // 2. Each accepted cleanup has one place, and its group can still pay for it (fos-lwt2).
+        for rq in sched.cpus_slice() {
+            if !rq.finalizers.adds_up() {
+                return Err(OracleFault::FinalizerAccount(rq.topology.cpu));
             }
         }
 

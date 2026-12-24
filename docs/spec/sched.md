@@ -55,6 +55,12 @@ Fixed constants for G1:
 * Finalizer floor `1/10` (10%) of per-CPU service under saturation and contention
   ceiling `C_max = 6/10` (60%, leaving `R_crit >= 4/10` for critical system
   services such as `witnessd`, `blockd`, and `netd`).
+* `FINALIZER_SLICE_NS = 500_000` (0.5 ms `[TARGET]`): the longest piece of cleanup before
+  the CPU looks again. `MASKED_NS = 50_000` `[TARGET]`: how long a CPU may take no
+  interrupt. `FINALIZER_DELAY_NS = 10 * FINALIZER_SLICE_NS + MASKED_NS` follows from both.
+* `FINALIZER_WINDOWS_NS`: nine classes, 10 ms and each one twice the one before. A cleanup
+  ends within its window after the close.
+* `SYSTEM_PART = 4`: a quarter of the floor belongs to the kernel's own services.
 
 ### State and its owners
 
@@ -69,6 +75,10 @@ over all of it (DEC-19). Every piece of state has one owner:
   `RunQueue(cpu)`. It holds the records of the threads that are ready there, and
   per group the cancel streaks and its last turns. Only its CPU inserts. A thief may remove, with
   `try_lock`. Storage grows outside the lock.
+* **The finalizer lane of a CPU** (`FinalizerLane`), behind its own leaf lock of class
+  `IrqShared`. It holds the reservations for open regions, the closed regions that are not
+  clean yet and the accounts of the groups. A word beside it says how many closed regions
+  wait, so a dispatch without cleanup takes no lock for it.
 * **The cell of a thread**, behind its own leaf lock of class `IrqShared`. It
   holds the record while the thread is blocked, throttled, exited or woken but
   not yet admitted, and the requests of other CPUs while it is not.
@@ -118,7 +128,8 @@ the two. A waker posts first and then reads what the CPU runs, with the same
 fence. One of the two sees the other. An idle CPU also enters itself in the set
 of idle CPUs and then tries once more to steal. Whoever leaves a thread ready
 that others may take looks into that set afterwards and has the nearest idle CPU
-interrupted (`CpuPort::take_kicks`).
+interrupted (`CpuPort::take_kicks`). A CPU that finds the queue of another one
+locked does not know what waits there. It does not sleep but looks again.
 
 **No forgotten waiter for a slot, and no unfair one.** A CPU that leaves a ready
 thread aside because the group has no free slot enters itself at the group, then
@@ -127,6 +138,13 @@ slot back reserves it for the next waiting CPU, in the order of their numbers,
 and has that CPU interrupted. A running thread whose turn is over does so as
 well when another CPU waits. A CPU that no longer needs the slot reserved for it
 passes it on in the same dispatch.
+
+An idle CPU enters itself at the group too, as a helper, when only the missing slot
+keeps it from taking a thread that waits on another CPU. If a slot is free after a
+dispatch or after `ack_slot_relinquish` and no CPU waits for it, one helper is
+interrupted. Without this a slot that goes only round CPUs with something more
+urgent ends free, and nobody hears of it. The CPU that confirms a slot can itself be
+the one to look again.
 
 **Balancing.** Each CPU publishes the service of a group as a count that only
 grows. One CPU at a time runs the pass, by `try_lock`. It notes the counts that it
@@ -141,10 +159,10 @@ the inbox, in their order. A CPU whose thread has just blocked or ended cannot g
 back to it. Without memory it chooses among the threads that it already has, or
 idles, and its next deadline is now.
 
-`SchedCore` covers threads, groups, slots and their budgets. It does not have
-kernel finalizers, region timers (NUC.10) or direct switches yet. `Scheduler` has
-them, for one caller that owns all CPUs. Both use the same functions for the
-order of threads, the wake placement, the charge and the group clocks. The boot
+`SchedCore` covers threads, groups, slots, their budgets and finalizers. It does not
+have region timers (NUC.10) or direct switches yet. `Scheduler` has them, for one
+caller that owns all CPUs. Both use the same functions for the order of threads, the
+wake placement, the charge, the group clocks and the finalizer lane. The boot
 image runs `Scheduler` on one CPU and `SmpScheduler` on several until `SchedCore`
 takes over from both (`fos-gmu0o.3.2`).
 
@@ -175,16 +193,10 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   SMT lease management belong to NUC.04.
 * **Dispatch order (DEC-55):**
   1. Drain the local `MpscInbox`.
-  2. Admit due kernel finalizers at inherited priority when the guaranteed floor
-     is owed or when no higher-priority work conflicts, respecting `C_max` under
-     contention and sharing idle capacity freely. Debit each protected ticket
-     exactly once (`fos-lwt2`).
-     On one CPU, order the queue by descending inherited priority, then
-     earliest deadline, then admission order. Before inserting, check the
-     cumulative work through **each** finite deadline in that dispatch order
-     against the floor available from the current clock. Work without a
-     deadline still counts ahead of a lower-priority ticket. Refusal leaves
-     all previously accepted tickets and their order intact.
+  2. After the choice of a thread, and before the CPU goes to it, ask for a slice of
+     cleanup (`next_finalizer`), see **Finalizers** below. The CPU runs it on the
+     stack and at the expense of nobody, reports it (`finalizer_ran`) and dispatches
+     again. The thread stays where it is meanwhile and keeps its slice.
   3. Select the highest non-empty effective priority level
      `min(base_priority, budget_ceiling).max(pi_boost)`.
   4. Within the level, pick the eligible `SchedulingGroup` whose clock on this
@@ -225,8 +237,52 @@ verified independently for linearizability over the cross-CPU monotonic clock.
      thefts count as turns of the owner.
      A failed try-lock or allocation counts nothing and starts no sweep.
   7. Compute the tickless next deadline as the minimum of slice expiry, earliest
-     timed deadline, earliest finalizer deadline and the local wheel's
-     slack-coalesced shot. An idle CPU with an armed timer still has a deadline.
+     timed deadline, the next moment at which a waiting cleanup may run and the local
+     wheel's slack-coalesced shot. An idle CPU with an armed timer still has a deadline.
+* **Finalizers (§8.2, DEC-55, `fos-lwt2`).** Closing a region leaves bounded work for the
+  kernel. Each CPU has a lane for it.
+  - *Reserve at open.* Whoever opens a region reserves its cleanup first: the most work
+    that it can take, the window in which it ends, and the group that pays. A close is
+    never refused, because the refusal comes at the open. A region that needs no cleanup
+    gives its place back.
+  - *Admission.* Of each floor a quarter belongs to the kernel's own services, and the
+    groups have the rest by their weights. For each window `w` the work of an account that
+    could be due within `w`, if all its regions closed now, must fit into its part of
+    `w - FINALIZER_DELAY_NS`. A group that asks for more is refused with
+    `FinalizerOvercommitted`. Others are not affected, and neither is what was accepted. A
+    new group makes the parts smaller, so it is refused if an accepted cleanup would no
+    longer have its time.
+  - *What an account has used.* A part pays for work as if it served its group alone. The
+    floor serves the earliest deadline of all groups, so it can finish the work of one
+    group before its part has paid. The rest stays on the account with its deadline until
+    it is paid, because another group has waited for it. So a group gets the same answers
+    whatever the others do. Idle time and time above the floor cost no part.
+  - *Floor.* While accepted work waits, a slice of it begins at the latest ten times the
+    length of the last one after that one could begin. The floor serves the earliest
+    deadline first and does not ask for priorities. Each accepted cleanup ends in its
+    window: the parts alone would do it, and serving by deadline does it whenever anything
+    does. `FINALIZER_DELAY_NS` is the rest after a slice that has just begun, and a late
+    interrupt.
+  - *Above the floor.* The highest inherited priority comes first, the maximum of region,
+    closer and waiters. It runs before a thread of the same or a lower level.
+  - *Ceiling.* On a CPU that has a thread, a slice of either kind is followed by a rest of
+    two thirds of its length. Only the floor goes on in that time. The ceiling does not
+    remember earlier time. The floor counts at most `MASKED_NS` of it, in case an
+    interrupt came late. So a quiet hour allows no storm, and a CPU that was away for
+    longer, for example because its host stopped it, does not catch up.
+  - *Idle CPUs.* A CPU without a thread runs its own cleanup, then that of the nearest
+    CPU that has some, except pinned work. This counts against neither of them. If it
+    stops before the region is clean, it calls the CPU that has the place. Whoever has
+    taken from a lane what it does now, and leaves more that others may do, calls the
+    nearest CPU without a thread. So does a CPU at each dispatch whose own lane has such
+    work that it may not do yet. Leased CPUs are not called.
+  - *Moves.* The place for an open region can move to another CPU. That one accepts it
+    first, and only then the old one gives it up. Pinned work stays.
+  - *More than reserved.* A cleanup that is not done when its work is used up has no claim
+    any more. It runs when no accepted work waits.
+  - *Tickets.* A ticket names CPU, place and generation. It is spent when the region is
+    clean, given back or moved. After that it is refused, and so is a second report of one
+    slice.
 * **Group clocks (§8.3, DEC-33, `fos-htx4`).** Divide a group's weight among the
   CPUs by capped local demand `min(eligible_runnable, 1) * capacity`, normalized
   over the CPUs that may run it, preserving fractional credit. A group has one
@@ -334,9 +390,9 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   coordinator even if no ordinary timer survives cancellation.
 * **Clock progression.** CPU 0 covers the tree's next deadline while idle.
   Per-CPU samples are monotonic locally. The region clock observes their
-  maximum. Advance the wheel on both a deferred tick and completion of a
-  bounded finalizer. Fund timer output before preempting a thread or charging
-  a finalizer ticket. Refusal leaves the work queued and both clocks unchanged.
+  maximum. Advance the wheel on both a deferred tick and the end of a slice of
+  cleanup. Fund timer output before preempting a thread or reporting that slice.
+  Refusal leaves the slice unreported and both clocks unchanged.
 * **One-shot port bindings.** Latch the first matching assertion, including
   the observed mask and sequence, until consumption. Later transitions can
   accumulate on an edge-triggered binding but cannot alter a latched one-shot.
@@ -385,8 +441,9 @@ verified independently for linearizability over the cross-CPU monotonic clock.
 ## Invariants
 
 * `FOS-INV-08` (bounded cancellation): cancel-lane threads use frozen cohorts and
-  kernel finalizers carry admission-bounded liabilities so no cancelled region
-  starves behind unbounded new cancels or ready work.
+  each kernel finalizer has a place that was funded before its region opened, so no
+  cancelled region starves behind unbounded new cancels or ready work. An accepted
+  cleanup that takes no more than its reserved work ends in its window.
 * DEC-19 (lock hierarchy) requires every run-queue transition to check
   `CpuLockState` and forbids holding two `LockClass::RunQueue` guards
   simultaneously. For `FOS-INV-09`, replay the same inputs and CPU turns
@@ -456,9 +513,11 @@ scheduler clock, streak, sweep or queue position.
   `SchedError::StaleSlotHandoff`.
 * Attempting to acquire a second run-queue lock fails closed via `CpuLockState`
   (`SchedError::LockOrder`).
-* Finalizer admission that would breach the CPU floor deadline window fails
-  closed with `SchedError::FinalizerOvercommitted`, rejecting only the
-  overcommitting group.
+* A reservation or a new group for which the floor has no time fails closed with
+  `SchedError::FinalizerOvercommitted` and changes nothing. A ticket that was spent
+  returns `SchedError::DuplicateTicketDebit`, a second report of a slice
+  `SchedError::WrongState`.
+* A close, a raise and a slice allocate nothing. The room for them comes with the place.
 
 ## Nerve interface
 
@@ -514,7 +573,9 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   saved. It fails if that word is stored without `Release` ordering. Another test
   lets two CPUs cross: one falls asleep while the other wakes a thread, or one waits
   for a slot while the other leaves it. Whoever comes second must see the first, and
-  that fails without any one of the full fences. In others two CPUs want the last slot
+  that fails without any one of the full fences. In another a thread leaves the only slot
+  of its group, and the interrupts that follow come in every order: in none may the slot
+  stay free beside an idle CPU. In others two CPUs want the last slot
   of a group and only one may get it, a CPU passes on a slot that it does not use, and
   a thread that goes hides no other in the table. At the end of every run the counts
   that divide the weights are back at zero.
@@ -523,13 +584,21 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   registers of one thread, that no thread with an unread letter sleeps, that nothing
   waits while a CPU that could run it sleeps, that no more threads of a group run than
   its cap, that every granted ns is charged or left, that a ready thread waits a bounded
-  number of dispatches in a crowd, and that no CPU asks for two locks at once. Each rule
+  number of dispatches in a crowd, that a closed region is not left waiting while its own
+  CPU sleeps or while another one sleeps that may help, and that no CPU asks for two locks
+  at once. It makes no claim about a thread of a one-slot group while another one waits
+  there that has to stay on its CPU (dispatch order, step 6). Each rule
   must catch a planted mistake of the caller: a lost interrupt, a switch reported before
   the save, a wake count read too late, a slot left too early, a lost grant, a call under
-  another lock, a clock that stands still.
-* `fos-lwt2`: saturate a CPU with simultaneous closes alongside critical service
-  threads; verify finalizer floor, contention ceiling `C_max`, and single debit
-  per protected ticket, catching a seeded double debit.
+  another lock, a region left half clean without a word to its CPU, a call for help that
+  nobody hears, a clock that stands still.
+* `fos-lwt2`: groups open, move and close regions at random, all at once and one by one,
+  beside threads that never stop. An observer keeps its own account of time and checks
+  that each accepted cleanup ends in its window, that a refusal hits only the group that
+  asks for too much, that no stretch of a CPU with a thread gives cleanup more than
+  `C_max` and one slice, that an idle CPU never leaves cleanup waiting, that the thread
+  pays nothing, and that each ticket counts once. Each rule must catch a planted mistake
+  of the caller or of the lane.
 * `fos-5gru`: delay virtual-CPU slot relinquishment; reject simultaneous direct
   dispatch and stale handoff generations before acknowledgment.
 * `fos-2pri`: flood a one-slot group with cancels behind a PI-boosted lock holder;

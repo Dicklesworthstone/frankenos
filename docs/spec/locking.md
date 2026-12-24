@@ -70,6 +70,12 @@ Use stable object keys for identity, never host pointer order.
   histories (`Channel`, `Port`, `HandleSlot`) use dedicated leaf locks
   (`OBJECT_LOG_LOCK_BASE + obj_id`, `LockClass::IrqShared`) acquired only when
   no run-queue lock is held.
+  The scheduler that all CPUs share (`fos-nucleus-sched::shared::SchedCore`,
+  `fos-8jmrg`) has a lock for the run queue of each CPU (`QUEUE_LOCK_BASE + cpu`),
+  one for the cleanup that each CPU owes (`FINALIZER_LOCK_BASE + cpu`,
+  `fos-lwt2`), one for each thread (`CELL_LOCK_BASE + place`), one for the list
+  of threads and one for the balance pass. No CPU ever holds two of them. The
+  race campaign of [sched.md](sched.md) checks that on every path that it takes.
   To transfer a ready thread, the destination CPU may try the source
   queue, reserve its own next hold and detach the entry. It releases the
   source before taking the local queue. An unavailable source or a failed

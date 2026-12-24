@@ -642,9 +642,17 @@ ISOLATED = {
         root="nucleus/fos-nucleus-sched",
         targets={
             "src/lib.rs": ("lib", "fos_nucleus_sched", None),
+            "tests/finalizers.rs": ("test", "finalizers", "finalizers"),
             "tests/nuc03.rs": ("test", "nuc03", "nuc03"),
         },
         cases={
+            "finalizers": [
+                "fos_lwt2_storms_end_in_time_below_the_ceiling",
+                "fos_lwt2_storms_catch_each_planted_mistake",
+                "fos_lwt2_only_the_group_that_asks_for_too_much_is_refused",
+                "fos_lwt2_work_done_early_still_costs_the_part_of_its_group",
+                "fos_lwt2_the_order_and_the_rests_of_one_lane",
+            ],
             "nuc03": [
                 "two_thread_timer_driven_preemption_and_tickless_deadlines",
                 "fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle",

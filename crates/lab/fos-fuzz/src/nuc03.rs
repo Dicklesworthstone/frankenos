@@ -13,11 +13,11 @@
 //! something else than the judge was told.
 //!
 //! [`race`] lets several virtual CPUs into one [`SchedCore`] at the same time. An observer checks
-//! that no thread, wake, register, slot or ns gets lost. With a [`Slip`] the caller of the
-//! scheduler makes a mistake that the observer has to find.
+//! that no thread, wake, register, slot, ns or cleanup of a region gets lost. With a [`Slip`]
+//! the caller of the scheduler makes a mistake that the observer has to find.
 //!
-//! Finalizers, donated budgets and stale slot handoffs have their own tests in
-//! `fos-nucleus-sched`. All evidence from here is Simulated.
+//! The rules of one finalizer lane, donated budgets and stale slot handoffs have their own
+//! tests in `fos-nucleus-sched`. All evidence from here is Simulated.
 #![forbid(unsafe_code)]
 
 use std::cell::Cell;
@@ -28,12 +28,13 @@ use std::sync::{Mutex, MutexGuard};
 
 use fos_frame_sync::{AllocBudget, AtomicIrqMask, IrqMask, NoopYield};
 use fos_lab::cpu::{self, ScheduleMode};
+use fos_nucleus_sched::finalizers::{FinalizerTicket, FinalizerWork};
 use fos_nucleus_sched::shared::{At, CpuPort, CpuSet, SchedCore};
 use fos_nucleus_sched::{
     BALANCE_INTERVAL_NS, BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CLOCK_TURN_LIMIT, CpuId,
     CpuTopology, DEFAULT_TIMESLICE_NS, DispatchAction, ExhaustionPolicy, GROUP_WAIT_NS, LaneKind,
-    NOMINAL_CAPACITY, SEND_AFTER_NS, SchedError, Scheduler, SchedulerOracle, ThreadRecord,
-    ThreadSpec, ThreadState, TickOutcome,
+    NOMINAL_CAPACITY, SEND_AFTER_NS, SchedError, Scheduler, SchedulerOracle, SlotRelinquishToken,
+    ThreadRecord, ThreadSpec, ThreadState, TickOutcome,
 };
 
 use crate::frm04::LabYield;
@@ -860,10 +861,6 @@ impl Judge {
                 self.leave(cpu, cur);
                 self.take(cpu, queue, to);
             }
-            DispatchAction::RunFinalizer { ticket_id, .. } => {
-                let detail = format!("ran finalizer {ticket_id}, none was admitted");
-                self.fault(Oracle::Order, cpu, detail);
-            }
         }
     }
 
@@ -1382,9 +1379,6 @@ impl Ports {
                 }
                 (false, due)
             }
-            DispatchAction::RunFinalizer {
-                next_deadline_ns, ..
-            } => (false, *next_deadline_ns),
         };
         if switches {
             self.core.switched(port, at)?;
@@ -2084,6 +2078,10 @@ pub enum Slip {
     Mask,
     /// The clock stands still, so no slice ends.
     Clock,
+    /// A CPU that leaves the region of another one half clean does not tell that one.
+    Rest,
+    /// Nobody hears that a CPU wants help with cleanup.
+    Help,
 }
 
 /// The interrupt mask of a virtual CPU. Every lock of the scheduler masks once, so the depth is
@@ -2134,6 +2132,32 @@ struct Runner {
     waited: u64,
 }
 
+/// A region whose cleanup has a place on a CPU, as the observer knows it.
+#[derive(Clone, Debug)]
+struct Dirt {
+    work: FinalizerWork,
+    /// The CPU that has the place.
+    home: usize,
+    /// Nobody has it while someone asks for a change.
+    ticket: Option<FinalizerTicket>,
+    closed: bool,
+    /// The CPU that cleans it now.
+    cleans: Option<usize>,
+    /// The CPU that closed it, or helped and left it, and has not told the others yet.
+    leaves: Option<usize>,
+    /// How many dispatches each CPU had done when it was closed or a helper last left it.
+    since: Vec<u64>,
+    /// What the cleanup still takes.
+    needs_ns: u64,
+}
+
+impl Dirt {
+    /// Nobody cleans it, and whoever should know of it has been told.
+    fn waits(&self) -> bool {
+        self.closed && self.cleans.is_none() && self.leaves.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RacingCpu {
     /// In a call of the scheduler, or between two calls that belong together.
@@ -2141,7 +2165,14 @@ struct RacingCpu {
     kicked: bool,
     /// The thread whose code runs here.
     executes: Option<u64>,
+    /// It asks for a region to clean, and the answer is not written down yet.
+    asks: bool,
+    /// It cleans a region.
+    cleans: bool,
     dispatches: u64,
+    /// The numbers of its last two dispatches after which it cleaned nothing. After each of
+    /// them it calls for help with what waits.
+    asked: [u64; 2],
     /// While it sleeps: how many dispatches each CPU had done when it began.
     asleep: Option<Vec<u64>>,
 }
@@ -2151,6 +2182,8 @@ struct RacingCpu {
 struct Account {
     runners: BTreeMap<u64, Runner>,
     cpus: Vec<RacingCpu>,
+    regions: BTreeMap<usize, Dirt>,
+    next_region: usize,
     next_id: u64,
     /// Changes from outside that are still to come.
     changes_left: u64,
@@ -2221,6 +2254,37 @@ impl Account {
         let ids = self.cpus.iter().filter_map(|cpu| cpu.executes);
         ids.filter(|id| self.runners[id].group == group).count()
     }
+
+    /// The regions of CPU `me` that another one could clean, and for each CPU that sleeps and
+    /// has no interrupt on its way, since when.
+    fn could_help(&self, me: usize) -> (Vec<usize>, Vec<Option<Vec<u64>>>) {
+        let mine = self.regions.iter();
+        let mine = mine.filter(|(_, r)| r.home == me && r.waits() && !r.work.pinned);
+        let sleeps = |cpu: &RacingCpu| {
+            let free = !cpu.kicked && !cpu.inside;
+            cpu.asleep.clone().filter(|_| free)
+        };
+        (
+            mine.map(|(&id, _)| id).collect(),
+            self.cpus.iter().map(sleeps).collect(),
+        )
+    }
+
+    /// CPU `me` has asked for a region to clean and has sent its interrupts. What it leaves and
+    /// others could do needs one of those that slept all the time.
+    fn judge_call(&mut self, me: usize, (regions, slept): (Vec<usize>, Vec<Option<Vec<u64>>>)) {
+        let (left, sleep) = self.could_help(me);
+        let mut others = self.cpus.iter().enumerate().filter(|(cpu, _)| *cpu != me);
+        let quiet = others.all(|(_, cpu)| !cpu.inside && !cpu.kicked);
+        let nobody = quiet && slept == sleep && sleep.iter().any(Option::is_some);
+        if let Some(id) = regions.iter().find(|id| nobody && left.contains(id)) {
+            let state = format!(
+                "region {id} of CPU {me} is not clean, and no CPU that sleeps is called. {:?} {:?}",
+                self.regions, self.cpus
+            );
+            self.blame(|| state);
+        }
+    }
 }
 
 impl Race {
@@ -2241,18 +2305,38 @@ impl Race {
 
     fn over(&self) -> bool {
         let seen = self.account();
-        seen.fault.is_some() || (seen.runners.is_empty() && self.closing(&seen))
+        let empty = seen.runners.is_empty() && seen.regions.is_empty();
+        seen.fault.is_some() || (empty && self.closing(&seen))
     }
 
-    fn has_room(&self, seen: &Account, group: u64) -> bool {
+    /// Whether a CPU without a thread may take a ready one of this group now. In a group with
+    /// one slot the turn can belong to a thread that has to stay where it is. Then the slot
+    /// waits for the CPU of that thread.
+    fn may_move(&self, seen: &Account, group: u64) -> bool {
         let cap = self.caps.iter().find(|(id, _)| *id == group);
-        cap.and_then(|(_, cap)| *cap)
-            .is_none_or(|cap| seen.executing(group) < cap)
+        let cap = cap.and_then(|(_, cap)| *cap);
+        let stays = |t: &Runner| t.group == group && t.pinned && t.ready.is_some();
+        cap.is_none_or(|cap| seen.executing(group) < cap)
+            && !(cap == Some(1) && seen.runners.values().any(stays))
     }
 
     /// `me` sleeps. When no CPU is inside the scheduler and no interrupt is on its way, nothing
     /// may wait that could go on.
     fn rest(&self, seen: &mut Account, me: usize) {
+        // Whoever leaves a region to a CPU that sleeps wakes it. That holds whatever the others
+        // do, unless one of them asks for a region just now.
+        let asks = seen.cpus.iter().any(|cpu| cpu.asks);
+        let forgotten = seen.regions.iter().find(|(_, region)| {
+            let owner = &seen.cpus[region.home];
+            !asks && region.waits() && owner.asleep.is_some() && !owner.kicked
+        });
+        if let Some((id, region)) = forgotten {
+            let state = format!(
+                "region {id} is not clean while its CPU {} sleeps. {:?} {:?}",
+                region.home, seen.regions, seen.cpus
+            );
+            return seen.blame(|| state);
+        }
         let busy = seen.owed != 0 || seen.cpus.iter().any(|cpu| cpu.inside || cpu.kicked);
         let Some(began) = seen.cpus[me].asleep.clone().filter(|_| !busy) else {
             return;
@@ -2266,17 +2350,34 @@ impl Race {
             let Some(ready) = &t.ready else { continue };
             // A CPU that is busy may first have to come round to the thread.
             let came_round = seen.cpus.iter().enumerate().all(|(cpu, other)| {
-                other.executes.is_none() || other.dispatches >= ready[cpu].max(began[cpu]) + 2
+                (other.executes.is_none() && !other.cleans)
+                    || other.dispatches >= ready[cpu].max(began[cpu]) + 2
             });
-            let can_run = self.one_node && !t.pinned && self.has_room(seen, t.group);
+            let can_run = self.one_node && !t.pinned && self.may_move(seen, t.group);
             if all || (can_run && came_round) {
                 fault = Some(format!(
                     "{id} is ready while CPU {me} sleeps, all asleep: {all}"
                 ));
             }
         }
+        // Its own CPU may be busy. Then one that sleeps has to help, if it may.
+        for (id, region) in &seen.regions {
+            let home = region.home;
+            let owner = &seen.cpus[home];
+            let sleeps = owner.asleep.is_some();
+            let called = owner.asked[0] > region.since[home].max(began[home]);
+            let waits = region.closed && region.cleans.is_none();
+            if waits && (sleeps || (called && !region.work.pinned)) {
+                fault = Some(format!(
+                    "region {id} of CPU {home} is not clean while CPU {me} sleeps, all: {all}"
+                ));
+            }
+        }
         if let Some(fault) = fault {
-            let state = format!("{fault}. {:?} {:?}", seen.runners, seen.cpus);
+            let state = format!(
+                "{fault}. {:?} {:?} {:?}",
+                seen.runners, seen.regions, seen.cpus
+            );
             seen.blame(|| state);
         }
     }
@@ -2289,6 +2390,8 @@ struct Racer<'a> {
     rng: DetRng,
     /// Threads that still need a wake, and a refill before it if there is a grant.
     owed: Vec<(u64, u64)>,
+    /// The slot of a thread that has blocked, until its CPU says that it has left it.
+    leaves: Option<SlotRelinquishToken>,
 }
 
 impl Racer<'_> {
@@ -2437,9 +2540,13 @@ impl Racer<'_> {
         {
             let mut seen = self.race.account();
             if seen.changes_left == 0 {
-                return;
+                drop(seen);
+                return self.close_region();
             }
             seen.changes_left -= 1;
+        }
+        if self.below(3) == 0 {
+            return self.change_region();
         }
         let ids: Vec<u64> = {
             let seen = self.race.account();
@@ -2469,6 +2576,277 @@ impl Racer<'_> {
                 let got = self.race.core.mark_cancel(id, severity, self.at);
                 self.answered(id, "cancel", got);
             }
+        }
+    }
+
+    /// A region opens, takes its place along to another CPU, closes, or someone waits for it.
+    fn change_region(&mut self) {
+        let cpus = self.race.account().cpus.len() as u64;
+        let any = self.below(cpus) as usize;
+        match self.below(6) {
+            0..=2 => self.open_region(any),
+            3 => self.move_region(any),
+            4 => self.close_region(),
+            _ => self.wait_for_region(),
+        }
+    }
+
+    fn open_region(&mut self, home: usize) {
+        let id = {
+            let mut seen = self.race.account();
+            seen.next_region += 1;
+            seen.next_region
+        };
+        let work = FinalizerWork {
+            region: id,
+            group: Some(self.below(3)).filter(|group| *group != 0),
+            work_ns: 1 + self.below(300_000),
+            window: self.below(3) as usize,
+            pinned: self.below(4) == 0,
+        };
+        let now = self.now();
+        let got = self.race.core.reserve_finalizer(work, home, now, self.at);
+        // Now and then it takes longer than what it asked for.
+        let most = if self.below(4) == 0 { 3 } else { 1 };
+        let needs_ns = 1 + self.below(most * work.work_ns);
+        let mut seen = self.race.account();
+        match got {
+            Ok(ticket) => {
+                if work.pinned && ticket.cpu != home {
+                    seen.blame(|| format!("region {id} of CPU {home} went to {ticket:?}"));
+                }
+                let region = Dirt {
+                    work,
+                    home: ticket.cpu,
+                    ticket: Some(ticket),
+                    closed: false,
+                    cleans: None,
+                    leaves: None,
+                    since: seen.dispatches(),
+                    needs_ns,
+                };
+                seen.regions.insert(id, region);
+            }
+            Err(SchedError::FinalizerOvercommitted) => seen.tally.hit("region refused"),
+            Err(SchedError::OutOfMemory) => seen.tally.hit("region without a place"),
+            Err(error) => seen.blame(|| format!("region {id}: {error:?}")),
+        }
+    }
+
+    /// An open region. Until its ticket is back nobody else asks for something.
+    fn take_region(&mut self) -> Option<(usize, FinalizerTicket)> {
+        let any = self.below(64) as usize;
+        let mut seen = self.race.account();
+        let open = seen.regions.iter().filter(|(_, region)| !region.closed);
+        let open: Vec<_> = open
+            .filter_map(|(&id, region)| Some((id, region.ticket?)))
+            .collect();
+        let found = *open.get(any % open.len().max(1))?;
+        seen.regions.get_mut(&found.0)?.ticket = None;
+        Some(found)
+    }
+
+    fn move_region(&mut self, to: usize) {
+        let Some((id, ticket)) = self.take_region() else {
+            return;
+        };
+        let now = self.now();
+        let got = self.race.core.move_finalizer(ticket, to, now, self.at);
+        if got.is_ok() {
+            let again = self.race.core.release_finalizer(ticket, self.at);
+            self.spent(id, "release", again);
+        }
+        let mut seen = self.race.account();
+        match got {
+            Ok(_) => seen.tally.hit("region that takes its place along"),
+            Err(
+                SchedError::WrongState
+                | SchedError::OutOfMemory
+                | SchedError::FinalizerOvercommitted,
+            ) => {}
+            Err(error) => seen.blame(|| format!("move of region {id}: {error:?}")),
+        }
+        let ticket = got.unwrap_or(ticket);
+        if let Some(region) = seen.regions.get_mut(&id) {
+            (region.home, region.ticket) = (ticket.cpu, Some(ticket));
+        }
+    }
+
+    fn close_region(&mut self) {
+        let Some((id, ticket)) = self.take_region() else {
+            return;
+        };
+        // From the close on every CPU can have it.
+        if let Some(region) = self.race.account().regions.get_mut(&id) {
+            region.closed = true;
+            region.leaves = Some(self.at.cpu);
+        }
+        let (priority, now) = (self.below(8) as u8, self.now());
+        let (core, at) = (&self.race.core, self.at);
+        match core.close_finalizer(ticket, priority, now, at) {
+            Ok(kicks) => self.kick(kicks),
+            Err(error) => self.blame(|| format!("close of region {id}: {error:?}")),
+        }
+        let again = core.close_finalizer(ticket, priority, now, at);
+        self.spent(id, "close", again.map(|_| ()));
+        self.waits(id);
+        if let Some(region) = self.race.account().regions.get_mut(&id) {
+            region.ticket = Some(ticket);
+        }
+    }
+
+    /// This CPU left the region and has come back from the scheduler, so every CPU can know of
+    /// it. Another one may have had it since then.
+    fn waits(&self, id: usize) {
+        let mut seen = self.race.account();
+        let now = seen.dispatches();
+        if let Some(region) = seen.regions.get_mut(&id)
+            && region.leaves == Some(self.at.cpu)
+        {
+            region.leaves = None;
+            region.since = now;
+        }
+    }
+
+    fn wait_for_region(&mut self) {
+        let closed = {
+            let seen = self.race.account();
+            let mut closed = seen.regions.iter().filter(|(_, region)| region.closed);
+            closed.find_map(|(&id, region)| Some((id, region.ticket?)))
+        };
+        let Some((id, ticket)) = closed else { return };
+        let priority = self.below(8) as u8;
+        match self.race.core.raise_finalizer(ticket, priority, self.at) {
+            Ok(kicks) => self.kick(kicks),
+            Err(error) => {
+                let mut seen = self.race.account();
+                if seen.regions.contains_key(&id) {
+                    seen.blame(|| format!("wait for region {id}: {error:?}"));
+                }
+            }
+        }
+    }
+
+    /// Whatever a ticket is for happens once.
+    fn spent(&self, id: usize, what: &str, again: Result<(), SchedError>) {
+        if again != Err(SchedError::DuplicateTicketDebit) {
+            self.blame(|| format!("second {what} of region {id}: {again:?}"));
+        }
+    }
+
+    /// Clean a region if the scheduler wants that now. The answer is whether it did.
+    fn clean(&mut self, port: &mut CpuPort) -> bool {
+        let me = self.at.cpu;
+        let before = {
+            let mut seen = self.race.account();
+            seen.cpus[me].asks = true;
+            seen.could_help(me)
+        };
+        let next = self.race.core.next_finalizer(port, self.at);
+        let helpers = port.take_kicks();
+        if self.race.slip != Slip::Help {
+            self.kick(helpers);
+        }
+        let run = match next {
+            Ok(Some(run)) => run,
+            Ok(None) => {
+                let mut seen = self.race.account();
+                let cpu = &mut seen.cpus[me];
+                cpu.asked = [cpu.asked[1], cpu.dispatches];
+                cpu.asks = false;
+                seen.judge_call(me, before);
+                return false;
+            }
+            Err(error) => {
+                self.blame(|| format!("next cleanup: {error:?}"));
+                return false;
+            }
+        };
+        let id = run.region;
+        let needs_ns = {
+            let mut seen = self.race.account();
+            seen.cpus[me].asks = false;
+            seen.cpus[me].cleans = true;
+            seen.cpus[me].inside = false;
+            let Some(region) = seen.regions.get_mut(&id).filter(|r| r.closed) else {
+                seen.blame(|| format!("CPU {me} cleans region {id}, which is clean or open"));
+                return false;
+            };
+            let (other, home) = (region.cleans.replace(me), region.home);
+            region.leaves = None;
+            let (needs_ns, pinned) = (region.needs_ns, region.work.pinned);
+            if let Some(other) = other {
+                seen.blame(|| format!("CPU {me} cleans region {id} while CPU {other} does"));
+            }
+            if run.ticket.cpu != home || (pinned && me != home) {
+                seen.blame(|| format!("CPU {me} cleans region {id} of CPU {home}: {run:?}"));
+            }
+            seen.tally.hit(if me == home {
+                "region cleaned by its own CPU"
+            } else {
+                "region cleaned by another CPU"
+            });
+            seen.judge_call(me, before);
+            needs_ns
+        };
+        let mut most_ns = run.run_ns;
+        if self.below(3) == 0 {
+            self.device_here();
+        }
+        for _ in 0..self.below(6) {
+            if self.cpu(|cpu| cpu.kicked) {
+                most_ns = most_ns.div_ceil(2);
+                break;
+            }
+            self.pause("race_clean");
+        }
+        let (ran_ns, done) = (most_ns.min(needs_ns), needs_ns <= most_ns);
+        self.race.clock.fetch_add(ran_ns, Relaxed);
+        {
+            // As soon as the scheduler knows, another CPU can go on with it.
+            let mut seen = self.race.account();
+            seen.cpus[me].cleans = false;
+            seen.cpus[me].inside = true;
+            if done {
+                seen.regions.remove(&id);
+            } else if let Some(region) = seen.regions.get_mut(&id) {
+                let home = region.home;
+                region.cleans = None;
+                region.leaves = (me != home).then_some(me);
+                region.needs_ns -= ran_ns;
+                seen.tally.hit("region left half clean");
+                if seen.cpus[home].asleep.is_some() {
+                    seen.tally
+                        .hit("region left half clean while its CPU sleeps");
+                }
+            }
+        }
+        let (core, at) = (&self.race.core, self.at);
+        match core.finalizer_ran(port, run, ran_ns, done, at) {
+            Ok(_) if self.race.slip == Slip::Rest => {}
+            Ok(kicks) => self.kick(kicks),
+            Err(error) => self.blame(|| format!("cleanup of region {id}: {error:?}")),
+        }
+        if done {
+            let again = core.finalizer_ran(port, run, ran_ns, done, at);
+            self.spent(id, "report", again.map(|_| ()));
+        }
+        self.waits(id);
+        true
+    }
+
+    /// A device raises an interrupt here, for a thread that last ran on this CPU.
+    fn device_here(&mut self) {
+        let me = self.at.cpu;
+        let sleeper = {
+            let seen = self.race.account();
+            let mut here = seen.runners.iter().filter(|(_, t)| t.last == Some(me));
+            here.find_map(|(&id, t)| (t.known && t.sleeps).then_some(id))
+        };
+        if let Some(id) = sleeper {
+            self.cpu(|cpu| cpu.inside = true);
+            self.write_to(id);
+            self.cpu(|cpu| cpu.inside = false);
         }
     }
 
@@ -2575,9 +2953,6 @@ impl Racer<'_> {
                     next_deadline_ns,
                     ..
                 } => (Some(thread), Some(thread), next_deadline_ns),
-                DispatchAction::RunFinalizer { ticket_id, .. } => {
-                    return self.blame(|| format!("ran finalizer {ticket_id}"));
-                }
             };
             if from != loaded {
                 return self.blame(|| {
@@ -2633,6 +3008,7 @@ impl Racer<'_> {
             }
             let kicks = port.take_kicks();
             self.kick(kicks);
+            self.leave_slot("slot left after the next dispatch");
             if let Some((id, true)) = left.take() {
                 self.reap(id);
             }
@@ -2662,6 +3038,18 @@ impl Racer<'_> {
                     seen.blame(|| format!("{id} waited {limit} dispatches"));
                 }
             }
+            // The thread that has the CPU waits for nothing, even if a region is cleaned first.
+            if let Some(id) = running
+                && let Some(t) = self.race.account().runners.get_mut(&id)
+            {
+                t.sleeps = false;
+                t.ready = None;
+                t.waited = 0;
+            }
+            if self.clean(port) {
+                gives_up = false;
+                continue;
+            }
             let Some(id) = running else {
                 if deadline.is_none() && self.owed.is_empty() {
                     self.sleep(stopped);
@@ -2671,11 +3059,6 @@ impl Racer<'_> {
             };
             {
                 let mut seen = self.race.account();
-                if let Some(t) = seen.runners.get_mut(&id) {
-                    t.sleeps = false;
-                    t.ready = None;
-                    t.waited = 0;
-                }
                 seen.cpus[me].inside = false;
                 seen.cpus[me].executes = Some(id);
                 let group = seen.runners[&id].group;
@@ -2776,12 +3159,10 @@ impl Racer<'_> {
                     self.pause("race_slot");
                     self.cpu(|cpu| cpu.executes = None);
                 }
-                if let Some(token) = token {
-                    match self.race.core.ack_slot_relinquish(token, me) {
-                        Ok(cpus) => self.kick(cpus),
-                        Err(error) => self.blame(|| format!("slot of {id}: {error:?}")),
-                    }
-                    self.race.account().tally.hit("slot left in two steps");
+                self.leaves = token;
+                // Otherwise the next dispatch comes first.
+                if self.race.slip == Slip::Slot || self.below(2) == 0 {
+                    self.leave_slot("slot left in two steps");
                 }
                 if self.race.slip == Slip::Slot {
                     self.linger("race_slot", 64);
@@ -2805,6 +3186,17 @@ impl Racer<'_> {
                 None
             }
         }
+    }
+
+    fn leave_slot(&mut self, how: &'static str) {
+        let Some(token) = self.leaves.take() else {
+            return;
+        };
+        match self.race.core.ack_slot_relinquish(token, self.at.cpu) {
+            Ok(cpus) => self.kick(cpus),
+            Err(error) => self.blame(|| format!("{how}: {error:?}")),
+        }
+        self.race.account().tally.hit(how);
     }
 
     fn reap(&mut self, id: u64) {
@@ -2894,13 +3286,19 @@ pub fn race(seed: u64, crowd: bool, slip: Slip) -> Result<RaceOutcome, String> {
     let caps = vec![(1, None), (2, Some(cap))];
     let mut budget = AllocBudget::unlimited();
     // Small, so that an inbox is full now and then.
-    let inbox = if crowd || many { 16 } else { 4 };
+    let inbox = match seed & 4 {
+        _ if crowd || many => 16,
+        0 => 4,
+        _ => 2,
+    };
     let mut core = SchedCore::try_new(&topology, inbox, 64, &mut budget)
         .map_err(|error| format!("{error:?}"))?;
     for &(id, cap) in &caps {
         core.add_group(id, 100, cap, &mut budget)
             .map_err(|error| format!("{error:?}"))?;
     }
+    core.add_finalizer_places(3, &mut budget)
+        .map_err(|error| format!("{error:?}"))?;
     let ports: Vec<_> = (0..cpus)
         .map(|cpu| {
             core.open_port(cpu, 0, &mut budget)
@@ -2913,7 +3311,7 @@ pub fn race(seed: u64, crowd: bool, slip: Slip) -> Result<RaceOutcome, String> {
         core,
         account: Mutex::new(Account {
             cpus: vec![RacingCpu::default(); cpus],
-            changes_left: if crowd { 0 } else { 60 * cpus as u64 },
+            changes_left: if crowd { 0 } else { 90 * cpus as u64 },
             ..Account::default()
         }),
         clock: AtomicU64::new(0),
@@ -2950,6 +3348,7 @@ pub fn race(seed: u64, crowd: bool, slip: Slip) -> Result<RaceOutcome, String> {
                 (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((id as u64 + 1) << 32),
             ),
             owed: Vec::new(),
+            leaves: None,
         };
         if (crowd || many) && id == 0 {
             racer.cpu(|cpu| cpu.inside = true);
@@ -2971,9 +3370,29 @@ pub fn race(seed: u64, crowd: bool, slip: Slip) -> Result<RaceOutcome, String> {
     .map_err(|stop| format!("fos-lab stopped: {stop:?}"))?;
 
     let Race {
-        mut core, account, ..
+        mut core,
+        account,
+        clock,
+        ..
     } = race;
     let mut seen = account.into_inner().map_err(|error| error.to_string())?;
+    // Every region is clean, so each group has its whole part of each CPU again: half of three
+    // quarters of a tenth of 4.95 ms. The system has a quarter.
+    let mask = AtomicIrqMask::new(false);
+    let later = clock.into_inner() + 1_000 * MS;
+    let parts = [(None, 123_750), (Some(1), 185_625), (Some(2), 185_625)];
+    for (cpu, (group, work_ns)) in (0..cpus).flat_map(|cpu| parts.map(|part| (cpu, part))) {
+        let work = FinalizerWork {
+            region: 0,
+            group,
+            work_ns,
+            window: 0,
+            pinned: true,
+        };
+        if let Err(error) = core.reserve_finalizer(work, cpu, later, Ports::at(&mask, cpu)) {
+            seen.blame(|| format!("CPU {cpu} has no part left for {group:?}: {error:?}"));
+        }
+    }
     let sums = (seen.granted, seen.runtime);
     let served: u64 = [1, 2]
         .iter()
