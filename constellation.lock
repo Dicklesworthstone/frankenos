@@ -161,7 +161,7 @@ observed_commit = "cc14415eca53e100e6b66348020397706d486112"
 observed_lock_sha256 = "01e7a8517096eed723fa5b7a2368f33b91fa0dc8dc970ace32ac645a00b89725"
 asupersync_line = "0.7.0"
 raptorq_source = "asupersync-builtin"
-distance_from_target = "registry-0.7.0 vs producer path-0.7.0 split (UCR-07,31 producers verified; UCR-06,42 open)"
+distance_from_target = "registry-0.7.0 vs producer path-0.7.0 split (UCR-06,07,31 producers verified; UCR-42 open)"
 unsafe_census_sha256 = "did-not-run-g0"
 c_census_sha256 = "did-not-run-g0"
 open_ucrs = ["UCR-06", "UCR-07", "UCR-31", "UCR-42"]
@@ -2723,12 +2723,15 @@ fallback = "gate-blocked-unless-explicit-plan-fallback"
 
 [[ucr]]
 id = "UCR-06"
-state = "open"
+state = "verified"
 producers = ["frankensqlite"]
 consumers = ["STA.02", "STA.03"]
 issue_urls = ["https://github.com/Dicklesworthstone/frankensqlite/issues/544"]
 summary = "An open `PagerBackend` variant accepting a caller-supplied `Vfs`"
 fallback = "gate-blocked-unless-explicit-plan-fallback"
+producer_commit = "cc14415eca53e100e6b66348020397706d486112"
+producer_lock_sha256 = "01e7a8517096eed723fa5b7a2368f33b91fa0dc8dc970ace32ac645a00b89725"
+producer_evidence = "fos-sf5y1, 2026-12-24, all at producer_commit in a debug build in an aarch64 Linux 6.12.115 guest: fsqlite ucr06_caller_provided_vfs 5/5 PASS (Hosted, program sha256 edbaed68c89a811b..., fixture_sha256 aaa2ff95a93ad4708ad2ed2d0849de3957c9f99c8ce2ac1f5337d8486ff29d93). Atlas's own workload on its simulated disk behind that interface (Simulated): each of 88 disk operations failed once and was reported 88 times, and no file of the host was written. One file could not be opened again afterwards, frankensqlite bd-ad8tj, open. STA.02 check 3 remains separate."
 
 [[ucr]]
 id = "UCR-07"
