@@ -780,8 +780,8 @@ const LAYOUT_KEYS: [&str; 10] = [
     "layouts",
 ];
 /// `scripts/probe_linux_constants.py` (`probe:constants-v1`): single-bit groups enforce powers of two,
-/// `dirfd`, `si_code` and `rlim` carry signed values (`AT_FDCWD`, `SI_TKILL`, `RLIM_INFINITY`).
-const CONSTANT_GROUPS: [&str; 77] = [
+/// `dirfd`, `si_code`, `rlim` and `rusage_who` carry signed values including `RUSAGE_CHILDREN`.
+const CONSTANT_GROUPS: [&str; 80] = [
     "syscalls",
     "errno",
     "open",
@@ -797,6 +797,7 @@ const CONSTANT_GROUPS: [&str; 77] = [
     "sockopt",
     "tcpopt",
     "epoll",
+    "epoll_flag",
     "eventfd",
     "clock",
     "timer_flag",
@@ -853,6 +854,8 @@ const CONSTANT_GROUPS: [&str; 77] = [
     "stx",
     "statfs",
     "rusage",
+    "rusage_who",
+    "tms",
     "msghdr",
     "access_mode",
     "at_access",
@@ -860,7 +863,7 @@ const CONSTANT_GROUPS: [&str; 77] = [
     "stat",
     "grnd",
 ];
-const CONSTANT_KEYS: [&str; 81] = [
+const CONSTANT_KEYS: [&str; 84] = [
     "source",
     "isa",
     "embedding",
@@ -880,6 +883,7 @@ const CONSTANT_KEYS: [&str; 81] = [
     "sockopt",
     "tcpopt",
     "epoll",
+    "epoll_flag",
     "eventfd",
     "clock",
     "timer_flag",
@@ -936,6 +940,8 @@ const CONSTANT_KEYS: [&str; 81] = [
     "stx",
     "statfs",
     "rusage",
+    "rusage_who",
+    "tms",
     "msghdr",
     "access_mode",
     "at_access",
@@ -943,10 +949,11 @@ const CONSTANT_KEYS: [&str; 81] = [
     "stat",
     "grnd",
 ];
-const SINGLE_BIT_GROUPS: [&str; 27] = [
+const SINGLE_BIT_GROUPS: [&str; 28] = [
     "open",
     "at",
     "poll",
+    "epoll_flag",
     "eventfd",
     "timer_flag",
     "timerfd_flag",
@@ -972,7 +979,7 @@ const SINGLE_BIT_GROUPS: [&str; 27] = [
     "rename_flag",
     "grnd",
 ];
-const SIGNED_FLAG_GROUPS: [&str; 3] = ["dirfd", "si_code", "rlim"];
+const SIGNED_FLAG_GROUPS: [&str; 4] = ["dirfd", "si_code", "rlim", "rusage_who"];
 /// The groups that one ISA does not have.
 const ABSENT_GROUPS: [(&str, &str); 2] = [("aarch64", "arch_prctl"), ("x86_64", "signal_fp")];
 
