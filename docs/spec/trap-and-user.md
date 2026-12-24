@@ -323,18 +323,22 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   record that names it.
 * A TCP socket that connects is one real connection (`TcpStream` in
   `net_proto.rs`, `fos-75pq`), and so is each that `accept` returns. What the
-  calls answer, also after a reset or a refusal, is in [graft.md](graft.md). The
-  device runs only during a call. Each call ends by closing the window, so the
-  peer waits in between.
+  calls answer, also after a reset or a refusal, is in [graft.md](graft.md).
+  The card stays on for the connections and listeners of the instance.
+  One receive queue serves all its processes. The [TCP table](net.md)
+  holds at most four incoming segments for each connection or listener.
 * `connect` waits for the handshake, `accept` for somebody who connects, `read` for
   some bytes, and `write` until the peer has acknowledged all of its bytes
   (`fos-zqnn7`). `poll` and `epoll_wait` go on with whatever brings an event nearer
-  that the program asks for, and `SO_ERROR` with the handshake. Each of them listens for one quiet step at a time,
-  and other processes run and signals arrive between two of them. Those that can go
+  that the program asks for, and `SO_ERROR` with the handshake. If another
+  process is ready, a step looks at the card at most once and never waits.
+  Otherwise it may wait once. A nonblocking listener on an idle machine can
+  look for the final ACK as soon as it answers a SYN. Other processes run
+  and signals arrive between steps. Those that can go
   on have at most four turns in a row before one that listens. The task remembers
   how much of a `write` has left, so no byte leaves twice as a new one. A signal
   ends the `write` with that number, or with `EINTR` if it is none. A peer that is
-  silent for about a minute, over however many calls, is `ETIMEDOUT` to a `connect`
+  silent for 60 seconds on the instance clock, over however many calls, is `ETIMEDOUT` to a `connect`
   or a `write`, and so is one that does not complete the handshake in that time. A
   read and an `accept` wait as long as nobody says anything. A call
   that may not wait (`O_NONBLOCK`, `MSG_DONTWAIT`) returns after the first step.
@@ -343,9 +347,20 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   the peer of a connection that is closed with bytes the program has not read, and
   whoever was not accepted when the listener is closed or shut: after an ordinary end
   they would take lost bytes for heard. The connections of a program that a signal
-  ends, or a refused call, are closed in the same way. One
-  caller at a time goes through the handshake of a listening socket. Another one
-  has no answer until then and asks again.
+  ends, or a refused call, are closed in the same way. The last close
+  returns in the same turn. The instance can retry an outstanding end for
+  up to three seconds, including after its sender exits. Loss of permission
+  to send or the end of the instance stops those retries. One caller at a
+  time goes through the handshake of a listening socket. Further requests
+  can wait in its bounded queue.
+* On the REL.01 disk named `dev-linux-udp`, the Linux program also opens
+  two TCP connections to the gateway (`fos-rhdgw`). It writes to port 9
+  first and reads from port 8 first. The peer waits for both requests,
+  then sends a different eight-byte challenge on each connection, once,
+  in the order 9, 8. Both echoes must come back on their own connection.
+  The harness compares the peer's record against the guest packets in
+  QEMU's capture and keeps both pairs of digests in `tcp_echoes`. A
+  printed answer alone cannot pass the check.
 * When a connection begins, `connect` asks the Warden about the address, once, and
   the audit log has the answer before the first packet. A `connect` that is made
   again goes on with the same connection, its permit and its record, and a caller
@@ -367,8 +382,8 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   `FIONREAD` and `SO_ERROR`. One call takes at most 32 frames from it, whoever sends
   them. A read waits as it does on a connection, for one quiet step at a time, and
   other processes run in between. What another exchange finds on the card for a
-  socket goes to that socket. What a call on a socket finds there for a connection
-  is lost, and the peer sends it again.
+  socket goes to that socket. This also holds for TCP traffic found during
+  a datagram call. A full inbox drops only its own excess traffic.
 * Each datagram to another machine asks the Warden anew, and its `net_udp` record
   is on the disk before it leaves. If the policy does not name the place, the call is
   `EACCES` with a `policy_deny` record and nothing leaves. One from another machine
