@@ -312,6 +312,30 @@ WITNESS_VIEWS = witness("fos_im684_witness_reads_wait_for_publication", {
 WITNESS_DAMAGE = witness("fos_im684_witness_reads_verify_hidden_records_and_the_warm_head", {
     "witness-read-damage": (4, 1, "4-4-0"),
 })
+DEVICE_RECOVERY = (
+    Probe("fos-refine-test", "sta01_device",
+          "fos_im684_every_barrier_cut_recovers_the_protected_decision", {
+              "device-cuts": (16, 16, "15-1-6"),
+          }),
+    Probe("fos-refine-test", "sta01_device",
+          "fos_im684_independent_redo_recovers_all_primary_persistence_masks", {
+              "device-masks": (32, 3, "1-15-16"),
+          }),
+    Probe("fos-refine-test", "sta01_device",
+          "fos_im684_torn_and_reordered_sectors_preserve_the_last_protected_cut", {
+              # 511 interior offsets per sector. Only the primary head
+              # may tear. Two data writes per disk can reorder on a cut.
+              "device-tears": (4599, 2, "2555-2044-2044"),
+          }),
+    Probe("fos-refine-test", "sta01_device",
+          "fos_im684_protected_records_must_precede_their_commit", {
+              "device-order": (8, 4, "Err(ProtectionBehind)-2"),
+          }),
+    Probe("fos-refine-test", "sta01_device",
+          "fos_im684_missing_independence_or_proof_never_earns_recovery", {
+              "device-damage": (9, 1, "4-Err(SharedDomain)-Err(Device(DeviceDisappeared))"),
+          }),
+)
 SYNC_PUBLICATION = (
     WITNESS_VIEWS,
     WITNESS_DAMAGE,
@@ -406,7 +430,7 @@ PROBES = {
     }), scenario("nuc09", REGION["alias"][1], {
         "region-alias": (4, 2, "2,StalePagerGeneration,StalePagerGeneration,66"),
     })],
-    17: [SYNC_RECOVERY, *SYNC_PUBLICATION, CHECKPOINT_LIMIT],
+    17: [SYNC_RECOVERY, *SYNC_PUBLICATION, CHECKPOINT_LIMIT, *DEVICE_RECOVERY],
     19: [Probe("fos-refine-test", "refine_e2e", "refine_e2e_harness_passes_controls", {
         "cx-uncharged": (5, 3, "attribution-0-5-0-50"),
     }, "scripts/test_nuc13_e2e.py#nuc13-negative-controls"),
@@ -466,7 +490,7 @@ PROBES = {
         "witness-unflushed": (5, 4, "Err(FrontierNotFlushed)"),
         "witness-proof": (5, 5, "Err(IntegrityRepairRequired)-Err(IntegrityRepairRequired)"),
         "witness-corrupt": (5, 5, "Some(IntegrityRepairRequired)"),
-    }), SYNC_RECOVERY, *SYNC_PUBLICATION],
+    }), SYNC_RECOVERY, *SYNC_PUBLICATION, *DEVICE_RECOVERY],
     48: [
         Probe("fos-frame-api-test", "frm16_unwind",
               "fos_3ujm_interrupt_stack_pivot_at_every_ownership_change", {

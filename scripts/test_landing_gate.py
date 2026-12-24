@@ -317,6 +317,38 @@ class Landing(unittest.TestCase):
                     result = g1.check_probe(probe, {key: wrong}, [], gate.MISSING, None)
                     self.assertEqual((result["verdict"], result["first_difference"]), (gate.FAIL, key))
 
+    def test_g1_device_recovery_requires_the_surviving_bytes_and_each_fault(self):
+        expected = {
+            "device-cuts": (16, 16, "15-1-6"),
+            "device-masks": (32, 3, "1-15-16"),
+            "device-tears": (9 * 511, 2, "2555-2044-2044"),
+            "device-order": (8, 4, "Err(ProtectionBehind)-2"),
+            "device-damage": (9, 1, "4-Err(SharedDomain)-Err(Device(DeviceDisappeared))"),
+        }
+        weak = {
+            "device-cuts": (16, 16, "16-0-6"),
+            "device-masks": (32, 3, "17-15-0"),
+            "device-tears": (9 * 511, 2, "2555-2044-0"),
+            "device-order": (8, 4, "Ok(4)-4"),
+            "device-damage": (9, 1, "4-Ok(4)-Err(Device(DeviceDisappeared))"),
+        }
+        cases = gate.ISOLATED["fos-refine"]["cases"]["sta01_device"]
+        for number in (17, 37):
+            probes = [p for p in g1.PROBES[number] if p.fixture == "sta01_device"]
+            self.assertCountEqual([p.case for p in probes], cases)
+            self.assertIn(number, g1.REMAINING)
+            for p in probes:
+                self.assertEqual(p.target, "fos-refine-test")
+                key, = p.observations
+                count, step, response = expected[key]
+                def check(value, terminal=("ok",), suite=gate.PASS):
+                    return g1.check_probe(p, {key: value}, list(terminal), suite, "digest")["verdict"]
+                self.assertEqual(check(expected[key]), gate.PASS)
+                self.assertEqual(check(expected[key], ()), gate.MISSING)
+                self.assertEqual(check((0, step, response)), gate.MISSING)
+                self.assertEqual(check((count - 1, step, response)), gate.FAIL)
+                self.assertEqual(check(weak[key], (), gate.MISSING), gate.FAIL)
+
     def test_g1_region_requires_the_file_opened_by_cargo(self):
         root = Path(tempfile.mkdtemp(prefix="region-build-", dir=os.getenv("BIG_SCRATCH")))
         builds = [root / name for name in ("first", "second")]

@@ -759,6 +759,7 @@ ISOLATED = {
             "src/main.rs": ("bin", "fos-refine", None),
             "tests/refine.rs": ("test", "refine", "refine"),
             "tests/refine_e2e.rs": ("test", "refine_e2e", "refine_e2e"),
+            "tests/sta01_device.rs": ("test", "sta01_device", "sta01_device"),
         },
         cases={
             "refine": [
@@ -775,6 +776,13 @@ ISOLATED = {
                 "fos_c288_unwind_validates_the_captured_user_prefix_before_cleanup",
             ],
             "refine_e2e": ["refine_e2e_harness_passes_controls"],
+            "sta01_device": [
+                "fos_im684_every_barrier_cut_recovers_the_protected_decision",
+                "fos_im684_independent_redo_recovers_all_primary_persistence_masks",
+                "fos_im684_torn_and_reordered_sectors_preserve_the_last_protected_cut",
+                "fos_im684_protected_records_must_precede_their_commit",
+                "fos_im684_missing_independence_or_proof_never_earns_recovery",
+            ],
         },
     ),
     "fos-frame-mm": dict(
@@ -1599,7 +1607,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 102),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 103),
     "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 4),
     "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 5),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
