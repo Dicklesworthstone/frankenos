@@ -241,9 +241,9 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   whoever connects to it. What goes there is R1 while the program has read
   nothing secret. All of them together get `FOS_WARDEN_NET_USES=n` connections,
   datagrams or callers, 32 if the line is missing, and 65536 bytes for each. A
-  reply to a caller takes its bytes and no other use, and `accept` gives the use
-  back if nobody called. What was asked for and then fails keeps its use and its
-  bytes. Without the first line, or with a ninth place or one that cannot be
+  reply to a caller takes its bytes and no other use. An `accept` asks when
+  somebody calls, so waiting costs nothing. What was asked for and then fails keeps
+  its use and its bytes. Without the first line, or with a ninth place or one that cannot be
   read, no place is named. What a program prints goes to the operator of the
   machine and asks no policy. Everything else that leaves the machine is R3.
 * The audit log gets one record for each connection, datagram, lookup and
@@ -318,23 +318,69 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   the first `open` flag that a program is refused each leave a `linux_gap`
   record that names it.
 * A TCP socket that connects is one real connection (`TcpStream` in
-  `net_proto.rs`, `fos-75pq`). `connect` completes the handshake, `write`
-  returns once the peer has acknowledged the bytes, `read` waits for some, and
-  `shutdown` and the last `close` send the end of the stream. The device runs
-  only during a call. Each call ends by closing the window, so the peer waits
-  in between. `poll` and `epoll_wait` listen for what a program asks to read.
-  A refused handshake is `ECONNREFUSED`. A write after a reset is `EPIPE`, and
-  a read after one `ECONNRESET`. A peer that is silent for about a minute is
-  `ETIMEDOUT` to a `connect` or a `write`, and no other process runs until then.
-  A read waits as long as its peer is silent. It listens for one quiet step at a
-  time, and other processes run and signals arrive between two of them. One that
-  may not wait (`O_NONBLOCK`, `MSG_DONTWAIT`) is `EAGAIN` after the first.
-  `connect` first asks the Warden about the address, and every `write` whether
-  what the program has read by then may leave it. From the moment that it has
+  `net_proto.rs`, `fos-75pq`), and so is each that `accept` returns. What the
+  calls answer, also after a reset or a refusal, is in [graft.md](graft.md). The
+  device runs only during a call. Each call ends by closing the window, so the
+  peer waits in between.
+* `connect` waits for the handshake, `accept` for somebody who connects, `read` for
+  some bytes, and `write` until the peer has acknowledged all of its bytes
+  (`fos-zqnn7`). `poll` and `epoll_wait` go on with whatever brings an event nearer
+  that the program asks for, and `SO_ERROR` with the handshake. Each of them listens for one quiet step at a time,
+  and other processes run and signals arrive between two of them. Those that can go
+  on have at most four turns in a row before one that listens. The task remembers
+  how much of a `write` has left, so no byte leaves twice as a new one. A signal
+  ends the `write` with that number, or with `EINTR` if it is none. A peer that is
+  silent for about a minute, over however many calls, is `ETIMEDOUT` to a `connect`
+  or a `write`, and so is one that does not complete the handshake in that time. A
+  read and an `accept` wait as long as nobody says anything. A call
+  that may not wait (`O_NONBLOCK`, `MSG_DONTWAIT`) returns after the first step.
+* `shutdown` and the last `close` send the end of the stream. Whoever sends more to a
+  program that has closed the connection, or shut it both ways, gets a reset. So does
+  the peer of a connection that is closed with bytes the program has not read, and
+  whoever was not accepted when the listener is closed or shut: after an ordinary end
+  they would take lost bytes for heard. The connections of a program that a signal
+  ends, or a refused call, are closed in the same way. One
+  caller at a time goes through the handshake of a listening socket. Another one
+  has no answer until then and asks again.
+* When a connection begins, `connect` asks the Warden about the address, once, and
+  the audit log has the answer before the first packet. A `connect` that is made
+  again goes on with the same connection, its permit and its record, and a caller
+  has one permit and one record however long the handshake takes. Processes that wait
+  in `connect` on one socket wait for one connection. If it comes to nothing, one of
+  them is told why, the others get `EPIPE`, and none of them begins another one. If a signal or the
+  end of the program cuts that short, the receipt says that the outcome stays
+  unknown. Every `write` asks whether what the program has read by then may leave it. From the moment that it has
   read something secret, each `write` is `EACCES` with a record, and nothing at
   all leaves on its connections: no acknowledgement, no end of the stream. A
   `read` returns what had come before and then `ECONNRESET`, and `poll` reports
   an error and a hangup.
+* A datagram socket (`fos-no9pa`, [graft.md](graft.md)) hears from other machines
+  from the call that gives it a port, which can be its first `sendto`, until its
+  last number closes or its program ends. The network card stays on all that time,
+  so an answer that comes between two calls is there at the next one. Once no socket
+  can hear from another machine, the card goes off. Every call that can tell what
+  has come looks at the card first: the reads, `poll`, `select`, `epoll_wait`,
+  `FIONREAD` and `SO_ERROR`. One call takes at most 32 frames from it, whoever sends
+  them. A read waits as it does on a connection, for one quiet step at a time, and
+  other processes run in between. What another exchange finds on the card for a
+  socket goes to that socket. What a call on a socket finds there for a connection
+  is lost, and the peer sends it again.
+* Each datagram to another machine asks the Warden anew, and its `net_udp` record
+  is on the disk before it leaves. If the policy does not name the place, the call is
+  `EACCES` with a `policy_deny` record and nothing leaves. One from another machine
+  raises the program's label before the program sees it. From one socket of the
+  machine to another nothing leaves, so that asks nobody, has no record and raises
+  no label. A program that has read something secret sends no more datagrams, and the
+  machine then answers no ARP request for its sockets.
+* If the card fails, it goes off. The call is `EIO`, `poll` reports `POLLERR` for each
+  socket that listens to other machines, and the next call starts the card anew.
+  Without a card the other machines are `ENETUNREACH`, and the sockets of this one
+  still reach each other. The machine has at most eight datagram sockets, and the
+  next one is `ENFILE`.
+* `/etc/resolv.conf` names 10.0.2.3, the name server of QEMU's user network, if the
+  machine has a network, and is empty otherwise. There is no DHCP client yet. A
+  program that looks names up needs `10.0.2.3:53` among the places of its policy.
+  `/etc/hosts` says that `localhost` is 127.0.0.1, so that nobody outside is asked.
 * A Linux program can start others (`fos-tak1`): `fork`, `vfork`, and the
   `clone` flags that make a process (`SIGCHLD` alone, or with `CLONE_VFORK`
   or both `CLONE_VM` and `CLONE_VFORK`). Other flags are `ENOSYS`: there are
@@ -383,7 +429,7 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   bytes fit.
 * If every process waits, the machine waits too, until the soonest time at
   which a sleep, a poll or a `timerfd` ends. The processor spins meanwhile; it
-  does not halt. A process that polls a connection makes its call again
+  does not halt. A process that waits for the network makes its call again
   instead, since the network device runs only during a call. If no time ends
   any wait, the first process that waits for a file gets `EAGAIN`, or nothing
   from its poll. Linux would leave them all waiting for good.

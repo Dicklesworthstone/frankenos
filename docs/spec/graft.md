@@ -315,12 +315,36 @@ The lab and the boot kernel decide these groups of calls with the same code
   and tells the table about each close. A call that has to wait gives
   `Outcome::Wait` with the lock it wants. The boot kernel parks the process until
   nothing is in the way, a signal comes or it is told of a deadlock.
+- Datagram sockets over IPv4 (`bind`, `connect`, `getsockname`, `getpeername`,
+  `shutdown`, `sendto`, `recvfrom`, `sendmsg` and `recvmsg`, and `read`, `write`,
+  `readv` and `writev` on one, `fos-no9pa`): `graft_tier0::datagram_calls`. The
+  sockets and what waits in them are in NET.01's `DatagramTable` ([net.md](net.md)).
+  The module decides what is refused and in which order, how an address and the
+  parts of a message are read and written, what happens to a datagram that does not
+  fit, and what `poll` reports. Each embedding supplies through the `Datagrams`
+  trait the address of the card, a port that nobody can guess, and the ways to send
+  to another machine and to hear from it. The embedding is told where a datagram
+  came from before the program sees it, so that a label can rise first; one that the
+  program may not see waits on. A datagram for a socket of the same machine never
+  reaches the embedding. What Linux would do and nothing here does is a typed
+  refusal with a gap record.
+- Sockets for connections over IPv4 (`fos-zqnn7`): `graft_tier0::stream_calls`. A
+  `Connection` remembers what the socket has been through: whether it listens, asks
+  or is connected, what `shutdown` has ended, and which error nobody has been told
+  yet. It decides what `connect`, `listen`, `read`, `write`, `shutdown`,
+  `getpeername`, `SO_ERROR` and `poll` answer, and in which order it is told that a
+  connection was refused or reset. The embedding has the connection itself. It says
+  when the peer has answered or gone, how many bytes wait and whether there is room
+  for more, and it waits where a call has no answer yet.
 
 `graft_tier0/linux_calls.rs` holds the calls at their edges with the answers of
 a running Linux. The lab, the boot kernel's host tests and the Linux host that
 runs the tests of these modules are all held to those rows. The lab has no
 devices, counters, timers, `epoll` or sockets, so only the boot kernel and the
-Linux host answer the rows about those.
+Linux host answer the rows about those. What Linux answers about datagrams depends
+on the calls before, so `tests/linux_datagrams.txt` holds whole sequences of calls
+with the answers of a running Linux, and `datagram_calls` is held to those.
+`tests/linux_connections.txt` does the same for connections and `stream_calls`.
 
 These differences from Linux remain. The CPU-time, alarm and TAI clocks are
 refused with `EINVAL`, because the registry has no value for them; `SEEK_DATA`
@@ -348,7 +372,9 @@ with `EINVAL`. So are a path and a name that are longer than the embedding takes
 where Linux takes 4,095 and 255 bytes and answers `ENAMETOOLONG` beyond that, and
 in the boot kernel a name on the volume with other characters than letters, digits,
 `.`, `_` and `-`, or one that is more than four names deep. `fchmod` on a pipe or a
-socket changes its mode on Linux and is a gap with `EINVAL` here. A zone has one
+socket changes its mode on Linux and is a gap with `EINVAL` here. A connection of the
+loopback always has an ordinary end, also where Linux tells the peer with
+`ECONNRESET` that bytes were lost (`fos-uuabw`). A zone has one
 user, so no row asks who may remove what in a directory with the sticky bit.
 Times come from the date clock that `clock_gettime` shows, which starts at one fixed
 date with each start of the machine until `DRV.09` reads the real one, so a file can
@@ -367,11 +393,14 @@ and `truncate` of an empty file to nothing does so on ext4 and here and not on t
 `statx` always gives the fields that `stat` has and the mount, as Linux 6.12 does;
 7.3 leaves out the times that nobody asked for. A path of `NULL` counts as an empty
 one if the call allows that and names a descriptor.
+A connection to the zone's own loopback address is a pair of pipes in the boot
+kernel. `connect` opens it or refuses it at once, where Linux answers `EINPROGRESS`
+to a socket that does not wait. A `write` to another machine returns once the peer
+has acknowledged the bytes, and Linux returns once it has taken them.
 `F_SETFL` that newly asks for `O_DIRECT` or `O_ASYNC`, and any other command of
 `fcntl`, is a gap with `EINVAL` (`F_GETOWN`, `F_GETPIPE_SZ`, `F_GET_SEALS` and the
 leases among them). The boot kernel carries no control bytes in `sendmsg`
-(descriptors, credentials) and no UDP datagram in more than one part: both are gaps
-(`EOPNOTSUPP`). Nothing measures what a child used, so a `wait4` that finds an ended
+(descriptors, credentials): that is a gap (`EOPNOTSUPP`). Nothing measures what a child used, so a `wait4` that finds an ended
 child and asks for its usage answers `ENOSYS`, and the child can still be waited
 for without that. The lab runs one program at a time, so its programs make no
 children: a test makes them first, and a program that would have to wait for one
@@ -391,6 +420,16 @@ hard links to one file are two files for locks. A zone holds at most 512 locks, 
 the next one gets `ENOLCK`.
 The lab runs one program at a time, so one that would have to wait for a lock stops
 with a fault.
+
+About datagram sockets these remain. A program may bind a port below 1024. Nobody
+has port 0, so a `connect` to it is `EINVAL`. No datagram is gathered from several
+calls (`MSG_MORE`: `EOPNOTSUPP`), and none is cut into fragments: more than 1,472
+bytes to another machine are `EMSGSIZE`, and so are more than 32 KiB within this one.
+The machine does not know the broadcast address of its network and belongs to no
+group. An address of either kind cannot be bound (`EADDRNOTAVAIL`), a datagram to
+10.0.2.255 leaves as one to any other host does, and one to a group is
+`ENETUNREACH`. If a connected socket fails to connect elsewhere, what it sends still
+goes to its old peer; Linux 6.12 then loses it and says nothing.
 
 About memory these remain. A shared mapping is refused with `EINVAL`, for a file
 and without one. Linux

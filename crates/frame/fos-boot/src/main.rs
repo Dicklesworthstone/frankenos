@@ -820,7 +820,13 @@ mod uefi_entry {
     /// `FRM.07` reads, each range checked against the live memory map.
     #[cfg(target_arch = "aarch64")]
     #[inline(never)]
-    fn arm_discover(st: &EfiSystemTable, bs: &EfiBootServices, rsdp: u64, dtb: u64, probe: bool) -> Option<ArmFound> {
+    fn arm_discover(
+        st: &EfiSystemTable,
+        bs: &EfiBootServices,
+        rsdp: u64,
+        dtb: u64,
+        probe: bool,
+    ) -> Option<ArmFound> {
         use fos_frame_aarch64::discovery::{
             DiscoverySource, discover_acpi, discover_dtb, read_dtb, table_memory_type,
         };
@@ -830,8 +836,12 @@ mod uefi_entry {
             if probe {
                 use core::fmt::Write as _;
                 let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
-                let _ = writeln!(line, "FOS_OQ60:table_memory rsdp={:?} dtb={:?}",
-                    table_memory_type(map, stride, rsdp, 36), table_memory_type(map, stride, dtb, 40));
+                let _ = writeln!(
+                    line,
+                    "FOS_OQ60:table_memory rsdp={:?} dtb={:?}",
+                    table_memory_type(map, stride, rsdp, 36),
+                    table_memory_type(map, stride, dtb, 40)
+                );
                 con_out_write_ascii(st, line.as_str());
                 // Printed via UEFI ConOut (not hardcoded QEMU PL011) before ExitBootServices.
                 //
@@ -1046,7 +1056,8 @@ mod uefi_entry {
         let dtb_ptr = firmware_tables.1;
         #[cfg(target_arch = "aarch64")]
         let Some(([acpi, dtb], topology_lines)) = arm_resources(
-            st, bs,
+            st,
+            bs,
             acpi_rsdp,
             dtb_ptr,
             boot_cfg.probe_firmware,
@@ -1205,13 +1216,17 @@ mod uefi_entry {
                     firmware_seed,
                     acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
                     ecam,
-                    msi: grants.msi, reset: grants.reset, after: boot_cfg.after,
+                    msi: grants.msi,
+                    reset: grants.reset,
+                    after: boot_cfg.after,
                     smp,
-                    text_start, text_end,
+                    text_start,
+                    text_end,
                     loader_scratch: &scratch,
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                     framebuffer: gop_fb,
-                    ap_entry: Some(super::x86_boot_ap_main), smp_sched_bsp: Some(super::x86_bsp_smp_sched),
+                    ap_entry: Some(super::x86_boot_ap_main),
+                    smp_sched_bsp: Some(super::x86_bsp_smp_sched),
                     probe_nmi: boot_cfg.probe_nmi,
                 },
                 super::heap_range(),
@@ -1238,10 +1253,13 @@ mod uefi_entry {
                     acpi,
                     dtb,
                     smp,
-                    text_start, text_end,
+                    text_start,
+                    text_end,
                     loader_scratch: &scratch,
-                    disable_hw_rng: boot_cfg.disable_hw_rng, after: boot_cfg.after,
-                    ap_entry: Some(super::arm_boot_ap_main), smp_sched_bsp: Some(super::arm_bsp_smp_sched),
+                    disable_hw_rng: boot_cfg.disable_hw_rng,
+                    after: boot_cfg.after,
+                    ap_entry: Some(super::arm_boot_ap_main),
+                    smp_sched_bsp: Some(super::arm_bsp_smp_sched),
                 },
                 super::heap_range(),
                 &mut |p, r, m, u, l, w, images, disk, nic, console, boot_seed| {
@@ -1888,9 +1906,9 @@ mod init_program {
         "fos_x86_client_rodata_end:",
         ".balign 4096, 0",
         "fos_x86_client_entry:",
-        "mov r12, rdi", // the gateway
-        "mov r13, rsi", // the endpoint
-        "xor r14d, r14d", // the round
+        "mov r12, rdi",         // the gateway
+        "mov r13, rsi",         // the endpoint
+        "xor r14d, r14d",       // the round
         "lea rcx, [r12 + 160]", // thread_yield
         "call rcx",
         "2:",
@@ -2011,7 +2029,7 @@ mod init_program {
         "fos_x86_service_entry:",
         "mov r12, rdi", // the gateway
         "mov r13, rsi", // the request endpoint
-        "mov r14, r8", // the console endpoint
+        "mov r14, r8",  // the console endpoint
         "mov rax, r13",
         "xor edx, edx",
         "lea rdi, [rip + fos_x86_service_ready]",
@@ -2536,9 +2554,9 @@ mod init_program {
         "fos_arm_client_rodata_end:",
         ".balign 4096, 0",
         "fos_arm_client_entry:",
-        "mov x19, x0", // the gateway
-        "mov x20, x1", // the endpoint
-        "mov x21, #0", // the round
+        "mov x19, x0",       // the gateway
+        "mov x20, x1",       // the endpoint
+        "mov x21, #0",       // the round
         "add x9, x19, #160", // thread_yield
         "blr x9",
         "2:",
@@ -2746,7 +2764,10 @@ fn programs() -> [&'static [u8]; 3] {
     let bounds = [
         (&raw const fos_x86_init_elf, &raw const fos_x86_init_end),
         (&raw const fos_x86_client_elf, &raw const fos_x86_client_end),
-        (&raw const fos_x86_service_elf, &raw const fos_x86_service_end),
+        (
+            &raw const fos_x86_service_elf,
+            &raw const fos_x86_service_end,
+        ),
     ];
     #[cfg(target_arch = "aarch64")]
     unsafe extern "C" {
@@ -2761,7 +2782,10 @@ fn programs() -> [&'static [u8]; 3] {
     let bounds = [
         (&raw const fos_arm_init_elf, &raw const fos_arm_init_end),
         (&raw const fos_arm_client_elf, &raw const fos_arm_client_end),
-        (&raw const fos_arm_service_elf, &raw const fos_arm_service_end),
+        (
+            &raw const fos_arm_service_elf,
+            &raw const fos_arm_service_end,
+        ),
     ];
     bounds.map(|(start, end)| {
         // SAFETY: Each pair of labels bounds one assembled blob in the
@@ -3011,9 +3035,7 @@ fn enter_nucleus(
             Err(reason) => Err(*reason),
         };
         let result = {
-            let mut native_io = if slot_os_release.is_some()
-                || linux_personality
-                || pair.is_some()
+            let mut native_io = if slot_os_release.is_some() || linux_personality || pair.is_some()
             {
                 Some(fos_boot::nucleus::NativeLoadedIo {
                     os_release: slot_os_release.as_deref(),
@@ -3024,14 +3046,14 @@ fn enter_nucleus(
                     data_partition,
                     trial_commit: trial_commit.zip(selection),
                     next_ephemeral_port: 49_200,
+                    datagrams: fos_boot::nucleus::DatagramSockets::default(),
                 })
             } else {
                 let _ = trial_commit;
                 None
             };
             let mut audit = |line: &_, region| report_supervision(cfg.attempt(), line, region);
-            let mut pair_audit =
-                |line: &_, region| report_supervision(cfg.attempt(), line, region);
+            let mut pair_audit = |line: &_, region| report_supervision(cfg.attempt(), line, region);
             let mut route = |event: &_| report_route(cfg.attempt(), event);
             source.and_then(|source| {
                 let sinks: (
@@ -3085,9 +3107,13 @@ fn enter_nucleus(
         .available()
         .checked_sub(remaining)
         .ok_or("reason=heap_restore")?;
-    if reclaimed != HEAP_PAGES { return Err("reason=heap_accounting"); }
+    if reclaimed != HEAP_PAGES {
+        return Err("reason=heap_accounting");
+    }
     result?;
-    if !slab { return Err("reason=heap_accounting"); }
+    if !slab {
+        return Err("reason=heap_accounting");
+    }
     // Check heap frame reclamation first, then propagate result before slab check.
     write!(marker, " heap={HEAP_PAGES} slab=1 reclaimed={reclaimed}")
         .map_err(|_| "reason=heap_marker")

@@ -14,12 +14,15 @@ use fos_nucleus_region::bootfs::{
     BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_EXEC, MODE_READ, build_bootfs,
 };
 use fos_nucleus_region::net_proto::{
-    ArpPacket, ETHERTYPE_ARP, EthHeader, NeighborTable, decode_eth, encode_arp, encode_eth,
+    ArpPacket, DATAGRAM_BYTES_WAITING, DATAGRAM_SOCKETS, DATAGRAMS_WAITING, Datagram,
+    DatagramError, DatagramTable, Delivered, ETHERTYPE_ARP, ETHERTYPE_IPV4, EVERY_ADDRESS, Ended,
+    EthHeader, NeighborTable, PROTO_ICMP, PROTO_UDP, decode_eth, encode_arp, encode_eth,
+    encode_icmp_error, encode_ipv4, encode_udp_ipv4,
 };
-use fos_nucleus_region::virtio_pci::{Bar, NO_VECTOR, PciError, Regs, Width, parse};
+use fos_nucleus_region::virtio_pci::{Bar, Layout, NO_VECTOR, PciError, Regs, Width, parse};
 use fos_nucleus_region::virtio_ring_io::{
-    AVAIL_F_NO_INTERRUPT, BlockFrames, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, Reaped,
-    RingIoError, RingMemory, SECTOR, SECTORS_PER_READ_SESSION, VirtioBlkBackend, WAIT_NS,
+    AVAIL_F_NO_INTERRUPT, BlockFrames, MAX_FRAME, NetFrames, NetLink, ProbeError, ProbeFrames,
+    Reaped, RingIoError, RingMemory, SECTOR, SECTORS_PER_READ_SESSION, VirtioBlkBackend, WAIT_NS,
     exchange_frame, harvest_entropy, init_rings, init_rings_with, net_mac, publish, read_console,
     read_sector, read_sectors, read_sectors_by_interrupt, reap, write_console, write_sectors,
 };
@@ -420,8 +423,16 @@ fn guard() -> (VirtqueueGuard, AllocBudget) {
         (4, DATA, rw),
         (5, HEADER, Rights::READ),
     ] {
-        g.register_buffer(h, pa / PAGE_SIZE, PAGE_SIZE, rights, false, false, &mut budget)
-            .unwrap();
+        g.register_buffer(
+            h,
+            pa / PAGE_SIZE,
+            PAGE_SIZE,
+            rights,
+            false,
+            false,
+            &mut budget,
+        )
+        .unwrap();
     }
     g.create_guarded_queue(0, SIZE, 1, 2, 3, &mut budget)
         .unwrap();
@@ -1770,6 +1781,7 @@ const NET_FRAMES: NetFrames = NetFrames {
         used: 0x1_0061_0000 + 2 * PAGE_SIZE,
         buffer: 0x1_0063_0000,
     },
+    more: [0x1_0066_0000, 0x1_0064_0000, 0x1_0065_0000],
 };
 const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
@@ -1810,6 +1822,8 @@ enum NetFault {
     Overlong,
     /// Claim to have written into the transmit buffer.
     TxWrites,
+    /// Take a frame to send and never say that it is sent.
+    TxHeld,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1843,6 +1857,8 @@ struct NetMachine {
     posted: Vec<(u16, u64, u32)>,
     sent: Vec<Vec<u8>>,
     violations: Vec<String>,
+    /// How often the driver read or wrote a register or a frame.
+    touched: u64,
 }
 
 impl NetMachine {
@@ -1867,6 +1883,7 @@ impl NetMachine {
             posted: Vec::new(),
             sent: Vec::new(),
             violations: Vec::new(),
+            touched: 0,
         }
     }
 
@@ -1888,7 +1905,7 @@ impl NetMachine {
     }
 
     /// Take every new chain on queue `q`; each must be one descriptor inside
-    /// that queue's buffer frame, writable for receive, readable for transmit.
+    /// a buffer frame of that queue, writable for receive, readable for transmit.
     fn take(&mut self, q: usize) -> Vec<(u16, u64, u32)> {
         let frames = [NET_FRAMES.receive, NET_FRAMES.transmit][q];
         let [desc, avail, _] = self.queues[q].rings;
@@ -1901,8 +1918,10 @@ impl NetMachine {
             let addr = u64::from_le_bytes(d[..8].try_into().unwrap());
             let len = u32::from_le_bytes(d[8..12].try_into().unwrap());
             let flags = u16::from_le_bytes([d[12], d[13]]);
-            let inside =
-                addr >= frames.buffer && addr + u64::from(len) <= frames.buffer + PAGE_SIZE;
+            let more = NET_FRAMES.more.iter().filter(|_| q == 0);
+            let inside = std::iter::once(&frames.buffer)
+                .chain(more)
+                .any(|page| addr >= *page && addr + u64::from(len) <= page + PAGE_SIZE);
             if head >= SIZE || flags != [2, 0][q] || !inside || len == 0 {
                 self.violations.push(format!(
                     "queue {q} chain {head}: {addr:#x}+{len} flags {flags}"
@@ -1937,6 +1956,12 @@ impl NetMachine {
                 if room < 12 + 1514 {
                     self.violations.push(format!("receive buffer of {room}"));
                 }
+                let end = at + u64::from(room);
+                let over =
+                    |(_, from, len): &(u16, u64, u32)| at < from + u64::from(*len) && *from < end;
+                if self.posted.iter().any(over) {
+                    self.violations.push(format!("{at:#x} is posted twice"));
+                }
                 self.posted.push((head, at, room));
             }
             return;
@@ -1948,6 +1973,9 @@ impl NetMachine {
                 self.violations.push(format!("transmit header {header:x?}"));
             }
             self.sent.push(frame.to_vec());
+            if self.fault == NetFault::TxHeld {
+                continue;
+            }
             let claimed = u32::from(self.fault == NetFault::TxWrites);
             self.complete(1, head, claimed);
             if self.fault == NetFault::NoReply {
@@ -1957,41 +1985,49 @@ impl NetMachine {
                 self.violations.push("peer got no ARP request".into());
                 continue;
             };
-            if self.posted.is_empty() {
+            if !self.arrive(&reply) {
                 self.violations
                     .push("transmit before a receive buffer".into());
-                continue;
             }
-            let (rx, at, room) = self.posted.remove(0);
-            let mut header = [0u8; 12];
-            header[10] = 1;
-            match self.fault {
-                NetFault::Flags => header[0] = 1,
-                NetFault::Gso => header[1] = 1,
-                NetFault::TwoBuffers => header[10] = 2,
-                _ => {}
-            }
-            let body = if self.fault == NetFault::Runt {
-                &reply[..10]
-            } else {
-                &reply[..]
-            };
-            let written = 12 + body.len() as u32;
-            assert!(written <= room, "the model's reply fits the posted buffer");
-            let header = if self.fault == NetFault::CountLeft {
-                &header[..10]
-            } else {
-                &header[..]
-            };
-            self.put(at, header);
-            self.put(at + 12, body);
-            let claimed = if self.fault == NetFault::Overlong {
-                room + 1
-            } else {
-                written
-            };
-            self.complete(0, rx, claimed);
         }
+    }
+
+    /// A frame comes in from the wire, whatever the driver is doing. It is
+    /// lost if no receive buffer is posted: false.
+    fn arrive(&mut self, frame: &[u8]) -> bool {
+        if self.posted.is_empty() {
+            return false;
+        }
+        let (rx, at, room) = self.posted.remove(0);
+        let mut header = [0u8; 12];
+        header[10] = 1;
+        match self.fault {
+            NetFault::Flags => header[0] = 1,
+            NetFault::Gso => header[1] = 1,
+            NetFault::TwoBuffers => header[10] = 2,
+            _ => {}
+        }
+        let body = if self.fault == NetFault::Runt {
+            &frame[..10]
+        } else {
+            frame
+        };
+        let written = 12 + body.len() as u32;
+        assert!(written <= room, "the model's frame fits the posted buffer");
+        let header = if self.fault == NetFault::CountLeft {
+            &header[..10]
+        } else {
+            &header[..]
+        };
+        self.put(at, header);
+        self.put(at + 12, body);
+        let claimed = if self.fault == NetFault::Overlong {
+            room + 1
+        } else {
+            written
+        };
+        self.complete(0, rx, claimed);
+        true
     }
 
     fn reg_read(&mut self, pa: u64, width: Width) -> u32 {
@@ -2072,31 +2108,40 @@ impl NetMachine {
 
 struct NetHw(Rc<RefCell<NetMachine>>);
 
+impl NetHw {
+    /// The machine, for one access by the driver.
+    fn touch(&self) -> std::cell::RefMut<'_, NetMachine> {
+        let mut machine = self.0.borrow_mut();
+        machine.touched += 1;
+        machine
+    }
+}
+
 impl Regs for NetHw {
     fn read(&mut self, pa: u64, width: Width) -> u32 {
-        self.0.borrow_mut().reg_read(pa, width)
+        self.touch().reg_read(pa, width)
     }
 
     fn write(&mut self, pa: u64, width: Width, value: u32) {
-        self.0.borrow_mut().reg_write(pa, width, value);
+        self.touch().reg_write(pa, width, value);
     }
 }
 
 impl RingMemory for NetHw {
     fn write(&mut self, pa: u64, bytes: &[u8]) {
-        self.0.borrow_mut().put(pa, bytes);
+        self.touch().put(pa, bytes);
     }
 
     fn read(&mut self, pa: u64, out: &mut [u8]) {
-        out.copy_from_slice(&self.0.borrow().get(pa, out.len()));
+        out.copy_from_slice(&self.touch().get(pa, out.len()));
     }
 
     fn store_u16_release(&mut self, pa: u64, value: u16) {
-        self.0.borrow_mut().put(pa, &value.to_le_bytes());
+        self.touch().put(pa, &value.to_le_bytes());
     }
 
     fn load_u16_acquire(&mut self, pa: u64) -> u16 {
-        self.0.borrow().u16_at(pa)
+        self.touch().u16_at(pa)
     }
 }
 
@@ -2397,6 +2442,700 @@ fn nuc19_net_probe_resolves_the_gateway_through_net01() {
     assert_eq!(neighbors.lookup(gateway), Some(GATEWAY_MAC));
     assert_eq!(neighbors.released_payloads(), &[7]);
     assert_eq!(m.violations, Vec::<String>::new());
+}
+
+/// A link on a machine whose peer says nothing by itself.
+struct Linked {
+    layout: Layout,
+    hw: Rc<RefCell<NetMachine>>,
+    link: NetLink,
+}
+
+impl Linked {
+    fn open(machine: NetMachine) -> Self {
+        let layout = parse(&rng_config(0x1041, true), &rng_bars()).unwrap();
+        let hw = Rc::new(RefCell::new(machine));
+        let (mut regs, mut mem) = (NetHw(hw.clone()), NetHw(hw.clone()));
+        let link = NetLink::open(&layout, &mut regs, &mut mem, NET_FRAMES).unwrap();
+        Self { layout, hw, link }
+    }
+
+    fn quiet() -> Self {
+        Self::open(NetMachine::new(NetFault::NoReply))
+    }
+
+    fn arrive(&self, frame: &[u8]) -> bool {
+        self.hw.borrow_mut().arrive(frame)
+    }
+
+    /// One step: what it received.
+    fn step(&mut self, tx: Option<&[u8]>) -> Result<Option<Vec<u8>>, ProbeError> {
+        let (mut regs, mut mem) = (NetHw(self.hw.clone()), NetHw(self.hw.clone()));
+        let mut out = [0xEE; MAX_FRAME];
+        let got = self.link.step(&mut regs, &mut mem, tx, &mut out, 4, 1)?;
+        let len = got.unwrap_or(0);
+        assert!(out[len..].iter().all(|b| *b == 0xEE), "nothing past it");
+        Ok(got.map(|len| out[..len].to_vec()))
+    }
+
+    fn close(self) -> (Result<(), ProbeError>, NetMachine) {
+        let Self { layout, hw, link } = self;
+        let mut regs = NetHw(hw.clone());
+        let closed = link.close(&layout, &mut regs);
+        drop(regs);
+        (closed, Rc::try_unwrap(hw).ok().unwrap().into_inner())
+    }
+}
+
+/// A frame of `len` bytes that says which one it is.
+fn numbered(number: u32, len: usize) -> Vec<u8> {
+    let mut frame: Vec<u8> = (0..len).map(|i| (i as u32 ^ number) as u8).collect();
+    frame[..4].copy_from_slice(&number.to_le_bytes());
+    frame
+}
+
+#[test]
+fn nuc19_net_link_keeps_frames_that_come_between_two_calls() {
+    let mut linked = Linked::quiet();
+    {
+        let m = linked.hw.borrow();
+        assert_eq!((m.posted.len(), m.sent.len()), (8, 0), "it can receive");
+        assert_eq!((m.notifies, m.resets), ([1, 0], 1));
+    }
+    // Eight frames arrive while nobody looks. There is no buffer for more.
+    let lengths = [14, 1514, 60, 1514, 1514, 61, 14, 1513];
+    let frames: Vec<_> = (0..8).map(|i| numbered(i, lengths[i as usize])).collect();
+    for frame in &frames {
+        assert!(linked.arrive(frame));
+    }
+    assert!(!linked.arrive(&numbered(8, 60)), "the ninth is lost");
+    // A step that sends gets the first of them, and each later one the next.
+    let sent = numbered(100, 1514);
+    assert_eq!(linked.step(Some(&sent)), Ok(Some(frames[0].clone())));
+    for frame in &frames[1..] {
+        assert_eq!(linked.step(None), Ok(Some(frame.clone())));
+    }
+    assert_eq!(linked.step(None), Ok(None));
+    assert_eq!(linked.hw.borrow().sent, vec![sent], "sent exactly once");
+
+    // QEMU leaves a header's count alone. What a buffer held before must not decide.
+    let mut machine = NetMachine::new(NetFault::CountLeft);
+    for page in NET_FRAMES.more.iter().chain([&NET_FRAMES.receive.buffer]) {
+        machine.put(*page, &[0xFF; PAGE_SIZE as usize]);
+    }
+    let mut stale = Linked::open(machine);
+    for number in 0..8 {
+        assert!(stale.arrive(&numbered(number, 60)));
+    }
+    for number in 0..8 {
+        assert_eq!(stale.step(None), Ok(Some(numbered(number, 60))));
+    }
+
+    // Both queues count past the end of their 16-bit indices.
+    for number in 0..70_000u32 {
+        assert!(linked.arrive(&numbered(number, 14)));
+        if number % 5 == 0 {
+            assert!(linked.arrive(&numbered(number + 1_000_000, 14)));
+        }
+        let got = linked.step(Some(&numbered(number, 15)));
+        assert_eq!(got, Ok(Some(numbered(number, 14))), "{number}");
+        if number % 5 == 0 {
+            let got = linked.step(None);
+            assert_eq!(got, Ok(Some(numbered(number + 1_000_000, 14))), "{number}");
+        }
+    }
+    let (closed, m) = linked.close();
+    assert_eq!(closed, Ok(()));
+    let numbers = m.sent[1..].iter().map(|f| f[..4].try_into().unwrap());
+    assert!(numbers.map(u32::from_le_bytes).eq(0..70_000));
+    assert_eq!((m.resets, m.status, m.posted.len()), (2, 0, 0));
+    assert_eq!(m.violations, Vec::<String>::new());
+}
+
+#[test]
+fn nuc19_net_link_fails_closed() {
+    let overlong = ProbeError::Ring(RingIoError::Guard(GuardError::UsedOverlong));
+    for (fault, sends, want) in [
+        (NetFault::Runt, false, ProbeError::BadFrame),
+        (NetFault::Flags, false, ProbeError::BadFrame),
+        (NetFault::Gso, false, ProbeError::BadFrame),
+        (NetFault::TwoBuffers, false, ProbeError::BadFrame),
+        (NetFault::Overlong, false, overlong),
+        (NetFault::TxWrites, true, overlong),
+        (NetFault::TxHeld, true, ProbeError::Timeout),
+    ] {
+        let mut linked = Linked::open(NetMachine::new(fault));
+        let frame = arp_request(GUEST_MAC);
+        if !sends {
+            assert!(linked.arrive(&frame));
+        }
+        let tx = sends.then_some(&frame[..]);
+        assert_eq!(linked.step(tx), Err(want), "{fault:?}");
+        // The device may still have that frame: nothing is touched again.
+        let before = linked.hw.borrow().touched;
+        for tx in [None, Some(&numbered(1, 60)[..])] {
+            assert_eq!(linked.step(tx), Err(want), "{fault:?}");
+        }
+        assert_eq!(linked.hw.borrow().touched, before, "{fault:?}");
+        let (closed, m) = linked.close();
+        assert_eq!((closed, m.resets, m.status), (Ok(()), 2, 0), "{fault:?}");
+        assert_eq!(m.sent.len(), usize::from(sends), "{fault:?}");
+        assert_eq!(m.violations, Vec::<String>::new(), "{fault:?}");
+    }
+    // A frame of a wrong length is refused before anything happens, and the
+    // link goes on.
+    let mut linked = Linked::quiet();
+    let before = linked.hw.borrow().touched;
+    for len in [0, 13, MAX_FRAME + 1] {
+        assert_eq!(
+            linked.step(Some(&vec![0; len])),
+            Err(ProbeError::Request(len))
+        );
+    }
+    assert_eq!(linked.hw.borrow().touched, before);
+    assert!(linked.arrive(&numbered(3, 60)));
+    assert_eq!(
+        linked.step(Some(&numbered(4, 60))),
+        Ok(Some(numbered(3, 60)))
+    );
+    // Without a confirmed reset the frames are poisoned, whether the link
+    // worked or did not even open.
+    linked.hw.borrow_mut().stuck_from = Some(2);
+    assert_eq!(linked.close().0, Err(ProbeError::FramesPoisoned));
+    let layout = parse(&rng_config(0x1041, true), &rng_bars()).unwrap();
+    let open = |machine: NetMachine, frames| {
+        let hw = Rc::new(RefCell::new(machine));
+        let (mut regs, mut mem) = (NetHw(hw.clone()), NetHw(hw.clone()));
+        let opened = NetLink::open(&layout, &mut regs, &mut mem, frames);
+        let machine = hw.borrow();
+        (
+            opened.err(),
+            machine.resets,
+            machine.status,
+            machine.touched,
+        )
+    };
+    let one_queue = |stuck_from| {
+        let mut machine = NetMachine::new(NetFault::NoReply);
+        (machine.queue_count, machine.stuck_from) = (1, stuck_from);
+        machine
+    };
+    let missing = ProbeError::Transport(PciError::QueueUnavailable(1));
+    let (error, resets, status, _) = open(one_queue(None), NET_FRAMES);
+    assert_eq!((error, resets, status), (Some(missing), 2, 0));
+    let (error, ..) = open(one_queue(Some(2)), NET_FRAMES);
+    assert_eq!(error, Some(ProbeError::FramesPoisoned));
+    // No page may have two uses, the additional ones either.
+    for (at, other) in [
+        (0, NET_FRAMES.receive.buffer),
+        (1, NET_FRAMES.transmit.used),
+        (2, NET_FRAMES.more[0]),
+    ] {
+        let mut frames = NET_FRAMES;
+        frames.more[at] = other;
+        let (error, _, _, touched) = open(NetMachine::new(NetFault::NoReply), frames);
+        assert_eq!((error, touched), (Some(ProbeError::SharedFrame(other)), 0));
+    }
+}
+
+const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+/// What is wrong with a frame on the wire.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Harm {
+    None,
+    /// The Ethernet frame goes to somebody else.
+    OtherMac,
+    /// The packet goes to somebody else.
+    OtherIp,
+    /// A bit of the datagram has changed.
+    Changed,
+    /// It is the first fragment of a longer packet.
+    Fragment,
+    /// If it says that somebody cannot be reached, it means the whole machine.
+    HostGone,
+    /// The same, but it means a datagram that this machine did not send.
+    OtherSender,
+}
+
+/// One frame that is under way, and what the test knows about it without
+/// decoding it.
+#[derive(Clone, Debug)]
+struct Sent {
+    harm: Harm,
+    from: ([u8; 4], u16),
+    /// The port of this machine that it is for.
+    to: u16,
+    /// Its bytes, or `None` if the peer's machine says that `from` is not
+    /// there, about a datagram from `to`.
+    payload: Option<Vec<u8>>,
+}
+
+impl Sent {
+    fn frame(&self) -> Vec<u8> {
+        let ip = match self.harm {
+            Harm::OtherIp => [10, 0, 2, 16],
+            _ => GUEST_IP,
+        };
+        let mut body = vec![0u8; 1480];
+        let (proto, len) = match &self.payload {
+            Some(payload) => {
+                let (ip_from, port) = self.from;
+                let len = encode_udp_ipv4(ip_from, ip, port, self.to, payload, &mut body);
+                (PROTO_UDP, len.unwrap())
+            }
+            None => {
+                let (gone, port) = self.from;
+                let code = if self.harm == Harm::HostGone { 1 } else { 3 };
+                let sender = match self.harm {
+                    Harm::OtherSender => [10, 0, 2, 16],
+                    _ => ip,
+                };
+                let quoted = (sender, gone, self.to, port);
+                let len = encode_icmp_error(
+                    3, code, PROTO_UDP, quoted.0, quoted.1, quoted.2, quoted.3, &mut body,
+                );
+                (PROTO_ICMP, len.unwrap())
+            }
+        };
+        if self.harm == Harm::Changed {
+            body[len - 1] ^= 0x10;
+        }
+        let mut packet = vec![0u8; 1500];
+        let more = self.harm == Harm::Fragment;
+        let len = encode_ipv4(
+            self.from.0,
+            ip,
+            proto,
+            7,
+            0,
+            more,
+            &body[..len],
+            &mut packet,
+        )
+        .unwrap();
+        let ether = EthHeader {
+            dst: match self.harm {
+                Harm::OtherMac => [0x52, 0x54, 0, 0, 0, 9],
+                _ => GUEST_MAC,
+            },
+            src: GATEWAY_MAC,
+            ethertype: ETHERTYPE_IPV4,
+        };
+        let mut frame = vec![0u8; MAX_FRAME];
+        let len = encode_eth(ether, &packet[..len], &mut frame).unwrap();
+        // The wire pads a short frame.
+        frame.truncate(len.max(60));
+        frame
+    }
+}
+
+/// An address and a port.
+type At = ([u8; 4], u16);
+
+/// A socket as the test expects it.
+#[derive(Clone, Debug, Default)]
+struct Expected {
+    number: u64,
+    /// `named` and `chosen`: the address is one that the program named, the
+    /// port one that the table chose.
+    at: At,
+    named: bool,
+    chosen: bool,
+    peer: Option<At>,
+    waiting: std::collections::VecDeque<(At, Vec<u8>)>,
+    refused: bool,
+    ended: Ended,
+}
+
+/// What a campaign has seen: waiting, told that nobody is there, dropped for
+/// a stranger, dropped for want of room, for nobody here. Then the same of what
+/// one socket sends to another, without the third. Last, how often one was told
+/// about a peer that it had before.
+type Seen = [u32; 10];
+
+/// The sockets that something for `to` can be for, the best one first, and
+/// among them those that take it from `from`.
+fn for_whom(sockets: &[Expected], from: At, to: At) -> (bool, Option<usize>) {
+    let on = |ip| (0..sockets.len()).filter(move |&n| sockets[n].at == (ip, to.1) && to.1 != 0);
+    let all: Vec<usize> = on(to.0).chain(on(EVERY_ADDRESS)).collect();
+    let with = |peer| all.iter().copied().find(|&n| sockets[n].peer == peer);
+    (!all.is_empty(), with(Some(from)).or_else(|| with(None)))
+}
+
+/// What has to become of a datagram that socket `n` may have.
+fn wait_in(sockets: &mut [Expected], n: usize, from: At, payload: &[u8]) -> Delivered {
+    let held = sockets.iter().flat_map(|s| &s.waiting);
+    let held: usize = held.map(|(_, payload)| payload.len()).sum();
+    if sockets[n].waiting.len() == 8 || held + payload.len() > 32 * 1024 {
+        return Delivered::Dropped;
+    }
+    sockets[n].waiting.push_back((from, payload.to_vec()));
+    Delivered::Waits(sockets[n].number)
+}
+
+/// What has to become of `sent`, by the rules alone.
+fn expect(sockets: &mut [Expected], sent: &Sent, seen: &mut Seen) -> Delivered {
+    let to = (GUEST_IP, sent.to);
+    let (somebody, who) = for_whom(sockets, sent.from, to);
+    let lost = match sent.harm {
+        Harm::None | Harm::HostGone => false,
+        Harm::OtherSender => sent.payload.is_none(),
+        _ => true,
+    };
+    if !somebody || lost {
+        seen[4] += 1;
+        return Delivered::Elsewhere;
+    }
+    let Some(payload) = &sent.payload else {
+        let told = who.filter(|&n| sockets[n].peer.is_some() && sent.harm == Harm::None);
+        let Some(n) = told else {
+            seen[2] += 1;
+            return Delivered::Dropped;
+        };
+        seen[1] += 1;
+        sockets[n].refused = true;
+        return Delivered::Waits(sockets[n].number);
+    };
+    // No other machine has the loopback's addresses, or this one's.
+    let Some(n) = who.filter(|_| sent.from.0 != LOOPBACK && sent.from.0 != GUEST_IP) else {
+        seen[2] += 1;
+        return Delivered::Dropped;
+    };
+    let got = wait_in(sockets, n, sent.from, payload);
+    seen[if got == Delivered::Dropped { 3 } else { 0 }] += 1;
+    got
+}
+
+/// What has to become of a datagram from socket `n` at `from` to `to`, which
+/// are both here.
+fn expect_here(sockets: &mut [Expected], n: usize, from: At, to: At, payload: &[u8]) -> Delivered {
+    match for_whom(sockets, from, to).1 {
+        Some(other) => wait_in(sockets, other, from, payload),
+        None => {
+            sockets[n].refused |= sockets[n].peer == Some(to);
+            Delivered::Elsewhere
+        }
+    }
+}
+
+/// The table gave a socket `port`, which the program asked for if `wanted` is
+/// not zero. Otherwise no other socket has it, on any address.
+fn new_port(others: &[Expected], port: u16, wanted: u16) {
+    if wanted == 0 {
+        assert!(port != 0 && others.iter().all(|s| s.at.1 != port));
+    } else {
+        assert_eq!(port, wanted);
+    }
+}
+
+/// Whether another machine can send the socket anything.
+fn hears(socket: &Expected) -> bool {
+    socket.at.1 != 0 && socket.at.0 != LOOPBACK
+}
+
+/// Socket `at` has a port now, whether it had one before or not.
+fn give_port(table: &DatagramTable, sockets: &mut [Expected], at: usize) {
+    let port = table.names(sockets[at].number).unwrap().0.1;
+    if sockets[at].at.1 == 0 {
+        new_port(sockets, port, 0);
+        (sockets[at].at.1, sockets[at].chosen) = (port, true);
+    }
+}
+
+/// Sockets come and go, and datagrams arrive between two calls over a wire
+/// that loses, doubles and swaps them.
+fn datagram_campaign(seed: u64, seen: &mut Seen) {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut pick = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) as usize % below
+    };
+    let peers = [
+        ([10, 0, 2, 3], 53),
+        ([10, 0, 2, 3], 54),
+        ([10, 0, 2, 4], 53),
+        // Nobody on the network can be these.
+        (LOOPBACK, 503),
+        (GUEST_IP, 504),
+    ];
+    let places = [EVERY_ADDRESS, GUEST_IP, LOOPBACK];
+    let mut linked = Linked::quiet();
+    let mut table = DatagramTable::new();
+    let mut alloc = AllocBudget::unlimited();
+    let mut sockets: Vec<Expected> = Vec::new();
+    let mut wire: Vec<Sent> = Vec::new();
+    let mut next = 0u16;
+    let mut serial = 0u8;
+    let mut last = 0;
+    let port_of = |n: usize| 500 + n as u16;
+    for _ in 0..600 {
+        let at = pick(sockets.len().max(1));
+        // The ports that the table is offered. Some are taken.
+        let mut choose = || {
+            next = (next + 1) % 12;
+            port_of(usize::from(next))
+        };
+        match pick(20) {
+            0 | 1 => match table.open() {
+                Ok(number) => {
+                    assert!(number > last, "no number is used twice");
+                    last = number;
+                    sockets.push(Expected {
+                        number,
+                        ..Expected::default()
+                    });
+                }
+                Err(error) => {
+                    assert_eq!((error, sockets.len()), (DatagramError::TooMany, 8));
+                }
+            },
+            2 if !sockets.is_empty() => {
+                let gone = sockets.remove(at).number;
+                assert_eq!(table.close(gone), Ok(()));
+                assert_eq!(table.close(gone), Err(DatagramError::NoSocket));
+                assert_eq!(table.take(gone), Err(DatagramError::NoSocket));
+            }
+            3 | 4 if !sockets.is_empty() => {
+                let ip = places[pick(3)];
+                let port = [0, port_of(pick(3))][pick(4).min(1)];
+                let meets = |s: &Expected| s.at.0 == ip || [s.at.0, ip].contains(&EVERY_ADDRESS);
+                let taken = sockets.iter().any(|s| s.at.1 == port && meets(s));
+                let number = sockets[at].number;
+                let got = table.bind(number, (ip, port), &mut choose);
+                if sockets[at].at.1 != 0 {
+                    assert_eq!(got, Err(DatagramError::Bound));
+                } else if port != 0 && taken {
+                    assert_eq!(got, Err(DatagramError::PortTaken));
+                    // It has no address any more, if it had one.
+                    let socket = &mut sockets[at];
+                    (socket.at.0, socket.named) = (EVERY_ADDRESS, false);
+                } else {
+                    assert_eq!(got, Ok(()));
+                    let has = table.names(number).unwrap().0;
+                    new_port(&sockets, has.1, port);
+                    let socket = &mut sockets[at];
+                    (socket.at, socket.chosen) = ((ip, has.1), port == 0);
+                    socket.named = ip != EVERY_ADDRESS;
+                }
+            }
+            5 | 6 if !sockets.is_empty() => {
+                let peer = peers[pick(5)];
+                let source = places[1 + pick(2)];
+                let number = sockets[at].number;
+                assert_eq!(table.connect(number, peer, source, &mut choose), Ok(()));
+                give_port(&table, &mut sockets, at);
+                let socket = &mut sockets[at];
+                socket.peer = Some(peer);
+                if socket.at.0 == EVERY_ADDRESS {
+                    socket.at.0 = source;
+                }
+            }
+            7 if !sockets.is_empty() => {
+                let socket = &mut sockets[at];
+                assert_eq!(table.disconnect(socket.number), Ok(()));
+                socket.peer = None;
+                if !socket.named {
+                    socket.at.0 = EVERY_ADDRESS;
+                }
+                if std::mem::take(&mut socket.chosen) {
+                    socket.at.1 = 0;
+                }
+            }
+            16 if !sockets.is_empty() => {
+                let ended = Ended {
+                    receive: pick(4) == 0,
+                    send: pick(4) == 0,
+                };
+                let socket = &mut sockets[at];
+                assert_eq!(table.end(socket.number, ended), Ok(()));
+                socket.ended.receive |= ended.receive;
+                socket.ended.send |= ended.send;
+            }
+            17..=19 if !sockets.is_empty() => {
+                // From one socket to another, or to nobody, once or more often
+                // than there is room for.
+                let number = sockets[at].number;
+                assert_eq!(table.have_port(number, &mut choose), Ok(()));
+                give_port(&table, &mut sockets, at);
+                let source = match sockets[at].at.0 {
+                    EVERY_ADDRESS => places[1 + pick(2)],
+                    ip => ip,
+                };
+                let to = match pick(3) {
+                    0 => (places[1 + pick(2)], port_of(pick(14))),
+                    1 => sockets[at].peer.unwrap_or((LOOPBACK, 500)),
+                    _ => (places[1 + pick(2)], sockets[pick(sockets.len())].at.1),
+                };
+                for _ in 0..[1, 1, 1, 10][pick(4)] {
+                    serial = serial.wrapping_add(1);
+                    let payload = vec![serial; [0, 1, 1472, 5000][pick(4)]];
+                    let from = (source, sockets[at].at.1);
+                    let told = sockets[at].refused;
+                    let got = table.pass(number, source, to, &payload, &mut alloc);
+                    let want = expect_here(&mut sockets, at, from, to, &payload);
+                    assert_eq!(got, Ok(want), "{seed}: {from:?} {to:?}");
+                    seen[match want {
+                        Delivered::Waits(_) => 5,
+                        Delivered::Dropped => 6,
+                        Delivered::Elsewhere if sockets[at].refused && !told => 7,
+                        Delivered::Elsewhere => 8,
+                    }] += 1;
+                }
+            }
+            8..=10 => {
+                for _ in 0..=pick(6) {
+                    serial = serial.wrapping_add(1);
+                    let len = [0, 1, 30, 1471, 1472][pick(5)];
+                    let harm = match pick(12) {
+                        0 => Harm::OtherMac,
+                        1 => Harm::OtherIp,
+                        2 => Harm::Changed,
+                        3 => Harm::Fragment,
+                        4 => Harm::HostGone,
+                        5 => Harm::OtherSender,
+                        _ => Harm::None,
+                    };
+                    let sent = Sent {
+                        harm,
+                        from: match pick(3) {
+                            0 => sockets.get(at).and_then(|s| s.peer).unwrap_or(peers[0]),
+                            _ => peers[pick(5)],
+                        },
+                        to: match pick(3) {
+                            0 => port_of(pick(14)),
+                            _ => sockets.get(at).map_or(500, |s| s.at.1),
+                        },
+                        payload: (pick(6) != 0).then(|| vec![serial; len]),
+                    };
+                    match pick(8) {
+                        0 => {}
+                        1 => wire.extend([sent.clone(), sent]),
+                        2 => wire.insert(pick(wire.len() + 1), sent),
+                        _ => wire.push(sent),
+                    }
+                }
+            }
+            11..=13 => {
+                // What is on the wire arrives while no call runs. What finds
+                // no buffer is lost.
+                let came: Vec<Sent> = std::mem::take(&mut wire)
+                    .into_iter()
+                    .filter(|sent| linked.arrive(&sent.frame()))
+                    .collect();
+                for sent in came {
+                    let frame = linked.step(None).unwrap().expect("it has arrived");
+                    assert_eq!(frame, sent.frame());
+                    let got = table.deliver(GUEST_MAC, GUEST_IP, &frame, &mut alloc);
+                    assert_eq!(got, expect(&mut sockets, &sent, seen), "{seed}: {sent:?}");
+                }
+                assert_eq!(linked.step(None), Ok(None));
+            }
+            _ if !sockets.is_empty() => {
+                let socket = &mut sockets[at];
+                let want = socket.waiting.pop_front();
+                let want = want.map(|((ip, port), payload)| Datagram { ip, port, payload });
+                assert_eq!(table.first(socket.number), Ok(want.as_ref()));
+                assert_eq!(table.take(socket.number), Ok(want));
+                let told = std::mem::take(&mut socket.refused);
+                seen[9] += u32::from(told && socket.peer.is_none());
+                assert_eq!(table.is_refused(socket.number), Ok(told));
+                assert_eq!(table.take_refusal(socket.number), Ok(told));
+                assert_eq!(table.take_refusal(socket.number), Ok(false));
+            }
+            _ => {}
+        }
+        for socket in &sockets {
+            let names = (socket.at, socket.peer);
+            assert_eq!(table.names(socket.number), Ok(names), "{seed}");
+            assert_eq!(table.ended(socket.number), Ok(socket.ended), "{seed}");
+            assert_eq!(table.hears(socket.number), Ok(hears(socket)), "{seed}");
+        }
+        assert_eq!(table.listens(), sockets.iter().any(hears), "{seed}");
+    }
+    for socket in &sockets {
+        assert_eq!(table.close(socket.number), Ok(()));
+    }
+    assert!(table.is_empty());
+    assert_eq!(table.bytes_waiting(), 0);
+    let (closed, m) = linked.close();
+    assert_eq!((closed, m.sent.len()), (Ok(()), 0), "it sends nothing");
+    assert_eq!(m.violations, Vec::<String>::new());
+}
+
+#[test]
+fn net01_datagrams_reach_only_their_socket() {
+    let mut seen = Seen::default();
+    for seed in 1..=60 {
+        datagram_campaign(seed, &mut seen);
+    }
+    assert!(seen.iter().all(|times| *times > 20), "{seen:?}");
+
+    // The limits, one by one: eight sockets, eight datagrams in each and
+    // 32 KiB in all, whatever comes, and no memory at all.
+    assert_eq!(
+        (DATAGRAM_SOCKETS, DATAGRAMS_WAITING, DATAGRAM_BYTES_WAITING),
+        (8, 8, 32 * 1024)
+    );
+    let mut table = DatagramTable::new();
+    let mut alloc = AllocBudget::unlimited();
+    let from = ([10, 0, 2, 3], 53);
+    let send = |table: &mut DatagramTable, to: u16, len: usize, alloc: &mut AllocBudget| {
+        let sent = Sent {
+            harm: Harm::None,
+            from,
+            to,
+            payload: Some(vec![to as u8; len]),
+        };
+        table.deliver(GUEST_MAC, GUEST_IP, &sent.frame(), alloc)
+    };
+    let numbers: Vec<u64> = (0..3u16)
+        .map(|at| {
+            let number = table.open().unwrap();
+            let every = (EVERY_ADDRESS, 600 + at);
+            assert_eq!(table.bind(number, every, || 0), Ok(()));
+            number
+        })
+        .collect();
+    let mut none = AllocBudget::fail_on(1);
+    assert_eq!(send(&mut table, 600, 10, &mut none), Delivered::Dropped);
+    let mut none = AllocBudget::fail_on(2);
+    assert_eq!(send(&mut table, 600, 10, &mut none), Delivered::Dropped);
+    assert_eq!(table.bytes_waiting(), 0);
+    for (at, number) in numbers.iter().enumerate() {
+        for count in 0..10 {
+            let got = send(&mut table, 600 + at as u16, 1472, &mut alloc);
+            let fits = count < 8 && at * 8 + count < 22;
+            let want = [Delivered::Dropped, Delivered::Waits(*number)][usize::from(fits)];
+            assert_eq!(got, want, "socket {at}, datagram {count}");
+        }
+    }
+    assert_eq!(table.bytes_waiting(), 22 * 1472);
+    assert_eq!(
+        send(&mut table, 602, 32 * 1024 - 22 * 1472, &mut alloc),
+        Delivered::Waits(numbers[2]),
+        "the last bytes"
+    );
+    assert_eq!(send(&mut table, 602, 1, &mut alloc), Delivered::Dropped);
+    assert_eq!(
+        send(&mut table, 602, 0, &mut alloc),
+        Delivered::Waits(numbers[2]),
+        "an empty one takes no room"
+    );
+    // One that never gets a port to choose stays without.
+    let number = table.open().unwrap();
+    let every = (EVERY_ADDRESS, 0);
+    let bound = table.bind(number, every, || 600);
+    assert_eq!(bound, Err(DatagramError::PortTaken));
+    let connected = table.connect(number, from, GUEST_IP, || 600);
+    assert_eq!(connected, Err(DatagramError::PortTaken));
+    assert_eq!(table.names(number), Ok((every, None)));
+    assert_eq!(table.names(number + 1), Err(DatagramError::NoSocket));
+    // Nobody has port 0, whatever somebody sends to it.
+    assert_eq!(send(&mut table, 0, 5, &mut alloc), Delivered::Elsewhere);
 }
 
 const MQ_MSIX: MsixWindow = MsixWindow {

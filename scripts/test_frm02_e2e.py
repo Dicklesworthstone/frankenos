@@ -456,10 +456,14 @@ def attaches_network(extra_args: list[str] | tuple[str, ...]) -> bool:
     return "virtio-rng-pci" not in extra_args
 
 
-def nic_args(attempt: str, extra_args: list[str] | tuple[str, ...] = ()) -> list[str]:
+# What the network function is connected to, but for a case that brings a network of its own.
+USER_NETWORK = "user,id=n0,restrict=on,ipv6=off"
+
+
+def nic_args(attempt: str, extra_args: list[str] | tuple[str, ...] = (), netdev: str = USER_NETWORK) -> list[str]:
     if not attaches_network(extra_args):
         return ["-nic", "none"]
-    return ["-netdev", "user,id=n0,restrict=on,ipv6=off",
+    return ["-netdev", netdev,
             "-device", f"virtio-net-pci,netdev=n0,mac={nic_mac(attempt)},romfile="]
 
 
@@ -921,6 +925,7 @@ def run_qemu_case(
     supervised: bool = False,
     still: StillDisk | None = None,
     observer=None,
+    netdev: str = USER_NETWORK,
 ) -> dict[str, object]:
     """Boot one case. The guest fails once its serial stream stays silent for timeout_s, or at cap_s
     in all (fos-t9jbc): a loaded host stretches a TCG guest's run, not the silences of a healthy one."""
@@ -948,7 +953,7 @@ def run_qemu_case(
             "none",
             "-no-reboot",
             *vector_args(),
-            *nic_args(attempt, extra_args),
+            *nic_args(attempt, extra_args, netdev),
             *console_args(img_path),
             "-drive",
             f"if=pflash,format=raw,readonly=on,file={firmware_path}",

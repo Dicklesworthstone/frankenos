@@ -3,7 +3,7 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "4b53620dbb665b40f392c67f9ae4f5ba0de78352ada8702b3dde23fee72506d8",
+    "observer_sha256": "659876638ee31529a5e2e580200f8747bb2813e61daeefe02282bb2c42739c86",
     "syscalls": {
       "exit": 60,
       "exit_group": 231,
@@ -120,7 +120,10 @@
       "EDEADLK": 35,
       "ENOLCK": 37,
       "EINPROGRESS": 115,
-      "EBUSY": 16
+      "EBUSY": 16,
+      "ENETUNREACH": 101,
+      "EALREADY": 114,
+      "ECONNABORTED": 103
     },
     "open": {
       "O_CREAT": 64,
@@ -162,7 +165,8 @@
       "POLLOUT": 4,
       "POLLERR": 8,
       "POLLHUP": 16,
-      "POLLNVAL": 32
+      "POLLNVAL": 32,
+      "POLLRDHUP": 8192
     },
     "ioctl": {
       "TCGETS": 21505,
@@ -173,6 +177,7 @@
       "FIOCLEX": 21585
     },
     "af": {
+      "AF_UNSPEC": 0,
       "AF_UNIX": 1,
       "AF_INET": 2
     },
@@ -378,7 +383,9 @@
       "MSG_PEEK": 2,
       "MSG_TRUNC": 32,
       "MSG_WAITALL": 256,
-      "MSG_CMSG_CLOEXEC": 1073741824
+      "MSG_CMSG_CLOEXEC": 1073741824,
+      "MSG_ERRQUEUE": 8192,
+      "MSG_MORE": 32768
     },
     "itimer": {
       "ITIMER_REAL": 0
@@ -623,7 +630,7 @@
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "4b53620dbb665b40f392c67f9ae4f5ba0de78352ada8702b3dde23fee72506d8",
+    "observer_sha256": "659876638ee31529a5e2e580200f8747bb2813e61daeefe02282bb2c42739c86",
     "syscalls": {
       "exit": 93,
       "exit_group": 94,
@@ -728,7 +735,10 @@
       "EDEADLK": 35,
       "ENOLCK": 37,
       "EINPROGRESS": 115,
-      "EBUSY": 16
+      "EBUSY": 16,
+      "ENETUNREACH": 101,
+      "EALREADY": 114,
+      "ECONNABORTED": 103
     },
     "open": {
       "O_CREAT": 64,
@@ -770,7 +780,8 @@
       "POLLOUT": 4,
       "POLLERR": 8,
       "POLLHUP": 16,
-      "POLLNVAL": 32
+      "POLLNVAL": 32,
+      "POLLRDHUP": 8192
     },
     "ioctl": {
       "TCGETS": 21505,
@@ -781,6 +792,7 @@
       "FIOCLEX": 21585
     },
     "af": {
+      "AF_UNSPEC": 0,
       "AF_UNIX": 1,
       "AF_INET": 2
     },
@@ -992,7 +1004,9 @@
       "MSG_PEEK": 2,
       "MSG_TRUNC": 32,
       "MSG_WAITALL": 256,
-      "MSG_CMSG_CLOEXEC": 1073741824
+      "MSG_CMSG_CLOEXEC": 1073741824,
+      "MSG_ERRQUEUE": 8192,
+      "MSG_MORE": 32768
     },
     "itimer": {
       "ITIMER_REAL": 0

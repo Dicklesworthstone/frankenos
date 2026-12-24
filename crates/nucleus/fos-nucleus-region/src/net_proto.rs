@@ -2334,26 +2334,36 @@ where
 
 /// The bytes a [`TcpStream`] holds for a program that has not read them.
 pub const STREAM_WINDOW: usize = 16 * 1024;
-/// What one quiet step adds to a [`TcpStream`]'s clock.
+/// What one step without progress adds to a [`TcpStream`]'s clock.
 pub const STREAM_STEP_MS: u64 = 50;
 /// The first retransmission timeout, and the one after any progress.
 const STREAM_RTO_MS: u64 = 200;
+/// The longest pause before an open connection sends again what has no acknowledgement.
+const STREAM_RTO_MAX_MS: u64 = 3_200;
 /// Quiet steps before a byte is sent to ask whether a closed window opened.
 const STREAM_PROBE_STEPS: u32 = 4;
 /// Steps that take in what was under way when a call closes the window.
 const STREAM_DRAIN_STEPS: u32 = 64;
+/// So many more steps than its patience a call waits for a peer that keeps it busy.
+const STREAM_BUSY_STEPS: u32 = 64;
 
 /// What [`TcpStream::run`] is to get done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamCall<'a> {
-    /// Complete the handshake.
+    /// Begin the handshake, or go on with it, until it is complete.
     Connect,
-    /// Have the peer acknowledge these bytes.
+    /// Have the peer acknowledge these bytes, and what was sent before them.
     Send(&'a [u8]),
     /// Have something to read, or the peer's end of the stream.
     Receive,
+    /// Have the peer's leave to send more.
+    Room,
     /// Have the peer acknowledge that no more bytes follow.
     Finish,
+    /// Tell the peer that the connection is gone, and with it what it said and
+    /// nobody read (RFC 1122 §4.2.2.13). No answer is waited for. One that was
+    /// asked and has not answered yet is told nothing (RFC 9293 §3.10.5).
+    Reset,
 }
 
 /// Why a [`TcpStream::run`] ended without doing its call.
@@ -2363,7 +2373,7 @@ pub enum StreamError {
     Refused,
     /// The peer reset the connection.
     Reset,
-    /// The peer did nothing for as long as the caller would wait.
+    /// The call is not done after as long as the caller would wait.
     TimedOut,
     Net(NetError),
 }
@@ -2374,18 +2384,32 @@ impl From<NetError> for StreamError {
     }
 }
 
-/// One client connection whose device runs only during a call. Between calls
-/// the window is closed, so the peer waits instead of sending to nobody.
+/// One connection whose device runs only during a call. Between calls the
+/// window is closed, so the peer waits instead of sending to nobody.
+///
+/// A call that ends because its patience was over has lost nothing: made
+/// again, it goes on where it was. So a caller can wait for a silent peer in
+/// short turns, with [`Self::quiet`] to tell when to give up.
 pub struct TcpStream {
     link: L2LinkConfig,
     ep: TcpEndpoint,
     ip_ident: u16,
-    /// Advances by [`STREAM_STEP_MS`] with each step in which nothing came.
+    /// Advances by [`STREAM_STEP_MS`] with each step without progress. A peer that is another of
+    /// these streams says twice in each of its turns how much room it has, so time also passes
+    /// while such frames come.
     now_ms: u64,
     /// The sequence number after the last the peer has room for.
     send_edge: u32,
+    /// What [`Self::quiet`] says.
+    quiet: u32,
+    /// The answer to a peer who asked for this connection, until it is sent.
+    answer: Option<TcpSegment>,
+    /// The reset that the peer is owed, until it is sent.
+    refusal: Option<TcpSegment>,
     started: bool,
     finished: bool,
+    /// What [`Self::hear_no_more`] says.
+    deaf: bool,
     reset: bool,
 }
 
@@ -2406,14 +2430,73 @@ impl TcpStream {
             ep,
             ip_ident: 1,
             now_ms: 0,
+            quiet: 0,
+            answer: None,
+            refusal: None,
             started: false,
             finished: false,
+            deaf: false,
             reset: false,
         }
     }
 
+    /// The connection for which the peer asks in `frame`, if it asks for one to
+    /// `port` of the machine with the addresses `own`. The peer has no answer
+    /// yet: [`StreamCall::Connect`] sends it and completes the handshake.
+    fn asked_for(
+        frame: &[u8],
+        own: ([u8; 6], [u8; 4]),
+        port: u16,
+        seed: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<Self>, NetError> {
+        let Ok((eth, ip, hdr, _)) = decode_tcp_eth_frame(frame) else {
+            return Ok(None);
+        };
+        let asks = hdr.flags & (TCP_SYN | TCP_ACK | TCP_RST | TCP_FIN) == TCP_SYN;
+        if !asks || ip.dst != own.1 || hdr.dst_port != port {
+            return Ok(None);
+        }
+        let mut stream = Self::new(L2LinkConfig {
+            local_mac: own.0,
+            gateway_mac: eth.src,
+            local_ip: own.1,
+            remote_ip: ip.src,
+            local_port: port,
+            remote_port: hdr.src_port,
+            seed,
+        });
+        stream.ep.state = TcpState::Listen;
+        let hello = TcpSegment {
+            hdr,
+            len: 0,
+            payload: [0; 128],
+        };
+        stream.answer = stream.ep.on_segment(&hello, 0, budget)?;
+        stream.started = true;
+        Ok(Some(stream))
+    }
+
     pub const fn link(&self) -> &L2LinkConfig {
         &self.link
+    }
+
+    /// Whether the handshake has begun and is not complete.
+    pub fn opening(&self) -> bool {
+        matches!(self.ep.state, TcpState::SynSent | TcpState::SynReceived)
+    }
+
+    /// The quiet steps since the last frame of the peer, over all calls. In the
+    /// handshake these are the steps since it last went on, whatever the peer has
+    /// sent. A [`StreamCall::Receive`] adds none, as a peer may have nothing to
+    /// say.
+    pub const fn quiet(&self) -> u32 {
+        self.quiet
+    }
+
+    /// Whether the peer lets this end send more.
+    pub fn takes_more(&self) -> bool {
+        !self.opening() && seq_lt(self.ep.snd_nxt, self.send_edge) && self.cwnd_room() > 0
     }
 
     /// The next bytes of the stream, for [`Self::consume`] to give up.
@@ -2434,10 +2517,14 @@ impl TcpStream {
         self.ep.delivered.len()
     }
 
+    /// Whether the peer has said that no more bytes follow.
+    pub fn ended(&self) -> bool {
+        self.started && matches!(self.ep.state, TcpState::CloseWait | TcpState::Closed)
+    }
+
     /// Whether nothing follows what is ready to read.
     pub fn at_end(&self) -> bool {
-        self.reset
-            || (self.started && matches!(self.ep.state, TcpState::CloseWait | TcpState::Closed))
+        self.reset || self.ended()
     }
 
     /// Whether the peer reset the connection, or this side has abandoned it.
@@ -2451,19 +2538,32 @@ impl TcpStream {
         self.reset = true;
     }
 
+    /// Nobody reads any more. Once this end has finished too, new bytes of the
+    /// peer have no one to go to, and are answered with a reset
+    /// (RFC 9293 §3.10.7.1, RFC 1122 §4.2.2.13).
+    pub const fn hear_no_more(&mut self) {
+        self.deaf = true;
+    }
+
     /// The room left for the peer's bytes. It shrinks only as they arrive, so
     /// a peer never loses room that it was told of.
     fn room(&self) -> usize {
         STREAM_WINDOW.saturating_sub(self.readable())
     }
 
-    fn unacknowledged(&self) -> bool {
+    /// Whether something was sent that the peer has not acknowledged.
+    pub fn unacknowledged(&self) -> bool {
         self.ep.snd_una != self.ep.snd_nxt
     }
 
     /// Do `call` over `transport`, and return the bytes of a `Send` that went
     /// out. It ends with [`StreamError::TimedOut`] after `patience` steps in a
-    /// row without progress, unless some bytes went out.
+    /// row without progress, and a little later whatever the peer does.
+    ///
+    /// If some bytes went out, it returns how many, also if something failed
+    /// after that, which the next call meets again. Those bytes are the
+    /// stream's from then on: it sends them again if they are lost, and a
+    /// `Send` of the rest also waits for them.
     ///
     /// `transport` sends a frame, if given one, and returns the length of a
     /// frame it received, if one came. Its flag says whether to wait for one,
@@ -2472,72 +2572,125 @@ impl TcpStream {
         &mut self,
         call: StreamCall<'_>,
         patience: u32,
-        mut transport: F,
+        transport: F,
         budget: &mut AllocBudget,
     ) -> Result<usize, StreamError>
+    where
+        F: FnMut(Option<&[u8]>, &mut [u8], bool) -> Result<Option<usize>, NetError>,
+    {
+        let mut sent = 0;
+        match self.run_on(call, patience, &mut sent, transport, budget) {
+            Err(error) if sent == 0 => Err(error),
+            _ => Ok(sent),
+        }
+    }
+
+    /// [`Self::run`], with the bytes that went out in `sent` however it ends.
+    fn run_on<F>(
+        &mut self,
+        call: StreamCall<'_>,
+        patience: u32,
+        sent: &mut usize,
+        mut transport: F,
+        budget: &mut AllocBudget,
+    ) -> Result<(), StreamError>
     where
         F: FnMut(Option<&[u8]>, &mut [u8], bool) -> Result<Option<usize>, NetError>,
     {
         if self.reset {
             return Err(StreamError::Reset);
         }
-        if self.started == (call == StreamCall::Connect) {
+        let opens = !self.started || self.opening();
+        let fits = match call {
+            StreamCall::Connect => opens,
+            StreamCall::Reset => self.started,
+            _ => !opens,
+        };
+        if !fits {
             return Err(NetError::InvalidTcpState.into());
         }
         let mut tx = frame_buffer(budget)?;
         let mut rx = frame_buffer(budget)?;
-        let mut reply = Some(if self.started {
-            // There is room again.
-            self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?
-        } else {
+        if call == StreamCall::Reset {
+            self.reset = true;
+            if self.ep.state != TcpState::SynSent {
+                let last = self.ep.make_seg(self.ep.snd_nxt, TCP_RST | TCP_ACK, &[])?;
+                let n = self.encode(last, 0, &mut tx)?;
+                transport(Some(&tx[..n]), &mut rx, false)?;
+            }
+            return Ok(());
+        }
+        let mut idle = 0u32;
+        // The steps that waited for the peer, with progress or without, and all those of an end.
+        let mut waited = 0u32;
+        let mut reply = if !self.started {
             let syn = self.ep.connect(self.now_ms, budget)?;
             self.started = true;
-            syn
-        });
+            Some(syn)
+        } else if self.answer.is_some() {
+            self.answer.take()
+        } else if self.may_send(call, *sent) {
+            // First hear what the peer has said since, before anything new goes out.
+            None
+        } else {
+            // What is due by now, so that also a call of one step sends again what was lost.
+            self.next_segment(call, sent, idle, budget)?
+        };
+        if reply.is_none() && !self.opening() {
+            // There is room again.
+            reply = Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?);
+        }
         // The length of a frame that is in `tx` already.
         let mut raw = 0usize;
-        let mut sent = 0usize;
-        let mut idle = 0u32;
         let result = loop {
             let done = match call {
-                StreamCall::Connect => self.ep.state != TcpState::SynSent,
-                StreamCall::Send(data) => sent == data.len() && !self.unacknowledged(),
+                StreamCall::Connect => !self.opening(),
+                StreamCall::Send(data) => *sent == data.len() && !self.unacknowledged(),
                 StreamCall::Receive => {
                     self.at_end() || self.room() == 0 || (self.readable() > 0 && idle > 0)
                 }
+                StreamCall::Room => self.takes_more(),
                 StreamCall::Finish => self.finished && !self.unacknowledged(),
+                StreamCall::Reset => self.reset,
             };
             if done && raw == 0 {
-                break Ok(sent);
+                break Ok(());
             }
-            if idle >= patience {
-                break if sent > 0 {
-                    Ok(sent)
+            if idle >= patience || waited >= patience.saturating_add(STREAM_BUSY_STEPS) {
+                // A read has enough with less than there is room for.
+                break if call == StreamCall::Receive && self.readable() > 0 {
+                    Ok(())
                 } else {
                     Err(StreamError::TimedOut)
                 };
             }
             if raw == 0 {
-                if reply.is_none() {
-                    reply = self.next_segment(call, &mut sent, idle, budget)?;
+                // The end follows what the peer has said by now, not what it goes on to say. It
+                // acknowledges all of that, so the answer to the last frame is not missed.
+                let ends = !self.finished && waited >= STREAM_BUSY_STEPS;
+                if reply.is_none() || (call == StreamCall::Finish && ends) {
+                    reply = self.next_segment(call, sent, idle, budget)?;
                 }
                 if let Some(segment) = reply.take() {
                     raw = self.encode(segment, self.room(), &mut tx)?;
                 }
             }
             // Only look for an answer while there is more to send.
-            let wait = !self.may_send(call, sent);
+            let wait = !self.may_send(call, *sent);
+            waited += u32::from(wait || call == StreamCall::Finish);
             let frame = (raw > 0).then(|| &tx[..raw]);
             let got = transport(frame, &mut rx, wait)?;
             raw = 0;
             let Some(frame) = got.and_then(|n| rx.get(..n)) else {
                 if wait {
                     idle += 1;
+                    self.quiet += u32::from(call != StreamCall::Receive);
                     self.now_ms += STREAM_STEP_MS;
                 }
                 continue;
             };
             let before = (self.ep.state, self.ep.snd_una, self.ep.rcv_nxt);
+            let could_send = self.may_send(call, *sent);
             if let Some(n) =
                 maybe_reply_arp_frame(self.link.local_mac, self.link.local_ip, frame, &mut tx)?
             {
@@ -2545,25 +2698,41 @@ impl TcpStream {
             } else {
                 match self.on_frame(frame, budget) {
                     Ok(answer) => reply = answer,
-                    // What was done before the reset still was (never swallow OOM!).
+                    // What came before the reset still did (never swallow OOM!).
                     Err(StreamError::Reset)
-                        if sent > 0 || (call == StreamCall::Receive && self.readable() > 0) =>
+                        if call == StreamCall::Receive && self.readable() > 0 =>
                     {
-                        break Ok(sent);
+                        break Ok(());
                     }
                     Err(error) => break Err(error),
                 }
             }
-            idle = if before == (self.ep.state, self.ep.snd_una, self.ep.rcv_nxt) {
-                idle + 1
-            } else {
-                0
-            };
+            if before.0 != self.ep.state {
+                self.quiet = 0;
+            }
+            // Leave to send is progress too: a peer that waits in turns takes it back with the last
+            // frame of each.
+            if before != (self.ep.state, self.ep.snd_una, self.ep.rcv_nxt)
+                || (!could_send && self.may_send(call, *sent))
+            {
+                idle = 0;
+            } else if wait || raw > 0 || reply.is_some() {
+                idle += 1;
+                self.now_ms += STREAM_STEP_MS;
+            }
+            // Else the call has more to send, and that goes out next.
         };
         // The device goes off next. Acknowledge what came, close the window,
-        // and take in what the peer had sent by the time it heard.
-        if self.ep.state != TcpState::SynSent && (reply.is_some() || !self.at_end()) {
-            let mut last = Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?);
+        // and take in what the peer had sent by the time it heard. If other
+        // frames have kept back the end of the stream, this is it: the caller
+        // may never come again.
+        let ends = call == StreamCall::Finish && !self.finished && !self.reset;
+        if !self.opening() && (ends || reply.is_some() || !self.at_end()) {
+            let mut last = if ends {
+                self.next_segment(call, sent, idle, budget)?
+            } else {
+                Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?)
+            };
             for _ in 0..STREAM_DRAIN_STEPS {
                 let n = match last.take() {
                     Some(segment) => self.encode(segment, 0, &mut tx)?,
@@ -2580,6 +2749,10 @@ impl TcpStream {
                 last = answer;
             }
         }
+        if let Some(refusal) = self.refusal.take() {
+            let n = self.encode(refusal, 0, &mut tx)?;
+            transport(Some(&tx[..n]), &mut rx, false)?;
+        }
         result
     }
 
@@ -2591,12 +2764,24 @@ impl TcpStream {
     /// Whether `call` has more that can go out now.
     fn may_send(&self, call: StreamCall<'_>, sent: usize) -> bool {
         match call {
-            StreamCall::Send(data) => {
-                sent < data.len() && seq_lt(self.ep.snd_nxt, self.send_edge) && self.cwnd_room() > 0
-            }
+            StreamCall::Send(data) => sent < data.len() && self.takes_more(),
             StreamCall::Finish => !self.finished,
-            StreamCall::Connect | StreamCall::Receive => false,
+            StreamCall::Connect | StreamCall::Receive | StreamCall::Room | StreamCall::Reset => {
+                false
+            }
         }
+    }
+
+    /// What was sent and is due to be sent again by now. A peer that is there but has no room answers
+    /// this too, so on an open connection the pauses do not grow to where a caller would take it
+    /// for gone.
+    fn again(&mut self, budget: &mut AllocBudget) -> Result<Option<TcpSegment>, NetError> {
+        let due = self.ep.on_timer(self.now_ms, budget)?;
+        if due.is_some() && !self.opening() && self.ep.rto_ms > STREAM_RTO_MAX_MS {
+            self.ep.rto_ms = STREAM_RTO_MAX_MS;
+            self.ep.rto_deadline_ms = Some(self.now_ms + STREAM_RTO_MAX_MS);
+        }
+        Ok(due)
     }
 
     /// What to send when the peer is owed no answer.
@@ -2613,12 +2798,12 @@ impl TcpStream {
                     let rwnd_room = self.send_edge.wrapping_sub(self.ep.snd_nxt) as usize;
                     rwnd_room.min(self.cwnd_room())
                 } else if !self.unacknowledged()
-                    && idle >= STREAM_PROBE_STEPS
+                    && self.quiet >= STREAM_PROBE_STEPS
                     && self.cwnd_room() > 0
                 {
                     1
                 } else {
-                    return self.ep.on_timer(self.now_ms, budget);
+                    return self.again(budget);
                 };
                 let rest = &data[*sent..];
                 let next = &rest[..rest.len().min(room).min(128)];
@@ -2627,7 +2812,7 @@ impl TcpStream {
                 Ok(Some(segment))
             }
             StreamCall::Receive => {
-                if let Some(seg) = self.ep.on_timer(self.now_ms, budget)? {
+                if let Some(seg) = self.again(budget)? {
                     Ok(Some(seg))
                 } else if idle > 0
                     && idle.is_multiple_of(STREAM_PROBE_STEPS)
@@ -2641,12 +2826,23 @@ impl TcpStream {
                     Ok(None)
                 }
             }
+            StreamCall::Room => {
+                let again = self.again(budget)?;
+                let asks = self.quiet > 0 && self.quiet.is_multiple_of(STREAM_PROBE_STEPS);
+                if again.is_some() || !asks || self.unacknowledged() {
+                    return Ok(again);
+                }
+                // The peer may have said that it has room, and that was lost. It answers a
+                // segment from before what it expects with where it stands (RFC 9293 §3.8.4).
+                let before = self.ep.snd_nxt.wrapping_sub(1);
+                Ok(Some(self.ep.make_seg(before, TCP_ACK, &[])?))
+            }
             StreamCall::Finish if !self.finished => {
                 let segment = self.ep.close(self.now_ms, budget)?;
                 self.finished = true;
                 Ok(Some(segment))
             }
-            _ => self.ep.on_timer(self.now_ms, budget),
+            _ => self.again(budget),
         }
     }
 
@@ -2710,6 +2906,8 @@ impl TcpStream {
                 StreamError::Reset
             });
         }
+        // Until the handshake goes on, whatever the peer sends makes it older.
+        self.quiet = if self.opening() { self.quiet + 1 } else { 0 };
         if (tcp.flags & TCP_ACK) != 0
             && seq_le(self.ep.snd_una, tcp.ack)
             && seq_le(tcp.ack, self.ep.snd_nxt)
@@ -2734,6 +2932,11 @@ impl TcpStream {
         // the acknowledgement that stands.
         let owed = tcp.seq != self.ep.rcv_nxt || !payload.is_empty() || (tcp.flags & TCP_SYN) != 0;
         let end = tcp.seq.wrapping_add(payload.len() as u32);
+        if self.deaf && self.finished && !payload.is_empty() && seq_lt(self.ep.rcv_nxt, end) {
+            self.refusal = Some(self.ep.make_seg(tcp.ack, TCP_RST | TCP_ACK, &[])?);
+            self.reset = true;
+            return Err(StreamError::Reset);
+        }
         if seq_lt(edge, end) {
             // More than there was room for.
             let over = edge.wrapping_sub(tcp.seq) as i32;
@@ -2756,6 +2959,49 @@ impl TcpStream {
             answer => answer,
         })
     }
+}
+
+/// Look for a peer that asks for a connection to `port` of the machine with
+/// the addresses `own`, until `patience` frames or quiet steps have passed. The
+/// peer has no answer yet, so a caller may still leave it without one: the
+/// first call on the stream, [`StreamCall::Connect`], sends it.
+///
+/// `transport` is that of [`TcpStream::run`], and `seed` makes the first
+/// sequence number, which must not be one that others can guess.
+pub fn tcp_listen<F>(
+    own: ([u8; 6], [u8; 4]),
+    port: u16,
+    seed: u64,
+    patience: u32,
+    mut transport: F,
+    budget: &mut AllocBudget,
+) -> Result<Option<TcpStream>, NetError>
+where
+    F: FnMut(Option<&[u8]>, &mut [u8], bool) -> Result<Option<usize>, NetError>,
+{
+    let mut tx = frame_buffer(budget)?;
+    let mut rx = frame_buffer(budget)?;
+    let mut raw = 0usize;
+    for _ in 0..patience {
+        let answer = (raw > 0).then(|| &tx[..raw]);
+        let got = transport(answer, &mut rx, true)?;
+        raw = 0;
+        let Some(frame) = got.and_then(|n| rx.get(..n)) else {
+            continue;
+        };
+        if let Some(stream) = TcpStream::asked_for(frame, own, port, seed, budget)? {
+            return Ok(Some(stream));
+        }
+        raw = maybe_reply_arp_frame(own.0, own.1, frame, &mut tx)?.unwrap_or(0);
+    }
+    if raw > 0 {
+        // Whoever asks for the machine's address is about to ask for more.
+        let got = transport(Some(&tx[..raw]), &mut rx, false)?;
+        if let Some(frame) = got.and_then(|n| rx.get(..n)) {
+            return TcpStream::asked_for(frame, own, port, seed, budget);
+        }
+    }
+    Ok(None)
 }
 
 /// One frame's worth of zeroed memory.
@@ -2978,6 +3224,473 @@ pub fn decode_udp_eth_frame(
     Ok((eth, ip, src_port, dst_port, payload))
 }
 
+/// The most sockets that a [`DatagramTable`] has.
+pub const DATAGRAM_SOCKETS: usize = 8;
+/// The most datagrams that wait in one of them.
+pub const DATAGRAMS_WAITING: usize = 8;
+/// The most bytes that wait in all of them. Whoever can reach the machine
+/// decides how much arrives, and the kernel's heap is small.
+pub const DATAGRAM_BYTES_WAITING: usize = 32 * 1024;
+
+/// The most bytes that a datagram can carry in one frame of Ethernet, whose
+/// packet has 1500 with the heads of IPv4 and UDP.
+pub const DATAGRAM_ON_WIRE: usize = 1500 - IPV4_MIN_HEADER_LEN - 8;
+
+/// An address and a port there.
+pub type Place = ([u8; 4], u16);
+
+/// Every address of the machine, as the address of a socket.
+pub const EVERY_ADDRESS: [u8; 4] = [0; 4];
+
+/// Whether `ip` stays inside each machine (RFC 1122, 3.2.1.3).
+#[must_use]
+pub const fn is_loopback(ip: [u8; 4]) -> bool {
+    ip[0] == 127
+}
+
+/// Whether one machine on a network can have the address `ip`.
+const fn is_host(ip: [u8; 4]) -> bool {
+    ip[0] != 0 && ip[0] != 127 && ip[0] < 224
+}
+
+/// A received datagram and who sent it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Datagram {
+    pub ip: [u8; 4],
+    pub port: u16,
+    pub payload: alloc::vec::Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatagramError {
+    /// The table has no socket with this number.
+    NoSocket,
+    /// The table is full.
+    TooMany,
+    /// The socket has a port already.
+    Bound,
+    /// Another socket has the port there, or no port was free to choose.
+    PortTaken,
+}
+
+/// What became of a frame that [`DatagramTable::deliver`] has looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivered {
+    /// The socket with this number has something new.
+    Waits(u64),
+    /// It was for a socket here, which does not get it.
+    Dropped,
+    /// It is for nobody in the table.
+    Elsewhere,
+}
+
+struct DatagramSocket {
+    number: u64,
+    /// The address that it receives on, or [`EVERY_ADDRESS`].
+    ip: [u8; 4],
+    /// Whether the address stays when the peer is taken away.
+    named: bool,
+    /// Zero until it has one.
+    port: u16,
+    /// Whether the table chose the port.
+    chosen: bool,
+    peer: Option<Place>,
+    waiting: alloc::collections::VecDeque<Datagram>,
+    /// The peer's machine said that nobody listens on the peer's port.
+    refused: bool,
+    ended: Ended,
+}
+
+impl DatagramSocket {
+    /// Whether what comes to `place` is for this socket, or for its port at
+    /// least.
+    fn is_at(&self, place: Place) -> bool {
+        self.port != 0 && self.port == place.1 && (self.ip == place.0 || self.ip == EVERY_ADDRESS)
+    }
+
+    /// Whether another machine can send it anything.
+    const fn hears(&self) -> bool {
+        self.port != 0 && !is_loopback(self.ip)
+    }
+}
+
+/// The sides of a socket that its program has shut down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ended {
+    pub receive: bool,
+    pub send: bool,
+}
+
+/// The datagram sockets of one machine and what waits in them (`fos-no9pa`).
+/// It sends nothing. The owner of the network card gives every frame that
+/// arrives to [`Self::deliver`], whatever the card was asked for, so that an
+/// answer that comes between two calls waits for the next one.
+pub struct DatagramTable {
+    sockets: [Option<DatagramSocket>; DATAGRAM_SOCKETS],
+    /// The number of the last socket that was opened. None is used twice.
+    last: u64,
+}
+
+impl Default for DatagramTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DatagramTable {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            sockets: [const { None }; DATAGRAM_SOCKETS],
+            last: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sockets.iter().all(Option::is_none)
+    }
+
+    /// Whether another machine can send something to one of the sockets, so that
+    /// the network card has to receive.
+    #[must_use]
+    pub fn listens(&self) -> bool {
+        self.sockets.iter().flatten().any(DatagramSocket::hears)
+    }
+
+    /// Whether this socket is one of those.
+    pub fn hears(&self, number: u64) -> Result<bool, DatagramError> {
+        self.socket(number).map(DatagramSocket::hears)
+    }
+
+    /// The bytes that wait in all sockets.
+    #[must_use]
+    pub fn bytes_waiting(&self) -> usize {
+        let waiting = self.sockets.iter().flatten().flat_map(|s| &s.waiting);
+        waiting.map(|datagram| datagram.payload.len()).sum()
+    }
+
+    fn socket(&self, number: u64) -> Result<&DatagramSocket, DatagramError> {
+        let mut sockets = self.sockets.iter().flatten();
+        sockets
+            .find(|s| s.number == number)
+            .ok_or(DatagramError::NoSocket)
+    }
+
+    fn socket_mut(&mut self, number: u64) -> Result<&mut DatagramSocket, DatagramError> {
+        let mut sockets = self.sockets.iter_mut().flatten();
+        sockets
+            .find(|s| s.number == number)
+            .ok_or(DatagramError::NoSocket)
+    }
+
+    /// A socket without a port and without a peer.
+    pub fn open(&mut self) -> Result<u64, DatagramError> {
+        let place = self.sockets.iter_mut().find(|place| place.is_none());
+        let place = place.ok_or(DatagramError::TooMany)?;
+        self.last += 1;
+        *place = Some(DatagramSocket {
+            number: self.last,
+            ip: EVERY_ADDRESS,
+            named: false,
+            port: 0,
+            chosen: false,
+            peer: None,
+            waiting: alloc::collections::VecDeque::new(),
+            refused: false,
+            ended: Ended::default(),
+        });
+        Ok(self.last)
+    }
+
+    /// The socket is gone, with its port and everything that waited in it.
+    pub fn close(&mut self, number: u64) -> Result<(), DatagramError> {
+        self.socket(number)?;
+        for place in &mut self.sockets {
+            if place.as_ref().is_some_and(|s| s.number == number) {
+                *place = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the socket the port of `at`, on the address there or on every one.
+    /// If the port is zero, it gets the first free one of those that `choose`
+    /// names.
+    pub fn bind(
+        &mut self,
+        number: u64,
+        at: Place,
+        choose: impl FnMut() -> u16,
+    ) -> Result<(), DatagramError> {
+        if self.socket(number)?.port != 0 {
+            return Err(DatagramError::Bound);
+        }
+        let taken = |s: &DatagramSocket| {
+            s.port == at.1 && (s.ip == at.0 || s.ip == EVERY_ADDRESS || at.0 == EVERY_ADDRESS)
+        };
+        let port = match at.1 {
+            0 => self.free_port(choose),
+            _ if self.sockets.iter().flatten().any(taken) => Err(DatagramError::PortTaken),
+            port => Ok(port),
+        };
+        // One that had an address and finds the port taken has none after that.
+        let ip = if port.is_ok() { at.0 } else { EVERY_ADDRESS };
+        let socket = self.socket_mut(number)?;
+        (socket.ip, socket.named) = (ip, ip != EVERY_ADDRESS);
+        (socket.port, socket.chosen) = (port?, at.1 == 0);
+        Ok(())
+    }
+
+    /// The first port of those that `choose` names which no socket has on any
+    /// address.
+    fn free_port(&self, mut choose: impl FnMut() -> u16) -> Result<u16, DatagramError> {
+        // Each socket here can have one of them.
+        (0..=DATAGRAM_SOCKETS)
+            .map(|_| choose())
+            .find(|port| *port != 0 && !self.is_taken(*port))
+            .ok_or(DatagramError::PortTaken)
+    }
+
+    /// Whether a socket has `port`, on whatever address. What comes for it is
+    /// the socket's, so nobody else can use it for datagrams.
+    #[must_use]
+    pub fn is_taken(&self, port: u16) -> bool {
+        self.sockets.iter().flatten().any(|s| s.port == port)
+    }
+
+    /// Give the socket a port, if it has none.
+    pub fn have_port(
+        &mut self,
+        number: u64,
+        choose: impl FnMut() -> u16,
+    ) -> Result<(), DatagramError> {
+        if self.socket(number)?.port == 0 {
+            let port = self.free_port(choose)?;
+            let socket = self.socket_mut(number)?;
+            (socket.port, socket.chosen) = (port, true);
+        }
+        Ok(())
+    }
+
+    /// From now on the socket gets only what `peer` sends to it, besides what
+    /// waits already. It gets a port if it has none, and `source` for its
+    /// address if it has every one.
+    pub fn connect(
+        &mut self,
+        number: u64,
+        peer: Place,
+        source: [u8; 4],
+        choose: impl FnMut() -> u16,
+    ) -> Result<(), DatagramError> {
+        self.have_port(number, choose)?;
+        let socket = self.socket_mut(number)?;
+        socket.peer = Some(peer);
+        if socket.ip == EVERY_ADDRESS {
+            socket.ip = source;
+        }
+        Ok(())
+    }
+
+    /// The socket has no peer any more, no port if the table chose it, and no
+    /// address if its program did not name one.
+    pub fn disconnect(&mut self, number: u64) -> Result<(), DatagramError> {
+        let socket = self.socket_mut(number)?;
+        socket.peer = None;
+        if !socket.named {
+            socket.ip = EVERY_ADDRESS;
+        }
+        if core::mem::take(&mut socket.chosen) {
+            socket.port = 0;
+        }
+        Ok(())
+    }
+
+    /// Where the socket receives, with port zero if it has none, and its peer.
+    pub fn names(&self, number: u64) -> Result<(Place, Option<Place>), DatagramError> {
+        self.socket(number).map(|s| ((s.ip, s.port), s.peer))
+    }
+
+    /// Shut down the sides that `ended` names. The table goes on as before:
+    /// what this means to a program is for its calls to say.
+    pub fn end(&mut self, number: u64, ended: Ended) -> Result<(), DatagramError> {
+        let socket = self.socket_mut(number)?;
+        socket.ended.receive |= ended.receive;
+        socket.ended.send |= ended.send;
+        Ok(())
+    }
+
+    pub fn ended(&self, number: u64) -> Result<Ended, DatagramError> {
+        self.socket(number).map(|s| s.ended)
+    }
+
+    /// The datagram that has waited longest.
+    pub fn first(&self, number: u64) -> Result<Option<&Datagram>, DatagramError> {
+        self.socket(number).map(|s| s.waiting.front())
+    }
+
+    /// Take the datagram that has waited longest.
+    pub fn take(&mut self, number: u64) -> Result<Option<Datagram>, DatagramError> {
+        self.socket_mut(number).map(|s| s.waiting.pop_front())
+    }
+
+    /// Let a datagram that [`Self::take`] has just given wait again, before all
+    /// others.
+    pub fn put_back(&mut self, number: u64, datagram: Datagram) -> Result<(), DatagramError> {
+        // Its place is free, so this takes no memory.
+        self.socket_mut(number)
+            .map(|s| s.waiting.push_front(datagram))
+    }
+
+    /// Whether the peer's port was refused, which is told once.
+    pub fn take_refusal(&mut self, number: u64) -> Result<bool, DatagramError> {
+        self.socket_mut(number)
+            .map(|s| core::mem::take(&mut s.refused))
+    }
+
+    /// Whether [`Self::take_refusal`] has something to tell.
+    pub fn is_refused(&self, number: u64) -> Result<bool, DatagramError> {
+        self.socket(number).map(|s| s.refused)
+    }
+
+    /// Look at a frame that has arrived at the machine with `local_mac` and
+    /// `local_ip`, and give its datagram to the one socket that may have it.
+    pub fn deliver(
+        &mut self,
+        local_mac: [u8; 6],
+        local_ip: [u8; 4],
+        frame: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Delivered {
+        let Ok((eth, packet)) = decode_eth(frame) else {
+            return Delivered::Elsewhere;
+        };
+        if eth.ethertype != ETHERTYPE_IPV4 || eth.dst != local_mac {
+            return Delivered::Elsewhere;
+        }
+        let Ok((ip, body)) = decode_ipv4(packet) else {
+            return Delivered::Elsewhere;
+        };
+        if ip.dst != local_ip || ip.more_fragments || ip.frag_offset_bytes != 0 {
+            return Delivered::Elsewhere;
+        }
+        match ip.protocol {
+            PROTO_UDP => self.deliver_datagram(ip, body, budget),
+            PROTO_ICMP => self.deliver_refusal(local_ip, body),
+            _ => Delivered::Elsewhere,
+        }
+    }
+
+    fn deliver_datagram(
+        &mut self,
+        ip: Ipv4Header,
+        body: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Delivered {
+        let Ok((from, to, payload)) = decode_udp_ipv4(ip.src, ip.dst, body) else {
+            return Delivered::Elsewhere;
+        };
+        let room = DATAGRAM_BYTES_WAITING.saturating_sub(self.bytes_waiting());
+        let (from, to) = ((ip.src, from), (ip.dst, to));
+        if is_host(ip.src)
+            && ip.src != ip.dst
+            && let Some(socket) = self.receiver(from, to)
+        {
+            return Self::keep(socket, from, payload, room, budget);
+        }
+        self.nobody(to)
+    }
+
+    /// What became of a frame for `to` that no socket gets.
+    fn nobody(&self, to: Place) -> Delivered {
+        if self.sockets.iter().flatten().any(|s| s.is_at(to)) {
+            Delivered::Dropped
+        } else {
+            Delivered::Elsewhere
+        }
+    }
+
+    /// The socket that gets what comes from `from` to `to`. One whose peer that
+    /// is goes before one without a peer, and then one on that address before
+    /// one on every address. There can be two at one place, if one of them was
+    /// on every address when the other got the port.
+    fn receiver(&mut self, from: Place, to: Place) -> Option<&mut DatagramSocket> {
+        let sockets = self.sockets.iter_mut().flatten();
+        sockets
+            .filter(|s| s.is_at(to) && s.peer.is_none_or(|peer| peer == from))
+            .max_by_key(|s| (s.peer.is_some(), s.ip == to.0))
+    }
+
+    /// Bring a datagram of the socket `number`, which has a port, from the
+    /// address `source` to `to`, another address of the same machine.
+    pub fn pass(
+        &mut self,
+        number: u64,
+        source: [u8; 4],
+        to: Place,
+        payload: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Result<Delivered, DatagramError> {
+        let sender = self.socket(number)?;
+        let (from, told) = ((source, sender.port), sender.peer == Some(to));
+        let room = DATAGRAM_BYTES_WAITING.saturating_sub(self.bytes_waiting());
+        if let Some(socket) = self.receiver(from, to) {
+            return Ok(Self::keep(socket, from, payload, room, budget));
+        }
+        self.socket_mut(number)?.refused |= told;
+        Ok(Delivered::Elsewhere)
+    }
+
+    /// Let a datagram wait in `socket`, if it fits.
+    fn keep(
+        socket: &mut DatagramSocket,
+        from: Place,
+        payload: &[u8],
+        room: usize,
+        budget: &mut AllocBudget,
+    ) -> Delivered {
+        if socket.waiting.len() >= DATAGRAMS_WAITING || payload.len() > room {
+            return Delivered::Dropped;
+        }
+        let mut kept = alloc::vec::Vec::new();
+        if budget.charge().is_err()
+            || kept.try_reserve_exact(payload.len()).is_err()
+            || budget.charge().is_err()
+            || socket.waiting.try_reserve(1).is_err()
+        {
+            return Delivered::Dropped;
+        }
+        kept.extend_from_slice(payload);
+        socket.waiting.push_back(Datagram {
+            ip: from.0,
+            port: from.1,
+            payload: kept,
+        });
+        Delivered::Waits(socket.number)
+    }
+
+    fn deliver_refusal(&mut self, local_ip: [u8; 4], body: &[u8]) -> Delivered {
+        /// "Destination unreachable" and its code for a port (RFC 792).
+        const PORT_UNREACHABLE: (u8, u8) = (3, 3);
+        let Ok(error) = decode_icmp_error(body) else {
+            return Delivered::Elsewhere;
+        };
+        let quoted = (error.quoted_dst_ip, error.quoted_dst_port);
+        if error.quoted_proto != PROTO_UDP || error.quoted_src_ip != local_ip {
+            return Delivered::Elsewhere;
+        }
+        let from = (local_ip, error.quoted_src_port);
+        if (error.icmp_type, error.code) == PORT_UNREACHABLE
+            && let Some(socket) = self.receiver(quoted, from)
+            && socket.peer.is_some()
+        {
+            socket.refused = true;
+            return Delivered::Waits(socket.number);
+        }
+        self.nobody(from)
+    }
+}
+
 /// Result of a wire-format L2 Ethernet+IPv4+UDP datagram exchange.
 pub struct UdpL2ExchangeReport {
     pub response: FallibleVec<u8>,
@@ -3081,386 +3794,6 @@ where
     }
 
     Err(NetError::InvalidTcpState)
-}
-
-/// Saved passive-server TCP connection state handed off between `accept` and
-/// response transmission + `FIN` teardown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TcpAcceptedState {
-    pub local_mac: [u8; 6],
-    pub remote_mac: [u8; 6],
-    pub local_ip: [u8; 4],
-    pub remote_ip: [u8; 4],
-    pub local_port: u16,
-    pub remote_port: u16,
-    pub snd_una: u32,
-    pub snd_nxt: u32,
-    pub rcv_nxt: u32,
-    pub peer_fin: bool,
-}
-
-/// Accepted inbound TCP connection plus initial client request payload.
-pub struct TcpServerAcceptReport {
-    pub conn: TcpAcceptedState,
-    pub request: FallibleVec<u8>,
-    pub frames_sent: u32,
-    pub frames_received: u32,
-}
-
-/// Completed passive-server TCP reply + FIN teardown report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TcpServerReplyReport {
-    pub bytes_sent: usize,
-    pub frames_sent: u32,
-    pub frames_received: u32,
-    pub peer_closed: bool,
-}
-
-fn http_request_headers_complete(bytes: &[u8]) -> bool {
-    bytes.windows(4).any(|w| w == b"\r\n\r\n")
-}
-
-/// Accept one inbound RFC 9293 passive TCP connection (`Listen -> SynReceived -> Established`)
-/// over raw L2 Ethernet frames, answering ARP probes for `local_ip` and buffering the peer's
-/// initial request bytes with ACK acknowledgement. `NoMatchingFlow` says that nobody asked for a
-/// connection, so no segment left. After any other error one may have.
-#[allow(clippy::too_many_arguments)]
-pub fn tcp_l2_accept_request<F>(
-    local_mac: [u8; 6],
-    local_ip: [u8; 4],
-    local_port: u16,
-    seed: u64,
-    max_steps: usize,
-    mut transport: F,
-    budget: &mut AllocBudget,
-) -> Result<TcpServerAcceptReport, NetError>
-where
-    F: FnMut(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError>,
-{
-    if local_port == 0 {
-        return Err(NetError::InvalidIpHeader);
-    }
-    budget.charge().map_err(|_| NetError::OutOfMemory)?;
-    let mut tx_frame = alloc::vec::Vec::new();
-    tx_frame
-        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
-        .map_err(|_| NetError::OutOfMemory)?;
-    tx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
-
-    budget.charge().map_err(|_| NetError::OutOfMemory)?;
-    let mut rx_frame = alloc::vec::Vec::new();
-    rx_frame
-        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
-        .map_err(|_| NetError::OutOfMemory)?;
-    rx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
-
-    budget.charge().map_err(|_| NetError::OutOfMemory)?;
-    let mut arp_frame = alloc::vec::Vec::new();
-    arp_frame
-        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
-        .map_err(|_| NetError::OutOfMemory)?;
-    arp_frame.resize(MAX_ETH_FRAME_BYTES, 0);
-
-    let mut ep: Option<TcpEndpoint> = None;
-    let mut remote_mac = [0u8; 6];
-    let mut pending_tx: Option<TcpSegment> = None;
-    let mut pending_arp_len: Option<usize> = None;
-    let mut ip_ident = 1u16;
-    let mut frames_sent = 0u32;
-    let mut frames_received = 0u32;
-    let mut idle_with_data = 0u32;
-    let mut idle_established = 0u32;
-
-    for step in 0..max_steps {
-        let now_ms = (step as u64) * 50;
-        let maybe_rx = if let Some(alen) = pending_arp_len.take() {
-            frames_sent += 1;
-            transport(Some(&arp_frame.as_slice()[..alen]), rx_frame.as_mut_slice())?
-        } else if let (Some(endpoint), Some(seg)) = (ep.as_ref(), pending_tx.take()) {
-            let n = encode_tcp_eth_frame(
-                local_mac,
-                remote_mac,
-                local_ip,
-                endpoint.remote_ip,
-                ip_ident,
-                seg.hdr,
-                seg.payload_slice(),
-                tx_frame.as_mut_slice(),
-            )?;
-            ip_ident = ip_ident.wrapping_add(1);
-            frames_sent += 1;
-            transport(Some(&tx_frame.as_slice()[..n]), rx_frame.as_mut_slice())?
-        } else {
-            transport(None, rx_frame.as_mut_slice())?
-        };
-
-        let mut got_tcp = false;
-        if let Some(rx_len) = maybe_rx
-            && rx_len <= rx_frame.len()
-        {
-            let rx = &rx_frame.as_slice()[..rx_len];
-            if let Ok(Some(alen)) =
-                maybe_reply_arp_frame(local_mac, local_ip, rx, arp_frame.as_mut_slice())
-            {
-                pending_arp_len = Some(alen);
-                continue;
-            }
-            if let Ok((eth, ip, tcp, payload)) = decode_tcp_eth_frame(rx)
-                && ip.dst == local_ip
-                && tcp.dst_port == local_port
-            {
-                if ep.is_none()
-                    && (tcp.flags & TCP_SYN) != 0
-                    && (tcp.flags & (TCP_ACK | TCP_RST)) == 0
-                {
-                    remote_mac = eth.src;
-                    let mut listener =
-                        TcpEndpoint::new(seed, local_ip, local_port, ip.src, tcp.src_port, true);
-                    if let Some(reply) =
-                        ingest_large_tcp_payload(&mut listener, tcp, payload, now_ms, budget)?
-                    {
-                        pending_tx = Some(reply);
-                    }
-                    ep = Some(listener);
-                    frames_received += 1;
-                    got_tcp = true;
-                } else if let Some(endpoint) = ep.as_mut()
-                    && ip.src == endpoint.remote_ip
-                    && tcp.src_port == endpoint.remote_port
-                {
-                    frames_received += 1;
-                    got_tcp = true;
-                    if (tcp.flags & TCP_RST) != 0 {
-                        if rst_acceptable(endpoint, tcp) {
-                            return Err(NetError::InvalidTcpState);
-                        }
-                    } else {
-                        let before_len = endpoint.delivered_bytes().len();
-                        if let Some(reply) =
-                            ingest_large_tcp_payload(endpoint, tcp, payload, now_ms, budget)?
-                        {
-                            pending_tx = Some(reply);
-                        }
-                        if endpoint.delivered_bytes().len() > before_len {
-                            idle_with_data = 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(endpoint) = ep.as_mut() {
-            if !got_tcp && pending_tx.is_none() {
-                if let Some(retx) = endpoint.on_timer(now_ms, budget)? {
-                    pending_tx = Some(retx);
-                } else if matches!(endpoint.state, TcpState::Established | TcpState::CloseWait) {
-                    idle_established += 1;
-                    if !endpoint.delivered_bytes().is_empty() {
-                        idle_with_data += 1;
-                    }
-                }
-            }
-            let ready = pending_tx.is_none()
-                && pending_arp_len.is_none()
-                && matches!(endpoint.state, TcpState::Established | TcpState::CloseWait)
-                && (endpoint.state == TcpState::CloseWait
-                    || (http_request_headers_complete(endpoint.delivered_bytes())
-                        && idle_with_data >= 1)
-                    || (!endpoint.delivered_bytes().is_empty() && idle_with_data >= 6)
-                    || idle_established >= 24);
-            if ready {
-                let mut req =
-                    FallibleVec::try_with_capacity(endpoint.delivered_bytes().len(), budget)
-                        .map_err(|_| NetError::OutOfMemory)?;
-                req.try_extend_from_slice(endpoint.delivered_bytes(), budget)
-                    .map_err(|_| NetError::OutOfMemory)?;
-                let conn = TcpAcceptedState {
-                    local_mac,
-                    remote_mac,
-                    local_ip,
-                    remote_ip: endpoint.remote_ip,
-                    local_port,
-                    remote_port: endpoint.remote_port,
-                    snd_una: endpoint.snd_una,
-                    snd_nxt: endpoint.snd_nxt,
-                    rcv_nxt: endpoint.rcv_nxt,
-                    peer_fin: endpoint.state == TcpState::CloseWait,
-                };
-                return Ok(TcpServerAcceptReport {
-                    conn,
-                    request: req,
-                    frames_sent,
-                    frames_received,
-                });
-            }
-        }
-    }
-
-    Err(if ep.is_some() {
-        NetError::InvalidTcpState
-    } else {
-        NetError::NoMatchingFlow
-    })
-}
-
-/// Transmit a passive-server TCP response over an accepted connection and drive
-/// clean RFC 9293 `FIN` teardown, answering ARP probes and pacing in-flight segments.
-pub fn tcp_l2_send_reply_and_close<F>(
-    conn: TcpAcceptedState,
-    response: &[u8],
-    max_steps: usize,
-    mut transport: F,
-    budget: &mut AllocBudget,
-) -> Result<TcpServerReplyReport, NetError>
-where
-    F: FnMut(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError>,
-{
-    budget.charge().map_err(|_| NetError::OutOfMemory)?;
-    let mut tx_frame = alloc::vec::Vec::new();
-    tx_frame
-        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
-        .map_err(|_| NetError::OutOfMemory)?;
-    tx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
-
-    budget.charge().map_err(|_| NetError::OutOfMemory)?;
-    let mut rx_frame = alloc::vec::Vec::new();
-    rx_frame
-        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
-        .map_err(|_| NetError::OutOfMemory)?;
-    rx_frame.resize(MAX_ETH_FRAME_BYTES, 0);
-
-    budget.charge().map_err(|_| NetError::OutOfMemory)?;
-    let mut arp_frame = alloc::vec::Vec::new();
-    arp_frame
-        .try_reserve_exact(MAX_ETH_FRAME_BYTES)
-        .map_err(|_| NetError::OutOfMemory)?;
-    arp_frame.resize(MAX_ETH_FRAME_BYTES, 0);
-
-    let mut ep = TcpEndpoint::resume_established(
-        conn.local_ip,
-        conn.local_port,
-        conn.remote_ip,
-        conn.remote_port,
-        conn.snd_una,
-        conn.snd_nxt,
-        conn.rcv_nxt,
-        conn.peer_fin,
-    );
-    let mut pending_tx: Option<TcpSegment> = None;
-    let mut pending_arp_len: Option<usize> = None;
-    let mut sent_offset = 0usize;
-    let mut fin_sent = false;
-    let mut ip_ident = 1u16;
-    let mut frames_sent = 0u32;
-    let mut frames_received = 0u32;
-    let mut idle_after_fin = 0u32;
-
-    for step in 0..max_steps {
-        let now_ms = (step as u64) * 50;
-        let in_flight = ep.snd_nxt.wrapping_sub(ep.snd_una);
-
-        if pending_tx.is_none()
-            && sent_offset < response.len()
-            && in_flight <= 1024
-            && ep.cwnd_available() > 0
-            && matches!(ep.state, TcpState::Established | TcpState::CloseWait)
-        {
-            let chunk_len = ep.cwnd_available().min(128);
-            let end = (sent_offset + chunk_len).min(response.len());
-            let seg = ep.send_data(&response[sent_offset..end], now_ms, budget)?;
-            sent_offset = end;
-            pending_tx = Some(seg);
-        }
-
-        if pending_tx.is_none()
-            && !fin_sent
-            && sent_offset == response.len()
-            && ep.snd_una == ep.snd_nxt
-            && matches!(ep.state, TcpState::Established | TcpState::CloseWait)
-        {
-            pending_tx = Some(ep.close(now_ms, budget)?);
-            fin_sent = true;
-        }
-
-        let maybe_rx = if let Some(alen) = pending_arp_len.take() {
-            frames_sent += 1;
-            transport(Some(&arp_frame.as_slice()[..alen]), rx_frame.as_mut_slice())?
-        } else if let Some(seg) = pending_tx.take() {
-            let n = encode_tcp_eth_frame(
-                conn.local_mac,
-                conn.remote_mac,
-                conn.local_ip,
-                conn.remote_ip,
-                ip_ident,
-                seg.hdr,
-                seg.payload_slice(),
-                tx_frame.as_mut_slice(),
-            )?;
-            ip_ident = ip_ident.wrapping_add(1);
-            frames_sent += 1;
-            transport(Some(&tx_frame.as_slice()[..n]), rx_frame.as_mut_slice())?
-        } else {
-            transport(None, rx_frame.as_mut_slice())?
-        };
-
-        let mut got_tcp = false;
-        if let Some(rx_len) = maybe_rx
-            && rx_len <= rx_frame.len()
-        {
-            let rx = &rx_frame.as_slice()[..rx_len];
-            if let Ok(Some(alen)) =
-                maybe_reply_arp_frame(conn.local_mac, conn.local_ip, rx, arp_frame.as_mut_slice())
-            {
-                pending_arp_len = Some(alen);
-                continue;
-            }
-            if let Ok((_eth, ip, tcp, payload)) = decode_tcp_eth_frame(rx)
-                && ip.src == conn.remote_ip
-                && ip.dst == conn.local_ip
-                && tcp.src_port == conn.remote_port
-                && tcp.dst_port == conn.local_port
-            {
-                frames_received += 1;
-                got_tcp = true;
-                if (tcp.flags & TCP_RST) != 0 {
-                    if rst_acceptable(&ep, tcp) {
-                        break;
-                    }
-                } else if let Some(reply) =
-                    ingest_large_tcp_payload(&mut ep, tcp, payload, now_ms, budget)?
-                {
-                    pending_tx = Some(reply);
-                }
-            }
-        }
-
-        if !got_tcp && pending_tx.is_none() {
-            if let Some(retx) = ep.on_timer(now_ms, budget)? {
-                pending_tx = Some(retx);
-            } else if fin_sent {
-                idle_after_fin += 1;
-            }
-        }
-
-        if fin_sent
-            && pending_tx.is_none()
-            && pending_arp_len.is_none()
-            && ((ep.state == TcpState::Closed && (ep.snd_una == ep.snd_nxt || idle_after_fin >= 2))
-                || (ep.snd_una == ep.snd_nxt && idle_after_fin >= 4))
-        {
-            break;
-        }
-    }
-
-    if sent_offset != response.len() || !fin_sent {
-        return Err(NetError::InvalidTcpState);
-    }
-    Ok(TcpServerReplyReport {
-        bytes_sent: sent_offset,
-        frames_sent,
-        frames_received,
-        peer_closed: ep.state == TcpState::Closed,
-    })
 }
 
 /// Decoded RFC 1035 IPv4 `A` resource record.

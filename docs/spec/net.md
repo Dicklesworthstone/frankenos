@@ -17,12 +17,77 @@ reply updates the neighbor table and releases queued payloads for that IP.
 `TcpEndpoint` processes segments and timer events in caller order and
 returns segments for the caller to transmit.
 
+`TcpStream` (`fos-75pq`, `fos-zqnn7`) is one connection whose network card runs only
+during a call. `run` does one of five things: complete the handshake, have bytes
+acknowledged, receive, wait for room, or finish.
+
+* The caller says how many quiet steps a call may take. One that ends without its
+  result has lost nothing: made again, it goes on where it was. A peer can keep a
+  call busy for at most 64 steps more. If the card fails after some bytes went out,
+  the call returns how many, and the next one meets the failure.
+* `quiet` counts the steps in which nothing came since the last frame of the peer,
+  over all calls but those that receive. The caller gives up by that count. In the
+  handshake it goes on whatever the peer sends, until the handshake does. A frame of
+  somebody else takes a step and does not count, so on a busy network the caller
+  waits longer (`fos-82bch`).
+* Time is counted in steps, and passes also while frames come that get nothing
+  forward. A segment without an answer is sent again after a time that doubles, up
+  to 3.2 seconds on an open connection. A peer without room is asked at that pace
+  and does not count as gone.
+* `listen` waits for somebody who asks for a connection at a port, and answers ARP
+  meanwhile. It returns who that is, and nothing has been answered yet. The caller
+  decides whether to go on.
+* After `hear_no_more` and the end of this side, a segment with new bytes ends the
+  connection, and its sender gets a reset (RFC 9293, 3.10.7.1).
+* `Finish` first takes in what the peer has said by then, at most 64 frames, and
+  sends the end of the stream before it returns, whatever else comes meanwhile.
+* `Reset` sends one, waits for nothing and ends the connection. The kernel uses it
+  for a connection that a program closes with bytes it has not read, and for one that
+  nobody accepted, as a peer must not take lost bytes for heard (RFC 1122, 4.2.2.13).
+  It also ends a handshake. Whoever asked gets the reset then, and one that was asked
+  and has not answered is told nothing (RFC 9293, 3.10.5).
+
+`DatagramTable` (`fos-no9pa`) holds the datagram sockets of one machine and what
+waits in them. It sends nothing. The owner of the network card gives it every
+frame that arrives, whichever call is running, and `deliver` says one of three
+things: the datagram waits in a socket now, it was for a socket here and is
+dropped, or no socket here has that port and the frame is for somebody else. The
+owner gives such a frame to the exchange that is running. If none is, it is lost.
+
+* A frame counts only if its Ethernet and IPv4 destination are this machine's own
+  and its checksums hold. Fragments are not put together: they are for somebody else.
+  A datagram that says it comes from the loopback, from this machine itself or from
+  an address that no machine has is dropped (RFC 1122, 3.2.1.3).
+* A socket has an address and a port. With address 0.0.0.0 it receives on every
+  address of the machine, else on that one alone: nothing from the network reaches
+  a socket on 127.0.0.1. Two sockets can have one port only on two addresses.
+  A `bind` that finds the port taken leaves the socket without an address.
+* `pass` brings a datagram from one socket to another of the same machine. No frame
+  leaves for it, so it needs no permit.
+* A socket with a peer gets only what comes from that address and port; everything
+  else for its port is dropped. What waited before a `connect` stays. A socket on
+  every address takes the one that it sends from when it gets a peer, and gives it
+  back when the peer is taken away.
+* At most 8 datagrams wait in a socket and at most 32 KiB in all of them. A datagram
+  that does not fit, or for which there is no memory, is dropped and the older ones
+  stay. Strangers can send as much as they like, and the kernel's heap is small.
+* An ICMP message that the peer's port is unreachable is kept for the socket whose
+  own datagram it quotes, and told once, also after the socket got another peer. A
+  socket without a peer is not told. `pass` says the same of a port of this machine.
+* A socket that is not bound gets a port when it needs one. That port is given back
+  when the peer is taken away; one that the program chose stays.
+
+These rules are what Linux 6.12 answered to a program that asked, on its loopback
+and with a network card. The limits and the refusal of fragments are ours.
+
 ## Invariants
 
 | ID | Enforcement site | Independent check |
 |---|---|---|
 | `FOS-INV-09` | Sans-IO pure state machines driven exclusively by explicit `(packet, now_ms, entropy_seed)`. | Double-run bit-identical replay of timer & packet traces in `scripts/test_net01_e2e.py`. |
 | Slot conservation | `PacketPool` issues single-owner generation-checked `PacketHandle`s; refusal returns slot exactly once. | `PacketPool::verify_invariants()` + `fos-2s1j`. |
+| A datagram reaches only its socket | `DatagramTable::deliver` is the only way into a socket. | `net01_datagrams_reach_only_their_socket` against a list of what each socket may get, over a link that loses, doubles and swaps frames. |
+| A connection carries each byte once and in order | `TcpStream::run`, however short its calls are | `fos_zqnn7_two_streams_find_each_other_through_a_listener` and `fos_75pq_tcp_stream_survives_loss_windows_and_calls` (`tests/nuc02.rs`), over a link that loses frames. |
 | Reassembly charge | `ReassemblyTable` tracks exact byte & slot charges; overlapping fragments reject immediately and expiry restores zero debt. | `ReassemblyTable::verify_invariants()` + `fos-pk5s`. |
 
 ## Failures

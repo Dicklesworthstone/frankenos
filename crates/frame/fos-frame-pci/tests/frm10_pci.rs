@@ -1620,7 +1620,10 @@ fn frm10_isolation_splits_a_device_only_with_reset_and_acs() {
     // ACS Direct Translated P2P Enable (bit 6) allows translated P2P bypass and must fail ACS isolation.
     let facts_direct_p2p = device(true, PORT_ACS | (1 << 6));
     assert!(!fact(&facts_direct_p2p, at(0, 5, 0)).acs_isolated);
-    assert_eq!(groups(&facts_direct_p2p), vec![vec![at(0, 5, 0), at(0, 5, 1)]]);
+    assert_eq!(
+        groups(&facts_direct_p2p),
+        vec![vec![at(0, 5, 0), at(0, 5, 1)]]
+    );
 }
 
 #[test]
@@ -1666,7 +1669,10 @@ fn frm10_isolation_refuses_an_unknown_topology() {
     assert_eq!(derive(&mut bus), Err(PciError::Topology(at(3, 0, 0))));
     // A vanished bridge returning u32::MAX at offset 0x18 must fail closed with Absent
     // rather than decoding secondary bus 0xFF.
-    let mut vanished = behind(&[(at(0, 0x10, 0), Func::bridge(0, 0xFF, 0xFF))], at(0xFF, 0, 0));
+    let mut vanished = behind(
+        &[(at(0, 0x10, 0), Func::bridge(0, 0xFF, 0xFF))],
+        at(0xFF, 0, 0),
+    );
     let wide_ecam = Ecam {
         end_bus: 0xFF,
         ..window()
@@ -1675,14 +1681,15 @@ fn frm10_isolation_refuses_an_unknown_topology() {
     let n = enumerate(&mut vanished, &wide_ecam, &mut vanished_slots);
     let vanished_present: Vec<Present> = vanished_slots[..n].iter().flatten().copied().collect();
     assert_eq!(vanished_present.len(), 2);
-    vanished
-        .funcs
-        .get_mut(&at(0, 0x10, 0))
-        .unwrap()
-        .regs[6] = u32::MAX;
+    vanished.funcs.get_mut(&at(0, 0x10, 0)).unwrap().regs[6] = u32::MAX;
     let mut vanished_out = [None; 4];
     assert_eq!(
-        isolation(&mut vanished, &wide_ecam, &vanished_present, &mut vanished_out),
+        isolation(
+            &mut vanished,
+            &wide_ecam,
+            &vanished_present,
+            &mut vanished_out
+        ),
         Err(PciError::Absent(at(0, 0x10, 0)))
     );
     // Capability lists that loop are walked a bounded number of times and
@@ -2729,6 +2736,9 @@ const NIC_LENT: [u64; NIC_PAGES] = [
     0x4000_6000,
     0x4000_5000,
     0x7000_1000,
+    0x4000_7000,
+    0x7000_3000,
+    0x4000_2000,
 ];
 
 /// The claimed virt network function: the disk's claim with a network
@@ -2741,7 +2751,7 @@ fn nic_claim(net: Function) -> Claim {
 }
 
 #[test]
-fn frm10_lent_nic_takes_eight_pages_and_ends_with_bus_mastering_off() {
+fn frm10_lent_nic_takes_its_pages_and_ends_with_bus_mastering_off() {
     assert_eq!(VIRTIO_NET, [(0x1AF4, 0x1000), (0x1AF4, 0x1041)]);
     let net = at(0, 1, 0);
     let mut bus = Bus::default();
@@ -2753,8 +2763,8 @@ fn frm10_lent_nic_takes_eight_pages_and_ends_with_bus_mastering_off() {
     let model = || model(&cell, &record);
     let claimed = nic_claim(net);
 
-    // All eight pages must be non-zero, aligned and distinct.
-    for (i, pa) in [(7, NIC_LENT[0]), (7, NIC_LENT[7] + 8), (4, 0)] {
+    // All pages must be non-zero, aligned and distinct.
+    for (i, pa) in [(10, NIC_LENT[0]), (7, NIC_LENT[7] + 8), (4, 0)] {
         let mut pages = NIC_LENT;
         pages[i] = pa;
         assert!(
@@ -2768,7 +2778,7 @@ fn frm10_lent_nic_takes_eight_pages_and_ends_with_bus_mastering_off() {
     assert_eq!(Nic::pages(&nic), NIC_LENT);
     // Every page is zeroed when lent, the last as much as the first.
     let mut got = [0xEEu8; 16];
-    assert_eq!(nic.page_read(NIC_LENT[7] + 0xFF0, &mut got), Some(()));
+    assert_eq!(nic.page_read(NIC_LENT[10] + 0xFF0, &mut got), Some(()));
     assert_eq!(got, [0; 16]);
     assert_eq!(nic.page_write(NIC_LENT[6], &[1]), Some(()));
     assert_eq!(nic.page_read(0x7000_2000, &mut got[..1]), None);
@@ -2807,7 +2817,7 @@ fn frm10_lent_nic_takes_eight_pages_and_ends_with_bus_mastering_off() {
         .iter()
         .flat_map(|&pa| (0..8).map(move |i| (pa + i * SECTOR as u64, "write".to_string())))
         .collect();
-    assert_eq!(port.page_log[..64], zeroing[..]);
+    assert_eq!(port.page_log[..NIC_PAGES * 8], zeroing[..]);
     assert_eq!(cell.into_inner().violations, Vec::<String>::new());
 }
 
@@ -5353,16 +5363,7 @@ fn verify_nvme_simulator_and_fault_controls() {
         // Simulate UEFI leaving MSI-X Enable | Function Mask set.
         cell.borrow_mut().funcs.get_mut(&nvme_fn).unwrap().regs[0x60 / 4] |= 0xC000_0000;
         let sec0 = vec![0xA5u8; 512];
-        let sim = FakeNvme::new(
-            ecam,
-            nvme_fn,
-            vec![],
-            NVME_BAR0,
-            &cell,
-            PAGES,
-            9,
-            sec0,
-        );
+        let sim = FakeNvme::new(ecam, nvme_fn, vec![], NVME_BAR0, &cell, PAGES, 9, sec0);
         let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
         let probe1 = probe_readonly(&mut loan).unwrap();
         // MSI-X Enable and Function Mask must both be cleared.

@@ -281,12 +281,12 @@ struct Lane {
 
 /// What a probe drives: the device type, the features it asks for, and its
 /// queues, each over its own frames.
-struct Plan<const N: usize> {
+struct Plan<'a, const N: usize> {
     class: VirtioDeviceClass,
     requested: u64,
     lanes: [(u16, ProbeFrames); N],
-    /// The frame of a block session that is not a queue's.
-    request: Option<u64>,
+    /// Frames of the session that are no queue's own.
+    more: &'a [u64],
     /// The MSI-X entry every queue names, when the driver waits for
     /// interrupts instead of polling.
     vector: Option<u16>,
@@ -344,8 +344,10 @@ struct Session<const N: usize> {
 }
 
 impl<const N: usize> Session<N> {
-    /// The guard's handle for [`Plan::request`], after the lanes' own.
-    const REQUEST: u64 = 4 * N as u64 + 1;
+    /// The guard's handle for frame `at` of [`Plan::more`], after the lanes' own.
+    const fn more(at: usize) -> u64 {
+        4 * N as u64 + 1 + at as u64
+    }
 
     /// Start, take the guard in guarded split mode (no IOMMU on this path,
     /// so descriptors carry physical addresses), register each lane's frames,
@@ -355,15 +357,15 @@ impl<const N: usize> Session<N> {
         layout: &Layout,
         regs: &mut impl Regs,
         mem: &mut impl RingMemory,
-        plan: &Plan<N>,
+        plan: &Plan<'_, N>,
     ) -> Result<Self, ProbeError> {
         let mut started = layout.start(regs, plan.requested)?;
         let mut guard = started.guard(regs, false)?;
         let mut budget = AllocBudget::unlimited();
         let rw = Rights::READ.union(Rights::WRITE);
-        if let Some(pa) = plan.request {
-            let page = pa / PAGE;
-            guard.register_buffer(Self::REQUEST, page, PAGE, rw, false, false, &mut budget)?;
+        for (at, pa) in plan.more.iter().enumerate() {
+            let (handle, page) = (Self::more(at), pa / PAGE);
+            guard.register_buffer(handle, page, PAGE, rw, false, false, &mut budget)?;
         }
         let unset = Lane {
             queue: 0,
@@ -469,20 +471,19 @@ impl<const N: usize> Session<N> {
     }
 }
 
-/// Check the device type and frames, run `body` on an open session, and
-/// always reset before returning: the device must stop touching the frames.
-fn with_session<const N: usize, T, R: Regs, M: RingMemory>(
+/// Check the device type and frames, and open a session. One that does not
+/// open is reset.
+fn start_session<const N: usize>(
     layout: &Layout,
-    plan: Plan<N>,
-    regs: &mut R,
-    mem: &mut M,
-    body: impl FnOnce(&mut Session<N>, &mut R, &mut M) -> Result<T, ProbeError>,
-) -> Result<T, ProbeError> {
+    plan: &Plan<'_, N>,
+    regs: &mut impl Regs,
+    mem: &mut impl RingMemory,
+) -> Result<Session<N>, ProbeError> {
     if layout.class != plan.class {
         return Err(ProbeError::WrongDevice(layout.class));
     }
     let lanes = || plan.lanes.iter().flat_map(|(_, f)| f.all());
-    let frames = || lanes().chain(plan.request);
+    let frames = || lanes().chain(plan.more.iter().copied());
     for (seen, pa) in frames().enumerate() {
         if !pa.is_multiple_of(PAGE) {
             return Err(ProbeError::Unaligned(pa));
@@ -491,11 +492,32 @@ fn with_session<const N: usize, T, R: Regs, M: RingMemory>(
             return Err(ProbeError::SharedFrame(pa));
         }
     }
-    let outcome = Session::open(layout, regs, mem, &plan).and_then(|mut s| body(&mut s, regs, mem));
-    match layout.reset(regs) {
-        Ok(()) => outcome,
-        Err(_) => Err(ProbeError::FramesPoisoned),
+    match Session::open(layout, regs, mem, plan) {
+        Ok(session) => Ok(session),
+        Err(error) => {
+            end_session(layout, regs)?;
+            Err(error)
+        }
     }
+}
+
+/// Reset the device: it must stop touching the frames.
+fn end_session(layout: &Layout, regs: &mut impl Regs) -> Result<(), ProbeError> {
+    layout.reset(regs).map_err(|_| ProbeError::FramesPoisoned)
+}
+
+/// Run `body` on an open session, and always reset before returning.
+fn with_session<const N: usize, T, R: Regs, M: RingMemory>(
+    layout: &Layout,
+    plan: Plan<'_, N>,
+    regs: &mut R,
+    mem: &mut M,
+    body: impl FnOnce(&mut Session<N>, &mut R, &mut M) -> Result<T, ProbeError>,
+) -> Result<T, ProbeError> {
+    let mut session = start_session(layout, &plan, regs, mem)?;
+    let outcome = body(&mut session, regs, mem);
+    end_session(layout, regs)?;
+    outcome
 }
 
 fn device_write(buffer: u64, offset: u64, len: u64) -> GuardDescRequest {
@@ -517,12 +539,12 @@ fn device_read(buffer: u64, offset: u64, len: u64) -> GuardDescRequest {
 }
 
 /// A plan with one queue.
-const fn single(class: VirtioDeviceClass, queue: u16, frames: ProbeFrames) -> Plan<1> {
+const fn single(class: VirtioDeviceClass, queue: u16, frames: ProbeFrames) -> Plan<'static, 1> {
     Plan {
         class,
         requested: u64::MAX,
         lanes: [(queue, frames)],
-        request: None,
+        more: &[],
         vector: None,
     }
 }
@@ -625,8 +647,9 @@ fn block_request<const N: usize>(
     }
     mem.write(pa + HEADER_AT, &header);
     mem.write(pa + STATUS_AT, &[STATUS_UNSET]);
-    let head = device_read(Session::<N>::REQUEST, HEADER_AT, 16);
-    let tail = device_write(Session::<N>::REQUEST, STATUS_AT, 1);
+    let request = Session::<N>::more(0);
+    let head = device_read(request, HEADER_AT, 16);
+    let tail = device_write(request, STATUS_AT, 1);
     match data {
         Some(data) => s.exchange(regs, mem, lane, &[head, data, tail], polls)?,
         None => s.exchange(regs, mem, lane, &[head, tail], polls)?,
@@ -668,7 +691,7 @@ pub fn write_sectors(
         class: VirtioDeviceClass::Block,
         requested: BLOCK_WRITE_REQUESTED,
         lanes: [(0, frames.queue)],
-        request: Some(frames.request),
+        more: &[frames.request],
         vector: None,
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
@@ -758,7 +781,7 @@ fn read_sectors_routed(
     let count = sectors.len() as u64;
     let mut copied = 0;
     let plan = Plan {
-        request: Some(frames.request),
+        more: &[frames.request],
         vector,
         ..single(VirtioDeviceClass::Block, 0, frames.queue)
     };
@@ -966,7 +989,7 @@ pub fn write_console(
         class: VirtioDeviceClass::Console,
         requested: CONSOLE_REQUESTED,
         lanes: [(CONSOLE_TRANSMIT, frames)],
-        request: None,
+        more: &[],
         vector: None,
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
@@ -1000,7 +1023,7 @@ pub fn read_console(
         class: VirtioDeviceClass::Console,
         requested: CONSOLE_REQUESTED,
         lanes: [(CONSOLE_RECEIVE, frames)],
-        request: None,
+        more: &[],
         vector: None,
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
@@ -1037,11 +1060,16 @@ const NET_F_MAC: u64 = 1 << 5;
 /// Never the control queue or multiple pairs: the probe runs one pair.
 const NET_REQUESTED: u64 = !(NET_F_MTU | VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_MQ);
 
-/// Frames for the network probe: each queue's rings and buffer, all distinct.
+/// Pages for received frames besides the receive queue's own buffer.
+pub const NET_MORE_PAGES: usize = 3;
+
+/// Frames for a network function: each queue's rings and buffer, and more
+/// pages for what it receives, all distinct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetFrames {
     pub receive: ProbeFrames,
     pub transmit: ProbeFrames,
+    pub more: [u64; NET_MORE_PAGES],
 }
 
 /// Read a virtio-net function's MAC address, or `None` when it offers none:
@@ -1091,17 +1119,7 @@ pub fn exchange_frame(
     if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) {
         return Err(ProbeError::Request(frame.len()));
     }
-    let plan = Plan {
-        class: VirtioDeviceClass::Net,
-        requested: NET_REQUESTED,
-        lanes: [
-            (NET_RECEIVE, frames.receive),
-            (NET_TRANSMIT, frames.transmit),
-        ],
-        request: None,
-        vector: None,
-    };
-    with_session(layout, plan, regs, mem, |s, regs, mem| {
+    with_session(layout, net_plan(&frames), regs, mem, |s, regs, mem| {
         let [rx, tx] = s.lanes;
         mem.write(frames.receive.buffer, &[0; NET_HEADER]);
         let posted = device_write(rx.buffer, 0, (NET_HEADER + MAX_FRAME) as u64);
@@ -1127,150 +1145,181 @@ pub fn exchange_frame(
     })
 }
 
-/// Active guarded multi-frame virtio-net session inside [`with_net_session`].
-/// Keeps two non-overlapping 1526-byte receive slots (offsets `0` and `2048` inside the
-/// 4096-byte RX page) armed across multiple TX/RX steps so back-to-back TCP bursts from
-/// QEMU SLIRP (`ACK` + `PSH|ACK` + `FIN`) never stall the receive ring.
-pub struct NetSession<'a, R: Regs, M: RingMemory> {
-    session: &'a mut Session<2>,
-    regs: &'a mut R,
-    mem: &'a mut M,
-    frames: NetFrames,
-    /// Descriptor head currently posted in RX slot 0 (offset 0) and slot 1 (offset 2048).
-    rx_slots: [Option<u16>; 2],
-}
+/// The receive buffers of a [`NetLink`]: two in each of its receive pages, as
+/// many as the queue has entries.
+const NET_RX_SLOTS: usize = PROBE_QUEUE_SIZE as usize;
+const NET_RX_SLOT_BYTES: u64 = PAGE / 2;
+const _: () = assert!(NET_RX_SLOTS == 2 * (1 + NET_MORE_PAGES));
 
-const NET_RX_SLOT_OFFSETS: [u64; 2] = [0, 2048];
-
-impl<R: Regs, M: RingMemory> NetSession<'_, R, M> {
-    fn arm_rx(&mut self) -> Result<(), ProbeError> {
-        let [rx, _] = self.session.lanes;
-        let mut posted_any = false;
-        for (slot, &offset) in self.rx_slots.iter_mut().zip(&NET_RX_SLOT_OFFSETS) {
-            if slot.is_none() {
-                self.mem
-                    .write(self.frames.receive.buffer + offset, &[0; NET_HEADER]);
-                let desc = device_write(rx.buffer, offset, (NET_HEADER + MAX_FRAME) as u64);
-                let (head, _) = publish(
-                    &mut self.session.guard,
-                    self.mem,
-                    rx.queue,
-                    &[desc],
-                    &mut self.session.budget,
-                )?;
-                *slot = Some(head);
-                posted_any = true;
-            }
-        }
-        if posted_any {
-            self.regs.write(rx.notify, Width::B2, u32::from(rx.queue));
-        }
-        Ok(())
-    }
-
-    /// Arm both receive slots if empty, optionally transmit one raw Ethernet II frame
-    /// (14..=1514 bytes, no FCS), and poll the receive queue up to `rx_polls` times.
-    ///
-    /// Returns `Ok(Some(len))` when a valid Ethernet frame arrives into `rx_out[..len]`,
-    /// or `Ok(None)` when `rx_polls` expires without a frame (leaving both RX slots armed
-    /// for the next step). Any transport/guard error or malformed virtio-net header fails
-    /// closed immediately.
-    pub fn step(
-        &mut self,
-        tx: Option<&[u8]>,
-        rx_out: &mut [u8],
-        tx_polls: u32,
-        rx_polls: u32,
-    ) -> Result<Option<usize>, ProbeError> {
-        self.arm_rx()?;
-        let [rx, tx_lane] = self.session.lanes;
-        if let Some(frame) = tx {
-            if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) {
-                return Err(ProbeError::Request(frame.len()));
-            }
-            self.mem
-                .write(self.frames.transmit.buffer, &[0; NET_HEADER]);
-            self.mem
-                .write(self.frames.transmit.buffer + NET_HEADER as u64, frame);
-            let sent = device_read(tx_lane.buffer, 0, (NET_HEADER + frame.len()) as u64);
-            self.session
-                .exchange(self.regs, self.mem, tx_lane, &[sent], tx_polls)?;
-        }
-        let mut got = None;
-        for _ in 0..rx_polls {
-            if let Some(reaped) = reap(
-                &mut self.session.guard,
-                self.mem,
-                rx.queue,
-                &mut self.session.budget,
-            )? {
-                got = Some(reaped);
-                break;
-            }
-        }
-        let Some(reaped) = got else {
-            return Ok(None);
-        };
-        let slot_idx = self
-            .rx_slots
-            .iter()
-            .position(|&h| h == Some(reaped.head))
-            .ok_or(ProbeError::BadFrame)?;
-        self.rx_slots[slot_idx] = None;
-        let offset = NET_RX_SLOT_OFFSETS[slot_idx];
-        let len = (reaped.written as usize)
-            .checked_sub(NET_HEADER)
-            .filter(|len| *len >= MIN_FRAME)
-            .ok_or(ProbeError::BadFrame)?;
-        let mut header = [0u8; NET_HEADER];
-        self.mem
-            .read(self.frames.receive.buffer + offset, &mut header);
-        let [flags, gso, _, _, _, _, _, _, _, _, lo, hi] = header;
-        if flags != 0 || gso != 0 || u16::from_le_bytes([lo, hi]) > 1 {
-            return Err(ProbeError::BadFrame);
-        }
-        let received = rx_out.get_mut(..len).ok_or(ProbeError::BadFrame)?;
-        self.mem.read(
-            self.frames.receive.buffer + offset + NET_HEADER as u64,
-            received,
-        );
-        Ok(Some(len))
-    }
-}
-
-/// Run a guarded multi-frame virtio-net exchange over one RX/TX queue pair and always
-/// reset the function before returning. If reset is not confirmed, returns
-/// [`ProbeError::FramesPoisoned`] so the caller poisons the DMA loan.
-pub fn with_net_session<R, M, T, F>(
-    layout: &Layout,
-    regs: &mut R,
-    mem: &mut M,
-    frames: NetFrames,
-    f: F,
-) -> Result<T, ProbeError>
-where
-    R: Regs,
-    M: RingMemory,
-    F: FnOnce(&mut NetSession<'_, R, M>) -> Result<T, ProbeError>,
-{
-    let plan = Plan {
+fn net_plan(frames: &NetFrames) -> Plan<'_, 2> {
+    Plan {
         class: VirtioDeviceClass::Net,
         requested: NET_REQUESTED,
         lanes: [
             (NET_RECEIVE, frames.receive),
             (NET_TRANSMIT, frames.transmit),
         ],
-        request: None,
+        more: &frames.more,
         vector: None,
-    };
-    with_session(layout, plan, regs, mem, |session, regs, mem| {
-        let mut net = NetSession {
+    }
+}
+
+/// A started network function that receives until [`Self::close`]
+/// (`fos-no9pa`). It borrows nothing, so its owner can keep it from one call
+/// to the next. Whoever loses it without closing it must treat its frames as
+/// poisoned: the function still writes into them.
+#[must_use = "the function writes into the frames until the link is closed"]
+pub struct NetLink {
+    session: Session<2>,
+    frames: NetFrames,
+    /// The chain that is posted over each receive buffer.
+    posted: [Option<u16>; NET_RX_SLOTS],
+    /// Why a step failed. The function may still have the frame of that step.
+    failed: Option<ProbeError>,
+}
+
+impl NetLink {
+    /// Start the function and post every receive buffer.
+    pub fn open(
+        layout: &Layout,
+        regs: &mut impl Regs,
+        mem: &mut impl RingMemory,
+        frames: NetFrames,
+    ) -> Result<Self, ProbeError> {
+        let session = start_session(layout, &net_plan(&frames), regs, mem)?;
+        let mut link = Self {
             session,
-            regs,
-            mem,
             frames,
-            rx_slots: [None; 2],
+            posted: [None; NET_RX_SLOTS],
+            failed: None,
         };
-        f(&mut net)
-    })
+        match link.post(regs, mem) {
+            Ok(()) => Ok(link),
+            Err(error) => {
+                link.close(layout, regs)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Reset the function. Without a confirmed reset the frames are poisoned.
+    pub fn close(self, layout: &Layout, regs: &mut impl Regs) -> Result<(), ProbeError> {
+        end_session(layout, regs)
+    }
+
+    /// Whether a step failed, so that every later one does too.
+    #[must_use]
+    pub const fn has_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    /// Receive buffer `slot`: the guard's handle and the address of its page,
+    /// and where in the page it starts.
+    fn buffer(&self, slot: usize) -> (u64, u64, u64) {
+        let [rx, _] = self.session.lanes;
+        let offset = (slot % 2) as u64 * NET_RX_SLOT_BYTES;
+        match (slot / 2).checked_sub(1) {
+            None => (rx.buffer, self.frames.receive.buffer, offset),
+            Some(at) => (Session::<2>::more(at), self.frames.more[at], offset),
+        }
+    }
+
+    /// Post each receive buffer that the function does not have.
+    fn post(&mut self, regs: &mut impl Regs, mem: &mut impl RingMemory) -> Result<(), ProbeError> {
+        let [rx, _] = self.session.lanes;
+        let mut any = false;
+        for slot in 0..NET_RX_SLOTS {
+            if self.posted[slot].is_some() {
+                continue;
+            }
+            let (handle, page, offset) = self.buffer(slot);
+            mem.write(page + offset, &[0; NET_HEADER]);
+            let room = device_write(handle, offset, (NET_HEADER + MAX_FRAME) as u64);
+            let Session { guard, budget, .. } = &mut self.session;
+            let (head, _) = publish(guard, mem, rx.queue, &[room], budget)?;
+            self.posted[slot] = Some(head);
+            any = true;
+        }
+        if any {
+            regs.write(rx.notify, Width::B2, u32::from(rx.queue));
+        }
+        Ok(())
+    }
+
+    /// Send `tx`, if there is one: a raw Ethernet II frame of 14 to 1514
+    /// bytes without FCS. Then look for a received frame up to `rx_polls`
+    /// times. Returns the length of what is in `rx_out` now, or `None`. After
+    /// any other refusal than that of `tx`'s length, each later step returns
+    /// the same refusal and touches nothing.
+    pub fn step(
+        &mut self,
+        regs: &mut impl Regs,
+        mem: &mut impl RingMemory,
+        tx: Option<&[u8]>,
+        rx_out: &mut [u8],
+        tx_polls: u32,
+        rx_polls: u32,
+    ) -> Result<Option<usize>, ProbeError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        if let Some(frame) = tx.filter(|frame| !(MIN_FRAME..=MAX_FRAME).contains(&frame.len())) {
+            return Err(ProbeError::Request(frame.len()));
+        }
+        let done = self.run_step(regs, mem, tx, rx_out, tx_polls, rx_polls);
+        self.failed = done.err();
+        done
+    }
+
+    fn run_step(
+        &mut self,
+        regs: &mut impl Regs,
+        mem: &mut impl RingMemory,
+        tx: Option<&[u8]>,
+        rx_out: &mut [u8],
+        tx_polls: u32,
+        rx_polls: u32,
+    ) -> Result<Option<usize>, ProbeError> {
+        self.post(regs, mem)?;
+        let [rx, tx_lane] = self.session.lanes;
+        if let Some(frame) = tx {
+            let to = self.frames.transmit.buffer;
+            mem.write(to, &[0; NET_HEADER]);
+            mem.write(to + NET_HEADER as u64, frame);
+            let sent = device_read(tx_lane.buffer, 0, (NET_HEADER + frame.len()) as u64);
+            self.session
+                .exchange(regs, mem, tx_lane, &[sent], tx_polls)?;
+        }
+        let mut got = None;
+        for _ in 0..rx_polls {
+            let Session { guard, budget, .. } = &mut self.session;
+            got = reap(guard, mem, rx.queue, budget)?;
+            if got.is_some() {
+                break;
+            }
+        }
+        let Some(reaped) = got else {
+            return Ok(None);
+        };
+        let slot = self
+            .posted
+            .iter()
+            .position(|head| *head == Some(reaped.head))
+            .ok_or(ProbeError::BadFrame)?;
+        self.posted[slot] = None;
+        let len = (reaped.written as usize)
+            .checked_sub(NET_HEADER)
+            .filter(|len| *len >= MIN_FRAME)
+            .ok_or(ProbeError::BadFrame)?;
+        let (_, page, offset) = self.buffer(slot);
+        let mut header = [0u8; NET_HEADER];
+        mem.read(page + offset, &mut header);
+        let [flags, gso, _, _, _, _, _, _, _, _, lo, hi] = header;
+        if flags != 0 || gso != 0 || u16::from_le_bytes([lo, hi]) > 1 {
+            return Err(ProbeError::BadFrame);
+        }
+        let received = rx_out.get_mut(..len).ok_or(ProbeError::BadFrame)?;
+        mem.read(page + offset + NET_HEADER as u64, received);
+        Ok(Some(len))
+    }
 }

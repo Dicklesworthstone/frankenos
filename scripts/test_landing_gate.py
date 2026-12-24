@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import selectors
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -3780,6 +3781,129 @@ class Landing(unittest.TestCase):
             self.assertEqual(test_rel01_e2e.first_difference(whole, bytes(altered)), place)
         self.assertEqual(test_rel01_e2e.first_difference(whole, whole[:-512]), "101888 bytes instead of 102400")
 
+    def test_rel01_the_network_of_the_datagram_case_answers_as_a_network(self):
+        import test_rel01_e2e as rel
+
+        guest, here = bytes.fromhex("525400010203"), bytes([10, 0, 2, 15])
+        gateway, gateway_mac = rel.WholeNetwork.GATEWAY
+        names, names_mac = rel.WholeNetwork.NAMES
+        stranger, stranger_mac = rel.WholeNetwork.STRANGER
+
+        def send(port, to, data, target=gateway, check=None):
+            body = struct.pack(">4H", port, to, 8 + len(data), 0) + data
+            total = check or rel.internet_sum(here + target + struct.pack(">BBH", 0, 17, len(body)) + body)
+            head = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(body), 0, 0, 64, 17, 0) + here + target
+            head = head[:10] + rel.internet_sum(head) + head[12:]
+            return (gateway_mac + guest + b"\x08\0" + head + body[:6] + total + body[8:]).ljust(60, b"\0")
+
+        def read(frame):
+            """Who sent it, from and to which port, and what: read by other code than the one that writes it."""
+            self.assertEqual((frame[:6], frame[12:15], frame[30:34]), (guest, b"\x08\0\x45", here))
+            size = int.from_bytes(frame[16:18], "big")
+            for part in (frame[14:34], frame[26:34] + bytes([0, 17]) + struct.pack(">H", size - 20) + frame[34:14 + size]):
+                total = sum(part[0::2]) * 256 + sum(part[1::2])
+                self.assertEqual((total > 0, total % 65535), (True, 0))
+            return frame[26:30], frame[6:12], *struct.unpack(">2H", frame[34:38]), frame[42:14 + size]
+
+        # RFC 1071's own example, so that a wrong sum on both sides cannot agree.
+        self.assertEqual(rel.internet_sum(bytes.fromhex("0001f203f4f5f6f7")), bytes.fromhex("220d"))
+        net = rel.WholeNetwork()
+        arp = bytes.fromhex("0001080006040001") + guest + here + bytes(6)
+        [reply] = net.answers((b"\xff" * 6 + guest + b"\x08\x06" + arp + gateway).ljust(60, b"\0"))
+        self.assertEqual(reply[:42], guest + gateway_mac + b"\x08\x06" + bytes.fromhex("0001080006040002")
+                         + gateway_mac + gateway + guest + here)
+        [reply] = net.answers((b"\xff" * 6 + guest + b"\x08\x06" + arp + names).ljust(60, b"\0"))
+        self.assertEqual((reply[:12], reply[22:32]), (guest + names_mac, names_mac + names))
+        self.assertEqual(net.answers((b"\xff" * 6 + guest + b"\x08\x06" + arp + stranger).ljust(60, b"\0")), [])
+
+        self.assertEqual([read(frame) for frame in net.answers(send(50000, 7, b"ping!"))],
+                         [(stranger, stranger_mac, 7, 50000, b"stranger"), (gateway, gateway_mac, 7, 50000, b"ping!")])
+        self.assertEqual([read(frame)[4] for frame in net.answers(send(50000, 8, b"n"))], [b"n1", b"n2", b"n3"])
+
+        [refusal] = net.answers(send(50001, 9, b"nobody"))
+        self.assertEqual((refusal[23], refusal[34:36], refusal[42:70]), (1, b"\3\3", send(50001, 9, b"nobody")[14:42]))
+        self.assertEqual(rel.internet_sum(refusal[34:70]), b"\0\0")
+
+        def ask(port, number, kind):
+            data = struct.pack(">6H", number, 0x100, 1, 0, 0, 0) + rel.RESOLVED + struct.pack(">2H", kind, 1)
+            return [read(frame) for frame in net.answers(send(port, 53, data, target=names))]
+
+        self.assertEqual((ask(50002, 1, 1), ask(50002, 1, 1)), ([], []), "one question, although it came twice")
+        self.assertEqual(ask(50003, 3, 28), [], "another socket's question")
+        replies = ask(50002, 2, 28)
+        self.assertEqual([(r[0], r[3], r[4][:2]) for r in replies],
+                         [(stranger, 50002, b"\0\1"), (stranger, 50002, b"\0\2"),
+                          (names, 50002, b"\0\2"), (names, 50002, b"\0\1")])
+        self.assertEqual([r[4][-4:] for r in replies], [bytes([192, 0, 2, 66]), b"\0\0\0\x66", b"\0\0\0\7", bytes([192, 0, 2, 7])])
+        self.assertEqual((ask(50002, 1, 1), ask(50002, 2, 28)), (replies[3:], replies[2:3]), "asked once more")
+        self.assertEqual((ask(50002, 4, 1), len(ask(50002, 5, 28))), ([], 4), "the next lookup")
+        with self.assertRaises(ValueError):
+            ask(50004, 1, 16)
+        with self.assertRaises(ValueError):
+            net.answers(send(50004, 7, b"x", check=b"\1\2"))
+        for port, target in ((53, gateway), (7, names)):
+            [refusal] = net.answers(send(50001, port, b"nobody", target=target))
+            self.assertEqual((refusal[23], refusal[26:30], refusal[34:36]), (1, target, b"\3\3"))
+
+        # fos-zqnn7: nobody answers who asks for a connection.
+        asks = send(50006, 7, bytes(12))
+        self.assertEqual(net.answers(asks[:23] + b"\x06" + asks[24:]), [])
+        # What is not for the gateway stays without an answer, but it was heard.
+        self.assertEqual(net.answers(send(50005, 7, b"lost", target=stranger)), [])
+        lookups = [(50000 + number, 53, "10.0.2.3") for number in (2, 2, 3, 2, 2, 2, 2, 2, 4)]
+        self.assertEqual([(port, to, where) for port, where, to, _ in net.heard],
+                         [(50000, 7, "10.0.2.2"), (50000, 8, "10.0.2.2"), (50001, 9, "10.0.2.2"), *lookups,
+                          (50001, 53, "10.0.2.2"), (50001, 7, "10.0.2.3"), (50005, 7, "10.0.2.66")])
+
+        # The same over the socket that QEMU gets, with a wrong frame between two good ones.
+        with rel.WholeNetwork() as net:
+            paths = dict(part.split("=") for part in net.netdev().split(",")[1:])
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as card:
+                card.bind(paths["local.path"])
+                card.settimeout(20)
+                for frame in (send(50000, 8, b"a"), send(50000, 7, b"x", check=b"\1\2"), send(50000, 7, b"b")):
+                    card.sendto(frame, paths["remote.path"])
+                self.assertEqual([read(card.recv(2048))[4] for _ in range(5)], [b"a1", b"a2", b"a3", b"stranger", b"b"])
+        self.assertIn("a wrong checksum", net.fault)
+        self.assertFalse(Path(paths["local.path"]).parent.exists())
+
+    def test_rel01_the_audit_of_the_datagram_case_follows_what_the_network_heard(self):
+        import test_rel01_e2e as rel
+
+        blank = bytes(range(256)) * 32
+
+        def disk(records):
+            with mock.patch.object(rel, "partition_start", return_value=512):
+                return rel.audited(blank, records)
+
+        def judged(heard, after):
+            with mock.patch.object(rel, "partition_start", return_value=512):
+                return rel.datagram_audit(heard, after)
+
+        first, second = (struct.pack(">6H", kind, 0x100, 1, 0, 0, 0) + rel.RESOLVED + struct.pack(">2H", kind, 1)
+                         for kind in (1, 28))
+        name, label = (8, 1, 0, b"10.0.2.3:53"), (10, 1, 0, b"taint=net_raw")
+        said = [(8, 1, 0, b"10.0.2.2:%d" % to) for to in (7, 7, 7, 8, 9)]
+        said += [(7, 2, 13, b"10.0.2.2:10"), (5, 1, 0, b"10.0.2.2:7")]
+        ask = [(40000, "10.0.2.3", 53, data) for data in (first, second)]
+        rest = [(port, "10.0.2.2", to, data)
+                for port, (to, data) in zip((40001, 40002, 40002, 40003, 40004), rel.DATAGRAMS, strict=True)]
+        plain = (name, name, label, *said)
+        self.assertEqual(judged([*ask, *rest], disk(plain)), plain)
+        # A resolver that asks once more does so before or after the first answer that it reads.
+        for records in ((name, name, label, name, *said), (name, name, name, label, *said)):
+            self.assertEqual(judged([*ask, ask[1], *rest], disk(records)), records)
+        # A datagram without a record, or a record without one, is a difference between the disks.
+        self.assertNotEqual(disk(judged([*ask, *rest], disk((name, name, label, *said[1:])))), disk((name, name, label, *said[1:])))
+        elsewhere = (40005, "10.0.2.2", 10, b"denied")
+        for heard, records in (([*ask, *rest, elsewhere], plain), ([*ask, *rest[:-1]], plain), ([ask[0], *rest], plain),
+                               ([*ask, *rest[1:], rest[0]], plain), ([*ask, *rest], (name, label, name, *said)),
+                               ([*ask, *rest], (name, name, *said)), ([*ask, *rest], (name, name, label, label, *said)),
+                               ([ask[0], (40009, *ask[1][1:]), *rest], plain), ([ask[0], *ask, *rest], plain),
+                               ([*ask, *((40001, *row[1:]) for row in rest)], plain), ([rest[0], *ask, *rest[1:]], plain)):
+            with self.subTest(heard=heard, records=records), self.assertRaises(ValueError):
+                judged(heard, disk(records))
+
     def test_rel01_lanes_bind_the_esp_loader_builder_and_frame_suite(self):
         import test_frm02_e2e
         import test_rel01_e2e
@@ -3792,7 +3916,7 @@ class Landing(unittest.TestCase):
                  ("impostor-root", ("loader", "reason=raw_authority")))
         linux = (("dev-linux", None), ("dev-linux-files", None), ("dev-linux-lost", None),
                  ("dev-linux-cut", None), ("dev-linux-tree", None), ("dev-linux-limited", None),
-                 ("dev-linux-killed", None),
+                 ("dev-linux-killed", None), ("dev-linux-udp", None),
                  ("dev-linux-code", ("ready", "reason=loaded_digest")),
                  ("dev-linux-short", ("ready", "reason=loaded_elf")),
                  ("dev-linux-recover", ("ready", "reason=ext4_needs_recovery")),
@@ -3851,7 +3975,7 @@ class Landing(unittest.TestCase):
             self.assertEqual(len({pinned, *(public for _, public in impostors)}), 3)
             for case in ("dev-root", "dev-root-init", "dev-served", "dev-served-bad", "dev-linux", "dev-linux-files",
                          "dev-linux-lost", "dev-linux-cut", "dev-linux-tree", "dev-linux-limited", "dev-linux-killed",
-                         "dev-linux-code", "dev-linux-short", "dev-linux-recover", "dev-linux-64bit"):
+                         "dev-linux-udp", "dev-linux-code", "dev-linux-short", "dev-linux-recover", "dev-linux-64bit"):
                 self.assertEqual(test_rel01_e2e.authority_signer(case, scratch),
                                  (test_rel01_e2e.DEV_ROOT_KEY, None))
             for case in ("clean-1", "journal-mac", "raw-selector", "linux-withheld"):
@@ -4304,7 +4428,7 @@ class Landing(unittest.TestCase):
             for text, root in ((const + "None;\n", None), (some, key)):
                 source.write_text("// cold.rs\n" + text)
                 self.assertEqual(gate.frame.dev_root(tmp), root)
-                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 25)
+                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 26)
                 self.assertEqual(test_rel01_e2e.planned_cases(Path(tmp)),
                                  tuple(case for case, _ in gate.frame.rel_cases(tmp)))
             for text in (const + "None;\n" + const + "None;\n", some.replace("0x01", "0x1"),
@@ -4323,6 +4447,12 @@ class Landing(unittest.TestCase):
         self.assertEqual(gate.frame.REL_CASES + gate.frame.REL_DEV_CASES, dev_plan)
         self.assertEqual(test_rel01_e2e.DEV_ROOT_CASES, ("dev-root", "dev-root-init", "dev-served", "dev-served-bad"))
         self.assertEqual(gate.frame.REL_SERVED, set(test_rel01_e2e.SERVED_CASES))
+        # The loader refuses a boot whose attempt is longer than this, and says only that its configuration is invalid.
+        loader = (gate.ROOT / "crates/frame/fos-boot/src/cfg.rs").read_text()
+        self.assertIn(f"pub const MAX_ATTEMPT_LEN: usize = {test_rel01_e2e.MAX_ATTEMPT};", loader)
+        for case, _ in dev_plan:
+            attempt = f"rel01-{uuid.UUID(int=0).hex}-aarch64-{case}"
+            self.assertLessEqual(len(attempt), test_rel01_e2e.MAX_ATTEMPT, case)
         with mock.patch.object(gate.frame, "dev_root", return_value=bytes(range(32))):
             for name, arch in gate.frame.REL_LANES.items():
                 rows = rows_for(arch, dev_plan)
@@ -4331,7 +4461,7 @@ class Landing(unittest.TestCase):
                     self.assertEqual(gate.rel_verdict(log_of(rows), 0, manifest, arch, efi_sha, builder, gate.PASS,
                                                       built), verdict)
                 # Without the dev cases, or with either one validated instead of executed, it fails.
-                for kept in (9, 11, 13, 14, 15, 16, 19, 20, 22, 23):
+                for kept in (9, 11, 13, 14, 15, 16, 19, 20, 21, 22, 23):
                     self.assertEqual(gate.rel_verdict(log_of(rows[:kept]), 0, manifest, arch, efi_sha, builder,
                                                       gate.PASS, program_sha), gate.FAIL)
                 for step, damaged in (
@@ -4362,27 +4492,33 @@ class Landing(unittest.TestCase):
                     # The program's other half: a nonzero exit, no exit, and a refusal.
                     (15, rows[14] | dict(proc_lines=[rows[14]["proc_lines"][0].replace("status=0", "status=1")])),
                     (15, rows[14] | dict(proc_lines=[])),
-                    (15, rows[14] | dict(marker_lines=rows[20]["marker_lines"], proc_lines=[])),
+                    (15, rows[14] | dict(marker_lines=rows[21]["marker_lines"], proc_lines=[])),
                     # The same on the disk that fails some writes.
                     (16, rows[15] | dict(proc_lines=[rows[15]["proc_lines"][0].replace("status=0", "status=1")])),
                     (16, rows[15] | dict(proc_lines=[])),
-                    (16, rows[15] | dict(marker_lines=rows[20]["marker_lines"], proc_lines=[])),
+                    (16, rows[15] | dict(marker_lines=rows[21]["marker_lines"], proc_lines=[])),
                     # And on the disk that logs them.
                     (17, rows[16] | dict(proc_lines=[rows[16]["proc_lines"][0].replace("status=0", "status=1")])),
                     (17, rows[16] | dict(proc_lines=[])),
-                    (17, rows[16] | dict(marker_lines=rows[20]["marker_lines"], proc_lines=[])),
+                    (17, rows[16] | dict(marker_lines=rows[21]["marker_lines"], proc_lines=[])),
                     # And when it removes a tree of directories.
                     (18, rows[17] | dict(proc_lines=[rows[17]["proc_lines"][0].replace("status=0", "status=1")])),
                     (18, rows[17] | dict(proc_lines=[])),
-                    (18, rows[17] | dict(marker_lines=rows[20]["marker_lines"], proc_lines=[])),
+                    (18, rows[17] | dict(marker_lines=rows[21]["marker_lines"], proc_lines=[])),
                     # And when it runs under limits that refuse all it wants to change or send.
                     (19, rows[18] | dict(proc_lines=[rows[18]["proc_lines"][0].replace("status=0", "status=1")])),
                     (19, rows[18] | dict(proc_lines=[])),
-                    (19, rows[18] | dict(marker_lines=rows[20]["marker_lines"], proc_lines=[])),
+                    (19, rows[18] | dict(marker_lines=rows[21]["marker_lines"], proc_lines=[])),
                     # And when it kills its child on an open connection.
                     (20, rows[19] | dict(proc_lines=[rows[19]["proc_lines"][0].replace("status=0", "status=1")])),
                     (20, rows[19] | dict(proc_lines=[])),
-                    (20, rows[19] | dict(marker_lines=rows[20]["marker_lines"], proc_lines=[])),
+                    (20, rows[19] | dict(marker_lines=rows[21]["marker_lines"], proc_lines=[])),
+                    # And when it looks a name up and exchanges datagrams.
+                    (21, rows[20] | dict(proc_lines=[rows[20]["proc_lines"][0].replace("status=0", "status=1")])),
+                    (21, rows[20] | dict(proc_lines=[])),
+                    (21, rows[20] | dict(marker_lines=rows[21]["marker_lines"], proc_lines=[])),
+                    (21, rows[20] | dict(sent=[*rows[20]["sent"], "udp 10.0.2.2:10"])),
+                    (21, rows[20] | dict(sent=rows[20]["sent"][:-1])),
                     # The wire: a place that the policy does not name, one that is missing, nobody who wrote it
                     # down, a program sent to nobody that sent all the same, and a refused one that did.
                     (14, rows[13] | dict(sent=[*rows[13]["sent"], "tcp 10.0.2.2:9"])),
@@ -4391,17 +4527,17 @@ class Landing(unittest.TestCase):
                     (20, rows[19] | dict(sent=["arp"])),
                     (19, rows[18] | dict(sent=None)),
                     (19, rows[18] | dict(sent=rows[19]["sent"])),
-                    (21, rows[20] | dict(sent=["arp"])),
+                    (22, rows[21] | dict(sent=["arp"])),
                     (19, {key: value for key, value in rows[18].items() if key != "policy_sha256"}),
-                    (21, rows[20] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
-                    (21, rows[20] | dict(marker_lines=rows[21]["marker_lines"])),
-                    (22, rows[21] | dict(slot_lines=[])),
+                    (22, rows[21] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
+                    (22, rows[21] | dict(marker_lines=rows[22]["marker_lines"])),
+                    (23, rows[22] | dict(slot_lines=[])),
                     # A volume refused for another feature than it has, and one whose program ran.
-                    (23, rows[22] | dict(marker_lines=rows[23]["marker_lines"])),
-                    (24, rows[23] | dict(marker_lines=rows[22]["marker_lines"])),
-                    (24, rows[23] | dict(marker_lines=rows[13]["marker_lines"], proc_lines=rows[13]["proc_lines"])),
-                    (25, rows[24] | dict(proc_lines=[])),
-                    (25, rows[24] | dict(slot_lines=[rows[24]["slot_lines"][0].replace(
+                    (24, rows[23] | dict(marker_lines=rows[24]["marker_lines"])),
+                    (25, rows[24] | dict(marker_lines=rows[23]["marker_lines"])),
+                    (25, rows[24] | dict(marker_lines=rows[13]["marker_lines"], proc_lines=rows[13]["proc_lines"])),
+                    (26, rows[25] | dict(proc_lines=[])),
+                    (26, rows[25] | dict(slot_lines=[rows[25]["slot_lines"][0].replace(
                         "validate init=withheld", "execute init=pinned")])),
                 ):
                     bad = list(rows)

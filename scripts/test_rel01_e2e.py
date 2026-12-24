@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import base64
+import contextlib
 import hashlib
 import json
 import math
@@ -41,10 +42,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from typing import Any, Callable, NamedTuple
@@ -102,10 +105,16 @@ def cold_partition_start(image: bytes) -> int:
     return partition_start(image, "COLD-JOURNAL")
 
 
+# `MAX_ATTEMPT_LEN` of fos-boot's cfg.rs. An attempt is `rel01-`, 32 digits, the architecture and the case.
+MAX_ATTEMPT = 64
+
+
 def prepare_esp(root: Path, arch: str, efi: bytes, attempt: str, *, bad_mac: bool = False) -> bytes:
     """Use FRM's validation volume as a build input. Never boot the source disk."""
     import test_frm02_e2e as frame
 
+    if len(attempt) > MAX_ATTEMPT:
+        raise ValueError(f"the loader takes no attempt of {len(attempt)} characters: {attempt}")
     name = {"x86_64": b"BOOTX64 EFI", "aarch64": b"BOOTAA64EFI"}[arch]
     wire = frame.frm01.encode_boot_info(staging_inputs(arch)[0])
     cfg = f"attempt={attempt}\nprobe_boot_info=1\n".encode("ascii")
@@ -159,13 +168,14 @@ DEV_ROOT_CASES = ("dev-root", "dev-root-init", *SERVED_CASES)
 # and name no place to send to. Nothing in the guest keeps an intent through a crash, so each effect is refused.
 # The machine then starts again from the disk it has written. `dev-linux-killed` runs its `killed` part, which kills
 # a child that waits for an answer on the one connection that its slot allows.
+# fos-no9pa: `dev-linux-udp` runs its `datagrams` part. The guest's card ends at `WholeNetwork` then.
 PROGRAM_PATH = "bin/hello"
 PROGRAM_ARGS = ("two words",)
 VOLUME_FEATURES = {"dev-linux-recover": (0x3C, 0x46, 0x2), "dev-linux-64bit": (0x3C, 0x2C2, 0x46B)}
 PROGRAM_REFUSALS = {"dev-linux-code": "loaded_digest", "dev-linux-short": "loaded_elf",
                     "dev-linux-recover": "ext4_needs_recovery", "dev-linux-64bit": "ext4_64bit"}
 PROGRAM_CASES = ("dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", "dev-linux-tree",
-                 "dev-linux-limited", "dev-linux-killed", *PROGRAM_REFUSALS, "linux-withheld")
+                 "dev-linux-limited", "dev-linux-killed", "dev-linux-udp", *PROGRAM_REFUSALS, "linux-withheld")
 RESTARTED = ("dev-linux-limited",)
 GRANTED_CASES = (*DEV_ROOT_CASES, *PROGRAM_CASES[:-1])
 # fos-9xdjs.3: with `files`, the program lists a directory of three blocks and removes some files on the way.
@@ -237,8 +247,12 @@ def tcp_args(gateway: str, observer: milestones.LiveObserver | None = None) -> l
 # on the guest's wire. The ARP is the kernel's own, at boot, and shows that QEMU does.
 SLOT_LIMITS = {"dev-linux": ("--net-sink", "10.0.2.2:7", "--net-sink", "10.0.2.2:8"),
                "dev-linux-limited": ("--fs-uses", "64"),
-               "dev-linux-killed": ("--net-sink", "10.0.2.2:7", "--net-uses", "1")}
-SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"], "dev-linux-killed": ["arp", "tcp 10.0.2.2:7"]}
+               "dev-linux-killed": ("--net-sink", "10.0.2.2:7", "--net-uses", "1"),
+               "dev-linux-udp": tuple(word for place in ("10.0.2.3:53", "10.0.2.2:7", "10.0.2.2:8", "10.0.2.2:9")
+                                      for word in ("--net-sink", place))}
+SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"], "dev-linux-killed": ["arp", "tcp 10.0.2.2:7"],
+        "dev-linux-udp": ["arp", "tcp 10.0.2.2:7", "udp 10.0.2.2:7", "udp 10.0.2.2:8", "udp 10.0.2.2:9",
+                          "udp 10.0.2.3:53"]}
 HELD = b"held"
 
 
@@ -298,6 +312,143 @@ def killed_divergence(dump: bytes, mac: bytes) -> str | None:
     if came != dict(enumerate(HELD)):
         return f"the killed program's connection carried {came}"
     return None if ended else "the killed program's connection has no end"
+
+
+# fos-no9pa: what a program asks the name server, and what it hears. The questions of one lookup are for an IPv4
+# address (1) and for an IPv6 one (28).
+RESOLVED = b"\x07example\x04test\x00"
+ADDRESSES = {1: bytes([192, 0, 2, 7]), 28: bytes.fromhex("20010db8000000000000000000000007")}
+WRONG_ADDRESSES = {1: bytes([192, 0, 2, 66]), 28: bytes.fromhex("20010db8000000000000000000000066")}
+
+
+def internet_sum(data: bytes) -> bytes:
+    """The checksum of IPv4, ICMP and UDP over `data`, which has zeros in its place."""
+    data += bytes(len(data) % 2)
+    total = sum(struct.unpack(f">{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total & 0xFFFF).to_bytes(2, "big")
+
+
+class WholeNetwork:
+    """All that the guest's card can reach: a gateway, a name server, and a stranger that nobody asked. QEMU's own
+    user network hands port 53 on to this machine's name server, and answers in an order of its own.
+
+    The gateway and the name server answer ARP. Port 7 of the gateway sends back what comes, after the stranger has
+    sent something else, and its port 8 answers one datagram with three. The name server waits for both questions of
+    a lookup and answers the second one first, after the stranger has answered both wrong. A question that comes once
+    more it answers once more: a resolver on a busy machine repeats what it has asked. Of every other port both say
+    that nobody listens there. TCP has no answer at all. `heard` has each datagram once for every time that it came, whoever sent it."""
+
+    GATEWAY = (bytes([10, 0, 2, 2]), bytes.fromhex("52550a000202"))
+    NAMES = (bytes([10, 0, 2, 3]), bytes.fromhex("52550a000203"))
+    STRANGER = (bytes([10, 0, 2, 66]), bytes.fromhex("52550a000242"))
+
+    def __init__(self) -> None:
+        self.heard: list[tuple[int, str, int, bytes]] = []
+        self.fault: str | None = None
+        self._asked: dict[tuple[bytes, int], list[bytes]] = {}
+
+    def netdev(self) -> str:
+        return (f"dgram,id=n0,local.type=unix,local.path={self._dir}/guest,"
+                f"remote.type=unix,remote.path={self._dir}/net")
+
+    def __enter__(self) -> "WholeNetwork":
+        # A Unix socket's path has about 100 characters, and a case's own directory takes most of them.
+        self._made = tempfile.TemporaryDirectory(prefix="fos-net-", dir="/tmp")
+        self._dir = self._made.name
+        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self._socket.bind(f"{self._dir}/net")
+        self._socket.settimeout(0.2)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5.0)
+        if self._thread.is_alive():
+            self.fault = self.fault or "the network did not stop"
+        self._socket.close()
+        self._made.cleanup()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                frame = self._socket.recv(65536)
+            except socket.timeout:
+                continue
+            try:
+                for answer in self.answers(frame):
+                    self._socket.sendto(answer, f"{self._dir}/guest")
+            except (OSError, ValueError, IndexError, struct.error) as error:
+                self.fault = self.fault or f"the network failed: {error!r} at {frame.hex()}"
+
+    def answers(self, frame: bytes) -> list[bytes]:
+        """What the network sends back for one frame of the guest."""
+        guest, kind, packet = frame[6:12], frame[12:14], frame[14:]
+        hosts = dict((self.GATEWAY, self.NAMES))
+        if kind == b"\x08\x06":
+            mac = hosts.get(packet[24:28])
+            if packet[:8] != bytes.fromhex("0001080006040001") or mac is None:
+                return []
+            reply = bytes.fromhex("0001080006040002") + mac + packet[24:28] + packet[8:18]
+            return [(guest + mac + kind + reply).ljust(60, b"\0")]
+        # Whoever does not ask for the name server's hardware address reaches it through the gateway.
+        if kind != b"\x08\x00" or frame[:6] not in hosts.values() or packet[9] != 17:
+            return []
+        head = (packet[0] & 15) * 4
+        source, target, body = packet[12:16], packet[16:20], packet[head:int.from_bytes(packet[2:4], "big")]
+        pseudo = source + target + struct.pack(">BBH", 0, 17, len(body))
+        port, to, length = struct.unpack(">3H", body[:6])
+        if length != len(body) or packet[6:8] not in (b"\0\0", b"\x40\0"):
+            raise ValueError("a datagram that is not whole")
+        if internet_sum(packet[:head]) != b"\0\0" or (body[6:8] != b"\0\0" and internet_sum(pseudo + body) != b"\0\0"):
+            raise ValueError("a wrong checksum")
+        data = body[8:]
+        self.heard.append((port, ".".join(map(str, target)), to, data))
+        if target not in hosts:
+            return []
+        host = (target, hosts[target])
+
+        def udp(sender: tuple[bytes, bytes], out: bytes) -> bytes:
+            head = struct.pack(">4H", to, port, 8 + len(out), 0)
+            check = internet_sum(sender[0] + source + struct.pack(">BBH", 0, 17, 8 + len(out)) + head + out)
+            return ip(sender, 17, head[:6] + (check if check != b"\0\0" else b"\xff\xff") + out)
+
+        def ip(sender: tuple[bytes, bytes], protocol: int, out: bytes) -> bytes:
+            head = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(out), 0, 0, 64, protocol, 0) + sender[0] + source
+            head = head[:10] + internet_sum(head) + head[12:]
+            return (guest + sender[1] + b"\x08\x00" + head + out).ljust(60, b"\0")
+
+        if (host, to) == (self.GATEWAY, 7):
+            return [udp(self.STRANGER, b"stranger"), udp(host, data)]
+        if (host, to) == (self.GATEWAY, 8):
+            return [udp(host, data + bytes([number])) for number in b"123"]
+        if (host, to) == (self.NAMES, 53):
+            answer = udp(host, named(data, ADDRESSES))
+            asked = self._asked.setdefault((source, port), [])
+            if data in asked:
+                return [answer] if len(asked) == 2 else []
+            if len(asked) == 2:
+                asked.clear()
+            asked.append(data)
+            if len(asked) < 2:
+                return []
+            return [*(udp(self.STRANGER, named(ask, WRONG_ADDRESSES)) for ask in asked),
+                    *(udp(host, named(ask, ADDRESSES)) for ask in reversed(asked))]
+        error = b"\x03\x03" + bytes(6) + packet[:head + 8]
+        return [ip(host, 1, error[:2] + internet_sum(error) + error[4:])]
+
+
+def named(ask: bytes, addresses: dict[int, bytes]) -> bytes:
+    """The answer to one question of a lookup of `RESOLVED`."""
+    kind = int.from_bytes(ask[-4:-2], "big")
+    if ask[4:] != struct.pack(">4H", 1, 0, 0, 0) + RESOLVED + struct.pack(">2H", kind, 1) or kind not in addresses:
+        raise ValueError("a question that no lookup asks")
+    found = b"\xc0\x0c" + struct.pack(">2HIH", kind, 1, 60, len(addresses[kind])) + addresses[kind]
+    return ask[:2] + struct.pack(">5H", 0x8180, 1, 1, 0, 0) + ask[12:] + found
 
 
 def policy_digest(image: bytes) -> str:
@@ -382,6 +533,37 @@ LIMITED_AUDIT = ((7, 2, 13, b"many/kept"), (7, 2, 13, b"many/kept"), (17, 2, 13,
 # fos-sqciw: the child had its permit before it was killed. What it used stays used, and the next one is refused.
 KILLED_OUTPUT = b"killed: sent=true signal=Some(9) uses=[1, 0, 0, 0] next=Some(Some(13))\n"
 KILLED_AUDIT = ((5, 1, 0, b"10.0.2.2:7"), (7, 2, 13, b"10.0.2.2:7"))
+# fos-no9pa: the lookup, then what the program sends on its other sockets and what it hears. Nobody but these is
+# asked: the last place is one that the slot does not name. The same file prints this line on Linux too, where
+# nobody denies it that one. fos-zqnn7: at the end it kills a child that waits in `connect`.
+DATAGRAMS = ((7, b"open"), (7, b"peer"), (7, b"longer"), (8, b"late"), (9, b"nobody"))
+DATAGRAMS_OUTPUT = (
+    b'datagrams: found=[192.0.2.7:80, [2001:db8::7]:80] local=[127.0.0.1:80] '
+    b'open=["stranger@10.0.2.66:7", "open@10.0.2.2:7"] own=10.0.2.15 port=true peer=peer@10.0.2.2:7 short=[108, 111, 110, 103] rest=Err(WouldBlock) '
+    b'late=["late1@10.0.2.2:8", "late2@10.0.2.2:8", "late3@10.0.2.2:8"] '
+    b'refused=Err(ConnectionRefused) again=Err(WouldBlock) denied=Err(PermissionDenied) connects=true killed=Some(9)\n')
+
+
+def datagram_audit(heard: list[tuple[int, str, int, bytes]], after: bytes) -> tuple[tuple[int, int, int, bytes], ...]:
+    """The audit records that belong to what `WholeNetwork` heard from the program: a permit for each datagram, in
+    their order, then the denial and the permit for the connection that nobody answers. A resolver that waits too long asks again, so the number of its questions
+    is not fixed, nor how many have left when the first answer raises the program's label."""
+    questions = [(port, data) for port, where, to, data in heard if (where, to) == ("10.0.2.3", 53)]
+    rest = heard[len(questions):]
+    if (len(set(questions)) != 2 or len({port for port, _ in questions}) != 1 or questions[0] == questions[1]
+            or {int.from_bytes(data[-4:-2], "big") for _, data in questions} != set(ADDRESSES)):
+        raise ValueError(f"the program's lookup asked {questions}")
+    if [(where, to, data) for _, where, to, data in rest] != [("10.0.2.2", to, data) for to, data in DATAGRAMS]:
+        raise ValueError(f"the network heard {rest} after the lookup")
+    ports = [port for port, *_ in rest]
+    if ports[1] != ports[2] or len(set(ports)) != 4:
+        raise ValueError(f"the program's sockets sent from the ports {ports}")
+    labels = [number for number, line in enumerate(audit_log(after)) if " kind=10 " in line]
+    if len(labels) != 1 or not 2 <= labels[0] <= len(questions):
+        raise ValueError(f"the label was raised at the records {labels}, after {len(questions)} questions")
+    sent = [(8, 1, 0, f"{where}:{to}".encode("ascii")) for _, where, to, _ in heard]
+    return (*sent[:labels[0]], (10, 1, 0, b"taint=net_raw"), *sent[labels[0]:], (7, 2, 13, b"10.0.2.2:10"),
+            (5, 1, 0, b"10.0.2.2:7"))
 
 
 class ProgramRun(NamedTuple):
@@ -398,7 +580,9 @@ PROGRAM_RUNS = {"dev-linux": ProgramRun(PROGRAM_ARGS, PROGRAM_OUTPUT, TCP_AUDIT)
                 "dev-linux-cut": ProgramRun(("cut",), CUT_OUTPUT, CUT_AUDIT),
                 "dev-linux-tree": ProgramRun(("tree",), TREE_OUTPUT, TREE_AUDIT),
                 "dev-linux-limited": ProgramRun(("limited",), LIMITED_OUTPUT, LIMITED_AUDIT),
-                "dev-linux-killed": ProgramRun(("killed",), KILLED_OUTPUT, KILLED_AUDIT)}
+                "dev-linux-killed": ProgramRun(("killed",), KILLED_OUTPUT, KILLED_AUDIT),
+                # `datagram_audit` has its records.
+                "dev-linux-udp": ProgramRun(("datagrams",), DATAGRAMS_OUTPUT, ())}
 
 
 def audited(before: bytes, records: tuple[tuple[int, int, int, bytes], ...] = TCP_AUDIT) -> bytes:
@@ -1435,8 +1619,11 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         starts = [volume.start + block * 4096 for name in LOST_REFUSED for block in files[name].blocks]
         failing = frame.FailingDisk([range(start, start + 4096) for start in starts])
     logged = frame.LoggedDisk(qemu) if case == "dev-linux-cut" else None
-    result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, network, attempt, timeout_s,
-                                 rel01_selector=selector, still=failing or logged, observer=observer)
+    net = WholeNetwork() if case == "dev-linux-udp" else None
+    with net or contextlib.nullcontext():
+        result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, network, attempt, timeout_s,
+                                     rel01_selector=selector, still=failing or logged, observer=observer,
+                                     netdev=net.netdev() if net else frame.USER_NETWORK)
     loader_reason = "reason=journal_mac" if case == "journal-mac" else f"reason={AUTHORITY_REFUSALS.get(case)}"
     required = (("FOS_BOOT:loader", loader_reason, "fail") if refuse else
                 ("elf=1", "bootfs=1", "file=1", "calls=8", "table=1", "retired=1", "reclaimed=64"))
@@ -1478,6 +1665,11 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
             raise ValueError(f"the guest sent {event['sent']}, expected {SENT.get(case, ['arp'])}")
         if case == "dev-linux-killed" and (problem := killed_divergence(dump, mac)):
             raise ValueError(problem)
+        if net is not None:
+            event["heard"] = [f"{port} {where}:{to} {data!r}" for port, where, to, data in net.heard]
+            if net.fault:
+                raise ValueError(net.fault)
+            expected = audited(before, datagram_audit(net.heard, after))
         printed, output = result.get("console") or b"", PROGRAM_RUNS[case].output
         if not printed.endswith(output):
             raise ValueError(f"program transcript differs: console_bytes={len(printed)}, stages={len(lines)}")

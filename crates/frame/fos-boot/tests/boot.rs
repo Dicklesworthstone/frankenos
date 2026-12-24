@@ -542,7 +542,7 @@ impl fos_frame_pci::Disk for FakeDisk {
 }
 
 impl fos_frame_pci::Nic for FakeDisk {
-    fn pages(&self) -> [u64; 8] {
+    fn pages(&self) -> [u64; fos_frame_pci::NIC_PAGES] {
         core::array::from_fn(|i| 0x4000_0000 + 0x1000 * i as u64)
     }
 
@@ -886,7 +886,7 @@ enum LoopbackPeer {
 
 struct LoopbackVirtioNic {
     inner: FakeDisk,
-    dma: [[u8; 4096]; 8],
+    dma: [[u8; 4096]; fos_frame_pci::NIC_PAGES],
     rx_avail_seen: u16,
     rx_used_idx: u16,
     tx_avail_seen: u16,
@@ -894,6 +894,9 @@ struct LoopbackVirtioNic {
     rx_queue: std::collections::VecDeque<Vec<u8>>,
     peer: LoopbackPeer,
     rx_slots_seen: std::collections::BTreeSet<u64>,
+    /// Every datagram that the function sent, and how many answers to ARP.
+    sent: Vec<Vec<u8>>,
+    arp_sent: usize,
 }
 
 impl LoopbackVirtioNic {
@@ -903,7 +906,7 @@ impl LoopbackVirtioNic {
     fn new(peer: LoopbackPeer) -> Self {
         Self {
             inner: FakeDisk::nic(),
-            dma: [[0u8; 4096]; 8],
+            dma: [[0u8; 4096]; fos_frame_pci::NIC_PAGES],
             rx_avail_seen: 0,
             rx_used_idx: 0,
             tx_avail_seen: 0,
@@ -911,6 +914,16 @@ impl LoopbackVirtioNic {
             rx_queue: std::collections::VecDeque::new(),
             peer,
             rx_slots_seen: std::collections::BTreeSet::new(),
+            sent: Vec::new(),
+            arp_sent: 0,
+        }
+    }
+
+    /// A frame comes from the network. While the function is off, it is lost.
+    fn arrives(&mut self, frame: Vec<u8>) {
+        if self.inner.master.last() == Some(&true) {
+            self.rx_queue.push_back(frame);
+            self.pump_queues();
         }
     }
 
@@ -956,10 +969,16 @@ impl LoopbackVirtioNic {
             return;
         };
         if eth.ethertype == ETHERTYPE_ARP {
-            self.rx_queue.push_back(gateway_answer(NIC_MAC));
+            // A question is answered. An answer is only counted.
+            if frame[21] == 1 {
+                self.rx_queue.push_back(gateway_answer(NIC_MAC));
+            } else {
+                self.arp_sent += 1;
+            }
             return;
         }
         let Ok((_eth, ip, tcp, payload)) = decode_tcp_eth_frame(frame) else {
+            self.sent.push(frame.to_vec());
             return;
         };
         assert_eq!(ip.src, LAB_IP);
@@ -1175,7 +1194,7 @@ impl fos_frame_pci::Device for LoopbackVirtioNic {
 }
 
 impl fos_frame_pci::Nic for LoopbackVirtioNic {
-    fn pages(&self) -> [u64; 8] {
+    fn pages(&self) -> [u64; fos_frame_pci::NIC_PAGES] {
         self.inner.pages()
     }
 
@@ -1357,6 +1376,231 @@ fn verify_virtio_nic_tcp_and_http_loopback() {
     );
     assert_eq!(stuck_nic.inner.master, [true, false]);
     assert!(stuck_nic.inner.poisoned);
+}
+
+/// One card serves the datagram sockets from one call to the next, and everything else meanwhile
+/// (`fos-no9pa`).
+#[test]
+fn fos_no9pa_the_card_listens_from_one_call_to_the_next() {
+    use fos_boot::nucleus::{
+        DatagramSockets, LAB_GATEWAY, LAB_IP, NetPort, datagram_hear_on_nic, datagram_send_on_nic,
+        http_fetch_on_nic,
+    };
+    use fos_nucleus_region::net_proto::{
+        ETHERTYPE_ARP, TcpEndpoint, decode_eth, encode_udp_eth_frame,
+    };
+
+    const GATEWAY: [u8; 6] = LoopbackVirtioNic::GW_MAC;
+    let budget = &mut fos_frame_sync::AllocBudget::unlimited();
+    let datagram = |to: u16, said: &[u8]| {
+        let mut frame = vec![0; 1514];
+        let budget = &mut fos_frame_sync::AllocBudget::unlimited();
+        let macs = (GATEWAY, NIC_MAC);
+        let len = encode_udp_eth_frame(
+            macs.0,
+            macs.1,
+            LAB_GATEWAY,
+            LAB_IP,
+            1,
+            7,
+            to,
+            said,
+            &mut frame,
+            budget,
+        );
+        frame.truncate(len.unwrap());
+        frame
+    };
+    let arp = fos_frame_pci::Arp {
+        mac: NIC_MAC,
+        ip: LAB_IP,
+        gateway: LAB_GATEWAY,
+        gateway_mac: GATEWAY,
+    };
+    // It answers one request and closes the connection.
+    let server = || LoopbackPeer::Http {
+        srv: TcpEndpoint::new(202, LAB_GATEWAY, 18082, LAB_IP, 49153, true),
+        replied: false,
+        ident: 30,
+        body: b"ID=frankenos".to_vec(),
+    };
+    fn port<'a>(
+        nic: &'a mut LoopbackVirtioNic,
+        arp: fos_frame_pci::Arp,
+        sockets: &'a mut DatagramSockets,
+    ) -> NetPort<'a, 'static> {
+        NetPort {
+            nic,
+            arp,
+            sockets: Some(sockets),
+        }
+    }
+    let said = |sockets: &mut DatagramSockets, number: u64| {
+        let taken = sockets.table.take(number).unwrap();
+        taken.map(|datagram| datagram.payload.to_vec())
+    };
+
+    let mut nic = LoopbackVirtioNic::new(server());
+    let mut sockets = DatagramSockets::default();
+    let number = sockets.table.open().unwrap();
+    // The first look starts the card, and it stays on.
+    sockets.table.bind(number, ([0; 4], 5000), || 0).unwrap();
+    let quiet = (false, true);
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+    assert_eq!(nic.inner.master, [true]);
+
+    // What comes between two calls waits for the second. A question for the machine's hardware
+    // address is answered, unless the machine may not be heard.
+    let mut asks = vec![0xFF; 6];
+    asks.extend(GATEWAY);
+    asks.extend([0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 1]);
+    asks.extend(GATEWAY);
+    asks.extend(LAB_GATEWAY);
+    asks.extend([0; 6]);
+    asks.extend(LAB_IP);
+    asks.resize(60, 0);
+    nic.arrives(asks.clone());
+    nic.arrives(datagram(5000, b"first"));
+    nic.arrives(datagram(5001, b"nobody's"));
+    nic.arrives(datagram(5000, b"second"));
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+    assert_eq!(said(&mut sockets, number).unwrap(), b"first");
+    assert_eq!(said(&mut sockets, number).unwrap(), b"second");
+    assert_eq!(said(&mut sockets, number), None);
+    assert_eq!(nic.arp_sent, 1);
+    nic.arrives(asks);
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), (false, false), budget).unwrap();
+    assert_eq!(nic.arp_sent, 1);
+
+    // A datagram leaves on the same link, and nothing is read for it.
+    nic.arrives(datagram(5000, b"third"));
+    let to = (LAB_GATEWAY, 7);
+    let lent = port(&mut nic, arp, &mut sockets);
+    datagram_send_on_nic(lent, 3, 5000, to, b"question", budget).unwrap();
+    let [frame] = &nic.sent[..] else {
+        panic!("{:?}", nic.sent);
+    };
+    let (eth, packet) = decode_eth(frame).unwrap();
+    assert_eq!((eth.src, eth.dst), (NIC_MAC, GATEWAY));
+    assert_ne!(eth.ethertype, ETHERTYPE_ARP);
+    assert_eq!(
+        (&packet[12..16], &packet[16..20]),
+        (&LAB_IP[..], &LAB_GATEWAY[..])
+    );
+    assert_eq!(
+        (&packet[4..6], &packet[20..24]),
+        (&[0, 3][..], &[0x13, 0x88, 0, 7][..])
+    );
+    assert_eq!(&packet[28..36], b"question");
+    assert_eq!(said(&mut sockets, number), None);
+
+    // An exchange of another kind gets its own frames and the socket its datagrams, and the card
+    // stays on after it.
+    nic.arrives(datagram(5000, b"fourth"));
+    let (host, path, mut out) = ("10.0.2.2", "/os-release", [0; 32]);
+    let lent = port(&mut nic, arp, &mut sockets);
+    let fetched = http_fetch_on_nic(
+        lent,
+        LAB_GATEWAY,
+        18082,
+        49153,
+        host,
+        path,
+        &mut out,
+        48,
+        16,
+        4,
+    );
+    assert_eq!((fetched, &out[..12]), (Ok((200, 12)), &b"ID=frankenos"[..]));
+    assert_eq!(said(&mut sockets, number).unwrap(), b"third");
+    assert_eq!(said(&mut sockets, number).unwrap(), b"fourth");
+    assert_eq!(nic.inner.master, [true]);
+
+    // Whoever sends without end does not keep the call for ever, nor fill the memory.
+    for _ in 0..100 {
+        nic.arrives(datagram(5000, b"flood"));
+    }
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+    assert!(nic.rx_queue.len() > 50, "{}", nic.rx_queue.len());
+    let mut waited = 0;
+    while said(&mut sockets, number).is_some() {
+        waited += 1;
+    }
+    assert_eq!(waited, 8);
+    nic.rx_queue.clear();
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+    while said(&mut sockets, number).is_some() {}
+
+    // A card that fails is off afterwards. The next look starts it anew.
+    nic.inner.refuse = Some(BAR4 + 0x3000);
+    let lent = port(&mut nic, arp, &mut sockets);
+    let failed = datagram_send_on_nic(lent, 4, 5000, to, b"lost", budget);
+    assert!(failed.is_err());
+    assert_eq!(nic.inner.master, [true, false]);
+    nic.inner.refuse = None;
+    nic.arrives(datagram(5000, b"while it was off"));
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+    assert_eq!(said(&mut sockets, number), None);
+    nic.arrives(datagram(5000, b"fifth"));
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+    assert_eq!(said(&mut sockets, number).unwrap(), b"fifth");
+    assert_eq!(nic.inner.master, [true, false, true]);
+
+    // So is one with a register that Frame does not let the driver reach, whatever has come.
+    nic.arrives(datagram(5000, b"sixth"));
+    nic.inner.refuse = Some(BAR4 + 0x3000);
+    let heard = datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget);
+    assert_eq!(heard, Err("net_refused"));
+    assert_eq!(said(&mut sockets, number).unwrap(), b"sixth");
+    assert_eq!(nic.inner.master, [true, false, true, false]);
+    nic.inner.refuse = None;
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+
+    // With the last socket the card goes off, and nobody can write to its pages any more.
+    sockets.table.close(number).unwrap();
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+    assert_eq!(nic.inner.master, [true, false, true, false, true, false]);
+    assert!(!nic.inner.poisoned);
+
+    // One whose reset nobody confirms may still write: its pages are never used again.
+    let number = sockets.table.open().unwrap();
+    sockets.table.bind(number, ([0; 4], 5000), || 0).unwrap();
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+    nic.inner.stuck_after = Some(nic.inner.status_writes.len());
+    sockets.table.close(number).unwrap();
+    let stuck = datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget);
+    assert_eq!(stuck, Err("probe_poisoned"));
+    assert!(nic.inner.poisoned);
+
+    // What comes for a socket costs an exchange none of its steps.
+    let fetches = |datagrams: usize, steps: usize| {
+        let mut nic = LoopbackVirtioNic::new(server());
+        let mut sockets = DatagramSockets::default();
+        let budget = &mut fos_frame_sync::AllocBudget::unlimited();
+        let number = sockets.table.open().unwrap();
+        sockets.table.bind(number, ([0; 4], 5000), || 0).unwrap();
+        datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
+        for _ in 0..datagrams {
+            nic.arrives(datagram(5000, b"x"));
+        }
+        let lent = port(&mut nic, arp, &mut sockets);
+        let mut out = [0; 32];
+        http_fetch_on_nic(
+            lent,
+            LAB_GATEWAY,
+            18082,
+            49153,
+            host,
+            path,
+            &mut out,
+            steps,
+            16,
+            4,
+        )
+        .is_ok()
+    };
+    let steps = (1..48).find(|steps| fetches(0, *steps)).unwrap();
+    assert!(fetches(7, steps), "{steps}");
 }
 
 #[test]

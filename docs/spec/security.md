@@ -143,8 +143,9 @@ Fixes the `SEC.03 G1` contract (`fos-s85xr`: `fos-5uid`, `fos-1jj0`, `fos-vnws`,
   * The audit log cuts the name of a file or place to 16 bytes, so `192.168.100.200:443` loses its port there. The Warden compares all of it.
   * While the audit log takes nothing, one change to the volume, or one caller, can come before that shows, and is then missing in the log. Its own call reports the error, and nothing more happens until the log has taken a write again.
   * One use for a datagram or a name lookup may put it on the wire up to four times, if no answer comes.
+  * Whoever calls a port that the policy names takes one of the program's uses, also without completing the handshake. Somebody who calls again and again can so use up what the program needs for its own connections.
   * The names, sizes and times of guarded files are not guarded: a program can list them, and `/proc/self/witness` shows them.
-  * The machine answers ARP requests for its own address, and `SLOT:COMMIT` writes the boot slot journal. Neither asks the policy.
+  * The machine answers ARP requests for its own address during an exchange, and `SLOT:COMMIT` writes the boot slot journal. Neither asks the policy. While the machine only listens for the datagram sockets of a program that has read something secret, it answers none.
 * **Exclusions:** Native kernel permit objects (`SEC.03 G2`), hardware WebAuthn/CTAP2 attestation (`SEC.05`), and post-v1.0 helper-model review (`OQ-42`).
 
 ### Lab scenarios (`fos-ps5e`)

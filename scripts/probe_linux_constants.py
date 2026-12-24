@@ -17,7 +17,8 @@ independent witness agrees:
   10-byte file (lseek(2), DESCRIPTION). The C library's constant must name it.
 - poll: POLLHUP, POLLERR and POLLNVAL are the bits reported, with no events requested, once a pipe
   peer or descriptor has gone (poll(2)). POLLIN and POLLOUT are the C library's bits and must be
-  reported exactly when their pipe end is ready.
+  reported exactly when their pipe end is ready, and POLLRDHUP, if it is asked for, once the other
+  one of two sockets writes no more.
 - tty ioctl requests and the exit numbers: the trace recorder names the request the C library issues
   for tcgetattr() and for the window-size query, and the numbers of a thread exit and a process exit.
   The raw requests must then behave as ioctl_tty(2) says on a pseudo-terminal and fail with ENOTTY on
@@ -153,6 +154,9 @@ ERRNO = (
     ("ENOLCK", "flock.2#ERRORS"),
     ("EINPROGRESS", "connect.2#ERRORS"),
     ("EBUSY", "rmdir.2#ERRORS"),
+    ("ENETUNREACH", "connect.2#ERRORS"),
+    ("EALREADY", "connect.2#ERRORS"),
+    ("ECONNABORTED", "errno.3#DESCRIPTION"),
 )
 OPEN_SCANNED = ("O_CREAT", "O_TRUNC", "O_APPEND", "O_NONBLOCK", "O_DIRECTORY", "O_CLOEXEC", "O_EXCL",
                 "O_NOFOLLOW", "O_NOATIME", "O_NOCTTY", "O_DIRECT", "O_PATH")
@@ -170,11 +174,11 @@ AT_STATX = ("AT_STATX_FORCE_SYNC", "AT_STATX_DONT_SYNC")
 STATX = ("STATX_BASIC_STATS", "STATX_BTIME", "STATX_MNT_ID", "STATX_RESERVED")
 GRND = ("GRND_NONBLOCK", "GRND_RANDOM", "GRND_INSECURE")
 SEEK = ("SEEK_SET", "SEEK_CUR", "SEEK_END")
-POLL = ("POLLIN", "POLLOUT", "POLLERR", "POLLHUP", "POLLNVAL")
+POLL = ("POLLIN", "POLLOUT", "POLLERR", "POLLHUP", "POLLNVAL", "POLLRDHUP")
 IOCTL_TTY = ("TCGETS", "TIOCGWINSZ")
 IOCTL_ANY = ("FIONREAD", "FIONBIO", "FIONCLEX", "FIOCLEX")
 IOCTL = (*IOCTL_TTY, *IOCTL_ANY)
-AF = ("AF_UNIX", "AF_INET")
+AF = ("AF_UNSPEC", "AF_UNIX", "AF_INET")
 SOCK = ("SOCK_STREAM", "SOCK_DGRAM", "SOCK_SEQPACKET")
 SOCKOPT_LEVEL = ("SOL_SOCKET", "IPPROTO_TCP")
 SOCKOPT = ("SO_REUSEADDR", "SO_TYPE", "SO_ERROR")
@@ -209,7 +213,7 @@ FCNTL = ("F_DUPFD", "F_GETFD", "F_SETFD", "F_GETFL", "F_SETFL", "F_DUPFD_CLOEXEC
 FD_FLAG = ("FD_CLOEXEC",)
 WAIT_KINDS = ("__WNOTHREAD", "__WALL", "__WCLONE")
 WAIT = ("WNOHANG", "WUNTRACED", "WCONTINUED", *WAIT_KINDS)
-MSG_RECEIVE = ("MSG_OOB", "MSG_PEEK", "MSG_TRUNC", "MSG_WAITALL", "MSG_CMSG_CLOEXEC")
+MSG_RECEIVE = ("MSG_OOB", "MSG_PEEK", "MSG_TRUNC", "MSG_WAITALL", "MSG_CMSG_CLOEXEC", "MSG_ERRQUEUE", "MSG_MORE")
 MSG = ("MSG_DONTWAIT", "MSG_NOSIGNAL", *MSG_RECEIVE)
 ITIMER = ("ITIMER_REAL",)
 CLONE = ("CLONE_VM", "CLONE_VFORK")
@@ -661,10 +665,37 @@ def provoke(name, tmp, lib):
     if name == "EADDRNOTAVAIL":
         # 192.0.2.0/24 is kept for documentation (RFC 5737), so no machine has it.
         return failure(lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM).bind(("192.0.2.1", 0)))
+    if name == "ENETUNREACH":
+        # Nor does a way lead to that network from a machine without a card.
+        return failure(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).connect(("192.0.2.1", 9)))
     if name == "EINPROGRESS":
         listener = socket.create_server(("127.0.0.1", 0))
         caller = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
         return failure(lambda: caller.connect(listener.getsockname()))
+    if name == "EALREADY":
+        # Once the queue of a listening socket is full, whoever connects has no answer.
+        listener = socket.create_server(("127.0.0.1", 0), backlog=0)
+        callers = []
+        while len(callers) < 16:
+            caller = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
+            callers.append(caller)
+            require(caller.connect_ex(listener.getsockname()) == errno.EINPROGRESS, "connect_did_not_wait")
+            waiting = select.poll()
+            waiting.register(caller, select.POLLOUT)
+            if not waiting.poll(500):
+                return failure(lambda: caller.connect(listener.getsockname()))
+        raise ProbeError("queue_never_full")
+    if name == "ECONNABORTED":
+        # The error of a refusal is told once. A program that has it from the socket hears this from its next connect.
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            nobody = listener.getsockname()
+        caller = socket.socket(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
+        require(caller.connect_ex(nobody) == errno.EINPROGRESS, "connect_did_not_wait")
+        waiting = select.poll()
+        waiting.register(caller, 0)
+        require(waiting.poll(PATIENCE * 1000), "nobody_refused")
+        require(caller.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == errno.ECONNREFUSED, "not_refused")
+        return failure(lambda: caller.connect(nobody))
     if name == "EDEADLK":
         # Each of two processes holds a byte and waits for the other's.
         with open(path, "r+b") as file:
@@ -1058,8 +1089,15 @@ def observe_poll():
     os.close(w)
     require(idle == 0 and readable == select.POLLIN, "poll_witness_POLLIN")
     require(writable == select.POLLOUT and full == 0, "poll_witness_POLLOUT")
-    found = dict(POLLIN=select.POLLIN, POLLOUT=select.POLLOUT, POLLERR=err, POLLHUP=hup, POLLNVAL=nval)
-    require(all(single_bit(v) for v in found.values()) and len(set(found.values())) == 5, "poll_bits")
+    near, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    before = revents(near, 0xffff)
+    far.shutdown(socket.SHUT_WR)
+    after = revents(near, 0xffff)
+    require(before & select.POLLRDHUP == 0 and after & select.POLLRDHUP == select.POLLRDHUP, "poll_witness_POLLRDHUP")
+    require(revents(near, 0) == 0 and revents(near, select.POLLRDHUP) == select.POLLRDHUP, "poll_RDHUP_unasked")
+    found = dict(POLLIN=select.POLLIN, POLLOUT=select.POLLOUT, POLLERR=err, POLLHUP=hup, POLLNVAL=nval,
+                 POLLRDHUP=select.POLLRDHUP)
+    require(all(single_bit(v) for v in found.values()) and len(set(found.values())) == 6, "poll_bits")
     return found
 
 
@@ -1419,7 +1457,16 @@ def observe_socket_constants(lib, table, errnos):
         os.close(pair[0])
         require([os.read(pair[1], 2) for _ in reads] == reads, "sock_messages")
         os.close(pair[1])
-    return ({"AF_UNIX": af_unix, "AF_INET": af_inet},
+    # The family that takes a datagram socket's peer away.
+    told = named("connect", r"-1, \{sa_family=(\w+)",
+                 f"for family in range(3): call({table['connect']}, -1, bytes([family]) + bytes(15), 16)\n")
+    require(told == ["AF_UNSPEC", "AF_UNIX", "AF_INET"], "af_names")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("127.0.0.1", 9))
+        sock.getpeername()
+        require(lib.syscall(ctypes.c_long(table["connect"]), ctypes.c_long(sock.fileno()), bytes(16), ctypes.c_long(16)) == 0
+                and failure(sock.getpeername) == errnos["ENOTCONN"], "af_unspec")
+    return ({"AF_UNSPEC": told.index("AF_UNSPEC"), "AF_UNIX": af_unix, "AF_INET": af_inet},
             {"SOCK_STREAM": sock_stream, "SOCK_DGRAM": sock_dgram, "SOCK_SEQPACKET": sock_seqpacket})
 
 
@@ -3142,13 +3189,14 @@ def observe_futex(lib, table):
 
 
 def observe_receive_flags(table):
-    """What each flag of recvmsg(2) changes: bytes that stay, the whole length, a wait for all, the flag of a descriptor."""
+    """What each flag of recvmsg(2) changes: bytes that stay, the whole length, a wait for all, the flag of a descriptor, another
+    queue. And the flag of send(2) that makes one datagram of two calls."""
     bits = [1 << b for b in range(32)]
     told = named("recvfrom", r"-1, NULL, 0, (\w+)[^,]*, NULL, NULL\)", f"for bit in {bits}: call({table['recvfrom']}, -1, 0, 0, bit, 0, 0)\n")
     require(len(told) == len(bits), "receive_flags")
     found = {name: bit for name, bit in zip(told, bits) if name in MSG_RECEIVE}
     require(set(found) == set(MSG_RECEIVE), "receive_names")
-    urgent, peek, cut, every, closes = (found[name] for name in MSG_RECEIVE)
+    urgent, peek, cut, every, closes, errors, more = (found[name] for name in MSG_RECEIVE)
     room = bytearray(2)
     near, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     for flag, taken in ((peek, [2, 2]), (cut, [5]), (0, [])):
@@ -3176,6 +3224,16 @@ def observe_receive_flags(table):
         fds.frombytes(control[0][2][:4])
         require(os.get_inheritable(fds[0]) == (flag == 0), "receive_closes")
         os.close(fds[0])
+    near.close()
+    far.close()
+    near, far = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+    near.bind(("127.0.0.1", 0))
+    far.connect(near.getsockname())
+    far.send(b"on", more)
+    far.send(b"e")
+    far.send(b"two")
+    require(failure(lambda: near.recv(4, errors)) == errno.EAGAIN, "receive_errors")
+    require([near.recv(4), near.recv(4)] == [b"one", b"two"], "send_more")
     near.close()
     far.close()
     return {name: found[name] for name in MSG_RECEIVE}

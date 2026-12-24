@@ -422,6 +422,16 @@ pub type Parts = Result<(FallibleVec<Part>, u64), i64>;
 /// how many bytes they cover. Each is checked as `readv(2)` does before any
 /// byte moves.
 pub fn read_parts<F: Files>(files: &mut F, list_va: u64, count: u64) -> Result<Parts, F::Stop> {
+    parts_of(files, F::budget, list_va, count)
+}
+
+/// The same for a program whose files do not matter to the call.
+pub fn parts_of<P: Program>(
+    files: &mut P,
+    budget: fn(&mut P) -> &mut AllocBudget,
+    list_va: u64,
+    count: u64,
+) -> Result<Parts, P::Stop> {
     let count = count.min(MAX_PARTS as u64) as usize;
     let mut parts = FallibleVec::new();
     let mut total = 0u64;
@@ -443,7 +453,7 @@ pub fn read_parts<F: Files>(files: &mut F, list_va: u64, count: u64) -> Result<P
                 return Ok(Err(-EFAULT));
             }
             total = total.saturating_add(part.1);
-            if parts.try_push(part, files.budget()).is_err() {
+            if parts.try_push(part, budget(files)).is_err() {
                 return Ok(Err(-ENOMEM));
             }
         }

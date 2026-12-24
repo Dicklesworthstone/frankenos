@@ -1272,8 +1272,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 403)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 402)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 410)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 409)
             finally:
                 gen.CONSTANT_OBSERVATIONS = saved
 

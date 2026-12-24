@@ -1274,8 +1274,8 @@ pub const SECTOR: usize = 512;
 /// request's header and status, so that the buffer can be all data.
 pub const DISK_PAGES: usize = 5;
 /// Pages a [`LentNic`] lends the network function: three rings and one
-/// buffer for each of its two queues.
-pub const NIC_PAGES: usize = 8;
+/// buffer for each of its two queues, and three more for what it receives.
+pub const NIC_PAGES: usize = 11;
 /// Pages a [`LentConsole`] lends the console: three rings and one buffer for
 /// port 0's transmit queue.
 pub const CONSOLE_PAGES: usize = 4;
@@ -1379,7 +1379,8 @@ pub trait Disk: Device {
 pub trait Nic: Device {
     /// Page-aligned, distinct and zeroed when lent; addresses are the same
     /// for the CPU and the device. The receive queue's rings and buffer come
-    /// first, then the transmit queue's.
+    /// first, then the transmit queue's, then the other pages for received
+    /// frames.
     fn pages(&self) -> [u64; NIC_PAGES];
     /// What the boot path learned: its own addresses and the gateway's, or
     /// why not.

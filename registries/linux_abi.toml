@@ -475,6 +475,30 @@ aarch64_value = 16
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "errno"
+name = "ENETUNREACH"
+x86_64_value = 101
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 101
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EALREADY"
+x86_64_value = 114
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 114
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ECONNABORTED"
+x86_64_value = 103
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 103
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "open"
 name = "O_CREAT"
 x86_64_value = 64
@@ -715,6 +739,14 @@ aarch64_value = 32
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "poll"
+name = "POLLRDHUP"
+x86_64_value = 8192
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8192
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "ioctl"
 name = "TCGETS"
 x86_64_value = 21505
@@ -760,6 +792,14 @@ name = "FIOCLEX"
 x86_64_value = 21585
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 21585
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "af"
+name = "AF_UNSPEC"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -2015,6 +2055,22 @@ name = "MSG_CMSG_CLOEXEC"
 x86_64_value = 1073741824
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 1073741824
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msg"
+name = "MSG_ERRQUEUE"
+x86_64_value = 8192
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8192
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "msg"
+name = "MSG_MORE"
+x86_64_value = 32768
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32768
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]

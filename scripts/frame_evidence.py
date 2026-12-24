@@ -344,24 +344,27 @@ REL_CASES = (
 # fos-wzf29: one more guest makes directories in each other and removes them through their descriptors.
 # fos-sqciw: one runs it under signed limits that refuse all it wants to change or send, and starts twice from
 # its disk. One more kills a child on an open connection.
+# fos-no9pa: one looks a name up and exchanges datagrams with a network that the harness plays.
 # fos-7tr81.1: it is also refused on a volume with ext4 features that the kernel does not implement.
 REL_DEV_CASES = (("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")),
                  ("dev-served", None), ("dev-served-bad", ("ready", "reason=loaded_status")),
                  ("dev-linux", None), ("dev-linux-files", None), ("dev-linux-lost", None),
                  ("dev-linux-cut", None), ("dev-linux-tree", None), ("dev-linux-limited", None),
-                 ("dev-linux-killed", None),
+                 ("dev-linux-killed", None), ("dev-linux-udp", None),
                  ("dev-linux-code", ("ready", "reason=loaded_digest")),
                  ("dev-linux-short", ("ready", "reason=loaded_elf")),
                  ("dev-linux-recover", ("ready", "reason=ext4_needs_recovery")),
                  ("dev-linux-64bit", ("ready", "reason=ext4_64bit")), ("linux-withheld", None))
 REL_PROGRAM = {"dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", "dev-linux-tree",
-               "dev-linux-limited", "dev-linux-killed", "dev-linux-code", "dev-linux-short", "dev-linux-recover",
-               "dev-linux-64bit", "linux-withheld"}
+               "dev-linux-limited", "dev-linux-killed", "dev-linux-udp", "dev-linux-code", "dev-linux-short",
+               "dev-linux-recover", "dev-linux-64bit", "linux-withheld"}
 REL_SERVED = {"dev-served", "dev-served-bad"}
 REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", "firmware_sha256", "policy_sha256",
                "init_sha256")
 # Where all goes that such a machine sends, by QEMU's own dump of its wire. The other programs have nobody to send to.
-REL_SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"], "dev-linux-killed": ["arp", "tcp 10.0.2.2:7"]}
+REL_SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"], "dev-linux-killed": ["arp", "tcp 10.0.2.2:7"],
+            "dev-linux-udp": ["arp", "tcp 10.0.2.2:7", "udp 10.0.2.2:7", "udp 10.0.2.2:8", "udp 10.0.2.2:9",
+                              "udp 10.0.2.3:53"]}
 REL_PROC = {"clean-1": "pages=335 yields=2 status=0 ok", "clean-2": "pages=335 yields=2 status=0 ok",
             "dev-root": "pages=335 yields=2 status=0 ok", "dev-root-init": "pages=335 yields=0 status=6 ok",
             "dev-served": "pages=35 yields=4 status=0 ok", "dev-served-bad": "pages=35 yields=2 status=6 ok",
@@ -373,6 +376,7 @@ REL_PROC = {"clean-1": "pages=335 yields=2 status=0 ok", "clean-2": "pages=335 y
             "dev-linux-tree": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
             "dev-linux-limited": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
             "dev-linux-killed": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
+            "dev-linux-udp": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
             "linux-withheld": "pages=335 yields=2 status=0 ok"}
 DEV_ROOT_SOURCE = "crates/frame/fos-boot/src/cold.rs"
 

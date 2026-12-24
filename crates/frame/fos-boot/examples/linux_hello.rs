@@ -4,10 +4,10 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The directory this program was loaded from, the first bytes of its own
@@ -388,15 +388,29 @@ fn limited() -> std::io::Result<String> {
     ))
 }
 
-/// Connect to the one service in reach, send it a word, say so, and wait for
-/// an answer. The service gives none before it has much more.
+/// Connect to the one service in reach, send it a word, and wait for an answer,
+/// which it does not give before it has much more. This says what it is about
+/// to do, and what it has done.
 fn hold() -> std::io::Result<()> {
+    let mut out = std::io::stdout();
+    let mut say = |word: &[u8]| out.write_all(word).and_then(|()| out.flush());
+    say(b"asks")?;
     let mut stream = TcpStream::connect(SocketAddr::from(([10, 0, 2, 2], 7)))?;
     stream.write_all(b"held")?;
-    let mut out = std::io::stdout();
-    out.write_all(b"sent")?;
-    out.flush()?;
+    say(b"sent")?;
     stream.read_exact(&mut [0])
+}
+
+/// A child in [`hold`] that has said `words`, and whether it waits after that.
+fn holder(words: &str) -> std::io::Result<(Child, bool)> {
+    let mut command = Command::new("/data/bin/hello");
+    let mut child = command.arg("hold").stdout(Stdio::piped()).spawn()?;
+    let mut said = vec![0; words.len()];
+    let from = child.stdout.as_mut();
+    from.ok_or(std::io::ErrorKind::BrokenPipe)?
+        .read_exact(&mut said)?;
+    let waits = said == words.as_bytes() && becomes(child.id(), 'S');
+    Ok((child, waits))
 }
 
 /// Kill a child that waits for an answer on the one connection that the policy
@@ -412,12 +426,7 @@ fn killed() -> std::io::Result<String> {
             .ok_or(std::io::Error::from(std::io::ErrorKind::InvalidData))
     };
     let mut uses = vec![left()?];
-    let mut command = Command::new("/data/bin/hello");
-    let mut child = command.arg("hold").stdout(Stdio::piped()).spawn()?;
-    let mut said = [0; 4];
-    let from = child.stdout.as_mut();
-    from.ok_or(std::io::ErrorKind::BrokenPipe)?
-        .read_exact(&mut said)?;
+    let (mut child, sent) = holder("askssent")?;
     uses.push(left()?);
     child.kill()?;
     let signal = child.wait()?.signal();
@@ -426,8 +435,7 @@ fn killed() -> std::io::Result<String> {
     let next = next.map_err(|error| error.raw_os_error());
     uses.push(left()?);
     Ok(format!(
-        "sent={} signal={signal:?} uses={uses:?} next={:?}",
-        said == *b"sent",
+        "sent={sent} signal={signal:?} uses={uses:?} next={:?}",
         next.err()
     ))
 }
@@ -756,6 +764,71 @@ fn zone() -> std::io::Result<String> {
     Ok(format!("right={right} wrong={wrong:?}"))
 }
 
+/// Exchange datagrams with the harness, which is the whole network here
+/// (`fos-no9pa`). Look a name up with the C library's own resolver, hear from
+/// anybody and then only from a peer, lose what does not fit, find what came
+/// during a sleep, hear once that nobody listens, and ask somebody whom the
+/// zone's policy does not name.
+fn datagrams() -> std::io::Result<String> {
+    let gateway = |port| SocketAddr::from(([10, 0, 2, 2], port));
+    let mut buffer = [0; 64];
+    let mut heard = |socket: &UdpSocket| {
+        let (size, from) = socket.recv_from(&mut buffer)?;
+        let text = String::from_utf8_lossy(&buffer[..size]);
+        std::io::Result::Ok(format!("{text}@{from}"))
+    };
+    let asked = |port, word: &[u8]| {
+        let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+        socket.connect(gateway(port))?;
+        socket.send(word)?;
+        std::io::Result::Ok(socket)
+    };
+    let found: Vec<_> = ("example.test", 80).to_socket_addrs()?.collect();
+    // Nobody is asked for this one. A real Linux may add the address of IPv6.
+    let local: Vec<_> = ("localhost", 80)
+        .to_socket_addrs()?
+        .filter(SocketAddr::is_ipv4)
+        .collect();
+
+    let open = UdpSocket::bind(("0.0.0.0", 0))?;
+    open.send_to(b"open", gateway(7))?;
+    let open = [heard(&open)?, heard(&open)?];
+
+    let peer = asked(7, b"peer")?;
+    let own = peer.local_addr()?;
+    let first = heard(&peer)?;
+    peer.send(b"longer")?;
+    let mut short = [0; 4];
+    let size = peer.recv(&mut short)?;
+    peer.set_nonblocking(true)?;
+    let rest = heard(&peer).map_err(|error| error.kind());
+
+    let burst = asked(8, b"late")?;
+    std::thread::sleep(Duration::from_secs(1));
+    let late = [heard(&burst)?, heard(&burst)?, heard(&burst)?];
+
+    let nobody = asked(9, b"nobody")?;
+    let refused = heard(&nobody).map_err(|error| error.kind());
+    nobody.set_nonblocking(true)?;
+    let again = heard(&nobody).map_err(|error| error.kind());
+    let denied = asked(10, b"denied")
+        .map(|_| ())
+        .map_err(|error| error.kind());
+    // No connection gets an answer here. A child waits for one, and this program runs meanwhile
+    // and kills it (`fos-zqnn7`).
+    let (mut child, connects) = holder("asks")?;
+    child.kill()?;
+    let killed = child.wait()?.signal();
+    Ok(format!(
+        "found={found:?} local={local:?} open={open:?} own={} port={} peer={first} short={:?} rest={rest:?} \
+         late={late:?} refused={refused:?} again={again:?} denied={denied:?} \
+         connects={connects} killed={killed:?}",
+        own.ip(),
+        own.port() != 0,
+        &short[..size]
+    ))
+}
+
 fn child() -> std::io::Result<()> {
     let add: u8 = std::env::var("ADD")
         .ok()
@@ -824,6 +897,9 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(!part("limited", limited())));
         }
         Some("hold") => return ExitCode::from(if hold().is_ok() { 7 } else { 8 }),
+        Some("datagrams") => {
+            return ExitCode::from(u8::from(!part("datagrams", datagrams())));
+        }
         Some("killed") => {
             return ExitCode::from(u8::from(!part("killed", killed())));
         }

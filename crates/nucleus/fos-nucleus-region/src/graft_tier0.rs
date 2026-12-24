@@ -37,12 +37,14 @@ use fos_nucleus_object::Rights;
 pub mod linux_abi;
 
 pub mod calls;
+pub mod datagram_calls;
 pub mod file_calls;
 pub mod lock_calls;
 pub mod memory_calls;
 pub mod name_calls;
 pub mod process_calls;
 pub mod stat_calls;
+pub mod stream_calls;
 
 #[cfg(any(test, feature = "linux-calls"))]
 pub mod linux_calls;

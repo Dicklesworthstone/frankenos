@@ -1,0 +1,5722 @@
+# What a running Linux 6.12.123 answered to the calls of a program on sockets for
+# datagrams over IPv4 (fos-no9pa). The program made each sequence twice, and only
+# what came out the same twice is here. The sequences on the loopback address were
+# made on x86_64 and aarch64, with the same answers. For the others the machine
+# (aarch64) had the address 10.0.2.15 and one other machine to talk to, 10.0.2.2:
+# its port 7 sends back what comes, after 10.0.2.66 has sent "stranger", and
+# nobody listens on its other ports. The sequences "random" were drawn by a
+# program, the others were written by hand.
+#
+# An empty line ends a sequence and closes its sockets. A line is a call, the
+# letter of a socket, what the call is given and what came of it:
+#   PLACE       an address and a port. A letter as the port is the last one of
+#               that socket. "bad" is memory that is not there, "none" is no
+#               pointer. "family=" and "len=" give what the address says.
+#   room=N      the space for an address; from= and size= its two pointers.
+#   3+40, 1*9   parts of a message; "bad" before the length of one that is not
+#               there, "none" for no parts at all.
+#   own, peer   getsockname and getpeername.
+#   events      what poll reports; "waiting" is FIONREAD, "error" is SO_ERROR.
+#   waits       the socket waits (it is opened without SOCK_NONBLOCK).
+#   soon        Linux was given a moment before the call.
+# The k-th datagram that a sequence sends has the letters of the alphabet from
+# the (5k+1)-th on, over and over. Those received are shown by their first four,
+# or in quotes if they are not in that order, and "-" is none.
+
+# Bind: what is wrong is told in this order.
+udp s = 0
+own s = 0.0.0.0:0
+bind s bad = EFAULT
+bind s bad len=0 = EINVAL
+bind s bad len=-1 = EINVAL
+bind s bad len=129 = EINVAL
+bind s none = EINVAL
+bind s none len=16 = EFAULT
+bind s 127.0.0.1:0 len=0 = EINVAL
+bind s 127.0.0.1:0 len=2 = EINVAL
+bind s 127.0.0.1:0 len=15 = EINVAL
+bind s 127.0.0.1:0 len=129 = EINVAL
+bind s 127.0.0.1:0 family=10 = EAFNOSUPPORT
+bind s 127.0.0.1:0 family=10 len=15 = EINVAL
+bind s 127.0.0.1:0 family=1 = EAFNOSUPPORT
+bind s 127.0.0.1:0 family=0 = EAFNOSUPPORT
+bind s 192.0.2.1:0 = EADDRNOTAVAIL
+bind s 192.0.2.1:0 family=10 = EAFNOSUPPORT
+own s = 0.0.0.0:0
+bind s 127.0.0.1:0 len=128 = 0
+own s = 127.0.0.1:s
+bind s 127.0.0.1:0 = EINVAL
+bind s 127.0.0.1:s = EINVAL
+bind s 127.0.0.1:s family=10 = EAFNOSUPPORT
+bind s 192.0.2.1:0 = EADDRNOTAVAIL
+bind s bad = EFAULT
+
+# A port below 1024 for an ordinary user.
+udp s = 0
+bind s 127.0.0.1:53 = EACCES
+
+# One port for two sockets.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:s = EADDRINUSE
+bind t 0.0.0.0:s = EADDRINUSE
+bind t 127.0.0.2:s = 0
+own t = 127.0.0.2:s
+close s = 0
+udp u = 0
+bind u 127.0.0.1:s = 0
+own u = 127.0.0.1:s
+
+# Family 0 is taken with 0.0.0.0.
+udp s = 0
+bind s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:s
+
+# Whoever has a port cannot bind.
+udp s = 0
+connect s 127.0.0.1:9 = 0
+bind s 0.0.0.0:0 = EINVAL
+udp t = 0
+send t 1 127.0.0.1:9 = 1
+own t = 0.0.0.0:t
+bind t 0.0.0.0:0 = EINVAL
+
+# The space for a name.
+udp s = 0
+own s room=16 = 0.0.0.0:0 size 16
+own s room=8 = 0.0.0.0:0 size 16
+own s room=4 = :0 size 16
+own s room=0 = nothing size 16
+own s room=100 = 0.0.0.0:0 size 16
+own s room=-1 = EINVAL
+own s from=bad = EFAULT
+own s size=bad = EFAULT
+own s size=none = EFAULT
+own s from=bad room=0 = nothing size 16
+own s from=bad room=-1 = EINVAL
+peer s = ENOTCONN
+peer s size=bad = ENOTCONN
+peer s from=bad = ENOTCONN
+bind s 127.0.0.1:0 = 0
+connect s 127.0.0.1:9 = 0
+peer s room=16 = 127.0.0.1:9 size 16
+peer s room=4 = :9 size 16
+peer s room=-1 = EINVAL
+peer s from=bad = EFAULT
+peer s size=bad = EFAULT
+
+# Connect: what is wrong is told in this order.
+udp s = 0
+peer s = ENOTCONN
+connect s 127.0.0.1:9 len=15 = EINVAL
+connect s 127.0.0.1:9 len=1 = EINVAL
+connect s 127.0.0.1:9 len=0 = EINVAL
+connect s 127.0.0.1:9 len=-1 = EINVAL
+connect s 127.0.0.1:9 len=129 = EINVAL
+connect s 127.0.0.1:9 family=0 len=2 = 0
+connect s 127.0.0.1:9 family=0 len=1 = EINVAL
+connect s 127.0.0.1:9 family=10 = EAFNOSUPPORT
+connect s 127.0.0.1:9 family=10 len=15 = EINVAL
+connect s 127.0.0.1:9 family=1 = EAFNOSUPPORT
+connect s bad = EFAULT
+connect s bad len=0 = EINVAL
+connect s none = EINVAL
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+connect s 127.0.0.1:9 len=128 = 0
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:9
+
+# Port 0 as the peer.
+udp s = 0
+connect s 127.0.0.1:0 = 0
+peer s = ENOTCONN
+send s 1 = 1
+
+# A connected socket hears only its peer.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp u = 0
+bind u 127.0.0.1:0 = 0
+udp s = 0
+connect s 127.0.0.1:t = 0
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:t
+send u 5 127.0.0.1:s = 5
+recv s 64 = EAGAIN
+connect s 127.0.0.1:u = 0
+own s = 127.0.0.1:s
+send t 4 127.0.0.1:s = 4
+recv s 64 = EAGAIN
+events s = 0x4
+send u 4 127.0.0.1:s = 4
+recv s 64 = 4 klmn from 127.0.0.1:u
+send s 3 = 3
+recv u 64 = 3 pqr from 127.0.0.1:s
+send s 4 127.0.0.1:t = 4
+recv t 64 = 4 uvwx from 127.0.0.1:s
+peer s = 127.0.0.1:u
+connect s 0.0.0.0:0 family=0 = 0
+peer s = ENOTCONN
+own s = 0.0.0.0:0
+send s 1 = EDESTADDRREQ
+
+# A port that Linux chose goes back, and one that the program chose does not.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+bind s 127.0.0.1:0 = 0
+connect s 127.0.0.1:t = 0
+connect s 0.0.0.0:0 family=0 = 0
+own s = 127.0.0.1:0
+udp u = 0
+bind u 127.0.0.1:s = 0
+connect u 127.0.0.1:t = 0
+connect u 0.0.0.0:0 family=0 = 0
+own u = 127.0.0.1:s
+send t 6 127.0.0.1:u = 6
+events u = 0x5
+connect u 127.0.0.1:9 = 0
+recv u 64 = 6 abcd.. from 127.0.0.1:t
+
+# The address that connect gives goes back.
+udp s = 0
+bind s 0.0.0.0:0 = 0
+connect s 127.0.0.1:9 = 0
+own s = 127.0.0.1:s
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+udp t = 0
+bind t 0.0.0.0:5353 = 0
+connect t 127.0.0.1:9 = 0
+own t = 127.0.0.1:5353
+connect t 0.0.0.0:0 family=0 = 0
+own t = 0.0.0.0:5353
+
+# Connect to 0.0.0.0.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+connect s 0.0.0.0:t = 0
+peer s = 127.0.0.1:t
+send s 3 = 3
+recv t 64 = 3 abc from 127.0.0.1:s
+
+# Send: what is wrong is told in this order.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+send s 1 = EDESTADDRREQ
+send s 1 none len=16 = EDESTADDRREQ
+send s 0 = EDESTADDRREQ
+send s 1 127.0.0.1:t len=0 = EINVAL
+send s 1 127.0.0.1:t len=15 = EINVAL
+send s 1 127.0.0.1:t len=-1 = EINVAL
+send s 1 127.0.0.1:t len=129 = EINVAL
+send s 1 bad = EFAULT
+send s 1 127.0.0.1:t family=10 = EAFNOSUPPORT
+send s 1 127.0.0.1:0 family=10 = EAFNOSUPPORT
+send s 1 127.0.0.1:0 = EINVAL
+send s 1 127.0.0.1:0 data=bad = EINVAL
+own s = 0.0.0.0:s
+send s 1 127.0.0.1:t data=bad = EFAULT
+own s = 0.0.0.0:s
+send s 0 127.0.0.1:t data=bad = 0
+recv t 64 = 0 - from 127.0.0.1:s
+recv t 64 = EAGAIN
+send s 2 127.0.0.1:t family=0 = 2
+recv t 64 = 2 st from 127.0.0.1:s
+send s 1 127.0.0.1:t len=128 = 1
+recv t 64 = 1 x from 127.0.0.1:s
+send s 65508 127.0.0.1:t = EMSGSIZE
+send s 65536 127.0.0.1:t = EMSGSIZE
+send s 65508 127.0.0.1:t data=bad = EMSGSIZE
+send s 65508 127.0.0.1:0 = EINVAL
+send s 65508 = EDESTADDRREQ
+send s 65508 bad = EFAULT
+send s 1 127.0.0.1:t OOB = EOPNOTSUPP
+send s 65508 127.0.0.1:0 OOB = EOPNOTSUPP
+send s 1 bad OOB = EFAULT
+write s 1 = EDESTADDRREQ
+write s 0 = EDESTADDRREQ
+write s 1 data=bad = EDESTADDRREQ
+write s 65508 = EDESTADDRREQ
+
+# Flags of a send.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+send s 1 127.0.0.1:t DONTWAIT NOSIGNAL = 1
+send s 3 127.0.0.1:t TRUNC = 3
+send s 4 127.0.0.1:t PEEK = 4
+send s 5 127.0.0.1:t WAITALL = 5
+send s 6 127.0.0.1:t CLOEXEC = 6
+recv t 64 = 1 a from 127.0.0.1:s
+recv t 64 = 3 fgh from 127.0.0.1:s
+recv t 64 = 4 klmn from 127.0.0.1:s
+recv t 64 = 5 pqrs.. from 127.0.0.1:s
+recv t 64 = 6 uvwx.. from 127.0.0.1:s
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# A datagram in two pieces.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+send s 2 127.0.0.1:t MORE = 2
+recv t 64 = EAGAIN
+
+# Large ones.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+send s 30000 127.0.0.1:t = 30000
+recv t 70000 = 30000 abcd.. from 127.0.0.1:s
+send s 32768 127.0.0.1:t = 32768
+recv t 100 = 100 fghi.. from 127.0.0.1:s
+recv t 100 = EAGAIN
+
+# As large as they can be.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+send s 65507 127.0.0.1:t = 65507
+
+# Nobody listens.
+udp g = 0
+bind g 127.0.0.1:0 = 0
+close g = 0
+udp s = 0
+send s 1 127.0.0.1:g = 1
+recv s 9 = EAGAIN
+events s = 0x4
+send s 1 127.0.0.1:g = 1
+connect s 127.0.0.1:g = 0
+events s = 0x4
+send s 1 = 1
+events s = 0xc
+recv s 9 = ECONNREFUSED
+recv s 9 = EAGAIN
+send s 1 = 1
+send s 1 = ECONNREFUSED
+write s 1 = 1
+error s = ECONNREFUSED
+error s = 0
+events s = 0x4
+write s 1 = 1
+read s 9 = ECONNREFUSED
+read s 9 = EAGAIN
+send s 1 = 1
+write s 1 = ECONNREFUSED
+write s 1 = 1
+send s 1 127.0.0.1:g = ECONNREFUSED
+events s = 0x4
+
+# Receive.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+recv s 9 = EAGAIN
+recv s 9 data=bad = EAGAIN
+recv s 0 = EAGAIN
+read s 0 = 0 -
+events s = 0x4
+waiting s = 0
+send t 10 127.0.0.1:s = 10
+events s = 0x5
+waiting s = 10
+recv s 4 = 4 abcd from 127.0.0.1:t
+recv s 9 = EAGAIN
+send t 10 127.0.0.1:s = 10
+recv s 4 TRUNC = 10 fghi from 127.0.0.1:t
+send t 10 127.0.0.1:s = 10
+recv s 4 PEEK = 4 klmn from 127.0.0.1:t
+recv s 4 PEEK TRUNC = 10 klmn from 127.0.0.1:t
+recv s 64 = 10 klmn.. from 127.0.0.1:t
+send t 10 127.0.0.1:s = 10
+recv s 0 = 0 - from 127.0.0.1:t
+recv s 9 = EAGAIN
+send t 10 127.0.0.1:s = 10
+read s 0 = 0 -
+recv s 9 = 9 uvwx.. from 127.0.0.1:t
+send t 10 127.0.0.1:s = 10
+recv s 9 data=bad = EFAULT
+recv s 9 = EAGAIN
+send t 10 127.0.0.1:s = 10
+recv s 9 data=bad PEEK = EFAULT
+recv s 9 = 9 efgh.. from 127.0.0.1:t
+recv s 9 = EAGAIN
+
+# The space for the sender's address.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+send t 10 127.0.0.1:s = 10
+recv s 64 room=16 = 10 abcd.. from 127.0.0.1:t size 16
+send t 10 127.0.0.1:s = 10
+recv s 64 room=8 = 10 fghi.. from 127.0.0.1:t size 16
+send t 10 127.0.0.1:s = 10
+recv s 64 room=4 = 10 klmn.. from :t size 16
+send t 10 127.0.0.1:s = 10
+recv s 64 room=0 = 10 pqrs.. from nothing size 16
+send t 10 127.0.0.1:s = 10
+recv s 64 room=100 = 10 uvwx.. from 127.0.0.1:t size 16
+send t 10 127.0.0.1:s = 10
+recv s 64 room=-1 = EINVAL
+recv s 64 = EAGAIN
+send t 10 127.0.0.1:s = 10
+recv s 64 size=none = EFAULT
+recv s 64 = EAGAIN
+send t 10 127.0.0.1:s = 10
+recv s 64 size=bad = EFAULT
+recv s 64 = EAGAIN
+send t 10 127.0.0.1:s = 10
+recv s 64 from=bad = EFAULT
+recv s 64 = EAGAIN
+send t 10 127.0.0.1:s = 10
+recv s 64 from=bad room=0 = 10 tuvw.. size 16
+send t 10 127.0.0.1:s = 10
+recv s 64 from=none size=bad = 10 yzab..
+send t 10 127.0.0.1:s = 10
+recv s 64 from=none = 10 defg..
+send t 10 127.0.0.1:s = 10
+recv s 64 from=bad PEEK = EFAULT
+recv s 64 = 10 ijkl.. from 127.0.0.1:t
+
+# Flags of a receive.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+send t 10 127.0.0.1:s = 10
+recv s 64 OOB = 10 abcd.. from 127.0.0.1:t
+send t 10 127.0.0.1:s = 10
+recv s 64 ERRQUEUE = EAGAIN
+recv s 64 WAITALL = 10 fghi.. from 127.0.0.1:t
+recv s 64 DONTWAIT = EAGAIN
+send t 10 127.0.0.1:s = 10
+recv s 64 NOSIGNAL CLOEXEC MORE = 10 klmn.. from 127.0.0.1:t
+recv s 64 ERRQUEUE = EAGAIN
+
+# Read.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+send t 10 127.0.0.1:s = 10
+read s 3 = 3 abc
+read s 3 = EAGAIN
+send t 10 127.0.0.1:s = 10
+readv s 3+5 = 8 fghi..
+readv s 3+5 = EAGAIN
+send t 10 127.0.0.1:s = 10
+readv s none = 0 -
+readv s 64 = 10 klmn..
+readv s 64 = EAGAIN
+send t 10 127.0.0.1:s = 10
+readv s 3+0+64 = 10 pqrs..
+send t 10 127.0.0.1:s = 10
+readv s 3+bad5 = EFAULT
+readv s 64 = EAGAIN
+send t 0 127.0.0.1:s = 0
+events s = 0x5
+waiting s = 0
+read s 9 = 0 -
+events s = 0x4
+send t 1 127.0.0.1:s = 1
+send t 2 127.0.0.1:s = 2
+send t 3 127.0.0.1:s = 3
+recv s 64 = 1 e from 127.0.0.1:t
+recv s 64 = 2 jk from 127.0.0.1:t
+recv s 64 = 3 opq from 127.0.0.1:t
+recv s 64 = EAGAIN
+
+# A socket that waits.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s waits = 0
+bind s 127.0.0.1:0 = 0
+recv s 9 = EAGAIN
+recv s 9 DONTWAIT = EAGAIN
+shutdown s 0 = ENOTCONN
+connect s 127.0.0.1:t = 0
+shutdown s 3 = EINVAL
+shutdown s -1 = EINVAL
+shutdown s 0 = 0
+recv s 9 = 0 - from nobody
+recv s 9 room=16 = 0 - from nobody size 0
+recv s 9 DONTWAIT = EAGAIN
+recv s 9 PEEK = 0 - from nobody
+recv s 9 data=bad = 0 - from nobody
+recvmsg s 9 = 0 - from nobody name 0 control 0 flags 0
+read s 9 = 0 -
+events s = 0x5
+waiting s = 0
+send t 7 127.0.0.1:s = 7
+recv s 9 = 7 abcd.. from 127.0.0.1:t
+recv s 9 = 0 - from nobody
+shutdown s 1 = 0
+events s = 0x15
+send s 1 = EPIPE
+write s 1 = EPIPE
+send s 1 127.0.0.1:t = EPIPE
+recv t 9 = EAGAIN
+
+# Messages: what is wrong is told in this order.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+sendmsg t 3+5 127.0.0.1:s message=bad = EFAULT
+sendmsg t 3+5 127.0.0.1:s = 8
+recv s 64 = 8 fghi.. from 127.0.0.1:t
+sendmsg t 3+5 = EDESTADDRREQ
+sendmsg t 3+5 none len=16 = EDESTADDRREQ
+sendmsg t 3+5 none len=-1 = EDESTADDRREQ
+sendmsg t 3+5 127.0.0.1:s len=0 = EDESTADDRREQ
+sendmsg t 3+5 127.0.0.1:s len=1 = EINVAL
+sendmsg t 3+5 127.0.0.1:s len=15 = EINVAL
+sendmsg t 3+5 127.0.0.1:s len=-1 = EINVAL
+sendmsg t 3+5 bad = EFAULT
+sendmsg t 3+5 bad len=0 = EDESTADDRREQ
+sendmsg t 3+5 127.0.0.1:s family=10 = EAFNOSUPPORT
+sendmsg t 3+5 127.0.0.1:0 = EINVAL
+sendmsg t 3+5 127.0.0.1:s len=200 = 8
+recv s 64 = 8 nopq.. from 127.0.0.1:t
+sendmsg t none 127.0.0.1:s = 0
+recv s 64 = 0 - from 127.0.0.1:t
+sendmsg t none 127.0.0.1:s list=bad = 0
+recv s 64 = 0 - from 127.0.0.1:t
+sendmsg t 3+5 127.0.0.1:s list=bad = EFAULT
+sendmsg t 1*1024 127.0.0.1:s = 1024
+recv s 2000 = 1024 hijk.. from 127.0.0.1:t
+sendmsg t 1*1025 127.0.0.1:s = EMSGSIZE
+sendmsg t 1*1025 127.0.0.1:s list=bad = EMSGSIZE
+sendmsg t 1*1025 bad = EFAULT
+sendmsg t 1*1025 127.0.0.1:s len=-1 = EINVAL
+sendmsg t 3+bad5 127.0.0.1:s = EFAULT
+sendmsg t bad0+5 127.0.0.1:s = 5
+recv s 64 = 5 lmno.. from 127.0.0.1:t
+sendmsg t 3+-1 127.0.0.1:s = EINVAL
+sendmsg t 3+-1 bad = EFAULT
+sendmsg t 65508 127.0.0.1:s = EMSGSIZE
+sendmsg t 30000+35508 bad = EFAULT
+sendmsg t 3 127.0.0.1:s OOB = EOPNOTSUPP
+sendmsg t 3+5+0+7 127.0.0.1:s DONTWAIT = 15
+recv s 64 = 15 pqrs.. from 127.0.0.1:t
+
+# Control data that says nothing.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+sendmsg t 3 127.0.0.1:s control=0 = 3
+sendmsg t 3 127.0.0.1:s controlat=bad = 3
+sendmsg t 3 127.0.0.1:s controlat=bad control=16 = EFAULT
+sendmsg t 3 127.0.0.1:s controlat=none control=16 = EFAULT
+
+# Control data that is shorter than a head.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+sendmsg t 3 127.0.0.1:s control=8 = 3
+
+# Control data with a head of length 0.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+sendmsg t 3 127.0.0.1:s control=16 = EINVAL
+
+# Control data comes after the address and before the rest.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+sendmsg t 3 bad controlat=bad control=16 = EFAULT
+sendmsg t 3 127.0.0.1:s len=-1 controlat=bad control=16 = EINVAL
+sendmsg t 3+-1 127.0.0.1:s controlat=bad control=16 = EINVAL
+sendmsg t 3 127.0.0.1:0 controlat=bad control=16 = EFAULT
+sendmsg t 65508 127.0.0.1:s controlat=bad control=16 = EFAULT
+sendmsg t 3 127.0.0.1:s controlat=bad control=16 OOB = EFAULT
+sendmsg t 3 controlat=bad control=16 = EFAULT
+
+# A message arrives.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+recvmsg s 9 message=bad = EFAULT
+recvmsg s 9 = EAGAIN
+send t 10 127.0.0.1:s = 10
+recvmsg s 3+40 control=64 = 10 abcd.. from 127.0.0.1:t name 16 control 0 flags 0
+send t 50 127.0.0.1:s = 50
+recvmsg s 3+40 = 43 fghi.. from 127.0.0.1:t name 16 control 0 flags 0x20
+send t 50 127.0.0.1:s = 50
+recvmsg s 3+40 TRUNC = 50 klmn.. from 127.0.0.1:t name 16 control 0 flags 0x20
+send t 50 127.0.0.1:s = 50
+recvmsg s 3+40 PEEK = 43 pqrs.. from 127.0.0.1:t name 16 control 0 flags 0x20
+recvmsg s none = 0 - from 127.0.0.1:t name 16 control 0 flags 0x20
+send t 43 127.0.0.1:s = 43
+recvmsg s 3+40 = 43 uvwx.. from 127.0.0.1:t name 16 control 0 flags 0
+send t 0 127.0.0.1:s = 0
+recvmsg s 3+40 = 0 - from 127.0.0.1:t name 16 control 0 flags 0
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 room=4 = 10 efgh.. from :t name 16 control 0 flags 0
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 room=0 = 10 jklm.. from nothing name 16 control 0 flags 0
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 room=200 = 10 opqr.. from 127.0.0.1:t name 16 control 0 flags 0
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 from=none room=16 = 10 tuvw.. name 16 control 0 flags 0
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 from=none room=-1 = 10 yzab.. name -1 control 0 flags 0
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 room=-1 = EINVAL
+recv s 64 = 10 defg.. from 127.0.0.1:t
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 from=bad = EFAULT
+recv s 64 = EAGAIN
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 from=bad room=0 = 10 nopq.. name 16 control 0 flags 0
+send t 10 127.0.0.1:s = 10
+recvmsg s 1*1025 = EMSGSIZE
+recvmsg s 64 list=bad = EFAULT
+recvmsg s 3+-1 = EINVAL
+recvmsg s 3+bad40 = EFAULT
+recv s 64 = EAGAIN
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 controlat=bad control=64 = 10 xyza.. from 127.0.0.1:t name 16 control 0 flags 0
+send t 10 127.0.0.1:s = 10
+recvmsg s 64 CLOEXEC = 10 cdef.. from 127.0.0.1:t name 16 control 0 flags 0x40000000
+send t 10 127.0.0.1:s = 10
+recvmsg s 4 CLOEXEC DONTWAIT = 4 hijk from 127.0.0.1:t name 16 control 0 flags 0x40000020
+recvmsg s 4 ERRQUEUE = EAGAIN
+recvmsg s 4 ERRQUEUE message=bad = EFAULT
+recvmsg s 4 = EAGAIN
+
+# Two questions before the first answer, as a resolver asks.
+udp n = 0
+bind n 127.0.0.1:0 = 0
+udp x = 0
+bind x 127.0.0.1:0 = 0
+udp s = 0
+bind s 0.0.0.0:0 = 0
+send s 2 127.0.0.1:n NOSIGNAL = 2
+send s 3 127.0.0.1:n NOSIGNAL = 3
+events s = 0x4
+recv n 64 = 2 ab from 127.0.0.1:s
+recv n 64 = 3 fgh from 127.0.0.1:s
+send x 4 127.0.0.1:s = 4
+send n 5 127.0.0.1:s = 5
+send n 6 127.0.0.1:s = 6
+events s = 0x5
+recvmsg s 64 = 4 klmn from 127.0.0.1:x name 16 control 0 flags 0
+recvmsg s 64 = 5 pqrs.. from 127.0.0.1:n name 16 control 0 flags 0
+recvmsg s 64 = 6 uvwx.. from 127.0.0.1:n name 16 control 0 flags 0
+recvmsg s 64 = EAGAIN
+
+# A refusal that waits, and family 0.
+udp g = 0
+bind g 127.0.0.1:0 = 0
+close g = 0
+udp s = 0
+connect s 127.0.0.1:g = 0
+send s 1 = 1
+connect s 0.0.0.0:0 family=0 = 0
+recv s 64 = ECONNREFUSED
+
+# A refusal that waits, and another peer.
+udp g = 0
+bind g 127.0.0.1:0 = 0
+close g = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+connect s 127.0.0.1:g = 0
+send s 1 = 1
+connect s 127.0.0.1:t = 0
+recv s 64 = ECONNREFUSED
+connect s 127.0.0.1:g = 0
+send s 1 = 1
+connect s 127.0.0.1:g family=10 = EAFNOSUPPORT
+recv s 64 = ECONNREFUSED
+send s 1 = 1
+send s 1 127.0.0.1:t = ECONNREFUSED
+recv s 64 = EAGAIN
+send s 1 = 1
+send s 1 data=bad = ECONNREFUSED
+recv s 64 = EAGAIN
+send s 1 = 1
+send s 1 bad = EFAULT
+recv s 64 = ECONNREFUSED
+send s 1 = 1
+send s 1 127.0.0.1:t len=15 = EINVAL
+send s 1 127.0.0.1:0 = EINVAL
+send s 65508 = EMSGSIZE
+send s 1 OOB = EOPNOTSUPP
+sendmsg s 3 message=bad = EFAULT
+sendmsg s 3 list=bad = EFAULT
+sendmsg s 1*1025 = EMSGSIZE
+recvmsg s 3 message=bad = EFAULT
+recvmsg s 3 list=bad = EFAULT
+recvmsg s 3 room=-1 = EINVAL
+recv s 64 ERRQUEUE = EAGAIN
+shutdown s 3 = EINVAL
+events s = 0xc
+recv s 64 = ECONNREFUSED
+send s 1 = 1
+recv s 64 PEEK = ECONNREFUSED
+recv s 64 = EAGAIN
+send s 1 = 1
+recv s 0 = ECONNREFUSED
+recv s 64 = EAGAIN
+send s 1 = 1
+recv s 5 data=bad = ECONNREFUSED
+recv s 64 = EAGAIN
+send s 1 = 1
+recv s 5 room=-1 = ECONNREFUSED
+recv s 64 = EAGAIN
+send s 1 = 1
+sendmsg s 3 controlat=bad control=16 = EFAULT
+recv s 64 = ECONNREFUSED
+send s 1 = 1
+shutdown s 0 = 0
+recv s 64 = ECONNREFUSED
+send s 1 = 1
+shutdown s 1 = 0
+events s = 0x1d
+send s 1 = ECONNREFUSED
+send s 1 = EPIPE
+
+# A refusal comes after a datagram.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+bind s 127.0.0.1:0 = 0
+connect s 127.0.0.1:t = 0
+send t 5 127.0.0.1:s = 5
+close t = 0
+send s 1 = 1
+events s = 0xd
+waiting s = 5
+recv s 64 = ECONNREFUSED
+recv s 64 = 5 abcd.. from 127.0.0.1:t
+recv s 64 = EAGAIN
+
+# A socket with another peer refuses.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+connect t 127.0.0.1:9 = 0
+udp s = 0
+connect s 127.0.0.1:t = 0
+send s 1 = 1
+recv s 64 = ECONNREFUSED
+
+# Shutdown.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+bind s 127.0.0.1:0 = 0
+shutdown s 0 = ENOTCONN
+shutdown s 3 = EINVAL
+shutdown s -1 = EINVAL
+send t 1 127.0.0.1:s = 1
+recv s 64 = 1 a from 127.0.0.1:t
+recv s 64 = EAGAIN
+connect s 127.0.0.1:t = 0
+send t 2 127.0.0.1:s = 2
+shutdown s 0 = 0
+events s = 0x5
+recv s 64 = 2 fg from 127.0.0.1:t
+recv s 64 = EAGAIN
+send t 3 127.0.0.1:s = 3
+recv s 64 = 3 klm from 127.0.0.1:t
+recv s 64 = EAGAIN
+connect s 127.0.0.1:t = 0
+recv s 64 = EAGAIN
+events s = 0x5
+shutdown s 0 = 0
+connect s 0.0.0.0:0 family=0 = 0
+events s = 0x5
+recv s 64 = EAGAIN
+shutdown s 0 = ENOTCONN
+connect s 127.0.0.1:t = 0
+recv s 64 = EAGAIN
+shutdown s 1 = 0
+events s = 0x15
+send s 1 = EPIPE
+send s 1 NOSIGNAL = EPIPE
+write s 1 = EPIPE
+sendmsg s 1 = EPIPE
+send s 1 data=bad = EPIPE
+send s 65508 = EMSGSIZE
+send s 1 127.0.0.1:t len=15 = EINVAL
+send s 1 127.0.0.1:0 = EINVAL
+send s 1 127.0.0.1:t MORE = EPIPE
+connect s 127.0.0.1:t = 0
+send s 1 = EPIPE
+connect s 0.0.0.0:0 family=0 = 0
+send s 1 127.0.0.1:t = EPIPE
+send s 1 = EDESTADDRREQ
+shutdown s 2 = ENOTCONN
+
+# Shutdown without a peer says so and still ends the sides.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s waits = 0
+shutdown s 0 = ENOTCONN
+events s = 0x5
+recv s 64 = 0 - from nobody
+read s 64 = 0 -
+recvmsg s 64 = 0 - from nobody name 0 control 0 flags 0
+send s 1 127.0.0.1:t = 1
+recv t 64 = 1 a from 127.0.0.1:s
+shutdown s 1 = ENOTCONN
+events s = 0x15
+send s 1 127.0.0.1:t = EPIPE
+send s 1 = EDESTADDRREQ
+connect s 127.0.0.1:t = 0
+send s 1 = EPIPE
+write s 1 = EPIPE
+connect s 0.0.0.0:0 family=0 = 0
+events s = 0x15
+shutdown s 3 = EINVAL
+
+# What comes after that is still received.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+shutdown s 2 = ENOTCONN
+events s = 0x15
+udp t = 0
+send t 3 127.0.0.1:s = 3
+events s = 0x15
+recv s 64 = 3 abc from 127.0.0.1:t
+recv s 64 = EAGAIN
+
+# A bind that finds the port taken takes the address, too.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+bind s 127.0.0.1:0 = 0
+connect s 0.0.0.0:0 family=0 = 0
+own s = 127.0.0.1:0
+bind s 127.0.0.1:t = EADDRINUSE
+own s = 0.0.0.0:0
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+send s 1 127.0.0.1:t = 1
+own s = 0.0.0.0:s
+
+# The same with another address, and with everybody's.
+udp t = 0
+bind t 0.0.0.0:0 = 0
+udp s = 0
+bind s 127.0.0.1:0 = 0
+connect s 0.0.0.0:0 family=0 = 0
+bind s 127.0.0.2:t = EADDRINUSE
+own s = 0.0.0.0:0
+bind s 127.0.0.2:0 = 0
+own s = 127.0.0.2:s
+connect s 0.0.0.0:0 family=0 = 0
+own s = 127.0.0.2:0
+bind s 0.0.0.0:t = EADDRINUSE
+own s = 0.0.0.0:0
+
+# A bind that fails for another reason leaves the address.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+bind s 127.0.0.1:0 = 0
+connect s 0.0.0.0:0 family=0 = 0
+bind s 192.0.2.1:0 = EADDRNOTAVAIL
+own s = 127.0.0.1:0
+bind s 127.0.0.1:0 family=1 = EAFNOSUPPORT
+own s = 127.0.0.1:0
+bind s 127.0.0.1:0 len=15 = EINVAL
+own s = 127.0.0.1:0
+bind s 127.0.0.1:t = EADDRINUSE
+own s = 0.0.0.0:0
+
+# And one of a socket that is bound changes nothing.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+bind s 127.0.0.1:0 = 0
+bind s 127.0.0.1:t = EINVAL
+own s = 127.0.0.1:s
+connect s 0.0.0.0:0 family=0 = 0
+own s = 127.0.0.1:0
+
+# Two sockets come to one place.
+udp s = 0
+bind s 0.0.0.0:s = 0
+connect s 127.0.0.1:5001 = 0
+own s = 127.0.0.1:5009
+udp t = 0
+bind t 10.0.2.15:s = 0
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:5009
+udp u = 0
+bind u 10.0.2.15:0 = 0
+send u 7 10.0.2.15:s = 7
+recv s 9 = EAGAIN
+recv t 9 = 7 abcd.. from 10.0.2.15:u
+send u 8 127.0.0.1:s = 8
+recv s 9 = 8 fghi.. from 10.0.2.15:u
+recv t 9 = EAGAIN
+connect s 10.0.2.15:u = 0
+own s = 10.0.2.15:5009
+own t = 10.0.2.15:5009
+send u 1 10.0.2.15:s = 1
+recv s 9 = 1 k from 10.0.2.15:u
+recv t 9 = EAGAIN
+udp v = 0
+send v 2 10.0.2.15:s = 2
+recv s 9 = EAGAIN
+recv t 9 = 2 pq from 10.0.2.15:v
+connect t 10.0.2.15:v = 0
+send v 3 10.0.2.15:s = 3
+recv s 9 = EAGAIN
+recv t 9 = 3 uvw from 10.0.2.15:v
+send u 4 10.0.2.15:s = 4
+recv s 9 = 4 zabc from 10.0.2.15:u
+recv t 9 = EAGAIN
+close s = 0
+send u 5 10.0.2.15:t = 5
+recv t 9 = EAGAIN
+send v 6 10.0.2.15:t = 6
+recv t 9 = 6 jklm.. from 10.0.2.15:v
+
+# Peek with others behind.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 127.0.0.1:0 = 0
+send t 1 127.0.0.1:s = 1
+send t 2 127.0.0.1:s = 2
+send t 3 127.0.0.1:s = 3
+recv s 9 PEEK = 1 a from 127.0.0.1:t
+recv s 9 PEEK = 1 a from 127.0.0.1:t
+recvmsg s 9 PEEK = 1 a from 127.0.0.1:t name 16 control 0 flags 0
+recv s 9 = 1 a from 127.0.0.1:t
+recvmsg s 1 PEEK = 1 f from 127.0.0.1:t name 16 control 0 flags 0x20
+recv s 9 = 2 fg from 127.0.0.1:t
+recv s 9 = 3 klm from 127.0.0.1:t
+recv s 9 PEEK = EAGAIN
+
+# Addresses to bind to.
+udp s = 0
+bind s 10.0.2.2:0 = EADDRNOTAVAIL
+bind s 10.0.2.15:0 = 0
+own s = 10.0.2.15:s
+
+# The network's own addresses.
+udp s = 0
+bind s 10.0.2.255:0 = 0
+udp t = 0
+bind t 255.255.255.255:0 = 0
+udp u = 0
+bind u 224.0.0.251:0 = 0
+
+# A socket on the card.
+udp s = 0
+bind s 10.0.2.15:0 = 0
+own s = 10.0.2.15:s
+connect s 10.0.2.2:7 = 0
+own s = 10.0.2.15:s
+peer s = 10.0.2.2:7
+connect s 0.0.0.0:0 family=0 = 0
+own s = 10.0.2.15:0
+peer s = ENOTCONN
+
+# The first connect gives the address.
+udp s = 0
+connect s 10.0.2.2:7 = 0
+own s = 10.0.2.15:s
+connect s 127.0.0.1:7 = 0
+own s = 10.0.2.15:s
+peer s = 127.0.0.1:7
+udp t = 0
+connect t 127.0.0.1:7 = 0
+own t = 127.0.0.1:t
+connect t 10.0.2.2:7 = EINVAL
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:7
+udp u = 0
+bind u 0.0.0.0:0 = 0
+connect u 10.0.2.2:7 = 0
+own u = 10.0.2.15:u
+connect u 127.0.0.1:7 = 0
+own u = 10.0.2.15:u
+connect u 0.0.0.0:0 family=0 = 0
+own u = 0.0.0.0:0
+
+# The machine itself.
+udp s = 0
+connect s 10.0.2.15:7 = 0
+own s = 10.0.2.15:s
+udp t = 0
+connect t 0.0.0.0:7 = 0
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:7
+udp u = 0
+bind u 10.0.2.15:0 = 0
+connect u 0.0.0.0:7 = 0
+own u = 10.0.2.15:u
+peer u = 10.0.2.15:7
+udp v = 0
+connect v 127.0.0.2:7 = 0
+own v = 127.0.0.1:v
+peer v = 127.0.0.2:7
+
+# From the loopback nothing goes out.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+send s 1 10.0.2.2:7 = EINVAL
+connect s 10.0.2.2:7 = EINVAL
+own s = 127.0.0.1:s
+peer s = ENOTCONN
+send s 1 = EDESTADDRREQ
+connect s 127.0.0.1:9 = 0
+connect s 10.0.2.2:7 = EINVAL
+peer s = 127.0.0.1:9
+
+# From the loopback to the card and back.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 10.0.2.15:0 = 0
+send s 1 10.0.2.15:t = 1
+recv t 64 = 1 a from 127.0.0.1:s
+send t 2 127.0.0.1:s = 2
+recv s 64 = 2 fg from 10.0.2.15:t
+connect t 127.0.0.1:s = 0
+own t = 10.0.2.15:t
+peer t = 127.0.0.1:s
+send t 3 = 3
+recv s 64 = 3 klm from 10.0.2.15:t
+send s 4 10.0.2.15:t = 4
+recv t 64 = 4 pqrs from 127.0.0.1:s
+
+# Where a datagram comes from.
+udp t = 0
+bind t 0.0.0.0:0 = 0
+udp s = 0
+send s 1 10.0.2.15:t = 1
+recv t 64 = 1 a from 10.0.2.15:s
+send s 2 127.0.0.1:t = 2
+recv t 64 = 2 fg from 127.0.0.1:s
+send s 3 127.0.0.2:t = 3
+recv t 64 = 3 klm from 127.0.0.1:s
+send s 4 0.0.0.0:t = 4
+recv t 64 = 4 pqrs from 127.0.0.1:s
+send t 5 127.0.0.1:t = 5
+recv t 64 = 5 uvwx.. from 127.0.0.1:t
+udp u = 0
+bind u 10.0.2.15:0 = 0
+send u 6 0.0.0.0:t = 6
+recv t 64 = 6 zabc.. from 10.0.2.15:u
+udp v = 0
+bind v 127.0.0.2:0 = 0
+send v 7 10.0.2.15:t = 7
+recv t 64 = 7 efgh.. from 127.0.0.2:v
+send v 1 127.0.0.1:t = 1
+recv t 64 = 1 j from 127.0.0.2:v
+
+# A socket on one address does not hear the other.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+connect t 10.0.2.15:s = 0
+send t 1 = 1
+recv s 64 = EAGAIN
+recv t 64 = ECONNREFUSED
+udp u = 0
+send u 1 127.0.0.2:s = 1
+recv s 64 = EAGAIN
+
+# One port, several sockets.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+udp t = 0
+bind t 10.0.2.15:s = 0
+udp u = 0
+bind u 0.0.0.0:s = EADDRINUSE
+send u 1 127.0.0.1:s = 1
+send u 2 10.0.2.15:s = 2
+recv s 64 = 1 a from 127.0.0.1:u
+recv t 64 = 2 fg from 10.0.2.15:u
+
+# A socket on every address has the port on each, until connect gives it one.
+udp s = 0
+bind s 0.0.0.0:0 = 0
+udp t = 0
+bind t 10.0.2.15:s = EADDRINUSE
+connect s 127.0.0.1:7 = 0
+bind t 10.0.2.15:s = 0
+udp u = 0
+send u 1 10.0.2.15:s = 1
+recv s 64 = EAGAIN
+recv t 64 = 1 a from 10.0.2.15:u
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+send u 2 10.0.2.15:s = 2
+send u 3 127.0.0.1:s = 3
+recv s 64 = EAGAIN
+recv t 64 = 2 fg from 10.0.2.15:u
+recv s 64 = EAGAIN
+
+# A port that connect chose is free on the other address.
+udp s = 0
+connect s 127.0.0.1:7 = 0
+udp t = 0
+bind t 10.0.2.15:s = 0
+
+# One that is connected to the gateway does not hear this machine.
+udp s = 0
+bind s 0.0.0.0:0 = 0
+connect s 10.0.2.2:7 = 0
+udp t = 0
+send t 1 127.0.0.1:s = 1
+recv s 64 = EAGAIN
+send t 1 10.0.2.15:s = 1
+recv s 64 = EAGAIN
+
+# What a send that fails leaves behind.
+udp s = 0
+send s 1 127.0.0.1:7 data=bad = EFAULT
+own s = 0.0.0.0:s
+send s 65508 bad = EFAULT
+send s 65508 127.0.0.1:7 OOB = EOPNOTSUPP
+connect s 127.0.0.1:7 = 0
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+bind s 0.0.0.0:0 = 0
+own s = 0.0.0.0:s
+
+# The gateway's port 0.
+udp s = 0
+connect s 10.0.2.2:0 = 0
+own s = 10.0.2.15:s
+peer s = ENOTCONN
+
+# A stranger answers, too.
+udp s = 0
+send s 3 10.0.2.2:7 = 3
+recv s 64 soon = 8 "stranger" from 10.0.2.66:7
+recv s 64 soon = 3 abc from 10.0.2.2:7
+recv s 64 = EAGAIN
+connect s 10.0.2.2:7 = 0
+send s 4 = 4
+recv s 64 soon = 4 fghi from 10.0.2.2:7
+events s = 0x4
+recv s 64 = EAGAIN
+send s 5 = 5
+events s soon = 0x5
+waiting s = 5
+recvmsg s 3 soon = 3 klm from 10.0.2.2:7 name 16 control 0 flags 0x20
+
+# Nobody listens on the network.
+udp s = 0
+send s 1 10.0.2.2:9 = 1
+recv s 64 soon = EAGAIN
+events s = 0x4
+send s 1 10.0.2.2:9 = 1
+events s soon = 0x4
+connect s 10.0.2.2:9 = 0
+recv s 64 = EAGAIN
+send s 1 = 1
+events s soon = 0xc
+send s 1 = ECONNREFUSED
+send s 1 = 1
+events s soon = 0xc
+connect s 10.0.2.2:9 = 0
+recv s 64 = ECONNREFUSED
+send s 1 = 1
+events s soon = 0xc
+connect s 10.0.2.2:7 = 0
+recv s 64 = ECONNREFUSED
+recv s 64 = EAGAIN
+
+# A refusal is of the peer only.
+udp s = 0
+connect s 10.0.2.2:9 = 0
+send s 1 10.0.2.2:7 = 1
+recv s 64 = EAGAIN
+send s 1 = 1
+events s soon = 0xc
+send s 1 10.0.2.2:7 = ECONNREFUSED
+send s 1 10.0.2.2:7 = 1
+
+# Large ones.
+udp s = 0
+send s 1472 10.0.2.2:9 = 1472
+send s 0 10.0.2.2:9 = 0
+send s 65508 10.0.2.2:9 = EMSGSIZE
+
+# Larger than a frame.
+udp s = 0
+send s 1473 10.0.2.2:9 = 1473
+
+# To everybody.
+udp s = 0
+send s 1 255.255.255.255:9 = EACCES
+own s = 0.0.0.0:s
+connect s 255.255.255.255:9 = EACCES
+peer s = ENOTCONN
+
+# To everybody on the network.
+udp s = 0
+send s 1 10.0.2.255:9 = EACCES
+connect s 10.0.2.255:9 = EACCES
+
+# To a group.
+udp s = 0
+send s 1 224.0.0.251:9 = 1
+
+# To an address that nobody can have.
+udp s = 0
+send s 1 240.0.0.1:9 = 1
+
+# To one that nobody has.
+udp s = 0
+connect s 10.0.2.77:9 = 0
+send s 1 = 1
+events s = 0x4
+recv s 64 = EAGAIN
+
+# The way is looked for before anything that is pending.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+connect s 127.0.0.1:9 = 0
+send s 1 = 1
+send s 1 10.0.2.77:9 = EINVAL
+send s 65508 10.0.2.77:9 = EINVAL
+send s 1 10.0.2.77:0 = EINVAL
+send s 1 10.0.2.77:9 OOB = EOPNOTSUPP
+send s 1 data=bad 10.0.2.77:9 = EINVAL
+shutdown s 1 = 0
+send s 1 10.0.2.77:9 = EINVAL
+send s 65508 127.0.0.1:9 = EMSGSIZE
+send s 1 = ECONNREFUSED
+send s 1 = EPIPE
+send s 1 10.0.2.77:9 = EINVAL
+
+# To everybody, with a refusal that is pending.
+udp s = 0
+connect s 10.0.2.2:9 = 0
+send s 1 = 1
+events s soon = 0xc
+send s 1 255.255.255.255:9 = EACCES
+send s 65508 255.255.255.255:9 = EACCES
+send s 65508 = EMSGSIZE
+shutdown s 1 = 0
+send s 1 255.255.255.255:9 = EACCES
+send s 1 = ECONNREFUSED
+send s 1 = EPIPE
+
+# Refused twice, without anything in between.
+udp s = 0
+connect s 127.0.0.1:5001 = 0
+send s 1 = 1
+events s soon = 0xc
+recv s 9 = ECONNREFUSED
+send s 1 = 1
+events s soon = 0xc
+recv s 9 = ECONNREFUSED
+send s 1 = 1
+events s soon = 0xc
+recv s 9 = ECONNREFUSED
+
+# Refused twice after a connect that failed.
+udp s = 0
+connect s 127.0.0.1:5001 = 0
+connect s 10.0.2.77:9 = EINVAL
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5001
+send s 1 = 1
+events s soon = 0xc
+recv s 9 = ECONNREFUSED
+send s 1 = 1
+events s soon = 0x4
+recv s 9 = EAGAIN
+send s 1 = 1
+events s soon = 0x4
+recv s 9 = EAGAIN
+
+# A connect that fails, and then one to the same peer.
+udp s = 0
+connect s 127.0.0.1:5001 = 0
+connect s 10.0.2.77:9 = EINVAL
+connect s 127.0.0.1:5001 = 0
+send s 1 = 1
+events s soon = 0xc
+recv s 9 = ECONNREFUSED
+send s 1 = 1
+events s soon = 0xc
+recv s 9 = ECONNREFUSED
+
+# A connect that fails, and what still arrives.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+connect s 127.0.0.1:t = 0
+connect s 10.0.2.77:9 = EINVAL
+send s 1 = 1
+recv t 9 = 1 a from 127.0.0.1:s
+send t 2 127.0.0.1:s = 2
+events s soon = 0x5
+recv s 9 = 2 fg from 127.0.0.1:t
+send s 1 = 1
+recv t 10 = EAGAIN
+send t 3 127.0.0.1:s = 3
+events s soon = 0x5
+recv s 9 = 3 pqr from 127.0.0.1:t
+
+# A socket that is bound to the loopback, and a connect that fails.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+connect s 10.0.2.77:9 = EINVAL
+peer s = ENOTCONN
+connect s 127.0.0.1:5001 = 0
+send s 1 = 1
+events s soon = 0xc
+recv s 9 = ECONNREFUSED
+send s 1 = 1
+events s soon = 0xc
+recv s 9 = ECONNREFUSED
+
+# Which calls that fail give the socket a port: sends.
+udp a = 0
+send a 1 = EDESTADDRREQ
+own a = 0.0.0.0:a
+udp b = 0
+send b 1 127.0.0.1:9 len=15 = EINVAL
+own b = 0.0.0.0:b
+udp c = 0
+send c 1 127.0.0.1:9 len=-1 = EINVAL
+own c = 0.0.0.0:0
+udp d = 0
+send d 1 bad = EFAULT
+own d = 0.0.0.0:0
+udp e = 0
+send e 1 127.0.0.1:9 family=10 = EAFNOSUPPORT
+own e = 0.0.0.0:e
+udp f = 0
+send f 1 127.0.0.1:0 = EINVAL
+own f = 0.0.0.0:f
+udp g = 0
+send g 65508 127.0.0.1:9 = EMSGSIZE
+own g = 0.0.0.0:g
+udp h = 0
+send h 1 127.0.0.1:9 OOB = EOPNOTSUPP
+own h = 0.0.0.0:h
+
+# Which calls that fail give the socket a port: messages.
+udp a = 0
+sendmsg a 3 message=bad = EFAULT
+own a = 0.0.0.0:0
+udp b = 0
+sendmsg b 3 127.0.0.1:9 list=bad = EFAULT
+own b = 0.0.0.0:0
+udp c = 0
+sendmsg c 1*1025 127.0.0.1:9 = EMSGSIZE
+own c = 0.0.0.0:0
+udp d = 0
+sendmsg d 3 = EDESTADDRREQ
+own d = 0.0.0.0:d
+udp e = 0
+sendmsg e 3 127.0.0.1:9 controlat=bad control=16 = EFAULT
+own e = 0.0.0.0:0
+udp f = 0
+sendmsg f bad3 127.0.0.1:9 = EFAULT
+own f = 0.0.0.0:f
+udp g = 0
+sendmsg g 3 255.255.255.255:9 = EACCES
+own g = 0.0.0.0:g
+
+# Which calls that fail give the socket a port: write.
+udp a = 0
+write a 1 = EDESTADDRREQ
+own a = 0.0.0.0:a
+udp b = 0
+write b 0 = EDESTADDRREQ
+own b = 0.0.0.0:b
+udp c = 0
+writev c none = 0
+own c = 0.0.0.0:0
+udp d = 0
+writev d 0+0 = 0
+own d = 0.0.0.0:0
+udp e = 0
+writev e 0 = 0
+own e = 0.0.0.0:0
+udp f = 0
+write f 1 data=bad = EDESTADDRREQ
+own f = 0.0.0.0:f
+
+# Which calls that fail give the socket a port: connect.
+udp a = 0
+connect a bad = EFAULT
+own a = 0.0.0.0:0
+udp b = 0
+connect b 127.0.0.1:9 len=1 = EINVAL
+own b = 0.0.0.0:0
+udp c = 0
+connect c 127.0.0.1:9 family=0 = 0
+own c = 0.0.0.0:0
+udp d = 0
+connect d 127.0.0.1:9 len=15 = EINVAL
+own d = 0.0.0.0:d
+udp e = 0
+connect e 127.0.0.1:9 family=10 = EAFNOSUPPORT
+own e = 0.0.0.0:e
+udp f = 0
+connect f 255.255.255.255:9 = EACCES
+own f = 0.0.0.0:f
+udp g = 0
+connect g 127.0.0.1:9 family=10 len=2 = EINVAL
+own g = 0.0.0.0:g
+
+# Which other calls give the socket a port.
+udp a = 0
+recv a 9 = EAGAIN
+own a = 0.0.0.0:0
+udp b = 0
+read b 9 = EAGAIN
+own b = 0.0.0.0:0
+udp c = 0
+events c = 0x4
+own c = 0.0.0.0:0
+udp d = 0
+shutdown d 0 = ENOTCONN
+own d = 0.0.0.0:0
+udp e = 0
+peer e = ENOTCONN
+own e = 0.0.0.0:0
+udp f = 0
+recvmsg f 9 = EAGAIN
+own f = 0.0.0.0:0
+udp g = 0
+bind g 127.0.0.1:0 family=10 = EAFNOSUPPORT
+own g = 0.0.0.0:0
+udp h = 0
+write h 1 = EDESTADDRREQ
+connect h 127.0.0.1:9 family=0 = 0
+own h = 0.0.0.0:0
+
+# Write.
+udp t = 0
+bind t 127.0.0.1:0 = 0
+udp s = 0
+connect s 127.0.0.1:t = 0
+write s 0 = 0
+recv t 9 = 0 - from 127.0.0.1:s
+writev s none = 0
+recv t 9 = EAGAIN
+writev s 0+0 = 0
+recv t 9 = EAGAIN
+writev s 3+0+4 = 7
+recv t 9 = 7 pqrs.. from 127.0.0.1:s
+writev s 3+bad4 = EFAULT
+writev s 3+-1 = EINVAL
+writev s 1*1024 = 1024
+recv t 2000 = 1024 efgh.. from 127.0.0.1:s
+writev s 1*1025 = EINVAL
+write s 65508 = EMSGSIZE
+recv t 9 = EAGAIN
+write s 3 data=bad = EFAULT
+readv t 0+0 = 0 -
+readv t 0 = 0 -
+send s 5 = 5
+readv t 0+0 = 0 -
+readv t 0 = 0 -
+read t 0 = 0 -
+readv t 3+-1 = EINVAL
+readv t 1*1025 = EINVAL
+recv t 9 = 5 yzab.. from 127.0.0.1:s
+recvmsg t 0 = EAGAIN
+send s 5 = 5
+recvmsg t 0 = 0 - from 127.0.0.1:s name 16 control 0 flags 0x20
+recvmsg t 0 = EAGAIN
+
+# A receive that finds nothing after shutdown.
+udp s waits = 0
+connect s 127.0.0.1:9 = 0
+shutdown s 0 = 0
+recv s 9 room=16 = 0 - from nobody size 0
+recv s 9 room=4 = 0 - from nobody size 0
+recv s 9 room=0 = 0 - from nothing size 0
+recv s 9 room=-1 = EINVAL
+recv s 9 size=bad = EFAULT
+recv s 9 from=bad = 0 -
+recv s 9 from=bad size=bad = EFAULT
+recv s 9 from=none size=bad = 0 -
+recv s 9 from=none = 0 -
+recvmsg s 9 room=16 = 0 - from nobody name 0 control 0 flags 0
+recvmsg s 9 room=0 = 0 - from nothing name 0 control 0 flags 0
+recvmsg s 9 room=-1 = EINVAL
+recvmsg s 9 from=none room=16 = 0 - name 16 control 0 flags 0
+recvmsg s 9 from=bad room=16 = 0 - name 0 control 0 flags 0
+recvmsg s 9 control=64 = 0 - from nobody name 0 control 0 flags 0
+recvmsg s none = 0 - from nobody name 0 control 0 flags 0
+recvmsg s 9 TRUNC CLOEXEC = 0 - from nobody name 0 control 0 flags 0x40000000
+readv s 3+5 = 0 -
+read s 0 = 0 -
+
+# Sizes after a refusal and after shutdown.
+udp g = 0
+bind g 127.0.0.1:0 = 0
+close g = 0
+udp s = 0
+connect s 127.0.0.1:g = 0
+send s 1 = 1
+write s 65508 = EMSGSIZE
+read s 0 = 0 -
+readv s none = 0 -
+writev s none = 0
+writev s 0+0 = 0
+error s = ECONNREFUSED
+error s = 0
+send s 1 = 1
+write s 0 = ECONNREFUSED
+shutdown s 1 = 0
+write s 0 = EPIPE
+writev s 0+0 = 0
+writev s none = 0
+writev s 3+bad3 = EPIPE
+sendmsg s none = EPIPE
+
+# Random local 2.0.
+udp s = 0
+udp v = 0
+udp u waits = 0
+connect v 0.0.0.0:v = 0
+sendmsg v 10 10.0.2.15:s = 10
+events u = 0x4
+udp t = 0
+peer u = ENOTCONN
+write v 65508 = EMSGSIZE
+events v = 0x4
+recvmsg v 3+40 = EAGAIN
+send u 40 10.0.2.15:t = 40
+peer u = ENOTCONN
+recv u 4 TRUNC WAITALL = EAGAIN
+own t = 0.0.0.0:0
+recv u 9 room=15 = EAGAIN
+send v 1472 TRUNC DONTWAIT = 1472
+shutdown v 1 = 0
+sendmsg t none 127.0.0.2:s = 0
+shutdown v 0 = 0
+waiting s = 0
+recvmsg s 64 DONTWAIT = EAGAIN
+writev u 5 = EDESTADDRREQ
+recv v 64 CLOEXEC ERRQUEUE = EAGAIN
+events s = 0x4
+write v 1 = ECONNREFUSED
+send s 3 127.0.0.1:t = 3
+recv t 64 = 3 jkl from 127.0.0.1:s
+shutdown v 1 = 0
+recv u 64 = EAGAIN
+recvmsg v 0 = EAGAIN
+connect t 127.0.0.1:u = 0
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:u
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 127.0.0.1:v
+peer v = 127.0.0.1:5009
+events v = 0x15
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.1.
+udp t waits = 0
+send t 1 0.0.0.0:5002 = 1
+recvmsg t 64 = EAGAIN
+recv t 9 CLOEXEC = EAGAIN
+udp s = 0
+peer t = ENOTCONN
+recv s 0 = EAGAIN
+recvmsg s 0 WAITALL = EAGAIN
+events s = 0x4
+events t = 0x4
+own t = 0.0.0.0:t
+error t = 0
+recvmsg t 2+bad5 = EAGAIN
+bind s 10.0.2.15:t = EADDRINUSE
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random local 2.2.
+udp s waits = 0
+udp t = 0
+own t = 0.0.0.0:0
+bind t 0.0.0.0:0 = 0
+send s 3 data=bad bad NOSIGNAL = EFAULT
+sendmsg s 10 = EDESTADDRREQ
+writev s 0+0 = 0
+own s room=40 = 0.0.0.0:s size 16
+read s 0 = 0 -
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random local 2.3.
+udp s = 0
+udp u = 0
+udp t = 0
+recvmsg s 1*1025 ERRQUEUE = EMSGSIZE
+bind t 127.0.0.1:u = 0
+events t = 0x4
+connect s 0.0.0.0:0 family=0 = 0
+udp v = 0
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:5009
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.4.
+udp u = 0
+own u = 0.0.0.0:0
+udp s = 0
+recvmsg u 2+bad5 = EAGAIN
+udp t = 0
+recv s 64 TRUNC = EAGAIN
+events u = 0x4
+send s 0 = EDESTADDRREQ
+send u 3 = EDESTADDRREQ
+send u 1 = EDESTADDRREQ
+connect s 0.0.0.0:t = 0
+close s = 0
+recvmsg t 3+40 = EAGAIN
+peer u = ENOTCONN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.5.
+udp t = 0
+udp u = 0
+udp s = 0
+connect u 127.0.0.2:s = 0
+sendmsg u 1472 127.0.0.1:s = 1472
+connect u 0.0.0.0:0 family=0 = 0
+bind t 10.0.2.15:u = 0
+error s = 0
+send s 1 = EDESTADDRREQ
+connect u 0.0.0.0:5001 = 0
+connect t 0.0.0.0:u = 0
+bind s 0.0.0.0:t = EINVAL
+recvmsg t 1*1025 control=64 PEEK = EMSGSIZE
+read t 64 = EAGAIN
+events u = 0x4
+connect s 0.0.0.0:0 family=0 = 0
+own t room=40 = 10.0.2.15:t size 16
+connect t 10.0.2.15:s = 0
+peer s = ENOTCONN
+sendmsg u bad0+4 0.0.0.0:t OOB = EOPNOTSUPP
+connect t 0.0.0.0:s = 0
+sendmsg s 2+-1 10.0.2.15:s DONTWAIT = EINVAL
+connect t 0.0.0.0:0 family=0 = 0
+recvmsg t 1*1025 room=8 = EMSGSIZE
+connect u 127.0.0.1:t = 0
+waiting s = 0
+close u = 0
+connect s 10.0.2.15:u len=2 = EINVAL
+recv s 64 = EAGAIN
+read t 0 = 0 -
+udp u = 0
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.6.
+udp t waits = 0
+udp s waits = 0
+recvmsg s 0 = EAGAIN
+own s = 0.0.0.0:0
+connect t 127.0.0.1:5001 = 0
+send s 10 0.0.0.0:t = 10
+writev s 3+4 = EDESTADDRREQ
+udp u = 0
+sendmsg t 2+-1 = EINVAL
+bind s 10.0.2.15:5002 = EINVAL
+bind s 127.0.0.1:0 = EINVAL
+events s = 0x4
+bind u 0.0.0.0:s = EADDRINUSE
+bind u 127.0.0.1:5002 = 0
+own s = 0.0.0.0:s
+recvmsg u 3+40 = EAGAIN
+error s = 0
+events s = 0x4
+recv u 64 room=4 = EAGAIN
+events u = 0x4
+connect s 10.0.2.15:5002 = 0
+peer s = 10.0.2.15:5002
+write s 65508 = EMSGSIZE
+events s = 0x4
+read s 3 = EAGAIN
+bind t 127.0.0.1:0 = EINVAL
+sendmsg t 2+-1 10.0.2.15:s family=0 = EINVAL
+bind t 127.0.0.1:0 = EINVAL
+peer u = ENOTCONN
+recv t 0 = EAGAIN
+send u 1 0.0.0.0:t = 1
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:5002
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:5001
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:5002
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.7.
+udp t = 0
+udp s = 0
+recv t 9 = EAGAIN
+connect s 10.0.2.15:s = 0
+bind s 127.0.0.2:5001 = EINVAL
+waiting s = 0
+own s = 10.0.2.15:s
+own s = 10.0.2.15:s
+sendmsg t 1+0+7 127.0.0.1:0 = EINVAL
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random local 2.8.
+udp t = 0
+udp s = 0
+udp u = 0
+events t = 0x4
+readv t 0+0 = 0 -
+own u = 0.0.0.0:0
+send s 1 10.0.2.15:t = 1
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.9.
+udp s = 0
+udp t waits = 0
+udp u = 0
+recv s 0 = EAGAIN
+recv t 64 PEEK = EAGAIN
+recvmsg s 1*1025 = EMSGSIZE
+connect t 0.0.0.0:u len=128 = 0
+recv s 2000 = EAGAIN
+bind u 10.0.2.15:t = 0
+connect t 0.0.0.0:0 family=0 = 0
+read t 64 = EAGAIN
+events t = 0x4
+sendmsg u bad0+4 127.0.0.1:u len=0 = EDESTADDRREQ
+recv t 2000 = EAGAIN
+events s = 0x4
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:t
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.10.
+udp t = 0
+connect t 127.0.0.2:t = 0
+read t 64 = EAGAIN
+send t 1 = 1
+udp s = 0
+error s = 0
+writev s none = 0
+send s 40 0.0.0.0:5002 = 40
+connect t 0.0.0.0:0 family=0 = 0
+bind s 0.0.0.0:0 = EINVAL
+events t = 0xc
+udp u waits = 0
+send u 65508 10.0.2.15:t family=10 OOB = EOPNOTSUPP
+close t = 0
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.11.
+udp s = 0
+udp u = 0
+error s = 0
+own u = 0.0.0.0:0
+peer s = ENOTCONN
+recv u 64 = EAGAIN
+peer s = ENOTCONN
+recv u 64 = EAGAIN
+recv s 2000 = EAGAIN
+send s 0 0.0.0.0:s = 0
+udp t = 0
+connect u 0.0.0.0:0 family=0 = 0
+bind s 10.0.2.15:0 = EINVAL
+bind t 0.0.0.0:0 = 0
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.12.
+udp t = 0
+send t 0 data=bad = EDESTADDRREQ
+connect t 0.0.0.0:5001 = 0
+udp u = 0
+recv u 0 = EAGAIN
+own t = 127.0.0.1:t
+udp s = 0
+send t 1 127.0.0.1:t WAITALL = 1
+bind t 0.0.0.0:u = EINVAL
+send t 10 127.0.0.1:u = 10
+connect u 0.0.0.0:u = 0
+events s = 0x4
+recv s 64 data=bad = EAGAIN
+events u = 0x4
+readv t 3+40 = EAGAIN
+connect t 10.0.2.15:u = 0
+sendmsg t 1*1025 = EMSGSIZE
+recv s 64 = EAGAIN
+connect u 0.0.0.0:s = 0
+send s 10 0.0.0.0:t = 10
+send t 0 127.0.0.1:u = 0
+recv u 4 = EAGAIN
+events s = 0x4
+send s 0 OOB = EOPNOTSUPP
+events t = 0x4
+sendmsg u none 0.0.0.0:t family=0 = 0
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 10.0.2.15:u
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:5009
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.13.
+udp t = 0
+read t 3 data=bad = EAGAIN
+udp s waits = 0
+send s 40 127.0.0.2:t OOB = EOPNOTSUPP
+recv s 64 = EAGAIN
+connect s 10.0.2.15:t = 0
+bind s 127.0.0.1:t = EINVAL
+recv t 4 = EAGAIN
+recvmsg t 1*1025 = EMSGSIZE
+bind t 0.0.0.0:t = 0
+recvmsg t 1*1025 = EMSGSIZE
+events s = 0x4
+recv s 9 = EAGAIN
+send s 10 = 10
+connect t 127.0.0.1:s = 0
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:5009
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:5009
+peer t = 127.0.0.1:s
+events t = 0x5
+recv t 64 = 10 fghi.. from 10.0.2.15:s
+recv t 64 = EAGAIN
+
+# Random local 2.14.
+udp t = 0
+udp s = 0
+peer t = ENOTCONN
+own s = 0.0.0.0:0
+recvmsg t 2+bad5 PEEK = EAGAIN
+send t 10 127.0.0.2:s = 10
+connect s 0.0.0.0:0 family=0 = 0
+sendmsg t bad0+4 OOB = EOPNOTSUPP
+udp u = 0
+recv u 64 CLOEXEC = EAGAIN
+sendmsg u 3+5 10.0.2.15:5002 len=128 = 8
+peer s = ENOTCONN
+recvmsg s none = EAGAIN
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.15.
+udp t = 0
+udp s = 0
+recv t 64 WAITALL = EAGAIN
+bind t 0.0.0.0:s = 0
+bind s 127.0.0.1:t = EADDRINUSE
+bind s 0.0.0.0:t = EADDRINUSE
+bind s 127.0.0.1:5001 = 0
+sendmsg t 3+5 127.0.0.2:t DONTWAIT TRUNC = 8
+connect s 127.0.0.1:t = 0
+send t 10 127.0.0.1:t = 10
+sendmsg t 1472 127.0.0.2:t = 1472
+events t = 0x5
+write s 0 = 0
+send t 0 127.0.0.2:s PEEK = 0
+own t = 0.0.0.0:5009
+write s 1 = 1
+connect s 127.0.0.2:s = 0
+own s = 127.0.0.1:5001
+peer s = 127.0.0.2:5001
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:5009
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = 8 abcd.. from 127.0.0.1:5009
+recv t 64 = 10 fghi.. from 127.0.0.1:5009
+
+# Random local 2.16.
+udp t waits = 0
+read t 3 data=bad = EAGAIN
+udp u = 0
+send u 3 10.0.2.15:t = 3
+udp s = 0
+send u 65508 0.0.0.0:u = EMSGSIZE
+shutdown u 0 = ENOTCONN
+send t 10 = EDESTADDRREQ
+read t 64 = EAGAIN
+connect s 127.0.0.1:5002 = 0
+read t 3 = EAGAIN
+bind s 127.0.0.1:5002 = EINVAL
+bind s 0.0.0.0:s = EINVAL
+send s 0 TRUNC = 0
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5002
+events s = 0xc
+recv s 64 = ECONNREFUSED
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x5
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.17.
+udp u = 0
+udp s waits = 0
+bind u 10.0.2.15:t = 0
+sendmsg s 0 OOB = EOPNOTSUPP
+udp t = 0
+write s 65508 = EDESTADDRREQ
+readv u 64 = EAGAIN
+connect s 10.0.2.15:u = 0
+recvmsg s 64 = EAGAIN
+peer u = ENOTCONN
+error u = 0
+waiting s = 0
+peer s = 10.0.2.15:5009
+connect u 0.0.0.0:0 family=0 = 0
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:5009
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:5009
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.18.
+udp s = 0
+sendmsg s 3+bad5 = EDESTADDRREQ
+bind s 0.0.0.0:0 = EINVAL
+udp t = 0
+recv t 9 = EAGAIN
+write s 0 = EDESTADDRREQ
+events t = 0x4
+recv s 64 = EAGAIN
+readv t none = 0 -
+writev s 3+4 = EDESTADDRREQ
+recvmsg s 2+bad5 WAITALL = EAGAIN
+events t = 0x4
+send t 1 127.0.0.1:t = 1
+write s 65508 = EDESTADDRREQ
+send s 10 = EDESTADDRREQ
+connect t 0.0.0.0:5001 = 0
+send s 0 = EDESTADDRREQ
+connect s 10.0.2.15:t len=2 = EINVAL
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:5001
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random local 2.19.
+udp s = 0
+connect s 0.0.0.0:0 family=0 = 0
+send s 65508 127.0.0.1:s = EMSGSIZE
+read s 0 = 0 -
+connect s 0.0.0.0:5002 = 0
+recv s 64 = EAGAIN
+connect s 127.0.0.1:5002 = 0
+shutdown s 0 = 0
+connect s 0.0.0.0:0 family=0 = 0
+connect s 0.0.0.0:0 family=0 = 0
+bind s 127.0.0.1:s len=0 = EINVAL
+events s = 0x5
+write s 5 = EDESTADDRREQ
+bind s 127.0.0.1:5002 = EINVAL
+events s = 0x5
+bind s 127.0.0.1:0 len=-1 = EINVAL
+recvmsg s 0 = EAGAIN
+write s 5 = EDESTADDRREQ
+writev s 3+4 = EDESTADDRREQ
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x5
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random local 2.20.
+udp t = 0
+udp s = 0
+peer s from=bad = ENOTCONN
+send t 10 = EDESTADDRREQ
+send t 10 none OOB = EOPNOTSUPP
+send t 65508 127.0.0.1:u WAITALL TRUNC = EMSGSIZE
+recvmsg s 1*1025 list=bad = EMSGSIZE
+udp u = 0
+recv u 0 = EAGAIN
+readv u none = 0 -
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.21.
+udp s = 0
+udp u = 0
+udp t = 0
+send t 10 127.0.0.1:t TRUNC DONTWAIT = 10
+udp v = 0
+sendmsg v bad0+4 10.0.2.15:5001 = 4
+shutdown t 2 = ENOTCONN
+sendmsg s none 10.0.2.15:t = 0
+events v = 0x4
+write t 1 = EDESTADDRREQ
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x15
+recv t 64 = 0 - from 10.0.2.15:s
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:v
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.22.
+udp s waits = 0
+udp u = 0
+udp t = 0
+send u 10 0.0.0.0:u = 10
+send u 10 0.0.0.0:u = 10
+udp v waits = 0
+bind s 127.0.0.1:v = 0
+recv v 4 = EAGAIN
+readv s 64 = EAGAIN
+writev u 2+bad1 = EDESTADDRREQ
+events s = 0x4
+own s = 127.0.0.1:5009
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x5
+recv u 64 = 10 fghi.. from 127.0.0.1:u
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.23.
+udp s = 0
+bind s 0.0.0.0:s = 0
+send s 1 10.0.2.15:s = 1
+connect s 127.0.0.1:s = 0
+peer s = 127.0.0.1:5009
+error s = 0
+own s = 127.0.0.1:5009
+peer s = 127.0.0.1:5009
+events s = 0x5
+recv s 64 = 1 a from 10.0.2.15:5009
+recv s 64 = EAGAIN
+
+# Random local 2.24.
+udp t waits = 0
+recv t 0 = EAGAIN
+udp u = 0
+write u 0 = EDESTADDRREQ
+connect t 0.0.0.0:u = 0
+udp s = 0
+send u 1 = EDESTADDRREQ
+events s = 0x4
+send t 1 bad PEEK = EFAULT
+events t = 0x4
+bind s 10.0.2.15:5002 = 0
+peer t = 127.0.0.1:u
+events s = 0x4
+events t = 0x4
+send t 10 10.0.2.15:t = 10
+own t = 127.0.0.1:t
+sendmsg u 3+bad5 127.0.0.1:u = EFAULT
+write u 0 = EDESTADDRREQ
+connect u 0.0.0.0:t = 0
+own u = 127.0.0.1:u
+own s = 10.0.2.15:5002
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:u
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:t
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.25.
+udp t = 0
+udp u = 0
+udp s = 0
+udp v = 0
+write v 65508 = EDESTADDRREQ
+events v = 0x4
+send s 0 10.0.2.15:s OOB = EOPNOTSUPP
+recvmsg s 64 DONTWAIT = EAGAIN
+connect u 10.0.2.15:s = 0
+bind u 127.0.0.1:0 = EINVAL
+write v 1 = EDESTADDRREQ
+recvmsg t 0 = EAGAIN
+send t 10 127.0.0.1:t = 10
+readv t 2+bad5 = EAGAIN
+events u = 0x4
+readv v 0+0 = 0 -
+close t = 0
+bind u 0.0.0.0:s = EINVAL
+bind s 127.0.0.2:0 = EINVAL
+send u 3 127.0.0.2:s TRUNC PEEK = 3
+send s 40 127.0.0.1:5002 = 40
+udp t = 0
+send t 1 = EDESTADDRREQ
+connect t 0.0.0.0:5002 = 0
+own v = 0.0.0.0:v
+writev t 3+4 = 7
+recv u 64 WAITALL = EAGAIN
+events u = 0x4
+events s = 0x5
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x5
+recv s 64 = 3 uvw from 10.0.2.15:u
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:5002
+events t = 0xc
+recv t 64 = ECONNREFUSED
+recv t 64 = EAGAIN
+own u = 10.0.2.15:u
+peer u = 10.0.2.15:s
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:v
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.26.
+udp t = 0
+udp s = 0
+own s = 0.0.0.0:0
+connect t 127.0.0.1:s len=2 = EINVAL
+recvmsg t 3+40 = EAGAIN
+bind s 10.0.2.15:0 = 0
+peer s = ENOTCONN
+events t = 0x4
+send s 40 data=bad 127.0.0.1:5001 = EFAULT
+write t 5 = EDESTADDRREQ
+recv t 64 = EAGAIN
+close t = 0
+udp t = 0
+read t 3 = EAGAIN
+peer t = ENOTCONN
+close s = 0
+udp s = 0
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+recv t 64 PEEK = EAGAIN
+connect t 127.0.0.1:s = 0
+events s = 0x4
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:s
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random local 2.27.
+udp u waits = 0
+udp s = 0
+send s 1472 0.0.0.0:u = 1472
+bind s 127.0.0.1:s = EINVAL
+connect s 127.0.0.1:5001 = 0
+error s = 0
+udp t = 0
+connect u 127.0.0.1:s = 0
+shutdown u 1 = 0
+peer u = 127.0.0.1:s
+recv t 4 OOB = EAGAIN
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5001
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:s
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.28.
+udp t = 0
+udp s = 0
+close s = 0
+udp s = 0
+connect t 0.0.0.0:t = 0
+udp u = 0
+connect t 127.0.0.1:t = 0
+bind u 10.0.2.15:t = 0
+write s 0 = EDESTADDRREQ
+bind s 10.0.2.15:0 = EINVAL
+readv t 2+bad5 = EAGAIN
+own s = 0.0.0.0:s
+send u 1 data=bad 0.0.0.0:5002 NOSIGNAL = EFAULT
+connect t 0.0.0.0:s = 0
+own t = 127.0.0.1:t
+read s 0 data=bad = 0 -
+peer s = ENOTCONN
+peer t from=bad room=0 = nothing size 16
+events s = 0x4
+bind t 127.0.0.1:s = EINVAL
+sendmsg t 2+-1 127.0.0.1:s = EINVAL
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:s
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:t
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.29.
+udp t = 0
+udp s = 0
+connect t 127.0.0.1:t = 0
+bind t 127.0.0.1:0 = EINVAL
+connect s 0.0.0.0:0 family=0 = 0
+sendmsg s 1*1025 bad = EFAULT
+bind t 0.0.0.0:s = EINVAL
+send t 1472 10.0.2.15:s = 1472
+read t 3 = EAGAIN
+write s 1 = EDESTADDRREQ
+waiting s = 0
+sendmsg s 3+bad5 127.0.0.1:t OOB = EOPNOTSUPP
+read t 0 = 0 -
+writev t 3+4 = 7
+sendmsg s 1*1025 = EMSGSIZE
+close t = 0
+udp t = 0
+writev s 5 = EDESTADDRREQ
+send s 1472 127.0.0.2:s = 1472
+close t = 0
+connect s 10.0.2.15:t = 0
+udp t = 0
+own t = 0.0.0.0:0
+bind s 127.0.0.1:t = EINVAL
+recv t 2000 data=bad = EAGAIN
+close t = 0
+udp t = 0
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:t
+events s = 0x5
+recv s 64 = 64 jklm.. from 127.0.0.1:s
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random local 2.30.
+udp s = 0
+udp v = 0
+own v = 0.0.0.0:0
+recvmsg v 2+bad5 WAITALL DONTWAIT = EAGAIN
+write s 0 = EDESTADDRREQ
+udp t = 0
+events t = 0x4
+udp u = 0
+bind v 10.0.2.15:0 family=10 = EAFNOSUPPORT
+peer v = ENOTCONN
+peer v = ENOTCONN
+peer s = ENOTCONN
+writev v 5 = EDESTADDRREQ
+events u = 0x4
+connect t 127.0.0.1:t = 0
+send u 1472 data=bad 127.0.0.1:v = EFAULT
+recv t 64 = EAGAIN
+own t = 127.0.0.1:t
+events t = 0x4
+close t = 0
+recvmsg u 64 ERRQUEUE = EAGAIN
+connect v 10.0.2.15:5002 = 0
+recvmsg v 64 control=64 = EAGAIN
+connect u 127.0.0.1:u = 0
+write v 1 = 1
+close u = 0
+recvmsg s 2+bad5 = EAGAIN
+send v 1472 = ECONNREFUSED
+udp u waits = 0
+connect v 0.0.0.0:s = 0
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 10.0.2.15:v
+peer v = 10.0.2.15:s
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.31.
+udp u waits = 0
+connect u 127.0.0.2:u = 0
+udp s = 0
+udp t = 0
+own u = 127.0.0.1:u
+error u = 0
+sendmsg t bad0+4 WAITALL PEEK = EDESTADDRREQ
+sendmsg u bad0+4 127.0.0.1:s = 4
+recvmsg u 0 ERRQUEUE OOB = EAGAIN
+send t 3 none OOB = EOPNOTSUPP
+recv t 64 = EAGAIN
+send u 1 127.0.0.2:5001 = 1
+recvmsg u 3+40 = EAGAIN
+peer u = 127.0.0.2:5009
+waiting u = 0
+events t = 0x4
+own s = 0.0.0.0:0
+recv t 2000 = EAGAIN
+close s = 0
+udp s = 0
+send u 1 127.0.0.2:s = 1
+recv s 2000 = EAGAIN
+readv u 2+bad5 = ECONNREFUSED
+sendmsg u 1 127.0.0.2:t = 1
+events t = 0x5
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = 1 z from 127.0.0.1:u
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.2:5009
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.32.
+udp t waits = 0
+connect t 0.0.0.0:0 family=0 = 0
+udp u = 0
+udp s = 0
+write t 5 = EDESTADDRREQ
+recv u 0 = EAGAIN
+peer s = ENOTCONN
+send u 10 127.0.0.2:u WAITALL = 10
+recv t 64 = EAGAIN
+send t 3 0.0.0.0:s PEEK = 3
+readv s 3+40 = EAGAIN
+error t = 0
+sendmsg u 1 127.0.0.1:s = 1
+events t = 0x4
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.33.
+udp t waits = 0
+recv t 64 = EAGAIN
+udp s waits = 0
+readv t 0+0 = 0 -
+bind s 10.0.2.15:t = 0
+sendmsg s none 0.0.0.0:t family=10 = EAFNOSUPPORT
+read s 3 = EAGAIN
+read t 0 = 0 -
+send s 1 = EDESTADDRREQ
+recv s 64 = EAGAIN
+own s = 10.0.2.15:5009
+bind s 127.0.0.1:t = EINVAL
+own t = 0.0.0.0:0
+bind t 127.0.0.1:0 = 0
+recv t 9 = EAGAIN
+events t = 0x4
+send s 10 127.0.0.1:t len=15 OOB = EOPNOTSUPP
+own s = 10.0.2.15:5009
+own s = 10.0.2.15:5009
+recv t 9 data=bad = EAGAIN
+recv s 4 = EAGAIN
+recv t 64 OOB DONTWAIT = EAGAIN
+write s 65508 = EDESTADDRREQ
+own s = 10.0.2.15:5009
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random local 2.34.
+udp u = 0
+udp t waits = 0
+udp s = 0
+shutdown t 2 = ENOTCONN
+udp v = 0
+send s 10 data=bad = EDESTADDRREQ
+send u 1 10.0.2.15:s = 1
+send u 0 127.0.0.1:u = 0
+own u = 0.0.0.0:u
+recv u 0 = 0 - from 127.0.0.1:u
+connect v 10.0.2.15:s = 0
+writev t 0+0 = 0
+recvmsg s none OOB = 0 - from 10.0.2.15:u name 16 control 0 flags 0x20
+sendmsg s 2+-1 10.0.2.15:v = EINVAL
+send t 10 PEEK = EDESTADDRREQ
+read t 0 = 0 -
+send t 3 = EDESTADDRREQ
+shutdown t 1 = ENOTCONN
+send v 3 OOB = EOPNOTSUPP
+bind u 10.0.2.15:v = EINVAL
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x15
+recv t 64 = 0 - from nobody
+recv t 64 = 0 - from nobody
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 10.0.2.15:v
+peer v = 10.0.2.15:s
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.35.
+udp s = 0
+own s = 0.0.0.0:0
+writev s 2+bad1 = EDESTADDRREQ
+bind s 0.0.0.0:0 = EINVAL
+recv s 4 = EAGAIN
+bind s 127.0.0.1:0 = EINVAL
+write s 65508 = EDESTADDRREQ
+bind s 0.0.0.0:0 = EINVAL
+writev s 3+4 = EDESTADDRREQ
+bind s 127.0.0.1:0 = EINVAL
+recv s 64 CLOEXEC TRUNC = EAGAIN
+error s = 0
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random local 2.36.
+udp s = 0
+events s = 0x4
+udp u = 0
+writev s 3+4 = EDESTADDRREQ
+udp t = 0
+connect s 0.0.0.0:0 family=0 = 0
+recvmsg u 3+40 = EAGAIN
+recv s 9 ERRQUEUE = EAGAIN
+recv t 64 = EAGAIN
+send u 40 0.0.0.0:t = 40
+events u = 0x4
+own t = 0.0.0.0:0
+send u 40 data=bad 10.0.2.15:t = EFAULT
+recv u 64 = EAGAIN
+shutdown u 2 = ENOTCONN
+recv t 64 = EAGAIN
+recvmsg u 64 = EAGAIN
+peer s = ENOTCONN
+send s 40 10.0.2.15:u = 40
+send u 10 data=bad = EDESTADDRREQ
+recvmsg t 64 = EAGAIN
+connect t 0.0.0.0:t = 0
+bind s 10.0.2.15:u = EINVAL
+send s 10 0.0.0.0:t = 10
+bind s 0.0.0.0:0 = EINVAL
+bind t 10.0.2.15:5001 = EINVAL
+recvmsg s 64 = EAGAIN
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:5009
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x15
+recv u 64 = 40 pqrs.. from 10.0.2.15:s
+recv u 64 = EAGAIN
+
+# Random local 2.37.
+udp s waits = 0
+own s = 0.0.0.0:0
+readv s 0+0 = 0 -
+recv s 64 data=bad = EAGAIN
+own s = 0.0.0.0:0
+own s = 0.0.0.0:0
+send s 40 127.0.0.1:s = 40
+read s 0 = 0 -
+send s 1 = EDESTADDRREQ
+own s = 0.0.0.0:s
+recv s 9 = EAGAIN
+peer s = ENOTCONN
+recv s 2000 = EAGAIN
+error s = 0
+own s = 0.0.0.0:s
+recv s 2000 PEEK TRUNC = EAGAIN
+recvmsg s 3+40 = EAGAIN
+bind s 10.0.2.15:0 = EINVAL
+error s = 0
+connect s 0.0.0.0:0 family=0 = 0
+connect s 0.0.0.0:0 family=0 = 0
+bind s 10.0.2.15:s = 0
+recv s 64 = EAGAIN
+own s = 10.0.2.15:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random local 2.38.
+udp s = 0
+recv s 0 = EAGAIN
+udp u waits = 0
+udp v waits = 0
+events s = 0x4
+send v 1472 bad = EFAULT
+udp t = 0
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.39.
+udp u = 0
+udp s = 0
+udp t = 0
+udp v = 0
+sendmsg t bad0+4 0.0.0.0:u = 4
+waiting s = 0
+events s = 0x4
+connect u 127.0.0.1:t = 0
+send t 10 TRUNC = EDESTADDRREQ
+connect t 10.0.2.15:5002 = 0
+error u = 0
+connect v 127.0.0.1:5002 = 0
+readv t 0+0 = 0 -
+own t = 10.0.2.15:t
+recvmsg t 3+40 = EAGAIN
+recv t 0 = EAGAIN
+connect s 127.0.0.2:v = 0
+readv u 0+0 = 0 -
+connect v 0.0.0.0:0 family=0 = 0
+send s 1472 = 1472
+send t 1 127.0.0.1:t TRUNC PEEK = 1
+bind s 0.0.0.0:s = EINVAL
+events u = 0x4
+send s 10 = ECONNREFUSED
+bind t 0.0.0.0:s = EINVAL
+recv v 64 = EAGAIN
+peer u = 127.0.0.1:t
+peer s = 127.0.0.2:v
+events v = 0x4
+connect v 127.0.0.1:s = 0
+bind t 10.0.2.2:s family=1 = EAFNOSUPPORT
+own s = 127.0.0.1:s
+peer s = 127.0.0.2:?
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 10.0.2.15:5002
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:t
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 127.0.0.1:v
+peer v = 127.0.0.1:s
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.40.
+udp t = 0
+bind t 10.0.2.15:s = 0
+sendmsg t none NOSIGNAL WAITALL = EDESTADDRREQ
+udp s waits = 0
+udp u = 0
+recv s 9 = EAGAIN
+events s = 0x4
+own t = 10.0.2.15:5009
+connect t 10.0.2.15:s = 0
+send s 3 127.0.0.1:u PEEK = 3
+close u = 0
+udp u = 0
+write s 65508 data=bad = EDESTADDRREQ
+shutdown t 2 = 0
+recvmsg u 1*1025 = EMSGSIZE
+recv u 64 = EAGAIN
+connect s 127.0.0.1:5002 len=15 = EINVAL
+waiting t = 0
+connect u 0.0.0.0:0 family=0 = 0
+connect s 0.0.0.0:0 family=0 = 0
+send u 3 127.0.0.2:t = 3
+error s = 0
+bind t 127.0.0.1:0 = EINVAL
+read u 64 = EAGAIN
+events t = 0x15
+bind u 10.0.2.2:5001 = EADDRNOTAVAIL
+recvmsg s 2+bad5 PEEK = EAGAIN
+own s = 0.0.0.0:0
+own u = 0.0.0.0:u
+recv u 0 ERRQUEUE = EAGAIN
+bind t 127.0.0.1:5002 len=-1 = EINVAL
+bind t 10.0.2.15:0 = EINVAL
+waiting t = 0
+send u 1 = EDESTADDRREQ
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:5009
+peer t = 10.0.2.15:5009
+events t = 0x15
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.41.
+udp t = 0
+recvmsg t 64 = EAGAIN
+readv t 64 = EAGAIN
+udp u = 0
+waiting u = 0
+udp s = 0
+events u = 0x4
+waiting t = 0
+connect t 127.0.0.1:u = 0
+sendmsg u 1+0+7 0.0.0.0:t = 8
+sendmsg u 1*1025 127.0.0.1:s OOB = EMSGSIZE
+sendmsg t 1+0+7 10.0.2.15:s len=200 DONTWAIT = 8
+own s = 0.0.0.0:0
+bind s 127.0.0.1:0 = 0
+own t = 127.0.0.1:t
+recvmsg t 2+bad5 = EAGAIN
+writev u 5 = EDESTADDRREQ
+send s 3 127.0.0.1:5002 = 3
+read u 3 = EAGAIN
+peer s = ENOTCONN
+own u = 0.0.0.0:u
+peer s = ENOTCONN
+bind s 127.0.0.1:5002 family=0 = EAFNOSUPPORT
+recv t 2000 = EAGAIN
+shutdown t 1 = 0
+send u 1472 127.0.0.1:u TRUNC = 1472
+own u = 0.0.0.0:u
+connect t 127.0.0.1:u = 0
+recv t 2000 OOB ERRQUEUE = EAGAIN
+own s = 127.0.0.1:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:u
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x5
+recv u 64 = 64 zabc.. from 127.0.0.1:u
+recv u 64 = EAGAIN
+
+# Random local 2.42.
+udp u = 0
+udp t waits = 0
+udp s = 0
+recv u 9 WAITALL = EAGAIN
+send t 0 127.0.0.1:t = 0
+events u = 0x4
+send u 1 10.0.2.15:u WAITALL = 1
+recvmsg u 64 control=64 = EAGAIN
+events t = 0x4
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.43.
+udp s = 0
+events s = 0x4
+write s 1 = EDESTADDRREQ
+bind s 10.0.2.15:s = EINVAL
+connect s 10.0.2.15:s = 0
+write s 1 = 1
+events s = 0x5
+connect s 10.0.2.15:s = 0
+send s 0 = 0
+sendmsg s 0 127.0.0.1:5002 = 0
+recvmsg s 3+40 = 1 f from 10.0.2.15:s name 16 control 0 flags 0
+bind s 127.0.0.1:0 = EINVAL
+connect s 0.0.0.0:0 family=0 = 0
+events s = 0x5
+send s 1 = EDESTADDRREQ
+connect s 127.0.0.1:5002 = 0
+recv s 9 = 0 - from 10.0.2.15:?
+own s = 127.0.0.1:s
+write s 1 = 1
+peer s = 127.0.0.1:5002
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5002
+events s = 0xc
+recv s 64 = ECONNREFUSED
+recv s 64 = EAGAIN
+
+# Random local 2.44.
+udp t waits = 0
+recv t 64 = EAGAIN
+udp u = 0
+send u 0 0.0.0.0:s = 0
+recv u 64 DONTWAIT = EAGAIN
+sendmsg t 1+0+7 0.0.0.0:v NOSIGNAL = 8
+udp v = 0
+connect v 127.0.0.2:5001 = 0
+error v = 0
+recvmsg t 64 = EAGAIN
+read u 0 = 0 -
+recv t 64 = EAGAIN
+recv u 0 = EAGAIN
+connect t 0.0.0.0:0 family=0 = 0
+recv u 4 = EAGAIN
+own u = 0.0.0.0:u
+udp s = 0
+bind v 127.0.0.1:t = EINVAL
+write t 5 = EDESTADDRREQ
+events u = 0x4
+shutdown t 3 = EINVAL
+send t 65508 = EDESTADDRREQ
+recv s 2000 TRUNC = EAGAIN
+bind v 127.0.0.1:v = EINVAL
+shutdown s 0 = ENOTCONN
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x5
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 127.0.0.1:v
+peer v = 127.0.0.2:5001
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.45.
+udp s = 0
+udp v = 0
+connect s 10.0.2.15:v = 0
+udp u = 0
+udp t = 0
+sendmsg s bad0+4 NOSIGNAL = 4
+peer v = ENOTCONN
+peer u = ENOTCONN
+send u 1 10.0.2.15:s = 1
+send v 1472 = EDESTADDRREQ
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:5009
+events s = 0xc
+recv s 64 = ECONNREFUSED
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:v
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.46.
+udp s waits = 0
+udp t = 0
+send s 3 10.0.2.15:t = 3
+udp u = 0
+udp v = 0
+send t 10 = EDESTADDRREQ
+recv s 0 CLOEXEC PEEK = EAGAIN
+send u 10 127.0.0.1:t OOB = EOPNOTSUPP
+send t 40 = EDESTADDRREQ
+readv s 0+0 = 0 -
+recv t 64 ERRQUEUE = EAGAIN
+recv v 64 = EAGAIN
+sendmsg s 2+-1 127.0.0.1:t = EINVAL
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random local 2.47.
+udp s = 0
+send s 1 data=bad 127.0.0.1:u = EFAULT
+udp u = 0
+udp t = 0
+own s = 0.0.0.0:s
+read s 0 = 0 -
+error u = 0
+send u 1472 10.0.2.15:t = 1472
+events u = 0x4
+connect t 10.0.2.15:s = 0
+error s = 0
+own s = 0.0.0.0:s
+events s = 0x4
+send u 10 WAITALL PEEK = EDESTADDRREQ
+own t = 10.0.2.15:t
+shutdown u 3 = EINVAL
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 10.0.2.15:s
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.48.
+udp s = 0
+recvmsg s 64 WAITALL ERRQUEUE = EAGAIN
+udp t = 0
+events t = 0x4
+udp u waits = 0
+sendmsg u 3+bad5 10.0.2.15:t TRUNC WAITALL = EFAULT
+send s 40 WAITALL NOSIGNAL = EDESTADDRREQ
+recvmsg s 64 message=bad = EFAULT
+recv u 4 = EAGAIN
+connect s 0.0.0.0:0 family=0 = 0
+own t = 0.0.0.0:0
+read t 3 = EAGAIN
+send u 3 127.0.0.1:s = 3
+shutdown t 0 = ENOTCONN
+bind t 10.0.2.15:t family=1 = EAFNOSUPPORT
+readv s none = 0 -
+recv u 64 = EAGAIN
+send s 65508 WAITALL NOSIGNAL = EDESTADDRREQ
+read t 3 = EAGAIN
+send u 10 WAITALL = EDESTADDRREQ
+connect u 0.0.0.0:0 family=0 = 0
+bind t 0.0.0.0:u = 0
+connect t 0.0.0.0:0 family=0 = 0
+sendmsg t 1*1025 127.0.0.1:u = EMSGSIZE
+recv u 2000 = EAGAIN
+writev u 0+0 = 0
+own s = 0.0.0.0:s
+send s 1 127.0.0.1:s = 1
+events t = 0x5
+events t = 0x5
+events s = 0x5
+own t = 0.0.0.0:t
+connect u 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x5
+recv s 64 = 1 j from 127.0.0.1:s
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.49.
+udp s waits = 0
+udp t = 0
+recvmsg s 1*1025 = EMSGSIZE
+peer s = ENOTCONN
+sendmsg t 1+0+7 127.0.0.1:s = 8
+connect t 0.0.0.0:t = 0
+own t = 127.0.0.1:t
+connect t 127.0.0.2:5002 = 0
+events t = 0x4
+sendmsg s none = EDESTADDRREQ
+send t 1472 127.0.0.1:5001 = 1472
+connect t 10.0.2.15:t = 0
+send s 10 10.0.2.15:t NOSIGNAL = 10
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 10.0.2.15:t
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random local 2.50.
+udp u = 0
+udp s = 0
+udp t = 0
+send s 1 data=bad NOSIGNAL = EDESTADDRREQ
+events s = 0x4
+own s size=bad = EFAULT
+shutdown u 0 = ENOTCONN
+write s 1 = EDESTADDRREQ
+connect u 0.0.0.0:0 family=0 = 0
+events s = 0x4
+bind t 10.0.2.15:0 = 0
+writev t 5 = EDESTADDRREQ
+shutdown u 2 = ENOTCONN
+connect u 10.0.2.15:u = 0
+events u = 0x15
+write u 1 = EPIPE
+recv u 64 DONTWAIT = EAGAIN
+send t 1472 10.0.2.15:u = 1472
+connect s 10.0.2.15:5002 = 0
+recv u 2000 = EAGAIN
+own t = 10.0.2.15:t
+connect u 127.0.0.1:u = 0
+shutdown t 0 = ENOTCONN
+sendmsg t 2+-1 TRUNC = EINVAL
+connect t 10.0.2.15:t family=1 = EAFNOSUPPORT
+readv t 2+bad5 = EAGAIN
+waiting t = 0
+peer u room=40 = 127.0.0.1:u size 16
+sendmsg s 3+5 127.0.0.1:s OOB = EOPNOTSUPP
+events u = 0x15
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:5002
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:u
+peer u = 127.0.0.1:u
+events u = 0x15
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.51.
+udp s waits = 0
+peer s = ENOTCONN
+writev s 0+0 = 0
+events s = 0x4
+readv s 0+0 = 0 -
+recv s 0 = EAGAIN
+bind s 127.0.0.2:s = 0
+bind s 0.0.0.0:s len=128 = EINVAL
+own s = 127.0.0.2:5009
+own s = 127.0.0.2:5009
+events s = 0x4
+peer s = ENOTCONN
+recvmsg s 2+bad5 = EAGAIN
+sendmsg s bad0+4 127.0.0.1:s = 4
+events s = 0x4
+write s 65508 = EDESTADDRREQ
+error s = 0
+sendmsg s 1*1025 OOB = EMSGSIZE
+bind s 127.0.0.1:0 = EINVAL
+bind s 127.0.0.1:0 = EINVAL
+send s 40 10.0.2.15:0 PEEK = EINVAL
+shutdown s 1 = ENOTCONN
+own s = 127.0.0.2:5009
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random local 2.52.
+udp t waits = 0
+udp u = 0
+own t = 0.0.0.0:0
+connect u 0.0.0.0:0 family=0 = 0
+shutdown t 1 = ENOTCONN
+udp s = 0
+write s 65508 = EDESTADDRREQ
+bind s 127.0.0.1:u family=10 = EAFNOSUPPORT
+send u 10 = EDESTADDRREQ
+recv t 2000 CLOEXEC = EAGAIN
+recv s 64 DONTWAIT = EAGAIN
+write u 0 data=bad = EDESTADDRREQ
+own u = 0.0.0.0:u
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.53.
+udp s = 0
+bind s 127.0.0.2:5002 = 0
+write s 0 data=bad = EDESTADDRREQ
+send s 3 10.0.2.15:5001 = 3
+connect s 127.0.0.1:s = 0
+send s 10 127.0.0.1:5001 OOB = EOPNOTSUPP
+recv s 2000 = EAGAIN
+recv s 64 PEEK DONTWAIT = EAGAIN
+bind s 10.0.2.15:0 = EINVAL
+send s 0 DONTWAIT = 0
+shutdown s 2 = 0
+connect s 0.0.0.0:s = 0
+close s = 0
+udp s = 0
+recv s 64 = EAGAIN
+own s = 0.0.0.0:0
+own s = 0.0.0.0:0
+recv s 4 = EAGAIN
+send s 1 127.0.0.2:s OOB = EOPNOTSUPP
+close s = 0
+udp s waits = 0
+error s = 0
+own s = 0.0.0.0:0
+connect s 127.0.0.1:s = 0
+connect s 10.0.2.15:s = 0
+read s 64 = EAGAIN
+send s 10 = 10
+sendmsg s 2+-1 0.0.0.0:5002 = EINVAL
+read s 64 = ECONNREFUSED
+send s 0 OOB = EOPNOTSUPP
+error s = 0
+own s = 127.0.0.1:s
+peer s = 10.0.2.15:s
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random local 2.54.
+udp t = 0
+udp u waits = 0
+udp s = 0
+write u 5 = EDESTADDRREQ
+events t = 0x4
+recvmsg t 64 = EAGAIN
+bind s 127.0.0.1:0 = 0
+send t 1 10.0.2.15:t PEEK = 1
+connect u 127.0.0.1:s = 0
+bind u 0.0.0.0:5001 = EINVAL
+recv s 0 = EAGAIN
+events t = 0x4
+connect s 0.0.0.0:0 family=0 = 0
+connect s 10.0.2.15:s = 0
+send u 3 127.0.0.2:u = 3
+own s = 127.0.0.1:s
+peer s = 10.0.2.15:?
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:?
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.55.
+udp t = 0
+recv t 2000 data=bad = EAGAIN
+udp s = 0
+udp u = 0
+write u 5 = EDESTADDRREQ
+connect s 0.0.0.0:5001 = 0
+recvmsg s 3+40 DONTWAIT = EAGAIN
+sendmsg u 1*1025 none TRUNC = EMSGSIZE
+write s 5 = 5
+events s = 0xc
+sendmsg s bad0+4 127.0.0.2:t = ECONNREFUSED
+own u = 0.0.0.0:u
+readv u 2+bad5 = EAGAIN
+bind t 10.0.2.15:s = 0
+connect t 0.0.0.0:0 family=0 = 0
+recvmsg u none = EAGAIN
+close u = 0
+bind t 127.0.0.1:t = EINVAL
+recv t 64 = EAGAIN
+readv s 2+bad5 = EAGAIN
+shutdown t 0 = ENOTCONN
+read s 3 = EAGAIN
+own t = 10.0.2.15:s
+write t 1 = EDESTADDRREQ
+connect s 127.0.0.1:u = 0
+send s 3 127.0.0.2:t OOB = EOPNOTSUPP
+connect s 10.0.2.15:t = 0
+own s = 127.0.0.1:s
+peer s = 10.0.2.15:s
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:s
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random local 2.56.
+udp s = 0
+waiting s = 0
+waiting s = 0
+recv s 9 = EAGAIN
+recv s 4 = EAGAIN
+own s = 0.0.0.0:0
+events s = 0x4
+bind s 127.0.0.1:0 = 0
+events s = 0x4
+connect s 10.0.2.15:s = 0
+readv s 0+0 = 0 -
+sendmsg s 40 127.0.0.1:s OOB = EOPNOTSUPP
+own s = 127.0.0.1:s
+send s 1472 = 1472
+send s 3 0.0.0.0:s = ECONNREFUSED
+own s = 127.0.0.1:s
+recv s 64 PEEK = EAGAIN
+writev s none = 0
+write s 1 = 1
+connect s 0.0.0.0:5001 = 0
+writev s none = 0
+waiting s = 0
+send s 1 data=bad 127.0.0.1:s = ECONNREFUSED
+sendmsg s 2+-1 = EINVAL
+recv s 4 = EAGAIN
+read s 64 = EAGAIN
+recv s 0 DONTWAIT = EAGAIN
+bind s 0.0.0.0:s = EINVAL
+recv s 64 PEEK WAITALL = EAGAIN
+connect s 0.0.0.0:s = 0
+recv s 64 from=bad room=0 PEEK WAITALL = EAGAIN
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:s
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random local 2.57.
+udp t = 0
+udp u = 0
+recvmsg t 0 = EAGAIN
+close t = 0
+recv u 64 data=bad from=bad room=0 = EAGAIN
+udp t = 0
+bind t 10.0.2.15:5001 = 0
+connect u 0.0.0.0:s = 0
+bind t 0.0.0.0:t = EINVAL
+udp s waits = 0
+own s = 0.0.0.0:0
+connect u 0.0.0.0:0 family=0 = 0
+events t = 0x4
+connect t 10.0.2.15:u = 0
+recv u 4 = EAGAIN
+events s = 0x4
+peer t = 10.0.2.15:u
+recv s 0 WAITALL PEEK = EAGAIN
+bind u 127.0.0.2:s = 0
+send u 3 = EDESTADDRREQ
+send s 1 127.0.0.1:u = 1
+writev t 0+0 = 0
+send s 10 = EDESTADDRREQ
+connect t 0.0.0.0:0 family=0 = 0
+connect u 10.0.2.15:t = 0
+connect s 0.0.0.0:u = 0
+connect u 127.0.0.1:t = 0
+recv s 64 = EAGAIN
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5009
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:5001
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.2:5009
+peer u = 127.0.0.1:5001
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random local 2.58.
+udp s waits = 0
+connect s 127.0.0.2:s = 0
+bind s 127.0.0.1:0 = EINVAL
+connect s 0.0.0.0:s = 0
+write s 1 = 1
+shutdown s 1 = 0
+events s = 0x5
+own s = 127.0.0.1:s
+send s 1 127.0.0.1:s = EPIPE
+send s 3 127.0.0.2:s DONTWAIT TRUNC = EPIPE
+writev s 2+bad1 = EPIPE
+sendmsg s 3+bad5 = EPIPE
+writev s 5 = EPIPE
+send s 40 0.0.0.0:s DONTWAIT = EPIPE
+own s = 127.0.0.1:s
+bind s 0.0.0.0:s = EINVAL
+send s 10 10.0.2.15:s = EPIPE
+own s = 127.0.0.1:s
+bind s 0.0.0.0:s = EINVAL
+close s = 0
+udp s = 0
+read s 3 = EAGAIN
+connect s 127.0.0.1:s = 0
+recvmsg s 3+40 = EAGAIN
+bind s 0.0.0.0:s = EINVAL
+bind s 127.0.0.1:5001 family=10 = EAFNOSUPPORT
+error s = 0
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random local 2.59.
+udp t waits = 0
+recv t 64 data=bad room=0 = EAGAIN
+error t = 0
+udp v = 0
+events v = 0x4
+readv t none = 0 -
+recvmsg v none = EAGAIN
+recvmsg t none CLOEXEC WAITALL = EAGAIN
+udp u waits = 0
+shutdown t 1 = ENOTCONN
+peer t = ENOTCONN
+udp s = 0
+recv u 64 PEEK = EAGAIN
+peer s = ENOTCONN
+connect u 127.0.0.1:s = 0
+recv t 9 from=bad = EAGAIN
+write t 65508 = EDESTADDRREQ
+connect u 0.0.0.0:0 family=0 = 0
+waiting s = 0
+sendmsg s 3 10.0.2.15:t TRUNC = 3
+own s = 0.0.0.0:s
+own v = 0.0.0.0:0
+events s = 0x4
+connect s 10.0.2.15:5001 = 0
+shutdown v 3 = EINVAL
+read s 3 = EAGAIN
+own s = 10.0.2.15:s
+send v 65508 PEEK = EDESTADDRREQ
+send u 0 127.0.0.1:5001 = 0
+send v 10 127.0.0.1:s = 10
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:5001
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = 3 fgh from 10.0.2.15:s
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:v
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.0.
+udp v = 0
+udp u = 0
+peer u = ENOTCONN
+connect v 127.0.0.1:s = 0
+udp s = 0
+bind u 10.0.2.15:u = 0
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own u = 10.0.2.15:5009
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 127.0.0.1:v
+peer v = 127.0.0.1:5009
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.1.
+udp t = 0
+udp v = 0
+send v 1472 = EDESTADDRREQ
+udp u = 0
+peer u = ENOTCONN
+udp s = 0
+sendmsg v 3+bad5 TRUNC DONTWAIT = EDESTADDRREQ
+bind s 10.0.2.15:t = 0
+waiting t = 0
+connect s 10.0.2.15:t = 0
+events s = 0x4
+send v 40 127.0.0.1:s len=0 = EINVAL
+peer u = ENOTCONN
+bind t 10.0.2.15:v = EADDRINUSE
+shutdown s 0 = 0
+recv s 0 = EAGAIN
+send t 10 none = EDESTADDRREQ
+send u 40 10.0.2.15:s = 40
+recv s 64 data=bad = EAGAIN
+events t = 0x4
+connect t 0.0.0.0:0 family=0 = 0
+bind s 127.0.0.1:s family=0 = EAFNOSUPPORT
+recv u 64 room=0 = EAGAIN
+read s 64 = EAGAIN
+shutdown s 1 = 0
+bind s 10.0.2.15:t = EINVAL
+send u 1 none DONTWAIT = EDESTADDRREQ
+own s = 10.0.2.15:5009
+peer s = 10.0.2.15:5009
+events s = 0x15
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:v
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.2.
+udp v = 0
+own v = 0.0.0.0:0
+udp s = 0
+udp t = 0
+recv t 64 data=bad = EAGAIN
+udp u = 0
+readv u 2+bad5 = EAGAIN
+write u 0 = EDESTADDRREQ
+own u = 0.0.0.0:u
+bind u 127.0.0.1:t = EINVAL
+error u = 0
+close s = 0
+own t = 0.0.0.0:0
+connect t 127.0.0.1:t = 0
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:5009
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.3.
+udp u waits = 0
+send u 10 10.0.2.77:t = 10
+write u 1 = EDESTADDRREQ
+write u 5 = EDESTADDRREQ
+udp t = 0
+udp s = 0
+send u 10 10.0.2.77:u = 10
+shutdown t 1 = ENOTCONN
+read s 64 = EAGAIN
+recv t 64 = EAGAIN
+connect u 10.0.2.77:u = 0
+send u 1 0.0.0.0:t = 1
+connect t 0.0.0.0:0 family=0 = 0
+recv u 9 = EAGAIN
+bind s 127.0.0.1:5002 = 0
+recv u 64 CLOEXEC = EAGAIN
+bind s 10.0.2.15:s = EINVAL
+recv s 0 data=bad ERRQUEUE = EAGAIN
+events t = 0x4
+connect u 10.0.2.15:5002 = 0
+readv t 3+40 = EAGAIN
+recvmsg t none from=none room=9 = EAGAIN
+connect u 0.0.0.0:0 family=0 = 0
+peer s room=4 = ENOTCONN
+connect u 10.0.2.77:u = 0
+error u = 0
+shutdown t 0 = ENOTCONN
+sendmsg s 3+5 10.0.2.15:5002 = 8
+connect s 0.0.0.0:s = 0
+recv t 2000 = EAGAIN
+recv u 2000 = EAGAIN
+own s = 127.0.0.1:5002
+peer s = 127.0.0.1:5002
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x15
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:u
+peer u = 10.0.2.77:?
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.4.
+udp u = 0
+udp t = 0
+udp s = 0
+shutdown t 0 = ENOTCONN
+recv u 0 = EAGAIN
+recv u 9 DONTWAIT ERRQUEUE = EAGAIN
+connect s 10.0.2.15:u = 0
+bind u 127.0.0.1:s = 0
+waiting u = 0
+own t = 0.0.0.0:0
+waiting t = 0
+write u 1 = EDESTADDRREQ
+sendmsg u none = EDESTADDRREQ
+sendmsg s 10 = 10
+sendmsg u 1*1025 0.0.0.0:0 = EMSGSIZE
+sendmsg u 1*1025 bad OOB = EFAULT
+own u = 127.0.0.1:s
+write u 0 = EDESTADDRREQ
+events u = 0x4
+connect u 127.0.0.2:t = 0
+bind s 127.0.0.1:u = EINVAL
+send s 1 127.0.0.1:t = ECONNREFUSED
+peer u = 127.0.0.2:5009
+sendmsg s 1*1025 bad = EFAULT
+shutdown u 1 = 0
+recv s 0 WAITALL = EAGAIN
+own t = 0.0.0.0:0
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:5009
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:s
+peer u = 127.0.0.2:5009
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.5.
+udp u = 0
+udp t = 0
+read t 3 = EAGAIN
+send u 10 10.0.2.15:u OOB = EOPNOTSUPP
+udp s = 0
+own t = 0.0.0.0:0
+own t = 0.0.0.0:0
+events u = 0x4
+recvmsg u 1*1025 = EMSGSIZE
+recv s 2000 = EAGAIN
+connect t 0.0.0.0:0 family=0 = 0
+recv u 9 = EAGAIN
+bind u 127.0.0.1:0 = EINVAL
+read s 0 = 0 -
+events u = 0x4
+peer u = ENOTCONN
+connect t 10.0.2.77:t = 0
+connect u 10.0.2.77:t family=1 = EAFNOSUPPORT
+sendmsg t 1+0+7 = 8
+send u 10 127.0.0.1:0 = EINVAL
+bind u 127.0.0.1:5001 family=1 = EAFNOSUPPORT
+own u = 0.0.0.0:u
+recv s 2000 = EAGAIN
+send t 1472 data=bad 127.0.0.2:t = EFAULT
+read t 3 = EAGAIN
+recvmsg u 2+bad5 from=none OOB = EAGAIN
+connect t 10.0.2.77:s = 0
+send s 0 127.0.0.1:u = 0
+recv s 9 from=none = EAGAIN
+connect s 127.0.0.2:5002 = 0
+recv t 0 ERRQUEUE WAITALL = EAGAIN
+send t 10 = 10
+own s = 127.0.0.1:s
+peer s = 127.0.0.2:5002
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 10.0.2.77:5009
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x5
+recv u 64 = 0 - from 127.0.0.1:s
+recv u 64 = EAGAIN
+
+# Random card 2.6.
+udp t = 0
+recv t 9 = EAGAIN
+send t 0 127.0.0.2:s WAITALL NOSIGNAL = 0
+udp s = 0
+connect t 127.0.0.2:5001 = 0
+readv s 64 = EAGAIN
+peer t = 127.0.0.2:5001
+recv t 0 = EAGAIN
+connect t 10.0.2.77:s = EINVAL
+readv s 64 = EAGAIN
+events s = 0x4
+recvmsg t 64 = EAGAIN
+readv t 3+40 = EAGAIN
+write t 0 = 0
+connect t 10.0.2.15:t = 0
+own s = 0.0.0.0:0
+waiting s = 0
+connect t 127.0.0.1:t = 0
+connect s 0.0.0.0:0 family=0 = 0
+connect t 10.0.2.15:s = 0
+write s 65508 = EDESTADDRREQ
+recvmsg t 0 OOB = ECONNREFUSED
+send s 10 = EDESTADDRREQ
+send s 10 0.0.0.0:s OOB = EOPNOTSUPP
+connect t 0.0.0.0:0 family=0 = 0
+send s 1472 = EDESTADDRREQ
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random card 2.7.
+udp v = 0
+udp u = 0
+send v 65508 = EDESTADDRREQ
+udp t = 0
+close v = 0
+recv u 9 = EAGAIN
+recv u 64 = EAGAIN
+udp v = 0
+error u = 0
+sendmsg u 3+bad5 0.0.0.0:s = EFAULT
+own u = 0.0.0.0:u
+udp s waits = 0
+bind t 0.0.0.0:0 = 0
+recv t 0 = EAGAIN
+connect v 0.0.0.0:t = 0
+send v 1 0.0.0.0:s = 1
+connect u 127.0.0.1:v = 0
+recv u 4 ERRQUEUE = EAGAIN
+send u 1472 = 1472
+error s = 0
+connect t 0.0.0.0:0 family=0 = 0
+events v = 0x4
+own t = 0.0.0.0:0
+bind t 10.0.2.15:v = 0
+own v room=0 = nothing size 16
+events v = 0x4
+own s = 0.0.0.0:0
+error t = 0
+connect v 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:t
+events u = 0xc
+recv u 64 = ECONNREFUSED
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.8.
+udp v = 0
+recvmsg v 3+40 room=-1 = EINVAL
+udp u waits = 0
+udp t = 0
+udp s = 0
+read t 64 = EAGAIN
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.9.
+udp t = 0
+bind t 10.0.2.15:u = 0
+udp s waits = 0
+send s 10 0.0.0.0:5001 = 10
+udp u waits = 0
+peer s = ENOTCONN
+peer t = ENOTCONN
+write s 1 = EDESTADDRREQ
+readv s 64 = EAGAIN
+close u = 0
+udp u waits = 0
+recv s 0 data=bad ERRQUEUE = EAGAIN
+readv u 3+40 = EAGAIN
+events s = 0x4
+bind s 10.0.2.15:0 = EINVAL
+recvmsg u 3+40 = EAGAIN
+recvmsg u 64 from=none room=9 = EAGAIN
+events s = 0x4
+close t = 0
+udp t = 0
+readv u 3+40 = EAGAIN
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.10.
+udp s = 0
+own s = 0.0.0.0:0
+bind s 10.0.2.15:v = 0
+send s 40 10.0.2.15:v OOB = EOPNOTSUPP
+peer s = ENOTCONN
+udp t waits = 0
+write s 0 = EDESTADDRREQ
+udp u = 0
+send t 1472 127.0.0.1:u = 1472
+own t = 0.0.0.0:t
+sendmsg s 1+0+7 0.0.0.0:v = 8
+udp v = 0
+peer s = ENOTCONN
+write t 65508 = EDESTADDRREQ
+writev u 3+4 = EDESTADDRREQ
+events t = 0x4
+connect s 0.0.0.0:0 family=0 = 0
+own s = 10.0.2.15:5009
+peer s = ENOTCONN
+events s = 0x5
+recv s 64 = 8 pqrs.. from 10.0.2.15:5009
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.11.
+udp u = 0
+udp s = 0
+udp t waits = 0
+peer s = ENOTCONN
+events s = 0x4
+send t 10 = EDESTADDRREQ
+send s 1 = EDESTADDRREQ
+waiting s = 0
+send s 3 0.0.0.0:t len=128 = 3
+connect s 127.0.0.2:s = 0
+send s 40 OOB = EOPNOTSUPP
+connect s 0.0.0.0:0 family=0 = 0
+recv u 4 = EAGAIN
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = 3 klm from 127.0.0.1:s
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.12.
+udp t = 0
+udp s = 0
+connect s 127.0.0.1:u = 0
+connect s 0.0.0.0:0 family=0 = 0
+udp u = 0
+connect t 0.0.0.0:0 family=0 = 0
+events u = 0x4
+read u 0 = 0 -
+readv u none = 0 -
+readv t 64 = EAGAIN
+bind u 0.0.0.0:t = 0
+send u 1 127.0.0.1:s = 1
+error t = 0
+recvmsg u 1*1025 = EMSGSIZE
+connect s 10.0.2.77:s = 0
+waiting u = 0
+recvmsg s 3+40 = EAGAIN
+write t 5 = EDESTADDRREQ
+recvmsg s 64 = EAGAIN
+shutdown s 2 = 0
+bind t 10.0.2.15:0 = EINVAL
+recv u 4 data=bad = EAGAIN
+shutdown t 1 = ENOTCONN
+writev t none = 0
+recvmsg t 2+bad5 = EAGAIN
+readv s 64 = EAGAIN
+bind s 10.0.2.15:s = EINVAL
+own s = 10.0.2.15:s
+peer s = 10.0.2.77:?
+events s = 0x15
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:5009
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.13.
+udp v waits = 0
+send v 0 = EDESTADDRREQ
+udp u = 0
+udp t = 0
+bind v 127.0.0.1:5002 = EINVAL
+peer u = ENOTCONN
+recv v 2000 OOB = EAGAIN
+recv v 9 data=bad = EAGAIN
+udp s = 0
+own t = 0.0.0.0:0
+own v = 0.0.0.0:v
+events t = 0x4
+connect t 127.0.0.1:t = 0
+bind s 0.0.0.0:v = EADDRINUSE
+events u = 0x4
+bind s 127.0.0.1:t = EADDRINUSE
+send s 10 127.0.0.1:s = 10
+write v 65508 = EDESTADDRREQ
+error s = 0
+connect t 0.0.0.0:0 family=0 = 0
+connect t 0.0.0.0:t = 0
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+connect t 127.0.0.1:t = 0
+write t 0 = 0
+recv u 64 = EAGAIN
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:t
+events t = 0x5
+recv t 64 = 0 - from 127.0.0.1:t
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:v
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.14.
+udp t = 0
+udp v = 0
+udp u waits = 0
+connect t 127.0.0.1:u = 0
+udp s waits = 0
+recvmsg t 1*1025 = EMSGSIZE
+read s 64 = EAGAIN
+recv u 0 ERRQUEUE = EAGAIN
+recv s 64 = EAGAIN
+bind u 127.0.0.2:5002 = 0
+send u 10 127.0.0.1:5002 = 10
+connect v 127.0.0.1:u = 0
+shutdown s 0 = ENOTCONN
+peer u = ENOTCONN
+shutdown t 0 = 0
+own t = 127.0.0.1:t
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x5
+recv s 64 = 0 - from nobody
+recv s 64 = 0 - from nobody
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:5009
+events t = 0x5
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.2:5002
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 127.0.0.1:v
+peer v = 127.0.0.1:5002
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.15.
+udp t = 0
+recv t 4 = EAGAIN
+recv t 9 = EAGAIN
+udp u = 0
+recvmsg t 1*1025 = EMSGSIZE
+writev t 0+0 = 0
+send t 65508 data=bad 0.0.0.0:s WAITALL = EMSGSIZE
+udp s = 0
+peer t = ENOTCONN
+recv t 0 PEEK = EAGAIN
+events t = 0x4
+send t 1 127.0.0.1:t WAITALL = 1
+send t 65508 data=bad 127.0.0.1:t len=200 = EINVAL
+sendmsg u 3+bad5 127.0.0.1:s TRUNC = EFAULT
+sendmsg t 3+bad5 10.0.2.77:s = EFAULT
+connect t 10.0.2.77:s = 0
+events s = 0x4
+recv t 64 = 1 k from 127.0.0.1:t
+write t 0 = 0
+shutdown t 1 = 0
+bind t 0.0.0.0:0 = EINVAL
+bind t 127.0.0.1:s = EINVAL
+connect t 127.0.0.1:t = 0
+read s 3 = EAGAIN
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 127.0.0.1:t
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.16.
+udp t = 0
+udp u = 0
+send t 65508 127.0.0.1:t = EMSGSIZE
+read t 64 = EAGAIN
+connect t 127.0.0.1:5002 = 0
+recv u 2000 WAITALL = EAGAIN
+udp s = 0
+connect u 0.0.0.0:0 family=0 = 0
+write u 0 = EDESTADDRREQ
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:5002
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.17.
+udp s waits = 0
+send s 10 10.0.2.77:5002 = 10
+readv s none = 0 -
+close s = 0
+udp s waits = 0
+connect s 0.0.0.0:s = 0
+send s 40 10.0.2.15:5001 = 40
+send s 10 127.0.0.1:s len=128 OOB = EOPNOTSUPP
+send s 10 10.0.2.15:s len=0 NOSIGNAL = EINVAL
+send s 1 10.0.2.77:s = EINVAL
+recvmsg s 64 = EAGAIN
+connect s 0.0.0.0:s = 0
+send s 10 data=bad 10.0.2.77:5001 WAITALL = EINVAL
+send s 3 0.0.0.0:s = 3
+recv s 0 PEEK = 0 - from 127.0.0.1:s
+events s = 0x5
+connect s 0.0.0.0:0 family=0 = 0
+bind s 127.0.0.1:0 = 0
+recv s 4 PEEK WAITALL = 3 efg from 127.0.0.1:?
+own s = 127.0.0.1:s
+sendmsg s 1 127.0.0.1:5002 OOB = EOPNOTSUPP
+readv s 64 = 3 efg
+peer s = ENOTCONN
+recv s 64 = EAGAIN
+connect s 0.0.0.0:0 family=0 = 0
+read s 64 = EAGAIN
+close s = 0
+
+# Random card 2.18.
+udp v waits = 0
+udp u = 0
+recv u 4 = EAGAIN
+events u = 0x4
+connect u 10.0.2.15:5002 = 0
+udp s = 0
+write u 65508 = EMSGSIZE
+udp t = 0
+recvmsg v 64 = EAGAIN
+write t 1 = EDESTADDRREQ
+events v = 0x4
+recv v 64 = EAGAIN
+own s = 0.0.0.0:0
+recvmsg u 64 = EAGAIN
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:u
+peer u = 10.0.2.15:5002
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.19.
+udp s = 0
+connect s 10.0.2.15:5001 = 0
+recvmsg s 2+bad5 = EAGAIN
+recvmsg s 0 = EAGAIN
+events s = 0x4
+bind s 0.0.0.0:0 = EINVAL
+connect s 10.0.2.77:s = 0
+error s = 0
+own s = 10.0.2.15:s
+peer s = 10.0.2.77:s
+sendmsg s 3+bad5 127.0.0.1:s = EFAULT
+send s 1472 = 1472
+events s = 0x4
+own s = 10.0.2.15:s
+peer s = 10.0.2.77:s
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.20.
+udp s waits = 0
+recv s 9 = EAGAIN
+udp u = 0
+recv u 4 = EAGAIN
+recv s 64 PEEK CLOEXEC = EAGAIN
+sendmsg u 1*1025 0.0.0.0:t = EMSGSIZE
+shutdown u 3 = EINVAL
+udp v = 0
+writev u 3+4 = EDESTADDRREQ
+udp t = 0
+bind v 127.0.0.1:u = EADDRINUSE
+events t = 0x4
+bind t 10.0.2.15:u = EADDRINUSE
+bind v 10.0.2.15:t = 0
+connect s 10.0.2.77:5002 = 0
+own u = 0.0.0.0:u
+recv t 9 ERRQUEUE = EAGAIN
+recv t 64 = EAGAIN
+shutdown t 0 = ENOTCONN
+send u 1472 = EDESTADDRREQ
+connect t 10.0.2.77:v = 0
+read u 3 = EAGAIN
+bind u 127.0.0.1:v = EINVAL
+recv u 4 = EAGAIN
+bind s 127.0.0.1:t = EINVAL
+readv t 2+bad5 = EAGAIN
+connect t 10.0.2.15:u = 0
+error s = 0
+recv s 2000 = EAGAIN
+bind s 0.0.0.0:5001 = EINVAL
+own s = 10.0.2.15:s
+peer s = 10.0.2.77:5002
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 10.0.2.15:u
+events t = 0x5
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 10.0.2.15:5009
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.21.
+udp v = 0
+udp t = 0
+udp u = 0
+udp s = 0
+write v 5 = EDESTADDRREQ
+recv s 64 = EAGAIN
+events v = 0x4
+shutdown v 1 = ENOTCONN
+recvmsg t 3+40 = EAGAIN
+shutdown v 2 = ENOTCONN
+bind v 0.0.0.0:v = EINVAL
+connect t 0.0.0.0:0 family=0 = 0
+waiting t = 0
+write u 65508 = EDESTADDRREQ
+send u 40 0.0.0.0:v PEEK TRUNC = 40
+error v = 0
+own v = 0.0.0.0:v
+recv s 64 = EAGAIN
+recvmsg t 1*1025 = EMSGSIZE
+events v = 0x15
+own u = 0.0.0.0:u
+recv v 2000 = 40 klmn.. from 127.0.0.1:u
+own u = 0.0.0.0:u
+connect t 0.0.0.0:0 family=0 = 0
+connect u 0.0.0.0:0 family=0 = 0
+send t 1 10.0.2.77:s = 1
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:v
+peer v = ENOTCONN
+events v = 0x15
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.22.
+udp s = 0
+udp v waits = 0
+udp u = 0
+bind u 127.0.0.1:s = 0
+connect v 10.0.2.15:5002 len=128 = 0
+bind u 0.0.0.0:u = EINVAL
+send u 1 DONTWAIT = EDESTADDRREQ
+connect s 127.0.0.1:v = 0
+recvmsg u 0 = EAGAIN
+send v 1472 = 1472
+udp t = 0
+connect t 0.0.0.0:0 family=0 = 0
+connect t 10.0.2.15:t = 0
+error u = 0
+read t 3 = EAGAIN
+recv u 64 TRUNC DONTWAIT = EAGAIN
+own s = 127.0.0.1:s
+sendmsg t bad0+4 10.0.2.77:v = 4
+bind t 10.0.2.15:v len=0 = EINVAL
+bind t 127.0.0.1:t = EINVAL
+bind t 10.0.2.2:0 = EADDRNOTAVAIL
+send u 0 data=bad 0.0.0.0:u PEEK = 0
+bind v 10.0.2.15:u = EINVAL
+own t = 10.0.2.15:t
+waiting u = 0
+recv v 64 = ECONNREFUSED
+recvmsg v 64 = EAGAIN
+own v = 10.0.2.15:v
+send s 3 bad = EFAULT
+close t = 0
+udp t = 0
+recvmsg u 3+40 from=bad = EFAULT
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:v
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:5009
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 10.0.2.15:v
+peer v = 10.0.2.15:5002
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.23.
+udp t = 0
+send t 1472 data=bad 10.0.2.77:t OOB = EOPNOTSUPP
+peer t room=40 = ENOTCONN
+udp s = 0
+send t 0 10.0.2.15:s = 0
+shutdown s 0 = ENOTCONN
+events s = 0x5
+own t = 0.0.0.0:t
+events s = 0x5
+sendmsg s 1*1025 127.0.0.1:t NOSIGNAL = EMSGSIZE
+connect t 10.0.2.77:5002 = 0
+connect t 127.0.0.1:s = 0
+connect s 10.0.2.15:t = 0
+send s 1472 10.0.2.15:5001 OOB = EOPNOTSUPP
+read t 64 = EAGAIN
+error s = 0
+recvmsg s 3+40 = EAGAIN
+recvmsg t 64 list=bad = EFAULT
+events s = 0x5
+connect t 0.0.0.0:0 family=0 = 0
+connect s 10.0.2.77:s = 0
+send t 10 10.0.2.77:t = 10
+bind s 127.0.0.2:t = EINVAL
+peer s = 10.0.2.77:s
+read s 0 data=bad = 0 -
+own s = 10.0.2.15:s
+peer s = 10.0.2.77:s
+events s = 0x5
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random card 2.24.
+udp v = 0
+udp u = 0
+peer u = ENOTCONN
+udp s = 0
+recv s 64 OOB = EAGAIN
+waiting v = 0
+bind s 127.0.0.2:u = 0
+udp t = 0
+own s = 127.0.0.2:5009
+recv t 64 PEEK ERRQUEUE = EAGAIN
+recvmsg t 3+40 PEEK ERRQUEUE = EAGAIN
+connect u 0.0.0.0:v = 0
+sendmsg s none 0.0.0.0:s WAITALL = 0
+connect v 0.0.0.0:5002 = 0
+sendmsg t 2+-1 127.0.0.1:u = EINVAL
+own v = 127.0.0.1:v
+connect u 0.0.0.0:s = 0
+connect s 0.0.0.0:u = 0
+connect u 10.0.2.77:5002 = EINVAL
+recvmsg u none = EAGAIN
+connect t 0.0.0.0:v = 0
+connect u 0.0.0.0:0 family=0 = 0
+error u = 0
+bind s 127.0.0.1:s = EINVAL
+recvmsg u 2+bad5 = EAGAIN
+read s 0 = 0 -
+recv t 64 = EAGAIN
+writev s 0+0 = 0
+own s = 127.0.0.2:5009
+peer s = 127.0.0.2:u
+events s = 0x5
+recv s 64 = 0 - from 127.0.0.2:5009
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:v
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 127.0.0.1:v
+peer v = 127.0.0.1:5002
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.25.
+udp u = 0
+udp t waits = 0
+send u 1472 = EDESTADDRREQ
+peer u = ENOTCONN
+shutdown u 1 = ENOTCONN
+udp s = 0
+recvmsg s 2+bad5 = EAGAIN
+peer s = ENOTCONN
+recv u 4 = EAGAIN
+sendmsg s bad0+4 OOB = EOPNOTSUPP
+send s 10 127.0.0.2:5002 DONTWAIT TRUNC = 10
+send u 3 = EDESTADDRREQ
+recv u 64 = EAGAIN
+send t 3 NOSIGNAL DONTWAIT = EDESTADDRREQ
+recvmsg t none = EAGAIN
+writev t 0+0 = 0
+send t 40 127.0.0.1:u OOB = EOPNOTSUPP
+error s = 0
+connect s 0.0.0.0:5001 = 0
+close s = 0
+recv u 64 = EAGAIN
+sendmsg t bad0+4 TRUNC = EDESTADDRREQ
+connect u 127.0.0.1:s = 0
+bind t 0.0.0.0:s family=0 = EINVAL
+udp s = 0
+readv u 3+40 = EAGAIN
+error u = 0
+recvmsg s 1*1025 = EMSGSIZE
+bind u 10.0.2.15:u = EINVAL
+connect t 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:s
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.26.
+udp s = 0
+connect s 10.0.2.77:5002 = 0
+shutdown s 0 = 0
+send s 40 data=bad 127.0.0.2:5002 TRUNC = EFAULT
+shutdown s 0 = 0
+write s 1 = 1
+read s 0 = 0 -
+error s = 0
+connect s 127.0.0.1:5001 = 0
+recv s 0 ERRQUEUE = EAGAIN
+sendmsg s 40 10.0.2.15:s PEEK NOSIGNAL = 40
+bind s 127.0.0.1:0 = EINVAL
+send s 1 0.0.0.0:5001 = 1
+connect s 127.0.0.2:s len=-1 = EINVAL
+error s = 0
+own s = 10.0.2.15:s
+peer s = 127.0.0.1:5001
+events s = 0x5
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.27.
+udp s = 0
+udp t waits = 0
+connect t 0.0.0.0:u = 0
+connect s 127.0.0.1:s = 0
+recvmsg t 3+40 = EAGAIN
+send s 3 0.0.0.0:u = 3
+recvmsg s 3+40 WAITALL = ECONNREFUSED
+read s 3 = EAGAIN
+udp u = 0
+recv t 64 data=bad = EAGAIN
+events u = 0x4
+recv t 64 = EAGAIN
+connect s 10.0.2.77:s = EINVAL
+peer t = 127.0.0.1:5009
+recv u 2000 data=bad size=bad = EAGAIN
+own u = 0.0.0.0:0
+sendmsg u none 10.0.2.15:s = 0
+own s = 127.0.0.1:s
+connect u 10.0.2.15:s = 0
+bind t 127.0.0.2:s = EINVAL
+connect s 0.0.0.0:0 family=0 = 0
+recv u 64 data=bad CLOEXEC PEEK = EAGAIN
+writev u none = 0
+writev t none = 0
+own t = 127.0.0.1:t
+send u 3 PEEK = 3
+recv t 64 = EAGAIN
+write u 0 = ECONNREFUSED
+read u 0 data=bad = 0 -
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:5009
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:u
+peer u = 10.0.2.15:s
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.28.
+udp s = 0
+connect s 127.0.0.1:5001 = 0
+recv s 2000 = EAGAIN
+recv s 64 = EAGAIN
+send s 10 10.0.2.77:5002 = EINVAL
+bind s 0.0.0.0:5001 = EINVAL
+error s = 0
+recv s 9 = EAGAIN
+shutdown s 0 = 0
+sendmsg s none 127.0.0.1:s = 0
+recv s 2000 = EAGAIN
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5001
+events s = 0x5
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.29.
+udp s = 0
+recv s 2000 = EAGAIN
+recv s 64 data=bad = EAGAIN
+udp t = 0
+recvmsg s 2+bad5 = EAGAIN
+send t 1 127.0.0.1:t DONTWAIT NOSIGNAL = 1
+read s 64 = EAGAIN
+events s = 0x4
+recvmsg t 2+bad5 = EAGAIN
+writev t 2+bad1 = EDESTADDRREQ
+recv t 9 = EAGAIN
+own t = 0.0.0.0:t
+connect s 0.0.0.0:s = 0
+connect t 10.0.2.77:s = 0
+bind s 0.0.0.0:t = EINVAL
+recvmsg s 2+bad5 = EAGAIN
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5009
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 10.0.2.77:s
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random card 2.30.
+udp s waits = 0
+connect s 0.0.0.0:s = 0
+peer s = 127.0.0.1:5009
+recv s 64 = EAGAIN
+events s = 0x4
+write s 5 = 5
+write s 5 = ECONNREFUSED
+bind s 127.0.0.1:0 = EINVAL
+bind s 127.0.0.1:s = EINVAL
+connect s 127.0.0.1:s = 0
+recv s 64 = EAGAIN
+sendmsg s none 10.0.2.77:s PEEK = EINVAL
+connect s 0.0.0.0:0 family=0 = 0
+recv s 2000 = EAGAIN
+recvmsg s 0 = EAGAIN
+connect s 10.0.2.77:s = 0
+recv s 64 = EAGAIN
+bind s 0.0.0.0:0 = EINVAL
+sendmsg s bad0+4 = 4
+own s = 10.0.2.15:s
+own s = 10.0.2.15:s
+peer s = 10.0.2.77:?
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.31.
+udp u = 0
+udp s = 0
+own u = 0.0.0.0:0
+bind s 10.0.2.15:u family=0 = EAFNOSUPPORT
+recv u 4 CLOEXEC = EAGAIN
+send u 65508 data=bad OOB = EOPNOTSUPP
+udp t = 0
+send s 1 bad NOSIGNAL = EFAULT
+recvmsg s 64 = EAGAIN
+close s = 0
+send u 1472 bad OOB = EFAULT
+events u = 0x4
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.32.
+udp s = 0
+send s 1 127.0.0.1:s NOSIGNAL = 1
+recv s 9 ERRQUEUE CLOEXEC = EAGAIN
+connect s 10.0.2.15:s = 0
+bind s 10.0.2.15:0 = EINVAL
+send s 1 = 1
+own s = 10.0.2.15:s
+bind s 10.0.2.15:0 = EINVAL
+bind s 127.0.0.1:0 = EINVAL
+send s 3 data=bad = EFAULT
+sendmsg s 2+-1 10.0.2.77:s PEEK DONTWAIT = EINVAL
+bind s 127.0.0.1:5001 = EINVAL
+send s 40 127.0.0.1:5002 = 40
+events s = 0x5
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:s
+events s = 0x5
+recv s 64 = 1 f from 10.0.2.15:s
+recv s 64 = EAGAIN
+
+# Random card 2.33.
+udp s = 0
+recvmsg s 3+40 = EAGAIN
+read s 64 = EAGAIN
+connect s 0.0.0.0:s = 0
+connect s 0.0.0.0:0 family=0 = 0
+send s 3 data=bad = EDESTADDRREQ
+close s = 0
+udp s = 0
+own s = 0.0.0.0:0
+recvmsg s 2+bad5 = EAGAIN
+sendmsg s 3+bad5 127.0.0.1:s len=128 = EFAULT
+read s 3 = EAGAIN
+connect s 0.0.0.0:0 family=0 = 0
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.34.
+udp u = 0
+udp s = 0
+error u = 0
+udp t waits = 0
+peer u = ENOTCONN
+connect u 10.0.2.77:t = 0
+send s 1 127.0.0.1:s DONTWAIT = 1
+recv t 9 = EAGAIN
+send t 1472 0.0.0.0:s = 1472
+bind u 127.0.0.2:s = EINVAL
+send u 3 127.0.0.2:s = 3
+own u = 10.0.2.15:u
+send t 1 127.0.0.1:s = 1
+events s = 0x5
+bind u 10.0.2.15:u = EINVAL
+send s 3 0.0.0.0:t = 3
+recv s 64 = 64 fghi.. from 127.0.0.1:t
+own s = 0.0.0.0:s
+write t 5 data=bad = EDESTADDRREQ
+writev s 2+bad1 = EDESTADDRREQ
+send u 40 = 40
+shutdown s 0 = ENOTCONN
+bind u 127.0.0.1:s = EINVAL
+connect s 127.0.0.1:5002 = 0
+connect u 0.0.0.0:0 family=0 = 0
+recv u 4 PEEK = EAGAIN
+recv s 4 = 3 klm from 10.0.2.15:u
+shutdown t 0 = ENOTCONN
+recv t 4 WAITALL = 3 uvw from 127.0.0.1:s
+connect u 127.0.0.1:u = 0
+peer s = 127.0.0.1:5002
+recv s 2000 room=0 WAITALL DONTWAIT = 1 p from nothing size 16
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5002
+events s = 0x5
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = 0 - from nobody
+recv t 64 = 0 - from nobody
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:?
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.35.
+udp v = 0
+recv v 9 = EAGAIN
+udp s waits = 0
+send s 10 = EDESTADDRREQ
+events s = 0x4
+own s = 0.0.0.0:s
+shutdown s 1 = ENOTCONN
+recv v 64 = EAGAIN
+recv v 9 from=none WAITALL = EAGAIN
+udp u = 0
+connect u 0.0.0.0:0 family=0 = 0
+read u 0 = 0 -
+recvmsg v none = EAGAIN
+writev u 3+4 = EDESTADDRREQ
+send v 1472 0.0.0.0:s = 1472
+udp t = 0
+send t 10 10.0.2.15:v TRUNC = 10
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x5
+recv s 64 = 64 klmn.. from 127.0.0.1:v
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:v
+peer v = ENOTCONN
+events v = 0x5
+recv v 64 = 10 pqrs.. from 10.0.2.15:t
+recv v 64 = EAGAIN
+
+# Random card 2.36.
+udp s = 0
+send s 3 NOSIGNAL = EDESTADDRREQ
+recvmsg s 0 = EAGAIN
+own s = 0.0.0.0:s
+recvmsg s 1*1025 = EMSGSIZE
+waiting s = 0
+recv s 64 = EAGAIN
+write s 65508 = EDESTADDRREQ
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.37.
+udp t = 0
+udp u = 0
+send t 65508 127.0.0.1:u = EMSGSIZE
+connect u 127.0.0.1:t = 0
+events t = 0x4
+recv u 0 = EAGAIN
+recv t 4 TRUNC PEEK = EAGAIN
+own t = 0.0.0.0:t
+recv u 64 = EAGAIN
+sendmsg t 3+bad5 PEEK WAITALL = EDESTADDRREQ
+peer u = 127.0.0.1:t
+recv u 64 = EAGAIN
+send u 1 127.0.0.1:t TRUNC = 1
+shutdown u 3 = EINVAL
+recv t 64 = 1 k from 127.0.0.1:u
+recv u 2000 TRUNC WAITALL = EAGAIN
+udp s = 0
+events s = 0x4
+send s 1472 0.0.0.0:u = 1472
+recv u 0 = EAGAIN
+send u 3 = 3
+send s 1 TRUNC = EDESTADDRREQ
+connect s 0.0.0.0:5002 = 0
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5002
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = 3 uvw from 127.0.0.1:u
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:t
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.38.
+udp u = 0
+udp t = 0
+udp s = 0
+send t 10 10.0.2.15:s = 10
+waiting s = 0
+connect u 0.0.0.0:0 family=0 = 0
+own t = 0.0.0.0:t
+connect s 0.0.0.0:s = 0
+events t = 0x4
+events u = 0x4
+connect t 10.0.2.15:t = 0
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5009
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 10.0.2.15:t
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.39.
+udp s = 0
+recv s 2000 WAITALL PEEK = EAGAIN
+connect s 10.0.2.15:5002 = 0
+write s 5 = 5
+shutdown s 3 = EINVAL
+write s 1 = ECONNREFUSED
+own s = 10.0.2.15:s
+peer s = 10.0.2.15:5002
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.40.
+udp s = 0
+bind s 127.0.0.1:0 = 0
+events s = 0x4
+send s 1 = EDESTADDRREQ
+sendmsg s 3+bad5 = EDESTADDRREQ
+send s 10 127.0.0.1:5001 len=200 OOB = EINVAL
+write s 5 = EDESTADDRREQ
+read s 0 = 0 -
+own s = 127.0.0.1:s
+peer s = ENOTCONN
+send s 1472 10.0.2.15:s = 1472
+connect s 0.0.0.0:0 family=0 = 0
+recv s 0 = EAGAIN
+write s 1 = EDESTADDRREQ
+recv s 0 data=bad = EAGAIN
+shutdown s 1 = ENOTCONN
+sendmsg s bad0+4 127.0.0.1:s = EPIPE
+waiting s = 0
+send s 1472 data=bad 127.0.0.1:s len=128 = EPIPE
+events s = 0x4
+own s = 127.0.0.1:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.41.
+udp t = 0
+udp u = 0
+peer t = ENOTCONN
+recv u 64 size=bad = EAGAIN
+send u 65508 = EDESTADDRREQ
+write u 0 = EDESTADDRREQ
+own t = 0.0.0.0:0
+write t 0 = EDESTADDRREQ
+own t = 0.0.0.0:t
+connect t 10.0.2.15:t = 0
+shutdown t 0 = 0
+error t = 0
+send t 10 WAITALL = 10
+udp s = 0
+connect s 0.0.0.0:0 family=0 = 0
+connect t 0.0.0.0:0 family=0 = 0
+own u room=40 = 0.0.0.0:u size 16
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = 10 pqrs.. from 10.0.2.15:t
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.42.
+udp t = 0
+readv t none = 0 -
+events t = 0x4
+events t = 0x4
+read t 3 = EAGAIN
+own t = 0.0.0.0:0
+send t 10 127.0.0.1:t = 10
+udp s = 0
+write t 1 = EDESTADDRREQ
+send t 1472 10.0.2.77:5002 = 1472
+own t = 0.0.0.0:t
+write t 1 = EDESTADDRREQ
+recv t 9 = EAGAIN
+connect s 127.0.0.1:t = 0
+peer s = 127.0.0.1:t
+connect t 0.0.0.0:0 family=0 = 0
+bind s 127.0.0.1:0 = EINVAL
+recvmsg s 64 CLOEXEC = EAGAIN
+connect s 0.0.0.0:0 family=0 = 0
+waiting t = 0
+connect s 0.0.0.0:0 family=0 = 0
+own t = 0.0.0.0:0
+recvmsg t 64 = EAGAIN
+own s = 0.0.0.0:0
+connect t 0.0.0.0:t family=10 = EAFNOSUPPORT
+connect t 127.0.0.1:t = 0
+events s = 0x4
+connect t 0.0.0.0:0 family=0 = 0
+recvmsg t none = EAGAIN
+connect t 127.0.0.1:s = 0
+send t 0 TRUNC NOSIGNAL = 0
+recv t 4 = ECONNREFUSED
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:s
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random card 2.43.
+udp t waits = 0
+udp s = 0
+send t 65508 10.0.2.15:u TRUNC = EMSGSIZE
+recv t 64 = EAGAIN
+connect t 127.0.0.1:s = 0
+udp u = 0
+send s 3 10.0.2.77:s = 3
+recvmsg s none = EAGAIN
+sendmsg u none = EDESTADDRREQ
+events s = 0x4
+peer s = ENOTCONN
+connect t 127.0.0.1:s = 0
+events t = 0x4
+bind t 10.0.2.15:s = EINVAL
+recvmsg u none from=bad = EAGAIN
+waiting u = 0
+recv u 64 data=bad = EAGAIN
+readv u 64 = EAGAIN
+own s = 0.0.0.0:s
+sendmsg s 1+0+7 = EDESTADDRREQ
+peer u = ENOTCONN
+shutdown u 0 = ENOTCONN
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:s
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x5
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.44.
+udp t = 0
+udp s = 0
+recv t 0 PEEK TRUNC = EAGAIN
+read t 3 = EAGAIN
+error t = 0
+shutdown s 1 = ENOTCONN
+bind s 0.0.0.0:5001 len=0 = EINVAL
+send s 10 = EDESTADDRREQ
+error s = 0
+recv t 64 = EAGAIN
+writev s 0+0 = 0
+write s 65508 = EDESTADDRREQ
+bind s 127.0.0.1:5002 = EINVAL
+events t = 0x4
+recvmsg t 64 OOB = EAGAIN
+read s 0 = 0 -
+peer s = ENOTCONN
+bind s 0.0.0.0:5001 = EINVAL
+sendmsg s 1 127.0.0.1:t TRUNC PEEK = EPIPE
+connect s 10.0.2.77:5002 = 0
+send s 1 NOSIGNAL = EPIPE
+events t = 0x4
+recv s 64 WAITALL = EAGAIN
+recv t 64 = EAGAIN
+own s = 10.0.2.15:s
+events s = 0x4
+recv t 4 = EAGAIN
+own s = 10.0.2.15:s
+send t 10 10.0.2.15:5002 OOB = EOPNOTSUPP
+send t 3 none = EDESTADDRREQ
+send s 40 data=bad OOB = EOPNOTSUPP
+own s = 10.0.2.15:s
+peer s = 10.0.2.77:5002
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random card 2.45.
+udp s = 0
+bind s 127.0.0.1:5001 = 0
+read s 3 = EAGAIN
+send s 40 0.0.0.0:s OOB = EOPNOTSUPP
+write s 0 = EDESTADDRREQ
+connect s 127.0.0.1:s = 0
+recv s 64 = EAGAIN
+events s = 0x4
+sendmsg s 3+bad5 = EFAULT
+recv s 2000 = EAGAIN
+send s 1472 = 1472
+send s 10 0.0.0.0:5002 PEEK = 10
+recvmsg s 0 = 0 - from 127.0.0.1:5001 name 16 control 0 flags 0x20
+send s 1472 10.0.2.15:s = 1472
+sendmsg s 1 127.0.0.1:s OOB = EOPNOTSUPP
+read s 64 = EAGAIN
+connect s 0.0.0.0:0 family=0 = 0
+recv s 2000 ERRQUEUE = EAGAIN
+send s 40 10.0.2.15:s OOB = EOPNOTSUPP
+own s room=8 = 127.0.0.1:5001 size 16
+bind s 127.0.0.1:5002 = EINVAL
+own s = 127.0.0.1:5001
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.46.
+udp s = 0
+recvmsg s 2+bad5 = EAGAIN
+send s 65508 = EDESTADDRREQ
+events s = 0x4
+sendmsg s 2+-1 10.0.2.77:s = EINVAL
+write s 1 = EDESTADDRREQ
+bind s 127.0.0.1:0 = EINVAL
+bind s 10.0.2.15:0 = EINVAL
+connect s 127.0.0.1:5001 = 0
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5001
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.47.
+udp u = 0
+udp s = 0
+bind s 127.0.0.1:u = 0
+bind u 10.0.2.15:0 = 0
+connect u 0.0.0.0:0 family=0 = 0
+udp t waits = 0
+own s = 127.0.0.1:5009
+own t = 0.0.0.0:0
+connect t 10.0.2.77:u = 0
+recv s 0 = EAGAIN
+events s = 0x4
+writev s 0+0 = 0
+bind t 0.0.0.0:5001 = EINVAL
+connect s 10.0.2.15:t len=-1 = EINVAL
+send t 65508 10.0.2.15:t = EMSGSIZE
+connect u 0.0.0.0:0 family=0 = 0
+own s = 127.0.0.1:5009
+connect s 127.0.0.1:u = 0
+own s = 127.0.0.1:5009
+peer s = 127.0.0.1:u
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 10.0.2.77:u
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:0
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.48.
+udp s = 0
+send s 3 10.0.2.15:s len=-1 WAITALL = EINVAL
+shutdown s 1 = ENOTCONN
+shutdown s 1 = ENOTCONN
+bind s 127.0.0.1:s = 0
+bind s 0.0.0.0:0 = EINVAL
+recv s 64 = EAGAIN
+recv s 4 = EAGAIN
+connect s 0.0.0.0:0 family=0 = 0
+own s = 127.0.0.1:5009
+bind s 10.0.2.15:0 = EINVAL
+send s 1 PEEK TRUNC = EDESTADDRREQ
+read s 3 = EAGAIN
+bind s 127.0.0.1:s = EINVAL
+peer s size=bad = ENOTCONN
+recv s 64 CLOEXEC = EAGAIN
+connect s 0.0.0.0:5001 family=10 = EAFNOSUPPORT
+bind s 10.0.2.15:0 = EINVAL
+sendmsg s none 10.0.2.77:s = EINVAL
+recv s 64 TRUNC = EAGAIN
+shutdown s 0 = ENOTCONN
+peer s = ENOTCONN
+send s 3 PEEK DONTWAIT = EDESTADDRREQ
+send s 10 10.0.2.77:s len=200 DONTWAIT = EINVAL
+bind s 127.0.0.1:5002 = EINVAL
+recv s 64 = EAGAIN
+readv s 3+40 = EAGAIN
+connect s 10.0.2.15:5002 family=1 = EAFNOSUPPORT
+own s = 127.0.0.1:5009
+own s = 127.0.0.1:5009
+peer s = ENOTCONN
+events s = 0x15
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.49.
+udp u = 0
+udp t = 0
+udp s = 0
+peer u = ENOTCONN
+waiting t = 0
+own s = 0.0.0.0:0
+connect u 127.0.0.1:5002 family=1 = EAFNOSUPPORT
+bind t 10.0.2.15:u = EADDRINUSE
+recv u 9 TRUNC = EAGAIN
+sendmsg t 3 127.0.0.2:s PEEK TRUNC = 3
+recv t 0 PEEK ERRQUEUE = EAGAIN
+own u = 0.0.0.0:u
+recvmsg t 0 room=-1 WAITALL TRUNC = EINVAL
+recvmsg s 1*1025 = EMSGSIZE
+recvmsg u 0 = EAGAIN
+recvmsg u 1*1025 = EMSGSIZE
+recv t 9 ERRQUEUE = EAGAIN
+own s = 0.0.0.0:0
+events s = 0x4
+waiting s = 0
+recv t 2000 = EAGAIN
+connect s 0.0.0.0:5001 len=2 = EINVAL
+connect t 127.0.0.2:u = 0
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.2:u
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.50.
+udp s = 0
+udp t = 0
+udp u = 0
+sendmsg t 3+5 = EDESTADDRREQ
+connect s 10.0.2.77:s = 0
+recv u 9 WAITALL CLOEXEC = EAGAIN
+send u 1 127.0.0.1:t = 1
+recvmsg u 64 = EAGAIN
+bind s 10.0.2.2:0 = EADDRNOTAVAIL
+close u = 0
+send t 1 127.0.0.1:s OOB = EOPNOTSUPP
+connect t 0.0.0.0:0 family=0 = 0
+own s = 10.0.2.15:s
+peer s = 10.0.2.77:5009
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = 1 f from 127.0.0.1:u
+recv t 64 = EAGAIN
+
+# Random card 2.51.
+udp t = 0
+udp s = 0
+writev t 0+0 = 0
+recvmsg t 64 WAITALL = EAGAIN
+recvmsg s 2+bad5 = EAGAIN
+events s = 0x4
+send t 3 10.0.2.15:s = 3
+peer s = ENOTCONN
+sendmsg s 1*1025 = EMSGSIZE
+connect s 0.0.0.0:t = 0
+close s = 0
+sendmsg t 1472 127.0.0.1:5001 OOB = EOPNOTSUPP
+udp s waits = 0
+own s = 0.0.0.0:0
+write t 5 = EDESTADDRREQ
+close s = 0
+write t 0 = EDESTADDRREQ
+read t 3 = EAGAIN
+send t 1 127.0.0.1:5002 len=15 = EINVAL
+udp s = 0
+sendmsg t none WAITALL PEEK = EDESTADDRREQ
+own s = 0.0.0.0:0
+recv t 2000 = EAGAIN
+events s = 0x4
+readv t 64 = EAGAIN
+peer t = ENOTCONN
+bind t 127.0.0.1:0 = EINVAL
+bind t 0.0.0.0:t = EINVAL
+own t = 0.0.0.0:t
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+
+# Random card 2.52.
+udp v = 0
+udp u = 0
+udp t = 0
+udp s = 0
+read u 3 = EAGAIN
+write v 1 = EDESTADDRREQ
+events v = 0x4
+connect u 10.0.2.77:5001 = 0
+read u 0 = 0 -
+recv t 64 data=bad = EAGAIN
+recvmsg u 2+bad5 = EAGAIN
+peer s = ENOTCONN
+sendmsg v 3+bad5 10.0.2.77:t = EFAULT
+recv v 64 = EAGAIN
+peer v = ENOTCONN
+send v 1 = EDESTADDRREQ
+connect s 0.0.0.0:0 family=0 = 0
+send u 10 10.0.2.15:u OOB = EOPNOTSUPP
+recv t 0 ERRQUEUE TRUNC = EAGAIN
+own s = 0.0.0.0:0
+recvmsg u 3+40 = EAGAIN
+events s = 0x4
+connect u 127.0.0.1:u = 0
+events s = 0x4
+own s = 0.0.0.0:0
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:0
+peer t = ENOTCONN
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:u
+peer u = 127.0.0.1:u
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:v
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.53.
+udp s = 0
+connect s 0.0.0.0:5002 = 0
+bind s 0.0.0.0:s = EINVAL
+recvmsg s 64 DONTWAIT = EAGAIN
+writev s 3+4 = 7
+peer s = 127.0.0.1:5002
+own s = 127.0.0.1:s
+recvmsg s 64 = ECONNREFUSED
+connect s 0.0.0.0:5001 = 0
+send s 3 = 3
+own s = 127.0.0.1:s
+events s = 0xc
+connect s 127.0.0.1:s = 0
+write s 1 = ECONNREFUSED
+write s 0 = 0
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:s
+events s = 0x5
+recv s 64 = 0 - from 127.0.0.1:s
+recv s 64 = EAGAIN
+
+# Random card 2.54.
+udp t = 0
+udp s waits = 0
+bind s 10.0.2.15:s = 0
+events t = 0x4
+sendmsg t 40 = EDESTADDRREQ
+send t 1 10.0.2.15:s OOB = EOPNOTSUPP
+own s = 10.0.2.15:5009
+recvmsg s 1*1025 = EMSGSIZE
+events s = 0x4
+udp u = 0
+peer t = ENOTCONN
+recvmsg s 3+40 = EAGAIN
+recv s 4 WAITALL OOB = EAGAIN
+connect t 127.0.0.1:t = 0
+sendmsg s 1+0+7 = EDESTADDRREQ
+events u = 0x4
+own u = 0.0.0.0:0
+recvmsg s 0 PEEK DONTWAIT = EAGAIN
+sendmsg u 1*1025 10.0.2.15:u NOSIGNAL = EMSGSIZE
+connect u 10.0.2.15:5002 = 0
+own s = 10.0.2.15:5009
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:t
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:u
+peer u = 10.0.2.15:5002
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.55.
+udp s waits = 0
+peer s = ENOTCONN
+send s 1 data=bad 127.0.0.1:s = EFAULT
+error s = 0
+read s 0 = 0 -
+recv s 64 room=-1 = EAGAIN
+connect s 0.0.0.0:0 family=0 = 0
+send s 3 DONTWAIT WAITALL = EDESTADDRREQ
+sendmsg s 1*1025 127.0.0.1:s = EMSGSIZE
+sendmsg s bad0+4 = EDESTADDRREQ
+recvmsg s 64 = EAGAIN
+send s 1 = EDESTADDRREQ
+connect s 127.0.0.1:5002 = 0
+bind s 127.0.0.1:s = EINVAL
+own s = 127.0.0.1:s
+connect s 127.0.0.1:5001 = 0
+recvmsg s 3+40 = EAGAIN
+send s 1472 127.0.0.1:5001 NOSIGNAL PEEK = 1472
+send s 1 127.0.0.1:s = ECONNREFUSED
+connect s 127.0.0.1:5001 = 0
+recv s 4 = EAGAIN
+recv s 64 = EAGAIN
+bind s 0.0.0.0:0 = EINVAL
+connect s 10.0.2.77:s = EINVAL
+own s = 127.0.0.1:s
+peer s = 127.0.0.1:5001
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+
+# Random card 2.56.
+udp s waits = 0
+sendmsg s 1 0.0.0.0:s PEEK = 1
+udp t = 0
+udp v = 0
+send t 1 DONTWAIT = EDESTADDRREQ
+udp u waits = 0
+connect s 0.0.0.0:0 family=0 = 0
+writev u 3+4 = EDESTADDRREQ
+bind s 10.0.2.15:0 = 0
+waiting v = 0
+connect t 0.0.0.0:u = 0
+own s = 10.0.2.15:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 127.0.0.1:t
+peer t = 127.0.0.1:u
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 0.0.0.0:u
+peer u = ENOTCONN
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+own v = 0.0.0.0:0
+peer v = ENOTCONN
+events v = 0x4
+recv v 64 = EAGAIN
+recv v 64 = EAGAIN
+
+# Random card 2.57.
+udp t waits = 0
+udp s = 0
+udp u = 0
+close s = 0
+recvmsg t 64 = EAGAIN
+udp s = 0
+events u = 0x4
+connect s 0.0.0.0:0 family=0 = 0
+send s 10 WAITALL = EDESTADDRREQ
+connect t 10.0.2.77:t = 0
+recvmsg u 0 = EAGAIN
+own s = 0.0.0.0:s
+connect t 127.0.0.1:s = 0
+peer s = ENOTCONN
+bind s 10.0.2.15:u = EINVAL
+connect u 10.0.2.77:s = 0
+own t = 10.0.2.15:t
+own s = 0.0.0.0:s
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 127.0.0.1:s
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:u
+peer u = 10.0.2.77:s
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN
+
+# Random card 2.58.
+udp u = 0
+events u = 0x4
+udp t = 0
+recv t 64 PEEK = EAGAIN
+connect u 0.0.0.0:u = 0
+udp s = 0
+recv t 0 = EAGAIN
+recv t 0 = EAGAIN
+readv t 2+bad5 = EAGAIN
+error s = 0
+recvmsg u 64 ERRQUEUE = EAGAIN
+own u = 127.0.0.1:u
+send u 1 10.0.2.77:u DONTWAIT = EINVAL
+send u 10 = 10
+connect u 10.0.2.77:u = EINVAL
+connect s 127.0.0.1:s = 0
+connect u 0.0.0.0:0 family=0 = 0
+close s = 0
+connect t 0.0.0.0:0 family=0 = 0
+udp s waits = 0
+events s = 0x4
+close s = 0
+bind t 10.0.2.15:t len=0 = EINVAL
+udp s = 0
+shutdown t 0 = ENOTCONN
+send t 10 10.0.2.15:s OOB = EOPNOTSUPP
+connect u 127.0.0.1:u = 0
+close s = 0
+connect u 10.0.2.77:s = EINVAL
+recv t 64 = EAGAIN
+udp s waits = 0
+own u room=8 = 127.0.0.1:u size 16
+connect u 10.0.2.77:u = EINVAL
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 0.0.0.0:t
+peer t = ENOTCONN
+events t = 0x5
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 127.0.0.1:u
+peer u = 127.0.0.1:?
+events u = 0xc
+recv u 64 = ECONNREFUSED
+recv u 64 = EAGAIN
+
+# Random card 2.59.
+udp s = 0
+own s = 0.0.0.0:0
+udp t = 0
+events s = 0x4
+writev t none = 0
+udp u waits = 0
+recv t 0 = EAGAIN
+connect s 10.0.2.77:u = 0
+connect u 0.0.0.0:0 family=0 = 0
+connect t 10.0.2.77:5002 = 0
+connect s 0.0.0.0:0 family=0 = 0
+connect u 10.0.2.77:t = 0
+error t = 0
+sendmsg s 3+bad5 = EDESTADDRREQ
+connect s 0.0.0.0:0 family=0 = 0
+bind t 10.0.2.2:5002 = EADDRNOTAVAIL
+recv u 4 = EAGAIN
+own s = 0.0.0.0:0
+send u 40 127.0.0.1:s NOSIGNAL DONTWAIT = 40
+recv s 4 = EAGAIN
+connect t 10.0.2.15:s = 0
+writev t none = 0
+own t = 10.0.2.15:t
+recvmsg t 64 = EAGAIN
+bind t 127.0.0.1:t len=-1 = EINVAL
+recv u 64 = EAGAIN
+recv s 64 = EAGAIN
+own s = 0.0.0.0:0
+peer s = ENOTCONN
+events s = 0x4
+recv s 64 = EAGAIN
+recv s 64 = EAGAIN
+own t = 10.0.2.15:t
+peer t = 10.0.2.15:s
+events t = 0x4
+recv t 64 = EAGAIN
+recv t 64 = EAGAIN
+own u = 10.0.2.15:u
+peer u = 10.0.2.77:t
+events u = 0x4
+recv u 64 = EAGAIN
+recv u 64 = EAGAIN

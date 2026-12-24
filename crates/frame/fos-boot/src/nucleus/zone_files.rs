@@ -70,6 +70,10 @@ pub(super) enum Text {
     Atlas,
     Mcp,
     Session,
+    /// `/etc/hosts`: the names that the zone's programs know without asking.
+    Hosts,
+    /// `/etc/resolv.conf`: who the zone's programs ask for the address of a name.
+    Resolver,
 }
 
 impl Text {
@@ -79,7 +83,7 @@ impl Text {
         use Text::*;
         matches!(
             self,
-            OsRelease | Witness | Warden | Labels | Atlas | Mcp | Session
+            OsRelease | Witness | Warden | Labels | Atlas | Mcp | Session | Hosts | Resolver
         )
     }
 
@@ -209,7 +213,11 @@ const fn entries(dir: Dir) -> &'static [Entry] {
             ("shm", Node::Dir(Dir::Shm)),
             ("mcp", Node::Mcp),
         ],
-        Dir::Etc => &[("os-release", T(Text::OsRelease))],
+        Dir::Etc => &[
+            ("hosts", T(Text::Hosts)),
+            ("os-release", T(Text::OsRelease)),
+            ("resolv.conf", T(Text::Resolver)),
+        ],
         Dir::Proc => &[
             ("self", L(Link::Own)),
             ("thread-self", L(Link::OwnThread)),
@@ -903,10 +911,9 @@ fn open_name(proc: &LinuxProcState, file: usize, out: &mut BoundedSlice<'_>) -> 
             }
         }
         LinuxFd::PipeRead(_) | LinuxFd::PipeWrite(_) => numbered(out, b"pipe"),
-        LinuxFd::UnixSocket { .. }
-        | LinuxFd::TcpSocket { .. }
-        | LinuxFd::TcpServerConn { .. }
-        | LinuxFd::UdpSocket { .. } => numbered(out, b"socket"),
+        LinuxFd::UnixSocket { .. } | LinuxFd::TcpSocket { .. } | LinuxFd::UdpSocket { .. } => {
+            numbered(out, b"socket")
+        }
         LinuxFd::EventFd { .. } => out.push_bytes(b"anon_inode:[eventfd]"),
         LinuxFd::TimerFd { .. } => out.push_bytes(b"anon_inode:[timerfd]"),
         LinuxFd::Epoll(_) => out.push_bytes(b"anon_inode:[eventpoll]"),
@@ -1830,6 +1837,19 @@ fn snapshot<I: LoadedIo>(
         Text::Atlas => format_atlas_proc(services, budget),
         Text::Mcp => proc.agent.format_mcp(budget),
         Text::Session => proc.agent.format_session(budget),
+        // `hosts(5)`. The zone has no other address that it always has.
+        Text::Hosts => linux_copy_vec(b"127.0.0.1 localhost\n", budget),
+        Text::Resolver => {
+            let mut text = [0; 32];
+            let mut out = BoundedSlice::new(&mut text);
+            // `resolv.conf(5)`. Without a network there is nobody to ask.
+            if services.is_some_and(|services| services.net_info().is_some()) {
+                out.push_bytes(b"nameserver ");
+                out.push_ipv4(QEMU_DNS_IP);
+                out.push_bytes(b"\n");
+            }
+            linux_copy_vec(out.as_slice(), budget)
+        }
         _ => Err(-LINUX_EINVAL),
     }
 }
@@ -2315,12 +2335,9 @@ fn waiting(proc: &LinuxProcState, file: usize) -> Result<usize, i64> {
     Ok(match entry.ok_or(-LINUX_EBADF)? {
         LinuxFd::PipeRead(at) | LinuxFd::PipeWrite(at) => pipe(*at),
         LinuxFd::UnixSocket { rx_pipe, .. } => pipe(*rx_pipe),
-        LinuxFd::TcpSocket {
-            listening: true, ..
-        } => return Err(-LINUX_EINVAL),
-        LinuxFd::TcpSocket { stream, .. } => stream.first().map_or(0, |it| it.ready().len()),
-        LinuxFd::TcpServerConn { rx_buf, rx_pos, .. }
-        | LinuxFd::UdpSocket { rx_buf, rx_pos, .. } => rx_buf.len().saturating_sub(*rx_pos),
+        LinuxFd::TcpSocket { is, .. } if is.listens() => return Err(-LINUX_EINVAL),
+        LinuxFd::TcpSocket { stream, .. } => linux_wire(stream).ready,
+        LinuxFd::UdpSocket { seen, .. } => seen.next,
         LinuxFd::McpDevice {
             reply_buf,
             reply_pos,

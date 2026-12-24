@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: b3580acb304f0afcb09b5251b9b8b1c0ca0992adac4fc677eef46d3054ebf510
+//! Registry SHA-256: 08ad66cdb81731916b11cc338aa2a89dad927001d358c52efe5ed0b7b1b17b77
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -1899,6 +1899,9 @@ pub mod common {
         pub const ENOLCK: i64 = 37;
         pub const EINPROGRESS: i64 = 115;
         pub const EBUSY: i64 = 16;
+        pub const ENETUNREACH: i64 = 101;
+        pub const EALREADY: i64 = 114;
+        pub const ECONNABORTED: i64 = 103;
     }
 
     pub mod open_whole {
@@ -1929,6 +1932,7 @@ pub mod common {
         pub const POLLERR: u32 = 8;
         pub const POLLHUP: u32 = 16;
         pub const POLLNVAL: u32 = 32;
+        pub const POLLRDHUP: u32 = 8192;
     }
 
     pub mod ioctl {
@@ -1941,6 +1945,7 @@ pub mod common {
     }
 
     pub mod af {
+        pub const AF_UNSPEC: u16 = 0;
         pub const AF_UNIX: u16 = 1;
         pub const AF_INET: u16 = 2;
     }
@@ -2161,6 +2166,8 @@ pub mod common {
         pub const MSG_TRUNC: u64 = 32;
         pub const MSG_WAITALL: u64 = 256;
         pub const MSG_CMSG_CLOEXEC: u64 = 1073741824;
+        pub const MSG_ERRQUEUE: u64 = 8192;
+        pub const MSG_MORE: u64 = 32768;
     }
 
     pub mod itimer {

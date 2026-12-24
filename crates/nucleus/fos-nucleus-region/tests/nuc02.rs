@@ -5635,7 +5635,7 @@ fn verify_net01_l2_tcp_and_http_exchange() {
         use fos_nucleus_region::net_proto::{
             ARP_LEN, ArpPacket, ETHERTYPE_ARP, EthHeader, decode_arp, decode_eth,
             decode_udp_eth_frame, encode_arp, encode_eth, encode_udp_eth_frame,
-            tcp_l2_accept_request, tcp_l2_send_reply_and_close, udp_l2_request_response,
+            udp_l2_request_response,
         };
         let udp_cfg = L2LinkConfig {
             local_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
@@ -5724,232 +5724,6 @@ fn verify_net01_l2_tcp_and_http_exchange() {
         .expect("L2 UDP exchange with ARP responder must succeed");
         assert!(arp_probed && arp_replied);
         assert_eq!(udp_rep.response.as_slice(), b"PONG:dns-or-udp-ping");
-
-        // 5. Passive inbound L2 TCP server (ARP reply + SYN/SYN-ACK/ACK + HTTP request + multi-chunk reply + FIN).
-        let server_mac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
-        let client_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
-        let server_ip = [10, 0, 2, 15];
-        let client_ip = [10, 0, 2, 2];
-        let server_port = 8080u16;
-        let client_port = 51_234u16;
-        let mut client_ep = TcpEndpoint::new(
-            0xC11E_0001,
-            client_ip,
-            client_port,
-            server_ip,
-            server_port,
-            false,
-        );
-        let mut s_q: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
-        // Queue an initial ARP probe followed by client's SYN.
-        let mut ab = [0u8; ARP_LEN];
-        let al = encode_arp(
-            ArpPacket {
-                oper: 1,
-                sha: client_mac,
-                spa: client_ip,
-                tha: [0; 6],
-                tpa: server_ip,
-            },
-            &mut ab,
-        )
-        .unwrap();
-        let mut af = [0u8; 64];
-        let fl = encode_eth(
-            EthHeader {
-                dst: [0xff; 6],
-                src: client_mac,
-                ethertype: ETHERTYPE_ARP,
-            },
-            &ab[..al],
-            &mut af,
-        )
-        .unwrap();
-        s_q.push_back(af[..fl].to_vec());
-        let mut c_alloc = AllocBudget::unlimited();
-        let syn = client_ep.connect(0, &mut c_alloc).unwrap();
-        let mut sf = [0u8; 256];
-        let sl = encode_tcp_eth_frame(
-            client_mac,
-            server_mac,
-            client_ip,
-            server_ip,
-            1,
-            syn.hdr,
-            syn.payload_slice(),
-            &mut sf,
-        )
-        .unwrap();
-        s_q.push_back(sf[..sl].to_vec());
-
-        // While nobody asks for a connection nothing leaves, and the error says that. If somebody
-        // asks and then says no more, it is another one.
-        for (asked, reason) in [
-            (false, NetError::NoMatchingFlow),
-            (true, NetError::InvalidTcpState),
-        ] {
-            let mut hello = asked.then(|| sf[..sl].to_vec());
-            let mut left = 0;
-            let came = tcp_l2_accept_request(
-                server_mac,
-                server_ip,
-                server_port,
-                0x5E20_0001,
-                16,
-                |tx, rx| {
-                    left += u32::from(tx.is_some());
-                    Ok(hello.take().map(|frame| {
-                        rx[..frame.len()].copy_from_slice(&frame);
-                        frame.len()
-                    }))
-                },
-                &mut AllocBudget::unlimited(),
-            );
-            assert_eq!(came.map(|_| ()), Err(reason));
-            assert_eq!(left > 0, asked);
-        }
-
-        let http_req = b"GET /proc/self/warden HTTP/1.0\r\nHost: 10.0.2.15\r\n\r\n";
-        let mut req_sent = false;
-        let mut server_arp_ok = false;
-        let mut c_ident = 2u16;
-        let accepted = tcp_l2_accept_request(
-            server_mac,
-            server_ip,
-            server_port,
-            0x5E20_0001,
-            64,
-            |tx_opt, rx_buf| {
-                if let Some(tx) = tx_opt {
-                    if let Ok((eth, pay)) = decode_eth(tx)
-                        && eth.ethertype == ETHERTYPE_ARP
-                        && let Ok(arp) = decode_arp(pay)
-                        && arp.oper == 2
-                    {
-                        server_arp_ok = true;
-                    } else if let Ok((_eth, _ip, tcp, payload)) = decode_tcp_eth_frame(tx) {
-                        let mut seg_pay = [0u8; 128];
-                        seg_pay[..payload.len()].copy_from_slice(payload);
-                        let seg = TcpSegment {
-                            hdr: tcp,
-                            len: payload.len(),
-                            payload: seg_pay,
-                        };
-                        if let Some(reply) = client_ep.on_segment(&seg, 50, &mut c_alloc)? {
-                            let mut f = [0u8; 256];
-                            let n = encode_tcp_eth_frame(
-                                client_mac,
-                                server_mac,
-                                client_ip,
-                                server_ip,
-                                c_ident,
-                                reply.hdr,
-                                reply.payload_slice(),
-                                &mut f,
-                            )?;
-                            c_ident = c_ident.wrapping_add(1);
-                            s_q.push_back(f[..n].to_vec());
-                        }
-                        if !req_sent && client_ep.state == TcpState::Established {
-                            let data_seg = client_ep.send_data(http_req, 100, &mut c_alloc)?;
-                            let mut f = [0u8; 256];
-                            let n = encode_tcp_eth_frame(
-                                client_mac,
-                                server_mac,
-                                client_ip,
-                                server_ip,
-                                c_ident,
-                                data_seg.hdr,
-                                data_seg.payload_slice(),
-                                &mut f,
-                            )?;
-                            c_ident = c_ident.wrapping_add(1);
-                            s_q.push_back(f[..n].to_vec());
-                            req_sent = true;
-                        }
-                    }
-                }
-                if let Some(next_f) = s_q.pop_front() {
-                    rx_buf[..next_f.len()].copy_from_slice(&next_f);
-                    Ok(Some(next_f.len()))
-                } else {
-                    Ok(None)
-                }
-            },
-            &mut alloc,
-        )
-        .expect("passive L2 TCP accept must succeed");
-        assert!(server_arp_ok);
-        assert_eq!(accepted.request.as_slice(), http_req);
-        assert_eq!(accepted.conn.remote_port, client_port);
-
-        // Multi-chunk (>256 B) server reply + clean FIN teardown!
-        let mut resp_bytes = b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n".to_vec();
-        for i in 0..320u32 {
-            resp_bytes.push(b'A' + (i % 26) as u8);
-        }
-        let mut client_fin_sent = false;
-        let rep = tcp_l2_send_reply_and_close(
-            accepted.conn,
-            &resp_bytes,
-            96,
-            |tx_opt, rx_buf| {
-                if let Some(tx) = tx_opt
-                    && let Ok((_eth, _ip, tcp, payload)) = decode_tcp_eth_frame(tx)
-                {
-                    let mut seg_pay = [0u8; 128];
-                    seg_pay[..payload.len()].copy_from_slice(payload);
-                    let seg = TcpSegment {
-                        hdr: tcp,
-                        len: payload.len(),
-                        payload: seg_pay,
-                    };
-                    if let Some(reply) = client_ep.on_segment(&seg, 200, &mut c_alloc)? {
-                        let mut f = [0u8; 256];
-                        let n = encode_tcp_eth_frame(
-                            client_mac,
-                            server_mac,
-                            client_ip,
-                            server_ip,
-                            c_ident,
-                            reply.hdr,
-                            reply.payload_slice(),
-                            &mut f,
-                        )?;
-                        c_ident = c_ident.wrapping_add(1);
-                        s_q.push_back(f[..n].to_vec());
-                    }
-                    if !client_fin_sent && client_ep.state == TcpState::CloseWait {
-                        let fin = client_ep.close(250, &mut c_alloc)?;
-                        let mut f = [0u8; 256];
-                        let n = encode_tcp_eth_frame(
-                            client_mac,
-                            server_mac,
-                            client_ip,
-                            server_ip,
-                            c_ident,
-                            fin.hdr,
-                            fin.payload_slice(),
-                            &mut f,
-                        )?;
-                        c_ident = c_ident.wrapping_add(1);
-                        s_q.push_back(f[..n].to_vec());
-                        client_fin_sent = true;
-                    }
-                }
-                if let Some(next_f) = s_q.pop_front() {
-                    rx_buf[..next_f.len()].copy_from_slice(&next_f);
-                    Ok(Some(next_f.len()))
-                } else {
-                    Ok(None)
-                }
-            },
-            &mut alloc,
-        )
-        .expect("passive L2 TCP reply and FIN teardown must succeed");
-        assert_eq!(rep.bytes_sent, resp_bytes.len());
-        assert!(rep.peer_closed);
-        assert_eq!(client_ep.delivered_bytes(), resp_bytes.as_slice());
     }
     verify_track_i_rfc1035_dns_l2_resolver_and_controls();
 }
@@ -8368,6 +8142,9 @@ impl FarEnd {
                 }
                 // With no room it keeps nothing, and only says so.
                 let full = self.window == 0 && !payload.is_empty();
+                // What is from before what it expects gets an answer too (RFC 9293 §3.10.7.4).
+                let old = (hdr.seq.wrapping_sub(self.ep.rcv_nxt) as i32) < 0
+                    && self.ep.state == TcpState::Established;
                 let mut buf = [0u8; 128];
                 let len = if full { 0 } else { payload.len() };
                 buf[..len].copy_from_slice(&payload[..len]);
@@ -8386,7 +8163,7 @@ impl FarEnd {
                 let answer = self.ep.on_segment(&segment, self.now_ms, budget).unwrap();
                 if let Some(answer) = answer {
                     self.put(answer.hdr, answer.payload_slice());
-                } else if full {
+                } else if full || old {
                     let hdr = TcpHeader {
                         src_port: self.link.remote_port,
                         dst_port: self.link.local_port,
@@ -8640,6 +8417,782 @@ fn fos_75pq_tcp_stream_survives_loss_windows_and_calls() {
         run(&mut stream, &mut far, StreamCall::Receive),
         Err(StreamError::Reset)
     );
+}
+
+/// A program waits for a silent peer in turns of one step, so that others run
+/// between two of them (`fos-zqnn7`). A call that is made again goes on: no
+/// second handshake, no byte twice and none lost, and what the wire loses is
+/// sent again.
+#[test]
+fn fos_zqnn7_a_call_goes_on_where_its_last_turn_ended() {
+    use fos_nucleus_region::net_proto::{
+        L2LinkConfig, NetError, STREAM_WINDOW, StreamCall, StreamError, TCP_SYN, TcpState,
+        TcpStream, decode_tcp_eth_frame,
+    };
+    let link = L2LinkConfig {
+        local_mac: [2, 0, 0, 0, 0, 1],
+        gateway_mac: [2, 0, 0, 0, 0, 2],
+        local_ip: [10, 0, 2, 15],
+        remote_ip: [10, 0, 2, 2],
+        local_port: 49_200,
+        remote_port: 80,
+        seed: 11,
+    };
+    let pattern = |len: usize| -> Vec<u8> { (0..len).map(|i| (i * 31 + i / 251) as u8).collect() };
+    fn turn(
+        stream: &mut TcpStream,
+        far: &mut FarEnd,
+        call: StreamCall<'_>,
+    ) -> Result<usize, StreamError> {
+        stream.run(
+            call,
+            1,
+            |tx, rx, wait| Ok(far.step(tx, rx, wait)),
+            &mut AllocBudget::unlimited(),
+        )
+    }
+    /// Make `call` again until it is done, and return its turns.
+    fn turns(stream: &mut TcpStream, far: &mut FarEnd, call: StreamCall<'_>) -> usize {
+        for turns in 1..5_000 {
+            match turn(stream, far, call) {
+                Ok(_) => return turns,
+                Err(error) => assert_eq!(error, StreamError::TimedOut, "{call:?} {turns}"),
+            }
+        }
+        panic!(
+            "{call:?} is never done, with one frame in {} lost",
+            far.loses
+        );
+    }
+    /// The bytes of `data` that went out in at most `most` turns of one write.
+    fn write(stream: &mut TcpStream, far: &mut FarEnd, data: &[u8], most: usize) -> usize {
+        let mut sent = 0;
+        for _ in 0..most {
+            if sent == data.len() && !stream.unacknowledged() {
+                break;
+            }
+            match turn(stream, far, StreamCall::Send(&data[sent..])) {
+                Ok(more) => sent += more,
+                Err(error) => assert_eq!(error, StreamError::TimedOut),
+            }
+        }
+        sent
+    }
+
+    for loses in [0, 4, 5, 7, 11, 20] {
+        let question = pattern(3_000);
+        let mut far = FarEnd::new(link);
+        far.loses = loses;
+        far.script = pattern(40_000);
+        far.after = question.len();
+        far.chunk = 97;
+        far.ends = true;
+        let mut stream = TcpStream::new(link);
+        turns(&mut stream, &mut far, StreamCall::Connect);
+        for part in question.chunks(1_100) {
+            let sent = write(&mut stream, &mut far, part, 5_000);
+            assert_eq!((sent, stream.unacknowledged()), (part.len(), false));
+        }
+        assert_eq!(far.ep.delivered_bytes(), &question[..], "{loses}");
+        let mut answer = Vec::new();
+        while !(stream.at_end() && stream.ready().is_empty()) {
+            if stream.ready().is_empty() {
+                turns(&mut stream, &mut far, StreamCall::Receive);
+            }
+            assert!(stream.ready().len() <= STREAM_WINDOW);
+            answer.extend_from_slice(stream.ready());
+            stream.consume(usize::MAX);
+        }
+        assert!(answer == pattern(40_000), "{loses} after {}", answer.len());
+        turns(&mut stream, &mut far, StreamCall::Finish);
+        assert_eq!(far.ep.state, TcpState::Closed, "{loses}");
+        assert_eq!(far.beyond, 0);
+    }
+
+    // Nobody answers the handshake. It is asked for again now and then, always the same one, and
+    // the stream says how long the peer has been silent.
+    let mut far = FarEnd::new(link);
+    let mut asked = Vec::new();
+    let mut stream = TcpStream::new(link);
+    for turn in 1..=1_200 {
+        let silent = stream.run(
+            StreamCall::Connect,
+            1,
+            |tx, _, _| {
+                asked.extend(tx.map(|frame| {
+                    let (_, _, hdr, _) = decode_tcp_eth_frame(frame).unwrap();
+                    (hdr.flags, hdr.seq)
+                }));
+                Ok(None)
+            },
+            &mut AllocBudget::unlimited(),
+        );
+        assert_eq!(silent, Err(StreamError::TimedOut));
+        assert_eq!((stream.quiet(), stream.opening()), (turn, true));
+    }
+    assert!((5..20).contains(&asked.len()), "{asked:?}");
+    assert!(asked.iter().all(|one| *one == (TCP_SYN, asked[0].1)));
+    // Until it is there, no other call can use it.
+    for call in [
+        StreamCall::Receive,
+        StreamCall::Send(b"x"),
+        StreamCall::Room,
+    ] {
+        let early = turn(&mut stream, &mut far, call);
+        assert_eq!(early, Err(StreamError::Net(NetError::InvalidTcpState)));
+    }
+    assert!(!stream.takes_more());
+    turns(&mut stream, &mut far, StreamCall::Connect);
+    assert_eq!((stream.quiet(), stream.opening()), (0, false));
+    assert_eq!(far.ep.state, TcpState::Established);
+    let again = turn(&mut stream, &mut far, StreamCall::Connect);
+    assert_eq!(again, Err(StreamError::Net(NetError::InvalidTcpState)));
+
+    // A write that a signal cuts while the peer hears nothing. What it says it sent arrives once,
+    // and so does what a later write sends.
+    let all = pattern(9_000);
+    far.silent = true;
+    let cut = write(&mut stream, &mut far, &all, 9);
+    assert!(
+        0 < cut && cut < all.len() && stream.unacknowledged(),
+        "{cut}"
+    );
+    assert!(stream.quiet() > 0);
+    far.silent = false;
+    assert_eq!(
+        write(&mut stream, &mut far, &all[cut..], 5_000),
+        all.len() - cut
+    );
+    assert!(far.ep.delivered_bytes() == &all[..]);
+    // The rest of a cut write also goes out while the program only waits for an answer.
+    far.silent = true;
+    let cut = write(&mut stream, &mut far, &all, 9);
+    far.silent = false;
+    far.script = b"heard".to_vec();
+    far.after = all.len() + cut;
+    turns(&mut stream, &mut far, StreamCall::Receive);
+    assert_eq!(stream.ready(), b"heard");
+    assert!(far.ep.delivered_bytes()[all.len()..] == all[..cut]);
+
+    // A peer that has no room, but answers, is not silent. When it has room again, and what says
+    // so is lost, the stream asks.
+    let mut far = FarEnd::new(link);
+    let mut stream = TcpStream::new(link);
+    turns(&mut stream, &mut far, StreamCall::Connect);
+    assert!(stream.takes_more());
+    assert_eq!(turns(&mut stream, &mut far, StreamCall::Room), 1);
+    far.window = 0;
+    let sent = write(&mut stream, &mut far, &all, 400);
+    assert!(sent < all.len() && !stream.takes_more());
+    assert!(stream.quiet() < 100, "{}", stream.quiet());
+    for _ in 0..40 {
+        let full = turn(&mut stream, &mut far, StreamCall::Room);
+        assert_eq!(full, Err(StreamError::TimedOut));
+    }
+    far.window = 4_096;
+    let asked = turns(&mut stream, &mut far, StreamCall::Room);
+    assert!(asked < 100 && stream.takes_more(), "{asked}");
+    write(&mut stream, &mut far, &all[sent..], 5_000);
+    assert!(far.ep.delivered_bytes() == &all[..]);
+
+    // The same when the peer has acknowledged all it was sent, so that nothing is due again. Only a
+    // question brings its answer: a segment from before, or the next byte for a write.
+    for writes in [false, true] {
+        let mut far = FarEnd::new(link);
+        let mut stream = TcpStream::new(link);
+        turns(&mut stream, &mut far, StreamCall::Connect);
+        assert_eq!(write(&mut stream, &mut far, b"a", 50), 1);
+        // It has room no more, and says so with its next byte.
+        (far.window, far.script) = (0, b"x".to_vec());
+        turns(&mut stream, &mut far, StreamCall::Receive);
+        assert!(!stream.unacknowledged() && !stream.takes_more());
+        far.window = 4_096;
+        if writes {
+            assert_eq!(write(&mut stream, &mut far, b"bcd", 40), 3);
+            assert_eq!(far.ep.delivered_bytes(), b"abcd");
+        } else {
+            let asked = turns(&mut stream, &mut far, StreamCall::Room);
+            assert!(asked < 40 && stream.takes_more(), "{asked}");
+        }
+    }
+
+    // A peer that has nothing to say is not silent, however long a read waits for it.
+    let mut far = FarEnd::new(link);
+    let mut stream = TcpStream::new(link);
+    turns(&mut stream, &mut far, StreamCall::Connect);
+    for _ in 0..2_000 {
+        let nothing = turn(&mut stream, &mut far, StreamCall::Receive);
+        assert_eq!(nothing, Err(StreamError::TimedOut));
+    }
+    assert_eq!(stream.quiet(), 0);
+}
+
+/// A peer can keep a call busy, but not for ever, and a handshake that it never completes runs out
+/// of time whatever it sends (`fos-zqnn7`). What went out counts, whatever fails after that.
+#[test]
+fn fos_zqnn7_no_peer_keeps_a_call_for_ever() {
+    use fos_nucleus_region::net_proto::{
+        L2LinkConfig, NetError, StreamCall, StreamError, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST,
+        TCP_SYN, TcpHeader, TcpState, TcpStream, decode_tcp_eth_frame, encode_tcp_eth_frame,
+        tcp_listen,
+    };
+    let link = L2LinkConfig {
+        local_mac: [2, 0, 0, 0, 0, 1],
+        gateway_mac: [2, 0, 0, 0, 0, 2],
+        local_ip: [10, 0, 2, 15],
+        remote_ip: [10, 0, 2, 2],
+        local_port: 49_200,
+        remote_port: 80,
+        seed: 11,
+    };
+    let own = (link.local_mac, link.local_ip);
+    /// The longest that a call takes here, with all it sends.
+    const LONG: usize = 200;
+    let budget = &mut AllocBudget::unlimited();
+    // A frame of the peer.
+    let says = |(seq, ack): (u32, u32), flags: u8, window: u16, data: &[u8], rx: &mut [u8]| {
+        let hdr = TcpHeader {
+            src_port: link.remote_port,
+            dst_port: link.local_port,
+            seq,
+            ack,
+            flags,
+            window,
+        };
+        let macs = (link.gateway_mac, link.local_mac);
+        let ips = (link.remote_ip, link.local_ip);
+        Some(encode_tcp_eth_frame(macs.0, macs.1, ips.0, ips.1, 1, hdr, data, rx).expect("encode"))
+    };
+    // An open connection to a peer with so much room, and the next numbers of both.
+    let open = |window: u16| {
+        let (mut stream, mut first) = (TcpStream::new(link), 0);
+        let budget = &mut AllocBudget::unlimited();
+        let answers = |tx: Option<&[u8]>, rx: &mut [u8], _: bool| {
+            let hdr = tx.map(|frame| decode_tcp_eth_frame(frame).expect("a valid frame").2);
+            Ok(hdr.filter(|hdr| hdr.flags == TCP_SYN).and_then(|hdr| {
+                first = hdr.seq.wrapping_add(1);
+                says((1_000, first), TCP_SYN | TCP_ACK, window, &[], rx)
+            }))
+        };
+        assert_eq!(stream.run(StreamCall::Connect, 5, answers, budget), Ok(0));
+        (stream, 1_001u32, first)
+    };
+
+    // One that opens its window with an old segment, and closes it with the next.
+    let (mut stream, seq, ack) = open(0);
+    let mut steps = 0;
+    let done = stream.run(
+        StreamCall::Send(b"hello"),
+        1,
+        |_, rx, _| {
+            steps += 1;
+            assert!(steps < LONG, "it never ends");
+            let (before, window) = [(0, 0), (1, 500)][steps % 2];
+            Ok(says((seq - before, ack), TCP_ACK, window, &[], rx))
+        },
+        budget,
+    );
+    assert!(
+        matches!(done, Ok(1..) | Err(StreamError::TimedOut)),
+        "{done:?}"
+    );
+
+    // One that says a byte in each step: the read has something, and ends.
+    let (mut stream, seq, ack) = open(500);
+    let mut steps = 0;
+    let done = stream.run(
+        StreamCall::Receive,
+        1,
+        |_, rx, _| {
+            steps += 1;
+            assert!(steps < LONG, "it never ends");
+            let next = seq + steps as u32 - 1;
+            Ok(says((next, ack), TCP_ACK | TCP_PSH, 500, b"x", rx))
+        },
+        budget,
+    );
+    assert_eq!(done, Ok(0));
+    assert!(stream.ready().len() > 1);
+
+    // One that says something and resets the connection: the read has that, and the next one hears
+    // of the reset.
+    let (mut stream, seq, ack) = open(500);
+    let last = [
+        (seq, TCP_ACK | TCP_PSH, &b"bye"[..]),
+        (seq + 3, TCP_RST | TCP_ACK, b""),
+    ];
+    let mut last = last.into_iter();
+    let mut both = |_: Option<&[u8]>, rx: &mut [u8], _| {
+        let next = last.next();
+        Ok(next.and_then(|(seq, flags, data)| says((seq, ack), flags, 500, data, rx)))
+    };
+    let done = stream.run(StreamCall::Receive, 3, &mut both, budget);
+    assert_eq!((done, stream.ready()), (Ok(0), &b"bye"[..]));
+    let done = stream.run(StreamCall::Receive, 3, &mut both, budget);
+    assert_eq!(done, Err(StreamError::Reset));
+
+    // One that acknowledges a byte now and then while the connection is to be closed.
+    let (mut stream, seq, ack) = open(5_000);
+    let sent = stream.run(StreamCall::Send(&[7; 1_000]), 1, |_, _, _| Ok(None), budget);
+    assert_eq!(sent, Ok(1_000));
+    let mut steps = 0;
+    let done = stream.run(
+        StreamCall::Finish,
+        60,
+        |_, rx, _| {
+            steps += 1;
+            assert!(steps < LONG, "it never ends");
+            if steps % 50 != 0 {
+                return Ok(None);
+            }
+            let some = steps as u32 / 50;
+            Ok(says((seq, ack + some), TCP_ACK, 5_000, &[], rx))
+        },
+        budget,
+    );
+    assert_eq!(done, Err(StreamError::TimedOut));
+
+    // One that says a byte in each step while the end is due, whether somebody still reads or not.
+    // It hears of the end, after all that it has said by then. If nobody reads, the next byte is
+    // refused and not acknowledged.
+    for hears in [true, false] {
+        let (mut stream, seq, ack) = open(5_000);
+        if !hears {
+            stream.hear_no_more();
+        }
+        let (mut steps, mut ends) = (0, Vec::new());
+        let talks = |tx: Option<&[u8]>, rx: &mut [u8], _| {
+            let hdr = tx.map(|frame| decode_tcp_eth_frame(frame).expect("a valid frame").2);
+            let last = hdr.filter(|hdr| hdr.flags & (TCP_FIN | TCP_RST) != 0);
+            ends.extend(last.map(|hdr| (hdr.flags & !TCP_ACK, hdr.ack == seq + steps)));
+            steps += 1;
+            assert!(steps < LONG as u32, "it never ends");
+            Ok(says(
+                (seq + steps - 1, ack),
+                TCP_ACK | TCP_PSH,
+                5_000,
+                b"x",
+                rx,
+            ))
+        };
+        let done = stream.run(StreamCall::Finish, 1, talks, budget);
+        let (error, all) = if hears {
+            (StreamError::TimedOut, &[(TCP_FIN, true)][..])
+        } else {
+            (StreamError::Reset, &[(TCP_FIN, true), (TCP_RST, false)][..])
+        };
+        assert_eq!((done, &ends[..]), (Err(error), all), "{hears}");
+    }
+
+    // One that asks for a connection again and again, and does not take the answer, and one that
+    // is asked and answers with something else.
+    let hello = |rx: &mut [u8]| says((70, 0), TCP_SYN, 500, &[], rx);
+    let caller = || {
+        let budget = &mut AllocBudget::unlimited();
+        let asks = |_: Option<&[u8]>, rx: &mut [u8], _| Ok(hello(rx));
+        let came = tcp_listen(own, link.local_port, 9, 1, asks, budget);
+        came.expect("the card works").expect("it asks")
+    };
+    for called in [true, false] {
+        let mut stream = if called {
+            caller()
+        } else {
+            TcpStream::new(link)
+        };
+        for turn in 1..=1_200u32 {
+            let other = |_: Option<&[u8]>, rx: &mut [u8], _| {
+                Ok(match called {
+                    _ if !turn.is_multiple_of(10) => None,
+                    true => hello(rx),
+                    false => says((5, 5), TCP_ACK, 500, &[], rx),
+                })
+            };
+            let done = stream.run(StreamCall::Connect, 1, other, budget);
+            assert_eq!(done, Err(StreamError::TimedOut), "{called} {turn}");
+            let found = (stream.quiet(), stream.opening());
+            assert_eq!(found, (turn, true), "{called}");
+        }
+    }
+
+    // Who is given up in the handshake gets a reset that it takes for one, if it has asked. One
+    // that was asked is told nothing.
+    let told = |stream: &mut TcpStream| {
+        let mut frames = Vec::new();
+        let hears = |tx: Option<&[u8]>, _: &mut [u8], _| {
+            frames.extend(tx.map(|frame| decode_tcp_eth_frame(frame).expect("a valid frame").2));
+            Ok(None)
+        };
+        let budget = &mut AllocBudget::unlimited();
+        let done = stream.run(StreamCall::Reset, 1, hears, budget);
+        (done, frames)
+    };
+    let never = StreamError::Net(NetError::InvalidTcpState);
+    let mut stream = TcpStream::new(link);
+    assert_eq!(told(&mut stream), (Err(never), Vec::new()));
+    let silent = Err(StreamError::TimedOut);
+    let nobody = |_: Option<&[u8]>, _: &mut [u8], _| Ok(None);
+    assert_eq!(stream.run(StreamCall::Connect, 1, nobody, budget), silent);
+    assert_eq!(told(&mut stream), (Ok(0), Vec::new()));
+    assert!(stream.was_reset());
+    let (mut stream, mut answer) = (caller(), None);
+    let hears = |tx: Option<&[u8]>, _: &mut [u8], _| {
+        answer = tx.map(|frame| decode_tcp_eth_frame(frame).expect("a valid frame").2);
+        Ok(None)
+    };
+    assert_eq!(stream.run(StreamCall::Connect, 1, hears, budget), silent);
+    let (done, frames) = told(&mut stream);
+    let answer = answer.expect("it was answered");
+    assert_eq!((done, frames.len()), (Ok(0), 1));
+    let place = (answer.seq.wrapping_add(1), 71, TCP_RST | TCP_ACK);
+    assert_eq!((frames[0].seq, frames[0].ack, frames[0].flags), place);
+    assert!(stream.was_reset());
+
+    // The card fails in one step of a write. The bytes from before are not said to be lost, so the
+    // peer has each byte once after the rest is written.
+    let all: Vec<u8> = (0..1_000).map(|at| (at % 251) as u8).collect();
+    let mut kept = 0;
+    for fails in 1..=20 {
+        let (mut far, mut stream) = (FarEnd::new(link), TcpStream::new(link));
+        let answers = |tx: Option<&[u8]>, rx: &mut [u8], wait| Ok(far.step(tx, rx, wait));
+        assert_eq!(stream.run(StreamCall::Connect, 5, answers, budget), Ok(0));
+        assert_eq!(far.ep.state, TcpState::Established);
+        let (mut sent, mut steps) = (0, 0);
+        for _ in 0..200 {
+            let before = steps;
+            let step = |tx: Option<&[u8]>, rx: &mut [u8], wait| {
+                steps += 1;
+                if steps == fails {
+                    return Err(NetError::InvalidTcpState);
+                }
+                Ok(far.step(tx, rx, wait))
+            };
+            match stream.run(StreamCall::Send(&all[sent..]), 5, step, budget) {
+                Ok(more) => {
+                    sent += more;
+                    kept += usize::from(more > 0 && before < fails && steps == fails);
+                }
+                Err(error) => assert!([never, StreamError::TimedOut].contains(&error)),
+            }
+        }
+        assert!(steps > fails && !stream.unacknowledged(), "{fails}");
+        assert!(far.ep.delivered_bytes() == &all[..], "{fails}");
+    }
+    // Eight segments go out, and any of the steps after the first of them can fail.
+    assert!(kept >= 8, "{kept}");
+}
+
+/// Whoever asks for a connection gets one end of an ordinary stream
+/// (`fos-zqnn7`). Nobody has an answer before the listener wants to give it.
+#[test]
+fn fos_zqnn7_two_streams_find_each_other_through_a_listener() {
+    use fos_nucleus_region::net_proto::{
+        ARP_LEN, ArpPacket, ETHERTYPE_ARP, EthHeader, L2LinkConfig, StreamCall, StreamError,
+        TCP_ACK, TCP_RST, TCP_SYN, TcpHeader, TcpStream, decode_arp, decode_eth,
+        decode_tcp_eth_frame, encode_arp, encode_eth, encode_tcp_eth_frame, tcp_listen,
+    };
+    use std::collections::VecDeque;
+    let link = L2LinkConfig {
+        local_mac: [2, 0, 0, 0, 0, 1],
+        gateway_mac: [2, 0, 0, 0, 0, 2],
+        local_ip: [10, 0, 2, 15],
+        remote_ip: [10, 0, 2, 2],
+        local_port: 49_200,
+        remote_port: 80,
+        seed: 11,
+    };
+    let own = (link.gateway_mac, link.remote_ip);
+    let pattern = |len: usize| -> Vec<u8> { (0..len).map(|i| (i * 31 + i / 251) as u8).collect() };
+    /// One direction of a wire that loses one frame in `loses`.
+    #[derive(Default)]
+    struct Way {
+        frames: VecDeque<Vec<u8>>,
+        loses: u32,
+        chance: u32,
+    }
+    impl Way {
+        fn put(&mut self, frame: Option<&[u8]>) {
+            let Some(frame) = frame else { return };
+            self.chance = self.chance.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            if self.loses == 0 || !(self.chance >> 16).is_multiple_of(self.loses) {
+                self.frames.push_back(frame.to_vec());
+            }
+        }
+        fn take(&mut self, into: &mut [u8]) -> Option<usize> {
+            let frame = self.frames.pop_front()?;
+            into[..frame.len()].copy_from_slice(&frame);
+            Some(frame.len())
+        }
+    }
+    fn turn(
+        stream: &mut TcpStream,
+        (out, back): (&mut Way, &mut Way),
+        call: StreamCall<'_>,
+    ) -> Result<usize, StreamError> {
+        let wire = |tx: Option<&[u8]>, rx: &mut [u8], _| {
+            out.put(tx);
+            Ok(back.take(rx))
+        };
+        stream.run(call, 1, wire, &mut AllocBudget::unlimited())
+    }
+    /// One turn of a program that has `rest` to send and then listens. Returns what went out.
+    fn exchange(stream: &mut TcpStream, wire: (&mut Way, &mut Way), rest: &[u8]) -> usize {
+        if !rest.is_empty() || stream.unacknowledged() {
+            turn(stream, wire, StreamCall::Send(rest)).unwrap_or(0)
+        } else {
+            turn(stream, wire, StreamCall::Receive).unwrap_or(0)
+        }
+    }
+    /// One turn of a program that has no more to say, and then listens.
+    fn finish(stream: &mut TcpStream, wire: (&mut Way, &mut Way), over: &mut bool) {
+        if *over {
+            turn(stream, wire, StreamCall::Receive).unwrap_or(0);
+        } else {
+            *over = turn(stream, wire, StreamCall::Finish).is_ok();
+        }
+    }
+    fn listen(
+        own: ([u8; 6], [u8; 4]),
+        (out, back): (&mut Way, &mut Way),
+        patience: u32,
+    ) -> Option<TcpStream> {
+        let wire = |tx: Option<&[u8]>, rx: &mut [u8], _| {
+            out.put(tx);
+            Ok(back.take(rx))
+        };
+        tcp_listen(own, 80, 5, patience, wire, &mut AllocBudget::unlimited()).unwrap()
+    }
+
+    for loses in [0, 4, 7, 20] {
+        let way = |chance| Way {
+            loses,
+            chance,
+            ..Way::default()
+        };
+        let (mut up, mut down) = (way(1), way(2));
+        let mut client = TcpStream::new(link);
+        let mut server = None;
+        let mut connected = false;
+        for _ in 0..5_000 {
+            if !connected {
+                connected = turn(&mut client, (&mut up, &mut down), StreamCall::Connect).is_ok();
+            }
+            match &mut server {
+                None => server = listen(own, (&mut down, &mut up), 1),
+                Some(server) if server.opening() => {
+                    let _ = turn(server, (&mut down, &mut up), StreamCall::Connect);
+                }
+                Some(_) if connected => break,
+                // What the client says last completes it. If that is lost, it is asked for again.
+                Some(_) => {}
+            }
+            if connected && server.as_ref().is_some_and(TcpStream::opening) {
+                let _ = turn(&mut client, (&mut up, &mut down), StreamCall::Receive);
+            }
+        }
+        let mut server = server.expect("somebody asked");
+        assert!(
+            connected && !server.opening() && !client.opening(),
+            "{loses}"
+        );
+        let there = server.link();
+        assert_eq!(
+            (
+                there.local_ip,
+                there.local_port,
+                there.remote_ip,
+                there.remote_port
+            ),
+            (link.remote_ip, 80, link.local_ip, 49_200)
+        );
+        // Each end sends and hears the other out, in turns.
+        let (question, answer) = (pattern(5_000), pattern(7_001));
+        let (mut asked, mut told) = (0, 0);
+        let (mut at_server, mut at_client) = (Vec::new(), Vec::new());
+        for _ in 0..20_000 {
+            if at_server.len() == question.len() && at_client.len() == answer.len() {
+                break;
+            }
+            asked += exchange(&mut client, (&mut up, &mut down), &question[asked..]);
+            at_client.extend_from_slice(client.ready());
+            client.consume(usize::MAX);
+            told += exchange(&mut server, (&mut down, &mut up), &answer[told..]);
+            at_server.extend_from_slice(server.ready());
+            server.consume(usize::MAX);
+        }
+        assert!(at_server == question && at_client == answer, "{loses}");
+        // Each says that nothing follows, and hears the other say it.
+        let mut over = [false; 2];
+        for _ in 0..5_000 {
+            if over == [true; 2] && client.at_end() && server.at_end() {
+                break;
+            }
+            finish(&mut client, (&mut up, &mut down), &mut over[0]);
+            finish(&mut server, (&mut down, &mut up), &mut over[1]);
+        }
+        assert_eq!(over, [true; 2], "{loses}");
+        for stream in [&client, &server] {
+            assert!(stream.ended() && !stream.was_reset() && stream.ready().is_empty());
+        }
+    }
+
+    // Who hears no more still takes what comes until it has finished. What comes after that has
+    // nobody to go to, and the peer hears so.
+    let meet = || {
+        let (mut up, mut down) = (Way::default(), Way::default());
+        let mut client = TcpStream::new(link);
+        let asked = turn(&mut client, (&mut up, &mut down), StreamCall::Connect);
+        let mut server = listen(own, (&mut down, &mut up), 1).expect("a peer");
+        let answered = turn(&mut server, (&mut down, &mut up), StreamCall::Connect);
+        assert_eq!(
+            (asked, answered),
+            (Err(StreamError::TimedOut), Err(StreamError::TimedOut))
+        );
+        assert_eq!(
+            turn(&mut client, (&mut up, &mut down), StreamCall::Connect),
+            Ok(0)
+        );
+        assert_eq!(
+            turn(&mut server, (&mut down, &mut up), StreamCall::Connect),
+            Ok(0)
+        );
+        ((client, server), (up, down))
+    };
+    let ((mut client, mut server), (mut up, mut down)) = meet();
+    client.hear_no_more();
+    for (says, resets) in [(&b"one"[..], false), (b"two", true)] {
+        for _ in 0..4 {
+            exchange(&mut server, (&mut down, &mut up), says);
+            exchange(&mut client, (&mut up, &mut down), &[]);
+        }
+        assert!(client.ready().starts_with(b"one") && !client.ready().ends_with(b"two"));
+        assert_eq!((client.was_reset(), server.was_reset()), (resets, resets));
+        if !resets {
+            for _ in 0..4 {
+                finish(&mut client, (&mut up, &mut down), &mut false);
+                exchange(&mut server, (&mut down, &mut up), &[]);
+            }
+            assert!(server.at_end() && !server.was_reset() && !client.at_end());
+        }
+    }
+
+    // A reset takes one frame and waits for nothing. The peer keeps what was sent before it, and
+    // nothing leaves on either side after that.
+    let ((mut client, mut server), (mut up, mut down)) = meet();
+    let (mut told, mut asked) = (0, 0);
+    for _ in 0..8 {
+        told += exchange(&mut server, (&mut down, &mut up), &b"unread"[told..]);
+        asked += exchange(&mut client, (&mut up, &mut down), &b"last"[asked..]);
+    }
+    assert_eq!(client.ready(), b"unread");
+    let before = up.frames.len();
+    let reset = turn(&mut client, (&mut up, &mut down), StreamCall::Reset);
+    assert_eq!((reset, up.frames.len()), (Ok(0), before + 1));
+    for _ in 0..4 {
+        exchange(&mut server, (&mut down, &mut up), &[]);
+    }
+    assert_eq!(server.ready(), b"last");
+    assert!(client.was_reset() && server.was_reset());
+    for call in [StreamCall::Send(b"more"), StreamCall::Reset] {
+        for stream in [&mut client, &mut server] {
+            let (mut out, mut back) = (Way::default(), Way::default());
+            let refused = turn(stream, (&mut out, &mut back), call);
+            assert_eq!(refused, Err(StreamError::Reset));
+            assert!(out.frames.is_empty());
+        }
+    }
+
+    // Nobody asks: another port, another machine, an answer, a reset, or nothing at all.
+    let asks = |port: u16, to: [u8; 4], flags: u8| {
+        let hdr = TcpHeader {
+            src_port: 5_000,
+            dst_port: port,
+            seq: 77,
+            ack: 0,
+            flags,
+            window: 4_096,
+        };
+        let mut frame = vec![0; 200];
+        let (from, mac) = (link.local_ip, link.local_mac);
+        let n = encode_tcp_eth_frame(mac, own.0, from, to, 1, hdr, &[], &mut frame).unwrap();
+        frame.truncate(n);
+        frame
+    };
+    let (mut out, mut back) = (Way::default(), Way::default());
+    for frame in [
+        asks(81, own.1, TCP_SYN),
+        asks(80, [10, 0, 2, 3], TCP_SYN),
+        asks(80, own.1, TCP_SYN | TCP_ACK),
+        asks(80, own.1, TCP_SYN | TCP_RST),
+        asks(80, own.1, TCP_ACK),
+    ] {
+        back.put(Some(&frame));
+    }
+    assert!(listen(own, (&mut out, &mut back), 9).is_none());
+    assert!(out.frames.is_empty() && back.frames.is_empty());
+    // Whoever looks for the machine finds it while it listens, and is heard when it asks at once.
+    let looks = ArpPacket {
+        oper: 1,
+        sha: link.local_mac,
+        spa: link.local_ip,
+        tha: [0; 6],
+        tpa: own.1,
+    };
+    let (mut packet, mut frame) = ([0; ARP_LEN], [0; 64]);
+    let n = encode_arp(looks, &mut packet).unwrap();
+    let to_all = EthHeader {
+        dst: [0xff; 6],
+        src: link.local_mac,
+        ethertype: ETHERTYPE_ARP,
+    };
+    let n = encode_eth(to_all, &packet[..n], &mut frame).unwrap();
+    let who_has = frame[..n].to_vec();
+    back.put(Some(&who_has));
+    back.put(Some(&asks(80, own.1, TCP_SYN)));
+    assert!(listen(own, (&mut out, &mut back), 1).is_some_and(|peer| peer.opening()));
+    let told = out.frames.pop_front().expect("an answer");
+    let (eth, packet) = decode_eth(&told).unwrap();
+    let found = decode_arp(packet).unwrap();
+    assert_eq!((eth.dst, eth.ethertype), (link.local_mac, ETHERTYPE_ARP));
+    assert_eq!((found.oper, found.sha, found.spa), (2, own.0, own.1));
+    assert_eq!((found.tha, found.tpa), (link.local_mac, link.local_ip));
+    // Somebody does, and has no answer until the listener gives it.
+    back.put(Some(&asks(80, own.1, TCP_SYN)));
+    let mut server = listen(own, (&mut out, &mut back), 9).expect("a peer");
+    assert!(out.frames.is_empty() && server.opening());
+    let silent = turn(&mut server, (&mut out, &mut back), StreamCall::Connect);
+    assert_eq!((silent, out.frames.len()), (Err(StreamError::TimedOut), 1));
+    let (_, _, hello, _) = decode_tcp_eth_frame(&out.frames[0]).unwrap();
+    assert_eq!((hello.flags, hello.ack), (TCP_SYN | TCP_ACK, 78));
+    // The peer gives up.
+    let mut reset = asks(80, own.1, TCP_RST);
+    let (_, _, mut hdr, _) = decode_tcp_eth_frame(&reset).unwrap();
+    hdr.seq = 78;
+    let (from, mac) = (link.local_ip, link.local_mac);
+    let n = encode_tcp_eth_frame(mac, own.0, from, own.1, 1, hdr, &[], &mut reset).unwrap();
+    back.put(Some(&reset[..n]));
+    let gone = turn(&mut server, (&mut out, &mut back), StreamCall::Connect);
+    assert_eq!((gone, server.was_reset()), (Err(StreamError::Reset), true));
+
+    // The end goes out in the one turn that asks for it, whatever comes meanwhile: a segment once
+    // more, or somebody who looks for the machine.
+    for looks in [false, true] {
+        let ((mut client, mut server), (mut up, mut down)) = meet();
+        let (mut told, mut comes) = (0, who_has.clone());
+        for _ in 0..8 {
+            told += exchange(&mut client, (&mut up, &mut down), &b"one"[told..]);
+            let says = |frame: &&Vec<u8>| !decode_tcp_eth_frame(frame).unwrap().3.is_empty();
+            if let Some(frame) = up.frames.iter().find(says).filter(|_| !looks) {
+                comes = frame.clone();
+            }
+            exchange(&mut server, (&mut down, &mut up), &[]);
+        }
+        assert_eq!(server.ready(), b"one");
+        up.frames.clear();
+        up.put(Some(&comes));
+        let _ = turn(&mut server, (&mut down, &mut up), StreamCall::Finish);
+        exchange(&mut client, (&mut up, &mut down), &[]);
+        assert!(client.at_end() && !client.was_reset(), "{looks}");
+    }
 }
 
 #[test]
