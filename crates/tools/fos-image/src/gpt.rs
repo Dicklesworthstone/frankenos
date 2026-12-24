@@ -75,9 +75,13 @@ impl PartitionSpec {
         if self.last_lba < self.first_lba {
             return 0;
         }
-        usize::try_from(self.last_lba.saturating_sub(self.first_lba).saturating_add(1))
-            .unwrap_or(usize::MAX)
-            .saturating_mul(SECTOR_SIZE)
+        usize::try_from(
+            self.last_lba
+                .saturating_sub(self.first_lba)
+                .saturating_add(1),
+        )
+        .unwrap_or(usize::MAX)
+        .saturating_mul(SECTOR_SIZE)
     }
 }
 
@@ -100,17 +104,33 @@ pub enum LayoutError {
     ImageTooSmall(usize),
     NotSectorAligned(usize),
     InvalidProtectiveMbr,
-    BadGptSignature { backup: bool },
-    BadGptRevision { backup: bool },
-    BadHeaderSize { backup: bool },
-    BadHeaderCrc { backup: bool },
-    BadEntryArrayCrc { backup: bool },
-    BadHeaderGeometry { backup: bool },
+    BadGptSignature {
+        backup: bool,
+    },
+    BadGptRevision {
+        backup: bool,
+    },
+    BadHeaderSize {
+        backup: bool,
+    },
+    BadHeaderCrc {
+        backup: bool,
+    },
+    BadEntryArrayCrc {
+        backup: bool,
+    },
+    BadHeaderGeometry {
+        backup: bool,
+    },
     BackupMismatch(&'static str),
     ZeroUniqueGuid(String),
     DuplicateUniqueGuid(String),
     DuplicatePartitionName(String),
-    InvalidPartitionBounds { name: String, first_lba: u64, last_lba: u64 },
+    InvalidPartitionBounds {
+        name: String,
+        first_lba: u64,
+        last_lba: u64,
+    },
     OverlappingExtents {
         first_name: String,
         second_name: String,
@@ -129,29 +149,60 @@ impl std::fmt::Display for LayoutError {
             Self::NotSectorAligned(n) => write!(f, "image length {n} not a multiple of 512"),
             Self::InvalidProtectiveMbr => write!(f, "missing or invalid protective MBR"),
             Self::BadGptSignature { backup } => {
-                write!(f, "bad {} GPT signature", if *backup { "backup" } else { "primary" })
+                write!(
+                    f,
+                    "bad {} GPT signature",
+                    if *backup { "backup" } else { "primary" }
+                )
             }
             Self::BadGptRevision { backup } => {
-                write!(f, "bad {} GPT revision", if *backup { "backup" } else { "primary" })
+                write!(
+                    f,
+                    "bad {} GPT revision",
+                    if *backup { "backup" } else { "primary" }
+                )
             }
             Self::BadHeaderSize { backup } => {
-                write!(f, "bad {} GPT header size", if *backup { "backup" } else { "primary" })
+                write!(
+                    f,
+                    "bad {} GPT header size",
+                    if *backup { "backup" } else { "primary" }
+                )
             }
             Self::BadHeaderCrc { backup } => {
-                write!(f, "bad {} GPT header CRC32", if *backup { "backup" } else { "primary" })
+                write!(
+                    f,
+                    "bad {} GPT header CRC32",
+                    if *backup { "backup" } else { "primary" }
+                )
             }
             Self::BadEntryArrayCrc { backup } => {
-                write!(f, "bad {} GPT entry array CRC32", if *backup { "backup" } else { "primary" })
+                write!(
+                    f,
+                    "bad {} GPT entry array CRC32",
+                    if *backup { "backup" } else { "primary" }
+                )
             }
             Self::BadHeaderGeometry { backup } => {
-                write!(f, "invalid {} GPT LBA geometry", if *backup { "backup" } else { "primary" })
+                write!(
+                    f,
+                    "invalid {} GPT LBA geometry",
+                    if *backup { "backup" } else { "primary" }
+                )
             }
             Self::BackupMismatch(field) => write!(f, "primary/backup GPT mismatch on {field}"),
             Self::ZeroUniqueGuid(n) => write!(f, "partition {n} has zero unique GUID"),
             Self::DuplicateUniqueGuid(n) => write!(f, "duplicate unique GUID on {n}"),
             Self::DuplicatePartitionName(n) => write!(f, "duplicate partition name {n}"),
-            Self::InvalidPartitionBounds { name, first_lba, last_lba } => {
-                write!(f, "partition {name} has out-of-range bounds {first_lba}..={last_lba}")
+            Self::InvalidPartitionBounds {
+                name,
+                first_lba,
+                last_lba,
+            } => {
+                write!(
+                    f,
+                    "partition {name} has out-of-range bounds {first_lba}..={last_lba}"
+                )
             }
             Self::OverlappingExtents {
                 first_name,
@@ -164,7 +215,9 @@ impl std::fmt::Display for LayoutError {
             ),
             Self::MissingRequiredPartition(n) => write!(f, "missing required §21.3 partition {n}"),
             Self::InvalidEspFatHeader(n) => write!(f, "invalid FAT boot sector signature on {n}"),
-            Self::TooManyPartitions(n) => write!(f, "too many partitions ({n} > {GPT_NUM_ENTRIES})"),
+            Self::TooManyPartitions(n) => {
+                write!(f, "too many partitions ({n} > {GPT_NUM_ENTRIES})")
+            }
         }
     }
 }
@@ -212,14 +265,16 @@ pub fn default_partition_specs(disk_guid: [u8; 16]) -> Vec<PartitionSpec> {
     ];
     raw.iter()
         .enumerate()
-        .map(|(idx, (name, type_guid, first_lba, last_lba))| PartitionSpec {
-            name: (*name).to_string(),
-            type_guid: *type_guid,
-            unique_guid: deterministic_unique_guid(&disk_guid, (idx + 1) as u8),
-            first_lba: *first_lba,
-            last_lba: *last_lba,
-            attributes: 0,
-        })
+        .map(
+            |(idx, (name, type_guid, first_lba, last_lba))| PartitionSpec {
+                name: (*name).to_string(),
+                type_guid: *type_guid,
+                unique_guid: deterministic_unique_guid(&disk_guid, (idx + 1) as u8),
+                first_lba: *first_lba,
+                last_lba: *last_lba,
+                attributes: 0,
+            },
+        )
         .collect()
 }
 
@@ -327,7 +382,12 @@ pub(crate) fn qemu_loader<'a>(esp: &'a [u8], name: &[u8; 11]) -> Option<&'a [u8]
     let efi = lookup(&esp[ROOT..DATA], b"EFI        ", true)?;
     check_dir(
         efi,
-        &[b".          ", b"..         ", b"BOOT       ", b"FOS        "],
+        &[
+            b".          ",
+            b"..         ",
+            b"BOOT       ",
+            b"FOS        ",
+        ],
     )?;
     let boot = lookup(efi, b"BOOT       ", true)?;
     check_dir(boot, &[b".          ", b"..         ", name])?;
@@ -563,7 +623,11 @@ pub fn compute_layout_identity(
     partitions: &[PartitionSpec],
 ) -> [u8; 32] {
     let mut sorted: Vec<&PartitionSpec> = partitions.iter().collect();
-    sorted.sort_by(|a, b| a.first_lba.cmp(&b.first_lba).then_with(|| a.name.cmp(&b.name)));
+    sorted.sort_by(|a, b| {
+        a.first_lba
+            .cmp(&b.first_lba)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let mut h = Sha256::new();
     h.update(b"FOS-LAYOUT-ID-V1\0");
     h.update(&total_sectors.to_le_bytes());
@@ -692,7 +756,10 @@ pub fn validate_gpt_image(image: &[u8]) -> Result<ValidatedGpt, LayoutError> {
                 last_lba,
             });
         }
-        if partitions.iter().any(|p: &PartitionSpec| p.unique_guid == unique_guid) {
+        if partitions
+            .iter()
+            .any(|p: &PartitionSpec| p.unique_guid == unique_guid)
+        {
             return Err(LayoutError::DuplicateUniqueGuid(name));
         }
         if partitions.iter().any(|p: &PartitionSpec| p.name == name) {

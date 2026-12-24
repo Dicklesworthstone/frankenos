@@ -25,7 +25,9 @@ impl SlotId {
         match v {
             1 => Ok(Self::SlotA),
             2 => Ok(Self::SlotB),
-            other => Err(JournalError::CorruptSegment(format!("invalid slot id {other}"))),
+            other => Err(JournalError::CorruptSegment(format!(
+                "invalid slot id {other}"
+            ))),
         }
     }
 
@@ -58,7 +60,9 @@ impl JournalState {
             0 => Ok(Self::Idle),
             1 => Ok(Self::Staged),
             2 => Ok(Self::Trial),
-            other => Err(JournalError::CorruptSegment(format!("invalid journal state {other}"))),
+            other => Err(JournalError::CorruptSegment(format!(
+                "invalid journal state {other}"
+            ))),
         }
     }
 }
@@ -133,26 +137,41 @@ impl std::fmt::Display for JournalError {
             }
             Self::ZeroTrialId => write!(f, "trial ID zero denotes no active trial"),
             Self::CannotOverwriteCommittedSlot(s) => {
-                write!(f, "cannot stage or arm trial onto committed slot {}", s.partition_name())
+                write!(
+                    f,
+                    "cannot stage or arm trial onto committed slot {}",
+                    s.partition_name()
+                )
             }
             Self::TrialAlreadyActive(id) => write!(f, "trial {id} is already active"),
             Self::RollbackBelowFloor { candidate, floor } => {
-                write!(f, "candidate rollback {candidate} below anti-rollback floor {floor}")
+                write!(
+                    f,
+                    "candidate rollback {candidate} below anti-rollback floor {floor}"
+                )
             }
             Self::ExcludedFailedTrial(id) => {
                 write!(f, "candidate matches failed excluded trial {id}")
             }
-            Self::NoOutstandingTrialBoot => write!(f, "no outstanding debited trial boot to credit"),
+            Self::NoOutstandingTrialBoot => {
+                write!(f, "no outstanding debited trial boot to credit")
+            }
             Self::TrialIdentityMismatch => {
                 write!(f, "credit trial_id or digest does not match active trial")
             }
             Self::PartitionTooSmall(n) => write!(f, "cold journal partition too small ({n} bytes)"),
             Self::CorruptSegment(msg) => write!(f, "corrupt journal segment: {msg}"),
             Self::ConflictingGeneration(g) => {
-                write!(f, "both journal segments claim generation {g} with different payloads")
+                write!(
+                    f,
+                    "both journal segments claim generation {g} with different payloads"
+                )
             }
             Self::GenerationExhausted => write!(f, "cold journal generation exhausted"),
-            Self::StaleFloorRejected { observed, known_min } => write!(
+            Self::StaleFloorRejected {
+                observed,
+                known_min,
+            } => write!(
                 f,
                 "surviving journal segment floor {observed} below known minimum floor {known_min}"
             ),
@@ -422,10 +441,7 @@ impl ColdUpdateJournal {
         buf
     }
 
-    pub fn decode_segment(
-        raw: &[u8],
-        journal_key: &[u8; 32],
-    ) -> Result<Self, JournalError> {
+    pub fn decode_segment(raw: &[u8], journal_key: &[u8; 32]) -> Result<Self, JournalError> {
         if raw.len() < JOURNAL_SEGMENT_BYTES {
             return Err(JournalError::CorruptSegment("truncated segment".into()));
         }
@@ -437,7 +453,9 @@ impl ColdUpdateJournal {
         mac.update(&raw[..480]);
         let expected_tag = mac.finalize();
         if !ct_eq(&expected_tag, &raw[480..512]) {
-            return Err(JournalError::CorruptSegment("MAC verification failed".into()));
+            return Err(JournalError::CorruptSegment(
+                "MAC verification failed".into(),
+            ));
         }
 
         let generation = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
