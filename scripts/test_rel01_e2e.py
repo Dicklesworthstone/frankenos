@@ -677,7 +677,8 @@ DATAGRAMS_OUTPUT = (
     b'datagrams: found=[192.0.2.7:80, [2001:db8::7]:80] local=[127.0.0.1:80] '
     b'open=["stranger@10.0.2.66:7", "open@10.0.2.2:7"] own=10.0.2.15 port=true peer=peer@10.0.2.2:7 short=[108, 111, 110, 103] rest=Err(WouldBlock) '
     b'late=["late1@10.0.2.2:8", "late2@10.0.2.2:8", "late3@10.0.2.2:8"] '
-    b'refused=Err(ConnectionRefused) again=Err(WouldBlock) denied=Err(PermissionDenied) crossed=true connects=true killed=Some(9)\n')
+    b'refused=Err(ConnectionRefused) again=Err(WouldBlock) denied=Err(PermissionDenied) '
+    b'crossed=true peeked=true connects=true killed=Some(9)\n')
 
 
 def datagram_audit(heard: list[tuple[int, str, int, bytes]], after: bytes) -> tuple[tuple[int, int, int, bytes], ...]:
