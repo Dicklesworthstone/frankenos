@@ -1769,9 +1769,9 @@ impl WitnessStore {
         Ok((target, next))
     }
 
-    /// `fos-coi0` + `fos-cvnm` + `fos-gmu0o.5`: Publish the next alternating atomic commitment slot
-    /// covering the largest contiguous flushed prefix AFTER verifying its flushed MMR frontier!
-    pub fn publish_commit_slot(&mut self, update_warm_journal: bool) -> Result<u64, WitnessError> {
+    /// Select the physical destination and exact slot for a storage barrier.
+    /// This leaves the readable prefix and Sync coverage unchanged.
+    pub fn prepare_commit_slot(&self) -> Result<(usize, CommitSlot), WitnessError> {
         let (flushed_seq, flushed_hash) = self.contiguous_flushed_prefix();
         if flushed_seq == 0 {
             return Err(WitnessError::PrefixNotStable);
@@ -1787,19 +1787,28 @@ impl WitnessStore {
             return Err(WitnessError::IntegrityRepairRequired);
         }
         let (idx, slot_gen) = self.next_commit_slot(flushed_seq)?;
+        Ok((
+            idx,
+            CommitSlot::from_frontier(slot_gen, flushed_hash, &expected_front),
+        ))
+    }
+
+    /// Publish the verified contiguous prefix and optionally advance the warm journal.
+    pub fn publish_commit_slot(&mut self, update_warm_journal: bool) -> Result<u64, WitnessError> {
+        let (idx, slot) = self.prepare_commit_slot()?;
         // The first publication needs a surviving predecessor too. Write it
         // before the first commitment, never as a guess during recovery.
-        if slot_gen == 1 && !self.commit_slots[1 - idx].valid_written {
+        if slot.slot_gen == 1 && !self.commit_slots[1 - idx].valid_written {
             self.commit_slots[1 - idx] =
                 CommitSlot::from_frontier(0, [0; 32], &MmrFrontier::empty(self.stream_id));
         }
-        self.commit_slots[idx] = CommitSlot::from_frontier(slot_gen, flushed_hash, &expected_front);
+        self.commit_slots[idx] = slot;
         self.current_flush_group = self.current_flush_group.saturating_add(1);
         if update_warm_journal {
-            self.journal.warm_seq = flushed_seq;
-            self.journal.warm_head_hash = flushed_hash;
+            self.journal.warm_seq = slot.committed_seq;
+            self.journal.warm_head_hash = slot.head_hash;
         }
-        Ok(flushed_seq)
+        Ok(slot.committed_seq)
     }
 
     /// Publish a pre-MMR legacy commitment slot (`has_mmr_root = false`) to exercise legacy log

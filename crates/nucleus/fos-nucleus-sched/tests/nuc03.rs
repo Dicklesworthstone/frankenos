@@ -312,6 +312,7 @@ fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
     check_wait_retries();
     check_full_inbox();
     check_wake_placement();
+    check_shared_placement();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -355,10 +356,85 @@ fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
         .local_threads
         .try_push(10, &mut budget)
         .unwrap();
-    assert_eq!(
-        SchedulerOracle::verify(&sched),
-        Err(OracleFault::RunningThreadStillQueued(10))
-    );
+    let duplicate = SchedulerOracle::verify(&sched);
+    if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+        println!("wake {run} duplicate {admitted} {duplicate:?}");
+    }
+    assert_eq!(duplicate, Err(OracleFault::RunningThreadStillQueued(10)));
+}
+
+/// Drive the actual inbox, not just the shared placement function. CPU 1
+/// shares the cache with 0. CPUs 2 and 3 are on the sleeper's home node.
+fn check_shared_placement() {
+    // Name, occupied CPUs, their priority, pin, lease CPU 1 away, PI boost,
+    // destination, interrupt. The last queue remains eligible even when busy.
+    for (name, busy, level, pinned, leased, boost, target, kick) in [
+        ("idle", 0, 0, false, false, None, 0, true),
+        ("preempt", 1, 3, false, false, None, 0, true),
+        ("cache", 1, 4, false, false, None, 1, true),
+        ("node", 2, 5, false, false, None, 2, true),
+        ("lease", 1, 4, false, true, None, 2, true),
+        ("last", 4, 5, false, false, None, 0, false),
+        ("pin", 1, 5, true, false, None, 0, false),
+        ("boost", 1, 5, false, false, Some(6), 0, true),
+    ] {
+        let mut b = AllocBudget::unlimited();
+        let mut cpus = [0, 1, 2, 3].map(|i| CpuTopology::uniform(i, i / 2, i / 2));
+        cpus[1].leased_to = leased.then_some(2);
+        let mut core = SchedCore::try_new(&cpus, 2, 8, &mut b).unwrap();
+        core.add_group(1, 100, None, &mut b).unwrap();
+        core.add_group(2, 100, None, &mut b).unwrap();
+        let ports = (0..4)
+            .map(|i| core.open_port(i, 0, &mut b).unwrap())
+            .collect();
+        let mut s = SharedTurns {
+            core,
+            ports,
+            now: 0,
+            due: None,
+            filler: 1000,
+            mask: AtomicIrqMask::new(false),
+        };
+        let mut sleeper = spec(1, 1, 4, LaneKind::Ready, 0, None);
+        sleeper.home_node = 1;
+        sleeper.pinned = pinned;
+        s.spawn(0, &sleeper);
+        let at = quiet(0, &s.mask);
+        let seen = s.core.wakes_of(1, at).unwrap();
+        s.core.block(&mut s.ports[0], 2, seen, false, at).unwrap();
+        s.tick(0);
+        for cpu in 0..busy {
+            let mut other = spec(10 + cpu as u64, 1, level, LaneKind::Ready, cpu, None);
+            other.pinned = true;
+            s.spawn(cpu, &other);
+        }
+        let remote = quiet(3, &s.mask);
+        if boost.is_some() {
+            assert_eq!(s.core.set_pi_boost(1, boost, remote), Ok(None));
+        }
+        let interrupt = s.core.wake(1, remote).unwrap();
+        // A duplicate counts as a wake without replacing the published ticket.
+        assert_eq!(s.core.wake(1, remote), Ok(None));
+        let count = s.core.wakes_of(1, remote).unwrap() - seen;
+        let destination = s.core.cell_of(1).unwrap().announced_to;
+        if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+            println!("wake {run} {name} {destination:?} {interrupt:?} {count}");
+        }
+        assert_eq!(destination, Some(target), "{name}");
+        assert_eq!(interrupt, kick.then_some(target), "{name}");
+        assert_eq!(count, 2);
+        s.tick(target);
+        if !kick {
+            assert_eq!(s.ends(target), 10);
+            s.tick(target);
+        }
+        assert_eq!(s.ports[target].current().unwrap().id, 1, "{name}");
+        let owner = s.core.cell_of(1).unwrap();
+        assert_eq!((owner.on, owner.announced_to), (Some(target), None));
+        for cpu in 0..4 {
+            assert!(!s.core.ready_on(cpu).iter().any(|t| t.id == 1));
+        }
+    }
 }
 
 /// §8.5: the last CPU, then an idle cache sibling, then an idle CPU of the home node.
@@ -457,10 +533,11 @@ fn check_lease_placement() {
     // Seed an incompatible owner after publication, then after admission.
     // Neither check can discard the wake or move the ready thread.
     s.cpu_mut(2).unwrap().topology.leased_to = Some(2);
-    assert_eq!(
-        SchedulerOracle::verify(&s),
-        Err(OracleFault::LeaseMismatch(3, 2))
-    );
+    let mismatch = SchedulerOracle::verify(&s);
+    if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+        println!("wake {run} wrong-lease {mismatch:?}");
+    }
+    assert_eq!(mismatch, Err(OracleFault::LeaseMismatch(3, 2)));
     assert_eq!(
         s.drain_inbox(2, &mut b, &NoopYield),
         Err(SchedError::WrongState)
@@ -509,10 +586,14 @@ fn check_full_inbox() {
     // Neither a duplicate nor a new wake can commit if the inbox refuses it.
     for id in [1, 2] {
         let before = sched.thread(id).unwrap().clone();
-        assert_eq!(
-            sched.wake_remote(id, &NoopYield),
-            Err(SchedError::InboxFull)
-        );
+        let posted = sched.wake_remote(id, &NoopYield);
+        if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+            println!(
+                "wake {run} full-{id} {posted:?} {}",
+                sched.thread(id).unwrap() == &before
+            );
+        }
+        assert_eq!(posted, Err(SchedError::InboxFull));
         assert_eq!(sched.thread(id).unwrap(), &before);
     }
     assert_eq!(sched.group(2).unwrap().vruntime_ns, 0);
@@ -607,10 +688,11 @@ fn check_full_inbox() {
         .unwrap();
     sched.wake_remote(id, &NoopYield).unwrap();
     assert!(sched.cpu(0).unwrap().inbox.pop(&NoopYield).is_some());
-    assert_eq!(
-        SchedulerOracle::verify(&sched),
-        Err(OracleFault::LostRunnableInstance(id))
-    );
+    let lost = SchedulerOracle::verify(&sched);
+    if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+        println!("wake {run} lost {id} {lost:?}");
+    }
+    assert_eq!(lost, Err(OracleFault::LostRunnableInstance(id)));
 }
 
 /// `fos-dej1`: Queue a PI-boosted holder, cancellation, and two timed deadlines;
@@ -1327,8 +1409,8 @@ fn fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit() {
         whole.arrives(spec(1, 1, 6, LaneKind::Ready, 0, None));
         let mut shared = shared_turns(1, &[100], None);
         shared.arrives(spec(1, 1, 6, LaneKind::Ready, 0, None));
-        check_closes(whole, priority);
-        check_closes(shared, priority);
+        check_closes(whole, "Whole", priority);
+        check_closes(shared, "Shared", priority);
     }
     check_lent_cpu();
 }
@@ -1377,7 +1459,7 @@ fn check_lent_cpu() {
     assert_eq!(next(2), (Some(tickets[1]), 0));
 }
 
-fn check_closes(mut s: impl Cleans, priority: u8) {
+fn check_closes(mut s: impl Cleans, kind: &str, priority: u8) {
     const WORK_NS: u64 = 500_000;
     let region = |region, work_ns| FinalizerWork {
         region,
@@ -1390,19 +1472,17 @@ fn check_closes(mut s: impl Cleans, priority: u8) {
     let tickets: Vec<_> = (1..=10)
         .map(|id| s.reserve(region(id, WORK_NS)).unwrap())
         .collect();
-    assert_eq!(
-        s.reserve(region(11, 700_000)),
-        Err(SchedError::FinalizerOvercommitted)
-    );
+    let over = s.reserve(region(11, 700_000));
+    assert_eq!(over, Err(SchedError::FinalizerOvercommitted));
     let mut now = 10;
     s.at(now);
     let before = s.served_ns();
+    let mut refused = 0;
     for &ticket in &tickets {
         s.close(ticket, priority).unwrap();
-        assert_eq!(
-            s.close(ticket, priority),
-            Err(SchedError::DuplicateTicketDebit)
-        );
+        let again = s.close(ticket, priority);
+        assert_eq!(again, Err(SchedError::DuplicateTicketDebit));
+        refused += usize::from(again.is_err());
     }
     let (start, mut cleaned, mut clean) = (now, 0, Vec::new());
     let mut due = Some(now);
@@ -1425,6 +1505,14 @@ fn check_closes(mut s: impl Cleans, priority: u8) {
     clean.sort_unstable();
     assert_eq!(clean, (1..=10).collect::<Vec<_>>());
     let took = now - start;
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        let served = s.served_ns() - before;
+        println!(
+            "row=g1-observation {run} cleanup-{kind}-{priority} {} 0 {took},{cleaned},{served},{refused},{:?}",
+            clean.len(),
+            over.unwrap_err()
+        );
+    }
     assert!(took <= 80_000_000, "{took}");
     if priority < 6 {
         // Only the floor: ten slices, and nine rests between them. The first slice began a few
@@ -2157,11 +2245,40 @@ fn fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt() {
     SchedulerOracle::verify(&sched).unwrap();
 
     // Seeded negative control: forcing Throttled on a donated-budget thread trips FOS-INV-34 oracle!
+    let before = sched.thread(50).unwrap();
+    let server_running = matches!(before.state, ThreadState::Running { cpu: 0, .. });
+    let BudgetMode::Donated {
+        caller_remaining_ns,
+        server_grace_ns,
+        caller_debt_ns,
+        call_cancelled,
+        ..
+    } = before.budget
+    else {
+        panic!("the donated budget changed kind");
+    };
+    let group_throttled = sched.group(1).unwrap().throttled;
     sched.thread_mut(50).unwrap().state = ThreadState::Throttled;
-    assert_eq!(
-        SchedulerOracle::verify(&sched),
-        Err(OracleFault::DonatedBudgetThrottled(50))
-    );
+    let planted = SchedulerOracle::verify(&sched);
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        let BudgetEvent::DonatedCallCancelledCostBudget {
+            server_thread,
+            caller_region,
+            grace_charged_ns,
+            debt_recorded_ns,
+        } = outcome.budget_event
+        else {
+            panic!("the caller was not cancelled on cost");
+        };
+        println!(
+            "row=g1-observation {run} donation-cost 1 0 {server_thread},{caller_region},{grace_charged_ns},{debt_recorded_ns}"
+        );
+        println!(
+            "row=g1-observation {run} donation 2 0 {server_running},{group_throttled},{caller_remaining_ns},{server_grace_ns},{caller_debt_ns},{call_cancelled}"
+        );
+        println!("row=g1-observation {run} donation-throttle 3 3 {planted:?}");
+    }
+    assert_eq!(planted, Err(OracleFault::DonatedBudgetThrottled(50)));
 
     // Regression checks:
     // 1. A running thread whose group becomes throttled must be displaced even with slice remaining.
@@ -4808,6 +4925,19 @@ fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faul
         h.join().unwrap();
     }
     let sum_uc = sched.summary();
+    if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+        println!(
+            "wake {run} dropped {} {}",
+            sum_dw.dropped_wakes,
+            want_dw - sum_dw.work_completed
+        );
+        println!("wake {run} double {}", sum_dq.double_queue_violations);
+        println!(
+            "wake {run} counter {} {}",
+            sum_uc.work_completed == want_uc,
+            sum_uc.shared_counter < want_uc
+        );
+    }
     assert!(!sum_uc.passed(), "UnlockedSharedCounter must fail");
     assert_eq!(sum_uc.work_completed, want_uc);
     assert!(sum_uc.shared_counter < want_uc);
