@@ -31,6 +31,9 @@ ARCHES = ("x86_64", "aarch64")
 PROGRAM_PATH = "bin/tier0"
 WORK, OUTPUT = "/data/t0", "/data/t0.out"
 DONE = b"t0 done\n"
+# Single-vCPU TCG advances the guest clock by four nanoseconds per
+# instruction. A host scheduling pause must not spend the child's timer.
+CHILD_CLOCK = "shift=2"
 REFERENCE = "registries/linux_tier0.json"
 # These end the caller, or cannot return anything but an error.
 NEVER_WORK = {"exit", "exit_group", "execve", "ioctl", "restart_syscall", "rt_sigreturn", "getppid"}
@@ -1508,19 +1511,20 @@ def planned(arch: str, root: Path = ROOT) -> dict[str, Any]:
     found = {name: "open" if name in entry["open"] else None for name in entry["rows"]}
     rows = registry(root)
     return {"linux": entry["kernel"], "program_sha256": entry["program_sha256"],
-            "child_sha256": hashlib.sha256(child_program(arch, rows).elf).hexdigest(), **counts(arch, found, rows)}
+            "child_sha256": hashlib.sha256(child_program(arch, rows).elf).hexdigest(),
+            "child_clock": CHILD_CLOCK, **counts(arch, found, rows)}
 
 
 def gate_row(event: dict[str, Any], tree: str) -> str:
     """The closing row for the landing gate (frame_evidence.tier0_observation)."""
     keys = ("run", "arch", "status", "linux", "efi_sha256", "builder_sha256", "program_sha256", "changed",
-            "child_sha256", "child_usages")
+            "child_sha256", "child_clock", "child_usages")
     row = {key: event.get(key) for key in keys} | {"tree": tree, "embedding": "Native"} | event.get("counts", {})
     return "row=tier0 " + json.dumps(row, sort_keys=True)
 
 
 def boot(tool: Path, efi: Path, event: dict[str, Any], program: Program, timeout_s: float,
-         *, done: bytes = DONE) -> bytes | None:
+         *, child: bool = False) -> bytes | None:
     """What the program wrote in the guest, None with the reason in `event` if no guest ran it."""
     import test_frm02_e2e as frame
     import test_rel01_e2e as rel
@@ -1532,7 +1536,8 @@ def boot(tool: Path, efi: Path, event: dict[str, Any], program: Program, timeout
         guest = rel.prepare_guest(tool, efi.read_bytes(), event, f"CANARY_TIER0_{uuid.uuid4().hex[:10]}", path,
                                   launch=(PROGRAM_PATH, ()))
     # The program prints on the console only, so a silent serial line says nothing about it.
-    result = frame.run_qemu_case(arch, guest.machine, guest.qemu, guest.firmware, guest.image, guest.cpu, [], attempt,
+    extra = ["-icount", CHILD_CLOCK] if child else []
+    result = frame.run_qemu_case(arch, guest.machine, guest.qemu, guest.firmware, guest.image, guest.cpu, extra, attempt,
                                  timeout_s, cap_s=timeout_s, rel01_selector=guest.selector)
     after, lines = guest.image.read_bytes(), result["marker_lines"]
     event.update(stop=rel.stop_kind(result), returncode=result["returncode"], replay_argv=result["argv"],
@@ -1542,6 +1547,7 @@ def boot(tool: Path, efi: Path, event: dict[str, Any], program: Program, timeout
         return None
     console = result.get("console") or b""
     began = [line[3:].decode("ascii", "replace") for line in console.split(b"\n") if line.startswith(b"t0 ")]
+    done = b"child exit=9\n" + DONE if child else DONE
     if done not in console:
         raise ValueError(f"the program stopped in {began[-1].strip() if began else 'its first calls'}")
     if not (lines and lines[-1].startswith("FOS_BOOT:ready ") and lines[-1].endswith(" ok")):
@@ -1600,11 +1606,16 @@ def run(tool: Path, images: dict[str, Path], timeout_s: float) -> dict[str, Any]
         child_event = dict(arch=arch, case="dev-linux", attempt=event["attempt"] + "-cpu")
         event.update(child=child_event, child_sha256=hashlib.sha256(child.elf).hexdigest())
         try:
-            data = boot(tool, efi, child_event, child, timeout_s, done=b"child exit=9\n" + DONE)
+            data = boot(tool, efi, child_event, child, timeout_s, child=True)
             if data is None:
                 raise FileNotFoundError(child_event["detail"])
             if child_event["efi_sha256"] != event["efi_sha256"] or child_event["program_sha256"] != event["child_sha256"]:
                 raise ValueError("child boot used different inputs")
+            argv = child_event["replay_argv"]
+            clocks = [value for flag, value in zip(argv, argv[1:]) if flag == "-icount"]
+            if clocks != [CHILD_CLOCK]:
+                raise ValueError("unexpected child clock")
+            event["child_clock"] = clocks[0]
             event["child_usages"] = child_times(child, data)
             frame.frame_evidence.child_cpu(event["child_usages"])
             child_event["status"] = "passed"

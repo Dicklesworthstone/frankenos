@@ -244,6 +244,18 @@ The lab and the boot kernel decide these groups of calls with the same code
   The guest uses the [boot CPU's clock](time-and-irq.md). The Tier 0 guest
   check also runs a single-threaded parent that prints its child's exit code
   and asks for the time of a sleeping child and one that loops until an alarm.
+  Only this extra boot uses QEMU's single-CPU instruction clock, four virtual
+  nanoseconds per instruction. A pause of the host cannot spend the child's
+  alarm in a call. Require the full sleep outside the child's CPU time and
+  at least the alarm interval inside the other child's CPU time. This tests
+  accounting on the boot CPU and says nothing about hardware speed.
+- `getrusage` reports the process's own times for `RUSAGE_SELF` and
+  `RUSAGE_THREAD` (one thread), or the sum for children already reaped for
+  `RUSAGE_CHILDREN`. An unknown selector fails with `EINVAL` before any
+  copy. `times` reports the same four totals in whole clock ticks, truncating
+  after summing, and returns elapsed ticks since the machine started. A null
+  destination skips only the `times` copy. Both calls include the active
+  turn and leave the accounts unchanged.
 - Calls on open files (`read`, `write`, `pread64`, `pwrite64`, `readv`,
   `writev`, `preadv`, `pwritev`, `lseek`, `ftruncate`, `fsync`, `fdatasync`,
   `sync`, `syncfs`, `getcwd`, `pipe`, `pipe2` and `close`):

@@ -3987,6 +3987,7 @@ class Landing(unittest.TestCase):
                 (row | dict(rows_as_linux=row["rows_as_linux"] - 1), arch, manifest),
                 (row | dict(program_sha256="e" * 64), arch, manifest), (row | dict(linux="7.0"), arch, manifest),
                 (row | dict(child_sha256="e" * 64), arch, manifest),
+                (row | dict(child_clock="shift=auto"), arch, manifest),
                 ({k: v for k, v in row.items() if k != "child_usages"}, arch, manifest),
                 (row | dict(efi_sha256="0" * 64), arch, manifest), (row | dict(extra=1), arch, manifest),
                 (row, other, manifest), (row, arch, stale),
@@ -4034,6 +4035,8 @@ class Landing(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sleep charged as CPU"):
                     gate.frame.child_cpu(measured)
             for at, value in (
+                (sleep + t.RU_STIME + 8, 0), (sleep + t.RU_STIME + 8, 5_000),
+                (compute + t.RU_STIME + 8, 0), (compute + t.RU_UTIME + 8, 490_000),
                 (compute + t.RU_UTIME + 8, 0), (compute + t.RU_UTIME + 8, 600_000),
                 (compute + t.RU_STIME + 8, 1_000_000), (sleep + t.RU_UTIME, -1),
                 (sleep + t.RU_MAXRSS, 1), (compute - 1, 0), (sleep + t.RU_BYTES, 0),

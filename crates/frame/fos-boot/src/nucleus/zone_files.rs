@@ -3307,6 +3307,7 @@ pub(super) mod tests {
             proc.ended[3] = Some(LinuxEnded {
                 pid: parked.task.pid,
                 ppid: parked.task.ppid,
+                used: parked.task.usage.total(),
                 status: 0,
             });
             assert_eq!(same(proc, 2), alone);

@@ -30049,6 +30049,17 @@ mod tests {
         alloc_linux_proc_state(who, place, shown, io.os_release(), random, budget).unwrap()
     }
 
+    /// Fork copies the parent's /proc entry, even with no executable on disk.
+    fn show_fork_parent(proc: &mut LinuxProcState, budget: &mut AllocBudget) {
+        proc.shown = zone_files::ShownAll::first(
+            (proc.task.pid, 0),
+            ("", 0),
+            zone_files::Program::default(),
+            budget,
+        )
+        .unwrap();
+    }
+
     /// The same Frame counter advances in a program, in a call, and during
     /// an idle wait. Only the first two intervals belong to the process.
     #[test]
@@ -30082,11 +30093,13 @@ mod tests {
             _ => Err("unexpected step"),
         };
         let parent = proc.task.pid;
+        show_fork_parent(proc, budget);
         run.set(200_000_000);
         linux_go_on(&mut enter, proc, LinuxWake::Tick, false, budget).unwrap();
         let Ok(LinuxTurn::Return(child)) = linux_fork(&mut enter, proc, 0, false, budget) else {
             panic!("fork");
         };
+        assert!(child > 0, "fork returned {child}");
         let next = linux_switch(&mut enter, proc, 0, Some(LinuxWake::Tick)).unwrap();
         assert_eq!(proc.task.pid, child as u64);
         assert_eq!(proc.task.usage, process_calls::Usage::default());
@@ -30129,6 +30142,7 @@ mod tests {
         linux_end_child(&mut enter, proc, Some(&mut io), 0, budget).unwrap();
         assert_eq!(proc.task.pid, parent);
         assert_eq!(proc.task.usage.own.user_ns, 600_000_000);
+        assert_eq!(proc.task.usage.own.system_ns, 87_000);
         assert_eq!(proc.task.usage.waited, process_calls::CpuTime::default());
         let waited = linux_wait4(
             &mut enter,
@@ -30383,13 +30397,7 @@ mod tests {
     }
 
     fn runnable_child(proc: &mut LinuxProcState, budget: &mut AllocBudget) {
-        proc.shown = zone_files::ShownAll::first(
-            (proc.task.pid, 0),
-            ("", 0),
-            zone_files::Program::default(),
-            budget,
-        )
-        .unwrap();
+        show_fork_parent(proc, budget);
         assert!(matches!(
             linux_fork(&mut socket_turn, proc, 0, false, budget),
             Ok(LinuxTurn::Return(pid)) if pid > 0
@@ -41012,6 +41020,11 @@ mod tests {
             let mut staged = false;
             let mut loaded = |step: LoadedStep<'_>| {
                 match step {
+                    // Reading the clock does not consume a scripted stop.
+                    LoadedStep::CpuClock => {
+                        let user = (script.len() - next.len()) as u64;
+                        return Ok(LoadedStop::CpuClock { now: user, user });
+                    }
                     LoadedStep::ReadUser { va, dst } => {
                         let img = live_image.ok_or("reason=loaded_order")?;
                         let Some(off) = img.user_slice_offset(WINDOW, va, dst.len(), false) else {

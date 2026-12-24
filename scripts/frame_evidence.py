@@ -313,11 +313,14 @@ def child_cpu(times):
                 any(type(n) is not int or not 0 <= n < 1 << 64 for n in row)):
             raise ValueError("child time fields")
         elapsed, user, system = row
-        if elapsed < elapsed_min or (user + system) * 1000 > elapsed:
+        used = (user + system) * 1000
+        if elapsed < elapsed_min or used > elapsed:
             raise ValueError("child time outside elapsed interval")
-        if name == "sleep" and user + system >= 250_000:
+        if not system:
+            raise ValueError("missing kernel time")
+        if name == "sleep" and (user + system >= 250_000 or elapsed - used < elapsed_min):
             raise ValueError("sleep charged as CPU")
-        if name == "compute" and user < 250_000:
+        if name == "compute" and (user < 250_000 or used < elapsed_min):
             raise ValueError("missing user time")
 
 
