@@ -546,7 +546,10 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   oracle catches a seeded duplicate instance.
 * `fos-dej1`: queue a PI-boosted holder, cancel-lane thread, and two timed
   deadlines; verify effective priority, then `Cancel` -> `Timed` (EDF) -> `Ready`,
-  and reject a seeded out-of-order dispatch.
+  and reject a seeded out-of-order dispatch. Threads with a budget ceiling below their
+  level, with and without a boost, take their turns by the same rules. For each pair of
+  lanes at one level, only a cancellation takes the CPU before the slice is over, and only
+  from a `Ready` thread.
 * `fos-htx4`: run skewed thread counts `(97, 1, 1, 1)` vs `(1, 1, 1, 1)` across
   four CPUs for two equal-weight groups; verify machine-wide share lag stays
   within bound under capped-demand weight division. Repeat with pinned groups on
@@ -554,6 +557,9 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   weights up to 1 to 100 on one CPU each group gets its turns. A thread whose group has
   its share elsewhere still gets a turn in time, and twenty light groups that are all
   overdue take no more than one turn in 17 from a heavy one.
+  The parts of the weight after a pass equal numbers worked out by hand, on CPUs of
+  different capacity too, and 64 passes lose less than one unit for each CPU. With the
+  skewed counts each CPU gives half of its turns to each group.
   On four busy CPUs a group whose four threads all begin on one of them ends up with half
   of the machine, and one with two threads with two CPUs. A thread that is neglected
   moves within `SEND_AFTER_NS` and a few turns, unless a higher level runs there.
@@ -598,11 +604,14 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   asks for too much, that no stretch of a CPU with a thread gives cleanup more than
   `C_max` and one slice, that an idle CPU never leaves cleanup waiting, that the thread
   pays nothing, and that each ticket counts once. Each rule must catch a planted mistake
-  of the caller or of the lane.
+  of the caller or of the lane. Help from an idle CPU makes the rest here no longer.
 * `fos-5gru`: delay virtual-CPU slot relinquishment; reject simultaneous direct
-  dispatch and stale handoff generations before acknowledgment.
+  dispatch and stale handoff generations before acknowledgment. A sibling that takes the
+  slot over on the same CPU gets a new generation, and nobody can confirm that an occupied
+  slot has been left.
 * `fos-2pri`: flood a one-slot group with cancels behind a PI-boosted lock holder;
-  verify holder progress and bounded service of the original frozen cancel cohort.
+  verify holder progress and bounded service of the original frozen cancel cohort. A sweep
+  at one level fixes nobody's place at another one.
 * `FOS-INV-34`: exhaust a donated caller budget; verify call cancellation and
   caller debt without throttling the server, catching a seeded server throttle.
 

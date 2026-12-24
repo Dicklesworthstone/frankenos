@@ -597,4 +597,18 @@ fn fos_lwt2_the_order_and_the_rests_of_one_lane() {
     one.raise(last, 3).unwrap();
     assert_eq!(one.next(150_000, Some(6)), None);
     assert_eq!(one.next(150_000, Some(5)).unwrap().ticket, last);
+
+    // An idle CPU helps while this one rests. That makes the rest here no longer.
+    let mut one = lane(&[100]);
+    for _ in 0..3 {
+        let ticket = one.reserve(work(Some(1), 0, 90_000), 0).unwrap();
+        one.close(ticket, 5, 0).unwrap();
+    }
+    let run = one.next(0, Some(7)).unwrap();
+    one.ran(run, 90_000, true).unwrap();
+    let help = one.next_for_idle(100_000).unwrap();
+    assert_eq!(one.next(149_999, Some(5)), None);
+    one.ran(help, 90_000, true).unwrap();
+    assert_eq!(one.next(190_000, Some(6)), None);
+    assert!(one.next(190_000, Some(5)).is_some());
 }

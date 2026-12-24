@@ -13,8 +13,8 @@ use fos_nucleus_sched::finalizers::{
 use fos_nucleus_sched::shared::{At, CpuPort, CpuSet, SchedCore};
 use fos_nucleus_sched::{
     BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CpuTopology, DEFAULT_TIMESLICE_NS,
-    DispatchAction, ExhaustionPolicy, LaneKind, OracleFault, SchedError, Scheduler,
-    SchedulerOracle, ThreadSpec, ThreadState, TickOutcome,
+    DispatchAction, ExhaustionPolicy, LaneKind, NOMINAL_CAPACITY, OracleFault, SchedError,
+    Scheduler, SchedulerOracle, ThreadSpec, ThreadState, TickOutcome,
 };
 
 fn unlimited_own_budget() -> BudgetMode {
@@ -700,6 +700,7 @@ fn check_full_inbox() {
 #[test]
 fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
     check_rule_order();
+    check_displacement();
     check_cancel_among_ready();
     check_return_order();
     check_remote_streak();
@@ -833,6 +834,8 @@ fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
 fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
     check_weighted_clock();
     check_tick_balance();
+    check_parts();
+    check_skewed_turns();
     check_pinned_groups();
     check_far_weights();
     check_waiting_groups();
@@ -953,6 +956,68 @@ fn check_tick_balance() {
     assert_ne!(first, 0);
 }
 
+/// The parts of a group's weight, worked out by hand: its weight times 1024, divided by the
+/// capacities of the CPUs on which it has a thread, however many it has there. What a pass cannot
+/// divide goes into the next one, so 64 passes lose less than one unit for each CPU.
+fn check_parts() {
+    use fos_nucleus_sched::BALANCE_INTERVAL_NS;
+    type Row = (&'static [u32], u64, &'static [usize], &'static [u64]);
+    let rows: [Row; 4] = [
+        (&[1024; 4], 100, &[97, 1, 1, 1], &[25_600; 4]),
+        (&[1024; 4], 100, &[1; 4], &[25_600; 4]),
+        (
+            &[1024, 512, 256],
+            100,
+            &[5, 1, 2],
+            &[58_514, 29_257, 14_628],
+        ),
+        (&[1024, 512, 256], 7, &[0, 3, 1], &[0, 4_778, 2_389]),
+    ];
+    for (capacities, weight, threads, expected) in rows {
+        for mut s in loads_on(capacities, &[weight], None) {
+            let places = (0..).zip(threads);
+            let cpus = places.flat_map(|(cpu, &many)| (0..many).map(move |_| cpu));
+            for (id, cpu) in (1..).zip(cpus) {
+                let mut t = spec(id, 1, 4, LaneKind::Ready, cpu, None);
+                t.pinned = true;
+                s.add(t);
+            }
+            // A thread counts on its CPU once that one has looked.
+            for cpu in 0..capacities.len() {
+                s.runs(cpu, 1);
+            }
+            let mut had = 0;
+            for pass in 1..=64 {
+                s.runs(0, pass * BALANCE_INTERVAL_NS);
+                let parts = s.parts(1);
+                if pass == 1 {
+                    assert_eq!(parts, expected, "{threads:?} threads on {capacities:?}");
+                }
+                had += parts.iter().sum::<u64>();
+                let lost = pass * weight * u64::from(NOMINAL_CAPACITY) - had;
+                assert!(lost < capacities.len() as u64, "pass {pass}: {lost} lost");
+            }
+        }
+    }
+}
+
+/// 97 threads of group 1 on one CPU and one on each of three others, beside one thread of group 2
+/// on each. Every CPU gives half of its turns to each group.
+fn check_skewed_turns() {
+    let slices = 200;
+    let first = [0; 97].into_iter().chain([1, 2, 3]).map(|cpu| (1, cpu));
+    let threads: Vec<_> = first.chain((0..4).map(|cpu| (2, cpu))).collect();
+    for s in loads(4, &[100, 100]) {
+        let got = turns_under(s, 4, &threads, slices);
+        let mut turns = [0; 4];
+        for (&(group, cpu), (had, _)) in threads.iter().zip(got) {
+            turns[cpu] += if group == 1 { had } else { 0 };
+        }
+        let fair = |&had: &u64| had.abs_diff(slices / 2) <= slices / 20;
+        assert!(turns.iter().all(fair), "turns of group 1: {turns:?}");
+    }
+}
+
 fn check_weighted_clock() {
     let mut b = AllocBudget::unlimited();
     for split in [false, true] {
@@ -1065,6 +1130,8 @@ trait Load {
     fn sent(&mut self, _cpu: usize) -> Option<(u64, usize)> {
         None
     }
+    /// The part of a group's weight that each CPU has.
+    fn parts(&self, group: u64) -> Vec<u64>;
 }
 
 impl Load for Scheduler<'_> {
@@ -1077,6 +1144,10 @@ impl Load for Scheduler<'_> {
         self.on_timer_tick(cpu, now_ns, &mut budget, &NoopYield)
             .unwrap();
         self.cpu(cpu).unwrap().current
+    }
+
+    fn parts(&self, group: u64) -> Vec<u64> {
+        self.group(group).unwrap().per_cpu_share.as_slice().to_vec()
     }
 }
 
@@ -1092,6 +1163,10 @@ impl Load for SharedTurns {
 
     fn sent(&mut self, cpu: usize) -> Option<(u64, usize)> {
         self.ports[cpu].take_sent()
+    }
+
+    fn parts(&self, group: u64) -> Vec<u64> {
+        self.core.shares_of(group).collect()
     }
 }
 
@@ -1133,9 +1208,21 @@ fn loads(cpus: usize, weights: &[u64]) -> [Box<dyn Load>; 2] {
 }
 
 fn loads_with(cpus: usize, weights: &[u64], slots: Option<usize>) -> [Box<dyn Load>; 2] {
-    let cpus: Vec<_> = (0..cpus)
-        .map(|cpu| CpuTopology::uniform(cpu, 0, 0))
-        .collect();
+    loads_on(&vec![NOMINAL_CAPACITY; cpus], weights, slots)
+}
+
+/// CPUs of one cache domain with these capacities.
+fn machine(capacities: &[u32]) -> Vec<CpuTopology> {
+    let cpus = capacities.iter().enumerate();
+    cpus.map(|(cpu, &capacity)| CpuTopology {
+        capacity,
+        ..CpuTopology::uniform(cpu, 0, 0)
+    })
+    .collect()
+}
+
+fn loads_on(capacities: &[u32], weights: &[u64], slots: Option<usize>) -> [Box<dyn Load>; 2] {
+    let cpus = machine(capacities);
     let mut b = AllocBudget::unlimited();
     let mut whole = Scheduler::try_new(&cpus, 64, &mut b).unwrap();
     for (group, &weight) in (1..).zip(weights) {
@@ -1143,15 +1230,17 @@ fn loads_with(cpus: usize, weights: &[u64], slots: Option<usize>) -> [Box<dyn Lo
     }
     [
         Box::new(whole),
-        Box::new(shared_turns(cpus.len(), weights, slots)),
+        Box::new(shared_on(capacities, weights, slots)),
     ]
 }
 
 fn shared_turns(cpus: usize, weights: &[u64], slots: Option<usize>) -> SharedTurns {
+    shared_on(&vec![NOMINAL_CAPACITY; cpus], weights, slots)
+}
+
+fn shared_on(capacities: &[u32], weights: &[u64], slots: Option<usize>) -> SharedTurns {
     let mut b = AllocBudget::unlimited();
-    let cpus: Vec<_> = (0..cpus)
-        .map(|cpu| CpuTopology::uniform(cpu, 0, 0))
-        .collect();
+    let cpus = machine(capacities);
     let mut core = SchedCore::try_new(&cpus, 128, 128, &mut b).unwrap();
     for (group, &weight) in (1..).zip(weights) {
         core.add_group(group, weight, slots, &mut b).unwrap();
@@ -1789,6 +1878,7 @@ fn check_slot_oracle() {
 fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff() {
     check_leased_handoff();
     check_slot_oracle();
+    check_slot_generations();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -1923,6 +2013,30 @@ fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff()
         }
     ));
     SchedulerOracle::verify(&sched).unwrap();
+}
+
+/// A slot that changes its thread changes its generation, also when a sibling takes it over on the
+/// same CPU. While somebody is in it, nobody can confirm that it has been left, not even with the
+/// generation that it has.
+fn check_slot_generations() {
+    let mut s = shared_turns(1, &[100], Some(1));
+    for id in [1, 2] {
+        s.add(spec(id, 1, 4, LaneKind::Ready, 0, None));
+    }
+    let mut seen: Vec<(Option<u64>, u64)> = Vec::new();
+    for slice in 0..4 {
+        let runs = s.runs(0, slice * DEFAULT_TIMESLICE_NS);
+        let held = s.core.slots_of(1).next().unwrap();
+        assert_eq!((held.0, runs), (runs, Some(1 + slice % 2)));
+        let fresh = seen.iter().all(|&(_, old)| old != held.1);
+        assert!(fresh, "slice {slice}: {held:?} after {seen:?}");
+        seen.push(held);
+        for &(_, generation) in &seen {
+            let said = s.core.ack_slot_relinquish((1, 0, generation), 0);
+            assert_eq!(said, Err(SchedError::StaleSlotHandoff));
+        }
+        assert_eq!(s.core.slots_of(1).next(), Some(held));
+    }
 }
 
 fn check_leased_handoff() {
@@ -2116,6 +2230,7 @@ fn fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort() {
     check_occupied_slot();
     check_thief_turns_of_both();
     check_storm();
+    check_sweep_levels();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
@@ -2889,14 +3004,20 @@ struct Waits {
     id: u64,
     lane: LaneKind,
     level: u8,
+    /// The most that the thread's budget allows. It limits the level and no boost.
+    ceiling: u8,
     boost: Option<u8>,
     severity: u8,
     deadline_ns: u64,
 }
 
 impl Waits {
+    fn own(&self) -> u8 {
+        self.level.min(self.ceiling)
+    }
+
     fn effective(&self) -> u8 {
-        self.boost.unwrap_or(0).max(self.level)
+        self.boost.unwrap_or(0).max(self.own())
     }
 }
 
@@ -2905,6 +3026,7 @@ const fn waits(id: u64, lane: LaneKind, level: u8, severity: u8, deadline_ms: u6
         id,
         lane,
         level,
+        ceiling: 7,
         boost: None,
         severity,
         deadline_ns: deadline_ms * 1_000_000,
@@ -2917,7 +3039,7 @@ fn order_by_rules(threads: &[Waits], one_slot: bool) -> Vec<u64> {
     let mut order = threads.to_vec();
     // The sort is stable, so whoever came first stays first among equals.
     order.sort_by_key(|t| {
-        let holder = one_slot && t.effective() > t.level;
+        let holder = one_slot && t.effective() > t.own();
         let lane = match t.lane {
             LaneKind::Cancel => (0, u64::from(u8::MAX - t.severity)),
             LaneKind::Timed => (1, t.deadline_ns),
@@ -2956,6 +3078,7 @@ fn first_fault(given: &[Waits], judged: &[Waits], one_slot: bool) -> Option<(usi
         for t in given {
             s.arrives(ThreadSpec {
                 cancel_severity: t.severity,
+                budget_ceiling: t.ceiling,
                 ..spec(t.id, 1, t.level, t.lane, 0, Some(t.deadline_ns))
             });
             if t.boost.is_some() {
@@ -2992,10 +3115,19 @@ fn check_rule_order() {
         waits(9, Timed, 4, 0, 3),
         waits(10, Cancel, 3, 9, 0),
         boosted(waits(11, Timed, 2, 0, 5)),
+        Waits {
+            ceiling: 4,
+            ..waits(12, Ready, 6, 0, 0)
+        },
+        Waits {
+            ceiling: 3,
+            boost: Some(5),
+            ..waits(13, Ready, 6, 0, 0)
+        },
     ];
     for (one_slot, order) in [
-        (true, [8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 10]),
-        (false, [8, 6, 7, 5, 4, 9, 11, 3, 1, 2, 10]),
+        (true, [13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10]),
+        (false, [8, 13, 6, 7, 5, 4, 9, 11, 3, 1, 2, 12, 10]),
     ] {
         assert_eq!(order_by_rules(&threads, one_slot), order);
         assert_eq!(first_fault(&threads, &threads, one_slot), None);
@@ -3004,13 +3136,15 @@ fn check_rule_order() {
     // The scheduler is told something else about one thread than the judge. The first wrong turn
     // must be found, and be the one that this difference makes.
     type Lie = (usize, fn(&mut Waits), (usize, u64, u64));
-    let lies: [Lie; 6] = [
-        (5, |t| t.lane = Ready, (3, 6, 7)),
-        (3, |t| t.deadline_ns = 10_000_000, (6, 4, 9)),
-        (0, |t| t.boost = None, (2, 1, 6)),
-        (4, |t| t.severity = 9, (3, 6, 5)),
-        (9, |t| t.level = 5, (0, 8, 10)),
-        (1, |t| t.lane = Timed, (6, 4, 2)),
+    let lies: [Lie; 8] = [
+        (5, |t| t.lane = Ready, (4, 6, 7)),
+        (3, |t| t.deadline_ns = 10_000_000, (7, 4, 9)),
+        (0, |t| t.boost = None, (3, 1, 6)),
+        (4, |t| t.severity = 9, (4, 6, 5)),
+        (9, |t| t.level = 5, (1, 8, 10)),
+        (1, |t| t.lane = Timed, (7, 4, 2)),
+        (11, |t| t.ceiling = 7, (0, 13, 12)),
+        (12, |t| t.boost = None, (0, 13, 8)),
     ];
     for (at, lie, wrong) in lies {
         let mut given = threads;
@@ -3034,6 +3168,7 @@ fn check_rule_order() {
         let threads: Vec<_> = (1..=2 + below(11))
             .map(|id| Waits {
                 boost: (below(4) == 0).then_some(3 + below(3) as u8),
+                ceiling: 3 + below(5) as u8,
                 ..waits(
                     id,
                     [Cancel, Timed, Ready][below(3) as usize],
@@ -3045,6 +3180,26 @@ fn check_rule_order() {
             .collect();
         let fault = first_fault(&threads, &threads, round % 2 == 0);
         assert_eq!(fault, None, "round {round}, {threads:?}");
+    }
+}
+
+/// Who takes the CPU from a thread of the same level before its slice is over: only a cancellation,
+/// and only from a `Ready` thread (§8.3). Everybody else waits, also for an earlier deadline.
+fn check_displacement() {
+    const LANES: [LaneKind; 3] = [LaneKind::Cancel, LaneKind::Timed, LaneKind::Ready];
+    for (runs, comes) in LANES
+        .iter()
+        .flat_map(|&one| LANES.map(|other| (one, other)))
+    {
+        let takes = (runs, comes) == (LaneKind::Ready, LaneKind::Cancel);
+        for mut s in loads(1, &[100]) {
+            s.add(spec(1, 1, 4, runs, 0, Some(9_000_000)));
+            assert_eq!(s.runs(0, 0), Some(1));
+            s.add(spec(2, 1, 4, comes, 0, Some(3_000_000)));
+            let got = s.runs(0, DEFAULT_TIMESLICE_NS / 4);
+            let expected = Some(if takes { 2 } else { 1 });
+            assert_eq!(got, expected, "{comes:?} comes while {runs:?} runs");
+        }
     }
 }
 
@@ -3117,6 +3272,23 @@ fn check_storm() {
     // Without the boost the holder waits below the storm, and thread 20 comes within the sweep.
     for mut s in one_cpu(Some(1)) {
         assert_eq!(storm(&mut s, None), [10, 11, 12, 20, 21]);
+    }
+}
+
+/// A sweep belongs to one level. Below it nobody's place is fixed yet, so the most severe
+/// cancellation goes first there, whenever it came.
+fn check_sweep_levels() {
+    let cancel = |id, level, severity| ThreadSpec {
+        base_priority: level,
+        ..waiting(id, LaneKind::Cancel, severity, false)
+    };
+    for mut s in one_cpu(None) {
+        for t in [cancel(1, 4, 1), cancel(2, 3, 1)] {
+            s.arrives(t);
+        }
+        assert_eq!(s.next(0), 1);
+        s.arrives(cancel(3, 3, 9));
+        assert_eq!([s.next(0), s.next(0)], [3, 2]);
     }
 }
 

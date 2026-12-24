@@ -2357,6 +2357,16 @@ impl SchedCore {
         })
     }
 
+    /// The part of a group's weight that each CPU has since the last balancing pass.
+    pub fn shares_of(&self, group: GroupId) -> impl Iterator<Item = u64> {
+        let place = self.group(group).map(|(place, _)| place);
+        self.cpus.as_slice().iter().map(move |cpu| {
+            place.map_or(0, |place| {
+                cpu.parts.as_slice()[place].share.load(Ordering::Relaxed)
+            })
+        })
+    }
+
     /// How many threads of a group each CPU has ready or running or is about to get, by the
     /// counts that divide the group's weight and move its threads.
     pub fn members_of(&self, group: GroupId) -> impl Iterator<Item = usize> {
