@@ -462,7 +462,8 @@ mod tests {
                 memory.write_bytes(at - 1, &[0xa5; RU_BYTES + 2]).unwrap();
                 let args = [who as u64, at, 0, 0, 0, 0];
                 assert_eq!(query(&mut memory, &mut lab, Getrusage, args), 0);
-                for (part, value) in expected[1..].chunks_exact_mut(8).zip(fields) {
+                let (words, _) = expected[1..=RU_BYTES].as_chunks_mut::<8>();
+                for (part, value) in words.iter_mut().zip(fields) {
                     part.copy_from_slice(&value.to_le_bytes());
                 }
                 let mut got = [0; RU_BYTES + 2];
@@ -474,7 +475,8 @@ mod tests {
             lab.advance_clock(3_019);
             let args = [at, 0, 0, 0, 0, 0];
             assert_eq!(query(&mut memory, &mut lab, Times, args), 401);
-            for (part, value) in expected[1..].chunks_exact_mut(8).zip([200u64, 1, 3, 107]) {
+            let (words, _) = expected[1..=TMS_BYTES].as_chunks_mut::<8>();
+            for (part, value) in words.iter_mut().zip([200u64, 1, 3, 107]) {
                 part.copy_from_slice(&value.to_le_bytes());
             }
             lab.advance_clock(1);
