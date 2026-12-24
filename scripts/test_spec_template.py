@@ -46,7 +46,10 @@ REQUIRED = {
 CONTRACT_TERMS = ("purpose", "layer", "principal", "provided and consumed interfaces",
                   "capability", "effects", "budgets", "invariants", "cancellation",
                   "restart", "evidence", "unsafe boundary")
-VALID_LAYERS = ("frame", "nucleus", "drivers", "graft", "services", "tools", "lab")
+VALID_LAYERS = ("frame", "nucleus", "drivers", "graft", "services", "tools", "lab", "sys")
+# §32.1 places these packages under crates/sys. In particular the name
+# fos-frame-unwind does not make the user walker a kernel Frame package.
+SYS_PACKAGES = frozenset({"fos-sys", "fos-sys-mem", "fos-sdk", "fos-alloc", "fos-kernels", "fos-frame-unwind"})
 VALID_EVIDENCE_CLASSES = frozenset({"Static", "Simulated", "Hosted", "Native", "Contract", "Formal", "Miri"})
 VALID_EFFECT_CLASSES = frozenset({"R0", "R1", "R2", "R3"})
 CORE_CONTRACT_FIELDS = (
@@ -71,6 +74,7 @@ CORE_CONTRACT_FIELDS = (
 )
 # Plan §32.1 non-dev dependency layer rules (package-level exceptions explicitly named).
 ALLOWED_LAYER_EDGES = {
+    "sys": set(),  # The only current sys contract is core-only.
     "frame": {"frame"},
     "nucleus": {"frame", "nucleus"},
     "drivers": {"drivers", "frame"},
@@ -622,6 +626,14 @@ def check_package_contracts(root, packages, inv_rows, allow_map, ledger_counts, 
         counted_by_layer[layer] += 1
         pkg_defects = []
 
+        if layer == "sys" or name in SYS_PACKAGES:
+            if name not in SYS_PACKAGES or rel_dir != f"crates/sys/{name}":
+                pkg_defects.append(f"{rel_dir}: invalid sys placement for {name!r}")
+        if name == "fos-frame-unwind" and pkg["normal_deps"]:
+            pkg_defects.append(f"{rel_dir}: user walker must depend only on core")
+        if layer in ("frame", "nucleus", "graft") and "fos-frame-unwind" in pkg["dev_deps"]:
+            pkg_defects.append(f"{rel_dir}: kernel tests cannot depend on fos-frame-unwind")
+
         contract_path = pkg["dir"] / "CONTRACT.md"
         if contract_path.is_symlink():
             pkg_defects.append(f"{rel_dir}: symlink-escaped CONTRACT.md")
@@ -1130,6 +1142,38 @@ class SpecTemplate(unittest.TestCase):
 
     def test_current_tree(self):
         self.assertEqual(self.judge("none", root=ROOT), [])
+
+    def test_user_walker_is_separate_from_kernel_frame(self):
+        walker = "crates/sys/fos-frame-unwind"
+        summary, defects = check_tree(self.tmp)
+        self.assertEqual(defects, [])
+        self.assertGreaterEqual(summary["counted_by_layer"]["sys"], 1)
+
+        def append(path, text):
+            with (self.tmp / path).open("a", encoding="utf-8") as stream:
+                stream.write("\n" + text + "\n")
+
+        # Include renamed dependencies hidden behind target and test tables.
+        dep = 'walker = { package = "fos-frame-unwind", path = "../../sys/fos-frame-unwind" }'
+        append("crates/frame/fos-frame-api/Cargo.toml", '[target.\'cfg(unix)\'.dependencies]\n' + dep)
+        append("crates/nucleus/fos-nucleus-sched/Cargo.toml", '[target.\'cfg(unix)\'.dev-dependencies]\n' + dep)
+        append(f"{walker}/Cargo.toml", '[build-dependencies]\nhidden = "1"')
+        append(f"{walker}/src/lib.rs", "fn planted() { unsafe {} }")
+        defects = self.judge("kernel links user runtime, walker acquires dependency and unsafe site")
+        self.assertIn("crates/frame/fos-frame-api: disallowed dependency edge "
+                      "fos-frame-api (frame) -> fos-frame-unwind (sys)", defects)
+        self.assertIn("crates/nucleus/fos-nucleus-sched: kernel tests cannot depend on fos-frame-unwind", defects)
+        self.assertIn(f"{walker}: user walker must depend only on core", defects)
+        self.assertTrue(any(d.startswith(f"{walker}: unledgered unsafe boundary") for d in defects))
+
+        # A package cannot opt out of the kernel layer by changing its path,
+        # nor become part of the kernel by keeping the walker under Frame.
+        mutate(self.tmp, f"{walker}/Cargo.toml", '"fos-frame-unwind"', '"fos-frame-usurper"')
+        mutate(self.tmp, "crates/frame/fos-frame-api/Cargo.toml",
+               'name = "fos-frame-api"', 'name = "fos-frame-unwind"')
+        defects = self.judge("misplaced sys packages")
+        self.assertIn(f"{walker}: invalid sys placement for 'fos-frame-usurper'", defects)
+        self.assertIn("crates/frame/fos-frame-api: invalid sys placement for 'fos-frame-unwind'", defects)
 
     def test_service_crate_without_contract_is_detected(self):
         crate = self.tmp / "crates/services/wardend"

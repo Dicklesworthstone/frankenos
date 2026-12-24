@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -236,6 +237,15 @@ def teardown_samples(payload):
     return samples
 
 
+def cargo_region(directory, subject):
+    """The open executable belongs to the Cargo parent. Reject a different installation."""
+    binary = directory / "fos-nucleus-region"
+    if (binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK)
+            or not os.path.samestat(binary.stat(), os.fstat(subject.fileno()))):
+        raise ValueError("region executable does not match the Cargo subject")
+    return binary
+
+
 def run_region(binary, run):
     """Measure only the Cargo test binary selected by nuc02_e2e."""
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", run):
@@ -247,20 +257,30 @@ def run_region(binary, run):
         outputs = []
         for _ in range(2):
             try:
-                p = subprocess.run([str(binary), group, case], capture_output=True, timeout=30, check=False)
+                p = subprocess.run([str(binary), group, case], cwd=Path(__file__).resolve().parents[1],
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
             except subprocess.TimeoutExpired:
                 break
             if p.returncode or p.stderr:
                 raise ValueError(f"failed {group} {case}")
             outputs.append(p.stdout)
-        if len(outputs) != 2:
+        if not outputs:
             continue
-        if outputs[0] != outputs[1]:
+        if len(outputs) == 2 and outputs[0] != outputs[1]:
             raise ValueError(f"unstable {group} {case}")
         row = json.loads(outputs[0], object_pairs_hook=unique)
         samples = teardown_samples(row) if name == "teardown" else {name: project_region(name, row)}
         for key, fields in samples.items():
-            print(PREFIX + run, "region-" + key, *fields, flush=True)
+            label = "region-" + key
+            # One clean delivery cannot establish replay. A second dispatch
+            # already seen in the first delivery still disproves the claim.
+            # Use the offline comparator, including its partial-field rules.
+            if len(outputs) == 1 and not any(
+                check_probe(probe, {label: fields}, [], MISSING, None)["first_difference"] == label
+                for group_probes in PROBES.values() for probe in group_probes if label in probe.observations
+            ):
+                continue
+            print(PREFIX + run, label, *fields, flush=True)
     if before != hashlib.sha256(binary.read_bytes()).digest():
         raise ValueError("region binary changed during observation")
 
@@ -285,6 +305,20 @@ SYNC_RECOVERY = witness("fos_im684_sync_survives_successive_torn_slot_repairs", 
     "sync-repair-3-1": (3, 0, "3-4-true-Ok(())"),
     "sync-repair-3-2": (4, 0, "4-6-true-Ok(())"),
     "sync-lost-3": (5, 5, "4-Some(IntegrityRepairRequired)-Some(IntegrityRepairRequired)"),
+})
+SYNC_PUBLICATION = (
+    witness("fos_im684_an_upgraded_stream_cannot_discard_its_sync_proof", {
+        "sync-downgrade": (1, 1, "Err(InvalidConfig)-true-true"),
+    }),
+    witness("fos_im684_a_broken_prefix_cannot_advance_or_be_reclaimed", {
+        "sync-corrupt-cut": (1, 1, "true-true-true-true"),
+    }),
+    witness("fos_im684_a_flushed_receipt_cannot_settle_a_checkpointed_intent", {
+        "sync-intent": (2, 2, "1-1-777-0-0"),
+    }),
+)
+CHECKPOINT_LIMIT = witness("fos_im684_checkpoint_overflow_never_returns_a_partial_intent_list", {
+    "sync-overflow": (19, 18, "Err(CheckpointCapacityExceeded)-Err(InvalidSequence)-16-true"),
 })
 WITNESS_CHAIN = witness("fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_root", {
     "witness-stable": (5, 0, "root-true"),
@@ -317,6 +351,32 @@ ATLAS_REPLAY = Probe("fos-nucleus-region-test", "nuc02_e2e", "nuc02_e2e_harness_
     "region-authority": (10, 6, "2,1,true,true,true,true,true,true,true,2"),
     "region-mandatory": (3, 3, "1,true,true"),
 })
+# DEC-55. Ten simultaneous closes, 500 us each, beside an always-ready
+# thread of priority six. Each start is 5 ms apart on the floor (first
+# dispatch at t=10 ns), or ceil(500000 * 5 / 3) ns apart at the ceiling.
+# The thread gets the remainder. A second close spends no extra ticket.
+FINALIZER_PROBES = (
+    Probe("fos-nucleus-sched-test", "nuc03", "fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit", {
+        f"cleanup-{scheduler}-{priority}": (
+            10, 0, f"{elapsed},5000000,{elapsed - 5_000_000},10,FinalizerOvercommitted"
+        )
+        for scheduler in ("Whole", "Shared")
+        for priority, elapsed in ((2, 45_499_990), (6, 8_000_006), (7, 8_000_006))
+    }),
+    Probe("fos-nucleus-sched-test", "finalizers",
+          "fos_lwt2_only_the_group_that_asks_for_too_much_is_refused", {
+        "cleanup-admission": (4, 0, "FinalizerOvercommitted,FinalizerOvercommitted,true,FinalizerOvercommitted"),
+    }),
+    Probe("fos-nucleus-sched-test", "finalizers", "fos_lwt2_the_order_and_the_rests_of_one_lane", {
+        "cleanup-priority": (4, 0, "false,InvalidPriority,false,true,90000"),
+    }),
+    Probe("fos-nucleus-sched-test", "finalizers", "fos_lwt2_storms_catch_each_planted_mistake", {
+        "storm-Sleepy": (1, 1, "late"),
+        "storm-Long": (1, 1, "ceiling"),
+        "storm-Lazy": (2, 2, "idle"),
+        "storm-Early": (1, 1, "late"),
+    }),
+)
 PROBES = {
     8: [lab({
         "fos-1t1z-valid-cancel-bound": (8, 0, "clean-4096"),
@@ -338,7 +398,7 @@ PROBES = {
     }), scenario("nuc09", REGION["alias"][1], {
         "region-alias": (4, 2, "2,StalePagerGeneration,StalePagerGeneration,66"),
     })],
-    17: [SYNC_RECOVERY],
+    17: [SYNC_RECOVERY, *SYNC_PUBLICATION, CHECKPOINT_LIMIT],
     19: [Probe("fos-refine-test", "refine_e2e", "refine_e2e_harness_passes_controls", {
         "cx-uncharged": (5, 3, "attribution-0-5-0-50"),
     }, "scripts/test_nuc13_e2e.py#nuc13-negative-controls"),
@@ -398,7 +458,7 @@ PROBES = {
         "witness-unflushed": (5, 4, "Err(FrontierNotFlushed)"),
         "witness-proof": (5, 5, "Err(IntegrityRepairRequired)-Err(IntegrityRepairRequired)"),
         "witness-corrupt": (5, 5, "Some(IntegrityRepairRequired)"),
-    }), SYNC_RECOVERY],
+    }), SYNC_RECOVERY, *SYNC_PUBLICATION],
     48: [
         Probe("fos-frame-api-test", "frm16_unwind",
               "fos_3ujm_interrupt_stack_pivot_at_every_ownership_change", {
@@ -587,9 +647,8 @@ def audit(root: Path, manifest, index, results, g0, terminal):
 
 
 if __name__ == "__main__":
-    import os
-
-    if len(sys.argv) != 3 or sys.argv[1] != "--region":
-        raise SystemExit("usage: g1_invariants_evidence.py --region CARGO_BIN_EXE")
+    if sys.argv[1:] != ["--region"]:
+        raise SystemExit("run the nuc02_e2e Cargo test with FOS_G1_RUN set")
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    run_region(Path(sys.argv[2]).resolve(strict=True), os.environ["FOS_G1_RUN"])
+    run_region(cargo_region(Path.cwd(), sys.stdin), os.environ["FOS_G1_RUN"])
+    cargo_region(Path.cwd(), sys.stdin)

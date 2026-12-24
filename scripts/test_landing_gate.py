@@ -3,6 +3,7 @@ import argparse
 import ast
 import copy
 import hashlib
+import io
 import itertools
 import json
 import os
@@ -283,6 +284,87 @@ class Landing(unittest.TestCase):
                                                    "atlas-extra 4 1 true-true-false")),
                          (gate.MISSING, gate.FAIL))
         self.assertEqual(judge(region.replace("110,115", "110,110"), cuts + live), (gate.FAIL, gate.FAIL))
+
+    def test_g1_witness_rejects_weaker_commitments_and_lost_intents(self):
+        # These three damaged observations came from the old Witness store.
+        # A failure before the Cargo footer must survive offline verification.
+        observed = {
+            "sync-corrupt-cut": ((1, 1, "true-true-true-true"), (2, 1, "false-false-false-false")),
+            "sync-intent": ((2, 2, "1-1-777-0-0"), (2, 2, "1-0-0-0-0")),
+            "sync-downgrade": ((1, 1, "Err(InvalidConfig)-true-true"), (1, 1, "Ok(1)-false-false")),
+            "sync-overflow": ((19, 18, "Err(CheckpointCapacityExceeded)-Err(InvalidSequence)-16-true"),
+                              (19, 18, "Ok(16)-Err(InvalidSequence)-16-true")),
+        }
+        for number in (17, 37):
+            probes = {key: p for p in g1.PROBES[number] for key in p.observations}
+            for key, (good, bad) in observed.items():
+                if number == 37 and key == "sync-overflow":
+                    continue
+                probe = probes[key]
+                self.assertIn(probe.case, gate.ISOLATED["fos-nucleus-region"]["cases"]["sta01_mmr"])
+                self.assertEqual(probe.fixture, "sta01_mmr")
+                self.assertEqual(g1.check_probe(probe, {}, ["ok"], gate.PASS, "h")["verdict"], gate.MISSING)
+                self.assertEqual(g1.check_probe(probe, {key: good}, ["ok"], gate.PASS, "h")["verdict"], gate.PASS)
+                for wrong in (bad, (good[0], good[1] + 1, good[2]), (good[0], good[1], good[2][:-1])):
+                    result = g1.check_probe(probe, {key: wrong}, [], gate.MISSING, None)
+                    self.assertEqual((result["verdict"], result["first_difference"]), (gate.FAIL, key))
+
+    def test_g1_region_requires_the_file_opened_by_cargo(self):
+        root = Path(tempfile.mkdtemp(prefix="region-build-", dir=os.getenv("BIG_SCRATCH")))
+        builds = [root / name for name in ("first", "second")]
+        for directory in builds:
+            directory.mkdir()
+            (directory / "fos-nucleus-region").touch(mode=0o700, exist_ok=False)
+        binary = builds[0] / "fos-nucleus-region"
+        with binary.open("rb") as supplied:
+            self.assertEqual(g1.cargo_region(builds[0], supplied), binary)
+            # Equal bytes and the same executable name in a second build
+            # directory still refer to another file.
+            with self.assertRaisesRegex(ValueError, "Cargo subject"):
+                g1.cargo_region(builds[1], supplied)
+            with self.assertRaisesRegex(ValueError, "Cargo subject"):
+                g1.cargo_region(root, supplied)
+
+    def test_g1_region_timeout_cannot_erase_a_counterexample(self):
+        probe = g1.PROBES[29][0]
+        case = "fos-bzti-lost-reply-unknown-and-conflicting-retry-rejected"
+        once = dict(status="passed", unit="fos-bzti", case=case, receipt="Unknown",
+                    identical_retry_spent_once=True, conflicting="ConflictingRetry",
+                    second_spend="PermitAlreadySpent", receiver_dispatches=1, receipts=1)
+        twice = once | {"receiver_dispatches": 2}
+
+        def judge(*replies):
+            pending = iter(replies)
+            output = io.StringIO()
+
+            def execute(argv, **options):
+                reply = next(pending, None) if argv[1:] == ["sec03", case] else None
+                if reply is None:
+                    raise subprocess.TimeoutExpired(argv, options["timeout"])
+                return subprocess.CompletedProcess(argv, 0, json.dumps(reply).encode(), b"")
+
+            with (mock.patch.object(g1.subprocess, "run", side_effect=execute),
+                  mock.patch.object(sys, "stdout", output)):
+                g1.run_region(Path(sys.executable), "cut")
+            self.assertEqual(list(pending), [])
+            log = ("Running tests/nuc02_e2e.rs (target/debug/deps/nuc02_e2e-beef)\n"
+                   f"running 1 test\n---- {probe.case} stdout ----\n" + output.getvalue() +
+                   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
+            seen = g1.observed({probe.target: {"log": log}}, "cut", {
+                "fos-nucleus-region": {"harnesses": {"tests/nuc02_e2e.rs nuc02_e2e": "nuc02_e2e"}}})
+            return g1.check_probe(probe, seen, ["ok"], gate.PASS, "h")["verdict"]
+
+        self.assertEqual(judge(once, once), gate.PASS)
+        self.assertEqual(judge(twice, twice), gate.FAIL)
+        self.assertEqual(judge(None), gate.MISSING)
+        self.assertEqual(judge(once, None), gate.MISSING)
+        with self.assertRaisesRegex(ValueError, "unstable"):
+            judge(once, twice)
+        for row in (once, twice):
+            partial = {k: v for k, v in row.items() if k != "receipts"}
+            expected = gate.MISSING if row == once else gate.FAIL
+            self.assertEqual(judge(row, None), expected)
+            self.assertEqual(judge(partial, None), expected)
 
     def test_g1_observations_are_scoped_to_run_test_and_subject(self):
         probe = g1.PROBES[11][0]
@@ -1005,8 +1087,10 @@ class Landing(unittest.TestCase):
         refine = (nuc02.REFINE_CRATE / "Cargo.toml").read_text(encoding="utf-8")
         region = (nuc02.REGION_CRATE / "Cargo.toml").read_text(encoding="utf-8")
         facade = 'fos-frame-api = { path = "../../frame/fos-frame-api" }'
-        table = refine.replace("[dev-dependencies]\n" + facade,
-                               '[dev-dependencies.fos-frame-api]\npath = "../../frame/fos-frame-api"')
+        user = 'fos-frame-unwind = { path = "../../sys/fos-frame-unwind" }'
+        table = refine.replace("[dev-dependencies]\n" + facade + "\n" + user,
+                               '[dev-dependencies.fos-frame-api]\npath = "../../frame/fos-frame-api"\n'
+                               '[dev-dependencies.fos-frame-unwind]\npath = "../../sys/fos-frame-unwind"')
         self.assertNotEqual(refine, table)
         self.assertEqual(tomllib.loads(refine), tomllib.loads(table))
         for source in (refine, table):
@@ -1016,6 +1100,13 @@ class Landing(unittest.TestCase):
             ("production", refine.replace("[dev-dependencies]", "")),
             ("build", refine.replace("[dev-dependencies]", "[build-dependencies]")),
             ("missing", refine.replace(facade, "")),
+            ("missing-user-walker", refine.replace(user, "")),
+            ("user-walker-in-production", refine.replace(user, "").replace(
+                "[dependencies]", "[dependencies]\n" + user)),
+            ("user-walker-in-build", refine.replace(user, "") + "\n[build-dependencies]\n" + user),
+            ("user-walker-in-frame", table.replace("../../sys/fos-frame-unwind", "../../frame/fos-frame-api")),
+            ("user-walker-alias", table.replace("[dev-dependencies.fos-frame-unwind]",
+                                                '[dev-dependencies.hidden]\npackage = "fos-frame-unwind"')),
             ("renamed", refine.replace(facade, 'other = { package = "fos-frame-api", path = "../../frame/fos-frame-api" }')),
             ("redirected", table.replace("../../frame/fos-frame-api", "../other")),
             ("registry", table.replace('path = "../../frame/fos-frame-api"', 'version = "1"')),
@@ -1032,6 +1123,9 @@ class Landing(unittest.TestCase):
         for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
             with self.subTest(kind):
                 injected = region + f'\n[{kind}.fos-frame-api]\npath = "../../frame/fos-frame-api"'
+                tomllib.loads(injected)
+                self.assertTrue(nuc02.dependency_errors("fos-nucleus-region", injected))
+                injected = region + f'\n[{kind}.fos-frame-unwind]\npath = "../../sys/fos-frame-unwind"'
                 tomllib.loads(injected)
                 self.assertTrue(nuc02.dependency_errors("fos-nucleus-region", injected))
 

@@ -149,7 +149,7 @@ def strip_rust_comments_and_literals(source: str) -> str:
 
 # Check Cargo's dependency kinds and source paths, independent of whether
 # they are written as inline tables, dotted keys or separate TOML tables.
-# FRM.16 exercises the safe Frame facade only in fos-refine's tests.
+# Only fos-refine's FRM.16 tests use the facade and the separate user walker.
 LOCAL_EDGES = {
     "fos-nucleus-region": {
         "dependencies": {
@@ -166,7 +166,10 @@ LOCAL_EDGES = {
             "fos-reference": "../fos-reference",
             "fos-lab": "../fos-lab",
         },
-        "dev-dependencies": {"fos-frame-api": "../../frame/fos-frame-api"},
+        "dev-dependencies": {
+            "fos-frame-api": "../../frame/fos-frame-api",
+            "fos-frame-unwind": "../../sys/fos-frame-unwind",
+        },
     },
 }
 

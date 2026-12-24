@@ -626,6 +626,10 @@ ISOLATED = {
                 "fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root",
                 "fos_gmu0o_5_post_truncation_retained_record_verifies_against_old_signed_head",
                 "fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_root",
+                "fos_im684_an_upgraded_stream_cannot_discard_its_sync_proof",
+                "fos_im684_a_broken_prefix_cannot_advance_or_be_reclaimed",
+                "fos_im684_a_flushed_receipt_cannot_settle_a_checkpointed_intent",
+                "fos_im684_checkpoint_overflow_never_returns_a_partial_intent_list",
                 "fos_im684_sync_survives_successive_torn_slot_repairs",
                 "fos_gmu0o_5_multi_group_crash_cuts_torn_slot_repair_and_ring_overflow_gap",
                 "fos_gmu0o_5_python_sta01_e2e_harness_passes",
@@ -758,6 +762,7 @@ ISOLATED = {
                 "fos_3ujm_component_retirement_across_two_lab_cpus",
                 "fos_3ujm_restricted_crossings_refuse_wrong_returns",
                 "fos_3ujm_translation_and_fault_receipts_are_bound_to_actual_state",
+                "fos_c288_unwind_validates_the_captured_user_prefix_before_cleanup",
             ],
             "refine_e2e": ["refine_e2e_harness_passes_controls"],
         },
@@ -1117,7 +1122,22 @@ ISOLATED = {
                 "fos_3ujm_only_the_owner_can_activate_a_stack",
                 "fos_3ujm_partial_holds_cannot_be_recorded_twice",
                 "fos_3ujm_nested_faults_preserve_other_owners_and_deferred_stops",
+            ],
+        },
+    ),
+    "fos-frame-unwind": dict(
+        root="sys/fos-frame-unwind",
+        targets={
+            "src/lib.rs": ("lib", "fos_frame_unwind", None),
+            "tests/user_unwind.rs": ("test", "user_unwind", "user_unwind"),
+        },
+        cases={
+            "user_unwind": [
                 "fos_c288_user_unwind_stops_at_protected_boundary_and_rejects_corrupt_tables",
+                "fos_c288_independent_wire_image_checks_every_cut_and_range_edge",
+                "fos_c288_invalid_late_frame_never_runs_an_earlier_destructor",
+                "fos_c288_the_protected_suffix_cannot_affect_cleanup",
+                "fos_c288_recursion_is_bounded_and_double_panic_stops_at_the_failing_frame",
             ],
         },
     ),
@@ -1569,7 +1589,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 91),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 102),
     "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 4),
     "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 5),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
@@ -1583,7 +1603,7 @@ PYTHON_SUITES = {
     "lab04-integration": ("scripts/test_lab04_integration.py", "Lab04IntegrationUnitTests", 9, "--unit"),
     "lab11-integration": ("scripts/test_lab11_integration.py", "Lab11IntegrationUnitTests", 13, "--unit"),
     "divergences-registry": ("scripts/check_divergences.py", "DivergencesUnitTests", 8, "--unit"),
-    "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
+    "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 21),
     # Fast (<2s each) static/contract suites promoted into the gate under fos-gmu0o.6:
     "gov08-graph": ("scripts/test_gov08_graph.py", "Gov08GraphUnitTests", 9, "--unit"),
     "gov03-constellation": ("scripts/test_gov03_e2e.py", "Gov03UnitTests", 7, "--unit"),
