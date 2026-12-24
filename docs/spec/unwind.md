@@ -4,13 +4,13 @@
 
 This specification fixes the `FRM.16` component stack-pivot, safe context retirement, and separate user-only unwinding contract (`fos-odegf`: `fos-3ujm`, `fos-c288`, `fos-yo9a`) under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§6.5, 7.9, 17.5 and `DEC-02`, `DEC-32`. First gate: `G1`.
 
-* **Principal:** Kernel Frame (`fos-frame-api::unwind`) for allocation-free component context retirement and bounded stack-pivot state tracking, and separate user-mode runtimes (`RTM.02`, `RTM.08`, future standalone `fos-frame-unwind` extraction) for DWARF/compact user-table unwinding. The kernel never links a privileged unwinder.
+* **Principal:** Kernel Frame (`fos-frame-api::unwind`) owns allocation-free component context retirement and bounded stack transitions. The compact user walker belongs to `crates/sys/fos-frame-unwind` (§6.5). Only user runtimes and verification harnesses may link it. No kernel crate may depend on it.
 * **Supported increment:**
   * Two-way component stack and address-space pivot (`ComponentPivot`, `ComponentStackPool`) enforcing zero held core locks on entry, bounded nesting depth and stack margin checks before either pivot, NMI-visible transition phases, `core_depth` elevation only after pivoting to the bounded kernel stack, and `(instance_id, prev_core_depth, core_continuation, saved_root, stack_id, generation)` frames (`fos-3ujm`).
   * Allocation-free abandonment at every ownership-change transition point: atomically marks the instance `Faulted`, denies further entry, retires every core-owned hold on the thread hold list at most once, skips retired component activations back to `core_continuation`, forbids a retired component stack from returning (`RetiredStackCannotReturn`), and forbids reusing a stack while any reference remains (`StackStillReferenced`).
   * Pure safe `#![no_std]` user-only unwind table parser and walker (`UserUnwindTable`, `UserUnwinder`) validating bounded frame descriptors, rejecting corrupt/truncated/overlapping/cyclic tables fail-closed before running any destructor, unwinding through multiple user frames with exact destructor counts, stopping cleanly at a `ProtectedBoundary` without privileged unwinding, and aborting immediately on double panic (`fos-c288`).
   * Integrated dual-ISA E2E verifier (`scripts/test_frm16_e2e.py`, `fos-yo9a`) joining `fos-3ujm`, `fos-c288`, zero-kernel-unwind dependency verification, and live dual-ISA QEMU guard-stack and user-retirement markers.
-* **Exclusions:** Hardware CET shadow-stack (`SHSTK`) / Arm `PAC` assembly instruction emission on bare metal (tracked separately on arch `hw.rs`), and extraction of the user-mode unwinder into a standalone `fos-frame-unwind` crate for `RTM.02`/`RTM.08` user runtimes.
+* **Exclusions:** Hardware CET shadow-stack (`SHSTK`) / Arm `PAC` assembly instruction emission on bare metal, the Rust panic runtime ports (`RTM.02`, `RTM.08`), platform signal delivery and general DWARF interpretation. The compact walker consumes caller-supplied frame records. Running its tests in a host process gives no evidence of panic delivery in a guest.
 
 ## Objects and transitions
 
@@ -30,10 +30,11 @@ This specification fixes the `FRM.16` component stack-pivot, safe context retire
 
 3. **User unwind table & walker (`UserUnwindTable`, `UserUnwinder`).**
    * *Owner:* User-mode runtime caller (never invoked in kernel privileged context).
-   * *Precondition:* Caller supplies a bounded binary unwind table (`MAGIC = 0x554E_5731`, sorted non-overlapping PC ranges, valid CFA/return offsets, acyclic parent links) and an initial user call chain.
-   * *Linearization point:* `UserUnwindTable::parse` validates every header and entry before returning a parsed table; `UserUnwinder::unwind` walks frames one by one, running each user frame's destructor once and terminating immediately upon reaching `FrameKind::ProtectedBoundary` or a double panic.
+   * *Precondition:* The caller supplies the compact little-endian table (magic `0x554E_5731`, 1–32 entries) and an immutable capture of at most 32 frames, innermost first. The 24-byte entries contain sorted disjoint half-open PC ranges, a positive eight-byte-aligned CFA offset, a destructor ID, a kind and a zero reserved byte. ID zero means no destructor.
+   * *Linearization point:* Validate the entire table, then validate the captured user prefix before invoking any destructor. Each frame has a mapped PC and an eight-byte-aligned stack pointer. A user frame's canonical frame address is its stack pointer plus its CFA offset with checked arithmetic. When a caller is present, its stack pointer must equal that address. A boundary is a stopping record. Never compute a caller address for it, execute its destructor or inspect the records beyond it.
+   * *Effects:* Visit each validated user frame once in capture order. Repeated PCs are permitted for recursion. Stop immediately if a destructor reports a second panic. A privileged request fails before any lookup or callback. The package dependency check keeps the walker out of the kernel independently of this refusal.
    * *Terminal state:* `StoppedAtProtectedBoundary { unwound_frames, destructors_run }`, `StoppedAtRoot`, or `AbortedDoublePanic`.
-   * *Recovery path:* Corrupt table input returns `Err(UnwindError::CorruptTable)` with zero destructors invoked; double panic aborts immediately without touching further frames.
+   * *Recovery path:* A malformed table, missing user PC, overflowing or inconsistent CFA, cycle or excessive capture length returns a typed `UnwindError` with zero destructor calls.
 
 ## Invariants
 
@@ -48,7 +49,7 @@ This specification fixes the `FRM.16` component stack-pivot, safe context retire
 * **Entry with held core lock, interrupt context, or insufficient stack margin (`fos-3ujm`):** Refused before any pivot (`CoreLockHeld`, `InterruptContextForbidden`, `InsufficientStackMargin`, `MaxNestingExceeded`) with zero state mutation.
 * **Fault or NMI at each ownership change (`fos-3ujm`):** At `core_depth == 0` triggers allocation-free abandonment, retiring every hold once and marking the stack retired; at `core_depth > 0` records `pending_stop` and completes abandonment cleanly at the protected return boundary before resuming component code.
 * **Retired stack return or referenced stack reuse (`fos-3ujm`):** `resume_component` on a retired stack returns `RetiredStackCannotReturn`. `try_reuse_slot` refuses an owned slot with `StackStillReferenced`. A failed return preserves the frame for fault handling.
-* **Corrupt user unwind table or double panic (`fos-c288`):** Truncated bytes, bad magic, unsorted/overlapping PC ranges, cyclic links, or out-of-bounds offsets fail with `UnwindError::CorruptTable` before any destructor executes; a panic inside a destructor returns `UnwindOutcome::AbortedDoublePanic` immediately.
+* **Corrupt user unwind table or double panic (`fos-c288`):** Truncated bytes, bad magic, unsorted or overlapping PC ranges, cyclic links and invalid CFA arithmetic fail before any destructor executes. A second panic returns `UnwindOutcome::AbortedDoublePanic` immediately.
 
 ## Nerve interface
 
@@ -72,6 +73,17 @@ This specification fixes the `FRM.16` component stack-pivot, safe context retire
 2. **`fos-c288` (User unwinding without a privileged unwinder):** Parse a valid binary user unwind table with two user frames above a `ProtectedBoundary` frame; unwind cleanly through both user frames, verify `unwound_frames == 2`, `destructors_run == 2`, and termination AT the protected boundary without touching privileged frames; verify corrupt-table refusal (zero destructors run) across bad magic, truncated table, overlapping PC range, and cyclic frame; verify double-panic abort stops immediately.
 3. **`fos-yo9a` (Integrated dual-ISA E2E verifier `scripts/test_frm16_e2e.py`):** Run each named component and user unwind test and require its exact successful libtest result. Require a separate two-CPU lab execution. Verify `fos-boot` has zero dependency on privileged unwinding crates. Boot both `x86_64` and `aarch64` QEMU guests, requiring the component observations above, unmapped fault/guard stacks (`guards=2`, `stack_mapped=1`) and clean user context retirement (`user=1`, `isolated=1`, `retired=1`) across fresh-attempt repeats. Include live-captured negative controls and a missing-EFI subprocess exit-2 check. Missing executables, timeouts and zero executed cases receive no credit. Preserve the original redacted observations and keep unit, lab and guest verdicts distinct.
 
+   Exercise the same x86_64 image with SMAP masked and the same Arm image
+   on a Cortex-A53 without PAN. Each must validate the signed input, refuse
+   at handoff for exactly the absent feature and leave its disk unchanged.
+   Between loader success and refusal require the configured machine's
+   topology and, on x86_64, the preceding MADT, FADT and HPET reports.
+   No component crossing, processor startup or user execution is permitted
+   after refusal. Bind the machine, CPU, input image and ordered trace to
+   the attempt. A missing binary or a timeout cannot erase a failure
+   already observed in another case or earlier in the same test process.
+   Keep private input paths out of prerequisite diagnostics.
+
 For each FRM.02 and FRM.03 landing observation, retain the interleaved
 `FOS_BOOT` and `FOS_COMPONENT` lines in capture order. Check the attempt,
 architecture and integer result again during offline replay. A refusal
@@ -81,4 +93,4 @@ timer setup. A later timeout cannot hide a completed contradiction.
 
 ## Open questions
 
-* **`OQ-UNWIND-01` (default, owner: kernel):** Whether standalone `fos-frame-unwind` extraction (`RTM.02`/`RTM.08`) adds full DWARF `.eh_frame` CIE/FDE bytecode alongside the compact binary table format. Default for `G1`: bounded fixed-record compact unwind table verified in pure safe `#![no_std]` Rust (`fos-frame-api::unwind`), keeping kernel builds strictly `panic = "abort"` with zero unwind dependencies.
+* **`OQ-UNWIND-01` (default, owner: kernel):** Whether `RTM.02`/`RTM.08` add full DWARF `.eh_frame` CIE/FDE bytecode alongside the compact table. G1 uses the default bounded fixed-record format in safe `#![no_std]` Rust. The separate user crate lets the kernel build with `panic = "abort"` and zero unwind dependencies.

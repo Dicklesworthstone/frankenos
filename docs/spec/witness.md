@@ -33,7 +33,8 @@ This specification covers work item `STA.01` (`fos-k1tm3` and `fos-gmu0o.5`, fir
 * MMR soundness: Swapped leaves, wrong sibling or peak heights, truncated frontiers, and roots or proofs from another `stream_id` are unconditionally refused.
 * Unresolved `EffectIntent` records pin their segment against reclamation until captured in a complete checkpoint area; after segment truncation, retained records continue to verify against previously signed MMR heads.
 * Checkpoint creation, recovery of unresolved operations and segment reclamation share the verified committed prefix. Begin with the latest complete checkpoint and apply the covered suffix in sequence order. Only a subsequent committed `EffectReceipt` for the same ID settles an intent. Flushing a receipt alone cannot settle one. An interrupted checkpoint cannot replace the last complete one. Every reclaimed record must be covered by a complete checkpoint.
-* Bounded filtered reads omit every record whose confidentiality exceeds `reader_clearance_conf` without leaking payload bytes.
+* A filtered read returns only published, unreclaimed records within `reader_clearance_conf`. Validate the committed chain, including hidden records, before allocating output. A buffered or flushed successor stays invisible until publication. A valid stream without a commitment has an empty view.
+* Warm boot checks the same committed prefix before comparing the warm journal sequence and hash. A torn peer, broken chain or damaged commitment proof blocks both consumers until repair. A journal that trails an intact publication fails the warm check. A legacy commitment remains readable after chain verification and conveys no Sync acknowledgement.
 
 ## Failures
 
@@ -67,6 +68,7 @@ This specification covers work item `STA.01` (`fos-k1tm3` and `fos-gmu0o.5`, fir
 
 ## Lab scenarios
 
+* For §18.12, inject a successful flush that loses writes to selected sectors. The device keeps their previous contents and persists the other sectors in the same barrier. A lost completion has a separate result. Check the reply and raw sectors independently, including after a later flush. A clean copy kept inside the same device cannot establish independent protection.
 * `fos-im684` runs the Witness store through a legacy upgrade, a damaged lower record and a receipt flushed between two commitments. Reopen after a refused downgrade, compare both the journal and proof head, and check every unresolved ID before and after checkpoint replacement. A full list plus one pending intent must prevent a partial recovery answer.
 
 * `fos-dy9e`: Reject forged producer impersonation; corrupt a preceding record hash and require `IntegrityBrokenChain`.
