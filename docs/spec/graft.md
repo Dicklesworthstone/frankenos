@@ -436,6 +436,17 @@ window cannot make progress. Refuse it before exposing data. An AF_UNIX
 peek returns what is there even with `MSG_WAITALL`.
 
 TCP `MSG_TRUNC` counts the bytes without copying them. AF_UNIX copies them.
+For one arrival, a fault in a later receive vector leaves the stream queued
+and reports `EFAULT` even if an earlier vector was filled. Keep any completed
+turn of `MSG_WAITALL`. Test the copy fault with `recvmsg` and make `readv`
+one stream read as well.
+
+The same probe's `--readv` cases also exercise the shared copy routine on a
+message-preserving AF_UNIX pair and on event and timer descriptors. These
+consume the message or count on a fault. Only a timer returns the length
+of a nonempty copied prefix. This says nothing about invalid vector tables,
+which fail before a read begins.
+
 Only the stream operation that encounters a pending error can take it. A
 short AF_UNIX `MSG_WAITALL` ending at a reset takes the error. A short TCP
 read leaves it for the next read. A write with `MSG_NOSIGNAL` still reports
