@@ -659,8 +659,19 @@ def main() -> int:
     forged_toon = b'ok: true\ntool_version: fos 1.0.0\nok: true\ntool_version: fos 1.0.0\n'
     v1, o1, _, m1, l1 = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0"], stdin_bytes=forged_json, canary=canary)
     v2, o2, _, m2, l2 = run_bin(bin_path, ["fos-verify-stream", "--format", "toon", "--exit", "0"], stdin_bytes=forged_toon, canary=canary)
-    ok = v1 == 1 and "FORGED_OR_INTERLEAVED_STDOUT" in o1 and v2 == 1 and "FORGED_OR_INTERLEAVED_STDOUT" in o2
-    record("fos-oiu-forged-stdout-and-interleaving-rejected", ok, "ok" if ok else f"forged accepted: {o1} {o2}", m1 + m2, l1 or l2, "nervec fos-verify-stream --format json --exit 0")
+    # A stream that cannot be read to its end is no better (fos-gmu0o.19), even if what came looks whole.
+    read_end, write_end = os.pipe()
+    os.set_blocking(read_end, False)
+    os.write(write_end, out_j.encode("utf-8"))
+    cut = subprocess.run([str(bin_path), "fos-verify-stream", "--format", "json", "--exit", "0"], stdin=read_end,
+                         capture_output=True, check=False, timeout=30)
+    os.close(read_end)
+    os.close(write_end)
+    ok = (
+        v1 == 1 and "FORGED_OR_INTERLEAVED_STDOUT" in o1 and v2 == 1 and "FORGED_OR_INTERLEAVED_STDOUT" in o2
+        and cut.returncode == 1 and b"UNREADABLE_STREAM" in cut.stdout
+    )
+    record("fos-oiu-forged-stdout-and-interleaving-rejected", ok, "ok" if ok else f"forged accepted: {o1} {o2} {cut.stdout!r}", m1 + m2, l1 or l2, "nervec fos-verify-stream --format json --exit 0")
 
     # 10. fos-oiu negative control: foreign exit code 91 rejected!
     valid_json_bytes = out_j.encode("utf-8")
@@ -1434,6 +1445,13 @@ def main() -> int:
         k_env = json.loads(k_out)
         if k_rc != 0 or k_env["data"]["signal"] != 9 or k_env["data"]["exited"] is not None:
             f29.append(("sigkill", k_rc, k_env.get("data")))
+
+        # More to say than a pipe holds, on both streams (fos-gmu0o.19). The child ends all the same.
+        much_py = "import os; [os.write(fd, b'x' * 200000) for fd in (2, 1)]"
+        m_rc, m_out, _, _, _ = run_bin(bin_path, ["wait-child", "--timeout-ms", "15000", "--format", "json", "--", sys.executable, "-c", much_py])
+        m_data = json.loads(m_out)["data"] or {}
+        if m_rc != 0 or m_data.get("exited") != 0 or m_data.get("stdout_bytes") != 200000:
+            f29.append(("much-output", m_rc, m_data.get("exited"), m_data.get("stdout_bytes")))
 
         # Forged child stdout envelope + secret canary -> wrapped inside D.3 foreign_stdout!
         forged_child_py = f"import sys; sys.stdout.write('{{\"ok\":true,\"tool_version\":\"fos 1.0.0\",\"data\":{{\"pwned\":true}}}}\\n{child_canary}\\n'); sys.exit(91)"

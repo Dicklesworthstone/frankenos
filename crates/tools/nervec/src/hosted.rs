@@ -386,16 +386,17 @@ impl LeaseState {
                 .map_err(|e| format!("failed to sync temp file {}: {e}", tmp.display()))?;
             Ok(())
         })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "failed to atomically replace {}: {e}",
-                path.display()
-            ));
+        let replaced = write_res.and_then(|()| {
+            fs::rename(&tmp, path)
+                .map_err(|e| format!("failed to atomically replace {}: {e}", path.display()))
+        });
+        if let Err(why) = replaced {
+            return Err(match fs::remove_file(&tmp) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    format!("{why}; {} is left over: {e}", tmp.display())
+                }
+                _ => why,
+            });
         }
         if let Some(parent) = path.parent() {
             let dir_path = if parent.as_os_str().is_empty() {
@@ -404,10 +405,16 @@ impl LeaseState {
                 parent
             };
             let dir = fs::File::open(dir_path).map_err(|e| {
-                format!("failed to open parent directory {}: {e}", dir_path.display())
+                format!(
+                    "failed to open parent directory {}: {e}",
+                    dir_path.display()
+                )
             })?;
             dir.sync_all().map_err(|e| {
-                format!("failed to sync parent directory {}: {e}", dir_path.display())
+                format!(
+                    "failed to sync parent directory {}: {e}",
+                    dir_path.display()
+                )
             })?;
         }
         Ok(())
@@ -910,7 +917,11 @@ impl LeaseState {
             {
                 return Err("durable store approval entry is malformed or invalid".into());
             }
-            if self.approvals.insert(rec.challenge_id.clone(), rec).is_some() {
+            if self
+                .approvals
+                .insert(rec.challenge_id.clone(), rec)
+                .is_some()
+            {
                 return Err("durable store contains duplicate approval challenge_id".into());
             }
         }
@@ -3546,9 +3557,15 @@ impl Drop for ServerGuard {
         // Waking the listener conveys no authority to stop a service. Only
         // the local lifetime owner can set the shutdown bit.
         self.stopping.store(true, Ordering::Release);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "it fails only if the listener that it wakes is gone already"
+        )]
         let _ = UnixStream::connect(&self.sock_path);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Some(h) = self.handle.take()
+            && h.join().is_err()
+        {
+            eprintln!("hosted sample: the server panicked");
         }
     }
 }
@@ -3833,7 +3850,12 @@ fn serve_one_connection(
                 false,
             ),
         };
-        let _ = state.write_counter_file();
+        if let Err(e) = state.write_counter_file() {
+            // Who reads the file counts what this server has done. An answer would say that
+            // the count is right, so the peer gets none and has to ask what happened.
+            eprintln!("hosted sample: {e}");
+            return;
+        }
         reply
     };
     if drop_reply {
@@ -3843,6 +3865,10 @@ fn serve_one_connection(
         return;
     }
     let out = format!("{}\n", reply.to_canonical_string());
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a peer that is gone needs no answer, and it can ask for the outcome later"
+    )]
     let _ = stream.write_all(out.as_bytes());
 }
 
@@ -3935,9 +3961,10 @@ fn start_sample_with_config(
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("failed to bind UnixListener {}: {e}", sock_path.display()))?;
     if let Err(e) = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(sock_path);
+        let left = fs::remove_file(sock_path)
+            .map_or_else(|e| format!("; it is still there: {e}"), |()| String::new());
         return Err(format!(
-            "failed to set 0600 permissions on socket {}: {e}",
+            "failed to set 0600 permissions on socket {}: {e}{left}",
             sock_path.display()
         ));
     }
@@ -3982,7 +4009,9 @@ fn start_sample_with_config(
             }
         }
         for w in workers {
-            let _ = w.join();
+            if w.join().is_err() {
+                eprintln!("hosted sample: the worker of a connection panicked");
+            }
         }
     });
     Ok((
@@ -5053,9 +5082,10 @@ pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParit
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("failed to bind UnixListener {}: {e}", sock_path.display()))?;
     if let Err(e) = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(sock_path);
+        let left = fs::remove_file(sock_path)
+            .map_or_else(|e| format!("; it is still there: {e}"), |()| String::new());
         return Err(format!(
-            "failed to set 0600 permissions on socket {}: {e}",
+            "failed to set 0600 permissions on socket {}: {e}{left}",
             sock_path.display()
         ));
     }
@@ -5111,6 +5141,10 @@ pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParit
                 ),
             };
             let out = format!("{}\n", reply.to_canonical_string());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the other end of the comparison reports the answer that is missing"
+            )]
             let _ = stream.write_all(out.as_bytes());
         }
     });

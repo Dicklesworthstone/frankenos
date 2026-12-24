@@ -1,5 +1,6 @@
 //! `nervec` CLI entrypoint (`AGT.01` G0).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use nervec::check::check_evolution;
 use nervec::codegen::{
@@ -1023,14 +1024,20 @@ fn cmd_fos_verify_stream(args: &[String]) -> ExitCode {
         i += 1;
     }
     let mut buf = String::new();
-    let _ = std::io::stdin().read_to_string(&mut buf);
-    match verify_cli_stream_with_options(
-        fmt,
-        exit_code,
-        &buf,
-        expected_embedding.as_deref(),
-        expect_replayed,
-    ) {
+    // What came before a failed read is not the stream, even if it looks whole.
+    let checked = std::io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("UNREADABLE_STREAM: {e}"))
+        .and_then(|_| {
+            verify_cli_stream_with_options(
+                fmt,
+                exit_code,
+                &buf,
+                expected_embedding.as_deref(),
+                expect_replayed,
+            )
+        });
+    match checked {
         Ok(()) => {
             print_json(&jobj(vec![
                 ("status", jstr("passed")),
@@ -1056,8 +1063,10 @@ fn send_unix_line(
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("connect before admission failed: {e}"))?;
     let timeout = Some(Duration::from_secs(5));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
+    stream
+        .set_read_timeout(timeout)
+        .and_then(|()| stream.set_write_timeout(timeout))
+        .map_err(|e| format!("no time limit before admission: {e}"))?;
     let line = format!("{}\n", payload.to_canonical_string());
     if let Err(e) = stream
         .write_all(line.as_bytes())
@@ -1683,7 +1692,8 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
         .args(prog_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // The answer does not have it. In a pipe that nobody reads the child would get stuck.
+        .stderr(Stdio::null())
         .spawn()
     {
         Ok(c) => c,
@@ -1723,8 +1733,18 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
         }
     };
 
-    if kill_sigkill {
-        let _ = child.kill();
+    // Read while the child runs. It could not end with more to say than a pipe holds.
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout_pipe
+            .map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes))
+            .map(|_| bytes)
+    });
+
+    if kill_sigkill && let Err(e) = child.kill() {
+        eprintln!("wait-child: the child cannot be killed: {e}");
+        return ExitCode::from(16);
     }
 
     let started = Instant::now();
@@ -1736,8 +1756,10 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
                     && started.elapsed() >= Duration::from_millis(limit_ms)
                 {
                     let pid = child.id();
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Err(e) = child.kill().and_then(|()| child.wait()) {
+                        eprintln!("wait-child: the child cannot be ended: {e}");
+                        return ExitCode::from(16);
+                    }
                     let env = jobj(vec![
                         ("ok", JsonValue::Bool(false)),
                         ("tool_version", jstr(FOS_TOOL_VERSION)),
@@ -1778,10 +1800,10 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut out_bytes = Vec::new();
-    if let Some(mut stdout_pipe) = child.stdout.take() {
-        let _ = stdout_pipe.read_to_end(&mut out_bytes);
-    }
+    let Ok(Ok(out_bytes)) = reader.join() else {
+        eprintln!("wait-child: the output of the child cannot be read");
+        return ExitCode::from(16);
+    };
     let out_text = String::from_utf8_lossy(&out_bytes).into_owned();
     let child_exit = status
         .code()
@@ -1840,8 +1862,10 @@ fn run_nervec_fos_cmd(nervec_bin: &PathBuf, args: &[&str]) -> Result<(u8, String
 fn send_plane_rpc(sock: &PathBuf, req: &JsonValue) -> Result<JsonValue, String> {
     let mut stream =
         UnixStream::connect(sock).map_err(|e| format!("connect {} failed: {e}", sock.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(5))))
+        .map_err(|e| format!("no time limit for {}: {e}", sock.display()))?;
     let mut wire = req.to_canonical_string();
     wire.push('\n');
     stream
@@ -1884,7 +1908,9 @@ fn run_fos_workspace_self_test(
     struct CleanupDir(PathBuf);
     impl Drop for CleanupDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Err(e) = fs::remove_dir_all(&self.0) {
+                eprintln!("{} is left over: {e}", self.0.display());
+            }
         }
     }
     let _cleanup = CleanupDir(tmp_root.clone());
@@ -2114,7 +2140,10 @@ service Telemetry {
     let mock_sock = tmp_root.join("telemetry.sock");
     let listener =
         UnixListener::bind(&mock_sock).map_err(|e| format!("bind telemetry.sock failed: {e}"))?;
-    let _ = listener.set_nonblocking(true);
+    // Otherwise the peer would wait in `accept` and never see that it has to stop.
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("telemetry.sock cannot be polled: {e}"))?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let observed_frames: Arc<Mutex<Vec<JsonValue>>> = Arc::new(Mutex::new(Vec::new()));
     let drop_next_reset = Arc::new(AtomicBool::new(false));
@@ -2127,8 +2156,8 @@ service Telemetry {
         while !srv_stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let Ok(cloned) = stream.try_clone() else {
+                    let limited = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let Ok(cloned) = limited.and_then(|()| stream.try_clone()) else {
                         continue;
                     };
                     let mut line = String::new();
@@ -2175,8 +2204,10 @@ service Telemetry {
                     ]);
                     let mut wire = reply.to_canonical_string();
                     wire.push('\n');
-                    let _ = stream.write_all(wire.as_bytes());
-                    let _ = stream.flush();
+                    // Nothing answers after that, and the next step fails.
+                    if stream.write_all(wire.as_bytes()).is_err() {
+                        break;
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -2185,6 +2216,12 @@ service Telemetry {
             }
         }
     });
+
+    // Ends the peer. The report of a failed step says if the peer had failed as well.
+    let stop_peer = |peer: std::thread::JoinHandle<()>| {
+        stop_flag.store(true, Ordering::SeqCst);
+        peer.join().map_or("; the mock peer panicked", |()| "")
+    };
 
     let mock_sock_str = mock_sock.to_string_lossy().into_owned();
     let (rc, out, _) = run_nervec_fos_cmd(
@@ -2206,10 +2243,9 @@ service Telemetry {
         ],
     )?;
     if rc != 0 {
-        stop_flag.store(true, Ordering::SeqCst);
-        let _ = srv_thread.join();
+        let peer = stop_peer(srv_thread);
         return Err(format!(
-            "Suite A telemetry snapshot live failed rc={rc}: {out}"
+            "Suite A telemetry snapshot live failed rc={rc}: {out}{peer}"
         ));
     }
     verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
@@ -2232,9 +2268,10 @@ service Telemetry {
             .and_then(JsonValue::as_bool)
             != Some(true)
     {
-        stop_flag.store(true, Ordering::SeqCst);
-        let _ = srv_thread.join();
-        return Err(format!("Suite A telemetry snapshot wire mismatch: {out}"));
+        let peer = stop_peer(srv_thread);
+        return Err(format!(
+            "Suite A telemetry snapshot wire mismatch: {out}{peer}"
+        ));
     }
 
     // Dry-run R2 reset in TOON format
@@ -2259,10 +2296,9 @@ service Telemetry {
         ],
     )?;
     if rc != 0 {
-        stop_flag.store(true, Ordering::SeqCst);
-        let _ = srv_thread.join();
+        let peer = stop_peer(srv_thread);
         return Err(format!(
-            "Suite A telemetry reset dry-run TOON failed rc={rc}: {out}"
+            "Suite A telemetry reset dry-run TOON failed rc={rc}: {out}{peer}"
         ));
     }
     verify_cli_stream_with_options(OutputFormat::Toon, rc, &out, Some("Hosted"), None)?;
@@ -2290,10 +2326,9 @@ service Telemetry {
         ],
     )?;
     if rc != 11 {
-        stop_flag.store(true, Ordering::SeqCst);
-        let _ = srv_thread.join();
+        let peer = stop_peer(srv_thread);
         return Err(format!(
-            "Suite A ignored dry run expected exit 11, got {rc}: {out}"
+            "Suite A ignored dry run expected exit 11, got {rc}: {out}{peer}"
         ));
     }
     verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
@@ -2320,10 +2355,9 @@ service Telemetry {
         ],
     )?;
     if rc != 11 {
-        stop_flag.store(true, Ordering::SeqCst);
-        let _ = srv_thread.join();
+        let peer = stop_peer(srv_thread);
         return Err(format!(
-            "Suite A dropped live mutation expected exit 11, got {rc}: {out}"
+            "Suite A dropped live mutation expected exit 11, got {rc}: {out}{peer}"
         ));
     }
     verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Simulated"), None)?;
@@ -2349,10 +2383,9 @@ service Telemetry {
         ],
     )?;
     if rc_old != 2 {
-        stop_flag.store(true, Ordering::SeqCst);
-        let _ = srv_thread.join();
+        let peer = stop_peer(srv_thread);
         return Err(format!(
-            "Suite A v4 evolution: removed v3 method should exit 2, got {rc_old}"
+            "Suite A v4 evolution: removed v3 method should exit 2, got {rc_old}{peer}"
         ));
     }
     let (rc_new, out_new, _) = run_nervec_fos_cmd(
@@ -2375,8 +2408,10 @@ service Telemetry {
             "json",
         ],
     )?;
-    stop_flag.store(true, Ordering::SeqCst);
-    let _ = srv_thread.join();
+    let peer = stop_peer(srv_thread);
+    if !peer.is_empty() {
+        return Err(format!("Suite A is over{peer}"));
+    }
     let observed_count = observed_frames.lock().map(|g| g.len()).unwrap_or(0);
     if observed_count != 5 {
         return Err(format!(
@@ -2494,6 +2529,10 @@ service Telemetry {
 
     struct KillChild(std::process::Child);
     impl Drop for KillChild {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "both fail only if somebody has waited for the process already"
+        )]
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();

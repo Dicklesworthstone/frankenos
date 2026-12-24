@@ -2341,7 +2341,13 @@ impl FosRuntime {
         let mut wire_line = req_json.to_canonical_string();
         wire_line.push('\n');
 
-        let mut stream = match UnixStream::connect(&sock) {
+        // Without a time limit a peer that never answers would hold this command for ever.
+        let connected = UnixStream::connect(&sock).and_then(|s| {
+            s.set_read_timeout(Some(deadline.patience()))?;
+            s.set_write_timeout(Some(Duration::from_secs(5)))?;
+            Ok(s)
+        });
+        let mut stream = match connected {
             Ok(s) => s,
             Err(e) => {
                 return self.err_reply(
@@ -2358,8 +2364,6 @@ impl FosRuntime {
                 );
             }
         };
-        let _ = stream.set_read_timeout(Some(deadline.patience()));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let is_live_mutation = spec.effect != "R0" && !dry_run;
         let ask = status_query(svc_def, &method_def.name);
         if let Err(e) = stream

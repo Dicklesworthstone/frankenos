@@ -256,7 +256,9 @@ fn table_authority(m: &MethodDef) -> Result<&'static str, String> {
     let authority = match clauses.as_slice() {
         [] if matches!(m.effect, Some(EffectClass::R0 | EffectClass::R1)) => "Session",
         [] => {
-            return Err("an R2 or R3 method needs `requires …: approval(…)` or `session(…)`".into());
+            return Err(
+                "an R2 or R3 method needs `requires …: approval(…)` or `session(…)`".into(),
+            );
         }
         [only] => match (only.kind.as_str(), only.right.as_str()) {
             ("session", _) => "Session",
@@ -495,8 +497,9 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("            Err(e) => return IpcTransportOutcome::UnavailableBeforeAdmission(format!(\"connect failed: {e}\")),\n");
     out.push_str("        };\n");
     out.push_str("        let timeout = Some(Duration::from_secs(5));\n");
-    out.push_str("        let _ = stream.set_read_timeout(timeout);\n");
-    out.push_str("        let _ = stream.set_write_timeout(timeout);\n");
+    out.push_str("        if let Err(e) = stream.set_read_timeout(timeout).and_then(|()| stream.set_write_timeout(timeout)) {\n");
+    out.push_str("            return IpcTransportOutcome::UnavailableBeforeAdmission(format!(\"no time limit: {e}\"));\n");
+    out.push_str("        }\n");
     out.push_str("        if let Err(e) = stream.write_all(format!(\"{frame_json}\\n\").as_bytes()).and_then(|()| stream.flush()) {\n");
     out.push_str("            return if is_mutation {\n");
     out.push_str("                IpcTransportOutcome::ReplyLostUnknown(format!(\"write interrupted: {e}\"))\n");
