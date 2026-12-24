@@ -4282,9 +4282,11 @@ class Landing(unittest.TestCase):
             [refusal] = net.answers(send(50001, port, b"nobody", target=target))
             self.assertEqual((refusal[23], refusal[26:30], refusal[34:36]), (1, target, b"\3\3"))
 
-        # fos-zqnn7: nobody answers who asks for a connection.
+        # Substituting the TCP protocol on a UDP packet breaks both checksums.
+        # The paired exchange below sends a genuine SYN to the silent port.
         asks = send(50006, 7, bytes(12))
-        self.assertEqual(net.answers(asks[:23] + b"\x06" + asks[24:]), [])
+        with self.assertRaises(ValueError):
+            net.answers(asks[:23] + b"\x06" + asks[24:])
         # What is not for the gateway stays without an answer, but it was heard.
         self.assertEqual(net.answers(send(50005, 7, b"lost", target=stranger)), [])
         lookups = [(50000 + number, 53, "10.0.2.3") for number in (2, 2, 3, 2, 2, 2, 2, 2, 4)]
@@ -4304,6 +4306,83 @@ class Landing(unittest.TestCase):
         self.assertIn("a wrong checksum", net.fault)
         self.assertFalse(Path(paths["local.path"]).parent.exists())
 
+    def test_fos_rhdgw_each_challenge_goes_back_once_on_its_own_connection(self):
+        import test_rel01_e2e as rel
+
+        guest, here = bytes.fromhex("525400010203"), bytes([10, 0, 2, 15])
+        gateway, gateway_mac = rel.WholeNetwork.GATEWAY
+        net = rel.WholeNetwork()
+        capture = bytearray(bytes.fromhex("d4c3b2a1") + bytes(16) + struct.pack("<I", 1))
+        numbers = {7: 701, 8: 0xfffffff8, 9: 717}
+        frames = []
+
+        def send(port, flags, ack, data=b""):
+            body = struct.pack(">HHIIBBHHH", 40000 + port, port, numbers[port], ack, 0x50, flags, 1024, 0, 0) + data
+            check = rel.internet_sum(here + gateway + struct.pack(">BBH", 0, 6, len(body)) + body)
+            head = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(body), 0, 0, 64, 6, 0) + here + gateway
+            frame = gateway_mac + guest + b"\x08\0" + head[:10] + rel.internet_sum(head) + head[12:]
+            frame += body[:16] + check + body[18:]
+            result = net.answers(frame)
+            frames.append(frame)
+            capture.extend(struct.pack("<4I", 0, 0, len(frame), len(frame)) + frame)
+            numbers[port] = (numbers[port] + len(data) + int(bool(flags & 3))) % 2**32
+            for answer in result:
+                size = int.from_bytes(answer[16:18], "big")
+                self.assertEqual((answer[:12], answer[26:34]), (guest + gateway_mac, gateway + here))
+                for part in (answer[14:34], gateway + here + bytes([0, 6]) + struct.pack(">H", size - 20)
+                             + answer[34:14 + size]):
+                    total = sum(part[0::2]) * 256 + sum(part[1::2])
+                    self.assertEqual((total > 0, total % 65535), (True, 0))
+            return result
+
+        self.assertEqual(send(7, 2, 0), [])
+        self.assertEqual(net.answers(frames[-1]), [])  # Nor the retransmitted SYN.
+        for port in (8, 9):
+            [syn_ack] = send(port, 2, 0)
+            self.assertEqual(syn_ack[47], 18)
+            self.assertEqual(struct.unpack_from(">HHII", syn_ack, 34),
+                             (port, port + 40000, port * 1000, numbers[port]))
+            self.assertEqual(send(port, 16, port * 1000 + 1), [])
+        [ack] = send(9, 24, 9001, b"\x09")
+        self.assertEqual((ack[47], int.from_bytes(ack[16:18], "big")), (16, 40))
+        late, first = send(8, 24, 8001, b"\x08")
+        self.assertEqual([struct.unpack_from(">H", r, 34)[0] for r in (late, first)], [9, 8])
+        self.assertNotEqual(first[54:62], late[54:62])
+        with self.assertRaises(ValueError):
+            net.pair.verify(bytes(capture), guest)
+        with self.assertRaises(ValueError):
+            send(8, 24, 8009, late[54:62])
+        # Replay the uncorrupted prefix in another peer for the complete exchange.
+        net = rel.WholeNetwork()
+        for frame in frames:
+            net.answers(frame)
+        for port, response in ((8, first), (9, late)):
+            [ack] = send(port, 24, port * 1000 + 9, response[54:62])
+            self.assertEqual(int.from_bytes(ack[42:46], "big"), numbers[port])
+            duplicate = rel.WholeNetwork()
+            for sent in frames:
+                duplicate.answers(sent)
+            with self.assertRaises(ValueError):
+                duplicate.answers(frames[-1])
+        for port in (9, 8):
+            [end] = send(port, 17, port * 1000 + 9)
+            self.assertEqual(end[47], 17)
+            self.assertEqual(send(port, 16, port * 1000 + 10), [])
+        proof = net.pair.verify(bytes(capture), guest)
+        expected = []
+        for port, response in ((8, first), (9, late)):
+            digest = hashlib.sha256(response[54:62]).hexdigest()
+            expected.append(dict(server=port, client=40000 + port, challenge_sha256=digest, echo_sha256=digest))
+        self.assertEqual(proof, expected)
+        row, = rel.gate_rows(dict(builder_sha256="f" * 64, events=[dict(case="dev-linux-udp", tcp_echoes=proof)]), "t")
+        self.assertEqual(json.loads(row.removeprefix("row=rel01 "))["tcp_echoes"], expected)
+        corrupted = bytearray(capture)
+        corrupted[-1] ^= 1
+        with self.assertRaises(ValueError):
+            net.pair.verify(bytes(corrupted), guest)
+        with self.assertRaises(ValueError):
+            net.answers(bytes(corrupted[-54:]))
+
     def test_rel01_the_audit_of_the_datagram_case_follows_what_the_network_heard(self):
         import test_rel01_e2e as rel
 
@@ -4321,7 +4400,8 @@ class Landing(unittest.TestCase):
                          for kind in (1, 28))
         name, label = (8, 1, 0, b"10.0.2.3:53"), (10, 1, 0, b"taint=net_raw")
         said = [(8, 1, 0, b"10.0.2.2:%d" % to) for to in (7, 7, 7, 8, 9)]
-        said += [(7, 2, 13, b"10.0.2.2:10"), (5, 1, 0, b"10.0.2.2:7")]
+        said += [(7, 2, 13, b"10.0.2.2:10"), (5, 1, 0, b"10.0.2.2:8"),
+                 (5, 1, 0, b"10.0.2.2:9"), (5, 1, 0, b"10.0.2.2:7")]
         ask = [(40000, "10.0.2.3", 53, data) for data in (first, second)]
         rest = [(port, "10.0.2.2", to, data)
                 for port, (to, data) in zip((40001, 40002, 40002, 40003, 40004), rel.DATAGRAMS, strict=True)]
@@ -4767,6 +4847,10 @@ class Landing(unittest.TestCase):
                     program_sha256=program_sha if pinned_program else None, stack_depth=91232, marker_lines=markers,
                     slot_lines=slot, proc_lines=proc, sent=gate.frame.rel_sent(case), policy_sha256="7" * 64,
                     vars_template_sha256=None if (arch, case) == ("aarch64", "raw-missing") else "d" * 64))
+                if case == "dev-linux-udp":
+                    rows[-1]["tcp_echoes"] = [dict(server=port, client=40000 + port,
+                                                     challenge_sha256=d * 64, echo_sha256=d * 64)
+                                               for port, d in ((8, "a"), (9, "b"))]
             return rows
 
         def log_of(rows):
@@ -4893,6 +4977,22 @@ class Landing(unittest.TestCase):
         with mock.patch.object(gate.frame, "dev_root", return_value=bytes(range(32))):
             for name, arch in gate.frame.REL_LANES.items():
                 rows = rows_for(arch, dev_plan)
+                # Two destinations alone cannot show that each reply returned on its own connection.
+                udp = next(row for row in rows if row["case"] == "dev-linux-udp")
+                pair = udp.pop("tcp_echoes")
+                self.assertEqual(gate.rel_verdict(log_of(rows), 0, manifest, arch, efi_sha, builder,
+                                                  gate.PASS, program_sha), gate.FAIL)
+                a, b = pair
+                for broken in (None, [], [a], [b, a], [a, b, b], [a, b | dict(server=9.0)],
+                               [a, b | dict(client=True)], [a, b | dict(client=65536)],
+                               [a, b | dict(client=a["client"])], [a, b | dict(data="raw")],
+                               [a, b | dict(challenge_sha256="0" * 64, echo_sha256="0" * 64)],
+                               [a, b | dict(challenge_sha256="a" * 64, echo_sha256="a" * 64)],
+                               [a | dict(echo_sha256="b" * 64), b | dict(echo_sha256="a" * 64)]):
+                    udp["tcp_echoes"] = broken
+                    self.assertEqual(gate.rel_verdict(log_of(rows), 0, manifest, arch, efi_sha, builder,
+                                                      gate.PASS, program_sha), gate.FAIL, broken)
+                udp["tcp_echoes"] = pair
                 # These disks run this run's own Linux program: another file fails, and none is unrun.
                 for built, verdict in ((program_sha, gate.PASS), ("9" * 64, gate.FAIL), (None, gate.MISSING)):
                     self.assertEqual(gate.rel_verdict(log_of(rows), 0, manifest, arch, efi_sha, builder, gate.PASS,
