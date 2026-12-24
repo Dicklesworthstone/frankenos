@@ -19,6 +19,98 @@ const TEST_SEEDS: u64 = 4;
 const TEST_SEEDS: u64 = OBJECTS_V1_SEEDS;
 
 #[test]
+fn fos_c288_unwind_validates_the_captured_user_prefix_before_cleanup() {
+    use fos_frame_unwind::{
+        DestructorResult, UnwindError, UnwindOutcome, UserStackFrame, UserUnwindTable, UserUnwinder,
+    };
+    use fos_lab::cpu::run;
+    use std::sync::Mutex;
+
+    // Independently laid out records. The final descriptor names a protected
+    // boundary, whose nonzero destructor must never become a user callback.
+    let mut wire = vec![0x31, 0x57, 0x4e, 0x55, 3, 0, 0, 0];
+    for (start, offset, id, kind) in [(16_u64, 16_u32, 3_u16, 0), (32, 24, 5, 0), (48, 8, 7, 1)] {
+        wire.extend(start.to_le_bytes());
+        wire.extend((start + 8).to_le_bytes());
+        wire.extend(offset.to_le_bytes());
+        wire.extend(id.to_le_bytes());
+        wire.extend([kind, 0]);
+    }
+    let table = UserUnwindTable::parse(&wire).unwrap();
+    let original = [
+        UserStackFrame { pc: 16, sp: 4096 },
+        UserStackFrame { pc: 39, sp: 4112 },
+        UserStackFrame { pc: 48, sp: 4136 },
+        UserStackFrame { pc: 0, sp: 4144 },
+    ];
+    let clean = Ok(UnwindOutcome::StoppedAtProtectedBoundary {
+        unwound_frames: 2,
+        destructors_run: 2,
+        boundary_pc: 48,
+    });
+    let mut differences = Vec::new();
+    let mut observed = [0_usize; 3];
+    for (fault, at, replacement, refusal) in [
+        (
+            "unknown-pc",
+            1,
+            UserStackFrame { pc: 40, sp: 4112 },
+            Err(UnwindError::UnmappedPc(40)),
+        ),
+        (
+            "skipped-frame",
+            1,
+            UserStackFrame { pc: 32, sp: 4120 },
+            Err(UnwindError::CorruptCfaOffset),
+        ),
+        (
+            "cycle",
+            2,
+            UserStackFrame { pc: 48, sp: 4096 },
+            Err(UnwindError::CyclicOrTooDeepChain),
+        ),
+        ("outside", 3, UserStackFrame { pc: 0, sp: 0 }, clean),
+    ] {
+        // A writer changes the source before or after capture. Neither can
+        // change a validated frame list while callbacks are being run.
+        for (before, schedule) in [(true, [1, 0, 0]), (false, [0, 1, 0])] {
+            let stack = Mutex::new(original);
+            let receipt = Mutex::new(None);
+            let turns = run(2, &schedule, |cpu| {
+                if cpu.id() == 1 {
+                    stack.lock().unwrap()[at] = replacement;
+                } else {
+                    let capture = *stack.lock().unwrap();
+                    cpu.yield_now()?;
+                    let mut calls = Vec::new();
+                    let outcome = UserUnwinder::unwind(&table, &capture, false, |id| {
+                        calls.push(id);
+                        DestructorResult::Completed
+                    });
+                    *receipt.lock().unwrap() = Some((outcome, calls));
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(turns.len(), 3);
+            let (result, calls) = receipt.into_inner().unwrap().unwrap();
+            let want = if before { refusal } else { clean };
+            let expected_calls: &[u16] = if want.is_err() { &[] } else { &[3, 5] };
+            if result != want || calls != expected_calls {
+                differences.push((fault, before, result, calls.clone()));
+            }
+            observed[usize::from(result.is_err())] += 1;
+            observed[2] += calls.len();
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "unexpected unwind histories: {differences:?}"
+    );
+    assert_eq!(observed, [5, 3, 10]);
+}
+
+#[test]
 fn fos_3ujm_translation_and_fault_receipts_are_bound_to_actual_state() {
     use fos_frame_api::unwind::component::{
         Crossing, Cut, Fault, Layout, Registers, Tables, Transfer,
@@ -169,23 +261,23 @@ fn fos_3ujm_restricted_crossings_refuse_wrong_returns() {
                     self.stacks[slot] = Some(word);
                     let rotated = word.rotate_left(7);
                     self.arenas[slot] = Some(rotated);
-                    match cut {
-                        Cut::Entry if self.seed == Seed::WrongPhase => Crossing::Stopped(Cut::Body),
-                        Cut::Private if self.seed == Seed::SentSecret => Crossing::Callback(33),
-                        Cut::Guard if self.seed == Seed::ResumedGuard => Crossing::Complete(word),
-                        Cut::Foreign => {
+                    match (cut, self.seed) {
+                        (Cut::Entry, Seed::WrongPhase) => Crossing::Stopped(Cut::Body),
+                        (Cut::Private, Seed::SentSecret) => Crossing::Callback(33),
+                        (Cut::Guard, Seed::ResumedGuard) => Crossing::Complete(word),
+                        (Cut::Foreign, fault) => {
                             assert_eq!(slot, 1);
                             let suspended = self.arenas[0].unwrap();
-                            if self.seed == Seed::InheritedArena {
+                            if fault == Seed::InheritedArena {
                                 Crossing::Callback(suspended)
                             } else {
                                 Crossing::Stopped(Cut::Foreign)
                             }
                         }
-                        Cut::Clean | Cut::Core | Cut::Return => Crossing::Callback(
-                            rotated ^ u64::from(self.seed == Seed::WrongCallback),
-                        ),
-                        other => Crossing::Stopped(other),
+                        (Cut::Clean | Cut::Core | Cut::Return, fault) => {
+                            Crossing::Callback(rotated ^ u64::from(fault == Seed::WrongCallback))
+                        }
+                        (other, _) => Crossing::Stopped(other),
                     }
                 }
                 Transfer::InterruptCore if self.seed == Seed::LostCoreStop => Crossing::Complete(0),

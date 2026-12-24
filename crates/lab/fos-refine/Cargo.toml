@@ -16,6 +16,7 @@ fos-lab = { path = "../fos-lab" }
 
 [dev-dependencies]
 fos-frame-api = { path = "../../frame/fos-frame-api" }
+fos-frame-unwind = { path = "../../sys/fos-frame-unwind" }
 
 [lints.rust]
 unsafe_code = "forbid"

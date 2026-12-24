@@ -11,6 +11,10 @@ name = "fos-frame-sync"
 version = "0.1.0"
 
 [[package]]
+name = "fos-frame-unwind"
+version = "0.1.0"
+
+[[package]]
 name = "fos-lab"
 version = "0.1.0"
 dependencies = [
@@ -52,6 +56,7 @@ version = "0.1.0"
 dependencies = [
  "fos-frame-api",
  "fos-frame-sync",
+ "fos-frame-unwind",
  "fos-lab",
  "fos-nucleus-object",
  "fos-nucleus-region",
