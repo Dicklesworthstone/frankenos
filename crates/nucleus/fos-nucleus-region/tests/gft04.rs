@@ -8,7 +8,8 @@ use fos_nucleus_region::graft_signals::{
 
 #[test]
 fn fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn() {
-    fos_nucleus_region::graft_tier0::verify_generated_abi_dispatch_both_isas();
+    fos_nucleus_region::graft_tier0::verify_generated_abi_dispatch_both_isas()
+        .expect("missing generated syscall number for architecture and call");
     let mut p = SignalProcess::new(10, 10, 10, 0x4000);
     // Block SIGUSR2, leave SIGUSR1 unblocked; handler for SIGUSR1 masks SIGINT while running
     p.set_blocked_mask(sig_bit(SIGUSR2));
@@ -31,7 +32,10 @@ fn fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn() {
         frame.active_mask_in_handler,
         sig_bit(SIGUSR2) | sig_bit(SIGINT) | sig_bit(SIGUSR1)
     );
-    assert!(p.deliver_next().is_none(), "blocked SIGUSR2 must remain pending");
+    assert!(
+        p.deliver_next().is_none(),
+        "blocked SIGUSR2 must remain pending"
+    );
 
     // Handler edits writable ucontext (changes PC & unblocks SIGUSR2, tries to block SIGKILL/SIGSTOP)
     let mut edited = frame.ucontext;
@@ -39,7 +43,10 @@ fn fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn() {
     edited.saved_sigmask = sig_bit(SIGKILL) | sig_bit(SIGSTOP); // must be stripped!
     p.sigreturn(edited);
     assert_eq!(p.pc, 0x4080);
-    assert_eq!(p.blocked_mask, 0, "SIGKILL/SIGSTOP cannot be blocked via sigreturn");
+    assert_eq!(
+        p.blocked_mask, 0,
+        "SIGKILL/SIGSTOP cannot be blocked via sigreturn"
+    );
 
     // Now previously-blocked SIGUSR2 becomes immediately deliverable!
     assert!(p.deliver_next().is_none()); // default handler logs SIGUSR2
@@ -148,7 +155,10 @@ fn fos_jsup_fos_1onx_job_control_foreground_switch_and_pty_hangup() {
 
     // Stop foreground job A with SIGTSTP -> only job A stops, job B unaffected!
     assert_eq!(sess.send_terminal_signal(SIGTSTP), vec![100]);
-    assert_eq!(sess.process(100).unwrap().state, ProcRunState::Stopped(SIGTSTP));
+    assert_eq!(
+        sess.process(100).unwrap().state,
+        ProcRunState::Stopped(SIGTSTP)
+    );
     assert_eq!(sess.process(200).unwrap().state, ProcRunState::Running);
 
     // Move job B into foreground (`fos-1onx`) -> terminal SIGINT hits ONLY job B!
@@ -198,7 +208,10 @@ fn fos_jsup_fos_1onx_job_control_foreground_switch_and_pty_hangup() {
     sess.process_mut(100).unwrap().queue_signal(SIGCONT);
     sess.process_mut(100).unwrap().queue_signal(SIGUSR1);
     assert!(sess.process_mut(100).unwrap().deliver_next().is_none());
-    assert_eq!(sess.process(100).unwrap().delivered_log.len(), log_len_before);
+    assert_eq!(
+        sess.process(100).unwrap().delivered_log.len(),
+        log_len_before
+    );
     // Regression: hung-up terminal must not deliver further terminal signals or notify terminated procs!
     assert!(sess.send_terminal_signal(SIGINT).is_empty());
     assert!(sess.pty_hangup().is_empty());
@@ -231,7 +244,10 @@ fn fos_h73n_sa_restart_vs_eintr_never_duplicates_partial_io_progress() {
         p.interrupt_blocking_io(SIGUSR1, 0),
         IoInterruptOutcome::RestartSyscall
     );
-    assert_eq!(p.interrupt_blocking_io(SIGUSR2, 0), IoInterruptOutcome::Eintr);
+    assert_eq!(
+        p.interrupt_blocking_io(SIGUSR2, 0),
+        IoInterruptOutcome::Eintr
+    );
 
     // Partial progress (> 0 bytes): BOTH return ShortReturn(17) without restarting or duplicating!
     assert_eq!(

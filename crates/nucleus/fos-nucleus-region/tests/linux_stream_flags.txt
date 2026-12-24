@@ -1,0 +1,280 @@
+# fos-kd6q3. scripts/probe_linux_connections.py --flags, uid 1000.
+# Linux 6.12.123 on x86_64 and aarch64, loopback only. Three passes
+# per kernel. Each form used a fresh connection, including grouped
+# answers. recv, recvfrom and recvmsg use caller buffers filled with
+# five dots. recvmsg splits the buffer after the second byte.
+#
+# family state forms flags first second read SO_ERROR
+# Starting queues are empty, abc (some) or abcdefg (full). fin follows
+# shutdown of the peer's write end, reset follows its close with unread
+# data. -data adds abc before the end. Try the same receive twice, then
+# an ordinary read of eight and SO_ERROR. The answer is errno or
+# count/five-buffer-bytes[/returned-flags]. The descriptor is nonblocking
+# except that DONTWAIT has to work on a blocking file on its own.
+#
+# family complete|signal forms flags first read SO_ERROR signals
+# Block for five with abc queued. Another thread sends de (complete)
+# or a timer interrupts the call (signal). Record any signal actually
+# delivered before return, even when that count is zero.
+#
+# family open|shut forms flags result delivery SIGPIPE-count
+# Send x, optionally following shutdown of the write end. sendto passes
+# the peer address, the other forms pass no address. On success a second
+# ordinary send flushes the first. Observe x as data or as urgent input.
+# No read is attempted on a failed send after shutdown.
+tcp empty recv,recvfrom,recvmsg plain EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg CMSG_CLOEXEC EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg DONTWAIT EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg ERRQUEUE EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg OOB EINVAL EINVAL EAGAIN 0
+tcp empty recv,recvfrom,recvmsg PEEK EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg TRUNC EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg WAITALL EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg PEEK+WAITALL EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg PEEK+DONTWAIT EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg PEEK+TRUNC EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg DONTWAIT+WAITALL EAGAIN EAGAIN EAGAIN 0
+tcp empty recv,recvfrom,recvmsg TRUNC+WAITALL EAGAIN EAGAIN EAGAIN 0
+tcp some recv,recvfrom,recvmsg plain 3/6162632e2e EAGAIN EAGAIN 0
+tcp some recv,recvfrom CMSG_CLOEXEC 3/6162632e2e EAGAIN EAGAIN 0
+tcp some recvmsg CMSG_CLOEXEC 3/6162632e2e/0x40000000 EAGAIN EAGAIN 0
+tcp some recv,recvfrom,recvmsg DONTWAIT 3/6162632e2e EAGAIN EAGAIN 0
+tcp some recv,recvfrom,recvmsg ERRQUEUE EAGAIN EAGAIN 616263 0
+tcp some recv,recvfrom,recvmsg OOB EINVAL EINVAL 616263 0
+tcp some recv,recvfrom,recvmsg PEEK 3/6162632e2e 3/6162632e2e 616263 0
+tcp some recv,recvfrom,recvmsg TRUNC 3/2e2e2e2e2e EAGAIN EAGAIN 0
+tcp some recv,recvfrom,recvmsg WAITALL 3/6162632e2e EAGAIN EAGAIN 0
+tcp some recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 3/6162632e2e 616263 0
+tcp some recv,recvfrom,recvmsg PEEK+DONTWAIT 3/6162632e2e 3/6162632e2e 616263 0
+tcp some recv,recvfrom,recvmsg PEEK+TRUNC 3/2e2e2e2e2e 3/2e2e2e2e2e 616263 0
+tcp some recv,recvfrom,recvmsg DONTWAIT+WAITALL 3/6162632e2e EAGAIN EAGAIN 0
+tcp some recv,recvfrom,recvmsg TRUNC+WAITALL 3/2e2e2e2e2e EAGAIN EAGAIN 0
+tcp full recv,recvfrom,recvmsg plain 5/6162636465 2/66672e2e2e EAGAIN 0
+tcp full recv,recvfrom CMSG_CLOEXEC 5/6162636465 2/66672e2e2e EAGAIN 0
+tcp full recvmsg CMSG_CLOEXEC 5/6162636465/0x40000000 2/66672e2e2e/0x40000000 EAGAIN 0
+tcp full recv,recvfrom,recvmsg DONTWAIT 5/6162636465 2/66672e2e2e EAGAIN 0
+tcp full recv,recvfrom,recvmsg ERRQUEUE EAGAIN EAGAIN 61626364656667 0
+tcp full recv,recvfrom,recvmsg OOB EINVAL EINVAL 61626364656667 0
+tcp full recv,recvfrom,recvmsg PEEK 5/6162636465 5/6162636465 61626364656667 0
+tcp full recv,recvfrom,recvmsg TRUNC 5/2e2e2e2e2e 2/2e2e2e2e2e EAGAIN 0
+tcp full recv,recvfrom,recvmsg WAITALL 5/6162636465 2/66672e2e2e EAGAIN 0
+tcp full recv,recvfrom,recvmsg PEEK+WAITALL 5/6162636465 5/6162636465 61626364656667 0
+tcp full recv,recvfrom,recvmsg PEEK+DONTWAIT 5/6162636465 5/6162636465 61626364656667 0
+tcp full recv,recvfrom,recvmsg PEEK+TRUNC 5/2e2e2e2e2e 5/2e2e2e2e2e 61626364656667 0
+tcp full recv,recvfrom,recvmsg DONTWAIT+WAITALL 5/6162636465 2/66672e2e2e EAGAIN 0
+tcp full recv,recvfrom,recvmsg TRUNC+WAITALL 5/2e2e2e2e2e 2/2e2e2e2e2e EAGAIN 0
+tcp fin recv,recvfrom,recvmsg plain 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recv,recvfrom CMSG_CLOEXEC 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recvmsg CMSG_CLOEXEC 0/2e2e2e2e2e/0x40000000 0/2e2e2e2e2e/0x40000000 eof 0
+tcp fin recv,recvfrom,recvmsg DONTWAIT 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recv,recvfrom,recvmsg ERRQUEUE EAGAIN EAGAIN eof 0
+tcp fin recv,recvfrom,recvmsg OOB EINVAL EINVAL eof 0
+tcp fin recv,recvfrom,recvmsg PEEK 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recv,recvfrom,recvmsg TRUNC 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recv,recvfrom,recvmsg WAITALL 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recv,recvfrom,recvmsg PEEK+WAITALL 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recv,recvfrom,recvmsg PEEK+DONTWAIT 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recv,recvfrom,recvmsg PEEK+TRUNC 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recv,recvfrom,recvmsg DONTWAIT+WAITALL 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin recv,recvfrom,recvmsg TRUNC+WAITALL 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin-data recv,recvfrom,recvmsg plain 3/6162632e2e 0/2e2e2e2e2e eof 0
+tcp fin-data recv,recvfrom CMSG_CLOEXEC 3/6162632e2e 0/2e2e2e2e2e eof 0
+tcp fin-data recvmsg CMSG_CLOEXEC 3/6162632e2e/0x40000000 0/2e2e2e2e2e/0x40000000 eof 0
+tcp fin-data recv,recvfrom,recvmsg DONTWAIT 3/6162632e2e 0/2e2e2e2e2e eof 0
+tcp fin-data recv,recvfrom,recvmsg ERRQUEUE EAGAIN EAGAIN 616263 0
+tcp fin-data recv,recvfrom,recvmsg OOB EINVAL EINVAL 616263 0
+tcp fin-data recv,recvfrom,recvmsg PEEK 3/6162632e2e 3/6162632e2e 616263 0
+tcp fin-data recv,recvfrom,recvmsg TRUNC 3/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp fin-data recv,recvfrom,recvmsg WAITALL 3/6162632e2e 0/2e2e2e2e2e eof 0
+tcp fin-data recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 3/6162632e2e 616263 0
+tcp fin-data recv,recvfrom,recvmsg PEEK+DONTWAIT 3/6162632e2e 3/6162632e2e 616263 0
+tcp fin-data recv,recvfrom,recvmsg PEEK+TRUNC 3/2e2e2e2e2e 3/2e2e2e2e2e 616263 0
+tcp fin-data recv,recvfrom,recvmsg DONTWAIT+WAITALL 3/6162632e2e 0/2e2e2e2e2e eof 0
+tcp fin-data recv,recvfrom,recvmsg TRUNC+WAITALL 3/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom,recvmsg plain ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom CMSG_CLOEXEC ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recvmsg CMSG_CLOEXEC ECONNRESET 0/2e2e2e2e2e/0x40000000 eof 0
+tcp reset recv,recvfrom,recvmsg DONTWAIT ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom,recvmsg ERRQUEUE EAGAIN EAGAIN ECONNRESET 0
+tcp reset recv,recvfrom,recvmsg OOB EINVAL EINVAL ECONNRESET 0
+tcp reset recv,recvfrom,recvmsg PEEK ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom,recvmsg TRUNC ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom,recvmsg WAITALL ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom,recvmsg PEEK+WAITALL ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom,recvmsg PEEK+DONTWAIT ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom,recvmsg PEEK+TRUNC ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom,recvmsg DONTWAIT+WAITALL ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset recv,recvfrom,recvmsg TRUNC+WAITALL ECONNRESET 0/2e2e2e2e2e eof 0
+tcp reset-data recv,recvfrom,recvmsg plain 3/6162632e2e ECONNRESET eof 0
+tcp reset-data recv,recvfrom CMSG_CLOEXEC 3/6162632e2e ECONNRESET eof 0
+tcp reset-data recvmsg CMSG_CLOEXEC 3/6162632e2e/0x40000000 ECONNRESET eof 0
+tcp reset-data recv,recvfrom,recvmsg DONTWAIT 3/6162632e2e ECONNRESET eof 0
+tcp reset-data recv,recvfrom,recvmsg ERRQUEUE EAGAIN EAGAIN 616263 ECONNRESET
+tcp reset-data recv,recvfrom,recvmsg OOB EINVAL EINVAL 616263 ECONNRESET
+tcp reset-data recv,recvfrom,recvmsg PEEK 3/6162632e2e 3/6162632e2e 616263 ECONNRESET
+tcp reset-data recv,recvfrom,recvmsg TRUNC 3/2e2e2e2e2e ECONNRESET eof 0
+tcp reset-data recv,recvfrom,recvmsg WAITALL 3/6162632e2e ECONNRESET eof 0
+tcp reset-data recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 3/6162632e2e 616263 ECONNRESET
+tcp reset-data recv,recvfrom,recvmsg PEEK+DONTWAIT 3/6162632e2e 3/6162632e2e 616263 ECONNRESET
+tcp reset-data recv,recvfrom,recvmsg PEEK+TRUNC 3/2e2e2e2e2e 3/2e2e2e2e2e 616263 ECONNRESET
+tcp reset-data recv,recvfrom,recvmsg DONTWAIT+WAITALL 3/6162632e2e ECONNRESET eof 0
+tcp reset-data recv,recvfrom,recvmsg TRUNC+WAITALL 3/2e2e2e2e2e ECONNRESET eof 0
+tcp complete recv,recvfrom,recvmsg WAITALL 5/6162636465 EAGAIN 0 signals=0
+tcp complete recv,recvfrom,recvmsg PEEK+WAITALL 5/6162636465 6162636465 0 signals=0
+tcp signal recv,recvfrom,recvmsg WAITALL 3/6162632e2e EAGAIN 0 signals=1
+tcp signal recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 616263 0 signals=1
+tcp open send,sendto,sendmsg plain 1 data/78 0
+tcp open send,sendto,sendmsg CONFIRM 1 data/78 0
+tcp open send,sendto,sendmsg DONTROUTE 1 data/78 0
+tcp open send,sendto,sendmsg DONTWAIT 1 data/78 0
+tcp open send,sendto,sendmsg EOR 1 data/78 0
+tcp open send,sendto,sendmsg MORE 1 data/78 0
+tcp open send,sendto,sendmsg NOSIGNAL 1 data/78 0
+tcp open send,sendto,sendmsg OOB 1 urgent/78 0
+tcp open send,sendto,sendmsg FASTOPEN 1 data/78 0
+tcp shut send,sendto,sendmsg plain EPIPE none 1
+tcp shut send,sendto,sendmsg CONFIRM EPIPE none 1
+tcp shut send,sendto,sendmsg DONTROUTE EPIPE none 1
+tcp shut send,sendto,sendmsg DONTWAIT EPIPE none 1
+tcp shut send,sendto,sendmsg EOR EPIPE none 1
+tcp shut send,sendto,sendmsg MORE EPIPE none 1
+tcp shut send,sendto,sendmsg NOSIGNAL EPIPE none 0
+tcp shut send,sendto,sendmsg OOB EPIPE none 1
+tcp shut send,sendto,sendmsg FASTOPEN EISCONN none 0
+unix empty recv,recvfrom,recvmsg plain EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg CMSG_CLOEXEC EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg DONTWAIT EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg ERRQUEUE EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg OOB EINVAL EINVAL EAGAIN 0
+unix empty recv,recvfrom,recvmsg PEEK EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg TRUNC EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg WAITALL EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg PEEK+WAITALL EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg PEEK+DONTWAIT EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg PEEK+TRUNC EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg DONTWAIT+WAITALL EAGAIN EAGAIN EAGAIN 0
+unix empty recv,recvfrom,recvmsg TRUNC+WAITALL EAGAIN EAGAIN EAGAIN 0
+unix some recv,recvfrom,recvmsg plain 3/6162632e2e EAGAIN EAGAIN 0
+unix some recv,recvfrom CMSG_CLOEXEC 3/6162632e2e EAGAIN EAGAIN 0
+unix some recvmsg CMSG_CLOEXEC 3/6162632e2e/0x40000000 EAGAIN EAGAIN 0
+unix some recv,recvfrom,recvmsg DONTWAIT 3/6162632e2e EAGAIN EAGAIN 0
+unix some recv,recvfrom,recvmsg ERRQUEUE 3/6162632e2e EAGAIN EAGAIN 0
+unix some recv,recvfrom,recvmsg OOB EINVAL EINVAL 616263 0
+unix some recv,recvfrom,recvmsg PEEK 3/6162632e2e 3/6162632e2e 616263 0
+unix some recv,recvfrom,recvmsg TRUNC 3/6162632e2e EAGAIN EAGAIN 0
+unix some recv,recvfrom,recvmsg WAITALL 3/6162632e2e EAGAIN EAGAIN 0
+unix some recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 3/6162632e2e 616263 0
+unix some recv,recvfrom,recvmsg PEEK+DONTWAIT 3/6162632e2e 3/6162632e2e 616263 0
+unix some recv,recvfrom,recvmsg PEEK+TRUNC 3/6162632e2e 3/6162632e2e 616263 0
+unix some recv,recvfrom,recvmsg DONTWAIT+WAITALL 3/6162632e2e EAGAIN EAGAIN 0
+unix some recv,recvfrom,recvmsg TRUNC+WAITALL 3/6162632e2e EAGAIN EAGAIN 0
+unix full recv,recvfrom,recvmsg plain 5/6162636465 2/66672e2e2e EAGAIN 0
+unix full recv,recvfrom CMSG_CLOEXEC 5/6162636465 2/66672e2e2e EAGAIN 0
+unix full recvmsg CMSG_CLOEXEC 5/6162636465/0x40000000 2/66672e2e2e/0x40000000 EAGAIN 0
+unix full recv,recvfrom,recvmsg DONTWAIT 5/6162636465 2/66672e2e2e EAGAIN 0
+unix full recv,recvfrom,recvmsg ERRQUEUE 5/6162636465 2/66672e2e2e EAGAIN 0
+unix full recv,recvfrom,recvmsg OOB EINVAL EINVAL 61626364656667 0
+unix full recv,recvfrom,recvmsg PEEK 5/6162636465 5/6162636465 61626364656667 0
+unix full recv,recvfrom,recvmsg TRUNC 5/6162636465 2/66672e2e2e EAGAIN 0
+unix full recv,recvfrom,recvmsg WAITALL 5/6162636465 2/66672e2e2e EAGAIN 0
+unix full recv,recvfrom,recvmsg PEEK+WAITALL 5/6162636465 5/6162636465 61626364656667 0
+unix full recv,recvfrom,recvmsg PEEK+DONTWAIT 5/6162636465 5/6162636465 61626364656667 0
+unix full recv,recvfrom,recvmsg PEEK+TRUNC 5/6162636465 5/6162636465 61626364656667 0
+unix full recv,recvfrom,recvmsg DONTWAIT+WAITALL 5/6162636465 2/66672e2e2e EAGAIN 0
+unix full recv,recvfrom,recvmsg TRUNC+WAITALL 5/6162636465 2/66672e2e2e EAGAIN 0
+unix fin recv,recvfrom,recvmsg plain 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom CMSG_CLOEXEC 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recvmsg CMSG_CLOEXEC 0/2e2e2e2e2e/0x40000000 0/2e2e2e2e2e/0x40000000 eof 0
+unix fin recv,recvfrom,recvmsg DONTWAIT 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom,recvmsg ERRQUEUE 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom,recvmsg OOB EINVAL EINVAL eof 0
+unix fin recv,recvfrom,recvmsg PEEK 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom,recvmsg TRUNC 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom,recvmsg WAITALL 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom,recvmsg PEEK+WAITALL 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom,recvmsg PEEK+DONTWAIT 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom,recvmsg PEEK+TRUNC 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom,recvmsg DONTWAIT+WAITALL 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin recv,recvfrom,recvmsg TRUNC+WAITALL 0/2e2e2e2e2e 0/2e2e2e2e2e eof 0
+unix fin-data recv,recvfrom,recvmsg plain 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix fin-data recv,recvfrom CMSG_CLOEXEC 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix fin-data recvmsg CMSG_CLOEXEC 3/6162632e2e/0x40000000 0/2e2e2e2e2e/0x40000000 eof 0
+unix fin-data recv,recvfrom,recvmsg DONTWAIT 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix fin-data recv,recvfrom,recvmsg ERRQUEUE 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix fin-data recv,recvfrom,recvmsg OOB EINVAL EINVAL 616263 0
+unix fin-data recv,recvfrom,recvmsg PEEK 3/6162632e2e 3/6162632e2e 616263 0
+unix fin-data recv,recvfrom,recvmsg TRUNC 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix fin-data recv,recvfrom,recvmsg WAITALL 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix fin-data recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 3/6162632e2e 616263 0
+unix fin-data recv,recvfrom,recvmsg PEEK+DONTWAIT 3/6162632e2e 3/6162632e2e 616263 0
+unix fin-data recv,recvfrom,recvmsg PEEK+TRUNC 3/6162632e2e 3/6162632e2e 616263 0
+unix fin-data recv,recvfrom,recvmsg DONTWAIT+WAITALL 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix fin-data recv,recvfrom,recvmsg TRUNC+WAITALL 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg plain ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom CMSG_CLOEXEC ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recvmsg CMSG_CLOEXEC ECONNRESET 0/2e2e2e2e2e/0x40000000 eof 0
+unix reset recv,recvfrom,recvmsg DONTWAIT ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg ERRQUEUE ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg OOB EINVAL EINVAL ECONNRESET 0
+unix reset recv,recvfrom,recvmsg PEEK ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg TRUNC ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg WAITALL ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg PEEK+WAITALL ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg PEEK+DONTWAIT ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg PEEK+TRUNC ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg DONTWAIT+WAITALL ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset recv,recvfrom,recvmsg TRUNC+WAITALL ECONNRESET 0/2e2e2e2e2e eof 0
+unix reset-data recv,recvfrom,recvmsg plain 3/6162632e2e ECONNRESET eof 0
+unix reset-data recv,recvfrom CMSG_CLOEXEC 3/6162632e2e ECONNRESET eof 0
+unix reset-data recvmsg CMSG_CLOEXEC 3/6162632e2e/0x40000000 ECONNRESET eof 0
+unix reset-data recv,recvfrom,recvmsg DONTWAIT 3/6162632e2e ECONNRESET eof 0
+unix reset-data recv,recvfrom,recvmsg ERRQUEUE 3/6162632e2e ECONNRESET eof 0
+unix reset-data recv,recvfrom,recvmsg OOB EINVAL EINVAL 616263 ECONNRESET
+unix reset-data recv,recvfrom,recvmsg PEEK 3/6162632e2e 3/6162632e2e 616263 ECONNRESET
+unix reset-data recv,recvfrom,recvmsg TRUNC 3/6162632e2e ECONNRESET eof 0
+unix reset-data recv,recvfrom,recvmsg WAITALL 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix reset-data recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 3/6162632e2e 616263 ECONNRESET
+unix reset-data recv,recvfrom,recvmsg PEEK+DONTWAIT 3/6162632e2e 3/6162632e2e 616263 ECONNRESET
+unix reset-data recv,recvfrom,recvmsg PEEK+TRUNC 3/6162632e2e 3/6162632e2e 616263 ECONNRESET
+unix reset-data recv,recvfrom,recvmsg DONTWAIT+WAITALL 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix reset-data recv,recvfrom,recvmsg TRUNC+WAITALL 3/6162632e2e 0/2e2e2e2e2e eof 0
+unix complete recv,recvfrom,recvmsg WAITALL 5/6162636465 EAGAIN 0 signals=0
+unix complete recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 6162636465 0 signals=0
+unix signal recv,recvfrom,recvmsg WAITALL 3/6162632e2e EAGAIN 0 signals=1
+unix signal recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 616263 0 signals=0
+unix open send,sendmsg plain 1 data/78 0
+unix open sendto plain EISCONN EAGAIN 0
+unix open send,sendmsg CONFIRM 1 data/78 0
+unix open sendto CONFIRM EISCONN EAGAIN 0
+unix open send,sendmsg DONTROUTE 1 data/78 0
+unix open sendto DONTROUTE EISCONN EAGAIN 0
+unix open send,sendmsg DONTWAIT 1 data/78 0
+unix open sendto DONTWAIT EISCONN EAGAIN 0
+unix open send,sendmsg EOR 1 data/78 0
+unix open sendto EOR EISCONN EAGAIN 0
+unix open send,sendmsg MORE 1 data/78 0
+unix open sendto MORE EISCONN EAGAIN 0
+unix open send,sendmsg NOSIGNAL 1 data/78 0
+unix open sendto NOSIGNAL EISCONN EAGAIN 0
+unix open send,sendmsg OOB 1 urgent/78 0
+unix open sendto OOB EISCONN EAGAIN 0
+unix open send,sendmsg FASTOPEN 1 data/78 0
+unix open sendto FASTOPEN EISCONN EAGAIN 0
+unix shut send,sendmsg plain EPIPE none 1
+unix shut sendto plain EISCONN none 0
+unix shut send,sendmsg CONFIRM EPIPE none 1
+unix shut sendto CONFIRM EISCONN none 0
+unix shut send,sendmsg DONTROUTE EPIPE none 1
+unix shut sendto DONTROUTE EISCONN none 0
+unix shut send,sendmsg DONTWAIT EPIPE none 1
+unix shut sendto DONTWAIT EISCONN none 0
+unix shut send,sendmsg EOR EPIPE none 1
+unix shut sendto EOR EISCONN none 0
+unix shut send,sendmsg MORE EPIPE none 1
+unix shut sendto MORE EISCONN none 0
+unix shut send,sendmsg NOSIGNAL EPIPE none 0
+unix shut sendto NOSIGNAL EISCONN none 0
+unix shut send,sendmsg OOB EPIPE none 1
+unix shut sendto OOB EISCONN none 0
+unix shut send,sendmsg FASTOPEN EPIPE none 1
+unix shut sendto FASTOPEN EISCONN none 0

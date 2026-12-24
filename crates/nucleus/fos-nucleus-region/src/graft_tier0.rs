@@ -46,6 +46,7 @@ pub mod lock_calls;
 pub mod memory_calls;
 pub mod name_calls;
 pub mod process_calls;
+pub mod socket_pairs;
 pub mod stat_calls;
 pub mod stream_calls;
 
@@ -5021,15 +5022,8 @@ impl GraftZoneExec {
 /// Runtime verification helper invoked by `fos-nucleus-region` integration tests (`fos-zfp6a` + `fos-sa9y`):
 /// exercises generated `utsname`, `O_ACCMODE`, `pipefd_pair`, `iovec`, per-ISA census lookup,
 /// typed argument decoding, Tier 4 refusal dispositions, and §14.2 interface requirements on both ISAs.
-pub fn verify_generated_abi_dispatch_both_isas() {
-    fn syscall_nr(isa: TargetIsa, target: Tier0Call) -> u64 {
-        for nr in 0..512u64 {
-            if decode_probed_syscall(isa, nr) == Some(target) {
-                return nr;
-            }
-        }
-        panic!("missing syscall number for {isa:?} {target:?}");
-    }
+/// Return the architecture and call if the generated census has no matching number.
+pub fn verify_generated_abi_dispatch_both_isas() -> Result<(), (TargetIsa, Tier0Call)> {
     let mut budget = AllocBudget::unlimited();
     let rw = PagePerm {
         read: true,
@@ -5037,8 +5031,13 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         exec: false,
     };
     for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+        let syscall_nr = |target| {
+            (0..512)
+                .find(|&nr| decode_probed_syscall(isa, nr) == Some(target))
+                .ok_or((isa, target))
+        };
         // fos-sa9y: verify generated census lookup, Tier 4 refusal disposition, argument decoder, and §14.2 reqs.
-        let bpf_nr = syscall_nr(isa, Tier0Call::Bpf);
+        let bpf_nr = syscall_nr(Tier0Call::Bpf)?;
         assert_eq!(decode_probed_syscall(isa, bpf_nr), Some(Tier0Call::Bpf));
         let bpf_meta = linux_abi::syscall_meta(Tier0Call::Bpf);
         assert_eq!(
@@ -5090,7 +5089,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         let uts_va = page_va;
         let rc = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Uname),
+                syscall_nr(Tier0Call::Uname)?,
                 [uts_va, 0, 0, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5138,7 +5137,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         mem.write_bytes(path_va, b"/hello.txt\0").expect("path");
         let fd_ro = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Openat),
+                syscall_nr(Tier0Call::Openat)?,
                 [0, path_va, O_RDONLY | O_CLOEXEC, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5149,7 +5148,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         assert!(fd_ro >= 3);
         let denied = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Openat),
+                syscall_nr(Tier0Call::Openat)?,
                 [0, path_va, O_WRONLY | O_CREAT | O_CLOEXEC, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5162,7 +5161,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         // this zone may only read. Linux 6.12 answers the same for a mode of 0400.
         let both = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Openat),
+                syscall_nr(Tier0Call::Openat)?,
                 [0, path_va, O_ACCMODE | O_CLOEXEC, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5176,7 +5175,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         let pipe_va = page_va + 0x500;
         let prc = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Pipe2),
+                syscall_nr(Tier0Call::Pipe2)?,
                 [pipe_va, O_CLOEXEC, 0, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5228,7 +5227,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         }
         let wn = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Writev),
+                syscall_nr(Tier0Call::Writev)?,
                 [w_fd as u64, iov_w_va, 2, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5242,7 +5241,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         // consuming or destroying the 9 bytes already queued in the pipe!
         let fault_r = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Read),
+                syscall_nr(Tier0Call::Read)?,
                 [r_fd as u64, 0, 9, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5261,7 +5260,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         }
         let rn = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Readv),
+                syscall_nr(Tier0Call::Readv)?,
                 [r_fd as u64, iov_r_va, 2, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5280,7 +5279,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         // Regression: writing to a pipe after closing its read end MUST return -EPIPE!
         let close_rc = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Close),
+                syscall_nr(Tier0Call::Close)?,
                 [r_fd as u64, 0, 0, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5291,7 +5290,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         assert_eq!(close_rc, 0);
         let epipe_rc = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Write),
+                syscall_nr(Tier0Call::Write)?,
                 [w_fd as u64, s1_va, 3, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5304,7 +5303,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         // Regression: Writev on closed/invalid fd with iovcnt == 0 returns -EBADF.
         let bad_wv = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Writev),
+                syscall_nr(Tier0Call::Writev)?,
                 [99, iov_w_va, 0, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5320,7 +5319,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         mem.write_bytes(mname_va, b"m\0").expect("mname");
         let mfd = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::MemfdCreate),
+                syscall_nr(Tier0Call::MemfdCreate)?,
                 [mname_va, 0, 0, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5342,7 +5341,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             .expect("pw1 len");
         let pw_n = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Writev),
+                syscall_nr(Tier0Call::Writev)?,
                 [mfd as u64, iov_part_w, 2, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5355,7 +5354,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         // Lseek overflow past i64::MAX must fail closed with -EINVAL instead of clamping!
         let seek_ov = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Lseek),
+                syscall_nr(Tier0Call::Lseek)?,
                 [mfd as u64, i64::MAX as u64, SEEK_CUR, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5369,7 +5368,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         // bytes; the lab used to stop at 256, the size of the pieces it moves (`fos-gmu0o.3.7`).
         assert_eq!(
             io.dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Lseek),
+                syscall_nr(Tier0Call::Lseek)?,
                 [mfd as u64, 0, SEEK_SET, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5392,7 +5391,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             .expect("cw1 len");
         let cw_n = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Writev),
+                syscall_nr(Tier0Call::Writev)?,
                 [mfd as u64, iov_cap_w, 2, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5405,7 +5404,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         // sentinel: iov0 comes up short, which MUST end the call and leave iov1 untouched!
         let cut = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Ftruncate),
+                syscall_nr(Tier0Call::Ftruncate)?,
                 [mfd as u64, 260, 0, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5416,7 +5415,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         assert_eq!(cut, 0);
         assert_eq!(
             io.dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Lseek),
+                syscall_nr(Tier0Call::Lseek)?,
                 [mfd as u64, 0, SEEK_SET, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5443,7 +5442,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             .expect("cr1 len");
         let cr_n = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Readv),
+                syscall_nr(Tier0Call::Readv)?,
                 [mfd as u64, iov_cap_r, 2, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
@@ -5484,7 +5483,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             let [a, b, c, d] = args;
             let answer = io
                 .dispatch_syscall(
-                    syscall_nr(isa, call),
+                    syscall_nr(call)?,
                     [a, b, c, d, 0, 0],
                     &mut mem,
                     &mut exec.vfs,
@@ -5499,4 +5498,5 @@ pub fn verify_generated_abi_dispatch_both_isas() {
         let _surviving = exec.graft.sys_exit(pid, 0).expect("exit parity test pid");
         let _closed = exec.close(&mut budget).expect("close");
     }
+    Ok(())
 }

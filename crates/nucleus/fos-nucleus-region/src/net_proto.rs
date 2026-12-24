@@ -1291,8 +1291,10 @@ pub struct TcpEndpoint {
     pub cwnd: u32,
     /// Slow-start threshold in bytes (`ssthresh`).
     pub ssthresh: u32,
-    /// Consecutive duplicate ACKs received for `snd_una`.
+    /// Duplicate ACKs received for `snd_una`.
     pub dup_ack_count: u8,
+    /// Window advertised by the last acceptable ACK (RFC 5681 §2).
+    last_ack_window: Option<u16>,
     /// Whether the endpoint is currently in RFC 6582 Fast Recovery.
     pub in_recovery: bool,
     /// Highest sequence number transmitted when Fast Recovery began (`recover`).
@@ -1342,6 +1344,7 @@ impl TcpEndpoint {
             cwnd: DEFAULT_TCP_INITIAL_CWND,
             ssthresh: u32::MAX,
             dup_ack_count: 0,
+            last_ack_window: None,
             in_recovery: false,
             recover_seq: isn,
             fast_retransmit_count: 0,
@@ -1385,6 +1388,7 @@ impl TcpEndpoint {
             cwnd: DEFAULT_TCP_INITIAL_CWND,
             ssthresh: u32::MAX,
             dup_ack_count: 0,
+            last_ack_window: None,
             in_recovery: false,
             recover_seq: snd_una,
             fast_retransmit_count: 0,
@@ -1569,12 +1573,18 @@ impl TcpEndpoint {
     /// during Fast Recovery.
     fn process_ack(
         &mut self,
-        ack: u32,
+        header: TcpHeader,
         seg_len: usize,
-        flags: u8,
         now_ms: u64,
     ) -> Option<TcpSegment> {
-        if seq_lt(self.snd_una, ack) && seq_le(ack, self.snd_nxt) {
+        let TcpHeader {
+            ack, flags, window, ..
+        } = header;
+        if !seq_le(self.snd_una, ack) || !seq_le(ack, self.snd_nxt) {
+            return None;
+        }
+        let unchanged = self.last_ack_window.replace(window) == Some(window);
+        if ack != self.snd_una {
             let acked_bytes = ack.wrapping_sub(self.snd_una);
             let established_data = matches!(
                 self.state,
@@ -1648,9 +1658,10 @@ impl TcpEndpoint {
             return None;
         }
 
-        // RFC 6582 §3.2 Duplicate ACK handling: pure ACK with ack == snd_una while data is in flight.
+        // Reopening the window on a later turn can acknowledge exactly
+        // the same bytes. A window update is not a duplicate ACK.
         if self.cc_enabled
-            && ack == self.snd_una
+            && unchanged
             && seg_len == 0
             && (flags & (TCP_SYN | TCP_FIN | TCP_RST)) == 0
             && self.bytes_in_flight() > 0
@@ -1796,7 +1807,7 @@ impl TcpEndpoint {
                     return Ok(None);
                 }
                 if (h.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && h.ack == self.snd_nxt {
-                    let _ = self.process_ack(h.ack, seg.len, h.flags, now_ms);
+                    let _ = self.process_ack(h, seg.len, now_ms);
                     self.rcv_nxt = h.seq.wrapping_add(1);
                     self.state = TcpState::Established;
                     return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
@@ -1813,7 +1824,7 @@ impl TcpEndpoint {
                     return Ok(None);
                 }
                 if (h.flags & TCP_ACK) != 0 && h.ack == self.snd_nxt {
-                    let _ = self.process_ack(h.ack, seg.len, h.flags, now_ms);
+                    let _ = self.process_ack(h, seg.len, now_ms);
                     self.state = TcpState::Established;
                     if seg.len > 0 || (h.flags & TCP_FIN) != 0 {
                         return self.on_established_segment(seg, now_ms, budget);
@@ -1826,7 +1837,7 @@ impl TcpEndpoint {
             }
             TcpState::Closed => {
                 if (h.flags & TCP_ACK) != 0 {
-                    let _ = self.process_ack(h.ack, seg.len, h.flags, now_ms);
+                    let _ = self.process_ack(h, seg.len, now_ms);
                 }
                 if self.fin_received
                     && (h.flags & TCP_RST) == 0
@@ -1874,7 +1885,7 @@ impl TcpEndpoint {
         }
         let mut fast_retx = None;
         if (h.flags & TCP_ACK) != 0 {
-            fast_retx = self.process_ack(h.ack, seg.len, h.flags, now_ms);
+            fast_retx = self.process_ack(h, seg.len, now_ms);
         }
         let mut need_ack = false;
         let has_fin = (h.flags & TCP_FIN) != 0;
@@ -2334,7 +2345,7 @@ where
 
 /// The bytes a [`TcpStream`] holds for a program that has not read them.
 pub const STREAM_WINDOW: usize = 16 * 1024;
-/// What one step without progress adds to a [`TcpStream`]'s clock.
+/// Duration of one idle step in standalone packet scripts.
 pub const STREAM_STEP_MS: u64 = 50;
 /// The first retransmission timeout, and the one after any progress.
 const STREAM_RTO_MS: u64 = 200;
@@ -2346,6 +2357,90 @@ const STREAM_PROBE_STEPS: u32 = 4;
 const STREAM_DRAIN_STEPS: u32 = 64;
 /// So many more steps than its patience a call waits for a peer that keeps it busy.
 const STREAM_BUSY_STEPS: u32 = 64;
+
+/// The receive allowance for the whole turn, independent of any one
+/// descriptor the driver is asked to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamPoll {
+    /// Only use queued segments. The card may still transmit.
+    None,
+    /// Another process can run. Inspect at most one descriptor.
+    Once,
+    /// Search one bounded batch of ready descriptors for this socket.
+    Ready,
+    /// One bounded wait, then only nonblocking reads.
+    Wait,
+}
+
+/// The caller samples the clock and the runnable set together. The TCP
+/// core never reads a clock or infers elapsed time from card activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamTurn {
+    pub now_ms: u64,
+    pub receive: StreamPoll,
+    /// The caller's patience across turns of a handshake or outstanding write.
+    pub patience_ms: u64,
+}
+
+impl StreamTurn {
+    /// A second operation in this turn may still send and use its inbox.
+    /// Only an otherwise idle machine may also look at the card again.
+    #[must_use]
+    pub fn after_look(self) -> Self {
+        Self {
+            receive: match self.receive {
+                StreamPoll::Wait | StreamPoll::Ready => StreamPoll::Ready,
+                StreamPoll::Once | StreamPoll::None => StreamPoll::None,
+            },
+            ..self
+        }
+    }
+
+    /// Limit the whole call, including searches for a matching segment,
+    /// not each trip into the card. Sending consumes no receive descriptor.
+    fn limit<F>(
+        self,
+        mut card: F,
+    ) -> impl FnMut(Option<&[u8]>, &mut [u8], Receive, usize) -> CardResult
+    where
+        F: FnMut(Option<&[u8]>, &mut [u8], Receive) -> CardResult,
+    {
+        let mut looked = false;
+        let mut waited = false;
+        let mut quiet = false;
+        move |tx, rx, how, index| {
+            let how = match how {
+                Receive::None => Receive::None,
+                _ if quiet || self.receive == StreamPoll::None => Receive::None,
+                _ if self.receive == StreamPoll::Once && looked => Receive::None,
+                // Index zero begins a new search, including the final drain.
+                _ if self.receive == StreamPoll::Ready && looked && index == 0 => Receive::None,
+                Receive::Wait if self.receive == StreamPoll::Wait && !waited => Receive::Wait,
+                _ => Receive::Look,
+            };
+            if how == Receive::None {
+                if tx.is_some() {
+                    card(tx, rx, how)?;
+                }
+                return Ok(None);
+            }
+            looked = true;
+            waited |= how == Receive::Wait;
+            let got = card(tx, rx, how)?;
+            // A bounded wait that found nothing ends this search. Still
+            // send the final window update, but leave anything arriving
+            // after the wait on the shared card for the next turn.
+            quiet = how == Receive::Wait && got.is_none();
+            Ok(got)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamLimit {
+    Steps(u32),
+    Turn,
+}
 
 /// What [`TcpStream::run`] is to get done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2384,20 +2479,23 @@ impl From<NetError> for StreamError {
     }
 }
 
-/// One connection whose device runs only during a call. Between calls the
-/// window is closed, so the peer waits instead of sending to nobody.
-///
-/// A call that ends because its patience was over has lost nothing: made
-/// again, it goes on where it was. So a caller can wait for a silent peer in
-/// short turns, with [`Self::quiet`] to tell when to give up.
+/// One connection. Between calls its receive window closes. On a shared
+/// card, packets already in flight can wait in its [`TcpInbox`] while
+/// another socket uses the card. [`Self::run_shared`] measures patience
+/// by elapsed time. Only standalone scripts use [`Self::quiet`] to
+/// count steps.
 pub struct TcpStream {
     link: L2LinkConfig,
+    /// Present only for a socket on a shared receive queue.
+    inbox: Option<TcpInbox>,
     ep: TcpEndpoint,
     ip_ident: u16,
-    /// Advances by [`STREAM_STEP_MS`] with each step without progress. A peer that is another of
-    /// these streams says twice in each of its turns how much room it has, so time also passes
-    /// while such frames come.
+    /// Caller time for a shared connection, scripted time otherwise.
     now_ms: u64,
+    /// Present while a timed call needs a response from the peer.
+    silent_since_ms: Option<u64>,
+    /// Earliest next probe of a closed send window in a timed call.
+    probe_after_ms: Option<u64>,
     /// The sequence number after the last the peer has room for.
     send_edge: u32,
     /// What [`Self::quiet`] says.
@@ -2426,10 +2524,13 @@ impl TcpStream {
         );
         Self {
             link,
+            inbox: None,
             send_edge: ep.snd_nxt,
             ep,
             ip_ident: 1,
             now_ms: 0,
+            silent_since_ms: None,
+            probe_after_ms: None,
             quiet: 0,
             answer: None,
             refusal: None,
@@ -2457,12 +2558,23 @@ impl TcpStream {
         if !asks || ip.dst != own.1 || hdr.dst_port != port {
             return Ok(None);
         }
+        Self::from_request(own, eth.src, ip.src, hdr, seed, budget).map(Some)
+    }
+
+    fn from_request(
+        own: ([u8; 6], [u8; 4]),
+        gateway_mac: [u8; 6],
+        remote_ip: [u8; 4],
+        hdr: TcpHeader,
+        seed: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, NetError> {
         let mut stream = Self::new(L2LinkConfig {
             local_mac: own.0,
-            gateway_mac: eth.src,
+            gateway_mac,
             local_ip: own.1,
-            remote_ip: ip.src,
-            local_port: port,
+            remote_ip,
+            local_port: hdr.dst_port,
             remote_port: hdr.src_port,
             seed,
         });
@@ -2474,11 +2586,44 @@ impl TcpStream {
         };
         stream.answer = stream.ep.on_segment(&hello, 0, budget)?;
         stream.started = true;
-        Ok(Some(stream))
+        Ok(stream)
     }
 
     pub const fn link(&self) -> &L2LinkConfig {
         &self.link
+    }
+
+    /// The place to check for frames routed during another socket's turn.
+    pub const fn inbox(&self) -> Option<TcpInbox> {
+        self.inbox
+    }
+
+    /// Next expected sequence, including the peer's SYN and FIN. A read
+    /// changes the receive window but cannot create a new arrival.
+    pub const fn received(&self) -> u32 {
+        self.ep.rcv_nxt
+    }
+
+    /// Reserve this four-tuple before any part of the handshake goes out.
+    pub fn register(
+        &mut self,
+        table: &mut TcpTable,
+        budget: &mut AllocBudget,
+    ) -> Result<(), NetError> {
+        if self.inbox.is_some() {
+            return Err(NetError::InvalidTcpState);
+        }
+        let local = (self.link.local_ip, self.link.local_port);
+        let peer = (self.link.remote_ip, self.link.remote_port);
+        self.inbox = Some(table.bind(local, Some(peer), budget)?);
+        Ok(())
+    }
+
+    /// Stop routing to this connection, including on a failed handshake.
+    pub fn unregister(&mut self, table: &mut TcpTable) {
+        if let Some(id) = self.inbox.take() {
+            table.close(id);
+        }
     }
 
     /// Whether the handshake has begun and is not complete.
@@ -2556,6 +2701,11 @@ impl TcpStream {
         self.ep.snd_una != self.ep.snd_nxt
     }
 
+    /// Earliest timer the caller must service while an end is outstanding.
+    pub const fn retransmit_at_ms(&self) -> Option<u64> {
+        self.ep.rto_deadline_ms
+    }
+
     /// Do `call` over `transport`, and return the bytes of a `Send` that went
     /// out. It ends with [`StreamError::TimedOut`] after `patience` steps in a
     /// row without progress, and a little later whatever the peer does.
@@ -2572,14 +2722,94 @@ impl TcpStream {
         &mut self,
         call: StreamCall<'_>,
         patience: u32,
-        transport: F,
+        mut transport: F,
         budget: &mut AllocBudget,
     ) -> Result<usize, StreamError>
     where
         F: FnMut(Option<&[u8]>, &mut [u8], bool) -> Result<Option<usize>, NetError>,
     {
+        self.drive(
+            call,
+            StreamLimit::Steps(patience),
+            |tx, rx, how, _| {
+                Ok(transport(tx, rx, how == Receive::Wait)?
+                    .filter(|&n| n <= rx.len())
+                    .map(StreamInput::Raw))
+            },
+            budget,
+        )
+    }
+
+    /// Run one turn after [`Self::register`]. Every received frame goes to
+    /// its owner, including during the final zero-window drain. A pending
+    /// call returns the bytes sent so far, possibly zero. Only elapsed
+    /// silence can return [`StreamError::TimedOut`].
+    pub fn run_shared<F>(
+        &mut self,
+        call: StreamCall<'_>,
+        turn: StreamTurn,
+        sockets: &mut SocketRx<'_>,
+        transport: F,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, StreamError>
+    where
+        F: FnMut(Option<&[u8]>, &mut [u8], Receive) -> CardResult,
+    {
+        let id = self.inbox.ok_or(NetError::NoMatchingFlow)?;
+        let receiver = sockets.tcp.receiver(id)?;
+        if sockets.own != (self.link.local_mac, self.link.local_ip)
+            || receiver.local != (self.link.local_ip, self.link.local_port)
+            || receiver.peer != Some((self.link.remote_ip, self.link.remote_port))
+        {
+            return Err(NetError::NoMatchingFlow.into());
+        }
+        if turn.now_ms < self.now_ms {
+            return Err(NetError::InvalidTcpState.into());
+        }
+        self.now_ms = turn.now_ms;
+        if call != StreamCall::Reset && (call != StreamCall::Receive || self.unacknowledged()) {
+            let since = *self.silent_since_ms.get_or_insert(self.now_ms);
+            if self.now_ms.saturating_sub(since) >= turn.patience_ms {
+                self.abandon();
+                return Err(StreamError::TimedOut);
+            }
+        }
+        self.probe_after_ms
+            .get_or_insert(self.now_ms.saturating_add(STREAM_RTO_MS));
+        let mut transport = turn.limit(transport);
+        let result = self.drive(
+            call,
+            StreamLimit::Turn,
+            |tx, rx, how, budget| sockets.step(id, tx, rx, how, &mut transport, budget),
+            budget,
+        );
+        if result.is_ok() && !self.opening() && !self.unacknowledged() {
+            self.silent_since_ms = None;
+            self.probe_after_ms = None;
+        }
+        match result {
+            Err(StreamError::TimedOut) => Ok(0),
+            other => other,
+        }
+    }
+
+    fn drive<F>(
+        &mut self,
+        call: StreamCall<'_>,
+        limit: StreamLimit,
+        transport: F,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, StreamError>
+    where
+        F: FnMut(
+            Option<&[u8]>,
+            &mut [u8],
+            Receive,
+            &mut AllocBudget,
+        ) -> Result<Option<StreamInput>, NetError>,
+    {
         let mut sent = 0;
-        match self.run_on(call, patience, &mut sent, transport, budget) {
+        match self.run_on(call, limit, &mut sent, transport, budget) {
             Err(error) if sent == 0 => Err(error),
             _ => Ok(sent),
         }
@@ -2589,13 +2819,18 @@ impl TcpStream {
     fn run_on<F>(
         &mut self,
         call: StreamCall<'_>,
-        patience: u32,
+        limit: StreamLimit,
         sent: &mut usize,
         mut transport: F,
         budget: &mut AllocBudget,
     ) -> Result<(), StreamError>
     where
-        F: FnMut(Option<&[u8]>, &mut [u8], bool) -> Result<Option<usize>, NetError>,
+        F: FnMut(
+            Option<&[u8]>,
+            &mut [u8],
+            Receive,
+            &mut AllocBudget,
+        ) -> Result<Option<StreamInput>, NetError>,
     {
         if self.reset {
             return Err(StreamError::Reset);
@@ -2616,10 +2851,18 @@ impl TcpStream {
             if self.ep.state != TcpState::SynSent {
                 let last = self.ep.make_seg(self.ep.snd_nxt, TCP_RST | TCP_ACK, &[])?;
                 let n = self.encode(last, 0, &mut tx)?;
-                transport(Some(&tx[..n]), &mut rx, false)?;
+                transport(Some(&tx[..n]), &mut rx, Receive::None, budget)?;
             }
             return Ok(());
         }
+        let patience = match limit {
+            StreamLimit::Steps(steps) => steps,
+            StreamLimit::Turn => 1,
+        };
+        // The caller has already sent the end. Read a possible ACK
+        // before retransmitting, even on the exact timer boundary.
+        let ending =
+            matches!(limit, StreamLimit::Turn) && self.finished && call == StreamCall::Finish;
         let mut idle = 0u32;
         // The steps that waited for the peer, with progress or without, and all those of an end.
         let mut waited = 0u32;
@@ -2628,15 +2871,16 @@ impl TcpStream {
             self.started = true;
             Some(syn)
         } else if self.answer.is_some() {
+            self.ep.rto_deadline_ms = Some(self.now_ms.saturating_add(self.ep.rto_ms));
             self.answer.take()
-        } else if self.may_send(call, *sent) {
+        } else if ending || self.may_send(call, *sent) {
             // First hear what the peer has said since, before anything new goes out.
             None
         } else {
             // What is due by now, so that also a call of one step sends again what was lost.
             self.next_segment(call, sent, idle, budget)?
         };
-        if reply.is_none() && !self.opening() {
+        if reply.is_none() && !self.opening() && !ending {
             // There is room again.
             reply = Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?);
         }
@@ -2668,7 +2912,7 @@ impl TcpStream {
                 // The end follows what the peer has said by now, not what it goes on to say. It
                 // acknowledges all of that, so the answer to the last frame is not missed.
                 let ends = !self.finished && waited >= STREAM_BUSY_STEPS;
-                if reply.is_none() || (call == StreamCall::Finish && ends) {
+                if (reply.is_none() && !ending) || (call == StreamCall::Finish && ends) {
                     reply = self.next_segment(call, sent, idle, budget)?;
                 }
                 if let Some(segment) = reply.take() {
@@ -2679,24 +2923,34 @@ impl TcpStream {
             let wait = !self.may_send(call, *sent);
             waited += u32::from(wait || call == StreamCall::Finish);
             let frame = (raw > 0).then(|| &tx[..raw]);
-            let got = transport(frame, &mut rx, wait)?;
+            let how = if wait { Receive::Wait } else { Receive::Look };
+            let got = transport(frame, &mut rx, how, budget)?;
             raw = 0;
-            let Some(frame) = got.and_then(|n| rx.get(..n)) else {
+            let Some(input) = got else {
                 if wait {
                     idle += 1;
-                    self.quiet += u32::from(call != StreamCall::Receive);
-                    self.now_ms += STREAM_STEP_MS;
+                    if matches!(limit, StreamLimit::Steps(_)) {
+                        self.quiet = self
+                            .quiet
+                            .saturating_add(u32::from(call != StreamCall::Receive));
+                        self.now_ms = self.now_ms.saturating_add(STREAM_STEP_MS);
+                    }
                 }
                 continue;
             };
             let before = (self.ep.state, self.ep.snd_una, self.ep.rcv_nxt);
             let could_send = self.may_send(call, *sent);
-            if let Some(n) =
-                maybe_reply_arp_frame(self.link.local_mac, self.link.local_ip, frame, &mut tx)?
+            if let StreamInput::Raw(n) = &input
+                && let Some(n) = maybe_reply_arp_frame(
+                    self.link.local_mac,
+                    self.link.local_ip,
+                    &rx[..*n],
+                    &mut tx,
+                )?
             {
                 raw = n;
             } else {
-                match self.on_frame(frame, budget) {
+                match self.on_frame(input, &rx, budget) {
                     Ok(answer) => reply = answer,
                     // What came before the reset still did (never swallow OOM!).
                     Err(StreamError::Reset)
@@ -2718,16 +2972,26 @@ impl TcpStream {
                 idle = 0;
             } else if wait || raw > 0 || reply.is_some() {
                 idle += 1;
-                self.now_ms += STREAM_STEP_MS;
+                if matches!(limit, StreamLimit::Steps(_)) {
+                    self.now_ms = self.now_ms.saturating_add(STREAM_STEP_MS);
+                }
             }
             // Else the call has more to send, and that goes out next.
         };
-        // The device goes off next. Acknowledge what came, close the window,
-        // and take in what the peer had sent by the time it heard. If other
-        // frames have kept back the end of the stream, this is it: the caller
-        // may never come again.
+        // Close this connection's window until its next call. Acknowledge
+        // what came and drain only within this turn's receive allowance.
+        // Do not defer an end because other frames kept it back. The
+        // caller may never come again.
         let ends = call == StreamCall::Finish && !self.finished && !self.reset;
-        if !self.opening() && (ends || reply.is_some() || !self.at_end()) {
+        if ending
+            && !self.reset
+            && self.unacknowledged()
+            && let Some(segment) = self.again(budget)?
+        {
+            let n = self.encode(segment, 0, &mut tx)?;
+            transport(Some(&tx[..n]), &mut rx, Receive::None, budget)?;
+        }
+        if !self.opening() && (ends || reply.is_some() || (!ending && !self.at_end())) {
             let mut last = if ends {
                 self.next_segment(call, sent, idle, budget)?
             } else {
@@ -2738,12 +3002,12 @@ impl TcpStream {
                     Some(segment) => self.encode(segment, 0, &mut tx)?,
                     None => 0,
                 };
-                let got = transport((n > 0).then(|| &tx[..n]), &mut rx, false)?;
-                let Some(frame) = got.and_then(|n| rx.get(..n)) else {
+                let got = transport((n > 0).then(|| &tx[..n]), &mut rx, Receive::Look, budget)?;
+                let Some(input) = got else {
                     break;
                 };
                 // A reset is remembered, and the next call reports it.
-                let Ok(answer) = self.on_frame(frame, budget) else {
+                let Ok(answer) = self.on_frame(input, &rx, budget) else {
                     break;
                 };
                 last = answer;
@@ -2751,7 +3015,7 @@ impl TcpStream {
         }
         if let Some(refusal) = self.refusal.take() {
             let n = self.encode(refusal, 0, &mut tx)?;
-            transport(Some(&tx[..n]), &mut rx, false)?;
+            transport(Some(&tx[..n]), &mut rx, Receive::None, budget)?;
         }
         result
     }
@@ -2779,9 +3043,20 @@ impl TcpStream {
         let due = self.ep.on_timer(self.now_ms, budget)?;
         if due.is_some() && !self.opening() && self.ep.rto_ms > STREAM_RTO_MAX_MS {
             self.ep.rto_ms = STREAM_RTO_MAX_MS;
-            self.ep.rto_deadline_ms = Some(self.now_ms + STREAM_RTO_MAX_MS);
+            self.ep.rto_deadline_ms = Some(self.now_ms.saturating_add(STREAM_RTO_MAX_MS));
         }
         Ok(due)
+    }
+
+    fn probe_due(&mut self, scripted: bool) -> bool {
+        let Some(due) = &mut self.probe_after_ms else {
+            return scripted;
+        };
+        if self.now_ms < *due {
+            return false;
+        }
+        *due = self.now_ms.saturating_add(STREAM_RTO_MS);
+        true
     }
 
     /// What to send when the peer is owed no answer.
@@ -2798,8 +3073,8 @@ impl TcpStream {
                     let rwnd_room = self.send_edge.wrapping_sub(self.ep.snd_nxt) as usize;
                     rwnd_room.min(self.cwnd_room())
                 } else if !self.unacknowledged()
-                    && self.quiet >= STREAM_PROBE_STEPS
                     && self.cwnd_room() > 0
+                    && self.probe_due(self.quiet >= STREAM_PROBE_STEPS)
                 {
                     1
                 } else {
@@ -2829,7 +3104,7 @@ impl TcpStream {
             StreamCall::Room => {
                 let again = self.again(budget)?;
                 let asks = self.quiet > 0 && self.quiet.is_multiple_of(STREAM_PROBE_STEPS);
-                if again.is_some() || !asks || self.unacknowledged() {
+                if again.is_some() || self.unacknowledged() || !self.probe_due(asks) {
                     return Ok(again);
                 }
                 // The peer may have said that it has room, and that was lost. It answers a
@@ -2875,11 +3150,18 @@ impl TcpStream {
     /// that is not this connection's, or is damaged, changes nothing.
     fn on_frame(
         &mut self,
-        frame: &[u8],
+        input: StreamInput,
+        rx: &[u8],
         budget: &mut AllocBudget,
     ) -> Result<Option<TcpSegment>, StreamError> {
-        let Ok((_, ip, mut tcp, mut payload)) = decode_tcp_eth_frame(frame) else {
-            return Ok(None);
+        let (ip, mut tcp, mut payload) = match &input {
+            StreamInput::Checked(p) => (p.ip, p.header, p.payload.as_slice()),
+            StreamInput::Raw(n) => {
+                let Ok((_, ip, tcp, bytes)) = decode_tcp_eth_frame(&rx[..*n]) else {
+                    return Ok(None);
+                };
+                (ip, tcp, bytes)
+            }
         };
         if (ip.src, tcp.src_port) != (self.link.remote_ip, self.link.remote_port)
             || (ip.dst, tcp.dst_port) != (self.link.local_ip, self.link.local_port)
@@ -2907,11 +3189,18 @@ impl TcpStream {
             });
         }
         // Until the handshake goes on, whatever the peer sends makes it older.
-        self.quiet = if self.opening() { self.quiet + 1 } else { 0 };
+        self.quiet = if self.opening() {
+            self.quiet.saturating_add(1)
+        } else {
+            0
+        };
         if (tcp.flags & TCP_ACK) != 0
             && seq_le(self.ep.snd_una, tcp.ack)
             && seq_le(tcp.ack, self.ep.snd_nxt)
         {
+            if !self.opening() && self.silent_since_ms.is_some() {
+                self.silent_since_ms = Some(self.now_ms);
+            }
             if tcp.ack != self.ep.snd_una {
                 self.ep.rto_ms = STREAM_RTO_MS;
             }
@@ -2946,9 +3235,7 @@ impl TcpStream {
         let answer = if self.ep.state == TcpState::Closed {
             // Both ends are finished, and one may not know it yet.
             if (tcp.flags & TCP_ACK) != 0 {
-                let _ = self
-                    .ep
-                    .process_ack(tcp.ack, payload.len(), tcp.flags, self.now_ms);
+                let _ = self.ep.process_ack(tcp, payload.len(), self.now_ms);
             }
             None
         } else {
@@ -3253,6 +3540,390 @@ const fn is_host(ip: [u8; 4]) -> bool {
     ip[0] != 0 && ip[0] != 127 && ip[0] < 224
 }
 
+/// A place for one open file on a shared receive queue. Reusing the port
+/// does not bring back a previous file's place or its unread bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpInbox(u64);
+
+/// Four full-size frames at most per socket, including on a listener.
+pub const TCP_SEGMENTS_WAITING: usize = 4;
+
+struct ReceivedTcp {
+    source: [u8; 6],
+    ip: Ipv4Header,
+    header: TcpHeader,
+    payload: alloc::vec::Vec<u8>,
+}
+
+struct Receiver {
+    id: TcpInbox,
+    local: Place,
+    peer: Option<Place>,
+    waiting: alloc::collections::VecDeque<ReceivedTcp>,
+}
+
+/// The connections and listeners sharing one card (`fos-rhdgw`).
+/// A receiver belongs to its socket even while some other process runs.
+#[derive(Default)]
+pub struct TcpTable {
+    receivers: alloc::vec::Vec<Receiver>,
+    last: u64,
+}
+
+impl TcpTable {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.receivers.is_empty()
+    }
+
+    /// There is work for this socket, possibly just a duplicate or an ACK.
+    /// Only the stream processing it can decide what becomes readable.
+    #[must_use]
+    pub fn is_waiting(&self, id: TcpInbox) -> bool {
+        self.receivers
+            .iter()
+            .any(|r| r.id == id && !r.waiting.is_empty())
+    }
+
+    /// Automatic source-port assignment must leave the card's existing
+    /// connections and listeners alone, including for a one-shot exchange.
+    #[must_use]
+    pub fn is_taken(&self, port: u16) -> bool {
+        self.receivers.iter().any(|r| r.local.1 == port)
+    }
+
+    fn bind(
+        &mut self,
+        local: Place,
+        peer: Option<Place>,
+        budget: &mut AllocBudget,
+    ) -> Result<TcpInbox, NetError> {
+        if local.1 == 0
+            || !is_host(local.0)
+            || self
+                .receivers
+                .iter()
+                .any(|r| r.local == local && r.peer == peer)
+        {
+            return Err(NetError::InvalidTcpState);
+        }
+        let id = TcpInbox(self.last.checked_add(1).ok_or(NetError::PoolExhausted)?);
+        budget.charge().map_err(|_| NetError::OutOfMemory)?;
+        self.receivers
+            .try_reserve(1)
+            .map_err(|_| NetError::OutOfMemory)?;
+        self.receivers.push(Receiver {
+            id,
+            local,
+            peer,
+            waiting: alloc::collections::VecDeque::new(),
+        });
+        self.last = id.0;
+        Ok(id)
+    }
+
+    /// Listen on the card's own address. Loopback never goes to the card.
+    pub fn listen(&mut self, local: Place, budget: &mut AllocBudget) -> Result<TcpInbox, NetError> {
+        self.bind(local, None, budget)
+    }
+
+    /// Give back a place and everything in it. A stale close cannot affect
+    /// a new connection to the same peer.
+    pub fn close(&mut self, id: TcpInbox) {
+        if let Some(i) = self.receivers.iter().position(|r| r.id == id) {
+            self.receivers.swap_remove(i);
+        }
+    }
+
+    fn receiver(&mut self, id: TcpInbox) -> Result<&mut Receiver, NetError> {
+        self.receivers
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or(NetError::NoMatchingFlow)
+    }
+
+    fn deliver(
+        &mut self,
+        eth: EthHeader,
+        ip: Ipv4Header,
+        body: &[u8],
+        exchange: Option<&L2LinkConfig>,
+        budget: &mut AllocBudget,
+    ) -> Routed {
+        if !is_host(ip.src)
+            || !is_host(ip.dst)
+            || ip.src == ip.dst
+            || eth.src[0] & 1 != 0
+            || eth.src == [0; 6]
+            || eth.src == eth.dst
+        {
+            return Routed::Taken;
+        }
+        let Ok((header, payload)) = decode_tcp_ipv4(ip.src, ip.dst, body) else {
+            return Routed::Taken;
+        };
+        let local = (ip.dst, header.dst_port);
+        let peer = (ip.src, header.src_port);
+        // A connection, including a single exchange, wins over a listener.
+        let exact = self
+            .receivers
+            .iter()
+            .position(|r| r.local == local && r.peer == Some(peer));
+        if exact.is_none()
+            && exchange.is_some_and(|cfg| {
+                (cfg.local_ip, cfg.local_port) == local && (cfg.remote_ip, cfg.remote_port) == peer
+            })
+        {
+            return Routed::Elsewhere;
+        }
+        let index = exact.or_else(|| {
+            self.receivers
+                .iter()
+                .position(|r| r.local == local && r.peer.is_none())
+        });
+        if let Some(i) = index {
+            let r = &mut self.receivers[i];
+            if r.peer.is_none() {
+                // LISTEN (RFC 9293 §3.10.7.2). A SYN is only a request:
+                // no SYN-ACK until the caller accepts it under its permit.
+                if header.flags & TCP_RST != 0 {
+                    return Routed::Taken;
+                }
+                if header.flags & TCP_ACK != 0 {
+                    return reset_for(eth, ip, header, payload.len());
+                }
+                if header.flags & (TCP_SYN | TCP_FIN) != TCP_SYN
+                    || r.waiting
+                        .iter()
+                        .any(|p| (p.ip.src, p.header.src_port) == peer)
+                {
+                    return Routed::Taken;
+                }
+            }
+            if r.waiting.len() >= TCP_SEGMENTS_WAITING
+                || budget.charge().is_err()
+                || r.waiting.try_reserve(1).is_err()
+            {
+                return Routed::Taken;
+            }
+            let mut bytes = alloc::vec::Vec::new();
+            if !payload.is_empty()
+                && (budget.charge().is_err() || bytes.try_reserve_exact(payload.len()).is_err())
+            {
+                return Routed::Taken;
+            }
+            bytes.extend_from_slice(payload);
+            r.waiting.push_back(ReceivedTcp {
+                source: eth.src,
+                ip,
+                header,
+                payload: bytes,
+            });
+            return Routed::Taken;
+        }
+        reset_for(eth, ip, header, payload.len())
+    }
+}
+
+/// What remains for the card owner after sorting a frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Routed {
+    /// An ARP request, or something for a separate exchange.
+    Elsewhere,
+    /// A socket has it, or it was dropped.
+    Taken,
+    /// A reply, if this turn has permission to speak.
+    Reset([u8; ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN + TCP_HEADER_LEN]),
+}
+
+/// CLOSED (RFC 9293 §3.10.7.1). SYN and FIN each occupy one sequence number.
+fn reset_for(eth: EthHeader, ip: Ipv4Header, h: TcpHeader, bytes: usize) -> Routed {
+    if h.flags & TCP_RST != 0 {
+        return Routed::Taken;
+    }
+    let (flags, seq, ack) = if h.flags & TCP_ACK != 0 {
+        (TCP_RST, h.ack, 0)
+    } else {
+        let count = bytes as u32 + (h.flags & (TCP_SYN | TCP_FIN)).count_ones();
+        (TCP_RST | TCP_ACK, 0, h.seq.wrapping_add(count))
+    };
+    let reply = TcpHeader {
+        src_port: h.dst_port,
+        dst_port: h.src_port,
+        seq,
+        ack,
+        flags,
+        window: 0,
+    };
+    let mut out = [0; ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN + TCP_HEADER_LEN];
+    match encode_tcp_eth_frame(eth.dst, eth.src, ip.dst, ip.src, 0, reply, &[], &mut out) {
+        Ok(n) if n == out.len() => Routed::Reset(out),
+        _ => Routed::Taken,
+    }
+}
+
+/// The owner of the shared card lends these queues to each call.
+pub struct SocketRx<'a> {
+    pub own: ([u8; 6], [u8; 4]),
+    pub tcp: &'a mut TcpTable,
+    pub datagrams: &'a mut DatagramTable,
+}
+
+/// How much a transport step should receive after sending its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Receive {
+    /// No receive descriptor may be taken, even if ready.
+    None,
+    /// Look for a ready descriptor without waiting for another to arrive.
+    Look,
+    /// A bounded wait for the network is permitted.
+    Wait,
+}
+
+/// The length of a received frame, or `None` if the step received nothing.
+pub type CardResult = Result<Option<usize>, NetError>;
+
+/// A single exchange with the card below the shared socket queues.
+/// The optional send precedes the receive, even on a send-only step.
+pub type CardStep<'a> = dyn FnMut(Option<&[u8]>, &mut [u8], Receive) -> CardResult + 'a;
+
+enum StreamInput {
+    Raw(usize),
+    Checked(ReceivedTcp),
+}
+
+impl SocketRx<'_> {
+    /// One place for both the simulated wire and the driver to sort ingress.
+    /// A one-shot TCP exchange reserves only its own endpoints.
+    pub fn deliver(
+        &mut self,
+        frame: &[u8],
+        exchange: Option<&L2LinkConfig>,
+        budget: &mut AllocBudget,
+    ) -> Routed {
+        let Some((eth, ip, body)) = local_ipv4(self.own, frame) else {
+            return Routed::Elsewhere;
+        };
+        if ip.protocol == PROTO_TCP {
+            if frame.len() > MAX_ETH_FRAME_BYTES {
+                return Routed::Taken;
+            }
+            return self.tcp.deliver(eth, ip, body, exchange, budget);
+        }
+        match self.datagrams.deliver_ip(ip, body, budget) {
+            Delivered::Elsewhere => Routed::Elsewhere,
+            Delivered::Dropped | Delivered::Waits(_) => Routed::Taken,
+        }
+    }
+
+    /// One listener turn. A caller queued by an unrelated exchange comes
+    /// first, without a second decode or any reply on the wire.
+    pub fn listen_once<F>(
+        &mut self,
+        id: TcpInbox,
+        seed: u64,
+        turn: StreamTurn,
+        transport: F,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<TcpStream>, NetError>
+    where
+        F: FnMut(Option<&[u8]>, &mut [u8], Receive) -> CardResult,
+    {
+        let receiver = self.tcp.receiver(id)?;
+        if receiver.peer.is_some() || receiver.local.0 != self.own.1 {
+            return Err(NetError::NoMatchingFlow);
+        }
+        let mut rx = frame_buffer(budget)?;
+        let mut transport = turn.limit(transport);
+        let mut answer = [0; 64];
+        let mut tx = None;
+        for how in [Receive::Wait, Receive::Look] {
+            match self.step(id, tx, &mut rx, how, &mut transport, budget)? {
+                Some(StreamInput::Checked(p)) => {
+                    return TcpStream::from_request(
+                        self.own, p.source, p.ip.src, p.header, seed, budget,
+                    )
+                    .map(Some);
+                }
+                Some(StreamInput::Raw(n)) if how == Receive::Wait => {
+                    let Some(len) =
+                        maybe_reply_arp_frame(self.own.0, self.own.1, &rx[..n], &mut answer)?
+                    else {
+                        break;
+                    };
+                    tx = Some(&answer[..len]);
+                }
+                _ => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Deliver older segments before polling again. A queued answer never
+    /// suppresses a pending send. Bound work even under unrelated traffic.
+    fn step<F>(
+        &mut self,
+        id: TcpInbox,
+        mut tx: Option<&[u8]>,
+        rx: &mut [u8],
+        how: Receive,
+        transport: &mut F,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<StreamInput>, NetError>
+    where
+        F: FnMut(Option<&[u8]>, &mut [u8], Receive, usize) -> CardResult,
+    {
+        // No caller to process the next packet on a reset or a final
+        // retransmission. Leave both the inbox and the card intact.
+        if how == Receive::None {
+            transport(tx, rx, how, 0)?;
+            return Ok(None);
+        }
+        for index in 0..DATAGRAMS_WAITING {
+            let queue = &mut self.tcp.receiver(id)?.waiting;
+            if !queue.is_empty() {
+                if tx.is_some() {
+                    transport(tx, rx, Receive::None, index)?;
+                }
+                return Ok(queue.pop_front().map(StreamInput::Checked));
+            }
+            let Some(n) = transport(tx.take(), rx, how, index)? else {
+                return Ok(None);
+            };
+            let frame = rx.get(..n).ok_or(NetError::OversizedLength)?;
+            match self.deliver(frame, None, budget) {
+                // Never give rejected Ethernet/IP traffic to the standalone
+                // TCP decoder. Only ARP is handled by the caller here.
+                Routed::Elsewhere if frame.get(12..14) == Some(&ETHERTYPE_ARP.to_be_bytes()) => {
+                    return Ok(Some(StreamInput::Raw(n)));
+                }
+                Routed::Elsewhere | Routed::Taken => {}
+                Routed::Reset(reply) => {
+                    transport(Some(&reply), rx, Receive::None, index)?;
+                }
+            }
+        }
+        Ok(self
+            .tcp
+            .receiver(id)?
+            .waiting
+            .pop_front()
+            .map(StreamInput::Checked))
+    }
+}
+
+fn local_ipv4(own: ([u8; 6], [u8; 4]), frame: &[u8]) -> Option<(EthHeader, Ipv4Header, &[u8])> {
+    let (eth, packet) = decode_eth(frame).ok()?;
+    if eth.ethertype != ETHERTYPE_IPV4 || eth.dst != own.0 {
+        return None;
+    }
+    let (ip, body) = decode_ipv4(packet).ok()?;
+    if ip.dst != own.1 || ip.more_fragments || ip.frag_offset_bytes != 0 {
+        return None;
+    }
+    Some((eth, ip, body))
+}
+
 /// A received datagram and who sent it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Datagram {
@@ -3296,12 +3967,19 @@ struct DatagramSocket {
     chosen: bool,
     peer: Option<Place>,
     waiting: alloc::collections::VecDeque<Datagram>,
+    /// Datagrams kept and refusals reported to this socket, modulo 2^64.
+    arrivals: u64,
     /// The peer's machine said that nobody listens on the peer's port.
     refused: bool,
     ended: Ended,
 }
 
 impl DatagramSocket {
+    fn note_refusal(&mut self) {
+        self.refused = true;
+        self.arrivals = self.arrivals.wrapping_add(1);
+    }
+
     /// Whether what comes to `place` is for this socket, or for its port at
     /// least.
     fn is_at(&self, place: Place) -> bool {
@@ -3397,6 +4075,7 @@ impl DatagramTable {
             chosen: false,
             peer: None,
             waiting: alloc::collections::VecDeque::new(),
+            arrivals: 0,
             refused: false,
             ended: Ended::default(),
         });
@@ -3524,6 +4203,11 @@ impl DatagramTable {
         self.socket(number).map(|s| s.ended)
     }
 
+    /// Compare across a turn to notice arrivals while already readable.
+    pub fn arrivals(&self, number: u64) -> Result<u64, DatagramError> {
+        self.socket(number).map(|s| s.arrivals)
+    }
+
     /// The datagram that has waited longest.
     pub fn first(&self, number: u64) -> Result<Option<&Datagram>, DatagramError> {
         self.socket(number).map(|s| s.waiting.front())
@@ -3562,21 +4246,16 @@ impl DatagramTable {
         frame: &[u8],
         budget: &mut AllocBudget,
     ) -> Delivered {
-        let Ok((eth, packet)) = decode_eth(frame) else {
+        let Some((_, ip, body)) = local_ipv4((local_mac, local_ip), frame) else {
             return Delivered::Elsewhere;
         };
-        if eth.ethertype != ETHERTYPE_IPV4 || eth.dst != local_mac {
-            return Delivered::Elsewhere;
-        }
-        let Ok((ip, body)) = decode_ipv4(packet) else {
-            return Delivered::Elsewhere;
-        };
-        if ip.dst != local_ip || ip.more_fragments || ip.frag_offset_bytes != 0 {
-            return Delivered::Elsewhere;
-        }
+        self.deliver_ip(ip, body, budget)
+    }
+
+    fn deliver_ip(&mut self, ip: Ipv4Header, body: &[u8], budget: &mut AllocBudget) -> Delivered {
         match ip.protocol {
             PROTO_UDP => self.deliver_datagram(ip, body, budget),
-            PROTO_ICMP => self.deliver_refusal(local_ip, body),
+            PROTO_ICMP => self.deliver_refusal(ip.dst, body),
             _ => Delivered::Elsewhere,
         }
     }
@@ -3637,7 +4316,9 @@ impl DatagramTable {
         if let Some(socket) = self.receiver(from, to) {
             return Ok(Self::keep(socket, from, payload, room, budget));
         }
-        self.socket_mut(number)?.refused |= told;
+        if told {
+            self.socket_mut(number)?.note_refusal();
+        }
         Ok(Delivered::Elsewhere)
     }
 
@@ -3666,6 +4347,7 @@ impl DatagramTable {
             port: from.1,
             payload: kept,
         });
+        socket.arrivals = socket.arrivals.wrapping_add(1);
         Delivered::Waits(socket.number)
     }
 
@@ -3684,7 +4366,7 @@ impl DatagramTable {
             && let Some(socket) = self.receiver(quoted, from)
             && socket.peer.is_some()
         {
-            socket.refused = true;
+            socket.note_refusal();
             return Delivered::Waits(socket.number);
         }
         self.nobody(from)
@@ -4031,4 +4713,1265 @@ where
     let qlen = encode_dns_a_query(txid, host, &mut qbuf)?;
     let report = udp_l2_request_response(cfg, &qbuf[..qlen], max_steps, transport, budget)?;
     decode_dns_a_response_checked(report.response.as_slice(), txid, Some(host))
+}
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+    use alloc::collections::VecDeque;
+    use alloc::vec::Vec;
+
+    fn link(port: u16) -> L2LinkConfig {
+        L2LinkConfig {
+            local_mac: [2, 1, 2, 3, 4, 5],
+            gateway_mac: [2, 6, 7, 8, 9, 10],
+            local_ip: [10, 0, 2, 15],
+            remote_ip: [10, 0, 2, 2],
+            local_port: port,
+            remote_port: 8080,
+            seed: u64::from(port),
+        }
+    }
+
+    fn peer(cfg: L2LinkConfig, flags: u8, seq: u32, ack: u32, data: &[u8]) -> Vec<u8> {
+        peer_window(cfg, flags, seq, ack, data, 4096)
+    }
+
+    fn peer_window(
+        cfg: L2LinkConfig,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        data: &[u8],
+        window: u16,
+    ) -> Vec<u8> {
+        let mut bytes = alloc::vec![0; MAX_ETH_FRAME_BYTES];
+        let n = encode_tcp_eth_frame(
+            cfg.gateway_mac,
+            cfg.local_mac,
+            cfg.remote_ip,
+            cfg.local_ip,
+            1,
+            TcpHeader {
+                src_port: cfg.remote_port,
+                dst_port: cfg.local_port,
+                seq,
+                ack,
+                flags,
+                window,
+            },
+            data,
+            &mut bytes,
+        )
+        .unwrap();
+        bytes.truncate(n);
+        bytes
+    }
+
+    // Let each caller send its SYN before either peer answers. Observe the
+    // sequence number on the wire, independently of the stream's state.
+    fn start(stream: &mut TcpStream) -> u32 {
+        let mut expected = None;
+        let done = stream.run(
+            StreamCall::Connect,
+            1,
+            |tx, _, _| {
+                if let Some(tx) = tx {
+                    let (_, _, h, _) = decode_tcp_eth_frame(tx)?;
+                    assert_eq!(h.flags, TCP_SYN);
+                    assert!(expected.replace(h.seq.wrapping_add(1)).is_none());
+                }
+                Ok(None)
+            },
+            &mut AllocBudget::unlimited(),
+        );
+        assert_eq!(done, Err(StreamError::TimedOut));
+        expected.unwrap()
+    }
+
+    fn free_turn(now_ms: u64) -> StreamTurn {
+        StreamTurn {
+            now_ms,
+            receive: StreamPoll::Wait,
+            patience_ms: 60_000,
+        }
+    }
+
+    fn open_with_window(
+        cfg: L2LinkConfig,
+        window: u16,
+        sockets: &mut SocketRx<'_>,
+        budget: &mut AllocBudget,
+    ) -> (TcpStream, u32) {
+        let mut stream = TcpStream::new(cfg);
+        stream.register(sockets.tcp, budget).unwrap();
+        let ack = start(&mut stream);
+        let frame = peer_window(cfg, TCP_SYN | TCP_ACK, 8, ack, &[], window);
+        assert_eq!(sockets.deliver(&frame, None, budget), Routed::Taken);
+        stream
+            .run_shared(
+                StreamCall::Connect,
+                free_turn(100),
+                sockets,
+                |_, _, _| Ok(None),
+                budget,
+            )
+            .unwrap();
+        assert!(!stream.opening());
+        assert_eq!(stream.takes_more(), window != 0);
+        (stream, ack)
+    }
+
+    #[test]
+    fn fos_rhdgw_window_updates_do_not_request_a_second_copy() {
+        let cfg = link(4020);
+        let budget = &mut AllocBudget::unlimited();
+        let mut sender = TcpEndpoint::resume_established(
+            cfg.local_ip,
+            cfg.local_port,
+            cfg.remote_ip,
+            cfg.remote_port,
+            u32::MAX - 2,
+            u32::MAX - 2,
+            101,
+            false,
+        );
+        let mut ack = TcpSegment {
+            hdr: TcpHeader {
+                src_port: cfg.remote_port,
+                dst_port: cfg.local_port,
+                seq: sender.rcv_nxt,
+                ack: sender.snd_una,
+                flags: TCP_ACK,
+                window: 4096,
+            },
+            payload: [0; 128],
+            len: 0,
+        };
+        assert!(sender.on_segment(&ack, 0, budget).unwrap().is_none());
+        let first = sender.send_data(b"eight!", 1, budget).unwrap();
+        for window in [0, 4096, 0, 4096, 2048, 4096] {
+            ack.hdr.window = window;
+            assert!(sender.on_segment(&ack, 2, budget).unwrap().is_none());
+        }
+        assert_eq!((sender.dup_ack_count, sender.fast_retransmit_count), (0, 0));
+        for n in 1..=2 {
+            assert!(sender.on_segment(&ack, 3, budget).unwrap().is_none());
+            assert_eq!(sender.dup_ack_count, n);
+        }
+        let retry = sender.on_segment(&ack, 4, budget).unwrap().unwrap();
+        assert_eq!(retry.hdr.seq, first.hdr.seq);
+        assert_eq!(retry.payload_slice(), b"eight!");
+        assert_eq!(
+            (sender.fast_retransmit_count, sender.retransmit_count),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn fos_6ne5g_an_inbox_is_not_a_readable_edge() {
+        let cfg = link(4021);
+        let budget = &mut AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let (mut stream, ack) = open_with_window(cfg, 4096, &mut sockets, budget);
+        let id = stream.inbox().unwrap();
+        let listener = sockets
+            .tcp
+            .listen((cfg.local_ip, cfg.local_port), budget)
+            .unwrap();
+        assert_eq!(stream.received(), 9);
+        for (seq, flags, bytes, expected) in [
+            (9, TCP_ACK, &b"abc"[..], 12),
+            (12, TCP_ACK, b"", 12),
+            (9, TCP_ACK, b"abc", 12),
+            // A second arrival while all three earlier bytes are unread.
+            (12, TCP_ACK, b"de", 14),
+            (14, TCP_ACK | TCP_FIN, b"", 15),
+        ] {
+            let frame = peer(cfg, flags, seq, ack, bytes);
+            assert_eq!(sockets.deliver(&frame, None, budget), Routed::Taken);
+            assert!(sockets.tcp.is_waiting(id));
+            assert!(!sockets.tcp.is_waiting(listener));
+            let mut turn = free_turn(101);
+            turn.receive = StreamPoll::None;
+            stream
+                .run_shared(
+                    StreamCall::Receive,
+                    turn,
+                    &mut sockets,
+                    |_, _, how| {
+                        assert_eq!(how, Receive::None);
+                        Ok(None)
+                    },
+                    budget,
+                )
+                .unwrap();
+            assert_eq!(stream.received(), expected);
+            assert!(!sockets.tcp.is_waiting(id));
+        }
+        assert_eq!(stream.ready(), b"abcde");
+        stream.consume(3);
+        assert_eq!(stream.received(), 15);
+        assert_eq!(stream.ready(), b"de");
+        assert!(stream.ended());
+        stream.unregister(sockets.tcp);
+        assert_eq!(stream.inbox(), None);
+        assert!(!sockets.tcp.is_waiting(id));
+    }
+
+    #[test]
+    fn fos_6ne5g_only_delivery_or_refusal_advances_the_socket() {
+        let cfg = link(4021);
+        let ip = cfg.local_ip;
+        let destination = (ip, 4022);
+        let table = &mut DatagramTable::new();
+        let budget = &mut AllocBudget::unlimited();
+        let (from, to) = (table.open().unwrap(), table.open().unwrap());
+        table
+            .bind(from, (ip, cfg.local_port), || unreachable!())
+            .unwrap();
+        table.bind(to, destination, || unreachable!()).unwrap();
+        assert_eq!(table.arrivals(to), Ok(0));
+        for (n, bytes) in [b"one".as_slice(), b"", b"one"].into_iter().enumerate() {
+            assert_eq!(
+                table.pass(from, ip, destination, bytes, budget),
+                Ok(Delivered::Waits(to))
+            );
+            assert_eq!(table.arrivals(to), Ok(n as u64 + 1));
+        }
+        let first = table.take(to).unwrap().unwrap();
+        assert_eq!(first.payload, b"one");
+        table.put_back(to, first).unwrap();
+        assert_eq!(table.arrivals(to), Ok(3));
+        assert_eq!(
+            table.pass(from, ip, destination, b"oom", &mut AllocBudget::fail_on(1)),
+            Ok(Delivered::Dropped)
+        );
+        assert_eq!(table.arrivals(to), Ok(3));
+        for _ in 3..DATAGRAMS_WAITING {
+            assert_eq!(
+                table.pass(from, ip, destination, b"x", budget),
+                Ok(Delivered::Waits(to))
+            );
+        }
+        assert_eq!(
+            table.pass(from, ip, destination, b"full", budget),
+            Ok(Delivered::Dropped)
+        );
+        assert_eq!(table.arrivals(to), Ok(DATAGRAMS_WAITING as u64));
+        table.close(to).unwrap();
+        assert_eq!(table.arrivals(to), Err(DatagramError::NoSocket));
+        assert_eq!(table.arrivals(from), Ok(0));
+        // An unconnected sender sees no refusal. A connected one sees
+        // both even though the error itself can be taken only once.
+        assert_eq!(
+            table.pass(from, ip, destination, b"x", budget),
+            Ok(Delivered::Elsewhere)
+        );
+        assert_eq!(table.arrivals(from), Ok(0));
+        table
+            .connect(from, destination, ip, || unreachable!())
+            .unwrap();
+        for n in [1, 2] {
+            assert_eq!(
+                table.pass(from, ip, destination, b"x", budget),
+                Ok(Delivered::Elsewhere)
+            );
+            assert_eq!(table.arrivals(from), Ok(n));
+        }
+        assert_eq!(table.take_refusal(from), Ok(true));
+        assert_eq!(table.take_refusal(from), Ok(false));
+        let mut error = [0; 64];
+        let far = (cfg.remote_ip, cfg.remote_port);
+        table.connect(from, far, ip, || unreachable!()).unwrap();
+        let n = encode_icmp_error(
+            3,
+            3,
+            PROTO_UDP,
+            ip,
+            far.0,
+            cfg.local_port,
+            far.1,
+            &mut error,
+        )
+        .unwrap();
+        for count in [3, 4] {
+            assert_eq!(
+                table.deliver_refusal(ip, &error[..n]),
+                Delivered::Waits(from)
+            );
+            assert_eq!(table.arrivals(from), Ok(count));
+        }
+        let fresh = table.open().unwrap();
+        assert_eq!(table.arrivals(fresh), Ok(0));
+    }
+
+    #[test]
+    fn fos_82bch_an_empty_wait_leaves_a_late_frame_on_the_card() {
+        let cfg = link(4021);
+        let mut budget = AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let (mut stream, seq) = open_with_window(cfg, 4096, &mut sockets, &mut budget);
+        let mut wire = None;
+        for now in [200, 201] {
+            let mut polls = Vec::new();
+            let mut windows = Vec::new();
+            stream
+                .run_shared(
+                    StreamCall::Receive,
+                    free_turn(now),
+                    &mut sockets,
+                    |tx, rx, how| {
+                        if let Some(frame) = tx {
+                            windows.push(decode_tcp_eth_frame(frame)?.2.window);
+                        }
+                        if how == Receive::None {
+                            return Ok(None);
+                        }
+                        polls.push(how);
+                        if now == 200 && polls.len() == 1 {
+                            // An arrival just after the last empty poll.
+                            wire = Some(peer(cfg, TCP_ACK, 9, seq, b"late"));
+                            return Ok(None);
+                        }
+                        Ok(wire.take().map(|frame| {
+                            rx[..frame.len()].copy_from_slice(&frame);
+                            frame.len()
+                        }))
+                    },
+                    &mut budget,
+                )
+                .unwrap();
+            assert!(windows[0] > 0);
+            assert_eq!(windows.last(), Some(&0));
+            if now == 200 {
+                assert_eq!(polls, [Receive::Wait]);
+                assert!(wire.is_some() && stream.ready().is_empty());
+            } else {
+                assert_eq!(polls[0], Receive::Wait);
+                assert!(polls[1..].iter().all(|how| *how == Receive::Look));
+                assert!(wire.is_none());
+                assert_eq!(stream.ready(), b"late");
+            }
+        }
+    }
+
+    #[test]
+    fn fos_82bch_a_retry_does_not_swallow_the_next_ack() {
+        let cfg = link(4021);
+        let mut budget = AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let (mut stream, seq) = open_with_window(cfg, 4096, &mut sockets, &mut budget);
+        stream.hear_no_more();
+        let mut sent = Vec::new();
+        let mut acknowledged = Vec::new();
+        let mut wire = VecDeque::new();
+        for now in [200, 400, 401] {
+            if now == 400 {
+                // A duplicate ACK, then the peer's only acknowledgement of
+                // our FIN. A send with no reader must leave that ACK alone.
+                wire.push_back(peer(cfg, TCP_ACK, 9, seq, &[]));
+                wire.push_back(peer(cfg, TCP_ACK | TCP_FIN, 9, seq.wrapping_add(1), &[]));
+            }
+            stream
+                .run_shared(
+                    StreamCall::Finish,
+                    free_turn(now),
+                    &mut sockets,
+                    |tx, rx, how| {
+                        if let Some(frame) = tx {
+                            let h = decode_tcp_eth_frame(frame)?.2;
+                            if h.flags & TCP_FIN != 0 {
+                                sent.push((now, h.seq));
+                            } else if h.ack == 10 {
+                                acknowledged.push(h.seq);
+                            }
+                        }
+                        if how == Receive::None {
+                            return Ok(None);
+                        }
+                        Ok(wire.pop_front().map(|frame| {
+                            rx[..frame.len()].copy_from_slice(&frame);
+                            frame.len()
+                        }))
+                    },
+                    &mut budget,
+                )
+                .unwrap();
+        }
+        assert_eq!(sent, [(200, seq), (400, seq)]);
+        assert!(wire.is_empty());
+        assert!(stream.ended() && !stream.unacknowledged());
+        assert_eq!(acknowledged, [seq.wrapping_add(1)]);
+    }
+
+    #[test]
+    fn fos_82bch_only_an_unanswered_write_or_window_probe_exhausts_patience() {
+        let cfg = link(4021);
+        let mut budget = AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        for answering in [false, true] {
+            let (mut stream, seq) = open_with_window(cfg, 0, &mut sockets, &mut budget);
+            let mut probes = Vec::new();
+            for now in [200, 200, 399, 400, 599, 600, 60_199, 60_200] {
+                if answering && now == 60_199 {
+                    let shut = peer_window(cfg, TCP_ACK, 9, seq, &[], 0);
+                    assert_eq!(sockets.deliver(&shut, None, &mut budget), Routed::Taken);
+                }
+                let got = stream.run_shared(
+                    StreamCall::Room,
+                    free_turn(now),
+                    &mut sockets,
+                    |tx, _, _| {
+                        if let Some(frame) = tx {
+                            let h = decode_tcp_eth_frame(frame)?.2;
+                            if h.seq == seq.wrapping_sub(1) {
+                                assert_eq!(h.flags, TCP_ACK);
+                                probes.push(now);
+                            }
+                        }
+                        Ok(None)
+                    },
+                    &mut budget,
+                );
+                if now == 60_200 && !answering {
+                    assert_eq!(got, Err(StreamError::TimedOut));
+                    assert!(stream.was_reset());
+                } else {
+                    assert_eq!(got, Ok(0));
+                    assert!(!stream.takes_more() && !stream.was_reset());
+                }
+            }
+            assert_eq!(probes, [400, 600, 60_199]);
+            if answering {
+                let open = peer(cfg, TCP_ACK, 9, seq, &[]);
+                assert_eq!(sockets.deliver(&open, None, &mut budget), Routed::Taken);
+                stream
+                    .run_shared(
+                        StreamCall::Room,
+                        free_turn(120_198),
+                        &mut sockets,
+                        |_, _, _| Ok(None),
+                        &mut budget,
+                    )
+                    .unwrap();
+                assert!(stream.takes_more());
+            }
+            stream.unregister(sockets.tcp);
+        }
+
+        let (mut stream, seq) = open_with_window(cfg, 4096, &mut sockets, &mut budget);
+        let mut transmissions = Vec::new();
+        for now in [
+            200, 60_200, 120_000, 120_199, 120_200, 120_599, 120_600, 180_000,
+        ] {
+            let call = if now == 120_000 {
+                StreamCall::Send(b"test")
+            } else {
+                StreamCall::Receive
+            };
+            let result = stream.run_shared(
+                call,
+                free_turn(now),
+                &mut sockets,
+                |tx, _, _| {
+                    if let Some(frame) = tx {
+                        let (_, _, header, data) = decode_tcp_eth_frame(frame)?;
+                        if !data.is_empty() {
+                            assert_eq!(data, b"test");
+                            transmissions.push((now, header.seq));
+                        }
+                    }
+                    Ok(None)
+                },
+                &mut budget,
+            );
+            match now {
+                120_000 => assert_eq!(result, Ok(4)),
+                180_000 => assert_eq!(result, Err(StreamError::TimedOut)),
+                _ => assert_eq!(result, Ok(0)),
+            }
+        }
+        assert_eq!(
+            transmissions,
+            [(120_000, seq), (120_200, seq), (120_600, seq)]
+        );
+    }
+
+    #[test]
+    fn fos_82bch_a_busy_card_and_eight_processes_have_the_same_deadlines() {
+        use crate::cx::LabelSet;
+        use crate::gateway::Personality;
+        use crate::process::{
+            MAPPING_BYTES, ProcessManager, ProcessMapping, SpawnParent, SpawnSpec,
+        };
+        use crate::{ROOT_REGION, RegionOutcome};
+
+        let cfg = link(4021);
+        let mut budget = AllocBudget::unlimited();
+        // Negative control. The old caller advanced 50 ms on every quiet
+        // step, so it retransmitted even if the clock had never moved.
+        let mut old = TcpStream::new(cfg);
+        let mut copies = 0;
+        for _ in 0..5 {
+            assert_eq!(
+                old.run(
+                    StreamCall::Connect,
+                    1,
+                    |tx, _, _| {
+                        copies += usize::from(tx.is_some());
+                        Ok(None)
+                    },
+                    &mut budget
+                ),
+                Err(StreamError::TimedOut)
+            );
+        }
+        assert_eq!(copies, 2);
+
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let other = link(4022);
+        let listener = sockets
+            .tcp
+            .listen((other.local_ip, other.local_port), &mut budget)
+            .unwrap();
+        let noise = peer(other, TCP_SYN, 77, 0, &[]);
+        for runnable in [1, 8] {
+            for busy in [false, true] {
+                let mut processes = ProcessManager::try_new(ROOT_REGION, &mut budget).unwrap();
+                let label = LabelSet::new(1, 0xff, 1, 1);
+                let mut ready = VecDeque::new();
+                for id in 1..=runnable {
+                    let spec = SpawnSpec {
+                        executable_digest: id as u64,
+                        executable_sealed: true,
+                        depot_admitted: true,
+                        personality: Personality::Linux,
+                        isolation_domain: 1,
+                        parent: SpawnParent::CallerRegion(ROOT_REGION),
+                        spawner_label: label,
+                        derived_cx_label: label,
+                        args_label: label,
+                        handles: &[],
+                        mappings: &[ProcessMapping {
+                            va: 4096,
+                            backing_id: id as u64,
+                            wipe_on_clone: false,
+                            no_dump: false,
+                            is_alias_of_wipe: false,
+                            bytes: [0; MAPPING_BYTES],
+                        }],
+                        deadline_ns: u64::MAX,
+                        cancelled: false,
+                    };
+                    ready.push_back(processes.process_spawn(&spec, &mut budget).unwrap());
+                }
+                let client = ready[0];
+                let mut stream = TcpStream::new(cfg);
+                stream.register(sockets.tcp, &mut budget).unwrap();
+                let mut copies = Vec::new();
+                let mut sequence = None;
+                // Same clock origin, but the process runs every eighth
+                // quantum in the second schedule. Polling again at the
+                // same time must never spend time.
+                for elapsed in core::iter::repeat_n(0, 8 * runnable).chain((0..=60_000).step_by(25))
+                {
+                    let now_ms = 48_000 + elapsed;
+                    processes.advance_clock(now_ms * 1_000_000);
+                    let pid = ready.pop_front().unwrap();
+                    let alone = ready.is_empty();
+                    ready.push_back(pid);
+                    if pid != client {
+                        let own = processes.process(pid).unwrap().mappings.as_slice()[0];
+                        processes
+                            .write_mapping_bytes(pid, 0, own.bytes[0].wrapping_add(1))
+                            .unwrap();
+                        continue;
+                    }
+                    let turn = StreamTurn {
+                        receive: if alone {
+                            StreamPoll::Wait
+                        } else {
+                            StreamPoll::Once
+                        },
+                        ..free_turn(now_ms)
+                    };
+                    let (mut looks, mut waits) = (0, 0);
+                    let done = stream.run_shared(
+                        StreamCall::Connect,
+                        turn,
+                        &mut sockets,
+                        |tx, rx, how| {
+                            if let Some(frame) = tx {
+                                let (_, _, h, payload) = decode_tcp_eth_frame(frame)?;
+                                assert_eq!(
+                                    (h.flags, h.src_port, payload),
+                                    (TCP_SYN, cfg.local_port, &[][..])
+                                );
+                                assert_eq!(*sequence.get_or_insert(h.seq), h.seq);
+                                copies.push(elapsed);
+                            }
+                            if how == Receive::None {
+                                return Ok(None);
+                            }
+                            looks += 1;
+                            waits += usize::from(how == Receive::Wait);
+                            if busy {
+                                rx[..noise.len()].copy_from_slice(&noise);
+                                Ok(Some(noise.len()))
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                        &mut budget,
+                    );
+                    if elapsed < 60_000 {
+                        assert_eq!(done, Ok(0));
+                        assert!(stream.opening());
+                        if runnable == 8 {
+                            assert_eq!((looks, waits), (1, 0));
+                        } else {
+                            assert_eq!(waits, 1);
+                        }
+                    } else {
+                        assert_eq!(done, Err(StreamError::TimedOut));
+                        assert_eq!(looks, 0);
+                    }
+                }
+                assert_eq!(
+                    copies,
+                    [0, 200, 600, 1_400, 3_000, 6_200, 12_600, 25_400, 51_000]
+                );
+                stream.unregister(sockets.tcp);
+                for pid in ready {
+                    // All seven computing processes got the eight initial
+                    // turns and 300 quanta, without touching the client's page.
+                    let byte = if pid == client { 0 } else { 52 };
+                    let page = processes.process(pid).unwrap().mappings.as_slice()[0];
+                    assert_eq!(page.bytes, [byte; MAPPING_BYTES]);
+                    processes.exit_process(pid, RegionOutcome::Ok, 0).unwrap();
+                }
+                assert_eq!(processes.open_region_count(), 1);
+                processes.verify_invariants().unwrap();
+            }
+        }
+        assert!(!sockets.tcp.receiver(listener).unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn fos_82bch_a_listener_looks_once_and_times_its_first_answer_from_dispatch() {
+        let cfg = link(4021);
+        let mut budget = AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let id = sockets
+            .tcp
+            .listen((cfg.local_ip, cfg.local_port), &mut budget)
+            .unwrap();
+        let turn = StreamTurn {
+            receive: StreamPoll::Once,
+            ..free_turn(45_000)
+        };
+        // Without runnable competition the search still cannot wait or
+        // read a ninth descriptor. A request for a neighbour is preserved.
+        let other = sockets
+            .tcp
+            .listen((cfg.local_ip, 4022), &mut budget)
+            .unwrap();
+        let ready = StreamTurn {
+            receive: StreamPoll::Ready,
+            ..turn
+        };
+        let mut batch = VecDeque::from([peer(link(4022), TCP_SYN, 62, 0, &[])]);
+        for _ in 1..8 {
+            batch.push_back(peer(link(4023), TCP_RST, 1, 0, &[]));
+        }
+        batch.push_back(peer(cfg, TCP_SYN, 65, 0, &[]));
+        let mut hear = |_: Option<&[u8]>, rx: &mut [u8], how: Receive| {
+            assert_eq!(how, Receive::Look);
+            let frame = batch.pop_front().unwrap();
+            rx[..frame.len()].copy_from_slice(&frame);
+            Ok(Some(frame.len()))
+        };
+        assert!(
+            sockets
+                .listen_once(id, 10, ready, &mut hear, &mut budget)
+                .unwrap()
+                .is_none()
+        );
+        assert!(sockets.tcp.is_waiting(other));
+        assert!(
+            sockets
+                .listen_once(id, 10, ready, hear, &mut budget)
+                .unwrap()
+                .is_some()
+        );
+        assert!(batch.is_empty());
+        assert!(
+            sockets
+                .listen_once(
+                    other,
+                    10,
+                    ready,
+                    |_, _, _| panic!("already queued"),
+                    &mut budget
+                )
+                .unwrap()
+                .is_some()
+        );
+        sockets.tcp.close(other);
+        let mut looks = 0;
+        let mut wire = VecDeque::from([
+            peer(link(4022), TCP_RST, 1, 0, &[]),
+            peer(cfg, TCP_SYN, 66, 0, &[]),
+        ]);
+        let mut hear = |_: Option<&[u8]>, rx: &mut [u8], how: Receive| {
+            assert_eq!(how, Receive::Look);
+            looks += 1;
+            let frame = wire.pop_front().unwrap();
+            rx[..frame.len()].copy_from_slice(&frame);
+            Ok(Some(frame.len()))
+        };
+        assert!(
+            sockets
+                .listen_once(id, 10, turn, &mut hear, &mut budget)
+                .unwrap()
+                .is_none()
+        );
+        let mut stream = sockets
+            .listen_once(id, 10, turn, hear, &mut budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(looks, 2);
+        stream.register(sockets.tcp, &mut budget).unwrap();
+        let mut copies = Vec::new();
+        for now_ms in [50_000, 50_000, 50_199, 50_200] {
+            assert_eq!(
+                stream.run_shared(
+                    StreamCall::Connect,
+                    StreamTurn { now_ms, ..turn },
+                    &mut sockets,
+                    |tx, _, _| {
+                        if let Some(tx) = tx {
+                            let h = decode_tcp_eth_frame(tx)?.2;
+                            assert_eq!((h.flags, h.ack), (TCP_SYN | TCP_ACK, 67));
+                            copies.push(now_ms);
+                        }
+                        Ok(None)
+                    },
+                    &mut budget
+                ),
+                Ok(0)
+            );
+        }
+        assert_eq!(copies, [50_000, 50_200]);
+        assert_eq!(
+            stream.run_shared(
+                StreamCall::Connect,
+                turn,
+                &mut sockets,
+                |_, _, _| panic!("backwards clock must not touch the card"),
+                &mut budget
+            ),
+            Err(StreamError::Net(NetError::InvalidTcpState))
+        );
+    }
+
+    #[test]
+    fn fos_82bch_a_lost_end_retries_once_and_an_ack_on_the_deadline_wins() {
+        let cfg = link(4021);
+        let mut budget = AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let mut stream = TcpStream::new(cfg);
+        stream.register(sockets.tcp, &mut budget).unwrap();
+        let mut response = None;
+        stream
+            .run_shared(
+                StreamCall::Connect,
+                free_turn(100),
+                &mut sockets,
+                |tx, rx, how| {
+                    if let Some(tx) = tx {
+                        let h = decode_tcp_eth_frame(tx)?.2;
+                        if h.flags == TCP_SYN {
+                            response =
+                                Some(peer(cfg, TCP_SYN | TCP_ACK, 8, h.seq.wrapping_add(1), &[]));
+                        }
+                    }
+                    if how == Receive::None {
+                        return Ok(None);
+                    }
+                    Ok(response.take().map(|frame| {
+                        rx[..frame.len()].copy_from_slice(&frame);
+                        frame.len()
+                    }))
+                },
+                &mut budget,
+            )
+            .unwrap();
+        assert!(!stream.opening());
+        stream.hear_no_more();
+        let mut sent: Vec<(u64, u32)> = Vec::new();
+        let mut replies = Vec::new();
+        for now_ms in [200, 200, 399, 400, 799, 800] {
+            let mut looks = 0;
+            let mut ack = if now_ms == 800 {
+                Some(peer(
+                    cfg,
+                    TCP_FIN | TCP_ACK,
+                    9,
+                    sent[1].1.wrapping_add(1),
+                    &[],
+                ))
+            } else {
+                None
+            };
+            let turn = StreamTurn {
+                receive: StreamPoll::Once,
+                ..free_turn(now_ms)
+            };
+            stream
+                .run_shared(
+                    StreamCall::Finish,
+                    turn,
+                    &mut sockets,
+                    |tx, rx, how| {
+                        if let Some(tx) = tx {
+                            let h = decode_tcp_eth_frame(tx)?.2;
+                            if h.flags & TCP_FIN != 0 {
+                                sent.push((now_ms, h.seq));
+                            } else if h.ack == 10 {
+                                replies.push((now_ms, h.seq));
+                            }
+                        }
+                        if how == Receive::None {
+                            return Ok(None);
+                        }
+                        assert_eq!(how, Receive::Look);
+                        looks += 1;
+                        Ok(ack.take().map(|frame| {
+                            rx[..frame.len()].copy_from_slice(&frame);
+                            frame.len()
+                        }))
+                    },
+                    &mut budget,
+                )
+                .unwrap();
+            assert_eq!(looks, 1);
+            assert_eq!(stream.unacknowledged(), now_ms < 800);
+        }
+        assert_eq!(sent, [(200, sent[0].1), (400, sent[0].1)]);
+        assert_eq!(replies, [(800, sent[0].1.wrapping_add(1))]);
+        assert!(stream.ended());
+    }
+
+    #[test]
+    fn fos_rhdgw_two_replies_arrive_in_the_other_turn() {
+        // Exactly the same two turns without a sorter lose port 4022's
+        // only SYN-ACK. The peer never sends it or any data a second time.
+        for shared in [false, true] {
+            let (a, b) = (link(4021), link(4022));
+            let (mut left, mut right) = (TcpStream::new(a), TcpStream::new(b));
+            let mut budget = AllocBudget::unlimited();
+            let mut sockets = SocketRx {
+                own: (a.local_mac, a.local_ip),
+                tcp: &mut TcpTable::default(),
+                datagrams: &mut DatagramTable::new(),
+            };
+            if shared {
+                left.register(sockets.tcp, &mut budget).unwrap();
+                right.register(sockets.tcp, &mut budget).unwrap();
+            }
+            let (left_ack, right_ack) = (start(&mut left), start(&mut right));
+            let mut wire = VecDeque::from([
+                peer(b, TCP_SYN | TCP_ACK, 700, right_ack, &[]),
+                peer(a, TCP_SYN | TCP_ACK, 200, left_ack, &[]),
+            ]);
+            for call in [StreamCall::Connect, StreamCall::Receive] {
+                for stream in [&mut left, &mut right] {
+                    let port = stream.link().local_port;
+                    let lost = !shared && port == b.local_port;
+                    let mut repeated_syn = 0;
+                    let mut card = |tx: Option<&[u8]>, rx: &mut [u8], how: Receive| {
+                        if let Some(tx) = tx {
+                            let (_, _, h, _) = decode_tcp_eth_frame(tx)?;
+                            assert_eq!(h.src_port, port);
+                            if lost {
+                                // Its only SYN-ACK went to the other caller.
+                                // At 200 ms the original SYN is due again.
+                                assert_eq!(h.flags, TCP_SYN);
+                                assert_eq!(h.seq.wrapping_add(1), right_ack);
+                                repeated_syn += 1;
+                            } else {
+                                assert_eq!(h.flags, TCP_ACK);
+                                assert!(match port {
+                                    4021 => matches!(h.ack, 201 | 206),
+                                    4022 => matches!(h.ack, 701 | 707),
+                                    _ => false,
+                                });
+                            }
+                        }
+                        if how == Receive::None {
+                            return Ok(None);
+                        }
+                        Ok(wire.pop_front().map(|bytes| {
+                            rx[..bytes.len()].copy_from_slice(&bytes);
+                            bytes.len()
+                        }))
+                    };
+                    let done = if shared {
+                        stream.run_shared(call, free_turn(100), &mut sockets, card, &mut budget)
+                    } else {
+                        stream.run(
+                            call,
+                            4,
+                            |tx, rx, _| card(tx, rx, Receive::Look),
+                            &mut budget,
+                        )
+                    };
+                    assert_eq!(repeated_syn, i32::from(lost));
+                    if lost {
+                        assert_eq!(done, Err(StreamError::TimedOut));
+                        assert!(stream.opening());
+                    } else {
+                        assert_eq!(done, Ok(0), "port {}", stream.link().local_port);
+                    }
+                }
+                assert!(wire.is_empty());
+                if !shared {
+                    break;
+                }
+                if call == StreamCall::Connect {
+                    wire.push_back(peer(b, TCP_ACK, 701, right_ack, b"second"));
+                    wire.push_back(peer(a, TCP_ACK, 201, left_ack, b"first"));
+                }
+            }
+            if shared {
+                assert_eq!(left.ready(), b"first");
+                assert_eq!(right.ready(), b"second");
+            }
+        }
+    }
+
+    #[test]
+    fn fos_rhdgw_a_waiting_connection_keeps_a_caller_and_a_datagram() {
+        let a = link(4021);
+        let b = L2LinkConfig {
+            remote_port: 8081,
+            ..a
+        };
+        let mut budget = AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (a.local_mac, a.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let local = (a.local_ip, a.local_port);
+        let listener = sockets.tcp.listen(local, &mut budget).unwrap();
+        assert!(sockets.tcp.is_taken(a.local_port));
+        assert!(!sockets.tcp.is_taken(a.local_port + 1));
+        let udp = sockets.datagrams.open().unwrap();
+        sockets.datagrams.bind(udp, local, || 0).unwrap();
+        let mut stream = TcpStream::new(a);
+        stream.register(sockets.tcp, &mut budget).unwrap();
+        let ack = start(&mut stream);
+        let mut datagram = alloc::vec![0; MAX_ETH_FRAME_BYTES];
+        let n = encode_udp_eth_frame(
+            a.gateway_mac,
+            a.local_mac,
+            a.remote_ip,
+            a.local_ip,
+            42,
+            a.remote_port,
+            a.local_port,
+            b"only UDP",
+            &mut datagram,
+            &mut budget,
+        )
+        .unwrap();
+        datagram.truncate(n);
+        let mut wire = VecDeque::from([
+            peer(b, TCP_SYN, 900, 0, &[]),
+            peer(a, TCP_SYN | TCP_ACK, 200, ack, &[]),
+            datagram, // arrives while the window closes
+        ]);
+        let mut emitted = Vec::new();
+        let done = stream.run_shared(
+            StreamCall::Connect,
+            free_turn(100),
+            &mut sockets,
+            |tx, rx, how| {
+                if let Some(tx) = tx {
+                    emitted.push(decode_tcp_eth_frame(tx)?.2);
+                }
+                if how == Receive::None {
+                    return Ok(None);
+                }
+                Ok(wire.pop_front().map(|bytes| {
+                    rx[..bytes.len()].copy_from_slice(&bytes);
+                    bytes.len()
+                }))
+            },
+            &mut budget,
+        );
+        assert_eq!(done, Ok(0));
+        assert!(wire.is_empty());
+        assert!(!emitted.is_empty());
+        assert!(sockets.tcp.is_waiting(listener));
+        assert_eq!(sockets.datagrams.arrivals(udp), Ok(1));
+        assert!(
+            emitted
+                .iter()
+                .all(|h| h.dst_port == a.remote_port && h.flags == TCP_ACK)
+        );
+        let caller = sockets
+            .listen_once(
+                listener,
+                101,
+                free_turn(100),
+                |_, _, _| panic!("caller already queued"),
+                &mut budget,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(caller.opening());
+        assert_eq!(caller.link().remote_port, b.remote_port);
+        assert_eq!(
+            sockets.datagrams.take(udp).unwrap().unwrap().payload,
+            b"only UDP"
+        );
+        assert_eq!(sockets.datagrams.take(udp), Ok(None));
+        assert!(!sockets.tcp.is_waiting(listener));
+        assert_eq!(sockets.datagrams.arrivals(udp), Ok(1));
+    }
+
+    #[test]
+    fn fos_rhdgw_a_full_socket_cannot_displace_another_or_survive_close() {
+        let a = link(4021);
+        let b = L2LinkConfig {
+            remote_ip: [10, 0, 2, 3],
+            ..a
+        };
+        let mut budget = AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (a.local_mac, a.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let (mut first, mut second) = (TcpStream::new(a), TcpStream::new(b));
+        assert_eq!(
+            first.register(sockets.tcp, &mut AllocBudget::fail_on(1)),
+            Err(NetError::OutOfMemory)
+        );
+        assert!(sockets.tcp.is_empty());
+        first.register(sockets.tcp, &mut budget).unwrap();
+        second.register(sockets.tcp, &mut budget).unwrap();
+        let (old, other) = (first.inbox.unwrap(), second.inbox.unwrap());
+        assert_eq!(
+            TcpStream::new(a).register(sockets.tcp, &mut budget),
+            Err(NetError::InvalidTcpState)
+        );
+        for nth in 1..=2 {
+            let frame = peer(a, TCP_ACK, 20, 7, b"lost");
+            assert_eq!(
+                sockets.deliver(&frame, None, &mut AllocBudget::fail_on(nth)),
+                Routed::Taken
+            );
+            assert!(sockets.tcp.receiver(old).unwrap().waiting.is_empty());
+        }
+        for i in 0..6 {
+            let frame = peer(a, TCP_ACK, i, 7, &[i as u8]);
+            assert_eq!(sockets.deliver(&frame, None, &mut budget), Routed::Taken);
+        }
+        assert_eq!(
+            sockets.deliver(&peer(b, TCP_ACK, 44, 8, b"kept"), None, &mut budget),
+            Routed::Taken
+        );
+        let backlog = &sockets.tcp.receiver(old).unwrap().waiting;
+        assert_eq!(
+            backlog.iter().map(|p| p.payload[0]).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        first.unregister(sockets.tcp);
+        assert!(sockets.tcp.receiver(old).is_err());
+        assert!(sockets.tcp.is_taken(a.local_port));
+        let mut replacement = TcpStream::new(a);
+        replacement.register(sockets.tcp, &mut budget).unwrap();
+        sockets.tcp.close(old);
+        assert!(
+            sockets
+                .tcp
+                .receiver(replacement.inbox.unwrap())
+                .unwrap()
+                .waiting
+                .is_empty()
+        );
+        assert_eq!(
+            sockets
+                .tcp
+                .receiver(other)
+                .unwrap()
+                .waiting
+                .pop_front()
+                .unwrap()
+                .payload,
+            b"kept"
+        );
+        second.unregister(sockets.tcp);
+        replacement.unregister(sockets.tcp);
+        assert!(!sockets.tcp.is_taken(a.local_port));
+        assert!(sockets.tcp.is_empty());
+    }
+
+    #[test]
+    fn fos_rhdgw_closed_and_listening_ports_answer_only_valid_requests() {
+        let a = link(4021);
+        let mut budget = AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (a.local_mac, a.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        for (flags, expected) in [
+            (TCP_ACK, (TCP_RST, 556, 0)),
+            (TCP_SYN, (TCP_RST | TCP_ACK, 0, 2)),
+            (TCP_FIN, (TCP_RST | TCP_ACK, 0, 2)),
+            (TCP_SYN | TCP_FIN, (TCP_RST | TCP_ACK, 0, 3)),
+            (0, (TCP_RST | TCP_ACK, 0, 1)),
+        ] {
+            let seg = peer(a, flags, u32::MAX - 1, 556, b"hey");
+            let Routed::Reset(reply) = sockets.deliver(&seg, None, &mut budget) else {
+                panic!("unanswered closed port");
+            };
+            let (eth, ip, h, bytes) = decode_tcp_eth_frame(&reply).unwrap();
+            assert_eq!((eth.src, eth.dst), (a.local_mac, a.gateway_mac));
+            assert_eq!((ip.src, ip.dst), (a.local_ip, a.remote_ip));
+            assert_eq!((h.src_port, h.dst_port), (a.local_port, a.remote_port));
+            assert_eq!((h.flags, h.seq, h.ack), expected);
+            assert!(bytes.is_empty());
+        }
+        let request = peer(a, TCP_SYN, 8, 0, &[]);
+        assert_eq!(
+            sockets.deliver(&request, Some(&a), &mut budget),
+            Routed::Elsewhere
+        );
+        let mut bad_checksum = request.clone();
+        bad_checksum[45] ^= 1;
+        let mut fragment = request.clone();
+        fragment[20] = 0x20;
+        fragment[24..26].fill(0);
+        let checksum = internet_checksum(&fragment[14..34]);
+        fragment[24..26].copy_from_slice(&checksum.to_be_bytes());
+        for invalid in [
+            peer(a, TCP_RST, 8, 0, &[]),
+            peer(a, TCP_RST | TCP_ACK, 8, 7, &[]),
+            peer(
+                L2LinkConfig {
+                    remote_ip: [127, 0, 0, 1],
+                    ..a
+                },
+                TCP_SYN,
+                8,
+                0,
+                &[],
+            ),
+            peer(
+                L2LinkConfig {
+                    local_mac: [0xff; 6],
+                    ..a
+                },
+                TCP_SYN,
+                8,
+                0,
+                &[],
+            ),
+            peer(
+                L2LinkConfig {
+                    local_ip: [10, 0, 2, 16],
+                    ..a
+                },
+                TCP_SYN,
+                8,
+                0,
+                &[],
+            ),
+            peer(
+                L2LinkConfig {
+                    gateway_mac: [0xff; 6],
+                    ..a
+                },
+                TCP_SYN,
+                8,
+                0,
+                &[],
+            ),
+            bad_checksum,
+            fragment,
+            request[..50].to_vec(),
+        ] {
+            assert!(!matches!(
+                sockets.deliver(&invalid, None, &mut budget),
+                Routed::Reset(_)
+            ));
+        }
+        let id = sockets
+            .tcp
+            .listen((a.local_ip, a.local_port), &mut budget)
+            .unwrap();
+        let mut incoming = VecDeque::from([
+            peer(a, TCP_RST | TCP_ACK, 8, 7, &[]),
+            peer(a, TCP_ACK, 8, 7, &[]),
+            request,
+        ]);
+        let mut replies = Vec::new();
+        let caller = sockets
+            .listen_once(
+                id,
+                1,
+                free_turn(100),
+                |tx, rx, how| {
+                    if let Some(tx) = tx {
+                        assert_eq!(how, Receive::None);
+                        replies.push(decode_tcp_eth_frame(tx)?.2);
+                        return Ok(None);
+                    }
+                    Ok(incoming.pop_front().map(|bytes| {
+                        rx[..bytes.len()].copy_from_slice(&bytes);
+                        bytes.len()
+                    }))
+                },
+                &mut budget,
+            )
+            .unwrap();
+        assert!(caller.is_some());
+        assert_eq!(replies.len(), 1);
+        assert_eq!((replies[0].flags, replies[0].seq), (TCP_RST, 7));
+    }
 }
