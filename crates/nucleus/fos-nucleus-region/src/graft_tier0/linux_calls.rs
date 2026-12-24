@@ -16,7 +16,9 @@ use super::linux_abi::{
             MADV_DONTNEED, MADV_FREE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED,
         },
         af::{AF_INET, AF_UNIX},
-        at::{AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW},
+        at::{
+            AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW,
+        },
         at_access::AT_EACCESS,
         at_statx::{AT_STATX_DONT_SYNC, AT_STATX_FORCE_SYNC},
         capability::{
@@ -30,8 +32,8 @@ use super::linux_abi::{
         dirfd::AT_FDCWD,
         errno::{
             EACCES, EAGAIN, EBADF, EBUSY, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, EISDIR, ELOOP,
-            EMFILE, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTCONN, ENOTDIR, ENOTEMPTY, EOPNOTSUPP,
-            EOVERFLOW, EPERM, ERANGE, EROFS, ESPIPE, ESRCH, ETIMEDOUT, EXDEV,
+            EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTCONN, ENOTDIR, ENOTEMPTY,
+            EOPNOTSUPP, EOVERFLOW, EPERM, ERANGE, EROFS, ESPIPE, ESRCH, ETIMEDOUT, EXDEV,
         },
         fcntl::{F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL},
         file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG},
@@ -523,6 +525,10 @@ const NOWHERE: Arg = Arg::Is(8);
 const NULL: Arg = Arg::Is(0);
 /// Bits that the kernel does not look at in an `int`.
 const HIGH: u64 = 1 << 32;
+/// How long the shortest name is that is too long, and the longest path that is not. These are
+/// what Linux showed, and not what the shared calls have.
+const TOO_LONG: usize = 256;
+const MOST: usize = 4_095;
 const NO_CLOCK: u64 = 99;
 /// Of `fcntl`.
 const NO_COMMAND: u64 = 99;
@@ -2794,8 +2800,8 @@ impl Calls {
         const X: i64 = -EXDEV;
         const EVERY: u64 = R_OK | W_OK | X_OK;
         use Syscall::{
-            Faccessat, Fchmodat, Mkdirat, Openat, Renameat, Renameat2, Truncate, Unlinkat,
-            Utimensat,
+            Faccessat, Fchmodat, Linkat, Mkdirat, Openat, Renameat, Renameat2, Symlinkat, Truncate,
+            Unlinkat, Utimensat,
         };
         let (directory, _) = open_bits(isa);
         let is = Arg::Is;
@@ -2807,9 +2813,19 @@ impl Calls {
 
         let here = is(i64::from(AT_FDCWD) as u64);
         let rmdir = is(AT_REMOVEDIR);
-        // What is there is found before the file system is asked, but only by `mkdir`.
-        calls.ask(Mkdirat, &[here, file, is(0o700)], -EEXIST);
-        calls.ask(Mkdirat, &[here, none, is(0o700)], R);
+        // What is there is found before the file system is asked, but only by a call that
+        // makes a name.
+        for (name, want) in [(file, -EEXIST), (none, R)] {
+            calls.ask(Mkdirat, &[here, name, is(0o700)], want);
+            calls.ask(Symlinkat, &[other, here, name], want);
+            // Not even a directory is refused a second name before that.
+            for from in [file, fixed] {
+                calls.ask(Linkat, &[here, from, here, name, is(0)], want);
+            }
+        }
+        for (from, want) in [(file, X), (fixed, X), (none, N)] {
+            calls.ask(Linkat, &[here, from, here, other, is(0)], want);
+        }
         for name in [file, none] {
             calls.ask(Unlinkat, &[here, name, is(0)], R);
             calls.ask(Unlinkat, &[here, name, rmdir], R);
@@ -2858,7 +2874,10 @@ impl Calls {
     /// directory `dir` is on none of these. Nothing is called `none` anywhere. `/dev/shm`
     /// can be written if `keeps`.
     pub fn names_elsewhere(dir: &str, keeps: bool) -> Self {
-        use Syscall::{Chdir, Faccessat2, Getcwd, Mkdirat, Openat, Renameat, Truncate, Unlinkat};
+        use Syscall::{
+            Chdir, Faccessat2, Getcwd, Linkat, Mkdirat, Openat, Renameat, Symlinkat, Truncate,
+            Unlinkat,
+        };
         let is = Arg::Is;
         let devices_now = b"/dev\0";
         let mut calls = Self::new(Left::Bytes(Vec::new()));
@@ -2893,6 +2912,12 @@ impl Calls {
         }
         calls.ask(Renameat, &[here, dev, here, shm], -EXDEV);
         calls.ask(Mkdirat, &[here, dev, is(0o700)], -EACCES);
+        // That a name is taken comes before that nobody may make one there.
+        for name in [null, devices] {
+            calls.ask(Mkdirat, &[here, name, is(0o700)], -EEXIST);
+            calls.ask(Symlinkat, &[own, here, name], -EEXIST);
+            calls.ask(Linkat, &[here, null, here, name, is(0)], -EEXIST);
+        }
         let gone = if keeps { -ENOENT } else { -EROFS };
         calls.ask(Unlinkat, &[here, shm, is(0)], gone);
         for (name, want) in made {
@@ -3181,10 +3206,794 @@ impl Calls {
         calls
     }
 
-    /// `readlink` of what `/proc` says about the process itself. `dir` has no link in its
-    /// path, and is as it was afterwards.
+    /// Make symbolic links and second names (`fos-4l01l`), and what is refused, in its
+    /// order. `dir` is a directory of the user with nothing in it that has one of the names
+    /// here, before or afterwards. It is not in the file system of `/proc`.
+    pub fn new_links(isa: TargetIsa, dir: &str) -> Self {
+        const A: i64 = -EACCES;
+        const B: i64 = -EBADF;
+        const E: i64 = -EEXIST;
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const L: i64 = -ELOOP;
+        const N: i64 = -ENOENT;
+        const P: i64 = -EPERM;
+        const T: i64 = -ENOTDIR;
+        const X: i64 = -EXDEV;
+        const FOLLOW: u64 = AT_SYMLINK_FOLLOW;
+        use Syscall::{
+            Close, Fchmodat, Flock, Fstat, Link, Linkat, Lseek, Mkdirat, Newfstatat, Openat, Pipe2,
+            Pread64, Pwrite64, Readlinkat, Renameat, Symlink, Symlinkat, Umask, Unlinkat, Write,
+        };
+        let (directory, _) = open_bits(isa);
+        let is = Arg::Is;
+        let places = StatPlaces::of(isa);
+        let len = places.len as usize;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let whole = path(dir);
+        let [empty, dot, up, root] = ["", ".", "..", "/"].map(&mut path);
+        let [file, sub, shut, new, second] =
+            ["file", "sub", "shut", "new", "second"].map(&mut path);
+        let [to_file, to_sub, to_none, around] =
+            ["to-file", "to-sub", "to-none", "loop"].map(&mut path);
+        let [none, sub_dot, none_dot] = ["none", "sub/.", "none/."].map(&mut path);
+        let [file_slash, sub_slash, new_slash] = ["file/", "sub/", "new/"].map(&mut path);
+        let [to_file_slash, to_sub_slash, to_none_slash] =
+            ["to-file/", "to-sub/", "to-none/"].map(&mut path);
+        let [in_none, in_file, in_loop, in_shut] =
+            ["none/new", "file/new", "loop/new", "shut/new"].map(&mut path);
+        let [in_sub, by_link] = ["sub/in", "to-sub/in"].map(&mut path);
+
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (top, open, closed) = (is(3), is(4), is(CLOSED));
+        let (rmdir, nofollow) = (is(AT_REMOVEDIR), is(AT_SYMLINK_NOFOLLOW));
+        calls.ask(Openat, &[here, whole, is(directory)], 3);
+        let make = is(O_RDWR | O_CREAT | O_EXCL);
+        calls.ask(Openat, &[top, file, make, is(0o600)], 4);
+        let digits = calls.put(DIGITS);
+        calls.ask(Write, &[open, digits, is(4)], 4);
+        calls.ask(Mkdirat, &[top, sub, is(0o700)], 0);
+        calls.ask(Mkdirat, &[top, shut, is(0o500)], 0);
+
+        // No umask takes a permission from a link. It is as long as what it says.
+        let is_link = |calls: &mut Self, name: Arg, says: &str, links: u32| {
+            let bytes = says.len();
+            let room = calls.room(bytes + 1, says.as_bytes());
+            let args = [top, name, room, is(bytes as u64 + 1)];
+            calls.ask(Readlinkat, &args, bytes as i64);
+            let place = calls.next();
+            let room = calls.room_for(len, Fill::Any(len));
+            calls.ask(Newfstatat, &[top, name, room, nofollow], 0);
+            let mode = Fill::Bits(u64::MAX, S_IFLNK | 0o777, 4);
+            calls.holds(place + places.mode, mode);
+            let size = Fill::Bits(u64::MAX, bytes as u64, 8);
+            calls.holds(place + places.size, size);
+            let links = Fill::Bits(u64::MAX, links.into(), places.links.1);
+            calls.holds(place + places.links.0, links);
+        };
+        calls.ask_for(Umask, &[is(0o077)], Want::Any);
+        for (says, name) in [
+            (file, to_file),
+            (sub, to_sub),
+            (none, to_none),
+            (around, around),
+        ] {
+            calls.ask(Symlinkat, &[says, top, name], 0);
+        }
+        for (name, says) in [
+            (to_file, "file"),
+            (to_sub, "sub"),
+            (to_none, "none"),
+            (around, "loop"),
+        ] {
+            is_link(&mut calls, name, says, 1);
+        }
+        calls.ask(Umask, &[is(0o022)], 0o077);
+        // What it says is kept as it is, however long. The longest that an ext4 inode has
+        // room for itself has 59 bytes.
+        for says in [
+            "a//b/./../",
+            &"x".repeat(59),
+            &"x".repeat(60),
+            &"y".repeat(200),
+        ] {
+            let text = calls.put(format!("{says}\0").as_bytes());
+            calls.ask(Symlinkat, &[text, top, new], 0);
+            is_link(&mut calls, new, says, 1);
+            calls.ask(Unlinkat, &[top, new, is(0)], 0);
+        }
+
+        for (says, fd, name, want) in [
+            // What it is to say comes before where it is to be.
+            (NOWHERE, closed, NOWHERE, F),
+            (NOWHERE, closed, empty, F),
+            (NULL, top, new, F),
+            (empty, closed, NOWHERE, N),
+            (empty, top, file, N),
+            (file, closed, NOWHERE, F),
+            (file, closed, empty, N),
+            (file, closed, new, B),
+            (file, open, new, T),
+            (file, top, new_slash, N),
+            (file, top, in_none, N),
+            (file, top, none_dot, N),
+            (file, top, in_file, T),
+            (file, top, in_loop, L),
+            (file, top, in_shut, A),
+            // What is there already stays, and nobody follows it.
+            (file, top, file, E),
+            (file, top, file_slash, E),
+            (file, top, sub, E),
+            (file, top, sub_slash, E),
+            (file, top, sub_dot, E),
+            (file, top, to_none, E),
+            (file, top, to_none_slash, E),
+            (file, top, to_sub_slash, E),
+            (file, top, dot, E),
+            (file, top, up, E),
+            (file, top, root, E),
+        ] {
+            calls.ask(Symlinkat, &[says, fd, name], want);
+        }
+        // Through a link to the directory that it is in.
+        calls.ask(Symlinkat, &[file, is(HIGH | 3), by_link], 0);
+        is_link(&mut calls, in_sub, "file", 1);
+        calls.ask(Unlinkat, &[top, by_link, is(0)], 0);
+
+        for ((from, old), (to, name), flags, want) in [
+            ((closed, NOWHERE), (closed, NOWHERE), 1, I),
+            ((top, file), (top, new), AT_SYMLINK_NOFOLLOW, I),
+            // The old path comes before the new one.
+            ((closed, NOWHERE), (closed, NOWHERE), 0, F),
+            ((closed, empty), (closed, NOWHERE), 0, N),
+            ((closed, file), (closed, NOWHERE), 0, B),
+            ((open, file), (closed, NOWHERE), 0, T),
+            ((top, none), (closed, NOWHERE), 0, N),
+            ((top, in_none), (closed, NOWHERE), 0, N),
+            ((top, file_slash), (closed, NOWHERE), 0, T),
+            ((top, to_file_slash), (closed, NOWHERE), 0, T),
+            ((top, to_none), (closed, NOWHERE), FOLLOW, N),
+            ((top, around), (closed, NOWHERE), FOLLOW, L),
+            ((top, file), (closed, NOWHERE), 0, F),
+            ((top, file), (closed, empty), 0, N),
+            ((top, file), (closed, new), 0, B),
+            ((top, file), (open, new), 0, T),
+            ((top, file), (top, new_slash), 0, N),
+            ((top, file), (top, in_none), 0, N),
+            ((top, file), (top, in_file), 0, T),
+            ((top, file), (top, in_loop), 0, L),
+            ((top, file), (top, in_shut), 0, A),
+            // Whatever is there already, also that is not looked at.
+            ((top, file), (top, file), 0, E),
+            ((top, file), (top, sub_slash), 0, E),
+            ((top, file), (top, to_none), 0, E),
+            ((top, file), (top, to_none_slash), 0, E),
+            ((top, file), (top, dot), 0, E),
+            ((top, sub), (top, root), 0, E),
+            ((top, sub), (top, file), 0, E),
+            // Only then that a directory has one name.
+            ((top, sub), (top, new_slash), 0, N),
+            ((top, sub), (top, in_shut), 0, A),
+            ((top, sub), (top, new), 0, P),
+            ((top, dot), (top, new), 0, P),
+            ((top, to_sub), (top, new), FOLLOW, P),
+            ((top, to_sub_slash), (top, new), 0, P),
+            ((top, empty), (top, new), AT_EMPTY_PATH, P),
+            ((closed, empty), (top, new), AT_EMPTY_PATH, B),
+            ((open, empty), (top, new), 0, N),
+        ] {
+            let args = [from, old, to, name, is(flags)];
+            calls.ask(Linkat, &args, want);
+        }
+
+        // One file, whichever name it is asked by, and it says how many it has.
+        let has_names = |calls: &mut Self, name: Arg, links: u64| {
+            let place = calls.next();
+            let room = calls.room_for(len, Fill::Any(len));
+            calls.ask(Fstat, &[open, room], 0);
+            let links = Fill::Bits(u64::MAX, links, places.links.1);
+            calls.holds(place + places.links.0, links);
+            let same = calls.room_for(len, Fill::As(place, len));
+            calls.ask(Newfstatat, &[top, name, same, is(0)], 0);
+        };
+        has_names(&mut calls, file, 1);
+        calls.ask(Linkat, &[top, file, top, second, is(HIGH)], 0);
+        has_names(&mut calls, second, 2);
+        calls.ask(Linkat, &[top, to_file, top, by_link, is(FOLLOW)], 0);
+        has_names(&mut calls, in_sub, 3);
+        // An open file needs no path to get one more.
+        let of_open = [open, empty, top, new, is(AT_EMPTY_PATH)];
+        calls.ask(Linkat, &of_open, 0);
+        has_names(&mut calls, new, 4);
+        calls.ask(Unlinkat, &[top, new, is(0)], 0);
+        calls.ask(Write, &[open, digits, is(2)], 2);
+        // The first name goes, and the file stays.
+        calls.ask(Unlinkat, &[top, file, is(0)], 0);
+        has_names(&mut calls, second, 2);
+        calls.ask(Fchmodat, &[top, second, is(0o640)], 0);
+        has_names(&mut calls, in_sub, 2);
+        // What is locked by one name is locked by the other, and so are the bytes the same.
+        for (name, fd, want) in [(second, 5, 0), (in_sub, 6, -EAGAIN)] {
+            calls.ask(Openat, &[top, name, is(O_RDWR)], fd);
+            calls.ask(Flock, &[is(fd as u64), is(LOCK_EX | LOCK_NB)], want);
+        }
+        calls.ask(Pwrite64, &[is(5), digits, is(1), is(5)], 1);
+        let heard = calls.room(8, b"012300");
+        calls.ask(Pread64, &[is(6), heard, is(8), is(0)], 6);
+        calls.ask(Close, &[is(5)], 0);
+        calls.ask(Flock, &[is(6), is(LOCK_EX | LOCK_NB)], 0);
+        calls.ask(Pwrite64, &[is(6), digits, is(2), is(4)], 2);
+        calls.ask(Close, &[is(6)], 0);
+        // Two names of one file both stay if one is renamed to the other.
+        calls.ask(Renameat, &[top, second, top, in_sub], 0);
+        has_names(&mut calls, second, 2);
+        calls.ask(Renameat, &[top, in_sub, top, file], 0);
+        has_names(&mut calls, file, 2);
+        calls.ask(Unlinkat, &[top, second, is(0)], 0);
+        has_names(&mut calls, file, 1);
+        calls.ask(Unlinkat, &[top, file, is(0)], 0);
+        let heard = calls.room(8, b"012301");
+        calls.ask(Pread64, &[open, heard, is(8), is(0)], 6);
+        calls.ask(Lseek, &[open, is(0), is(SEEK_END)], 6);
+        // With its last name it lost the way back. That comes after everything about the place.
+        calls.ask(Linkat, &of_open, N);
+        let at_name = |fd: u64, name| [is(fd), empty, top, name, is(AT_EMPTY_PATH)];
+        for (name, want) in [(sub, E), (to_none, E), (in_shut, A)] {
+            calls.ask(Linkat, &at_name(4, name), want);
+        }
+        // A pipe is in no directory, and it gets into none.
+        let ends = [5u32, 6].map(u32::to_le_bytes);
+        let pair = calls.room(8, ends.as_flattened());
+        calls.ask(Pipe2, &[pair, is(0)], 0);
+        for (name, want) in [(sub, E), (new_slash, N), (new, X), (in_shut, X)] {
+            calls.ask(Linkat, &at_name(5, name), want);
+            calls.ask(Linkat, &at_name(6, name), want);
+        }
+        for fd in [5, 6] {
+            calls.ask(Close, &[is(fd)], 0);
+        }
+
+        // A link is a file as well, which can have two names.
+        calls.ask(Linkat, &[top, to_file, top, second, is(0)], 0);
+        for name in [to_file, second] {
+            is_link(&mut calls, name, "file", 2);
+        }
+        calls.ask(Linkat, &[top, around, top, new, is(0)], 0);
+        is_link(&mut calls, new, "loop", 2);
+        for name in [new, second] {
+            calls.ask(Unlinkat, &[top, name, is(0)], 0);
+        }
+        is_link(&mut calls, to_file, "file", 1);
+
+        // The calls without a descriptor, which one architecture has.
+        if isa == TargetIsa::X86_64 {
+            let mut full = |name: &str| calls.put(format!("{dir}/{name}\0").as_bytes());
+            let (to_file, second, new) = (full("to-file"), full("second"), full("new"));
+            calls.ask(Symlink, &[none, new], 0);
+            calls.ask(Symlink, &[none, new], E);
+            calls.ask(Link, &[to_file, second], 0);
+            calls.ask(Link, &[to_file, second], E);
+            for (name, says, links) in [(new, "none", 1), (second, "file", 2)] {
+                is_link(&mut calls, name, says, links);
+                calls.ask(Unlinkat, &[top, name, is(0)], 0);
+            }
+        }
+        for name in [to_file, to_sub, to_none, around] {
+            calls.ask(Unlinkat, &[top, name, is(0)], 0);
+        }
+        for name in [sub, shut] {
+            calls.ask(Unlinkat, &[top, name, rmdir], 0);
+        }
+        for fd in [open, top] {
+            calls.ask(Close, &[fd], 0);
+        }
+        calls
+    }
+
+    /// The way that a path takes through directories and links (`fos-4l01l`). `dir` is as in
+    /// [`Self::new_links`], and its own path has neither a link nor `..` in it.
+    pub fn ways_through_links(isa: TargetIsa, dir: &str) -> Self {
+        const A: i64 = -EACCES;
+        const D: i64 = -EISDIR;
+        const E: i64 = -EEXIST;
+        const L: i64 = -ELOOP;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        const NEXT: i64 = 4;
+        use Syscall::{
+            Chdir, Close, Fchdir, Fchmodat, Getcwd, Mkdirat, Openat, Readlinkat, Renameat,
+            Symlinkat, Unlinkat,
+        };
+        let (directory, nofollow) = open_bits(isa);
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let path = |calls: &mut Self, name: &str| calls.put(format!("{name}\0").as_bytes());
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (top, next, rmdir) = (is(3), is(NEXT as u64), is(AT_REMOVEDIR));
+        let create = O_WRONLY | O_CREAT | O_EXCL;
+        // Where a path leads, or why it leads nowhere.
+        let leads = |calls: &mut Self, name: &str, flags: u64, want: i64| {
+            let name = path(calls, name);
+            let args = [top, name, is(flags), is(0o600)];
+            calls.ask(Openat, &args, want);
+            if want == NEXT {
+                calls.ask(Close, &[next], 0);
+            }
+        };
+        let comes_to = |calls: &mut Self, name: &str, place: &str| {
+            let name = path(calls, name);
+            calls.ask(Chdir, &[name], 0);
+            let text = format!("{place}\0");
+            let room = calls.room(text.len(), text.as_bytes());
+            let args = [room, is(text.len() as u64)];
+            calls.ask(Getcwd, &args, text.len() as i64);
+            calls.ask(Fchdir, &[top], 0);
+        };
+
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let whole = path(&mut calls, dir);
+        calls.ask(Openat, &[here, whole, is(directory)], 3);
+        calls.ask(Fchdir, &[top], 0);
+        let dirs = ["d", "d/e", "s", "s/t"].map(|name| path(&mut calls, name));
+        for name in dirs {
+            calls.ask(Mkdirat, &[top, name, is(0o700)], 0);
+        }
+        let files = ["d/in", "s/t/x"].map(|name| path(&mut calls, name));
+        for name in files {
+            calls.ask(Openat, &[top, name, is(create), is(0o600)], NEXT);
+            calls.ask(Close, &[next], 0);
+        }
+        // Each of the last four goes twice through the one before it. So they take 3, 7, 15
+        // and 31 links.
+        let absolute = format!("{dir}/d");
+        let links = [
+            ("d/beside", "in"),
+            ("d/e/above", "../beside"),
+            ("to-d", "d"),
+            ("to-e", "to-d//e/./"),
+            ("to-in", "d/in/"),
+            ("to-x", "s/t/x"),
+            ("to-new", "to-d/new"),
+            ("to-gone", "none/new"),
+            ("whole", absolute.as_str()),
+            ("root", "/"),
+            ("around", "to-d/../around"),
+            ("a0", "d"),
+            ("a1", "a0/../a0"),
+            ("a2", "a1/../a1"),
+            ("a3", "a2/../a2"),
+            ("a4", "a3/../a3"),
+        ];
+        let links = links.map(|(name, says)| {
+            let (says, name) = (path(&mut calls, says), path(&mut calls, name));
+            calls.ask(Symlinkat, &[says, top, name], 0);
+            name
+        });
+
+        // What a link says starts from the directory that the link is in.
+        for name in [
+            "d/beside",
+            "d/e/above",
+            "to-e/above",
+            "to-e/../in",
+            "whole/beside",
+            "to-d/e/../../to-e/above",
+        ] {
+            leads(&mut calls, name, O_RDONLY, NEXT);
+        }
+        comes_to(&mut calls, "to-e", &format!("{dir}/d/e"));
+        // The one above is that of the directory, not of the link to it.
+        comes_to(&mut calls, "to-e/..", &format!("{dir}/d"));
+        comes_to(&mut calls, "whole/..", dir);
+        comes_to(&mut calls, "root", "/");
+        for name in ["/", "/..", "/../..", "root/../.."] {
+            comes_to(&mut calls, name, "/");
+        }
+        comes_to(&mut calls, &format!("/../..{dir}/./d//e/.."), &absolute);
+        comes_to(&mut calls, &format!("root/..{dir}/to-d"), &absolute);
+
+        for (name, flags, want) in [
+            // The slash of a link counts as well.
+            ("to-in", O_RDONLY, T),
+            ("to-in", O_PATH, T),
+            ("to-in", O_WRONLY | O_CREAT, D),
+            ("to-in", O_PATH | nofollow, NEXT),
+            ("to-e", O_WRONLY | O_CREAT, D),
+            ("d/beside/", O_RDONLY, T),
+            ("d/beside/.", O_RDONLY, T),
+            ("d/beside/..", O_RDONLY, T),
+            ("d/in/../in", O_RDONLY, T),
+            ("to-gone/../d/in", O_RDONLY, N),
+            ("none/../d/in", O_RDONLY, N),
+            ("around", O_RDONLY, L),
+            ("around/../d/in", O_RDONLY, L),
+            ("around", O_RDONLY | O_CREAT, L),
+            // It is only about the last name.
+            ("to-d/in", nofollow, NEXT),
+            ("whole/beside", nofollow, L),
+            // Forty links are the most, wherever in the path they are.
+            ("a4/../a2/../a0/../a0/in", O_RDONLY, NEXT),
+            ("a4/../a2/../a0/../a0", directory, NEXT),
+            ("a4/../a2/../a0/../d/beside", O_RDONLY, NEXT),
+            ("a4/../a2/../a0/../a0/beside", O_RDONLY, L),
+            ("a4/../a2/../a0/../a0/beside", O_PATH | nofollow, NEXT),
+            ("a0/../a4/../a2/../a0/../a0/in", O_RDONLY, L),
+            ("a4/../a4", directory, L),
+            // A file is made where the link says.
+            ("to-gone", O_WRONLY | O_CREAT, N),
+            ("to-new", O_RDONLY, N),
+            ("to-new", create, E),
+            ("d/new", O_RDONLY, N),
+            ("to-new", O_WRONLY | O_CREAT, NEXT),
+            ("d/new", O_RDONLY, NEXT),
+            ("to-new", O_RDONLY, NEXT),
+        ] {
+            leads(&mut calls, name, flags, want);
+        }
+
+        // Every directory on the way has to be searched, also only to go back.
+        let [_, _, outer, inner] = dirs;
+        for (shut, opens) in [(outer, A), (inner, NEXT)] {
+            calls.ask(Fchmodat, &[top, shut, is(0o600)], 0);
+            for (name, want) in [
+                ("s/t/x", A),
+                ("to-x", A),
+                ("s/t", opens),
+                ("s/t/..", A),
+                ("s/none", if opens == A { A } else { N }),
+                ("s/../d/in", opens),
+                ("s/.", opens),
+                ("s/t/", opens),
+                ("s/t/.", A),
+                ("s/", NEXT),
+            ] {
+                leads(&mut calls, name, O_PATH, want);
+            }
+            calls.ask(Fchmodat, &[top, shut, is(0o700)], 0);
+        }
+        leads(&mut calls, "to-x", O_RDONLY, NEXT);
+
+        // A link leads to whatever has the name by then.
+        let (new, moved) = (path(&mut calls, "d/new"), path(&mut calls, "moved"));
+        calls.ask(Renameat, &[top, new, top, moved], 0);
+        leads(&mut calls, "to-new", O_RDONLY, N);
+        let [in_d, _] = files;
+        calls.ask(Renameat, &[top, moved, top, in_d], 0);
+        leads(&mut calls, "whole/beside", O_RDONLY, NEXT);
+        // The calls that read a link go through those before it.
+        let by_links = path(&mut calls, "whole/../to-d/beside");
+        let room = calls.room(8, b"in");
+        calls.ask(Readlinkat, &[top, by_links, room, is(8)], 2);
+
+        for name in links.into_iter().chain(files) {
+            calls.ask(Unlinkat, &[top, name, is(0)], 0);
+        }
+        for name in dirs.into_iter().rev() {
+            calls.ask(Unlinkat, &[top, name, rmdir], 0);
+        }
+        calls.ask(Close, &[top], 0);
+        calls
+    }
+
+    /// A symbolic link that is opened itself, with `O_PATH` and `O_NOFOLLOW`, and what is left
+    /// of it once its name is another or gone (`fos-4l01l`). `dir` is as in
+    /// [`Self::new_links`].
+    pub fn open_links(isa: TargetIsa, dir: &str) -> Self {
+        const B: i64 = -EBADF;
+        const L: i64 = -ELOOP;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        use Syscall::{
+            Close, Dup, Fchdir, Fchmod, Fcntl, Fstat, Ftruncate, Linkat, Lseek, Mkdirat, Openat,
+            Read, Readlinkat, Renameat, Symlinkat, Unlinkat,
+        };
+        let (directory, nofollow) = open_bits(isa);
+        let is = Arg::Is;
+        let places = StatPlaces::of(isa);
+        let len = places.len as usize;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let (whole, empty) = (path(dir), path(""));
+        let [says, other, link, slash] = ["none", "other", "link", "link/"].map(&mut path);
+        let [second, moved, new] = ["second", "moved", "new"].map(&mut path);
+
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (top, open, copy, by_empty) = (is(3), is(4), is(5), is(AT_EMPTY_PATH));
+        let itself = O_PATH | nofollow;
+        calls.ask(Openat, &[here, whole, is(directory)], 3);
+        calls.ask(Symlinkat, &[says, top, link], 0);
+        for (name, flags, want) in [
+            (link, nofollow, L),
+            (link, itself | directory, T),
+            (slash, itself, N),
+            // With `O_PATH` most of the other flags do not count.
+            (link, itself | O_CREAT | O_EXCL | O_TRUNC | O_RDWR, 4),
+        ] {
+            calls.ask(Openat, &[top, name, is(flags), is(0o600)], want);
+        }
+        calls.ask(Fcntl, &[open, is(F_GETFL)], itself as i64);
+        let text = |calls: &mut Self, fd: Arg| {
+            let room = calls.room(8, b"none");
+            calls.ask(Readlinkat, &[fd, empty, room, is(8)], 4);
+        };
+        let has_names = |calls: &mut Self, fd: Arg, links: u64| {
+            let place = calls.next();
+            let room = calls.room_for(len, Fill::Any(len));
+            calls.ask(Fstat, &[fd, room], 0);
+            for (at, bits, bytes) in [
+                (places.mode, S_IFLNK | 0o777, 4),
+                (places.size, 4, 8),
+                (places.links.0, links, places.links.1),
+            ] {
+                calls.holds(place + at, Fill::Bits(u64::MAX, bits, bytes));
+            }
+        };
+        text(&mut calls, open);
+        has_names(&mut calls, open, 1);
+        // There is nothing in it and nothing beneath it.
+        calls.ask(Read, &[open, NOWHERE, is(4)], B);
+        calls.ask(Lseek, &[open, is(0), is(SEEK_SET)], B);
+        calls.ask(Ftruncate, &[open, is(0)], B);
+        calls.ask(Fchmod, &[open, is(0o600)], B);
+        calls.ask(Fchdir, &[open], T);
+        calls.ask(Openat, &[open, new, is(O_PATH)], T);
+        calls.ask(Mkdirat, &[open, new, is(0o700)], T);
+
+        // It is the link and not its name.
+        calls.ask(Linkat, &[open, empty, top, second, by_empty], 0);
+        has_names(&mut calls, open, 2);
+        calls.ask(Renameat, &[top, link, top, moved], 0);
+        calls.ask(Symlinkat, &[other, top, link], 0);
+        text(&mut calls, open);
+        calls.ask(Dup, &[open], 5);
+        for (name, left) in [(moved, 1), (second, 0)] {
+            calls.ask(Unlinkat, &[top, name, is(0)], 0);
+            has_names(&mut calls, copy, left);
+            text(&mut calls, copy);
+        }
+        calls.ask(Linkat, &[open, empty, top, new, by_empty], N);
+        let room = calls.room(8, b"other");
+        calls.ask(Readlinkat, &[top, link, room, is(8)], 5);
+
+        calls.ask(Unlinkat, &[top, link, is(0)], 0);
+        for fd in [copy, open, top] {
+            calls.ask(Close, &[fd], 0);
+        }
+        calls
+    }
+
+    /// Names and paths that are longer than any can be, and the longest that can (`fos-4l01l`).
+    /// `dir` is as in [`Self::new_links`]. A link there can say `most_said` bytes, which are
+    /// 4,095 on Linux.
+    pub fn long_names(isa: TargetIsa, dir: &str, most_said: usize) -> Self {
+        const A: i64 = -EACCES;
+        const D: i64 = -EISDIR;
+        const E: i64 = -EEXIST;
+        const L: i64 = -ELOOP;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        const X: i64 = -ENAMETOOLONG;
+        const NEXT: i64 = 4;
+        const MAKES: u64 = O_WRONLY | O_CREAT;
+        use Syscall::{
+            Chdir, Close, Faccessat, Fchmodat, Linkat, Mkdirat, Munmap, Openat, Pread64,
+            Readlinkat, Renameat, Symlinkat, Unlinkat, Write,
+        };
+        let (directory, _) = open_bits(isa);
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        // One byte more than a name can have.
+        let name = "n".repeat(TOO_LONG);
+        let whole = path(dir);
+        let [file, sub, shut, blind, gone] =
+            ["file", "sub", "shut", "blind", "gone"].map(&mut path);
+        let [around, says, new, none] = ["loop", "says", "new", "none"].map(&mut path);
+        let long = path(&name);
+        let [slash, beyond, in_sub, back, in_shut] =
+            ["n/", "n/x", "sub/n", "sub/n/..", "shut/n"].map(|at| path(&at.replace('n', &name)));
+        let [in_none, in_file, in_loop, in_blind] =
+            ["none/", "file/", "loop/", "blind/"].map(|at| path(&format!("{at}{name}")));
+        let all = path(&format!("{dir}/{name}"));
+        // Names that Linux can give and not every embedding can.
+        let free = "m".repeat(200);
+        let [far, far_slash, far_beyond, far_in_sub, far_in_shut] =
+            ["m", "m/", "m/x", "sub/m", "shut/m"].map(|at| path(&at.replace('m', &free)));
+        let [far_in_file, far_from_root] = ["file", dir].map(|at| path(&format!("{at}/{free}")));
+        let (spaced, deep) = (path("a b"), path("sub/a/b/c/none"));
+        let levels = ["sub/a", "sub/a/b", "sub/a/b/c"].map(&mut path);
+
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (top, next, rmdir) = (is(3), is(NEXT as u64), is(AT_REMOVEDIR));
+        calls.ask(Openat, &[here, whole, is(directory)], 3);
+        calls.ask(Openat, &[top, file, is(MAKES | O_EXCL), is(0o600)], NEXT);
+        calls.ask(Close, &[next], 0);
+        for (name, mode) in [(sub, 0o700), (shut, 0o500), (blind, 0o600), (gone, 0o700)] {
+            calls.ask(Mkdirat, &[top, name, is(mode)], 0);
+        }
+        calls.ask(Symlinkat, &[around, top, around], 0);
+
+        // Nothing has such a name. What is in the way before it comes first, and that nobody
+        // may make anything there comes after it.
+        for (name, looks, makes) in [
+            (long, X, X),
+            (slash, X, D),
+            (beyond, X, X),
+            (in_sub, X, X),
+            (back, X, X),
+            (in_shut, X, X),
+            (all, X, X),
+            (in_none, N, N),
+            (in_file, T, T),
+            (in_loop, L, L),
+            (in_blind, A, A),
+        ] {
+            calls.ask(Openat, &[top, name, is(O_PATH)], looks);
+            calls.ask(Openat, &[top, name, is(MAKES), is(0o600)], makes);
+            calls.ask(Faccessat, &[top, name, is(0)], looks);
+            calls.ask(Mkdirat, &[top, name, is(0o700)], looks);
+            calls.ask(Symlinkat, &[file, top, name], looks);
+            calls.ask(Linkat, &[top, file, top, name, is(0)], looks);
+            for flags in [is(0), rmdir] {
+                calls.ask(Unlinkat, &[top, name, flags], looks);
+            }
+        }
+        let room = calls.room(8, &[]);
+        calls.ask(Readlinkat, &[top, long, room, is(8)], X);
+        calls.ask(Fchmodat, &[top, long, is(0o600)], X);
+        calls.ask(Chdir, &[all], X);
+        calls.ask(Linkat, &[top, long, top, NOWHERE, is(0)], X);
+        for (old, name, want) in [
+            (long, new, X),
+            (file, long, X),
+            // The way to both comes first, then the old name.
+            (none, long, N),
+            (none, beyond, X),
+            (none, in_none, N),
+        ] {
+            calls.ask(Renameat, &[top, old, top, name], want);
+        }
+
+        // Nothing is called what an embedding cannot give, and who looks is told that.
+        for level in levels {
+            calls.ask(Mkdirat, &[top, level, is(0o700)], 0);
+        }
+        let looked = [
+            far,
+            far_slash,
+            far_beyond,
+            far_in_sub,
+            far_in_shut,
+            spaced,
+            deep,
+        ];
+        for name in looked {
+            for flags in [O_RDONLY, O_PATH, directory] {
+                calls.ask(Openat, &[top, name, is(flags)], N);
+            }
+            for flags in [is(0), rmdir] {
+                calls.ask(Unlinkat, &[top, name, flags], N);
+            }
+            calls.ask(Faccessat, &[top, name, is(0)], N);
+            calls.ask(Fchmodat, &[top, name, is(0o600)], N);
+            calls.ask(Readlinkat, &[top, name, room, is(8)], N);
+            calls.ask(Linkat, &[top, name, top, new, is(0)], N);
+            calls.ask(Renameat, &[top, name, top, new], N);
+        }
+        calls.ask(Chdir, &[far_from_root], N);
+        calls.ask(Openat, &[top, far_in_file, is(O_RDONLY)], T);
+        // What is in the way of making one comes first.
+        for (name, want) in [(far_beyond, N), (far_in_file, T), (far_in_shut, A)] {
+            calls.ask(Mkdirat, &[top, name, is(0o700)], want);
+            calls.ask(Symlinkat, &[file, top, name], want);
+            calls.ask(Linkat, &[top, file, top, name, is(0)], want);
+            calls.ask(Renameat, &[top, file, top, name], want);
+        }
+        calls.ask(Symlinkat, &[far, top, says], 0);
+        calls.ask(Openat, &[top, says, is(O_RDONLY)], N);
+        calls.ask(Faccessat, &[top, says, is(0)], N);
+        calls.ask(Unlinkat, &[top, says, is(0)], 0);
+        for level in levels.into_iter().rev() {
+            calls.ask(Unlinkat, &[top, level, rmdir], 0);
+        }
+
+        // A directory that was removed has no names, however long.
+        calls.ask(Openat, &[top, gone, is(directory)], NEXT);
+        calls.ask(Unlinkat, &[top, gone, rmdir], 0);
+        for name in [long, beyond] {
+            calls.ask(Openat, &[next, name, is(O_PATH)], N);
+            calls.ask(Mkdirat, &[next, name, is(0o700)], N);
+        }
+        calls.ask(Close, &[next], 0);
+
+        // A link can say such a name, and only who follows it is told.
+        calls.ask(Symlinkat, &[long, top, says], 0);
+        let text = calls.room(name.len() + 8, name.as_bytes());
+        let args = [top, says, text, is(name.len() as u64 + 8)];
+        calls.ask(Readlinkat, &args, name.len() as i64);
+        calls.ask(Openat, &[top, says, is(O_RDONLY)], X);
+        calls.ask(Openat, &[top, says, is(MAKES), is(0o600)], X);
+        calls.ask(Mkdirat, &[top, says, is(0o700)], E);
+        calls.ask(Unlinkat, &[top, says, is(0)], 0);
+
+        // The longest path has 4,095 bytes, and so has the longest text of a link.
+        let of_len = |name: &str, len: usize| {
+            let rest = len - name.len();
+            let slash = if rest % 2 == 1 { "/" } else { "" };
+            format!("{}{slash}{name}", "./".repeat(rest / 2))
+        };
+        let longest = of_len("file", most_said);
+        let [fits, to_file, to_sub, beyond] = [
+            &of_len("file", MOST),
+            &longest,
+            &of_len("sub", most_said),
+            &of_len("file", MOST + 1),
+        ]
+        .map(|text| calls.put(format!("{text}\0").as_bytes()));
+        calls.ask(Openat, &[top, fits, is(O_RDONLY)], NEXT);
+        calls.ask(Close, &[next], 0);
+        calls.ask(Openat, &[top, beyond, is(O_RDONLY)], X);
+        calls.ask(Openat, &[top, beyond, is(MAKES), is(0o600)], X);
+        calls.ask(Mkdirat, &[top, beyond, is(0o700)], X);
+        // Before anybody looks at what the link is to be called.
+        calls.ask(Symlinkat, &[beyond, top, file], X);
+        calls.ask(Symlinkat, &[to_file, top, says], 0);
+        let text = calls.room(most_said + 1, longest.as_bytes());
+        let args = [top, says, text, is(most_said as u64 + 1)];
+        calls.ask(Readlinkat, &args, most_said as i64);
+        calls.ask(Openat, &[top, says, is(O_RDONLY)], NEXT);
+        calls.ask(Close, &[next], 0);
+        calls.ask(Unlinkat, &[top, says, is(0)], 0);
+        // The path that has the link may go on after it.
+        calls.ask(Symlinkat, &[to_sub, top, says], 0);
+        let goes_on = calls.put(b"says/../file\0");
+        calls.ask(Openat, &[top, goes_on, is(O_RDONLY)], NEXT);
+        calls.ask(Close, &[next], 0);
+
+        // A path may end where the program's memory does, but it has to end.
+        let (rights, how) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+        let pages = calls.maps([NULL, is(2 * PAGE), is(rights), is(how), is(u64::MAX), NULL]);
+        calls.ask(Munmap, &[Arg::Got(pages, PAGE as i64), is(PAGE)], 0);
+        calls.ask(Openat, &[top, file, is(O_RDWR)], NEXT);
+        calls.ask(Write, &[next, file, is(5)], 5);
+        for (len, want) in [(5, NEXT + 1), (4, -EFAULT)] {
+            let end = Arg::Got(pages, PAGE as i64 - len);
+            calls.ask(Pread64, &[next, end, is(len as u64), is(0)], len);
+            calls.ask(Openat, &[top, end, is(O_PATH)], want);
+        }
+        calls.ask(Close, &[is(NEXT as u64 + 1)], 0);
+        calls.ask(Close, &[next], 0);
+        calls.ask(Munmap, &[Arg::Got(pages, 0), is(PAGE)], 0);
+
+        for name in [says, around, file] {
+            calls.ask(Unlinkat, &[top, name, is(0)], 0);
+        }
+        for name in [sub, shut, blind] {
+            calls.ask(Unlinkat, &[top, name, rmdir], 0);
+        }
+        calls.ask(Close, &[top], 0);
+        calls
+    }
+
+    /// `readlink` of what `/proc` says about the process itself, and `link` of what is in
+    /// other file systems. `dir` has no link in its path, and is as it was afterwards.
     pub fn links_of_proc(isa: TargetIsa, dir: &str) -> Self {
-        use Syscall::{Close, Openat, Readlinkat, Unlinkat};
+        use Syscall::{
+            Chdir, Close, Fchmodat, Linkat, Newfstatat, Openat, Readlinkat, Symlinkat, Truncate,
+            Unlinkat,
+        };
         const E: i64 = -EINVAL;
         let is = Arg::Is;
         let mut calls = Self::new(Left::Bytes(Vec::new()));
@@ -3197,7 +4006,7 @@ impl Calls {
             calls.ask_for(Close, &[is(fd)], Want::Any);
         }
         let here = is(i64::from(AT_FDCWD) as u64);
-        let (directory, _) = open_bits(isa);
+        let (directory, nofollow) = open_bits(isa);
         let (top, open) = (is(3), is(4));
         calls.ask(Openat, &[here, dir_of_all, is(directory)], 3);
         let make = is(O_RDWR | O_CREAT | O_EXCL);
@@ -3228,9 +4037,87 @@ impl Calls {
         ] {
             calls.ask(Readlinkat, &[here, path, NOWHERE, is(8)], want);
         }
-        calls.ask(Close, &[open], 0);
-        calls.ask(Unlinkat, &[top, file, is(0)], 0);
-        calls.ask(Close, &[top], 0);
+        // There is nothing with a name that is too long, and that is all that `/proc` says.
+        for above in ["/proc", "/proc/self", "/proc/self/fd"] {
+            let long = "n".repeat(TOO_LONG);
+            for more in ["", "/x"] {
+                let long = calls.put(format!("{above}/{long}{more}\0").as_bytes());
+                calls.ask(Openat, &[here, long, is(O_PATH)], -ENOENT);
+                calls.ask(Linkat, &[top, file, here, long, is(0)], -ENOENT);
+            }
+        }
+        // A file has names in its own file system only, and a link in `/proc` is there.
+        let [status, new] =
+            ["/proc/self/status", "new"].map(|name| calls.put(format!("{name}\0").as_bytes()));
+        for (old, name, flags, want) in [
+            (status, file, 0, -EEXIST),
+            (status, new, 0, -EXDEV),
+            (null, new, 0, -EXDEV),
+            (fds, new, 0, -EXDEV),
+            (of_file, new, 0, -EXDEV),
+            (of_none, new, AT_SYMLINK_FOLLOW, -ENOENT),
+            // What a process has open gets a name through that link.
+            (of_file, new, AT_SYMLINK_FOLLOW, 0),
+        ] {
+            calls.ask(Linkat, &[here, old, top, name, is(flags)], want);
+        }
+        // To the descriptor of a link itself leads a link there that nobody follows further.
+        let [link, of_link, beneath, again, empty] = [
+            "to-plain",
+            "/proc/self/fd/5",
+            "/proc/self/fd/5/x",
+            "again",
+            "",
+        ]
+        .map(|name| calls.put(format!("{name}\0").as_bytes()));
+        calls.ask(Symlinkat, &[file, top, link], 0);
+        calls.ask(Openat, &[top, link, is(O_PATH | nofollow)], 5);
+        for (path, flags, want) in [
+            (of_link, O_RDONLY, -ELOOP),
+            (of_link, O_WRONLY | O_CREAT, -ELOOP),
+            (of_link, O_WRONLY | O_CREAT | O_EXCL, -EEXIST),
+            (of_link, directory, -ENOTDIR),
+            (beneath, O_RDONLY, -ENOTDIR),
+            (of_link, O_PATH, 6),
+        ] {
+            calls.ask(Openat, &[here, path, is(flags), is(0o600)], want);
+        }
+        let room = calls.room(8, b"plain");
+        calls.ask(Readlinkat, &[is(6), empty, room, is(8)], 5);
+        calls.ask(Close, &[is(6)], 0);
+        let named = format!("{dir}/to-plain");
+        let room = calls.room(128, named.as_bytes());
+        let args = [here, of_link, room, is(128)];
+        calls.ask(Readlinkat, &args, named.len() as i64);
+        calls.ask(Chdir, &[of_link], -ENOTDIR);
+        calls.ask(Truncate, &[of_link, is(0)], E);
+        // Its mode stays as it is, and so does that of the file.
+        calls.ask(Fchmodat, &[here, of_link, is(0o644)], -EOPNOTSUPP);
+        let places = StatPlaces::of(isa);
+        let place = calls.next();
+        let room = calls.room_for(places.len as usize, Fill::Any(places.len as usize));
+        calls.ask(Newfstatat, &[here, of_link, room, is(0)], 0);
+        let mode = Fill::Bits(u64::MAX, S_IFLNK | 0o777, 4);
+        calls.holds(place + places.mode, mode);
+        calls.ask(
+            Linkat,
+            &[here, of_link, top, again, is(AT_SYMLINK_FOLLOW)],
+            0,
+        );
+        let room = calls.room(8, b"plain");
+        calls.ask(Readlinkat, &[top, again, room, is(8)], 5);
+        for name in [again, link] {
+            calls.ask(Unlinkat, &[top, name, is(0)], 0);
+        }
+        // It is one still when it has no name.
+        calls.ask(Openat, &[here, of_link, is(O_RDONLY)], -ELOOP);
+        calls.ask(Close, &[is(5)], 0);
+        for name in [new, file] {
+            calls.ask(Unlinkat, &[top, name, is(0)], 0);
+        }
+        for fd in [open, top] {
+            calls.ask(Close, &[fd], 0);
+        }
         calls
     }
 
@@ -3239,8 +4126,8 @@ impl Calls {
     /// to how the file system is mounted. `dir` is as it was afterwards.
     pub fn times(isa: TargetIsa, dir: &str) -> Self {
         use Syscall::{
-            Close, Fchmod, Fchmodat, Fsync, Ftruncate, Lseek, Mkdirat, Openat, Pwrite64, Read,
-            Renameat, Umask, Unlinkat, Write,
+            Close, Fchmod, Fchmodat, Fsync, Ftruncate, Linkat, Lseek, Mkdirat, Openat, Pwrite64,
+            Read, Renameat, Symlinkat, Umask, Unlinkat, Write,
         };
         const IN: i64 = 4;
         const FILE: i64 = 5;
@@ -3365,6 +4252,23 @@ impl Calls {
             (Renameat, &[within, g, within, g], 0),
             &mut [(&mut one, STILL), (&mut dir, STILL)],
         );
+        // Another name is a change of the file, and so is the loss of one.
+        for (call, args, links) in [
+            (Linkat, vec![within, g, within, x, is(0)], 2),
+            (Unlinkat, vec![within, x, is(0)], 1),
+        ] {
+            one.links = Some(links);
+            steps.step(
+                (call, &args, 0),
+                &mut [(&mut one, CHANGED), (&mut dir, WRITTEN), (&mut sub, STILL)],
+            );
+        }
+        for (call, args) in [(Symlinkat, [g, within, x]), (Unlinkat, [within, x, is(0)])] {
+            steps.step(
+                (call, &args, 0),
+                &mut [(&mut one, STILL), (&mut dir, WRITTEN), (&mut sub, STILL)],
+            );
+        }
         steps.step(
             (Renameat, &[within, g, within, in_d], 0),
             &mut [

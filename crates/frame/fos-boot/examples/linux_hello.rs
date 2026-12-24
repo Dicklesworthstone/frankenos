@@ -347,6 +347,43 @@ fn moved() -> std::io::Result<String> {
     ))
 }
 
+/// Make links, read a file through them and start this program through two of them
+/// (`fos-4l01l`). What `/data/links` has at the end stays, so that the host can find the
+/// same on the disk.
+fn links() -> std::io::Result<String> {
+    use std::os::unix::fs::symlink;
+    let dir = std::path::Path::new("/data/links");
+    std::fs::create_dir(dir)?;
+    let at = |name: &str| dir.join(name);
+    std::fs::write(at("one"), "one")?;
+    std::fs::hard_link(at("one"), at("two"))?;
+    symlink("one", at("short"))?;
+    // An inode has no room for a text like this one.
+    symlink(format!("{}two", "../links/".repeat(8)), at("long"))?;
+    symlink("../bin", at("bin"))?;
+    symlink("bin/hello", at("hello"))?;
+    let read = ["short", "long"].map(|name| std::fs::read_to_string(at(name)).ok());
+    let mut hello = Command::new(at("hello"));
+    let ran = hello.arg("child").stdin(Stdio::null()).status()?.code();
+
+    // One name goes and the file stays. The link to that name leads nowhere until a
+    // program makes a file through it.
+    std::fs::remove_file(at("one"))?;
+    let names = std::fs::metadata(at("two"))?.nlink();
+    let none = std::fs::read(at("short")).map_err(|error| error.kind());
+    std::fs::write(at("short"), "new")?;
+    std::fs::rename(at("long"), at("moved"))?;
+    std::fs::remove_file(at("bin"))?;
+    symlink("x".repeat(300), at("gone"))?;
+    std::fs::remove_file(at("gone"))?;
+    Ok(format!(
+        "read={read:?} ran={ran:?} names={names} none={:?} one={} real={}",
+        none.err(),
+        std::fs::read_to_string(at("one"))?,
+        std::fs::canonicalize(at("moved"))?.display()
+    ))
+}
+
 /// Give a new file one time before 1970 and one after 2038 and read them back
 /// (`fos-k2d41`). It stays, so that the host can read the same ones from the
 /// disk. The clock that Linux takes times from moves only every few
@@ -945,7 +982,7 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(!part("cut", cut())));
         }
         Some("tree") => {
-            let tree = part("tree", tree()) & part("moved", moved());
+            let tree = part("tree", tree()) & part("moved", moved()) & part("links", links());
             let locks = part("locks", locks());
             return ExitCode::from(u8::from(!(part("dates", dates()) && locks && tree)));
         }

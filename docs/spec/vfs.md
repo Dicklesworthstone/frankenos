@@ -43,4 +43,4 @@ rights and label limits through lookup and report the typed refusal.
 
 ## Open questions
 
-* **`OQ-VFS-01` (default, owner: storage):** Maximum symlink hop bound defaults to `8` in G1 (`SymlinkLoop` beyond 8 hops).
+* **`OQ-VFS-01` (default, owner: storage):** Maximum symlink hop bound defaults to `8` in G1 (`SymlinkLoop` beyond 8 hops). This is the bound of a path below a native handle. Graft walks a Linux path itself, one name at a time, with the bound of Linux (`graft.md`).

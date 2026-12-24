@@ -17,7 +17,9 @@ use self::linux_abi::common::fs_magic::{PIPEFS_MAGIC, TMPFS_MAGIC};
 use self::linux_abi::common::st_flag::ST_NOATIME;
 use self::lock_calls::{Lock, Locks, Opened, Owner};
 use self::memory_calls::{Access, Heap};
-use self::name_calls::{At, Change, Entry, FileSystem, There};
+use self::name_calls::{
+    At, Change, End, Entry, FileSystem, LONGEST_PATH, Next, OF_A_LINK, There, Through,
+};
 use self::stat_calls::{About, FileTimes, Holds, Moment};
 use crate::Budget;
 use crate::cx::LabelSet;
@@ -58,7 +60,8 @@ pub use linux_abi::common::dirfd::AT_FDCWD;
 /// errno magnitudes; syscalls return `-errno`.
 pub use linux_abi::common::errno::{
     EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EFAULT, EFBIG, EINTR, EINVAL, EISDIR, ELOOP, EMFILE,
-    ENOENT, ENOLCK, ENOMEM, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, EPERM, EPIPE, ERANGE, ESPIPE,
+    ENAMETOOLONG, ENOENT, ENOLCK, ENOMEM, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, EPERM, EPIPE, ERANGE,
+    ESPIPE,
 };
 /// TTY ioctl requests.
 pub use linux_abi::common::ioctl::{TCGETS as IOCTL_TCGETS, TIOCGWINSZ as IOCTL_TIOCGWINSZ};
@@ -2537,8 +2540,8 @@ impl<'a> ZoneProcIo<'a> {
     }
 }
 
-/// The longest path that the lab takes, with its NUL.
-const MAX_LAB_PATH: usize = 256;
+/// The longest path, with its NUL.
+const MAX_LAB_PATH: usize = LONGEST_PATH + 1;
 
 /// What a program is told for an error that stopped its call on a path.
 fn vfs_errno(error: VfsError) -> i64 {
@@ -2620,30 +2623,31 @@ impl LabFiles<'_, '_> {
         mode: u64,
     ) -> Result<i32, i64> {
         use file_calls::{Found, Step};
-        let raw = self.path_at(path_va)?;
-        let path = core::str::from_utf8(raw.as_slice()).map_err(|_| -EINVAL)?;
-        let opening = opening.at(path.as_bytes())?;
-        let from = self.start_of(dirfd, path)?;
-        let rel = path.trim_matches('/');
-        let (dir, name) = rel.rsplit_once('/').unwrap_or((".", rel));
+        let path = self.path_at(path_va)?;
+        let opening = opening.at(path.as_slice())?;
+        let (end, slash) = name_calls::walk(self, dirfd, path.as_slice(), opening.follows())?;
+        let opening = opening.ends_in(slash)?;
 
         // What is there, or the directory that a new file would be in.
-        let there = self.resolve(from, rel, opening.follows());
-        let is_new = there == Err(VfsError::NotFound);
-        let key = if is_new {
-            self.resolve(from, dir, true)
-        } else {
-            there
+        let (key, name) = match end {
+            End::Dir(dir) => (dir, None),
+            End::Other(there) => match there.node {
+                LabNode::File(key) => (key, None),
+                LabNode::Pipe(_) => return Err(self.missing(-EINVAL)),
+            },
+            End::Nothing { dir, name } => {
+                let at = At {
+                    dir: &dir,
+                    name: name.as_slice(),
+                };
+                name_calls::fits(self, at)?;
+                (dir, Some(name))
+            }
         };
-        let key = key.map_err(|error| self.unresolved(error))?;
         let node = self.vfs.node(key).map_err(vfs_errno)?;
-        if is_new && node.unlinked {
-            // Nothing gets a name in a directory that was removed.
-            return Err(-ENOENT);
-        }
         let (reads, writes) = (self.may(&node, 0o4), self.may(&node, 0o2));
         let found = match node.kind {
-            _ if is_new => Found::Nothing(self.may(&node, 0o3)),
+            _ if name.is_some() => Found::Nothing(self.may(&node, 0o3)),
             NodeKind::Symlink => Found::Link,
             NodeKind::Directory => Found::Dir(reads),
             NodeKind::File => Found::File { reads, writes },
@@ -2670,8 +2674,13 @@ impl LabFiles<'_, '_> {
             }
             Step::Create => {
                 let mode = mode as u16 & 0o7777 & !self.io.umask;
+                let name = name.unwrap_or_default();
+                let at = At {
+                    dir: &key,
+                    name: name.as_slice(),
+                };
                 // Its mode is for whoever opens it next.
-                (self.create(key, name, NodeKind::File, mode)?, None)
+                (self.create(at, (NodeKind::File, None), mode)?, None)
             }
         };
         let vfs_handle = self.open_node(key, rights, cred)?;
@@ -2699,39 +2708,13 @@ impl LabFiles<'_, '_> {
             Err(GraftExecFault::OutOfMemory) => Err(-ENOMEM),
             Err(_) => {
                 let is_long = self.mem.read_bytes(va, &mut [0; MAX_LAB_PATH]).is_ok();
-                Err(if is_long {
-                    self.missing(-EINVAL)
-                } else {
-                    -EFAULT
-                })
+                Err(if is_long { -ENAMETOOLONG } else { -EFAULT })
             }
         }
     }
 
-    /// The directory in which `path` starts.
-    fn start_of(&self, fd: u32, path: &str) -> Result<NodeKey, i64> {
-        if path.starts_with('/') {
-            return Ok(self.io.zone_root_key);
-        }
-        if fd as i32 == AT_FDCWD {
-            return Ok(self.io.cwd);
-        }
-        match self.kind(fd).ok_or(-EBADF)? {
-            ZoneFdKind::VfsFile { node_key, .. } => Ok(*node_key),
-            _ => Err(-ENOTDIR),
-        }
-    }
-
-    /// What `path` leads to from the directory `from`. No `..` leaves the zone.
-    fn resolve(&mut self, from: NodeKey, path: &str, follows: bool) -> Result<NodeKey, VfsError> {
-        let path = path.trim_start_matches('/');
-        let path = if path.is_empty() { "." } else { path };
-        let root = self.io.zone_root_dir_handle;
-        self.vfs.resolve_in(root, (from, u64::MAX), path, follows)
-    }
-
-    /// What a program is told whose path led nowhere. A name that is longer than the
-    /// lab takes is a gap.
+    /// What a program is told whose call the file system refuses. It is a gap that nothing
+    /// can be given a name which is longer than the lab takes.
     fn unresolved(&mut self, error: VfsError) -> i64 {
         match error {
             VfsError::InvalidName => self.missing(-EINVAL),
@@ -2739,13 +2722,15 @@ impl LabFiles<'_, '_> {
         }
     }
 
-    /// What is at a name, which is a gap if it is longer than the lab takes.
+    /// What is at a name. Nothing has one that is longer than the lab takes.
     fn node_at(&mut self, at: At<'_, NodeKey>) -> Result<Option<VfsNode>, i64> {
         if self.vfs.node(*at.dir).map_err(vfs_errno)?.unlinked {
             return Err(-ENOENT);
         }
-        let node = self.vfs.child(*at.dir, name_of(at)?);
-        node.map_err(|error| self.unresolved(error))
+        match self.vfs.child(*at.dir, name_of(at)?) {
+            Err(VfsError::InvalidName) => Ok(None),
+            node => node.map_err(vfs_errno),
+        }
     }
 
     /// The file whose mode or times a call changes. Doctrine C12: that is as much a
@@ -2777,21 +2762,22 @@ impl LabFiles<'_, '_> {
         })
     }
 
-    /// Put something new into the directory `dir`, which belongs to the user then.
+    /// Make something that has the name `at`. It belongs to the user. A symbolic link comes
+    /// with what it says.
     fn create(
         &mut self,
-        dir: NodeKey,
-        name: &str,
-        kind: NodeKind,
+        at: At<'_, NodeKey>,
+        (kind, says): (NodeKind, Option<&str>),
         mode: u16,
     ) -> Result<NodeKey, i64> {
+        let (dir, name) = (*at.dir, name_of(at)?);
         let ino = self.io.next_inode_id;
         self.io.next_inode_id += 1;
         let (uid, gid) = (self.io.uid, self.io.gid);
         let new = self
             .vfs
-            .create_entry(dir, name, ino, kind, None, uid, gid, mode, 0, self.budget);
-        new.map_err(vfs_errno)
+            .create_entry(dir, name, ino, kind, says, uid, gid, mode, 0, self.budget);
+        new.map_err(|error| self.unresolved(error))
     }
 
     fn open_node(
@@ -3205,18 +3191,76 @@ impl name_calls::Names for LabFiles<'_, '_> {
         Ok(self.path_at(va))
     }
 
-    fn directory(&mut self, fd: u32, way: &[u8]) -> Result<NodeKey, i64> {
-        let way = core::str::from_utf8(way).map_err(|_| -EINVAL)?;
-        let from = self.start_of(fd, way)?;
-        let found = self.resolve(from, way, true);
-        let dir = found.map_err(|error| self.unresolved(error))?;
-        let node = self.vfs.node(dir).map_err(vfs_errno)?;
-        // What it is comes before the right to search it.
-        if node.kind != NodeKind::Directory {
-            return Err(-ENOTDIR);
+    fn root(&mut self) -> NodeKey {
+        self.io.zone_root_key
+    }
+
+    fn start(&mut self, fd: u32) -> Result<NodeKey, i64> {
+        if fd as i32 == AT_FDCWD {
+            return Ok(self.io.cwd);
         }
-        self.may(&node, 0o1)?;
-        Ok(dir)
+        let ZoneFdKind::VfsFile { node_key, .. } = *self.kind(fd).ok_or(-EBADF)? else {
+            return Err(-ENOTDIR);
+        };
+        match self.vfs.node(node_key).map_err(vfs_errno)?.kind {
+            NodeKind::Directory => Ok(node_key),
+            NodeKind::File | NodeKind::Symlink => Err(-ENOTDIR),
+        }
+    }
+
+    fn above(&mut self, dir: &NodeKey) -> Result<NodeKey, i64> {
+        if *dir == self.io.zone_root_key {
+            return Ok(*dir);
+        }
+        let node = self.vfs.node(*dir).map_err(vfs_errno)?;
+        node.parent.ok_or(-ENOENT)
+    }
+
+    fn searches(&mut self, dir: &NodeKey) -> Result<(), i64> {
+        let node = self.vfs.node(*dir).map_err(vfs_errno)?;
+        self.may(&node, 0o1)
+    }
+
+    /// The file system finds the name beneath the root that the zone was granted, and
+    /// refuses what has a label that is not for the zone.
+    fn next(&mut self, at: At<'_, NodeKey>) -> Result<Next<NodeKey, LabNode>, i64> {
+        let (root, from) = (self.io.zone_root_dir_handle, (*at.dir, u64::MAX));
+        let key = match self.vfs.resolve_in(root, from, name_of(at)?, false) {
+            Ok(key) => key,
+            // A directory that was removed has no name to find or to give, and nothing in the
+            // lab has one that is longer than it takes.
+            Err(VfsError::NotFound | VfsError::InvalidName) => {
+                let dir = self.vfs.node(*at.dir).map_err(vfs_errno)?;
+                return if dir.unlinked {
+                    Err(-ENOENT)
+                } else {
+                    Ok(Next::Nothing)
+                };
+            }
+            Err(error) => return Err(self.unresolved(error)),
+        };
+        Ok(match self.vfs.node(key).map_err(vfs_errno)?.kind {
+            NodeKind::Directory => Next::Dir(key),
+            NodeKind::Symlink => Next::Link(self.there(key)?),
+            NodeKind::File => Next::Other(self.there(key)?),
+        })
+    }
+
+    fn too_long(&mut self, dir: &NodeKey) -> i64 {
+        match self.vfs.node(*dir).map_err(vfs_errno) {
+            Ok(dir) if dir.unlinked => -ENOENT,
+            Ok(_) => -ENAMETOOLONG,
+            Err(errno) => errno,
+        }
+    }
+
+    fn through(&mut self, node: &LabNode) -> Result<Through<NodeKey, LabNode>, i64> {
+        let text = self.link(node)?.ok_or(-EINVAL)?;
+        Ok(Through::Path(text))
+    }
+
+    fn itself(&mut self, dir: &NodeKey) -> Result<There<LabNode>, i64> {
+        self.there(*dir)
     }
 
     fn work_in(&mut self, dir: NodeKey) {
@@ -3235,6 +3279,7 @@ impl name_calls::Names for LabFiles<'_, '_> {
         Ok(node.map(|node| Entry {
             file: node.key.inode_id,
             is_dir: node.kind == NodeKind::Directory,
+            is_link: node.kind == NodeKind::Symlink,
             writes: self.may(&node, 0o2).is_ok(),
         }))
     }
@@ -3250,7 +3295,7 @@ impl name_calls::Names for LabFiles<'_, '_> {
     }
 
     /// Doctrine C12: no change here goes beyond what the zone was granted.
-    fn allows(&mut self, _change: &Change<'_, NodeKey>) -> Result<(), i64> {
+    fn allows(&mut self, _change: &Change<'_, NodeKey, LabNode>) -> Result<(), i64> {
         if self.io.zone_root_rights.contains(Rights::WRITE) {
             Ok(())
         } else {
@@ -3258,7 +3303,7 @@ impl name_calls::Names for LabFiles<'_, '_> {
         }
     }
 
-    fn apply(&mut self, change: &Change<'_, NodeKey>) -> Result<(), i64> {
+    fn apply(&mut self, change: &Change<'_, NodeKey, LabNode>) -> Result<(), i64> {
         let gone = match *change {
             Change::Remove { at, is_dir: true }
             | Change::Rename {
@@ -3273,10 +3318,23 @@ impl name_calls::Names for LabFiles<'_, '_> {
         }
         let done = match *change {
             Change::MakeDir { at, mode } => {
-                let name = name_of(at)?;
-                return self
-                    .create(*at.dir, name, NodeKind::Directory, mode)
-                    .map(|_| ());
+                let made = self.create(at, (NodeKind::Directory, None), mode);
+                return made.map(|_| ());
+            }
+            Change::MakeLink { at, text } => {
+                // Linux has file systems with less room for it, and this is what they say.
+                if text.len() > VFS_FILE_MAX_BYTES {
+                    return Err(self.missing(-ENAMETOOLONG));
+                }
+                // The lab takes only text for a path, so this is text.
+                let says = core::str::from_utf8(text).map_err(|_| -EINVAL)?;
+                let made = self.create(at, (NodeKind::Symlink, Some(says)), OF_A_LINK);
+                return made.map(|_| ());
+            }
+            Change::AddName { at, file } => {
+                let key = self.changing(&file.node)?;
+                let added = self.vfs.add_name(*at.dir, name_of(at)?, key, self.budget);
+                return added.map_err(|error| self.unresolved(error));
             }
             Change::Remove { at, .. } => self.vfs.unlink(*at.dir, name_of(at)?),
             Change::Rename { from, to, .. } => {
@@ -3284,18 +3342,15 @@ impl name_calls::Names for LabFiles<'_, '_> {
                 self.vfs.rename(*from.dir, old, *to.dir, new)
             }
         };
-        done.map(|_| ()).map_err(vfs_errno)
+        done.map(|_| ()).map_err(|error| self.unresolved(error))
     }
 
-    fn look(&mut self, dir: &NodeKey, last: &[u8], follows: bool) -> Result<There<LabNode>, i64> {
-        if last.is_empty() {
-            return self.there(*dir);
-        }
-        let last = core::str::from_utf8(last).map_err(|_| -EINVAL)?;
-        let (root, start) = (self.io.zone_root_dir_handle, (*dir, u64::MAX));
-        let found = self.vfs.resolve_in(root, start, last, follows);
-        let key = found.map_err(|error| self.unresolved(error))?;
-        self.there(key)
+    /// A pipe is in a file system of its own.
+    fn kept_in(&mut self, node: &LabNode) -> Result<FileSystem, i64> {
+        Ok(FileSystem {
+            id: matches!(node, LabNode::Pipe(_)).into(),
+            is_read_only: false,
+        })
     }
 
     fn look_at(&mut self, fd: u32) -> Result<There<LabNode>, i64> {
@@ -3339,11 +3394,11 @@ impl name_calls::Names for LabFiles<'_, '_> {
             return Ok(None);
         };
         let node = self.vfs.node(key).map_err(vfs_errno)?;
-        let Some(target) = node.symlink_target else {
+        let Some(target) = node.symlink_target() else {
             return Ok(None);
         };
         let mut text = FallibleVec::default();
-        let copied = text.try_extend_from_slice(target.as_str().as_bytes(), self.budget);
+        let copied = text.try_extend_from_slice(target.as_bytes(), self.budget);
         copied.map(|()| Some(text)).map_err(|_| -ENOMEM)
     }
 
@@ -3384,10 +3439,7 @@ impl stat_calls::Stats for LabFiles<'_, '_> {
             NodeKind::Directory => S_IFDIR,
             NodeKind::Symlink => S_IFLNK,
         };
-        let size = match node.symlink_target {
-            Some(target) => u64::from(target.len),
-            None => node.size_bytes as u64,
-        };
+        let size = node.size_bytes as u64;
         Ok(About {
             device: 1,
             file: key.inode_id,

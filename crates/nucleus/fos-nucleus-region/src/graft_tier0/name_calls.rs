@@ -11,12 +11,12 @@ use super::linux_abi::{
     Syscall,
     common::{
         access_mode::{R_OK, W_OK, X_OK},
-        at::{AT_EMPTY_PATH, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW},
+        at::{AT_EMPTY_PATH, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW},
         at_access::AT_EACCESS,
         dirfd::AT_FDCWD,
         errno::{
-            EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, EROFS,
-            EXDEV,
+            EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOMEM, ENOTDIR,
+            ENOTEMPTY, EOPNOTSUPP, EPERM, EROFS, EXDEV,
         },
         rename_flag::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT},
     },
@@ -30,6 +30,8 @@ const PERMISSIONS: u16 = 0o777;
 const OF_A_DIRECTORY: u16 = PERMISSIONS | 0o1000;
 /// The bits of a mode that `chmod(2)` sets.
 const OF_A_FILE: u16 = 0o7777;
+/// The mode of a symbolic link, whatever the umask, which nobody asks (`symlink(7)`).
+pub const OF_A_LINK: u16 = PERMISSIONS;
 
 /// What has a name in a directory. A symbolic link counts as itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +39,8 @@ pub struct Entry {
     /// Two names in one file system that have the same number are of one file.
     pub file: u64,
     pub is_dir: bool,
+    /// Whether it is a symbolic link.
+    pub is_link: bool,
     /// Whether the mode of a directory lets the user change what is in it.
     pub writes: bool,
 }
@@ -79,13 +83,189 @@ impl<D> Clone for At<'_, D> {
 
 impl<D> Copy for At<'_, D> {}
 
+/// What a name in a directory leads to.
+#[derive(Debug)]
+pub enum Next<D, N> {
+    /// Nothing has the name.
+    Nothing,
+    Dir(D),
+    /// A symbolic link, which [`Names::through`] goes through.
+    Link(There<N>),
+    Other(There<N>),
+}
+
+/// Where a symbolic link leads.
+#[derive(Debug)]
+pub enum Through<D, N> {
+    /// The path that is written in it. It starts in the directory that the link is in,
+    /// unless it begins with a slash.
+    Path(FallibleVec<u8>),
+    /// The directory that the process has open or works in, or whatever else it has
+    /// open, without a path (`proc(5)`).
+    Dir(D),
+    Other(There<N>),
+}
+
+/// What a whole path leads to.
+#[derive(Debug)]
+pub enum End<D, N> {
+    Dir(D),
+    /// Anything else that is there. A symbolic link is itself, as nobody followed it.
+    Other(There<N>),
+    /// Nothing has the last name. That is the last one of the path in a link if the
+    /// path ended in links.
+    Nothing {
+        dir: D,
+        name: FallibleVec<u8>,
+    },
+}
+
+/// What a path leads to, and whether a slash came last, which only a directory may have.
+pub type Walked<N> = (End<<N as Names>::Dir, <N as Names>::Node>, bool);
+
+/// The most bytes that a path or the text of a symbolic link has, without the zero after it
+/// (`PATH_MAX` in `limits.h(0p)` counts that one).
+pub const LONGEST_PATH: usize = 4095;
+
+/// The most bytes that one name in a path has, which `statfs` tells a program too.
+pub const LONGEST_NAME: u8 = u8::MAX;
+
+/// The most symbolic links that one path goes through, wherever in it they are
+/// (`path_resolution(7)`).
+const MOST_LINKS: usize = 40;
+
+/// Follow `path`, which starts from `fd` unless it begins with a slash. A symbolic link at
+/// its end is followed if the call `follows` it or a slash comes after it. An empty path
+/// leads to what it starts from.
+#[inline(never)]
+pub fn walk<N: Names>(
+    names: &mut N,
+    fd: u32,
+    path: &[u8],
+    follows: bool,
+) -> Result<Walked<N>, i64> {
+    let is_slash = |byte: &u8| *byte == b'/';
+    let mut dir = match path.first() {
+        Some(b'/') => names.root(),
+        _ => names.start(fd)?,
+    };
+    // What is left of the path in the last link, and of the one before it.
+    let mut linked: Option<FallibleVec<u8>> = None;
+    let (mut at, mut links, mut slash) = (0, 0, false);
+    loop {
+        let whole = linked.as_ref().map_or(path, FallibleVec::as_slice);
+        let rest = whole.get(at..).unwrap_or_default();
+        let Some(start) = rest.iter().position(|byte| !is_slash(byte)) else {
+            return Ok((End::Dir(dir), slash));
+        };
+        let rest = rest.get(start..).unwrap_or_default();
+        let len = rest.iter().position(is_slash).unwrap_or(rest.len());
+        let (name, after) = rest.split_at(len);
+        at += start + len;
+        slash = !after.is_empty();
+        let is_last = after.iter().all(is_slash);
+        names.searches(&dir)?;
+        match name {
+            b"." => continue,
+            b".." => {
+                dir = names.above(&dir)?;
+                continue;
+            }
+            _ => {}
+        }
+        let link = match names.next(At { dir: &dir, name })? {
+            Next::Dir(next) => {
+                dir = next;
+                continue;
+            }
+            Next::Nothing if is_last => {
+                let mut last = FallibleVec::default();
+                let copied = last.try_extend_from_slice(name, names.budget());
+                copied.map_err(|_| -ENOMEM)?;
+                return Ok((End::Nothing { dir, name: last }, slash));
+            }
+            Next::Nothing => return Err(missing(names, At { dir: &dir, name })),
+            Next::Link(link) if follows || slash => link,
+            Next::Link(there) | Next::Other(there) if is_last => {
+                return Ok((End::Other(there), slash));
+            }
+            _ => return Err(-ENOTDIR),
+        };
+        links += 1;
+        if links > MOST_LINKS {
+            return Err(-ELOOP);
+        }
+        match names.through(&link.node)? {
+            Through::Path(mut text) => {
+                match text.as_slice().first() {
+                    Some(b'/') => dir = names.root(),
+                    Some(_) => {}
+                    None => return Err(-ENOENT),
+                }
+                let copied = text.try_extend_from_slice(after, names.budget());
+                copied.map_err(|_| -ENOMEM)?;
+                (linked, at) = (Some(text), 0);
+            }
+            Through::Dir(there) => dir = there,
+            Through::Other(there) if is_last => return Ok((End::Other(there), slash)),
+            Through::Other(_) => return Err(-ENOTDIR),
+        }
+    }
+}
+
+/// The directory in which `way` ends, where the user can look a name up.
+fn directory<N: Names>(names: &mut N, fd: u32, way: &[u8]) -> Result<N::Dir, i64> {
+    match walk(names, fd, way, true)?.0 {
+        End::Dir(dir) => names.searches(&dir).map(|()| dir),
+        End::Other(_) => Err(-ENOTDIR),
+        End::Nothing { dir, name } => {
+            let (dir, name) = (&dir, name.as_slice());
+            Err(missing(names, At { dir, name }))
+        }
+    }
+}
+
+/// What a program is told that asks for a name which nothing has.
+pub fn missing<N: Names>(names: &mut N, at: At<'_, N::Dir>) -> i64 {
+    match fits(names, at) {
+        Ok(()) => names.nothing(at),
+        Err(errno) => errno,
+    }
+}
+
+/// Whether anything can have a name. One that is too long is not looked for.
+pub fn fits<N: Names>(names: &mut N, at: At<'_, N::Dir>) -> Result<(), i64> {
+    if at.name.len() <= usize::from(LONGEST_NAME) {
+        Ok(())
+    } else {
+        Err(names.too_long(at.dir))
+    }
+}
+
+/// What has a name, for the calls that change names.
+fn entry<N: Names>(names: &mut N, at: At<'_, N::Dir>) -> Result<Option<Entry>, i64> {
+    fits(names, at)?;
+    names.find(at)
+}
+
 /// What a call does once nothing is in its way.
 #[derive(Debug)]
-pub enum Change<'a, D> {
+pub enum Change<'a, D, N> {
     MakeDir {
         at: At<'a, D>,
         /// What is left of it after the umask.
         mode: u16,
+    },
+    /// Make a symbolic link that says `text`.
+    MakeLink {
+        at: At<'a, D>,
+        text: &'a [u8],
+    },
+    /// Give a file one more name. A symbolic link gets it for itself. The policies are
+    /// asked about a directory as well, which never gets one.
+    AddName {
+        at: At<'a, D>,
+        file: &'a There<N>,
     },
     Remove {
         at: At<'a, D>,
@@ -95,6 +275,8 @@ pub enum Change<'a, D> {
         from: At<'a, D>,
         to: At<'a, D>,
         is_dir: bool,
+        /// Whether a symbolic link moves, for which the policies have a right of its own.
+        is_link: bool,
         /// Whether what `to` names so far is a directory, if it names anything.
         over: Option<bool>,
     },
@@ -111,12 +293,39 @@ pub trait Names: Files {
     /// cannot read or that is longer than this embedding takes.
     fn path(&mut self, va: u64) -> Result<Result<FallibleVec<u8>, i64>, Self::Stop>;
 
-    /// The directory in which `way` ends. It starts at the root if it begins with a
-    /// slash, and else at the directory that `fd` names, where an empty one ends too.
-    /// The user can look a name up there, and in each directory on the way. One that was
-    /// removed while the process has it open or works in it is a directory still, with
-    /// nothing in it.
-    fn directory(&mut self, fd: u32, way: &[u8]) -> Result<Self::Dir, i64>;
+    /// The directory in which a path starts that begins with a slash.
+    fn root(&mut self) -> Self::Dir;
+
+    /// The directory that `fd` names, or the working directory. One that was removed
+    /// while the process has it open or works in it is a directory still, with nothing
+    /// in it.
+    fn start(&mut self, fd: u32) -> Result<Self::Dir, i64>;
+
+    /// The directory that `dir` is in. That of the root is the root.
+    fn above(&mut self, dir: &Self::Dir) -> Result<Self::Dir, i64>;
+
+    /// Whether the user can look a name up in `dir`, even if it is `.` or `..`.
+    fn searches(&mut self, dir: &Self::Dir) -> Result<(), i64>;
+
+    /// What is at a name, as [`Self::find`] takes it, to go on from there. Nothing is at one
+    /// that is too long: [`missing`] says so, as a call may have another reason to refuse it.
+    fn next(&mut self, at: At<'_, Self::Dir>) -> Result<Next<Self::Dir, Self::Node>, i64>;
+
+    /// What a program is told whose path goes on after a name that nothing has. An embedding
+    /// that lacks what Linux has there can write that down.
+    fn nothing(&mut self, _at: At<'_, Self::Dir>) -> i64 {
+        -ENOENT
+    }
+
+    /// What a program is told that asks `dir` for a name of more than [`LONGEST_NAME`] bytes.
+    /// Where nobody can make a file, as in `/proc`, Linux just does not find it.
+    fn too_long(&mut self, dir: &Self::Dir) -> i64;
+
+    /// Where the symbolic link `node` leads.
+    fn through(&mut self, node: &Self::Node) -> Result<Through<Self::Dir, Self::Node>, i64>;
+
+    /// The same directory, as something that a path leads to.
+    fn itself(&mut self, dir: &Self::Dir) -> Result<There<Self::Node>, i64>;
 
     /// Let the process work in `dir` from now on, whatever becomes of its name.
     fn work_in(&mut self, dir: Self::Dir);
@@ -134,22 +343,15 @@ pub trait Names: Files {
     fn may_change(&mut self, dir: &Self::Dir) -> Result<(), i64>;
 
     /// Whether the policies of the process allow `change`, whatever the modes say.
-    fn allows(&mut self, change: &Change<'_, Self::Dir>) -> Result<(), i64>;
+    fn allows(&mut self, change: &Change<'_, Self::Dir, Self::Node>) -> Result<(), i64>;
 
-    /// Do it. Nothing has changed if this fails. One reason is left for the embedding
-    /// to find: a directory that is to go still has something in it (`ENOTEMPTY`).
-    fn apply(&mut self, change: &Change<'_, Self::Dir>) -> Result<(), i64>;
+    /// Do it. Nothing has changed if this fails. Two reasons are left for the embedding
+    /// to find: a directory that is to go still has something in it (`ENOTEMPTY`), and a
+    /// file that is to get a name lost its last one, and does not come back (`ENOENT`).
+    fn apply(&mut self, change: &Change<'_, Self::Dir, Self::Node>) -> Result<(), i64>;
 
-    /// What `last` leads to from `dir`: the last name of a path with the slashes after
-    /// it, which only a directory may have, or nothing, which leads to `dir` itself. A
-    /// symbolic link counts as itself if the call does not follow it (`follows`) and no
-    /// slash comes after it.
-    fn look(
-        &mut self,
-        dir: &Self::Dir,
-        last: &[u8],
-        follows: bool,
-    ) -> Result<There<Self::Node>, i64>;
+    /// The file system that `node` is in.
+    fn kept_in(&mut self, node: &Self::Node) -> Result<FileSystem, i64>;
 
     /// What `fd` has open, also if that was opened with `O_PATH`, or the working
     /// directory.
@@ -210,7 +412,11 @@ pub fn answer<N: Names>(
         Syscall::Chdir => change_directory(names, args[0])?,
         // No descriptor, and here not the working directory either.
         Syscall::Fchdir if from.0 as i32 == AT_FDCWD => Err(-EBADF),
-        Syscall::Fchdir => names.directory(from.0, &[]).map(|dir| names.work_in(dir)),
+        Syscall::Fchdir => directory(names, from.0, &[]).map(|dir| names.work_in(dir)),
+        Syscall::Symlink => make_link(names, args[0], first(args[1]))?,
+        Syscall::Symlinkat => make_link(names, args[0], (args[1] as u32, args[2]))?,
+        Syscall::Link => add_name(names, first(args[0]), first(args[1]), 0)?,
+        Syscall::Linkat => add_name(names, from, to, low(args[4]))?,
         Syscall::Truncate => truncate(names, args[0], args[1] as i64)?,
         Syscall::Readlink => {
             return read_link(names, first(args[0]), (args[1], args[2])).map(Some);
@@ -277,7 +483,27 @@ impl<N: Names> Place<N> {
             Err(errno) => return Ok(Err(errno)),
         };
         let (way, _) = split(path.as_slice());
-        Ok(names.directory(fd, way).map(|dir| Self { path, dir }))
+        Ok(directory(names, fd, way).map(|dir| Self { path, dir }))
+    }
+
+    /// The last name, for something new that is no directory and gets it. Nothing has it
+    /// yet, not even a symbolic link to nothing, and the file system can be changed.
+    fn free(&self, names: &mut N) -> Result<(At<'_, N::Dir>, FileSystem), i64> {
+        let Last::Name { name, slash } = self.last() else {
+            return Err(-EEXIST);
+        };
+        let at = self.at(name);
+        if entry(names, at)?.is_some() {
+            return Err(-EEXIST);
+        }
+        if slash {
+            return Err(-ENOENT);
+        }
+        let file_system = names.file_system(at.dir)?;
+        if file_system.is_read_only {
+            return Err(-EROFS);
+        }
+        Ok((at, file_system))
     }
 
     fn last(&self) -> Last<'_> {
@@ -309,7 +535,7 @@ fn make_at<N: Names>(names: &mut N, place: &Place<N>, mode: u16) -> Done {
         return Err(-EEXIST);
     };
     let at = place.at(name);
-    if names.find(at)?.is_some() {
+    if entry(names, at)?.is_some() {
         return Err(-EEXIST);
     }
     if names.file_system(at.dir)?.is_read_only {
@@ -319,6 +545,65 @@ fn make_at<N: Names>(names: &mut N, place: &Place<N>, mode: u16) -> Done {
     let change = Change::MakeDir { at, mode };
     names.allows(&change)?;
     names.may_change(at.dir)?;
+    names.apply(&change)
+}
+
+/// `symlink`: what the link is to say comes before the path that it gets. Nobody looks for
+/// what it leads to.
+#[inline(never)]
+fn make_link<N: Names>(names: &mut N, says: u64, given: Given) -> Result<Done, N::Stop> {
+    let text = match names.path(says)? {
+        Ok(text) if text.is_empty() => return Ok(Err(-ENOENT)),
+        Ok(text) => text,
+        Err(errno) => return Ok(Err(errno)),
+    };
+    Ok(match Place::of(names, given)? {
+        Ok(place) => make_link_at(names, &place, text.as_slice()),
+        Err(errno) => Err(errno),
+    })
+}
+
+fn make_link_at<N: Names>(names: &mut N, place: &Place<N>, text: &[u8]) -> Done {
+    let (at, _) = place.free(names)?;
+    let change = Change::MakeLink { at, text };
+    names.allows(&change)?;
+    names.may_change(at.dir)?;
+    names.apply(&change)
+}
+
+/// `link`: the file is found before anybody looks at its new name.
+#[inline(never)]
+fn add_name<N: Names>(names: &mut N, from: Given, to: Given, flags: u64) -> Result<Done, N::Stop> {
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return Ok(Err(-EINVAL));
+    }
+    let itself = if flags & AT_SYMLINK_FOLLOW == 0 {
+        AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    let file = match found(names, from, flags & AT_EMPTY_PATH | itself)? {
+        Ok(file) => file,
+        Err(errno) => return Ok(Err(errno)),
+    };
+    Ok(match Place::of(names, to)? {
+        Ok(place) => add_name_at(names, &file, &place),
+        Err(errno) => Err(errno),
+    })
+}
+
+fn add_name_at<N: Names>(names: &mut N, file: &There<N::Node>, place: &Place<N>) -> Done {
+    let (at, file_system) = place.free(names)?;
+    if names.kept_in(&file.node)?.id != file_system.id {
+        return Err(-EXDEV);
+    }
+    let change = Change::AddName { at, file };
+    names.allows(&change)?;
+    names.may_change(at.dir)?;
+    // `..` in a directory leads to one place.
+    if matches!(file.kind, Kind::Dir) {
+        return Err(-EPERM);
+    }
     names.apply(&change)
 }
 
@@ -343,7 +628,7 @@ fn remove_at<N: Names>(names: &mut N, place: &Place<N>, is_dir: bool) -> Done {
     if names.file_system(at.dir)?.is_read_only {
         return Err(-EROFS);
     }
-    let there = names.find(at)?.ok_or(-ENOENT)?;
+    let there = entry(names, at)?.ok_or(-ENOENT)?;
     let other_kind = if there.is_dir { -EISDIR } else { -ENOTDIR };
     // Not even a link to a directory is one here.
     if slash && !is_dir {
@@ -403,8 +688,8 @@ fn rename_at<N: Names>(names: &mut N, from: &Place<N>, to: &Place<N>, keeps: boo
         return Err(-EROFS);
     }
     let (old, new) = (from.at(old), to.at(new));
-    let there = names.find(old)?.ok_or(-ENOENT)?;
-    let over = names.find(new)?;
+    let there = entry(names, old)?.ok_or(-ENOENT)?;
+    let over = entry(names, new)?;
     if keeps && over.is_some() {
         return Err(-EEXIST);
     }
@@ -421,6 +706,7 @@ fn rename_at<N: Names>(names: &mut N, from: &Place<N>, to: &Place<N>, keeps: boo
         from: old,
         to: new,
         is_dir: there.is_dir,
+        is_link: there.is_link,
         over: over.map(|over| over.is_dir),
     };
     names.allows(&change)?;
@@ -484,9 +770,15 @@ fn look<N: Names>(
     if path.is_empty() {
         return names.look_at(fd);
     }
-    let (way, _) = split(path);
-    let dir = names.directory(fd, way)?;
-    names.look(&dir, path.get(way.len()..).unwrap_or_default(), follows)
+    match walk(names, fd, path, follows)? {
+        (End::Dir(dir), _) => names.itself(&dir),
+        (End::Other(there), false) => Ok(there),
+        (End::Other(_), true) => Err(-ENOTDIR),
+        (End::Nothing { dir, name }, _) => {
+            let (dir, name) = (&dir, name.as_slice());
+            Err(missing(names, At { dir, name }))
+        }
+    }
 }
 
 /// As much of what a symbolic link says as there is room for, without a NUL
@@ -540,6 +832,11 @@ fn change_mode_at<N: Names>(names: &mut N, fd: u32, path: &[u8], mode: u64) -> D
     if !there.is_own {
         return Err(-EPERM);
     }
+    // Only `/proc/<pid>/fd` leads to a link that was opened itself. Its mode is for nobody to
+    // change.
+    if names.link(&there.node)?.is_some() {
+        return Err(-EOPNOTSUPP);
+    }
     names.set_mode(&there.node, mode as u16 & OF_A_FILE)
 }
 
@@ -549,7 +846,7 @@ fn change_directory<N: Names>(names: &mut N, va: u64) -> Result<Done, N::Stop> {
         Ok(path) if path.is_empty() => Err(-ENOENT),
         // The whole path is the way there.
         Ok(path) => {
-            let dir = names.directory(AT_FDCWD as u32, path.as_slice());
+            let dir = directory(names, AT_FDCWD as u32, path.as_slice());
             dir.map(|dir| names.work_in(dir))
         }
         Err(errno) => Err(errno),
@@ -580,6 +877,9 @@ mod tests {
     use super::{Last, split};
     use crate::elf_loader::TargetIsa;
     use crate::graft_tier0::linux_calls::Calls;
+
+    /// What a link of the lab can say at most.
+    const LAB_TEXT: usize = crate::vfs::VFS_FILE_MAX_BYTES;
 
     #[test]
     fn fos_gmu0o_3_7_the_lab_changes_names_as_linux_does() {
@@ -637,6 +937,56 @@ mod tests {
             }
             // Nothing else is left there.
             fs::remove_dir(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn fos_4l01l_the_lab_makes_and_follows_links_as_linux_does() {
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            for calls in [
+                Calls::new_links(isa, "/work"),
+                Calls::ways_through_links(isa, "/work"),
+                Calls::open_links(isa, "/work"),
+                Calls::long_names(isa, "/work", LAB_TEXT),
+            ] {
+                let wrong = calls.wrong_in_the_lab(isa);
+                assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "asks a Linux kernel")]
+    fn fos_4l01l_this_linux_makes_and_follows_links_as_recorded() {
+        #[cfg(target_os = "linux")]
+        {
+            extern crate std;
+            use crate::graft_tier0::linux_calls::{place_to_work, this_isa};
+
+            let dir = place_to_work("links", |_| true);
+            let at = dir.to_str().unwrap();
+            let isa = this_isa();
+            for (calls, name) in [
+                (Calls::new_links(isa, at), "new-links"),
+                (Calls::ways_through_links(isa, at), "ways-through-links"),
+                (Calls::open_links(isa, at), "open-links"),
+                (Calls::long_names(isa, at, 4_095), "long-names"),
+            ] {
+                let wrong = calls.wrong_on_this_linux(name);
+                assert!(wrong.is_empty(), "{name}: {wrong:#?}");
+            }
+            // Nothing is left there.
+            std::fs::remove_dir(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn fos_4l01l_the_check_notices_each_wrong_answer_on_links() {
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            Calls::new_links(isa, "/work").assert_each_mistake_shows(0);
+            Calls::ways_through_links(isa, "/work").assert_each_mistake_shows(0);
+            Calls::open_links(isa, "/work").assert_each_mistake_shows(0);
+            Calls::long_names(isa, "/work", LAB_TEXT).assert_each_mistake_shows(0);
         }
     }
 

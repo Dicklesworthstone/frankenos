@@ -631,6 +631,9 @@ CUT_OUTPUT = b"cut: names=22 kept=saved\n"
 TREE_OUTPUT = (b"tree: read=a/b/leaf gone=true\n"
                # fos-66wle: its working directory is renamed, and then removed and made again under its name.
                b"moved: follows=true path=Some(NotFound) old=true new=Some(2) out=true\n"
+               # fos-4l01l: `ran` is this program, started through a link to a link. What it leaves is in LINKS.
+               b'links: read=[Some("one"), Some("one")] ran=Some(7) names=1 none=Some(NotFound) one=new '
+               b"real=/data/links/two\n"
                # A child exits with 7 if it got the lock and with 9 if it was refused. `true` says that it waited.
                b"locks: free=Some(7) refused=Some(9) unlocked=(true, Some(7)) closed=(true, Some(7)) "
                b"ended=(true, Some(7)) left=Some(7) kept=Some(9) wrote=lock\n"
@@ -643,9 +646,18 @@ TREE_AUDIT = ((2, 1, 0, b"tree"), (2, 1, 0, b"tree/a"), (2, 1, 0, b"tree/a/b"),
               (2, 1, 0, b"here"), (2, 1, 0, b"here/in"), (1, 1, 0, b"here/in/note"), (4, 1, 0, b"there"),
               (3, 1, 0, b"there/in/note"), (3, 1, 1, b"there/in"), (2, 1, 0, b"there/in"),
               (1, 1, 0, b"there/in/other"), (3, 1, 0, b"there/in/other"), (3, 1, 1, b"there/in"), (3, 1, 1, b"there"),
+              (2, 1, 0, b"links"), (1, 1, 0, b"links/one"), (21, 1, 0, b"links/two"), (20, 1, 0, b"links/short"),
+              (20, 1, 0, b"links/long"), (20, 1, 0, b"links/bin"), (20, 1, 0, b"links/hello"), (3, 1, 0, b"links/one"),
+              (1, 1, 0, b"links/one"), (4, 1, 0, b"links/moved"), (3, 1, 0, b"links/bin"), (20, 1, 0, b"links/gone"),
+              (3, 1, 0, b"links/gone"),
               # Once when it is made, and once for what the child writes that outlives its parent.
               (1, 1, 0, b"locked"), (1, 1, 0, b"locked"), (3, 1, 0, b"locked"),
               (1, 1, 0, b"dated"), (19, 1, 0, b"dated"))
+# What each name in /data/links has at the end: mode, names, blocks and bytes. Those of a link are what it says.
+# With 60 bytes or more they have a block. Linux says the same after the same program.
+LINKS = {"": (0o40755, 2, 1, None), "/one": (0o100644, 1, 1, b"new"), "/two": (0o100644, 1, 1, b"one"),
+         "/short": (0o120777, 1, 0, b"one"), "/hello": (0o120777, 1, 0, b"bin/hello"),
+         "/moved": (0o120777, 1, 1, b"../links/" * 8 + b"two")}
 # fos-sqciw: the program may do none of this. Closing the file tries once more to write it, and names the bytes
 # that are lost. Everything on the disk but these records stays as it was.
 LIMITED = {"old": 0, "kept": 1}
@@ -1068,6 +1080,10 @@ def ext4_tree(volume: bytes | memoryview, cut: bool = False) -> dict[str, Ext4No
         mode, = struct.unpack_from("<H", volume, at)
         length, = struct.unpack_from("<I", volume, at + 4)
         links, = struct.unpack_from("<H", volume, at + 26)
+        if mode >> 12 == 10 and length < 60:
+            # So short a link has what it says in the place of its extents.
+            require(struct.unpack_from("<I", volume, at + 28) == (0,), f"blocks of inode {number}")
+            return Ext4Node(mode, links, [], bytes(volume[at + 40:at + 40 + length]), ext4_dates(volume, at))
         magic, count, _, depth = struct.unpack_from("<HHHH", volume, at + 40)
         require(magic == 0xF30A and count <= 4 and depth == 0, f"extents of inode {number}")
         own: list[int] = []
@@ -1106,7 +1122,7 @@ def ext4_tree(volume: bytes | memoryview, cut: bool = False) -> dict[str, Ext4No
             if entry not in nodes:
                 nodes[entry] = node(entry)
             names[full] = nodes[entry]
-            require(nodes[entry].mode >> 12 == {1: 8, 2: 4}.get(kind), f"type of {full!r}")
+            require(nodes[entry].mode >> 12 == {1: 8, 2: 4, 7: 10}.get(kind), f"type of {full!r}")
             if kind == 2:
                 todo.append((full, entry, number))
         above = dots.get("..") if cut else parent
@@ -1175,7 +1191,8 @@ def dates_divergence(node: Ext4Node | None, top: tuple[int, ...]) -> str | None:
 
 def tree_divergence(before: bytes, after: bytes) -> str | None:
     """What is wrong with the volume that `dev-linux-tree` leaves: every file and directory from before
-    is there with all that it had, its times too, and nothing else is there or in use but `dated`."""
+    is there with all that it had, its times too, and nothing else is there or in use but `dated` and
+    what LINKS says."""
     volume = ext4_place(before)
     try:
         was, now = (ext4_tree(disk[volume]) for disk in (before, after))
@@ -1184,8 +1201,17 @@ def tree_divergence(before: bytes, after: bytes) -> str | None:
     except (ValueError, struct.error) as error:
         return str(error)
     dated = now.pop("dated", None)
+    linked = {name[5:]: now.pop(name) for name in sorted(now) if f"{name}/".startswith("links/")}
     wrong = sorted(name for name in was.keys() | now.keys() if was.get(name) != now.get(name))
-    return f"wrong files {wrong}" if wrong else dates_divergence(dated, top)
+    return f"wrong files {wrong}" if wrong else dates_divergence(dated, top) or links_divergence(linked)
+
+
+def links_divergence(linked: dict[str, Ext4Node]) -> str | None:
+    """What is wrong with /data/links, whose names the program left as LINKS says."""
+    found = {name: (node.mode, node.links, len(node.blocks), None if node.mode >> 12 == 4 else node.data)
+             for name, node in linked.items()}
+    wrong = {name: found.get(name) for name in sorted(found.keys() | LINKS) if found.get(name) != LINKS.get(name)}
+    return f"/data/links has {wrong}" if wrong else None
 
 
 def cut_divergence(before: bytes, writes: list[tuple[int, bytes] | None], after: bytes,

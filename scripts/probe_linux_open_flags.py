@@ -55,12 +55,13 @@ ARRAYS = (
      ("file", "none", "dir")],
 )
 # The Landlock rights for paths, and what is tried under a policy that handles one of them, or only a right for
-# ports, and has no rule. A `link` is `/proc/self/fd/<n>`, and `a>b` renames `a` to `b`.
-RIGHTS = ("READ_FILE", "READ_DIR", "WRITE_FILE", "TRUNCATE", "MAKE_REG", "MAKE_DIR", "REMOVE_FILE", "REMOVE_DIR",
-          "REFER")
+# ports, and has no rule. A `link-file` or `link-dir` is `/proc/self/fd/<n>`, `sym` is a symbolic link to `file`, and
+# `a>b` gives `a` the name `b`, for `link` as one more. `symlink` makes a symbolic link to `file`.
+RIGHTS = ("READ_FILE", "READ_DIR", "WRITE_FILE", "TRUNCATE", "MAKE_REG", "MAKE_DIR", "MAKE_SYM", "REMOVE_FILE",
+          "REMOVE_DIR", "REFER")
 PORTS = "BIND_TCP"
 CONFINED = (
-    ("RDONLY", "file dir none link-file link-dir"),
+    ("RDONLY", "file dir none link-file link-dir sym"),
     ("RDONLY|DIRECTORY", "file dir none"),
     ("WRONLY", "file dir none link-file"),
     ("RDWR", "file"),
@@ -77,9 +78,12 @@ CONFINED = (
     ("chdir", "file dir"),
     ("chmod", "file none"),
     ("mkdir", "file none none/none file/none"),
-    ("unlink", "file dir none"),
+    ("unlink", "file dir none sym"),
     ("rmdir", "file dir none"),
-    ("rename", "file>none file>other dir>none none>other file>none/none file>far/none dir>far/none file>file dir>dir"),
+    ("rename", "file>none file>other dir>none none>other file>none/none file>far/none dir>far/none file>file dir>dir "
+               "sym>none sym>far/none file>sym"),
+    ("symlink", "none sym none/none"),
+    ("link", "file>none file>sym file>none/none file>far/none sym>none sym>far/none dir>none dir>far/none none>other"),
 )
 # What is tried under policies that handle all rights for paths and have rules. `a;b` is `a` and then `b`.
 MOVES = "MAKE_REG|REMOVE_FILE|REFER"
@@ -108,6 +112,19 @@ RULED = (
     ("far:REMOVE_FILE|REFER,box:MAKE_REG", "rename", "far/in>box/none"),
     ("far:REFER,box:MAKE_REG|REFER", "rename", "far/in>box/none"),
     ("far:REMOVE_FILE|REFER,box:REFER", "rename", "far/in>box/none"),
+    # A symbolic link has a right of its own to be made, also when it moves or gets a second name. A second name
+    # takes nothing away, and may not give the file a right either.
+    (".:MAKE_SYM|REMOVE_FILE|REFER", "rename", "sym>none sym>far/none file>none file>sym"),
+    (".:REMOVE_FILE|REMOVE_DIR,dir:MAKE_SYM", "rename", "sym>dir"),
+    (".:REMOVE_FILE|REMOVE_DIR|MAKE_SYM", "rename", "sym>dir"),
+    ("box:MAKE_SYM", "symlink", "box/none none"),
+    (".:MAKE_SYM|REFER", "link", "sym>none sym>far/none file>none"),
+    (".:MAKE_REG|REFER", "link", "file>none file>far/none sym>none"),
+    (".:MAKE_REG|REFER,far:READ_FILE", "link", "file>far/none far/in>none"),
+    (".:MAKE_REG", "link", "file>none file>far/none"),
+    ("far:REFER,box:MAKE_REG|REFER", "link", "far/in>box/none"),
+    ("box:MAKE_REG|REFER", "link", "far/in>box/none"),
+    ("far:REFER,box:MAKE_REG", "link", "far/in>box/none"),
     # A rule is for the directory, whatever its name is.
     (f".:{DIRS},far:READ_FILE", "rename;RDONLY", "far>none;none/in"),
     (f".:{DIRS},far:READ_FILE", "rename;rename;RDONLY", "far>none;box>far;far/old"),
@@ -218,11 +235,14 @@ def main():
     os.close(fd)
 
     def left():
-        """What there is by name: the contents of each file, and its mode if that is not the usual one."""
+        """What there is by name: the contents of each file, and its mode if that is not the usual one. What a
+        symbolic link says comes after an arrow."""
         found = {}
         for name in ("file", "other", "none", "none/in", "dir", "dir/in", "dir/old", "dir/none", "far", "far/in",
-                     "far/old", "far/none", "box", "box/old", "box/none"):
-            if os.path.isdir(name):
+                     "far/old", "far/none", "box", "box/old", "box/none", "sym"):
+            if os.path.islink(name):
+                found[name] = "->" + os.readlink(name)
+            elif os.path.isdir(name):
                 found[name] = "dir"
             elif os.path.exists(name):
                 mode = os.stat(name).st_mode & 0o7777
@@ -251,14 +271,15 @@ def main():
 
     def confined(handled, rules, calls, targets):
         """What calls answer in a child with a policy, and what they changed."""
-        for name in reversed(left()):
-            (os.rmdir if os.path.isdir(name) else os.unlink)(name)
+        for name, held in reversed(left().items()):
+            (os.rmdir if held == "dir" else os.unlink)(name)
         Path("file").write_bytes(BEFORE)
         Path("other").write_bytes(b"other")
         for name in ("dir", "far", "box"):
             os.mkdir(name)
         Path("far/in").write_bytes(b"in")
         Path("box/old").write_bytes(b"old")
+        os.symlink("file", "sym")
         before = left()
         out, into = os.pipe()
         if os.fork() == 0:
@@ -280,6 +301,8 @@ def main():
                         "unlink": ("unlinkat", here, path, 0),
                         "rmdir": ("unlinkat", here, path, known["at"]["AT_REMOVEDIR"]),
                         "rename": ("renameat", here, path, here, new.encode()),
+                        "symlink": ("symlinkat", b"file", here, path),
+                        "link": ("linkat", here, path, here, new.encode(), 0),
                     }.get(words) or ("openat", here, path, sum(ACCESS.get(word) or bits.get(word, 0)
                                                               for word in words.split("|")), 0o644)
                     answers.append(text(call(name, *args)))

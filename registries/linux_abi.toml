@@ -499,6 +499,22 @@ aarch64_value = 103
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "errno"
+name = "ENAMETOOLONG"
+x86_64_value = 36
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 36
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EMLINK"
+x86_64_value = 31
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 31
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "open"
 name = "O_CREAT"
 x86_64_value = 64
@@ -1160,6 +1176,14 @@ name = "LANDLOCK_ACCESS_FS_REFER"
 x86_64_value = 8192
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 8192
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_MAKE_SYM"
+x86_64_value = 4096
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4096
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]

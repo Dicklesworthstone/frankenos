@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: 08ad66cdb81731916b11cc338aa2a89dad927001d358c52efe5ed0b7b1b17b77
+//! Registry SHA-256: 2c34a4afa56ca39d2f7b58d5aaf91ac6cd9a5e777d26e4061f2ae50784ddef70
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -1902,6 +1902,8 @@ pub mod common {
         pub const ENETUNREACH: i64 = 101;
         pub const EALREADY: i64 = 114;
         pub const ECONNABORTED: i64 = 103;
+        pub const ENAMETOOLONG: i64 = 36;
+        pub const EMLINK: i64 = 31;
     }
 
     pub mod open_whole {
@@ -2035,6 +2037,7 @@ pub mod common {
         pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 128;
         pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 256;
         pub const LANDLOCK_ACCESS_FS_REFER: u64 = 8192;
+        pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 4096;
         pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 16384;
     }
 

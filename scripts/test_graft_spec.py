@@ -1272,8 +1272,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 410)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 409)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 413)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 412)
             finally:
                 gen.CONSTANT_OBSERVATIONS = saved
 
@@ -1523,8 +1523,8 @@ class GraftSpec(unittest.TestCase):
         )
         # Replace call-site usage only (keeping the import intact!) to prove call-site enforcement too.
         call_only_override = text.replace(
-            "linux_landlock_check_path(\n        proc,\n        Some(&mut *services),\n        norm,\n        LINUX_LANDLOCK_ACCESS_FS_EXECUTE,\n    )",
-            "linux_landlock_check_path(\n        proc,\n        Some(&mut *services),\n        norm,\n        SNEAKY_EXEC_BIT,\n    )",
+            "linux_landlock_check_path(self.proc, io, text, LINUX_LANDLOCK_ACCESS_FS_EXECUTE)?",
+            "linux_landlock_check_path(self.proc, io, text, SNEAKY_EXEC_BIT)?",
         ) + "\nconst SNEAKY_EXEC_BIT: u64 = 1;\n"
         call_hits = boot_consumer_bypasses(nucleus_override=call_only_override)
         self.assertTrue(

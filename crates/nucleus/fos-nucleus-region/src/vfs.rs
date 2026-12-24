@@ -180,6 +180,8 @@ pub struct VfsNode {
     pub key: NodeKey,
     pub zone_id: u64,
     pub kind: NodeKind,
+    /// The directory that it is in. A file with more names is in more of them, and this is
+    /// one of those.
     pub parent: Option<NodeKey>,
     pub uid: u32,
     pub gid: u32,
@@ -187,12 +189,23 @@ pub struct VfsNode {
     pub label_conf: u64,
     pub size_bytes: usize,
     pub trunc_epoch: u64,
+    /// Whether its last name is gone.
     pub unlinked: bool,
-    pub symlink_target: Option<FixedName>,
     pub times: FileTimes,
     /// When it was made.
     pub born: Moment,
+    /// The bytes of a file, or the path that is written in a symbolic link.
     pub data: [u8; VFS_FILE_MAX_BYTES],
+}
+
+impl VfsNode {
+    /// What a symbolic link says, as it was written.
+    pub fn symlink_target(&self) -> Option<&str> {
+        if self.kind != NodeKind::Symlink {
+            return None;
+        }
+        core::str::from_utf8(self.data.get(..self.size_bytes)?).ok()
+    }
 }
 
 /// Published directory entry `(parent_key, name) -> child_key`.
@@ -493,7 +506,79 @@ impl VfsRuntime {
             Some(node) if node.kind == NodeKind::Directory => {
                 2 + self.entries.as_slice().iter().filter(within).count() as u32
             }
-            Some(_) => 1,
+            Some(_) => {
+                let names = self.entries.as_slice().iter();
+                names.filter(|entry| entry.child == key).count() as u32
+            }
+        }
+    }
+
+    /// Give the file `key` one more name, `name` in the directory `dir`.
+    pub fn add_name(
+        &mut self,
+        dir: NodeKey,
+        name: &str,
+        key: NodeKey,
+        budget: &mut AllocBudget,
+    ) -> Result<(), VfsError> {
+        let mount = self.mount(dir.mount_id)?;
+        let mounted = (mount.mount_id, mount.mount_gen);
+        let is_here = |key: NodeKey| (key.mount_id, key.mount_gen) == mounted;
+        if !mount.server_alive || !is_here(dir) || !is_here(key) {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let (parent, node) = (self.node(dir)?, self.node(key)?);
+        if parent.unlinked || parent.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+        if node.unlinked {
+            return Err(VfsError::NotFound);
+        }
+        // A directory has one way up.
+        if node.kind == NodeKind::Directory {
+            return Err(VfsError::InvalidNode);
+        }
+        let name = FixedName::try_from_str(name)?;
+        if name.as_str().contains('/') || matches!(name.as_str(), "." | "..") {
+            return Err(VfsError::InvalidName);
+        }
+        if self.child(dir, name.as_str())?.is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        let entry = DirEntry {
+            parent: dir,
+            name,
+            child: key,
+        };
+        let made = self.entries.try_push(entry, budget);
+        made.map_err(|_| VfsError::OutOfMemory)?;
+        self.touch(dir, true);
+        self.touch(key, false);
+        self.invalidate_name_cache_entry(dir, name);
+        if let Ok(at) = self.mount_pos(dir.mount_id)
+            && let Some(mount) = self.mounts.get_mut(at)
+        {
+            mount.rename_seq += 1;
+        }
+        Ok(())
+    }
+
+    /// One name of `key` is gone. The node goes with the last.
+    fn lost_a_name(&mut self, key: NodeKey) {
+        let mut names = self.entries.as_slice().iter();
+        let other = names.find(|entry| entry.child == key);
+        let other = other.map(|entry| entry.parent);
+        if let Ok(at) = self.node_pos(key)
+            && let Some(node) = self.nodes.get_mut(at)
+        {
+            match other {
+                Some(dir) => node.parent = Some(dir),
+                None => node.unlinked = true,
+            }
+        }
+        self.touch(key, false);
+        if other.is_none() {
+            self.invalidate_leases_for_node(key);
         }
     }
 
@@ -551,7 +636,6 @@ impl VfsRuntime {
                     size_bytes: 0,
                     trunc_epoch: 0,
                     unlinked: false,
-                    symlink_target: None,
                     times: FileTimes::new(self.date),
                     born: self.date,
                     data: [0u8; VFS_FILE_MAX_BYTES],
@@ -769,12 +853,14 @@ impl VfsRuntime {
         {
             return Err(VfsError::AlreadyExists);
         }
-        let sym = match (kind, symlink_target) {
-            (NodeKind::Symlink, Some(t)) => Some(FixedName::try_from_str(t)?),
-            (NodeKind::Symlink, None) => return Err(VfsError::InvalidName),
-            (_, Some(_)) => return Err(VfsError::InvalidName),
-            (_, None) => None,
+        let text = match (kind, symlink_target) {
+            (NodeKind::Symlink, Some(text)) if !text.is_empty() => text.as_bytes(),
+            (NodeKind::Symlink, _) | (_, Some(_)) => return Err(VfsError::InvalidName),
+            (_, None) => &[],
         };
+        let mut data = [0u8; VFS_FILE_MAX_BYTES];
+        let room = data.get_mut(..text.len()).ok_or(VfsError::InvalidName)?;
+        room.copy_from_slice(text);
         // Reject live duplicate inode_id on the SAME `(mount_id, mount_gen)`; if previously
         // unlinked, bump `inode_gen = max_prev + 1` so old handles NEVER rebind (`fos-9koh`)!
         let mut max_gen = 0u64;
@@ -808,13 +894,12 @@ impl VfsRuntime {
                     gid,
                     mode,
                     label_conf,
-                    size_bytes: 0,
+                    size_bytes: text.len(),
                     trunc_epoch: 0,
                     unlinked: false,
-                    symlink_target: sym,
                     times: FileTimes::new(self.date),
                     born: self.date,
-                    data: [0u8; VFS_FILE_MAX_BYTES],
+                    data,
                 },
                 budget,
             )
@@ -845,8 +930,8 @@ impl VfsRuntime {
         Ok(child_key)
     }
 
-    /// Unlink `(parent_key, name)` — marks node unlinked, removes directory binding, invalidates
-    /// name cache, and bumps `rename_seq` (`fos-9koh`, `fos-qz49`).
+    /// Unlink `(parent_key, name)` — removes directory binding, marks node unlinked if that was
+    /// its last name, invalidates name cache, and bumps `rename_seq` (`fos-9koh`, `fos-qz49`).
     pub fn unlink(&mut self, parent_key: NodeKey, name: &str) -> Result<NodeKey, VfsError> {
         let m = self.mount(parent_key.mount_id)?;
         if !m.server_alive || m.mount_gen != parent_key.mount_gen {
@@ -883,15 +968,9 @@ impl VfsRuntime {
             }
         }
         let _ = self.entries.pop();
-        if let Ok(npos) = self.node_pos(child_key)
-            && let Some(nm) = self.nodes.get_mut(npos)
-        {
-            nm.unlinked = true;
-        }
         self.touch(parent_key, true);
-        self.touch(child_key, false);
+        self.lost_a_name(child_key);
         self.invalidate_name_cache_entry(parent_key, fname);
-        self.invalidate_leases_for_node(child_key);
         if let Ok(mp) = self.mount_pos(parent_key.mount_id)
             && let Some(mm) = self.mounts.get_mut(mp)
         {
@@ -977,16 +1056,10 @@ impl VfsRuntime {
                 {
                     return Err(VfsError::InvalidName);
                 }
-                if let Ok(npos) = self.node_pos(overwritten)
-                    && let Some(nm) = self.nodes.get_mut(npos)
-                {
-                    nm.unlinked = true;
-                }
-                self.touch(overwritten, false);
-                self.invalidate_leases_for_node(overwritten);
                 if let Some(dm) = self.entries.get_mut(dpos) {
                     dm.child = moved_key;
                 }
+                self.lost_a_name(overwritten);
                 // Remove old src entry (adjusting if needed).
                 let len = self.entries.len();
                 for i in spos..(len - 1) {
@@ -1237,8 +1310,7 @@ impl VfsRuntime {
                     if *hops > MAX_SYMLINK_HOPS {
                         return Err(VfsError::SymlinkLoop);
                     }
-                    let target = child.symlink_target.ok_or(VfsError::InvalidName)?;
-                    let target_str = target.as_str();
+                    let target_str = child.symlink_target().ok_or(VfsError::InvalidName)?;
                     if target_str.starts_with('/') {
                         return Err(VfsError::SymlinkEscapeRefused);
                     }
@@ -1261,16 +1333,28 @@ impl VfsRuntime {
                     let (start, target) = ((cur, depth), (target_str, true));
                     cur = self.resolve_beneath_inner(cap_root, start, max_conf, target, hops)?;
                     // Recompute depth from `cap_root` (verify STILL inside cap_root subtree!).
-                    depth = self.depth_under(cap_root, cur)?;
+                    // Nothing goes on from a file, which was found inside.
+                    if self.node(cur)?.kind == NodeKind::Directory {
+                        depth = self.depth_under(cap_root, cur)?;
+                    }
                 }
-                NodeKind::Directory | NodeKind::File | NodeKind::Symlink => {
+                NodeKind::File | NodeKind::Symlink => {
+                    // The directory that it was found in counts. Another name of the file
+                    // can be outside.
+                    let _ = self.depth_under(cap_root, cur)?;
+                    cur = child_key;
+                }
+                NodeKind::Directory => {
                     cur = child_key;
                     depth += 1;
                 }
             }
         }
-        if rel_path.ends_with('/') && self.node(cur)?.kind != NodeKind::Directory {
-            return Err(VfsError::NotDirectory);
+        if self.node(cur)?.kind != NodeKind::Directory {
+            if rel_path.ends_with('/') {
+                return Err(VfsError::NotDirectory);
+            }
+            return Ok(cur);
         }
         // Final ancestor check guarantees rename-during-traversal NEVER escapes `cap_root`!
         let _ = self.depth_under(cap_root, cur)?;
@@ -1672,7 +1756,6 @@ impl VfsRuntime {
                     size_bytes: 0,
                     trunc_epoch: 0,
                     unlinked: false,
-                    symlink_target: None,
                     times: FileTimes::new(self.date),
                     born: self.date,
                     data: [0u8; VFS_FILE_MAX_BYTES],

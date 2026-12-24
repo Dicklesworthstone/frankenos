@@ -49,6 +49,11 @@ stacking, `no_new_privs`, and native gateway isolation
   - The rights to make, remove and move a name are those of the directory that it is in.
   - Between two directories a rename needs `REFER` in both, also under a policy that does not handle
     that right, and what moves may gain no right. Otherwise it fails with `EXDEV`.
+  - A new symbolic link needs `MAKE_SYM` where it is made. A second name needs the right to make what
+    gets it: `MAKE_REG` for a file, `MAKE_SYM` for a link itself. Between two directories the rules
+    for a rename hold as well. A missing right to make comes first, with `EACCES`.
+  - What a link leads to is judged where it is. `readlink` needs no right; that was asked of Linux on
+    both ISAs, but is not in the table.
   - A rule is for a directory and not for its path. It follows a rename, and ends when the directory
     is removed.
   - `stat`, `access`, `chdir`, `chmod` and `open` with `O_PATH` need no right.

@@ -10332,7 +10332,9 @@ fn a_directory_has_the_path_that_leads_to_it_now() {
 /// others. What is refused moves none (`fos-k2d41`).
 #[test]
 fn fos_k2d41_each_change_moves_the_times_it_should() {
-    use fos_nucleus_region::vfs::{FileTimes, Moment, NodeKey, NodeKind, PosixCred, VfsRuntime};
+    use fos_nucleus_region::vfs::{
+        FileTimes, Moment, NodeKey, NodeKind, PosixCred, VfsError, VfsRuntime,
+    };
     let mut alloc = AllocBudget::unlimited();
     let mut vfs = VfsRuntime::new();
     // Before 1970, so that a time that nobody set cannot be mistaken for one.
@@ -10407,6 +10409,28 @@ fn fos_k2d41_each_change_moves_the_times_it_should() {
     moved(&mut vfs, &[], &[]);
     vfs.rename(from, "file", to, "old").unwrap();
     moved(&mut vfs, &[from, to], &[file, old]);
+    // One more name is news about the file as well, and so is one less (`fos-4l01l`).
+    let elsewhere = NodeKey {
+        mount_gen: file.mount_gen + 1,
+        ..file
+    };
+    for (dir, name, node, why) in [
+        (to, "old", file, VfsError::AlreadyExists),
+        (to, "new", old, VfsError::NotFound),
+        (file, "new", file, VfsError::NotDirectory),
+        (top, "new", from, VfsError::InvalidNode),
+        (top, "new", elsewhere, VfsError::StaleMountGeneration),
+        (top, "to/new", file, VfsError::InvalidName),
+        (top, "..", file, VfsError::InvalidName),
+    ] {
+        let refused = vfs.add_name(dir, name, node, &mut alloc);
+        assert_eq!(refused, Err(why), "{name}");
+    }
+    moved(&mut vfs, &[], &[]);
+    vfs.add_name(from, "second", file, &mut alloc).unwrap();
+    moved(&mut vfs, &[from], &[file]);
+    vfs.unlink(from, "second").unwrap();
+    moved(&mut vfs, &[from], &[file]);
     vfs.unlink(to, "old").unwrap();
     moved(&mut vfs, &[to], &[file]);
     // It has no name any more, and is open still.

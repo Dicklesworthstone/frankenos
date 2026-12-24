@@ -434,16 +434,16 @@ impl Found {
     }
 }
 
-/// The device number behind the inode `ino`, or zero: the memory devices have
-/// major 1, the two terminals 5.
-pub(super) const fn device_of(ino: u32) -> u64 {
+/// The major and the minor number of the device behind the inode `ino`, or
+/// zeros: the memory devices have major 1, the two terminals 5.
+pub(super) const fn device_of(ino: u32) -> (u32, u32) {
     const CONSOLE: u32 = Found::CONSOLE.ino();
     const TTY: u32 = Found::zone(Node::Tty).ino();
     match ino {
-        CONSOLE => 5 << 8 | 1,
-        TTY => 5 << 8,
-        _ if ino & MEMORY_INO != 0 => 1 << 8 | (ino & 0xFF) as u64,
-        _ => 0,
+        CONSOLE => (5, 1),
+        TTY => (5, 0),
+        _ if ino & MEMORY_INO != 0 => (1, ino & 0xFF),
+        _ => (0, 0),
     }
 }
 
@@ -525,8 +525,8 @@ impl LinuxProcState {
     }
 }
 
-/// What `norm` names, a path as [`linux_resolve_path`] leaves it. A link at
-/// its end is not followed; one on the way is.
+/// What `norm` names, the text of a [`GuestPath`]. A link at its end is not
+/// followed; one on the way is.
 pub(super) fn find(proc: &LinuxProcState, norm: &str) -> Result<Found, Missing> {
     let mut at = Found::zone(Node::Dir(Dir::Root));
     let mut parts = norm.split('/').filter(|part| !part.is_empty()).peekable();
@@ -797,8 +797,8 @@ pub(super) enum Place<'a> {
     Open(usize),
 }
 
-/// Where `norm` leads, a path as [`linux_resolve_path`] leaves it. A link at
-/// its end counts as itself unless the caller `follows` it.
+/// Where `norm` leads, the text of a [`GuestPath`]. A link at its end counts
+/// as itself unless the caller `follows` it.
 pub(super) fn locate<'a, I: LoadedIo>(
     proc: &LinuxProcState,
     services: Option<&mut I>,
@@ -828,6 +828,22 @@ pub(super) fn locate<'a, I: LoadedIo>(
         }
         _ => Ok(Place::Zone(found)),
     }
+}
+
+/// Where the link at `norm` leads if that is not for its text to say: to what a process has
+/// open, or to the file that one runs. `None` for a link whose text is a path to follow.
+pub(super) fn leads<'a, I: LoadedIo>(
+    proc: &LinuxProcState,
+    services: Option<&mut I>,
+    norm: &'a str,
+    named: &'a mut [u8; BOOT_MAX_NORM_PATH],
+) -> Result<Option<Place<'a>>, i64> {
+    let found = find(proc, norm).map_err(|missing| missing.errno)?;
+    if !matches!(found.node, Node::Link(Link::Fd(_) | Link::Exe)) {
+        return Ok(None);
+    }
+    let place = locate(proc, services, norm, true, named);
+    place.map(Some).map_err(|missing| missing.errno)
 }
 
 /// What `readlink` says of `found`.
@@ -2269,7 +2285,7 @@ pub(super) fn write(
     Ok(len as i64)
 }
 
-/// What the link at `norm` says.
+/// What the link at `norm` says, which is not on the volume.
 #[inline(never)]
 pub(super) fn link_text<I: LoadedIo>(
     proc: &mut LinuxProcState,
@@ -2279,10 +2295,6 @@ pub(super) fn link_text<I: LoadedIo>(
 ) -> Result<(), i64> {
     match find(proc, norm) {
         Err(what) => Err(missing(proc, services, what, norm)),
-        // The volume may hold links that something else made.
-        Ok(found) if found.node == Node::Volume => {
-            Err(unlisted(proc, services, "readlink:data", -LINUX_EINVAL))
-        }
         Ok(found) => link(proc, services, found, out),
     }
 }
@@ -3023,10 +3035,10 @@ pub(super) mod tests {
             assert!(!inodes.contains(&stat.ino), "{path}");
             inodes.push(stat.ino);
         }
-        let device = |path: &str| device_of(find(proc, path).unwrap().ino());
+        let device = |path: &str| stat(proc, find(proc, path).unwrap(), 0).unwrap().special;
         assert_eq!(
             ["dev/null", "dev/zero", "dev/tty", "dev/console", "dev/shm"].map(device),
-            [0x103, 0x105, 0x500, 0x501, 0]
+            [(1, 3), (1, 5), (5, 0), (5, 1), (0, 0)]
         );
         let said = |path: &str| {
             let mut text = [0; 64];

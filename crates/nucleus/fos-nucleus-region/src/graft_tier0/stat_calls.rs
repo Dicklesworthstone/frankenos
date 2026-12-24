@@ -30,7 +30,7 @@ use super::linux_abi::{
         utime::{UTIME_NOW, UTIME_OMIT},
     },
 };
-use super::name_calls::{Done, Given, Names, There, found, low};
+use super::name_calls::{Done, Given, LONGEST_NAME, Names, There, found, low};
 use crate::elf_loader::TargetIsa;
 pub use crate::vfs::{FileTimes, Moment};
 
@@ -60,8 +60,9 @@ pub struct About {
     pub links: u32,
     pub uid: u32,
     pub gid: u32,
-    /// The major and the minor number of the device that a device file stands for.
-    pub special: (u8, u8),
+    /// The major number, of up to 12 bits, and the minor one, of up to 20, of the device
+    /// that a device file stands for.
+    pub special: (u32, u32),
     pub size: u64,
     /// How many units of 512 bytes it takes up.
     pub sectors: u64,
@@ -173,7 +174,7 @@ fn statfs_bytes(holds: &Holds) -> [u8; STATFS_BYTES] {
         (STATFS_BAVAIL, holds.available),
         (STATFS_FILES, holds.files),
         (STATFS_FFREE, holds.free_files),
-        (STATFS_NAMELEN, u64::from(u8::MAX)),
+        (STATFS_NAMELEN, u64::from(LONGEST_NAME)),
         (STATFS_FRSIZE, holds.block),
         (STATFS_FLAGS, holds.mounted | ST_VALID),
     ] {
@@ -320,11 +321,9 @@ fn stat_bytes(isa: TargetIsa, about: &About) -> ([u8; MOST_STAT_BYTES], usize) {
     put(on.links.0, links.get(..on.links.1).unwrap_or_default());
     put(on.uid, &about.uid.to_le_bytes());
     put(on.gid, &about.gid.to_le_bytes());
-    // How `makedev(3)` makes one number of two that are less than 256.
-    put(
-        on.special,
-        &u64::from(u16::from_be_bytes([major, minor])).to_le_bytes(),
-    );
+    // How `makedev(3)` makes one number of the two.
+    let special = minor & 0xFF | major << 8 | (minor & !0xFF) << 12;
+    put(on.special, &u64::from(special).to_le_bytes());
     put(on.size, &about.size.to_le_bytes());
     put(STAT_BLKSIZE, &about.block.to_le_bytes());
     put(STAT_BLOCKS, &about.sectors.to_le_bytes());
@@ -367,8 +366,8 @@ fn statx_bytes(about: &About, asked: u64) -> [u8; STX_BYTES] {
     put(STX_INO, &about.file.to_le_bytes());
     put(STX_SIZE, &about.size.to_le_bytes());
     put(STX_BLOCKS, &about.sectors.to_le_bytes());
-    put(STX_RDEV_MAJOR, &u32::from(major).to_le_bytes());
-    put(STX_RDEV_MINOR, &u32::from(minor).to_le_bytes());
+    put(STX_RDEV_MAJOR, &major.to_le_bytes());
+    put(STX_RDEV_MINOR, &minor.to_le_bytes());
     put(STX_DEV_MINOR, &u32::from(about.device).to_le_bytes());
     put(STX_MNT_ID, &about.mount.to_le_bytes());
     let FileTimes {
@@ -727,6 +726,23 @@ mod tests {
             ] {
                 assert_eq!(word(&bytes, at), want, "{asked:#x}: {at}");
             }
+        }
+        // What Linux 6.12 said of device files that were made with these numbers.
+        for (special, number) in [
+            ((0, 0), 0),
+            ((1, 3), 0x103),
+            ((255, 256), 0x10_FF00),
+            ((256, 255), 0x1_00FF),
+            ((300, 70_000), 0x1111_2C70),
+            ((4_095, 1_048_575), 0xFFFF_FFFF),
+        ] {
+            let about = About { special, ..about };
+            for (at, isa) in [(40, TargetIsa::X86_64), (32, TargetIsa::Aarch64)] {
+                assert_eq!(word(&stat_bytes(isa, &about).0, at), number, "{special:?}");
+            }
+            let (major, minor): (u64, u64) = (special.0.into(), special.1.into());
+            let both = word(&statx_bytes(&about, 0), 128);
+            assert_eq!(both, minor << 32 | major, "{special:?}");
         }
     }
 }

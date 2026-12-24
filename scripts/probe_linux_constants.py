@@ -157,6 +157,8 @@ ERRNO = (
     ("ENETUNREACH", "connect.2#ERRORS"),
     ("EALREADY", "connect.2#ERRORS"),
     ("ECONNABORTED", "errno.3#DESCRIPTION"),
+    ("ENAMETOOLONG", "open.2#ERRORS"),
+    ("EMLINK", "link.2#ERRORS"),
 )
 OPEN_SCANNED = ("O_CREAT", "O_TRUNC", "O_APPEND", "O_NONBLOCK", "O_DIRECTORY", "O_CLOEXEC", "O_EXCL",
                 "O_NOFOLLOW", "O_NOATIME", "O_NOCTTY", "O_DIRECT", "O_PATH")
@@ -205,6 +207,7 @@ LANDLOCK_ACCESS_FS = (
     "LANDLOCK_ACCESS_FS_REMOVE_FILE",
     "LANDLOCK_ACCESS_FS_MAKE_DIR",
     "LANDLOCK_ACCESS_FS_MAKE_REG",
+    "LANDLOCK_ACCESS_FS_MAKE_SYM",
     "LANDLOCK_ACCESS_FS_REFER",
     "LANDLOCK_ACCESS_FS_TRUNCATE",
 )
@@ -710,10 +713,15 @@ def provoke(name, tmp, lib):
             value = failure(lambda: fcntl.lockf(file, fcntl.LOCK_EX, 1, 1))
         os.waitpid(pid, 0)
         return value
-    if name == "ENOLCK":
-        # The trace recorder answers in the kernel's place, and only this call: Python itself calls fcntl().
-        code = "import fcntl, os\ntry: fcntl.flock(0, fcntl.LOCK_SH)\nexcept OSError as error: os.write(1, b'%d' % error.errno)\n"
-        told = subprocess.run(["strace", "-qq", "-o", "/dev/null", "-e", f"inject=flock:error={name}", sys.executable, "-ISB", "-c", code],
+    if name == "ENAMETOOLONG":
+        return failure(lambda: os.open(os.path.join(tmp, "x" * 256), os.O_RDONLY))
+    if name in ("ENOLCK", "EMLINK"):
+        # The trace recorder answers in the kernel's place, and only this call: Python itself calls fcntl(), and
+        # no file in the memory of this machine ever has too many names.
+        call, asks = {"ENOLCK": ("flock", "fcntl.flock(0, fcntl.LOCK_SH)"),
+                      "EMLINK": ("linkat", "os.link('/a', '/b', follow_symlinks=False)")}[name]
+        code = f"import fcntl, os\ntry: {asks}\nexcept OSError as error: os.write(1, b'%d' % error.errno)\n"
+        told = subprocess.run(["strace", "-qq", "-o", "/dev/null", "-e", f"inject={call}:error={name}", sys.executable, "-ISB", "-c", code],
                               capture_output=True, text=True, timeout=PATIENCE)
         return integer(told.stdout)
     raise ProbeError("unknown_case")
@@ -1904,7 +1912,7 @@ def observe_prctl_seccomp_audit(lib, table, errnos):
 
 
 def observe_landlock(lib, table, pr_map, errnos):
-    # Discover LANDLOCK_CREATE_RULESET_VERSION, rule types, and all ten LANDLOCK_ACCESS_FS_* bits
+    # Discover LANDLOCK_CREATE_RULESET_VERSION, rule types, and all eleven LANDLOCK_ACCESS_FS_* bits
     # via strace fault-injection decode, then verify every bit via live Landlock kernel enforcement!
     code = (
         f"import ctypes, struct\n"
@@ -1944,7 +1952,7 @@ def observe_landlock(lib, table, pr_map, errnos):
         "landlock_fs_bits",
     )
     # Second witness: live landlock_create_ruleset(NULL, 0, ver_flag) returns ABI version >= 3,
-    # creating a ruleset + adding path & net rules succeeds, and each of the ten filesystem rights
+    # creating a ruleset + adding path & net rules succeeds, and each of the eleven filesystem rights
     # denies the matching operation when unhandled/ungranted and permits it once granted via PATH_BENEATH.
     abi = lib.syscall(ctypes.c_long(table["landlock_create_ruleset"]), ctypes.c_void_p(0), ctypes.c_long(0), ctypes.c_long(ver_flag))
     require(abi >= 3, "landlock_version_live")
@@ -2088,6 +2096,11 @@ def observe_landlock(lib, table, pr_map, errnos):
         bit_mkr = access_fs["LANDLOCK_ACCESS_FS_MAKE_REG"]
         require(run_ll(bit_mkr, None, 0, lambda: os.close(os.open(mkr, os.O_WRONLY | os.O_CREAT, 0o600))) == errnos["EACCES"], "ll_deny_MAKE_REG")
         require(run_ll(bit_mkr, td, bit_mkr, lambda: os.close(os.open(mkr, os.O_WRONLY | os.O_CREAT, 0o600))) == 0, "ll_allow_MAKE_REG")
+
+        mks = os.path.join(td, "mks")
+        bit_mks = access_fs["LANDLOCK_ACCESS_FS_MAKE_SYM"]
+        require(run_ll(bit_mks, None, 0, lambda: os.symlink("to", mks)) == errnos["EACCES"], "ll_deny_MAKE_SYM")
+        require(run_ll(bit_mks, td, bit_mks, lambda: os.symlink("to", mks)) == 0, "ll_allow_MAKE_SYM")
 
         rsrc = os.path.join(td, "rsrc")
         rdst = os.path.join(td, "rdst")

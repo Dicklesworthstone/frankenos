@@ -87,6 +87,7 @@ landlock RDONLY dir = ok EACCES:READ_DIR
 landlock RDONLY none = ENOENT
 landlock RDONLY link-file = ok EACCES:READ_FILE
 landlock RDONLY link-dir = ok EACCES:READ_DIR
+landlock RDONLY sym = ok EACCES:READ_FILE
 landlock RDONLY|DIRECTORY file = ENOTDIR
 landlock RDONLY|DIRECTORY dir = ok EACCES:READ_DIR
 landlock RDONLY|DIRECTORY none = ENOENT
@@ -128,6 +129,7 @@ landlock mkdir file/none = ENOTDIR
 landlock unlink file = ok+file=gone EACCES:REMOVE_FILE
 landlock unlink dir = EISDIR EACCES:REMOVE_FILE
 landlock unlink none = ENOENT
+landlock unlink sym = ok+sym=gone EACCES:REMOVE_FILE
 landlock rmdir file = ENOTDIR EACCES:REMOVE_DIR
 landlock rmdir dir = ok+dir=gone EACCES:REMOVE_DIR
 landlock rmdir none = ENOENT
@@ -136,10 +138,25 @@ landlock rename file>other = ok+file=gone+other=abcdef EACCES:MAKE_REG|REMOVE_FI
 landlock rename dir>none = ok+dir=gone+none=dir EACCES:MAKE_DIR|REMOVE_DIR
 landlock rename none>other = ENOENT
 landlock rename file>none/none = ENOENT
-landlock rename file>far/none = ok+file=gone+far/none=abcdef EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_DIR|REMOVE_DIR|REFER EACCES:MAKE_REG|REMOVE_FILE
-landlock rename dir>far/none = ok+dir=gone+far/none=dir EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_REG|REMOVE_FILE|REFER EACCES:MAKE_DIR|REMOVE_DIR
+landlock rename file>far/none = ok+file=gone+far/none=abcdef EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_DIR|MAKE_SYM|REMOVE_DIR|REFER EACCES:MAKE_REG|REMOVE_FILE
+landlock rename dir>far/none = ok+dir=gone+far/none=dir EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_REG|MAKE_SYM|REMOVE_FILE|REFER EACCES:MAKE_DIR|REMOVE_DIR
 landlock rename file>file = ok EACCES:MAKE_REG|REMOVE_FILE
 landlock rename dir>dir = ok EACCES:MAKE_DIR|REMOVE_DIR
+landlock rename sym>none = ok+sym=gone+none=->file EACCES:MAKE_SYM|REMOVE_FILE
+landlock rename sym>far/none = ok+sym=gone+far/none=->file EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_REG|MAKE_DIR|REMOVE_DIR|REFER EACCES:MAKE_SYM|REMOVE_FILE
+landlock rename file>sym = ok+file=gone+sym=abcdef EACCES:MAKE_REG|REMOVE_FILE
+landlock symlink none = ok+none=->file EACCES:MAKE_SYM
+landlock symlink sym = EEXIST
+landlock symlink none/none = ENOENT
+landlock link file>none = ok+none=abcdef EACCES:MAKE_REG
+landlock link file>sym = EEXIST
+landlock link file>none/none = ENOENT
+landlock link file>far/none = ok+far/none=abcdef EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_DIR|MAKE_SYM|REMOVE_FILE|REMOVE_DIR|REFER EACCES:MAKE_REG
+landlock link sym>none = ok+none=->file EACCES:MAKE_SYM
+landlock link sym>far/none = ok+far/none=->file EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_REG|MAKE_DIR|REMOVE_FILE|REMOVE_DIR|REFER EACCES:MAKE_SYM
+landlock link dir>none = EPERM EACCES:MAKE_DIR
+landlock link dir>far/none = EPERM EXDEV:READ_FILE|READ_DIR|WRITE_FILE|TRUNCATE|MAKE_REG|MAKE_SYM|REMOVE_FILE|REMOVE_DIR|REFER EACCES:MAKE_DIR
+landlock link none>other = ENOENT
 landlock far:READ_FILE RDONLY far/in = ok
 landlock far:READ_FILE RDONLY file = EACCES
 landlock far:READ_DIR RDONLY far = ok
@@ -172,6 +189,27 @@ landlock far:REMOVE_FILE,box:MAKE_REG|REFER rename far/in>box/none = EXDEV
 landlock far:REMOVE_FILE|REFER,box:MAKE_REG rename far/in>box/none = EXDEV
 landlock far:REFER,box:MAKE_REG|REFER rename far/in>box/none = EACCES
 landlock far:REMOVE_FILE|REFER,box:REFER rename far/in>box/none = EACCES
+landlock .:MAKE_SYM|REMOVE_FILE|REFER rename sym>none = ok+sym=gone+none=->file
+landlock .:MAKE_SYM|REMOVE_FILE|REFER rename sym>far/none = ok+sym=gone+far/none=->file
+landlock .:MAKE_SYM|REMOVE_FILE|REFER rename file>none = EACCES
+landlock .:MAKE_SYM|REMOVE_FILE|REFER rename file>sym = EACCES
+landlock .:REMOVE_FILE|REMOVE_DIR,dir:MAKE_SYM rename sym>dir = EACCES
+landlock .:REMOVE_FILE|REMOVE_DIR|MAKE_SYM rename sym>dir = EISDIR
+landlock box:MAKE_SYM symlink box/none = ok+box/none=->file
+landlock box:MAKE_SYM symlink none = EACCES
+landlock .:MAKE_SYM|REFER link sym>none = ok+none=->file
+landlock .:MAKE_SYM|REFER link sym>far/none = ok+far/none=->file
+landlock .:MAKE_SYM|REFER link file>none = EACCES
+landlock .:MAKE_REG|REFER link file>none = ok+none=abcdef
+landlock .:MAKE_REG|REFER link file>far/none = ok+far/none=abcdef
+landlock .:MAKE_REG|REFER link sym>none = EACCES
+landlock .:MAKE_REG|REFER,far:READ_FILE link file>far/none = EXDEV
+landlock .:MAKE_REG|REFER,far:READ_FILE link far/in>none = ok+none=in
+landlock .:MAKE_REG link file>none = ok+none=abcdef
+landlock .:MAKE_REG link file>far/none = EXDEV
+landlock far:REFER,box:MAKE_REG|REFER link far/in>box/none = ok+box/none=in
+landlock box:MAKE_REG|REFER link far/in>box/none = EXDEV
+landlock far:REFER,box:MAKE_REG link far/in>box/none = EXDEV
 landlock .:MAKE_DIR|REMOVE_DIR,far:READ_FILE rename;RDONLY far>none;none/in = ok;ok+far=gone+far/in=gone+none=dir+none/in=in
 landlock .:MAKE_DIR|REMOVE_DIR,far:READ_FILE rename;rename;RDONLY far>none;box>far;far/old = ok;ok;EACCES+far/in=gone+box=gone+box/old=gone+none=dir+none/in=in+far/old=old
 landlock .:MAKE_DIR|REMOVE_DIR,far:READ_FILE,dir:READ_FILE rename;RDONLY far>dir;dir/in = ok;ok+far=gone+far/in=gone+dir/in=in

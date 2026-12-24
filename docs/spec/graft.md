@@ -277,12 +277,34 @@ The lab and the boot kernel decide these groups of calls with the same code
   there: open it, empty it, make it, or refuse. Each embedding resolves the path,
   says what it found and whether the program may read, write or add it, and then
   does what it is told. A policy of the zone or of Landlock is asked after that.
-- A relative path starts at the working directory, or at the directory that the
-  call's descriptor has open. The boot kernel has one function for this,
-  `linux_start_of_path`, and every call that takes a path goes through it. In the
-  lab `openat` and the calls on names take one, and `VfsRuntime::resolve_from`
-  starts it. A path may go up with `..` from where it starts, and never out of the
-  zone.
+- Following a path: `graft_tier0::name_calls::walk`, for every call that takes one,
+  `openat` and `execve` too (`fos-4l01l`). It starts at the root of the zone, at the
+  working directory or at the directory that the call's descriptor has open, and goes
+  one name at a time. Each step, also one that is `.` or `..`, needs the right to search
+  the directory that it starts from. `..` leads to the directory above the one that was
+  reached, and at the root stays there, so no path leads out of the zone. A symbolic
+  link on the way is always followed. One at the end is followed if the call follows
+  links or a slash comes after it. What it says goes on from the directory that has it,
+  or from the root. One path goes through at most 40 links, and the next one is
+  `ELOOP`. A path and what a link says have at most 4,095 bytes, and a name 255; beyond
+  that the answer is `ENAMETOOLONG`, but `ENOENT` under `/proc` and `/sys` and in a
+  directory that was removed. Each embedding takes the single steps through the `Names`
+  trait. A link under `/proc/<pid>/fd` leads to what is open and not to the path that
+  the link shows.
+- `symlink` and `symlinkat` read what the link is to say before the path that it gets,
+  and nobody looks for what it leads to. `link` and `linkat` find the file before they
+  look at its new name. A symbolic link gets the second name for itself unless
+  `AT_SYMLINK_FOLLOW` is there. What refuses them comes in this order: an unknown flag,
+  the old path, the way to the new name, a name that something has, a slash after it, a
+  read-only file system, another file system, a policy, the modes, a directory, and a
+  file whose last name was removed. A file is on the volume until its last name is gone
+  and nobody has it open. It has at most 65,000 names there, as on ext4 under Linux, and
+  one more is `EMLINK`.
+- `O_PATH` with `O_NOFOLLOW` opens a symbolic link itself. The descriptor says what the
+  link says and what it is, also after a rename and after its last name is gone, and gives
+  it another name with `AT_EMPTY_PATH`. There is nothing to read in it. The link under
+  `/proc/<pid>/fd` that stands for it leads to it, and an `open` of that is `ELOOP`
+  without `O_PATH`.
 - The working directory and an open directory are the directory and not its name
   (`fos-66wle`). They follow a rename, also of a directory above, by whichever
   process. After its removal the program is still in it, or has it open: `.` is that
@@ -426,25 +448,23 @@ an ext4 inode can hold, Linux 6.12 keeps the nanoseconds and Linux 7.0 drops the
 embeddings keep them. The rows ask, so the Linux host asks a file system that has room for
 later times. `syncfs` writes back every file of the zone, whichever file system its
 descriptor is from.
-An `openat` that creates through a link to nothing makes the target on Linux and
-answers `EEXIST` in the lab. The boot kernel does not follow a symbolic link on
-its volume and answers `EIO`; only the lab and the Linux host answer the rows
-about links. If the directory above a removed one was removed as well, `..` leads to
+The boot kernel cannot open a link of `/proc` itself with `O_PATH` and `O_NOFOLLOW`,
+which is a gap with `EINVAL`.
+If the directory above a removed one was removed as well, `..` leads to
 that one on Linux and in the lab, and the boot kernel answers `ENOENT`. It also has
 no `/proc/self/cwd` and no `/proc/self/root`, and a directory whose path becomes
 longer than 69 bytes through a rename counts as removed. On Linux a write, `truncate`
 and `ftruncate` by a user take the set-user-ID and set-group-ID bits from a file, and
-here they stay; no program here gets another user through them. At the root of the
-zone Linux stays where it is for `..`; the lab answers `EPERM`, and the boot kernel
-answers `ENOENT` and records the attempt in the audit log, except in the calls on names,
-where it stays at the root too. Those calls go along a path step by step. All
-others of the boot kernel first take each `..` out of the text together with the
-name before it, so `none/../file` leads them to the file, and Linux and the lab
-answer `ENOENT`. `renameat2` with `RENAME_EXCHANGE` or `RENAME_WHITEOUT` is a gap
-with `EINVAL`. So are a path and a name that are longer than the embedding takes,
-where Linux takes 4,095 and 255 bytes and answers `ENAMETOOLONG` beyond that, and
-in the boot kernel a name on the volume with other characters than letters, digits,
-`.`, `_` and `-`, or one that is more than four names deep. `fchmod` on a pipe or a
+here they stay; no program here gets another user through them.
+A symbolic link of the lab says at most 256 bytes; a longer text is a gap with
+`ENAMETOOLONG`.
+`renameat2` with `RENAME_EXCHANGE` or `RENAME_WHITEOUT` is a gap
+with `EINVAL`. So is making a file whose path, once the links are followed, is longer than
+69 bytes in the boot kernel, or whose name is longer than 64 in the lab, and
+in the boot kernel one on the volume with other characters in its name than letters, digits,
+`.`, `_` and `-`, or one that is more than four names deep. If Linux has put such a file on
+the volume, every call that finds it is refused in the same way; if nothing has the name,
+a call that only looks for it says `ENOENT`, as Linux does. `fchmod` on a pipe or a
 socket changes its mode on Linux and is a gap with `EINVAL` here. A zone has one
 user, so no row asks who may remove what in a directory with the sticky bit.
 Times come from the date clock that `clock_gettime` shows, which starts at one fixed
@@ -484,8 +504,7 @@ them `EDEADLK` once nothing in the instance can end any wait. `flock` refuses an
 operation with an unknown bit, and Linux ignores the bit 32. The two ends of a pipe
 are one file, as on Linux. Two openings of a file that is neither on the volume nor a
 memory device, such as one of `/proc`, do not see each other's locks; on Linux they do.
-The boot kernel knows a file on the volume by its path, so two
-hard links to one file are two files for locks. A zone holds at most 512 locks, and
+A zone holds at most 512 locks, and
 the next one gets `ENOLCK`.
 The lab runs one program at a time, so one that would have to wait for a lock stops
 with a fault.

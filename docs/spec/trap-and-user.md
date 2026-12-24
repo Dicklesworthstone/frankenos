@@ -185,10 +185,13 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   could leave if all eight were written. A block of a file's contents is always
   written in full, as one request with one flush and one read of what the disk
   then holds. A power cut can leave any of its eight sectors old and the others
-  new. Once a read or write has failed, or the disk contradicts a copy, the
-  copies are dropped and all eight sectors are written from then on: after a
-  failed flush a disk may go on returning bytes that it has not stored and
-  never will.
+  new. The record of a name can lie in two sectors. If a file or a link takes
+  over a name and a cut comes between them, the name already leads to the new
+  one, and a listing of the directory still gives the old kind of file. A path
+  goes by the inode, and `e2fsck` puts the kind right. Once a read or write has
+  failed, or the disk contradicts a copy, the copies are dropped and all eight
+  sectors are written from then on: after a failed flush a disk may go on
+  returning bytes that it has not stored and never will.
 * What a program does to the volume, to the network and against the policy goes
   into an audit log (`fos-2yv79`): the blocks of the WITNESS partition after
   its genesis record, or four blocks of the data partition on a disk without

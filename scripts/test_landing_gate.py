@@ -4705,6 +4705,40 @@ class Landing(unittest.TestCase):
                    12 * 4096 + 4):
             with self.subTest(at=at), self.assertRaises(ValueError):
                 test_rel01_e2e.ext4_tree(lost[:at] + bytes([lost[at] ^ 1]) + lost[at + 1:])
+        # fos-4l01l: the same file as a symbolic link. One of 60 bytes or more has a block for what it says. In a
+        # shorter one that is where the extents were, and the block is free.
+        many = test_rel01_e2e.ext4_tree(lost)["many"].blocks[0] * 4096
+        linked = bytearray(lost)
+        struct.pack_into("<HHI", linked, node, 0o120777, 0, 60)
+        with self.assertRaisesRegex(ValueError, "type of 'many/gone'"):
+            test_rel01_e2e.ext4_tree(linked)
+        linked[linked.index(b"gone", many) - 1] = 7
+        long = test_rel01_e2e.ext4_tree(linked)["many/gone"]
+        self.assertEqual((long.mode, len(long.blocks), long.data), (0o120777, 1, b"001" + bytes(57)))
+        struct.pack_into("<I", linked, node + 4, 59)
+        with self.assertRaisesRegex(ValueError, "blocks of inode 15"):
+            test_rel01_e2e.ext4_tree(linked)
+        struct.pack_into("<I", linked, node + 28, 0)
+        linked[node + 40:node + 99] = b"../links/" * 6 + b"where"
+        with self.assertRaisesRegex(ValueError, "bitmap in block 2"):
+            test_rel01_e2e.ext4_tree(linked)
+        linked[2 * 4096 + long.blocks[0] // 8] ^= 1 << long.blocks[0] % 8
+        for form, at in (("<I", 1024 + 12), ("<H", 4096 + 12)):
+            struct.pack_into(form, linked, at, *(count + 1 for count in struct.unpack_from(form, linked, at)))
+        short = test_rel01_e2e.ext4_tree(linked)["many/gone"]
+        self.assertEqual((short.blocks, short.data), ([], b"../links/" * 6 + b"where"))
+        # What the program may leave there, and what it may not.
+        left = {name: test_rel01_e2e.Ext4Node(mode, links, [40] * blocks, data or b"", ())
+                for name, (mode, links, blocks, data) in test_rel01_e2e.LINKS.items()}
+        self.assertIsNone(test_rel01_e2e.links_divergence(left))
+        for name, other in (("/two", {"links": 2}), ("/short", {"data": b"two"}), ("/moved", {"blocks": []}),
+                            ("/hello", {"mode": 0o100777}), ("", {"links": 3})):
+            with self.subTest(name=name, other=other):
+                wrong = test_rel01_e2e.links_divergence(left | {name: left[name]._replace(**other)})
+                self.assertTrue(wrong and wrong.startswith("/data/links has {" + repr(name) + ": "), wrong)
+        self.assertIn("'/long': (", test_rel01_e2e.links_divergence(left | {"/long": left["/moved"]}))
+        self.assertIn("'/one': None", test_rel01_e2e.links_divergence(
+            {name: node for name, node in left.items() if name != "/one"}))
         # A disk that changed nothing, or lost the new file to the power cut, is not what the case wants.
         disk[64 * 512:] = lost
         struct.pack_into("<Q", disk, 1024 + 128 + 40, len(disk) // 512 - 1)

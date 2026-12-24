@@ -805,6 +805,17 @@ impl Opening {
         Ok(Self { slash, ..self })
     }
 
+    /// The same once the path was followed. `slash` says whether the path in the last
+    /// symbolic link ends in a slash, which counts as much as one in the path itself.
+    /// Linux makes no file under such a name, whatever has it.
+    pub fn ends_in(self, slash: bool) -> Result<Self, i64> {
+        let slash = self.slash || slash;
+        if slash && self.creates() {
+            return Err(-EISDIR);
+        }
+        Ok(Self { slash, ..self })
+    }
+
     fn has(&self, flag: u64) -> bool {
         self.flags & flag != 0
     }
@@ -864,10 +875,6 @@ impl Opening {
     /// What to do with what is at the path, or what the program is told. The
     /// directory that has the last name of the path, or would get it, is there.
     pub fn step(&self, found: Found) -> Result<Step, i64> {
-        if self.creates() && self.slash {
-            // Linux makes no file under such a name, whatever has it.
-            return Err(-EISDIR);
-        }
         if self.is_exclusive() && !matches!(found, Found::Nothing(_)) {
             return Err(-EEXIST);
         }
@@ -1153,6 +1160,7 @@ mod tests {
                     });
                     let decided = decided.and_then(|opening| opening.at(name.as_bytes()));
                     let decided = decided.and_then(|opening| {
+                        let opening = opening.ends_in(false)?;
                         let place = name.trim_end_matches('/');
                         let (reads, writes) = (may(bits & 0o400 != 0), may(bits & 0o200 != 0));
                         let named = place.strip_prefix("to-");
