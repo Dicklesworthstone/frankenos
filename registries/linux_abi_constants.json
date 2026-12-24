@@ -3,7 +3,7 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "32fd5ccd047caf4eafb41dc95c8013201b40dd440796027e0aeec47213e52f79",
+    "observer_sha256": "4199b2c0ec3530e5e89cf1595540c7a08b0b1d5abc8d6d3ea9258d7cd3386cbe",
     "syscalls": {
       "exit": 60,
       "exit_group": 231,
@@ -168,7 +168,10 @@
       "POLLERR": 8,
       "POLLHUP": 16,
       "POLLNVAL": 32,
-      "POLLRDHUP": 8192
+      "POLLRDHUP": 8192,
+      "POLLRDNORM": 64,
+      "POLLWRNORM": 256,
+      "POLLWRBAND": 512
     },
     "ioctl": {
       "TCGETS": 21505,
@@ -205,6 +208,12 @@
       "EPOLL_CTL_DEL": 2,
       "EPOLL_CTL_MOD": 3
     },
+    "epoll_flag": {
+      "EPOLLET": 2147483648,
+      "EPOLLONESHOT": 1073741824,
+      "EPOLLWAKEUP": 536870912,
+      "EPOLLEXCLUSIVE": 268435456
+    },
     "eventfd": {
       "EFD_SEMAPHORE": 1
     },
@@ -220,7 +229,8 @@
       "TIMER_ABSTIME": 1
     },
     "timerfd_flag": {
-      "TFD_TIMER_ABSTIME": 1
+      "TFD_TIMER_ABSTIME": 1,
+      "TFD_TIMER_CANCEL_ON_SET": 2
     },
     "prctl": {
       "PR_SET_NAME": 15,
@@ -591,6 +601,19 @@
       "RU_MAXRSS": 32,
       "RU_BYTES": 144
     },
+    "rusage_who": {
+      "RUSAGE_SELF": 0,
+      "RUSAGE_CHILDREN": -1,
+      "RUSAGE_THREAD": 1
+    },
+    "tms": {
+      "TMS_UTIME": 0,
+      "TMS_STIME": 8,
+      "TMS_CUTIME": 16,
+      "TMS_CSTIME": 24,
+      "TMS_BYTES": 32,
+      "CLK_TCK": 100
+    },
     "msghdr": {
       "MSGHDR_NAME": 0,
       "MSGHDR_NAMELEN": 8,
@@ -633,7 +656,7 @@
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "32fd5ccd047caf4eafb41dc95c8013201b40dd440796027e0aeec47213e52f79",
+    "observer_sha256": "4199b2c0ec3530e5e89cf1595540c7a08b0b1d5abc8d6d3ea9258d7cd3386cbe",
     "syscalls": {
       "exit": 93,
       "exit_group": 94,
@@ -786,7 +809,10 @@
       "POLLERR": 8,
       "POLLHUP": 16,
       "POLLNVAL": 32,
-      "POLLRDHUP": 8192
+      "POLLRDHUP": 8192,
+      "POLLRDNORM": 64,
+      "POLLWRNORM": 256,
+      "POLLWRBAND": 512
     },
     "ioctl": {
       "TCGETS": 21505,
@@ -823,6 +849,12 @@
       "EPOLL_CTL_DEL": 2,
       "EPOLL_CTL_MOD": 3
     },
+    "epoll_flag": {
+      "EPOLLET": 2147483648,
+      "EPOLLONESHOT": 1073741824,
+      "EPOLLWAKEUP": 536870912,
+      "EPOLLEXCLUSIVE": 268435456
+    },
     "eventfd": {
       "EFD_SEMAPHORE": 1
     },
@@ -838,7 +870,8 @@
       "TIMER_ABSTIME": 1
     },
     "timerfd_flag": {
-      "TFD_TIMER_ABSTIME": 1
+      "TFD_TIMER_ABSTIME": 1,
+      "TFD_TIMER_CANCEL_ON_SET": 2
     },
     "prctl": {
       "PR_SET_NAME": 15,
@@ -1209,6 +1242,19 @@
       "RU_STIME": 16,
       "RU_MAXRSS": 32,
       "RU_BYTES": 144
+    },
+    "rusage_who": {
+      "RUSAGE_SELF": 0,
+      "RUSAGE_CHILDREN": -1,
+      "RUSAGE_THREAD": 1
+    },
+    "tms": {
+      "TMS_UTIME": 0,
+      "TMS_STIME": 8,
+      "TMS_CUTIME": 16,
+      "TMS_CSTIME": 24,
+      "TMS_BYTES": 32,
+      "CLK_TCK": 100
     },
     "msghdr": {
       "MSGHDR_NAME": 0,

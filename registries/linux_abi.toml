@@ -763,6 +763,30 @@ aarch64_value = 8192
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "poll"
+name = "POLLRDNORM"
+x86_64_value = 64
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 64
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "poll"
+name = "POLLWRNORM"
+x86_64_value = 256
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 256
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "poll"
+name = "POLLWRBAND"
+x86_64_value = 512
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 512
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "ioctl"
 name = "TCGETS"
 x86_64_value = 21505
@@ -931,6 +955,38 @@ aarch64_value = 3
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "epoll_flag"
+name = "EPOLLET"
+x86_64_value = 2147483648
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2147483648
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "epoll_flag"
+name = "EPOLLONESHOT"
+x86_64_value = 1073741824
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1073741824
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "epoll_flag"
+name = "EPOLLWAKEUP"
+x86_64_value = 536870912
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 536870912
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "epoll_flag"
+name = "EPOLLEXCLUSIVE"
+x86_64_value = 268435456
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 268435456
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "eventfd"
 name = "EFD_SEMAPHORE"
 x86_64_value = 1
@@ -1000,6 +1056,14 @@ name = "TFD_TIMER_ABSTIME"
 x86_64_value = 1
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "timerfd_flag"
+name = "TFD_TIMER_CANCEL_ON_SET"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -3159,6 +3223,78 @@ name = "RU_BYTES"
 x86_64_value = 144
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 144
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rusage_who"
+name = "RUSAGE_SELF"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rusage_who"
+name = "RUSAGE_CHILDREN"
+x86_64_value = -1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = -1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "rusage_who"
+name = "RUSAGE_THREAD"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "tms"
+name = "TMS_UTIME"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "tms"
+name = "TMS_STIME"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "tms"
+name = "TMS_CUTIME"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "tms"
+name = "TMS_CSTIME"
+x86_64_value = 24
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 24
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "tms"
+name = "TMS_BYTES"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "tms"
+name = "CLK_TCK"
+x86_64_value = 100
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 100
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
