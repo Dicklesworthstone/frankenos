@@ -13772,6 +13772,8 @@ struct SeenDatagrams {
 struct LinuxTask {
     pid: u64,
     ppid: u64,
+    /// Stays with this process across a switch or a change of image.
+    usage: process_calls::Usage,
     /// The program in its memory.
     image: LoadedImage,
     heap: Heap,
@@ -13953,6 +13955,7 @@ struct LinuxParked {
 struct LinuxEnded {
     pid: u64,
     ppid: u64,
+    used: process_calls::CpuTime,
     /// As `wait4` reports it.
     status: u32,
 }
@@ -13983,6 +13986,9 @@ const TURNS_BEFORE_LISTENER: u32 = 4;
 
 struct LinuxProcState {
     isa: TargetIsa,
+    /// Frame's (monotonic, user) sample at the start of this task's turn.
+    /// Nobody owns a turn while the kernel waits or swaps images.
+    cpu_since: Option<(u64, u64)>,
     /// The process in the window.
     task: LinuxTask,
     /// Those outside it, the one that has waited longest first.
@@ -14712,6 +14718,7 @@ fn alloc_linux_proc_state(
     let mut task = LinuxTask {
         pid,
         ppid: INIT_PID,
+        usage: process_calls::Usage::default(),
         image,
         heap: Heap { start: 0, now: 0 },
         mmap_base: 0,
@@ -14737,6 +14744,7 @@ fn alloc_linux_proc_state(
     }
     slot.push(LinuxProcState {
         isa,
+        cpu_since: None,
         task,
         parked: Vec::new(),
         closing: Vec::new(),
@@ -19952,12 +19960,16 @@ impl process_calls::Parent for GuestCaller<'_, '_> {
         self.proc.children_of(self.proc.task.pid)
     }
 
-    fn forget(&mut self, pid: u64) {
-        for child in &mut self.proc.ended {
-            if child.is_some_and(|child| child.pid == pid) {
-                *child = None;
-            }
-        }
+    fn reap(&mut self, pid: u64) -> Option<process_calls::CpuTime> {
+        let parent = self.proc.task.pid;
+        let ended =
+            self.proc.ended.iter_mut().find(|entry| {
+                entry.is_some_and(|child| child.pid == pid && child.ppid == parent)
+            })?;
+        let used = ended.take()?.used;
+        let usage = &mut self.proc.task.usage;
+        usage.waited = usage.waited.plus(used);
+        Some(used)
     }
 }
 
@@ -22862,6 +22874,41 @@ fn linux_move(enter: &mut LoadedEntry<'_>, step: LoadedStep<'_>) -> Result<(), &
     }
 }
 
+/// A reading is valid only if both counters were sampled together.
+fn linux_cpu_now(enter: &mut LoadedEntry<'_>) -> Result<(u64, u64), &'static str> {
+    match enter(LoadedStep::CpuClock)? {
+        LoadedStop::CpuClock { now, user } if user <= now => Ok((now, user)),
+        _ => Err("reason=clock"),
+    }
+}
+
+impl LinuxProcState {
+    /// Start a turn only once, however many calls or ticks it lasts.
+    fn resume_cpu(&mut self, enter: &mut LoadedEntry<'_>) -> Result<(), &'static str> {
+        if self.cpu_since.is_none() {
+            self.cpu_since = Some(linux_cpu_now(enter)?);
+        }
+        Ok(())
+    }
+
+    /// Nothing else runs on the boot CPU during the turn. Its elapsed
+    /// time less the intervals in user mode is time in the kernel.
+    fn pause_cpu(&mut self, enter: &mut LoadedEntry<'_>) -> Result<(), &'static str> {
+        if let Some((start, before)) = self.cpu_since {
+            let (end, after) = linux_cpu_now(enter)?;
+            let user_ns = after.checked_sub(before).ok_or("reason=clock")?;
+            let system_ns = end
+                .checked_sub(start)
+                .and_then(|elapsed| elapsed.checked_sub(user_ns))
+                .ok_or("reason=clock")?;
+            let used = process_calls::CpuTime { user_ns, system_ns };
+            self.task.usage.own = self.task.usage.own.plus(used);
+            self.cpu_since = None;
+        }
+        Ok(())
+    }
+}
+
 /// Bring the parked process `next` into the window. The one in it, if there
 /// is one, takes its place, at the end of the line.
 fn linux_switch(
@@ -22870,6 +22917,7 @@ fn linux_switch(
     next: usize,
     leaves: Option<LinuxWake>,
 ) -> Result<LinuxWake, &'static str> {
+    proc.pause_cpu(enter)?;
     let slot = proc.parked[next].slot;
     linux_move(enter, LoadedStep::Swap { slot })?;
     let mut next = proc.parked.remove(next);
@@ -22893,6 +22941,7 @@ fn linux_go_on(
     gives_up: bool,
     budget: &mut AllocBudget,
 ) -> Result<(LoadedStop, Option<bool>), &'static str> {
+    proc.resume_cpu(enter)?;
     match wake {
         LinuxWake::Return(ret) => Ok((signal::linux_deliver(enter, proc, ret, false)?, None)),
         LinuxWake::Tick => Ok((signal::linux_after_tick(enter, proc)?, None)),
@@ -22978,6 +23027,7 @@ fn linux_await<I: LoadedIo>(
     budget: &mut AllocBudget,
 ) -> Result<(Option<usize>, bool), &'static str> {
     const ERR: &str = "reason=loaded_process";
+    proc.pause_cpu(enter)?;
     let mut waited = false;
     loop {
         if proc.next_time(own).is_some() {
@@ -23063,6 +23113,7 @@ fn linux_fork(
         task: LinuxTask {
             pid,
             ppid: proc.task.pid,
+            usage: process_calls::Usage::default(),
             signals: proc.task.signals.fork(),
             settings: proc.task.settings.anew(),
             ..proc.task.clone()
@@ -23177,10 +23228,16 @@ fn linux_end_child<I: LoadedIo>(
     proc.task.ppid = INIT_PID;
     proc.task.signals = signal::Signals::default();
     proc.actions.end(pid);
+    proc.pause_cpu(enter)?;
     if ppid != INIT_PID && proc.child_ended(ppid, pid, status) {
         // `fork` kept this room.
         let room = proc.ended.iter_mut().find(|child| child.is_none());
-        *room.ok_or(ERR)? = Some(LinuxEnded { pid, ppid, status });
+        *room.ok_or(ERR)? = Some(LinuxEnded {
+            pid,
+            ppid,
+            status,
+            used: proc.task.usage.total(),
+        });
     }
     let (next, gives_up) = linux_await(enter, proc, None, services, budget)?;
     let woke = linux_switch(enter, proc, next.ok_or(ERR)?, None)?;
@@ -23636,6 +23693,7 @@ fn run_linux_instance<I: LoadedIo>(
     }
     composed.stage(enter, services.as_deref_mut(), budget)?;
     drop(composed);
+    proc.resume_cpu(enter)?;
     let mut stop = enter(LoadedStep::Start(&image))?;
     let mut dispatcher = GatewayDispatcher::new();
     let mut space: Option<ProcessSpace> = None;
@@ -29136,6 +29194,7 @@ mod tests {
                 | LoadedStep::Keep
                 | LoadedStep::Kept
                 | LoadedStep::Clock { .. }
+                | LoadedStep::CpuClock
                 | LoadedStep::Remap(_)
                 | LoadedStep::Release(_)
                 | LoadedStep::Context(_)
@@ -29990,6 +30049,127 @@ mod tests {
         alloc_linux_proc_state(who, place, shown, io.os_release(), random, budget).unwrap()
     }
 
+    /// The same Frame counter advances in a program, in a call, and during
+    /// an idle wait. Only the first two intervals belong to the process.
+    #[test]
+    fn fos_1sq19_a_wait_and_another_process_use_none_of_the_childs_cpu() {
+        use core::cell::Cell;
+        let budget = &mut AllocBudget::unlimited();
+        let mut io = SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(&io, budget)[0];
+        let clock = Cell::new(0u64);
+        let user = Cell::new(0u64);
+        let run = Cell::new(0u64);
+        let mut enter = |step: LoadedStep<'_>| match step {
+            LoadedStep::CpuClock => Ok(LoadedStop::CpuClock {
+                now: clock.get(),
+                user: user.get(),
+            }),
+            LoadedStep::Clock { until } => {
+                clock.set(clock.get().max(until));
+                Ok(LoadedStop::Time(clock.get()))
+            }
+            LoadedStep::AfterLinuxSyscall(_) | LoadedStep::AfterTick => {
+                user.set(user.get() + run.get());
+                clock.set(clock.get() + run.take());
+                Ok(LoadedStop::Tick)
+            }
+            LoadedStep::Reap => Ok(LoadedStop::Retired),
+            LoadedStep::Swap { .. } | LoadedStep::Fork { .. } => {
+                clock.set(clock.get() + 87_000);
+                Ok(LoadedStop::MemoryOk(0))
+            }
+            _ => Err("unexpected step"),
+        };
+        let parent = proc.task.pid;
+        run.set(200_000_000);
+        linux_go_on(&mut enter, proc, LinuxWake::Tick, false, budget).unwrap();
+        let Ok(LinuxTurn::Return(child)) = linux_fork(&mut enter, proc, 0, false, budget) else {
+            panic!("fork");
+        };
+        let next = linux_switch(&mut enter, proc, 0, Some(LinuxWake::Tick)).unwrap();
+        assert_eq!(proc.task.pid, child as u64);
+        assert_eq!(proc.task.usage, process_calls::Usage::default());
+        run.set(20_000_000);
+        linux_go_on(&mut enter, proc, next, false, budget).unwrap();
+        clock.set(clock.get() + 73_000);
+        let before = clock.get();
+        let wait = LinuxWake::Files(
+            LoadedStop::Tick,
+            LinuxWait {
+                files: [0; BOOT_MAX_FDS],
+                room: None,
+                eventfd_add: None,
+                until: Some(before + 5_000_000_000),
+            },
+        );
+        // First the parent runs, then it waits for this very child.
+        run.set(400_000_000);
+        linux_turn(
+            &mut enter,
+            proc,
+            LinuxTurn::Wait(wait),
+            Some(&mut io),
+            budget,
+        )
+        .unwrap();
+        assert_eq!(proc.task.pid, parent);
+        let waiting = LinuxWake::Child(LoadedStop::Tick, child as i32);
+        let result = linux_turn(
+            &mut enter,
+            proc,
+            LinuxTurn::Wait(waiting),
+            Some(&mut io),
+            budget,
+        );
+        assert_eq!(result, Ok((LoadedStop::Tick, Some(false))));
+        assert_eq!(proc.task.pid, child as u64);
+        assert!(clock.get() >= before + 5_000_000_000);
+        clock.set(clock.get() + 43_000);
+        linux_end_child(&mut enter, proc, Some(&mut io), 0, budget).unwrap();
+        assert_eq!(proc.task.pid, parent);
+        assert_eq!(proc.task.usage.own.user_ns, 600_000_000);
+        assert_eq!(proc.task.usage.waited, process_calls::CpuTime::default());
+        let waited = linux_wait4(
+            &mut enter,
+            proc,
+            &[child as u64, 0, 0, 0, 0, 0],
+            LoadedStop::Tick,
+        );
+        assert!(matches!(waited, Ok(LinuxTurn::Return(got)) if got == child));
+        let used = proc.task.usage.waited;
+        assert_eq!(used.user_ns, 20_000_000);
+        assert_eq!(used.system_ns, 116_000);
+    }
+
+    #[test]
+    fn fos_1sq19_inconsistent_cpu_samples_cannot_pay_for_a_turn() {
+        let budget = &mut AllocBudget::unlimited();
+        let io = SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(&io, budget)[0];
+        proc.cpu_since = Some((100, 30));
+        for stop in [
+            LoadedStop::CpuClock { now: 99, user: 31 },
+            LoadedStop::CpuClock { now: 102, user: 29 },
+            LoadedStop::CpuClock { now: 102, user: 33 },
+            LoadedStop::Time(103),
+        ] {
+            assert_eq!(proc.pause_cpu(&mut |_| Ok(stop)), Err("reason=clock"));
+            assert_eq!(proc.cpu_since, Some((100, 30)));
+            assert_eq!(proc.task.usage, process_calls::Usage::default());
+        }
+        proc.pause_cpu(&mut |_| Ok(LoadedStop::CpuClock { now: 107, user: 32 }))
+            .unwrap();
+        assert_eq!(
+            proc.task.usage.own,
+            process_calls::CpuTime {
+                user_ns: 2,
+                system_ns: 5
+            }
+        );
+        assert_eq!(proc.cpu_since, None);
+    }
+
     /// A socket for connections that has `port` as its own, by its number and its open file.
     fn lone_socket(proc: &mut LinuxProcState, port: u16) -> (u64, usize) {
         let number = proc.alloc_fd(LinuxFd::TcpSocket {
@@ -30012,6 +30192,10 @@ mod tests {
         match step {
             LoadedStep::Fork { .. } | LoadedStep::Swap { .. } => Ok(LoadedStop::MemoryOk(0)),
             LoadedStep::Clock { .. } => Ok(LoadedStop::Time(1_000_000)),
+            LoadedStep::CpuClock => Ok(LoadedStop::CpuClock {
+                now: 1_000_000,
+                user: 0,
+            }),
             LoadedStep::Reap => Ok(LoadedStop::Retired),
             LoadedStep::AfterLinuxSyscall(_) => Ok(LoadedStop::Time(2_000_000)),
             _ => Err("reason=unexpected_socket_turn"),
@@ -32162,6 +32346,8 @@ mod tests {
             // the simulated card since the previous sample.
             let elapsed = services.as_ref().map(|io| io.card_elapsed.clone());
             let mut clock = 0;
+            // Account for the scripted turns independently of timer reads.
+            let mut user_ns = 0;
             // No program of a test takes this many steps. One that waits for ever fails here.
             let mut steps = 0u32;
             let mut loaded = |step: LoadedStep<'_>| {
@@ -32175,6 +32361,12 @@ mod tests {
                     &seen[seen.len().saturating_sub(6)..],
                 );
                 match step {
+                    LoadedStep::CpuClock => {
+                        return Ok(LoadedStop::CpuClock {
+                            now: clock,
+                            user: user_ns,
+                        });
+                    }
                     LoadedStep::Clock { until } => {
                         let io = elapsed.as_ref().map_or(0, |time| time.take());
                         clock = until.max(clock + 1_000_000 + io);
@@ -32373,6 +32565,7 @@ mod tests {
                     let (pc, first, flags) = TICKED;
                     (regs.pc, regs.regs[0], regs.flags) = (rx_va + pc, first, flags);
                     clock += 600_000_000;
+                    user_ns += 600_000_000;
                 }
                 if let LoadedStop::LinuxSyscall {
                     instruction,

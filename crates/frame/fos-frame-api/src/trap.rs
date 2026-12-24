@@ -1275,6 +1275,9 @@ pub enum LoadedStep<'a> {
     Clock {
         until: u64,
     },
+    /// Sample the loaded window's monotonic and user counters together
+    /// without waiting, swapping a task or changing a timer (fos-1sq19).
+    CpuClock,
     /// Unmap every loaded page and scrub the window, after `thread_exit` or
     /// a refused stop. The spares must be empty.
     Retire,
@@ -1329,6 +1332,27 @@ pub enum LoadedStop {
     /// After [`LoadedStep::Clock`]: nanoseconds since the machine started, or
     /// since Frame first read its counter. It never goes back.
     Time(u64),
+    /// After [`LoadedStep::CpuClock`]. Both readings count nanoseconds
+    /// across all Linux images on this boot CPU, including across a swap.
+    /// `user` advances only around a transfer to user mode and back.
+    CpuClock { now: u64, user: u64 },
+}
+
+impl LoadedStop {
+    /// Answer [`LoadedStep::Clock`] from the same counter as the user
+    /// intervals. An immediate read samples once. A timer never wakes early.
+    pub fn wait_until(
+        until: u64,
+        mut read: impl FnMut() -> Result<u64, &'static str>,
+    ) -> Result<Self, &'static str> {
+        loop {
+            let now = read()?;
+            if now >= until {
+                return Ok(Self::Time(now));
+            }
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// The registers of a loaded Linux program, but for the thread pointer

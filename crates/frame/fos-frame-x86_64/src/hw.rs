@@ -2529,10 +2529,9 @@ fn with_live_tables(
     }
 }
 
-/// Frame's side of one loaded program (`fos-jotdz`): its frames, whether bytes
-/// are staged for the next, its image, its last trap and stop, the state beyond
-/// its integer registers, the record behind `FOS_PROC:`, the programs' clock
-/// and the runs no program holds, each all zero (`fos-1njuo`).
+/// Frame's loaded window (`fos-jotdz`), its staged and parked images, last
+/// stop, thread state, `FOS_PROC:` record and clocks. The free runs are zero
+/// (`fos-1njuo`). User time spans all Linux images on this CPU (`fos-1sq19`).
 #[derive(Default)]
 struct LoadedRun {
     runs: [Option<u64>; LOADED_BLOCKS],
@@ -2542,6 +2541,7 @@ struct LoadedRun {
     thread: user::ThreadState,
     record: LoadedRecord,
     clock: Option<RunClock>,
+    user_ns: u64,
     tick: u32,
     free: [Option<u64>; LOADED_POOL],
     parked: [Option<Parked>; LOADED_SPARES],
@@ -2637,7 +2637,7 @@ impl LoadedRun {
         if !mapped || cpu.kernel_rsp.load(Ordering::Acquire) != 0 {
             return Err("reason=loaded_root");
         }
-        let trap = self.enter_for_a_tick(cpu, image, plan, regs);
+        let trap = self.enter_for_a_tick(cpu, image, plan, regs)?;
         let stop = user::loaded_stop(image, &trap, root);
         self.last = Some((trap, stop));
         Ok(stop)
@@ -3650,20 +3650,23 @@ impl LoadedRun {
 
     /// Enter ring 3, and let the timer end a Linux program's turn (`fos-3k4gv`).
     /// A native program ends its own with a call. The timer is off and back on
-    /// the boot's own vector while the kernel runs. An interrupt that was on
-    /// its way then arrives in a later turn and ends it early, or is
-    /// acknowledged and forgotten in any other code.
+    /// the boot's own vector in the kernel. An interrupt in flight can end a
+    /// later turn early or be acknowledged and forgotten elsewhere.
     fn enter_for_a_tick(
         &mut self,
         cpu: &'static UserCpu,
         image: &LoadedImage,
         plan: user::EntryPlan,
         regs: &[u64; 16],
-    ) -> UserTrap {
+    ) -> Result<UserTrap, &'static str> {
         if !image.is_linux() {
-            return enter_ring3(cpu, plan, regs, &mut self.thread);
+            return Ok(enter_ring3(cpu, plan, regs, &mut self.thread));
         }
-        enter_until_tick(cpu, self.tick, plan, regs, &mut self.thread)
+        let before = self.now()?;
+        let trap = enter_until_tick(cpu, self.tick, plan, regs, &mut self.thread);
+        let elapsed = self.now()?.checked_sub(before).ok_or("reason=clock")?;
+        self.user_ns = self.user_ns.checked_add(elapsed).ok_or("reason=clock")?;
+        Ok(trap)
     }
 
     /// Go on after a tick exactly where it found the program.
@@ -3677,15 +3680,8 @@ impl LoadedRun {
         self.finish(LoadedStep::AfterTick, stop)
     }
 
-    fn time(&mut self, until: u64) -> Result<LoadedStop, &'static str> {
-        let clock = self.clock.as_mut().ok_or("reason=no_clock")?;
-        loop {
-            let now = clock.now()?;
-            if now >= until {
-                return Ok(LoadedStop::Time(now));
-            }
-            core::hint::spin_loop();
-        }
+    fn now(&mut self) -> Result<u64, &'static str> {
+        self.clock.as_mut().ok_or("reason=no_clock")?.now()
     }
 
     fn step_parked(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
@@ -3696,7 +3692,11 @@ impl LoadedRun {
             LoadedStep::Replace { slot } => self.replace(slot),
             LoadedStep::Discard { slot } => self.discard(slot),
             LoadedStep::Reap => self.reap(),
-            LoadedStep::Clock { until } => self.time(until),
+            LoadedStep::Clock { until } => LoadedStop::wait_until(until, || self.now()),
+            LoadedStep::CpuClock => Ok(LoadedStop::CpuClock {
+                now: self.now()?,
+                user: self.user_ns,
+            }),
             LoadedStep::Context(to) => self.context(to),
             LoadedStep::Remap(image) => self.remap(image),
             LoadedStep::Release(blocks) => self.release_blocks(blocks),

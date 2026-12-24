@@ -1809,10 +1809,9 @@ fn with_live_tables(
     }
 }
 
-/// Frame's side of one loaded program (`fos-jotdz`): its frames, whether bytes
-/// are staged for the next, its image, its last trap and stop, the state beyond
-/// its integer registers, the record behind `FOS_PROC:`, the programs' clock
-/// and the runs no program holds, each all zero (`fos-1njuo`).
+/// Frame's loaded window (`fos-jotdz`), its staged and parked images, last
+/// stop, thread state, `FOS_PROC:` record and clocks. The free runs are zero
+/// (`fos-1njuo`). User time spans all Linux images on this CPU (`fos-1sq19`).
 #[derive(Default)]
 struct LoadedRun {
     runs: [Option<u64>; LOADED_BLOCKS],
@@ -1822,6 +1821,7 @@ struct LoadedRun {
     thread: crate::vectors::ThreadState,
     record: LoadedRecord,
     clock: Option<fos_frame_api::time::MonotonicClock>,
+    user_ns: u64,
     tick: u64,
     free: [Option<u64>; LOADED_POOL],
     parked: [Option<Parked>; LOADED_SPARES], boot_file: bool, bootstrap_retired: bool, kept: Option<KeptImage>,
@@ -1918,7 +1918,7 @@ impl LoadedRun {
         if !unsafe { (*EARLY_TABLES.get()).maps_loaded(root, frames, image) } {
             return Err("reason=loaded_root");
         }
-        let trap = self.enter_for_a_tick(image, plan, regs);
+        let trap = self.enter_for_a_tick(image, plan, regs)?;
         let stop = crate::vectors::loaded_stop(image, &trap, root);
         self.last = Some((trap, stop));
         Ok(stop)
@@ -2789,21 +2789,23 @@ impl LoadedRun {
         }
     }
 
-    /// Enter EL0, and let the timer end a Linux program's turn (`fos-3k4gv`).
-    /// A native program ends its own with a call.
+    /// Enter EL0 with the Linux tick, or untimed for a native program (`fos-3k4gv`).
     fn enter_for_a_tick(
         &mut self,
         image: &LoadedImage,
         plan: EntryPlan,
         regs: [u64; 31],
-    ) -> UserTrap {
+    ) -> Result<UserTrap, &'static str> {
         if !image.is_linux() {
-            return finish_el0_tick(enter_el0(plan, regs, &mut self.thread));
+            return Ok(finish_el0_tick(enter_el0(plan, regs, &mut self.thread)));
         }
+        let before = self.now()?;
         set_tick(Some(self.tick));
         let trap = finish_el0_tick(enter_el0(plan, regs, &mut self.thread));
         set_tick(None);
-        trap
+        let elapsed = self.now()?.checked_sub(before).ok_or("reason=clock")?;
+        self.user_ns = self.user_ns.checked_add(elapsed).ok_or("reason=clock")?;
+        Ok(trap)
     }
 
     /// Go on after a tick exactly where it found the program.
@@ -2818,16 +2820,10 @@ impl LoadedRun {
         self.finish(LoadedStep::AfterTick, stop)
     }
 
-    fn time(&mut self, until: u64) -> Result<LoadedStop, &'static str> {
+    fn now(&mut self) -> Result<u64, &'static str> {
         let clock = self.clock.as_mut().ok_or("reason=no_clock")?;
-        loop {
-            let count = smp::Machine::count(&mut Secondaries { entry: 0 });
-            let now = clock.sample(0, count).map_err(|_| "reason=clock")?.ns;
-            if now >= until {
-                return Ok(LoadedStop::Time(now));
-            }
-            core::hint::spin_loop();
-        }
+        let count = smp::Machine::count(&mut Secondaries { entry: 0 });
+        Ok(clock.sample(0, count).map_err(|_| "reason=clock")?.ns)
     }
 
     fn step_parked(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
@@ -2838,7 +2834,11 @@ impl LoadedRun {
             LoadedStep::Replace { slot } => self.replace(slot),
             LoadedStep::Discard { slot } => self.discard(slot),
             LoadedStep::Reap => self.reap(),
-            LoadedStep::Clock { until } => self.time(until),
+            LoadedStep::Clock { until } => LoadedStop::wait_until(until, || self.now()),
+            LoadedStep::CpuClock => Ok(LoadedStop::CpuClock {
+                now: self.now()?,
+                user: self.user_ns,
+            }),
             LoadedStep::Context(to) => self.context(to),
             LoadedStep::Remap(image) => self.remap(image),
             LoadedStep::Release(blocks) => self.release_blocks(blocks),
