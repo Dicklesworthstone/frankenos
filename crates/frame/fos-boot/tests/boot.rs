@@ -1387,7 +1387,7 @@ fn fos_no9pa_the_card_listens_from_one_call_to_the_next() {
         http_fetch_on_nic,
     };
     use fos_nucleus_region::net_proto::{
-        ETHERTYPE_ARP, TcpEndpoint, decode_eth, encode_udp_eth_frame,
+        ETHERTYPE_ARP, StreamPoll, TcpEndpoint, decode_eth, encode_udp_eth_frame,
     };
 
     const GATEWAY: [u8; 6] = LoopbackVirtioNic::GW_MAC;
@@ -1445,7 +1445,7 @@ fn fos_no9pa_the_card_listens_from_one_call_to_the_next() {
     let number = sockets.table.open().unwrap();
     // The first look starts the card, and it stays on.
     sockets.table.bind(number, ([0; 4], 5000), || 0).unwrap();
-    let quiet = (false, true);
+    let quiet = (StreamPoll::Ready, true);
     datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), quiet, budget).unwrap();
     assert_eq!(nic.inner.master, [true]);
 
@@ -1469,8 +1469,23 @@ fn fos_no9pa_the_card_listens_from_one_call_to_the_next() {
     assert_eq!(said(&mut sockets, number), None);
     assert_eq!(nic.arp_sent, 1);
     nic.arrives(asks);
-    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), (false, false), budget).unwrap();
+    let silent = (StreamPoll::Ready, false);
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), silent, budget).unwrap();
     assert_eq!(nic.arp_sent, 1);
+
+    // With another process ready, exactly one descriptor leaves this
+    // virtqueue. A later call in the same turn may only use its inbox.
+    let once = (StreamPoll::Once, true);
+    let spent = (StreamPoll::None, true);
+    nic.arrives(datagram(5000, b"now"));
+    nic.arrives(datagram(5000, b"later"));
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), once, budget).unwrap();
+    assert_eq!(said(&mut sockets, number).unwrap(), b"now");
+    assert_eq!(said(&mut sockets, number), None);
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), spent, budget).unwrap();
+    assert_eq!(said(&mut sockets, number), None);
+    datagram_hear_on_nic(port(&mut nic, arp, &mut sockets), once, budget).unwrap();
+    assert_eq!(said(&mut sockets, number).unwrap(), b"later");
 
     // A datagram leaves on the same link, and nothing is read for it.
     nic.arrives(datagram(5000, b"third"));
