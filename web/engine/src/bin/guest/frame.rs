@@ -44,6 +44,8 @@ pub struct Frame {
     began: Instant,
     /// How far sleeps have moved the clock on.
     skipped: u64,
+    /// Only the intervals spent in the interpreter, across all images.
+    user_ns: u64,
 }
 
 impl Frame {
@@ -56,6 +58,7 @@ impl Frame {
             programs: 0,
             began: Instant::now(),
             skipped: 0,
+            user_ns: 0,
         }
     }
 
@@ -66,6 +69,10 @@ impl Frame {
     pub fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
         let done = Ok(LoadedStop::MemoryOk(0));
         match step {
+            LoadedStep::CpuClock => Ok(LoadedStop::CpuClock {
+                now: self.began.elapsed().as_nanos() as u64 + self.skipped,
+                user: self.user_ns,
+            }),
             LoadedStep::Clock { until } => {
                 let now = self.began.elapsed().as_nanos() as u64 + self.skipped;
                 // Nothing runs while a program sleeps, so its sleep takes no time here.
@@ -270,7 +277,11 @@ impl Frame {
     fn run(&mut self) -> Result<LoadedStop, &'static str> {
         let p = self.live.as_mut().ok_or(ORDER)?;
         let before = p.cpu.count;
+        let start = Instant::now();
         let trap = p.cpu.run(&mut p.memory, TURN);
+        self.user_ns = self
+            .user_ns
+            .saturating_add(start.elapsed().as_nanos() as u64);
         trace::ran(p.cpu.count - before);
         let pc = p.cpu.pc;
         Ok(match trap {
