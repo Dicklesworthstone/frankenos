@@ -35,6 +35,10 @@ EXPECTED_UNPUBLISHED_COUNT = 13
 EXPECTED_UCR_COUNT = 42
 EXPECTED_UCR_URL_COUNT = 53
 EXPECTED_C_CENSUS_COUNT = 21
+# What a build script needs only to compile C or to find a compiled C library.
+C_BUILD_TOOLS = frozenset(
+    {"autotools", "bindgen", "cc", "cmake", "cxx-build", "nasm-rs", "pkg-config", "vcpkg"}
+)
 
 VALID_UCR_STATES = frozenset({"open", "verified", "closed-with-consumer-evidence"})
 VALID_C_POLICIES = frozenset(
@@ -1010,10 +1014,15 @@ def check_linked_closure(
     """Judge what Cargo resolved for a crate that links the suite (§32.3, UCR-19).
 
     The rules for an image profile, applied to the real `Cargo.lock`. Every crate from git must
-    also be at the revision that `constellation.lock` admits for its project.
+    also be at the revision that `constellation.lock` admits for its project, and none may bring a
+    C compiler into the build.
     """
     rel_manifest = str(manifest.relative_to(workspace_root))
-    name = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {}).get("name")
+    own = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    name = own.get("package", {}).get("name")
+    blake3 = own.get("dependencies", {}).get("blake3")
+    # With `pure`, which holds for the whole build, its build script compiles nothing.
+    blake3_features = blake3.get("features", []) if isinstance(blake3, dict) else []
     folder = manifest.parent
     while not (folder / "Cargo.lock").is_file() and folder != workspace_root:
         folder = folder.parent
@@ -1070,6 +1079,32 @@ def check_linked_closure(
                     f"{rel_manifest} resolves {project} to {sorted(found)}, constellation.lock admits {admitted.get(project)!r}",
                     manifest=rel_manifest,
                     project=project,
+                )
+            )
+    # The trusted build has no C compiler (§32.4, UCR-42). A lock file lists what any target or feature
+    # could need, so the crates that need one only elsewhere are named here.
+    needs: dict[str, set[str]] = {}
+    for package in packages:
+        needs.setdefault(package["name"], set()).update(dep.split(" ")[0] for dep in package.get("dependencies", []))
+    excused = {"iana-time-zone-haiku"}
+    if "pure" in blake3_features:
+        excused.add("blake3")
+    # The shortest way from the crate to each of the others, to show how the compiler got in.
+    ways = {str(name): [str(name)]}
+    latest = [str(name)]
+    while latest:
+        steps = {dep: user for user in reversed(latest) for dep in needs.get(user, ()) if dep not in ways}
+        latest = sorted(steps)
+        ways.update({dep: [*ways[steps[dep]], dep] for dep in latest})
+    for user in sorted(needs.keys() - excused):
+        for tool in sorted(needs[user] & C_BUILD_TOOLS):
+            chain = [*ways.get(user, [user]), tool]
+            errors.append(
+                make_error(
+                    "CBuildPath",
+                    f"{rel_manifest} would need a C compiler: {' -> '.join(chain)}",
+                    manifest=rel_manifest,
+                    chain=chain,
                 )
             )
     # A closure without either has nothing to converge. For an image that would be suspicious.

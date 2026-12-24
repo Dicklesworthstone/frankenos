@@ -1729,7 +1729,7 @@ PYTHON_SUITES = {
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 21),
     # Fast (<2s each) static/contract suites promoted into the gate under fos-gmu0o.6:
     "gov08-graph": ("scripts/test_gov08_graph.py", "Gov08GraphUnitTests", 9, "--unit"),
-    "gov03-constellation": ("scripts/test_gov03_e2e.py", "Gov03UnitTests", 7, "--unit"),
+    "gov03-constellation": ("scripts/test_gov03_e2e.py", "Gov03UnitTests", 8, "--unit"),
     "sec01-controls": ("scripts/test_sec01_e2e.py", "Sec01UnitTests", 6, "--unit"),
     "rel02-status": ("scripts/test_rel02_e2e.py", "Rel02UnitControls", 12, "--unit"),
     "gft01-abi": ("scripts/test_gft01_e2e.py", "Gft01UnitControls", 3, "--unit"),

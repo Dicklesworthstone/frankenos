@@ -241,6 +241,21 @@ class Gov03UnitTests(unittest.TestCase):
             self.assertIsNotNone(err_nan)
             self.assertEqual(err_nan["code"], "InvalidProbeJson")
 
+    def test_the_closures_linked_in_this_tree_hold(self) -> None:
+        """The landing gate runs only these unit tests, so this one judges the tree's own lock files."""
+        lock_data = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+        errors, report = cc.scan_workspace_manifests(ROOT, lock_data)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            [closure["manifest"] for closure in report["linked_closures"]],
+            ["crates/services/atlasd/Cargo.toml", "crates/services/ffsd/Cargo.toml"],
+        )
+        with tempfile.TemporaryDirectory(prefix="fos-gov03-c-") as td:
+            ws = copy_minimal_workspace(Path(td))
+            plant_stacker(ws)
+            errors, _ = cc.scan_workspace_manifests(ws, lock_data)
+            self.assertEqual([(error["code"], error["chain"]) for error in errors], [("CBuildPath", way) for way in STACKER_WAYS])
+
 
 # ---------------------------------------------------------------------------
 # E2E harness helpers
@@ -282,6 +297,29 @@ def copy_minimal_workspace(dest: Path) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(manifest, target)
     return ws
+
+
+# How the C compiler gets into atlasd with `plant_stacker`.
+STACKER_WAYS = [
+    ["atlasd", "fsqlite", "fsqlite-core", "stacker", "psm", "cc"],
+    ["atlasd", "fsqlite", "fsqlite-core", "stacker", "cc"],
+]
+
+
+def plant_stacker(ws: Path) -> str:
+    """Let FrankenSQLite's core depend on `stacker` again in the workspace copy `ws`."""
+    cargo_lock = ws / "crates" / "services" / "atlasd" / "Cargo.lock"
+    before = cargo_lock.read_text(encoding="utf-8")
+    earlier, core, rest = before.partition('name = "fsqlite-core"\n')
+    after = earlier + core + rest.replace("dependencies = [\n", 'dependencies = [\n "stacker",\n', 1)
+    assert after != before, "the change must modify Cargo.lock"
+    source = "registry+https://github.com/rust-lang/crates.io-index"
+    after += (
+        f'\n[[package]]\nname = "psm"\nversion = "0.1.28"\nsource = "{source}"\ndependencies = [\n "cc",\n]\n'
+        f'\n[[package]]\nname = "stacker"\nversion = "0.1.22"\nsource = "{source}"\ndependencies = [\n "cc",\n "psm",\n]\n'
+    )
+    cargo_lock.write_text(after, encoding="utf-8")
+    return after
 
 
 def run_checker(args: list[str], env_extra: dict[str, str] | None = None) -> tuple[int, str, str, dict[str, Any] | None]:
@@ -951,10 +989,46 @@ def run_e2e_suite(events_path: Path | None) -> int:
             lambda _p, c, want=expected_codes: None if set(c) == want else f"expected exactly {want}, got {c}",
         )
 
-    # 22. Clean-fixture repeat + repository lock immutability verification
-    final_lock_sha = sha256_bytes(LOCK_FILE.read_bytes())
+    # 22. The stack-growing crate comes back into FrankenSQLite's core, and with it a C compiler
+    # (UCR-42). The refusal shows the way there.
+    ws = copy_minimal_workspace(scratch / "case22")
     exec_case(
         22,
+        "linked-closure-c-compiler-through-stacker",
+        ["--check", "--workspace-root", str(ws)],
+        plant_stacker(ws).encode("utf-8"),
+        1,
+        lambda p, c: (
+            None
+            if set(c) == {"CBuildPath"} and [error["chain"] for error in p["errors"]] == STACKER_WAYS
+            else f"expected {STACKER_WAYS}, got {p.get('errors')}"
+        ),
+    )
+
+    # 23. Without `pure`, BLAKE3's build script compiles C and assembly.
+    ws = copy_minimal_workspace(scratch / "case23")
+    manifest = ws / "crates" / "services" / "atlasd" / "Cargo.toml"
+    before = manifest.read_text(encoding="utf-8")
+    after = before.replace('features = ["pure"]', "features = []", 1)
+    assert after != before, "case23 mutation must modify Cargo.toml"
+    manifest.write_text(after, encoding="utf-8")
+    exec_case(
+        23,
+        "linked-closure-blake3-not-pure",
+        ["--check", "--workspace-root", str(ws)],
+        after.encode("utf-8"),
+        1,
+        lambda p, c: (
+            None
+            if c == ["CBuildPath"] and p["errors"][0]["chain"] == ["atlasd", "blake3", "cc"]
+            else f"expected one CBuildPath for blake3, got {p.get('errors')}"
+        ),
+    )
+
+    # 24. Clean-fixture repeat + repository lock immutability verification
+    final_lock_sha = sha256_bytes(LOCK_FILE.read_bytes())
+    exec_case(
+        24,
         "clean-fixture-repeat",
         ["--check"],
         LOCK_FILE.read_bytes(),
