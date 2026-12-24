@@ -1067,7 +1067,7 @@ unsafe_census_sha256 = "did-not-run-g0"
 c_census_sha256 = "did-not-run-g0"
 open_ucrs = ["UCR-32"]
 aliases = []
-nested_crates = [{ crate = "mcp-agent-mail-db", role = "Mail storage model library target", first_gate = "G1" }]
+nested_crates = [{ crate = "mcp-agent-mail-core", role = "Configuration for the embedded mailbox", first_gate = "G1" }, { crate = "mcp-agent-mail-db", role = "Mail storage model library target", first_gate = "G1" }, { crate = "mcp-agent-mail-storage", role = "Embedded mailbox, receipt recovery and lease reservations", first_gate = "G1" }]
 
 [[project]]
 id = "mcp_agent_mail"
@@ -1859,15 +1859,15 @@ owner = "AGT.10"
 role = "Session journal; a `searchd` source"
 audited = true
 admitted_commit = ""
-observed_commit = ""
-observed_lock_sha256 = ""
-asupersync_line = "unverified"
-raptorq_source = "none"
-distance_from_target = "not-linked-g0"
+observed_commit = "a53c2b821342e160d1432a9a097cb019d3ecc54c"
+observed_lock_sha256 = "9e1fc3462d3150c8e03d079156b6e5cf8dd45cc699dd06ffc8be583042a2742a"
+asupersync_line = "0.5.0"
+raptorq_source = "asupersync-builtin"
+distance_from_target = "behind (registry 0.5.0 vs 0.7.0). UCR-32 transcript producer observed only. Lock includes tokio and C dependencies"
 unsafe_census_sha256 = "did-not-run-g0"
 c_census_sha256 = "did-not-run-g0"
 open_ucrs = ["UCR-32"]
-aliases = [{ alias = "cass", target_crate = "coding_agent_session_search", pinned_source = "plan-§28-alias+coding_agent_session_search", pinned_version = "unpinned-g0" }]
+aliases = [{ alias = "cass", target_crate = "coding-agent-search", pinned_source = "git+https://github.com/Dicklesworthstone/coding_agent_session_search#a53c2b821342e160d1432a9a097cb019d3ecc54c", pinned_version = "0.12.0" }]
 nested_crates = []
 
 [[project]]
