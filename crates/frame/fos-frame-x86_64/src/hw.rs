@@ -1840,7 +1840,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         "bp_vector=3 bp_count={bp_hits} pf_vector=14 pf_count={pf_hits} pf_err={pf_err} cr2_matched=1 info_write_fault=1 info_err={info_err} info_unchanged=1 protected={protected}",
     );
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
-
+    component::check(&cfg);
     // 5. Bring up x2APIC one-shot timer with masked-during-init check (`timer`).
     let (timer_irqs, tsc_monotonic) = match run_x2apic_oneshot_timer_check(&cfg) {
         Ok(res) => res,
@@ -6126,3 +6126,5 @@ fn finish(cfg: &HandoffConfig<'_>, ready: bool) -> ! {
     }
     poweroff_qemu();
 }
+
+mod component;

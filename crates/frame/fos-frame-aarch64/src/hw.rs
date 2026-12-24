@@ -986,7 +986,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         "vectors_mapped=1 brk_ec=0x3c brk_count={bp_hits} abort_ec=0x25 abort_count={pf_hits} dfsc={pf_dfsc} far_matched=1 info_write_fault=1 info_dfsc={info_dfsc} info_unchanged=1 protected={protected}",
     );
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
-
+    component::check(&cfg);
     // 6. Configure GIC + Generic Timer with masked-during-init verification (`fos-hoi`).
     let (source, irqs, timer) = match run_gic_and_generic_timer_check(resources, features) {
         Ok(v) => v,
@@ -4685,3 +4685,5 @@ fn finish(cfg: &HandoffConfig<'_>, psci_hvc: bool, frequency_hz: u64, ready: boo
     }
     psci_system_off();
 }
+
+mod component;
