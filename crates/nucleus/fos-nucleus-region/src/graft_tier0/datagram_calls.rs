@@ -42,7 +42,7 @@ pub const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
 /// the port and the address, and eight that mean nothing.
 const ADDRESS_BYTES: usize = 16;
 /// The longest address of any family that a call takes.
-const LONGEST_ADDRESS: usize = 128;
+pub const LONGEST_ADDRESS: usize = 128;
 /// The most bytes that a datagram of IPv4 can carry (`udp(7)`).
 const LARGEST: u64 = 65_507;
 

@@ -2455,6 +2455,9 @@ pub enum StreamCall<'a> {
     Room,
     /// Have the peer acknowledge that no more bytes follow.
     Finish,
+    /// The last file reference is gone. Send or retry the end without
+    /// inviting the peer to send anything else.
+    Close,
     /// Tell the peer that the connection is gone, and with it what it said and
     /// nobody read (RFC 1122 §4.2.2.13). No answer is waited for. One that was
     /// asked and has not answered yet is told nothing (RFC 9293 §3.10.5).
@@ -2859,13 +2862,16 @@ impl TcpStream {
             StreamLimit::Steps(steps) => steps,
             StreamLimit::Turn => 1,
         };
-        // On last close nobody can read. A write-side shutdown alone
-        // still leaves room for the peer to send.
-        let last_close = self.deaf && call == StreamCall::Finish;
+        // SHUT_RDWR also sets deaf, but the descriptor still exists and
+        // a peer waiting for our FIN can still learn that its reply was lost.
+        let last_close = call == StreamCall::Close;
+        if last_close {
+            self.hear_no_more();
+        }
+        let finish = last_close || call == StreamCall::Finish;
         // The caller has already sent the end. Read a possible ACK
         // before retransmitting, even on the exact timer boundary.
-        let ending =
-            matches!(limit, StreamLimit::Turn) && self.finished && call == StreamCall::Finish;
+        let ending = matches!(limit, StreamLimit::Turn) && self.finished && finish;
         let mut idle = 0u32;
         // The steps that waited for the peer, with progress or without, and all those of an end.
         let mut waited = 0u32;
@@ -2897,7 +2903,7 @@ impl TcpStream {
                     self.at_end() || self.room() == 0 || (self.readable() > 0 && idle > 0)
                 }
                 StreamCall::Room => self.takes_more(),
-                StreamCall::Finish => self.finished && !self.unacknowledged(),
+                StreamCall::Finish | StreamCall::Close => self.finished && !self.unacknowledged(),
                 StreamCall::Reset => self.reset,
             };
             if done && raw == 0 {
@@ -2918,9 +2924,7 @@ impl TcpStream {
                 // Look for bytes already in flight even when there is no
                 // opening window update to carry on that first look.
                 let look_first = last_close && !self.finished && waited == 0;
-                if (reply.is_none() && !ending && !look_first)
-                    || (call == StreamCall::Finish && ends)
-                {
+                if (reply.is_none() && !ending && !look_first) || (finish && ends) {
                     reply = self.next_segment(call, sent, idle, budget)?;
                 }
                 if let Some(segment) = reply.take() {
@@ -2930,7 +2934,7 @@ impl TcpStream {
             }
             // Only look for an answer while there is more to send.
             let wait = !self.may_send(call, *sent);
-            waited += u32::from(wait || call == StreamCall::Finish);
+            waited += u32::from(wait || finish);
             let frame = (raw > 0).then(|| &tx[..raw]);
             let how = if wait { Receive::Wait } else { Receive::Look };
             let got = transport(frame, &mut rx, how, budget)?;
@@ -2991,7 +2995,7 @@ impl TcpStream {
         // what came and drain only within this turn's receive allowance.
         // Do not defer an end because other frames kept it back. The
         // caller may never come again.
-        let ends = call == StreamCall::Finish && !self.finished && !self.reset;
+        let ends = finish && !self.finished && !self.reset;
         if ending
             && !self.reset
             && self.unacknowledged()
@@ -3041,7 +3045,7 @@ impl TcpStream {
     fn may_send(&self, call: StreamCall<'_>, sent: usize) -> bool {
         match call {
             StreamCall::Send(data) => sent < data.len() && self.takes_more(),
-            StreamCall::Finish => !self.finished,
+            StreamCall::Finish | StreamCall::Close => !self.finished,
             StreamCall::Connect | StreamCall::Receive | StreamCall::Room | StreamCall::Reset => {
                 false
             }
@@ -3124,7 +3128,7 @@ impl TcpStream {
                 let before = self.ep.snd_nxt.wrapping_sub(1);
                 Ok(Some(self.ep.make_seg(before, TCP_ACK, &[])?))
             }
-            StreamCall::Finish if !self.finished => {
+            StreamCall::Finish | StreamCall::Close if !self.finished => {
                 let segment = self.ep.close(self.now_ms, budget)?;
                 self.finished = true;
                 Ok(Some(segment))
@@ -5086,7 +5090,6 @@ mod receive_tests {
             datagrams: &mut DatagramTable::new(),
         };
         let (mut stream, seq) = open_with_window(cfg, 4096, &mut sockets, &mut budget);
-        stream.hear_no_more();
         let mut sent = Vec::new();
         let mut acknowledged = Vec::new();
         let mut wire = VecDeque::new();
@@ -5099,7 +5102,7 @@ mod receive_tests {
             }
             stream
                 .run_shared(
-                    StreamCall::Finish,
+                    StreamCall::Close,
                     free_turn(now),
                     &mut sockets,
                     |tx, rx, how| {
@@ -5549,7 +5552,6 @@ mod receive_tests {
             )
             .unwrap();
         assert!(!stream.opening());
-        stream.hear_no_more();
         let mut wire = Vec::new();
         let mut sent: Vec<(u64, u32)> = Vec::new();
         let mut replies = Vec::new();
@@ -5572,7 +5574,7 @@ mod receive_tests {
             };
             stream
                 .run_shared(
-                    StreamCall::Finish,
+                    StreamCall::Close,
                     turn,
                     &mut sockets,
                     |tx, rx, how| {

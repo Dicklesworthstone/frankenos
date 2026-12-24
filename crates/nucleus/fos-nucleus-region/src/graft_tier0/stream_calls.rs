@@ -7,6 +7,8 @@
 //! A running Linux was asked about each rule and about their order. The
 //! questions and answers are in `tests/linux_connections.txt`.
 
+pub mod messages;
+
 use super::linux_abi::common::{
     errno::{ECONNABORTED, ECONNRESET, EINVAL, EISCONN, ENOTCONN, EPIPE},
     poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP},
