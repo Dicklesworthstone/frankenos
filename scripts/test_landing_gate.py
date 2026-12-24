@@ -3965,7 +3965,9 @@ class Landing(unittest.TestCase):
             return dict(gate.tier0.planned(arch), arch=arch, run="tier0-" + uuid.UUID(manifest["run"]).hex,
                         tree="a", embedding="Native", status="passed", changed=[], efi_sha256=efi,
                         builder_sha256=builder,
-                        child_usages=dict(sleep=[1_001_000_000, 12, 120], compute=[502_000_000, 499_999, 500]))
+                        child_usages=dict(sleep=[1_001_000_000, 12, 120], compute=[502_000_000, 499_999, 500],
+                                          before=[10, 11_200], after=[20, 15_300], reaped=[500_011, 620],
+                                          ticks=[0, 1, 50, 0]))
 
         for name, arch in gate.frame.TIER0_LANES.items():
             row = passing(arch)
@@ -3988,6 +3990,7 @@ class Landing(unittest.TestCase):
                 (row | dict(program_sha256="e" * 64), arch, manifest), (row | dict(linux="7.0"), arch, manifest),
                 (row | dict(child_sha256="e" * 64), arch, manifest),
                 (row | dict(child_clock="shift=auto"), arch, manifest),
+                (row | dict(child_hz=row["child_hz"] + 1), arch, manifest),
                 ({k: v for k, v in row.items() if k != "child_usages"}, arch, manifest),
                 (row | dict(efi_sha256="0" * 64), arch, manifest), (row | dict(extra=1), arch, manifest),
                 (row, other, manifest), (row, arch, stale),
@@ -4009,7 +4012,8 @@ class Landing(unittest.TestCase):
             program = tier.child_program(arch, tier.registry())
             t = program.table
             data = bytearray(program.end - tier.TABLE_AT)
-            for pid, (name, (calls, buffers)) in enumerate(t.rows.items(), 5):
+            for pid, name in enumerate(("sleep", "compute"), 5):
+                calls, buffers = t.rows[name]
                 for rec, result in zip(calls, (0, pid, pid, 0, -t.ECHILD), strict=True):
                     struct.pack_into("<q", data, rec.at + tier.RESULT - tier.TABLE_AT, result)
                 start = buffers[0].at - tier.TABLE_AT
@@ -4022,9 +4026,22 @@ class Landing(unittest.TestCase):
                 struct.pack_into("<qq", data, first + 1 + t.RU_STIME, 0, 1_000)
                 if name == "compute":
                     struct.pack_into("<I", data, buffers[2].at - tier.TABLE_AT, t.SIGALRM)
+            calls, buffers = t.rows["accounts"]
+            for rec, result in zip(calls, (0, 340, 0, 0, 0), strict=True):
+                struct.pack_into("<q", data, rec.at + tier.RESULT - tier.TABLE_AT, result)
+            own, ticks, thread, children, end = (blob.at - tier.TABLE_AT + 1 for blob in buffers)
+            struct.pack_into("<qq", data, end - 1, 3, 407_000_000)
+            for at, user, system in ((own, 10, 11_200), (thread, 20, 15_300), (children, 500_422, 2_000)):
+                data[at - 1] = data[at + t.RU_BYTES] = 0xa5
+                struct.pack_into("<qq", data, at + t.RU_UTIME, 0, user)
+                struct.pack_into("<qq", data, at + t.RU_STIME, 0, system)
+            data[ticks - 1] = data[ticks + t.TMS_BYTES] = 0xa5
+            struct.pack_into("<4q", data, ticks, 0, 1, 50, 0)
             good = tier.child_times(program, data)
-            self.assertEqual(good, {"sleep": [1_005_000_000, 420, 1_000], "compute": [506_000_000, 500_001, 1_000]})
-            gate.frame.child_cpu(good)
+            self.assertEqual(good, dict(sleep=[1_005_000_000, 420, 1_000], compute=[506_000_000, 500_001, 1_000],
+                                        before=[10, 11_200], after=[20, 15_300], reaped=[500_422, 2_000],
+                                        ticks=[0, 1, 50, 0]))
+            gate.frame.child_cpu(good, t.CLK_TCK)
             sleep, compute = (t.rows[name][1][1].at - tier.TABLE_AT + 1 for name in ("sleep", "compute"))
             # Charge the full sleep to either counter. Even after the
             # extra second the sum still fits inside the elapsed interval.
@@ -4033,8 +4050,13 @@ class Landing(unittest.TestCase):
                 struct.pack_into("<q", broken, sleep + counter, 1)
                 measured = tier.child_times(program, broken)
                 with self.assertRaisesRegex(ValueError, "sleep charged as CPU"):
-                    gate.frame.child_cpu(measured)
+                    gate.frame.child_cpu(measured, t.CLK_TCK)
             for at, value in (
+                (children + t.RU_UTIME + 8, 500_423), (children + t.RU_STIME + 8, 1_999),
+                (own + t.RU_STIME + 8, 15_301), (thread + t.RU_UTIME + 8, 9),
+                (ticks + t.TMS_CUTIME, 49), (ticks + t.TMS_CSTIME, 1),
+                (ticks + t.TMS_UTIME, 1), (ticks + t.TMS_STIME, 0), (ticks - 1, 0),
+                (calls[1].at + tier.RESULT - tier.TABLE_AT, 339), (calls[0].at + tier.RESULT - tier.TABLE_AT, -1),
                 (sleep + t.RU_STIME + 8, 0), (sleep + t.RU_STIME + 8, 5_000),
                 (compute + t.RU_STIME + 8, 0), (compute + t.RU_UTIME + 8, 490_000),
                 (compute + t.RU_UTIME + 8, 0), (compute + t.RU_UTIME + 8, 600_000),
@@ -4047,11 +4069,11 @@ class Landing(unittest.TestCase):
                 broken = data.copy()
                 struct.pack_into("<q", broken, at, value)
                 with self.assertRaises(ValueError, msg=(arch, at, value)):
-                    gate.frame.child_cpu(tier.child_times(program, broken))
+                    gate.frame.child_cpu(tier.child_times(program, broken), t.CLK_TCK)
             for changed in (None, {}, good | dict(extra=[]), good | dict(sleep=[True, 1, 2]),
                             good | dict(compute=[501_000_000, 500_000, False]), good | dict(sleep=[0, 0, 0])):
                 with self.assertRaises(ValueError):
-                    gate.frame.child_cpu(changed)
+                    gate.frame.child_cpu(changed, t.CLK_TCK)
 
     def test_tier0_table_and_its_rule(self):
         """fos-pi7oj: the frozen list is the denominator, a row that breaks and an open one that starts to

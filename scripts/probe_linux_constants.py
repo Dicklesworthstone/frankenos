@@ -18,7 +18,11 @@ independent witness agrees:
 - poll: POLLHUP, POLLERR and POLLNVAL are the bits reported, with no events requested, once a pipe
   peer or descriptor has gone (poll(2)). POLLIN and POLLOUT are the C library's bits and must be
   reported exactly when their pipe end is ready, and POLLRDHUP, if it is asked for, once the other
-  one of two sockets writes no more.
+  one of two sockets writes no more. The names for ordinary data and for a band come with them, the last
+  one from a socket alone.
+- flags of an epoll entry: the trace recorder names each bit above those of poll. Beside data that waits, one kind of
+  entry is given again only after more has come, one never again, and one cannot be changed any more.
+- flags of a timer descriptor: the trace recorder names them, and its line in /proc/self/fdinfo shows what it was set with.
 - tty ioctl requests and the exit numbers: the trace recorder names the request the C library issues
   for tcgetattr() and for the window-size query, and the numbers of a thread exit and a process exit.
   The raw requests must then behave as ioctl_tty(2) says on a pseudo-terminal and fail with ENOTTY on
@@ -60,6 +64,8 @@ independent witness agrees:
 - places in statx, statfs, rusage and msghdr: a field is where the bytes read, for several files, mounts or children, as
   what the C library tells of each. The trace recorder shows which word of a message header a changed byte is in. A length
   is how far the kernel writes over two different fills, or how much it has to be able to read.
+- CPU time: the trace recorder names each getrusage selector. Compare the four fields of times and its return with
+  the C library's readings on either side, in the ticks that sysconf names, as the caller and its children work.
 - socket options: the trace recorder names the numbers that the C library's names stand for. The type is
   what the socket was made with, the pending error is told once, two sockets share an address only when
   both allow it, and a TCP option means nothing to a UDP socket.
@@ -176,7 +182,7 @@ AT_STATX = ("AT_STATX_FORCE_SYNC", "AT_STATX_DONT_SYNC")
 STATX = ("STATX_BASIC_STATS", "STATX_BTIME", "STATX_MNT_ID", "STATX_RESERVED")
 GRND = ("GRND_NONBLOCK", "GRND_RANDOM", "GRND_INSECURE")
 SEEK = ("SEEK_SET", "SEEK_CUR", "SEEK_END")
-POLL = ("POLLIN", "POLLOUT", "POLLERR", "POLLHUP", "POLLNVAL", "POLLRDHUP")
+POLL = ("POLLIN", "POLLOUT", "POLLERR", "POLLHUP", "POLLNVAL", "POLLRDHUP", "POLLRDNORM", "POLLWRNORM", "POLLWRBAND")
 IOCTL_TTY = ("TCGETS", "TIOCGWINSZ")
 IOCTL_ANY = ("FIONREAD", "FIONBIO", "FIONCLEX", "FIOCLEX")
 IOCTL = (*IOCTL_TTY, *IOCTL_ANY)
@@ -186,11 +192,12 @@ SOCKOPT_LEVEL = ("SOL_SOCKET", "IPPROTO_TCP")
 SOCKOPT = ("SO_REUSEADDR", "SO_TYPE", "SO_ERROR")
 TCPOPT = ("TCP_NODELAY",)
 EPOLL = ("EPOLL_CTL_ADD", "EPOLL_CTL_DEL", "EPOLL_CTL_MOD")
+EPOLL_FLAG = ("EPOLLET", "EPOLLONESHOT", "EPOLLWAKEUP", "EPOLLEXCLUSIVE")
 EVENTFD = ("EFD_SEMAPHORE",)
 CLOCK = ("CLOCK_REALTIME", "CLOCK_MONOTONIC", "CLOCK_MONOTONIC_RAW", "CLOCK_REALTIME_COARSE",
          "CLOCK_MONOTONIC_COARSE", "CLOCK_BOOTTIME")
 TIMER_FLAG = ("TIMER_ABSTIME",)
-TIMERFD_FLAG = ("TFD_TIMER_ABSTIME",)
+TIMERFD_FLAG = ("TFD_TIMER_ABSTIME", "TFD_TIMER_CANCEL_ON_SET")
 PRCTL = ("PR_SET_NAME", "PR_GET_NAME", "PR_GET_SECCOMP", "PR_SET_SECCOMP", "PR_SET_NO_NEW_PRIVS",
          "PR_GET_NO_NEW_PRIVS")
 SECCOMP = ("SECCOMP_SET_MODE_FILTER", "SECCOMP_MODE_FILTER")
@@ -264,6 +271,8 @@ STX = ("STX_MASK", *STX_WIDTHS, "STX_BTIME", "STX_BTIME_NSEC", "STX_BYTES")
 STATFS = ("STATFS_TYPE", "STATFS_BSIZE", "STATFS_BLOCKS", "STATFS_BFREE", "STATFS_BAVAIL", "STATFS_FILES", "STATFS_FFREE",
           "STATFS_FSID", "STATFS_NAMELEN", "STATFS_FRSIZE", "STATFS_FLAGS", "STATFS_BYTES")
 RU = ("RU_UTIME", "RU_STIME", "RU_MAXRSS", "RU_BYTES")
+RU_WHO = ("RUSAGE_SELF", "RUSAGE_CHILDREN", "RUSAGE_THREAD")
+TMS = ("TMS_UTIME", "TMS_STIME", "TMS_CUTIME", "TMS_CSTIME", "TMS_BYTES", "CLK_TCK")
 MSGHDR = ("MSGHDR_NAME", "MSGHDR_NAMELEN", "MSGHDR_IOV", "MSGHDR_IOVLEN", "MSGHDR_CONTROL", "MSGHDR_CONTROLLEN",
           "MSGHDR_FLAGS", "MSGHDR_BYTES")
 SENTINELS = (0xA5, 0x5A)
@@ -1103,9 +1112,24 @@ def observe_poll():
     after = revents(near, 0xffff)
     require(before & select.POLLRDHUP == 0 and after & select.POLLRDHUP == select.POLLRDHUP, "poll_witness_POLLRDHUP")
     require(revents(near, 0) == 0 and revents(near, select.POLLRDHUP) == select.POLLRDHUP, "poll_RDHUP_unasked")
+    # The other names of being ready to read and to write come with POLLIN and POLLOUT, if they are asked for.
+    # Only a socket has the one for a band.
+    named = {name: getattr(select, name) for name in ("POLLRDNORM", "POLLWRNORM", "POLLWRBAND")}
+    r, w = os.pipe()
+    require(not any(revents(r, bit) for bit in named.values()), "poll_names_of_an_empty_pipe")
+    os.write(w, b"x")
+    reads, writes = ({name for name, bit in named.items() if revents(fd, bit) == bit} for fd in (r, w))
+    require(reads == {"POLLRDNORM"} and writes == {"POLLWRNORM"}, "poll_names_of_a_pipe")
+    os.close(r)
+    os.close(w)
+    writes = {name for name, bit in named.items() if revents(far, bit) == bit}
+    # Its peer has said nothing, and it can still be written to by the end that shut nothing.
+    require(writes >= {"POLLWRNORM", "POLLWRBAND"} and "POLLRDNORM" not in writes, "poll_names_of_a_socket")
+    near.close()
+    far.close()
     found = dict(POLLIN=select.POLLIN, POLLOUT=select.POLLOUT, POLLERR=err, POLLHUP=hup, POLLNVAL=nval,
-                 POLLRDHUP=select.POLLRDHUP)
-    require(all(single_bit(v) for v in found.values()) and len(set(found.values())) == 6, "poll_bits")
+                 POLLRDHUP=select.POLLRDHUP, **named)
+    require(all(single_bit(v) for v in found.values()) and len(set(found.values())) == len(POLL), "poll_bits")
     return found
 
 
@@ -1607,6 +1631,71 @@ def observe_epoll_ctl(lib, table, errnos):
     return {"EPOLL_CTL_ADD": ops["E_ADD"], "EPOLL_CTL_DEL": ops["E_DEL"], "EPOLL_CTL_MOD": ops["E_MOD"]}
 
 
+def observe_epoll_flag(lib, table, ops, errnos):
+    """The flags of an entry, which are above all bits of poll: by name, and by what each one does."""
+    low, high = 16, 32
+    entry = struct.Struct("<IQ" if os.uname().machine == "x86_64" else "<I4xQ")
+
+    def control(ep, op, fd, events):
+        raw = ctypes.create_string_buffer(entry.pack(events, 1), 16)
+        done = lib.syscall(ctypes.c_long(table["epoll_ctl"]), ctypes.c_long(ep), ctypes.c_long(ops[op]), ctypes.c_long(fd), raw)
+        return done if done >= 0 else ctypes.get_errno()
+
+    def given(ep):
+        raw = ctypes.create_string_buffer(16)
+        got = lib.syscall(ctypes.c_long(table["epoll_pwait"]), ctypes.c_long(ep), raw, ctypes.c_long(1), ctypes.c_long(0),
+                          ctypes.c_void_p(0), ctypes.c_long(8))
+        require(got in (0, 1), "epoll_flag_wait")
+        return got
+
+    # The trace recorder names each bit that is set beside the one for data.
+    code = (
+        "import ctypes, os, struct\n"
+        "lib = ctypes.CDLL(None)\n"
+        f"entry = struct.Struct({entry.format!r})\n"
+        f"ep = lib.syscall(ctypes.c_long({table['epoll_create1']}), ctypes.c_long(0))\n"
+        "r, w = os.pipe()\n"
+        f"for bit in range({low}, {high}):\n"
+        f"    raw = ctypes.create_string_buffer(entry.pack({select.POLLIN} | 1 << bit, 1), 16)\n"
+        f"    lib.syscall(ctypes.c_long({table['epoll_ctl']}), ctypes.c_long(ep), ctypes.c_long({ops['EPOLL_CTL_ADD']}),"
+        " ctypes.c_long(r), raw)\n"
+        f"    lib.syscall(ctypes.c_long({table['epoll_ctl']}), ctypes.c_long(ep), ctypes.c_long({ops['EPOLL_CTL_DEL']}),"
+        " ctypes.c_long(r), raw)\n"
+    )
+    _, err = strace_run("epoll_ctl", code)
+    adds = [line for line in err.splitlines() if "EPOLL_CTL_ADD" in line]
+    require(len(adds) == high - low, "epoll_flag_trace")
+    named = {}
+    for bit, line in zip(range(low, high), adds):
+        for name in re.findall(r"\bEPOLL[A-Z]+\b", line.split("events=")[1].split(",")[0]):
+            if name != "EPOLLIN":
+                require(name not in named, "epoll_flag_name_twice")
+                named[name] = 1 << bit
+    require(set(EPOLL_FLAG) <= set(named), "epoll_flag_names")
+    found = {name: named[name] for name in EPOLL_FLAG}
+    for name in ("EPOLLET", "EPOLLONESHOT", "EPOLLEXCLUSIVE"):
+        require(getattr(select, name) & 0xFFFFFFFF == found[name], f"epoll_flag_witness_{name}")
+
+    # Data waits: an entry is given again, or not until more comes, or not at all. One kind can never be changed.
+    seen = {}
+    for bit in range(low, high):
+        ep = lib.syscall(ctypes.c_long(table["epoll_create1"]), ctypes.c_long(0))
+        r, w = os.pipe()
+        os.write(w, b"x")
+        require(control(ep, "EPOLL_CTL_ADD", r, select.POLLIN | 1 << bit) == 0, "epoll_flag_add")
+        first, again = given(ep), given(ep)
+        os.write(w, b"x")
+        seen[1 << bit] = (first, again, given(ep), control(ep, "EPOLL_CTL_MOD", r, select.POLLIN))
+        for fd in (r, w, ep):
+            os.close(int(fd))
+    require(seen.pop(found["EPOLLET"]) == (1, 0, 1, 0), "epoll_flag_edge")
+    require(seen.pop(found["EPOLLONESHOT"]) == (1, 0, 0, 0), "epoll_flag_one_shot")
+    require(seen.pop(found["EPOLLEXCLUSIVE"]) == (1, 1, 1, errnos["EINVAL"]), "epoll_flag_exclusive")
+    # The last one keeps a machine awake, which shows nowhere here, and neither do bits without a name.
+    require(set(seen.values()) == {(1, 1, 1, 0)}, "epoll_flag_others")
+    return found
+
+
 def observe_eventfd_flag(lib, table):
     hits = []
     for b in range(24):
@@ -1693,6 +1782,15 @@ def observe_clock(lib, table):
                          (ctypes.c_long * 4)(0, 0, 1, 0), None)
         require(rc == 0 and os.read(int(fd), 8) == struct.pack("<Q", 1)
                 and (time.monotonic() - begun < 0.5) == quick, "tfd_abstime_live")
+        os.close(int(fd))
+    # Nothing here sets the date to see a timer cancelled. proc(5): `settime flags` shows in octal what a timer was set with.
+    for flags in (0, *(found[name] for name in TIMERFD_FLAG), found["TFD_TIMER_ABSTIME"] | found["TFD_TIMER_CANCEL_ON_SET"]):
+        fd = lib.syscall(ctypes.c_long(table["timerfd_create"]), ctypes.c_long(time.CLOCK_REALTIME), ctypes.c_long(0))
+        rc = lib.syscall(ctypes.c_long(table["timerfd_settime"]), ctypes.c_long(fd), ctypes.c_long(flags),
+                         (ctypes.c_long * 4)(0, 0, 1 << 32, 0), None)
+        require(fd >= 0 and rc == 0, "tfd_flags_live")
+        shown = re.search(r"(?m)^settime flags:\s+([0-7]+)$", Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="ascii"))
+        require(shown and int(shown[1], 8) == flags, "tfd_flags_shown")
         os.close(int(fd))
     return [{name: found[name] for name in group} for group in (CLOCK, TIMER_FLAG, TIMERFD_FLAG)]
 
@@ -2295,16 +2393,18 @@ def observe_process(lib, table, fcntl_vals, signals):
     require(rest & os.CLONE_VM == os.CLONE_VM and rest.bit_count() == 2, "clone_flags")
     clone = dict(CLONE_VM=os.CLONE_VM, CLONE_VFORK=rest & ~os.CLONE_VM)
 
-    def child(flags):
-        """Whether clone() returned only after the child had ended, and whether the child wrote this memory."""
+    def child(flags, patience):
+        """Whether clone() returned only after the child had ended, and whether the child wrote this memory. The child
+        ends at the word of its parent, or after `patience` seconds without one."""
         cell = ctypes.c_int(0)
         stack = ctypes.create_string_buffer(1 << 20)
         top = (ctypes.addressof(stack) + (1 << 20)) & ~15
         r, w = os.pipe()
+        heard, word = os.pipe()
 
         @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
         def body(_arg):
-            time.sleep(0.3)
+            select.select([heard], [], [], patience)
             cell.value = 1
             os.write(w, b"e")
             return 0
@@ -2312,14 +2412,15 @@ def observe_process(lib, table, fcntl_vals, signals):
         pid = lib.clone(body, ctypes.c_void_p(top), ctypes.c_int(flags | signals["SIGCHLD"]), None)
         require(pid > 0, "clone_failed")
         ended = r in select.select([r], [], [], 0)[0]
+        os.write(word, b"g")
         os.waitpid(pid, 0)
-        for fd in (r, w):
+        for fd in (r, w, heard, word):
             os.close(fd)
         return ended, cell.value == 1
 
-    require(child(0) == (False, False), "clone_control")
-    require(child(clone["CLONE_VFORK"]) == (True, False), "clone_vfork")
-    require(child(clone["CLONE_VFORK"] | clone["CLONE_VM"]) == (True, True), "clone_vm")
+    require(child(0, 120) == (False, False), "clone_control")
+    require(child(clone["CLONE_VFORK"], 0.3) == (True, False), "clone_vfork")
+    require(child(clone["CLONE_VFORK"] | clone["CLONE_VM"], 0.3) == (True, True), "clone_vm")
     return dict(FD_CLOEXEC=int(flag)), dict(WNOHANG=nohang, **options), clone
 
 
@@ -3415,32 +3516,65 @@ def observe_statfs_places(lib, table, magic):
 
 
 def observe_rusage(lib, table):
-    """Where getrusage(2) puts the times and the memory of the children, which the C library tells too, and that wait4(2) agrees."""
-    def spend(user):
-        """A child that runs for a while: in its own code, or in the kernel with more memory."""
-        pid = os.fork()
-        if pid == 0:
-            kept = None if user else bytearray(os.urandom(64 << 20))
-            begun = time.process_time()
-            while time.process_time() - begun < (0.5 if user else 0.2):
-                sum(range(1000)) if user else os.pread(zero, 1 << 20, 0)
+    """Locate the time and memory fields with independent readings as each clock advances."""
+    def spend(user, child):
+        """Run in user code, or in the kernel with more memory."""
+        if child:
+            pid = os.fork()
+            if pid:
+                require(os.waitpid(pid, 0) == (pid, 0), "rusage_child")
+                return
+        kept = None if user or not child else bytearray(os.urandom(64 << 20))
+        begun = time.process_time()
+        while time.process_time() - begun < (0.5 if user else 0.2):
+            sum(range(10000)) if user else os.pread(zero, 1 << 20, 0)
+        if child:
             os._exit(len(kept or b"") & 1)
-        return pid
 
     def ask(call, *args):
         return filled(lambda buffer: require(lib.syscall(ctypes.c_long(table[call]), *(
             buffer if a is None else ctypes.c_long(a) for a in args)) >= 0, call))
 
+    who = {name: getattr(resource, name) for name in RU_WHO}
+    told = named("getrusage", r"(\w+), ", f"for value in {list(who.values())}: call({table['getrusage']}, value, (ctypes.c_byte * 512)())\n")
+    require(told == list(RU_WHO), "rusage_who")
+    ticks = os.sysconf("SC_CLK_TCK")
+    require(ticks > 0, "times_frequency")
+    readings = []
+
+    def record_times():
+        def sample(buffer):
+            before = os.times()
+            result = lib.syscall(ctypes.c_long(table["times"]), buffer)
+            after = os.times()
+            require(round(before.elapsed * ticks) <= result <= round(after.elapsed * ticks), "times_elapsed")
+            readings.append((before, after, bytes(buffer)))
+        return filled(sample)[1]
+
     zero = os.open("/dev/zero", os.O_RDONLY)
     samples = {name: [] for name in RU[:-1]}
+    size = record_times()
     for user in (True, False):
-        os.waitpid(spend(user), 0)
-        answer, length = ask("getrusage", -1, None)
+        spend(user, True)
+        require(record_times() == size, "times_length")
+        answer, length = ask("getrusage", who["RUSAGE_CHILDREN"], None)
         told = resource.getrusage(resource.RUSAGE_CHILDREN)
         for name, value in zip(samples, (told.ru_utime, told.ru_stime)):
             samples[name].append((answer, int(value) | round(value % 1 * 1_000_000) << 64))
         samples["RU_MAXRSS"].append((answer, told.ru_maxrss))
+    for user in (True, False):
+        spend(user, False)
+        require(record_times() == size, "times_length")
     os.close(zero)
+    tms = {}
+    for i, name in enumerate(TMS[:-2]):
+        places = [at for at in range(size - 7) if all(
+            round(before[i] * ticks) <= int.from_bytes(data[at:at + 8], "little") <= round(after[i] * ticks)
+            for before, after, data in readings)]
+        require(len(places) == 1, f"place_{name}")
+        tms[name] = places[0]
+    for value in who.values():
+        require(ask("getrusage", value, None)[1] == length, "rusage_who_length")
     found = {name: place(samples[name], 8 if name == "RU_MAXRSS" else 16, name) for name in samples}
     one, hold = sleeper()
     other, hold_other = sleeper()
@@ -3450,7 +3584,7 @@ def observe_rusage(lib, table):
     _, waited = filled(lambda buffer: require(lib.syscall(ctypes.c_long(table["wait4"]), ctypes.c_long(next(ended)), None, ctypes.c_long(0),
                                                           buffer) > 0, "rusage_wait"))
     require(waited == length, "rusage_length")
-    return dict(found, RU_BYTES=length)
+    return dict(found, RU_BYTES=length), who, dict(tms, TMS_BYTES=size, CLK_TCK=ticks)
 
 
 def observe_limits(lib, table):
@@ -3929,6 +4063,7 @@ def observe():
     sockopt_level_vals, sockopt_vals, tcpopt_vals = observe_socket_options(lib, table, errnos, sock_vals)
     open_vals, open_whole_vals = observe_open(lib, errnos)
     epoll_vals = observe_epoll_ctl(lib, table, errnos)
+    epoll_flag_vals = observe_epoll_flag(lib, table, epoll_vals, errnos)
     eventfd_vals = observe_eventfd_flag(lib, table)
     clock_vals, timer_flag_vals, timerfd_flag_vals = observe_clock(lib, table)
     prctl_vals, seccomp_vals, seccomp_flag_vals, audit_vals = observe_prctl_seccomp_audit(lib, table, errnos)
@@ -3950,6 +4085,7 @@ def observe():
     file_type_vals, file_type_mask_vals = observe_file_type()
     record_lock_vals, lock_type_vals, lock_place_vals = observe_record_lock(lib, table)
     access_mode_vals, at_access_vals = observe_access(lib, table, dirfd_vals["AT_FDCWD"])
+    rusage_vals, who_vals, tms_vals = observe_rusage(lib, table)
     return dict(
         source=f"probe:constants-v1-{isa}",
         isa=isa,
@@ -3970,6 +4106,7 @@ def observe():
         sockopt=sockopt_vals,
         tcpopt=tcpopt_vals,
         epoll=epoll_vals,
+        epoll_flag=epoll_flag_vals,
         eventfd=eventfd_vals,
         clock=clock_vals,
         timer_flag=timer_flag_vals,
@@ -4025,7 +4162,9 @@ def observe():
         st_flag=st_flag_vals,
         stx=stx_vals,
         statfs=statfs_vals,
-        rusage=observe_rusage(lib, table),
+        rusage=rusage_vals,
+        rusage_who=who_vals,
+        tms=tms_vals,
         msghdr=observe_message_header(lib, table),
         access_mode=access_mode_vals,
         at_access=at_access_vals,

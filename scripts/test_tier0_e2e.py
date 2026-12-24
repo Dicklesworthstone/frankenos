@@ -1314,16 +1314,27 @@ def child_program(arch: str, rows: dict[str, Any]) -> Program:
         t.call("setitimer", t.ITIMER_REAL, t.data(struct.pack("<4Q", 0, 0, 0, 500_000)), 0)
         t.call("kill", pid, t.SIGPIPE)
 
+    def guarded(length: int) -> At:
+        out = t.out(length + 2, fill=b"\xa5" * (length + 2))
+        return At(out.target, 1)
+
     for name, work in (("sleep", sleep), ("compute", compute)):
         t.row = t.rows[name] = ([], [])
         t.call("clock_gettime", t.CLOCK_MONOTONIC, t.out(16))
         child = t.child(work)
-        size = t.RU_BYTES + 2
-        usage = t.out(size, fill=b"\xa5" * size)
+        usage = guarded(t.RU_BYTES)
         status = COUNT_AT if name == "sleep" else t.out(4)
-        t.call("wait4", child, status, 0, At(usage.target, 1))
+        t.call("wait4", child, status, 0, usage)
         t.call("clock_gettime", t.CLOCK_MONOTONIC, t.out(16))
         t.call("wait4", child, 0, t.WNOHANG, 0)
+    # The parent has one thread. Its own ticks must lie between these
+    # readings. Its children's ticks must describe both waits together.
+    t.row = t.rows["accounts"] = ([], [])
+    t.call("getrusage", t.RUSAGE_SELF, guarded(t.RU_BYTES))
+    t.call("times", guarded(t.TMS_BYTES))
+    t.call("getrusage", t.RUSAGE_THREAD, guarded(t.RU_BYTES))
+    t.call("getrusage", t.RUSAGE_CHILDREN, guarded(t.RU_BYTES))
+    t.call("clock_gettime", t.CLOCK_MONOTONIC, t.out(16))
     t.row = ([], [])
     handler(0)
     t.call("kill", t.call("getpid"), t.SIGPIPE)
@@ -1350,6 +1361,24 @@ def child_times(program: Program, data: bytes) -> dict[str, list[int]]:
             raise ValueError("bad child clock")
         return seconds * 1_000_000_000 + nanos
 
+    def guarded(blob: Blob) -> bytes:
+        wire = at(blob)
+        if wire[0] != 0xa5 or wire[-1] != 0xa5:
+            raise ValueError("corrupted accounting guard")
+        return wire[1:-1]
+
+    def usage(blob: Blob) -> list[int]:
+        wire = guarded(blob)
+        if any(wire[t.RU_MAXRSS:]):
+            raise ValueError("returned unmeasured fields")
+        times = []
+        for offset in (t.RU_UTIME, t.RU_STIME):
+            seconds, micros = struct.unpack_from("<qq", wire, offset)
+            if seconds < 0 or not 0 <= micros < 1_000_000:
+                raise ValueError("bad accounting timeval")
+            times.append(seconds * 1_000_000 + micros)
+        return times
+
     result = {}
     for name in ("sleep", "compute"):
         calls, buffers = t.rows[name]
@@ -1358,16 +1387,17 @@ def child_times(program: Program, data: bytes) -> dict[str, list[int]]:
             raise ValueError(f"{name} child did not run and reap once")
         if name == "compute" and int.from_bytes(at(buffers[2]), "little") != t.SIGALRM:
             raise ValueError("computing child did not end on its timer")
-        wire = at(buffers[1])
-        if wire[0] != 0xa5 or wire[-1] != 0xa5 or any(wire[1 + t.RU_MAXRSS:-1]):
-            raise ValueError(f"{name} child corrupted a guard or returned unmeasured fields")
-        times = [clock(buffers[-1]) - clock(buffers[0])]
-        for offset in (t.RU_UTIME, t.RU_STIME):
-            seconds, micros = struct.unpack_from("<qq", wire, 1 + offset)
-            if seconds < 0 or not 0 <= micros < 1_000_000:
-                raise ValueError(f"{name} child returned a bad timeval")
-            times.append(seconds * 1_000_000 + micros)
-        result[name] = times
+        result[name] = [clock(buffers[-1]) - clock(buffers[0]), *usage(buffers[1])]
+    calls, buffers = t.rows["accounts"]
+    own, elapsed, thread, children, end = (signed(data, rec.at + RESULT) for rec in calls)
+    low = clock(t.rows["compute"][1][-1]) * t.CLK_TCK // 1_000_000_000
+    high = clock(buffers[-1]) * t.CLK_TCK // 1_000_000_000
+    if own or thread or children or end or not low <= elapsed <= high:
+        raise ValueError("parent accounting calls or elapsed ticks")
+    wire = guarded(buffers[1])
+    offsets = (t.TMS_UTIME, t.TMS_STIME, t.TMS_CUTIME, t.TMS_CSTIME)
+    result.update(before=usage(buffers[0]), after=usage(buffers[2]), reaped=usage(buffers[3]),
+                  ticks=[struct.unpack_from("<q", wire, offset)[0] for offset in offsets])
     return result
 
 
@@ -1510,15 +1540,16 @@ def planned(arch: str, root: Path = ROOT) -> dict[str, Any]:
     entry = reference(root)[arch]
     found = {name: "open" if name in entry["open"] else None for name in entry["rows"]}
     rows = registry(root)
+    child = child_program(arch, rows)
     return {"linux": entry["kernel"], "program_sha256": entry["program_sha256"],
-            "child_sha256": hashlib.sha256(child_program(arch, rows).elf).hexdigest(),
+            "child_sha256": hashlib.sha256(child.elf).hexdigest(), "child_hz": child.table.CLK_TCK,
             "child_clock": CHILD_CLOCK, **counts(arch, found, rows)}
 
 
 def gate_row(event: dict[str, Any], tree: str) -> str:
     """The closing row for the landing gate (frame_evidence.tier0_observation)."""
     keys = ("run", "arch", "status", "linux", "efi_sha256", "builder_sha256", "program_sha256", "changed",
-            "child_sha256", "child_clock", "child_usages")
+            "child_sha256", "child_clock", "child_hz", "child_usages")
     row = {key: event.get(key) for key in keys} | {"tree": tree, "embedding": "Native"} | event.get("counts", {})
     return "row=tier0 " + json.dumps(row, sort_keys=True)
 
@@ -1616,8 +1647,9 @@ def run(tool: Path, images: dict[str, Path], timeout_s: float) -> dict[str, Any]
             if clocks != [CHILD_CLOCK]:
                 raise ValueError("unexpected child clock")
             event["child_clock"] = clocks[0]
+            event["child_hz"] = child.table.CLK_TCK
             event["child_usages"] = child_times(child, data)
-            frame.frame_evidence.child_cpu(event["child_usages"])
+            frame.frame_evidence.child_cpu(event["child_usages"], event["child_hz"])
             child_event["status"] = "passed"
         except FileNotFoundError as exc:
             child_event.update(status="did-not-run", detail=str(exc))

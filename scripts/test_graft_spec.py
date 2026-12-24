@@ -48,6 +48,7 @@ def constant_flags(isa):
         "sockopt": constant_probe.SOCKOPT,
         "tcpopt": constant_probe.TCPOPT,
         "epoll": constant_probe.EPOLL,
+        "epoll_flag": constant_probe.EPOLL_FLAG,
         "eventfd": constant_probe.EVENTFD,
         "clock": constant_probe.CLOCK,
         "timer_flag": constant_probe.TIMER_FLAG,
@@ -104,6 +105,8 @@ def constant_flags(isa):
         "stx": constant_probe.STX,
         "statfs": constant_probe.STATFS,
         "rusage": constant_probe.RU,
+        "rusage_who": constant_probe.RU_WHO,
+        "tms": constant_probe.TMS,
         "msghdr": constant_probe.MSGHDR,
         "access_mode": constant_probe.ACCESS_MODE,
         "at_access": constant_probe.AT_ACCESS,
@@ -128,6 +131,7 @@ CONSTANT_TYPES = {
     "sockopt": "u64",
     "tcpopt": "u64",
     "epoll": "u64",
+    "epoll_flag": "u32",
     "eventfd": "u64",
     "clock": "u64",
     "timer_flag": "u64",
@@ -184,6 +188,8 @@ CONSTANT_TYPES = {
     "stx": "usize",
     "statfs": "usize",
     "rusage": "usize",
+    "rusage_who": "i32",
+    "tms": "usize",
     "msghdr": "usize",
     "access_mode": "u64",
     "at_access": "u64",
@@ -198,7 +204,8 @@ ABI_NAME = re.compile(
     r"MSGSIZE|PROTOTYPE|NOPROTOOPT|PROTONOSUPPORT|SOCKTNOSUPPORT|OPNOTSUPP|AFNOSUPPORT|ADDRINUSE|"
     r"ADDRNOTAVAIL|NETDOWN|NETUNREACH|CONNRESET|NOBUFS|ISCONN|NOTCONN|TIMEDOUT|CONNREFUSED|"
     r"HOSTUNREACH|ALREADY|INPROGRESS)|O_\w+|SEEK_\w+|POLL\w+|IOCTL_\w+|SYS_\w+|AT_\w+|"
-    r"TC(?:GET|SET)\w+|TIOC\w+|AF_(?:UNIX|LOCAL|INET\w*)|SOCK_\w+|EPOLL_\w+|EFD_\w+|"
+    r"TC(?:GET|SET)\w+|TIOC\w+|AF_(?:UNIX|LOCAL|INET\w*)|SOCK_\w+|EPOLL\w+|EFD_\w+|"
+    r"RUSAGE_\w+|TMS_\w+|CLK_TCK|TFD_TIMER_CANCEL_ON_SET|"
     r"SOL_\w+|SO_\w+|IPPROTO_\w+|TCP_NODELAY|"
     r"CLOCK_\w+|PR_(?:GET|SET)_\w+|SECCOMP_(?:MODE|SET|FILTER)\w*|AUDIT_ARCH\w*|"
     r"LANDLOCK_\w+|DT_(?:UNKNOWN|FIFO|CHR|DIR|BLK|REG|LNK|SOCK|WHT)|"
@@ -1272,8 +1279,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 413)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 412)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 430)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 429)
             finally:
                 gen.CONSTANT_OBSERVATIONS = saved
 

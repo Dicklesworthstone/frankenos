@@ -165,6 +165,7 @@ SINGLE_BIT_GROUPS = frozenset({
     "open",
     "at",
     "poll",
+    "epoll_flag",
     "eventfd",
     "timer_flag",
     "timerfd_flag",
@@ -190,7 +191,7 @@ SINGLE_BIT_GROUPS = frozenset({
     "rename_flag",
     "grnd",
 })
-SIGNED_FLAG_GROUPS = frozenset({"dirfd", "si_code", "rlim"})
+SIGNED_FLAG_GROUPS = frozenset({"dirfd", "si_code", "rlim", "rusage_who"})
 OPTIONAL_ISA_FLAGS = frozenset({("aarch64", "arch_prctl"), ("x86_64", "signal_fp")})
 
 
@@ -211,6 +212,7 @@ def constant_groups(target: str) -> dict[str, tuple[str, ...]]:
         "sockopt": constant_probe.SOCKOPT,
         "tcpopt": constant_probe.TCPOPT,
         "epoll": constant_probe.EPOLL,
+        "epoll_flag": constant_probe.EPOLL_FLAG,
         "eventfd": constant_probe.EVENTFD,
         "clock": constant_probe.CLOCK,
         "timer_flag": constant_probe.TIMER_FLAG,
@@ -267,6 +269,8 @@ def constant_groups(target: str) -> dict[str, tuple[str, ...]]:
         "stx": constant_probe.STX,
         "statfs": constant_probe.STATFS,
         "rusage": constant_probe.RU,
+        "rusage_who": constant_probe.RU_WHO,
+        "tms": constant_probe.TMS,
         "msghdr": constant_probe.MSGHDR,
         "access_mode": constant_probe.ACCESS_MODE,
         "at_access": constant_probe.AT_ACCESS,
@@ -282,6 +286,7 @@ CONSUMER_TYPES = {
     "errno": "i64",
     "dirfd": "i32",
     "poll": "u32",
+    "epoll_flag": "u32",
     "af": "u16",
     "audit": "u32",
     "dirent": "u8",
@@ -297,6 +302,8 @@ CONSUMER_TYPES = {
     "stx": "usize",
     "statfs": "usize",
     "rusage": "usize",
+    "rusage_who": "i32",
+    "tms": "usize",
     "msghdr": "usize",
     "lock_place": "usize",
 }

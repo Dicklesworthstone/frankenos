@@ -300,19 +300,23 @@ TIER0_SCRIPT = "scripts/test_tier0_e2e.py"
 TIER0_LANES = {"GFT.03 QEMU Tier 0 x86_64": "x86_64", "GFT.03 QEMU Tier 0 aarch64": "aarch64"}
 
 
-def child_cpu(times):
+def child_cpu(times, hz):
     """fos-1sq19. Elapsed nanoseconds and the two CPU times in microseconds.
     A half-second alarm bounds the loop from below in wall time. Allow for
     delivery and ticks, but require a quarter second in the loop itself.
-    Charging the one-second nap to either account must fail."""
-    if not isinstance(times, dict) or set(times) != {"sleep", "compute"}:
+    The parent's getrusage and times must agree with both wait results."""
+    widths = dict(sleep=3, compute=3, before=2, after=2, reaped=2, ticks=4)
+    if not isinstance(times, dict) or times.keys() != widths.keys():
         raise ValueError("child records")
-    for name, elapsed_min in (("sleep", 1_000_000_000), ("compute", 500_000_000)):
+    if type(hz) is not int or hz <= 0 or 1_000_000 % hz:
+        raise ValueError("child clock ticks")
+    for name, width in widths.items():
         row = times[name]
-        if (not isinstance(row, list) or len(row) != 3 or
+        if (not isinstance(row, list) or len(row) != width or
                 any(type(n) is not int or not 0 <= n < 1 << 64 for n in row)):
             raise ValueError("child time fields")
-        elapsed, user, system = row
+    for name, elapsed_min in (("sleep", 1_000_000_000), ("compute", 500_000_000)):
+        elapsed, user, system = times[name]
         used = (user + system) * 1000
         if elapsed < elapsed_min or used > elapsed:
             raise ValueError("child time outside elapsed interval")
@@ -322,6 +326,19 @@ def child_cpu(times):
             raise ValueError("sleep charged as CPU")
         if name == "compute" and (user < 250_000 or used < elapsed_min):
             raise ValueError("missing user time")
+    # The two wait results each left out a fraction of a microsecond.
+    # Adding before truncating can carry at most one into each total.
+    for i, total in enumerate(times["reaped"]):
+        summed = times["sleep"][i + 1] + times["compute"][i + 1]
+        if total not in (summed, summed + 1):
+            raise ValueError("wrong reaped total")
+        if times["ticks"][i + 2] != total * hz // 1_000_000:
+            raise ValueError("wrong child ticks")
+        before, after = times["before"][i], times["after"][i]
+        if before > after or not before * hz // 1_000_000 <= times["ticks"][i] <= after * hz // 1_000_000:
+            raise ValueError("wrong parent ticks")
+    if not times["before"][1]:
+        raise ValueError("missing parent kernel time")
 
 
 def tier0_observation(row, manifest, arch, planned):
@@ -334,7 +351,7 @@ def tier0_observation(row, manifest, arch, planned):
     digests = {"efi_sha256", "builder_sha256"}
     if set(row) != expected.keys() | digests | {"child_usages"}:
         raise ValueError("row schema")
-    child_cpu(row["child_usages"])
+    child_cpu(row["child_usages"], planned["child_hz"])
     for key, value in expected.items():
         if type(row[key]) is not type(value) or row[key] != value:
             raise ValueError(key)
