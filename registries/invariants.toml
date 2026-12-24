@@ -224,7 +224,7 @@ required_from = "G1"
 checker = "missing"
 embedding = "Simulated"
 first_subject = "STO.10 real ext4 write/flush power-cut matrix (Witness half live in sta01_mmr; real ext4 pending)"
-bead = "fos-3uj6m.1"
+bead = "fos-3uj6m"
 
 [[invariants]]
 id = "FOS-INV-19"
@@ -248,7 +248,7 @@ required_from = "G1"
 checker = "missing"
 embedding = "Hosted"
 first_subject = "AGT.02 Nerve Appendix D envelope, epistemic states and exit codes over all hosted surfaces"
-bead = "fos-zckc7.5"
+bead = "fos-im684"
 
 [[invariants]]
 id = "FOS-INV-24"
@@ -389,7 +389,7 @@ required_from = "G1"
 checker = "missing"
 embedding = "Hosted"
 first_subject = "AGT.02 untrusted-string tagging across all hosted replies and lease reason text"
-bead = "fos-zckc7.5"
+bead = "fos-im684"
 
 [[invariants]]
 id = "FOS-INV-48"

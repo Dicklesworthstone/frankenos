@@ -2445,3 +2445,172 @@ safety_invariant = "The guard holds the lock for its whole life, so no other gua
 evidence = "miri:scripts/test_frm18_e2e.py --lane miri;unit:fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time"
 fallback = "IrqSpinLock around a state of atomics"
 no_claim = "Miri runs chosen seeds on a model of the memory order, not every interleaving"
+
+[[sites]]
+id = "SITE-FRM16-X86-001"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw/component.rs"
+line = 47
+invariant = "FOS-INV-01"
+safety_invariant = "The fixed RX stub reserves r10 and r11 throughout the temporary IDT interval. Only the restricted code runs on the component stack. IST4 catches BP and PF without touching that stack. IST5 redirects an unexpected NMI to a fixed failure address. Restore CR3 before accessing core data."
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Deny entry when the RX extent, controls or descriptor setup is invalid."
+no_claim = "Synchronous boot cuts do not establish NMI delivery or CET support."
+
+[[sites]]
+id = "SITE-FRM16-X86-002"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw/component.rs"
+line = 242
+invariant = "FOS-INV-01"
+safety_invariant = "The two SysV entries match the local assembly, including stack alignment and callee saves. Exception and continuation labels supply addresses only. Registers is an ordered 128-byte C record on the core stack."
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Stop boot on a mismatched entry, exception PC or continuation."
+no_claim = "The closed call interface admits no external component or arbitrary return pointer."
+
+[[sites]]
+id = "SITE-FRM16-X86-003"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw/component.rs"
+line = 342
+invariant = "FOS-INV-01"
+safety_invariant = "The boot CPU alone rebuilds inactive tables with PCIDE and PGE clear. End the Rust borrow before loading CR3. A private sentinel, ordered phase word, saved root, landing stack, fault PC and syndrome constrain the observed transition."
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Reject a stale translation, unexpected fault or changed core context before reuse."
+no_claim = "No cross-CPU shootdown or general PCID reuse."
+
+[[sites]]
+id = "SITE-FRM16-X86-004"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw/component.rs"
+line = 398
+invariant = "FOS-INV-01"
+safety_invariant = "Only detached aligned banks, the retired IST page and the four usable pages of the inactive guarded stack can reach the volatile wipe. All bytes are writable through the restored core mapping. Verify each word before reuse."
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Leave the backing unavailable and stop boot if validation or scrubbing fails."
+no_claim = "No sanitization of registers, caches or external devices."
+
+[[sites]]
+id = "SITE-FRM16-X86-005"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw/component.rs"
+line = 420
+invariant = "FOS-INV-01"
+safety_invariant = "Before AP startup the boot CPU owns the dedicated IDT and GDT with its TSS. Keep selectors and existing ISTs valid, pre-set the accessed bits and load TR while writable. Temporary IST4 and IST5 frames fit separate halves of the landing page."
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Refuse the component when control bits, descriptor gates or stack alignment fail."
+no_claim = "Descriptor replacement requires exclusive ownership on the boot CPU."
+
+[[sites]]
+id = "SITE-FRM16-X86-006"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw/component.rs"
+line = 485
+invariant = "FOS-INV-01"
+safety_invariant = "A single synchronous SysV call passes the unique live Trial pointer unchanged from run. The driver accesses it on the guarded kernel stack under the original CR3. Neither pointer nor borrow escapes."
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Reject missing driver completion and incomplete samples."
+no_claim = "No reentrant or asynchronous driver invocation."
+
+[[sites]]
+id = "SITE-FRM16-X86-007"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw/component.rs"
+line = 512
+invariant = "FOS-INV-01"
+safety_invariant = "The BSP verifies the text extent, reserved storage and core RW/NX mappings before the balanced call. BootStacks has a checked guard and no worker yet. Clear the busy bit only in the inactive original GDT and restore its task register before wiping the inactive stack."
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Stop before timer initialization on a missing mapping, unexpected outcome or failed wipe."
+no_claim = "The call precedes timer and secondary startup and runs only the linked integer program."
+
+[[sites]]
+id = "SITE-FRM16-ARM-001"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw/component.rs"
+line = 33
+invariant = "FOS-INV-01"
+safety_invariant = "The single RX page reserves x7, x10 through x12 and LR. On a fault from EL1t capture SP_EL0 and select the landing page before any stack access. Keep SP_EL1 fixed. Restore TTBR0 and invalidate translations before core access. ERET targets only the fixed EL1h continuation."
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Return a failed crossing for an unexpected vector or syndrome."
+no_claim = "Synchronous boot cuts do not establish asynchronous watchdog delivery or PAC support."
+
+[[sites]]
+id = "SITE-FRM16-ARM-002"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw/component.rs"
+line = 246
+invariant = "FOS-INV-01"
+safety_invariant = "Only the two local AAPCS64 entries are called. Their arguments and callee saves match the stubs. The 128-byte C register exchange remains on the core stack. Other labels are never called."
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Reject unexpected code extent or exception site before component resumption."
+no_claim = "No caller-supplied executable code or arbitrary recovery PC."
+
+[[sites]]
+id = "SITE-FRM16-ARM-003"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw/component.rs"
+line = 345
+invariant = "FOS-INV-01"
+safety_invariant = "The BSP rebuilds only inactive tables. End the borrow before installing the restricted view. STLR publishes the phase. DSB, ISB and VMALLE1IS separate uses of the same ASID. Check the full TTBR0, private sentinel and measured exception state on return."
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Refuse stale translations or changed state before releasing any backing."
+no_claim = "Only the 4 KiB boot translation regime with no active secondaries."
+
+[[sites]]
+id = "SITE-FRM16-ARM-004"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw/component.rs"
+line = 403
+invariant = "FOS-INV-01"
+safety_invariant = "The closed storage selection limits the verified volatile wipe to a detached bank, the retired exception page or the four usable pages of the inactive core stack. Each is aligned, writable and exclusively owned."
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Leave backing unavailable and stop boot if validation or scrubbing fails."
+no_claim = "No sanitization of registers, caches or external devices."
+
+[[sites]]
+id = "SITE-FRM16-ARM-005"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw/component.rs"
+line = 422
+invariant = "FOS-INV-01"
+safety_invariant = "The AAPCS64 wrapper preserves the unique Trial pointer for one synchronous call. The driver borrows the still-live caller record only on the kernel stack under the full TTBR0 and retains no reference."
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Reject missing driver completion and incomplete samples."
+no_claim = "No reentrant or asynchronous driver invocation."
+
+[[sites]]
+id = "SITE-FRM16-ARM-006"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw/component.rs"
+line = 447
+invariant = "FOS-INV-01"
+safety_invariant = "Before secondary startup the BSP checks the EL1h stack selector, DAIF masks, translation regime, text extent and reserved data mappings. The bounded kernel stack is unoccupied before and after the call. Verify both banked stack pointers, masks, VBAR and root before reuse."
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;native:scripts/test_frm16_e2e.py"
+fallback = "Stop before interrupt setup when any precondition, restoration or wipe fails."
+no_claim = "Only the linked fixed component before timer or secondary startup."
