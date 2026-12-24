@@ -1918,15 +1918,18 @@ impl WitnessStore {
 
     /// A provisional frontier may be ahead of the commitment. Verify both
     /// prefixes independently, including after reopening a legacy stream.
-    fn sync_prefix(&self) -> Result<u64, WitnessError> {
+    fn verified_slot(&self) -> Result<Option<CommitSlot>, WitnessError> {
         if self.has_damaged_commit_slot() {
             return Err(WitnessError::IntegrityRepairRequired);
         }
         let Some(slot) = self.highest_intact_slot() else {
-            return Ok(0);
+            return Ok(None);
         };
+        if self.contiguous_flushed_prefix().0 < slot.committed_seq {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
         let Some(committed) = self.verified_frontier(slot)? else {
-            return Ok(0);
+            return Ok(Some(slot));
         };
         if self.frontier_flushed_seq < slot.committed_seq {
             return Err(WitnessError::FrontierNotFlushed);
@@ -1939,13 +1942,17 @@ impl WitnessStore {
         } else {
             self.mmr.frontier_at(persisted.leaf_count)?
         };
-        if persisted.leaf_count != self.frontier_flushed_seq
-            || persisted != expected
-            || self.contiguous_flushed_prefix().0 < slot.committed_seq
-        {
+        if persisted.leaf_count != self.frontier_flushed_seq || persisted != expected {
             return Err(WitnessError::IntegrityRepairRequired);
         }
-        Ok(slot.committed_seq)
+        Ok(Some(slot))
+    }
+
+    fn sync_prefix(&self) -> Result<u64, WitnessError> {
+        Ok(self
+            .verified_slot()?
+            .filter(|slot| slot.has_mmr_root)
+            .map_or(0, |slot| slot.committed_seq))
     }
 
     fn verified_prefix(&self, cut: u64) -> Result<&[WitnessRecord], WitnessError> {
@@ -1959,16 +1966,21 @@ impl WitnessStore {
         Ok(prefix)
     }
 
-    /// A flushed successor is not part of the snapshot until publication.
+    /// Validate the entire published prefix before exposing any of it. Even
+    /// a reader with low clearance depends on the links through hidden rows.
+    fn verified_snapshot(&self) -> Result<(Option<CommitSlot>, &[WitnessRecord]), WitnessError> {
+        let slot = self.verified_slot()?;
+        let records = self.verified_prefix(slot.map_or(0, |s| s.committed_seq))?;
+        Ok((slot, records))
+    }
+
+    /// Projection and reclamation require the proof after legacy import.
     fn committed_records(&self) -> Result<&[WitnessRecord], WitnessError> {
-        let cut = self.sync_prefix()?;
-        if self
-            .highest_intact_slot()
-            .is_some_and(|slot| !slot.has_mmr_root)
-        {
+        let (slot, records) = self.verified_snapshot()?;
+        if slot.is_some_and(|s| !s.has_mmr_root) {
             return Err(WitnessError::PrefixNotStable);
         }
-        self.verified_prefix(cut)
+        Ok(records)
     }
 
     /// A genesis-based projector needs the bytes of every covered record.
@@ -2435,15 +2447,16 @@ impl WitnessStore {
         Ok(count)
     }
 
-    /// `fos-cvnm`: Read mixed-label stream through a capability bounded to `reader_clearance_conf`!
-    /// Strictly EXCLUDES records whose confidentiality exceeds clearance (zero hidden payloads leaked!).
+    /// Return published records within the reader's clearance. Legacy streams
+    /// remain readable after verifying the chain through their sealed head.
     pub fn read_filtered(
         &self,
         reader_clearance_conf: u64,
         budget: &mut AllocBudget,
     ) -> Result<FallibleVec<FilteredRecordView>, WitnessError> {
+        let (_, records) = self.verified_snapshot()?;
         let mut out = FallibleVec::new();
-        for r in self.records.as_slice() {
+        for r in records {
             if r.reclaimed {
                 continue;
             }
@@ -2463,14 +2476,10 @@ impl WitnessStore {
         Ok(out)
     }
 
-    /// `fos-cvnm`: Verify ONLY the warm boot-journal carries the matching sealed head!
+    /// Check the warm journal against the same verified prefix as a reader.
     pub fn verify_warm_journal_anchor(&self) -> Result<(), WitnessError> {
-        let best_slot = self
-            .commit_slots
-            .iter()
-            .filter(|s| s.is_intact())
-            .max_by_key(|s| s.slot_gen)
-            .ok_or(WitnessError::BootJournalMismatch)?;
+        let (slot, _) = self.verified_snapshot()?;
+        let best_slot = slot.ok_or(WitnessError::BootJournalMismatch)?;
         if self.journal.warm_seq != best_slot.committed_seq
             || self.journal.warm_head_hash != best_slot.head_hash
             || self.journal.cold_head_hash == self.journal.warm_head_hash

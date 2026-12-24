@@ -427,6 +427,162 @@ fn flushed(store: &mut WitnessStore, kind: WitnessKind) -> u64 {
         .expect("flush test record")
 }
 
+fn mixed_labels() -> WitnessStore {
+    let mut store = WitnessStore::new_for_stream(77, 42, 8, 2);
+    assert_eq!(
+        store.append_framed(
+            42,
+            42,
+            1,
+            1,
+            0x80,
+            DurabilityClass::Sync,
+            WitnessKind::Ordinary,
+            b"restricted",
+            true,
+            &mut AllocBudget::unlimited(),
+        ),
+        Ok(1)
+    );
+    assert_eq!(flushed(&mut store, WitnessKind::EffectIntent(91)), 2);
+    store
+}
+
+fn visible(store: &WitnessStore, clearance: u64) -> Vec<u64> {
+    store
+        .read_filtered(clearance, &mut AllocBudget::unlimited())
+        .unwrap()
+        .as_slice()
+        .iter()
+        .map(|record| record.seq)
+        .collect()
+}
+
+#[test]
+fn fos_im684_witness_reads_wait_for_publication() {
+    let mut store = mixed_labels();
+    let initial = visible(&store, 0x80);
+    assert_eq!(
+        store.verify_warm_journal_anchor(),
+        Err(WitnessError::BootJournalMismatch)
+    );
+    assert_eq!(store.publish_commit_slot(true), Ok(2));
+    store.acknowledge_sync(2).unwrap();
+    assert_eq!(flushed(&mut store, WitnessKind::EffectReceipt(91)), 3);
+    assert_eq!(
+        store.append_framed(
+            42,
+            42,
+            1,
+            1,
+            0,
+            DurabilityClass::Batched,
+            WitnessKind::Ordinary,
+            b"buffered",
+            false,
+            &mut AllocBudget::unlimited(),
+        ),
+        Ok(4)
+    );
+    let public = visible(&store, 0);
+    let privileged = visible(&store, 0x80);
+    store.verify_warm_journal_anchor().unwrap();
+    assert_eq!(
+        store.read_filtered(0, &mut AllocBudget::fail_on(1)).err(),
+        Some(WitnessError::OutOfMemory)
+    );
+    let unanchored = store.publish_commit_slot(false).unwrap();
+    assert_eq!(unanchored, 3);
+    let published = visible(&store, 0);
+    let stale = store.verify_warm_journal_anchor();
+    store.flush_record(4).unwrap();
+    assert_eq!(store.publish_commit_slot(true), Ok(4));
+    store.verify_warm_journal_anchor().unwrap();
+    let complete = visible(&store, 0);
+    assert_eq!(store.rotate_checkpoint(4, false), Ok(0));
+    assert_eq!(store.reclaim_segment(1), Ok(4));
+    assert!(visible(&store, 0x80).is_empty());
+    store.verify_warm_journal_anchor().unwrap();
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} witness-views {} {unanchored} {}-{}-{}-{}-{}-{stale:?}",
+            store.records_slice().len(),
+            initial.len(),
+            public.len(),
+            privileged.len(),
+            published.len(),
+            complete.len()
+        );
+    }
+    assert!(initial.is_empty());
+    assert_eq!(public, [2]);
+    assert_eq!(privileged, [1, 2]);
+    assert_eq!(published, [2, 3]);
+    assert_eq!(stale, Err(WitnessError::BootJournalMismatch));
+    assert_eq!(complete, [2, 3, 4]);
+}
+
+#[test]
+fn fos_im684_witness_reads_verify_hidden_records_and_the_warm_head() {
+    enum Fault {
+        Hidden,
+        LegacyHidden,
+        Proof,
+        TornPeer,
+    }
+    let mut reads = 0;
+    let mut anchors = 0;
+    let mut allocations = 0;
+    let faults = [
+        Fault::Hidden,
+        Fault::LegacyHidden,
+        Fault::Proof,
+        Fault::TornPeer,
+    ];
+    for fault in &faults {
+        let mut store = mixed_labels();
+        if matches!(fault, Fault::LegacyHidden) {
+            assert_eq!(store.publish_legacy_commit_slot(true), Ok(2));
+            assert_eq!(
+                store.acknowledge_sync(2),
+                Err(WitnessError::PrefixNotStable)
+            );
+        } else {
+            assert_eq!(store.publish_commit_slot(true), Ok(2));
+            store.acknowledge_sync(2).unwrap();
+        }
+        let journal = store.boot_journal();
+        assert_eq!(visible(&store, 0), [2]);
+        store.verify_warm_journal_anchor().unwrap();
+        let expected = match fault {
+            Fault::Hidden | Fault::LegacyHidden => {
+                store.inject_corrupt_record_hash(1).unwrap();
+                WitnessError::IntegrityBrokenChain { seq: 1 }
+            }
+            Fault::Proof => {
+                store.inject_corrupt_persisted_frontier().unwrap();
+                WitnessError::IntegrityRepairRequired
+            }
+            Fault::TornPeer => {
+                store.inject_torn_peer_slot_preserving_group(1).unwrap();
+                WitnessError::IntegrityRepairRequired
+            }
+        };
+        let mut budget = AllocBudget::unlimited();
+        reads += usize::from(store.read_filtered(0, &mut budget).err() == Some(expected));
+        anchors += usize::from(store.verify_warm_journal_anchor() == Err(expected));
+        allocations += budget.allocations;
+        assert_eq!(store.boot_journal(), journal);
+    }
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} witness-read-damage {} 1 {reads}-{anchors}-{allocations}",
+            faults.len()
+        );
+    }
+    assert_eq!((reads, anchors, allocations), (4, 4, 0));
+}
+
 #[test]
 fn fos_im684_an_upgraded_stream_cannot_discard_its_sync_proof() {
     let mut store = WitnessStore::new_for_stream(77, 42, 8, 2);
