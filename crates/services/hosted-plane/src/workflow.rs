@@ -1749,15 +1749,18 @@ type ProfileStores<'a> = (
 );
 
 fn open_profile_stores(profile: WorkspaceProfile<'_>) -> Result<ProfileStores<'_>, WorkflowError> {
-    let jail = ProfileJail::open(profile.root).map_err(WorkflowError::from_plane)?;
     if let Some(live) = profile.live {
         if let Some(refused) = &live.refused {
             return Err(WorkflowError::from_plane(refused.clone()));
         }
+        // The server has opened this profile already. Reinitializing it
+        // would change directory metadata even during an edit preview.
+        let jail = ProfileJail::open_existing(profile.root).map_err(WorkflowError::from_plane)?;
         let witness = Store::Lent(live.witness.borrow_mut());
         let depot = Store::Lent(live.depot.borrow_mut());
         return Ok((jail, witness, depot, None));
     }
+    let jail = ProfileJail::open(profile.root).map_err(WorkflowError::from_plane)?;
     let guard = profile.guard(&jail)?;
     let (witness, depot) = open_stores_for_change(&jail).map_err(WorkflowError::from_plane)?;
     Ok((jail, Store::own(witness), Store::own(depot), guard))

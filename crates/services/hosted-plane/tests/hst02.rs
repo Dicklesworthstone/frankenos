@@ -174,32 +174,77 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
     // 3. Start with an EMPTY Atlas view and populated isolated Witness log -> recover exact cut!
     let clean = server.shutdown().expect("clean shutdown");
     assert!(clean, "Unix sockets must be removed on shutdown");
-    fs::write(jail.resolve_rel("atlas.view").expect("atlas path"), b"").expect("empty atlas view");
-    assert_eq!(
-        fs::metadata(jail.resolve_rel("atlas.view").expect("atlas path"))
-            .expect("meta")
-            .len(),
-        0
-    );
+    let view = jail.resolve_rel("atlas.view").expect("atlas path");
+    let wpath = jail.resolve_rel("witness.log").expect("witness path");
+    let raw = fs::read_to_string(&wpath).expect("read witness");
+    let records = raw.split_inclusive('\n').count();
+    assert_eq!(records as u64, live_seq);
+    let saved = fs::read(&view).expect("view saved on shutdown");
+    assert_eq!(HostedAtlas::saved_seq(&jail, "atlas.view"), Some(live_seq));
+    fs::write(&view, b"").expect("empty atlas view");
+    let empty_bytes = fs::metadata(&view).expect("meta").len();
+    assert_eq!(empty_bytes, 0);
     let rebuilt = HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view")
         .expect("rebuild from isolated witness");
+    let same_cut = rebuilt.cut_digest() == live_cut;
+    let same_bytes = fs::read(&view).unwrap() == saved;
+    let log_intact = fs::read_to_string(&wpath).unwrap() == raw;
+    let run = std::env::var("FOS_G1_RUN").ok();
+    if let Some(run) = &run {
+        println!(
+            "row=g1-observation {run} atlas-live {records} 0 {live_seq}-{empty_bytes}-{}-{}-{same_cut}-{same_bytes}-{log_intact}",
+            rebuilt.applied_seq,
+            rebuilt.depot_roots.len()
+        );
+    }
     assert_eq!(rebuilt.applied_seq, live_seq);
     assert_eq!(rebuilt.cut_digest(), live_cut);
     assert_eq!(rebuilt.depot_roots.len(), 1);
+    assert!(same_bytes && log_intact);
 
     // 4. A last line without its newline was never acknowledged. A rebuild ignores
     // it and leaves the log as it is (`fos-zckc7.8`).
-    let wpath = jail.resolve_rel("witness.log").expect("witness path");
-    let raw = fs::read_to_string(&wpath).expect("read witness");
-    let unterminated = raw.trim_end_matches('\n');
+    let unterminated = raw.strip_suffix('\n').expect("terminated live log");
     fs::write(&wpath, unterminated).expect("write unterminated witness");
     let shorter = HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view")
         .expect("rebuild without the unfinished line");
+    let retained = fs::read(&view).unwrap();
+    let saved_seq = HostedAtlas::saved_seq(&jail, "atlas.view").expect("saved prefix");
+    let tail_intact = fs::read_to_string(&wpath).unwrap() == unterminated;
+    if let Some(run) = &run {
+        let incomplete = unterminated.matches('\n').count() + 1;
+        println!(
+            "row=g1-observation {run} atlas-tail {records} {incomplete} {}-{saved_seq}-{tail_intact}",
+            shorter.applied_seq
+        );
+    }
     assert_eq!(shorter.applied_seq, live_seq - 1);
-    assert_eq!(
-        fs::read_to_string(&wpath).expect("read again"),
-        unterminated
-    );
+    assert_eq!(saved_seq, shorter.applied_seq);
+    assert_ne!(retained, saved);
+    assert!(tail_intact);
+
+    // Locate the first damaged line in the input, independently of the reader.
+    // Include the terminator so that CRLF cannot compare equal to LF.
+    let check_damage = |name: &str, damaged: &str| {
+        let first = raw
+            .split_inclusive('\n')
+            .zip(damaged.split_inclusive('\n'))
+            .position(|(a, b)| a != b)
+            .expect("mutation must change a record")
+            + 1;
+        let refused = matches!(
+            HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view"),
+            Err(PlaneError::ChainTampered(_))
+        );
+        let log_intact = fs::read_to_string(&wpath).unwrap() == damaged;
+        let kept = fs::read(&view).unwrap() == retained;
+        if let Some(run) = &run {
+            println!(
+                "row=g1-observation {run} atlas-{name} {records} {first} {refused}-{log_intact}-{kept}"
+            );
+        }
+        assert!(refused && log_intact && kept, "{name}");
+    };
     // Negative controls: single-byte tamper MUST fail closed!
     let bad = raw.replacen("root-1", "root-9", 1);
     let mut f = OpenOptions::new()
@@ -209,23 +254,14 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         .expect("open witness for tamper");
     f.write_all(bad.as_bytes()).expect("write tampered");
     f.sync_all().expect("sync tampered");
-    assert!(matches!(
-        HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view"),
-        Err(PlaneError::ChainTampered(_))
-    ));
+    check_damage("payload", &bad);
     // Extra unauthenticated top-level key and CRLF tampering MUST also fail closed!
     let extra_field = raw.replacen("}\n", ",\"injected\":\"evil\"}\n", 1);
-    fs::write(&wpath, extra_field).expect("write extra-key witness");
-    assert!(matches!(
-        HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view"),
-        Err(PlaneError::ChainTampered(_))
-    ));
+    fs::write(&wpath, &extra_field).expect("write extra-key witness");
+    check_damage("extra", &extra_field);
     let crlf_tamper = raw.replacen('\n', "\r\n", 1);
-    fs::write(&wpath, crlf_tamper).expect("write crlf witness");
-    assert!(matches!(
-        HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view"),
-        Err(PlaneError::ChainTampered(_))
-    ));
+    fs::write(&wpath, &crlf_tamper).expect("write crlf witness");
+    check_damage("crlf", &crlf_tamper);
 }
 
 #[test]

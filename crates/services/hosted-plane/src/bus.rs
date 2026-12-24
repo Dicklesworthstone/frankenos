@@ -1129,7 +1129,23 @@ impl HostedState {
         };
         let args = &args;
 
-        let ready = lock_stores(&self.jail).and_then(|lock| self.refresh().map(|()| lock));
+        let ready = lock_stores(&self.jail).and_then(|lock| {
+            if args.get("dry_run") == Some(&JsonValue::Bool(true)) {
+                // Opening a writer can cut a partial line. Even a refresh
+                // without an external writer can retry an Atlas save or
+                // append a pending gap. Only project records already held.
+                if self.witness.must_reload()? {
+                    return Err(PlaneError::ChangesRefused(
+                        "Witness needs a refresh before a preview. Check plane.doctor and retry after recovery"
+                            .into(),
+                    ));
+                }
+                self.catch_up()?;
+            } else {
+                self.refresh()?;
+            }
+            Ok(lock)
+        });
         match ready {
             Ok(lock) => {
                 let before = self.witness.head_seq();
@@ -2168,8 +2184,16 @@ impl HostedState {
                     ));
                 };
                 let prof_root = self.jail.root().to_path_buf();
-                let ready = self.prepare_depot_change();
-                let refused = ready.and_then(|()| self.record_cuts()).err();
+                let preview = args.get("dry_run") == Some(&JsonValue::Bool(true));
+                let refused = if preview {
+                    // The edit checks its lease, target and budget without
+                    // publishing a snapshot or opening Depot for changes.
+                    self.witness.require_settled().err()
+                } else {
+                    self.prepare_depot_change()
+                        .and_then(|()| self.record_cuts())
+                        .err()
+                };
                 let copy = self.ready.as_mut().and_then(|ready| ready.copy.take());
                 let files = turn::known_files(&self.touched, self.ready.as_ref());
                 let (log, depot, view, ws_proj) = (
@@ -2427,7 +2451,7 @@ impl HostedState {
                     _ => unreachable!(),
                 };
                 // The call wrote to the log, but not to everything derived from it.
-                if let Err(e) = self.refresh() {
+                if !preview && let Err(e) = self.refresh() {
                     let (code, why) = match method {
                         Method::WorkspaceSituation
                         | Method::WorkspaceAtlas
@@ -14247,6 +14271,19 @@ mod recorded_tests {
         ));
         assert_eq!(fs::read(plane.ws.join("a")).unwrap(), b"before-dry-run");
 
+        // Leave a real save pending. A preview must not secretly complete it
+        // in the refresh before dispatch or after an edit's resource checks.
+        fail(&[crate::witness::DiskStep::View]);
+        assert!(plane.state.save_view().is_err());
+        assert!(all_failed());
+        let pending = plane.state.view_unsaved.clone();
+        assert!(pending.is_some());
+        let profile_stamp = |root: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(root).unwrap();
+            (meta.ino(), meta.mode(), meta.ctime(), meta.ctime_nsec())
+        };
+        let stamp = profile_stamp(plane.state.jail.root());
         let profile_before = snapshot_tree(plane.state.jail.root());
         let ws_before = snapshot_tree(&plane.ws);
         let head_before = plane.state.witness.head_seq();
@@ -14328,6 +14365,8 @@ mod recorded_tests {
 
         // Every byte of both the profile store and workspace stayed completely untouched.
         assert_eq!(plane.state.witness.head_seq(), head_before);
+        assert_eq!(plane.state.view_unsaved, pending);
+        assert_eq!(profile_stamp(plane.state.jail.root()), stamp);
         assert_eq!(snapshot_tree(plane.state.jail.root()), profile_before);
         assert_eq!(snapshot_tree(&plane.ws), ws_before);
 
@@ -14345,6 +14384,22 @@ mod recorded_tests {
         data(&plane.call("ann", "workspace.undo", vec![("agent", text("ann"))]));
         assert!(plane.state.witness.head_seq() > head_before);
         assert!(!plane.ws.join("a").exists());
+        assert!(plane.state.view_unsaved.is_none());
+
+        // A refresh which reopens a changed log may cut a partial line.
+        // Leave the bytes for a writer and refuse a stale preview.
+        let log = plane.root.join(WITNESS_FILE);
+        let mut partial = fs::read(&log).unwrap();
+        partial.extend_from_slice(b"{\"seq\":");
+        fs::write(&log, &partial).unwrap();
+        let before = snapshot_tree(plane.state.jail.root());
+        let reply = plane.call(
+            "ann",
+            "atlas.rebuild",
+            vec![("dry_run", JsonValue::Bool(true))],
+        );
+        assert_eq!(code(&reply), "CHANGES_REFUSED", "{reply:?}");
+        assert_eq!(snapshot_tree(plane.state.jail.root()), before);
         plane.remove();
     }
 
