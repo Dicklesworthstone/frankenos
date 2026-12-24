@@ -28,8 +28,8 @@ fn run(options: &[&str]) {
                 .to_path_buf()
         });
     let script = repo_root.join("scripts").join("test_sta05_e2e.py");
-    let bin = std::env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_depotd").to_string());
+    let bin =
+        std::env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_depotd").to_string());
 
     let out = Command::new("python3")
         .arg("-IB")

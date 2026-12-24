@@ -481,11 +481,7 @@ impl BranchStack {
     }
 
     fn validate_branch_path(path: &str) -> Result<(), BranchError> {
-        if path.is_empty()
-            || path.contains('\0')
-            || path.starts_with('/')
-            || path.ends_with('/')
-        {
+        if path.is_empty() || path.contains('\0') || path.starts_with('/') || path.ends_with('/') {
             return Err(BranchError::InvalidPath(path.to_string()));
         }
         for seg in path.split('/') {

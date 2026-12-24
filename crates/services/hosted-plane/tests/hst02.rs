@@ -558,6 +558,282 @@ fn fos_p7br_lost_mail_ack_lease_conflict_honest_posture_and_redaction() {
 }
 
 #[test]
+fn fos_3a9uy_unresolved_mail_keeps_its_key_across_restart_and_transports() {
+    let dir = CleanupDir(temp_profile_dir("mail-cut"));
+    let jail = ProfileJail::open(&dir.0).unwrap();
+    let server = HostedServer::start(jail.clone()).unwrap();
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let mail = |recipient, subject, body| {
+        text_args(&[
+            ("recipient", recipient),
+            ("idempotency_key", "one-key"),
+            ("subject", subject),
+            ("body", body),
+        ])
+    };
+    let original = mail("bob", "handoff", PROTECTED_SENTINEL);
+    server
+        .state()
+        .lock()
+        .unwrap()
+        .faults_mut()
+        .interrupt_after_intent_op = Some("mail-cut".into());
+    let lost = fos.call("alice", true, "mail-cut", "mail.send", original.clone());
+    assert!(matches!(lost, Err(PlaneError::TransportInterrupted(_))));
+    assert!(server.shutdown().unwrap());
+    let records = || HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+    let prefix = records();
+    let intent = prefix.last().unwrap();
+    assert_eq!(intent.kind, WitnessKind::OpIntent);
+    assert_eq!(intent.op_id, "mail-cut");
+    assert!(
+        !intent
+            .payload
+            .to_canonical_string()
+            .contains(PROTECTED_SENTINEL)
+    );
+
+    let server = HostedServer::start(jail.clone()).unwrap();
+    let mut mcp = McpUnixClient::new(&server);
+    let answer = mcp
+        .call_tool("alice", false, "new-call", "mail.send", original.clone())
+        .unwrap();
+    let unknown = at(&answer, "result.structuredContent");
+    assert_eq!(verdict(unknown), "UNRESOLVED_OP_REQUIRES_RECONCILE");
+    assert_eq!(hosted_plane::reply::exit_code(unknown), 11);
+    assert_eq!(at(unknown, "error.wrote").as_str(), Some("unknown"));
+    assert_eq!(at(unknown, "error.retryable").as_bool(), Some(false));
+    assert_eq!(
+        at(unknown, "error.evidence.op_id").as_str(),
+        Some("mail-cut")
+    );
+    assert_eq!(at(unknown, "meta.posture").as_str(), Some("OBSERVE_ONLY"));
+    assert_eq!(at(unknown, "meta.kernel_fencing").as_bool(), Some(false));
+
+    for (op, changed) in [
+        ("recipient", mail("eve", "handoff", PROTECTED_SENTINEL)),
+        ("subject", mail("bob", "other", PROTECTED_SENTINEL)),
+        ("body", mail("bob", "handoff", "changed")),
+    ] {
+        let conflict = fos.call("alice", true, op, "mail.send", changed).unwrap();
+        assert_eq!(verdict(&conflict), "IDEM_CONFLICT");
+        assert_eq!(hosted_plane::reply::exit_code(&conflict), 4);
+        let wire = conflict.to_canonical_string();
+        for hidden in [
+            "message_id",
+            "one-key",
+            "bob",
+            "handoff",
+            PROTECTED_SENTINEL,
+        ] {
+            assert!(!wire.contains(hidden), "conflict disclosed {hidden}");
+        }
+    }
+    let status = fos
+        .call(
+            "alice",
+            true,
+            "probe",
+            "op.reconcile",
+            text_args(&[("op_id", "mail-cut")]),
+        )
+        .unwrap();
+    assert_eq!(
+        at(&status, "data.status").as_str(),
+        Some("UnresolvedAfterDurableIntent")
+    );
+    assert_eq!(at(&status, "data.execution_count").as_u64(), Some(0));
+    assert_eq!(records(), prefix);
+
+    // A different principal has its own key space.
+    let independent = fos
+        .call("carol", true, "own-mail", "mail.send", original)
+        .unwrap();
+    assert_eq!(verdict(&independent), "ok");
+    assert_eq!(at(&independent, "data.sender").as_str(), Some("carol"));
+    assert!(server.shutdown().unwrap());
+    let log = records();
+    let events: Vec<_> = log
+        .iter()
+        .filter(|r| r.kind == WitnessKind::MailDeliver)
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].principal, "carol");
+}
+
+#[test]
+fn fos_3a9uy_recipient_sequences_survive_a_lost_sender_ack_and_restart() {
+    let dir = CleanupDir(temp_profile_dir("mail-seq"));
+    let jail = ProfileJail::open(&dir.0).unwrap();
+    let server = HostedServer::start(jail.clone()).unwrap();
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let mail = |to, key| {
+        text_args(&[
+            ("recipient", to),
+            ("idempotency_key", key),
+            ("body", PROTECTED_SENTINEL),
+        ])
+    };
+    let view = || {
+        let log = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+        HostedAtlas::rebuild_from_records(&log).unwrap()
+    };
+    server
+        .state()
+        .lock()
+        .unwrap()
+        .faults_mut()
+        .drop_next_mail_ack = true;
+    let lost = fos.call("alice", true, "one", "mail.send", mail("bob", "a"));
+    assert!(matches!(lost, Err(PlaneError::TransportInterrupted(_))));
+    assert!(server.shutdown().unwrap());
+    let unacked = view();
+    let first = unacked.mail.values().next().unwrap();
+    assert_eq!(first.event_seq, 1);
+    assert!(!first.acked);
+
+    let server = HostedServer::start(jail.clone()).unwrap();
+    for (op, to, key) in [("two", "carol", "b"), ("three", "bob", "c")] {
+        let answer = fos
+            .call("alice", true, op, "mail.send", mail(to, key))
+            .unwrap();
+        assert_eq!(verdict(&answer), "ok");
+    }
+    let mut mcp = McpUnixClient::new(&server);
+    let retry = mcp
+        .call_tool("alice", true, "retry", "mail.send", mail("bob", "a"))
+        .unwrap();
+    let receipt = at(&retry, "result.structuredContent.data");
+    assert_eq!(
+        at(receipt, "message_id").as_str(),
+        Some(first.message_id.as_str())
+    );
+    assert_eq!(at(receipt, "replayed").as_bool(), Some(true));
+    assert_eq!(at(receipt, "delivered_count").as_u64(), Some(1));
+    assert!(server.shutdown().unwrap());
+    let replayed = view();
+    assert_eq!(replayed.mail.len(), 3);
+    for (key, recipient, seq) in [("a", "bob", 1), ("b", "carol", 1), ("c", "bob", 2)] {
+        let m = replayed
+            .mail
+            .values()
+            .find(|m| m.idempotency_key == key)
+            .unwrap();
+        assert_eq!((&*m.recipient, m.event_seq), (recipient, seq));
+        assert_eq!(m.delivered_count, 1);
+        assert!(m.acked);
+    }
+}
+
+#[test]
+fn fos_3a9uy_rebuild_rejects_inconsistent_mail_at_the_first_bad_record() {
+    let dir = CleanupDir(temp_profile_dir("mail-source"));
+    let jail = ProfileJail::open(&dir.0).unwrap();
+    let server = HostedServer::start(jail.clone()).unwrap();
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let args = text_args(&[
+        ("recipient", "bob"),
+        ("idempotency_key", "key"),
+        ("subject", "handoff"),
+        ("body", PROTECTED_SENTINEL),
+    ]);
+    let sent = fos
+        .call("alice", true, "original", "mail.send", args)
+        .unwrap();
+    assert_eq!(verdict(&sent), "ok");
+    assert!(server.shutdown().unwrap());
+    let source = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+    let good = HostedAtlas::rebuild_from_records(&source).unwrap();
+    assert_eq!(good.mail.len(), 1);
+    let record = |kind| {
+        source
+            .iter()
+            .find(|r| r.op_id == "original" && r.kind == kind)
+            .unwrap()
+    };
+    let deliver = record(WitnessKind::MailDeliver);
+    let commit = record(WitnessKind::OpCommit);
+    let ack = record(WitnessKind::MailAck);
+    let replace = |value: &JsonValue, key: &str, field: JsonValue| {
+        let JsonValue::Object(mut fields) = value.clone() else {
+            panic!("expected an object")
+        };
+        assert!(fields.insert(key.into(), field).is_some());
+        JsonValue::Object(fields)
+    };
+    // Produce a valid hash chain for each bad transition. A checksum failure
+    // would not exercise the admission or receipt checks.
+    let reject = |before: u64, kind, who: &str, op: &str, payload: JsonValue| {
+        let scratch = CleanupDir(temp_profile_dir("mail-control"));
+        let jail = ProfileJail::open(&scratch.0).unwrap();
+        let mut log = HostedWitness::open(&jail, "witness.log").unwrap();
+        for rec in source.iter().take_while(|rec| rec.seq < before) {
+            log.append(&rec.op_id, &rec.principal, rec.kind, rec.payload.clone())
+                .unwrap();
+        }
+        let mut view = HostedAtlas::rebuild_from_records(log.records()).unwrap();
+        let prefix = view.clone();
+        let bad = log.append(op, who, kind, payload).unwrap();
+        let verified = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+        assert_eq!(verified.last(), Some(&bad));
+        assert!(
+            matches!(view.apply(&bad), Err(PlaneError::ChainTampered(_))),
+            "{kind:?} {op}"
+        );
+        assert_eq!(view, prefix);
+        assert!(matches!(
+            HostedAtlas::rebuild_from_records(&verified),
+            Err(PlaneError::ChainTampered(_))
+        ));
+    };
+    for field in ["message_id", "recipient", "idempotency_key"] {
+        let changed = replace(&deliver.payload, field, JsonValue::str_val("other"));
+        reject(deliver.seq, deliver.kind, "alice", "original", changed);
+    }
+    reject(
+        deliver.seq,
+        deliver.kind,
+        "eve",
+        "original",
+        deliver.payload.clone(),
+    );
+    reject(
+        deliver.seq,
+        deliver.kind,
+        "alice",
+        "stray",
+        deliver.payload.clone(),
+    );
+    reject(
+        ack.seq + 1,
+        deliver.kind,
+        "alice",
+        "original",
+        deliver.payload.clone(),
+    );
+    let receipt = at(&commit.payload, "receipt");
+    for field in [
+        "message_id",
+        "recipient",
+        "idempotency_key",
+        "sender",
+        "body_digest",
+    ] {
+        let changed = replace(receipt, field, JsonValue::str_val("other"));
+        let payload = replace(&commit.payload, "receipt", changed);
+        reject(commit.seq, commit.kind, "alice", "original", payload);
+    }
+    reject(ack.seq, ack.kind, "eve", "original", ack.payload.clone());
+    reject(
+        ack.seq,
+        ack.kind,
+        "alice",
+        "original",
+        text_args(&[("message_id", "unknown")]),
+    );
+}
+
+#[test]
 fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_repeat() {
     let dir = CleanupDir(temp_profile_dir("go0s"));
     let jail = ProfileJail::open(&dir.0).expect("jail");

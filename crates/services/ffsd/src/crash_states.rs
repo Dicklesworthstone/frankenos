@@ -104,7 +104,11 @@ fn apply_write(img: &mut [u8], w: &PendingWrite) -> Result<(), FfsdError> {
     Ok(())
 }
 
-fn apply_torn_write(img: &mut [u8], w: &PendingWrite, sectors_kept: usize) -> Result<(), FfsdError> {
+fn apply_torn_write(
+    img: &mut [u8],
+    w: &PendingWrite,
+    sectors_kept: usize,
+) -> Result<(), FfsdError> {
     if !(1..=INNER_SECTOR_BOUNDARIES).contains(&sectors_kept) {
         return Err(FfsdError::Io(format!(
             "invalid torn sector boundary {sectors_kept} (expected 1..={INNER_SECTOR_BOUNDARIES})"
@@ -401,7 +405,10 @@ fn decode_home_block(blk: &[u8]) -> Option<(u64, Vec<u8>)> {
         return None;
     }
     let expected = blake3_hex(&blk[..BLOCK_SIZE - 64]);
-    let expected_hex = expected.strip_prefix("blake3:").unwrap_or(&expected).as_bytes();
+    let expected_hex = expected
+        .strip_prefix("blake3:")
+        .unwrap_or(&expected)
+        .as_bytes();
     if blk[BLOCK_SIZE - 64..BLOCK_SIZE] != expected_hex[..64] {
         return None;
     }
@@ -428,11 +435,17 @@ fn encode_jcmt_block(seq: u64, committed: bool, jdat_block: &[u8; BLOCK_SIZE]) -
     blk[8..16].copy_from_slice(&seq.to_le_bytes());
     blk[16] = u8::from(committed);
     let data_dig = blake3_hex(jdat_block);
-    let data_hex = data_dig.strip_prefix("blake3:").unwrap_or(&data_dig).as_bytes();
+    let data_hex = data_dig
+        .strip_prefix("blake3:")
+        .unwrap_or(&data_dig)
+        .as_bytes();
     blk[24..88].copy_from_slice(&data_hex[..64]);
     // Whole-block commit digest anchored in sector 7 so ANY torn commit sector 1..=7 is rejected!
     let cmt_dig = blake3_hex(&blk[..BLOCK_SIZE - 64]);
-    let cmt_hex = cmt_dig.strip_prefix("blake3:").unwrap_or(&cmt_dig).as_bytes();
+    let cmt_hex = cmt_dig
+        .strip_prefix("blake3:")
+        .unwrap_or(&cmt_dig)
+        .as_bytes();
     blk[BLOCK_SIZE - 64..BLOCK_SIZE].copy_from_slice(&cmt_hex[..64]);
     blk
 }
@@ -450,10 +463,16 @@ pub fn recover_tiny_journaled_copy(state_bytes: &[u8]) -> Result<(u64, Vec<u8>),
     // Check whether the journal commit block is completely intact and committed.
     if &jcmt[0..8] == b"TINYJCMT" && jcmt[16] == 1 {
         let exp_cmt = blake3_hex(&jcmt[..BLOCK_SIZE - 64]);
-        let exp_cmt_hex = exp_cmt.strip_prefix("blake3:").unwrap_or(&exp_cmt).as_bytes();
+        let exp_cmt_hex = exp_cmt
+            .strip_prefix("blake3:")
+            .unwrap_or(&exp_cmt)
+            .as_bytes();
         if jcmt[BLOCK_SIZE - 64..BLOCK_SIZE] == exp_cmt_hex[..64] {
             let obs_data = blake3_hex(jdat);
-            let obs_data_hex = obs_data.strip_prefix("blake3:").unwrap_or(&obs_data).as_bytes();
+            let obs_data_hex = obs_data
+                .strip_prefix("blake3:")
+                .unwrap_or(&obs_data)
+                .as_bytes();
             if jcmt[24..88] == obs_data_hex[..64] && &jdat[0..8] == b"TINYJDAT" {
                 let jseq = u64::from_le_bytes(jdat[8..16].try_into().unwrap());
                 let jlen = u32::from_le_bytes(jdat[16..20].try_into().unwrap()) as usize;

@@ -4,6 +4,7 @@
 use crate::approvals::{receipt_of_request, receipt_of_vote};
 use crate::durable;
 use crate::json::{JsonValue, parse_json};
+use crate::session::Caller;
 use crate::witness::{
     DiskStep, GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
     disk, is_request_done, request_in,
@@ -284,6 +285,9 @@ pub fn workspace_path(path: &str) -> Result<String, &'static str> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailProjection {
     pub message_id: String,
+    /// Position in this recipient's delivery history. Never use the sender's
+    /// acknowledgement or the global message number as an inbox cursor.
+    pub event_seq: u64,
     pub sender: String,
     pub recipient: String,
     pub idempotency_key: String,
@@ -291,6 +295,152 @@ pub struct MailProjection {
     pub body_digest: String,
     pub delivered_count: u64,
     pub acked: bool,
+}
+
+/// The hosted mail method has one interface major and one live epoch. Only
+/// the authenticated session can distinguish two uses of a principal name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MailKey {
+    principal: String,
+    session: Option<String>,
+    key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MailAdmission {
+    key: MailKey,
+    recipient: String,
+    content_digest: Option<String>,
+    message_id: Option<String>,
+}
+
+/// Derived entirely from Witness. An intent owns the key before there is an
+/// allocated message ID, a delivery or a terminal operation receipt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MailIndex {
+    by_key: BTreeMap<MailKey, String>,
+    by_operation: BTreeMap<String, MailAdmission>,
+    allocated: BTreeMap<String, String>,
+    delivered_to: BTreeMap<String, u64>,
+    last_number: u64,
+}
+
+/// A read by key and a retransmission consult the same recorded state.
+/// Only a send seeing `Unused` can start another operation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MailLookup<'a> {
+    Unused,
+    Conflict,
+    Withheld,
+    Unresolved(&'a OpProjection),
+    Committed(&'a MailProjection),
+}
+
+/// The body itself is private and volatile. A replay can still check the
+/// subject and body digest of a delivery against the original intent.
+pub(crate) fn mail_content_digest(subject: &str, body_digest: &str) -> String {
+    let fields = JsonValue::Array(vec![
+        JsonValue::str_val(subject),
+        JsonValue::str_val(body_digest),
+    ]);
+    blake3_hex(fields.to_canonical_string().as_bytes())
+}
+
+fn mail_fault(rec: &WitnessRecord, what: &str) -> PlaneError {
+    PlaneError::ChainTampered(format!("mail at seq {}: {what}", rec.seq))
+}
+
+impl MailAdmission {
+    fn owned_by(&self, caller: &Caller) -> bool {
+        self.key.principal == caller.principal
+            && self.key.session == caller.session
+            && (caller.session.is_some() || caller.is_local())
+    }
+
+    fn from_intent(rec: &WitnessRecord) -> Result<Self, PlaneError> {
+        let key = req_str(&rec.payload, "idempotency_key")?;
+        let recipient = req_str(&rec.payload, "recipient")?;
+        if key.is_empty() || recipient.is_empty() {
+            return Err(mail_fault(rec, "empty key or recipient"));
+        }
+        let optional = |name| {
+            rec.payload
+                .get(name)
+                .map(|_| req_str(&rec.payload, name))
+                .transpose()
+        };
+        let session = optional("sender_session")?;
+        let content_digest = optional("mail_content_digest")?;
+        if session.is_some() && content_digest.is_none() {
+            return Err(mail_fault(
+                rec,
+                "session intent without a content commitment",
+            ));
+        }
+        Ok(Self {
+            key: MailKey {
+                principal: rec.principal.clone(),
+                session,
+                key,
+            },
+            recipient,
+            content_digest,
+            message_id: None,
+        })
+    }
+
+    fn binds(&self, rec: &WitnessRecord) -> bool {
+        let field = |name| rec.payload.get(name).and_then(JsonValue::as_str);
+        self.key.principal == rec.principal
+            && field("recipient") == Some(self.recipient.as_str())
+            && field("idempotency_key") == Some(self.key.key.as_str())
+    }
+}
+
+impl MailIndex {
+    fn allocate(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let id = req_str(&rec.payload, "message_id")?;
+        let number = id.strip_prefix("msg_").and_then(|s| s.parse::<u64>().ok());
+        let Some(number) = number.filter(|n| *n > 0 && id == format!("msg_{n}")) else {
+            return Err(mail_fault(rec, "invalid message number"));
+        };
+        let admission = self
+            .by_operation
+            .get_mut(&rec.op_id)
+            .filter(|a| a.binds(rec) && a.message_id.is_none())
+            .ok_or_else(|| mail_fault(rec, "message does not match an open intent"))?;
+        if self.allocated.contains_key(&id) {
+            return Err(mail_fault(rec, "message number already allocated"));
+        }
+        admission.message_id = Some(id.clone());
+        self.allocated.insert(id, rec.op_id.clone());
+        self.last_number = self.last_number.max(number);
+        Ok(())
+    }
+
+    fn check_delivery(&self, rec: &WitnessRecord, mail: &MailProjection) -> Result<(), PlaneError> {
+        // HST.04 archives have stable import IDs and no live send operation.
+        if let Some(suffix) = mail.message_id.strip_prefix("imp_mail_")
+            && suffix.len() == 16
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            && mail.idempotency_key == mail.message_id
+            && rec.op_id == format!("op-{}", mail.message_id)
+            && !self.by_operation.contains_key(&rec.op_id)
+        {
+            return Ok(());
+        }
+        let admission = self
+            .by_operation
+            .get(&rec.op_id)
+            .filter(|a| a.binds(rec) && a.message_id.as_ref() == Some(&mail.message_id))
+            .ok_or_else(|| mail_fault(rec, "delivery does not match its allocated message"))?;
+        if let Some(digest) = &admission.content_digest
+            && *digest != mail_content_digest(&mail.subject, &mail.body_digest)
+        {
+            return Err(mail_fault(rec, "delivery changed the admitted content"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,6 +504,7 @@ pub struct HostedAtlas {
     pub leases: LeaseTable,
     pub mail: BTreeMap<String, MailProjection>,
     pub mail_by_idem: BTreeMap<(String, String), String>,
+    mail_index: MailIndex,
     pub depot_roots: BTreeMap<(String, String), DepotRootProjection>,
     pub operations: BTreeMap<String, OpProjection>,
 }
@@ -373,6 +524,7 @@ impl HostedAtlas {
             leases: LeaseTable::default(),
             mail: BTreeMap::new(),
             mail_by_idem: BTreeMap::new(),
+            mail_index: MailIndex::default(),
             depot_roots: BTreeMap::new(),
             operations: BTreeMap::new(),
         }
@@ -398,6 +550,218 @@ impl HostedAtlas {
         let atlas = Self::rebuild_from_records(&records)?;
         atlas.persist(jail, atlas_file)?;
         Ok(atlas)
+    }
+
+    /// Include message numbers allocated just before a crash, even when the
+    /// corresponding deliveries never reached Witness.
+    pub(crate) fn next_mail_number(&self) -> Option<u64> {
+        self.mail_index.last_number.checked_add(1)
+    }
+
+    pub(crate) fn lookup_mail(
+        &self,
+        caller: &Caller,
+        client_key: &str,
+        request: Option<(&str, &str)>,
+    ) -> MailLookup<'_> {
+        let key = MailKey {
+            principal: caller.principal.clone(),
+            session: caller.session.clone(),
+            key: client_key.to_owned(),
+        };
+        let index = &self.mail_index;
+        let Some(op_id) = index.by_key.get(&key) else {
+            // An older log can prove the key was used without saying which
+            // session used it. Neither disclose it nor send it again.
+            if key.session.is_some()
+                && index.by_key.contains_key(&MailKey {
+                    session: None,
+                    ..key
+                })
+            {
+                return MailLookup::Withheld;
+            }
+            return MailLookup::Unused;
+        };
+        let Some(admission) = index.by_operation.get(op_id).filter(|a| a.owned_by(caller)) else {
+            return MailLookup::Withheld;
+        };
+        let Some(operation) = self.operations.get(op_id) else {
+            return MailLookup::Withheld;
+        };
+        if let Some((recipient, digest)) = request {
+            if admission.recipient != recipient {
+                return MailLookup::Conflict;
+            }
+            match &admission.content_digest {
+                Some(saved) if saved != digest => return MailLookup::Conflict,
+                None => return MailLookup::Withheld,
+                _ => {}
+            }
+        }
+        let delivery = admission
+            .message_id
+            .as_ref()
+            .and_then(|id| self.mail.get(id));
+        match (operation.state, delivery) {
+            (OpLifecycle::Committed, Some(mail)) => MailLookup::Committed(mail),
+            _ => MailLookup::Unresolved(operation),
+        }
+    }
+
+    fn admission_for_message(&self, id: &str) -> Option<&MailAdmission> {
+        let op = self.mail_index.allocated.get(id)?;
+        self.mail_index.by_operation.get(op)
+    }
+
+    /// An operation that returned a replay has its own ID. Its authority
+    /// still comes from the session that originally admitted the message.
+    pub(crate) fn can_read_operation(&self, caller: &Caller, operation: &OpProjection) -> bool {
+        if operation.method != "mail.send" {
+            return true;
+        }
+        let admission = self
+            .mail_index
+            .by_operation
+            .get(&operation.op_id)
+            .or_else(|| {
+                let receipt = operation.receipt.as_ref()?;
+                self.admission_for_message(receipt.get("message_id")?.as_str()?)
+            });
+        admission.is_some_and(|a| a.owned_by(caller))
+    }
+
+    /// Apply the same session check before selecting raw mail records for
+    /// workspace queries or session replay.
+    pub(crate) fn can_read_record(&self, caller: &Caller, rec: &WitnessRecord) -> bool {
+        match rec.kind {
+            WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck => rec
+                .payload
+                .get("message_id")
+                .and_then(JsonValue::as_str)
+                .and_then(|id| self.admission_for_message(id))
+                .is_some_and(|a| a.owned_by(caller)),
+            _ if rec.payload.get("method").and_then(JsonValue::as_str) == Some("mail.send") => self
+                .operations
+                .get(&rec.op_id)
+                .is_some_and(|op| self.can_read_operation(caller, op)),
+            _ => true,
+        }
+    }
+
+    fn check_mail_intent(&self, rec: &WitnessRecord) -> Result<MailAdmission, PlaneError> {
+        let admission = MailAdmission::from_intent(rec)?;
+        if self.operations.contains_key(&rec.op_id)
+            || self.mail_index.by_key.contains_key(&admission.key)
+        {
+            return Err(mail_fault(rec, "duplicate admission"));
+        }
+        if let Some(session) = &admission.key.session
+            && self
+                .sessions
+                .get(session)
+                .is_none_or(|s| s.principal != rec.principal)
+        {
+            return Err(mail_fault(rec, "sender does not own this session"));
+        }
+        Ok(admission)
+    }
+
+    fn deliver_mail(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let message_id = req_str(&rec.payload, "message_id")?;
+        if self.mail.contains_key(&message_id) {
+            return Err(mail_fault(rec, "duplicate delivery"));
+        }
+        let recipient = req_str(&rec.payload, "recipient")?;
+        let event_seq = self
+            .mail_index
+            .delivered_to
+            .get(&recipient)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| mail_fault(rec, "recipient sequence exhausted"))?;
+        let mail = MailProjection {
+            message_id: message_id.clone(),
+            event_seq,
+            sender: rec.principal.clone(),
+            recipient: recipient.clone(),
+            idempotency_key: req_str(&rec.payload, "idempotency_key")?,
+            subject: req_str(&rec.payload, "subject")?,
+            body_digest: req_str(&rec.payload, "body_digest")?,
+            delivered_count: 1,
+            acked: false,
+        };
+        self.mail_index.check_delivery(rec, &mail)?;
+        self.mail_index.delivered_to.insert(recipient, event_seq);
+        if self.mail_index.by_operation.contains_key(&rec.op_id) {
+            self.mail_by_idem.insert(
+                (rec.principal.clone(), mail.idempotency_key.clone()),
+                message_id.clone(),
+            );
+        }
+        self.mail.insert(message_id, mail);
+        Ok(())
+    }
+
+    fn check_mail_receipt(&self, rec: &WitnessRecord, replay: bool) -> Result<(), PlaneError> {
+        let receipt = rec
+            .payload
+            .get("receipt")
+            .ok_or_else(|| mail_fault(rec, "missing receipt"))?;
+        let field = |name| receipt.get(name).and_then(JsonValue::as_str);
+        let id = field("message_id").ok_or_else(|| mail_fault(rec, "missing message ID"))?;
+        let mail = self
+            .mail
+            .get(id)
+            .ok_or_else(|| mail_fault(rec, "receipt without delivery"))?;
+        let original = self
+            .mail_index
+            .allocated
+            .get(id)
+            .and_then(|op| self.operations.get(op))
+            .ok_or_else(|| mail_fault(rec, "receipt without original operation"))?;
+        let valid_operation = if replay {
+            original.state == OpLifecycle::Committed && original.op_id != rec.op_id && mail.acked
+        } else {
+            original.state == OpLifecycle::IntentOnly && original.op_id == rec.op_id
+        };
+        if !valid_operation
+            || original.principal != rec.principal
+            || mail.sender != rec.principal
+            || field("sender") != Some(mail.sender.as_str())
+            || field("recipient") != Some(mail.recipient.as_str())
+            || field("idempotency_key") != Some(mail.idempotency_key.as_str())
+            || field("body_digest") != Some(mail.body_digest.as_str())
+            || receipt.get("delivered_count").and_then(JsonValue::as_u64) != Some(1)
+            || receipt.get("replayed").and_then(JsonValue::as_bool) != Some(replay)
+        {
+            return Err(mail_fault(rec, "receipt does not match its delivery"));
+        }
+        Ok(())
+    }
+
+    fn acknowledge_mail(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let id = req_str(&rec.payload, "message_id")?;
+        let original = self
+            .mail_index
+            .allocated
+            .get(&id)
+            .and_then(|op| self.operations.get(op));
+        let Some(op) = original.filter(|op| op.state == OpLifecycle::Committed) else {
+            return Err(mail_fault(rec, "acknowledgement without a committed send"));
+        };
+        if op.principal != rec.principal
+            || (op.op_id != rec.op_id && self.operations.contains_key(&rec.op_id))
+        {
+            return Err(mail_fault(rec, "foreign acknowledgement"));
+        }
+        let mail = self
+            .mail
+            .get_mut(&id)
+            .ok_or_else(|| mail_fault(rec, "missing delivery"))?;
+        mail.acked = true;
+        Ok(())
     }
 
     pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
@@ -458,13 +822,13 @@ impl HostedAtlas {
                     },
                 );
             }
-            WitnessKind::LeaseAcquire
-            | WitnessKind::LeaseConflict
-            | WitnessKind::MailIntent
-            | WitnessKind::SessionEvent => {
+            WitnessKind::LeaseAcquire | WitnessKind::LeaseConflict | WitnessKind::SessionEvent => {
                 self.leases.apply(rec)?;
                 if is_request_done(rec.kind, &rec.payload) {
                     let method = req_str(&rec.payload, "method")?;
+                    if method == "mail.send" {
+                        self.check_mail_receipt(rec, true)?;
+                    }
                     let op = self.request(&rec.op_id, &rec.principal, method, rec.seq)?;
                     op.state = OpLifecycle::Committed;
                     op.commit_seq = Some(rec.seq);
@@ -473,45 +837,32 @@ impl HostedAtlas {
                 }
                 self.record_session_seq(&rec.principal, rec.seq);
             }
+            WitnessKind::MailIntent => {
+                self.mail_index.allocate(rec)?;
+                self.record_session_seq(&rec.principal, rec.seq);
+            }
             WitnessKind::MailDeliver => {
-                let message_id = req_str(&rec.payload, "message_id")?;
-                let recipient = req_str(&rec.payload, "recipient")?;
-                let idem = req_str(&rec.payload, "idempotency_key")?;
-                let subject = req_str(&rec.payload, "subject")?;
-                let body_digest = req_str(&rec.payload, "body_digest")?;
-                let key = (rec.principal.clone(), idem.clone());
-                if let Some(existing_id) = self.mail_by_idem.get(&key).cloned() {
-                    if let Some(m) = self.mail.get_mut(&existing_id) {
-                        m.delivered_count = m.delivered_count.saturating_add(1);
-                    }
-                } else {
-                    self.mail_by_idem.insert(key, message_id.clone());
-                    self.mail.insert(
-                        message_id.clone(),
-                        MailProjection {
-                            message_id,
-                            sender: rec.principal.clone(),
-                            recipient,
-                            idempotency_key: idem,
-                            subject,
-                            body_digest,
-                            delivered_count: 1,
-                            acked: false,
-                        },
-                    );
-                }
+                self.deliver_mail(rec)?;
                 self.record_session_seq(&rec.principal, rec.seq);
             }
             WitnessKind::MailAck => {
-                let message_id = req_str(&rec.payload, "message_id")?;
-                if let Some(m) = self.mail.get_mut(&message_id) {
-                    m.acked = true;
-                }
+                self.acknowledge_mail(rec)?;
                 self.record_session_seq(&rec.principal, rec.seq);
             }
             WitnessKind::OpIntent => {
-                self.begin_request(rec)?;
                 let method = req_str(&rec.payload, "method")?;
+                let mail = (method == "mail.send")
+                    .then(|| self.check_mail_intent(rec))
+                    .transpose()?;
+                self.begin_request(rec)?;
+                if let Some(admission) = mail {
+                    self.mail_index
+                        .by_key
+                        .insert(admission.key.clone(), rec.op_id.clone());
+                    self.mail_index
+                        .by_operation
+                        .insert(rec.op_id.clone(), admission);
+                }
                 let receipt = receipt_of_request(rec);
                 self.operations
                     .entry(rec.op_id.clone())
@@ -531,8 +882,11 @@ impl HostedAtlas {
                 self.record_session_seq(&rec.principal, rec.seq);
             }
             WitnessKind::OpCommit => {
-                self.begin_request(rec)?;
                 let method = req_str(&rec.payload, "method")?;
+                if method == "mail.send" {
+                    self.check_mail_receipt(rec, false)?;
+                }
+                self.begin_request(rec)?;
                 let receipt = rec.payload.get("receipt").cloned();
                 let receipt = receipt.or_else(|| receipt_of_vote(rec));
                 if let Some(existing) = self.operations.get(&rec.op_id)
@@ -702,6 +1056,31 @@ impl HostedAtlas {
         };
         state.insert("cut_digest".into(), JsonValue::str_val(digest));
         JsonValue::Object(state)
+    }
+
+    /// The cut digest still identifies the whole Witness prefix. A socket
+    /// caller can inspect only the mail admitted under its current session.
+    pub(crate) fn query_for(&self, caller: &Caller) -> JsonValue {
+        let mut view = self.to_query_json();
+        if let JsonValue::Object(fields) = &mut view {
+            if let Some(JsonValue::Array(rows)) = fields.get_mut("mail") {
+                rows.retain(|row| {
+                    row.get("message_id")
+                        .and_then(JsonValue::as_str)
+                        .and_then(|id| self.admission_for_message(id))
+                        .is_some_and(|a| a.owned_by(caller))
+                });
+            }
+            if let Some(JsonValue::Array(rows)) = fields.get_mut("operations") {
+                rows.retain(|row| {
+                    row.get("op_id")
+                        .and_then(JsonValue::as_str)
+                        .and_then(|op| self.operations.get(op))
+                        .is_some_and(|op| self.can_read_operation(caller, op))
+                });
+            }
+        }
+        view
     }
 
     /// The digest of the whole view. It reads everything the view holds, so it is
