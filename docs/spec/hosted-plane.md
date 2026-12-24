@@ -92,6 +92,16 @@
   * `op.reconcile` (R0): reconcile an interrupted `operation_id` against Witness without repeating the effect.
 * **Envelope metadata (mandatory on every reply):** `embedding: "Hosted"`, `os`, `adapter: "unix-domain-socket"`, `posture: "COOPERATIVE_GATE" | "OBSERVE_ONLY"`, `kernel_fencing: false`, `request_id`.
 
+### Dry runs (§23.3, Appendix D.2, `fos-im684`)
+
+A preview leaves the profile and workspace unchanged, including pending
+repairs. Under the profile lock the server can project records it already
+holds. If Witness needs to be reopened, the preview returns
+`CHANGES_REFUSED` and leaves any incomplete line for a writer. The preview
+does not retry saving an Atlas view, settle a journal, change permissions,
+or append an outstanding refusal. The next live call still handles those
+obligations.
+
 ## Lab scenarios
 
 * **Embedding:** `Hosted` (real host Unix-domain sockets and isolated on-disk files; evidence is strictly tagged `Hosted`, never `Simulated` or `Native`).

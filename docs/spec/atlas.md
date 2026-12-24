@@ -12,11 +12,15 @@ This specification covers work item `STA.03`, design decision `DEC-42`, and firs
 
 * **`AtlasReplica` (projector + read replica):**
   * Pure function from `(schema_ver, WitnessBatch)` to physically scope-partitioned rows (`ZonePartition`) plus `(applied_seq, chain_hash, halted, meta_skips)`.
-  * Batch apply stages all mutations privately and commits atomically at batch end; mid-batch crash or cancellation rolls back the staged batch leaving `applied_seq` unchanged and zero partial rows visible.
+  * Batch apply stages mutations privately. A cut before any record or just before publication, a sequence gap, or an allocation refusal leaves all prior versions, partitions, watermarks and query answers intact. A record at the maximum sequence can commit once. A successor cannot wrap to zero.
+  * The simulator compares the retained interval, chain, completeness and all row versions, including principals, predicate behavior and open versus closed lifetimes. This diagnostic digest cannot authenticate a Witness prefix.
+  * The simulated projector binds one Witness stream and one row decoder. It reads a verified prefix ending at the published commitment, even when more records have flushed. On resume the previous sequence and record hash must still belong to that stream. A fork, gap, unavailable history or invalid commitment stops the advance. The decoder must preserve sequence, principal, zone and confidentiality. Only the current committed replica is exposed to readers.
   * Encountering an unknown `schema_ver` on any never-skippable authority record (`Intent`, `Permit`, `Receipt`, `PolicyChange`, `PrincipalChange`, `ApprovalChange`, `ContainmentChange`, `LeaseChange`, `SchemaMigration`) halts the projector (`halted = true`) before advancing `applied_seq`, even if a forged `optional_hint` flag is present.
 * **`AtlasTransactor` (single appender for transactor-owned state, `DEC-42`):**
   * Maintains authoritative `(active_appender_id, owner_gen, kv_state)` reconciled from the durable Witness log — never validates preconditions against lagging SQL projections (`FOS-INV-15`).
+  * The simulated appender ID is a fencing generation. Zero admits no writer. Each takeover must advance the generation, even when the previous process restarts. Reject reused or wrapped IDs without changing the active writer or the authority head. A takeover alone never advances the owner generation of the data.
   * `submit_conditional_batch`: verifies active appender and `expected_owner_gen`, checks `(op_id, request_digest)` idempotency vs payload conflict, and appends durably. On lost Sync reply or `takeover_appender`, fences the previous appender and reconciles the durable log before admitting any subsequent write so at most one conflicting conditional batch commits.
+  * A refusal for lack of memory must precede the append. A retry must name the original owner generation as well as the same payload, including after takeover.
 * **`CallerScope` & `ScopedQuery` (`FOS-INV-32`):**
   * Non-`SELECT` statements (`INSERT`, `UPDATE`, `DELETE`, `PRAGMA`, `ATTACH`) are rejected before planning.
   * Physical scope partitioning selects only rows in authorized `(allowed_zones, max_label, cut_seq)` before evaluating user predicates, joins, aggregates, or charging the caller's row budget.
@@ -47,7 +51,7 @@ This specification covers work item `STA.03`, design decision `DEC-42`, and firs
 
 Executed via `fos-nucleus-region sta03` and orchestrated by `scripts/test_sta03_e2e.py` (`Simulated` embedding):
 
-* **`fos-0n0w`:** Stop the projector mid-batch, restart from the last complete cut, and verify exact canonical digest equality with clean genesis replay.
+* **`fos-0n0w`:** Publish two records, flush two more and check the cut stays at two. Publish the suffix, interrupt after one staged row and retry from two. Recover Witness after power loss and rebuild with an empty projector. Interrupt that rebuild at each boundary from zero through four and refuse its first allocation. None of these interruptions may expose a partial cut. Require the recovered head, the scoped answers at two and four and the full projection to agree with the uninterrupted run. Change the principal at three and detect the first mismatch there. Reject a changed prefix or a damaged record without changing the view.
 * **`fos-75i1`:** Stall projection and submit conflicting transactor batches at the same authority head across a lost Sync reply and appender takeover; verify exactly one conditional commit survives.
 * **`fos-8m3d`:** Cancel a lagging replica's apply midway; verify prior `applied_seq` is preserved, zero partial rows appear, and real lag is exposed.
 * **`fos-ac8w`:** Inject an unknown version of a never-skippable authority record (including with a forged optional flag); verify projector halts before advancing `applied_seq`.
