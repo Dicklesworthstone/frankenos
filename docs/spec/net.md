@@ -53,14 +53,16 @@ have bytes acknowledged, receive, wait for room, or finish.
 * `listen` waits for somebody who asks for a connection at a port, and answers ARP
   meanwhile. It returns who that is, and nothing has been answered yet. The caller
   decides whether to go on.
-* After `hear_no_more`, the final `Finish` still looks for bytes in flight.
-  Nobody can read more. Keep the window at zero on the FIN and its retries.
-  Send no extra window update after the FIN. Acknowledge the peer's FIN.
-  After the end of this side a segment with new bytes ends the connection,
-  and its sender gets a reset (RFC 9293, 3.10.7.1). A write-side shutdown
-  alone leaves the other direction open.
-* `Finish` first takes in what the peer has said by then, at most 64 frames, and
-  sends the end of the stream before it returns, whatever else comes meanwhile.
+* `Finish` (shutdown) and `Close` (last close) first take in what the peer
+  has said by then, at most 64 frames, and send the end of the stream before
+  returning, whatever else comes meanwhile. Only `Close` keeps the window
+  at zero on the FIN and its retries and omits any extra window update
+  after the FIN. Acknowledge the peer's FIN in either case.
+* A write-side shutdown leaves the other direction open. Even after
+  `SHUT_RDWR`, the file still exists. Let a peer that waits for our FIN send
+  its reply. After `hear_no_more` and the end of this side, or on last close,
+  a segment with new bytes ends the connection and its sender gets a reset
+  (RFC 9293, 3.10.7.1).
 * `Reset` sends one, waits for nothing and ends the connection. The kernel uses it
   for a connection that a program closes with bytes it has not read, and for one that
   nobody accepted, as a peer must not take lost bytes for heard (RFC 1122, 4.2.2.13).

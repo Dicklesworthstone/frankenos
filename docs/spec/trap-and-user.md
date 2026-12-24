@@ -360,7 +360,10 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   two TCP connections to the gateway (`fos-rhdgw`). It writes to port 9
   first and reads from port 8 first. The peer waits for both requests,
   then sends a different eight-byte challenge on each connection, once,
-  in the order 9, 8. Both echoes must come back on their own connection.
+  in the order 9, 8. The program must peek twice at the full challenge
+  from port 8 and then read the same bytes normally (`fos-kd6q3`).
+  Require `peeked=true` in addition to distinct challenges and both
+  echoes coming back on their own connection.
   The harness compares the peer's record against the guest packets in
   QEMU's capture and keeps both pairs of digests in `tcp_echoes`. A
   printed answer alone cannot pass the check.

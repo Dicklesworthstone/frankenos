@@ -425,6 +425,23 @@ on the calls before, so `tests/linux_datagrams.txt` holds whole sequences of cal
 with the answers of a running Linux, and `datagram_calls` is held to those.
 `tests/linux_connections.txt` does the same for connections and `stream_calls`.
 
+For stream messages (`fos-kd6q3`), replay `tests/linux_stream_flags.txt` from
+`scripts/probe_linux_connections.py --flags` against `stream_calls::messages`.
+On TCP and AF_UNIX a peek exposes the same bytes and raises the same label
+as an ordinary read. It frees no space. A blocking `MSG_WAITALL` read can
+span turns. Keep its returned prefix across a signal, end or reset. Respect
+both the descriptor's nonblocking mode and `MSG_DONTWAIT` on an individual
+call. A TCP peek that would have to wait for more than the whole receive
+window cannot make progress. Refuse it before exposing data. An AF_UNIX
+peek returns what is there even with `MSG_WAITALL`.
+
+TCP `MSG_TRUNC` counts the bytes without copying them. AF_UNIX copies them.
+Only the stream operation that encounters a pending error can take it. A
+short AF_UNIX `MSG_WAITALL` ending at a reset takes the error. A short TCP
+read leaves it for the next read. A write with `MSG_NOSIGNAL` still reports
+`EPIPE`. Urgent data, the error queue, corking and unknown flags require a
+typed refusal and a gap record before the message can affect the stream.
+
 On a connection within the zone, distinguish a shutdown from the last close
 (`fos-uuabw`). The receive pipe carries the state of that end across duplicates
 and forks. A close with unread bytes tells the sender of the loss. Bytes already
