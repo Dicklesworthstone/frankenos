@@ -152,6 +152,12 @@ on Linux. Each value needs a second witness before the probe keeps it:
   tells of each. For `msghdr` the trace recorder shows which field a changed
   word belongs to. A place must be the only one that fits, except that
   `statfs(2)` gives the order of two pairs whose numbers were equal here.
+- For `getrusage` the trace recorder names each selector the C library
+  supplies. All three write the same number of bytes. For `times`, compare
+  the raw result and each word in a sentinel buffer with the C library's
+  readings on either side. Make the children and then the caller spend time
+  in the program and the kernel separately. Each field must have exactly
+  one possible offset across those readings at the tick rate from `sysconf`.
 - A futex operation is what it does to a second thread that waits, a kind of
   memory advice what it leaves in the page and in `/proc/self/smaps`, and a
   receive flag what it changes in the bytes that stay, the count or the
