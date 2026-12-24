@@ -17,23 +17,39 @@ reply updates the neighbor table and releases queued payloads for that IP.
 `TcpEndpoint` processes segments and timer events in caller order and
 returns segments for the caller to transmit.
 
-`TcpStream` (`fos-75pq`, `fos-zqnn7`) is one connection whose network card runs only
-during a call. `run` does one of five things: complete the handshake, have bytes
-acknowledged, receive, wait for room, or finish.
+`TcpStream` (`fos-75pq`, `fos-zqnn7`, `fos-82bch`) can complete the handshake,
+have bytes acknowledged, receive, wait for room, or finish.
 
-* The caller says how many quiet steps a call may take. One that ends without its
-  result has lost nothing: made again, it goes on where it was. A peer can keep a
-  call busy for at most 64 steps more. If the card fails after some bytes went out,
-  the call returns how many, and the next one meets the failure.
-* `quiet` counts the steps in which nothing came since the last frame of the peer,
-  over all calls but those that receive. The caller gives up by that count. In the
-  handshake it goes on whatever the peer sends, until the handshake does. A frame of
-  somebody else takes a step and does not count, so on a busy network the caller
-  waits longer (`fos-82bch`).
-* Time is counted in steps, and passes also while frames come that get nothing
-  forward. A segment without an answer is sent again after a time that doubles, up
-  to 3.2 seconds on an open connection. A peer without room is asked at that pace
-  and does not count as gone.
+* A shared card takes a monotone time in milliseconds from the caller. The
+  simulator supplies virtual time and the guest supplies the instance clock.
+  Polling again at the same time spends no time. Reject a backwards clock.
+  The standalone packet scripts use a fixed 50 ms step and count quiet steps.
+* While another process is ready, a turn looks at the card at most once
+  without waiting. Pending closes, the current call and all sockets that
+  close on exit share that look. They can still send replies and use their
+  queued segments.
+  An idle machine may wait once. If that wait sees nothing, send the
+  window update without taking another frame. If it receives something,
+  further looks do not wait. A nonblocking listener on an idle machine
+  may look for the final ACK immediately after answering
+  the SYN. Neither search waits. Each nonblocking search on the idle
+  machine stops at a matching segment, an empty card or eight inspected
+  frames, whichever comes first. Unrelated packets go to their own sockets.
+  These bounds cover unrelated arrivals, listeners, ARP and the final
+  drain too. A later turn resumes the call. A send whose caller will
+  not process a reply, including a final
+  retransmission, must leave both the card's receive queue and the socket's
+  inbox intact. Preserve the number of bytes sent even on a subsequent error.
+* A turn can open and close the receive window without advancing the
+  acknowledgement. When the advertised window changes, the ACK is a
+  window update. Count only duplicate ACKs with the same window toward
+  fast retransmit (RFC 5681 §§2 and 3.2). Three genuine duplicates still
+  retransmit the oldest outstanding data before the timer expires.
+* Retry the oldest segment after 200 ms and double the pause on each loss,
+  up to 3.2 seconds on an open connection. Start the passive timer when the
+  answer goes out. A silent handshake, write or wait for room times out
+  after 60 seconds. Foreign traffic cannot postpone it. A peer that answers
+  but has no room stays connected. An idle read alone can wait indefinitely.
 * `listen` waits for somebody who asks for a connection at a port, and answers ARP
   meanwhile. It returns who that is, and nothing has been answered yet. The caller
   decides whether to go on.
@@ -46,6 +62,44 @@ acknowledged, receive, wait for room, or finish.
   nobody accepted, as a peer must not take lost bytes for heard (RFC 1122, 4.2.2.13).
   It also ends a handshake. Whoever asked gets the reset then, and one that was asked
   and has not answered is told nothing (RFC 9293, 3.10.5).
+
+When several sockets share one receive queue (`fos-rhdgw`), the caller that
+looks at the card need not own the next frame. Sort a checked TCP segment by
+both addresses and ports before giving it to any caller. An exact connection
+comes before a listener on the same local address and port. Each open file
+owns its place across calls, including during a handshake. A duplicate file
+descriptor gives no second place. At last close, including on process exit,
+send the end without waiting. The instance retains an unacknowledged end
+and its place for retransmission until acknowledged, reset, three seconds
+have elapsed or the instance exits. Losing permission to send silences it
+immediately. Exit releases all places without further waits. Reusing the
+port starts empty.
+
+The last receiver on the card, TCP or UDP, also ends the link. A failure
+to stop it belongs to the machine. Preserve the first error, refuse further
+use of the card and fail the loaded run with `reason=loaded_net_stop` if
+no earlier failure ended it. A later cleanup with no link cannot clear that
+error. This is independent of whether the peer acknowledged a FIN.
+
+* At most four segments of at most one Ethernet frame (1514 bytes) wait in
+  each place. Keep them in arrival order. If a fifth comes, or memory runs
+  out, lose the newcomer. No socket can evict a segment from another.
+* For edge-triggered polling (`fos-6ne5g`), a pending frame means the socket
+  has work to do. It may contain only an acknowledgement. Compare the next
+  expected TCP sequence number across that work to detect new contiguous
+  bytes or a FIN even while earlier bytes remain unread. Taking bytes from
+  the stream changes neither that number nor the arrival queue.
+* A listener keeps only a request to open a connection. Taking that request
+  sends nothing until the caller has permission to answer. The one-shot TCP
+  exchanges of the boot probes and services keep their own four-tuples.
+  Automatic TCP source-port assignment skips every port held by a listener
+  or a connection on the card, even across a wrap of the port range.
+* When allowed to answer, send one reset for a valid unicast segment for
+  no connection or listener, and for an unexpected acknowledgement at a
+  listener (RFC 9293 §§3.10.7.1–2). Use the incoming acknowledgement as
+  the sequence number if present. Otherwise acknowledge the sequence
+  number plus the payload length and one each for SYN and FIN, modulo
+  2³². Never answer a reset, fragment, corrupt packet or foreign frame.
 
 `DatagramTable` (`fos-no9pa`) holds the datagram sockets of one machine and what
 waits in them. It sends nothing. The owner of the network card gives it every
@@ -74,6 +128,10 @@ owner gives such a frame to the exchange that is running. If none is, it is lost
 * An ICMP message that the peer's port is unreachable is kept for the socket whose
   own datagram it quotes, and told once, also after the socket got another peer. A
   socket without a peer is not told. `pass` says the same of a port of this machine.
+* Each socket counts arrivals modulo 2⁶⁴. Compare the count across a turn to
+  notice a second datagram or refusal even when the first is still pending.
+  Include empty datagrams. A drop, a read, or restoring a message after a
+  failed copy leaves the count alone. Each new socket starts at zero.
 * A socket that is not bound gets a port when it needs one. That port is given back
   when the peer is taken away; one that the program chose stays.
 

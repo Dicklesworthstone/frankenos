@@ -55,6 +55,38 @@ Executed via `fos-nucleus-region agt06` and orchestrated by `scripts/test_agt06_
 * **`fos-3a9uy`:** Deliver the same local key in two epochs, compact and reboot. Try the old epoch with the original and a new key, and the same key in a fresh epoch. Keep one publication pending while another session retires. Narrow disclosure rights before repair and revoke access before polling. Inject allocation failure before publication and a duplicate event with a valid local key in a different epoch. Require no partial admission and detection of the duplicate.
 * **`fos-808v`:** Integrated E2E reconciliation joining all four unit rows, hosted mediation-level reporting, and clean-fixture replay.
 
+### Isolated storage producer
+
+For `fos-qqotc`, run `python3 -IB scripts/test_agt06_e2e.py --producer CHECKOUT`
+against the observed `mcp_agent_mail_rust` revision in `constellation.lock`.
+Use its default storage features, the locked dependencies and the embedded
+mailbox test's disposable store on a Linux RCH worker. Match the source
+receipt to the exported Git tree. Require a successful parent, ten child
+phases and the visibility and wrong-owner controls.
+
+Match each observation to the process that produced it. At expiry and
+one microsecond later, replay of the old grant must return its historical
+receipt without republishing or restoring the old owner. After restart
+and private salvage the changed message must conflict. At the retention
+deadline the original and salvaged stores still recognize the message.
+One microsecond later both issue a fresh ID. Recovery from the public
+archive alone has no private retry record and already accepts a fresh
+message. A fresh ID must differ from both messages in the history.
+
+This Hosted probe records producer behavior only. The C dependency census,
+admission of the actual maild workload and the later AGT.10 transcript
+consumer each require separate evidence.
+
+UCR-32 has a second, independent producer. Run
+`python3 -IB scripts/test_agt06_e2e.py --transcript-producer ../coding_agent_session_search`
+to check its public transcript decoder at the observed revision with
+default features disabled. Require the three in-memory acceptance tests
+for caller ownership and duplicate records, provider changes and gaps
+across chunk boundaries, and version and byte-coordinate validation.
+The fixture contains synthetic records and never opens a live index.
+This observation is due separately at G3. It cannot satisfy a mail
+assertion, admit any dependency to the OS or qualify memoryd.
+
 ## Open questions
 
 * **Owner (`UCR-32`):** Library-form reuse of `mcp_agent_mail_rust`'s storage backend is tracked under `UCR-32`; G1 enforces the exact cursor, authentication, object-handle lease, and clearance-safe conflict semantics in `fos-nucleus-region`.

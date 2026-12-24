@@ -292,6 +292,61 @@ generation, a missing debit or an already spent boot cannot earn credit.
 * **Invalid trial parameters or dual-segment journal loss (`fos-m521`):** `k = 0` or `k = 4` fails closed with `InvalidRequiredBoots`; rollback below floor fails with `RollbackBelowFloor`; corrupting both journal segments fails with `RecoveryEnvironmentRequired`.
 * **G0 fixture test key substitution:** Signing or verifying with `G0_FIXTURE_TEST_PUBLIC_KEY` fails closed with `FixtureTestKeyRejected`.
 
+## Release candidate use (REL.03, fos-fqgs5)
+
+Assembly and offline package inspection establish artifact integrity only.
+Neither step can qualify G2. A detached signature authenticates the commitment.
+It cannot attest to a later execution. A name, path, matching checksum and
+caller-supplied success flag can establish a binding but carry no execution
+credit. Treat unresolved evidence as unrun and contradictory evidence as
+failed, preserving the first mismatch even if another platform is unavailable.
+
+For each of the six roles, resolve the committed producer digest to the
+retained result from the same nonpublishing local DSR run. Check the exact
+source commit and tree, toolchain, target, features, lock files, linked C
+inventory, unsafe ledgers and output bytes. Bind the qualification table
+and the candidate to the independent execution evidence after assembly.
+Replay from relative names inside the package and the externally authorized
+run identity. Never execute a path found in an observation during replay.
+Fixtures and unsigned development results are ineligible for G2.
+
+Use the manifest from one clean local `dsr build frankenos` with the heavy
+builds offloaded through RCH. The `assemble-candidate` command in
+`scripts/check_rel03.py` takes that `--manifest`, an `--artifacts` directory,
+the measured `--census`, and `--inputs` containing the original `source_commit`,
+`dsr_invocation`, `toolchain`, `features` and the role-to-DSR-name map
+`outputs`. Read the four source ledgers from that Git object. Match each
+selected artifact to its build environment, target, size and hash before
+writing the package to `--out`. A dry run supplies no artifacts.
+
+Use `scripts/test_rel03_e2e.py --observe` with the independent candidate
+digest at each site. Bring the resulting `observation.json` files back to
+`check_rel03.py collect-candidate --bundle PACKAGE --manifest MANIFEST`
+as repeated `--observation` arguments. Retain the new `--out` directory
+with its byte-for-byte DSR manifest and execution record. Collection has
+no signing authority. For `verify-candidate --bundle PACKAGE --evidence DIR`,
+place the detached DSR signatures of `execution.json` and each artifact
+in the evidence directory as `NAME.minisig`. Supply the operator's public
+key separately as `--trusted-public-key`. Keep unsigned or incomplete
+collections for diagnosis without granting credit for the missing uses.
+
+Require the two disposable QEMU guests to reach their respective ready
+markers. Open and check the isolated installer image without writing to any
+device. Exercise the Linux and macOS Hosted executables on their respective
+platforms. The Hosted SDK must resolve its root and adapter manifests without
+a checkout, and a separate locked offline sample must run against the
+extracted sources. Native SDK generation belongs to RTM.04. Booting the
+installer and the installed system, cross-host reproducibility, production
+approval and publication are separate observations.
+
+For the SDK, compare the archive's source identity with the candidate.
+Match the complete extracted file set to the worker receipt. Require Cargo
+to have compiled the standalone binary and both libraries from the exact
+manifest and source paths under that worker root. Reject a cached target,
+an inherited checkout, an extra build target or a failed build even when a
+plausible sample line is present. During replay compare the paths as data
+only. The directory in which the worker ran need no longer exist.
+
 ## Nerve interface
 
 * **Callers:** Release pipeline (`REL.03`), operator CLI (`fos-image build`, `fos-image verify`, `fos-image rel01`), and `scripts/test_rel01_e2e.py`.

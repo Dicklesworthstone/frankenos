@@ -371,6 +371,20 @@ on the calls before, so `tests/linux_datagrams.txt` holds whole sequences of cal
 with the answers of a running Linux, and `datagram_calls` is held to those.
 `tests/linux_connections.txt` does the same for connections and `stream_calls`.
 
+On a connection within the zone, distinguish a shutdown from the last close
+(`fos-uuabw`). The receive pipe carries the state of that end across duplicates
+and forks. A close with unread bytes tells the sender of the loss. Bytes already
+sent the other way come first, once, then a read reports `ECONNRESET` once,
+then end of stream. A listener that closes or stops accepting resets a caller
+still in its queue. Shutting both ways alone gives an ordinary end. When a TCP
+FIN already announced the end, a later loss leaves `EPIPE` in `SO_ERROR`.
+A TCP write can take the reset. An AF_UNIX write returns `EPIPE` and leaves
+the reset for a read or `SO_ERROR`. Poll reports the pending error without
+taking it. `tests/linux_socket_pairs.txt` records the call order, returned
+bytes and masks observed on both Linux architectures by
+`scripts/probe_linux_connections.py`. Replay each sequence on a fresh
+`socket_pairs::StreamEnd` and through the boot kernel's Linux calls.
+
 These differences from Linux remain. The CPU-time, alarm and TAI clocks are
 refused with `EINVAL`, because the registry has no value for them; `SEEK_DATA`
 and `SEEK_HOLE` likewise. Where a program can reach only the first bytes of its
@@ -405,9 +419,7 @@ with `EINVAL`. So are a path and a name that are longer than the embedding takes
 where Linux takes 4,095 and 255 bytes and answers `ENAMETOOLONG` beyond that, and
 in the boot kernel a name on the volume with other characters than letters, digits,
 `.`, `_` and `-`, or one that is more than four names deep. `fchmod` on a pipe or a
-socket changes its mode on Linux and is a gap with `EINVAL` here. A connection of the
-loopback always has an ordinary end, also where Linux tells the peer with
-`ECONNRESET` that bytes were lost (`fos-uuabw`). A zone has one
+socket changes its mode on Linux and is a gap with `EINVAL` here. A zone has one
 user, so no row asks who may remove what in a directory with the sticky bit.
 Times come from the date clock that `clock_gettime` shows, which starts at one fixed
 date with each start of the machine until `DRV.09` reads the real one, so a file can
