@@ -85,6 +85,9 @@ def receipt(outcome, rc=0, attempt=ATTEMPT, **changed):
         body["admission"] = dict(local_wrapper_id=attempt, remote_build_id="7", worker_id="worker")
         if outcome == "completed":
             body["remote_exit_code"] = rc
+        elif outcome == "collection_error":
+            body.update(remote_exit_code=102, payload_exit_code=rc, error_code="RCH-E327")
+            body["admission"]["terminal_acknowledged"] = True
     return json.dumps(body | changed).encode()
 
 
@@ -3338,6 +3341,7 @@ class Landing(unittest.TestCase):
             ([103, 101], receipt("completed", 101), 2),
             ([101, 0], receipt("completed", 101), 1),
             ([102, 0], receipt("transport_error"), 1),
+            ([102, 0], receipt("collection_error"), 1),
             ([124, 0], receipt("deadline_exceeded"), 1),
             ([103] * 20, receipt("refused"), gate.OFFLOAD_TRIES),
             # Something may have started, or nobody says that nothing has: it is not asked for a second time.
@@ -3395,6 +3399,23 @@ class Landing(unittest.TestCase):
             ("lost completion, closed later", 1, receipt("transport_error"), lost_completion(),
              journal(state="finished", phase="finished", exit_code=1), "completion_unconfirmed", None),
             ("release not confirmed", 1, broken_off(released), "", journal(), "completion_unconfirmed", None),
+            # The command has ended, and its files did not come back (fos-f56i8).
+            ("no files", 102, receipt("collection_error"), done, None, "undelivered", None),
+            ("failed, and no files", 102, receipt("collection_error", 101), "", None, "completed", bad),
+            ("compiler error, and no files", 102, receipt("collection_error", 101), broke, None, "completed", bad),
+            ("stopped, and no files", 102, receipt("collection_error", 137), "", None, "unrecognized", None),
+            ("no files, end not acknowledged", 102, receipt("collection_error", admission=dict(
+                local_wrapper_id=ATTEMPT, terminal_acknowledged=False)), done, None, "unrecognized", None),
+            ("no files, no status", 102, receipt("collection_error", None), done, None, "unrecognized", None),
+            ("no files, status in words", 102, receipt("collection_error", "0"), done, None, "unrecognized", None),
+            ("no files, status is a truth value", 102, receipt("collection_error", True), done, None, "unrecognized", None),
+            ("no files, another status of rch", 102, receipt("collection_error", remote_exit_code=0), done, None,
+             "unrecognized", None),
+            ("no files, another exit", 1, receipt("collection_error"), done, None, "unrecognized", bad),
+            ("no files, but a compiler error", 102, receipt("collection_error"), broke, None, "unrecognized", None),
+            ("no files on this host", 102, receipt("collection_error", 101, location="local"), done, None, "unrecognized", None),
+            ("no files, no attempt", 102, receipt("collection_error", 101, attempt="an attempt"), done, None,
+             "unrecognized", None),
             # The command writes what rch would write. rch says that the command has ended.
             ("imitated selection", 1, receipt("completed", 1), f"Error: {selection()}\n", journal(), "completed", bad),
             ("imitated receipt", 1, receipt("completed", 1), broken_off(selection()).decode() + "\n", journal(),
@@ -3517,6 +3538,7 @@ class Landing(unittest.TestCase):
             (1, receipt("completed", 1), f"Error: {selection()}\n{lost}", 1, False),
             (103, receipt("refused"), "", None, True), (1, receipt("refused"), "", None, True),
             (1, broken_off(selection()), "", None, False), (1, receipt("transport_error"), lost, None, False),
+            (102, receipt("collection_error"), "", None, False), (102, receipt("collection_error", 101), "", 101, False),
             # A source receipt that fits does not replace the missing word that the command has ended.
             (0, b"", signed(remote, ""), None, False), (0, receipt("completed", 101), signed(remote, ""), None, False),
         )
@@ -3551,6 +3573,7 @@ class Landing(unittest.TestCase):
         waiting = dict(end="selection_unconfirmed", attempt=ATTEMPT, state="queued", phase="selection_unconfirmed")
         refused = dict(end="refused", attempt=ATTEMPT, state=None, phase=None)
         unknown = dict(end="unrecognized", attempt=None, state=None, phase=None)
+        missing = dict(refused, end="undelivered")
 
         def judged(*rows, manifest=manifest):
             report = dict(manifest=manifest, receipts=[gate.record(manifest, *row) for row in rows])
@@ -3571,6 +3594,8 @@ class Landing(unittest.TestCase):
             (waiting, 1, "test refuse ... FAILED\ntest result: FAILED. 0 passed; 1 failed;"),
             (waiting, 1, "[RCH] remote worker (1.0s)"), (refused, 0, ""), (dict(refused, state="queued"), 103, ""),
             (dict(unknown, attempt=ATTEMPT), 1, ""), (dict(unknown, end=None), 1, ""), (dict(refused, end="passed"), 1, ""),
+            (missing, 0, ""), (missing, 1, ""), (missing, 101, ""), (dict(missing, state="queued"), 102, ""),
+            (dict(missing, attempt=None), 102, ""), (waiting, 102, ""),
         ):
             row = gate.record(manifest, "clippy", rc, log)
             row = dict(row, offload=ended, binding=gate.binding(manifest, "clippy", rc, row["log"], ended))
@@ -3595,8 +3620,9 @@ class Landing(unittest.TestCase):
         failing = self.log.replace("test refuse ... ok", "test refuse ... FAILED").replace(
             "ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed")
         for log, verdict in ((failing, gate.FAIL), (self.log, gate.MISSING)):
-            report = dict(manifest=self.expected, receipts=[gate.record(self.expected, "cargo-test", 1, log, lost)])
-            self.assertEqual(gate.judge(self.expected, report)["cargo-test"], verdict)
+            for rc, ended in ((1, lost), (102, missing)):
+                report = dict(manifest=self.expected, receipts=[gate.record(self.expected, "cargo-test", rc, log, ended)])
+                self.assertEqual(gate.judge(self.expected, report)["cargo-test"], verdict)
 
     def test_offloaded_lanes_run_side_by_side_and_are_reported_in_order(self):
         names = [f"lane-{at}" for at in range(gate.OFFLOAD_AT_ONCE)]

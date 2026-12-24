@@ -48,9 +48,11 @@ PASS, FAIL, MISSING = "passed", "failed", "did not run"
 RCH_UNCONFIRMED = re.compile(r"(?m)^\[RCH\] remote \S+ completion unconfirmed; ")
 # How a request to the build workers ended, in rch's own words (fos-p0qo6). Only `completed` makes the exit status the
 # command's. `refused` has started nothing. After the two unconfirmed ends rch keeps the attempt, and nobody knows yet
-# what became of it. The gate leaves what it cannot place `unrecognized`, and the exit status then counts as it stands.
-OFFLOAD_ENDS = ("completed", "refused", "selection_unconfirmed", "completion_unconfirmed", "unrecognized")
-OFFLOAD_UNCONFIRMED = ("selection_unconfirmed", "completion_unconfirmed")
+# what became of it. After `undelivered` the command has succeeded, but its files are not here (fos-f56i8). The gate leaves
+# what it cannot place `unrecognized`, and the exit status then counts as it stands.
+OFFLOAD_ENDS = ("completed", "refused", "selection_unconfirmed", "completion_unconfirmed", "undelivered", "unrecognized")
+# The ends without a result that leave an attempt to look up, and what rch exits with.
+OFFLOAD_UNCONFIRMED = dict(selection_unconfirmed=1, completion_unconfirmed=1, undelivered=102)
 RCH_ATTEMPT = r"rchw-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 RCH_SELECTION = re.compile(rf"selection remains unconfirmed for ({RCH_ATTEMPT}); lease retained for inspection or "
                            "same-identity cancellation; command will not be replayed(?:: |$)")
@@ -4836,12 +4838,13 @@ def attempt_state(attempt):
 
 
 def offload_end(said, log, rc):
-    """Which of OFFLOAD_ENDS a request to rch had. `said` is rch's own receipt, `log` what came from the worker.
+    """The exit status that counts, and which of OFFLOAD_ENDS a request to rch had. `said` is rch's own receipt, `log` what
+    came from the worker.
 
     A record, an attempt or a contradiction that is not exactly as rch writes it leaves the end unrecognized."""
-    def ended(end, attempt, seen=None):
+    def ended(end, attempt, seen=None, status=rc):
         seen = seen or dict(state=None, phase=None)
-        return dict(end=end, attempt=attempt, state=seen["state"], phase=seen["phase"])
+        return status, dict(end=end, attempt=attempt, state=seen["state"], phase=seen["phase"])
 
     unknown = ended("unrecognized", None)
     try:
@@ -4868,6 +4871,15 @@ def offload_end(said, log, rc):
             return unknown
         if outcome == "completed" and type(receipt["remote_exit_code"]) is int and receipt["remote_exit_code"] == rc:
             return ended("completed", attempt)
+        if (outcome == "collection_error" and rc == receipt["remote_exit_code"] == 102
+                and receipt["admission"]["terminal_acknowledged"] is True):
+            # The command has ended, and its files did not come back. rch gives its status apart from its own. From 124 on
+            # that can come from a time limit, which only text for people tells.
+            status = receipt["payload_exit_code"]
+            if type(status) is int and 0 < status < 124:
+                return ended("completed", attempt, status=status)
+            if type(status) is int and status == 0 and not COMMAND_FAILED.search(log):
+                return ended("undelivered", attempt)
         # The journal keeps rch's own exit status here, not the command's, so only the log can contradict.
         if (outcome == "transport_error" and rc == 1 and RCH_LOST.findall(log)[-1:] == [attempt]
                 and not COMMAND_FAILED.search(log)):
@@ -4887,7 +4899,7 @@ def check_end(ended, rc, log):
     looked = all(isinstance(word, str) and re.fullmatch("[a-z_]{1,40}", word) for word in seen)
     require(looked if end == "selection_unconfirmed"
             else looked and end == "completion_unconfirmed" or seen == [None, None], "invalid offload state")
-    require(rc is None or end in ("completed", "unrecognized") or (rc == 1 if end in OFFLOAD_UNCONFIRMED else rc != 0),
+    require(rc is None or end in ("completed", "unrecognized") or (rc != 0 and rc == OFFLOAD_UNCONFIRMED.get(end, rc)),
             "offload end contradicts the exit status")
     require(end != "selection_unconfirmed" or not WORKER_SPOKE.search(log), "offload end contradicts the log")
 
@@ -4911,7 +4923,7 @@ def run_rch(command, timeout, env=None, cwd=None):
     except subprocess.TimeoutExpired as exc:
         raise subprocess.TimeoutExpired(exc.cmd, exc.timeout, output=exc.stderr) from None
     log = p.stderr.decode(errors="replace")
-    return log, p.returncode, offload_end(p.stdout, log, p.returncode)
+    return log, *offload_end(p.stdout, log, p.returncode)
 
 
 def unresolved(report):
