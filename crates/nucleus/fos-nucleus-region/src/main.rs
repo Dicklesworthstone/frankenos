@@ -14343,36 +14343,209 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
     };
     match case_id {
         "fos-0n0w-mid-batch-crash-restart-matches-clean-replay-digest" => {
-            let log = [
+            use fos_nucleus_region::atlas::AtlasProjector;
+            use fos_nucleus_region::witness::{
+                DurabilityClass, WitnessError, WitnessKind, WitnessRecord, WitnessStore,
+            };
+            // In this bounded fixture only, an ordinary payload is the four
+            // bytes (version, row, join key, value). The framing owns scope.
+            let decode = |r: &WitnessRecord| {
+                if r.kind != WitnessKind::Ordinary || r.payload_len != 4 {
+                    return Err(AtlasError::InvalidConfig);
+                }
+                Ok(AtlasLogRecord {
+                    seq: r.seq,
+                    schema_ver: r.payload[0].into(),
+                    kind: AtlasRecordKind::RowUpsert,
+                    optional_hint: false,
+                    row_id: r.payload[1].into(),
+                    zone_id: r
+                        .zone_id
+                        .try_into()
+                        .map_err(|_| AtlasError::InvalidConfig)?,
+                    principal_id: r
+                        .producer_principal
+                        .try_into()
+                        .map_err(|_| AtlasError::InvalidConfig)?,
+                    label_level: r
+                        .label_conf
+                        .try_into()
+                        .map_err(|_| AtlasError::InvalidConfig)?,
+                    join_key: r.payload[2].into(),
+                    value: r.payload[3].into(),
+                    poison_predicate: false,
+                })
+            };
+            let mut log = [
                 mk_upsert(1, 10, 1, 1, 100, 50, false),
                 mk_upsert(2, 11, 1, 1, 100, 60, false),
                 mk_upsert(3, 12, 2, 1, 200, 70, false),
                 mk_upsert(4, 10, 1, 1, 100, 55, false),
             ];
-            let mut r_crash = AtlasReplica::new();
-            r_crash
-                .apply_batch_with_cut(&log[..2], None, &mut alloc)
+            for row in &mut log {
+                row.principal_id = 42;
+            }
+            let append = |store: &mut WitnessStore, zone, data: [u8; 4]| {
+                store
+                    .append_framed(
+                        42,
+                        42,
+                        zone,
+                        1,
+                        1,
+                        DurabilityClass::Sync,
+                        WitnessKind::Ordinary,
+                        &data,
+                        true,
+                        &mut AllocBudget::unlimited(),
+                    )
+                    .map_err(|e| format!("{e:?}"))
+            };
+            let mut store = WitnessStore::new_for_stream(31, 42, 8, 2);
+            let mut fork = WitnessStore::new_for_stream(31, 42, 8, 2);
+            for (source, value) in [(&mut store, 60), (&mut fork, 61)] {
+                append(source, 1, [1, 10, 100, 50])?;
+                append(source, 1, [1, 11, 100, value])?;
+                source
+                    .publish_commit_slot(true)
+                    .map_err(|e| format!("{e:?}"))?;
+                source.acknowledge_sync(2).map_err(|e| format!("{e:?}"))?;
+            }
+            let mut projector = AtlasProjector::new(31, decode);
+            let prior_seq = projector
+                .advance(&store, None, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            // Stop mid-batch on records 3..4 (cut at idx 1) -> MUST roll back to seq 2!
-            let cut_err = r_crash.apply_batch_with_cut(&log[2..], Some(1), &mut alloc)
-                == Err(AtlasError::BatchAborted);
-            let stayed_at_2 = r_crash.applied_seq() == 2;
-            // Restart from last complete cut (seq 3..4) and compare with clean genesis replay!
-            r_crash
-                .apply_batch_with_cut(&log[2..], None, &mut alloc)
+            let prior_digest = projector.replica().canonical_digest();
+            let prior_head = projector.witness_head();
+            let fork_refused =
+                projector.advance(&fork, None, &mut alloc) == Err(AtlasError::WitnessPrefixChanged);
+            append(&mut store, 2, [1, 12, 200, 70])?;
+            append(&mut store, 1, [1, 10, 100, 55])?;
+            let unpublished_seq = projector
+                .advance(&store, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            store
+                .publish_commit_slot(true)
+                .map_err(|e| format!("{e:?}"))?;
+            store.acknowledge_sync(4).map_err(|e| format!("{e:?}"))?;
+            let cut_err =
+                projector.advance(&store, Some(1), &mut alloc) == Err(AtlasError::BatchAborted);
+            let stopped_seq = projector.replica().applied_seq();
+            let rolled_back = cut_err
+                && stopped_seq == prior_seq
+                && projector.witness_head() == prior_head
+                && projector.replica().canonical_digest() == prior_digest;
+            projector
+                .replica()
+                .verify_invariants()
+                .map_err(|e| format!("{e:?}"))?;
+            let committed_seq = projector
+                .advance(&store, None, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let mut r_clean = AtlasReplica::new();
-            r_clean
-                .apply_batch_with_cut(&log, None, &mut alloc)
+            let mut changed = AtlasReplica::new();
+            let mut first_difference = 0;
+            for record in log {
+                let mut other = record;
+                if record.seq == 3 {
+                    other.principal_id += 1;
+                }
+                r_clean
+                    .apply_batch_with_cut(&[record], None, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                changed
+                    .apply_batch_with_cut(&[other], None, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                if first_difference == 0 && changed.canonical_digest() != r_clean.canonical_digest()
+                {
+                    first_difference = r_clean.applied_seq();
+                }
+            }
+            projector
+                .replica()
+                .verify_invariants()
                 .map_err(|e| format!("{e:?}"))?;
-            r_crash.verify_invariants().map_err(|e| format!("{e:?}"))?;
             r_clean.verify_invariants().map_err(|e| format!("{e:?}"))?;
-            if !(cut_err && stayed_at_2 && r_crash.canonical_digest() == r_clean.canonical_digest())
+            // Losing the projector is different from retrying its in-memory
+            // transaction. Only recovered Witness feeds this empty copy.
+            let recovered = store
+                .recover_after_power_loss()
+                .map_err(|e| format!("{e:?}"))?;
+            let mut restarted = AtlasProjector::new(31, decode);
+            let empty = |p: &AtlasProjector| {
+                p.replica().applied_seq() == 0
+                    && p.witness_head() == [0; 32]
+                    && p.replica().canonical_digest() == AtlasReplica::new().canonical_digest()
+            };
+            let allocation_refused = restarted.advance(&store, None, &mut AllocBudget::fail_on(1))
+                == Err(AtlasError::OutOfMemory)
+                && empty(&restarted);
+            let mut interrupted_rebuilds = 0;
+            for step in 0..=log.len() {
+                if restarted.advance(&store, Some(step), &mut alloc)
+                    != Err(AtlasError::BatchAborted)
+                    || !empty(&restarted)
+                {
+                    return Err(format!("fos-0n0w partial rebuild at step {step}"));
+                }
+                interrupted_rebuilds += 1;
+            }
+            let restart_seq = restarted
+                .advance(&store, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let recovered_head_matches = recovered.has_mmr_root
+                && recovered.recovered_seq == restart_seq
+                && recovered.head_hash == restarted.witness_head()
+                && recovered.head_hash == projector.witness_head();
+            let query = |replica: &AtlasReplica, cut| {
+                replica
+                    .execute_scoped_query(
+                        StatementKind::Select,
+                        CallerScope {
+                            allowed_zone: 1,
+                            max_label: 1,
+                            budget_rows: 2,
+                        },
+                        Some(100),
+                        Some(cut),
+                        &mut AllocBudget::unlimited(),
+                    )
+                    .map_err(|e| format!("{e:?}"))
+            };
+            let prior = query(restarted.replica(), prior_seq)?;
+            let current = query(restarted.replica(), restart_seq)?;
+            let (prior_sum, restart_sum) = (prior.value_sum, current.value_sum);
+            let matches = projector.replica().canonical_digest() == r_clean.canonical_digest()
+                && restarted.replica().canonical_digest() == r_clean.canonical_digest()
+                && prior == query(projector.replica(), prior_seq)?
+                && current == query(projector.replica(), committed_seq)?;
+            store
+                .inject_corrupt_record_hash(3)
+                .map_err(|e| format!("{e:?}"))?;
+            let damaged_seq = match projector.advance(&store, None, &mut alloc) {
+                Err(AtlasError::Witness(WitnessError::IntegrityBrokenChain { seq })) => seq,
+                _ => return Err("fos-0n0w missed damage in committed prefix".into()),
+            };
+            let kept = projector.replica().canonical_digest() == r_clean.canonical_digest();
+            if !(prior_seq == 2
+                && fork_refused
+                && unpublished_seq == 2
+                && rolled_back
+                && committed_seq == 4
+                && restart_seq == committed_seq
+                && allocation_refused
+                && recovered_head_matches
+                && prior_sum == 110
+                && restart_sum == 115
+                && matches
+                && first_difference == 3
+                && damaged_seq == 3
+                && kept)
             {
                 return Err("fos-0n0w digest or rollback mismatch".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-0n0w\",\"case\":\"{case_id}\",\"rolled_back_on_cut\":true,\"digest_matches_clean_replay\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-0n0w\",\"case\":\"{case_id}\",\"prior_seq\":{prior_seq},\"unpublished_seq\":{unpublished_seq},\"stopped_seq\":{stopped_seq},\"committed_seq\":{committed_seq},\"rolled_back_on_cut\":{rolled_back},\"digest_matches_clean_replay\":{matches},\"first_difference\":{first_difference},\"fork_refused\":{fork_refused},\"damaged_seq\":{damaged_seq},\"kept_view\":{kept},\"restart_seq\":{restart_seq},\"interrupted_rebuilds\":{interrupted_rebuilds},\"allocation_refused\":{allocation_refused},\"recovered_head_matches\":{recovered_head_matches},\"prior_sum\":{prior_sum},\"restart_sum\":{restart_sum}}}"
             );
             Ok(())
         }
@@ -14401,21 +14574,37 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
             let payload_conflict = tx
                 .submit_conditional_batch(2, 1001, 0xDEAD, 1, 77, 999, false, &mut alloc)
                 == Err(AtlasError::ConflictingPayload);
+            let changed_precondition = tx
+                .submit_conditional_batch(2, 1001, 0xAAAA, 2, 77, 111, false, &mut alloc)
+                == Err(AtlasError::ConflictingPayload);
+            // Replay the old takeover after the current writer has recovered the
+            // batch. A stale writer with the correct data generation stays fenced.
+            let stale_takeover =
+                tx.takeover_appender(1, &mut alloc) == Err(AtlasError::FencedAppender);
+            let delayed_writer = tx
+                .submit_conditional_batch(1, 1004, 0xDDDD, 2, 77, 444, false, &mut alloc)
+                == Err(AtlasError::FencedAppender);
+            let active_appender = tx.active_appender_id();
             tx.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            let reconciled =
+                lost && gen_after_takeover == retry_gen && tx.local_get(77) == Some(111);
             if !(stalled_proj.applied_seq() == 0
-                && lost
-                && gen_after_takeover == 2
+                && reconciled
                 && old_fenced
                 && stale_rejected
                 && retry_gen == 2
                 && payload_conflict
-                && tx.durable_commits().len() == 1
-                && tx.local_get(77) == Some(111))
+                && changed_precondition
+                && stale_takeover
+                && delayed_writer
+                && active_appender == 2
+                && tx.durable_commits().len() == 1)
             {
                 return Err("fos-75i1 invariant mismatch".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-75i1\",\"case\":\"{case_id}\",\"lost_reply_reconciled\":true,\"stale_second_rejected\":true,\"old_appender_fenced\":true,\"durable_commits\":1}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-75i1\",\"case\":\"{case_id}\",\"lost_reply_reconciled\":{reconciled},\"stale_second_rejected\":{stale_rejected},\"old_appender_fenced\":{old_fenced},\"changed_precondition_rejected\":{changed_precondition},\"changed_payload_rejected\":{payload_conflict},\"stale_takeover_rejected\":{stale_takeover},\"delayed_writer_fenced\":{delayed_writer},\"active_appender\":{active_appender},\"generation\":{retry_gen},\"durable_commits\":{}}}",
+                tx.durable_commits().len()
             );
             Ok(())
         }
@@ -14441,11 +14630,15 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
                 .execute_scoped_query(StatementKind::Select, scope, None, None, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             r.verify_invariants().map_err(|e| format!("{e:?}"))?;
-            if !(aborted && r.applied_seq() == 1 && q.visible_count == 1 && r.lag(4) == 3) {
+            let preserved = aborted && r.applied_seq() == 1 && q.cut_seq == 1;
+            let no_partial = q.visible_count == 1 && q.value_sum == 100 && q.scanned_cost == 1;
+            let lag = r.lag(4);
+            if !(preserved && no_partial && lag == 3) {
                 return Err("fos-8m3d invariant mismatch".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-8m3d\",\"case\":\"{case_id}\",\"prior_seq_preserved\":true,\"zero_partial_rows\":true,\"real_lag\":3}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-8m3d\",\"case\":\"{case_id}\",\"prior_seq_preserved\":{preserved},\"zero_partial_rows\":{no_partial},\"real_lag\":{lag},\"cut\":{},\"visible\":{},\"sum\":{}}}",
+                q.cut_seq, q.visible_count, q.value_sum
             );
             Ok(())
         }
@@ -14478,7 +14671,9 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
                 return Err("fos-ac8w invariant mismatch".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-ac8w\",\"case\":\"{case_id}\",\"halted_before_unknown\":true,\"applied_seq_stopped\":1,\"forged_optional_rejected\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-ac8w\",\"case\":\"{case_id}\",\"halted_before_unknown\":{},\"applied_seq_stopped\":{},\"forged_optional_rejected\":{halted_err}}}",
+                still_halted && r.is_halted(),
+                r.applied_seq()
             );
             Ok(())
         }
@@ -14520,17 +14715,23 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
             let qg = genesis
                 .execute_scoped_query(StatementKind::Select, scope, Some(42), None, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            if !(r1.canonical_digest() == r2.canonical_digest()
-                && r1.canonical_digest() == genesis.canonical_digest()
-                && q1 == q2
-                && q1 == qg
+            let replicas_match = r1.canonical_digest() == r2.canonical_digest();
+            let rebuilt = r1.canonical_digest() == genesis.canonical_digest();
+            let queries_match = q1 == q2 && q1 == qg;
+            if !(replicas_match
+                && rebuilt
+                && queries_match
+                && q1.cut_seq == 4
                 && q1.visible_count == 2
-                && q1.value_sum == 45)
+                && q1.value_sum == 45
+                && q1.join_match_count == 4
+                && q1.scanned_cost == 2)
             {
                 return Err("fos-gcl9 replica/genesis divergence".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-gcl9\",\"case\":\"{case_id}\",\"replica_digests_equal\":true,\"genesis_digest_equal\":true,\"authorized_queries_equal\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-gcl9\",\"case\":\"{case_id}\",\"replica_digests_equal\":{replicas_match},\"genesis_digest_equal\":{rebuilt},\"authorized_queries_equal\":{queries_match},\"cut\":{},\"visible\":{},\"sum\":{},\"join_pairs\":{},\"cost\":{}}}",
+                q1.cut_seq, q1.visible_count, q1.value_sum, q1.join_match_count, q1.scanned_cost
             );
             Ok(())
         }

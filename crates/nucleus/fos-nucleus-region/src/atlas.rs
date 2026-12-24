@@ -22,6 +22,7 @@
 //! fallible `AllocBudget` allocation discipline.
 #![forbid(unsafe_code)]
 
+use crate::witness::{WitnessError, WitnessKind, WitnessRecord, WitnessStore};
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 
@@ -32,6 +33,8 @@ pub enum AtlasError {
     OutOfMemory,
     InvalidConfig,
     SequenceGap,
+    Witness(WitnessError),
+    WitnessPrefixChanged,
     /// The query is about a time that the replica's log no longer covers.
     HistoryLost,
     BatchAborted,
@@ -145,10 +148,13 @@ fn hash_record(prev_hash: u64, rec: &AtlasLogRecord) -> u64 {
     let mut h = mix_u64(prev_hash, rec.seq);
     h = mix_u64(h, u64::from(rec.schema_ver));
     h = mix_u64(h, rec.kind as u64);
+    h = mix_u64(h, u64::from(rec.optional_hint));
     h = mix_u64(h, rec.row_id);
     h = mix_u64(h, u64::from(rec.zone_id));
+    h = mix_u64(h, u64::from(rec.principal_id));
     h = mix_u64(h, u64::from(rec.label_level));
     h = mix_u64(h, rec.join_key);
+    h = mix_u64(h, u64::from(rec.poison_predicate));
     mix_u64(h, rec.value)
 }
 
@@ -189,9 +195,10 @@ impl AtlasReplica {
         self.applied_seq
     }
 
-    /// The oldest record that the replica can have, 1 in a whole log.
+    /// The oldest possible retained sequence. At an exhausted base there is
+    /// no readable cut, including the base itself.
     pub const fn first_seq(&self) -> u64 {
-        self.base_seq + 1
+        self.base_seq.saturating_add(1)
     }
 
     pub const fn chain_hash(&self) -> u64 {
@@ -214,12 +221,84 @@ impl AtlasReplica {
         witness_head_seq.saturating_sub(self.applied_seq)
     }
 
+    fn partition_mut(&mut self, zone: u32) -> Option<&mut ZonePartition> {
+        let index = self
+            .partitions
+            .as_slice()
+            .iter()
+            .position(|p| p.zone_id == zone)?;
+        self.partitions.get_mut(index)
+    }
+
+    /// Stage new versions strictly beyond the published cut. Nothing closes
+    /// an existing version until every allocation and validation has succeeded.
+    fn stage_batch(
+        &mut self,
+        batch: &[AtlasLogRecord],
+        cut_at_step: Option<usize>,
+        budget: &mut AllocBudget,
+    ) -> Result<(u64, u64, u64), AtlasError> {
+        let mut seq = self.applied_seq;
+        let mut hash = self.chain_hash;
+        let mut skips = 0;
+        for (step, rec) in batch.iter().enumerate() {
+            if cut_at_step == Some(step) {
+                return Err(AtlasError::BatchAborted);
+            }
+            if seq.checked_add(1) != Some(rec.seq) {
+                return Err(AtlasError::SequenceGap);
+            }
+            seq = rec.seq;
+            hash = hash_record(hash, rec);
+            if rec.schema_ver != SUPPORTED_SCHEMA_VERSION {
+                if rec.kind.is_never_skippable() {
+                    self.halted = true;
+                    return Err(AtlasError::NeverSkippableUnknownVersion);
+                }
+                skips += 1;
+                continue;
+            }
+            if rec.kind != AtlasRecordKind::RowUpsert {
+                continue;
+            }
+            let row = AtlasRow {
+                row_id: rec.row_id,
+                zone_id: rec.zone_id,
+                principal_id: rec.principal_id,
+                label_level: rec.label_level,
+                join_key: rec.join_key,
+                value: rec.value,
+                valid_from_seq: seq,
+                valid_to_seq: None,
+                poison_predicate: rec.poison_predicate,
+            };
+            if let Some(zone) = self.partition_mut(rec.zone_id) {
+                zone.rows
+                    .try_push(row, budget)
+                    .map_err(|_| AtlasError::OutOfMemory)?;
+            } else {
+                let mut rows = FallibleVec::new();
+                rows.try_push(row, budget)
+                    .map_err(|_| AtlasError::OutOfMemory)?;
+                self.partitions
+                    .try_push(
+                        ZonePartition {
+                            zone_id: rec.zone_id,
+                            rows,
+                        },
+                        budget,
+                    )
+                    .map_err(|_| AtlasError::OutOfMemory)?;
+            }
+        }
+        if cut_at_step == Some(batch.len()) {
+            return Err(AtlasError::BatchAborted);
+        }
+        Ok((seq, hash, skips))
+    }
+
     /// Apply a Witness batch atomically (`fos-0n0w`, `fos-8m3d`, `fos-ac8w`, `fos-gcl9`).
-    /// - If `cut_at_step == Some(k)` (simulated mid-batch crash or cancellation), rolls back cleanly
-    ///   leaving `applied_seq` untouched and ZERO partial rows exposed!
-    /// - If any never-skippable record carries an unknown `schema_ver > SUPPORTED_SCHEMA_VERSION`
-    ///   (even with a forged `optional_hint == true`), halts the projector BEFORE advancing
-    ///   `applied_seq`!
+    /// A cut after k staged records, including the final record, precedes publication.
     pub fn apply_batch_with_cut(
         &mut self,
         batch: &[AtlasLogRecord],
@@ -232,158 +311,49 @@ impl AtlasReplica {
         if batch.is_empty() {
             return Ok(self.applied_seq);
         }
-        // Phase 1: Validate entire batch into private staged buffer BEFORE mutating live state!
-        let mut expected_seq = self.applied_seq + 1;
-        let mut next_hash = self.chain_hash;
-        let mut skips_delta = 0u64;
-        let mut staged: FallibleVec<AtlasLogRecord> =
-            FallibleVec::try_with_capacity(batch.len(), budget)
-                .map_err(|_| AtlasError::OutOfMemory)?;
-
-        for (idx, rec) in batch.iter().enumerate() {
-            if let Some(cut) = cut_at_step
-                && idx == cut
-            {
-                // Mid-batch crash or cancellation: discard staged buffer, leave applied_seq intact!
-                return Err(AtlasError::BatchAborted);
-            }
-            if rec.seq != expected_seq {
-                return Err(AtlasError::SequenceGap);
-            }
-            if rec.schema_ver > SUPPORTED_SCHEMA_VERSION {
-                if rec.kind.is_never_skippable() {
-                    // Never-skippable authority record (ignores forged optional_hint!): HALT!
-                    self.halted = true;
-                    return Err(AtlasError::NeverSkippableUnknownVersion);
+        let original_zones = self.partitions.len();
+        let (last, next_hash, skips_delta) = match self.stage_batch(batch, cut_at_step, budget) {
+            Ok(staged) => staged,
+            Err(error) => {
+                while self.partitions.len() > original_zones {
+                    self.partitions.pop();
                 }
-                // Whitelisted optional telemetry view record: count skip & mark incomplete.
-                skips_delta += 1;
-                next_hash = hash_record(next_hash, rec);
-                expected_seq += 1;
-                continue;
+                for i in 0..original_zones {
+                    if let Some(zone) = self.partitions.get_mut(i) {
+                        while zone
+                            .rows
+                            .as_slice()
+                            .last()
+                            .is_some_and(|row| row.valid_from_seq > self.applied_seq)
+                        {
+                            zone.rows.pop();
+                        }
+                    }
+                }
+                return Err(error);
             }
-            staged
-                .try_push(*rec, budget)
-                .map_err(|_| AtlasError::OutOfMemory)?;
-            next_hash = hash_record(next_hash, rec);
-            expected_seq += 1;
-        }
+        };
 
-        // Phase 2: Pre-create any missing zone partitions BEFORE applying so Phase 3 cannot OOM!
-        for rec in staged.as_slice() {
+        // Close only versions preceding this mutation. Later upserts for
+        // the same key may already be staged in this partition.
+        for rec in batch {
             if matches!(
                 rec.kind,
                 AtlasRecordKind::RowUpsert | AtlasRecordKind::RowDelete
-            ) && !self
-                .partitions
-                .as_slice()
-                .iter()
-                .any(|p| p.zone_id == rec.zone_id)
+            ) && let Some(zone) = self.partition_mut(rec.zone_id)
             {
-                self.partitions
-                    .try_push(
-                        ZonePartition {
-                            zone_id: rec.zone_id,
-                            rows: FallibleVec::new(),
-                        },
-                        budget,
-                    )
-                    .map_err(|_| AtlasError::OutOfMemory)?;
-            }
-        }
-
-        // Phase 3: Apply all staged records atomically and advance `applied_seq` + `chain_hash`!
-        let mut pushed_counts: FallibleVec<(usize, usize)> =
-            FallibleVec::try_with_capacity(self.partitions.len(), budget)
-                .map_err(|_| AtlasError::OutOfMemory)?;
-        for i in 0..self.partitions.len() {
-            pushed_counts
-                .try_push((i, self.partitions.as_slice()[i].rows.len()), budget)
-                .map_err(|_| AtlasError::OutOfMemory)?;
-        }
-
-        for rec in staged.as_slice() {
-            match rec.kind {
-                AtlasRecordKind::RowUpsert => {
-                    if let Some(pidx) = self
-                        .partitions
-                        .as_slice()
-                        .iter()
-                        .position(|p| p.zone_id == rec.zone_id)
-                        && let Some(pm) = self.partitions.get_mut(pidx)
+                for i in 0..zone.rows.len() {
+                    if let Some(row) = zone.rows.get_mut(i)
+                        && row.row_id == rec.row_id
+                        && row.valid_from_seq < rec.seq
+                        && row.valid_to_seq.is_none()
                     {
-                        // Close previous live version of `row_id` if present (`§20.5` as-of).
-                        for i in 0..pm.rows.len() {
-                            let r = pm.rows.as_slice()[i];
-                            if r.row_id == rec.row_id
-                                && r.valid_to_seq.is_none()
-                                && let Some(rm) = pm.rows.get_mut(i)
-                            {
-                                rm.valid_to_seq = Some(rec.seq);
-                            }
-                        }
-                        if pm
-                            .rows
-                            .try_push(
-                                AtlasRow {
-                                    row_id: rec.row_id,
-                                    zone_id: rec.zone_id,
-                                    principal_id: rec.principal_id,
-                                    label_level: rec.label_level,
-                                    join_key: rec.join_key,
-                                    value: rec.value,
-                                    valid_from_seq: rec.seq,
-                                    valid_to_seq: None,
-                                    poison_predicate: rec.poison_predicate,
-                                },
-                                budget,
-                            )
-                            .is_err()
-                        {
-                            // Roll back newly pushed rows on OOM!
-                            for &(pi, old_len) in pushed_counts.as_slice() {
-                                if let Some(part) = self.partitions.get_mut(pi) {
-                                    while part.rows.len() > old_len {
-                                        let _ = part.rows.pop();
-                                    }
-                                    for j in 0..part.rows.len() {
-                                        if let Some(rm) = part.rows.get_mut(j)
-                                            && rm.valid_to_seq
-                                                .is_some_and(|t| t > self.applied_seq)
-                                        {
-                                            rm.valid_to_seq = None;
-                                        }
-                                    }
-                                }
-                            }
-                            return Err(AtlasError::OutOfMemory);
-                        }
+                        row.valid_to_seq = Some(rec.seq);
                     }
                 }
-                AtlasRecordKind::RowDelete => {
-                    if let Some(pidx) = self
-                        .partitions
-                        .as_slice()
-                        .iter()
-                        .position(|p| p.zone_id == rec.zone_id)
-                        && let Some(pm) = self.partitions.get_mut(pidx)
-                    {
-                        for i in 0..pm.rows.len() {
-                            let r = pm.rows.as_slice()[i];
-                            if r.row_id == rec.row_id
-                                && r.valid_to_seq.is_none()
-                                && let Some(rm) = pm.rows.get_mut(i)
-                            {
-                                rm.valid_to_seq = Some(rec.seq);
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
-
-        self.applied_seq = expected_seq - 1;
+        self.applied_seq = last;
         self.chain_hash = next_hash;
         if skips_delta > 0 {
             self.meta_skips = self.meta_skips.saturating_add(skips_delta);
@@ -395,6 +365,9 @@ impl AtlasReplica {
     /// Deterministic order-independent canonical digest across all partitions (`FOS-INV-14/15`).
     pub fn canonical_digest(&self) -> u64 {
         let mut h = mix_u64(self.applied_seq, self.chain_hash);
+        h = mix_u64(h, self.base_seq);
+        h = mix_u64(h, u64::from(self.incomplete));
+        h = mix_u64(h, u64::from(self.halted));
         h = mix_u64(h, self.meta_skips);
         // XOR+sum order-independent multiset commitment over every row so partition insertion
         // ordering never alters the digest!
@@ -403,11 +376,14 @@ impl AtlasReplica {
         for p in self.partitions.as_slice() {
             for r in p.rows.as_slice() {
                 let mut rh = mix_u64(r.row_id, u64::from(r.zone_id));
+                rh = mix_u64(rh, u64::from(r.principal_id));
                 rh = mix_u64(rh, u64::from(r.label_level));
                 rh = mix_u64(rh, r.join_key);
                 rh = mix_u64(rh, r.value);
+                rh = mix_u64(rh, u64::from(r.poison_predicate));
                 rh = mix_u64(rh, r.valid_from_seq);
-                rh = mix_u64(rh, r.valid_to_seq.unwrap_or(u64::MAX));
+                rh = mix_u64(rh, u64::from(r.valid_to_seq.is_some()));
+                rh = mix_u64(rh, r.valid_to_seq.unwrap_or(0));
                 xor_acc ^= rh;
                 sum_acc = sum_acc.wrapping_add(rh);
             }
@@ -436,7 +412,7 @@ impl AtlasReplica {
             return Err(AtlasError::SequenceGap);
         }
         // Only a whole log is known to have been empty before its first record.
-        if self.base_seq > 0 && cut < self.first_seq() {
+        if self.base_seq > 0 && cut <= self.base_seq {
             return Err(AtlasError::HistoryLost);
         }
         // Step 1: Physical scope-first partition lookup — hidden zones are NEVER even visited!
@@ -497,11 +473,7 @@ impl AtlasReplica {
 
     /// Negative control (`fos-ho0r`): unsafe post-filtering mutant that joins across ALL zones
     /// BEFORE checking caller visibility — proves hidden duplicates corrupt join counts!
-    pub fn unsafe_postfilter_join_mutant(
-        &self,
-        scope: CallerScope,
-        target_join_key: u64,
-    ) -> usize {
+    pub fn unsafe_postfilter_join_mutant(&self, scope: CallerScope, target_join_key: u64) -> usize {
         let mut leaked_pairs = 0usize;
         let cut = self.applied_seq;
         for p1 in self.partitions.as_slice() {
@@ -535,16 +507,16 @@ impl AtlasReplica {
                         "row stored in wrong physical zone partition (FOS-INV-32)",
                     ));
                 }
-                if r.valid_from_seq > self.applied_seq {
+                if r.valid_from_seq <= self.base_seq || r.valid_from_seq > self.applied_seq {
                     return Err(AtlasError::InvariantViolation(
-                        "row visible past applied_seq (partial batch leak)",
+                        "row starts outside the retained interval",
                     ));
                 }
                 if let Some(end) = r.valid_to_seq
-                    && end < r.valid_from_seq
+                    && (end <= r.valid_from_seq || end > self.applied_seq)
                 {
                     return Err(AtlasError::InvariantViolation(
-                        "row valid_to_seq precedes valid_from_seq",
+                        "row ends outside its published lifetime",
                     ));
                 }
             }
@@ -556,6 +528,96 @@ impl AtlasReplica {
 impl Default for AtlasReplica {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Project a single committed Witness stream. Readers can inspect the replica
+/// but cannot advance it independently of the last verified record hash.
+pub struct AtlasProjector {
+    stream_id: u64,
+    head: [u8; 32],
+    decode: fn(&WitnessRecord) -> Result<AtlasLogRecord, AtlasError>,
+    replica: AtlasReplica,
+}
+
+impl AtlasProjector {
+    pub const fn new(
+        stream_id: u64,
+        decode: fn(&WitnessRecord) -> Result<AtlasLogRecord, AtlasError>,
+    ) -> Self {
+        Self {
+            stream_id,
+            head: [0; 32],
+            decode,
+            replica: AtlasReplica::new(),
+        }
+    }
+
+    pub const fn replica(&self) -> &AtlasReplica {
+        &self.replica
+    }
+
+    /// Witness record hash at the replica's published sequence. Unlike the
+    /// row digest, it can be compared directly with a recovered stream head.
+    pub const fn witness_head(&self) -> [u8; 32] {
+        self.head
+    }
+
+    pub fn advance(
+        &mut self,
+        source: &WitnessStore,
+        cut_at_step: Option<usize>,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, AtlasError> {
+        if self.replica.is_halted() {
+            return Err(AtlasError::ProjectorHalted);
+        }
+        if source.stream_id() != self.stream_id {
+            return Err(AtlasError::WitnessPrefixChanged);
+        }
+        let prefix = source.projection_prefix().map_err(AtlasError::Witness)?;
+        let start =
+            usize::try_from(self.replica.applied_seq()).map_err(|_| AtlasError::SequenceGap)?;
+        let prior = prefix
+            .get(..start)
+            .ok_or(AtlasError::WitnessPrefixChanged)?;
+        if prior.last().map_or([0; 32], |r| r.record_hash) != self.head {
+            return Err(AtlasError::WitnessPrefixChanged);
+        }
+        let suffix = &prefix[start..];
+        let Some(last) = suffix.last() else {
+            return Ok(self.replica.applied_seq());
+        };
+        let mut batch = FallibleVec::try_with_capacity(suffix.len(), budget)
+            .map_err(|_| AtlasError::OutOfMemory)?;
+        for record in suffix {
+            if matches!(record.kind, WitnessKind::GapRecord(_)) {
+                return Err(AtlasError::HistoryLost);
+            }
+            let row = (self.decode)(record)?;
+            if row.seq != record.seq
+                || u64::from(row.principal_id) != record.producer_principal
+                || u64::from(row.zone_id) != record.zone_id
+                || u64::from(row.label_level) != record.label_conf
+                || !matches!(
+                    (record.kind, row.kind),
+                    (WitnessKind::Ordinary, _)
+                        | (WitnessKind::EffectIntent(_), AtlasRecordKind::Intent)
+                        | (WitnessKind::EffectReceipt(_), AtlasRecordKind::Receipt)
+                        | (WitnessKind::Containment, AtlasRecordKind::ContainmentChange)
+                )
+            {
+                return Err(AtlasError::InvalidConfig);
+            }
+            batch
+                .try_push(row, budget)
+                .map_err(|_| AtlasError::OutOfMemory)?;
+        }
+        let seq = self
+            .replica
+            .apply_batch_with_cut(batch.as_slice(), cut_at_step, budget)?;
+        self.head = last.record_hash;
+        Ok(seq)
     }
 }
 
@@ -573,6 +635,8 @@ pub struct TransactorCommit {
 }
 
 pub struct AtlasTransactor {
+    /// Fencing generation of the writer. Zero means the slot is vacant.
+    /// This sequence advances independently of the committed data generation.
     active_appender_id: u64,
     local_owner_gen: u64,
     local_kv: FallibleVec<(u64, u64)>,
@@ -609,7 +673,12 @@ impl AtlasTransactor {
             .map(|(_, v)| *v)
     }
 
-    fn apply_kv(&mut self, key: u64, value: u64, budget: &mut AllocBudget) -> Result<(), AtlasError> {
+    fn apply_kv(
+        &mut self,
+        key: u64,
+        value: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(), AtlasError> {
         if let Some(pos) = self.local_kv.as_slice().iter().position(|(k, _)| *k == key) {
             if let Some(slot) = self.local_kv.get_mut(pos) {
                 slot.1 = value;
@@ -649,7 +718,7 @@ impl AtlasTransactor {
         drop_sync_reply: bool,
         budget: &mut AllocBudget,
     ) -> Result<u64, AtlasError> {
-        if appender_id != self.active_appender_id {
+        if appender_id == 0 || appender_id != self.active_appender_id {
             return Err(AtlasError::FencedAppender);
         }
         // Always resolve any pending durable appends from a lost Sync reply BEFORE deciding!
@@ -664,6 +733,7 @@ impl AtlasTransactor {
             .copied()
         {
             if existing.request_digest == request_digest
+                && expected_owner_gen.checked_add(1) == Some(existing.owner_gen)
                 && existing.key == key
                 && existing.value == value
             {
@@ -679,6 +749,13 @@ impl AtlasTransactor {
             .local_owner_gen
             .checked_add(1)
             .ok_or(AtlasError::InvalidConfig)?;
+        // After the durable append a lack of memory cannot truthfully be
+        // reported as a refused write. Fund a new local key before appending.
+        if self.local_get(key).is_none() {
+            self.local_kv
+                .try_reserve(1, budget)
+                .map_err(|_| AtlasError::OutOfMemory)?;
+        }
         self.durable_log
             .try_push(
                 TransactorCommit {
@@ -710,6 +787,11 @@ impl AtlasTransactor {
     ) -> Result<u64, AtlasError> {
         if new_appender_id == 0 || new_appender_id == self.active_appender_id {
             return Err(AtlasError::InvalidConfig);
+        }
+        // A delayed takeover cannot reissue a retired writer's authority.
+        // Compare directly so that MAX has no successor, even after wrap.
+        if new_appender_id < self.active_appender_id {
+            return Err(AtlasError::FencedAppender);
         }
         self.active_appender_id = new_appender_id;
         self.reconcile_from_durable_log(budget)?;
@@ -795,6 +877,217 @@ mod tests {
         let newest = |seq: &u64| seq + 15 > cut;
         let live = (first..=cut).filter(of_scope).filter(newest);
         live.map(|seq| 1 << seq).sum()
+    }
+
+    #[test]
+    fn fos_im684_projector_resumes_at_every_cut_and_allocation_refusal() {
+        let mut batch = log(3..=9);
+        // Replace, delete and recreate the same row. Stage another zone and an
+        // unknown optional record before the last write.
+        batch[1].row_id = 1;
+        batch[2].row_id = 1;
+        batch[2].kind = AtlasRecordKind::RowDelete;
+        batch[3].zone_id = 3;
+        batch[4].kind = AtlasRecordKind::OptionalTelemetry;
+        batch[4].schema_ver += 1;
+        batch[5].row_id = 1;
+        let mut genesis = log(1..=2);
+        genesis.extend_from_slice(&batch);
+        let budget = &mut AllocBudget::unlimited();
+        let mut clean = AtlasReplica::new();
+        assert_eq!(clean.apply_batch_with_cut(&genesis, None, budget), Ok(9));
+        let check = |mut copy: AtlasReplica| {
+            assert_eq!(copy.partitions.len(), 1);
+            assert_eq!(copy.applied_seq(), 2);
+            assert_eq!(copy.meta_skips(), 0);
+            assert!(!copy.is_incomplete());
+            assert_eq!(copy.canonical_digest(), replica(1, 2).canonical_digest());
+            assert_eq!(ask(&copy, OPEN, None).unwrap().value_sum, 6);
+            assert_eq!(ask(&copy, SECRET, None).unwrap().visible_count, 0);
+            assert_eq!(copy.verify_invariants(), Ok(()));
+            assert_eq!(
+                copy.apply_batch_with_cut(&batch, None, &mut AllocBudget::unlimited()),
+                Ok(9)
+            );
+            assert_eq!(copy.canonical_digest(), clean.canonical_digest());
+            assert_eq!(copy.meta_skips(), 1);
+            assert!(copy.is_incomplete());
+            for (cut, sum) in [0, 2, 6, 6, 20, 4, 4, 4, 260, 260].into_iter().enumerate() {
+                let answer = ask(&copy, OPEN, Some(cut as u64)).unwrap();
+                assert_eq!(answer.value_sum, sum, "cut {cut}");
+            }
+            assert_eq!(ask(&copy, SECRET, None).unwrap().value_sum, 8 + 512);
+        };
+        for step in 0..=batch.len() {
+            let mut copy = replica(1, 2);
+            assert_eq!(
+                copy.apply_batch_with_cut(&batch, Some(step), budget),
+                Err(AtlasError::BatchAborted),
+                "step {step}"
+            );
+            check(copy);
+        }
+        let mut refusals = 0;
+        for nth in 1..=32 {
+            let mut copy = replica(1, 2);
+            match copy.apply_batch_with_cut(&batch, None, &mut AllocBudget::fail_on(nth)) {
+                Err(AtlasError::OutOfMemory) => {
+                    refusals += 1;
+                    check(copy);
+                }
+                Ok(9) => {
+                    assert_eq!(copy.canonical_digest(), clean.canonical_digest());
+                    assert!(refusals >= 2);
+                    return;
+                }
+                other => panic!("allocation {nth}: {other:?}"),
+            }
+        }
+        panic!("no complete replay");
+    }
+
+    #[test]
+    fn fos_im684_rebuild_detects_changed_history_and_row_state() {
+        let expected = replica(1, 4);
+        for mutate in [
+            |r: &mut AtlasLogRecord| r.principal_id += 1,
+            |r: &mut AtlasLogRecord| r.optional_hint = true,
+            |r: &mut AtlasLogRecord| r.poison_predicate = true,
+        ] {
+            let mut records = log(1..=4);
+            mutate(&mut records[2]);
+            let mut altered = AtlasReplica::new();
+            altered
+                .apply_batch_with_cut(&records, None, &mut AllocBudget::unlimited())
+                .unwrap();
+            assert_ne!(altered.chain_hash(), expected.chain_hash());
+            assert_ne!(altered.canonical_digest(), expected.canonical_digest());
+        }
+        // Corrupt just the derived copy. The unchanged input hash must not hide this.
+        for mutate in [
+            |r: &mut AtlasRow| r.principal_id += 1,
+            |r: &mut AtlasRow| r.poison_predicate = true,
+            |r: &mut AtlasRow| r.valid_to_seq = Some(u64::MAX),
+        ] {
+            let mut altered = replica(1, 4);
+            mutate(
+                altered
+                    .partitions
+                    .get_mut(0)
+                    .unwrap()
+                    .rows
+                    .get_mut(0)
+                    .unwrap(),
+            );
+            assert_eq!(altered.chain_hash(), expected.chain_hash());
+            assert_ne!(altered.canonical_digest(), expected.canonical_digest());
+        }
+    }
+
+    #[test]
+    fn fos_im684_last_sequence_commits_once_and_never_wraps() {
+        let budget = &mut AllocBudget::unlimited();
+        let mut last = log([1])[0];
+        last.seq = u64::MAX;
+        let mut copy = AtlasReplica::after(u64::MAX - 1);
+        assert_eq!(
+            copy.apply_batch_with_cut(&[last], None, budget),
+            Ok(u64::MAX)
+        );
+        assert_eq!(ask(&copy, OPEN, None).unwrap().value_sum, 2);
+        last.seq = 0;
+        assert_eq!(
+            copy.apply_batch_with_cut(&[last], None, budget),
+            Err(AtlasError::SequenceGap)
+        );
+        assert_eq!(
+            ask(&AtlasReplica::after(u64::MAX), OPEN, None),
+            Err(AtlasError::HistoryLost)
+        );
+        let mut unknown = log([2])[0];
+        unknown.schema_ver = 0;
+        unknown.optional_hint = true;
+        let mut copy = replica(1, 1);
+        assert_eq!(
+            copy.apply_batch_with_cut(&[unknown], None, budget),
+            Err(AtlasError::NeverSkippableUnknownVersion)
+        );
+        assert!(copy.is_halted());
+        assert_eq!(copy.applied_seq(), 1);
+    }
+
+    #[test]
+    fn fos_im684_transactor_refusal_precedes_append_and_retry_matches_precondition() {
+        for nth in 1..=2 {
+            let mut tx = AtlasTransactor::new(1);
+            assert_eq!(
+                tx.submit_conditional_batch(
+                    1,
+                    10,
+                    22,
+                    1,
+                    7,
+                    11,
+                    false,
+                    &mut AllocBudget::fail_on(nth)
+                ),
+                Err(AtlasError::OutOfMemory)
+            );
+            assert!(tx.durable_commits().is_empty());
+            assert_eq!(tx.local_owner_gen(), 1);
+            assert_eq!(tx.local_get(7), None);
+            let budget = &mut AllocBudget::unlimited();
+            assert_eq!(
+                tx.submit_conditional_batch(1, 10, 22, 1, 7, 11, true, budget),
+                Err(AtlasError::SyncReplyLost)
+            );
+            assert_eq!(tx.takeover_appender(2, budget), Ok(2));
+            assert_eq!(
+                tx.submit_conditional_batch(2, 10, 22, 1, 7, 11, false, budget),
+                Ok(2)
+            );
+            assert_eq!(
+                tx.submit_conditional_batch(2, 10, 22, 2, 7, 11, false, budget),
+                Err(AtlasError::ConflictingPayload)
+            );
+            // A delayed takeover from the first writer must not resurrect it,
+            // even when that writer now knows the current data generation.
+            let stale = tx.takeover_appender(1, budget);
+            let delayed = tx.submit_conditional_batch(1, 12, 33, 2, 7, 42, false, budget);
+            assert_eq!(
+                (stale, delayed),
+                (
+                    Err(AtlasError::FencedAppender),
+                    Err(AtlasError::FencedAppender)
+                )
+            );
+            assert_eq!(tx.active_appender_id(), 2);
+            assert_eq!(tx.durable_commits().len(), 1);
+            assert_eq!(tx.local_get(7), Some(11));
+            assert_eq!(tx.takeover_appender(u64::MAX, budget), Ok(2));
+            assert_eq!(
+                tx.takeover_appender(0, budget),
+                Err(AtlasError::InvalidConfig)
+            );
+            assert_eq!(
+                tx.takeover_appender(2, budget),
+                Err(AtlasError::FencedAppender)
+            );
+            assert_eq!(tx.active_appender_id(), u64::MAX);
+            assert_eq!(
+                tx.submit_conditional_batch(u64::MAX, 12, 33, 2, 7, 42, false, budget),
+                Ok(3)
+            );
+            assert_eq!(tx.local_get(7), Some(42));
+        }
+        let mut vacant = AtlasTransactor::new(0);
+        let budget = &mut AllocBudget::unlimited();
+        assert_eq!(
+            vacant.submit_conditional_batch(0, 1, 22, 1, 7, 11, false, budget),
+            Err(AtlasError::FencedAppender)
+        );
+        assert!(vacant.durable_commits().is_empty());
+        assert_eq!(vacant.takeover_appender(1, budget), Ok(1));
     }
 
     #[test]
