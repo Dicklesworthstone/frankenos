@@ -5327,7 +5327,9 @@ impl Calls {
     }
 
     /// `wait4` without a child, and with several of which some have ended.
-    pub fn families() -> [Self; 7] {
+    pub fn families() -> [Self; 9] {
+        use super::linux_abi::common::rusage::RU_BYTES;
+
         let any = Arg::Is(u64::MAX);
         let now = Arg::Is(WNOHANG);
         let wait = |calls: &mut Self, args: &[Arg], want: i64| {
@@ -5345,6 +5347,8 @@ impl Calls {
         // Nobody, so nothing is waited for, and no address is looked at.
         let mut nobody = family(&[]);
         let untouched = nobody.room(8, &[]);
+        let usage = nobody.room(RU_BYTES + 8, &[]);
+        wait(&mut nobody, &[any, untouched, now, usage], -ECHILD);
         for options in [
             NULL,
             now,
@@ -5376,6 +5380,8 @@ impl Calls {
         // One that has not ended.
         let mut running = family(&[Kid::Stays]);
         let untouched = running.room(8, &[]);
+        let usage = running.room(RU_BYTES + 8, &[]);
+        wait(&mut running, &[any, untouched, now, usage], 0);
         for more in [
             0,
             HIGH | WUNTRACED | WCONTINUED,
@@ -5475,7 +5481,29 @@ impl Calls {
         gets(&mut nowhere, &[any, NULL, now, NULL], 1);
         wait(&mut nowhere, &[any, NULL, now, NULL], -ECHILD);
 
-        [nobody, running, mixed, order, later, group, nowhere]
+        // Linux 6.12 on both ISAs. The amount varies but every word must
+        // change, and the guard bytes on either side must not (fos-1sq19).
+        let mut used = family(&[Kid::Ends(37), Kid::Ends(11)]);
+        let status = used.room(8, &[0, 37, 0, 0]);
+        let with = used.room_for(RU_BYTES + 8, Fill::New(RU_BYTES));
+        let alone = used.room_for(RU_BYTES + 8, Fill::New(RU_BYTES));
+        gets(&mut used, &[Arg::Child(0), status, now, with], 0);
+        gets(&mut used, &[Arg::Child(1), NULL, NULL, alone], 1);
+        wait(&mut used, &[any, NOWHERE, now, NOWHERE], -ECHILD);
+
+        // The child is gone on either fault. The status precedes usage:
+        // a bad status leaves usage alone, and a bad usage leaves the status.
+        let mut faults = family(&[Kid::Ends(37), Kid::Ends(11)]);
+        let status = faults.room(8, &[0, 11, 0, 0]);
+        let usage = faults.room(RU_BYTES + 8, &[]);
+        wait(&mut faults, &[Arg::Child(0), NOWHERE, now, usage], -EFAULT);
+        wait(&mut faults, &[Arg::Child(0), NULL, now, NULL], -ECHILD);
+        wait(&mut faults, &[Arg::Child(1), status, now, NOWHERE], -EFAULT);
+        wait(&mut faults, &[any, NULL, now, NULL], -ECHILD);
+
+        [
+            nobody, running, mixed, order, later, group, nowhere, used, faults,
+        ]
     }
 
     /// What the program starts with, in this order.
