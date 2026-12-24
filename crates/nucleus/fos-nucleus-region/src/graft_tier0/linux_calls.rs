@@ -150,6 +150,8 @@ enum Want {
     Got(usize, i64),
     /// The address of a page. Which one is up to the kernel.
     Page,
+    /// The elapsed ticks returned by times(2), independent of their origin.
+    Ticks,
     /// It depends on what ran before the program.
     Any,
 }
@@ -196,7 +198,7 @@ impl Row {
             Want::Gid => i64::from(who.gid),
             Want::Child(i) => who.children[i] as i64,
             Want::Got(row, more) => got(answers, row, more),
-            Want::Page | Want::Any => return None,
+            Want::Page | Want::Ticks | Want::Any => return None,
         })
     }
 }
@@ -6281,9 +6283,13 @@ impl Calls {
         self.ask(Syscall::Fcntl, &[Arg::Is(fd), Arg::Is(command), at], 0);
     }
 
-    /// `wait4` without a child, and with several of which some have ended.
-    pub fn families() -> [Self; 9] {
-        use super::linux_abi::common::rusage::RU_BYTES;
+    /// Process accounting and waiting, with and without children (fos-1sq19).
+    pub fn families() -> [Self; 10] {
+        use super::linux_abi::common::{
+            rusage::RU_BYTES,
+            rusage_who::{RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_THREAD},
+            tms::TMS_BYTES,
+        };
 
         let any = Arg::Is(u64::MAX);
         let now = Arg::Is(WNOHANG);
@@ -6298,6 +6304,32 @@ impl Calls {
             calls.kids = kids.to_vec();
             calls
         };
+
+        // An unaligned result with a guard at each end. No word of it may
+        // remain untouched, even if the caller has no children.
+        let fresh = |calls: &mut Self, len| {
+            let start = calls.next() + 1;
+            calls.room(len + 2, &[]);
+            calls.holds(start, Fill::New(len));
+            Arg::At(start)
+        };
+        let mut account = family(&[]);
+        account.ask_for(Syscall::Times, &[NULL], Want::Ticks);
+        for who in [RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD] {
+            let who = Arg::Is(HIGH | u64::from(who as u32));
+            let out = fresh(&mut account, RU_BYTES);
+            account.ask(Syscall::Getrusage, &[who, out], 0);
+            for bad in [NULL, NOWHERE] {
+                account.ask(Syscall::Getrusage, &[who, bad], -EFAULT);
+            }
+        }
+        let untouched = account.room(RU_BYTES + 8, &[]);
+        for out in [untouched, NOWHERE] {
+            account.ask(Syscall::Getrusage, &[Arg::Is(99), out], -EINVAL);
+        }
+        account.ask(Syscall::Times, &[NOWHERE], -EFAULT);
+        let ticks = fresh(&mut account, TMS_BYTES);
+        account.ask_for(Syscall::Times, &[ticks], Want::Ticks);
 
         // Nobody, so nothing is waited for, and no address is looked at.
         let mut nobody = family(&[]);
@@ -6440,8 +6472,8 @@ impl Calls {
         // change, and the guard bytes on either side must not (fos-1sq19).
         let mut used = family(&[Kid::Ends(37), Kid::Ends(11)]);
         let status = used.room(8, &[0, 37, 0, 0]);
-        let with = used.room_for(RU_BYTES + 8, Fill::New(RU_BYTES));
-        let alone = used.room_for(RU_BYTES + 8, Fill::New(RU_BYTES));
+        let with = fresh(&mut used, RU_BYTES);
+        let alone = fresh(&mut used, RU_BYTES);
         gets(&mut used, &[Arg::Child(0), status, now, with], 0);
         gets(&mut used, &[Arg::Child(1), NULL, NULL, alone], 1);
         wait(&mut used, &[any, NOWHERE, now, NOWHERE], -ECHILD);
@@ -6457,7 +6489,7 @@ impl Calls {
         wait(&mut faults, &[any, NULL, now, NULL], -ECHILD);
 
         [
-            nobody, running, mixed, order, later, group, nowhere, used, faults,
+            nobody, running, mixed, order, later, group, nowhere, used, faults, account,
         ]
     }
 
@@ -6516,7 +6548,16 @@ impl Calls {
             let asked = self.rows.len();
             wrong.push(format!("{} answers to {asked} calls", answers.len()));
         }
+        let mut ticks = 0;
         for (i, (row, &got)) in self.rows.iter().zip(answers).enumerate() {
+            if matches!(row.want, Want::Ticks) {
+                if got < ticks {
+                    wrong.push(format!(
+                        "call {i}: times returned {got} after {ticks} ticks"
+                    ));
+                }
+                ticks = got;
+            }
             let is_page = got > 0 && (got as u64).is_multiple_of(PAGE);
             if matches!(row.want, Want::Page) && !is_page {
                 wrong.push(format!("call {i}: {:?} answers {got}, no page", row.call));
@@ -7005,7 +7046,12 @@ impl Calls {
             let mut more = usize::from(!matches!(row.want, Want::Any));
             let by = |other: &&Row| matches!(other.want, Want::Got(of, _) if of == i);
             more += self.rows.iter().filter(by).count();
-            for other in [right[i] + 1, right[i] - 1] {
+            let mistakes = if matches!(row.want, Want::Ticks) {
+                [-EFAULT, -EINVAL]
+            } else {
+                [right[i] + 1, right[i] - 1]
+            };
+            for other in mistakes {
                 let mut answers = right.clone();
                 answers[i] = other;
                 let found = count(&answers, &left);
@@ -7019,6 +7065,15 @@ impl Calls {
                 let mut is_sure = vec![true; left.len()];
                 for (place, fill) in fills {
                     let len = fill.bytes(who, &left, *place).len();
+                    if matches!(fill, Fill::New(_)) {
+                        let first = *place as usize;
+                        for at in (first..first + len).step_by(8) {
+                            let end = (at + 8).min(first + len);
+                            other[at..end].fill(UNTOUCHED);
+                            assert!(count(&right, &other) > base, "word at {at} left untouched");
+                            other[at..end].copy_from_slice(&left[at..end]);
+                        }
+                    }
                     for at in 0..len {
                         is_sure[*place as usize + at] = fill.is_sure(at);
                     }

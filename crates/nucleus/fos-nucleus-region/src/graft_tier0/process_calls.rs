@@ -5,10 +5,12 @@
 //! What `wait4` answers at its edges was asked of a running Linux. The questions
 //! and the answers are in `linux_calls.rs`.
 
-use super::calls::Program;
+use super::calls::{Caller, Program};
 use super::linux_abi::common::{
     errno::{ECHILD, EINVAL, ESRCH},
     rusage::{RU_BYTES, RU_MAXRSS, RU_STIME, RU_UTIME},
+    rusage_who::{RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_THREAD},
+    tms::{CLK_TCK, TMS_BYTES, TMS_CSTIME, TMS_CUTIME, TMS_STIME, TMS_UTIME},
     wait::{__WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WNOHANG, WUNTRACED},
 };
 
@@ -58,6 +60,44 @@ impl Usage {
     /// What the parent receives on reaping this process.
     pub const fn total(self) -> CpuTime {
         self.own.plus(self.waited)
+    }
+
+    /// The selector is an int. A process has just one thread. Select the
+    /// account before touching memory, as getrusage(2) does on both ISAs.
+    pub(super) fn getrusage<P: Program>(
+        self,
+        caller: &mut P,
+        who: u64,
+        address: u64,
+    ) -> Result<i64, P::Stop> {
+        let used = match who as i32 {
+            RUSAGE_SELF | RUSAGE_THREAD => self.own,
+            RUSAGE_CHILDREN => self.waited,
+            _ => return Ok(-EINVAL),
+        };
+        Ok(caller.write(address, &used.rusage())?.err().unwrap_or(0))
+    }
+
+    /// times(2) has an arbitrary origin. Use the machine clock for elapsed
+    /// ticks even if the program does not ask for a copy of the four totals.
+    pub(super) fn times<C: Caller>(self, caller: &mut C, address: u64) -> Result<i64, C::Stop> {
+        const _: () = assert!(1_000_000_000usize.is_multiple_of(CLK_TCK));
+        let ticks = |ns: u64| ns / (1_000_000_000 / CLK_TCK as u64);
+        if address != 0 {
+            let mut wire = [0; TMS_BYTES];
+            for (offset, ns) in [
+                (TMS_UTIME, self.own.user_ns),
+                (TMS_STIME, self.own.system_ns),
+                (TMS_CUTIME, self.waited.user_ns),
+                (TMS_CSTIME, self.waited.system_ns),
+            ] {
+                wire[offset..offset + 8].copy_from_slice(&ticks(ns).to_le_bytes());
+            }
+            if let Err(errno) = caller.write(address, &wire)? {
+                return Ok(errno);
+            }
+        }
+        Ok(ticks(caller.now()?) as i64)
     }
 }
 
@@ -376,6 +416,76 @@ mod tests {
         }
     }
 
+    /// Query two different accounts without rounding a tick or a microsecond
+    /// into the next one. Each valid copy has a guard on both sides.
+    #[test]
+    fn fos_1sq19_getrusage_and_times_read_the_same_two_accounts() {
+        let budget = &mut AllocBudget::unlimited();
+        let mut memory = UserAddressSpace::new();
+        let rw = PagePerm {
+            read: true,
+            write: true,
+            exec: false,
+        };
+        memory.map_page(0x1000, rw, budget).unwrap();
+        let at = 0x1001;
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut lab = GraftTier0Runtime::new();
+            let pid = lab
+                .spawn_process(0, isa, ProcessPersona::PureLinux, 1, budget)
+                .unwrap();
+            let usage = Usage {
+                own: CpuTime {
+                    user_ns: 2_009_999_999,
+                    system_ns: 19_999_999,
+                },
+                waited: CpuTime {
+                    user_ns: 39_999_999,
+                    system_ns: 1_070_000_010,
+                },
+            };
+            lab.procs.get_mut(0).unwrap().usage = usage;
+            let query = |memory: &mut UserAddressSpace, lab: &mut GraftTier0Runtime, call, args| {
+                let mut caller = lab.caller(pid, Some(memory)).unwrap();
+                let Ok(result) = super::super::calls::answer(&mut caller, call, args);
+                result.unwrap()
+            };
+            use super::super::linux_abi::Syscall::{Getrusage, Times};
+            let mut expected = [0; RU_BYTES + 2];
+            expected[0] = 0xa5;
+            expected[RU_BYTES + 1] = 0xa5;
+            for (who, fields) in [
+                (RUSAGE_SELF, [2u64, 9_999, 0, 19_999]),
+                (RUSAGE_THREAD, [2, 9_999, 0, 19_999]),
+                (RUSAGE_CHILDREN, [0, 39_999, 1, 70_000]),
+            ] {
+                memory.write_bytes(at - 1, &[0xa5; RU_BYTES + 2]).unwrap();
+                let args = [who as u64, at, 0, 0, 0, 0];
+                assert_eq!(query(&mut memory, &mut lab, Getrusage, args), 0);
+                for (part, value) in expected[1..].chunks_exact_mut(8).zip(fields) {
+                    part.copy_from_slice(&value.to_le_bytes());
+                }
+                let mut got = [0; RU_BYTES + 2];
+                memory.read_bytes(at - 1, &mut got).unwrap();
+                assert_eq!(got, expected);
+            }
+            let mut expected = [0xa5; TMS_BYTES + 2];
+            memory.write_bytes(at - 1, &expected).unwrap();
+            lab.advance_clock(3_019);
+            let args = [at, 0, 0, 0, 0, 0];
+            assert_eq!(query(&mut memory, &mut lab, Times, args), 401);
+            for (part, value) in expected[1..].chunks_exact_mut(8).zip([200u64, 1, 3, 107]) {
+                part.copy_from_slice(&value.to_le_bytes());
+            }
+            lab.advance_clock(1);
+            assert_eq!(query(&mut memory, &mut lab, Times, [0; 6]), 402);
+            let mut got = [0; TMS_BYTES + 2];
+            memory.read_bytes(at - 1, &mut got).unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(lab.process(pid).unwrap().usage, usage);
+        }
+    }
+
     /// One grandchild is reaped, one is not. Fractions must cross the
     /// microsecond boundary before conversion, even on a failed copy.
     #[test]
@@ -428,9 +538,17 @@ mod tests {
             run(&mut lab, later, 80, 15);
             lab.sys_exit(later, 0).unwrap();
             let neither = [later, 0, 0, 0, 0, 0];
+            let mut caller = lab.caller(child, Some(&mut memory)).unwrap();
             assert_eq!(
-                lab.sys_wait4(child, neither, &mut memory),
+                wait4(&mut caller, neither),
                 Ok(Outcome::Return(later as i64))
+            );
+            assert_eq!(
+                caller.usage().unwrap().waited,
+                CpuTime {
+                    user_ns: 1_205,
+                    system_ns: 415
+                }
             );
             lab.advance_clock(60_000);
             lab.sys_exit(child, 37).unwrap();

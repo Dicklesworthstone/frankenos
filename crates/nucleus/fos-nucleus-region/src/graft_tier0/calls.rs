@@ -34,6 +34,7 @@ use super::linux_abi::{
     },
     x86_64,
 };
+use super::process_calls::Usage;
 use crate::elf_loader::TargetIsa;
 
 /// The release that `uname` reports (plan §14.11, OQ-26).
@@ -144,6 +145,9 @@ pub trait Caller: Program {
     /// The nanoseconds since the machine started.
     fn now(&mut self) -> Result<u64, Self::Stop>;
 
+    /// Own CPU time through the active turn and time of reaped children.
+    fn usage(&mut self) -> Result<Usage, Self::Stop>;
+
     /// When the wait ends that this call was in before it was made again, if it
     /// was in one.
     fn until(&self) -> Option<u64>;
@@ -212,6 +216,8 @@ pub fn answer<C: Caller>(
         Syscall::ClockGetres => clock_getres(caller, args[0], args[1])?,
         Syscall::Gettimeofday => gettimeofday(caller, args[0], args[1])?,
         Syscall::Time => time(caller, args[0])?,
+        Syscall::Getrusage => caller.usage()?.getrusage(caller, args[0], args[1])?,
+        Syscall::Times => caller.usage()?.times(caller, args[0])?,
         Syscall::Nanosleep => sleep(caller, (0, false), args[0])?,
         Syscall::ClockNanosleep => match (waiting_clock(args[0]), clock_base(args[0])) {
             // Linux does not look at the other flags.
@@ -865,6 +871,10 @@ mod tests {
 
         fn now(&mut self) -> Result<u64, Infallible> {
             Ok(self.now)
+        }
+
+        fn usage(&mut self) -> Result<Usage, Infallible> {
+            Ok(Usage::default())
         }
 
         fn until(&self) -> Option<u64> {

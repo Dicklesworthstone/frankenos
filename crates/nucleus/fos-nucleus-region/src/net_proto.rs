@@ -2859,6 +2859,9 @@ impl TcpStream {
             StreamLimit::Steps(steps) => steps,
             StreamLimit::Turn => 1,
         };
+        // On last close nobody can read. A write-side shutdown alone
+        // still leaves room for the peer to send.
+        let last_close = self.deaf && call == StreamCall::Finish;
         // The caller has already sent the end. Read a possible ACK
         // before retransmitting, even on the exact timer boundary.
         let ending =
@@ -2880,7 +2883,7 @@ impl TcpStream {
             // What is due by now, so that also a call of one step sends again what was lost.
             self.next_segment(call, sent, idle, budget)?
         };
-        if reply.is_none() && !self.opening() && !ending {
+        if reply.is_none() && !self.opening() && !ending && !last_close {
             // There is room again.
             reply = Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?);
         }
@@ -2912,11 +2915,17 @@ impl TcpStream {
                 // The end follows what the peer has said by now, not what it goes on to say. It
                 // acknowledges all of that, so the answer to the last frame is not missed.
                 let ends = !self.finished && waited >= STREAM_BUSY_STEPS;
-                if (reply.is_none() && !ending) || (call == StreamCall::Finish && ends) {
+                // Look for bytes already in flight even when there is no
+                // opening window update to carry on that first look.
+                let look_first = last_close && !self.finished && waited == 0;
+                if (reply.is_none() && !ending && !look_first)
+                    || (call == StreamCall::Finish && ends)
+                {
                     reply = self.next_segment(call, sent, idle, budget)?;
                 }
                 if let Some(segment) = reply.take() {
-                    raw = self.encode(segment, self.room(), &mut tx)?;
+                    let room = if last_close { 0 } else { self.room() };
+                    raw = self.encode(segment, room, &mut tx)?;
                 }
             }
             // Only look for an answer while there is more to send.
@@ -2994,6 +3003,9 @@ impl TcpStream {
         if !self.opening() && (ends || reply.is_some() || (!ending && !self.at_end())) {
             let mut last = if ends {
                 self.next_segment(call, sent, idle, budget)?
+            } else if last_close && reply.is_none() {
+                // The FIN already advertised zero. Still drain any answer.
+                None
             } else {
                 Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?)
             };
@@ -5538,6 +5550,7 @@ mod receive_tests {
             .unwrap();
         assert!(!stream.opening());
         stream.hear_no_more();
+        let mut wire = Vec::new();
         let mut sent: Vec<(u64, u32)> = Vec::new();
         let mut replies = Vec::new();
         for now_ms in [200, 200, 399, 400, 799, 800] {
@@ -5565,6 +5578,7 @@ mod receive_tests {
                     |tx, rx, how| {
                         if let Some(tx) = tx {
                             let h = decode_tcp_eth_frame(tx)?.2;
+                            wire.push((now_ms, h.flags, h.ack, h.window));
                             if h.flags & TCP_FIN != 0 {
                                 sent.push((now_ms, h.seq));
                             } else if h.ack == 10 {
@@ -5590,6 +5604,17 @@ mod receive_tests {
         assert_eq!(sent, [(200, sent[0].1), (400, sent[0].1)]);
         assert_eq!(replies, [(800, sent[0].1.wrapping_add(1))]);
         assert!(stream.ended());
+        // REL.01 dev-linux-udp, run 41c27b43. After last close there is
+        // nobody to read. Never reopen the window or follow the FIN with
+        // a window update that still acknowledges the old sequence.
+        assert_eq!(
+            wire,
+            [
+                (200, TCP_FIN | TCP_ACK, 9, 0),
+                (400, TCP_FIN | TCP_ACK, 9, 0),
+                (800, TCP_ACK, 10, 0),
+            ]
+        );
     }
 
     #[test]

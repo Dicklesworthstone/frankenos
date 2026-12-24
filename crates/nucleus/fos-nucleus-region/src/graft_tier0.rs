@@ -300,6 +300,10 @@ impl calls::Caller for LabCaller<'_> {
         Ok(self.now_ms.saturating_mul(1_000_000))
     }
 
+    fn usage(&mut self) -> Result<process_calls::Usage, Self::Stop> {
+        Ok(self.process.usage)
+    }
+
     fn until(&self) -> Option<u64> {
         None
     }
@@ -373,6 +377,7 @@ impl process_calls::Parent for LabCaller<'_> {
         child.state = ProcState::Reaped;
         let usage = &mut self.procs.get_mut(caller)?.usage;
         usage.waited = usage.waited.plus(used);
+        self.process.usage = *usage;
         Some(used)
     }
 }

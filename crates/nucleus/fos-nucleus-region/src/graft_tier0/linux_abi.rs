@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: 2c34a4afa56ca39d2f7b58d5aaf91ac6cd9a5e777d26e4061f2ae50784ddef70
+//! Registry SHA-256: f395f137d90fe76e1d953d0d23671544537c01e5d144696eea0bae79a91398d8
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -1935,6 +1935,9 @@ pub mod common {
         pub const POLLHUP: u32 = 16;
         pub const POLLNVAL: u32 = 32;
         pub const POLLRDHUP: u32 = 8192;
+        pub const POLLRDNORM: u32 = 64;
+        pub const POLLWRNORM: u32 = 256;
+        pub const POLLWRBAND: u32 = 512;
     }
 
     pub mod ioctl {
@@ -1979,6 +1982,13 @@ pub mod common {
         pub const EPOLL_CTL_MOD: u64 = 3;
     }
 
+    pub mod epoll_flag {
+        pub const EPOLLET: u32 = 2147483648;
+        pub const EPOLLONESHOT: u32 = 1073741824;
+        pub const EPOLLWAKEUP: u32 = 536870912;
+        pub const EPOLLEXCLUSIVE: u32 = 268435456;
+    }
+
     pub mod eventfd {
         pub const EFD_SEMAPHORE: u64 = 1;
     }
@@ -1998,6 +2008,7 @@ pub mod common {
 
     pub mod timerfd_flag {
         pub const TFD_TIMER_ABSTIME: u64 = 1;
+        pub const TFD_TIMER_CANCEL_ON_SET: u64 = 2;
     }
 
     pub mod prctl {
@@ -2379,6 +2390,21 @@ pub mod common {
         pub const RU_STIME: usize = 16;
         pub const RU_MAXRSS: usize = 32;
         pub const RU_BYTES: usize = 144;
+    }
+
+    pub mod rusage_who {
+        pub const RUSAGE_SELF: i32 = 0;
+        pub const RUSAGE_CHILDREN: i32 = -1;
+        pub const RUSAGE_THREAD: i32 = 1;
+    }
+
+    pub mod tms {
+        pub const TMS_UTIME: usize = 0;
+        pub const TMS_STIME: usize = 8;
+        pub const TMS_CUTIME: usize = 16;
+        pub const TMS_CSTIME: usize = 24;
+        pub const TMS_BYTES: usize = 32;
+        pub const CLK_TCK: usize = 100;
     }
 
     pub mod msghdr {
