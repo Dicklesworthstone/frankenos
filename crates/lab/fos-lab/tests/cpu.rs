@@ -1202,17 +1202,6 @@ fn terminal_nmi_abandons_paired_carrier_without_running_drop() {
             && r["exact_holds"] == "true"
     };
 
-    let excess = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
-        .args(["nmi-abandon", "--terminal-nmi", "4097"])
-        .output()
-        .unwrap();
-    let first = run("--terminal-nmi", 3);
-    assert!(
-        !excess.status.success() && excess.stdout.is_empty() && first.contains_key("interrupt"),
-        "over budget child {:?}, terminal receipt {first:?}",
-        excess.status
-    );
-    assert!(String::from_utf8_lossy(&excess.stderr).contains("4096"));
     assert!(abandons_cleanly(&run("--terminal-nmi", 0), 0));
     assert!(abandons_cleanly(&run("--terminal-nmi", 4096), 4096));
 
@@ -1265,6 +1254,57 @@ fn terminal_nmi_abandons_paired_carrier_without_running_drop() {
             assert_eq!(count(r, "tick"), 1);
             assert_eq!(count(r, "depth"), 1);
             assert_eq!(count(r, "armed"), 1);
+        }
+    }
+}
+
+/// Both programs start the disposable process, and each must answer to the byte
+/// (`fos-hzn3v`). The answers are written out here, so a change that both
+/// programs share fails as well.
+#[test]
+fn nmi_child_answers_to_the_byte_in_both_programs() {
+    use std::process::Command;
+
+    let refused = |why: &str| (Some(1), String::new(), format!("Error: \"{why}\"\n"));
+    let abandoned = |holds: usize| {
+        let receipt = format!(
+            "nmi-v1 mode=terminal-nmi holds={holds} drops=0 core_resumes=1 component_returns=0 \
+             retired_holds={holds} abandoned_carriers=1 runnable_carriers=0 core_retired={holds} \
+             exact_holds=true armed=1 cpu=0 tick=1 interrupt=Nmi depth=1 saved_masked=true \
+             nested_refused=true\n"
+        );
+        (Some(0), receipt, String::new())
+    };
+    let excess = || refused("hold count exceeds 4096");
+    let cases = [
+        ("--terminal-nmi", "0", abandoned(0)),
+        ("--terminal-nmi", "4096", abandoned(4096)),
+        ("--terminal-nmi", "4097", excess()),
+        ("--control-normal", "4097", excess()),
+        ("--unwind-mutant", "4097", excess()),
+        ("--duplicate-hold-mutant", "4097", excess()),
+        ("--terminal-nmi", "abc", refused("expected a hold count")),
+        (
+            "--duplicate-hold-mutant",
+            "1",
+            refused("duplicate hold requires at least two entries"),
+        ),
+        ("--resume", "3", refused("unknown nmi-abandon mode")),
+    ];
+    let programs: [fn() -> Command; 2] = [
+        || Command::new(env!("CARGO_BIN_EXE_fos-lab")),
+        || Command::new(env!("CARGO_BIN_EXE_spark-replay")),
+    ];
+    for program in programs {
+        for (mode, holds, answer) in &cases {
+            let mut child = program();
+            let out = child.args(["nmi-abandon", mode, holds]).output().unwrap();
+            let said = (
+                out.status.code(),
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            );
+            assert_eq!(said, *answer, "{child:?}");
         }
     }
 }

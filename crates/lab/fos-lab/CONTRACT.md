@@ -72,7 +72,7 @@ Each attempt starts fresh processes and uses in-memory traces. The runner
 waits for exit and needs no fixture cleanup. It prints the exact focused
 test names for each case. The NMI case runs the disposable children
 directly through the campaign. The IRQ case uses the CPU test executable
-to inspect the interrupted stack. Exit 0 covers the seven Simulated cases,
+to inspect the interrupted stack. Exit 0 covers the eight Simulated cases,
 1 indicates a discrepancy and 2 indicates missing coverage. This command
 does not certify the full G0 gate.
 

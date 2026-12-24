@@ -1917,6 +1917,7 @@ CASES = {
         "irq_nested_yield_site_saves_state_delivers_deferred_and_catches_reentrant_lock",
         "dpor_conflict_reduction_and_hostile_copy_boundary_double_fetch",
         "terminal_nmi_abandons_paired_carrier_without_running_drop",
+        "nmi_child_answers_to_the_byte_in_both_programs",
         "replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events",
         "bounded_preemptions_find_the_race_and_false_independence_loses_an_outcome",
         "pct_priorities_demotions_single_participant_and_early_exit",

@@ -497,7 +497,9 @@ fn main() -> ExitCode {
         return match fos_lab::cpu::abandon::child(flag, holds) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("{e}");
+                // The child's protocol has one refusal line. It is the one that
+                // `spark-replay` gives by returning this error from `main`.
+                eprintln!("Error: {e:?}");
                 ExitCode::from(1)
             }
         };
