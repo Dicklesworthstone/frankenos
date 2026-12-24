@@ -41,6 +41,64 @@ effect count independently of the target description. Reject incomplete or
 mistyped measurements and records from the wrong arm before aggregation.
 The synthetic arms exercise the scorer and contribute zero live ABBA blocks.
 
+### Offline replay of the observed G1 comparison
+
+Before assignment, freeze the run, source tree, schedule, model alias and
+revision, encoding, checker, documented inputs, harness and machine, equipped
+Ubuntu configuration and tuner, Hosted mediation mode, block orders, reset
+procedure and spending limits. Keep the registration and its canonical
+SHA-256 digest with the observations. Registration precedes the first
+assignment, which precedes completion. Stop at the registered set of blocks.
+Both arms use the same model, facts and allowances. Compare encodings in
+separate runs. Use a disposable Ubuntu instance and authorized private
+targets only. This offline reader neither grants authority nor calls a model.
+
+Run `python3 -IB scripts/check_agt14.py prepare-g1 --registration FILE`
+before distributing work. Retain the returned schedule, registration
+digest and assignment roster independently of the arm exports. Supply
+the same registration and digest to the judge. The per-arm configuration
+digests identify the Ubuntu and Hosted tool installations. The harness,
+facts, hardware and durability identifiers must match on both sides.
+The registration fixes the recovery window in steps and the maximum
+per-arm sample standard deviation and paired interval half-width for
+success, charged tokens and charged time in milliseconds.
+
+Each block has four ordered exposures. A runs Ubuntu and B runs Hosted.
+Each exposure covers all eleven tasks. Derive the trial ID from the
+canonical JSON array `[run_id, block_id, zero_based_slot]` and the assignment
+ID from `[trial_id, task_id]`, both by SHA-256. Pair the first A with the
+first B, then the second A with the second B. Require one terminal record
+per assignment. Preserve the ordered attempts, including retries, with
+unique FOS-INV-19 charges. Reconcile input and output tokens, provider cost,
+tool calls, elapsed time, repairs and approvals against the assignment.
+Reconcile every trial against its exposure and every arm against its bill
+in integral nanodollars. A shared observation links blocks and never
+justifies charging a provider request twice. Retain refusals by assignment.
+An unstarted task has no calls, cost or target observation. It consumes its
+analysis ceiling and withholds the comparison. A retry preserves the
+earlier refusal, failure and cost.
+
+Record the step of the first correct action after each error reply, or
+null if there was none. Use the registered recovery window. Report actual
+spend, the all-scheduled ceiling charges and jointly successful pairs
+separately. Average paired differences within each connected component
+before computing descriptive 95% paired t intervals by family and
+difficulty. Require six independent complete components at minimum and
+check the registered spread and precision limits. Missing lineage or
+incomplete work withholds the comparison even if six other blocks finish.
+Keep all measured failures. A G1 comparison establishes no G3 margin.
+
+`evaluate-g1 --bundle FILE` binds the registration, observations, charges,
+paired sample, dependence groups and eligibility to the receipt. Export
+labels and row order carry no evidence. Slot order and attempt order do.
+Explicit live observation, authorization and model availability are all
+required. `--allow-simulated` only exercises the validator. For live G3
+provide both `g1_baseline_receipt` and the original `g1_baseline_bundle`.
+Rejudge the latter in live mode and match the entire receipt and registered
+digest before releasing the comparison. A digest verifies consistency
+within the runner's custody. It cannot authenticate a provider or authorize
+spending.
+
 ### Interrupted recovery in the lab
 
 For task six (`fos-ipel`), persist the pending operation before calling
