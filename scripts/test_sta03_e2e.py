@@ -66,50 +66,93 @@ def _eq_int(v: object, expected: int) -> bool:
     return type(v) is int and v == expected
 
 
+def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field")
+    return result
+
+
 def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
     if unit == "fos-0n0w":
-        if not (p.get("rolled_back_on_cut") is True and p.get("digest_matches_clean_replay") is True):
-            return f"missing fos-0n0w invariants: {p}"
+        if not (
+            _eq_int(p.get("prior_seq"), 2)
+            and _eq_int(p.get("unpublished_seq"), 2)
+            and _eq_int(p.get("stopped_seq"), 2)
+            and _eq_int(p.get("committed_seq"), 4)
+            and p.get("rolled_back_on_cut") is True
+            and p.get("digest_matches_clean_replay") is True
+            and _eq_int(p.get("first_difference"), 3)
+            and p.get("fork_refused") is True
+            and _eq_int(p.get("damaged_seq"), 3)
+            and p.get("kept_view") is True
+            and _eq_int(p.get("restart_seq"), 4)
+            and _eq_int(p.get("interrupted_rebuilds"), 5)
+            and p.get("allocation_refused") is True
+            and p.get("recovered_head_matches") is True
+            and _eq_int(p.get("prior_sum"), 110)
+            and _eq_int(p.get("restart_sum"), 115)
+        ):
+            return "fos-0n0w committed cut, replay or damage mismatch"
     elif unit == "fos-75i1":
         if not (
             p.get("lost_reply_reconciled") is True
             and p.get("stale_second_rejected") is True
             and p.get("old_appender_fenced") is True
+            and p.get("changed_precondition_rejected") is True
+            and p.get("changed_payload_rejected") is True
+            and p.get("stale_takeover_rejected") is True
+            and p.get("delayed_writer_fenced") is True
+            and _eq_int(p.get("active_appender"), 2)
+            and _eq_int(p.get("generation"), 2)
             and _eq_int(p.get("durable_commits"), 1)
         ):
-            return f"missing fos-75i1 invariants: {p}"
+            return "fos-75i1 conditional commit mismatch"
     elif unit == "fos-8m3d":
         if not (
             p.get("prior_seq_preserved") is True
             and p.get("zero_partial_rows") is True
             and _eq_int(p.get("real_lag"), 3)
+            and _eq_int(p.get("cut"), 1)
+            and _eq_int(p.get("visible"), 1)
+            and _eq_int(p.get("sum"), 100)
         ):
-            return f"missing fos-8m3d invariants: {p}"
+            return "fos-8m3d exposed a partial batch or a wrong lag"
     elif unit == "fos-ac8w":
         if not (
             p.get("halted_before_unknown") is True
             and _eq_int(p.get("applied_seq_stopped"), 1)
             and p.get("forged_optional_rejected") is True
         ):
-            return f"missing fos-ac8w invariants: {p}"
+            return "fos-ac8w failed to halt at the unknown version"
     elif unit == "fos-gcl9":
         if not (
             p.get("replica_digests_equal") is True
             and p.get("genesis_digest_equal") is True
             and p.get("authorized_queries_equal") is True
+            and _eq_int(p.get("cut"), 4)
+            and _eq_int(p.get("visible"), 2)
+            and _eq_int(p.get("sum"), 45)
+            and _eq_int(p.get("join_pairs"), 4)
+            and _eq_int(p.get("cost"), 2)
         ):
-            return f"missing fos-gcl9 invariants: {p}"
+            return "fos-gcl9 replica or scoped result mismatch"
     elif unit == "fos-ho0r":
-        if not (_eq_int(p.get("scoped_join_count"), 1) and _eq_int(p.get("mutant_leaked_count"), 2)):
-            return f"missing fos-ho0r invariants: {p}"
+        if not (_eq_int(p.get("scoped_join_count"), 1) and _eq_int(p.get("mutant_leaked_count"), 2)
+                and _eq_int(p.get("visible"), 1)):
+            return "fos-ho0r failed to distinguish a hidden join"
     elif unit == "fos-nwc7":
         if not (
             p.get("costs_identical") is True
             and p.get("results_identical") is True
             and p.get("poison_hidden_ignored") is True
             and p.get("non_select_refused") is True
+            and _eq_int(p.get("plain_cost"), 3) and _eq_int(p.get("hidden_cost"), 3)
+            and _eq_int(p.get("plain_sum"), 18) and _eq_int(p.get("hidden_sum"), 18)
         ):
-            return f"missing fos-nwc7 invariants: {p}"
+            return "fos-nwc7 hidden-row cost or aggregate mismatch"
+    else:
+        return "unknown STA.03 unit"
     return None
 
 
@@ -128,30 +171,32 @@ def main() -> int:
 
     for case_id, unit in FROZEN_CASES:
         rc1, out1, err1, ms1, lk1 = invoke(bin_path, case_id, canary)
-        rc2, out2, _, ms2, lk2 = invoke(bin_path, case_id, canary)
+        rc2, out2, err2, ms2, lk2 = invoke(bin_path, case_id, canary)
         leaked = lk1 or lk2
         replay = f"fos-nucleus-region sta03 {case_id}"
         ok = False
         detail = "ok"
         try:
-            p1 = json.loads(out1)
-            p2 = json.loads(out2)
+            p1 = json.loads(out1, object_pairs_hook=unique)
+            p2 = json.loads(out2, object_pairs_hook=unique)
             if rc1 != 0 or rc2 != 0:
-                detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
+                detail = f"exit codes rc1={rc1} rc2={rc2}"
+            elif err1 or err2:
+                detail = "unexpected stderr"
             elif not isinstance(p1, dict) or not isinstance(p2, dict):
-                detail = f"expected JSON object payload: {p1!r}"
-            elif p1 != p2:
+                detail = "expected JSON object payload"
+            elif out1 != out2:
                 detail = "non-deterministic replay"
             elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
-                detail = f"unexpected payload: {p1}"
+                detail = "foreign or failed STA.03 case"
             else:
                 inv_err = check_unit_invariants(unit, p1)
                 if inv_err is not None:
                     detail = inv_err
                 else:
                     ok = True
-        except Exception as exc:
-            detail = f"parse error: {exc}; stdout={out1[:200]!r}; stderr={err1[:200]!r}"
+        except (ValueError, RecursionError):
+            detail = "invalid or duplicate STA.03 fields"
 
         events.append({
             "run": run_id,

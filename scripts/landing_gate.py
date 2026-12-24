@@ -1569,7 +1569,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 89),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 91),
     "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 4),
     "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 5),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
@@ -3381,14 +3381,14 @@ def lab02_verdict(log, rc, manifest, binaries):
     return PASS
 
 
-def frame_row(line, manifest, arch, step):
+def frame_row(line, manifest, arch, step, *, interrupted=False):
     if not line.startswith("row=frame "):
         raise ValueError("row prefix")
     try:
         row = decode(line.removeprefix("row=frame "))
     except (ValueError, RecursionError):
         raise ValueError("row encoding") from None
-    frame.observation(row, manifest, arch, step)
+    frame.observation(row, manifest, arch, step, interrupted=interrupted)
     return row
 
 
@@ -3399,10 +3399,12 @@ def frame_verdict(log, rc, manifest, arch, efi):
     images = set()
     lines = log.splitlines()
     if interrupted:
+        if any(line.startswith("row=invalid-frame ") for line in lines):
+            return FAIL
         lines = [line for line in lines if line.startswith("row=frame ")]
     for step, line in enumerate(lines, 1):
         try:
-            row = frame_row(line, manifest, arch, step)
+            row = frame_row(line, manifest, arch, step, interrupted=interrupted)
         except ValueError:
             return FAIL
         if (efi and row["efi_sha256"] != efi) or row["image_sha256"] in images:
@@ -4101,10 +4103,12 @@ def invariant_execution_audit(expected, results, report=None):
 
     overall = FAIL if FAIL in verdicts_all else MISSING if MISSING in verdicts_all else PASS
     can_promote = (mode == "committed" and not staged_present and overall == PASS)
+    counts = Counter()
     for r in rows:
-        r["promotion_credit"] = bool(can_promote and r["new_disposition"] == PASS)
+        disposition = r["new_disposition"]
+        counts[disposition] += 1
+        r["promotion_credit"] = bool(can_promote and disposition == PASS)
 
-    counts = Counter(r["new_disposition"] for r in rows)
     summary = dict(
         obligation=g0_inv.OBLIGATION,
         tree=tree,
@@ -4539,9 +4543,12 @@ def record(manifest, target, rc, log):
         if target in frame.LANES:
             if not line.startswith("row="):
                 continue
+            if rc is None and line.startswith("row=frame ") and not line.endswith("}"):
+                continue  # Timeout in a partial JSON line.
             step = len(lines) + 1
             try:
-                row = frame_row(line, manifest, frame.LANES[target], step)
+                row = frame_row(line, manifest, frame.LANES[target], step,
+                                interrupted=rc is None or rc in (2, 102, 103, 120, 124) or rc < 0)
                 lines.append("row=frame " + json.dumps(row, sort_keys=True))
             except ValueError as exc:
                 lines.append(f"row=invalid-frame step={step} mismatch={exc}")

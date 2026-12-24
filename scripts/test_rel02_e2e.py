@@ -416,6 +416,8 @@ def _frame_log_for_arch(manifest: dict, arch: str, efi_sha: str, *, fail_step: i
             if fail_step == step and stage == "ready":
                 concrete = concrete.replace("restored=7153", "restored=7152")
             markers.append(hdr + concrete + " ok")
+            if stage == "trap":
+                markers.extend(fe.component_lines(arch, attempt))
         row = {
             "arch": arch,
             "run": run,

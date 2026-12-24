@@ -44,7 +44,7 @@ REGISTRIES = (
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)
 CASES = {
-    "clean-live-workspace-scan": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4", "ledger_sites=186", "unsafe_sites=186")),
+    "clean-live-workspace-scan": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4", "ledger_sites=199", "unsafe_sites=199")),
     "clean-workspace": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4")),
     "wct-duplicate-id": (1, ("group=Invariants", "row=58", "key=FOS-INV-01", "reason=DuplicateId")),
     "wct-missing-referenced-invariant": (
@@ -110,7 +110,7 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=143",
+            "row=156",
             "key=fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1705",
             "reason=UnledgeredUnsafeSite",
         ),
@@ -120,7 +120,7 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=187",
+            "row=200",
             "key=SITE-ARM-ORPHAN",
             "reason=StaleLedgerRow",
         ),
@@ -177,7 +177,7 @@ CASES = {
             "due=32",
             "live=29",
             "missing=3",
-            "missing_by_owner=AGT.02:FOS-INV-21:fos-zckc7.5,AGT.02:FOS-INV-38:fos-zckc7.5,STO.10:FOS-INV-17:fos-3uj6m.1",
+            "missing_by_owner=AGT.02:FOS-INV-21:fos-im684,AGT.02:FOS-INV-38:fos-im684,STO.10:FOS-INV-17:fos-3uj6m",
         ),
     ),
     "g1-invariants-dropped-row": (

@@ -322,6 +322,7 @@ def main() -> int:
                      else None)
         div = (image_divergence(before, img.read_bytes(), "unreached") if res["unreached"] else
                case_divergence(res, "aarch64", attempt, mode, req_tokens, inventory, disk_facts(img))
+               or frame_evidence.component_divergence(res["component_trace"], "aarch64", attempt)
                or image_divergence(before, img.read_bytes(), mode))
         if cid == "fos-typ-hoi-acpi-gicv3-max" and div is None and not res["unreached"]:
             acpi_markers = list(markers)
@@ -342,7 +343,7 @@ def main() -> int:
                 "mode": mode,
                 "judged_verdict": judged.get("verdict"),
                 "stages_passed": judged.get("stages_passed"),
-                "marker_lines": markers if div is None else [],
+                "marker_lines": res["component_trace"] if div is None else [],
                 "pci_lines": res["pci_lines"] if div is None else [],
                 "proc_lines": res["proc_lines"] if div is None else [],
                 "svc_lines": res["svc_lines"] if div is None else [],

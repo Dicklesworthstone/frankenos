@@ -382,6 +382,8 @@ def build_frame_log(manifest, arch, efi_digest):
                 .replace(r"frames=([1-9][0-9]{0,5}) restored=\1", "frames=7153 restored=7153")
             )
             markers.append(prefix + concrete + " ok")
+            if stage == "trap":
+                markers.extend(gate.frame.component_lines(arch, attempt))
         img = hashlib.sha256(f"{arch}:{step}:{case}".encode()).hexdigest()
         row = dict(
             arch=arch, run=run_id, tree=manifest["tree"], case=case, step=step,

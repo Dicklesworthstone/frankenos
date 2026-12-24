@@ -26,6 +26,8 @@ import landing_gate as gate
 import lab_cases
 import test_lab03_e2e as simdev
 import test_lab09_e2e as fuzz
+import test_nuc02_e2e as nuc02
+import test_sta03_e2e as sta03
 import test_landing_e2e as campaign
 import test_hst01_e2e as hosted
 
@@ -221,6 +223,67 @@ class Landing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagrees"):
             judge()
 
+    def test_g1_atlas_needs_both_the_projector_and_the_live_rebuild(self):
+        # Synthetic Cargo output exercises the receipt parser and the join.
+        # All unrelated suites and G0 are absent throughout this control.
+        plan = dict(tree="fixture", mode="staged", run="cut", g1_invariants={},
+                    files={p: [gate.sha(gate.ROOT / p)] for p in (g1.PLAN, g1.REGISTRY, g1.TRACKER)},
+                    isolated={})
+        for crate in {p.target.removesuffix("-test") for group in g1.PROBES.values() for p in group}:
+            plan["isolated"][crate] = dict(harnesses=gate.expected_isolated_harnesses(crate),
+                                           fixtures=gate.freeze_isolated(crate))
+        g0 = dict(overall_verdict=gate.MISSING,
+                  rows=[dict(invariant=g1.number(i), new_disposition=gate.MISSING) for i in g1.G0])
+
+        def block(fixture, cases):
+            lines = [f"Running tests/{fixture}.rs (target/debug/deps/{fixture}-cafe)",
+                     f"running {len(cases)} tests"]
+            for case in cases:
+                lines.append(f"test {case} ... ok")
+            for case, samples in cases.items():
+                lines.append(f"---- {case} stdout ----")
+                lines.extend("row=g1-observation cut " + sample for sample in samples)
+            lines.append(f"test result: ok. {len(cases)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")
+            return "\n".join(lines) + "\n"
+
+        region = block("sta01_mmr", {
+            g1.SWAPPED_LEAF: ["mmr-inclusion 11 0 Ok(())", "mmr-swap 11 3 Err(MmrRootMismatch)"],
+            g1.WITNESS_CHAIN.case: ["witness-stable 5 0 root-true", "witness-chain 5 2 broken-link-ack-refused-true"],
+        }) + block("nuc02_e2e", {"nuc02_e2e_harness_passes_controls": [
+            "region-projection 16 7 2,2,2,4,true,true,3,true,3,true,4,5,true,true,110,115",
+            "region-rebuild 8 0 4,2,45,4,2,true,true,true",
+            "region-lag 6 0 1,1,100,3,true,true",
+            "region-authority 10 6 2,1,true,true,true,true,true,true,true,2",
+            "region-mandatory 3 3 1,true,true",
+        ]})
+        cuts = block("sta01_hosted_mmr", {g1.ATLAS_CUT.case: [
+            "atlas-cut 2 0 1-2-2", "atlas-unsettled 2 2 true-true", "atlas-short 2 2 true-true",
+        ]})
+        live = block("hst02", {g1.EMPTY_VIEW: [
+            "atlas-live 4 0 4-0-4-1-true-true-true", "atlas-tail 4 4 3-3-true",
+            "atlas-payload 4 2 true-true-true", "atlas-extra 4 1 true-true-true",
+            "atlas-crlf 4 1 true-true-true",
+        ]})
+        passed = dict.fromkeys(("fos-nucleus-region-test", "hosted-plane-test", "sta01_mmr",
+                                "nuc02_e2e", "sta01_hosted_mmr", "hst02"), gate.PASS)
+
+        def judge(simulated, hosted):
+            records = {target: gate.record(plan, target, 0, text) for target, text in (
+                ("fos-nucleus-region-test", simulated), ("hosted-plane-test", hosted))}
+            result = g1.audit(gate.ROOT, plan, records, passed, g0, gate._parse_harness_test_outcomes)
+            self.assertEqual((result["expected"], len(result["later"])), (32, 25))
+            self.assertFalse(result["promotion_credit"])
+            return tuple(result["decisions"][g1.number(i)] for i in (14, 15))
+
+        self.assertEqual(judge("", ""), (gate.MISSING, gate.MISSING))
+        self.assertEqual(judge(region, live), (gate.MISSING, gate.MISSING))
+        self.assertEqual(judge(region, cuts), (gate.PASS, gate.MISSING))
+        self.assertEqual(judge(region, cuts + live), (gate.PASS, gate.PASS))
+        self.assertEqual(judge(region, live.replace("atlas-extra 4 1 true-true-true",
+                                                   "atlas-extra 4 1 true-true-false")),
+                         (gate.MISSING, gate.FAIL))
+        self.assertEqual(judge(region.replace("110,115", "110,110"), cuts + live), (gate.FAIL, gate.FAIL))
+
     def test_g1_observations_are_scoped_to_run_test_and_subject(self):
         probe = g1.PROBES[11][0]
         clean = "row=g1-observation r wx-sealed 3 0 clean"
@@ -273,6 +336,162 @@ class Landing(unittest.TestCase):
                     cargo + banner + both + start + finish):
             with self.assertRaisesRegex(ValueError, "foreign, stale or repeated"):
                 observed(log, wrap=False)
+
+        # A verified shorter chain after a lost acknowledgement is still a
+        # counterexample. A refusal on the wrong record also fails replay.
+        recovery = g1.SYNC_RECOVERY
+        self.assertIn(recovery, g1.PROBES[17])
+        self.assertIn(recovery, g1.PROBES[37])
+        self.assertIn(17, g1.REMAINING)
+        def recovery_state(samples):
+            return g1.check_probe(recovery, samples, ["ok"], gate.PASS, "h")["verdict"]
+
+        repair = {"sync-repair-1-1": (1, 0, "1-2-true-Ok(())"),
+                  "sync-repair-1-2": (2, 0, "2-4-true-Ok(())"),
+                  "sync-repair-2-1": (2, 0, "2-3-true-Ok(())"),
+                  "sync-repair-2-2": (3, 0, "3-5-true-Ok(())"),
+                  "sync-repair-3-1": (3, 0, "3-4-true-Ok(())"),
+                  "sync-repair-3-2": (4, 0, "4-6-true-Ok(())")}
+        self.assertEqual(recovery_state(repair), gate.MISSING)
+        refusal = "Some(IntegrityRepairRequired)"
+        for first in (1, 2, 3):
+            name = f"sync-lost-{first}"
+            seq = first + 2
+            missing = f"{seq - 1}-{refusal}-{refusal}"
+            for row in ((seq, seq - 1, missing), (seq, 0, f"{seq - 1}-None-None"),
+                        (seq, seq, f"{seq - 1}-{refusal}-None")):
+                self.assertEqual(recovery_state(repair | {name: row}), gate.FAIL)
+            repair[name] = (seq, seq, missing)
+        self.assertEqual(recovery_state(repair), gate.PASS)
+
+        # An intact MMR and a damaged earlier record can coexist. Require
+        # the first broken link and the refusal of a later acknowledgement.
+        chain = g1.WITNESS_CHAIN
+        self.assertIn(chain, g1.PROBES[14])
+        self.assertEqual(chain.case, g1.PROBES[37][0].case)
+        def chain_state(samples):
+            return g1.check_probe(chain, samples, ["ok"], gate.PASS, "h")["verdict"]
+
+        stable = {"witness-stable": (5, 0, "root-true")}
+        self.assertEqual(chain_state(stable), gate.MISSING)
+        for seq, refused, expected in ((2, "true", gate.PASS), (4, "true", gate.FAIL), (2, "false", gate.FAIL)):
+            row = (5, seq, f"broken-link-ack-refused-{refused}")
+            self.assertEqual(chain_state(stable | {"witness-chain": row}), expected)
+
+        # One cancel waiter can be bypassed twice. Either implementation
+        # must detect the third turn, even if the other one never ran.
+        bound, campaigns = g1.PROBES[25]
+        def replay(probe, rows):
+            return g1.check_probe(probe, rows, ["ok"], gate.PASS, "h")["verdict"]
+
+        # A restart at sequence two is not evidence of a clean replay at
+        # four. Keep the wrong result even when another reply was lost.
+        projection = g1.ATLAS_REPLAY
+        self.assertIn(projection, g1.PROBES[14])
+        self.assertIn(projection, g1.PROBES[15])
+        p = dict(status="passed", case=g1.REGION["projection"][1], unit="fos-0n0w",
+                 prior_seq=2, unpublished_seq=2, stopped_seq=2, committed_seq=4,
+                 rolled_back_on_cut=True, digest_matches_clean_replay=True,
+                 first_difference=3, fork_refused=True, damaged_seq=3, kept_view=True,
+                 restart_seq=4, interrupted_rebuilds=5, allocation_refused=True,
+                 recovered_head_matches=True, prior_sum=110, restart_sum=115)
+        snapshot = {"region-projection": g1.project_region("projection", p),
+                    "region-rebuild": (8, 0, "4,2,45,4,2,true,true,true"),
+                    "region-lag": (6, 0, "1,1,100,3,true,true"),
+                    "region-authority": (10, 6, "2,1,true,true,true,true,true,true,true,2"),
+                    "region-mandatory": (3, 3, "1,true,true")}
+        self.assertIsNone(sta03.check_unit_invariants("fos-0n0w", p))
+        self.assertEqual(replay(projection, snapshot), gate.PASS)
+        takeover = dict(status="passed", unit="fos-75i1",
+                        case="fos-75i1-stalled-projection-conflicting-batches-and-appender-takeover",
+                        generation=2, durable_commits=1, lost_reply_reconciled=True,
+                        stale_second_rejected=True, old_appender_fenced=True,
+                        changed_precondition_rejected=True, changed_payload_rejected=True,
+                        stale_takeover_rejected=True, delayed_writer_fenced=True, active_appender=2)
+        self.assertIsNone(sta03.check_unit_invariants("fos-75i1", takeover))
+        self.assertEqual(g1.project_region("authority", takeover), snapshot["region-authority"])
+        for field, wrong in (("changed_payload_rejected", False), ("stale_takeover_rejected", False),
+                             ("delayed_writer_fenced", 1), ("active_appender", 1)):
+            omitted = takeover.copy()
+            del omitted[field]
+            self.assertIsNotNone(sta03.check_unit_invariants("fos-75i1", omitted))
+            missing = g1.project_region("authority", omitted)
+            self.assertEqual(replay(projection, snapshot | {"region-authority": missing}), gate.MISSING)
+            altered = {**takeover, field: wrong}
+            self.assertIsNotNone(sta03.check_unit_invariants("fos-75i1", altered))
+            failed = g1.project_region("authority", altered)
+            self.assertEqual(replay(projection, snapshot | {"region-authority": failed}), gate.FAIL)
+        for field, wrong in (("unpublished_seq", 4), ("stopped_seq", 3), ("committed_seq", 2),
+                             ("first_difference", 0), ("fork_refused", False), ("damaged_seq", 2),
+                             ("kept_view", 1), ("restart_seq", 2), ("interrupted_rebuilds", 4),
+                             ("allocation_refused", False), ("recovered_head_matches", False),
+                             ("prior_sum", 115), ("restart_sum", 110)):
+            altered = {**p, field: wrong}
+            self.assertIsNotNone(sta03.check_unit_invariants("fos-0n0w", altered))
+            altered.pop("prior_seq")
+            row = g1.project_region("projection", altered)
+            self.assertEqual(replay(projection, {"region-projection": row}), gate.FAIL)
+        self.assertEqual(replay(projection, {"region-rebuild": (8, 0, "4,2,44,4,2,true,true,true")}), gate.FAIL)
+        inspect = {"atlas-cut": (2, 0, "1-2-2"), "atlas-unsettled": (2, 2, "true-true")}
+        self.assertEqual(replay(g1.ATLAS_CUT, inspect), gate.MISSING)
+        for value, state in (("true-true", gate.PASS), ("true-false", gate.FAIL), ("false-true", gate.FAIL)):
+            rows = inspect | {"atlas-short": (2, 2, value)}
+            self.assertEqual(replay(g1.ATLAS_CUT, rows), state)
+
+        live = g1.PROBES[15][0]
+        self.assertEqual((live.fixture, live.embedding), ("hst02", "Hosted"))
+        self.assertEqual(live.seed, "crates/services/hosted-plane/tests/hst02.rs#" + live.case)
+        observed_view = {
+            "atlas-live": (4, 0, "4-0-4-1-true-true-true"),
+            "atlas-tail": (4, 4, "3-3-true"),
+            "atlas-payload": (4, 2, "true-true-true"),
+            "atlas-extra": (4, 1, "true-true-true"),
+            "atlas-crlf": (4, 1, "true-true-true"),
+        }
+        self.assertEqual(replay(live, observed_view), gate.PASS)
+        for name in observed_view:
+            partial = {k: v for k, v in observed_view.items() if k != name}
+            self.assertEqual(replay(live, partial), gate.MISSING)
+        for name, wrong in (
+            ("atlas-live", (4, 0, "4-1-4-1-true-true-true")),
+            ("atlas-live", (4, 0, "4-0-4-1-true-false-true")),
+            ("atlas-tail", (4, 4, "3-4-true")),
+            ("atlas-payload", (4, 1, "true-true-true")),
+            ("atlas-payload", (4, 2, "false-true-true")),
+            ("atlas-extra", (4, 1, "true-false-true")),
+            ("atlas-crlf", (4, 1, "true-true-false")),
+        ):
+            with self.subTest(name=name, wrong=wrong):
+                self.assertEqual(replay(live, observed_view | {name: wrong}), gate.FAIL)
+        self.assertEqual(replay(live, {"atlas-extra": (4, 1, "true-true-false")}), gate.FAIL)
+
+        lanes = {"lanes-Whole": (104, 0, "22"), "lanes-Shared": (104, 0, "26")}
+        self.assertEqual(replay(campaigns, lanes), gate.PASS)
+        self.assertEqual(replay(campaigns, {"lanes-Shared": (104, 0, "25")}), gate.FAIL)
+        self.assertEqual(replay(campaigns, {"lanes-Whole": (96, 0, "22")}), gate.FAIL)
+        observed_turns = {}
+        for kind in ("Whole", "Shared"):
+            label = f"cancel-{kind}-bypassed"
+            observed_turns[f"cancel-{kind}-served"] = (3, 0, "clean")
+            self.assertEqual(replay(bound, observed_turns), gate.MISSING)
+            for wrong in ((3, 0, "clean"), (3, 2, "Starvation-0"), (3, 3, "Order-0")):
+                self.assertEqual(replay(bound, {label: wrong}), gate.FAIL)
+            observed_turns[label] = (3, 3, "Starvation-0")
+        self.assertEqual(replay(bound, observed_turns), gate.PASS)
+        self.assertIn(25, g1.REMAINING)  # The finalizer contract is separate.
+
+        donation = g1.PROBES[34][0]
+        charge = {"donation-cost": (1, 0, "50,7,1500000,1500000"),
+                  "donation": (2, 0, "true,false,0,500000,1500000,true")}
+        self.assertEqual(replay(donation, charge), gate.MISSING)
+        charge["donation-throttle"] = (3, 3, "Err(DonatedBudgetThrottled(50))")
+        self.assertEqual(replay(donation, charge), gate.PASS)
+        for name, wrong in (("donation-cost", "50,8,1500000,1500000"),
+                            ("donation", "true,true,0,500000,1500000,true"),
+                            ("donation", "true,false,0,500000,0,true"),
+                            ("donation-throttle", "Ok(())")):
+            count, step, _ = charge[name]
+            self.assertEqual(replay(donation, {name: (count, step, wrong)}), gate.FAIL)
 
         # A reservation retry does not try to spend the permit again. Require
         # both paths and check the independent receiver and the receipt list.
@@ -781,6 +1000,40 @@ class Landing(unittest.TestCase):
         self.assertEqual(len(gate.inventory(data)), 22)
         self.assertEqual(cargo.scaffold_edges(data),
                          sorted(expected + [("fos-reference", "fos-seam", "build")]))
+
+    def test_nuc02_frame_facade_is_only_a_local_refine_test_dependency(self):
+        refine = (nuc02.REFINE_CRATE / "Cargo.toml").read_text(encoding="utf-8")
+        region = (nuc02.REGION_CRATE / "Cargo.toml").read_text(encoding="utf-8")
+        facade = 'fos-frame-api = { path = "../../frame/fos-frame-api" }'
+        table = refine.replace("[dev-dependencies]\n" + facade,
+                               '[dev-dependencies.fos-frame-api]\npath = "../../frame/fos-frame-api"')
+        self.assertNotEqual(refine, table)
+        self.assertEqual(tomllib.loads(refine), tomllib.loads(table))
+        for source in (refine, table):
+            self.assertEqual(nuc02.dependency_errors("fos-refine", source), [])
+        self.assertEqual(nuc02.dependency_errors("fos-nucleus-region", region), [])
+        for name, source in (
+            ("production", refine.replace("[dev-dependencies]", "")),
+            ("build", refine.replace("[dev-dependencies]", "[build-dependencies]")),
+            ("missing", refine.replace(facade, "")),
+            ("renamed", refine.replace(facade, 'other = { package = "fos-frame-api", path = "../../frame/fos-frame-api" }')),
+            ("redirected", table.replace("../../frame/fos-frame-api", "../other")),
+            ("registry", table.replace('path = "../../frame/fos-frame-api"', 'version = "1"')),
+            ("shadow", table.replace("[dev-dependencies.fos-frame-api]",
+                                     '[dev-dependencies.fos-frame-api]\npackage = "other"')),
+            ("foreign-dev", table + '\n[dev-dependencies.other]\npath = "../other"'),
+            ("foreign-build", table + '\n[build-dependencies]\nfos-frame-sync = "1"'),
+            ("conditional", table + '\n[target."cfg(unix)".dependencies]\nextra = "1"'),
+            ("override", table + '\n[patch.crates-io]\nextra = { path = "../extra" }'),
+        ):
+            with self.subTest(name):
+                self.assertNotEqual(tomllib.loads(source), tomllib.loads(refine))
+                self.assertTrue(nuc02.dependency_errors("fos-refine", source))
+        for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+            with self.subTest(kind):
+                injected = region + f'\n[{kind}.fos-frame-api]\npath = "../../frame/fos-frame-api"'
+                tomllib.loads(injected)
+                self.assertTrue(nuc02.dependency_errors("fos-nucleus-region", injected))
 
     def test_cargo_refuses_foreign_and_incomplete_edges(self):
         metadata = cargo.metadata(gate.ROOT / "Cargo.toml")
@@ -2984,12 +3237,44 @@ class Landing(unittest.TestCase):
             for line in stages:
                 stage, fields = line.split(" ", 1)
                 markers.append(f"FOS_BOOT:{stage} arch={arch} attempt={attempt} {fields} ok")
+                if stage == "trap":
+                    markers.extend(gate.frame.component_lines(arch, attempt))
             row = dict(arch=arch, run=run, tree="a", case=case, step=1, machine=machine, cpu=cpu,
                        attempt=attempt, marker_lines=markers, embedding="Native", returncode=0,
                        image_sha256="b" * 64, efi_sha256="c" * 64)
             rows[arch] = row
             log = "row=frame " + json.dumps(row)
             self.assertEqual(gate.frame_row(log, manifest, arch, 1), row)
+            lane = next(name for name, isa in gate.frame.LANES.items() if isa == arch)
+            # A firmware deadline may leave a guest unreached. It must never
+            # suppress an actual contradiction from a different reached case.
+            blank = row | dict(marker_lines=[], returncode=None, unreached=True)
+            unrun = "row=frame " + json.dumps(blank)
+            self.assertEqual(gate.frame_verdict(unrun, 2, manifest, arch, "c" * 64), gate.MISSING)
+            self.assertEqual(gate.frame_verdict(unrun, 0, manifest, arch, "c" * 64), gate.FAIL)
+            with self.assertRaisesRegex(ValueError, "unreached guest emitted markers"):
+                gate.frame.observation(blank | dict(marker_lines=markers), manifest, arch, 1,
+                                       interrupted=True)
+            without_cuts = [m for m in markers if not m.startswith("FOS_COMPONENT:")]
+            for damaged, error in (
+                (without_cuts, "component_count"),
+                (markers + markers[4:5], "component_count"),
+                (markers[:3] + markers[4:5] + markers[3:4] + markers[5:], "component_boundary"),
+                ([m.replace("case=guard ", "case=private ") for m in markers], "component_guard"),
+                ([m.replace("deferred=1", "deferred=0") for m in markers], "component_core"),
+                ([m.replace("scrubs=2", "scrubs=1") for m in markers], "component_foreign"),
+                ([m.replace("releases=4", "releases=PRIVATE") for m in markers], "component_foreign"),
+            ):
+                bad_line = "row=frame " + json.dumps(row | dict(marker_lines=damaged))
+                for rc in (0, 2, None):
+                    kept = gate.record(manifest, lane, rc, bad_line)["log"]
+                    self.assertEqual(kept, f"row=invalid-frame step=1 mismatch={error}")
+                    self.assertEqual(gate.frame_verdict(kept, rc, manifest, arch, "c" * 64), gate.FAIL)
+            partial = gate.record(manifest, lane, None, log[:-60])["log"]
+            self.assertEqual(gate.frame_verdict(partial, None, manifest, arch, "c" * 64), gate.MISSING)
+            self.assertIsNone(gate.frame.component_divergence(without_cuts[:2], arch, attempt))
+            self.assertEqual(gate.frame.component_divergence(without_cuts[:2] + markers[4:5],
+                                                            arch, attempt), "component_boundary")
             for damaged in (log.replace("restored=7153", "restored=7152"), log.replace("7153", "32768"),
                             log.replace("7153", "64"),
                             log.replace(" frames=7153", ""), log.replace("passes=2", "passes=1"),

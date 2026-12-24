@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,6 +147,52 @@ def strip_rust_comments_and_literals(source: str) -> str:
     return "".join(out)
 
 
+# Check Cargo's dependency kinds and source paths, independent of whether
+# they are written as inline tables, dotted keys or separate TOML tables.
+# FRM.16 exercises the safe Frame facade only in fos-refine's tests.
+LOCAL_EDGES = {
+    "fos-nucleus-region": {
+        "dependencies": {
+            "fos-frame-sync": "../../frame/fos-frame-sync",
+            "fos-nucleus-collections": "../fos-nucleus-collections",
+            "fos-nucleus-object": "../fos-nucleus-object",
+        },
+    },
+    "fos-refine": {
+        "dependencies": {
+            "fos-frame-sync": "../../frame/fos-frame-sync",
+            "fos-nucleus-object": "../../nucleus/fos-nucleus-object",
+            "fos-nucleus-region": "../../nucleus/fos-nucleus-region",
+            "fos-reference": "../fos-reference",
+            "fos-lab": "../fos-lab",
+        },
+        "dev-dependencies": {"fos-frame-api": "../../frame/fos-frame-api"},
+    },
+}
+
+
+def dependency_errors(crate: str, source: str) -> list[str]:
+    label = f"{crate}/Cargo.toml"
+    try:
+        manifest = tomllib.loads(source)
+    except tomllib.TOMLDecodeError as exc:
+        return [f"{label}: invalid TOML ({exc})"]
+    errors = []
+    for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+        paths = LOCAL_EDGES[crate].get(kind, {})
+        actual = manifest.get(kind, {})
+        if not isinstance(actual, dict):
+            errors.append(f"{label}: invalid {kind} (§32.1)")
+            continue
+        for name in sorted(actual.keys() | paths.keys()):
+            if name not in paths or actual.get(name) != {"path": paths[name]}:
+                errors.append(f"{label}: missing or unexpected {kind}.{name} or source (§32.1)")
+    for key in ("target", "patch", "replace", "dev_dependencies", "build_dependencies"):
+        if manifest.get(key):
+            errors.append(f"{label}: unexpected [{key}] outside the local dependency graph (§32.1)")
+    return errors
+
+
 def check_static_hygiene() -> list[str]:
     errors: list[str] = []
     reg_lib = (REGION_CRATE / "src" / "lib.rs").read_text(encoding="utf-8")
@@ -161,46 +208,11 @@ def check_static_hygiene() -> list[str]:
                     f"fos-nucleus-region/src/lib.rs:{lineno}: forbidden infallible allocation ({label})"
                 )
 
-    reg_toml = (REGION_CRATE / "Cargo.toml").read_text(encoding="utf-8")
-    in_deps = False
-    for raw in reg_toml.splitlines():
-        line = raw.strip()
-        if line.startswith("["):
-            in_deps = line in ("[dependencies]", "[dev-dependencies]", "[build-dependencies]")
-            continue
-        if in_deps and line and not line.startswith("#"):
-            dep_name = line.split("=", 1)[0].strip()
-            if dep_name not in (
-                "fos-frame-sync",
-                "fos-nucleus-collections",
-                "fos-nucleus-object",
-            ):
-                errors.append(
-                    f"fos-nucleus-region/Cargo.toml: unexpected dependency '{dep_name}' (violates §32.1)"
-                )
-
     ref_lib = (REFINE_CRATE / "src" / "lib.rs").read_text(encoding="utf-8")
     if "#![forbid(unsafe_code)]" not in ref_lib:
         errors.append("fos-refine/src/lib.rs missing #![forbid(unsafe_code)]")
-    ref_toml = (REFINE_CRATE / "Cargo.toml").read_text(encoding="utf-8")
-    in_deps = False
-    for raw in ref_toml.splitlines():
-        line = raw.strip()
-        if line.startswith("["):
-            in_deps = line in ("[dependencies]", "[dev-dependencies]", "[build-dependencies]")
-            continue
-        if in_deps and line and not line.startswith("#"):
-            dep_name = line.split("=", 1)[0].strip()
-            if dep_name not in (
-                "fos-frame-sync",
-                "fos-nucleus-object",
-                "fos-nucleus-region",
-                "fos-reference",
-                "fos-lab",
-            ):
-                errors.append(
-                    f"fos-refine/Cargo.toml: unexpected dependency '{dep_name}' (violates §32.1)"
-                )
+    for crate in (REGION_CRATE, REFINE_CRATE):
+        errors.extend(dependency_errors(crate.name, (crate / "Cargo.toml").read_text(encoding="utf-8")))
     return errors
 
 

@@ -200,7 +200,7 @@ def component_divergence(lines, arch, attempt):
     return None
 
 
-def observation(row, manifest, arch, step):
+def observation(row, manifest, arch, step, *, interrupted=False):
     """Accept only the fixed public fields. Errors identify the first mismatch without echoing guest bytes."""
     if not isinstance(row, dict) or not 1 <= step <= len(CASES[arch]):
         raise ValueError("unexpected row")
@@ -209,6 +209,8 @@ def observation(row, manifest, arch, step):
     attempt = f"{PREFIX[arch]}-{suffix}-{run}"
     expected = dict(arch=arch, run=run, tree=manifest["tree"], case=case, step=step,
                     machine=machine, cpu=cpu, attempt=attempt, embedding="Native", returncode=0)
+    if interrupted and row.get("unreached") is True:
+        expected.update(returncode=None, unreached=True)
     if set(row) != expected.keys() | {"marker_lines", "efi_sha256", "image_sha256"}:
         raise ValueError("row schema")
     for key, value in expected.items():
@@ -218,7 +220,17 @@ def observation(row, manifest, arch, step):
         digest = row[key]
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
             raise ValueError(key)
-    marker_stream(row["marker_lines"], arch, machine, cpu, attempt, refusal, MEBIBYTES.get(case, 128), case)
+    stream = row["marker_lines"]
+    if "unreached" in expected:
+        if stream != []:
+            raise ValueError("unreached guest emitted markers")
+        return
+    if not isinstance(stream, list) or not all(isinstance(line, str) for line in stream):
+        raise ValueError("marker stream")
+    boot = [line for line in stream if not line.startswith(COMPONENT_PREFIX)]
+    marker_stream(boot, arch, machine, cpu, attempt, refusal, MEBIBYTES.get(case, 128), case)
+    if error := component_divergence(stream, arch, attempt):
+        raise ValueError(error)
 
 
 def marker_stream(lines, arch, machine, cpu, attempt, refusal, mebibytes, case=None):

@@ -106,8 +106,9 @@ class Probe:
     # Each value gives the subject count, first divergence (zero on clean
     # traces), and the observed response. No pass/fail bit comes from Rust.
     observations: dict
-    # Some seeds are selected by the CLI harness, inside a Rust integration test.
+    # Exact registry reference, including seeds selected by a CLI inside a Rust test.
     seed: str | None = None
+    embedding: str = "Simulated"
 
 
 def lab(samples):
@@ -147,6 +148,23 @@ REGION = {
              "visible scoped_join_count mutant_leaked_count", ("mutant_leaked_count", 1)),
     "scope": ("sta03", "fos-nwc7-hidden-rows-do-not-alter-budget-cost-or-trigger-errors",
               "plain_cost hidden_cost plain_sum hidden_sum non_select_refused", None),
+    "projection": ("sta03", "fos-0n0w-mid-batch-crash-restart-matches-clean-replay-digest",
+                   "prior_seq unpublished_seq stopped_seq committed_seq rolled_back_on_cut "
+                   "digest_matches_clean_replay first_difference fork_refused damaged_seq kept_view "
+                   "restart_seq interrupted_rebuilds allocation_refused recovered_head_matches prior_sum restart_sum",
+                   ("first_difference", 0)),
+    "rebuild": ("sta03", "fos-gcl9-isolated-replicas-match-genesis-rebuild-digest-and-queries",
+                "cut visible sum join_pairs cost replica_digests_equal genesis_digest_equal authorized_queries_equal", None),
+    "lag": ("sta03", "fos-8m3d-cancel-lagging-replica-preserves-cut-and-real-lag",
+            "cut visible sum real_lag prior_seq_preserved zero_partial_rows", None),
+    "authority": ("sta03", "fos-75i1-stalled-projection-conflicting-batches-and-appender-takeover",
+                  "generation durable_commits lost_reply_reconciled stale_second_rejected "
+                  "old_appender_fenced changed_precondition_rejected changed_payload_rejected "
+                  "stale_takeover_rejected delayed_writer_fenced active_appender",
+                  ("changed_precondition_rejected", False)),
+    "mandatory": ("sta03", "fos-ac8w-unknown-never-skippable-authority-record-halts-projector",
+                  "applied_seq_stopped halted_before_unknown forged_optional_rejected",
+                  ("forged_optional_rejected", False)),
     "recycle": ("sto04", "fos-9zk6-recycled-staging-slot-rejects-predecessor-prepared",
                 "predecessor active_unsettled lsn reply", ("predecessor", "Accepted")),
     "cancel": ("sto04", "fos-az9f-rename-paused-around-commit-cas-forced-close",
@@ -254,6 +272,51 @@ RETIRE = {
     **{f"retire-{page}-{phase}-corrupt-{step}": (6, step + 1, "mismatch")
        for page in PAGES for phase in PHASES for step in range(6)},
 }
+# The client retains its acknowledged hashes independently of Witness. Each
+# first tear is followed by another on the opposite slot, then a lost group.
+# These receipts exercise one shared obligation of INV-17 and INV-37.
+SYNC_RECOVERY = witness("fos_im684_sync_survives_successive_torn_slot_repairs", {
+    "sync-repair-1-1": (1, 0, "1-2-true-Ok(())"),
+    "sync-repair-1-2": (2, 0, "2-4-true-Ok(())"),
+    "sync-lost-1": (3, 3, "2-Some(IntegrityRepairRequired)-Some(IntegrityRepairRequired)"),
+    "sync-repair-2-1": (2, 0, "2-3-true-Ok(())"),
+    "sync-repair-2-2": (3, 0, "3-5-true-Ok(())"),
+    "sync-lost-2": (4, 4, "3-Some(IntegrityRepairRequired)-Some(IntegrityRepairRequired)"),
+    "sync-repair-3-1": (3, 0, "3-4-true-Ok(())"),
+    "sync-repair-3-2": (4, 0, "4-6-true-Ok(())"),
+    "sync-lost-3": (5, 5, "4-Some(IntegrityRepairRequired)-Some(IntegrityRepairRequired)"),
+})
+WITNESS_CHAIN = witness("fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_root", {
+    "witness-stable": (5, 0, "root-true"),
+    "witness-chain": (5, 2, "broken-link-ack-refused-true"),
+})
+SWAPPED_LEAF = "fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root"
+MMR_INCLUSION = Probe("fos-nucleus-region-test", "sta01_mmr", SWAPPED_LEAF, {
+    "mmr-inclusion": (11, 0, "Ok(())"), "mmr-swap": (11, 3, "Err(MmrRootMismatch)"),
+}, seed="crates/nucleus/fos-nucleus-region/tests/sta01_mmr.rs#" + SWAPPED_LEAF)
+EMPTY_VIEW = "fos_b327_isolated_witness_depot_and_empty_atlas_rebuild"
+ATLAS_LIVE = Probe("hosted-plane-test", "hst02", EMPTY_VIEW, {
+    # Live sequence, starting bytes, rebuilt sequence, roots, equal digest,
+    # byte-identical saved view and untouched Witness.
+    "atlas-live": (4, 0, "4-0-4-1-true-true-true"),
+    "atlas-tail": (4, 4, "3-3-true"),
+    # Refusal and preservation of both the damaged log and last good view.
+    "atlas-payload": (4, 2, "true-true-true"),
+    "atlas-extra": (4, 1, "true-true-true"),
+    "atlas-crlf": (4, 1, "true-true-true"),
+}, seed="crates/services/hosted-plane/tests/hst02.rs#" + EMPTY_VIEW, embedding="Hosted")
+ATLAS_CUT = Probe("hosted-plane-test", "sta01_hosted_mmr", "fos_im684_atlas_rebuild_uses_only_the_verified_mmr_cut", {
+    "atlas-cut": (2, 0, "1-2-2"),
+    "atlas-unsettled": (2, 2, "true-true"),
+    "atlas-short": (2, 2, "true-true"),
+}, embedding="Hosted")
+ATLAS_REPLAY = Probe("fos-nucleus-region-test", "nuc02_e2e", "nuc02_e2e_harness_passes_controls", {
+    "region-projection": (16, 7, "2,2,2,4,true,true,3,true,3,true,4,5,true,true,110,115"),
+    "region-rebuild": (8, 0, "4,2,45,4,2,true,true,true"),
+    "region-lag": (6, 0, "1,1,100,3,true,true"),
+    "region-authority": (10, 6, "2,1,true,true,true,true,true,true,true,2"),
+    "region-mandatory": (3, 3, "1,true,true"),
+})
 PROBES = {
     8: [lab({
         "fos-1t1z-valid-cancel-bound": (8, 0, "clean-4096"),
@@ -267,15 +330,15 @@ PROBES = {
         "region-denial": (4, 1, "Deny,true,true,0"),
         "region-withheld": (4, 1, "IntentNotDurable,PermitExpiredOrRevoked,0,0"),
     })],
-    14: [witness("fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root", {
-        "mmr-inclusion": (11, 0, "Ok(())"), "mmr-swap": (11, 3, "Err(MmrRootMismatch)"),
-    })],
+    14: [MMR_INCLUSION, WITNESS_CHAIN, ATLAS_REPLAY, ATLAS_CUT],
+    15: [ATLAS_LIVE, ATLAS_CUT, ATLAS_REPLAY],
     16: [lab({
         "fos-1t1z-valid-epoch-order": (4, 0, "clean-4096"),
         "fos-1t1z-fault-epoch-order-violation": (3, 3, "EpochOrder-4096"),
     }), scenario("nuc09", REGION["alias"][1], {
         "region-alias": (4, 2, "2,StalePagerGeneration,StalePagerGeneration,66"),
     })],
+    17: [SYNC_RECOVERY],
     19: [Probe("fos-refine-test", "refine_e2e", "refine_e2e_harness_passes_controls", {
         "cx-uncharged": (5, 3, "attribution-0-5-0-50"),
     }, "scripts/test_nuc13_e2e.py#nuc13-negative-controls"),
@@ -286,6 +349,18 @@ PROBES = {
         "fos-xrf8-fault-missed-irq-wake": (4, 4, "MissedProgress-4096"),
         "fos-xrf8-fault-stale-dma-recycle": (3, 2, "DmaOwnershipViolation-4096"),
     })],
+    25: [
+        Probe("fos-fuzz-test", "nuc03_smp_lab", "fos_8jmrg_lab_judge_catches_each_planted_defect", {
+            "cancel-Whole-served": (3, 0, "clean"), "cancel-Whole-bypassed": (3, 3, "Starvation-0"),
+            "cancel-Shared-served": (3, 0, "clean"), "cancel-Shared-bypassed": (3, 3, "Starvation-0"),
+        }),
+        Probe("fos-fuzz-test", "nuc03_smp_lab",
+              "fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets", {
+            # 96 churn seeds and 8 cancellation floods. A run must exercise
+            # every common class and each scheduler's own inbox cases.
+            "lanes-Whole": (104, 0, "22"), "lanes-Shared": (104, 0, "26"),
+        }),
+    ],
     27: [Probe("fos-frame-api-test", "frm05_frm17",
                "fos_b8s5_typed_transitions_and_retirement_tokens_4k_and_16k", {
         **{f"retire-acked-{page}": (1, 0, "reclaimed-true") for page in PAGES},
@@ -312,11 +387,18 @@ PROBES = {
         "region-reserve": (22, 0, "clean"), "region-protected": (22, 10, "mismatch"),
         "region-permit": (22, 18, "mismatch"),
     })],
-    37: [witness("fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_root", {
-        "witness-stable": (5, 0, "root-true"),
-        "witness-unflushed": (5, 4, "Err(FrontierNotFlushed)"),
-        "witness-corrupt": (5, 5, "Some(IntegrityRepairRequired)"),
+    34: [Probe("fos-nucleus-sched-test", "nuc03",
+               "fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt", {
+        "donation-cost": (1, 0, "50,7,1500000,1500000"),
+        "donation": (2, 0, "true,false,0,500000,1500000,true"),
+        "donation-throttle": (3, 3, "Err(DonatedBudgetThrottled(50))"),
     })],
+    37: [witness(WITNESS_CHAIN.case, {
+        **WITNESS_CHAIN.observations,
+        "witness-unflushed": (5, 4, "Err(FrontierNotFlushed)"),
+        "witness-proof": (5, 5, "Err(IntegrityRepairRequired)-Err(IntegrityRepairRequired)"),
+        "witness-corrupt": (5, 5, "Some(IntegrityRepairRequired)"),
+    }), SYNC_RECOVERY],
     48: [
         Probe("fos-frame-api-test", "frm16_unwind",
               "fos_3ujm_interrupt_stack_pivot_at_every_ownership_change", {
@@ -336,14 +418,15 @@ REMAINING = {
     8: "M1 and NUC.20 hung activation",
     11: "M17 alias model",
     13: "M5 permit ordering and observed durable release",
-    14: "STA.01 stream chain and recovered cut",
     16: "NUC.09 coherent read and M4",
     17: "STO.10 filesystem and STA.01 Witness protected crash profiles",
     21: "all served Nerve methods and preview mutation control",
     24: "NUC.19 guard and M19 descriptor control",
+    25: "NUC.03 finalizer priority, service floor, admission and contention cap",
     27: "M17 CPU retirement",
     28: "M3, NUC.07 and region close census",
     31: "NUC.09 sticky writeback faults on every holder, M4",
+    37: "STA.01 device persistence faults and independent recovery under §18.12",
     38: "caller-visible hostile text, labels and disclosure",
     50: "M20 and STO.05 publication",
 }
@@ -439,6 +522,7 @@ def check_probe(probe, seen, terminal, suite, binding):
     samples = {name: seen[name] for name in probe.observations if name in seen}
     digest = hashlib.sha256(json.dumps(samples, sort_keys=True).encode()).hexdigest() if samples else None
     return dict(target=probe.target, fixture=probe.fixture, case=probe.case, binding=binding,
+                embedding=probe.embedding,
                 observations_sha256=digest,
                 expected=len(probe.observations), observed=ran, verdict=state,
                 first_difference=next(iter(differences), None))
@@ -478,11 +562,11 @@ def audit(root: Path, manifest, index, results, g0, terminal):
         if n in REMAINING or row["checker"] == "missing":
             states.append(MISSING)
         if checks and row["checker"] != "missing":
-            if row["embedding"] != "Simulated":
+            if row["embedding"] != checks[0]["embedding"]:
                 raise ValueError(f"wrong embedding for {key}")
             seeds = {p.seed for p in PROBES[n] if p.seed}
             if seeds and seeds != {row["seeded_violation"]}:
-                raise ValueError(f"other CLI seed for {key}")
+                raise ValueError(f"other seed for {key}")
             if not seeds and n not in REMAINING and not row["seeded_violation"].endswith("#" + checks[0]["case"]):
                 raise ValueError(f"other seed for {key}")
         decisions[key] = verdict(states)

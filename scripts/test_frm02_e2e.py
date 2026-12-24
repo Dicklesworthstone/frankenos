@@ -985,6 +985,10 @@ def run_qemu_case(
         "returncode": rc,
         "elapsed_ms": elapsed_ms,
         "marker_lines": marker_lines,
+        # Preserve the physical position of each FRM.16 crossing relative to
+        # trap setup and timer bring-up. Never reconstruct it from separate lists.
+        "component_trace": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                            if ln.lstrip(" \t").startswith(("FOS_BOOT:", "FOS_COMPONENT:"))],
         "slot_lines": [line.strip() for line in clean_out.splitlines()
                        if line.lstrip().startswith("FOS_SLOT:")],
         "pci_lines": pci_lines,
@@ -1887,7 +1891,10 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
                 "efi_sha256", "image_sha256", "returncode", "marker_lines", "embedding")
         for event in events:
             if event["embedding"] == "Native":
-                print("row=frame " + json.dumps({k: event[k] for k in keys}, sort_keys=True))
+                wire = {k: event[k] for k in keys}
+                if event["unreached"] and event["first_divergence"] is None:
+                    wire["unreached"] = True
+                print("row=frame " + json.dumps(wire, sort_keys=True))
     return counts
 
 
@@ -2132,6 +2139,7 @@ def main() -> int:
                      else None)
         div = (image_divergence(before, img.read_bytes(), "unreached") if res["unreached"] else
                case_divergence(res, "x86_64", attempt, mode, req_tokens, inventory, disk_facts(img))
+               or frame_evidence.component_divergence(res["component_trace"], "x86_64", attempt)
                or image_divergence(before, img.read_bytes(), mode))
         if cid == "fos-64e-721-clean-boot-rdrand" and div is None and not res["unreached"]:
             clean_markers_for_corrupt_check = list(markers)
@@ -2152,7 +2160,7 @@ def main() -> int:
                 "mode": mode,
                 "judged_verdict": judged.get("verdict"),
                 "stages_passed": judged.get("stages_passed"),
-                "marker_lines": markers if div is None else [],
+                "marker_lines": res["component_trace"] if div is None else [],
                 "pci_lines": res["pci_lines"] if div is None else [],
                 "acpi_lines": res["acpi_lines"] if div is None else [],
                 "topology_lines": res["topology_lines"] if div is None else [],

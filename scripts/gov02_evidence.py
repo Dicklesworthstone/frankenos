@@ -7,7 +7,7 @@ LANE = "GOV.02 registries and unsafe ledger"
 TEST = "gov02_e2e_harness_passes_all_cases"
 REPLAY = "python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check"
 CLEAN = "invariants=57 allowlist=16 ledger_sites=0 models=22 abi_paths=4 unsafe_sites=0 edges=4"
-CLEAN_LIVE = "invariants=57 allowlist=16 ledger_sites=186 models=22 abi_paths=4 unsafe_sites=186 edges=4"
+CLEAN_LIVE = "invariants=57 allowlist=16 ledger_sites=199 models=22 abi_paths=4 unsafe_sites=199 edges=4"
 COMPILED_CASES = frozenset({
     "fn3-compiled-unsafe-control",
     "fn3-omitted-compiled-unsafe-site",
@@ -49,8 +49,8 @@ CASES = (
         "invariants=57 allowlist=16 ledger_sites=2 models=22 abi_paths=4 unsafe_sites=2 edges=4",
     ),
     ("fn3-omitted-compiled-unsafe-site", 1, "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:14 UnledgeredUnsafeSite"),
-    ("fn3-freestanding-dropped-site", 1, "UnsafeLedger 143 fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1705 UnledgeredUnsafeSite"),
-    ("fn3-freestanding-orphan-ledger-row", 1, "UnsafeLedger 187 SITE-ARM-ORPHAN StaleLedgerRow"),
+    ("fn3-freestanding-dropped-site", 1, "UnsafeLedger 156 fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1705 UnledgeredUnsafeSite"),
+    ("fn3-freestanding-orphan-ledger-row", 1, "UnsafeLedger 200 SITE-ARM-ORPHAN StaleLedgerRow"),
     ("fn3-forbidden-allowlist-facade", 1, "UnsafeCrates 17 fos-frame-api ForbiddenAllowlistEntry"),
     ("7nn-valid-graft-cap-control", 0, CLEAN.replace("edges=4", "edges=5")),
     ("7nn-shipped-to-lab-edge", 1, "Edges 5 fos-seam-hosted->fos-lab:normal ForbiddenCargoEdge"),
@@ -74,7 +74,7 @@ CASES = (
         "g1-invariants-gate-did-not-run-missing",
         2,
         "status=did-not-run group=Invariants gate=G1 registered=57 due=32 live=29 missing=3 "
-        "missing_by_owner=AGT.02:FOS-INV-21:fos-zckc7.5,AGT.02:FOS-INV-38:fos-zckc7.5,STO.10:FOS-INV-17:fos-3uj6m.1",
+        "missing_by_owner=AGT.02:FOS-INV-21:fos-im684,AGT.02:FOS-INV-38:fos-im684,STO.10:FOS-INV-17:fos-3uj6m",
     ),
     ("g1-invariants-dropped-row", 1, "Invariants 19 FOS-INV-19 MissingRequiredInvariant"),
     ("g1-invariants-wrong-gate", 1, "Invariants 17 FOS-INV-19 InvalidStage"),
