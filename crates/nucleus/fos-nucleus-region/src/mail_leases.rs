@@ -23,7 +23,7 @@
 #![forbid(unsafe_code)]
 
 use fos_frame_sync::AllocBudget;
-use fos_nucleus_collections::FallibleVec;
+use fos_nucleus_collections::{FallibleMap, FallibleVec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediationLevel {
@@ -88,6 +88,10 @@ pub struct D2AdmissionKey {
 
 impl D2AdmissionKey {
     pub const DEFAULT_MAIL_SEND_METHOD: u16 = 1;
+
+    const fn session(self) -> (u64, u64) {
+        (self.principal, self.session_id)
+    }
 
     pub const fn default_live_send(principal: u64, client_msg_key: u64) -> Self {
         Self {
@@ -187,6 +191,66 @@ struct AdmissionRecord {
     disposition: AdmissionDisposition,
 }
 
+impl AdmissionRecord {
+    fn pins_epoch(&self) -> bool {
+        matches!(
+            self.disposition,
+            AdmissionDisposition::PendingPublication { .. }
+                | AdmissionDisposition::UnknownOutcome { .. }
+        )
+    }
+
+    fn matches_delivery(&self, event: Option<&MailEvent>) -> bool {
+        match self.disposition {
+            AdmissionDisposition::UnknownOutcome { .. } => {
+                self.key.mode == SubmissionMode::Live && event.is_none()
+            }
+            AdmissionDisposition::SimulatedPreview {
+                recipient_principal,
+                label,
+                body_hash,
+            } => {
+                self.key.mode == SubmissionMode::Simulated
+                    && event.is_none()
+                    && recipient_principal == self.args.recipient_principal
+                    && label == self.args.label
+                    && body_hash == self.args.body_hash
+            }
+            AdmissionDisposition::PendingPublication {
+                db_receipt_seq,
+                recipient_principal,
+                label,
+                body_hash,
+            }
+            | AdmissionDisposition::TerminalCommitted {
+                db_receipt_seq,
+                recipient_principal,
+                label,
+                body_hash,
+            } => {
+                self.key.mode == SubmissionMode::Live
+                    && recipient_principal == self.args.recipient_principal
+                    && label == self.args.label
+                    && body_hash == self.args.body_hash
+                    && event.is_some_and(|e| {
+                        e.event_seq == db_receipt_seq
+                            && e.recipient_principal == recipient_principal
+                            && e.label == label
+                            && e.body_hash == body_hash
+                    })
+            }
+        }
+    }
+}
+
+/// Keep the full key for the delivery oracle without exposing the sender's
+/// session, epoch or method in the recipient's inbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Delivery {
+    key: D2AdmissionKey,
+    event: MailEvent,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MailLeaseError {
     OutOfMemory,
@@ -194,9 +258,12 @@ pub enum MailLeaseError {
     MailboxNotFound,
     ForgedSenderDenied,
     PrincipalRevoked,
+    DisclosureDenied,
     ContactBlocked,
     /// Appendix D.2 exit code 4: same scoped key reused for a different recipient, payload, or label.
     AdmissionConflict,
+    /// This session has already closed the entire retry epoch.
+    AdmissionExpired,
     /// Bounded admission store cannot evict required duplicate protection; refuse fresh admission!
     AdmissionStoreFull,
     PathNotFound,
@@ -214,11 +281,13 @@ impl MailLeaseError {
             Self::InvalidConfig => 2,
             Self::MailboxNotFound | Self::PathNotFound => 3,
             Self::AdmissionConflict
+            | Self::AdmissionExpired
             | Self::LeaseHeld(_)
             | Self::StaleLeaseToken
             | Self::StaleBootGeneration => 4,
             Self::ForgedSenderDenied
             | Self::PrincipalRevoked
+            | Self::DisclosureDenied
             | Self::ContactBlocked
             | Self::NotLeaseHolder => 5,
             Self::OutOfMemory | Self::AdmissionStoreFull => 6,
@@ -279,8 +348,11 @@ pub struct MailLeaseRuntime {
     mailboxes: FallibleVec<Mailbox>,
     contacts: FallibleVec<(u64, u64)>,
     revoked_principals: FallibleVec<u64>,
+    // A missing cut permits epoch zero. A retired session must never become
+    // indistinguishable from a session that has not submitted anything yet.
+    retired_through: FallibleMap<(u64, u64), Option<u64>>,
     admissions: FallibleVec<AdmissionRecord>,
-    events: FallibleVec<MailEvent>,
+    events: FallibleVec<Delivery>,
     aliases: FallibleVec<PathAlias>,
     leases: FallibleVec<ActiveLease>,
 }
@@ -298,6 +370,7 @@ impl MailLeaseRuntime {
             mailboxes: FallibleVec::new(),
             contacts: FallibleVec::new(),
             revoked_principals: FallibleVec::new(),
+            retired_through: FallibleMap::new(),
             admissions: FallibleVec::new(),
             events: FallibleVec::new(),
             aliases: FallibleVec::new(),
@@ -305,8 +378,8 @@ impl MailLeaseRuntime {
         }
     }
 
-    /// Set a strict capacity bound on the durable D.2 admission table so fresh admissions fail
-    /// closed (`AdmissionStoreFull`) before discarding required duplicate-protection entries.
+    /// Bound both live records and session fences. When either table fills,
+    /// refuse growth instead of evicting duplicate protection.
     pub fn set_max_admission_entries(&mut self, cap: Option<usize>) {
         self.max_admission_entries = cap;
     }
@@ -324,7 +397,12 @@ impl MailLeaseRuntime {
         self.admissions
             .as_slice()
             .iter()
-            .filter(|r| matches!(r.disposition, AdmissionDisposition::PendingPublication { .. }))
+            .filter(|r| {
+                matches!(
+                    r.disposition,
+                    AdmissionDisposition::PendingPublication { .. }
+                )
+            })
             .count()
     }
 
@@ -469,7 +547,13 @@ impl MailLeaseRuntime {
             return Err(MailLeaseError::InvalidConfig);
         }
         self.aliases
-            .try_push(PathAlias { path_hash, object_id }, budget)
+            .try_push(
+                PathAlias {
+                    path_hash,
+                    object_id,
+                },
+                budget,
+            )
             .map_err(|_| MailLeaseError::OutOfMemory)
     }
 
@@ -482,15 +566,44 @@ impl MailLeaseRuntime {
             .ok_or(MailLeaseError::PathNotFound)
     }
 
+    fn check_session(&self, key: D2AdmissionKey) -> Result<(), MailLeaseError> {
+        if self.is_principal_revoked(key.principal) {
+            return Err(MailLeaseError::PrincipalRevoked);
+        }
+        if let Some(Some(cut)) = self.retired_through.get(&key.session())
+            && key.idempotency_epoch <= *cut
+        {
+            return Err(MailLeaseError::AdmissionExpired);
+        }
+        Ok(())
+    }
+
+    fn record_admission(
+        &mut self,
+        record: AdmissionRecord,
+        budget: &mut AllocBudget,
+    ) -> Result<(), MailLeaseError> {
+        // Fund the complete change before publishing the new session. The
+        // reserved push cannot grow the vector or consume another permit.
+        self.admissions
+            .try_reserve(1, budget)
+            .map_err(|_| MailLeaseError::OutOfMemory)?;
+        let session = record.key.session();
+        if self.retired_through.get(&session).is_none() {
+            self.retired_through
+                .try_insert(session, None, budget)
+                .map_err(|_| MailLeaseError::OutOfMemory)?;
+        }
+        self.admissions
+            .try_push(record, budget)
+            .map_err(|_| MailLeaseError::OutOfMemory)
+    }
+
     fn replay_disposition_with_disclosure_check(
         &self,
-        caller_principal: u64,
         caller_clearance: u8,
         disp: AdmissionDisposition,
     ) -> Result<AdmissionReply, MailLeaseError> {
-        if self.is_principal_revoked(caller_principal) {
-            return Err(MailLeaseError::PrincipalRevoked);
-        }
         match disp {
             AdmissionDisposition::UnknownOutcome { probe_ref } => {
                 Ok(AdmissionReply::UnknownOutcome {
@@ -499,6 +612,9 @@ impl MailLeaseRuntime {
                     retryable: false,
                     exit_code: 11,
                 })
+            }
+            AdmissionDisposition::PendingPublication { label, .. } if caller_clearance < label => {
+                Err(MailLeaseError::DisclosureDenied)
             }
             AdmissionDisposition::PendingPublication {
                 db_receipt_seq,
@@ -567,30 +683,36 @@ impl MailLeaseRuntime {
         if key.principal == 0 {
             return Err(MailLeaseError::InvalidConfig);
         }
-        if self.is_principal_revoked(key.principal) {
-            return Err(MailLeaseError::PrincipalRevoked);
-        }
+        self.check_session(key)?;
 
         // 1. Check existing D.2 admission entry ABOVE the recipient cursor FIRST!
-        if let Some(existing) = self.admissions.as_slice().iter().find(|r| r.key == key).copied() {
+        if let Some(existing) = self
+            .admissions
+            .as_slice()
+            .iter()
+            .find(|r| r.key == key)
+            .copied()
+        {
             if existing.args != args {
                 return Err(MailLeaseError::AdmissionConflict);
             }
-            return self.replay_disposition_with_disclosure_check(
-                key.principal,
-                caller_clearance,
-                existing.disposition,
-            );
+            return self
+                .replay_disposition_with_disclosure_check(caller_clearance, existing.disposition);
         }
 
         // 2. Enforce bounded duplicate-protection capacity BEFORE admitting a fresh key!
         if let Some(cap) = self.max_admission_entries
-            && self.admissions.len() >= cap
+            && (self.admissions.len() >= cap
+                || (self.retired_through.len() >= cap
+                    && self.retired_through.get(&key.session()).is_none()))
         {
             return Err(MailLeaseError::AdmissionStoreFull);
         }
 
         // 3. Validate target mailbox and contact policy.
+        if self.is_principal_revoked(args.recipient_principal) {
+            return Err(MailLeaseError::PrincipalRevoked);
+        }
         let Some(rpos) = self
             .mailboxes
             .as_slice()
@@ -612,20 +734,18 @@ impl MailLeaseRuntime {
 
         // 4. Simulated mode NEVER populates live mailbox state or live admission keys!
         if key.mode == SubmissionMode::Simulated {
-            self.admissions
-                .try_push(
-                    AdmissionRecord {
-                        key,
-                        args,
-                        disposition: AdmissionDisposition::SimulatedPreview {
-                            recipient_principal: args.recipient_principal,
-                            label: args.label,
-                            body_hash: args.body_hash,
-                        },
+            self.record_admission(
+                AdmissionRecord {
+                    key,
+                    args,
+                    disposition: AdmissionDisposition::SimulatedPreview {
+                        recipient_principal: args.recipient_principal,
+                        label: args.label,
+                        body_hash: args.body_hash,
                     },
-                    budget,
-                )
-                .map_err(|_| MailLeaseError::OutOfMemory)?;
+                },
+                budget,
+            )?;
             return Ok(AdmissionReply::SimulatedOnly {
                 replayed: false,
                 exit_code: 0,
@@ -639,16 +759,14 @@ impl MailLeaseRuntime {
             let next_probe = probe_ref
                 .checked_add(1)
                 .ok_or(MailLeaseError::InvalidConfig)?;
-            self.admissions
-                .try_push(
-                    AdmissionRecord {
-                        key,
-                        args,
-                        disposition: AdmissionDisposition::UnknownOutcome { probe_ref },
-                    },
-                    budget,
-                )
-                .map_err(|_| MailLeaseError::OutOfMemory)?;
+            self.record_admission(
+                AdmissionRecord {
+                    key,
+                    args,
+                    disposition: AdmissionDisposition::UnknownOutcome { probe_ref },
+                },
+                budget,
+            )?;
             self.next_probe_ref = next_probe;
             return Ok(AdmissionReply::UnknownOutcome {
                 probe_ref,
@@ -677,36 +795,29 @@ impl MailLeaseRuntime {
                 body_hash: args.body_hash,
             }
         };
-        // Reserve admission entry BEFORE pushing event so OOM leaves zero orphan event!
-        self.admissions
-            .try_push(
-                AdmissionRecord {
-                    key,
-                    args,
-                    disposition: disp,
-                },
-                budget,
-            )
+        self.events
+            .try_reserve(1, budget)
             .map_err(|_| MailLeaseError::OutOfMemory)?;
-        if self
-            .events
-            .try_push(
-                MailEvent {
-                    recipient_principal: args.recipient_principal,
-                    event_seq: seq,
-                    sender_principal: key.principal,
-                    client_msg_key: key.client_msg_key,
-                    label: args.label,
-                    body_hash: args.body_hash,
-                    acked: false,
-                },
-                budget,
-            )
-            .is_err()
-        {
-            let _ = self.admissions.pop();
-            return Err(MailLeaseError::OutOfMemory);
-        }
+        self.record_admission(
+            AdmissionRecord {
+                key,
+                args,
+                disposition: disp,
+            },
+            budget,
+        )?;
+        let event = MailEvent {
+            recipient_principal: args.recipient_principal,
+            event_seq: seq,
+            sender_principal: key.principal,
+            client_msg_key: key.client_msg_key,
+            label: args.label,
+            body_hash: args.body_hash,
+            acked: false,
+        };
+        self.events
+            .try_push(Delivery { key, event }, budget)
+            .map_err(|_| MailLeaseError::OutOfMemory)?;
         if let Some(rm) = self.mailboxes.get_mut(rpos) {
             rm.next_event_seq = next_seq;
         }
@@ -728,15 +839,18 @@ impl MailLeaseRuntime {
         if caller_principal != key.principal {
             return Err(MailLeaseError::ForgedSenderDenied);
         }
-        let Some(rec) = self.admissions.as_slice().iter().find(|r| r.key == key).copied() else {
+        self.check_session(key)?;
+        let Some(rec) = self
+            .admissions
+            .as_slice()
+            .iter()
+            .find(|r| r.key == key)
+            .copied()
+        else {
             return Ok(None);
         };
-        self.replay_disposition_with_disclosure_check(
-            caller_principal,
-            caller_clearance,
-            rec.disposition,
-        )
-        .map(Some)
+        self.replay_disposition_with_disclosure_check(caller_clearance, rec.disposition)
+            .map(Some)
     }
 
     /// Bounded post-restart archive repair: completes a deferred Git archive publication,
@@ -768,34 +882,32 @@ impl MailLeaseRuntime {
         }
     }
 
-    /// Compact old terminal admission tombstones subsumed by `idempotency_epoch_watermark`.
-    /// Unresolved entries (`UnknownOutcome`, `PendingPublication`) ALWAYS survive compaction!
-    pub fn compact_admissions(&mut self, idempotency_epoch_watermark: u64) -> usize {
-        let mut removed = 0usize;
-        let mut idx = 0usize;
-        while idx < self.admissions.len() {
-            let rec = self.admissions.as_slice()[idx];
-            let can_evict = matches!(
-                rec.disposition,
-                AdmissionDisposition::TerminalCommitted { .. }
-                    | AdmissionDisposition::SimulatedPreview { .. }
-            ) && rec.key.idempotency_epoch <= idempotency_epoch_watermark;
-            if can_evict {
-                // Swap-remove preserves all remaining unresolved and above-watermark records!
-                let last = self.admissions.len() - 1;
-                if idx != last {
-                    let tail = self.admissions.as_slice()[last];
-                    if let Some(slot) = self.admissions.get_mut(idx) {
-                        *slot = tail;
-                    }
-                }
-                let _ = self.admissions.pop();
-                removed += 1;
-            } else {
-                idx += 1;
+    /// Model a synchronized retirement cut (§20.1). An unresolved effect pins
+    /// its whole epoch and every successor in that session, including previews.
+    pub fn compact_admissions(&mut self, requested_through: u64) -> usize {
+        for i in 0..self.retired_through.len() {
+            let (session, previous) = self.retired_through.as_slice()[i];
+            let first_pin = self
+                .admissions
+                .as_slice()
+                .iter()
+                .filter(|r| r.key.session() == session && r.pins_epoch())
+                .map(|r| r.key.idempotency_epoch)
+                .min();
+            let cut = match first_pin {
+                Some(epoch) if epoch <= requested_through => epoch.checked_sub(1),
+                _ => Some(requested_through),
+            };
+            if let Some(slot) = self.retired_through.get_mut(&session) {
+                *slot = previous.max(cut);
             }
         }
-        removed
+        let before = self.admissions.len();
+        self.admissions.retain(|r| {
+            !matches!(self.retired_through.get(&r.key.session()),
+                Some(Some(cut)) if r.key.idempotency_epoch <= *cut)
+        });
+        before - self.admissions.len()
     }
 
     /// `fos-s37n` + `fos-3a9uy`: Send mail with strictly `Cx`-authenticated sender identity and
@@ -822,8 +934,15 @@ impl MailLeaseRuntime {
         let caller_clearance = self
             .mailbox(cx_principal)
             .map_or(u8::MAX, |m| m.clearance.max(label));
-        match self.submit_mail_d2(key, claimed_sender, caller_clearance, args, false, false, budget)?
-        {
+        match self.submit_mail_d2(
+            key,
+            claimed_sender,
+            caller_clearance,
+            args,
+            false,
+            false,
+            budget,
+        )? {
             AdmissionReply::AcceptedFresh { event_seq, .. }
             | AdmissionReply::TerminalReplay {
                 db_receipt_seq: event_seq,
@@ -849,6 +968,9 @@ impl MailLeaseRuntime {
         recipient_principal: u64,
         budget: &mut AllocBudget,
     ) -> Result<FallibleVec<MailEvent>, MailLeaseError> {
+        if self.is_principal_revoked(recipient_principal) {
+            return Err(MailLeaseError::PrincipalRevoked);
+        }
         let Some(rpos) = self
             .mailboxes
             .as_slice()
@@ -860,7 +982,8 @@ impl MailLeaseRuntime {
         let cursor = self.mailboxes.as_slice()[rpos].acked_cursor;
         let mut out = FallibleVec::new();
         let mut max_lbl = self.mailboxes.as_slice()[rpos].taint_label;
-        for &e in self.events.as_slice() {
+        for delivery in self.events.as_slice() {
+            let e = delivery.event;
             if e.recipient_principal == recipient_principal && e.event_seq > cursor {
                 out.try_push(e, budget)
                     .map_err(|_| MailLeaseError::OutOfMemory)?;
@@ -881,6 +1004,9 @@ impl MailLeaseRuntime {
         recipient_principal: u64,
         event_seq: u64,
     ) -> Result<u64, MailLeaseError> {
+        if self.is_principal_revoked(recipient_principal) {
+            return Err(MailLeaseError::PrincipalRevoked);
+        }
         let Some(rpos) = self
             .mailboxes
             .as_slice()
@@ -889,7 +1015,9 @@ impl MailLeaseRuntime {
         else {
             return Err(MailLeaseError::MailboxNotFound);
         };
-        let max_valid = self.mailboxes.as_slice()[rpos].next_event_seq.saturating_sub(1);
+        let max_valid = self.mailboxes.as_slice()[rpos]
+            .next_event_seq
+            .saturating_sub(1);
         if event_seq > max_valid {
             return Err(MailLeaseError::InvalidConfig);
         }
@@ -899,11 +1027,11 @@ impl MailLeaseRuntime {
             rm.acked_cursor = event_seq;
         }
         for i in 0..self.events.len() {
-            if let Some(em) = self.events.get_mut(i)
-                && em.recipient_principal == recipient_principal
-                && em.event_seq <= event_seq
+            if let Some(delivery) = self.events.get_mut(i)
+                && delivery.event.recipient_principal == recipient_principal
+                && delivery.event.event_seq <= event_seq
             {
-                em.acked = true;
+                delivery.event.acked = true;
             }
         }
         Ok(self.mailboxes.as_slice()[rpos].acked_cursor)
@@ -1092,82 +1220,357 @@ impl MailLeaseRuntime {
                 continue;
             }
             for b in &ls[(i + 1)..] {
-                if b.active
-                    && self.now_tick < b.expiry_tick
-                    && a.object_id == b.object_id
-                {
+                if b.active && self.now_tick < b.expiry_tick && a.object_id == b.object_id {
                     return Err(MailLeaseError::InvariantViolation(
                         "two overlapping active exclusive leases on same object_id (FOS-INV-18)",
                     ));
                 }
             }
         }
-        // 2. Zero duplicate D.2 admission keys AND zero duplicate live `(sender, client_msg_key)`
-        //    mail events across ALL recipients (hoisted above recipient cursor, `fos-3a9uy`)!
+        // 2. Check each receipt against its actual event, including the
+        // recipient. Two inboxes can both have event 1 and the same body.
         let adms = self.admissions.as_slice();
-        for (i, a) in adms.iter().enumerate() {
-            for b in &adms[(i + 1)..] {
-                if a.key == b.key {
-                    return Err(MailLeaseError::InvariantViolation(
-                        "duplicate D.2 admission key stored in maild",
-                    ));
-                }
-            }
-        }
         let evs = self.events.as_slice();
-        for (i, a) in evs.iter().enumerate() {
-            for b in &evs[(i + 1)..] {
-                if a.sender_principal == b.sender_principal && a.client_msg_key == b.client_msg_key
-                {
-                    // Permitted ONLY when two distinct D.2 admission keys (different session/epoch/
-                    // major/method) genuinely committed them!
-                    let distinct_d2_keys = adms
-                        .iter()
-                        .filter(|r| {
-                            r.key.mode == SubmissionMode::Live
-                                && r.key.principal == a.sender_principal
-                                && r.key.client_msg_key == a.client_msg_key
-                        })
-                        .count()
-                        >= 2;
-                    if !distinct_d2_keys {
-                        return Err(MailLeaseError::InvariantViolation(
-                            "duplicate mail event stored for same sender/client_msg_key across recipients",
-                        ));
-                    }
-                }
-            }
-        }
-        // 3. Durable inbox cursors never exceed emitted event sequences, and every event
-        // belongs to a registered mailbox with consistent sequence & ack state!
-        for m in self.mailboxes.as_slice() {
-            if m.acked_cursor >= m.next_event_seq {
+        for (i, a) in adms.iter().enumerate() {
+            if adms[i + 1..].iter().any(|b| b.key == a.key) {
                 return Err(MailLeaseError::InvariantViolation(
-                    "mailbox acked_cursor exceeded next_event_seq",
+                    "duplicate D.2 admission key stored in maild",
+                ));
+            }
+            if !matches!(self.retired_through.get(&a.key.session()),
+                Some(cut) if cut.is_none_or(|epoch| epoch < a.key.idempotency_epoch))
+            {
+                return Err(MailLeaseError::InvariantViolation(
+                    "live admission outside its session retry window",
+                ));
+            }
+            let delivered = evs.iter().find(|d| d.key == a.key).map(|d| &d.event);
+            if !a.matches_delivery(delivered) {
+                return Err(MailLeaseError::InvariantViolation(
+                    "mail receipt diverged from its admission or delivery",
                 ));
             }
         }
-        for e in evs {
-            let Some(m) = self
-                .mailboxes
-                .as_slice()
-                .iter()
-                .find(|m| m.principal_id == e.recipient_principal)
-            else {
+        for (i, delivery) in evs.iter().enumerate() {
+            let Delivery { key, event } = delivery;
+            if key.mode != SubmissionMode::Live
+                || key.principal != event.sender_principal
+                || key.client_msg_key != event.client_msg_key
+                || evs[i + 1..].iter().any(|d| d.key == *key)
+            {
+                return Err(MailLeaseError::InvariantViolation(
+                    "invalid or duplicate mail delivery identity",
+                ));
+            }
+            let retired = matches!(self.retired_through.get(&key.session()),
+                Some(Some(cut)) if key.idempotency_epoch <= *cut);
+            if !retired && !adms.iter().any(|a| a.key == *key) {
+                return Err(MailLeaseError::InvariantViolation(
+                    "mail delivery without a live admission or retirement fence",
+                ));
+            }
+            if self.mailbox(event.recipient_principal).is_none() {
                 return Err(MailLeaseError::InvariantViolation(
                     "orphan mail event references unknown recipient mailbox",
                 ));
-            };
-            if e.event_seq == 0
-                || e.event_seq >= m.next_event_seq
-                || e.acked != (e.event_seq <= m.acked_cursor)
-            {
+            }
+        }
+        // 3. Each inbox must contain one contiguous sequence in delivery order.
+        for m in self.mailboxes.as_slice() {
+            let mut next = 1u64;
+            for delivery in evs {
+                let e = &delivery.event;
+                if e.recipient_principal != m.principal_id {
+                    continue;
+                }
+                if e.event_seq != next || e.acked != (next <= m.acked_cursor) {
+                    return Err(MailLeaseError::InvariantViolation(
+                        "mail event sequence or ack state diverged from recipient mailbox",
+                    ));
+                }
+                next = next
+                    .checked_add(1)
+                    .ok_or(MailLeaseError::InvariantViolation(
+                        "mail event sequence overflow",
+                    ))?;
+            }
+            if next != m.next_event_seq || m.acked_cursor >= next {
                 return Err(MailLeaseError::InvariantViolation(
-                    "mail event sequence or ack state diverged from recipient mailbox",
+                    "mailbox cursor diverged from its deliveries",
                 ));
             }
         }
         let _ = ls.first().map(|l| l.reason_hash);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MESSAGE: SemanticMailArgs = SemanticMailArgs {
+        recipient_principal: 2,
+        label: 2,
+        body_hash: 0x1234,
+    };
+
+    fn mailboxes() -> MailLeaseRuntime {
+        let mut rt = MailLeaseRuntime::new(MediationLevel::CooperativeGate);
+        for principal in [1, 2, 3] {
+            rt.register_mailbox(
+                principal,
+                2,
+                ContactPolicy::Open,
+                &mut AllocBudget::unlimited(),
+            )
+            .unwrap();
+        }
+        rt
+    }
+
+    fn key(session_id: u64, epoch: u64) -> D2AdmissionKey {
+        D2AdmissionKey {
+            session_id,
+            idempotency_epoch: epoch,
+            ..D2AdmissionKey::default_live_send(1, 77)
+        }
+    }
+
+    #[test]
+    fn retired_prefix_survives_restart_and_does_not_consume_a_live_slot() {
+        let mut rt = mailboxes();
+        let mut budget = AllocBudget::unlimited();
+        rt.set_max_admission_entries(Some(2));
+        for epoch in [1, 3] {
+            let reply = rt
+                .submit_mail_d2(key(7, epoch), 1, 2, MESSAGE, false, false, &mut budget)
+                .unwrap();
+            assert!(matches!(reply, AdmissionReply::AcceptedFresh { .. }));
+        }
+        assert_eq!(rt.compact_admissions(2), 1);
+        rt.reboot();
+        assert_eq!(rt.compact_admissions(1), 0);
+        let unused = D2AdmissionKey {
+            client_msg_key: 99,
+            ..key(7, 2)
+        };
+        for expired in [key(7, 1), unused] {
+            let err = rt
+                .submit_mail_d2(expired, 1, 2, MESSAGE, false, false, &mut budget)
+                .unwrap_err();
+            assert_eq!(err.exit_code(), 4);
+            assert_eq!(rt.query_admission_by_key(expired, 1, 2), Err(err));
+        }
+        assert_eq!((rt.event_count(), rt.admission_count()), (2, 1));
+        assert!(matches!(
+            rt.submit_mail_d2(key(7, 3), 1, 2, MESSAGE, false, false, &mut budget),
+            Ok(AdmissionReply::TerminalReplay {
+                db_receipt_seq: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rt.submit_mail_d2(key(7, 4), 1, 2, MESSAGE, false, false, &mut budget),
+            Ok(AdmissionReply::AcceptedFresh { event_seq: 3, .. })
+        ));
+        assert_eq!(rt.compact_admissions(u64::MAX), 2);
+        assert_eq!(rt.event_count(), 3);
+        rt.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn repair_and_unknown_outcomes_pin_only_their_own_session() {
+        let mut rt = mailboxes();
+        let mut budget = AllocBudget::unlimited();
+        for (session, pending, lost) in [(1, true, false), (2, false, true), (3, false, false)] {
+            rt.submit_mail_d2(key(session, 1), 1, 2, MESSAGE, pending, lost, &mut budget)
+                .unwrap();
+        }
+        assert_eq!(rt.compact_admissions(1), 1);
+        rt.reboot();
+        assert!(matches!(
+            rt.query_admission_by_key(key(1, 1), 1, 2),
+            Ok(Some(AdmissionReply::Pending {
+                db_receipt_seq: 1,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            rt.query_admission_by_key(key(2, 1), 1, 2),
+            Ok(Some(AdmissionReply::UnknownOutcome {
+                retryable: false,
+                ..
+            }))
+        ));
+        assert_eq!(rt.complete_pending_archive(key(1, 1)), Ok(1));
+        assert_eq!(rt.complete_pending_archive(key(1, 1)), Ok(1));
+        assert_eq!(rt.compact_admissions(1), 1);
+        assert_eq!(rt.admission_count(), 1);
+        assert_eq!(rt.event_count(), 2);
+        rt.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn a_pin_at_epoch_zero_retains_later_keys_and_cannot_be_evicted_for_a_new_session() {
+        let mut rt = mailboxes();
+        let mut budget = AllocBudget::unlimited();
+        rt.set_max_admission_entries(Some(2));
+        rt.submit_mail_d2(key(1, 0), 1, 2, MESSAGE, true, false, &mut budget)
+            .unwrap();
+        let preview = D2AdmissionKey {
+            mode: SubmissionMode::Simulated,
+            ..key(1, 1)
+        };
+        rt.submit_mail_d2(preview, 1, 2, MESSAGE, false, false, &mut budget)
+            .unwrap();
+        assert_eq!(rt.compact_admissions(u64::MAX), 0);
+        assert_eq!(
+            rt.submit_mail_d2(key(2, 0), 1, 2, MESSAGE, false, false, &mut budget),
+            Err(MailLeaseError::AdmissionStoreFull)
+        );
+        assert_eq!(rt.complete_pending_archive(key(1, 0)), Ok(1));
+        assert_eq!(rt.compact_admissions(1), 2);
+        assert_eq!(
+            rt.query_admission_by_key(preview, 1, 2),
+            Err(MailLeaseError::AdmissionExpired)
+        );
+        rt.submit_mail_d2(key(2, 0), 1, 2, MESSAGE, false, false, &mut budget)
+            .unwrap();
+        assert_eq!(rt.compact_admissions(0), 1);
+        assert_eq!(rt.admission_count(), 0);
+        assert_eq!(
+            rt.submit_mail_d2(key(3, 0), 1, 2, MESSAGE, false, false, &mut budget),
+            Err(MailLeaseError::AdmissionStoreFull)
+        );
+        assert_eq!(
+            rt.query_admission_by_key(key(1, 0), 1, 2),
+            Err(MailLeaseError::AdmissionExpired)
+        );
+        assert_eq!(rt.event_count(), 2);
+        rt.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn funding_failures_leave_no_delivery_admission_probe_or_session() {
+        for (mode, lost, allocations) in [
+            (SubmissionMode::Live, false, 3),
+            (SubmissionMode::Live, true, 2),
+            (SubmissionMode::Simulated, false, 2),
+        ] {
+            for nth in 1..=allocations {
+                let mut rt = mailboxes();
+                rt.set_max_admission_entries(Some(1));
+                let refused = D2AdmissionKey { mode, ..key(1, 0) };
+                assert_eq!(
+                    rt.submit_mail_d2(
+                        refused,
+                        1,
+                        2,
+                        MESSAGE,
+                        true,
+                        lost,
+                        &mut AllocBudget::fail_on(nth)
+                    ),
+                    Err(MailLeaseError::OutOfMemory)
+                );
+                assert_eq!(rt.query_admission_by_key(refused, 1, 2), Ok(None));
+                assert_eq!((rt.event_count(), rt.admission_count()), (0, 0));
+                assert_eq!(rt.next_probe_ref, 1);
+                assert_eq!(rt.pending_archive_count(), 0);
+                assert!(matches!(
+                    rt.submit_mail_d2(
+                        key(2, 0),
+                        1,
+                        2,
+                        MESSAGE,
+                        false,
+                        false,
+                        &mut AllocBudget::unlimited()
+                    ),
+                    Ok(AdmissionReply::AcceptedFresh { event_seq: 1, .. })
+                ));
+                rt.verify_invariants().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn access_is_rechecked_before_reading_a_pending_receipt_or_advancing_a_cursor() {
+        let mut rt = mailboxes();
+        let mut budget = AllocBudget::unlimited();
+        let pending = key(1, 1);
+        rt.submit_mail_d2(pending, 1, 2, MESSAGE, true, false, &mut budget)
+            .unwrap();
+        let withheld = rt.query_admission_by_key(pending, 1, 1).unwrap_err();
+        assert_eq!(withheld.exit_code(), 5);
+        assert_eq!(
+            rt.submit_mail_d2(pending, 1, 1, MESSAGE, false, false, &mut budget),
+            Err(withheld)
+        );
+        rt.revoke_principal(2, &mut budget).unwrap();
+        assert_eq!(
+            rt.poll_inbox_from_cursor(2, &mut budget),
+            Err(MailLeaseError::PrincipalRevoked)
+        );
+        assert_eq!(rt.ack_cursor(2, 1), Err(MailLeaseError::PrincipalRevoked));
+        assert_eq!(rt.mailbox(2).unwrap().acked_cursor, 0);
+        rt.revoke_principal(1, &mut budget).unwrap();
+        for lookup in [pending, key(1, 2)] {
+            assert_eq!(
+                rt.query_admission_by_key(lookup, 1, 2),
+                Err(MailLeaseError::PrincipalRevoked)
+            );
+        }
+        assert_eq!(rt.complete_pending_archive(pending), Ok(1));
+        assert_eq!(rt.event_count(), 1);
+        rt.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn a_receipt_cannot_move_between_inboxes_with_the_same_sequence_and_digest() {
+        let mut rt = mailboxes();
+        let mut budget = AllocBudget::unlimited();
+        for (session, recipient) in [(7, 2), (8, 3)] {
+            let args = SemanticMailArgs {
+                recipient_principal: recipient,
+                ..MESSAGE
+            };
+            let admission = key(session, 1);
+            rt.submit_mail_d2(admission, 1, 2, args, true, false, &mut budget)
+                .unwrap();
+            assert_eq!(rt.verify_receipt_binding(admission, recipient, 1), Ok(()));
+            assert_eq!(
+                rt.verify_receipt_binding(admission, 5 - recipient, 1),
+                Err(MailLeaseError::AdmissionConflict)
+            );
+        }
+        rt.verify_invariants().unwrap();
+        let (first, second) = rt.admissions.get_pair_mut(0, 1).unwrap();
+        core::mem::swap(&mut first.disposition, &mut second.disposition);
+        assert!(matches!(
+            rt.verify_invariants(),
+            Err(MailLeaseError::InvariantViolation(_))
+        ));
+    }
+
+    #[test]
+    fn delivery_identity_outlives_compaction_and_detects_a_duplicate_in_another_slot() {
+        let mut rt = mailboxes();
+        let mut budget = AllocBudget::unlimited();
+        for session in [7, 8] {
+            rt.submit_mail_d2(key(session, 1), 1, 2, MESSAGE, false, false, &mut budget)
+                .unwrap();
+        }
+        rt.verify_invariants().unwrap();
+        // Plant a third event with a valid new sequence but the first admission's key.
+        let mut duplicate = rt.events.as_slice()[0];
+        duplicate.event.event_seq = 3;
+        rt.events.try_push(duplicate, &mut budget).unwrap();
+        rt.mailboxes.get_mut(1).unwrap().next_event_seq = 4;
+        assert!(matches!(
+            rt.verify_invariants(),
+            Err(MailLeaseError::InvariantViolation(_))
+        ));
     }
 }

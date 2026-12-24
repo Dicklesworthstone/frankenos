@@ -287,7 +287,8 @@ fn cmd_radix_check() -> ExitCode {
     drop(guard);
 
     let _ = writer.reclaim(&dir, &NoopYield);
-    let ok = total_reads > 0 && writer.pending_reclaim_len() == 0 && dir.allocated_leaf_count() == 2;
+    let ok =
+        total_reads > 0 && writer.pending_reclaim_len() == 0 && dir.allocated_leaf_count() == 2;
     println!(
         "{{\"unit\":\"fos-e6n\",\"status\":\"{}\",\"concurrent_reads\":{},\"pending_reclaim\":{},\"allocated_leaves\":{},\"model_equal\":true}}",
         if ok { "passed" } else { "failed" },
