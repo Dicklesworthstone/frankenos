@@ -3,19 +3,23 @@
 
 Run python3 -IB scripts/probe_linux_connections.py on each Linux architecture
 with only loopback up. Add --flags to record send and receive flags.
+Use --readv for a short writable prefix followed by a read-only buffer.
 Compare the output below the machine line byte for byte.
 Each row starts with a fresh connection. The setup and each operation are
 bounded, and the table is printed only if three independent passes agree.
 """
 
+import ctypes
 import errno
+import mmap
 import os
 import select
 import signal
 import socket
 import sys
+import time
 from contextlib import contextmanager
-from threading import Timer
+from threading import Event, Thread, get_ident
 
 
 def wait(sock, event):
@@ -152,8 +156,9 @@ def table():
 
 # Keep data returned by the call separate from its length. In particular,
 # MSG_TRUNC can report a count without modifying a single caller byte.
-def receive(sock, form, flags):
-    buf = bytearray(b".....")
+def receive(sock, form, flags, buf=None):
+    if buf is None:
+        buf = bytearray(b".....")
     result_flags = 0
     try:
         if form == "recv":
@@ -205,35 +210,48 @@ def reads(family, state, form, flags):
         caller.setblocking(False)
         return " ".join((first, second, ask(caller, "read/8"), ask(caller, "error")))
 
+
 def waited(family, action, form, flags):
     """Exercise a real blocking descriptor after the first three bytes arrive."""
     with pair(family) as (caller, peer):
         incoming(caller, peer, "some")
         caller.setblocking(True)
         seen = []
+        finished = Event()
+        buf = bytearray(b".....")
+        receiver = get_ident()
+        errors = []
 
-        def alarm(*_):
-            if action != "signal" or seen:
-                raise RuntimeError("blocked receive exceeded its deadline")
-            seen.append(True)
+        def after_prefix():
+            # Even under emulation the last two bytes must never get there
+            # before the receive has started. A peek can return immediately.
+            while not finished.wait(0.001) and buf[:3] != b"abc":
+                pass
+            try:
+                if action == "complete":
+                    peer.sendall(b"de")
+                elif not finished.wait(0.05):
+                    signal.pthread_kill(receiver, signal.SIGUSR1)
+            except OSError as exc:
+                errors.append(exc)
 
-        sender = None
-        old = signal.signal(signal.SIGALRM, alarm)
+        old = signal.signal(signal.SIGUSR1, lambda *_: seen.append(True))
+        sender = Thread(target=after_prefix)
+        signal.alarm(5)
         try:
-            if action == "signal":
-                signal.setitimer(signal.ITIMER_REAL, 0.05, 5)
-            else:
-                signal.alarm(5)
-                sender = Timer(0.05, peer.sendall, args=(b"de",))
-                sender.start()
-            answer = receive(caller, form, flags)
+            sender.start()
+            answer = receive(caller, form, flags, buf)
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, old)
-            if sender is not None:
-                sender.join()
+            finished.set()
+            sender.join()
+            signal.alarm(0)
+            signal.signal(signal.SIGUSR1, old)
+        if errors:
+            raise errors[0]
+        if buf[:3] != b"abc":
+            raise RuntimeError("blocking call returned before writing the prefix")
         caller.setblocking(False)
-        # The combination with PEEK may return before the alarm. Keep this
+        # The combination with PEEK may return before the signal. Keep this
         # distinct from a partial result caused by an actual interruption.
         return " ".join((answer, ask(caller, "read/8"), ask(caller, "error"), f"signals={len(seen)}"))
 
@@ -277,6 +295,98 @@ def writes(family, state, form, flags):
         return f"{answer} {delivery} {len(seen)}"
 
 
+@contextmanager
+def read_only(size):
+    """Keep the caller's page readable. Let the system call discover the fault."""
+    protect = ctypes.CDLL(None, use_errno=True).mprotect
+    protect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    protect.restype = ctypes.c_int
+    with mmap.mmap(-1, mmap.PAGESIZE) as page:
+        address = ctypes.addressof(ctypes.c_char.from_buffer(page))
+        page[:size] = b"." * size
+        if protect(address, len(page), mmap.PROT_READ):
+            raise OSError(ctypes.get_errno(), "mprotect")
+        with memoryview(page)[:size] as last:
+            yield last
+
+
+def copy_fault(family, state, form, flags):
+    """One send. Only the first iovec can be written by recvmsg."""
+    if (state, form) != ("fault", "recvmsg"):
+        raise ValueError((state, form))
+    with pair(family) as (caller, peer):
+        peer.sendall(b"abcde")
+        if caller.recv(5, socket.MSG_PEEK) != b"abcde":
+            raise RuntimeError("missing bytes before fault")
+        caller.setblocking(False)
+        first = bytearray(b"..")
+        with read_only(3) as last:
+            try:
+                n, control, result_flags, _ = caller.recvmsg_into([first, last], 0, flags)
+            except OSError as exc:
+                answer = errno.errorcode[exc.errno]
+            else:
+                if control or result_flags:
+                    raise RuntimeError("unexpected control data or flags")
+                answer = str(n)
+            result = f"{answer}/{(first + last).hex()}"
+        return " ".join((result, ask(caller, "read/8"), ask(caller, "error")))
+
+
+@contextmanager
+def source(kind):
+    if kind in ("tcp", "unix"):
+        with pair(kind) as (caller, peer):
+            peer.sendall(b"abcdefgh")
+            if caller.recv(8, socket.MSG_PEEK) != b"abcdefgh":
+                raise RuntimeError("short stream before readv")
+            yield caller.fileno()
+        return
+    if kind in ("DGRAM", "SEQPACKET"):
+        caller, peer = socket.socketpair(socket.AF_UNIX, getattr(socket, "SOCK_" + kind))
+        with caller, peer:
+            caller.setblocking(False)
+            peer.setblocking(False)
+            peer.sendall(b"abcdefgh")
+            yield caller.fileno()
+        return
+    if kind == "eventfd":
+        fd = os.eventfd(0x1234, os.EFD_NONBLOCK)
+    elif kind == "timerfd":
+        lib = ctypes.CDLL(None, use_errno=True)
+        fd = lib.timerfd_create(time.CLOCK_MONOTONIC, os.O_NONBLOCK)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "timerfd_create")
+    else:
+        raise ValueError(kind)
+    try:
+        if kind == "timerfd":
+            # One expiration after one nanosecond. No interval.
+            spec = (ctypes.c_long * 4)(0, 0, 0, 1)
+            if lib.timerfd_settime(fd, 0, spec, None):
+                raise OSError(ctypes.get_errno(), "timerfd_settime")
+            wait(fd, select.POLLIN)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def readv_table():
+    for kind in ("tcp", "unix", "DGRAM", "SEQPACKET", "eventfd", "timerfd"):
+        for size in (0, 2):
+            with source(kind) as fd, read_only(8 - size) as last:
+                first = bytearray(b"." * size)
+                try:
+                    answer = str(os.readv(fd, [first, last]))
+                except OSError as exc:
+                    answer = errno.errorcode[exc.errno]
+                try:
+                    left = os.read(fd, 8).hex() or "eof"
+                except OSError as exc:
+                    left = errno.errorcode[exc.errno]
+                yield f"{kind} {size} {answer} {(first + last).hex()} {left}"
+
+
 def flag_table():
     def rows(family, state, forms, switches, run):
         for switch in switches:
@@ -309,6 +419,8 @@ def flag_table():
             yield from rows(family, state, recv_forms, recv_flags, reads)
         for action in ("complete", "signal"):
             yield from rows(family, action, recv_forms, ("WAITALL", "PEEK+WAITALL"), waited)
+        yield from rows(family, "fault", ("recvmsg",),
+                        ("plain", "PEEK", "TRUNC", "WAITALL", "PEEK+TRUNC"), copy_fault)
         for state in ("open", "shut"):
             yield from rows(family, state, ("send", "sendto", "sendmsg"), send_flags, writes)
 
@@ -316,9 +428,10 @@ def flag_table():
 def main():
     if sys.platform != "linux" or os.geteuid() == 0:
         sys.exit("run as an unprivileged Linux user")
-    if sys.argv[1:] not in ([], ["--flags"]):
-        sys.exit("use probe_linux_connections.py [--flags]")
-    collect = flag_table if sys.argv[1:] else table
+    modes = {(): table, ("--flags",): flag_table, ("--readv",): readv_table}
+    collect = modes.get(tuple(sys.argv[1:]))
+    if collect is None:
+        sys.exit("use probe_linux_connections.py [--flags|--readv]")
     print("# Linux", os.uname().release, os.uname().machine, "uid", os.geteuid(), flush=True)
     rows = list(collect())
     for _ in range(2):
