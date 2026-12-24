@@ -885,6 +885,15 @@ status = "permitted"
 [[item]]
 file = "crates/frame/fos-boot/src/main.rs"
 module = "crate"
+kind = "const"
+name = "BOOT_HEAP_LOCK_ID"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
 kind = "fn"
 name = "arm_boot_ap_main"
 class = "kernel_mechanism"
@@ -1005,6 +1014,15 @@ module = "crate"
 kind = "static"
 name = "BSP_HEAP"
 class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "static"
+name = "LEAST_FREE_PAGES"
+class = "boot_only_test"
 owner = "fos-boot"
 status = "permitted"
 
@@ -9996,6 +10014,492 @@ file = "crates/frame/fos-boot/src/release.rs"
 module = "crate::release"
 kind = "type"
 name = "Record"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "ARGUMENT"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "COMPARE_NS"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "COUNT_LOCK"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "DONE"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "DUPLICATE"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "GROUP"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "HANDLE_LOCK"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "LETTERS"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "LINK_LOCK_BASE"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "LOWER"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "MIX"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "MOST_CPUS"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "MOVE_WAIT_NS"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "NEVER"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "NOBODY"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "NOTHING"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "PORT_LOCK"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "QUIET"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "RAISE"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "RECEIVE"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "REFUSED"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "RELEASE"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "SEND"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "SHARED"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "WAIT"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "const"
+name = "WRONG"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "enum"
+name = "Slip"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "enum"
+name = "Stop"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "fn"
+name = "filled"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "fn"
+name = "link_model"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "fn"
+name = "name_of"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "fn"
+name = "page"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "fn"
+name = "seats"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "fn"
+name = "sender"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "fn"
+name = "wide"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Bell"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Divergence"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Entry"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Here"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Kernel"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Links"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Looks"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Object"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Plan"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Report"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Slots"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
+name = "Work"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "trait"
+name = "Platform"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads::guest"
+kind = "const"
+name = "ARCH"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads::guest"
+kind = "fn"
+name = "found"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads::guest"
+kind = "fn"
+name = "run"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads::guest"
+kind = "static"
+name = "LISTED"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads::guest"
+kind = "static"
+name = "STARTED"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads::guest"
+kind = "struct"
+name = "Guest"
 class = "kernel_mechanism"
 owner = "fos-boot"
 status = "permitted"

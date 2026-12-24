@@ -14,7 +14,7 @@ use fos_frame_aarch64::markers::{format_marker, marker_line, ready_line};
 use fos_frame_aarch64::mmu::{
     DESC_AF, DESC_AP_RO_EL1, DESC_AP_RW_EL1, DESC_AP_USER, DESC_ATTR_NORMAL, DESC_PXN,
     DESC_TABLE_OR_PAGE, DESC_UXN, DESC_VALID, EarlyArmTables, MAIR_VALUE, MmuError, PAGE_SIZE_1G,
-    PAGE_SIZE_4K, TCR_VALUE_4K_39BIT, make_el1_page_4k, validate_el1_leaf,
+    PAGE_SIZE_4K, TCR_VALUE_4K_39BIT, TranslationTable, make_el1_page_4k, validate_el1_leaf,
 };
 use fos_frame_aarch64::vectors::{
     ArmFaultFixup, EC_BRK64, EC_DATA_ABORT_SAME_EL, ExceptionClass, decode_esr_el1,
@@ -226,6 +226,12 @@ fn fos_typ_arm_features_refuse_armv80_lacking_pan_or_lse_or_bad_granule() {
     }
     for invalid in [0, u64::from(u32::MAX) + 1, u64::MAX] {
         assert!(BootTimer::from_frequency(invalid, Simulated).is_err());
+    }
+
+    // One that comes after the timer was turned off is nobody's, and is not a bad one.
+    for control in 0..8 {
+        let on = control & 1 != 0;
+        assert_eq!(BootTimer::raised(control), on.then_some(control));
     }
 
     // A matching PPI alone is insufficient. Only enabled, unmasked and
@@ -789,6 +795,7 @@ fn el0_image_rejects_aliases_and_permission_drift() {
         l2_user: tables.l2_user,
         l3_user: tables.l3_user,
         l2_low: tables.l2_low,
+        l3_c: tables.l3_c,
     };
     empty.install_user_image(root, bare).unwrap();
     assert_eq!(empty.l3_a.entries[3], 0);
@@ -1173,6 +1180,7 @@ fn copy_arm(t: &EarlyArmTables) -> Box<EarlyArmTables> {
         l2_user: t.l2_user,
         l3_user: t.l3_user,
         l2_low: t.l2_low,
+        l3_c: t.l3_c,
     })
 }
 
@@ -1189,7 +1197,7 @@ fn same_arm(a: &EarlyArmTables, b: &EarlyArmTables) -> bool {
         ]
         .into_iter()
         .chain(&t.l3_user)
-        .chain([&t.l2_low])
+        .chain([&t.l2_low, &t.l3_c])
         .map(|x| x.entries)
         .collect::<Vec<_>>()
     };
@@ -2422,13 +2430,30 @@ fn cpu_node(
 #[test]
 fn fos_w4qs_aarch64_smp_lists_the_enabled_processors_either_description_gives() {
     use fos_frame_aarch64::discovery::MAX_CPUS;
-    use fos_frame_aarch64::smp::{affinity, mpidr, own_affinity};
+    use fos_frame_aarch64::smp::{affinity, mpidr, number, own_affinity, sgi_target};
 
     // Affinity: Aff3 (bits 39:32) and Aff2..Aff0 (bits 23:0) pack into 32
     // bits and back; any other bit refuses a description's MPIDR, while a
     // live MPIDR_EL1 drops its flags.
     assert_eq!(affinity(0x0000_0001_0002_0304), Some(0x0102_0304));
     assert_eq!(mpidr(0x0102_0304), 0x0000_0001_0002_0304);
+    // The register that raises an interrupt there has the fields elsewhere.
+    assert_eq!(
+        sgi_target(0x0102_0304),
+        1 << 48 | 2 << 32 | 3 << 16 | 1 << 4
+    );
+    assert_eq!(sgi_target(0xFF00_005B), 0xFF << 48 | 5 << 44 | 1 << 11);
+    assert_eq!(sgi_target(0), 1);
+    // Whichever slot the boot processor has: it is 0, and the numbers of the
+    // others go on from there in their order.
+    for listed in 1..=8 {
+        for boot in 0..listed {
+            let others = (0..listed).filter(|&slot| slot != boot);
+            let numbers: Vec<_> = others.map(|slot| number(slot, boot)).collect();
+            assert_eq!(number(boot, boot), 0);
+            assert_eq!(numbers, (1..listed).collect::<Vec<_>>(), "boot slot {boot}");
+        }
+    }
     assert_eq!(affinity(0xFF_00FF_FFFF), Some(u32::MAX));
     for bit in [24, 30, 31, 40, 63] {
         assert_eq!(affinity(1 << bit), None, "bit {bit}");
@@ -4472,7 +4497,7 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
         ]
         .into_iter()
         .chain(&t.l3_user)
-        .chain([&t.l2_low])
+        .chain([&t.l2_low, &t.l3_c])
         .map(|table| table.entries)
         .collect()
     };
@@ -4773,7 +4798,7 @@ fn fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block() {
         ]
         .into_iter()
         .chain(&t.l3_user)
-        .chain([&t.l2_low])
+        .chain([&t.l2_low, &t.l3_c])
         .map(|table| table.entries)
         .collect()
     };
@@ -6161,4 +6186,89 @@ fn fos_91zi_arm_call_from_a_program_page_needs_the_gateway_there() {
     ] {
         assert_eq!(stray_calls(&image, &trap, after).to_string(), want);
     }
+}
+
+/// The guard pages below the stacks of kernel threads leave the map, and nothing
+/// else does. The stacks may reach into a block that nobody has split yet.
+#[test]
+fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
+    const STACK: u64 = 5 * 4096;
+    let root = 0x4100_0000;
+    let (text, info) = (0x4420_1000, 0x4420_6000);
+    let build = |tables: &mut EarlyArmTables, text_end, guards, info| {
+        tables.build_virt_early(
+            root + 4096,
+            root + 8192,
+            root + 12288,
+            text,
+            text_end,
+            guards,
+            info,
+        )
+    };
+    let mut tables = Box::new(EarlyArmTables::empty());
+    let guards = [0x4420_4000, 0x4420_5000];
+    build(&mut tables, text + 0x3000, guards, info).unwrap();
+    // The third of six stacks lies across the end of the block.
+    let first = 0x4440_0000 - 2 * STACK - 4096;
+    for n in 0..6 {
+        let guard = first + n * STACK;
+        assert!(tables.maps_boot_data(root, guard, STACK), "{n}");
+        assert_eq!(tables.unmap_guard(root, guard), Ok(()), "{n}");
+        assert!(!tables.maps_boot_data(root, guard, 1), "{n}");
+        assert!(!tables.maps_boot_data(root, guard + 4095, 1), "{n}");
+        assert!(tables.maps_boot_data(root, guard - 4096, 4096), "{n}");
+        assert!(
+            tables.maps_boot_data(root, guard + 4096, STACK - 4096),
+            "{n}"
+        );
+    }
+    assert!(tables.maps_vectors(root, text));
+    assert!(tables.maps_boot_info(root, info));
+    assert_eq!(tables.unmap_guard(root, 0x4460_0000), Ok(()));
+    let sound = |table: &TranslationTable| {
+        let mut leaves = table.entries.iter();
+        leaves.all(|&leaf| validate_el1_leaf(leaf).is_ok())
+    };
+    assert!(sound(&tables.l3_a) && sound(&tables.l3_b) && sound(&tables.l3_c));
+
+    let before = copy_arm(&tables);
+    for (page, what) in [
+        (first, "a guard already"),
+        (text, "text"),
+        (info, "the handoff"),
+        (first + 1, "no page"),
+        (0x4480_0000, "a fourth block"),
+        (0x3000_0000, "a device"),
+        (0x8000_0000, "past the RAM"),
+        (u64::MAX - 4095, "past everything"),
+    ] {
+        assert!(tables.unmap_guard(root, page).is_err(), "{what}");
+        assert!(same_arm(&tables, &before), "{what}");
+    }
+    assert!(tables.unmap_guard(root + 4096, first + 4096).is_err());
+    assert!(same_arm(&tables, &before));
+
+    // The image itself may lie in three blocks, but not in four. With three
+    // split already, no block is left for a guard.
+    let far = [0x4440_4000, 0x4440_5000];
+    build(&mut tables, 0x4440_1000, far, 0x4460_0000).unwrap();
+    for block in [0x4420_0000, 0x4440_0000, 0x4460_0000] {
+        assert!(tables.maps_boot_data(root, block + 0x10_0000, 4096) || block == 0x4420_0000);
+    }
+    assert!(tables.maps_boot_info(root, 0x4460_0000));
+    assert!(tables.maps_vectors(root, 0x4440_0000));
+    assert!(!tables.maps_boot_data(root, far[0], 1));
+    assert_eq!(tables.unmap_guard(root, 0x4470_0000), Ok(()));
+    assert!(tables.unmap_guard(root, 0x4480_0000).is_err());
+    let fourth = [0x4440_4000, 0x4480_5000];
+    assert_eq!(
+        build(&mut tables, 0x4440_1000, fourth, 0x4460_0000),
+        Err(MmuError::OutOfEarlyRange)
+    );
+    // A table that the next build does not need holds nothing from before.
+    build(&mut tables, 0x4440_1000, far, 0x4460_0000).unwrap();
+    assert_ne!(tables.l3_c.entries, TranslationTable::empty().entries);
+    build(&mut tables, text + 0x3000, guards, info).unwrap();
+    assert_eq!(tables.l3_c.entries, TranslationTable::empty().entries);
 }

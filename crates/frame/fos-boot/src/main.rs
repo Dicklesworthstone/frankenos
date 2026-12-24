@@ -1405,41 +1405,39 @@ mod uefi_entry {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
+use fos_frame_aarch64::hw::threads;
+#[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+use fos_frame_x86_64::hw::threads;
+
+/// The innermost lock of all (`docs/spec/locking.md`).
+#[cfg(target_os = "uefi")]
+const BOOT_HEAP_LOCK_ID: u64 = 0x4652_4D30_3400_0002;
+
 // Only the allocation metadata lives in the image. Frame lends the BSP
 // a checked window of conventional RAM after the live census.
 #[cfg(target_os = "uefi")]
 #[repr(C, align(4096))]
-struct BspHeap {
-    state: core::cell::UnsafeCell<fos_boot::nucleus::BootHeap>,
-    busy: core::sync::atomic::AtomicBool,
-}
+struct BspHeap(fos_frame_sync::IrqSpinMutex<fos_boot::nucleus::BootHeap>);
 
 #[cfg(target_os = "uefi")]
 #[global_allocator]
-static BSP_HEAP: BspHeap = BspHeap {
-    state: core::cell::UnsafeCell::new(fos_boot::nucleus::BootHeap::disabled()),
-    busy: core::sync::atomic::AtomicBool::new(false),
-};
+static BSP_HEAP: BspHeap = BspHeap(fos_frame_sync::IrqSpinMutex::new(
+    BOOT_HEAP_LOCK_ID,
+    fos_boot::nucleus::BootHeap::disabled(),
+));
 
+/// The fewest pages of the boot heap that have been free, and 0 after a refusal.
 #[cfg(target_os = "uefi")]
-// SAFETY: All access to the metadata goes through the atomic claim below.
-// No references into it escape and the interrupt handlers never allocate.
-#[allow(unsafe_code)]
-unsafe impl Sync for BspHeap {}
+static LEAST_FREE_PAGES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(fos_boot::nucleus::HEAP_PAGES);
 
 #[cfg(target_os = "uefi")]
 impl BspHeap {
-    fn access<T>(&self, op: impl FnOnce(&mut fos_boot::nucleus::BootHeap) -> T) -> Option<T> {
-        use core::sync::atomic::Ordering;
-        self.busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()?;
-        // SAFETY: Only the successful claimant borrows state. Reentry refuses
-        // immediately. The borrow ends before the release publishes updates.
-        #[allow(unsafe_code)]
-        let result = unsafe { op(&mut *self.state.get()) };
-        self.busy.store(false, Ordering::Release);
-        Some(result)
+    /// One CPU at a time, and no interrupt on it meanwhile.
+    fn access<T>(&self, op: impl FnOnce(&mut fos_boot::nucleus::BootHeap) -> T) -> T {
+        let hook = &fos_frame_sync::NoopYield;
+        op(&mut self.0.lock(threads::cpu(), &threads::Interrupts, hook))
     }
 }
 
@@ -1451,16 +1449,22 @@ unsafe impl core::alloc::GlobalAlloc for BspHeap {
     // SAFETY: The claimed address is aligned for the layout in identity-mapped
     // physical RAM, outside Rust objects, and remains live until deallocation.
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        self.access(|heap| heap.allocate(layout)).flatten().map_or(
+        self.access(|heap| {
+            let address = heap.allocate(layout);
+            let free = address.map_or(0, |_| heap.available_pages());
+            LEAST_FREE_PAGES.fetch_min(free, core::sync::atomic::Ordering::Relaxed);
+            address
+        })
+        .map_or(
             core::ptr::null_mut(),
             core::ptr::with_exposed_provenance_mut,
         )
     }
 
     // SAFETY: GlobalAlloc supplies the original layout and live pointer.
-    // A refused claim retains the allocation and prevents successful drain.
+    // A refused release retains the allocation and prevents successful drain.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-        let _ = self.access(|heap| heap.deallocate(ptr.addr(), layout));
+        self.access(|heap| heap.deallocate(ptr.addr(), layout));
     }
 }
 
@@ -2838,16 +2842,22 @@ fn enter_nucleus(
             }
             Ok(())
         };
-        BSP_HEAP
-            .access(|heap| {
-                heap.start(base, HeapBudget::unlimited())?;
-                if let Err(reason) = scrub() {
-                    heap.finish()?;
-                    return Err(reason);
-                }
-                Ok(())
-            })
-            .ok_or("reason=heap_reentry")??;
+        BSP_HEAP.access(|heap| {
+            heap.start(base, HeapBudget::unlimited())?;
+            if let Err(reason) = scrub() {
+                heap.finish()?;
+                return Err(reason);
+            }
+            Ok(())
+        })?;
+        // `fos-gmu0o.3.2`: threads on every processor that has started, before
+        // anything else uses the heap. It is all free again after that.
+        let spare = || LEAST_FREE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
+        if let Err(reason) = fos_boot::threads::guest::run(cfg.attempt(), cfg.threads, spare) {
+            let slab = BSP_HEAP.access(|heap| heap.finish())?;
+            scrub()?;
+            return Ok((Err(reason), slab, pages));
+        }
         // The first native read of the claimed disk needs the heap; Frame
         // prints what it read once this call returns. It rereads the sealed
         // bootfs from the disk's ESP and checks it against the loader's seal.
@@ -2907,9 +2917,7 @@ fn enter_nucleus(
         let (sealed, slot_os_release, slot_summary, data_partition, trial_commit) = match check {
             Ok(parts) => parts,
             Err(reason) => {
-                let slab = BSP_HEAP
-                    .access(|heap| heap.finish())
-                    .ok_or("reason=heap_busy")??;
+                let slab = BSP_HEAP.access(|heap| heap.finish())?;
                 scrub()?;
                 return Ok((Err(reason), slab, pages));
             }
@@ -3097,9 +3105,7 @@ fn enter_nucleus(
         drop(defective);
         drop(slot_os_release);
         drop(sealed);
-        let slab = BSP_HEAP
-            .access(|heap| heap.finish())
-            .ok_or("reason=heap_busy")??;
+        let slab = BSP_HEAP.access(|heap| heap.finish())?;
         scrub()?;
         Ok((result, slab, pages))
     })?;
@@ -3549,17 +3555,20 @@ extern "sysv64" fn x86_boot_ap_main(slot: u32, generation: u32) {
             cpu_id,
             fos_frame_x86_64::hw::read_x86_clock_serialized,
         );
+        threads::serve();
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
 fn x86_bsp_smp_sched(
+    listed: usize,
     online_aps: usize,
     expected_aps: usize,
     attempt: &str,
     patience: fos_frame_mm::Patience,
     write_line: fn(&str),
 ) {
+    fos_boot::threads::guest::found(listed, online_aps);
     fos_boot::nucleus::run_bsp_smp_sched(
         "x86_64",
         online_aps,
@@ -3577,17 +3586,20 @@ extern "C" fn arm_boot_ap_main(slot: u64, generation: u64) {
             cpu_id,
             fos_frame_aarch64::hw::read_arm_clock_serialized,
         );
+        threads::serve();
     }
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
 fn arm_bsp_smp_sched(
+    listed: usize,
     online_aps: usize,
     expected_aps: usize,
     attempt: &str,
     patience: fos_frame_mm::Patience,
     write_line: fn(&str),
 ) {
+    fos_boot::threads::guest::found(listed, online_aps);
     fos_boot::nucleus::run_bsp_smp_sched(
         "aarch64",
         online_aps,

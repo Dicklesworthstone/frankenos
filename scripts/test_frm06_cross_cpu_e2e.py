@@ -278,11 +278,12 @@ def run_guest(
     timeout: int,
     *,
     kvm_cpu: str | None = None,
+    config: str = "",
 ) -> tuple[str, int | None, int]:
     efi_name = b"BOOTX64 EFI" if arch == "x86_64" else b"BOOTAA64EFI"
     machine = "q35,accel=kvm" if kvm_cpu else "q35" if arch == "x86_64" else "virt,gic-version=3"
     cpu_arg = kvm_cpu or (X86_CPU_ARGS if arch == "x86_64" else ARM_CPU_ARGS)
-    cfg_bytes = f"attempt={attempt}\nprobe_boot_info=1\n".encode("utf-8")
+    cfg_bytes = f"attempt={attempt}\nprobe_boot_info=1\n{config}".encode("utf-8")
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=f"{attempt}-", dir=str(work_dir)) as ephem_td:
         img = frm02.build_fat16_esp_image(

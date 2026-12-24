@@ -162,9 +162,10 @@ idles, and its next deadline is now.
 `SchedCore` covers threads, groups, slots, their budgets and finalizers. It does not
 have region timers (NUC.10) or direct switches yet. `Scheduler` has them, for one
 caller that owns all CPUs. Both use the same functions for the order of threads, the
-wake placement, the charge, the group clocks and the finalizer lane. The boot
-image runs `Scheduler` on one CPU and `SmpScheduler` on several until `SchedCore`
-takes over from both (`fos-gmu0o.3.2`).
+wake placement, the charge, the group clocks and the finalizer lane. The boot image
+runs its kernel threads on `SchedCore` (`fos-gmu0o.3.2`, [smp.md](smp.md)). The
+boot's two workers and its user program still run on `Scheduler`, and
+`SmpScheduler` still moves records between CPUs beside them.
 
 In `Scheduler`, every queue mutation acquires `LockClass::RunQueue(cpu)` through `CpuLockState`
 and releases it before touching any other CPU. In the multicore boot and lab

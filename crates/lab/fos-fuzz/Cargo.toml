@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 fos-boot = { path = "../../frame/fos-boot" }
+fos-frame-api = { path = "../../frame/fos-frame-api" }
 fos-frame-mm = { path = "../../frame/fos-frame-mm" }
 fos-frame-sync = { path = "../../frame/fos-frame-sync" }
 fos-lab = { path = "../fos-lab" }

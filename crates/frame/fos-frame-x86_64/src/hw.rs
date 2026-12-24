@@ -12,7 +12,8 @@ use crate::HandoffConfig;
 use crate::cpuid::{RawCpuid, X86Features};
 use crate::entropy::condition_boot_entropy;
 use crate::idt::{
-    Idt, VECTOR_BP, VECTOR_MSIX, VECTOR_NMI, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TICK, VECTOR_TIMER,
+    Idt, VECTOR_BP, VECTOR_CALL, VECTOR_LOOK, VECTOR_MSIX, VECTOR_NMI, VECTOR_PF, VECTOR_SPURIOUS,
+    VECTOR_TICK, VECTOR_TIMER,
 };
 use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
 use crate::paging::{ADDR_MASK_4K, EarlyPageTables, LOADED, PagingError, USER_DATA_PAGES};
@@ -70,6 +71,7 @@ const PIIX4_PM1A_CNT_PORT: u16 = 0xB004;
 struct BootCell<T>(UnsafeCell<T>);
 
 // SAFETY: `FRM.02` early bring-up executes strictly single-core on the BSP before SMP start.
+// `threads` gives each stack of a kernel thread to one processor at a time.
 #[allow(unsafe_code)]
 unsafe impl<T> Sync for BootCell<T> {}
 
@@ -193,6 +195,7 @@ extern "sysv64" fn fos_x86_pf_handler(frame: *mut PfFrame, cr2: u64) {
         f.rip = recover;
         return;
     }
+    // The fault of a thread whose stack is full does not get here: it is a double fault.
     // Unexpected page fault: emit fail marker on COM1 and power off cleanly (fail closed).
     com1_write_str("FOS_BOOT:trap arch=x86_64 attempt=unhandled reason=unexpected_pf fail\n");
     poweroff_qemu();
@@ -244,6 +247,10 @@ extern "sysv64" fn fos_x86_fault_handler(frame: *mut PfFrame, vector: u64) {
     // SAFETY: Every fault stub passes the live exception frame on the kernel stack.
     let f = unsafe { &mut *frame };
     if !retire_user(f, vector as u8, 0) && !refuse_return(f, vector as u8) {
+        // A thread's full stack has no room for the frame of its page fault either.
+        if vector == 8 {
+            threads::stop_at_double_fault(f.rsp);
+        }
         let mut line = MarkerBuf::<128>::sized();
         let _ = writeln!(
             line,
@@ -1465,6 +1472,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
         tables
             .install_user_image(pml4_phys, user)
             .map_err(|_| "user_mappings")?;
+        threads::guard_stacks(tables, pml4_phys)?;
         asm!("mov {}, rsp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
         prepare_fb_for_cr3(cfg, tables, pml4_phys);
         let mapped = |start, len| tables.maps_boot_data(pml4_phys, start, len);
@@ -1472,6 +1480,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
         let cfg_end = cfg_addr + core::mem::size_of_val(cfg) as u64;
         if !mapped(stack_before, cfg_end.saturating_sub(stack_before))
             || !BootStacks::check_backing(STACKS.get(), heap, cfg.frames, mapped)
+            || !threads::stacks_are_right(cfg.frames, mapped)
             || !cfg.frames.prepare_heap(mapped)
             || !mapped(cfg_addr, core::mem::size_of_val(cfg) as u64)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
@@ -1553,6 +1562,8 @@ fn install_idt() -> Result<(), &'static str> {
             cs,
             0,
         )?;
+        idt.set_gate(VECTOR_LOOK, threads::look_stub(), cs, 0)?;
+        idt.set_gate(VECTOR_CALL, threads::call_stub(), cs, 0)?;
         idt.set_gate(
             VECTOR_MSIX,
             fos_x86_msix_stub as *const () as usize as u64,
@@ -1859,6 +1870,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
     check_deadlines(&cfg);
+    threads::measure(&cfg);
     // FRM.07: start the other processors the MADT lists (`docs/spec/smp.md`),
     // then run the FRM.04 concurrent SMP frame-allocator check (`fos-gmu0o.8`).
     let started = start_secondaries(&cfg);
@@ -1941,7 +1953,7 @@ impl smp::Machine for Secondaries {
     fn init(&mut self, apic: u32) {
         // The page and the open word must be visible before the processor
         // runs, and x2APIC register writes do not order stores.
-        core::sync::atomic::fence(Ordering::SeqCst);
+        threads::settle_stores();
         wrmsr(MSR_X2APIC_ICR, (u64::from(apic) << 32) | ICR_INIT);
     }
 
@@ -3341,6 +3353,7 @@ fn nvme_low_mmio_allowed(cfg: &HandoffConfig<'_>, root: u64, base: u64, len: u64
         (root, core::mem::size_of::<EarlyPageTables>() as u64),
         (EARLY_IDT.get().expose_provenance() as u64, core::mem::size_of::<Idt>() as u64),
         (STACKS.get().expose_provenance() as u64, core::mem::size_of::<BootStacks>() as u64),
+        threads::span(),
         (HANDOFF.get().expose_provenance() as u64, core::mem::size_of::<BootPages>() as u64),
         (USER_CPUS.as_ptr().expose_provenance() as u64, core::mem::size_of_val(&USER_CPUS) as u64),
         (USER_DATA.get().expose_provenance() as u64, USER_DATA_PAGES * 4096),
@@ -4226,8 +4239,8 @@ impl OneShot for BootOneShot {
 /// Let a pending interrupt in, with IF clear before and after.
 #[allow(unsafe_code)]
 fn take_pending_irq() {
-    // SAFETY: The gates of the timer and the spurious vector are live in our
-    // IDT and nothing else is armed. STI holds interrupts back for one more
+    // SAFETY: The gates of the timer, the look and the spurious vector are live in
+    // our IDT and nothing else is armed. STI holds interrupts back for one more
     // instruction, so a pending one comes after NOP and before CLI.
     unsafe {
         asm!("sti", "nop", "cli", options(nostack));
@@ -4339,7 +4352,8 @@ fn emit_smp_and_mm(
             com1_write_str(line.as_str());
         }
     }
-    emit_cross_cpu_clock(cfg, expected_aps, patience)
+    let listed = started.as_ref().map_or(1, |r| r.listed);
+    emit_cross_cpu_clock(cfg, listed, expected_aps, patience)
 }
 
 const CPU_MISSING: &str = "reason=boot_cpu_missing";
@@ -4471,6 +4485,7 @@ fn run_ap_cross_cpu_clock() -> usize {
 #[inline(never)]
 fn emit_cross_cpu_clock(
     cfg: &HandoffConfig<'_>,
+    listed: usize,
     expected_aps: usize,
     patience: fos_frame_mm::Patience,
 ) -> Result<(), &'static str> {
@@ -4560,6 +4575,7 @@ fn emit_cross_cpu_clock(
     emit_mmu_probe(cfg, expected_aps, patience);
     if let Some(run_bsp) = cfg.smp_sched_bsp {
         run_bsp(
+            listed,
             ready_aps,
             expected_aps,
             cfg.attempt,
@@ -5766,8 +5782,8 @@ impl NmiProbe {
         let sent = self.sent.load(Ordering::Relaxed) + 1;
         self.sent.store(sent, Ordering::Relaxed);
         // x2APIC register writes do not order stores.
-        core::sync::atomic::fence(Ordering::SeqCst);
         let apic = u64::from(self.apic.load(Ordering::Relaxed));
+        threads::settle_stores();
         wrmsr(MSR_X2APIC_ICR, apic << 32 | ICR_NMI);
         if !wait_until(|| self.taken.load(Ordering::Acquire) == sent) {
             self.fail(NmiFault::Lost);
@@ -6103,10 +6119,11 @@ fn active_root() -> u64 {
 /// Halt until one interrupt came, with IF clear before and after.
 #[allow(unsafe_code)]
 fn halt_once() {
-    // SAFETY: The gates of the timer and the spurious vector are live in our
-    // IDT, every device was given back and the timer is armed. STI holds
-    // interrupts back for one more instruction, so none comes before HLT and
-    // leaves the processor halted without a wake.
+    // SAFETY: The gates of the timer, the look and the spurious vector are live in
+    // our IDT and every device was given back. The timer is armed, or it is another
+    // processor that ends the halt with a call. STI holds interrupts back for one
+    // more instruction, so none comes before HLT and leaves this halted without a
+    // wake.
     unsafe {
         asm!("sti", "hlt", "cli", options(nostack));
     }
@@ -6128,3 +6145,5 @@ fn finish(cfg: &HandoffConfig<'_>, ready: bool) -> ! {
 }
 
 mod component;
+/// Kernel threads. They are here because they use this module's registers.
+pub mod threads;

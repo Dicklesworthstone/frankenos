@@ -10,10 +10,10 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use fos_frame_sync::{
-    AllocBudget, CpuLockState, IrqMask, SyncError, UnmaskedFaultIrq, YieldHook,
+use fos_frame_sync::{AllocBudget, CpuLockState, SyncError, UnmaskedFaultIrq, YieldHook};
+pub use fos_frame_sync::{
+    AlreadyMaskedIrq, IrqMask, IrqSpinLock, IrqSpinStats, NoopYield, Patience,
 };
-pub use fos_frame_sync::{AlreadyMaskedIrq, IrqSpinLock, IrqSpinStats, NoopYield, Patience};
 
 pub const PAGE: u64 = 4096;
 pub const HEAP_PAGES: usize = 64;
@@ -426,7 +426,9 @@ impl BootFramesState {
 
     #[inline]
     fn high_threshold(&self) -> u64 {
-        self.base.load(Ordering::Relaxed).saturating_add(HIGH_RAM_THRESHOLD)
+        self.base
+            .load(Ordering::Relaxed)
+            .saturating_add(HIGH_RAM_THRESHOLD)
     }
 
     #[inline]
@@ -462,7 +464,10 @@ impl BootFramesState {
         self.has_hole.store(false, Ordering::Relaxed);
         self.hole.store(0, Ordering::Relaxed);
         self.audited.store(false, Ordering::Relaxed);
-        let prev_ext = self.extra_count.load(Ordering::Relaxed).min(MAX_EXTRA_EXTENTS);
+        let prev_ext = self
+            .extra_count
+            .load(Ordering::Relaxed)
+            .min(MAX_EXTRA_EXTENTS);
         for ext in self.extra_extents.iter().take(prev_ext) {
             ext.start.store(0, Ordering::Relaxed);
             ext.end.store(0, Ordering::Relaxed);
@@ -1357,7 +1362,15 @@ impl BootFrames {
             let total = state.total.load(Ordering::Relaxed);
             let avail = total - HEAP_PAGES;
             state.available.store(avail, Ordering::Relaxed);
-            (base + start as u64 * PAGE, avail, start, first, last, before, total)
+            (
+                base + start as u64 * PAGE,
+                avail,
+                start,
+                first,
+                last,
+                before,
+                total,
+            )
         };
 
         let result = use_heap(heap_addr, remaining_after_loan)?;
@@ -2147,8 +2160,7 @@ mod tests {
     fn holes_exhaustion_and_reuse() {
         let mut scratch = LoaderScratch([0; PAGE as usize]);
         let addr = scratch.0.as_ptr() as u64;
-        let reserved =
-            boxed_pool(addr, core::iter::once(addr + PAGE..addr + 2 * PAGE)).unwrap();
+        let reserved = boxed_pool(addr, core::iter::once(addr + PAGE..addr + 2 * PAGE)).unwrap();
         let free = boxed_pool(addr, core::iter::once(addr..addr + PAGE)).unwrap();
         assert!(scratch.retired(&reserved));
         assert!(!scratch.retired(&free));

@@ -1851,9 +1851,11 @@ impl SchedCore {
     ) -> bool {
         t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
         t.streak_break = false;
-        let mut cell = self
-            .cell(t.id, at)
-            .expect("a thread that ran keeps its cell until someone reaps it");
+        // Not `expect`: that prints the error by `Debug`, which can call itself in `core`, and
+        // the kernel's stack check (`FRM.03`) refuses an image with such a call.
+        let Ok(mut cell) = self.cell(t.id, at) else {
+            unreachable!("a thread that ran keeps its cell until someone reaps it");
+        };
         let requests = cell.moves_to(None);
         requests.apply(&mut t, &mut port.next_seq);
         if let Some(state) = t.budget.exhausted_state() {
@@ -2107,9 +2109,9 @@ impl SchedCore {
             return;
         };
         at.hook.yield_at("sched_sends");
-        let mut cell = self
-            .cell(t.id, at)
-            .expect("a thread in a queue keeps its cell until someone reaps it");
+        let Ok(mut cell) = self.cell(t.id, at) else {
+            unreachable!("a thread in a queue keeps its cell until someone reaps it");
+        };
         let requests = cell.moves_to(None);
         requests.apply(&mut t, &mut port.next_seq);
         let (tid, priority) = (t.id, t.effective_priority());

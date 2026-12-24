@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use fos_boot::nucleus::{AuditDegradedProbe, LoadedDefect, PairFault};
+use fos_boot::threads::Plan;
 use fos_frame_api::power::{AfterReady, Ending, IdleDefect, MAX_IDLE_MS};
 
 pub const DEFAULT_ATTEMPT_X86: &str = "frm02-g0";
@@ -46,6 +47,9 @@ pub struct BootCfg {
     /// `idle=<ms>`, `idle_defect=spin` or `early`, and `power=off` or `reset`
     /// (`fos-uf3v8`): what the boot processor does once the guest is ready.
     pub after: AfterReady,
+    /// `threads=SEED:ROUNDS`, perhaps with `:MISTAKE` (`fos-gmu0o.3.2`): the work
+    /// of the kernel's threads.
+    pub threads: Plan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +91,7 @@ impl BootCfg {
             probe_audit_degraded: None,
             service: None,
             after: AfterReady::default(),
+            threads: Plan::default(),
         }
     }
 
@@ -244,6 +249,10 @@ impl BootCfg {
                         _ => return Err(BootCfgError::InvalidFlag),
                     });
                     1 << 17
+                }
+                "threads" => {
+                    cfg.threads = Plan::parse(val).ok_or(BootCfgError::InvalidFlag)?;
+                    1 << 18
                 }
                 _ => return Err(BootCfgError::UnknownKey),
             };
@@ -407,6 +416,7 @@ pub fn parse_pe_exec_range(image_hdr: &[u8]) -> Option<PeTextRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fos_boot::threads::Slip;
 
     fn synthetic_pe(sections: &[(u32, u32, u32)]) -> [u8; 512] {
         let mut buf = [0u8; 512];
@@ -534,6 +544,53 @@ mod tests {
             assert_eq!(refused, Err(BootCfgError::InvalidFlag), "{input}");
         }
         let twice = BootCfg::parse(b"power=off\npower=reset", false);
+        assert_eq!(twice, Err(BootCfgError::DuplicateKey));
+        let plan = |seed, rounds, slip| Plan {
+            workers: 0,
+            rounds,
+            seed,
+            slip,
+        };
+        for (input, threads) in [
+            ("", plan(1, 8, Slip::None)),
+            ("threads=7:3", plan(7, 3, Slip::None)),
+            (
+                "threads = 16777215:32:call",
+                plan(0xFF_FFFF, 32, Slip::Interrupt),
+            ),
+            ("threads=2:1:count", plan(2, 1, Slip::Count)),
+            ("threads=2:1:twice", plan(2, 1, Slip::Twice)),
+            ("threads=2:1:letter", plan(2, 1, Slip::Letter)),
+            ("threads=2:1:mask", plan(2, 1, Slip::Mask)),
+            ("threads=2:1:record", plan(2, 1, Slip::Record)),
+            ("threads=2:1:deep", plan(2, 1, Slip::Deep)),
+            ("threads=2:1:wide", plan(2, 1, Slip::Wide)),
+            ("threads=2:1:deaf", plan(2, 1, Slip::Deaf)),
+        ] {
+            for is_aarch64 in [false, true] {
+                let parsed = BootCfg::parse(input.as_bytes(), is_aarch64).unwrap();
+                assert_eq!(parsed.threads, threads, "{input}");
+            }
+        }
+        for value in [
+            "",
+            "7",
+            "7:",
+            ":8",
+            "0:8",
+            "7:0",
+            "7:33",
+            "16777216:8",
+            "7:8:",
+            "7:8:none",
+            "7:8:count:",
+            "-7:8",
+            "7 : 8",
+        ] {
+            let refused = BootCfg::parse(format!("threads={value}").as_bytes(), false);
+            assert_eq!(refused, Err(BootCfgError::InvalidFlag), "{value}");
+        }
+        let twice = BootCfg::parse(b"threads=7:3\nthreads=7:3", false);
         assert_eq!(twice, Err(BootCfgError::DuplicateKey));
         for (value, defect) in [
             ("wx", LoadedDefect::WriteExecute),

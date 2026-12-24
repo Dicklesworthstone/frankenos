@@ -86,6 +86,20 @@ Use stable object keys for identity, never host pointer order.
   back in the opposite order, because each guard restores the mask that it
   found. They are leaves for everything else: nothing is allocated or freed
   below them, the frame allocator's lock included, and no other lock is taken.
+
+  Real kernel threads (`fos-gmu0o.3.2`) add two locks. Each CPU's own part of
+  the scheduler (`CpuPort`) lies behind a lock (`PORT_LOCK_BASE + cpu`) that only this CPU takes, with
+  IRQs masked and only by trying. Nobody ever waits for it, so the short locks
+  of the scheduler may be taken beneath it, one at a time. To find it held is a
+  fault: the CPU has come in twice. It is free again before the CPU switches
+  stacks, sends an interrupt or goes to sleep. The boot heap has an
+  `IrqSpinMutex` (`BOOT_HEAP_LOCK_ID`), so a CPU waits for another one's
+  allocation instead of failing its own. It is the innermost lock of all: its
+  holder takes no other one, so it may be taken beneath another. Apart from the
+  address spaces, no other `IrqSpinLock` may. The scheduler allocates only while it holds no lock but its
+  port. The objects that the boot's threads share (`docs/spec/smp.md`) lie
+  behind one `IrqSpinMutex` each and allocate while it is held. No two of them
+  are ever held together.
   To transfer a ready thread, the destination CPU may try the source
   queue, reserve its own next hold and detach the entry. It releases the
   source before taking the local queue. An unavailable source or a failed

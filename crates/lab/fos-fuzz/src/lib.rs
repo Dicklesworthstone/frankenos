@@ -13,3 +13,4 @@ pub mod nuc05;
 pub mod nuc10;
 pub mod sec03;
 pub mod sha256;
+pub mod threads;

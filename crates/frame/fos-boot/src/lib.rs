@@ -15,3 +15,4 @@ pub mod kernel;
 pub mod memory_map;
 pub mod nucleus;
 mod release;
+pub mod threads;

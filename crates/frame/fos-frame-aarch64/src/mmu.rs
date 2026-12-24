@@ -155,9 +155,9 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 /// - L1[0] (`0x0000_0000..0x4000_0000`): L2 table of 2 MiB Device-nGnRnE MMIO blocks (PL011, GIC, flash),
 ///   all `RW + UXN + PXN`, but for the one at [`LoadedWindow::FIXED`], where a fixed program's table is linked.
 /// - L1[1] (`0x4000_0000..0x8000_0000`): L2 table of 512 × 2 MiB Normal WBWA blocks, all `RW + UXN + PXN`.
-/// - Up to two 2 MiB blocks covering text, both guards and BootInfo are split into
+/// - Up to three 2 MiB blocks covering text, all guards and BootInfo are split into
 ///   4 KiB L3 pages: `[text_start, text_end)` mapped strictly `RO + X + UXN` (`PXN = 0`),
-///   both guards unmapped, all handoff pages RO + UXN + PXN, other data RW + UXN + PXN.
+///   guards unmapped, all handoff pages RO + UXN + PXN, other data RW + UXN + PXN.
 /// - One device directory of writable Device-nGnRnE 2 MiB blocks for PCI
 ///   configuration windows in a single gigabyte from 2 GiB up ([`Self::map_device`]).
 /// - One remap directory of the same blocks for device registers in a single
@@ -177,6 +177,8 @@ pub struct EarlyArmTables {
     pub l2_user: TranslationTable,
     pub l3_user: [TranslationTable; LOADED_BLOCKS],
     pub l2_low: TranslationTable,
+    /// The third split block. The kernel's image can lie in three.
+    pub l3_c: TranslationTable,
 }
 
 impl EarlyArmTables {
@@ -197,10 +199,66 @@ impl EarlyArmTables {
             &self.l3_a
         } else if entry == link(core::mem::offset_of!(Self, l3_b)) {
             &self.l3_b
+        } else if entry == link(core::mem::offset_of!(Self, l3_c)) {
+            &self.l3_c
         } else {
             return None;
         };
         Some((table.entries[((addr >> 12) & 511) as usize], PAGE_SIZE_4K))
+    }
+
+    /// The leaf table that splits the block of `addr`, which lies in RAM.
+    fn split_table(&mut self, root: u64, addr: u64) -> Option<&mut TranslationTable> {
+        let link = self.l2_ram.entries[((addr >> 21) & 511) as usize];
+        let is = |offset: usize| link == (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
+        if is(core::mem::offset_of!(Self, l3_a)) {
+            Some(&mut self.l3_a)
+        } else if is(core::mem::offset_of!(Self, l3_b)) {
+            Some(&mut self.l3_b)
+        } else if is(core::mem::offset_of!(Self, l3_c)) {
+            Some(&mut self.l3_c)
+        } else {
+            None
+        }
+    }
+
+    /// Unmap `page`, the guard below the stack of a kernel thread
+    /// (`fos-gmu0o.3.2`). It has to be a data page of Frame's own, in a block
+    /// that is split or that a leaf table without a use can split. Refused
+    /// without a change otherwise: if `page` has an entry, so has each page of its
+    /// block, and nothing fails after the first write. Only before the bundle is in
+    /// use, because nobody drops an old translation here.
+    pub fn unmap_guard(&mut self, root: u64, page: u64) -> Result<(), MmuError> {
+        let data = make_el1_page_4k(page, true, false, false, false)?;
+        let block = page & ADDR_MASK_2M;
+        match self.ram_entry(root, page) {
+            Some((entry, PAGE_SIZE_4K)) if entry == data => {}
+            Some((entry, PAGE_SIZE_2M)) if entry == Self::run_block(block) => {
+                let spare = [
+                    core::mem::offset_of!(Self, l3_a),
+                    core::mem::offset_of!(Self, l3_b),
+                    core::mem::offset_of!(Self, l3_c),
+                ]
+                .map(|table| (root + table as u64) | DESC_VALID | DESC_TABLE_OR_PAGE)
+                .into_iter()
+                .find(|link| !self.l2_ram.entries.contains(link))
+                .ok_or(MmuError::OutOfEarlyRange)?;
+                self.l2_ram.entries[((page >> 21) & 511) as usize] = spare;
+                let table = self
+                    .split_table(root, page)
+                    .ok_or(MmuError::OutOfEarlyRange)?;
+                for (i, slot) in table.entries.iter_mut().enumerate() {
+                    let addr = block + i as u64 * PAGE_SIZE_4K;
+                    *slot = make_el1_page_4k(addr, true, false, false, false)?;
+                }
+            }
+            _ => return Err(MmuError::OutOfEarlyRange),
+        }
+        let table = self
+            .split_table(root, page)
+            .ok_or(MmuError::OutOfEarlyRange)?;
+        table.entries[((page >> 12) & 511) as usize] = 0;
+        Ok(())
     }
 
     /// An aligned 2 KiB VBAR fits in a single 4 KiB leaf.
@@ -260,12 +318,9 @@ impl EarlyArmTables {
             }
         }
         for (i, addr) in pages.into_iter().enumerate() {
-            let link = self.l2_ram.entries[((addr >> 21) & 511) as usize];
-            let table = if link & ADDR_MASK_4K == root + core::mem::offset_of!(Self, l3_a) as u64 {
-                &mut self.l3_a
-            } else {
-                &mut self.l3_b
-            };
+            let table = self
+                .split_table(root, addr)
+                .ok_or(MmuError::OutOfEarlyRange)?;
             let leaf = &mut table.entries[((addr >> 12) & 511) as usize];
             *leaf |= DESC_AP_USER | DESC_NG | DESC_PXN;
             if i < 2 {
@@ -307,12 +362,9 @@ impl EarlyArmTables {
         ];
         for (i, addr) in pages.into_iter().enumerate() {
             let supervisor = make_el1_page_4k(addr, i >= 2, i < 2, false, false)?;
-            let link = self.l2_ram.entries[((addr >> 21) & 511) as usize];
-            let table = if link & ADDR_MASK_4K == root + core::mem::offset_of!(Self, l3_a) as u64 {
-                &mut self.l3_a
-            } else {
-                &mut self.l3_b
-            };
+            let table = self
+                .split_table(root, addr)
+                .ok_or(MmuError::OutOfEarlyRange)?;
             table.entries[((addr >> 12) & 511) as usize] = supervisor;
         }
         if self.has_bootstrap_user_leaves() {
@@ -326,6 +378,7 @@ impl EarlyArmTables {
             .entries
             .iter()
             .chain(&self.l3_b.entries)
+            .chain(&self.l3_c.entries)
             .any(|&e| (e & (DESC_VALID | DESC_AP_USER)) == (DESC_VALID | DESC_AP_USER))
     }
 
@@ -588,11 +641,7 @@ impl EarlyArmTables {
 
     /// Clear the loaded-program tables after [`Self::hide_loaded`] and a
     /// live TLB invalidation (ARMv8 break-before-make before zeroing tables).
-    pub fn clear_loaded_tables(
-        &mut self,
-        root: u64,
-        frames: LoadedFrames,
-    ) -> Result<(), MmuError> {
+    pub fn clear_loaded_tables(&mut self, root: u64, frames: LoadedFrames) -> Result<(), MmuError> {
         if self.l1.entries[LOADED_GIGABYTE] != 0
             || self.fixed_entries().iter().any(|&entry| entry != 0)
         {
@@ -860,6 +909,7 @@ impl EarlyArmTables {
             l2_user: TranslationTable::empty(),
             l3_user: [TranslationTable::empty(); LOADED_BLOCKS],
             l2_low: TranslationTable::empty(),
+            l3_c: TranslationTable::empty(),
         }
     }
 
@@ -928,6 +978,7 @@ impl EarlyArmTables {
         self.l2_ram = TranslationTable::empty();
         self.l3_a = TranslationTable::empty();
         self.l3_b = TranslationTable::empty();
+        self.l3_c = TranslationTable::empty();
         self.l2_dev = TranslationTable::empty();
         self.l2_remap = TranslationTable::empty();
         self.l2_user = TranslationTable::empty();
@@ -958,7 +1009,7 @@ impl EarlyArmTables {
         }
 
         // Collect the distinct 2 MiB blocks for guards, BootInfo and text.
-        let mut split_l2 = [usize::MAX; 2];
+        let mut split_l2 = [usize::MAX; 3];
         let mut split_count = 0usize;
         let mut push_l2 = |vaddr: u64| -> Result<(), MmuError> {
             let idx = ((vaddr >> 21) & 0x1FF) as usize;
@@ -967,7 +1018,7 @@ impl EarlyArmTables {
                     return Ok(());
                 }
             }
-            if split_count >= 2 {
+            if split_count >= split_l2.len() {
                 return Err(MmuError::OutOfEarlyRange);
             }
             split_l2[split_count] = idx;
@@ -1009,9 +1060,14 @@ impl EarlyArmTables {
             fill_l3(&mut self.l3_a, split_l2[0])?;
             self.l2_ram.entries[split_l2[0]] = l3_a_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
         }
-        if split_count == 2 {
+        if split_count >= 2 {
             fill_l3(&mut self.l3_b, split_l2[1])?;
             self.l2_ram.entries[split_l2[1]] = l3_b_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
+        }
+        if split_count == 3 {
+            fill_l3(&mut self.l3_c, split_l2[2])?;
+            let l3_c_phys = root + core::mem::offset_of!(Self, l3_c) as u64;
+            self.l2_ram.entries[split_l2[2]] = l3_c_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
         }
 
         // Full-table W^X & UXN postcondition audit across every single leaf descriptor!
@@ -1030,14 +1086,19 @@ impl EarlyArmTables {
         for &entry in &self.l3_b.entries {
             validate_el1_leaf(entry)?;
         }
+        for &entry in &self.l3_c.entries {
+            validate_el1_leaf(entry)?;
+        }
 
         for guard in guards {
             let guard_l2 = ((guard >> 21) & 0x1FF) as usize;
             let guard_l3 = ((guard >> 12) & 0x1FF) as usize;
             let guard_desc = if split_l2[0] == guard_l2 {
                 self.l3_a.entries[guard_l3]
-            } else {
+            } else if split_l2[1] == guard_l2 {
                 self.l3_b.entries[guard_l3]
+            } else {
+                self.l3_c.entries[guard_l3]
             };
             if (guard_desc & DESC_VALID) != 0 {
                 return Err(MmuError::GuardPageMapped);

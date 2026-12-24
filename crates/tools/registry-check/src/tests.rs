@@ -573,6 +573,12 @@ mod gov02_tests {
                 "fos-frame-aarch64",
                 "lib",
                 "fos_frame_aarch64",
+                "crates/frame/fos-frame-aarch64/src/hw/threads.rs",
+            ),
+            (
+                "fos-frame-aarch64",
+                "lib",
+                "fos_frame_aarch64",
                 "crates/frame/fos-frame-aarch64/src/vectors.rs",
             ),
             (
@@ -617,6 +623,12 @@ mod gov02_tests {
                 "fos_frame_x86_64",
                 "crates/frame/fos-frame-x86_64/src/paging.rs",
             ),
+            (
+                "fos-frame-x86_64",
+                "lib",
+                "fos_frame_x86_64",
+                "crates/frame/fos-frame-x86_64/src/hw/threads.rs",
+            ),
         ] {
             let src = fs::read_to_string(root.join(rel)).expect("read freestanding source");
             for line in scan_rust_unsafe_lines(&src) {
@@ -638,8 +650,8 @@ mod gov02_tests {
         .expect("live workspace + freestanding registries must pass");
         assert_eq!(report.invariants, 57);
         assert_eq!(report.allowlist, 16);
-        assert_eq!(report.ledger_sites, 199);
-        assert_eq!(report.unsafe_sites, 199);
+        assert_eq!(report.ledger_sites, 233);
+        assert_eq!(report.unsafe_sites, 233);
         assert_eq!(report.models, 22);
         assert_eq!(report.abi_paths, 4);
 

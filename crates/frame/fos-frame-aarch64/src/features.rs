@@ -20,6 +20,17 @@ impl BootTimer {
         control & 0b111 == 0b101
     }
 
+    /// Whether the timer raised the interrupt that has come. The controller can
+    /// still pass one on from before the timer was turned off. Nobody waits for
+    /// that one, so it counts for nothing.
+    pub const fn raised(control: u64) -> Option<u64> {
+        if control & 1 == 0 {
+            None
+        } else {
+            Some(control)
+        }
+    }
+
     /// A bad PPI must wake the wait loop to report failure. Reserve the
     /// saturated count as a sticky fault until the next boot.
     pub const fn next_irq_count(previous: usize, control: u64) -> usize {

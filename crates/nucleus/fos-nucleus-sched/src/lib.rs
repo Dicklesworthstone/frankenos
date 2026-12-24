@@ -17,6 +17,7 @@ pub mod finalizers;
 pub mod port;
 pub mod shared;
 pub mod smp;
+pub mod threads;
 pub mod timer;
 
 use core::cmp::Reverse;
@@ -154,6 +155,35 @@ pub enum SchedError {
     ThreadTableFull,
     Timer(TimerError),
     Region(RegionError),
+}
+
+impl SchedError {
+    /// The name, for the kernel's serial line, which prints nothing by `Debug`.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::OutOfMemory => "OutOfMemory",
+            Self::InvalidCpuCount => "InvalidCpuCount",
+            Self::InvalidCpu => "InvalidCpu",
+            Self::InvalidGroup => "InvalidGroup",
+            Self::InvalidThread => "InvalidThread",
+            Self::InvalidPriority => "InvalidPriority",
+            Self::InvalidCapacity => "InvalidCapacity",
+            Self::DuplicateId => "DuplicateId",
+            Self::InboxFull => "InboxFull",
+            Self::QueueBusy => "QueueBusy",
+            Self::LockOrder(_) => "LockOrder",
+            Self::WrongState => "WrongState",
+            Self::SlotBusy => "SlotBusy",
+            Self::StaleSlotHandoff => "StaleSlotHandoff",
+            Self::FinalizerOvercommitted => "FinalizerOvercommitted",
+            Self::DuplicateTicketDebit => "DuplicateTicketDebit",
+            Self::BudgetExhausted => "BudgetExhausted",
+            Self::WakePending => "WakePending",
+            Self::ThreadTableFull => "ThreadTableFull",
+            Self::Timer(_) => "Timer",
+            Self::Region(_) => "Region",
+        }
+    }
 }
 
 impl From<RegionError> for SchedError {

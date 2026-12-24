@@ -15,6 +15,12 @@ pub const VECTOR_TIMER: usize = 32;
 /// The end of a Linux program's turn (`fos-3k4gv`). It is not `VECTOR_TIMER`,
 /// whose deliveries the boot counts exactly.
 pub const VECTOR_TICK: usize = 33;
+/// A processor has to look which thread it runs (`fos-gmu0o.3.2`): its own timer
+/// raises this, or the processor itself does.
+pub const VECTOR_LOOK: usize = 34;
+/// The same, raised by another processor. With one vector for both, an interrupt of
+/// the timer that comes late would pass for a call that never came.
+pub const VECTOR_CALL: usize = 35;
 /// The vector Frame routes the boot disk's MSI-X entry to.
 pub const VECTOR_MSIX: usize = 0x40;
 pub const VECTOR_SPURIOUS: usize = 255;

@@ -1,0 +1,104 @@
+//! `fos-gmu0o.3.2`, Simulated: the kernel's threads on virtual CPUs, by the code
+//! that the guest runs (`docs/spec/smp.md`, "Lab scenarios").
+
+use fos_boot::threads::{Plan, Slip, seats};
+use fos_fuzz::threads::{Kind, run};
+
+fn plan(seed: u64, cpus: usize, slip: Slip) -> Plan {
+    Plan {
+        workers: 2 * cpus,
+        rounds: 6,
+        seed,
+        slip,
+    }
+}
+
+fn cpus(seed: u64) -> usize {
+    2 + (seed % 3) as usize
+}
+
+fn all(cpus: usize) -> u128 {
+    (1 << cpus) - 1
+}
+
+#[test]
+fn fos_gmu0o_3_2_lab_threads_do_their_work_on_every_cpu() {
+    let (mut moved, mut calls, mut turns) = (0, 0, 0);
+    for seed in 0..112 {
+        let cpus = cpus(seed);
+        let kind = if seed < 96 { Kind::Strict } else { Kind::Guest };
+        let got = run(seed, cpus, all(cpus), plan(seed, cpus, Slip::None), kind).unwrap();
+        assert!(got.passed(), "seed {seed}, {cpus} CPUs: {got:?}");
+        let report = got.report.unwrap();
+        moved += report.moved;
+        calls += report.calls;
+        turns += got.turns;
+    }
+    println!("Simulated threads: 112 seeds, {turns} turns, {moved} moves, {calls} calls compared");
+    let [first, again] =
+        [(); 2].map(|()| run(5, 4, all(4), plan(5, 4, Slip::None), Kind::Strict).unwrap());
+    assert_eq!(first, again, "one seed gave two histories");
+}
+
+/// One listed CPU never starts. The others do its share, and nothing is sent there.
+#[test]
+fn fos_gmu0o_3_2_lab_a_cpu_that_never_starts_gets_no_work() {
+    for (seed, online) in [(0, 0b1011), (1, 0b0101), (2, 0b0001), (3, 0b0111)] {
+        let got = run(seed, 4, online, plan(seed, 4, Slip::None), Kind::Strict).unwrap();
+        assert!(got.passed(), "seed {seed}, online {online:#b}: {got:?}");
+        assert_eq!(got.report.unwrap().cpus, online.count_ones() as usize);
+    }
+    // What a boot makes of the numbers that Frame gives: a gap stays one, the first twelve
+    // take part, and a number that no listed processor has is refused.
+    for (listed, online, want) in [
+        (1, 0b1, Some((1, 0b1))),
+        (4, 0b1011, Some((4, 0b1011))),
+        (4, 0b0111, Some((4, 0b0111))),
+        (4, 0b1_0001, None),
+        (3, 0b1011, None),
+        (13, 0b1_1111_1111_1101, Some((12, 0b1111_1111_1101))),
+        (128, u128::MAX, Some((12, 0xFFF))),
+        (127, u128::MAX, None),
+    ] {
+        assert_eq!(seats(listed, online), want, "{listed} listed, {online:#b}");
+    }
+}
+
+#[test]
+fn fos_gmu0o_3_2_lab_threads_catch_each_planted_mistake() {
+    let fault = |seed, slip, kind| {
+        let cpus = cpus(seed);
+        let got = run(seed, cpus, all(cpus), plan(seed, cpus, slip), kind).unwrap();
+        (!got.passed()).then(|| format!("{got:?}"))
+    };
+    let find = |name: &str, slip, kind, words: &str| {
+        // Even seeds draw each turn, and odd ones give the CPUs priorities. Both have to find it.
+        for first in [0, 1] {
+            let mut seeds = (first..32).step_by(2);
+            let found = seeds.find_map(|seed| Some((seed, fault(seed, slip, kind)?)));
+            let (seed, said) = found.unwrap_or_else(|| panic!("nobody found {name}"));
+            assert!(said.contains(words), "{name}, seed {seed}: {said}");
+            println!("Simulated control {name}: seed {seed}, {said:.240}");
+        }
+    };
+    let (strict, stuck) = (Kind::Strict, "every CPU waits");
+    find("lost interrupt", Slip::Interrupt, strict, stuck);
+    find("deaf CPU", Slip::Deaf, strict, stuck);
+    find("count without lock", Slip::Count, strict, "report: Some");
+    find("thread on two CPUs", Slip::Twice, strict, "Switch(");
+    find("lost letter", Slip::Letter, strict, "another letter");
+    find("interrupts off", Slip::Mask, strict, "interrupts off");
+    find("call without a record", Slip::Record, strict, "back: 0,");
+    find(
+        "two on one stack",
+        Slip::Twice,
+        Kind::Unmarked,
+        "which is in use",
+    );
+    // A guest does all its work although one CPU is deaf, and only the report can tell. It has
+    // to in every run: a late interrupt of the timer once passed for the call.
+    for seed in 0..8 {
+        let said = fault(seed, Slip::Deaf, Kind::Guest).unwrap_or_default();
+        assert!(said.contains("least_reached: 0,"), "seed {seed}: {said}");
+    }
+}

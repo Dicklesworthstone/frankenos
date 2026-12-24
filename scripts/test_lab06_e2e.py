@@ -415,6 +415,25 @@ def run_e2e(events_path: Path | None, lane: str, guests: dict[str, list[str] | N
     return exit_code
 
 
+# What a boot that ran its kernel threads prints, for each number of processors: the workers, what they
+# did in eight rounds, and every processor's part. Written by hand, so that it checks the judge's sums.
+THREADS_GOOD = {
+    1: "listed=1 cpus=1 online=0x1 workers=2 rounds=8 seed=1 done=16/16 count=16 moved=0 timed=0 "
+       "objects=3 calls=128 first=none reached=0 dispatched=9 worked=18 spare=50 ok",
+    4: "listed=4 cpus=4 online=0xf workers=8 rounds=8 seed=1 done=64/64 count=64 moved=7 timed=9 "
+       "objects=6 calls=530 first=none reached=5,1,30,34 dispatched=20,18,1,15 worked=30,20,1,25 spare=40 ok",
+    8: "listed=8 cpus=8 online=0xff workers=12 rounds=8 seed=1 done=96/96 count=96 moved=11 timed=20 "
+       "objects=8 calls=800 first=none reached=5,1,30,34,20,20,20,20 dispatched=20,18,1,15,9,9,9,9 worked=60,20,1,25,20,20,20,20 spare=25 ok",
+    12: "listed=12 cpus=12 online=0xfff workers=16 rounds=8 seed=1 done=128/128 count=128 moved=15 timed=30 "
+        "objects=10 calls=1000 first=none reached=5,1,30,34,20,20,20,20,20,20,20,20 dispatched=20,18,1,15,9,9,9,9,9,9,9,9 "
+        "worked=60,20,1,25,20,20,20,20,20,20,20,20 spare=9 ok",
+}
+
+
+def threads_good(arch: str, cpus: int, attempt: str = "one") -> str:
+    return f"FOS_SCHED:threads arch={arch} attempt={attempt} {THREADS_GOOD[cpus]}"
+
+
 class Lab06UnitTests(unittest.TestCase):
     def test_frm03_bounds_the_loader_stack_from_its_entry_point(self) -> None:
         import struct
@@ -1062,8 +1081,11 @@ class Lab06UnitTests(unittest.TestCase):
                   console: bytes | None = console_file, acpi: list[str] | None = None,
                   topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None,
                   proc: list[str] | None = None, mode: str = "pass", svc: list[str] | None = None,
-                  route: list[str] | None = None, timer: list[str] | None = None) -> str | None:
-            result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
+                  route: list[str] | None = None, timer: list[str] | None = None,
+                  threads: list[str] | None = None) -> str | None:
+            if threads is None:
+                threads = [threads_good("x86_64", 12 if smp is smp_numa else 1)]
+            result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines, threads_lines=threads,
                           timer_lines=timer_good if timer is None else timer,
                           svc_lines=(svc_good if mode in x86.SUPERVISED_MODES else []) if svc is None else svc,
                           route_lines=[] if route is None else route,
@@ -1393,6 +1415,10 @@ class Lab06UnitTests(unittest.TestCase):
                        [("FOS_BOOT:timer", one_cpu.replace("one ", "old "))]):
             self.assertIsNotNone(judge(good, smp=report))
         self.assertIsNone(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=numa_topo, smp=smp_numa))
+        # fos-gmu0o.3.2: threads ran on each processor that QEMU's arguments give, not on those of the line.
+        self.assertEqual(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=numa_topo, smp=smp_numa,
+                               threads=[threads_good("x86_64", 4)]), "threads listed=4, not 12")
+        self.assertEqual(judge(good, threads=[]), "0 threads lines")
         for bad in (one_cpu, twelve_cpus.replace("listed=12", "listed=11"),
                     twelve_cpus.replace("started=11", "started=10"),
                     twelve_cpus.replace("online=12", "online=11"),
@@ -1824,6 +1850,7 @@ class Lab06UnitTests(unittest.TestCase):
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           judged=dict(verdict="passed", stages_passed=[]), argv=arm_argv, smp=arm_smp,
                           topology_lines=arm_topo, timer_lines=arm_timer if arch == "aarch64" else timer_good,
+                          threads_lines=[threads_good(arch, 1)],
                           proc_lines=[f"FOS_PROC:exit arch={arch} attempt=one {x86.LOADED_FACTS}"],
                           console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line(arch, "one"))
             self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory, (sector, volume, part))
@@ -1838,7 +1865,8 @@ class Lab06UnitTests(unittest.TestCase):
                                              (sector, volume, part)), "ACPI platform line on aarch64")
         # FRM.07 on virt: one start of every processor the case configured, just after the timer
         # stage, under aarch64's own name.
-        stray = dict(stray, acpi_lines=[], smp=arm_smp, timer_lines=arm_timer)
+        stray = dict(stray, acpi_lines=[], smp=arm_smp, timer_lines=arm_timer,
+                     threads_lines=[threads_good("aarch64", 1)])
         self.assertIsNone(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                               (sector, volume, part)))
         for lines, problem in wrong_timers(arm_timer[0], timer_good[0]):
@@ -1855,7 +1883,8 @@ class Lab06UnitTests(unittest.TestCase):
                                          "cpus=4 packages=1 clusters=1 cores=4"), arm_topo[1]]
         self.assertNotEqual(four_topo, arm_topo)
         self.assertIsNone(arm.case_divergence(dict(stray, argv=smp_argv, smp=[("FOS_BOOT:timer", four)],
-                                                   topology_lines=four_topo),
+                                                   topology_lines=four_topo,
+                                                   threads_lines=[threads_good("aarch64", 4)]),
                                               "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                               (sector, volume, part)))
         # FRM.07 on virt: its processors and nodes, once each and in order, as the description the
@@ -1879,7 +1908,9 @@ class Lab06UnitTests(unittest.TestCase):
             ([*arm_argv, *x86.VIRT_NUMA_ARGS], eight_topo, [("FOS_BOOT:timer", eight)]),
             ([*tree_argv, *x86.VIRT_NUMA_ARGS], eight_tree, [("FOS_BOOT:timer", eight)]),
         ):
-            self.assertIsNone(arm.case_divergence(dict(stray, argv=qemu, topology_lines=topo, smp=smp),
+            cpus = {arm_one: 1, four: 4, eight: 8}[smp[0][1]]
+            self.assertIsNone(arm.case_divergence(dict(stray, argv=qemu, topology_lines=topo, smp=smp,
+                                                       threads_lines=[threads_good("aarch64", cpus)]),
                                                   "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                                   (sector, volume, part)), qemu)
         numa_arm = [*arm_argv, *x86.VIRT_NUMA_ARGS]
@@ -1944,6 +1975,77 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(arm.case_divergence(dict(stray, argv=qemu, smp=report, topology_lines=topo),
                                                  "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                                  (sector, volume, part)), problem)
+
+    def test_kernel_threads_are_judged_by_what_the_boot_was_given(self) -> None:
+        # fos-gmu0o.3.2: each altered line is one way in which the guest's threads can have gone wrong.
+        import test_frm02_e2e as x86
+
+        for arch in ("x86_64", "aarch64"):
+            for cpus in THREADS_GOOD:
+                self.assertIsNone(x86.threads_divergence([threads_good(arch, cpus)], arch, "one", cpus), (arch, cpus))
+        good = threads_good("x86_64", 4)
+        self.assertEqual(x86.threads_lines(f"noise {good}\n {good}\r\nFOS_SCHED:smp x\n"), [good])
+        for old, new, problem in (
+            ("arch=x86_64", "arch=aarch64", "threads arch=aarch64, not x86_64"),
+            ("attempt=one", "attempt=old", "threads attempt=old, not one"),
+            ("listed=4", "listed=5", "threads listed=5, not 4"),
+            (" cpus=4", " cpus=3", "threads cpus=3, not 4"),
+            ("online=0xf", "online=0x7", "threads online=0x7, not 0xf"),
+            ("workers=8", "workers=2", "threads workers=2, not 8"),
+            ("rounds=8", "rounds=1", "threads rounds=1, not 8"),
+            ("seed=1", "seed=2", "threads seed=2, not 1"),
+            ("done=64/64", "done=63/64", "threads done=63, not 64"),
+            ("done=64/64", "done=63/63", "threads done=63, not 64"),
+            ("done=64/64", "done=65/65", "threads done=65, not 64"),
+            ("count=64", "count=63", "threads count=63, not 64"),
+            ("moved=7", "moved=0", "threads moved=0 timed=9 on 4 processors"),
+            ("timed=9", "timed=0", "threads moved=7 timed=0 on 4 processors"),
+            ("reached=5,1,30,34", "reached=5,1,30,0", "threads reached=5,1,30,0 with 4 of 4 processors"),
+            ("objects=6", "objects=5", "threads objects=5 calls=530 for 8 workers and 8 rounds"),
+            ("calls=530", "calls=385", "threads objects=6 calls=385 for 8 workers and 8 rounds"),
+            ("calls=530", "calls=641", "threads objects=6 calls=641 for 8 workers and 8 rounds"),
+            ("first=none", "first=3/7/0x1/0x2/0x3", "threads object differs from its model at 3/7/0x1/0x2/0x3"),
+            ("first=none", "first=0/1/0x1/0x2/late", "threads object differs from its model at 0/1/0x1/0x2/late"),
+            ("dispatched=20,18,1,15", "dispatched=20,18,0,15", "threads dispatched=20,18,0,15 with 4 of 4 processors"),
+            ("dispatched=20,18,1,15", "dispatched=20,18,1", "threads dispatched=20,18,1 with 4 of 4 processors"),
+            ("worked=30,20,1,25", "worked=30,20,26,0", "threads worked=30,20,26,0 with 4 of 4 processors"),
+            ("worked=30,20,1,25", "worked=30,20,1,20", "threads worked=30,20,1,20 for 8 workers and 8 rounds"),
+            ("spare=40", "spare=3", "threads spare=3, fewer than 4 pages of the boot heap"),
+            (" ok", " fail", "threads line ends in fail"),
+        ):
+            self.assertEqual(good.count(old), 1, old)
+            self.assertEqual(x86.threads_divergence([good.replace(old, new)], "x86_64", "one", 4), problem)
+        # A machine that had to stop, a run that could not begin, a line cut short and one with more.
+        head = "FOS_SCHED:threads arch=x86_64 "
+        for line in (head + 'cpu=2 attempt=one reason=Work("registers") fail', head + "attempt=one listed=4 reason=clock fail",
+                     good.partition(" worked=")[0], good + " ok", good.replace("moved=7", "moved=-7")):
+            self.assertEqual(x86.threads_divergence([line], "x86_64", "one", 4), f"threads stopped or malformed: {line}")
+        self.assertEqual(x86.threads_divergence([], "x86_64", "one", 4), "0 threads lines")
+        self.assertEqual(x86.threads_divergence([good, good], "x86_64", "one", 4), "2 threads lines")
+        # One processor cannot move anything. Another plan from BOOT.CFG asks for other work.
+        alone = threads_good("aarch64", 1)
+        self.assertEqual(x86.threads_divergence([alone.replace("moved=0", "moved=1")], "aarch64", "one", 1),
+                         "threads moved=1 on one processor")
+        self.assertEqual(x86.threads_divergence([alone], "aarch64", "one", 1, plan=(1, 9)), "threads rounds=8, not 9")
+        self.assertEqual(x86.threads_divergence([alone], "aarch64", "one", 1, plan=(9, 8)), "threads seed=1, not 9")
+        # Two of four listed processors never started: the others do the work, and the line says so.
+        two = (good.replace("online=0xf", "online=0x3").replace("dispatched=20,18,1,15", "dispatched=30,28,0,0")
+               .replace("worked=30,20,1,25", "worked=40,36,0,0").replace("reached=5,1,30,34", "reached=6,2,0,0"))
+        self.assertIsNone(x86.threads_divergence([two], "x86_64", "one", 4, 0b11))
+        self.assertEqual(x86.threads_divergence([two], "x86_64", "one", 4), "threads online=0x3, not 0xf")
+        self.assertEqual(x86.threads_divergence([good], "x86_64", "one", 4, 0b11), "threads online=0xf, not 0x3")
+        self.assertEqual(x86.threads_divergence([two.replace("28,0,0", "27,1,0")], "x86_64", "one", 4, 0b11),
+                         "threads dispatched=30,27,1,0 with 2 of 4 processors")
+        # One in the middle is missing, and the others keep their numbers.
+        gap = (good.replace("online=0xf", "online=0xb").replace("dispatched=20,18,1,15", "dispatched=20,18,0,16")
+               .replace("worked=30,20,1,25", "worked=30,20,0,26").replace("reached=5,1,30,34", "reached=5,1,0,34"))
+        self.assertIsNone(x86.threads_divergence([gap], "x86_64", "one", 4, 0b1011))
+        for line, problem in (
+            (gap.replace("5,1,0,34", "5,1,34,0"), "threads reached=5,1,34,0 with 3 of 4 processors"),
+            (gap.replace("30,20,0,26", "30,20,26,0"), "threads worked=30,20,26,0 with 3 of 4 processors"),
+            (gap.replace("online=0xb", "online=0x7"), "threads online=0x7, not 0xb"),
+        ):
+            self.assertEqual(x86.threads_divergence([line], "x86_64", "one", 4, 0b1011), problem)
 
     def test_fixed_stage_grammar_and_first_failure_on_both_targets(self) -> None:
         for arch in ("x86_64", "aarch64"):

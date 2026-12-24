@@ -7941,3 +7941,57 @@ fn fos_91zi_x86_call_from_a_program_page_needs_the_gateway_there() {
         assert_eq!(user::stray_calls(&image, &trap, after).to_string(), want);
     }
 }
+
+/// The guard pages below the stacks of kernel threads leave the map, and nothing
+/// else does. The stacks may reach into blocks that nobody has split yet.
+#[test]
+fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
+    const STACK: u64 = 5 * PAGE_SIZE_4K;
+    let (mut tables, root) = early_tables();
+    let image = image();
+    // The third of six stacks lies across the end of the block.
+    let first = 0x0640_0000 - 2 * STACK - PAGE_SIZE_4K;
+    for n in 0..6 {
+        let guard = first + n * STACK;
+        assert!(tables.maps_boot_data(root, guard, STACK), "{n}");
+        assert_eq!(tables.unmap_guard(root, guard), Ok(()), "{n}");
+        assert!(!tables.maps_boot_data(root, guard, 1), "{n}");
+        assert!(!tables.maps_boot_data(root, guard + 4095, 1), "{n}");
+        assert!(tables.maps_boot_data(root, guard - 4096, 4096), "{n}");
+        assert!(
+            tables.maps_boot_data(root, guard + 4096, STACK - 4096),
+            "{n}"
+        );
+    }
+    assert!(tables.maps_boot_info(root, image.info));
+    let leaves = tables.pts.iter().flat_map(|table| &table.entries);
+    assert!(leaves.clone().all(|&leaf| validate_leaf_pte(leaf).is_ok()));
+
+    let before = snapshot(&tables);
+    for (page, what) in [
+        (first, "a guard already"),
+        (image.program, "text"),
+        (image.info, "the handoff"),
+        (first + 1, "no page"),
+        (3 << 30, "a device"),
+        (u64::MAX - 4095, "past everything"),
+    ] {
+        assert!(tables.unmap_guard(root, page).is_err(), "{what}");
+        assert!(snapshot(&tables) == before, "{what}");
+    }
+    assert!(tables.unmap_guard(root + 4096, first + 4096).is_err());
+    // Two blocks are split, two leaf tables are left. A block with a device in
+    // it does not get one.
+    let device = 0x2000_0000;
+    assert_eq!(tables.map_uncached_page(root, device), Ok(()));
+    let before = snapshot(&tables);
+    for page in [device, device + PAGE_SIZE_4K] {
+        assert!(tables.unmap_guard(root, page).is_err());
+        assert!(snapshot(&tables) == before);
+    }
+    assert_eq!(tables.unmap_guard(root, 0x0700_0000), Ok(()));
+    assert_eq!(tables.unmap_guard(root, 0x0900_0000), Ok(()));
+    let before = snapshot(&tables);
+    assert!(tables.unmap_guard(root, 0x0B00_0000).is_err());
+    assert!(snapshot(&tables) == before);
+}

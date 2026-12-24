@@ -887,6 +887,45 @@ impl EarlyPageTables {
         linked.then_some((gb, ((addr >> 21) & 511) as usize))
     }
 
+    /// Unmap `page`, the guard below the stack of a kernel thread
+    /// (`fos-gmu0o.3.2`). It has to be a data page of Frame's own, in a block
+    /// that is split or that a leaf table without a use can split. Refused
+    /// without a change otherwise. Only before the bundle is in use, because
+    /// nobody drops an old translation here.
+    pub fn unmap_guard(&mut self, root: u64, page: u64) -> Result<(), PagingError> {
+        let data = make_leaf_4k(page, true, false, false)?;
+        let (gb, pd) = self
+            .identity_entry(root, page)
+            .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+        let leaf = ((page >> 12) & 511) as usize;
+        let entry = self.pds[gb].entries[pd];
+        if let Some(split) = Self::split_of(root, entry) {
+            if self.pts[split].entries[leaf] != data {
+                return Err(PagingError::OutOfEarlyIdentityRange);
+            }
+            self.pts[split].entries[leaf] = 0;
+            return Ok(());
+        }
+        let block = page & ADDR_MASK_2M;
+        let whole = block | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE;
+        let used = |split| {
+            let mut entries = self.pds.iter().flat_map(|pd| &pd.entries);
+            entries.any(|&entry| Self::split_of(root, entry) == Some(split))
+        };
+        let spare = (0..EARLY_SPLITS).find(|&split| !used(split));
+        let Some(spare) = spare.filter(|_| entry == whole) else {
+            return Err(PagingError::OutOfEarlyIdentityRange);
+        };
+        for (i, slot) in self.pts[spare].entries.iter_mut().enumerate() {
+            let addr = block + i as u64 * PAGE_SIZE_4K;
+            *slot = make_leaf_4k(addr, true, false, false)?;
+        }
+        self.pts[spare].entries[leaf] = 0;
+        let at = core::mem::offset_of!(Self, pts) + spare * core::mem::size_of::<PageTable>();
+        self.pds[gb].entries[pd] = (root + at as u64) | PTE_PRESENT | PTE_WRITABLE;
+        Ok(())
+    }
+
     /// Make device `page` uncached where the identity map caches it, for a
     /// page only Frame writes, such as an MSI-X table. Its 2 MiB block must
     /// still be the cached RW + NX leaf [`Self::build_identity_4g`] wrote
@@ -951,8 +990,7 @@ impl EarlyPageTables {
     ) -> Result<(), PagingError> {
         let leaf = match leaf {
             Some((frame, writable, executable, user)) => Some(
-                make_leaf_4k(frame, writable, executable, false)?
-                    | if user { PTE_USER } else { 0 },
+                make_leaf_4k(frame, writable, executable, false)? | if user { PTE_USER } else { 0 },
             ),
             None => None,
         };
@@ -1209,7 +1247,10 @@ impl EarlyPageTables {
         {
             return Err(PagingError::OutOfEarlyIdentityRange);
         }
-        if pds_phys.iter().any(|pd_phys| (pd_phys & !ADDR_MASK_4K) != 0) {
+        if pds_phys
+            .iter()
+            .any(|pd_phys| (pd_phys & !ADDR_MASK_4K) != 0)
+        {
             return Err(PagingError::MisalignedAddress);
         }
 

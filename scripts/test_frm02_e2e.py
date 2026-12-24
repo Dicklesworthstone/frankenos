@@ -1010,6 +1010,7 @@ def run_qemu_case(
                         if ln.lstrip(" \t").startswith("FOS_ROUTE:")],
         "timer_lines": deadline_lines(clean_out),
         "smp": smp_observations(raw_out),
+        "threads_lines": threads_lines(clean_out),
         "console": printed,
         "judged": judged,
         "still": still.fault if still else None,
@@ -1662,17 +1663,19 @@ def smp_observations(serial: bytes) -> list[tuple[str, str]]:
     return reports
 
 
+def argv_processors(arch: str, argv: list[str]) -> tuple[int | None, str]:
+    """How many processors QEMU's arguments give the guest, and the machine's name."""
+    if arch == "aarch64":
+        count = virt_processors(argv)
+        return count, f"virt/{count}"
+    machine = configured_machine(argv) if arch == "x86_64" else None
+    return None if machine is None else 12 if machine == "numa" else 1, str(machine)
+
+
 def smp_divergence(reports: list[tuple[str, str]], arch: str, attempt: str, argv: list[str]) -> str | None:
     """The guest starts every processor of the configured machine, once, just after the timer
     stage."""
-    if arch == "aarch64":
-        count = virt_processors(argv)
-        machine = f"virt/{count}"
-    elif arch == "x86_64":
-        machine = configured_machine(argv)
-        count = None if machine is None else 12 if machine == "numa" else 1
-    else:
-        count = None
+    count, machine = argv_processors(arch, argv)
     if count is None:
         return "invalid expectation"
     expected = (f"FOS_SMP:start arch={arch} attempt={attempt} "
@@ -1680,6 +1683,74 @@ def smp_divergence(reports: list[tuple[str, str]], arch: str, attempt: str, argv
     if reports != [("FOS_BOOT:timer", expected)]:
         return f"SMP start differs from {machine}"
     return None
+
+
+# The kernel's threads at boot (`fos-gmu0o.3.2`, `docs/spec/smp.md`). Everything that the guest can
+# know beforehand is computed here from QEMU's processors and BOOT.CFG, not taken from the line.
+THREADS_DEFAULT = (1, 8)
+THREADS_MOST = 12
+# Of the 64 pages of the boot heap. A run queue that grows takes one or two at once.
+THREADS_SPARE = 4
+THREADS_LINE = re.compile(
+    r"FOS_SCHED:threads arch=(\S+) attempt=(\S+) listed=(\d+) cpus=(\d+) online=(0x[0-9a-f]+) "
+    r"workers=(\d+) rounds=(\d+) seed=(\d+) done=(\d+)/(\d+) count=(\d+) moved=(\d+) timed=(\d+) "
+    r"objects=(\d+) calls=(\d+) first=(\S+) reached=(\d+(?:,\d+)*) dispatched=(\d+(?:,\d+)*) worked=(\d+(?:,\d+)*) "
+    r"spare=(\d+) (ok|fail)")
+
+
+def threads_lines(serial: str) -> list[str]:
+    return [ln.removesuffix("\r").strip(" \t") for ln in serial.split("\n")
+            if ln.lstrip(" \t").startswith("FOS_SCHED:threads")]
+
+
+def threads_divergence(lines: list[str], arch: str, attempt: str, listed: int, online: int | None = None,
+                       plan: tuple[int, int] = THREADS_DEFAULT) -> str | None:
+    """Kernel threads ran on each processor of `online`, all if that is not said, of a machine that
+    lists `listed`. Calls of others reached each one, all their work was done once, registers went to
+    another processor in the middle of computing, and each object answered like its model."""
+    if len(lines) != 1:
+        return f"{len(lines)} threads lines"
+    match = THREADS_LINE.fullmatch(lines[0])
+    if match is None:
+        return f"threads stopped or malformed: {lines[0]}"
+    seed, rounds = plan
+    cpus = min(listed, THREADS_MOST)
+    there = ((1 << listed) - 1 if online is None else online) & ((1 << cpus) - 1)
+    here = there.bit_count()
+    workers = cpus + min(cpus, 4)
+    asked = workers * rounds
+    said = dict(zip(("arch", "attempt", "listed", "cpus", "online", "workers", "rounds", "seed", "done", "asked",
+                     "count"), match.groups()))
+    want = dict(arch=arch, attempt=attempt, listed=listed, cpus=cpus, online=hex(there), workers=workers,
+                rounds=rounds, seed=seed, done=asked, asked=asked, count=asked)
+    wrong = next((key for key in want if said[key] != str(want[key])), None)
+    if wrong:
+        return f"threads {wrong}={said[wrong]}, not {want[wrong]}"
+    moved, timed, objects, calls = (int(word) for word in match.group(12, 13, 14, 15))
+    if match[16] != "none":
+        return f"threads object differs from its model at {match[16]}"
+    # The port, the handle table and a channel for each worker, two of them in one object. In each round
+    # a worker sends a letter, looks for one at least once, asks the port three times and the table for
+    # a handle, which it returns twice if it gets it. It is woken twice at most, so at most two looks
+    # are in vain.
+    if objects != 2 + (workers + 1) // 2 or not 6 * asked + 2 <= calls <= 10 * asked:
+        return f"threads objects={objects} calls={calls} for {workers} workers and {rounds} rounds"
+    if here > 1 and not (moved and timed):
+        return f"threads moved={moved} timed={timed} on {here} processors"
+    for name, group in (("reached", 17), ("dispatched", 18), ("worked", 19)):
+        counts = [int(count) for count in match[group].split(",")]
+        # Nobody calls the only processor.
+        busy = 0 if here == 1 and name == "reached" else there
+        if len(counts) != cpus or any((count > 0) != (busy >> cpu & 1) for cpu, count in enumerate(counts)):
+            return f"threads {name}={match[group]} with {here} of {cpus} processors"
+    if here == 1 and moved:
+        return f"threads moved={moved} on one processor"
+    # Each worker computes once before its rounds and once in each of them.
+    if sum(int(count) for count in match[19].split(",")) < asked + workers:
+        return f"threads worked={match[19]} for {workers} workers and {rounds} rounds"
+    if int(match[20]) < THREADS_SPARE:
+        return f"threads spare={match[20]}, fewer than {THREADS_SPARE} pages of the boot heap"
+    return None if match[21] == "ok" else "threads line ends in fail"
 
 
 # What Frame arms at boot (`BOOT_DELAYS_NS`), and how early in ppm an interrupt may come
@@ -1781,7 +1852,9 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         timed, seen = judge_deadlines(res.get("timer_lines", []), arch, attempt)
         if timed != "ok":
             return f"timer deadlines: {timed} in {seen['line']}"
-        return smp_divergence(res.get("smp", []), arch, attempt, argv)
+        # The second refuses a machine whose processors it does not know.
+        return (smp_divergence(res.get("smp", []), arch, attempt, argv)
+                or threads_divergence(res.get("threads_lines", []), arch, attempt, argv_processors(arch, argv)[0] or 0))
     if res.get("svc_lines"):
         return "supervision record in an unsupervised boot"
     if res.get("route_lines"):
@@ -2177,6 +2250,7 @@ def main() -> int:
                 "svc_lines": res["svc_lines"] if div is None else [],
                 "route_lines": res["route_lines"] if div is None else [],
                 "timer_lines": res["timer_lines"] if div is None else [],
+                "threads_lines": res["threads_lines"] if div is None else [],
                 "smp_lines": [line for _, line in res["smp"]] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),

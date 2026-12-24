@@ -47,7 +47,7 @@ test also checks one-byte truncations, rights and a missing corpus target.
 - **Layer:** lab
 - **Principal:** Caller-owned fuzzing/replay harness (invoked by `cargo test` and `scripts/test_lab09_e2e.py`; never ships in OS images).
 - **Provided Interfaces:** `boot_info`, `handle_ops`, `nuc10`, `nuc05`, and `frm04` deterministic corpus/differential/address-space/SMP-allocator runners, mutation/minimization engine, and `fos-fuzz` CLI (`src/lib.rs`, `src/main.rs`).
-- **Consumed Interfaces:** `fos-boot`, `fos-frame-mm`, `fos-frame-sync`, `fos-lab`, `fos-nucleus-collections`, `fos-nucleus-region`, `fos-nucleus-sched`, `fos-nucleus-vm`, and `fos-reference`.
+- **Consumed Interfaces:** `fos-boot`, `fos-frame-api`, `fos-frame-mm`, `fos-frame-sync`, `fos-lab`, `fos-nucleus-collections`, `fos-nucleus-region`, `fos-nucleus-sched`, `fos-nucleus-vm`, and `fos-reference`.
 - **Grants:** Caller-directed read-only corpus inputs and scratch artifact emission when invoked via harness (reason: deterministic fuzz replay and defect minimization with zero network or ambient writes).
 - **Effects:** R0 (pure in-memory parsing, handle-op simulation, and deterministic minimization).
 - **Payer:** Host operator CPU and memory budget.

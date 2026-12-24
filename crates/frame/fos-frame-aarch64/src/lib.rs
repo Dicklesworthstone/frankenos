@@ -26,7 +26,9 @@ pub mod vectors;
 pub mod hw;
 
 /// Safe BSP multicore scheduler coordinator callback invoked after `FOS_CLOCK:cross_cpu`.
-pub type SmpSchedBspHook = fn(usize, usize, &str, fos_frame_mm::Patience, fn(&str));
+/// The numbers are the listed processors with the BSP, and the others that are ready and
+/// that are expected. One that is missing leaves a gap in the numbers of the processors.
+pub type SmpSchedBspHook = fn(usize, usize, usize, &str, fos_frame_mm::Patience, fn(&str));
 
 /// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
 /// Contains raw firmware entropy. Keep it out of diagnostics and move it once.

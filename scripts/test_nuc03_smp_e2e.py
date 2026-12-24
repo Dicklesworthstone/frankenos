@@ -5,12 +5,23 @@ Exercises the real booted `fos-boot.efi` images on BOTH `x86_64` (`q35`) and
 `aarch64` (`virt`) at 1, 2, 4, and the largest configured harness processor counts
 (`12`-CPU 2-socket NUMA on `x86_64`, `8`-CPU 2-socket NUMA on `aarch64`):
   - Requires `FOS_CLOCK:cross_cpu ... ok` (`fos-i1e28` cross-CPU monotonic clock).
-  - Requires `FOS_SCHED:smp ... ok` (`fos-gmu0o.3.2` lock-sharded per-CPU `SmpScheduler`):
+  - Requires `FOS_SCHED:threads ... ok`: threads of the kernel, each on a stack of its own, did on
+    every CPU the work that BOOT.CFG asked for with a seed and rounds drawn for the boot. The
+    expected numbers follow from QEMU's arguments and that plan (`test_frm02_e2e.threads_divergence`).
+  - Starts one guest whose third of four processors does not exist. The others keep their numbers
+    and do all the work.
+  - Asks one guest for more than its boot heap can carry, which it has to refuse with `reason=memory`.
+  - Boots each guest again with a planted mistake (a lost call between CPUs, a CPU that none
+    reaches, a count without its lock, a CPU sent to another's thread, a lost letter, a thread that
+    goes on with interrupts off, a call that leaves no record, a thread that uses more stack than it
+    has in many calls or in one), which the guest itself has to notice.
+  - Requires `FOS_SCHED:smp ... ok` (the records of the lock-sharded per-CPU `SmpScheduler`):
       * Every online CPU dispatches scheduled threads (`active_cpus == online`, `min_disp >= 1`)
       * Zero shared run-queue locks (`unique_locks == cpus`)
       * Total completed work equals submitted work (`work=W/W`, `counter=W`)
       * Forced cross-CPU migration succeeds on multi-CPU boots (`migrations >= 1`, `wakes >= 1`)
-      * Register patterns survive migration bit-for-bit (`reg_err=0`)
+      * The register fields of a record survive its migration (`reg_err=0`). Real registers are
+        what `FOS_SCHED:threads` checks.
       * Single-queue membership preserved (`dq_err=0`, `drop_wake=0`)
       * Per-object linearizability holds for Channel, Port, and HandleSlot (`lin_objs=3/3`)
   - Exercises live-captured negative controls (dropped wake, double-queued thread,
@@ -27,12 +38,15 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -57,7 +71,9 @@ ALL_CASES: tuple[str, ...] = (
     "fos-gmu0o.3.2-aarch64-1cpu-live",
     "fos-gmu0o.3.2-aarch64-2cpu-live",
     "fos-gmu0o.3.2-aarch64-4cpu-live",
+    "fos-gmu0o.3.2-aarch64-4cpu-gicv2-live",
     "fos-gmu0o.3.2-aarch64-8cpu-numa-live",
+    "fos-gmu0o.3.2-aarch64-4cpu-gap-live",
     "fos-gmu0o.3.2-neg-dropped-wake-detected",
     "fos-gmu0o.3.2-neg-double-queued-detected",
     "fos-gmu0o.3.2-neg-unlocked-counter-detected",
@@ -66,7 +82,63 @@ ALL_CASES: tuple[str, ...] = (
     "fos-gmu0o.3.2-neg-linearizability-break-detected",
     "fos-gmu0o.3.2-neg-idle-secondary-detected",
     "fos-gmu0o.3.2-neg-missing-efi-did-not-run",
+    "fos-gmu0o.3.2-x86-12cpu-numa-memory",
+    "fos-gmu0o.3.2-x86-planted-call",
+    "fos-gmu0o.3.2-x86-planted-deaf",
+    "fos-gmu0o.3.2-x86-planted-count",
+    "fos-gmu0o.3.2-x86-planted-twice",
+    "fos-gmu0o.3.2-x86-planted-letter",
+    "fos-gmu0o.3.2-x86-planted-mask",
+    "fos-gmu0o.3.2-x86-planted-record",
+    "fos-gmu0o.3.2-x86-planted-deep",
+    "fos-gmu0o.3.2-x86-planted-wide",
+    "fos-gmu0o.3.2-aarch64-planted-call",
+    "fos-gmu0o.3.2-aarch64-planted-deaf",
+    "fos-gmu0o.3.2-aarch64-planted-count",
+    "fos-gmu0o.3.2-aarch64-planted-twice",
+    "fos-gmu0o.3.2-aarch64-planted-letter",
+    "fos-gmu0o.3.2-aarch64-planted-mask",
+    "fos-gmu0o.3.2-aarch64-planted-record",
+    "fos-gmu0o.3.2-aarch64-planted-deep",
+    "fos-gmu0o.3.2-aarch64-planted-wide",
 )
+
+# The mistakes that BOOT.CFG can plant, and what the judge has to say about each guest.
+PLANTED = {
+    "call": 'reason=Work("stands still")',
+    "deaf": "threads reached=",
+    "count": "threads count=",
+    "twice": "reason=Switch(Busy)",
+    "letter": 'reason=Work("another letter")',
+    "mask": 'reason=Work("interrupts off")',
+    "record": "/0x0/0x0/late",
+    "deep": "reason=overflow stack=",
+    "wide": "reason=overflow stack=",
+}
+# What a guest has to say to 32 rounds on 12 processors, and what the largest guests can carry.
+MEMORY = "reason=memory"
+MOST_ROUNDS = 8
+# The address in the device tree that no processor has, and those that take part without it.
+ABSENT, GAP = 0x102, 0b1011
+
+
+def gap_args(qemu: str, work_dir: Path) -> list[str]:
+    """`virt` with four processors and a device tree that gives the third one an address which none
+    has. PSCI refuses to start that one, and the one behind it still starts."""
+    tree = work_dir / "gap.dtb"
+    subprocess.run([qemu, "-machine", f"virt,gic-version=3,acpi=off,dumpdtb={tree}", "-cpu", xcpu.ARM_CPU_ARGS,
+                    "-m", "128M", "-smp", "4", "-nographic", "-nodefaults"],
+                   check=True, capture_output=True, timeout=60)
+    raw = bytearray(tree.read_bytes())
+    (names,), (size,) = (struct.unpack_from(">I", raw, at) for at in (12, 32))
+    # QEMU doubles the size that it is given, and the loader takes 2 MiB at most.
+    raw = raw[:(names + size + 7) & ~7]
+    raw[4:8] = struct.pack(">I", len(raw))
+    reg = struct.pack(">4I", 3, 4, raw.index(b"reg\0", names) - names, 2)
+    at = raw.index(reg, raw.index(b"cpu@2\0"))
+    raw[at + 12:at + 16] = struct.pack(">I", ABSENT)
+    tree.write_bytes(raw)
+    return ["-smp", "4", "-machine", "acpi=off", "-dtb", str(tree)]
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -196,6 +268,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
     parser.add_argument("--timeout", type=int, default=45)
+    parser.add_argument("--at-once", type=int, default=2, help="how many guests run at a time")
+    parser.add_argument("--workload", type=int, default=secrets.randbits(32),
+                        help="what the seeds and rounds of all boots are drawn from")
     parser.add_argument("--keep-scratch", action="store_true")
     args = parser.parse_args(argv)
 
@@ -264,20 +339,73 @@ def main(argv: list[str] | None = None) -> int:
         ("fos-gmu0o.3.2-aarch64-1cpu-live", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu, 1, []),
         ("fos-gmu0o.3.2-aarch64-2cpu-live", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu, 2, ["-smp", "2"]),
         ("fos-gmu0o.3.2-aarch64-4cpu-live", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu, 4, ["-smp", "4"]),
+        ("fos-gmu0o.3.2-aarch64-4cpu-gicv2-live", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu, 4,
+         ["-smp", "4", "-machine", "gic-version=2"]),
         ("fos-gmu0o.3.2-aarch64-8cpu-numa-live", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu, 8, xcpu.ARM_NUMA_8_ARGS),
     ]
 
-    captures: dict[str, tuple[str, str, int]] = {}
+    # What each boot has to do is drawn before it starts.
+    draw = random.Random(args.workload)
+    boots = []
     for cid, arch, efi_b, wire, fw, qbin, ncpus, extra_args in matrix:
+        boots.append((cid, arch, efi_b, wire, fw, qbin, ncpus, extra_args, None))
+        if ncpus == 12:
+            boots.append((cid.removesuffix("live") + "memory", arch, efi_b, wire, fw, qbin, ncpus, extra_args, "memory"))
+    boots.append(("fos-gmu0o.3.2-aarch64-4cpu-gap-live", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu, 4,
+                  gap_args(arm_qemu, work_dir), "gap"))
+    for cid, arch, efi_b, wire, fw, qbin, ncpus, extra_args in matrix:
+        if cid.endswith("-4cpu-live"):
+            boots += [(f"{cid.removesuffix('-4cpu-live')}-planted-{slip}", arch, efi_b, wire, fw, qbin, ncpus,
+                       extra_args, slip) for slip in PLANTED]
+    plans = [(draw.randrange(1, 1 << 24), draw.randint(4, MOST_ROUNDS)) for _ in boots]
+    # The largest guests need the most of the boot heap: a draw must not spare them.
+    plans = [(seed, 32 if boot[-1] == "memory" else MOST_ROUNDS if boot[6] >= 8 else rounds)
+             for boot, (seed, rounds) in zip(boots, plans)]
+
+    def start(boot: tuple, plan: tuple[int, int]) -> tuple[str, str, int | None, int]:
+        _cid, arch, efi_b, wire, fw, qbin, ncpus, extra_args, slip = boot
+        attempt = f"smp-{arch[:3]}-{ncpus}c-{slip or 'live'}-{run_id}"
+        config = f"threads={plan[0]}:{plan[1]}{':' + slip if slip in PLANTED else ''}\n"
+        return attempt, *xcpu.run_guest(arch, efi_b, wire, fw, qbin, attempt, extra_args, work_dir, args.timeout,
+                                        config=config)
+
+    with ThreadPoolExecutor(args.at_once) as pool:
+        ran = list(pool.map(start, boots, plans))
+
+    captures: dict[str, tuple[str, str, int]] = {}
+    for boot, plan, (attempt, serial, rc, elapsed_ms) in zip(boots, plans, ran):
+        cid, arch, *_, ncpus, _extra_args, slip = boot
         step += 1
-        attempt = f"smp-{arch[:3]}-{ncpus}c-{run_id}"
-        serial, rc, elapsed_ms = xcpu.run_guest(
-            arch, efi_b, wire, fw, qbin, attempt, extra_args, work_dir, args.timeout
-        )
-        ok, reason, kv = judge_sched_smp(serial, arch, attempt, ncpus)
+        lines = frm02.threads_lines(serial)
+        online = GAP if slip == "gap" else (1 << ncpus) - 1
+        wrong = frm02.threads_divergence(lines, arch, attempt, ncpus, online, plan)
+        workload = {"configured_cpus": ncpus, "seed": plan[0], "rounds": plan[1], "threads": lines}
+        if slip not in (None, "gap"):
+            # The guest has to say so itself, and must not go on as if nothing had happened.
+            # A fault does not know the name of the boot.
+            named = [f"arch={arch}", f"attempt={'unhandled' if slip in ('deep', 'wide') else attempt}"]
+            said = PLANTED.get(slip, MEMORY)
+            caught = (wrong is not None and said in wrong and len(lines) == 1
+                      and set(named) <= set(lines[0].split(" ")) and lines[0].endswith(" fail")
+                      and not any("FOS_BOOT:ready" in line and line.rstrip().endswith(" ok")
+                                  for line in serial.splitlines()))
+            xcpu.emit_event(
+                events, run_id=run_id, attempt=attempt, case_id=cid, step=step, embedding="Native", isa=arch,
+                expected=f"refused:{said}", observed=str(wrong), status="pass" if caught else "fail",
+                reason=f"caught:{slip}" if caught else f"uncaught:{slip}", elapsed_ms=elapsed_ms,
+                first_divergence=None if caught else f"uncaught:{wrong}", extra=workload,
+            )
+            continue
+        here = online.bit_count()
+        ok, reason, kv = judge_sched_smp(serial, arch, attempt, here)
+        if wrong:
+            ok, reason = False, wrong
+        gap = f"FOS_SMP:start arch={arch} attempt={attempt} listed=4 started=2 online=3 missing=1 first_missing={ABSENT} fail"
+        if slip == "gap" and gap not in (line.strip() for line in serial.splitlines()):
+            ok, reason = False, "no processor is missing"
         if ok and rc != 0:
             ok, reason = False, f"qemu_exit:{rc}"
-        if ok and ncpus == 4:
+        if ok and cid.endswith("-4cpu-live"):
             captures[arch] = (attempt, serial, ncpus)
         xcpu.emit_event(
             events,
@@ -287,13 +415,13 @@ def main(argv: list[str] | None = None) -> int:
             step=step,
             embedding="Native",
             isa=arch,
-            expected=f"cpus={ncpus},unique_locks={ncpus},active={ncpus},lin=3/3",
+            expected=f"cpus={here},unique_locks={here},active={here},lin=3/3",
             observed=f"cpus={kv.get('cpus')},locks={kv.get('unique_locks')},active={kv.get('active_cpus')},work={kv.get('work')},mig={kv.get('migrations')},steals={kv.get('steals')}",
             status="pass" if ok else "fail",
             reason=reason,
             elapsed_ms=elapsed_ms,
             first_divergence=None if ok else reason,
-            extra={"configured_cpus": ncpus, "marker": kv},
+            extra={**workload, "marker": kv},
         )
 
     for cid, arch, mut_fn, expect_sub in (
@@ -392,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
 
     replay_cmd = (
         f"python3 -IB scripts/test_nuc03_smp_e2e.py --x86-efi {args.x86_efi} "
-        f"--arm-efi {args.arm_efi} --timeout {args.timeout}"
+        f"--arm-efi {args.arm_efi} --timeout {args.timeout} --workload {args.workload}"
     )
     assert canary not in replay_cmd
 

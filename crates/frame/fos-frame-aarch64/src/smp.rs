@@ -71,9 +71,34 @@ pub fn redistributor(first: u64, affinity: u32, read: impl Fn(u64) -> u32) -> Op
     None
 }
 
+/// The part of ICC_SGI1R_EL1 that names the one processor with this packed
+/// affinity: its Aff3, Aff2 and Aff1, the range of sixteen that its Aff0 is in,
+/// and its bit there. Bits 27:24 are for the interrupt (`fos-gmu0o.3.2`).
+pub const fn sgi_target(affinity: u32) -> u64 {
+    let [aff0, aff1, aff2, aff3] = affinity.to_le_bytes();
+    (aff3 as u64) << 48
+        | ((aff0 >> 4) as u64) << 44
+        | (aff2 as u64) << 32
+        | (aff1 as u64) << 16
+        | 1 << (aff0 & 15)
+}
+
 /// The MPIDR that `CPU_ON` names for a packed affinity.
 pub const fn mpidr(affinity: u32) -> u64 {
     ((affinity as u64 >> 24) << 32) | (affinity as u64 & 0xFF_FFFF)
+}
+
+/// The number of the processor in this slot, if the boot processor's own is `boot`.
+/// The boot processor is 0. The others count from 1 in the order of their slots,
+/// without a gap (`fos-gmu0o.3.2`).
+pub const fn number(slot: usize, boot: usize) -> usize {
+    if slot == boot {
+        0
+    } else if slot < boot {
+        slot + 1
+    } else {
+        slot
+    }
 }
 
 /// What `CPU_ON` hands the entry in x0: `generation << 32 | slot`.

@@ -31,6 +31,8 @@
 //! - [`smp`]: `FRM.07` secondary membership report word (`slot`, `SmpReport`),
 //!   preemption-guarded `PerCpu<T, N>` / `PreemptGuard`, and typed `Ipi` / `IpiBus`
 //!   with probed non-maskable watchdog delivery (`WatchdogProbe`).
+//! - [`threads`]: which processor is on which kernel thread's stack (`fos-gmu0o.3.2`): the
+//!   word of a stack and the steps of a switch that both architectures share.
 //! - [`trap`]: `FRM.08` `UserContext` canonicality/privilege validation (`fos-10ij`),
 //!   sealed native gateway routing (§10.1), eager vector/watchpoint/PAC migration engine
 //!   (`fos-zpsb`, `fos-vggb`), x86_64 SMAP/SWAPGS/nested-NMI and watchdog retirement state
@@ -53,6 +55,7 @@ pub mod mmu;
 pub mod power;
 pub mod seam;
 pub mod smp;
+pub mod threads;
 pub mod time;
 pub mod trap;
 pub mod unwind;

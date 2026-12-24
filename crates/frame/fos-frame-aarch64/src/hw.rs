@@ -30,8 +30,8 @@ const PSCI_SYSTEM_OFF: u64 = fos_frame_api::power::PSCI_SYSTEM_OFF as u64;
 struct BootCell<T>(UnsafeCell<T>);
 
 // SAFETY: `FRM.03` early bring-up executes strictly single-core on the BSP before SMP start.
-// The secondaries `FRM.07` starts touch no `BootCell`: only their report
-// words, the boot record and their own stacks.
+// The secondaries `FRM.07` starts touch no `BootCell` but the stacks of kernel
+// threads, and `threads` gives each of those to one processor at a time.
 #[allow(unsafe_code)]
 unsafe impl<T> Sync for BootCell<T> {}
 
@@ -134,7 +134,7 @@ pub fn psci_system_off() -> ! {
     // SAFETY: PSCI 0.2+ `SYSTEM_OFF` hypervisor call terminates QEMU `virt` cleanly.
     unsafe {
         asm!(
-            "hvc #0",
+            "hvc #0; 2: wfi; b 2b",
             in("x0") PSCI_SYSTEM_OFF,
             options(nomem, nostack, noreturn),
         );
@@ -161,6 +161,7 @@ extern "C" fn fos_aarch64_sync_handler(esr: u64, elr: u64, far: u64, sp: u64) ->
                 PF_COUNT.fetch_add(1, Ordering::AcqRel);
                 return recover;
             }
+            threads::stop_at_guard(far);
             pl011_write_str(
                 "FOS_BOOT:trap arch=aarch64 attempt=unhandled reason=unexpected_data_abort fail\n",
             );
@@ -178,20 +179,23 @@ extern "C" fn fos_aarch64_sync_handler(esr: u64, elr: u64, far: u64, sp: u64) ->
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn fos_aarch64_irq_handler() {
-    if let Some(ctl) = acknowledge_irq() {
+    let (intid, timer) = acknowledge_irq();
+    if !threads::look(intid)
+        && let Some(ctl) = timer
+    {
         record_timer_irq(ctl);
     }
 }
 
 /// Take this processor's pending interrupt from the controller and give it
-/// back finished. If it is the timer's, turn the timer off and return its
-/// control register as it was.
+/// back finished. Return its number. If the timer raised it, turn the timer off
+/// and return its control register as it was.
 #[allow(unsafe_code)]
-fn acknowledge_irq() -> Option<u64> {
+fn acknowledge_irq() -> (u32, Option<u64>) {
     let mut timer = None;
     let ppi = TIMER_PPI_ACTIVE.load(Ordering::Acquire);
     let ver = GIC_ACTIVE_VER.load(Ordering::Acquire);
-    if ver == 3 {
+    let intid = if ver == 3 {
         let iar: u64;
         // SAFETY: GICv3 system register interface is active (`ICC_SRE_EL1.SRE == 1`).
         unsafe {
@@ -205,13 +209,14 @@ fn acknowledge_irq() -> Option<u64> {
                 unsafe {
                     asm!("mrs {}, cntp_ctl_el0", "msr cntp_ctl_el0, xzr", "isb", out(reg) ctl);
                 }
-                timer = Some(ctl);
+                timer = BootTimer::raised(ctl);
             }
             // SAFETY: Only acknowledge real INTIDs via ICC_EOIR1_EL1.
             unsafe {
                 asm!("msr s3_0_c12_c12_1, {}; dsb sy; isb", in(reg) iar, options(nomem, nostack));
             }
         }
+        intid
     } else {
         let gicc = GICC_BASE_ACTIVE.load(Ordering::Acquire);
         let iar = mmio_read32(gicc + 0x000C);
@@ -222,13 +227,14 @@ fn acknowledge_irq() -> Option<u64> {
             unsafe {
                 asm!("mrs {}, cntp_ctl_el0", "msr cntp_ctl_el0, xzr", "isb", out(reg) ctl);
             }
-            timer = Some(ctl);
+            timer = BootTimer::raised(ctl);
         }
         if intid < 1020 {
             mmio_write32(gicc + 0x0010, iar);
         }
-    }
-    timer
+        intid
+    };
+    (intid, timer)
 }
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
@@ -238,9 +244,12 @@ extern "C" fn fos_aarch64_unhandled_handler() -> ! {
 }
 
 // SAFETY: 2048-byte aligned EL1 exception vector table per ARMv8 ARM D1.10.2.
-// Every slot is 128-byte aligned; Current-EL SPx Synchronous (+0x200) and IRQ (+0x280)
-// preserve all caller-saved registers (x0..x18, x29, x30) on a 16-byte aligned stack
-// and return strictly through architectural `eret`.
+// Every slot is 128-byte aligned; Current-EL Synchronous (+0x000, +0x200) and IRQ
+// (+0x080, +0x280) preserve all caller-saved registers (x0..x18, x29, x30) on a
+// 16-byte aligned stack and return strictly through architectural `eret`. An IRQ keeps
+// ELR_EL1 and SPSR_EL1 there too, so another one may come inside it. The first slot of
+// each pair is for a kernel thread, which runs on SP_EL0. Its faults come to SP_EL1, the
+// boot stack. Its interrupts go on the thread's stack, because it may move from in there.
 #[allow(unsafe_code)]
 mod asm_stubs {
     use super::{fos_aarch64_irq_handler, fos_aarch64_sync_handler, fos_aarch64_unhandled_handler};
@@ -252,9 +261,9 @@ mod asm_stubs {
         ".global fos_aarch64_vectors",
         "fos_aarch64_vectors:",
         ".balign 128",
-        "b {unhandled}",
+        "b fos_aarch64_sync_spx",
         ".balign 128",
-        "b {unhandled}",
+        "msr spsel, #0; b fos_aarch64_irq_spx",
         ".balign 128",
         "b {unhandled}",
         ".balign 128",
@@ -318,11 +327,11 @@ mod asm_stubs {
         "eret",
 
         "fos_aarch64_irq_spx:",
-        "sub sp, sp, #704",
+        "sub sp, sp, #720; str x30, [sp, #704]", // The first store hits the guard of a full stack.
         "stp x0, x1, [sp, #0]; stp x2, x3, [sp, #16]; stp x4, x5, [sp, #32]",
         "stp x6, x7, [sp, #48]; stp x8, x9, [sp, #64]; stp x10, x11, [sp, #80]",
         "stp x12, x13, [sp, #96]; stp x14, x15, [sp, #112]; stp x16, x17, [sp, #128]",
-        "stp x18, x29, [sp, #144]; str x30, [sp, #160]",
+        "stp x18, x29, [sp, #144]; mrs x0, elr_el1; mrs x1, spsr_el1; stp x0, x1, [sp, #160]",
         "mrs x0, fpcr; mrs x1, fpsr; stp x0, x1, [sp, #176]",
         "stp q0, q1, [sp, #192]; stp q2, q3, [sp, #224]; stp q4, q5, [sp, #256]",
         "stp q6, q7, [sp, #288]; stp q8, q9, [sp, #320]; stp q10, q11, [sp, #352]",
@@ -336,13 +345,13 @@ mod asm_stubs {
         "ldp q18, q19, [sp, #480]; ldp q16, q17, [sp, #448]; ldp q14, q15, [sp, #416]",
         "ldp q12, q13, [sp, #384]; ldp q10, q11, [sp, #352]; ldp q8, q9, [sp, #320]",
         "ldp q6, q7, [sp, #288]; ldp q4, q5, [sp, #256]; ldp q2, q3, [sp, #224]",
-        "ldp q0, q1, [sp, #192]",
-        "ldp x0, x1, [sp, #176]; msr fpcr, x0; msr fpsr, x1",
-        "ldr x30, [sp, #160]; ldp x18, x29, [sp, #144]; ldp x16, x17, [sp, #128]",
+        "ldp q0, q1, [sp, #192]; msr daifset, #2", // Another interrupt would overwrite the next two.
+        "ldp x0, x1, [sp, #176]; msr fpcr, x0; msr fpsr, x1; ldp x0, x1, [sp, #160]; msr elr_el1, x0; msr spsr_el1, x1",
+        "ldr x30, [sp, #704]; ldp x18, x29, [sp, #144]; ldp x16, x17, [sp, #128]",
         "ldp x14, x15, [sp, #112]; ldp x12, x13, [sp, #96]; ldp x10, x11, [sp, #80]",
         "ldp x8, x9, [sp, #64]; ldp x6, x7, [sp, #48]; ldp x4, x5, [sp, #32]",
         "ldp x2, x3, [sp, #16]; ldp x0, x1, [sp, #0]",
-        "add sp, sp, #704",
+        "add sp, sp, #720",
         "eret",
 
         sync_handler = sym fos_aarch64_sync_handler,
@@ -479,6 +488,7 @@ fn install_el1(
         tables
             .install_user_image(l1_phys, user)
             .map_err(|_| "user_mappings")?;
+        threads::guard_stacks(tables, l1_phys)?;
         // FRM.10: map each PCI window writable. The scan and quiesce touch
         // none that failed to map, and say why.
         for w in ecam.iter().flatten() {
@@ -491,6 +501,7 @@ fn install_el1(
         let span = (cfg_addr + cfg_len).saturating_sub(stack_before);
         if !mapped(stack_before, span)
             || !BootStacks::check_backing(STACKS.get(), heap, cfg.frames, mapped)
+            || !threads::stacks_are_right(cfg.frames, mapped)
             || !mapped(cfg_addr, cfg_len)
             || !cfg.frames.prepare_heap(mapped)
             || !mapped(cfg.attempt.as_ptr() as u64, cfg.attempt.len() as u64)
@@ -507,6 +518,7 @@ fn install_el1(
         (l1_phys, &*page)
     };
     install_vbar_el1();
+    threads::call_me(0);
     prepare_el0();
 
     // Switch TTBR0_EL1 cleanly to our strict W^X 3-level 4 KiB tables and enforce SCTLR_EL1.WXN=1, SPAN=0.
@@ -808,7 +820,9 @@ fn route_timer_here() -> Result<(), &'static str> {
     Ok(())
 }
 
-// After the masked reset the non-nesting BSP IRQ handler is the only writer.
+// The boot processor is the only writer, and its handler does not nest. The timer
+// of another one is on only while it is on a thread, and then its interrupt is the
+// thread's, or in a check that takes the interrupt itself.
 fn record_timer_irq(ctl: u64) {
     let prior = TIMER_IRQ_COUNT.load(Ordering::Relaxed);
     TIMER_IRQ_COUNT.store(BootTimer::next_irq_count(prior, ctl), Ordering::Release);
@@ -1005,6 +1019,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
     check_deadlines(cfg.attempt, timer.frequency_hz);
+    threads::measure(timer.frequency_hz);
     // FRM.07: start the other processors the description lists, then run the
     // FRM.04 concurrent SMP frame-allocator check (`fos-gmu0o.8`).
     let started = start_secondaries(&cfg, timer.frequency_hz);
@@ -1046,6 +1061,8 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
 static AP_REPORTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// The last start's generation.
 static AP_GENERATION: AtomicU16 = AtomicU16::new(0);
+/// The boot processor's own slot.
+static BOOT_SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The boot record (`smp::Boot`), on a line of its own.
 #[repr(C, align(64))]
@@ -1072,7 +1089,7 @@ extern "C" fn fos_aarch64_ap_main(slot: u64, generation: u64) {
         .compare_exchange(open, smp::slot::reported(generation, id), Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
-        ap_joined_work(slot as usize + 1);
+        ap_joined_work(slot as usize);
     }
 }
 
@@ -1161,6 +1178,9 @@ fn start_secondaries(
     let mut machine = Secondaries { entry };
     if plan.listed() <= 1 {
         return smp::start(&plan, reader, 0, 0, &mut machine);
+    }
+    if let Some(own) = plan.ids().iter().position(|&id| id == reader) {
+        BOOT_SLOT.store(own, Ordering::Release);
     }
     let generation = AP_GENERATION
         .fetch_add(1, Ordering::Relaxed)
@@ -3376,7 +3396,7 @@ fn finish_el0_tick(mut trap: UserTrap) -> UserTrap {
     if trap.syndrome != crate::vectors::TICK_SYNDROME {
         return trap;
     }
-    if !acknowledge_irq().is_some_and(BootTimer::pending) {
+    if !acknowledge_irq().1.is_some_and(BootTimer::pending) {
         trap.syndrome = 0;
     }
     trap
@@ -3452,7 +3472,7 @@ fn timer_state() -> (u64, u64, u64) {
 /// Let a pending interrupt in, with IRQs masked before and after.
 #[allow(unsafe_code)]
 fn take_pending_irq() {
-    // SAFETY: The IRQ vector is live and the timer is the only line the GIC
+    // SAFETY: The IRQ vector is live and finishes every line that the GIC
     // passes on. The ISB takes a pending interrupt before IRQs are masked again.
     unsafe {
         asm!(
@@ -3554,7 +3574,8 @@ fn emit_smp_and_mm(
             pl011_write_str(line.as_str());
         }
     }
-    emit_cross_cpu_clock(cfg, expected_aps, patience)
+    let listed = started.as_ref().map_or(1, |r| r.listed);
+    emit_cross_cpu_clock(cfg, listed, expected_aps, patience)
 }
 
 const CPU_MISSING: &str = "reason=boot_cpu_missing";
@@ -3579,7 +3600,9 @@ static SMP_CLOCK_HINT: core::sync::atomic::AtomicUsize =
 /// first `FRM.04` concurrent frame allocator exercise, then `FRM.06` (`fos-i1e28`)
 /// lock-serialized cross-CPU monotonic clock audit, which gives this processor
 /// its dense logical ID (`1..`).
-fn ap_joined_work(cpu_id: usize) -> usize {
+fn ap_joined_work(slot: usize) -> usize {
+    let cpu_id = smp::number(slot, BOOT_SLOT.load(Ordering::Acquire));
+    threads::call_me(cpu_id);
     let mut side = ProbeSide {
         timer: prepare_secondary(),
     };
@@ -3690,6 +3713,7 @@ fn run_ap_cross_cpu_clock(side: &mut ProbeSide) -> usize {
 #[inline(never)]
 fn emit_cross_cpu_clock(
     cfg: &HandoffConfig<'_>,
+    listed: usize,
     expected_aps: usize,
     patience: fos_frame_mm::Patience,
 ) -> Result<(), &'static str> {
@@ -3779,6 +3803,7 @@ fn emit_cross_cpu_clock(
     emit_mmu_probe(cfg, expected_aps, patience);
     if let Some(run_bsp) = cfg.smp_sched_bsp {
         run_bsp(
+            listed,
             ready_aps,
             expected_aps,
             cfg.attempt,
@@ -3815,7 +3840,7 @@ pub fn ap_join_and_frame_work(slot: u64, generation: u64) -> Option<usize> {
         Ordering::Relaxed,
     )
     .ok()?;
-    Some(ap_joined_work(slot as usize + 1))
+    Some(ap_joined_work(slot as usize))
 }
 
 /// The image of the last program file that was staged and found right, as it
@@ -4646,7 +4671,8 @@ fn active_root() -> u64 {
 /// the wait but is not taken, and one that is pending already ends it at once.
 #[allow(unsafe_code)]
 fn wait_for_interrupt() {
-    // SAFETY: WFI only pauses this processor. The timer is armed.
+    // SAFETY: WFI only pauses this processor. The timer is armed, or it is another
+    // processor that ends the wait with a call.
     unsafe {
         asm!("dsb sy", "wfi", options(nostack, preserves_flags));
     }
@@ -4687,3 +4713,5 @@ fn finish(cfg: &HandoffConfig<'_>, psci_hvc: bool, frequency_hz: u64, ready: boo
 }
 
 mod component;
+/// Kernel threads. They are here because they use this module's registers.
+pub mod threads;
