@@ -20,16 +20,25 @@ Covers every frozen work-unit row for `fos-8jmrg` plus companion contract suites
     debt without throttling server (with seeded server-throttle oracle fault)
   - `nuc03-core`: two-thread timer preemption & tickless deadlines, topology
     work-stealing, and fallible-allocation + double-runqueue lock-order refusals
+  - SMP migration and all three planted SMP faults in the simulator
+  - Concurrent SchedCore dispatch, register handover, slots and thread lifetime
+  - Finalizer storms, scheduler campaigns and the first fault in each planted run
 
 Prerequisites:
   - Python 3.11+
   - Compiled `nuc03` integration test binary from `crates/nucleus/fos-nucleus-sched` (`--bin PATH`)
+  - The same export's `finalizers` test from that crate and `nuc03_smp_lab`
+    from `crates/lab/fos-fuzz`. Use RCH with Cargo's --locked --test and
+    --no-run options. Each attempt starts a new process with an empty model.
   - Optional: compiled `fos_nucleus_sched` lib test binary (`--lib-bin PATH`) to verify
     the frozen 0-test lib target invariant of `scripts/landing_gate.py`
 
 Invocation:
-  python3 -IB scripts/test_nuc03_e2e.py --bin <path-to-nuc03-binary>
+  python3 -IB scripts/test_nuc03_e2e.py --bin "$NUC03_BIN" --finalizers-bin "$FINALIZERS_BIN" --lab-bin "$NUC03_SMP_LAB_BIN" --events-out "$NEW_LOG"
   python3 -IB scripts/test_nuc03_e2e.py --self-test
+
+The separate test_nuc03_smp_e2e.py runs both QEMU guests. These local
+binary replays confer no guest, source custody or landing credit.
 """
 
 from __future__ import annotations
@@ -52,8 +61,20 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = ROOT / "crates" / "nucleus" / "fos-nucleus-sched"
+sys.path.insert(0, str(ROOT / "scripts"))
+import g1_invariants_evidence as g1  # noqa: E402
 
 # Frozen integration test roster matching `scripts/landing_gate.py` for `fos-nucleus-sched`.
+SMP = "fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faults"
+SHARED = (
+    "fos_8jmrg_cpus_that_run_at_once_lose_no_thread_wake_or_register",
+    "fos_8jmrg_the_next_cpu_reads_the_registers_that_the_last_one_saved",
+    "fos_8jmrg_of_two_cpus_that_cross_the_second_sees_the_first",
+    "fos_8jmrg_a_cpu_that_does_not_use_its_slot_passes_it_on",
+    "fos_8jmrg_two_cpus_that_want_the_last_slot_get_it_once",
+    "fos_8jmrg_a_thread_that_goes_hides_no_other",
+    "fos_8jmrg_a_cpu_leaves_a_blocked_thread_without_any_memory",
+)
 FROZEN_NUC03_TESTS: tuple[str, ...] = (
     "two_thread_timer_driven_preemption_and_tickless_deadlines",
     "fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle",
@@ -65,10 +86,55 @@ FROZEN_NUC03_TESTS: tuple[str, ...] = (
     "fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt",
     "work_stealing_respects_topology_cancel_first_and_unstealable_flags",
     "fallible_allocation_failure_and_double_runqueue_lock_order_refusals",
+    SMP,
+    *SHARED,
 )
+FINALIZERS = (
+    "fos_lwt2_storms_end_in_time_below_the_ceiling",
+    "fos_lwt2_storms_catch_each_planted_mistake",
+    "fos_lwt2_only_the_group_that_asks_for_too_much_is_refused",
+    "fos_lwt2_work_done_early_still_costs_the_part_of_its_group",
+    "fos_lwt2_the_order_and_the_rests_of_one_lane",
+)
+LAB = (
+    "fos_gmu0o_3_2_lab_seeded_multicpu_campaign_and_offline_topology",
+    "fos_gmu0o_3_2_lab_catches_all_three_seeded_smp_scheduler_faults",
+    "fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets",
+    "fos_8jmrg_lab_groups_keep_their_weighted_share",
+    "fos_8jmrg_lab_judge_catches_each_planted_defect",
+    "fos_8jmrg_lab_cpus_that_race_lose_nothing",
+    "fos_8jmrg_lab_race_catches_each_planted_mistake",
+)
+PROGRAMS = {"nuc03": FROZEN_NUC03_TESTS, "finalizers": FINALIZERS, "nuc03_smp_lab": LAB}
+
+# Lane is planted twice. One observer checks ordering and another checks
+# waiting time. Two reports by the same observer cannot stand in for both.
+JUDGES = {
+    f"{plant} in {kind}/{oracle}"
+    for kind in ("Whole", "Shared")
+    for plant, oracle in (
+        ("Lane", "Order"), ("Deadline", "Deadline"), ("Lane", "Starvation"),
+        ("Level", "Starvation"), ("Weight", "Share"), ("Grant", "Conservation"),
+        ("Node", "Placement"), ("Stop", "State"),
+    )
+} | {"Charge in Whole/Conservation", "Pin in Shared/Placement"}
+STORMS = ("Sleepy", "Long", "Lazy", "Early")
+RACES = {
+    "Kick": r"(?:[0-9]+ is ready while CPU [0-9]+|region [0-9]+(?: of CPU [0-9]+)? "
+            r"is not clean while (?:its )?CPU [0-9]+) sleeps[,.].*",
+    "Switched": r"CPU ([0-9]+) loads [0-9]+ while CPU ([0-9]+) has its registers",
+    "Seen": r"[0-9]+ sleeps and has [1-9][0-9]* letters\..*",
+    "Slot": r"([0-9]+) threads of group [0-9]+ run, cap Some\(([0-9]+)\)",
+    "Grant": r"granted and run \(([0-9]+), ([0-9]+)\), left or billed \(([0-9]+), ([0-9]+)\)",
+    "Mask": r"CPU [0-9]+ went for ([0-9]+) locks at once",
+    "Rest": r"region [0-9]+ is not clean while its CPU [0-9]+ sleeps\..*",
+    "Help": r"region [0-9]+ of CPU [0-9]+ is not clean, and no CPU that sleeps is called\..*",
+    "Clock": r"[0-9]+ waited [1-9][0-9]* dispatches",
+}
+CONTROLS = {FINALIZERS[1]: set(STORMS), LAB[4]: JUDGES, LAB[6]: set(RACES)}
 
 # Frozen fos-4r2k row table mapping every NUC.03 work unit and invariant contract
-# to its focused integration tests and negative controls inside `tests/nuc03.rs`.
+# to its focused integration tests and negative controls. Each row belongs to one binary.
 FROZEN_ROWS: tuple[dict[str, Any], ...] = (
     {
         "case": "fos-7dr8-remote-wake-queue-removal-idle-race-and-duplicate-oracle",
@@ -152,7 +218,260 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
         ),
         "expected": "timer preemption, topology-ordered try-lock stealing, zero double run-queue locks, and fallible-alloc rollback",
     },
+    {
+        "case": "smp-migration-and-faults",
+        "unit": "fos-gmu0o.3.2",
+        "tests": (SMP,),
+        "seeded_controls": ("DroppedWake", "DoubleQueued", "UnlockedSharedCounter"),
+        "expected": "finish the clean program and detect each distinct faulty outcome",
+    },
+    {
+        "case": "concurrent-cpu-ports",
+        "unit": "fos-8jmrg",
+        "tests": SHARED,
+        "seeded_controls": (),
+        "expected": "unique thread and slot ownership across dispatch, blocking, register transfer and exit",
+    },
+    {
+        "case": "finalizer-storms",
+        "unit": "fos-lwt2",
+        "tests": FINALIZERS,
+        "seeded_controls": STORMS,
+        "expected": "bounded cleanup under contention, isolated refusal and four distinct faulty runs",
+    },
+    {
+        "case": "smp-topology-and-queue-ownership",
+        "unit": "fos-gmu0o.3.2",
+        "tests": LAB[:2],
+        "seeded_controls": ("dropped_wake", "double_queued", "unlocked_shared_counter"),
+        "expected": "eight schedules per topology, private queue locks and three specific counterexamples",
+    },
+    {
+        "case": "order-service-and-cancellation",
+        "unit": "fos-8jmrg",
+        "tests": (LAB[2], LAB[4]),
+        "seeded_controls": tuple(sorted(JUDGES)),
+        "expected": "104 seeds per scheduler, cancellation served or late at turn three and every planted divergence",
+    },
+    {
+        "case": "weighted-group-service",
+        "unit": "fos-htx4",
+        "tests": (LAB[3],),
+        "seeded_controls": (),
+        "expected": "24 seeds each with pinned groups on both schedulers and mobile groups on SchedCore",
+    },
+    {
+        "case": "simultaneous-cpu-races",
+        "unit": "fos-8jmrg",
+        "tests": LAB[5:],
+        "seeded_controls": tuple(RACES),
+        "expected": "192 ordinary and 24 crowded races, every lost resource caught for the right reason",
+    },
 )
+
+# Independent expectations for §8.5. Each tuple is destination, interrupt
+# request, number of wakes. The busy last queue and the pinned sleeper do
+# not preempt. A priority donation changes both the destination and kick.
+WAKE = FROZEN_NUC03_TESTS[1]
+OBSERVATIONS = {
+    WAKE: {
+        "idle": r"Some\(0\) Some\(0\) 2",
+        "preempt": r"Some\(0\) Some\(0\) 2",
+        "cache": r"Some\(1\) Some\(1\) 2",
+        "node": r"Some\(2\) Some\(2\) 2",
+        "lease": r"Some\(2\) Some\(2\) 2",
+        "last": r"Some\(0\) None 2",
+        "pin": r"Some\(0\) None 2",
+        "boost": r"Some\(0\) Some\(0\) 2",
+        "duplicate": r"1 Err\(RunningThreadStillQueued\(10\)\)",
+        "lost": r"([12]) Err\(LostRunnableInstance\(\1\)\)",
+        "wrong-lease": r"Err\(LeaseMismatch\(3, 2\)\)",
+        "full-1": r"Err\(InboxFull\) true",
+        "full-2": r"Err\(InboxFull\) true",
+    },
+    SMP: {
+        "dropped": r"[1-9][0-9]* [1-9][0-9]*",
+        "double": r"[1-9][0-9]*",
+        "counter": "true true",
+    },
+    LAB[0]: {
+        "cpus-1": r"8 1 [1-9][0-9]* 0",
+        **{f"cpus-{n}": rf"8 {n} [1-9][0-9]* [1-9][0-9]*" for n in (2, 4, 8, 12)},
+        "replay": "true true",
+    },
+    LAB[1]: {
+        "dropped_wake": r"passed=false dropped_wakes=[1-9][0-9]* work=(?:[0-9]|1[0-5])/16",
+        "double_queued": r"passed=false double_queue_violations=[1-9][0-9]*",
+        "unlocked_shared_counter": r"passed=false work=16/16 counter=(?:[0-9]|1[0-5])",
+    },
+}
+# Reuse the independent Appendix C expectations for the same test subjects.
+G1 = {
+    probe.case: {name: re.escape(f"{count} {step} {value}")
+                 for name, (count, step, value) in probe.observations.items()}
+    for invariant in (25, 34) for probe in g1.PROBES[invariant]
+}
+SEEDS = {
+    LAB[2]: {"churn of Whole": 96, "flood of Whole": 8, "churn of Shared": 96, "flood of Shared": 8},
+    LAB[3]: {"hold of Whole": 24, "hold of Shared": 24, "roam": 24},
+    LAB[5]: {"race, crowd false": 192, "race, crowd true": 24},
+}
+
+
+def expected_samples(test: str) -> set[str]:
+    keys = set(OBSERVATIONS.get(test, {})) | set(G1.get(test, {}))
+    keys.update(CONTROLS.get(test, ()))
+    keys.update(SEEDS.get(test, {}))
+    if test == FINALIZERS[0]:
+        keys.add("cleanup")
+    return keys
+
+
+def planted(test: str, line: str) -> tuple[str, str] | None:
+    """Keep the seed and check that fired. Raw diagnostics never leave the runner."""
+    match = re.fullmatch(r"Simulated control ([^:]+): seed (0|[1-9][0-9]?), (.+)", line)
+    if not match or test not in CONTROLS:
+        return None
+    name, seed, detail = match.groups()
+    if test == LAB[4]:
+        fault = re.fullmatch(
+            r'Divergence \{ oracle: ([A-Za-z]+), step: ([0-9]+), cpu: ([0-9]+), detail: ".+" \}',
+            detail,
+        )
+        if int(seed) >= 8 or not fault:
+            return None
+        oracle, step, cpu = fault.groups()
+        key = f"{name}/{oracle}"
+        return (key, f"seed {seed} step {step} cpu {cpu}") if key in JUDGES else None
+    if test == FINALIZERS[1]:
+        late = re.fullmatch(r"late: ([0-9]+) is after ([0-9]+), Region \{.+\}", detail)
+        if name in ("Sleepy", "Early") and late and int(late[1]) > int(late[2]):
+            return name, f"seed {seed} late {int(late[1]) - int(late[2])} ns"
+        above = re.fullmatch(r"above the ceiling by ([0-9]+) tenths of a ns", detail)
+        if name == "Long" and above and int(above[1]) > 10 * 500_000:
+            return name, f"seed {seed} ahead {above[1]} tenths"
+        if name == "Lazy" and detail == "an idle CPU leaves cleanup waiting":
+            return name, f"seed {seed} idle"
+        return None
+    if name not in RACES or int(seed) >= 32:
+        return None
+    fault = re.fullmatch(RACES[name], detail)
+    if not fault or any(len(field) > 20 for field in fault.groups()):
+        return None
+    if name == "Grant":
+        # A lost refill may also strand a sleeper. Only the accounting
+        # oracle establishes that time actually went missing.
+        granted, ran, accounted, billed = map(int, fault.groups())
+        if granted <= accounted or ran != billed:
+            return None
+        return name, f"seed {seed} missing {granted - accounted} ns"
+    if name == "Mask" and int(fault[1]) <= 1:
+        return None
+    if name == "Slot" and int(fault[1]) <= int(fault[2]):
+        return None
+    if name == "Switched" and int(fault[1]) == int(fault[2]):
+        return None
+    return name, f"seed {seed}"
+
+
+def unique_tally(pairs: list[tuple[str, int]]) -> dict[str, int]:
+    counts = dict(pairs)
+    if len(counts) != len(pairs):
+        raise ValueError("duplicate tally")
+    return counts
+
+
+def campaign(test: str, line: str) -> tuple[str, str] | None:
+    if test == FINALIZERS[0]:
+        result = re.fullmatch(
+            r"Simulated: ([0-9]+) cleanups in time, ([0-9]+) refused, "
+            r"the tightest took ([0-9]+) thousandths of its window", line,
+        )
+        if result:
+            done, refused, tightest = map(int, result.groups())
+            if min(done, refused) > 10_000 and 900 < tightest <= 1000:
+                return "cleanup", f"{done} {refused} {tightest}"
+        return None
+    match = re.fullmatch(r"Simulated ([^:]+): ([1-9][0-9]*) seeds, (.+)", line)
+    if not match:
+        return None
+    name, seeds, tally = match.groups()
+    if SEEDS.get(test, {}).get(name) != int(seeds):
+        return None
+    if test == LAB[5]:
+        fields = re.fullmatch(r"Tally \{ counts: (\{[^{}]+\}), (.+) \}", tally)
+        if not fields:
+            return None
+        tally = fields[1]
+    try:
+        counts = json.loads(tally, object_pairs_hook=unique_tally)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(counts, dict) or any(type(v) is not int or v < 0 for v in counts.values()):
+        return None
+    if test != LAB[5] and counts.get("completed seed") != int(seeds):
+        return None
+    due = ["switch"]
+    if test == LAB[3]:
+        due.append("turn of an overdue group")
+        if name == "roam":
+            due.extend(("thread sent where its group runs", "thread sent where its group has none"))
+    if test == LAB[5]:
+        due.append("thread that changes its CPU")
+        if name == "race, crowd false":
+            due.extend((
+                "wake before the block", "slot left in two steps", "slot left after the next dispatch",
+                "refused by a full inbox", "budget spent", "no memory", "region refused",
+                "region without a place", "region that takes its place along",
+                "region cleaned by its own CPU", "region cleaned by another CPU",
+                "region left half clean", "region left half clean while its CPU sleeps",
+            ))
+    if any(not counts.get(key) for key in due):
+        return None
+    return name, f"{seeds} seeds " + " ".join(f"{key}={counts[key]}" for key in due)
+
+
+def observations(output: str, test: str, run: str) -> tuple[dict[str, str], str | None]:
+    rows = {}
+    in_test = False
+    for line in output.splitlines():
+        if line.startswith(("---- ", "successes:", "failures:", "test result:")):
+            in_test = line == f"---- {test} stdout ----"
+        tag = line.lstrip().partition(" ")[0]
+        if tag in ("wake", "row=g1-observation"):
+            patterns = (OBSERVATIONS if tag == "wake" else G1).get(test, {})
+            fields = line.split(" ", 3)
+            if len(fields) != 4 or fields[1] != run or fields[2] not in patterns:
+                return rows, "unbound observation"
+            name, value = fields[2:]
+            if not re.fullmatch(patterns[name], value):
+                return rows, f"wrong observation {name}"
+        elif line.lstrip().startswith("Simulated control"):
+            try:
+                found = planted(test, line)
+            except ValueError:
+                found = None
+            if not found:
+                return rows, "wrong planted fault or seed"
+            name, value = found
+        elif line.lstrip().startswith("Simulated ") or (line.lstrip().startswith("Simulated:") and test in FINALIZERS):
+            try:
+                found = campaign(test, line)
+            except ValueError:
+                found = None
+            if not found:
+                return rows, "wrong campaign or incomplete coverage"
+            name, value = found
+        else:
+            continue
+        if not in_test or name in rows:
+            return rows, f"misplaced or duplicate observation {name}"
+        # Replay the complete diagnostic, including coverage counts outside the
+        # required subset. Keep worker dumps and arbitrary tally keys private.
+        if line.startswith("Simulated "):
+            value += " sha256 " + hashlib.sha256(line.encode()).hexdigest()
+        rows[name] = value
+    return rows, None
 
 
 def sha256_file(path: Path) -> str:
@@ -163,17 +482,21 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def git_tree_short() -> str:
+def source_tree() -> str | None:
     try:
-        out = subprocess.check_output(
-            ["git", "rev-parse", "--short=12", "HEAD"],
-            cwd=str(ROOT),
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        )
-        return out.decode("utf-8", errors="replace").strip()
-    except Exception:
-        return "unknown"
+        def git(*args):
+            return subprocess.check_output(
+                ["git", *args], cwd=ROOT, stderr=subprocess.DEVNULL, text=True, timeout=20,
+            ).strip()
+
+        if Path(git("rev-parse", "--show-toplevel")).resolve() != ROOT:
+            return None
+        tree = git("rev-parse", "HEAD^{tree}")
+        if not git("status", "--porcelain") and tree == git("rev-parse", "HEAD^{tree}"):
+            return tree
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
@@ -200,7 +523,7 @@ def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
     return errors
 
 
-def list_binary_tests(bin_path: Path) -> tuple[int, list[str], str]:
+def list_binary_tests(bin_path: Path) -> tuple[int, list[str]]:
     proc = subprocess.run(
         [str(bin_path), "--list"],
         cwd=str(ROOT),
@@ -210,26 +533,30 @@ def list_binary_tests(bin_path: Path) -> tuple[int, list[str], str]:
     )
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
-    names: list[str] = []
-    for line in out.splitlines():
-        if line.endswith(": test"):
-            names.append(line[: -len(": test")].strip())
-    return proc.returncode, names, err
+    lines = [line for line in out.splitlines() if line]
+    names = [line.removesuffix(": test") for line in lines if line.endswith(": test")]
+    plural = "test" if len(names) == 1 else "tests"
+    if (err or len(lines) != len(names) + 1
+            or lines[-1] != f"{len(names)} {plural}, 0 benchmarks"):
+        return 1, names
+    return proc.returncode, names
 
 
 def run_single_test(
-    bin_path: Path, test_name: str, canary: str
+    bin_path: Path, test_name: str, canary: str, run: str
 ) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
     env["FOS_NUC03_CANARY"] = canary
+    env["FOS_NUC03_RUN"] = run
+    env["FOS_G1_RUN"] = run
     t0 = time.monotonic()
     proc = subprocess.run(
-        [str(bin_path), "--exact", test_name, "--nocapture"],
+        [str(bin_path), "--exact", test_name, "--show-output"],
         cwd=str(ROOT),
         capture_output=True,
         env=env,
         check=False,
-        timeout=60,
+        timeout=900 if test_name in LAB or test_name in FINALIZERS else 120,
     )
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
@@ -238,11 +565,67 @@ def run_single_test(
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
-def parse_passed_one(stdout: str, test_name: str) -> bool:
-    return (
-        f"test {test_name} ... ok" in stdout
-        and "1 passed; 0 failed; 0 ignored" in stdout
+def parse_passed_one(stdout: str, test_name: str, total: int) -> bool:
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    # libtest may announce a slow test once, before its terminal line.
+    if len(lines) > 1 and lines[1] == f"test {test_name} has been running for over 60 seconds":
+        lines.pop(1)
+    terminals = [line for line in lines if line.startswith("test ")]
+    summary = (
+        r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+        rf"{total - 1} filtered out; finished in [0-9]+(?:\.[0-9]+)?s"
     )
+    return (
+        len(lines) >= 3
+        and lines[0] == "running 1 test"
+        and sum(line.startswith("running ") for line in lines) == 1
+        and terminals == [f"test {test_name} ... ok", lines[-1]]
+        and lines[1] == terminals[0]
+        and not any(line.startswith("failures:") for line in lines)
+        and [line for line in lines if line.startswith("---- ")] in ([], [f"---- {test_name} stdout ----"])
+        and re.fullmatch(summary, lines[-1]) is not None
+    )
+
+
+def zero_results(stdout: str, total: int) -> bool:
+    """An empty selection cannot excuse a subsequent failure or a foreign result."""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        return True
+    return (
+        lines[:-1] == ["running 0 tests", "successes:", "successes:"]
+        and re.fullmatch(
+            r"test result: ok\. 0 passed; 0 failed; 0 ignored; 0 measured; "
+            rf"{total} filtered out; finished in [0-9]+(?:\.[0-9]+)?s",
+            lines[-1],
+        ) is not None
+    )
+
+
+def check_program(path: Path | None, roster: tuple[str, ...]) -> dict[str, Any]:
+    """Check one program's inventory without retaining untrusted output or paths."""
+    check = {
+        "status": "did-not-run", "missing": list(roster), "unexpected": 0, "duplicates": [],
+        "discovered": 0, "binary_sha256": None, "available": [],
+    }
+    if path is None or not path.is_file():
+        return check
+    try:
+        check["binary_sha256"] = sha256_file(path)
+        rc, names = list_binary_tests(path)
+    except (OSError, subprocess.TimeoutExpired):
+        return check
+    counts = Counter(names)
+    check["discovered"] = len(names)
+    check["available"] = [t for t in roster if counts[t] == 1]
+    check["missing"] = [t for t in roster if counts[t] == 0]
+    check["duplicates"] = [t for t in roster if counts[t] > 1]
+    check["unexpected"] = sum(n for name, n in counts.items() if name not in roster)
+    if rc or check["duplicates"] or check["unexpected"]:
+        check["status"] = "failed"
+    elif not check["missing"]:
+        check["status"] = "passed"
+    return check
 
 
 def evaluate(
@@ -250,54 +633,37 @@ def evaluate(
     lib_bin: Path | None = None,
     events_out: Path | None = None,
     crate_dir: Path = CRATE_DIR,
+    tree: str | None = None,
+    finalizers_bin: Path | None = None,
+    lab_bin: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    if not bin_path.is_file():
-        return 2, {
-            "status": "did-not-run",
-            "reason": f"missing nuc03 test binary: {bin_path}",
-            "embedding": "Simulated",
-            "evidence_class": "Simulated+Static",
-            "cases_expected": len(FROZEN_ROWS),
-            "cases_passed": 0,
-            "cases_failed": 0,
-            "cases_unrun": len(FROZEN_ROWS),
-        }
-
     run_id = f"nuc03-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_NUC03_{uuid.uuid4().hex[:10]}"
     hygiene_errors = check_unsafe_hygiene(crate_dir)
     gaps: list[str] = []
 
-    list_rc, discovered_tests, list_err = list_binary_tests(bin_path)
-    if list_rc != 0:
-        gaps.append(f"nuc03 --list exited {list_rc}: {list_err[:160]}")
-    seen_discovered = Counter(discovered_tests)
-    missing_tests = sorted(set(FROZEN_NUC03_TESTS) - set(seen_discovered))
-    unexpected_tests = sorted(set(seen_discovered) - set(FROZEN_NUC03_TESTS))
-    duplicate_tests = sorted(name for name, cnt in seen_discovered.items() if cnt > 1)
-    if missing_tests:
-        gaps.append(f"missing frozen tests: {missing_tests}")
-    if unexpected_tests:
-        gaps.append(f"unexpected foreign tests: {unexpected_tests}")
-    if duplicate_tests:
-        gaps.append(f"duplicate tests: {duplicate_tests}")
-
-    lib_check = "skipped"
-    if lib_bin is not None:
-        if not lib_bin.is_file():
-            gaps.append(f"missing lib test binary: {lib_bin}")
-            lib_check = "missing"
-        else:
-            lrc, lnames, lerr = list_binary_tests(lib_bin)
-            if lrc != 0 or lnames:
-                gaps.append(f"lib target must report 0 tests (rc={lrc}, tests={lnames}, err={lerr[:120]})")
-                lib_check = "failed"
-            else:
-                lib_check = "passed"
+    if tree is None:
+        tree = source_tree()
+    paths = {"nuc03": bin_path, "finalizers": finalizers_bin, "nuc03_smp_lab": lab_bin}
+    owners = {test: name for name, tests in PROGRAMS.items() for test in tests}
+    checks = {name: check_program(paths[name], tests) for name, tests in PROGRAMS.items()}
+    for name, check in checks.items():
+        base = ROOT / "crates/lab/fos-fuzz" if name == "nuc03_smp_lab" else crate_dir
+        fixture = base / "tests" / f"{name}.rs"
+        check["fixture_sha256"] = sha256_file(fixture) if fixture.is_file() else None
+        if not check["fixture_sha256"] and check["status"] != "failed":
+            check["status"] = "did-not-run"
+        if check["status"] != "passed":
+            gaps.append(f"{name} inventory or fixture {check['status']}")
+    lib_check = check_program(lib_bin, ())["status"] if lib_bin is not None else "skipped"
+    if lib_check not in ("passed", "skipped"):
+        gaps.append(f"lib target listing {lib_check}")
 
     test_results: dict[str, dict[str, Any]] = {}
-    for test_name in FROZEN_NUC03_TESTS:
-        if test_name not in seen_discovered:
+    for test_name, program in owners.items():
+        check = checks[program]
+        path = paths[program]
+        if path is None or test_name not in check["available"]:
             test_results[test_name] = {
                 "ok": False,
                 "unrun": True,
@@ -306,58 +672,118 @@ def evaluate(
                 "divergence": f"missing test in binary: {test_name}",
             }
             continue
-        rc1, out1, err1, ms1, lk1 = run_single_test(bin_path, test_name, canary)
-        rc2, out2, err2, ms2, lk2 = run_single_test(bin_path, test_name, canary)
-        leaked = lk1 or lk2
-        ok1 = rc1 == 0 and parse_passed_one(out1, test_name)
-        ok2 = rc2 == 0 and parse_passed_one(out2, test_name)
-        divergence: str | None = None
-        if leaked:
-            divergence = "redaction canary leaked in output"
-        elif not ok1 or not ok2:
-            divergence = (
-                f"rc1={rc1} ok1={ok1} rc2={rc2} ok2={ok2} "
-                f"err={err1[:180]!r} out={out1[-180:]!r}"
-            )
+        expected = expected_samples(test_name)
+        failures, omitted, attempts = [], [], []
+        observed = []
+        total = len(PROGRAMS[program])
+        elapsed = 0
+        leaked = False
+        for attempt in (1, 2):
+            subject = f"{run_id}-{attempt}"
+            try:
+                rc, out, err, ms, leak = run_single_test(path, test_name, canary, subject)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                # TimeoutExpired retains partial output even if the test never
+                # returned a result. Keep a known leak or failure visible.
+                partial = (getattr(error, "stdout", None) or b"") + (getattr(error, "stderr", None) or b"")
+                if canary.encode() in partial:
+                    leaked = True
+                    failures.append(f"{test_name} attempt {attempt} redaction canary leaked")
+                    attempts.append("failed")
+                elif f"test {test_name} ... FAILED".encode() in partial:
+                    failures.append(f"{test_name} attempt {attempt} failed before timeout")
+                    attempts.append("failed")
+                else:
+                    omitted.append(f"{test_name} attempt {attempt} did not finish")
+                    attempts.append("did-not-run")
+                observed.append(None)
+                continue
+            elapsed += ms
+            leaked |= leak
+            samples, why = observations(out, test_name, subject)
+            observed.append(samples)
+            problem = "redaction canary leaked" if leak else why
+            if rc or err:
+                problem = problem or f"exit {rc} or stderr"
+            if not problem and zero_results(out, total):
+                omitted.append(f"{test_name} attempt {attempt} zero results")
+                attempts.append("did-not-run")
+            elif problem or not parse_passed_one(out, test_name, total):
+                failures.append(f"{test_name} attempt {attempt} {problem or 'invalid libtest result'}")
+                attempts.append("failed")
+            elif missing := sorted(expected - samples.keys()):
+                omitted.append(f"{test_name} attempt {attempt} absent {missing[0]}")
+                attempts.append("did-not-run")
+            else:
+                attempts.append("passed")
+        first, second = observed
+        if first is not None and second is not None:
+            different = next((k for k in first if k in second and first[k] != second[k]), None)
+            if different is not None:
+                failures.append(f"{test_name} replay diverged at {different}")
+        divergence = next(iter(failures or omitted), None)
         test_results[test_name] = {
             "ok": divergence is None,
-            "unrun": False,
+            "unrun": bool(omitted and not failures),
             "leaked": leaked,
-            "elapsed_ms": ms1 + ms2,
+            "elapsed_ms": elapsed,
             "divergence": divergence,
+            "attempts": attempts,
+            "observations": observed,
         }
 
-    fixture_digest = (
-        sha256_file(crate_dir / "tests" / "nuc03.rs")
-        if (crate_dir / "tests" / "nuc03.rs").is_file()
-        else "missing"
-    )
+    for program, path in paths.items():
+        check = checks[program]
+        if path is None or not check["binary_sha256"]:
+            continue
+        try:
+            changed = check["binary_sha256"] != sha256_file(path)
+        except OSError:
+            changed = True
+        if changed:
+            gaps.append(f"{program} changed between listing and replay")
+            check["status"] = "failed"
     events: list[dict[str, Any]] = []
     for step, row in enumerate(FROZEN_ROWS, start=1):
         unit_tests = list(row["tests"])
+        program = owners[unit_tests[0]]
+        check = checks[program]
         sub = [test_results[t] for t in unit_tests]
-        any_unrun = any(r["unrun"] for r in sub)
+        any_unrun = any(r["unrun"] for r in sub) or check["fixture_sha256"] is None
         any_leaked = any(r["leaked"] for r in sub)
         any_failed = any((not r["unrun"]) and (not r["ok"] or r["leaked"]) for r in sub)
         first_div = next(
             (r["divergence"] for r in sub if (not r["unrun"]) and r["divergence"] is not None),
             next((r["divergence"] for r in sub if r["divergence"] is not None), None),
         )
+        if check["status"] == "failed":
+            any_failed = True
+            first_div = first_div or f"{program} invalid inventory or changed binary"
+        elif not check["fixture_sha256"]:
+            first_div = first_div or f"{program} missing fixture"
         elapsed_ms = sum(r["elapsed_ms"] for r in sub)
         row_status = "failed" if any_failed else ("did-not-run" if any_unrun else "passed")
         replay_cmd = " && ".join(
-            f"{bin_path.name} --exact {t} --nocapture" for t in unit_tests
+            f'FOS_NUC03_RUN={run_id}-{a} FOS_G1_RUN={run_id}-{a} '
+            f'"${program.upper()}_BIN" --exact {t} --show-output'
+            for t in unit_tests for a in (1, 2)
         )
         events.append({
             "run": run_id,
-            "attempt": 1,
+            "tree": tree,
+            "program": program,
+            "binary_sha256": check["binary_sha256"],
+            "attempts_expected": 2,
+            "attempts": {t: test_results[t].get("attempts", []) for t in unit_tests},
             "step": step,
             "case": row["case"],
             "unit": row["unit"],
             "unit_tests": unit_tests,
             "seeded_controls": list(row["seeded_controls"]),
             "evidence_class": "Simulated",
-            "fixture_sha256": fixture_digest[:16],
+            "fixture_sha256": check["fixture_sha256"],
+            "observations": {t: test_results[t].get("observations", [])
+                             for t in unit_tests if expected_samples(t)},
             "expected": row["expected"],
             "observed": "all mapped unit/property/negative-control assertions passed on clean replay"
             if row_status == "passed"
@@ -371,7 +797,7 @@ def evaluate(
 
     if events_out is not None:
         events_out.parent.mkdir(parents=True, exist_ok=True)
-        with events_out.open("w", encoding="utf-8") as fh:
+        with events_out.open("x", encoding="utf-8") as fh:
             for ev in events:
                 fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
@@ -385,10 +811,22 @@ def evaluate(
     failed = sum(1 for ev in events if ev["status"] == "failed")
     unrun = sum(1 for ev in events if ev["status"] == "did-not-run")
     negative_controls = sum(len(r["seeded_controls"]) for r in FROZEN_ROWS)
+    missing_tests = sorted(t for c in checks.values() for t in c["missing"])
+    duplicate_tests = sorted(t for c in checks.values() for t in c["duplicates"])
+    unexpected_tests = sum(c["unexpected"] for c in checks.values())
+    frozen = Counter(t for roster in PROGRAMS.values() for t in roster)
+    mapped = Counter(t for row in FROZEN_ROWS for t in row["tests"])
+    if (mapped != frozen or frozen.total() != len(owners)
+            or any(len({owners[t] for t in row["tests"]}) != 1 for row in FROZEN_ROWS)):
+        gaps.append("inconsistent mapping of test programs to rows")
+        failed_mapping = True
+    else:
+        failed_mapping = False
 
     hard_errors = (
         failed > 0
-        or list_rc != 0
+        or failed_mapping
+        or any(c["status"] == "failed" for c in checks.values())
         or bool(hygiene_errors)
         or bool(unexpected_tests)
         or bool(duplicate_tests)
@@ -396,7 +834,7 @@ def evaluate(
         or bool(duplicate_cases)
         or lib_check == "failed"
     )
-    incomplete = unrun > 0 or bool(missing_tests) or bool(missing_cases) or lib_check == "missing"
+    incomplete = unrun > 0 or bool(missing_tests) or bool(missing_cases) or lib_check == "did-not-run"
 
     if hard_errors:
         status = "failed"
@@ -410,31 +848,36 @@ def evaluate(
 
     summary = {
         "run": run_id,
-        "tree": git_tree_short(),
+        "tree": tree,
         "target": f"{platform.machine()}-{platform.system().lower()}",
         "embedding": "Simulated",
         "evidence_class": "Simulated+Static",
-        "binary_sha256": sha256_file(bin_path),
-        "fixture_sha256": fixture_digest,
+        "programs": checks,
         "cases_expected": len(FROZEN_ROWS),
         "cases_total": len(events),
         "cases_passed": passed,
         "cases_failed": failed,
         "cases_unrun": unrun,
-        "frozen_tests_expected": len(FROZEN_NUC03_TESTS),
-        "frozen_tests_discovered": len(discovered_tests),
+        "frozen_tests_expected": frozen.total(),
+        "frozen_tests_discovered": sum(c["discovered"] for c in checks.values()),
         "missing": missing_cases,
         "unexpected": unexpected_cases,
         "duplicates": duplicate_cases,
         "missing_tests": missing_tests,
         "unexpected_tests": unexpected_tests,
         "duplicate_tests": duplicate_tests,
-        "negative_controls": negative_controls,
+        "declared_negative_controls": negative_controls,
+        "observations_expected_per_run": sum(len(expected_samples(t)) for t in owners),
+        "planted_faults_expected_per_run": sum(map(len, CONTROLS.values())),
+        "planted_faults_replayed": sum(
+            len(controls) for test, controls in CONTROLS.items()
+            if test_results[test]["ok"] and checks[owners[test]]["status"] == "passed"
+        ),
         "unsafe_hygiene": "clean" if not hygiene_errors else "failed",
         "hygiene_errors": hygiene_errors,
         "lib_target_zero_tests": lib_check,
         "gaps": gaps,
-        "qualifies_simulated_nuc03_g1": status == "passed",
+        "qualifies_simulated_nuc03_g1": False,
         "qualifies_native_qemu": False,
         "status": status,
         "events": events,
@@ -443,17 +886,149 @@ def evaluate(
 
 
 def make_mock_bin(path: Path, body: str) -> Path:
-    path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+    fixture = f"""#!/usr/bin/env python3
+import os
+def report(t, omit=False, wrong=False):
+    print("running 1 test")
+    print("test", t, "... ok")
+    rows = []
+    if t == {WAKE!r}:
+        rows = [
+            "idle Some(0) Some(0) 2", "preempt Some(0) Some(0) 2",
+            "cache Some(1) Some(1) 2", "node Some(2) Some(2) 2",
+            "lease Some(2) Some(2) 2", "last Some(0) None 2",
+            "pin Some(0) None 2", "boost Some(0) Some(0) 2",
+            "duplicate 1 Err(RunningThreadStillQueued(10))",
+            "wrong-lease Err(LeaseMismatch(3, 2))",
+            "full-1 Err(InboxFull) true", "full-2 Err(InboxFull) true",
+        ]
+        if not omit:
+            rows.append("lost 2 Ok(())" if wrong else "lost 2 Err(LostRunnableInstance(2))")
+    if t == {SMP!r}:
+        rows = ["dropped 1 3", "double 1", "counter true true"]
+    if t == {FROZEN_NUC03_TESTS[4]!r}:
+        print("successes:")
+        print("----", t, "stdout ----")
+        for cpu in ("Whole", "Shared"):
+            for priority in (7, 6, 2):
+                times = "45499990,5000000,40499990" if priority == 2 else "8000006,5000000,3000006"
+                print("row=g1-observation", os.environ["FOS_G1_RUN"],
+                      f"cleanup-{{cpu}}-{{priority}} 10 0 {{times}},10,FinalizerOvercommitted")
+        print("successes:")
+        print("   ", t)
+    if t == {FROZEN_NUC03_TESTS[7]!r}:
+        print("successes:")
+        print("----", t, "stdout ----")
+        for row in (
+            "donation-cost 1 0 50,7,1500000,1500000",
+            "donation 2 0 true,false,0,500000,1500000,true",
+            "donation-throttle 3 3 Err(DonatedBudgetThrottled(50))",
+        ):
+            print("row=g1-observation", os.environ["FOS_G1_RUN"], row)
+        print("successes:")
+        print("   ", t)
+    if rows:
+        print("successes:")
+        print("----", t, "stdout ----")
+        for row in rows:
+            print("wake", os.environ["FOS_NUC03_RUN"], row)
+        print("successes:")
+        print("   ", t)
+    print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s")
+"""
+    path.write_text(fixture + body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
 
 
 def run_self_test() -> int:
     """Negative-control verification of the harness itself using temp mock binaries."""
+    if not __debug__:
+        raise RuntimeError("self-test requires Python assertions")
     with tempfile.TemporaryDirectory(prefix="nuc03-selftest-") as td:
         tmp = Path(td)
         rc, s = evaluate(tmp / "does-not-exist")
         assert rc == 2 and s["status"] == "did-not-run", f"expected rc=2: {rc}, {s}"
+
+        single = (f"running 1 test\ntest {WAKE} ... ok\n"
+                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.1s")
+        assert parse_passed_one(single, WAKE, 18)
+        progress = f"test {WAKE} has been running for over 60 seconds\n"
+        slow = single.replace(f"test {WAKE} ...", f"{progress}test {WAKE} ...")
+        assert parse_passed_one(slow, WAKE, 18)
+        assert not parse_passed_one(slow.replace(progress, progress * 2), WAKE, 18)
+        assert not parse_passed_one(slow.replace(progress, progress.replace(WAKE, SMP)), WAKE, 18)
+        assert not parse_passed_one(slow.replace(f"test {WAKE} ... ok\n", ""), WAKE, 18)
+        assert not parse_passed_one(single.replace("1 passed", "11 passed"), WAKE, 18)
+        assert not parse_passed_one(single.replace("test result", f"test {WAKE} ... FAILED\ntest result"), WAKE, 18)
+        assert not parse_passed_one(single.replace("test result", f"test {WAKE} ... ok\ntest result"), WAKE, 18)
+        zero = ("running 0 tests\nsuccesses:\nsuccesses:\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s")
+        assert zero_results(zero, 18)
+        assert not zero_results(zero + "\n" + single, 18)
+        assert not zero_results(zero.replace("0 failed", "1 failed"), 18)
+        sample = f"---- {WAKE} stdout ----\nwake r idle Some(0) Some(0) 2\n"
+        assert observations(sample, WAKE, "other")[1]
+        assert observations(sample + sample, WAKE, "r")[1]
+        assert observations(sample, SMP, "r")[1]
+        assert not parse_passed_one(single, WAKE, 7)
+        grant = "Simulated control Grant: seed 1, granted and run (101, 30), left or billed (100, 30)"
+        assert planted(LAB[6], grant) == ("Grant", "seed 1 missing 1 ns")
+        assert not planted(LAB[6], grant.replace("101", "100"))
+        assert not planted(LAB[6], grant.replace("seed 1", "seed 32"))
+        assert not planted(LAB[6], grant.replace("100, 30", "100, 31"))
+        assert not planted(LAB[6], "Simulated control Grant: seed 0, 12 is ready while CPU 1 sleeps")
+        assert not planted(LAB[6], "Simulated control Slot: seed 4, 2 threads of group 2 run, cap Some(2)")
+        assert not planted(LAB[6], "Simulated control Mask: seed 3, CPU 0 went for 1 locks at once")
+        assert not planted(LAB[6], "Simulated control Switched: seed 1, CPU 2 loads 1 while CPU 2 has its registers")
+        assert not planted(LAB[6], "Simulated control Help: seed 2, region 4 is not clean while its CPU 2 sleeps. {}")
+        assert not planted(FINALIZERS[1], "Simulated control Long: seed 0, above the ceiling by 5000000 tenths of a ns")
+        wrong = "Simulated control Long: seed 1, late: 801 after 800"
+        assert not planted(FINALIZERS[1], wrong)
+        assert not planted(LAB[6], wrong)
+        lane = ('Simulated control Lane in Shared: seed 1, Divergence { oracle: Order, '
+                'step: 22, cpu: 0, detail: "runs 1 before 3" }')
+        faults = f"---- {LAB[4]} stdout ----\n{lane}\n"
+        assert observations(faults + lane, LAB[4], "r")[1]
+        assert observations(faults + lane.replace("Order", "Starvation"), LAB[4], "r")[0].keys() == {
+            "Lane in Shared/Order", "Lane in Shared/Starvation",
+        }
+        assert not planted(LAB[4], lane.replace("Order", "Share"))
+        assert not planted(LAB[4], lane.replace("seed 1", "seed 8"))
+        first, error = observations(faults, LAB[4], "r")
+        assert not error and "runs 1" not in str(first)
+        assert first != observations(faults.replace("runs 1", "runs 2"), LAB[4], "r")[0]
+        clean = "Simulated: 11000 cleanups in time, 12500 refused, the tightest took 901 thousandths of its window"
+        assert campaign(FINALIZERS[0], clean)
+        assert not campaign(FINALIZERS[0], clean.replace("901", "900"))
+        assert not campaign(FINALIZERS[0], clean.replace("901", "1001"))
+        churn = 'Simulated churn of Shared: 96 seeds, {"completed seed": 96, "switch": 7}'
+        assert campaign(LAB[2], churn)
+        assert not campaign(LAB[2], churn.replace("96 seeds", "95 seeds"))
+        assert not campaign(LAB[2], churn.replace(": 96", ": 95"))
+        assert not campaign(LAB[2], churn.replace(": 7", ": 0"))
+        assert not campaign(LAB[2], churn.replace('"switch"', '"switch": 0, "switch"'))
+        assert not campaign(LAB[2], churn.replace(": 7", ": true"))
+        assert not campaign(LAB[2], churn[:-1])
+        assert not campaign(LAB[2], churn.replace(": 7", ": -2"))
+        for mode, expected in (("clean", 2), ("omitted", 2), ("undetected", 1)):
+            binary = make_mock_bin(tmp / mode, f"""import sys
+tests = {list(FROZEN_NUC03_TESTS)!r}
+if "--list" in sys.argv:
+    for t in tests: print(f"{{t}}: test")
+    print(len(tests), "tests, 0 benchmarks")
+    sys.exit(0)
+t = sys.argv[sys.argv.index("--exact") + 1]
+second = os.environ["FOS_NUC03_RUN"].endswith("-2")
+report(t, omit=second and {mode == 'omitted'}, wrong=second and {mode == 'undetected'})
+""")
+            rc, s = evaluate(binary)
+            assert rc == expected, (mode, s)
+            assert s["cases_passed"] == (10 if mode == "clean" else 9), (mode, s)
+            assert s["cases_unrun"] == (6 if mode == "omitted" else 5), (mode, s)
+            outcome = {"clean": "passed", "omitted": "did-not-run", "undetected": "failed"}[mode]
+            assert s["events"][0]["attempts"][WAKE] == ["passed", outcome]
+            assert not s["qualifies_simulated_nuc03_g1"]
 
         missing_bin = make_mock_bin(
             tmp / "mock_missing",
@@ -461,9 +1036,10 @@ def run_self_test() -> int:
 tests = {list(FROZEN_NUC03_TESTS[:-1])!r}
 if "--list" in sys.argv:
     for t in tests: print(f"{{t}}: test")
+    print(len(tests), "tests, 0 benchmarks")
     sys.exit(0)
 t = sys.argv[sys.argv.index("--exact") + 1]
-print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
+report(t)
 """,
         )
         rc, s = evaluate(missing_bin)
@@ -475,9 +1051,10 @@ print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
 tests = {list(FROZEN_NUC03_TESTS) + ["foreign_sched_test"]!r}
 if "--list" in sys.argv:
     for t in tests: print(f"{{t}}: test")
+    print(len(tests), "tests, 0 benchmarks")
     sys.exit(0)
 t = sys.argv[sys.argv.index("--exact") + 1]
-print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
+report(t)
 """,
         )
         rc, s = evaluate(foreign_bin)
@@ -489,12 +1066,13 @@ print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
 tests = {list(FROZEN_NUC03_TESTS)!r}
 if "--list" in sys.argv:
     for t in tests: print(f"{{t}}: test")
+    print(len(tests), "tests, 0 benchmarks")
     sys.exit(0)
 t = sys.argv[sys.argv.index("--exact") + 1]
 if t == "fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order":
     print(f"test {{t}} ... FAILED\\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;")
     sys.exit(101)
-print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
+report(t)
 """,
         )
         rc, s = evaluate(fail_bin)
@@ -506,11 +1084,12 @@ print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
 tests = {list(FROZEN_NUC03_TESTS)!r}
 if "--list" in sys.argv:
     for t in tests: print(f"{{t}}: test")
+    print(len(tests), "tests, 0 benchmarks")
     sys.exit(0)
 t = sys.argv[sys.argv.index("--exact") + 1]
 if t == "fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff":
     print("LEAKED:", os.environ.get("FOS_NUC03_CANARY", ""))
-print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
+report(t)
 """,
         )
         rc, s = evaluate(leak_bin)
@@ -523,12 +1102,13 @@ print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
 tests = {list(FROZEN_NUC03_TESTS[:-1])!r}
 if "--list" in sys.argv:
     for t in tests: print(f"{{t}}: test")
+    print(len(tests), "tests, 0 benchmarks")
     sys.exit(0)
 t = sys.argv[sys.argv.index("--exact") + 1]
 if t == "two_thread_timer_driven_preemption_and_tickless_deadlines":
     print(f"test {{t}} ... FAILED\\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;")
     sys.exit(101)
-print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
+report(t)
 """,
         )
         rc, s = evaluate(mixed_bin)
@@ -538,7 +1118,7 @@ print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
         rc, s = evaluate(list_crash)
         assert rc == 1 and s["status"] == "failed", s
 
-    print(json.dumps({"self_test": "passed", "negative_controls_verified": 7}, indent=2))
+    print(json.dumps({"self_test": "passed", "negative_controls_verified": 45}, indent=2))
     return 0
 
 
@@ -554,6 +1134,10 @@ def main() -> int:
         "--lib-bin",
         help="Optional path to compiled `fos_nucleus_sched` lib test binary (checks 0 lib tests)",
     )
+    parser.add_argument("--finalizers-bin", type=Path, help="Compiled finalizers integration test")
+    parser.add_argument("--lab-bin", type=Path, help="Compiled nuc03_smp_lab integration test")
+    parser.add_argument("--runner-export", nargs=3, metavar=("BASE", "TREE", "MODE"),
+                        help="Validate the exported source tree (does not attest the test binaries)")
     parser.add_argument(
         "--events-out",
         help="Optional path to write newline-delimited JSONL event log",
@@ -569,11 +1153,25 @@ def main() -> int:
         return run_self_test()
     if not args.bin:
         parser.error("--bin is required unless --self-test is set")
+    if args.events_out and os.path.lexists(args.events_out):
+        parser.error("--events-out needs a new path")
 
+    tree = None
+    if args.runner_export:
+        import lab05_qemu_replay
+        try:
+            lab05_qemu_replay._export_inputs(*args.runner_export)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            print(json.dumps({"status": "failed", "reason": "unverified_runner_export"}))
+            return 1
+        tree = args.runner_export[1]
     rc, summary = evaluate(
         bin_path=Path(args.bin).resolve(),
         lib_bin=Path(args.lib_bin).resolve() if args.lib_bin else None,
+        finalizers_bin=args.finalizers_bin.resolve() if args.finalizers_bin else None,
+        lab_bin=args.lab_bin.resolve() if args.lab_bin else None,
         events_out=Path(args.events_out).resolve() if args.events_out else None,
+        tree=tree,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return rc
