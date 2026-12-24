@@ -250,6 +250,8 @@ class Landing(unittest.TestCase):
         region = block("sta01_mmr", {
             g1.SWAPPED_LEAF: ["mmr-inclusion 11 0 Ok(())", "mmr-swap 11 3 Err(MmrRootMismatch)"],
             g1.WITNESS_CHAIN.case: ["witness-stable 5 0 root-true", "witness-chain 5 2 broken-link-ack-refused-true"],
+            g1.WITNESS_VIEWS.case: ["witness-views 4 3 0-1-2-2-3-Err(BootJournalMismatch)"],
+            g1.WITNESS_DAMAGE.case: ["witness-read-damage 4 1 4-4-0"],
         }) + block("nuc02_e2e", {"nuc02_e2e_harness_passes_controls": [
             "region-projection 16 7 2,2,2,4,true,true,3,true,3,true,4,5,true,true,110,115",
             "region-rebuild 8 0 4,2,45,4,2,true,true,true",
@@ -284,11 +286,17 @@ class Landing(unittest.TestCase):
                                                    "atlas-extra 4 1 true-true-false")),
                          (gate.MISSING, gate.FAIL))
         self.assertEqual(judge(region.replace("110,115", "110,110"), cuts + live), (gate.FAIL, gate.FAIL))
+        self.assertEqual(judge(region.replace("4-4-0", "4-3-0"), cuts + live), (gate.FAIL, gate.PASS))
+        self.assertEqual(judge(region.replace("0-1-2-2-3-", "0-2-2-2-3-"), cuts + live), (gate.FAIL, gate.PASS))
 
     def test_g1_witness_rejects_weaker_commitments_and_lost_intents(self):
-        # These three damaged observations came from the old Witness store.
+        # A flushed receipt and a later buffered record are both above
+        # the published head. Neither may appear at either clearance.
         # A failure before the Cargo footer must survive offline verification.
         observed = {
+            "witness-views": ((4, 3, "0-1-2-2-3-Err(BootJournalMismatch)"),
+                              (4, 3, "2-3-4-3-3-Err(BootJournalMismatch)")),
+            "witness-read-damage": ((4, 1, "4-4-0"), (4, 1, "0-0-4")),
             "sync-corrupt-cut": ((1, 1, "true-true-true-true"), (2, 1, "false-false-false-false")),
             "sync-intent": ((2, 2, "1-1-777-0-0"), (2, 2, "1-0-0-0-0")),
             "sync-downgrade": ((1, 1, "Err(InvalidConfig)-true-true"), (1, 1, "Ok(1)-false-false")),

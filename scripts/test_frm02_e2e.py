@@ -989,6 +989,10 @@ def run_qemu_case(
         # trap setup and timer bring-up. Never reconstruct it from separate lists.
         "component_trace": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                             if ln.lstrip(" \t").startswith(("FOS_BOOT:", "FOS_COMPONENT:"))],
+        # The boot loader describes the platform before Frame can reject a
+        # CPU. Preserve the order of reports without logging their addresses.
+        "report_order": [ln.lstrip(" \t").split(" ", 1)[0] for ln in clean_out.split("\n")
+                         if ln.lstrip(" \t").startswith("FOS_")],
         "slot_lines": [line.strip() for line in clean_out.splitlines()
                        if line.lstrip().startswith("FOS_SLOT:")],
         "pci_lines": pci_lines,

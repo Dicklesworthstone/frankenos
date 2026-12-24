@@ -306,7 +306,15 @@ SYNC_RECOVERY = witness("fos_im684_sync_survives_successive_torn_slot_repairs", 
     "sync-repair-3-2": (4, 0, "4-6-true-Ok(())"),
     "sync-lost-3": (5, 5, "4-Some(IntegrityRepairRequired)-Some(IntegrityRepairRequired)"),
 })
+WITNESS_VIEWS = witness("fos_im684_witness_reads_wait_for_publication", {
+    "witness-views": (4, 3, "0-1-2-2-3-Err(BootJournalMismatch)"),
+})
+WITNESS_DAMAGE = witness("fos_im684_witness_reads_verify_hidden_records_and_the_warm_head", {
+    "witness-read-damage": (4, 1, "4-4-0"),
+})
 SYNC_PUBLICATION = (
+    WITNESS_VIEWS,
+    WITNESS_DAMAGE,
     witness("fos_im684_an_upgraded_stream_cannot_discard_its_sync_proof", {
         "sync-downgrade": (1, 1, "Err(InvalidConfig)-true-true"),
     }),
@@ -390,7 +398,7 @@ PROBES = {
         "region-denial": (4, 1, "Deny,true,true,0"),
         "region-withheld": (4, 1, "IntentNotDurable,PermitExpiredOrRevoked,0,0"),
     })],
-    14: [MMR_INCLUSION, WITNESS_CHAIN, ATLAS_REPLAY, ATLAS_CUT],
+    14: [MMR_INCLUSION, WITNESS_CHAIN, WITNESS_VIEWS, WITNESS_DAMAGE, ATLAS_REPLAY, ATLAS_CUT],
     15: [ATLAS_LIVE, ATLAS_CUT, ATLAS_REPLAY],
     16: [lab({
         "fos-1t1z-valid-epoch-order": (4, 0, "clean-4096"),
