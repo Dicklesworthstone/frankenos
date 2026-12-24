@@ -465,6 +465,19 @@ class Lab06UnitTests(unittest.TestCase):
         # A tail call (B into another function) counts as a call, and ends the prologue: the
         # 96 KiB subtracted after it is not counted.
         self.assertEqual(frame.stack_depth(pe(program([push_lr, 0x14000004, 0xD14063FF])))[0], 16 + 16 + 80)
+        # The entry calls a function of one frame that ends at word 6. A function that only a pointer
+        # reaches may stand behind it: that one is no part of it, whatever it calls.
+        deep = [0xD14063FF, ret]  # SUB SP, SP, #0x18, LSL #12
+
+        def behind(second: int, *words: int) -> int:
+            return frame.stack_depth(pe([push_pair, bl(1, 4), ret, 0, push_lr, second, ret, *words]))[0]
+
+        nop, cbz, br = 0xD503201F, 0xB4000048, 0xD61F0100  # CBZ X8, two words on; BR X8
+        self.assertEqual(behind(nop, bl(7, 4), ret), 16 + 16)
+        self.assertEqual(behind(nop, bl(7, 9), ret, *deep), 16 + 16)
+        # It is part of it if a branch leads there, or if a BR, whose targets the code does not show, may.
+        self.assertEqual(behind(cbz, bl(7, 9), ret, *deep), 16 + 16 + 96 * 1024)
+        self.assertEqual(behind(br, bl(7, 9), ret, *deep), 16 + 16 + 96 * 1024)
         # What the bound cannot cover is refused, never undercounted.
         for words, message in (
             (program([push_lr, 0xCB2963FF]), "register-sized"),  # SUB SP, SP, X9

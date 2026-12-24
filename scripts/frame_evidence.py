@@ -537,7 +537,10 @@ def stack_depth(efi):
     the chain of (function RVA, frame bytes) that reaches it.
 
     Functions are the entry, every BL target, and every B target outside the branching function
-    (a tail call, counted as a call). A frame is its prologue's pushes before the first call or
+    (a tail call, counted as a call). One ends at the next, or at the first RET, B, BRK or UDF that
+    no branch of its own leads past: what follows is a function that only a pointer reaches, and
+    not part of the one in front of it. After a BR, whose targets are not in the code, only the
+    next function ends it. A frame is its prologue's pushes before the first call or
     branch out: pre-indexed STP/STR to SP, SUB SP, SP, #imm, and the __chkstk-sized
     SUB SP, SP, X15, UXTX #4 with X15 from MOVZ/MOVK. Raises ValueError for anything this cannot
     bound: another image, recursion, or a register-sized SP adjustment in a reachable prologue."""
@@ -596,7 +599,7 @@ def stack_depth(efi):
     frames, calls, odd = {}, {}, {}
     for n, start in enumerate(ordered):
         end = ordered[n + 1] if n + 1 < len(ordered) else 1 << 64
-        size, x15, prologue, fp, targets, farthest = 0, 0, True, False, set(), start
+        size, x15, prologue, fp, targets, farthest, table = 0, 0, True, False, set(), start, False
         i = bisect.bisect_left(addrs, start)
         while i < len(addrs) and addrs[i] < end:
             pc, w = addrs[i], words[addrs[i]]
@@ -639,6 +642,10 @@ def stack_depth(efi):
                 prologue = False
             elif (w & 0xFFFFFC1F == 0xD65F0000 or is_b(w)) and (size > 0 or pc >= farthest):
                 prologue = False
+            table |= w & 0xFFFFFC1F == 0xD61F0000  # BR
+            ends = is_b(w) or w & 0xFFFFFC1F == 0xD65F0000 or w & 0xFFE0001F == 0xD4200000 or w >> 16 == 0
+            if ends and not table and pc >= farthest:
+                break
         frames[start], calls[start] = size, targets
     depth, via = {}, {}
 
