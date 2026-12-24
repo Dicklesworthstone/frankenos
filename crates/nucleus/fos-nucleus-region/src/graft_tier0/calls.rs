@@ -6,6 +6,7 @@
 //! What a call answers at its edges was asked of a running Linux. The questions
 //! and the answers are in `linux_calls.rs`.
 
+use super::USER_PAGE_SIZE;
 use super::linux_abi::{
     Syscall, aarch64,
     common::{
@@ -245,10 +246,14 @@ fn getrandom<C: Caller>(caller: &mut C, [to, len, flags, ..]: [u64; 6]) -> Resul
     let mut bytes = [0; 256];
     let mut done = 0;
     while done < len {
-        let part = (len - done).min(bytes.len() as u64);
+        // No part goes over the end of a page, as the program's memory may end there: then
+        // it gets all that there is room for.
+        let place = to.saturating_add(done);
+        let left = USER_PAGE_SIZE - place % USER_PAGE_SIZE;
+        let part = (len - done).min(left).min(bytes.len() as u64);
         let part = &mut bytes[..part as usize];
         let moved = match caller.random(part) {
-            Ok(()) => caller.write(to.saturating_add(done), part)?,
+            Ok(()) => caller.write(place, part)?,
             Err(errno) => Err(errno),
         };
         let len = part.len() as u64;
@@ -736,6 +741,7 @@ mod tests {
                 Calls::ids_and_clocks(isa),
                 Calls::rights_and_limits(),
                 Calls::random(),
+                Calls::random_at_the_end(),
             ] {
                 let wrong = calls.wrong_in_the_lab(isa);
                 assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
@@ -758,6 +764,8 @@ mod tests {
             let wrong = Calls::rights_and_limits().wrong_on_this_linux("limits");
             assert!(wrong.is_empty(), "{wrong:#?}");
             let wrong = Calls::random().wrong_on_this_linux("random");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            let wrong = Calls::random_at_the_end().wrong_on_this_linux("random-end");
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
     }
@@ -1210,5 +1218,6 @@ mod tests {
         Calls::ids_and_clocks(TargetIsa::X86_64).assert_each_mistake_shows(0);
         Calls::rights_and_limits().assert_each_mistake_shows(0);
         Calls::random().assert_each_mistake_shows(0);
+        Calls::random_at_the_end().assert_each_mistake_shows(0);
     }
 }

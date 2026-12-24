@@ -6,7 +6,7 @@
 //! The order was asked of a running Linux. The questions and the answers are in
 //! `linux_calls.rs`.
 
-use super::file_calls::Files;
+use super::file_calls::{Files, Kind};
 use super::linux_abi::{
     Syscall,
     common::{
@@ -48,11 +48,13 @@ pub struct FileSystem {
     pub is_read_only: bool,
 }
 
-/// What a path leads to, as far as `access` and `chmod` have to know it.
+/// What a path leads to, as far as `access`, `chmod` and `truncate` have to know it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct There<N> {
-    /// Which file it is, for [`Names::set_mode`].
+    /// Which file it is, for [`Names::set_mode`] and [`Names::cut`].
     pub node: N,
+    /// Only what is a regular file and what is a directory matters here.
+    pub kind: Kind,
     /// What the mode of the file lets the user do with it, as `access` says it.
     pub may: u64,
     /// Whether the file is one that a read-only file system keeps. A device in it is
@@ -111,12 +113,18 @@ pub trait Names: Files {
 
     /// The directory in which `way` ends. It starts at the root if it begins with a
     /// slash, and else at the directory that `fd` names, where an empty one ends too.
-    /// The user can look a name up there, and in each directory on the way.
+    /// The user can look a name up there, and in each directory on the way. One that was
+    /// removed while the process has it open or works in it is a directory still, with
+    /// nothing in it.
     fn directory(&mut self, fd: u32, way: &[u8]) -> Result<Self::Dir, i64>;
+
+    /// Let the process work in `dir` from now on, whatever becomes of its name.
+    fn work_in(&mut self, dir: Self::Dir);
 
     fn file_system(&mut self, dir: &Self::Dir) -> Result<FileSystem, i64>;
 
-    /// What is at a name, which is neither `.` nor `..` and has no slash.
+    /// What is at a name, which is neither `.` nor `..` and has no slash. In a directory
+    /// that was removed no name can be, which is an error of its own (`ENOENT`).
     fn find(&mut self, at: At<'_, Self::Dir>) -> Result<Option<Entry>, i64>;
 
     /// Whether `dir` is the directory `above` or somewhere beneath it.
@@ -149,6 +157,14 @@ pub trait Names: Files {
 
     /// Give a file, which is the user's own, another mode.
     fn set_mode(&mut self, node: &Self::Node, mode: u16) -> Result<(), i64>;
+
+    /// Give a regular file, which the user may write, another size. The policies of the
+    /// process may still refuse that.
+    fn cut(&mut self, node: &Self::Node, size: u64) -> Result<(), i64>;
+
+    /// What the symbolic link `node` leads to, as it is written in it, or `None` for
+    /// anything else.
+    fn link(&mut self, node: &Self::Node) -> Result<Option<FallibleVec<u8>>, i64>;
 
     /// The permissions that a new file of the process does not get.
     fn umask(&mut self) -> &mut u16;
@@ -191,6 +207,15 @@ pub fn answer<N: Names>(
         Syscall::Fchmodat => change_mode(names, from, args[2])?,
         Syscall::Fchmod if names.open(from.0).is_none() => Err(-EBADF),
         Syscall::Fchmod => change_mode_at(names, from.0, &[], args[1]),
+        Syscall::Chdir => change_directory(names, args[0])?,
+        // No descriptor, and here not the working directory either.
+        Syscall::Fchdir if from.0 as i32 == AT_FDCWD => Err(-EBADF),
+        Syscall::Fchdir => names.directory(from.0, &[]).map(|dir| names.work_in(dir)),
+        Syscall::Truncate => truncate(names, args[0], args[1] as i64)?,
+        Syscall::Readlink => {
+            return read_link(names, first(args[0]), (args[1], args[2])).map(Some);
+        }
+        Syscall::Readlinkat => return read_link(names, from, (args[2], args[3])).map(Some),
         Syscall::Umask => {
             let mask = args[0] as u16 & PERMISSIONS;
             return Ok(Some(core::mem::replace(names.umask(), mask).into()));
@@ -464,6 +489,39 @@ fn look<N: Names>(
     names.look(&dir, path.get(way.len()..).unwrap_or_default(), follows)
 }
 
+/// As much of what a symbolic link says as there is room for, without a NUL
+/// (`readlink(2)`). The room is an `int`, which is looked at before all else.
+#[inline(never)]
+fn read_link<N: Names>(
+    names: &mut N,
+    (fd, va): Given,
+    (to, room): (u64, u64),
+) -> Result<i64, N::Stop> {
+    let room = match usize::try_from(room as i32) {
+        Ok(room) if room > 0 => room,
+        _ => return Ok(-EINVAL),
+    };
+    let path = match names.path(va)? {
+        Ok(path) => path,
+        Err(errno) => return Ok(errno),
+    };
+    let text = match link_at(names, fd, path.as_slice()) {
+        Ok(text) => text,
+        Err(errno) => return Ok(errno),
+    };
+    let text = text.as_slice();
+    let text = text.get(..room).unwrap_or(text);
+    let written = names.write(to, text)?;
+    Ok(written.map_or_else(|errno| errno, |()| text.len() as i64))
+}
+
+/// What the link at `path` says. An empty path means the one that `fd` was opened for.
+fn link_at<N: Names>(names: &mut N, fd: u32, path: &[u8]) -> Result<FallibleVec<u8>, i64> {
+    let there = look(names, fd, path, false)?;
+    let text = names.link(&there.node)?;
+    text.ok_or(if path.is_empty() { -ENOENT } else { -EINVAL })
+}
+
 #[inline(never)]
 fn change_mode<N: Names>(names: &mut N, (fd, va): Given, mode: u64) -> Result<Done, N::Stop> {
     Ok(match names.path(va)? {
@@ -485,6 +543,38 @@ fn change_mode_at<N: Names>(names: &mut N, fd: u32, path: &[u8], mode: u64) -> D
     names.set_mode(&there.node, mode as u16 & OF_A_FILE)
 }
 
+#[inline(never)]
+fn change_directory<N: Names>(names: &mut N, va: u64) -> Result<Done, N::Stop> {
+    Ok(match names.path(va)? {
+        Ok(path) if path.is_empty() => Err(-ENOENT),
+        // The whole path is the way there.
+        Ok(path) => {
+            let dir = names.directory(AT_FDCWD as u32, path.as_slice());
+            dir.map(|dir| names.work_in(dir))
+        }
+        Err(errno) => Err(errno),
+    })
+}
+
+/// What `ftruncate` does to an open file, to the one at a path.
+#[inline(never)]
+fn truncate<N: Names>(names: &mut N, va: u64, size: i64) -> Result<Done, N::Stop> {
+    // This comes before the path.
+    let Ok(size) = u64::try_from(size) else {
+        return Ok(Err(-EINVAL));
+    };
+    Ok(match found(names, (AT_FDCWD as u32, va), 0)? {
+        Ok(there) => match there.kind {
+            Kind::Dir => Err(-EISDIR),
+            Kind::File if there.is_read_only => Err(-EROFS),
+            Kind::File if there.may & W_OK == 0 => Err(-EACCES),
+            Kind::File => names.cut(&there.node, size),
+            _ => Err(-EINVAL),
+        },
+        Err(errno) => Err(errno),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Last, split};
@@ -498,6 +588,9 @@ mod tests {
                 Calls::names(isa, "/files"),
                 Calls::names_of_links("/files"),
                 Calls::trees(isa, "/files"),
+                Calls::working_directory(isa, "/work", true),
+                Calls::no_links(isa, "/files"),
+                Calls::texts_of_links(isa, "/files"),
             ] {
                 let wrong = calls.wrong_in_the_lab(isa);
                 assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
@@ -515,7 +608,9 @@ mod tests {
             use std::fs;
             use std::os::unix::fs::{PermissionsExt, symlink};
 
-            let dir = std::env::temp_dir().join(std::format!("fos-names-{}", std::process::id()));
+            // `/proc` shows the path without links.
+            let dir = fs::canonicalize(std::env::temp_dir()).unwrap();
+            let dir = dir.join(std::format!("fos-names-{}", std::process::id()));
             let mode = |path: &std::path::Path, mode| {
                 fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
             };
@@ -525,12 +620,23 @@ mod tests {
             let at = dir.to_str().unwrap();
             let wrong = Calls::names(this_isa(), at).wrong_on_this_linux("names");
             assert!(wrong.is_empty(), "{wrong:#?}");
+            let calls = Calls::working_directory(this_isa(), at, true);
+            let wrong = calls.wrong_on_this_linux("working-directory");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            let wrong = Calls::no_links(this_isa(), at).wrong_on_this_linux("no-links");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            let calls = Calls::links_of_proc(this_isa(), at);
+            let wrong = calls.wrong_on_this_linux("links-of-proc");
+            assert!(wrong.is_empty(), "{wrong:#?}");
             fs::write(dir.join("one"), b"1").unwrap();
             let links = [("to-one", "one"), ("to-dir", "."), ("to-none", "none")];
             for (link, target) in links {
                 symlink(target, dir.join(link)).unwrap();
             }
             let wrong = Calls::names_of_links(at).wrong_on_this_linux("names-of-links");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            let calls = Calls::texts_of_links(this_isa(), at);
+            let wrong = calls.wrong_on_this_linux("texts-of-links");
             assert!(wrong.is_empty(), "{wrong:#?}");
             let wrong = Calls::names_elsewhere(at, true).wrong_on_this_linux("names-elsewhere");
             assert!(wrong.is_empty(), "{wrong:#?}");
@@ -546,8 +652,12 @@ mod tests {
     #[test]
     fn fos_gmu0o_3_7_the_check_notices_each_wrong_answer_on_names() {
         Calls::names(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
+        Calls::working_directory(TargetIsa::Aarch64, "/work", true).assert_each_mistake_shows(0);
         Calls::names_of_links("/files").assert_each_mistake_shows(0);
         Calls::names_elsewhere("/files", true).assert_each_mistake_shows(0);
+        Calls::no_links(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
+        Calls::texts_of_links(TargetIsa::Aarch64, "/files").assert_each_mistake_shows(0);
+        Calls::links_of_proc(TargetIsa::Aarch64, "/files").assert_each_mistake_shows(0);
         Calls::fixed_names(TargetIsa::X86_64, "/files", "/etc", "file")
             .assert_each_mistake_shows(0);
     }

@@ -14,7 +14,12 @@ use super::linux_abi::{
         at_statx::{AT_STATX_DONT_SYNC, AT_STATX_FORCE_SYNC},
         dirfd::AT_FDCWD,
         errno::{EACCES, EBADF, EINVAL, EPERM, EROFS},
+        st_flag::ST_VALID,
         stat::{STAT_BLKSIZE, STAT_BLOCKS, STAT_CTIME, STAT_CTIME_NSEC, STAT_DEV, STAT_INO},
+        statfs::{
+            STATFS_BAVAIL, STATFS_BFREE, STATFS_BLOCKS, STATFS_BSIZE, STATFS_BYTES, STATFS_FFREE,
+            STATFS_FILES, STATFS_FLAGS, STATFS_FRSIZE, STATFS_NAMELEN, STATFS_TYPE,
+        },
         statx::{STATX_BASIC_STATS, STATX_BTIME, STATX_MNT_ID, STATX_RESERVED},
         stx::{
             STX_ATIME, STX_ATIME_NSEC, STX_BLKSIZE, STX_BLOCKS, STX_BTIME, STX_BTIME_NSEC,
@@ -83,6 +88,26 @@ pub trait Stats: Names {
         times: [Option<Moment>; 2],
         date: Moment,
     ) -> Result<(), i64>;
+
+    /// What the file system of that file holds.
+    fn holds(&mut self, node: &Self::Node) -> Result<Holds, i64>;
+}
+
+/// What a file system holds and has room for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Holds {
+    /// The number by which `statfs(2)` names this kind of file system.
+    pub kind: u64,
+    /// How many bytes one of its blocks has.
+    pub block: u64,
+    pub blocks: u64,
+    pub free: u64,
+    /// The free ones that a user without privilege may take.
+    pub available: u64,
+    pub files: u64,
+    pub free_files: u64,
+    /// How it is mounted: bits of `st_flag`, without `ST_VALID`.
+    pub mounted: u64,
 }
 
 /// What `call` returns to the program, or `None` if it is not of this group. A
@@ -109,23 +134,70 @@ pub fn answer<S: Stats>(
         Syscall::Futimesat => older(stats, from, args[2], true)?,
         Syscall::Utimes => older(stats, first(args[0]), args[1], true)?,
         Syscall::Utime => older(stats, first(args[0]), args[1], false)?,
+        Syscall::Statfs => {
+            let there = found(stats, first(args[0]), 0)?;
+            tell_what_holds(stats, there, args[1])?
+        }
+        Syscall::Fstatfs if from.0 as i32 == AT_FDCWD => Err(-EBADF),
+        Syscall::Fstatfs => {
+            let there = stats.look_at(from.0);
+            tell_what_holds(stats, there, args[1])?
+        }
         _ => return Ok(None),
     };
     Ok(Some(done.map_or_else(|errno| errno, |()| 0)))
 }
 
+/// Write `struct statfs` of the file system where the file was found to `to`.
+#[inline(never)]
+fn tell_what_holds<S: Stats>(
+    stats: &mut S,
+    there: Result<There<S::Node>, i64>,
+    to: u64,
+) -> Result<Done, S::Stop> {
+    match there.and_then(|there| stats.holds(&there.node)) {
+        Ok(holds) => stats.write(to, &statfs_bytes(&holds)),
+        Err(errno) => Ok(Err(errno)),
+    }
+}
+
+/// `struct statfs`, which is the same on both ISAs. No file system here has a number of
+/// its own (`f_fsid`).
+fn statfs_bytes(holds: &Holds) -> [u8; STATFS_BYTES] {
+    let mut bytes = [0; STATFS_BYTES];
+    for (at, word) in [
+        (STATFS_TYPE, holds.kind),
+        (STATFS_BSIZE, holds.block),
+        (STATFS_BLOCKS, holds.blocks),
+        (STATFS_BFREE, holds.free),
+        (STATFS_BAVAIL, holds.available),
+        (STATFS_FILES, holds.files),
+        (STATFS_FFREE, holds.free_files),
+        (STATFS_NAMELEN, u64::from(u8::MAX)),
+        (STATFS_FRSIZE, holds.block),
+        (STATFS_FLAGS, holds.mounted | ST_VALID),
+    ] {
+        if let Some(room) = bytes.get_mut(at..at + 8) {
+            room.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    bytes
+}
+
 #[inline(never)]
 fn stat<S: Stats>(stats: &mut S, given: Given, to: u64, flags: u64) -> Result<Done, S::Stop> {
-    let there = sought(stats, given, flags)?;
+    let there = sought(stats, given, flags, 0)?;
     tell(stats, there, to)
 }
 
 /// The file that a call asks about. How it is to be brought up to date first makes no
-/// difference: nothing here is ever out of date.
+/// difference: nothing here is ever out of date. With `AT_EMPTY_PATH`, and no flag beside
+/// it but these, a path may be missing altogether.
 fn sought<S: Stats>(
     stats: &mut S,
     (fd, va): Given,
     flags: u64,
+    beside: u64,
 ) -> Result<Result<There<S::Node>, i64>, S::Stop> {
     const KNOWN: u64 = AT_SYMLINK_NOFOLLOW
         | AT_NO_AUTOMOUNT
@@ -135,8 +207,8 @@ fn sought<S: Stats>(
     if flags & !KNOWN != 0 {
         return Ok(Err(-EINVAL));
     }
-    // No path at all is as good as an empty one, but not for the working directory.
-    if va == 0 && flags & AT_EMPTY_PATH != 0 && fd as i32 != AT_FDCWD {
+    // That is as good as an empty one, but not for the working directory.
+    if va == 0 && flags & !beside == AT_EMPTY_PATH && fd as i32 != AT_FDCWD {
         return Ok(stats.look_at(fd));
     }
     found(stats, (fd, va), flags)
@@ -170,7 +242,7 @@ fn statx<S: Stats>(
     if flags & EITHER == EITHER || mask & STATX_RESERVED != 0 {
         return Ok(Err(-EINVAL));
     }
-    let there = sought(stats, given, flags)?;
+    let there = sought(stats, given, flags, AT_NO_AUTOMOUNT | EITHER)?;
     match there.and_then(|there| stats.about(&there.node)) {
         Ok(about) => stats.write(to, &statx_bytes(&about, mask)),
         Err(errno) => Ok(Err(errno)),
@@ -444,6 +516,7 @@ fn allowed<N>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graft_tier0::file_calls::Kind;
     use crate::graft_tier0::linux_calls::Calls;
 
     #[test]
@@ -451,7 +524,9 @@ mod tests {
         for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
             for calls in [
                 Calls::stats(isa, "/files"),
-                Calls::stats_of_links(isa, "/files", true),
+                Calls::stats_of_links(isa, "/files"),
+                Calls::stats_without_path(isa, "/files"),
+                Calls::file_systems(isa, "/files"),
                 Calls::times(isa, "/files"),
                 Calls::times_to_set(isa, "/files"),
             ] {
@@ -470,12 +545,35 @@ mod tests {
             use crate::graft_tier0::linux_calls::this_isa;
             use std::fs;
             use std::os::unix::fs::{PermissionsExt, symlink};
+            use std::path::{Path, PathBuf};
+            use std::time::{Duration, UNIX_EPOCH};
 
             let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
             let mut numbers = release.split(|c: char| !c.is_ascii_digit()).map(str::parse);
             let mut number = || numbers.next().unwrap().unwrap();
             let since_6_11 = (number(), number()) >= (6, 11);
-            let dir = std::env::temp_dir().join(std::format!("fos-stats-{}", std::process::id()));
+            let own = std::format!("fos-stats-{}", std::process::id());
+            // In the first and the last second that an ext4 holds, Linux 7.0 drops the
+            // nanoseconds and 6.12 keeps them. Where there is room for more, both keep them.
+            let nanos = Duration::from_nanos(999_999_999);
+            let ends = [
+                UNIX_EPOCH - Duration::from_secs(1 << 31) + nanos,
+                UNIX_EPOCH + Duration::from_secs(15_032_385_535) + nanos,
+            ];
+            let keeps_times = |place: &Path| {
+                let path = place.join(&own);
+                let file = fs::File::create_new(&path).unwrap();
+                let kept = ends.iter().all(|end| {
+                    file.set_modified(*end).unwrap();
+                    file.metadata().unwrap().modified().unwrap() == *end
+                });
+                fs::remove_file(&path).unwrap();
+                kept
+            };
+            let places = [std::env::temp_dir(), PathBuf::from("/dev/shm")];
+            let place = places.iter().find(|place| keeps_times(place));
+            let place = place.expect("a file system that keeps every time that an ext4 can");
+            let dir = place.join(&own);
             fs::create_dir(&dir).unwrap();
             // The program may have to run as another user than this test.
             fs::set_permissions(&dir, PermissionsExt::from_mode(0o777)).unwrap();
@@ -485,12 +583,22 @@ mod tests {
                 symlink(target, dir.join(link)).unwrap();
             }
             let (isa, at) = (this_isa(), dir.to_str().unwrap());
+            let without_path = ("without-path", Calls::stats_without_path(isa, at));
             for (name, calls) in [
                 ("stats", Calls::stats(isa, at)),
-                ("links", Calls::stats_of_links(isa, at, since_6_11)),
+                ("links", Calls::stats_of_links(isa, at)),
+                ("file-systems", Calls::file_systems(isa, at)),
+                ("no-disk", Calls::file_systems_of_no_disk(true)),
                 ("times", Calls::times(isa, at)),
+                (
+                    "times-of-a-large-file",
+                    Calls::times_of_a_large_file(isa, at),
+                ),
                 ("times-to-set", Calls::times_to_set(isa, at)),
-            ] {
+            ]
+            .into_iter()
+            .chain(since_6_11.then_some(without_path))
+            {
                 let wrong = calls.wrong_on_this_linux(name);
                 assert!(wrong.is_empty(), "{name}: {wrong:#?}");
             }
@@ -507,8 +615,13 @@ mod tests {
     fn fos_k2d41_the_check_notices_each_wrong_answer_on_files() {
         for calls in [
             Calls::stats(TargetIsa::X86_64, "/files"),
-            Calls::stats_of_links(TargetIsa::Aarch64, "/files", true),
+            Calls::stats_of_links(TargetIsa::Aarch64, "/files"),
+            Calls::stats_without_path(TargetIsa::X86_64, "/files"),
+            Calls::file_systems(TargetIsa::X86_64, "/files"),
+            Calls::file_systems(TargetIsa::Aarch64, "/files"),
+            Calls::file_systems_of_no_disk(true),
             Calls::times(TargetIsa::Aarch64, "/files"),
+            Calls::times_of_a_large_file(TargetIsa::X86_64, "/files"),
             Calls::times_to_set(TargetIsa::X86_64, "/files"),
         ] {
             calls.assert_each_mistake_shows(0);
@@ -544,6 +657,7 @@ mod tests {
         ] {
             let there = There {
                 node: (),
+                kind: Kind::File,
                 may,
                 is_read_only,
                 is_own,

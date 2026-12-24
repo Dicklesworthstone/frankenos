@@ -10116,36 +10116,130 @@ fn a_path_goes_up_from_where_it_starts_and_never_out_of_its_root() {
     let dir = make(zone, "dir", NodeKind::Directory, None);
     let deep = make(dir, "deep", NodeKind::Directory, None);
     let link = make(dir, "link", NodeKind::Symlink, Some("../file"));
-    let [outside, root, from, below, plain] = [top, zone, dir, deep, file].map(|node| {
+    let [root, from] = [zone, dir].map(|node| {
         let opened = vfs.open_node(1, 1, node, Rights::READ, 0, None, &mut alloc);
         opened.unwrap()
     });
+    let resolve = |vfs: &mut VfsRuntime, start, path, follows| {
+        let start = (start, u64::MAX);
+        vfs.resolve_in(root, start, path, follows)
+    };
 
     let above = Err(VfsError::EscapeAboveCapability);
+    let (none, plain) = (Err(VfsError::NotFound), Err(VfsError::NotDirectory));
     for (start, path, want) in [
-        (from, "deep", Ok(deep)),
-        (from, "..", Ok(zone)),
-        (from, "../file", Ok(file)),
-        (from, "../dir/deep/..", Ok(dir)),
-        (from, "link", Ok(file)),
-        (below, "../../file", Ok(file)),
-        (from, "../none", Err(VfsError::NotFound)),
-        (root, "..", above),
-        (from, "../..", above),
-        (from, "../../secret", above),
-        (below, "../../../zone/file", above),
-        (outside, "secret", above),
-        (plain, "file", Err(VfsError::NotDirectory)),
+        (dir, "deep", Ok(deep)),
+        (dir, "..", Ok(zone)),
+        (dir, "../file", Ok(file)),
+        (dir, "../dir/deep/..", Ok(dir)),
+        (dir, "link", Ok(file)),
+        (deep, "../../file", Ok(file)),
+        (dir, "../none", none),
+        (zone, "..", above),
+        (dir, "../..", above),
+        (dir, "../../secret", above),
+        (deep, "../../../zone/file", above),
+        (top, "secret", above),
+        (file, "file", plain),
+        (dir, "../file/.", plain),
+        (dir, "../file/", plain),
+        (dir, "../file/..", plain),
     ] {
-        assert_eq!(vfs.resolve_from(root, start, path, true), want, "{path}");
+        assert_eq!(resolve(&mut vfs, start, path, true), want, "{path}");
     }
-    assert_eq!(vfs.resolve_from(root, from, "link", false), Ok(link));
+    assert_eq!(resolve(&mut vfs, dir, "link", false), Ok(link));
     // One that is its own root lets nothing out.
     assert_eq!(vfs.resolve_beneath(from, ".."), above);
 
     vfs.unlink(dir, "deep").unwrap();
-    let none = Err(VfsError::NotFound);
-    assert_eq!(vfs.resolve_from(root, below, "file", true), none);
+    for (path, want) in [
+        (".", Ok(deep)),
+        ("./", Ok(deep)),
+        ("..", Ok(dir)),
+        ("../link", Ok(file)),
+        ("file", none),
+        ("../../..", above),
+    ] {
+        assert_eq!(resolve(&mut vfs, deep, path, true), want, "{path}");
+    }
+    // It can still be opened from where it is held, until its number belongs to another one.
+    let mut open = |vfs: &mut VfsRuntime| {
+        let opened = vfs.open_node(1, 1, deep, Rights::READ, 0, None, &mut alloc);
+        opened.map(|handle| (vfs.resolve_beneath(handle, "."), handle))
+    };
+    let (itself, handle) = open(&mut vfs).unwrap();
+    assert_eq!(itself, Ok(deep));
+    assert_eq!(vfs.resolve_beneath(handle, "file"), none);
+    assert_eq!(vfs.resolve_beneath(handle, ".."), above);
+    let budget = &mut AllocBudget::unlimited();
+    let kind = NodeKind::Directory;
+    let next = vfs.create_entry(
+        dir,
+        "deep",
+        deep.inode_id,
+        kind,
+        None,
+        0,
+        0,
+        0o755,
+        0,
+        budget,
+    );
+    assert_ne!(next.unwrap(), deep);
+    let stale = VfsError::StaleHandle;
+    assert_eq!(vfs.resolve_beneath(handle, "."), Err(stale));
+    assert_eq!(open(&mut vfs).unwrap_err(), stale);
+}
+
+/// The path of a directory is made of the names that it and the ones above it have now
+/// (`fos-66wle`).
+#[test]
+fn a_directory_has_the_path_that_leads_to_it_now() {
+    use fos_nucleus_region::vfs::{NodeKind, VfsRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut vfs = VfsRuntime::new();
+    let top = vfs.mount_zone_root(1, 1, &mut alloc).unwrap();
+    let mut inode = 100;
+    let mut make = |vfs: &mut VfsRuntime, parent, name| {
+        inode += 1;
+        let (kind, budget) = (NodeKind::Directory, &mut alloc);
+        let made = vfs.create_entry(parent, name, inode, kind, None, 0, 0, 0o755, 0, budget);
+        made.unwrap()
+    };
+    let zone = make(&mut vfs, top, "zone");
+    let outer = make(&mut vfs, zone, "outer");
+    let inner = make(&mut vfs, outer, "inner");
+    let path = |vfs: &VfsRuntime, root, node, room: usize| {
+        let mut into = [b'-'; 16];
+        let len = vfs.path_beneath(root, node, &mut into[..room]);
+        (len, String::from_utf8(into.to_vec()).unwrap())
+    };
+    let (none, blank) = (None, "----------------");
+    for (root, node, want) in [
+        (zone, zone, (Some(1), "/---------------")),
+        (zone, outer, (Some(6), "/outer----------")),
+        (zone, inner, (Some(12), "/outer/inner----")),
+        (outer, inner, (Some(6), "/inner----------")),
+        // It is not beneath that one.
+        (inner, outer, (none, blank)),
+    ] {
+        assert_eq!(path(&vfs, root, node, 16), (want.0, want.1.into()));
+    }
+    // What fits is there, and how long all of it is.
+    let (len, text) = path(&vfs, zone, inner, 11);
+    assert_eq!((len, &text[11..]), (Some(12), "-----"));
+
+    vfs.rename(zone, "outer", zone, "new").unwrap();
+    assert_eq!(
+        path(&vfs, zone, inner, 16),
+        (Some(10), "/new/inner------".into())
+    );
+    vfs.unlink(outer, "inner").unwrap();
+    assert_eq!(path(&vfs, zone, inner, 16), (none, blank.into()));
+    // Another one with its name is not it.
+    let again = make(&mut vfs, outer, "inner");
+    assert_eq!(path(&vfs, zone, inner, 16), (none, blank.into()));
+    assert_eq!(path(&vfs, zone, again, 16).0, Some(10));
 }
 
 /// Every change takes the moment that the runtime was told, for the times it moves and for no

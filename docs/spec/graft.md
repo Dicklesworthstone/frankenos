@@ -256,9 +256,17 @@ The lab and the boot kernel decide these groups of calls with the same code
   `linux_start_of_path`, and every call that takes a path goes through it. In the
   lab `openat` and the calls on names take one, and `VfsRuntime::resolve_from`
   starts it. A path may go up with `..` from where it starts, and never out of the
-  zone. The open directory follows a rename. After its removal nothing is in it.
+  zone.
+- The working directory and an open directory are the directory and not its name
+  (`fos-66wle`). They follow a rename, also of a directory above, by whichever
+  process. After its removal the program is still in it, or has it open: `.` is that
+  directory, with a mode, times and no links, `..` is the one above, there is no name
+  in it and none can be made, and `getcwd` answers `ENOENT`. Another directory that
+  gets the same name is not it. A child starts in its parent's directory, and where
+  one of them goes afterwards does not concern the other.
 - Names in directories and modes (`mkdir`, `rmdir`, `unlink`, `rename`, `access`,
-  `chmod`, their `at` forms, `renameat2`, `faccessat2`, `fchmod` and `umask`):
+  `chmod`, their `at` forms, `renameat2`, `faccessat2`, `fchmod` and `umask`), and
+  `chdir`, `fchdir`, `truncate`, `readlink` and `readlinkat`:
   `graft_tier0::name_calls::answer`.
   It takes a path apart into the way to a directory and the last name, and decides
   what is refused and in which order: unknown flags, the path, the way to the
@@ -272,6 +280,16 @@ The lab and the boot kernel decide these groups of calls with the same code
   directory that is to go still has something in it. A file whose last name is
   removed stays as it is for whoever has it open. In the boot kernel the Warden
   decides on each change that gets this far and has a record of it.
+  `chdir` and `fchdir` need the right to search the directory each time, whoever
+  opened it. `truncate` refuses in this order: a length below zero, the path, a
+  directory, anything else that is no regular file, a read-only file system, a missing
+  right to write. A Landlock rule set that handles `LANDLOCK_ACCESS_FS_TRUNCATE` is
+  asked for that right by `truncate`, and by `ftruncate` as it was when the file was
+  opened. `readlink` looks at the size first, which is an `int` above zero, then finds
+  the file, refuses what is no link (`EINVAL`), and only then looks at the buffer. The
+  text ends where the buffer does, without a NUL. An empty path means the link that the
+  descriptor was opened for with `O_PATH` and `O_NOFOLLOW`, and is `ENOENT` for any
+  other file.
 - What a file is, and its times (`stat`, `lstat`, `fstat`, `newfstatat`, `statx`,
   `utimensat`, `utime`, `utimes` and `futimesat`, `fos-k2d41`):
   `graft_tier0::stat_calls::answer`. It finds the file as the calls on names do,
@@ -284,6 +302,13 @@ The lab and the boot kernel decide these groups of calls with the same code
   no part of a second, a read-only file system, and a file of somebody else. Nobody
   but the owner sets a time of choice. Who may write the file may set both to now.
   If both times are to stay (`UTIME_OMIT`), nothing else is looked at.
+  `statfs` and `fstatfs` are there too. They find the file, then ask the embedding
+  what its file system holds, and look at the buffer last. The volume counts its data
+  blocks. All others say 0 for every count, as Linux does of `/proc`, `/sys`, pipes,
+  sockets and what has no name. On Linux `/dev` has a limit and tells it; here nothing
+  is kept there. The boot image is of a kind that Linux does not have, so its number is
+  the eight bytes that it begins with. No file system here has a number of its own
+  (`f_fsid` is 0), and `fstatfs` takes a descriptor from `O_PATH`.
 - When the times change is the embedding's part, and the rows hold both to it. A
   write of at least a byte, a new length and `O_TRUNC` change the modification and
   the change time of the file, also if it is the same afterwards. A new, a removed
@@ -350,20 +375,28 @@ These differences from Linux remain. The CPU-time, alarm and TAI clocks are
 refused with `EINVAL`, because the registry has no value for them; `SEEK_DATA`
 and `SEEK_HOLE` likewise. Where a program can reach only the first bytes of its
 buffer, Linux moves those and returns their number, and both embeddings return
-`EFAULT`; `getrandom` gives the whole pieces before the first byte that cannot be
-reached. How large a file may get, and so where `EFBIG` starts and which offsets
-`lseek` accepts, depends on the filesystem on Linux too; the rows leave it out.
+`EFAULT`; `getrandom` gives all bytes before the first one that cannot be reached,
+where Linux may stop a few bytes earlier. How large a file may get, and so where
+`EFBIG` starts and which offsets `lseek` accepts, depends on the filesystem on
+Linux too; the rows leave it out.
 Linux 6.12 takes the count of `preadv` and `pwritev` as a whole word and Linux
 7.0 as an `int`. The count of `readv` is an `int` in Linux 6.12 and a whole word in
-7.3. Both embeddings do as 6.12, and no row asks. `syncfs` writes back every file of
-the zone, whichever file system its descriptor is from.
+7.3. Both embeddings do as 6.12, and no row asks. In the first and the last second that
+an ext4 inode can hold, Linux 6.12 keeps the nanoseconds and Linux 7.0 drops them. Both
+embeddings keep them. The rows ask, so the Linux host asks a file system that has room for
+later times. `syncfs` writes back every file of the zone, whichever file system its
+descriptor is from.
 An `openat` that creates through a link to nothing makes the target on Linux and
 answers `EEXIST` in the lab. The boot kernel does not follow a symbolic link on
 its volume and answers `EIO`; only the lab and the Linux host answer the rows
-about links. On Linux `.` and `..` of an open directory that was removed can still
-be opened, and both embeddings answer `ENOENT`. At the root of the zone Linux
-stays where it is for `..`; the lab answers `EPERM`, and the boot kernel answers
-`ENOENT` and records the attempt in the audit log, except in the calls on names,
+about links. If the directory above a removed one was removed as well, `..` leads to
+that one on Linux and in the lab, and the boot kernel answers `ENOENT`. It also has
+no `/proc/self/cwd` and no `/proc/self/root`, and a directory whose path becomes
+longer than 69 bytes through a rename counts as removed. On Linux a write, `truncate`
+and `ftruncate` by a user take the set-user-ID and set-group-ID bits from a file, and
+here they stay; no program here gets another user through them. At the root of the
+zone Linux stays where it is for `..`; the lab answers `EPERM`, and the boot kernel
+answers `ENOENT` and records the attempt in the audit log, except in the calls on names,
 where it stays at the root too. Those calls go along a path step by step. All
 others of the boot kernel first take each `..` out of the text together with the
 name before it, so `none/../file` leads them to the file, and Linux and the lab
@@ -388,8 +421,8 @@ for all three times. The volume
 keeps what ext4 keeps: from 2^31 seconds before 1970 to 15,032,385,535 after it, and
 an earlier or later time becomes the nearest of these. An inode without room for the
 rest of its times keeps whole seconds, the same range up to 2038 only, and no time of
-birth. A `write` that answers `EFAULT` changes the times on Linux and does not here,
-and `truncate` of an empty file to nothing does so on ext4 and here and not on tmpfs.
+birth. `truncate` of an empty file to nothing changes the times on ext4 and here, and
+not on tmpfs.
 `statx` always gives the fields that `stat` has and the mount, as Linux 6.12 does;
 7.3 leaves out the times that nobody asked for. A path of `NULL` counts as an empty
 one if the call allows that and names a descriptor.

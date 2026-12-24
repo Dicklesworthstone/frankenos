@@ -510,6 +510,8 @@ CUT_AUDIT = tuple((kind, 1, int(gone == ("bin/dir",)), next(iter((*added, *gone)
 CUT_OUTPUT = b"cut: names=22 kept=saved\n"
 # fos-wzf29: what the program makes in /data and takes away again, a directory after all that it holds.
 TREE_OUTPUT = (b"tree: read=a/b/leaf gone=true\n"
+               # fos-66wle: its working directory is renamed, and then removed and made again under its name.
+               b"moved: follows=true path=Some(NotFound) old=true new=Some(2) out=true\n"
                # A child exits with 7 if it got the lock and with 9 if it was refused. `true` says that it waited.
                b"locks: free=Some(7) refused=Some(9) unlocked=(true, Some(7)) closed=(true, Some(7)) "
                b"ended=(true, Some(7)) left=Some(7) kept=Some(9) wrote=lock\n"
@@ -519,6 +521,9 @@ TREE_AUDIT = ((2, 1, 0, b"tree"), (2, 1, 0, b"tree/a"), (2, 1, 0, b"tree/a/b"),
               (1, 1, 0, b"tree/leaf"), (1, 1, 0, b"tree/a/leaf"), (1, 1, 0, b"tree/a/b/leaf"),
               (3, 1, 0, b"tree/a/b/leaf"), (3, 1, 1, b"tree/a/b"), (3, 1, 0, b"tree/a/leaf"),
               (3, 1, 1, b"tree/a"), (3, 1, 0, b"tree/leaf"), (3, 1, 1, b"tree"),
+              (2, 1, 0, b"here"), (2, 1, 0, b"here/in"), (1, 1, 0, b"here/in/note"), (4, 1, 0, b"there"),
+              (3, 1, 0, b"there/in/note"), (3, 1, 1, b"there/in"), (2, 1, 0, b"there/in"),
+              (1, 1, 0, b"there/in/other"), (3, 1, 0, b"there/in/other"), (3, 1, 1, b"there/in"), (3, 1, 1, b"there"),
               # Once when it is made, and once for what the child writes that outlives its parent.
               (1, 1, 0, b"locked"), (1, 1, 0, b"locked"), (3, 1, 0, b"locked"),
               (1, 1, 0, b"dated"), (19, 1, 0, b"dated"))

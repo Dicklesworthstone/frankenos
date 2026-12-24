@@ -313,6 +313,35 @@ fn tree() -> std::io::Result<String> {
     Ok(format!("read={read} gone={}", !top.try_exists()?))
 }
 
+/// Work in a directory while the one above it gets another name, and while it is
+/// removed and another one gets its name. It is that directory all the while, not its
+/// name (`fos-66wle`).
+fn moved() -> std::io::Result<String> {
+    use std::env::{current_dir, set_current_dir};
+    let there = std::path::Path::new("/data/there/in");
+    std::fs::create_dir_all("/data/here/in")?;
+    set_current_dir("/data/here/in")?;
+    std::fs::write("note", "kept")?;
+    std::fs::rename("/data/here", "/data/there")?;
+    let follows = current_dir()? == there && std::fs::read_to_string("note")? == "kept";
+    std::fs::remove_file("note")?;
+    std::fs::remove_dir(there)?;
+    let path = current_dir().map_err(|error| error.kind());
+    std::fs::create_dir(there)?;
+    std::fs::write(there.join("other"), "")?;
+    let refused = std::fs::File::create("note").map_err(|error| error.raw_os_error());
+    let is_old = std::fs::metadata(".")?.nlink() == 0 && !std::fs::exists("other")?;
+    set_current_dir("..")?;
+    let out = current_dir()? == std::path::Path::new("/data/there");
+    set_current_dir("/")?;
+    std::fs::remove_dir_all("/data/there")?;
+    Ok(format!(
+        "follows={follows} path={:?} old={is_old} new={:?} out={out}",
+        path.err(),
+        refused.err().flatten()
+    ))
+}
+
 /// Give a new file one time before 1970 and one after 2038 and read them back
 /// (`fos-k2d41`). It stays, so that the host can read the same ones from the
 /// disk. The clock that Linux takes times from moves only every few
@@ -889,7 +918,7 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(!part("cut", cut())));
         }
         Some("tree") => {
-            let tree = part("tree", tree());
+            let tree = part("tree", tree()) & part("moved", moved());
             let locks = part("locks", locks());
             return ExitCode::from(u8::from(!(part("dates", dates()) && locks && tree)));
         }

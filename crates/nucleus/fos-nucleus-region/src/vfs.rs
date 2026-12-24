@@ -418,10 +418,8 @@ impl VfsRuntime {
             return Err(VfsError::StaleMountGeneration);
         }
         let n = self.node(h.node_key)?;
-        // An open file outlives its last name (plan §18.4), until its number is given to another.
-        // Nothing can be found in a directory that was removed.
-        let gone = |n: &VfsNode| n.kind == NodeKind::Directory || self.is_recycled(n.key);
-        if n.unlinked && gone(&n) {
+        // What is open outlives its last name (plan §18.4), until its number is given to another.
+        if n.unlinked && self.is_recycled(n.key) {
             return Err(VfsError::StaleHandle);
         }
         Ok((h, n))
@@ -450,6 +448,37 @@ impl VfsRuntime {
     /// Whether `node` is `above`, or somewhere beneath it.
     pub fn is_beneath(&self, node: NodeKey, above: NodeKey) -> bool {
         self.depth_under(above, node).is_ok()
+    }
+
+    /// Write the path from `root` to the directory `node` into `into`, with a slash before
+    /// each name, and say how long it is. If that is more than `into` has room for, only a
+    /// part is there. One that was removed has no path.
+    pub fn path_beneath(&self, root: NodeKey, node: NodeKey, into: &mut [u8]) -> Option<usize> {
+        let above = |key| {
+            let mut entries = self.entries.as_slice().iter();
+            entries.find(|entry| entry.child == key)
+        };
+        let (mut len, mut at) = (0, node);
+        while at != root {
+            let entry = above(at)?;
+            len += 1 + entry.name.as_str().len();
+            at = entry.parent;
+        }
+        let (mut end, mut at) = (len, node);
+        while at != root {
+            let entry = above(at)?;
+            let name = entry.name.as_str().as_bytes();
+            let start = end - name.len();
+            if let Some(place) = into.get_mut(start - 1..end) {
+                place[0] = b'/';
+                place[1..].copy_from_slice(name);
+            }
+            (end, at) = (start - 1, entry.parent);
+        }
+        if len == 0 {
+            *into.first_mut()? = b'/';
+        }
+        Some(len.max(1))
     }
 
     /// How many names `key` has. A directory has one more for its own `.`, and one for
@@ -589,7 +618,8 @@ impl VfsRuntime {
             return Err(VfsError::StaleMountGeneration);
         }
         let n = self.node(node_key)?;
-        if n.unlinked {
+        // Only a directory leads to itself without a name (`.`), also after it was removed.
+        if n.unlinked && (n.kind != NodeKind::Directory || self.is_recycled(node_key)) {
             return Err(VfsError::StaleHandle);
         }
         // Check label clearance (`FOS-INV-12`)!
@@ -1109,33 +1139,17 @@ impl VfsRuntime {
     /// `dir_handle`! Any `/` prefix, `..` climbing above depth 0, or nested symlink escaping the
     /// capability subtree is REFUSED BEFORE consulting any outside node!
     pub fn resolve_beneath(&mut self, dir_handle: u64, path: &str) -> Result<NodeKey, VfsError> {
-        self.resolve_from(dir_handle, dir_handle, path, true)
+        let from = self.handle(dir_handle)?;
+        self.resolve_in(dir_handle, (from.node_key, from.max_conf), path, true)
     }
 
-    /// As [`Self::resolve_beneath`], for a path that starts at the directory that
-    /// `from` has open. It may go up from there, but never out of `dir_handle`.
-    /// Without `follow_last`, a symbolic link that is the last part of `path` is
-    /// the answer itself.
-    pub fn resolve_from(
-        &mut self,
-        dir_handle: u64,
-        from: u64,
-        path: &str,
-        follow_last: bool,
-    ) -> Result<NodeKey, VfsError> {
-        let from = self.validate_live_handle(from);
-        let (from, _) = from.map_err(|error| match error {
-            // Nothing is in a directory that was removed.
-            VfsError::StaleHandle => VfsError::NotFound,
-            other => other,
-        })?;
-        let start = (from.node_key, from.max_conf);
-        self.resolve_in(dir_handle, start, path, follow_last)
-    }
-
-    /// As [`Self::resolve_from`], for a path that starts at the directory `from`,
-    /// which was found before and has no handle. No more is found from there than
-    /// `max_conf` covers.
+    /// As [`Self::resolve_beneath`], for a path that starts at the directory `from`,
+    /// which was found before. It may go up from there, but never out of `dir_handle`.
+    /// No more is found from there than `max_conf` covers. Without `follow_last`, a
+    /// symbolic link that is the last part of `path` is the answer itself.
+    ///
+    /// Of a directory that was removed after it was found, `.` and `..` are left, and
+    /// no name.
     pub fn resolve_in(
         &mut self,
         dir_handle: u64,
@@ -1182,18 +1196,14 @@ impl VfsRuntime {
             if comp.is_empty() {
                 continue;
             }
+            let node = self.node(cur)?;
+            if node.kind != NodeKind::Directory {
+                return Err(VfsError::NotDirectory);
+            }
             if comp == "." {
-                let node = self.node(cur)?;
-                if node.unlinked || node.kind != NodeKind::Directory {
-                    return Err(VfsError::NotDirectory);
-                }
                 continue;
             }
             if comp == ".." {
-                let node = self.node(cur)?;
-                if node.unlinked || node.kind != NodeKind::Directory {
-                    return Err(VfsError::NotDirectory);
-                }
                 if depth == 0 || cur == cap_root {
                     return Err(if *hops > 0 {
                         VfsError::SymlinkEscapeRefused
@@ -1204,10 +1214,6 @@ impl VfsRuntime {
                 cur = node.parent.ok_or(VfsError::EscapeAboveCapability)?;
                 depth -= 1;
                 continue;
-            }
-            let cur_node = self.node(cur)?;
-            if cur_node.kind != NodeKind::Directory || cur_node.unlinked {
-                return Err(VfsError::NotDirectory);
             }
             let fname = FixedName::try_from_str(comp)?;
             let child_key = self
@@ -1263,11 +1269,8 @@ impl VfsRuntime {
                 }
             }
         }
-        if rel_path.ends_with('/') {
-            let end_node = self.node(cur)?;
-            if end_node.unlinked || end_node.kind != NodeKind::Directory {
-                return Err(VfsError::NotDirectory);
-            }
+        if rel_path.ends_with('/') && self.node(cur)?.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
         }
         // Final ancestor check guarantees rename-during-traversal NEVER escapes `cap_root`!
         let _ = self.depth_under(cap_root, cur)?;
@@ -1344,6 +1347,17 @@ impl VfsRuntime {
             self.touch(n.key, true);
         }
         Ok(src.len())
+    }
+
+    /// The times of a file after a write that found no bytes to take. Linux moves them
+    /// for that one too.
+    pub fn date_write(&mut self, handle_id: u64) -> Result<(), VfsError> {
+        let (h, n) = self.validate_live_handle(handle_id)?;
+        if !h.rights.contains(Rights::WRITE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        self.touch(n.key, true);
+        Ok(())
     }
 
     /// `fos-94bn`: Map a byte range `[offset, offset + len)` through `handle_id`.

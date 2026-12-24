@@ -889,15 +889,10 @@ fn open_name(proc: &LinuxProcState, file: usize, out: &mut BoundedSlice<'_>) -> 
             out.push_bytes(b"/");
             out.push_bytes(found.path(&mut path).as_bytes());
         }
-        LinuxFd::Dir {
-            path,
-            path_len,
-            gone,
-            ..
-        } => {
+        LinuxFd::Dir { dir, .. } => {
             out.push_bytes(b"/");
-            out.push_bytes(&path[..usize::from(*path_len)]);
-            if *gone {
+            out.push_bytes(dir.path.as_slice());
+            if dir.gone > 0 {
                 out.push_bytes(b" (deleted)");
             }
         }
@@ -2107,15 +2102,18 @@ pub(super) fn open<I: LoadedIo>(
                 Err(errno) => return Ok(errno),
             };
             let mut path = [0; BOOT_MAX_NORM_PATH];
-            let (path, path_len) = pack_dir_path(found.path(&mut path));
+            let Some(path) = GuestPath::ROOT.join(found.path(&mut path).as_bytes()) else {
+                return Ok(-LINUX_EINVAL);
+            };
             LinuxFd::Dir {
-                path,
-                path_len,
-                gone: false,
+                dir: HeldDir {
+                    path,
+                    gone: 0,
+                    stat,
+                },
                 found: Some(found),
                 records: Vec::new(),
                 pos: 0,
-                stat,
             }
         }
         Node::Memory(minor) => LinuxFd::Memory {
@@ -2271,58 +2269,22 @@ pub(super) fn write(
     Ok(len as i64)
 }
 
-/// `readlink` and `readlinkat`.
+/// What the link at `norm` says.
 #[inline(never)]
-pub(super) fn readlink<I: LoadedIo>(
-    enter: &mut LoadedEntry<'_>,
+pub(super) fn link_text<I: LoadedIo>(
     proc: &mut LinuxProcState,
-    mut services: Option<&mut I>,
-    (dirfd, path_va): (u64, u64),
-    (buf_va, size): (u64, u64),
-    budget: &mut AllocBudget,
-) -> Result<i64, &'static str> {
-    const LINK: u16 = 0xA000;
-    let size = match usize::try_from(size as i32) {
-        Ok(size) if size != 0 => size,
-        _ => return Ok(-LINUX_EINVAL),
-    };
-    let Some(mut path) = alloc_zeroed_buf(128, budget) else {
-        return Ok(-LINUX_ENOMEM);
-    };
-    let len = match linux_read_path(enter, proc, services.as_deref_mut(), path_va, &mut path)? {
-        Ok(len) => len,
-        Err(errno) => return Ok(errno),
-    };
-    let mut norm = [0; 128];
-    let len = match linux_resolve_path(proc, dirfd, &path[..len], &mut norm) {
-        Ok(len) => len,
-        Err((errno, _)) => return Ok(errno),
-    };
-    let norm = core::str::from_utf8(&norm[..len]).unwrap_or("");
-    let mut text = [0; 128];
-    let mut out = BoundedSlice::new(&mut text);
-    let done = match find(proc, norm) {
+    services: Option<&mut I>,
+    norm: &str,
+    out: &mut BoundedSlice<'_>,
+) -> Result<(), i64> {
+    match find(proc, norm) {
         Err(what) => Err(missing(proc, services, what, norm)),
+        // The volume may hold links that something else made.
         Ok(found) if found.node == Node::Volume => {
-            match linux_resolve_stat(proc, services.as_deref_mut(), norm, false, budget) {
-                // The volume may hold links that something else made.
-                Ok(stat) if stat.mode & 0xF000 == LINK => {
-                    Err(unlisted(proc, services, "readlink:data", -LINUX_EINVAL))
-                }
-                Ok(_) => Err(-LINUX_EINVAL),
-                Err(errno) => Err(errno),
-            }
+            Err(unlisted(proc, services, "readlink:data", -LINUX_EINVAL))
         }
-        Ok(found) => link(proc, services, found, &mut out),
-    };
-    if let Err(errno) = done {
-        return Ok(errno);
+        Ok(found) => link(proc, services, found, out),
     }
-    let text = &out.as_slice()[..out.len.min(size)];
-    Ok(match linux_write_user(enter, buf_va, text)? {
-        Ok(()) => text.len() as i64,
-        Err(errno) => errno,
-    })
 }
 
 /// How many bytes the next reads of the open file `file` find (`FIONREAD`).

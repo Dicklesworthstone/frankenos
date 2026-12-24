@@ -10,12 +10,15 @@
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
+use self::file_calls::Kind;
 use self::linux_abi::common::access_mode::{R_OK, W_OK, X_OK};
 use self::linux_abi::common::file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG};
+use self::linux_abi::common::fs_magic::{PIPEFS_MAGIC, TMPFS_MAGIC};
+use self::linux_abi::common::st_flag::ST_NOATIME;
 use self::lock_calls::{Lock, Locks, Opened, Owner};
 use self::memory_calls::{Access, Heap};
 use self::name_calls::{At, Change, Entry, FileSystem, There};
-use self::stat_calls::{About, FileTimes, Moment};
+use self::stat_calls::{About, FileTimes, Holds, Moment};
 use crate::Budget;
 use crate::cx::LabelSet;
 use crate::elf_loader::{
@@ -1989,6 +1992,9 @@ struct ZoneProcIo<'a> {
     zone_id_u64: u64,
     zone_root_rights: Rights,
     zone_root_dir_handle: u64,
+    zone_root_key: NodeKey,
+    /// The working directory, which the process stays in when its name changes or goes.
+    cwd: NodeKey,
     uid: u32,
     gid: u32,
     /// The permissions that a new file does not get.
@@ -2011,7 +2017,7 @@ impl<'a> ZoneProcIo<'a> {
         isa: TargetIsa,
         zone_id_u64: u64,
         zone_root_rights: Rights,
-        zone_root_dir_handle: u64,
+        (zone_root_dir_handle, zone_root_key): (u64, NodeKey),
         next_inode_id: u64,
         stdin: &'a [u8],
         budget: &mut AllocBudget,
@@ -2042,6 +2048,8 @@ impl<'a> ZoneProcIo<'a> {
             zone_id_u64,
             zone_root_rights,
             zone_root_dir_handle,
+            zone_root_key,
+            cwd: zone_root_key,
             uid: 1000,
             gid: 1000,
             umask: 0o022,
@@ -2607,6 +2615,10 @@ impl LabFiles<'_, '_> {
         };
         let key = key.map_err(|error| self.unresolved(error))?;
         let node = self.vfs.node(key).map_err(vfs_errno)?;
+        if is_new && node.unlinked {
+            // Nothing gets a name in a directory that was removed.
+            return Err(-ENOENT);
+        }
         let (reads, writes) = (self.may(&node, 0o4), self.may(&node, 0o2));
         let found = match node.kind {
             _ if is_new => Found::Nothing(self.may(&node, 0o3)),
@@ -2631,10 +2643,7 @@ impl LabFiles<'_, '_> {
         let (key, cred) = match step {
             Step::Open => (key, Some(user)),
             Step::Empty => {
-                let writer = self.open_node(key, Rights::WRITE, Some(user))?;
-                let emptied = self.vfs.truncate_file(writer, 0);
-                self.vfs.close_handle(writer).map_err(vfs_errno)?;
-                emptied.map_err(vfs_errno)?;
+                self.cut_to(key, 0)?;
                 (key, Some(user))
             }
             Step::Create => {
@@ -2677,24 +2686,26 @@ impl LabFiles<'_, '_> {
         }
     }
 
-    /// The directory in which `path` starts. The root of the zone is the working
-    /// directory too.
-    fn start_of(&self, fd: u32, path: &str) -> Result<u64, i64> {
-        if path.starts_with('/') || fd as i32 == AT_FDCWD {
-            return Ok(self.io.zone_root_dir_handle);
+    /// The directory in which `path` starts.
+    fn start_of(&self, fd: u32, path: &str) -> Result<NodeKey, i64> {
+        if path.starts_with('/') {
+            return Ok(self.io.zone_root_key);
+        }
+        if fd as i32 == AT_FDCWD {
+            return Ok(self.io.cwd);
         }
         match self.kind(fd).ok_or(-EBADF)? {
-            ZoneFdKind::VfsFile { vfs_handle, .. } => Ok(*vfs_handle),
+            ZoneFdKind::VfsFile { node_key, .. } => Ok(*node_key),
             _ => Err(-ENOTDIR),
         }
     }
 
-    /// What `path` leads to from `from`. No `..` leaves the zone.
-    fn resolve(&mut self, from: u64, path: &str, follows: bool) -> Result<NodeKey, VfsError> {
+    /// What `path` leads to from the directory `from`. No `..` leaves the zone.
+    fn resolve(&mut self, from: NodeKey, path: &str, follows: bool) -> Result<NodeKey, VfsError> {
         let path = path.trim_start_matches('/');
         let path = if path.is_empty() { "." } else { path };
         let root = self.io.zone_root_dir_handle;
-        self.vfs.resolve_from(root, from, path, follows)
+        self.vfs.resolve_in(root, (from, u64::MAX), path, follows)
     }
 
     /// What a program is told whose path led nowhere. A name that is longer than the
@@ -2708,6 +2719,9 @@ impl LabFiles<'_, '_> {
 
     /// What is at a name, which is a gap if it is longer than the lab takes.
     fn node_at(&mut self, at: At<'_, NodeKey>) -> Result<Option<VfsNode>, i64> {
+        if self.vfs.node(*at.dir).map_err(vfs_errno)?.unlinked {
+            return Err(-ENOENT);
+        }
         let node = self.vfs.child(*at.dir, name_of(at)?);
         node.map_err(|error| self.unresolved(error))
     }
@@ -2728,6 +2742,11 @@ impl LabFiles<'_, '_> {
         let each = [R_OK, W_OK, X_OK].into_iter();
         Ok(There {
             node: LabNode::File(key),
+            kind: match node.kind {
+                NodeKind::File => Kind::File,
+                NodeKind::Directory => Kind::Dir,
+                NodeKind::Symlink => Kind::Stream,
+            },
             may: each
                 .filter(|&bit| self.may(&node, bit as u16).is_ok())
                 .sum(),
@@ -2763,6 +2782,18 @@ impl LabFiles<'_, '_> {
         self.vfs
             .open_node(pid, zone, key, rights, 0, cred, self.budget)
             .map_err(vfs_errno)
+    }
+
+    /// Give the regular file `key`, which the user may write, the size `size`.
+    fn cut_to(&mut self, key: NodeKey, size: usize) -> Result<(), i64> {
+        let user = PosixCred {
+            uid: self.io.uid,
+            gid: self.io.gid,
+        };
+        let writer = self.open_node(key, Rights::WRITE, Some(user))?;
+        let cut = self.vfs.truncate_file(writer, size);
+        self.vfs.close_handle(writer).map_err(vfs_errno)?;
+        cut.map_err(vfs_errno)
     }
 
     /// Whether the program can use `node` in all the ways of `need`, which are the
@@ -2849,7 +2880,11 @@ impl LabFiles<'_, '_> {
         let mut bytes = [0u8; VFS_FILE_MAX_BYTES];
         let bytes = &mut bytes[..room.min(len as usize).min(VFS_FILE_MAX_BYTES)];
         if self.mem.read_bytes(va, bytes).is_err() {
-            return -EFAULT;
+            let dated = match self.kind(fd) {
+                Some(&ZoneFdKind::VfsFile { vfs_handle, .. }) => self.vfs.date_write(vfs_handle),
+                _ => Ok(()),
+            };
+            return dated.map_or_else(vfs_errno, |()| -EFAULT);
         }
         if at.is_none() {
             self.set_place(fd, start);
@@ -2878,7 +2913,7 @@ impl calls::Program for LabFiles<'_, '_> {
 
 impl file_calls::Files for LabFiles<'_, '_> {
     fn open(&self, fd: u32) -> Option<file_calls::Open> {
-        use file_calls::{Kind, Open};
+        use file_calls::Open;
         let opening = self.opening(fd)?;
         if opening.flags & O_PATH != 0 {
             return None;
@@ -3043,9 +3078,9 @@ impl file_calls::Files for LabFiles<'_, '_> {
         Ok(self.missing(-EINVAL))
     }
 
-    fn directory(&self, into: &mut [u8; file_calls::MAX_DIRECTORY]) -> usize {
-        into[0] = b'/';
-        1
+    fn directory(&self, into: &mut [u8; file_calls::MAX_DIRECTORY]) -> Option<usize> {
+        let (root, cwd) = (self.io.zone_root_key, self.io.cwd);
+        self.vfs.path_beneath(root, cwd, into)
     }
 
     fn open_pipe(&mut self, flags: u64) -> Result<[u32; 2], i64> {
@@ -3154,8 +3189,16 @@ impl name_calls::Names for LabFiles<'_, '_> {
         let found = self.resolve(from, way, true);
         let dir = found.map_err(|error| self.unresolved(error))?;
         let node = self.vfs.node(dir).map_err(vfs_errno)?;
+        // What it is comes before the right to search it.
+        if node.kind != NodeKind::Directory {
+            return Err(-ENOTDIR);
+        }
         self.may(&node, 0o1)?;
         Ok(dir)
+    }
+
+    fn work_in(&mut self, dir: NodeKey) {
+        self.io.cwd = dir;
     }
 
     fn file_system(&mut self, _dir: &NodeKey) -> Result<FileSystem, i64> {
@@ -3235,8 +3278,7 @@ impl name_calls::Names for LabFiles<'_, '_> {
 
     fn look_at(&mut self, fd: u32) -> Result<There<LabNode>, i64> {
         let key = if fd as i32 == AT_FDCWD {
-            let root = self.vfs.handle(self.io.zone_root_dir_handle);
-            root.map_err(vfs_errno)?.node_key
+            self.io.cwd
         } else {
             match self.kind(fd).ok_or(-EBADF)? {
                 ZoneFdKind::VfsFile { node_key, .. } => *node_key,
@@ -3244,6 +3286,7 @@ impl name_calls::Names for LabFiles<'_, '_> {
                 | ZoneFdKind::GraftPipeWrite { pipe, .. } => {
                     return Ok(There {
                         node: LabNode::Pipe(*pipe),
+                        kind: Kind::Stream,
                         may: R_OK | W_OK,
                         is_read_only: false,
                         is_own: true,
@@ -3259,6 +3302,27 @@ impl name_calls::Names for LabFiles<'_, '_> {
     fn set_mode(&mut self, node: &LabNode, mode: u16) -> Result<(), i64> {
         let key = self.changing(node)?;
         self.vfs.set_mode(key, mode).map_err(vfs_errno)
+    }
+
+    fn cut(&mut self, node: &LabNode, size: u64) -> Result<(), i64> {
+        let key = self.changing(node)?;
+        match usize::try_from(size) {
+            Ok(size) if size <= VFS_FILE_MAX_BYTES => self.cut_to(key, size),
+            _ => Err(-EFBIG),
+        }
+    }
+
+    fn link(&mut self, node: &LabNode) -> Result<Option<FallibleVec<u8>>, i64> {
+        let LabNode::File(key) = *node else {
+            return Ok(None);
+        };
+        let node = self.vfs.node(key).map_err(vfs_errno)?;
+        let Some(target) = node.symlink_target else {
+            return Ok(None);
+        };
+        let mut text = FallibleVec::default();
+        let copied = text.try_extend_from_slice(target.as_str().as_bytes(), self.budget);
+        copied.map(|()| Some(text)).map_err(|_| -ENOMEM)
     }
 
     fn umask(&mut self) -> &mut u16 {
@@ -3332,6 +3396,22 @@ impl stat_calls::Stats for LabFiles<'_, '_> {
         let key = self.changing(node)?;
         self.vfs.set_date(date);
         self.vfs.set_times(key, times).map_err(vfs_errno)
+    }
+
+    /// The files of the lab are in memory, and nothing says how many there can be. What a
+    /// file system cannot say is 0 (`statfs(2)`).
+    fn holds(&mut self, node: &LabNode) -> Result<Holds, i64> {
+        let (kind, mounted) = match *node {
+            // No file here remembers when it was read.
+            LabNode::File(_) => (TMPFS_MAGIC, ST_NOATIME),
+            LabNode::Pipe(_) => (PIPEFS_MAGIC, 0),
+        };
+        Ok(Holds {
+            kind,
+            block: u64::from(LAB_BLOCK),
+            mounted,
+            ..Holds::default()
+        })
     }
 }
 
@@ -4819,7 +4899,7 @@ impl GraftZoneExec {
             isa,
             self.zone_id.0 as u64,
             self.zone_root_rights,
-            self.zone_root_dir_handle,
+            (self.zone_root_dir_handle, self.zone_root_key),
             self.next_inode_id,
             stdin_bytes,
             budget,
@@ -4996,7 +5076,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             isa,
             exec.zone_id.0 as u64,
             exec.zone_root_rights,
-            exec.zone_root_dir_handle,
+            (exec.zone_root_dir_handle, exec.zone_root_key),
             exec.next_inode_id,
             &[],
             &mut budget,

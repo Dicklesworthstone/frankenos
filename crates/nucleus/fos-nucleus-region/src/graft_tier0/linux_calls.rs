@@ -37,6 +37,10 @@ use super::linux_abi::{
         file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG},
         file_type_mask::S_IFMT,
         flock::{LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN},
+        fs_magic::{
+            ANON_INODE_FS_MAGIC, PIPEFS_MAGIC, PROC_SUPER_MAGIC, SOCKFS_MAGIC, SYSFS_MAGIC,
+            TMPFS_MAGIC,
+        },
         futex::{FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET},
         futex_flag::{FUTEX_CLOCK_REALTIME, FUTEX_PRIVATE_FLAG},
         grnd::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
@@ -56,6 +60,11 @@ use super::linux_abi::{
         sigmask::SIG_BLOCK,
         signal::SIGCHLD,
         sock::SOCK_STREAM,
+        st_flag::ST_VALID,
+        statfs::{
+            STATFS_BAVAIL, STATFS_BFREE, STATFS_BLOCKS, STATFS_BSIZE, STATFS_BYTES, STATFS_FFREE,
+            STATFS_FILES, STATFS_FLAGS, STATFS_FRSIZE, STATFS_FSID, STATFS_NAMELEN, STATFS_TYPE,
+        },
         statx::{STATX_BASIC_STATS, STATX_BTIME, STATX_MNT_ID, STATX_RESERVED},
         stx::{
             STX_ATIME, STX_BLOCKS, STX_BTIME, STX_BYTES, STX_CTIME, STX_GID, STX_INO, STX_MASK,
@@ -212,6 +221,9 @@ enum Fill {
     Bits(u64, u64, usize),
     /// The same as that many bytes at another place.
     As(u64, usize),
+    /// The step of a clock, which is a nanosecond here. A Linux host may have timers that
+    /// are not as fine ([`Calls::data_after`]).
+    Tick,
     /// What the date clock shows.
     Date,
     /// A moment of the date clock from the one at the first place to the one at the
@@ -248,6 +260,7 @@ impl Fill {
                 bytes
             }
             Self::As(other, len) => at(other, len),
+            Self::Tick => (1u128 << 64).to_le_bytes().to_vec(),
             Self::Date if moment(place) >= Some((YOUNGER_THAN, 0)) => at(place, 16),
             Self::Date => i128::from(YOUNGER_THAN).to_le_bytes().to_vec(),
             Self::Within(from, to) => match moment(place) {
@@ -955,7 +968,7 @@ impl Calls {
             CLOCK_BOOTTIME,
             CLOCK_MONOTONIC | HIGH,
         ] {
-            let one = calls.room(16, &(1u128 << 64).to_le_bytes());
+            let one = calls.room_for(16, Fill::Tick);
             calls.ask(step, &[is(clock), one], 0);
         }
         for clock in [
@@ -2074,6 +2087,290 @@ impl Calls {
         calls
     }
 
+    /// The working directory (`fos-66wle`): what can be one, and that it is the directory
+    /// and not its name. So its path is another one once it, or a directory above it, is
+    /// renamed. After it was removed the program is still in it: `.` and `..` lead where
+    /// they did, and there is no name in it. Also `truncate`, which looks for its file as
+    /// `chdir` does, and the order in which it refuses.
+    ///
+    /// `dir` is a directory of the user with nothing in it that is called `one`, `new`,
+    /// `away`, `away2` or `two`, before or afterwards. With `keeps_all`, `..` also leads
+    /// to a directory above that was removed as well.
+    pub fn working_directory(isa: TargetIsa, dir: &str, keeps_all: bool) -> Self {
+        const A: i64 = -EACCES;
+        const B: i64 = -EBADF;
+        const D: i64 = -EISDIR;
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        const TOP: u64 = 3;
+        const FILE: u64 = 4;
+        const NEXT: u64 = 5;
+        use Syscall::{
+            Chdir, Close, Faccessat, Fchdir, Fchmodat, Getcwd, Lseek, Mkdirat, Newfstatat, Openat,
+            Renameat, Truncate, Unlinkat, Utimensat,
+        };
+        let (directory, _) = open_bits(isa);
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let path = |calls: &mut Self, name: &str| calls.put(format!("{name}\0").as_bytes());
+        // Its path as the program is told it, with just as much room as that needs.
+        let is_at = |calls: &mut Self, path: &str| {
+            let text = format!("{path}\0");
+            let len = text.len();
+            let room = calls.room(len, text.as_bytes());
+            calls.ask(Getcwd, &[room, is(len as u64)], len as i64);
+        };
+        let has_no_path = |calls: &mut Self| {
+            for (into, len) in [(NOWHERE, 256), (NOWHERE, 1), (NULL, 0)] {
+                calls.ask(Getcwd, &[into, is(len)], N);
+            }
+        };
+        let names = [
+            "", ".", "..", "/", "one", "new", "away", "two", "file", "none",
+        ];
+        let names = names.map(|name| path(&mut calls, name));
+        let [empty, dot, up, root, one, new, away, two, file, none] = names;
+        let whole = path(&mut calls, dir);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (top, open_file, next) = (is(TOP), is(FILE), is(NEXT));
+        let (private, rmdir) = (is(0o700), is(AT_REMOVEDIR));
+        let create = is(O_WRONLY | O_CREAT | O_EXCL);
+        let opens = |calls: &mut Self, from: Arg, path: Arg, flags: u64| {
+            calls.ask(Openat, &[from, path, is(flags)], NEXT as i64);
+            calls.ask(Close, &[next], 0);
+        };
+
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        calls.ask(Openat, &[here, whole, is(directory)], TOP as i64);
+        calls.ask(Mkdirat, &[top, one, private], 0);
+        calls.ask(Chdir, &[whole], 0);
+        is_at(&mut calls, dir);
+        calls.ask(Chdir, &[one], 0);
+        is_at(&mut calls, &format!("{dir}/one"));
+        calls.ask(Openat, &[here, file, create, is(0o600)], FILE as i64);
+
+        // What cannot be one leaves the program where it is.
+        let (slash, beyond) = (path(&mut calls, "file/"), path(&mut calls, "file/.."));
+        for (name, want) in [
+            (empty, N),
+            (none, N),
+            (file, T),
+            (slash, T),
+            (beyond, T),
+            (NOWHERE, F),
+            (NULL, F),
+        ] {
+            calls.ask(Chdir, &[name], want);
+        }
+        calls.ask(Openat, &[here, file, is(O_PATH)], NEXT as i64);
+        for (fd, want) in [
+            (open_file, T),
+            (next, T),
+            (is(CLOSED), B),
+            (is(u64::MAX), B),
+            (here, B),
+        ] {
+            calls.ask(Fchdir, &[fd], want);
+        }
+        calls.ask(Close, &[next], 0);
+        // The right to search it is asked for each time, whoever opened it.
+        let (shut, in_shut) = (path(&mut calls, "shut"), path(&mut calls, "shut/x"));
+        calls.ask(Mkdirat, &[here, shut, is(0o600)], 0);
+        for flags in [O_PATH, O_RDONLY] {
+            let flags = is(flags | directory);
+            calls.ask(Openat, &[here, shut, flags], NEXT as i64);
+            calls.ask(Fchdir, &[next], A);
+            calls.ask(Close, &[next], 0);
+        }
+        calls.ask(Chdir, &[shut], A);
+        calls.ask(Truncate, &[in_shut, is(0)], A);
+        calls.ask(Fchmodat, &[here, shut, is(0o300)], 0);
+        calls.ask(Chdir, &[shut], 0);
+        calls.ask(Chdir, &[up], 0);
+        is_at(&mut calls, &format!("{dir}/one"));
+        calls.ask(Unlinkat, &[here, shut, rmdir], 0);
+
+        // By a descriptor, and by one that is for the path alone.
+        calls.ask(Fchdir, &[is(HIGH | TOP)], 0);
+        is_at(&mut calls, dir);
+        calls.ask(Openat, &[here, one, is(O_PATH | directory)], NEXT as i64);
+        calls.ask(Fchdir, &[next], 0);
+        is_at(&mut calls, &format!("{dir}/one"));
+        calls.ask(Close, &[next], 0);
+
+        let within = path(&mut calls, "file/x");
+        const MINUS: u64 = u64::MAX;
+        for (name, size, want) in [
+            (NOWHERE, MINUS, I),
+            (file, MINUS, I),
+            (NOWHERE, 0, F),
+            (empty, 0, N),
+            (none, 0, N),
+            (slash, 0, T),
+            (within, 0, T),
+            (dot, 0, D),
+            (root, 0, D),
+            (file, 5, 0),
+        ] {
+            calls.ask(Truncate, &[name, is(size)], want);
+        }
+        let size = [open_file, is(0), is(SEEK_END)];
+        calls.ask(Lseek, &size, 5);
+        // The right to write it is all that it takes.
+        for (mode, len, want, is_now) in [(0o400, 1, A, 5), (0o200, 3, 0, 3)] {
+            calls.ask(Fchmodat, &[here, file, is(mode)], 0);
+            calls.ask(Truncate, &[file, is(len)], want);
+            calls.ask(Lseek, &size, is_now);
+        }
+
+        // Another name for the directory at the top, the one above it, and itself, which
+        // then goes to another directory.
+        let [a, b, in_b] = ["a", "a/b", "in"].map(|name| path(&mut calls, name));
+        calls.ask(Mkdirat, &[here, a, private], 0);
+        calls.ask(Mkdirat, &[here, b, private], 0);
+        calls.ask(Chdir, &[b], 0);
+        calls.ask(Openat, &[here, in_b, create, is(0o600)], NEXT as i64);
+        calls.ask(Close, &[next], 0);
+        is_at(&mut calls, &format!("{dir}/one/a/b"));
+        let above = ["../../a", "../../c", "../b", "../c", "../new/c"];
+        let [a, c, b, beside, beneath] = above.map(|name| path(&mut calls, name));
+        for (from, old, to, new, now) in [
+            (top, one, top, new, "new/a/b"),
+            (here, a, here, c, "new/c/b"),
+            (here, b, top, away, "away"),
+        ] {
+            calls.ask(Renameat, &[from, old, to, new], 0);
+            is_at(&mut calls, &format!("{dir}/{now}"));
+            opens(&mut calls, here, in_b, O_RDONLY);
+        }
+        calls.ask(Faccessat, &[top, one, is(0)], N);
+        calls.ask(Faccessat, &[here, beside, is(0)], N);
+        calls.ask(Faccessat, &[here, beneath, is(0)], 0);
+
+        // One that nobody has open is cut on the disk as well.
+        calls.ask(Truncate, &[in_b, is(7)], 0);
+        calls.ask(Openat, &[here, in_b, is(O_RDONLY)], NEXT as i64);
+        calls.ask(Lseek, &[next, is(0), is(SEEK_END)], 7);
+        calls.ask(Close, &[next], 0);
+        calls.ask(Unlinkat, &[here, in_b, is(0)], 0);
+
+        // `away2` is not in `away`.
+        let itself = path(&mut calls, "../away");
+        let longer = path(&mut calls, "../away2");
+        calls.ask(Mkdirat, &[here, longer, private], 0);
+        calls.ask(Chdir, &[longer], 0);
+        for (old, new) in [(itself, two), (two, itself)] {
+            calls.ask(Renameat, &[here, old, here, new], 0);
+            is_at(&mut calls, &format!("{dir}/away2"));
+        }
+        calls.ask(Chdir, &[itself], 0);
+        calls.ask(Unlinkat, &[here, longer, rmdir], 0);
+
+        // It is removed, and then there is another one of its name.
+        calls.ask(Unlinkat, &[here, itself, rmdir], 0);
+        let [dots, in_away] = ["././", "away/in"].map(|name| path(&mut calls, name));
+        for again in [false, true] {
+            if again {
+                calls.ask(Mkdirat, &[top, away, private], 0);
+                calls.ask(Openat, &[top, in_away, create, is(0o600)], NEXT as i64);
+                calls.ask(Close, &[next], 0);
+            }
+            has_no_path(&mut calls);
+            calls.ask(Faccessat, &[here, in_b, is(0)], N);
+            calls.ask(Openat, &[here, in_b, is(O_RDONLY)], N);
+            calls.ask(Openat, &[here, in_b, create, is(0o600)], N);
+            calls.ask(Mkdirat, &[here, in_b, private], N);
+            calls.ask(Truncate, &[in_b, is(0)], N);
+            calls.ask(Chdir, &[in_b], N);
+            for flags in [is(0), rmdir] {
+                calls.ask(Unlinkat, &[here, in_b, flags], N);
+            }
+            calls.ask(Renameat, &[here, in_b, top, two], N);
+            calls.ask(Renameat, &[top, new, here, in_b], N);
+            for name in [dot, dots] {
+                calls.ask(Faccessat, &[here, name, is(R_OK | W_OK | X_OK)], 0);
+                calls.ask(Chdir, &[name], 0);
+                for flags in [O_RDONLY, directory, O_PATH] {
+                    opens(&mut calls, here, name, flags);
+                }
+                for flags in [O_RDWR, O_RDONLY | O_CREAT] {
+                    calls.ask(Openat, &[here, name, is(flags), private], D);
+                }
+            }
+            calls.ask(Unlinkat, &[here, dot, rmdir], I);
+            calls.ask(Unlinkat, &[here, up, rmdir], -ENOTEMPTY);
+            calls.ask(Truncate, &[dot, is(0)], D);
+            for name in [up, beneath] {
+                calls.ask(Faccessat, &[here, name, is(0)], 0);
+                opens(&mut calls, here, name, directory);
+            }
+        }
+        // What is known of it is still for it alone.
+        let places = StatPlaces::of(isa);
+        calls.ask(Fchmodat, &[here, dot, is(0o711)], 0);
+        calls.ask(Utimensat, &[here, dot, NULL, is(0)], 0);
+        for (name, mode, links) in [(dot, 0o711, Some(0)), (itself, 0o700, None)] {
+            let place = calls.next();
+            let len = places.len as usize;
+            let room = calls.room_for(len, Fill::Any(len));
+            calls.ask(Newfstatat, &[here, name, room, is(0)], 0);
+            let mode = Fill::Bits(u64::MAX, S_IFDIR | mode, 4);
+            calls.holds(place + places.mode, mode);
+            if let Some(links) = links {
+                let (at, len) = places.links;
+                calls.holds(place + at, Fill::Bits(u64::MAX, links, len));
+            }
+        }
+        // The way out, and back by a descriptor.
+        calls.ask(Openat, &[here, dot, is(O_RDONLY)], NEXT as i64);
+        calls.ask(Chdir, &[up], 0);
+        is_at(&mut calls, dir);
+        calls.ask(Openat, &[next, in_b, is(O_RDONLY)], N);
+        calls.ask(Fchdir, &[next], 0);
+        has_no_path(&mut calls);
+        calls.ask(Fchdir, &[top], 0);
+        is_at(&mut calls, dir);
+        calls.ask(Close, &[next], 0);
+        // One that another takes the place of is gone as well.
+        calls.ask(Unlinkat, &[here, in_away, is(0)], 0);
+        calls.ask(Mkdirat, &[here, two, private], 0);
+        calls.ask(Chdir, &[away], 0);
+        calls.ask(Renameat, &[top, two, top, away], 0);
+        has_no_path(&mut calls);
+        calls.ask(Chdir, &[up], 0);
+        is_at(&mut calls, dir);
+        if keeps_all {
+            let deep = path(&mut calls, "away/deep");
+            calls.ask(Mkdirat, &[here, deep, private], 0);
+            calls.ask(Chdir, &[deep], 0);
+            calls.ask(Unlinkat, &[top, deep, rmdir], 0);
+            calls.ask(Unlinkat, &[top, away, rmdir], 0);
+            calls.ask(Faccessat, &[here, up, is(0)], 0);
+            calls.ask(Faccessat, &[here, beneath, is(0)], N);
+            for _ in 0..2 {
+                has_no_path(&mut calls);
+                calls.ask(Chdir, &[up], 0);
+            }
+            is_at(&mut calls, dir);
+        } else {
+            calls.ask(Unlinkat, &[here, away, rmdir], 0);
+        }
+
+        let [file, c] = ["new/file", "new/c"].map(|name| path(&mut calls, name));
+        for (name, flags) in [(file, is(0)), (c, rmdir), (new, rmdir)] {
+            calls.ask(Unlinkat, &[here, name, flags], 0);
+        }
+        calls.ask(Close, &[open_file], 0);
+        calls.ask(Close, &[top], 0);
+        calls.ask(Chdir, &[root], 0);
+        is_at(&mut calls, "/");
+        calls
+    }
+
     /// The calls on names in directories, by an ordinary user, in a directory that
     /// the program makes in `dir`. Nothing there is called `names` before or
     /// afterwards.
@@ -2497,7 +2794,8 @@ impl Calls {
         const X: i64 = -EXDEV;
         const EVERY: u64 = R_OK | W_OK | X_OK;
         use Syscall::{
-            Faccessat, Fchmodat, Mkdirat, Openat, Renameat, Renameat2, Unlinkat, Utimensat,
+            Faccessat, Fchmodat, Mkdirat, Openat, Renameat, Renameat2, Truncate, Unlinkat,
+            Utimensat,
         };
         let (directory, _) = open_bits(isa);
         let is = Arg::Is;
@@ -2540,6 +2838,15 @@ impl Calls {
             calls.ask(Utimensat, &[here, name, NULL, NULL], want);
             calls.ask(Utimensat, &[here, name, set, NULL], want);
         }
+        // It cannot change, and that comes before the right to write it.
+        for (name, size, want) in [
+            (file, 0, R),
+            (file, u64::MAX, -EINVAL),
+            (fixed, 0, -EISDIR),
+            (none, 0, N),
+        ] {
+            calls.ask(Truncate, &[name, is(size)], want);
+        }
         let make = is(O_RDWR | O_CREAT);
         calls.ask(Openat, &[here, file, is(O_RDWR)], R);
         calls.ask(Openat, &[here, none, make, is(0o600)], R);
@@ -2551,11 +2858,13 @@ impl Calls {
     /// directory `dir` is on none of these. Nothing is called `none` anywhere. `/dev/shm`
     /// can be written if `keeps`.
     pub fn names_elsewhere(dir: &str, keeps: bool) -> Self {
-        use Syscall::{Faccessat2, Mkdirat, Openat, Renameat, Unlinkat};
+        use Syscall::{Chdir, Faccessat2, Getcwd, Mkdirat, Openat, Renameat, Truncate, Unlinkat};
         let is = Arg::Is;
+        let devices_now = b"/dev\0";
         let mut calls = Self::new(Left::Bytes(Vec::new()));
         let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
         let own = path(&format!("{dir}/none"));
+        let (null, devices) = (path("/dev/null"), path("/dev"));
         // No file is made in any of these. That its directory is missing comes first,
         // and then that the name can only be a directory's.
         let made = [
@@ -2598,6 +2907,18 @@ impl Calls {
                 calls.ask(Faccessat2, &itself, 0);
             }
         }
+        // A device has no size to change, and is no directory to work in.
+        for (name, truncate, chdir) in [
+            (null, -EINVAL, -ENOTDIR),
+            (devices, -EISDIR, 0),
+            (dev, -ENOENT, -ENOENT),
+        ] {
+            calls.ask(Truncate, &[name, is(0)], truncate);
+            calls.ask(Chdir, &[name], chdir);
+        }
+        let len = devices_now.len() as u64;
+        let room = calls.room(devices_now.len(), devices_now);
+        calls.ask(Getcwd, &[room, is(len)], len as i64);
         calls
     }
 
@@ -2665,6 +2986,22 @@ impl Calls {
         calls.ask(Faccessat2, &itself, N);
         calls.ask(Renameat, &[here, x, here, none], 0);
         calls.ask(Faccessat2, &itself, 0);
+        // Both follow each link.
+        for (name, truncate, chdir) in [
+            (none, N, N),
+            (in_one, T, T),
+            (one_slash, T, T),
+            (to_dir, -EISDIR, 0),
+            (dir_slash, -EISDIR, 0),
+        ] {
+            calls.ask(Syscall::Truncate, &[name, is(0)], truncate);
+            calls.ask(Syscall::Chdir, &[name], chdir);
+        }
+        calls.ask(Syscall::Chdir, &[one], T);
+        let now = format!("{dir}\0");
+        let room = calls.room(now.len(), now.as_bytes());
+        let args = [room, is(now.len() as u64)];
+        calls.ask(Syscall::Getcwd, &args, now.len() as i64);
         calls
     }
 
@@ -2714,6 +3051,186 @@ impl Calls {
         for link in [one, to_dir, none] {
             calls.opens(link, O_PATH | nofollow, [B; 3]);
         }
+        calls
+    }
+
+    /// `readlink` of what is no symbolic link, and in which order it refuses. `dir` is as
+    /// it was afterwards.
+    pub fn no_links(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{Close, Openat, Readlink, Readlinkat, Unlinkat};
+        const B: i64 = -EBADF;
+        const E: i64 = -EINVAL;
+        const F: i64 = -EFAULT;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let (dir_of_all, full) = (path(dir), path(&format!("{dir}/plain")));
+        let (file, slash, within) = (path("plain"), path("plain/"), path("plain/x"));
+        let (none, in_none) = (path("none"), path("none/x"));
+        let (empty, here_dot, up, root) = (path(""), path("."), path(".."), path("/"));
+        let room = calls.room(8, &[]);
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (top, open, closed) = (is(3), is(4), is(CLOSED));
+        calls.ask(Openat, &[here, dir_of_all, is(directory)], 3);
+        let make = is(O_RDWR | O_CREAT | O_EXCL);
+        calls.ask(Openat, &[top, file, make, is(0o600)], 4);
+
+        for (fd, path, to, size, want) in [
+            // The size is an `int`, and comes before the path.
+            (closed, NOWHERE, room, 0, E),
+            (closed, NOWHERE, room, HIGH, E),
+            (closed, NOWHERE, room, 1 << 31, E),
+            (closed, NOWHERE, room, u64::MAX, E),
+            (top, none, room, HIGH | 8, N),
+            // Then the path, and then what it starts from.
+            (closed, NOWHERE, room, 8, F),
+            (closed, NULL, room, 8, F),
+            (closed, empty, room, 8, B),
+            (closed, file, room, 8, B),
+            (top, none, room, 8, N),
+            (top, in_none, room, 8, N),
+            (top, within, room, 8, T),
+            (top, slash, room, 8, T),
+            (open, file, room, 8, T),
+            // No link needs no room.
+            (top, file, NOWHERE, 8, E),
+            (top, here_dot, room, 8, E),
+            (top, up, room, 8, E),
+            (closed, full, room, 8, E),
+            (closed, root, room, 8, E),
+            // Only a descriptor of a link needs no path.
+            (top, empty, room, 8, N),
+            (open, empty, room, 8, N),
+            (here, empty, room, 8, N),
+        ] {
+            calls.ask(Readlinkat, &[fd, path, to, is(size)], want);
+        }
+        if isa == TargetIsa::X86_64 {
+            for (path, size, want) in [(NOWHERE, 0, E), (NOWHERE, 8, F), (full, 8, E)] {
+                calls.ask(Readlink, &[path, room, is(size)], want);
+            }
+        }
+        calls.ask(Close, &[open], 0);
+        calls.ask(Unlinkat, &[top, file, is(0)], 0);
+        calls.ask(Close, &[top], 0);
+        calls
+    }
+
+    /// `readlink` of symbolic links, which are those of [`Self::links`].
+    pub fn texts_of_links(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{Close, Openat, Readlink, Readlinkat};
+        const E: i64 = -EINVAL;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let (dir_of_all, full) = (path(dir), path(&format!("{dir}/to-one")));
+        let (one, to_dir, none) = (path("to-one"), path("to-dir"), path("to-none"));
+        let (one_slash, dir_slash) = (path("to-one/"), path("to-dir/"));
+        let (none_slash, beneath) = (path("to-none/"), path("to-dir/to-one"));
+        let empty = path("");
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, nofollow) = open_bits(isa);
+        let (top, link, file) = (is(3), is(4), is(5));
+        calls.ask(Openat, &[here, dir_of_all, is(directory)], 3);
+        calls.ask(Openat, &[top, one, is(O_PATH | nofollow)], 4);
+        calls.ask(Openat, &[top, one, is(O_PATH)], 5);
+
+        // As much as there is room for, and no NUL after it.
+        for (fd, path, size, text) in [
+            (top, one, 8, "one"),
+            (top, one, 3, "one"),
+            (top, one, 2, "on"),
+            (top, one, HIGH | 1, "o"),
+            (top, to_dir, 8, "."),
+            (top, none, 8, "none"),
+            (top, beneath, 8, "one"),
+            (is(CLOSED), full, 8, "one"),
+            (link, empty, 8, "one"),
+        ] {
+            let room = calls.room(8, text.as_bytes());
+            calls.ask(Readlinkat, &[fd, path, room, is(size)], text.len() as i64);
+        }
+        for (fd, path, want) in [
+            (top, one, -EFAULT),
+            (top, one_slash, T),
+            (top, dir_slash, E),
+            (top, none_slash, N),
+            (link, one, T),
+            (file, empty, N),
+        ] {
+            calls.ask(Readlinkat, &[fd, path, NOWHERE, is(8)], want);
+        }
+        if isa == TargetIsa::X86_64 {
+            let room = calls.room(8, b"one");
+            calls.ask(Readlink, &[full, room, is(8)], 3);
+        }
+        for fd in [file, link, top] {
+            calls.ask(Close, &[fd], 0);
+        }
+        calls
+    }
+
+    /// `readlink` of what `/proc` says about the process itself. `dir` has no link in its
+    /// path, and is as it was afterwards.
+    pub fn links_of_proc(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{Close, Openat, Readlinkat, Unlinkat};
+        const E: i64 = -EINVAL;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let (dir_of_all, file) = (path(dir), path("plain"));
+        let (own, fds, null) = (path("/proc/self"), path("/proc/self/fd"), path("/dev/null"));
+        let (of_dir, of_file) = (path("/proc/self/fd/3"), path("/proc/self/fd/4"));
+        let (of_none, dir_slash) = (path("/proc/self/fd/99"), path("/proc/self/fd/3/"));
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (top, open) = (is(3), is(4));
+        calls.ask(Openat, &[here, dir_of_all, is(directory)], 3);
+        let make = is(O_RDWR | O_CREAT | O_EXCL);
+        calls.ask(Openat, &[top, file, make, is(0o600)], 4);
+
+        let named = format!("{dir}/plain");
+        for (path, size, text) in [
+            (of_dir, 128, dir),
+            (of_dir, 2, &dir[..2]),
+            (of_file, 128, named.as_str()),
+        ] {
+            let room = calls.room(128, text.as_bytes());
+            let args = [is(CLOSED), path, room, is(size)];
+            calls.ask(Readlinkat, &args, text.len() as i64);
+        }
+        // The number of the process, of which only the first digit is asked for.
+        let room = calls.room(8, &[]);
+        if let Arg::At(place) = room {
+            calls.holds(place, Fill::Any(1));
+        }
+        calls.ask(Readlinkat, &[here, own, room, is(1)], 1);
+        for (path, want) in [
+            (of_dir, -EFAULT),
+            (dir_slash, E),
+            (fds, E),
+            (null, E),
+            (of_none, -ENOENT),
+        ] {
+            calls.ask(Readlinkat, &[here, path, NOWHERE, is(8)], want);
+        }
+        calls.ask(Close, &[open], 0);
+        calls.ask(Unlinkat, &[top, file, is(0)], 0);
+        calls.ask(Close, &[top], 0);
         calls
     }
 
@@ -2770,6 +3287,15 @@ impl Calls {
             // The same bytes again, and none.
             (Pwrite64, vec![file, digits, is(3), is(0)], 3, 3, WRITTEN),
             (Write, vec![file, digits, is(0)], 0, 3, STILL),
+            // Bytes that the program does not have.
+            (
+                Pwrite64,
+                vec![file, NOWHERE, is(2), is(0)],
+                -EFAULT,
+                3,
+                WRITTEN,
+            ),
+            (Pwrite64, vec![file, NOWHERE, is(0), is(0)], 0, 3, STILL),
             (Pwrite64, vec![file, digits, is(2), is(10)], 2, 12, WRITTEN),
             (Write, vec![reader, digits, is(1)], -EBADF, 12, STILL),
             (Read, vec![reader, some, is(3)], 3, 12, STILL),
@@ -2879,6 +3405,11 @@ impl Calls {
             (Pwrite64, &[file, digits, is(2), is(0)], 2),
             &mut [(&mut one, WRITTEN), (&mut dir, STILL)],
         );
+        one.mode = S_IFREG as u16 | 0o600;
+        steps.step(
+            (Fchmod, &[file, is(0o600), is(0)], 0),
+            &mut [(&mut one, CHANGED), (&mut dir, STILL)],
+        );
         // A directory that has changed since it was opened, and loses its name to another one,
         // which then loses it for good.
         for is_replaced in [true, false] {
@@ -2917,6 +3448,56 @@ impl Calls {
         for fd in [NEXT, READER, FILE, IN, 3] {
             steps.ask(Close, &[to(fd)], 0);
         }
+        steps.calls
+    }
+
+    /// The same of a file that is larger than what the lab keeps or the booted guest holds
+    /// in its memory: while it is open, and then what is left once it is not. A write that
+    /// finds nothing to read moves the times as well.
+    pub fn times_of_a_large_file(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{Close, Fsync, Ftruncate, Openat, Pwrite64, Unlinkat};
+        const LARGE: u64 = 50_000;
+        const STILL: &str = "---";
+        const WRITTEN: &str = "-nn";
+        let is = Arg::Is;
+        let mut steps = Steps::new(isa);
+        let dir = steps.calls.put(format!("{dir}\0").as_bytes());
+        let name = steps.calls.put(b"large\0");
+        let digits = steps.calls.put(DIGITS);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (top, file) = (is(3), is(4));
+        steps.ask(Openat, &[here, dir, is(directory)], 3);
+        let mut large = Watched::file((file, None), 0o640);
+        let create = is(O_RDWR | O_CREAT | O_EXCL | O_NOATIME);
+        steps.step(
+            (Openat, &[top, name, create, is(0o640)], 4),
+            &mut [(&mut large, "n==")],
+        );
+        large.size = Some(LARGE);
+        for (call, args, want, moved) in [
+            (Ftruncate, vec![file, is(LARGE)], 0, WRITTEN),
+            (
+                Pwrite64,
+                vec![file, digits, is(2), is(LARGE - 2)],
+                2,
+                WRITTEN,
+            ),
+            (Pwrite64, vec![file, digits, is(0), is(0)], 0, STILL),
+            (Fsync, vec![file], 0, STILL),
+            (
+                Pwrite64,
+                vec![file, NOWHERE, is(2), is(0)],
+                -EFAULT,
+                WRITTEN,
+            ),
+        ] {
+            steps.step((call, &args, want), &mut [(&mut large, moved)]);
+        }
+        large.at = (top, Some(name));
+        steps.step((Close, &[file], 0), &mut [(&mut large, STILL)]);
+        steps.ask(Unlinkat, &[top, name, is(0)], 0);
+        steps.ask(Close, &[top], 0);
         steps.calls
     }
 
@@ -3112,10 +3693,61 @@ impl Calls {
         calls
     }
 
-    /// No path at all with `AT_EMPTY_PATH`, which Linux takes for an empty one since
-    /// 6.11, and symbolic links, which are those of [`Self::links`].
-    pub fn stats_of_links(isa: TargetIsa, dir: &str, since_6_11: bool) -> Self {
+    /// No path at all with `AT_EMPTY_PATH`, which Linux takes for an empty one since 6.11,
+    /// but not for the working directory. No other flag may be there for `newfstatat`, and
+    /// for `statx` all but `AT_SYMLINK_NOFOLLOW`.
+    pub fn stats_without_path(isa: TargetIsa, dir: &str) -> Self {
         use Syscall::{Close, Newfstatat, Openat, Statx};
+        let is = Arg::Is;
+        let len = StatPlaces::of(isa).len as usize;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let dir = calls.put(format!("{dir}\0").as_bytes());
+        let empty = calls.put(b"\0");
+        calls.ask_for(Close, &[is(3)], Want::Any);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (top, closed) = (is(3), is(CLOSED));
+        let (with, basic) = (is(AT_EMPTY_PATH), is(STATX_BASIC_STATS));
+        calls.ask(Openat, &[here, dir, is(directory)], 3);
+
+        let seen = calls.next();
+        let room = calls.room_for(len, Fill::Any(len));
+        calls.ask(Newfstatat, &[top, empty, room, with], 0);
+        let same = calls.room_for(len, Fill::As(seen, len));
+        calls.ask(Newfstatat, &[top, NULL, same, with], 0);
+        let seen = calls.next();
+        let room = calls.room_for(STX_BYTES, Fill::Any(STX_BYTES));
+        calls.ask(Statx, &[top, empty, with, basic, room], 0);
+        let same = calls.room_for(STX_BYTES, Fill::As(seen, STX_BYTES));
+        calls.ask(Statx, &[top, NULL, with, basic, same], 0);
+
+        // There is room for the answer, and nothing comes there.
+        let room = calls.put(&[UNTOUCHED; STX_BYTES]);
+        for (nofollow, others) in [0, AT_SYMLINK_NOFOLLOW].into_iter().flat_map(|nofollow| {
+            let others = [
+                0,
+                AT_NO_AUTOMOUNT,
+                AT_STATX_FORCE_SYNC,
+                AT_NO_AUTOMOUNT | AT_STATX_DONT_SYNC,
+            ];
+            others.map(|others| (nofollow, others))
+        }) {
+            let flags = is(AT_EMPTY_PATH | nofollow | others);
+            calls.ask(Newfstatat, &[here, NULL, room, flags], -EFAULT);
+            calls.ask(Statx, &[here, NULL, flags, basic, room], -EFAULT);
+            let of = |is_read: bool| if is_read { -EFAULT } else { -EBADF };
+            let want = of(nofollow | others != 0);
+            calls.ask(Newfstatat, &[closed, NULL, room, flags], want);
+            let want = of(nofollow != 0);
+            calls.ask(Statx, &[closed, NULL, flags, basic, room], want);
+        }
+        calls.ask(Close, &[top], 0);
+        calls
+    }
+
+    /// Symbolic links, which are those of [`Self::links`].
+    pub fn stats_of_links(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{Close, Lstat, Newfstatat, Openat, Stat, Statfs};
         let is = Arg::Is;
         let places = StatPlaces::of(isa);
         let len = places.len as usize;
@@ -3156,14 +3788,207 @@ impl Calls {
         let kind = Fill::Bits(S_IFMT, S_IFDIR, 4);
         calls.holds(place + places.mode, kind);
 
-        if since_6_11 {
-            let same = calls.room_for(len, Fill::As(place, len));
-            let with = is(AT_EMPTY_PATH);
-            calls.ask(Newfstatat, &[top, NULL, same, with], 0);
-            calls.ask(Statx, &[top, NULL, with, is(0), NOWHERE], -EFAULT);
-            calls.ask(Newfstatat, &[is(CLOSED), NULL, same, with], -EBADF);
+        // `statfs` is about what the link leads to.
+        let full = calls.put(format!("{dir}/to-one\0").as_bytes());
+        let nowhere = calls.put(format!("{dir}/to-none\0").as_bytes());
+        let (room, _) = calls.room_of_statfs();
+        calls.ask(Statfs, &[full, room], 0);
+        calls.ask(Statfs, &[nowhere, NOWHERE], -ENOENT);
+
+        // `stat` follows the link and `lstat` does not.
+        if isa == TargetIsa::X86_64 {
+            for (call, name, flags) in [(Stat, one, 0), (Lstat, to_one, AT_SYMLINK_NOFOLLOW)] {
+                let place = calls.next();
+                let room = calls.room_for(len, Fill::Any(len));
+                calls.ask(Newfstatat, &[top, name, room, is(flags)], 0);
+                let same = calls.room_for(len, Fill::As(place, len));
+                calls.ask(call, &[full, same], 0);
+            }
         }
         calls.ask(Close, &[top], 0);
+        calls
+    }
+
+    /// Room for a `struct statfs`, of which the number of the file system and what no
+    /// caller could use are not looked at. All of it is written.
+    fn room_of_statfs(&mut self) -> (Arg, u64) {
+        let room = self.room_for(STATFS_BYTES, Fill::Any(STATFS_BYTES));
+        let Arg::At(place) = room else {
+            unreachable!("a place in the data")
+        };
+        let longest = u64::from(u8::MAX).to_le_bytes();
+        self.holds(place + STATFS_NAMELEN as u64, Fill::These(longest.into()));
+        let rest = STATFS_FLAGS + 8;
+        let zeros = Fill::These(vec![0; STATFS_BYTES - rest]);
+        self.holds(place + rest as u64, zeros);
+        (room, place)
+    }
+
+    /// Room for what is said of a file system of that kind that keeps nothing.
+    fn room_of_nothing(&mut self, kind: u64) -> (Arg, u64) {
+        let (room, place) = self.room_of_statfs();
+        for (at, word) in [
+            (STATFS_TYPE, kind),
+            (STATFS_BSIZE, PAGE),
+            (STATFS_BLOCKS, 0),
+            (STATFS_BFREE, 0),
+            (STATFS_BAVAIL, 0),
+            (STATFS_FILES, 0),
+            (STATFS_FFREE, 0),
+            (STATFS_FRSIZE, PAGE),
+        ] {
+            self.holds(place + at as u64, Fill::These(word.to_le_bytes().into()));
+        }
+        (room, place)
+    }
+
+    /// What `statfs` and `fstatfs` say of a file, and in which order they refuse. How much
+    /// the file system has room for is up to the machine. `dir` is as it was afterwards.
+    pub fn file_systems(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{Close, Fstatfs, Openat, Pipe2, Statfs, Unlinkat};
+        const B: i64 = -EBADF;
+        const F: i64 = -EFAULT;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let (dir_of_all, empty) = (path(dir), path(""));
+        let (file, none) = (
+            path(&format!("{dir}/kept-in")),
+            path(&format!("{dir}/none")),
+        );
+        let slash = path(&format!("{dir}/kept-in/"));
+        let beneath = path(&format!("{dir}/kept-in/x"));
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (top, open, by_path, pipe) = (is(3), is(4), is(5), is(6));
+        calls.ask(Openat, &[here, dir_of_all, is(directory)], 3);
+        let make = is(O_RDWR | O_CREAT | O_EXCL);
+        calls.ask(Openat, &[here, file, make, is(0o600)], 4);
+        calls.ask(Openat, &[here, file, is(O_PATH)], 5);
+        let ends = calls.room(8, &[6, 0, 0, 0, 7, 0, 0, 0]);
+        calls.ask(Pipe2, &[ends, is(0)], 0);
+
+        // The same is said, however it is asked. How much is free may change meanwhile.
+        let (room, first) = calls.room_of_statfs();
+        calls.ask(Statfs, &[file, room], 0);
+        let again = [
+            (Statfs, dir_of_all),
+            (Fstatfs, top),
+            (Fstatfs, open),
+            (Fstatfs, is(HIGH | 4)),
+            (Fstatfs, by_path),
+        ];
+        let same = |calls: &mut Self| {
+            let (room, place) = calls.room_of_statfs();
+            for at in [
+                STATFS_TYPE,
+                STATFS_BSIZE,
+                STATFS_BLOCKS,
+                STATFS_FSID,
+                STATFS_FRSIZE,
+                STATFS_FLAGS,
+            ] {
+                calls.holds(place + at as u64, Fill::As(first + at as u64, 8));
+            }
+            room
+        };
+        for (call, of) in again {
+            let room = same(&mut calls);
+            calls.ask(call, &[of, room], 0);
+        }
+        let (room, place) = calls.room_of_nothing(PIPEFS_MAGIC);
+        let flags = Fill::These(ST_VALID.to_le_bytes().into());
+        calls.holds(place + STATFS_FLAGS as u64, flags);
+        calls.ask(Fstatfs, &[pipe, room], 0);
+
+        // Nothing comes to the room, and what is wrong with it is seen last.
+        let untouched = calls.put(&[UNTOUCHED; STATFS_BYTES]);
+        for (call, of, want) in [
+            (Statfs, none, N),
+            (Statfs, empty, N),
+            (Statfs, slash, T),
+            (Statfs, beneath, T),
+            (Statfs, NOWHERE, F),
+            (Statfs, NULL, F),
+            (Fstatfs, is(CLOSED), B),
+            (Fstatfs, is(u64::MAX), B),
+            (Fstatfs, here, B),
+        ] {
+            calls.ask(call, &[of, untouched], want);
+            calls.ask(call, &[of, NOWHERE], want);
+        }
+        for (call, of) in [(Statfs, file), (Fstatfs, open), (Fstatfs, pipe)] {
+            calls.ask(call, &[of, NOWHERE], F);
+            calls.ask(call, &[of, NULL], F);
+        }
+
+        // One that was removed is where it was.
+        calls.ask(Unlinkat, &[here, file, is(0)], 0);
+        for of in [open, by_path] {
+            let room = same(&mut calls);
+            calls.ask(Fstatfs, &[of, room], 0);
+        }
+        calls.ask(Statfs, &[file, untouched], N);
+        for fd in 3..=7 {
+            calls.ask(Close, &[is(fd)], 0);
+        }
+        calls
+    }
+
+    /// What `statfs` and `fstatfs` say of what is not on a disk. How it is mounted is up to
+    /// the machine, and so is how much `/dev` may hold. `in_memory` says whether there is a
+    /// `memfd_create`.
+    pub fn file_systems_of_no_disk(in_memory: bool) -> Self {
+        use Syscall::{Close, Eventfd2, Fstatfs, MemfdCreate, Openat, Socketpair, Statfs};
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let (proc, own) = (path("/proc"), path("/proc/self/status"));
+        let (sys, null, name) = (path("/sys"), path("/dev/null"), path("m"));
+        for fd in 3..=12 {
+            calls.ask_for(Close, &[is(fd)], Want::Any);
+        }
+        let here = is(i64::from(AT_FDCWD) as u64);
+        calls.ask(Openat, &[here, own, is(O_RDONLY)], 3);
+        calls.ask(Openat, &[here, null, is(O_RDONLY)], 4);
+        calls.ask(Eventfd2, &[is(0), is(0)], 5);
+        let ends = calls.room(8, &[6, 0, 0, 0, 7, 0, 0, 0]);
+        let (unix, stream) = (is(u64::from(AF_UNIX)), is(SOCK_STREAM));
+        calls.ask(Socketpair, &[unix, stream, is(0), ends], 0);
+        let in_memory = in_memory.then(|| {
+            calls.ask(MemfdCreate, &[name, is(0)], 8);
+            (Fstatfs, is(8), TMPFS_MAGIC)
+        });
+
+        for (call, of, kind) in [
+            (Statfs, proc, PROC_SUPER_MAGIC),
+            (Statfs, own, PROC_SUPER_MAGIC),
+            (Fstatfs, is(3), PROC_SUPER_MAGIC),
+            (Statfs, sys, SYSFS_MAGIC),
+            (Fstatfs, is(5), ANON_INODE_FS_MAGIC),
+            (Fstatfs, is(6), SOCKFS_MAGIC),
+        ]
+        .into_iter()
+        .chain(in_memory)
+        {
+            let (room, _) = calls.room_of_nothing(kind);
+            calls.ask(call, &[of, room], 0);
+        }
+        for (call, of) in [(Statfs, null), (Fstatfs, is(4))] {
+            let (room, place) = calls.room_of_statfs();
+            for (at, word) in [(STATFS_TYPE, TMPFS_MAGIC), (STATFS_BSIZE, PAGE)] {
+                calls.holds(place + at as u64, Fill::These(word.to_le_bytes().into()));
+            }
+            calls.ask(call, &[of, room], 0);
+        }
+        for fd in 3..8 + u64::from(in_memory.is_some()) {
+            calls.ask(Close, &[is(fd)], 0);
+        }
         calls
     }
 
@@ -3197,6 +4022,27 @@ impl Calls {
         ] {
             calls.ask(Getrandom, &args, want);
         }
+        calls
+    }
+
+    /// Random bytes where the program's memory ends: it gets as many as there is room for.
+    /// Linux counts them in blocks of 64 bytes there, so no other number is asked for.
+    pub fn random_at_the_end() -> Self {
+        use Syscall::Getrandom;
+        const P: i64 = PAGE as i64;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let (rights, how) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+        let pages = [NULL, is(2 * PAGE), is(rights), is(how), is(u64::MAX), NULL];
+        let pages = calls.maps(pages);
+        calls.ask(Syscall::Munmap, &[Arg::Got(pages, P), is(PAGE)], 0);
+        for (room, len) in [(64, 65), (128, 500), (320, 3000)] {
+            let to = Arg::Got(pages, P - room);
+            calls.ask(Getrandom, &[to, is(len), is(0)], room);
+        }
+        let beyond = Arg::Got(pages, P);
+        calls.ask(Getrandom, &[beyond, is(8), is(0)], -EFAULT);
+        calls.ask(Syscall::Munmap, &[Arg::Got(pages, 0), is(PAGE)], 0);
         calls
     }
 
@@ -4652,12 +5498,19 @@ impl Calls {
     }
 
     /// The same data after the last call, but for a name and the times in it. It is `got`
-    /// that is there now, and what that has may decide what else is right.
-    fn data_after(&self, data_va: u64, who: Who, got: &[u8]) -> Vec<u8> {
+    /// that is there now, and what that has may decide what else is right. If the kernel
+    /// is not this one, a clock may take steps of up to ten milliseconds.
+    fn data_after(&self, data_va: u64, who: Who, got: &[u8], is_ours: bool) -> Vec<u8> {
+        const MOST_NANOS: i64 = 10_000_000;
         let mut data = self.data(data_va);
         if let Left::Bytes(left) = &self.left {
             for (place, fill) in left {
-                let bytes = fill.bytes(who, got, *place);
+                let mut bytes = fill.bytes(who, got, *place);
+                if matches!(fill, Fill::Tick) && !is_ours {
+                    let nanos = word(got, *place as usize + 8);
+                    let nanos = nanos.clamp(1, MOST_NANOS).to_le_bytes();
+                    bytes[8..].copy_from_slice(&nanos);
+                }
                 data[*place as usize..][..bytes.len()].copy_from_slice(&bytes);
             }
         }
@@ -4700,7 +5553,7 @@ impl Calls {
                 wrong.push(format!("{} bytes of data, not {want}", data.len()));
             }
             Left::Bytes(_) => {
-                let want = self.data_after(data_va, who, data);
+                let want = self.data_after(data_va, who, data, release.is_some());
                 for (at, (want, got)) in want.chunks(8).zip(data.chunks(8)).enumerate() {
                     if want != got {
                         wrong.push(format!("data at {}: {got:x?}, not {want:x?}", 8 * at));
@@ -5157,7 +6010,7 @@ impl Calls {
         // Bytes that are to be like others are right once those are.
         let mut left = self.data(DATA_VA);
         loop {
-            let next = self.data_after(DATA_VA, who, &left);
+            let next = self.data_after(DATA_VA, who, &left, true);
             if next == left {
                 break;
             }
@@ -5248,7 +6101,8 @@ impl Calls {
 
     /// What the lab answers that Linux does not. The program is the first
     /// process of a zone, which nothing in the zone started, and `/files` there
-    /// is a directory with the links of [`Self::links`].
+    /// is a directory with the links of [`Self::links`]. In `/work` there is
+    /// only a file called `kept`.
     pub(super) fn wrong_in_the_lab(&self, isa: TargetIsa) -> Vec<String> {
         use super::{GraftZoneExec, ProcessPersona, calls::RELEASE};
         use fos_frame_sync::AllocBudget;
@@ -5268,8 +6122,10 @@ impl Calls {
         let (rights, mut budget) = (Rights::READ.union(Rights::WRITE), AllocBudget::unlimited());
         let mut zone = GraftZoneExec::try_new_confined_zone(rights, 100, 1_000_000, &mut budget)
             .expect("a zone");
-        zone.seed_file("files/one", b"1", 0o644, &mut budget)
-            .expect("a directory with a file");
+        for file in ["files/one", "work/kept"] {
+            zone.seed_file(file, b"1", 0o644, &mut budget)
+                .expect("a directory with a file");
+        }
         for (link, target) in [("to-one", "one"), ("to-dir", "."), ("to-none", "none")] {
             zone.seed_symlink(&format!("files/{link}"), target, &mut budget)
                 .expect("a link in it");

@@ -152,8 +152,9 @@ pub trait Files: Program {
     fn refuse_control(&mut self, command: u64) -> Result<i64, Self::Stop>;
 
     /// Put the path of the working directory at the start of `into`, without a
-    /// NUL, and say how long it is.
-    fn directory(&self, into: &mut [u8; MAX_DIRECTORY]) -> usize;
+    /// NUL, and say how long it is, also if it does not fit. One that was removed has
+    /// none.
+    fn directory(&self, into: &mut [u8; MAX_DIRECTORY]) -> Option<usize>;
 
     /// Open both ends of a new pipe on the lowest free descriptors, the end to
     /// read from first, or a negative errno.
@@ -565,9 +566,12 @@ fn ftruncate<F: Files>(files: &mut F, fd: u32, size: i64) -> Result<i64, F::Stop
 #[inline(never)]
 fn getcwd<F: Files>(files: &mut F, buf_va: u64, room: u64) -> Result<i64, F::Stop> {
     let mut path = [0u8; MAX_DIRECTORY];
+    let Some(len) = files.directory(&mut path) else {
+        return Ok(-ENOENT);
+    };
     // Its NUL is what the array held before.
-    let len = files.directory(&mut path).min(MAX_DIRECTORY - 1) + 1;
-    if room < len as u64 {
+    let len = len + 1;
+    if room < len as u64 || len > MAX_DIRECTORY {
         return Ok(-ERANGE);
     }
     Ok(match files.write(buf_va, &path[..len])? {

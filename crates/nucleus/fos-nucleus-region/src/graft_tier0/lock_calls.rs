@@ -783,7 +783,7 @@ mod tests {
             unreachable!()
         }
 
-        fn directory(&self, _: &mut [u8; MAX_DIRECTORY]) -> usize {
+        fn directory(&self, _: &mut [u8; MAX_DIRECTORY]) -> Option<usize> {
             unreachable!()
         }
 
