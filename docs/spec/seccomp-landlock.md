@@ -36,6 +36,8 @@ stacking, `no_new_privs`, and native gateway isolation
   report exact `(call_addr, syscall_nr, arch, trap_data)`.
 - Monotonic Landlock stacking (`fos-jqt8`, `C12`): successive Landlock layers intersect path
   and TCP port sets and never widen outer zone authority.
+- Filters in the boot image (`fos-gmu0o.19`): a filter that ends a process leaves a `policy_deny`
+  record. If the audit log does not take it, the whole program ends, not only that process.
 - Landlock in the boot image (`fos-6hmhv`, `crates/frame/fos-boot/src/nucleus.rs`) answers as Linux
   does. `crates/frame/fos-boot/tests/linux_open_flags.txt` holds the recorded answers, made on both
   ISAs by `scripts/probe_linux_open_flags.py`, and a kernel test makes the same calls:

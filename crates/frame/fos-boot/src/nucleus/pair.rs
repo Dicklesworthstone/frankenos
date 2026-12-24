@@ -738,6 +738,10 @@ fn end_run(
     }
     for idx in [run.request, run.request + 1, run.console, run.console + 1] {
         if let Some(ep) = ipc.endpoints[idx].take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "only an end that is not there cannot be closed"
+            )]
             let _ = ipc.channels.close_endpoint(ep, false);
         }
         ipc.closed[idx] = true;

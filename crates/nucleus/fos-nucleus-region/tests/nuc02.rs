@@ -1483,6 +1483,92 @@ fn verify_nuc17_unit_suite() {
     verify_fresh_eyes_hardening_regressions();
 }
 
+/// A send permit keeps a place in the peer's queue and the memory for it. Its record serves again
+/// after that, but an old permit does not (`fos-gmu0o.19`).
+#[test]
+fn fos_gmu0o_19_a_send_permit_keeps_its_place_and_its_memory() {
+    use fos_nucleus_region::channel::{ChannelError, IpcRuntime, MsgPayload, ThreadConfig};
+    use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
+    const PLACES: u8 = 9;
+    let text = |b: u8| MsgPayload::try_from_slice(&[b], &mut AllocBudget::unlimited()).unwrap();
+    let used = ChannelError::PermitAlreadyUsed;
+    // The memory of a queue grows in steps, so try each number of permits beside plain messages.
+    for kept in 0..=PLACES {
+        let budget = &mut AllocBudget::unlimited();
+        let mut ipc = IpcRuntime::new(1);
+        let config = |home_region| ThreadConfig {
+            principal: PrincipalRef::default(),
+            home_region,
+            cpu_id: 0,
+            affinity_mask: 1,
+            security_tag: 1,
+            smt_sibling_tag: None,
+            team_id: 0,
+            lease_epoch: 1,
+            priority: 4,
+            budget_cost: 0,
+            budget_cpu: 0,
+            label: LabelSet::new(0, 0, 0, 1),
+            dispatcher: None,
+        };
+        let from = ipc.spawn_thread(config(1), budget).unwrap();
+        let to = ipc.spawn_thread(config(2), budget).unwrap();
+        let ends = ipc.create_channel(from, to, usize::from(PLACES), 16, 1, budget);
+        let (from, to) = ends.unwrap();
+
+        let permits: Vec<_> = (0..kept)
+            .map(|_| ipc.reserve_send_permit(from, budget).unwrap())
+            .collect();
+        for nth in kept..PLACES {
+            let sent = ipc.channel_send_payload(None, from, text(nth), &[], budget);
+            assert!(sent.is_ok(), "{kept} {nth} {sent:?}");
+        }
+        let full = ChannelError::QueueFull;
+        let sent = ipc.channel_send_payload(None, from, text(99), &[], budget);
+        assert_eq!(sent, Err(full), "{kept}");
+        let more = ipc.reserve_send_permit(from, budget);
+        assert_eq!(more, Err(full), "{kept}");
+
+        let none = &mut AllocBudget::fail_on(1);
+        for (&permit, nth) in permits.iter().zip(0..) {
+            let sent = ipc.channel_send_payload(Some(permit), from, text(nth), &[], none);
+            assert!(sent.is_ok(), "{kept} {nth} {sent:?}");
+        }
+        for wanted in (kept..PLACES).chain(0..kept) {
+            let heard = ipc.channel_receive(to, budget).unwrap().unwrap();
+            assert_eq!(heard.payload.as_slice(), [wanted], "{kept}");
+        }
+
+        // However many messages a program sends, the kernel keeps no more records of them.
+        let Some(&old) = permits.first() else {
+            continue;
+        };
+        for _ in 0..100 {
+            let permit = ipc.reserve_send_permit(from, none).unwrap();
+            assert_eq!(ipc.abort_send_permit(permit), Ok(()));
+        }
+        assert_eq!(none.allocations, 0);
+
+        let new = ipc.reserve_send_permit(from, none).unwrap();
+        let sent = ipc.channel_send_payload(Some(old), from, text(99), &[], none);
+        assert_eq!(sent, Err(used));
+        assert_eq!(ipc.abort_send_permit(old), Err(used));
+        // It is no permit for the other direction either.
+        let sent = ipc.channel_send_payload(Some(new), to, text(99), &[], none);
+        assert_eq!(sent, Err(used));
+        let sent = ipc.channel_send_payload(Some(new), from, text(7), &[], none);
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(ipc.abort_send_permit(new), Err(used));
+        let heard = ipc.channel_receive(to, budget).unwrap().unwrap();
+        assert_eq!(heard.payload.as_slice(), [7]);
+        assert!(ipc.channel_receive(to, budget).unwrap().is_none());
+        // Every place is free again.
+        for _ in 0..PLACES {
+            assert!(ipc.reserve_send_permit(from, budget).is_ok());
+        }
+    }
+}
+
 fn verify_fresh_eyes_hardening_regressions() {
     use fos_nucleus_object::ObjectKind;
     use fos_nucleus_region::channel::{

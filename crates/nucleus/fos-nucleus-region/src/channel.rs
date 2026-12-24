@@ -46,8 +46,13 @@ pub struct EndpointRef {
     pub generation: u64,
 }
 
+/// A place in the peer's queue, kept for one message. The record of a used one serves again with
+/// the next generation, so an old id never stands for a later permit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SendPermitId(pub usize);
+pub struct SendPermitId {
+    slot: usize,
+    generation: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CallId(pub usize);
@@ -422,6 +427,7 @@ struct SendPreconditions {
 #[derive(Clone, Copy, Debug)]
 struct SendPermitRecord {
     sender_ep: EndpointRef,
+    generation: u64,
     used: bool,
 }
 
@@ -878,7 +884,8 @@ impl IpcRuntime {
         })
     }
 
-    /// §10.4 reserve-then-commit `SendPermit`.
+    /// §10.4 reserve-then-commit `SendPermit`. The queue has the memory for the message from here
+    /// on, so [`Self::channel_send_payload`] with the permit needs none.
     pub fn reserve_send_permit(
         &mut self,
         sender_ep: EndpointRef,
@@ -886,7 +893,7 @@ impl IpcRuntime {
     ) -> Result<SendPermitId, ChannelError> {
         let sender_owner = self.endpoint(sender_ep)?.owner;
         self.ensure_not_fenced_tombstone(sender_owner)?;
-        let (max_msgs, peer_ref) = {
+        let peer_ref = {
             let ch = self
                 .channels
                 .as_slice()
@@ -909,34 +916,60 @@ impl IpcRuntime {
             if peer.queue.len() + peer.reserved_permits >= ch.max_messages {
                 return Err(ChannelError::QueueFull);
             }
-            (ch.max_messages, pr)
+            pr
         };
-        let _ = max_msgs;
-        let pid = SendPermitId(self.permits.len());
-        self.permits
-            .try_push(
-                SendPermitRecord {
-                    sender_ep,
-                    used: false,
-                },
-                budget,
-            )
-            .map_err(|_| ChannelError::OutOfMemory)?;
         let peer_mut = self.endpoint_mut(peer_ref)?;
-        peer_mut.reserved_permits += 1;
-        Ok(pid)
+        peer_mut
+            .queue
+            .try_reserve(peer_mut.reserved_permits + 1, budget)
+            .map_err(|_| ChannelError::OutOfMemory)?;
+        let mut records = self.permits.as_slice().iter();
+        let slot = match records.position(|record| record.used) {
+            Some(slot) => slot,
+            None => {
+                let unused = SendPermitRecord {
+                    sender_ep,
+                    generation: 0,
+                    used: true,
+                };
+                self.permits
+                    .try_push(unused, budget)
+                    .map_err(|_| ChannelError::OutOfMemory)?;
+                self.permits.len() - 1
+            }
+        };
+        let record = self
+            .permits
+            .get_mut(slot)
+            .ok_or(ChannelError::InvalidPermit)?;
+        let generation = record.generation + 1;
+        *record = SendPermitRecord {
+            sender_ep,
+            generation,
+            used: false,
+        };
+        self.endpoint_mut(peer_ref)?.reserved_permits += 1;
+        Ok(SendPermitId { slot, generation })
     }
 
-    pub fn abort_send_permit(&mut self, permit: SendPermitId) -> Result<(), ChannelError> {
-        let rec = self
+    /// The record of a permit that nobody has used or given back.
+    fn live_permit(&self, permit: SendPermitId) -> Result<&SendPermitRecord, ChannelError> {
+        let record = self
             .permits
-            .get_mut(permit.0)
+            .get(permit.slot)
             .ok_or(ChannelError::InvalidPermit)?;
-        if rec.used {
+        if record.used || record.generation != permit.generation {
             return Err(ChannelError::PermitAlreadyUsed);
         }
-        rec.used = true;
-        let ep = rec.sender_ep;
+        Ok(record)
+    }
+
+    /// Give the place back, or take it for the message that is being sent.
+    pub fn abort_send_permit(&mut self, permit: SendPermitId) -> Result<(), ChannelError> {
+        let ep = self.live_permit(permit)?.sender_ep;
+        if let Some(record) = self.permits.get_mut(permit.slot) {
+            record.used = true;
+        }
         let peer_ref = self.peer_endpoint_ref(ep)?;
         if let Ok(peer_mut) = self.endpoint_mut(peer_ref) {
             peer_mut.reserved_permits = peer_mut.reserved_permits.saturating_sub(1);
@@ -1126,7 +1159,24 @@ impl IpcRuntime {
         handles: &[HandleTransferItem],
         budget: &mut AllocBudget,
     ) -> Result<u64, ChannelError> {
-        let pre = self.validate_send_preconditions(permit, sender_ep, payload.len())?;
+        // What cannot be sent is refused before it is copied.
+        self.validate_send_preconditions(permit, sender_ep, payload.len())?;
+        let payload = MsgPayload::try_from_slice(payload, budget)?;
+        self.channel_send_payload(permit, sender_ep, payload, handles, budget)
+    }
+
+    /// [`Self::channel_send_one_way`] for bytes that are in the message's own memory already. With
+    /// a permit and without handles this allocates nothing.
+    pub fn channel_send_payload(
+        &mut self,
+        permit: Option<SendPermitId>,
+        sender_ep: EndpointRef,
+        payload: MsgPayload,
+        handles: &[HandleTransferItem],
+        budget: &mut AllocBudget,
+    ) -> Result<u64, ChannelError> {
+        let len = payload.as_slice().len();
+        let pre = self.validate_send_preconditions(permit, sender_ep, len)?;
         self.ensure_not_fenced_tombstone(pre.sender_tid)?;
 
         // Phase 1: Validate ALL handles & allocate buffers BEFORE mutating any state!
@@ -1138,7 +1188,6 @@ impl IpcRuntime {
             handles,
             budget,
         )?;
-        let prepared_payload = MsgPayload::try_from_slice(payload, budget)?;
 
         // Phase 2: Atomic commit! Push onto queue BEFORE mutating permit/seq/sender handles so OOM rolls back cleanly.
         let seq = self.endpoint(sender_ep)?.next_send_seq;
@@ -1149,22 +1198,20 @@ impl IpcRuntime {
                 sender_label: pre.sender_label,
                 seq,
             },
-            payload: prepared_payload,
+            payload,
             handles: prepared_handles,
             call_id: None,
             reply_token: None,
         };
-        self.endpoint_mut(pre.peer_ref)?
-            .queue
-            .try_push(msg, budget)
+        let peer = self.endpoint_mut(pre.peer_ref)?;
+        // The memory of those who have a permit stays theirs.
+        let places = peer.reserved_permits + usize::from(permit.is_none());
+        peer.queue
+            .try_reserve(places, budget)
+            .and_then(|()| peer.queue.try_push(msg, budget))
             .map_err(|_| ChannelError::OutOfMemory)?;
-        if let Some(pid) = permit
-            && let Some(rec) = self.permits.get_mut(pid.0)
-        {
-            rec.used = true;
-            if let Ok(peer_mut) = self.endpoint_mut(pre.peer_ref) {
-                peer_mut.reserved_permits = peer_mut.reserved_permits.saturating_sub(1);
-            }
+        if let Some(permit) = permit {
+            self.abort_send_permit(permit)?;
         }
         self.endpoint_mut(sender_ep)?.next_send_seq += 1;
         self.commit_remove_handles(pre.sender_tid, handles);
@@ -1177,15 +1224,10 @@ impl IpcRuntime {
         sender_ep: EndpointRef,
         payload_len: usize,
     ) -> Result<SendPreconditions, ChannelError> {
-        if let Some(pid) = permit {
-            let rec = self
-                .permits
-                .as_slice()
-                .get(pid.0)
-                .ok_or(ChannelError::InvalidPermit)?;
-            if rec.used || rec.sender_ep != sender_ep {
-                return Err(ChannelError::PermitAlreadyUsed);
-            }
+        if let Some(permit) = permit
+            && self.live_permit(permit)?.sender_ep != sender_ep
+        {
+            return Err(ChannelError::PermitAlreadyUsed);
         }
         let ch = self
             .channels

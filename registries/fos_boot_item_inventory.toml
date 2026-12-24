@@ -4554,6 +4554,26 @@ removal_bead = "fos-gmu0o.3.5"
 file = "crates/frame/fos-boot/src/nucleus.rs"
 module = "crate::nucleus"
 kind = "fn"
+name = "drop_handle"
+class = "service_policy_or_protocol"
+owner = "hosted-plane"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "escrow_handle"
+class = "service_policy_or_protocol"
+owner = "hosted-plane"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
 name = "handle_service_send"
 class = "service_policy_or_protocol"
 owner = "ffsd"
@@ -7690,6 +7710,16 @@ class = "service_policy_or_protocol"
 owner = "ffsd"
 status = "open"
 removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "ServiceAnswer"
+class = "service_policy_or_protocol"
+owner = "hosted-plane"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
 
 [[item]]
 file = "crates/frame/fos-boot/src/nucleus.rs"

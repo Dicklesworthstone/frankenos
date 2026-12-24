@@ -1,6 +1,7 @@
 //! The same bounded, allocation-free decoder runs in the EFI loader and LAB.09.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 extern crate alloc;
 

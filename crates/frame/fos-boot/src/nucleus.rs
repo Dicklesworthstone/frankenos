@@ -45,7 +45,8 @@ use fos_nucleus_region::bootfs::{
     BOOTFS_MAGIC, BOOTFS_PAGE_SIZE, Blake3Hasher, BootfsArchive, SealedBootfsObject, blake3_hash,
 };
 use fos_nucleus_region::channel::{
-    ChannelError, EndpointRef, IpcRuntime, ThreadConfig, ThreadId as ChanThreadId,
+    ChannelError, EndpointRef, IpcRuntime, MsgPayload, SendPermitId, ThreadConfig,
+    ThreadId as ChanThreadId,
 };
 use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
 pub use fos_nucleus_region::elf_loader::TargetIsa;
@@ -79,7 +80,7 @@ use fos_nucleus_region::seccomp_landlock::{
     SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA, SECCOMP_RET_ERRNO,
     SECCOMP_RET_LOG, SeccompData, SockFilter, VerifiedBpfProgram, compose_seccomp_actions,
 };
-use fos_nucleus_region::sessiond::{JournalEventKind, SessionError, SessionRuntime};
+use fos_nucleus_region::sessiond::{JournalEventKind, SessionError, SessionRecord, SessionRuntime};
 use fos_nucleus_region::virtio_pci;
 use fos_nucleus_region::virtio_ring_io::{
     self, BlockFrames, MAX_FRAME, NetFrames, NetLink, ProbeError, ProbeFrames, VirtioBlkBackend,
@@ -1899,8 +1900,8 @@ pub fn arp_request(mac: [u8; 6]) -> [u8; ETH_MIN] {
     };
     let mut arp = [0; 28];
     let mut frame = [0; ETH_MIN];
-    // 28 bytes of ARP and a 14-byte header fit; neither encoder fails then.
     if let Ok(n) = encode_arp(request, &mut arp) {
+        // 28 bytes of ARP and a 14-byte header fit.
         let _ = arp.get(..n).map(|arp| encode_eth(ether, arp, &mut frame));
     }
     frame
@@ -9703,6 +9704,74 @@ impl LoadedIpcState {
             *slot = Some(hv);
         }
     }
+
+    /// Give back a place in a queue that this call has reserved and not used.
+    fn give_back(&mut self, place: SendPermitId) {
+        let given = self.channels.abort_send_permit(place);
+        debug_assert_eq!(given, Ok(()));
+    }
+
+    /// Close ends of this program's channels. One that is closed already may be among them.
+    fn close_ends<const N: usize>(&mut self, ends: [EndpointRef; N]) {
+        for end in ends {
+            let closed = self.channels.close_endpoint(end, false);
+            debug_assert!(closed.is_ok(), "{closed:?}");
+        }
+    }
+}
+
+/// Let go of a handle that this call has made, moved or just found valid. The region that owns it
+/// is open, so nothing refuses that.
+fn drop_handle(
+    access: &mut ProcessAccess<'_>,
+    table: TableId,
+    handle: HandleValue,
+    budget: &mut AllocBudget,
+) {
+    let released = access.release_handle(table, handle, budget);
+    debug_assert_eq!(released, Ok(()));
+}
+
+/// The answer of a service to one request. It has its place in the program's queue and its memory
+/// before the request is taken. So nothing that a service has done stays without an answer.
+struct ServiceAnswer {
+    from: EndpointRef,
+    place: SendPermitId,
+    message: MsgPayload,
+}
+
+impl ServiceAnswer {
+    fn reserve(
+        channels: &mut IpcRuntime,
+        from: EndpointRef,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, AbiErr> {
+        let bytes = FallibleVec::try_with_capacity(MAX_LOADED_IO, budget);
+        let message = MsgPayload {
+            bytes: bytes.map_err(|_| AbiErr::NoMemory)?,
+        };
+        let place = channels.reserve_send_permit(from, budget);
+        Ok(Self {
+            from,
+            place: place.map_err(map_channel_err)?,
+            message,
+        })
+    }
+
+    /// Queue `text` for the program, and return the number of the message.
+    fn send(
+        mut self,
+        channels: &mut IpcRuntime,
+        text: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Option<u64> {
+        let written = self.message.bytes.try_extend_from_slice(text, budget);
+        debug_assert_eq!(written, Ok(()));
+        let place = Some(self.place);
+        let sent = channels.channel_send_payload(place, self.from, self.message, &[], budget);
+        debug_assert!(sent.is_ok(), "{sent:?}");
+        sent.ok()
+    }
 }
 
 #[inline(never)]
@@ -9860,7 +9929,7 @@ fn loaded_region_open(
             }
             Err(e) => {
                 if let Ok(mut access) = sched.process_access() {
-                    let _ = access.release_handle(handles.table, hv, budget);
+                    drop_handle(&mut access, handles.table, hv, budget);
                 }
                 if close_region_steps(sched, sub_id, budget).is_ok() {
                     ipc.subregions_closed += 1;
@@ -9922,7 +9991,7 @@ fn loaded_region_close(
     ipc.subregions[slot_idx] = None;
     ipc.subregions_closed += 1;
     if let Ok(mut access) = sched.process_access() {
-        let _ = access.release_handle(handles.table, hv, budget);
+        drop_handle(&mut access, handles.table, hv, budget);
     }
     (refund, 0)
 }
@@ -9955,7 +10024,7 @@ fn loaded_handle_revoke(
             if let (Some(idx), Some(ipc)) = (ep_idx, ipc_box.first_mut())
                 && let Some(ep) = ipc.endpoints.get(idx).copied().flatten()
             {
-                let _ = ipc.channels.close_endpoint(ep, false);
+                ipc.close_ends([ep]);
                 ipc.closed[idx] = true;
             }
             (0, 0)
@@ -10013,16 +10082,14 @@ fn loaded_channel_create(
         opts
     };
     let Ok(mut access) = sched.process_access() else {
-        let _ = ipc.channels.close_endpoint(ep_a, false);
-        let _ = ipc.channels.close_endpoint(ep_b, false);
+        ipc.close_ends([ep_a, ep_b]);
         return (0, abi_err_bits(AbiErr::BadState));
     };
     let hv_a =
         match access.create_object(handles.table, handles.child, mk_opts(idx_a), None, budget) {
             Ok(h) => h,
             Err(e) => {
-                let _ = ipc.channels.close_endpoint(ep_a, false);
-                let _ = ipc.channels.close_endpoint(ep_b, false);
+                ipc.close_ends([ep_a, ep_b]);
                 return (0, abi_err_bits(map_obj_err(e)));
             }
         };
@@ -10030,17 +10097,15 @@ fn loaded_channel_create(
         match access.create_object(handles.table, handles.child, mk_opts(idx_b), None, budget) {
             Ok(h) => h,
             Err(e) => {
-                let _ = access.release_handle(handles.table, hv_a, budget);
-                let _ = ipc.channels.close_endpoint(ep_a, false);
-                let _ = ipc.channels.close_endpoint(ep_b, false);
+                drop_handle(&mut access, handles.table, hv_a, budget);
+                ipc.close_ends([ep_a, ep_b]);
                 return (0, abi_err_bits(map_obj_err(e)));
             }
         };
     let (Ok(bits_a), Ok(bits_b)) = (encode_handle(hv_a), encode_handle(hv_b)) else {
-        let _ = access.release_handle(handles.table, hv_a, budget);
-        let _ = access.release_handle(handles.table, hv_b, budget);
-        let _ = ipc.channels.close_endpoint(ep_a, false);
-        let _ = ipc.channels.close_endpoint(ep_b, false);
+        drop_handle(&mut access, handles.table, hv_a, budget);
+        drop_handle(&mut access, handles.table, hv_b, budget);
+        ipc.close_ends([ep_a, ep_b]);
         return (0, abi_err_bits(AbiErr::LimitExceeded));
     };
     ipc.endpoints[idx_a] = Some(ep_a);
@@ -10121,7 +10186,7 @@ impl<'a> BoundedSlice<'a> {
 }
 
 /// Mint a capability-scoped device/service channel endpoint in `ipc.escrow_table`
-/// and send `ok_label` with the escrowed handle attached to the bootstrap channel.
+/// and answer `ok_label` with the escrowed handle attached to the bootstrap channel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn open_service_endpoint(
@@ -10129,24 +10194,19 @@ fn open_service_endpoint(
     handles: UserHandles,
     ipc: &mut LoadedIpcState,
     dst_ep_idx: usize,
-    svc_ep: EndpointRef,
+    answer: ServiceAnswer,
     kind: ServiceKind,
     ok_label: &[u8],
     budget: &mut AllocBudget,
 ) {
-    let send_err = |ipc: &mut LoadedIpcState, msg: &[u8], budget: &mut AllocBudget| {
-        let _ = ipc
-            .channels
-            .channel_send_one_way(None, svc_ep, msg, &[], budget);
-    };
     let Some(pair) = (0..MAX_LOADED_CHANNELS)
         .find(|&p| ipc.endpoints[p * 2].is_none() && ipc.endpoints[p * 2 + 1].is_none())
     else {
-        send_err(ipc, b"ERR:LIMIT", budget);
+        answer.send(&mut ipc.channels, b"ERR:LIMIT", budget);
         return;
     };
     let Some(esc_slot) = ipc.escrow_entries.iter().position(Option::is_none) else {
-        send_err(ipc, b"ERR:LIMIT", budget);
+        answer.send(&mut ipc.channels, b"ERR:LIMIT", budget);
         return;
     };
     let (idx_u, idx_k) = (pair * 2, pair * 2 + 1);
@@ -10154,7 +10214,7 @@ fn open_service_endpoint(
         ipc.channels
             .create_channel(ipc.user_tid, ipc.svc_tid, 4, MAX_LOADED_IO, 1, budget)
     else {
-        send_err(ipc, b"ERR:NOMEM", budget);
+        answer.send(&mut ipc.channels, b"ERR:NOMEM", budget);
         return;
     };
     let rights = Rights::READ
@@ -10166,9 +10226,8 @@ fn open_service_endpoint(
     opts.kind = ObjectKind::ChannelEndpoint;
     opts.initial_rights = rights;
     let Ok(mut access) = sched.process_access() else {
-        let _ = ipc.channels.close_endpoint(user_ep, false);
-        let _ = ipc.channels.close_endpoint(kernel_ep, false);
-        send_err(ipc, b"ERR:STATE", budget);
+        ipc.close_ends([user_ep, kernel_ep]);
+        answer.send(&mut ipc.channels, b"ERR:STATE", budget);
         return;
     };
     let escrow_table = match ipc.escrow_table {
@@ -10179,26 +10238,20 @@ fn open_service_endpoint(
                 t
             }
             Err(_) => {
-                let _ = ipc.channels.close_endpoint(user_ep, false);
-                let _ = ipc.channels.close_endpoint(kernel_ep, false);
-                send_err(ipc, b"ERR:NOMEM", budget);
+                ipc.close_ends([user_ep, kernel_ep]);
+                answer.send(&mut ipc.channels, b"ERR:NOMEM", budget);
                 return;
             }
         },
     };
     let Ok(esc_hv) = access.create_object(escrow_table, handles.child, opts, None, budget) else {
-        let _ = ipc.channels.close_endpoint(user_ep, false);
-        let _ = ipc.channels.close_endpoint(kernel_ep, false);
-        send_err(ipc, b"ERR:LIMIT", budget);
+        ipc.close_ends([user_ep, kernel_ep]);
+        answer.send(&mut ipc.channels, b"ERR:LIMIT", budget);
         return;
     };
-    let Ok(reply_seq) = ipc
-        .channels
-        .channel_send_one_way(None, svc_ep, ok_label, &[], budget)
-    else {
-        let _ = access.release_handle(escrow_table, esc_hv, budget);
-        let _ = ipc.channels.close_endpoint(user_ep, false);
-        let _ = ipc.channels.close_endpoint(kernel_ep, false);
+    let Some(reply_seq) = answer.send(&mut ipc.channels, ok_label, budget) else {
+        drop_handle(&mut access, escrow_table, esc_hv, budget);
+        ipc.close_ends([user_ep, kernel_ep]);
         return;
     };
     ipc.endpoints[idx_u] = Some(user_ep);
@@ -10454,7 +10507,7 @@ fn loaded_date(enter: &mut LoadedEntry<'_>) -> Moment {
 }
 
 /// Dispatch one capability-scoped request sent to a kernel service endpoint
-/// (`Bootstrap`, `Console`, `Net`, or `Block`) and queue its reply on the peer.
+/// (`Bootstrap`, `Console`, `Net`, or `Block`) and give the program its `answer`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn handle_service_send<I: LoadedIo>(
@@ -10464,17 +10517,17 @@ fn handle_service_send<I: LoadedIo>(
     ipc: &mut LoadedIpcState,
     ep_idx: usize,
     kind: ServiceKind,
+    answer: ServiceAnswer,
     services: &mut I,
     budget: &mut AllocBudget,
 ) {
-    let Some(svc_ep) = ipc.endpoints.get(ep_idx ^ 1).copied().flatten() else {
-        return;
-    };
-    let Ok(Some(req)) = ipc.channels.channel_receive(svc_ep, budget) else {
+    let Ok(Some(req)) = ipc.channels.channel_receive(answer.from, budget) else {
+        answer.send(&mut ipc.channels, b"ERR:STATE", budget);
         return;
     };
     let body = req.payload.as_slice();
     let Some(mut reply_storage) = alloc_zeroed_buf(MAX_LOADED_IO, budget) else {
+        answer.send(&mut ipc.channels, b"ERR:NOMEM", budget);
         return;
     };
     let mut reply = BoundedSlice::new(reply_storage.as_mut_slice());
@@ -10569,7 +10622,7 @@ fn handle_service_send<I: LoadedIo>(
                         handles,
                         ipc,
                         ep_idx,
-                        svc_ep,
+                        answer,
                         ServiceKind::Console,
                         b"OK:CON",
                         budget,
@@ -10594,7 +10647,7 @@ fn handle_service_send<I: LoadedIo>(
                     reply.push_bytes(b"ERR:NOMEM");
                 } else {
                     open_service_endpoint(
-                        sched, handles, ipc, ep_idx, svc_ep, service, opened, budget,
+                        sched, handles, ipc, ep_idx, answer, service, opened, budget,
                     );
                     return;
                 }
@@ -10733,9 +10786,47 @@ fn handle_service_send<I: LoadedIo>(
             }
         }
     }
-    let _ = ipc
-        .channels
-        .channel_send_one_way(None, svc_ep, reply.as_slice(), &[], budget);
+    answer.send(&mut ipc.channels, reply.as_slice(), budget);
+}
+
+/// Take a handle out of the program's table for the message that will carry it. It gets the rights
+/// that both the handle has and the program names.
+#[inline(never)]
+fn escrow_handle(
+    sched: &mut Scheduler<'_>,
+    handles: UserHandles,
+    ipc: &mut LoadedIpcState,
+    (bits, rights): (u64, Rights),
+    budget: &mut AllocBudget,
+) -> Result<(usize, HandleValue, Rights), AbiErr> {
+    let handle = decode_handle(bits).map_err(|_| AbiErr::BadHandle)?;
+    let mut entries = ipc.escrow_entries.iter();
+    let slot = entries.position(Option::is_none);
+    let slot = slot.ok_or(AbiErr::LimitExceeded)?;
+    let attenuated = {
+        let root = sched.regions().map_err(|_| AbiErr::BadState)?;
+        let found =
+            root.objects
+                .authorize(&root.core, handles.table, handle, None, Rights::TRANSFER);
+        found.map_err(map_obj_err)?.0.rights.intersect(rights)
+    };
+    let mut access = sched.process_access().map_err(|_| AbiErr::BadState)?;
+    let dst_table = match ipc.escrow_table {
+        Some(table) => table,
+        None => {
+            let made = access.create_escrow_table(handles.child, MAX_LOADED_ESCROW, budget);
+            *ipc.escrow_table.insert(made.map_err(map_obj_err)?)
+        }
+    };
+    let spec = TransferSpec {
+        src_table: handles.table,
+        handle,
+        dst_table,
+        dst_region: handles.child,
+        mask: Some(attenuated.union(Rights::TRANSFER)),
+    };
+    let moved = access.transfer(spec, budget).map_err(map_obj_err)?;
+    Ok((slot, moved, attenuated))
 }
 
 #[inline(never)]
@@ -10798,70 +10889,36 @@ fn loaded_channel_send<I: LoadedIo>(
             _ => return Err("reason=loaded_memory"),
         }
     }
-    if xfer_bits != 0 && ipc.service_kinds.get(ep_idx).copied().flatten().is_some() {
+    let kind = ipc.service_kinds.get(ep_idx).copied().flatten();
+    if xfer_bits != 0 && kind.is_some() {
         return Ok((0, abi_err_bits(AbiErr::InvalidArgument)));
     }
     let permit = match ipc.channels.reserve_send_permit(ep_ref, budget) {
         Ok(p) => p,
         Err(e) => return Ok((0, abi_err_bits(map_channel_err(e)))),
     };
-    let mut escrowed: Option<(usize, HandleValue, Rights)> = None;
-    if xfer_bits != 0 {
-        let Ok(xfer_hv) = decode_handle(xfer_bits) else {
-            let _ = ipc.channels.abort_send_permit(permit);
-            return Ok((0, abi_err_bits(AbiErr::BadHandle)));
-        };
-        let Some(esc_slot) = ipc.escrow_entries.iter().position(Option::is_none) else {
-            let _ = ipc.channels.abort_send_permit(permit);
-            return Ok((0, abi_err_bits(AbiErr::LimitExceeded)));
-        };
-        let attenuated = {
-            let Ok(root) = sched.regions() else {
-                let _ = ipc.channels.abort_send_permit(permit);
-                return Ok((0, abi_err_bits(AbiErr::BadState)));
-            };
-            match root
-                .objects
-                .authorize(&root.core, handles.table, xfer_hv, None, Rights::TRANSFER)
-            {
-                Ok((entry, _)) => entry.rights.intersect(Rights::from_bits(xfer_rights_bits)),
+    // A program that does not take its answers gets no further request done.
+    let from = ipc.endpoints.get(ep_idx ^ 1).copied().flatten();
+    let service = match (kind.zip(services), from) {
+        (Some((kind, services)), Some(from)) => {
+            match ServiceAnswer::reserve(&mut ipc.channels, from, budget) {
+                Ok(answer) => Some((kind, answer, services)),
                 Err(e) => {
-                    let _ = ipc.channels.abort_send_permit(permit);
-                    return Ok((0, abi_err_bits(map_obj_err(e))));
+                    ipc.give_back(permit);
+                    return Ok((0, abi_err_bits(e)));
                 }
             }
-        };
-        let Ok(mut access) = sched.process_access() else {
-            let _ = ipc.channels.abort_send_permit(permit);
-            return Ok((0, abi_err_bits(AbiErr::BadState)));
-        };
-        let escrow_table = match ipc.escrow_table {
-            Some(t) => t,
-            None => match access.create_escrow_table(handles.child, MAX_LOADED_ESCROW, budget) {
-                Ok(t) => {
-                    ipc.escrow_table = Some(t);
-                    t
-                }
-                Err(e) => {
-                    let _ = ipc.channels.abort_send_permit(permit);
-                    return Ok((0, abi_err_bits(map_obj_err(e))));
-                }
-            },
-        };
-        match access.transfer(
-            TransferSpec {
-                src_table: handles.table,
-                handle: xfer_hv,
-                dst_table: escrow_table,
-                dst_region: handles.child,
-                mask: Some(attenuated.union(Rights::TRANSFER)),
-            },
-            budget,
-        ) {
-            Ok(esc_hv) => escrowed = Some((esc_slot, esc_hv, attenuated)),
+        }
+        _ => None,
+    };
+    let mut escrowed = None;
+    if xfer_bits != 0 {
+        let carried = (xfer_bits, Rights::from_bits(xfer_rights_bits));
+        match escrow_handle(sched, handles, ipc, carried, budget) {
+            Ok(taken) => escrowed = Some(taken),
             Err(e) => {
-                let _ = ipc.channels.abort_send_permit(permit);
-                return Ok((0, abi_err_bits(map_obj_err(e))));
+                ipc.give_back(permit);
+                return Ok((0, abi_err_bits(e)));
             }
         }
     }
@@ -10872,11 +10929,14 @@ fn loaded_channel_send<I: LoadedIo>(
         {
             Ok(seq) => seq,
             Err(e) => {
-                let _ = ipc.channels.abort_send_permit(permit);
+                ipc.give_back(permit);
+                if let Some((_, answer, _)) = service {
+                    ipc.give_back(answer.place);
+                }
                 if let (Some((_, esc_hv, _)), Some(esc_table)) = (escrowed, ipc.escrow_table)
                     && let Ok(mut access) = sched.process_access()
                 {
-                    let _ = access.release_handle(esc_table, esc_hv, budget);
+                    drop_handle(&mut access, esc_table, esc_hv, budget);
                 }
                 return Ok((0, abi_err_bits(map_channel_err(e))));
             }
@@ -10886,10 +10946,10 @@ fn loaded_channel_send<I: LoadedIo>(
     }
     // Dispatch capability-scoped kernel service endpoints (`Bootstrap`, `Console`,
     // `Net`, `Block`) synchronously over their kernel peer endpoint.
-    if let (Some(kind), Some(services)) =
-        (ipc.service_kinds.get(ep_idx).copied().flatten(), services)
-    {
-        handle_service_send(sched, enter, handles, ipc, ep_idx, kind, services, budget);
+    if let Some((kind, answer, services)) = service {
+        handle_service_send(
+            sched, enter, handles, ipc, ep_idx, kind, answer, services, budget,
+        );
     }
     Ok((len as u64, 0))
 }
@@ -10954,7 +11014,7 @@ fn loaded_channel_receive(
         if let (Some((esc_hv, _, _)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table)
             && let Ok(mut access) = sched.process_access()
         {
-            let _ = access.release_handle(esc_table, esc_hv, budget);
+            drop_handle(&mut access, esc_table, esc_hv, budget);
         }
         return Ok((abi_err_bits(AbiErr::BufferTooSmall), 0));
     }
@@ -10969,7 +11029,7 @@ fn loaded_channel_receive(
                     (take_escrow(ipc), ipc.escrow_table)
                     && let Ok(mut access) = sched.process_access()
                 {
-                    let _ = access.release_handle(esc_table, esc_hv, budget);
+                    drop_handle(&mut access, esc_table, esc_hv, budget);
                 }
                 return Ok((abi_err_bits(AbiErr::BadAddress), 0));
             }
@@ -11001,12 +11061,12 @@ fn loaded_channel_receive(
                     recv_handle = bits;
                 }
                 Err(e) => {
-                    let _ = access.release_handle(handles.table, hv, budget);
+                    drop_handle(&mut access, handles.table, hv, budget);
                     return Ok((abi_err_bits(e), 0));
                 }
             },
             Err(e) => {
-                let _ = access.release_handle(esc_table, esc_hv, budget);
+                drop_handle(&mut access, esc_table, esc_hv, budget);
                 return Ok((abi_err_bits(map_obj_err(e)), 0));
             }
         }
@@ -11030,8 +11090,8 @@ fn teardown_loaded_ipc(
             ipc.subregions_closed += 1;
         }
     }
-    for ep in ipc.endpoints.iter().flatten() {
-        let _ = ipc.channels.close_endpoint(*ep, false);
+    for ep in ipc.endpoints.into_iter().flatten() {
+        ipc.close_ends([ep]);
     }
     Ok((ipc.subregions_closed, issued))
 }
@@ -11313,6 +11373,10 @@ fn run_instance<I: LoadedIo>(
                             .is_none_or(|o| o.refcount == 0)
                         && let Some(ep) = ipc.endpoints.get(ep_idx).copied().flatten()
                     {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "only an end that is not there cannot be closed"
+                        )]
                         let _ = ipc.channels.close_endpoint(ep, false);
                         ipc.closed[ep_idx] = true;
                     }
@@ -12264,6 +12328,10 @@ impl KernelWarden {
                 let opened = engine.begin_dispatch(permit_id, asked.broker_id, now, 0, budget);
                 if opened.is_err() {
                     // A program that tries again asks for a new one.
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the permit is the one from above, and still live"
+                    )]
                     let _ = engine.abort_permit(permit_id);
                 }
                 opened
@@ -12292,11 +12360,19 @@ impl KernelWarden {
         } else {
             ReceiptOutcome::IrrecoverablyUnknown
         };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the ticket has a receipt, and only one end"
+        )]
         let _ = self.engine.finish_dispatch(ticket, outcome);
     }
 
     /// Write down that nothing left.
     fn withdraw(&mut self, ticket: DispatchTicket) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the ticket has a receipt, and only one end"
+        )]
         let _ = self
             .engine
             .finish_dispatch(ticket, ReceiptOutcome::ConfirmedNotExecuted);
@@ -12913,6 +12989,52 @@ impl KernelAgentPlane {
         })
     }
 
+    /// Write what the active session does into its journal.
+    fn note(
+        &mut self,
+        kind: JournalEventKind,
+        reason: u32,
+        prompt: Option<u64>,
+        budget: &mut AllocBudget,
+    ) -> Result<(), SessionError> {
+        self.tick = self.tick.saturating_add(1);
+        let (session, tick) = (self.active_session_id, self.tick);
+        let written = self
+            .sessions
+            .append_journal_event(session, tick, kind, reason, prompt, false, budget);
+        written.map(|_| ())
+    }
+
+    /// Close the active session and go on in a new one, with `units` of its budget. That one gets
+    /// no right that the old one had given up. If a step fails after the old session is closed,
+    /// the new one is the active one all the same, without what it did not get.
+    #[inline(never)]
+    fn hand_over(
+        &mut self,
+        units: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<SessionRecord, SessionError> {
+        let old = self.active_session_id;
+        let next = self.sessions.handoff_session(old, units, budget)?;
+        self.active_session_id = next.session_id;
+        self.active_principal_id = next.principal_id;
+        self.active_exec_zone_id = next.exec_zone_id;
+        self.active_handle_id = 0;
+        // One that the gateway does not know has no right to pass on.
+        let had = self.gateway.revoke_channel_grant(old, 0);
+        let closed = had.and_then(|had| self.gateway.close_session(old).map(|()| had));
+        let had = closed.map_err(|_| SessionError::SessionNotFound)?;
+        self.active_handle_id = self.sessions.mint_zone_handle(next.session_id, budget)?;
+        let rights = had & (CAP_ATLAS_QUERY | CAP_SESSION_READ);
+        self.gateway
+            .open_session(next.session_id, next.principal_id, rights, budget)
+            .map_err(|_| SessionError::OutOfMemory)?;
+        self.note(JournalEventKind::Handoff, 0, None, budget)?;
+        let prompt = Some(self.secret_prompt_id);
+        self.note(JournalEventKind::PromptRef, 0, prompt, budget)?;
+        Ok(next)
+    }
+
     #[inline(never)]
     fn format_mcp(&self, budget: &mut AllocBudget) -> Result<Vec<u8>, i64> {
         let Some(mut tmp) = alloc_zeroed_buf(384, budget) else {
@@ -13476,6 +13598,10 @@ impl LinuxStream {
     /// End the connection, for a program that wants nothing more of it, or that never `accepted`
     /// it. The peer hears so if it has one. If it said something that nobody has read, or that
     /// comes only now, a reset tells it that this is lost, as Linux does.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the peer may be gone by now, and Linux does not say so here"
+    )]
     fn end<I: LoadedIo>(
         &mut self,
         accepted: bool,
@@ -13487,7 +13613,6 @@ impl LinuxStream {
             && !self.tcp.was_reset()
         {
             let opening = self.tcp.opening();
-            // The peer may be gone by now, and Linux does not say so here.
             if accepted && !opening && self.tcp.ready().is_empty() {
                 self.tcp.hear_no_more();
                 let _ = self.step(warden, svc, (StreamCall::Finish, CLOSE_PATIENCE), budget);
@@ -15789,22 +15914,17 @@ fn linux_mcp_execute<I: LoadedIo>(
                     arg_value,
                 },
             );
-            proc.agent.tick = proc.agent.tick.saturating_add(1);
-            let tick = proc.agent.tick;
+            // What the journal does not take gets no answer.
+            let unwritten = |_| -LINUX_ENOMEM;
             match resp {
                 McpResponse::ToolResult {
                     is_error: false,
                     envelope,
                 } => {
-                    let _ = proc.agent.sessions.append_journal_event(
-                        proc.agent.active_session_id,
-                        tick,
-                        JournalEventKind::ToolCall,
-                        envelope.method_id,
-                        None,
-                        false,
-                        budget,
-                    );
+                    let method = envelope.method_id;
+                    proc.agent
+                        .note(JournalEventKind::ToolCall, method, None, budget)
+                        .map_err(unwritten)?;
                     let mut tbuf = [0u8; 24];
                     let mut tbs = BoundedSlice::new(&mut tbuf);
                     tbs.push_bytes(b"mcp:");
@@ -15833,15 +15953,10 @@ fn linux_mcp_execute<I: LoadedIo>(
                     is_error: true,
                     envelope,
                 } => {
-                    let _ = proc.agent.sessions.append_journal_event(
-                        proc.agent.active_session_id,
-                        tick,
-                        JournalEventKind::EffectDenied,
-                        u32::from(envelope.teaching_hint_id),
-                        None,
-                        false,
-                        budget,
-                    );
+                    let hint = u32::from(envelope.teaching_hint_id);
+                    proc.agent
+                        .note(JournalEventKind::EffectDenied, hint, None, budget)
+                        .map_err(unwritten)?;
                     let mut tbuf = [0u8; 24];
                     let mut tbs = BoundedSlice::new(&mut tbuf);
                     tbs.push_bytes(b"mcp_deny:");
@@ -15950,53 +16065,13 @@ fn linux_mcp_execute<I: LoadedIo>(
             {
                 bs.push_bytes(b"ERR budget_overcommitted\n");
             } else {
-                match proc
-                    .agent
-                    .sessions
-                    .handoff_session(old_sid, req_budget, budget)
-                {
+                match proc.agent.hand_over(req_budget, budget) {
                     Ok(succ) => {
                         let old_handle_denied = proc
                             .agent
                             .sessions
                             .access_zone_handle(succ.session_id, old_hid)
                             == Err(SessionError::HandleIsolationDenied);
-                        let new_hid = proc
-                            .agent
-                            .sessions
-                            .mint_zone_handle(succ.session_id, budget)
-                            .unwrap_or(0);
-                        let _ = proc.agent.gateway.close_session(old_sid);
-                        let _ = proc.agent.gateway.open_session(
-                            succ.session_id,
-                            succ.principal_id,
-                            CAP_ATLAS_QUERY | CAP_SESSION_READ,
-                            budget,
-                        );
-                        proc.agent.tick = proc.agent.tick.saturating_add(1);
-                        let _ = proc.agent.sessions.append_journal_event(
-                            succ.session_id,
-                            proc.agent.tick,
-                            JournalEventKind::Handoff,
-                            0,
-                            None,
-                            false,
-                            budget,
-                        );
-                        let _ = proc.agent.sessions.append_journal_event(
-                            succ.session_id,
-                            proc.agent.tick + 1,
-                            JournalEventKind::PromptRef,
-                            0,
-                            Some(proc.agent.secret_prompt_id),
-                            false,
-                            budget,
-                        );
-                        proc.agent.tick = proc.agent.tick.saturating_add(1);
-                        proc.agent.active_session_id = succ.session_id;
-                        proc.agent.active_principal_id = succ.principal_id;
-                        proc.agent.active_exec_zone_id = succ.exec_zone_id;
-                        proc.agent.active_handle_id = new_hid;
                         linux_witness_record(
                             services.as_deref_mut(),
                             WITNESS_KIND_MCP_CALL,
@@ -16021,7 +16096,16 @@ fn linux_mcp_execute<I: LoadedIo>(
                     Err(SessionError::BudgetOvercommitted) => {
                         bs.push_bytes(b"ERR budget_overcommitted\n");
                     }
-                    Err(_) => bs.push_bytes(b"ERR handoff_failed\n"),
+                    Err(_) => {
+                        linux_witness_record(
+                            services.as_deref_mut(),
+                            WITNESS_KIND_MCP_CALL,
+                            WITNESS_DECISION_DENY,
+                            LINUX_ENOMEM as u8,
+                            "session_handoff",
+                        )?;
+                        bs.push_bytes(b"ERR handoff_failed\n");
+                    }
                 }
             }
         }
@@ -18058,8 +18142,12 @@ fn linux_datagram_call<I: LoadedIo>(
     };
     let told = datagram_calls::answer(&mut calls, socket.1, call, args)?;
     if let LinuxSyscall::Bind | LinuxSyscall::Connect | LinuxSyscall::Shutdown = call {
-        // From here on the card receives for it, or no longer. If the card fails, a read says so.
+        // From here on the card receives for it, or no longer.
         let answers = calls.proc.warden.may_be_heard();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "if the card fails, a read says so"
+        )]
         let _ = (calls.services).datagram_hear(false, answers, calls.budget);
     }
     Ok(told)
@@ -18077,7 +18165,7 @@ fn linux_open_datagrams<I: LoadedIo>(proc: &mut LinuxProcState, services: Option
     match proc.alloc_fd(LinuxFd::UdpSocket { number, seen }) {
         Ok(descriptor) => descriptor as i64,
         Err(errno) => {
-            // It is there.
+            #[expect(clippy::let_underscore_must_use, reason = "the socket is there")]
             let _ = svc.datagrams().close(number);
             errno
         }
@@ -18085,7 +18173,11 @@ fn linux_open_datagrams<I: LoadedIo>(proc: &mut LinuxProcState, services: Option
 }
 
 /// The datagram socket `number` is gone, and the card stops receiving if it was the last that
-/// could hear from another machine. If the card fails now, the next to use it is told.
+/// could hear from another machine.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "the socket is there, and if the card fails, its next user is told"
+)]
 fn linux_close_datagrams<I: LoadedIo>(
     proc: &LinuxProcState,
     svc: &mut I,
@@ -18397,7 +18489,10 @@ fn linux_datagram_refusal<I: LoadedIo>(
     let Some(svc) = services else {
         return 0;
     };
-    // If the card fails, nothing new has come. A read says why.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "if the card fails, nothing new has come, and a read says why"
+    )]
     let _ = svc.datagram_hear(false, proc.warden.may_be_heard(), budget);
     if svc.datagrams().take_refusal(number) == Ok(true) {
         LINUX_ECONNREFUSED as u32
@@ -19287,8 +19382,12 @@ fn linux_shutdown_stream<I: LoadedIo>(
     }
     if let Some(svc) = services.filter(|_| tells) {
         // This sends it. The calls after this one, `close` among them, send it again if it is
-        // lost, and one of them says what became of the connection.
+        // lost.
         let call = (StreamCall::Finish, 1);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a later call says what became of the connection"
+        )]
         let _ = linux_stream_step(warden, svc, (is, first), call, budget);
     }
     0
@@ -19404,8 +19503,11 @@ fn linux_close<I: LoadedIo>(
     if let Some(file) = on_disk
         && !proc.is_open(file)
     {
-        // Nobody can sync it again. If the loss cannot be recorded either, the
-        // file stays in `files`, and the end of the instance tries once more.
+        // Nobody can sync it again.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "with no record it stays in `files`, and the end of the instance tries again"
+        )]
         let _ = linux_lose_file(proc, services, file);
     }
     Some(settled)
@@ -19743,6 +19845,7 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
                 descriptors.set_closes(number, true);
             } else {
                 let io = self.services.as_deref_mut();
+                // `close_range` does not say so, but the log has each loss.
                 let _ = linux_close(self.proc, io, number as u64, self.budget);
             }
         }
@@ -21192,7 +21295,10 @@ fn linux_hear<I: LoadedIo>(
                     && proc.listens_outside(file)
                     && let Some(svc) = services.as_deref_mut()
                 {
-                    // What fails here, `accept` reports.
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "what fails here, `accept` reports"
+                    )]
                     let _ = linux_welcome(proc, svc, (file, port), budget);
                 }
             }
@@ -21200,8 +21306,11 @@ fn linux_hear<I: LoadedIo>(
                 if let Some(call) = linux_next_call(is, stream, want)
                     && let Some((stream, svc)) = stream.first_mut().zip(services.as_deref_mut())
                 {
-                    // What fails here, the next call reports.
                     let socket = (is, stream);
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "what fails here, the next call reports"
+                    )]
                     let _ = linux_stream_step(&mut proc.warden, svc, socket, (call, 1), budget);
                 }
             }
@@ -22648,6 +22757,7 @@ fn linux_end_child<I: LoadedIo>(
 ) -> Result<(LoadedStop, Option<bool>), &'static str> {
     const ERR: &str = "reason=loaded_process";
     for number in 0..BOOT_MAX_DESCRIPTORS as u64 {
+        // Nobody is left to hear it, and the log has each loss.
         let _ = linux_close(proc, services.as_deref_mut(), number, budget);
     }
     if !linux_share_back(enter, proc)? {
@@ -22991,6 +23101,7 @@ fn linux_execve<I: LoadedIo>(
     proc.shown.exec(proc.task.pid, comm, (path, ino), program);
     for number in 0..BOOT_MAX_DESCRIPTORS {
         if proc.task.descriptors.closes(number) {
+            // `execve` does not say so, but the log has each loss.
             let _ = linux_close(proc, services.as_deref_mut(), number as u64, budget);
         }
     }
@@ -23318,14 +23429,14 @@ fn run_linux_instance<I: LoadedIo>(
                     bs.push_bytes(b"seccomp_kill:");
                     bs.push_u64(nr);
                     let target = core::str::from_utf8(bs.as_slice()).unwrap_or("seccomp_kill");
-                    let _ = linux_witness_record(
+                    let recorded = linux_witness_record(
                         services.as_deref_mut(),
                         WITNESS_KIND_POLICY_DENY,
                         WITNESS_DECISION_DENY,
                         LINUX_EPERM as u8,
                         target,
                     );
-                    if proc.task.pid != thread {
+                    if proc.task.pid != thread && recorded.is_ok() {
                         match linux_end_child(enter, proc, services.as_deref_mut(), 31, budget) {
                             Ok(next) => (stop, again) = next,
                             Err(reason) => break Err(reason),
@@ -23348,6 +23459,7 @@ fn run_linux_instance<I: LoadedIo>(
         }
         if let Some(code) = code {
             for file in 0..BOOT_MAX_FDS {
+                // What stays unwritten is found below, as a loss.
                 let _ = linux_settle_file(proc, services.as_deref_mut(), file, budget);
             }
             match sched.exit_current(0, budget, &NoopYield) {
@@ -23432,6 +23544,7 @@ fn run_linux_instance<I: LoadedIo>(
         unsaved |= linux_lose_file(proc, services.as_deref_mut(), file).is_err();
         // The peers of a killed program hear of it too.
         if let Some(LinuxFd::TcpSocket { .. }) = proc.fds[file] {
+            // The peer may be gone by now, and nobody is left to hear it.
             let _ = linux_settle_file(proc, services.as_deref_mut(), file, budget);
         }
         let socket = proc.datagram_socket(file as u64);
@@ -28898,19 +29011,45 @@ mod tests {
         }
     }
 
-    /// What a native program hears from the kernel's services for each of `requests`. `OPEN` goes
-    /// to the channel that it starts with, and the others go to the one of their service.
-    fn ask_services(io: &mut SimLoadedIo, requests: &[&str]) -> std::vec::Vec<std::string::String> {
+    /// One call of a native program to a service of the kernel.
+    #[derive(Clone, Copy)]
+    enum Talk<'a> {
+        /// `OPEN` goes to the channel that the program starts with, and the others go to the one of
+        /// their service.
+        Ask(&'a str),
+        /// Take the next answer from the channel of the last request.
+        Hear,
+    }
+
+    /// What each of the calls returns: the text of an answer, none for a request that the kernel
+    /// has taken, or the refusal.
+    type Heard = std::vec::Vec<Result<std::string::String, u64>>;
+
+    fn talk_to_services(io: &mut SimLoadedIo, talk: &[Talk<'_>]) -> Heard {
+        talk_short_of_memory(io, talk, None).unwrap()
+    }
+
+    /// The same if the kernel's allocation `fail_at` fails, unless that ends the program.
+    fn talk_short_of_memory(
+        io: &mut SimLoadedIo,
+        talk: &[Talk<'_>],
+        fail_at: Option<usize>,
+    ) -> Option<Heard> {
         let mut elf = three_segment_elf(62, 6);
         elf.resize(0x2000 + 1024, 0);
         elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&1024u64.to_le_bytes());
         let first = (1u64 << 32) | 1;
-        let (mut newest, mut net, mut blk) = (first, 0, 0);
+        let (mut newest, mut net, mut blk, mut to) = (first, 0, 0, first);
         let (data, mut at) = (WINDOW.base + 0x2000, 0);
         let mut script = std::vec::Vec::new();
-        for (nth, request) in (0..).zip(requests) {
+        for (nth, talk) in (0..).zip(talk) {
+            let Talk::Ask(request) = talk else {
+                let into = data + 0x400 + 64 * nth;
+                script.push(call_args(CHANNEL_RECEIVE_ID, to, into, [64, 0, 0, 0]));
+                continue;
+            };
             elf[0x2000 + at..][..request.len()].copy_from_slice(request.as_bytes());
-            let to = match request.split(':').next() {
+            to = match request.split(':').next() {
                 Some("OPEN") => first,
                 Some("BLK" | "EXT4") => blk,
                 _ => net,
@@ -28921,27 +29060,374 @@ mod tests {
                 "OPEN:BLK" => blk = newest,
                 _ => {}
             }
-            let (from, into) = (data + at as u64, data + 0x400 + 64 * nth);
-            let len = request.len() as u64;
+            let (from, len) = (data + at as u64, request.len() as u64);
             script.push(call_args(CHANNEL_SEND_ID, to, 0, [from, len, 0, 0]));
-            script.push(call_args(CHANNEL_RECEIVE_ID, to, into, [64, 0, 0, 0]));
             at += request.len().next_multiple_of(8);
         }
         script.push(call(THREAD_EXIT_ID, 0));
         let mut ram = Vec::new();
         let (result, seen, _) =
-            boot_loaded_with_service(&elf, &script, None, false, Some(io), Some(&mut ram));
-        assert_eq!(result, Ok(()));
-        // After the start, each request has two results. The second is its answer's length.
-        let mut answers = std::vec::Vec::new();
-        for nth in 0..requests.len() {
-            let Seen::Call(len, _) = seen[2 + 2 * nth] else {
-                panic!("{seen:?}");
-            };
-            let answer = &ram[0x2400 + 64 * nth..][..len as usize];
-            answers.push(std::string::String::from_utf8(answer.to_vec()).unwrap());
+            boot_loaded_with_service(&elf, &script, fail_at, false, Some(io), Some(&mut ram));
+        assert!(result.is_ok() || fail_at.is_some(), "{result:?}");
+        result.ok()?;
+        // The start comes before them.
+        let results = seen[1..].iter().zip(talk).enumerate();
+        let results = results.map(|(nth, (seen, talk))| match (talk, seen) {
+            (Talk::Ask(_), Seen::Call(_, 0)) => Ok(std::string::String::new()),
+            (Talk::Ask(_), Seen::Call(_, refused)) => Err(*refused),
+            (Talk::Hear, Seen::Call(len, _)) if *len <= 64 => {
+                let answer = &ram[0x2400 + 64 * nth..][..*len as usize];
+                Ok(std::string::String::from_utf8(answer.to_vec()).unwrap())
+            }
+            (Talk::Hear, Seen::Call(refused, _)) => Err(*refused),
+            _ => panic!("{seen:?}"),
+        });
+        Some(results.collect())
+    }
+
+    /// What a native program hears from the kernel's services for each of `requests`.
+    fn ask_services(io: &mut SimLoadedIo, requests: &[&str]) -> std::vec::Vec<std::string::String> {
+        let mut talk = std::vec::Vec::new();
+        for request in requests {
+            talk.extend([Talk::Ask(request), Talk::Hear]);
         }
-        answers
+        let results = talk_to_services(io, &talk);
+        results
+            .chunks(2)
+            .map(|two| two[1].clone().unwrap())
+            .collect()
+    }
+
+    /// A service does nothing that the program would not hear of. While four answers wait, it takes
+    /// no further request, and the program is told so (`fos-gmu0o.19`).
+    #[test]
+    fn fos_gmu0o_19_a_service_does_nothing_without_an_answer() {
+        use Talk::{Ask, Hear};
+        let answer = |text: &str| Ok(std::string::String::from(text));
+        let taken = || answer("");
+        let full = || Err(abi_err_bits(AbiErr::RingFull));
+        let mut io = SimLoadedIo::new(b"");
+        let heard = talk_to_services(
+            &mut io,
+            &[
+                Ask("OPEN:BLK"),
+                Hear,
+                Ask("EXT4:WRITE:a:1"),
+                Ask("EXT4:WRITE:b:12"),
+                Ask("EXT4:WRITE:c:123"),
+                Ask("EXT4:WRITE:d:1234"),
+                Ask("EXT4:WRITE:e:12345"),
+                Ask("EXT4:WRITE:e:12345"),
+                Ask("EXT4:WRITE:e:12345"),
+                Ask("EXT4:WRITE:e:12345"),
+                Hear,
+                Ask("EXT4:WRITE:f:123456"),
+                Hear,
+                Hear,
+                Hear,
+                Hear,
+                Hear,
+            ],
+        );
+        assert_eq!(
+            heard,
+            [
+                taken(),
+                answer("OK:BLK"),
+                taken(),
+                taken(),
+                taken(),
+                taken(),
+                // Each of them gives its own place back.
+                full(),
+                full(),
+                full(),
+                full(),
+                answer("OK:1"),
+                taken(),
+                answer("OK:2"),
+                answer("OK:3"),
+                answer("OK:4"),
+                answer("OK:6"),
+                Err(abi_err_bits(AbiErr::WouldBlock)),
+            ]
+        );
+        assert_eq!(io.ext4_stat("e"), Err("enoent"));
+        let done = ["a", "b", "c", "d", "f"].map(|name| {
+            assert!(io.ext4_stat(name).is_ok(), "{name}");
+            std::format!("kind=ext4_fsync dec=ALLOW out=0 target={name}")
+        });
+        assert_eq!(said(&mut io), done);
+    }
+
+    /// If an allocation fails, the request that needed it is refused and does nothing, or it gets
+    /// an answer. It keeps no place, so the next four have theirs (`fos-gmu0o.19`).
+    #[test]
+    fn fos_gmu0o_19_a_lack_of_memory_takes_no_place() {
+        use Talk::{Ask, Hear};
+        let mut talk = std::vec![Ask("OPEN:BLK"), Hear, Ask("EXT4:WRITE:a:1"), Hear];
+        talk.extend([Ask("EXT4:WRITE:b:12"); 4]);
+        talk.extend([Hear; 4]);
+        let whole = talk_to_services(&mut SimLoadedIo::new(b""), &talk);
+        assert!(whole.iter().all(Result::is_ok), "{whole:?}");
+        let (no_memory, nothing) = (AbiErr::NoMemory, AbiErr::WouldBlock);
+        let refusal = [no_memory, nothing].map(|err| Err(abi_err_bits(err)));
+        // How many allocations refused the fourth call, and how many in a row changed nothing.
+        let (mut refused, mut unnoticed) = (0, 0);
+        for nth in 1..2_000 {
+            let mut io = SimLoadedIo::new(b"");
+            let Some(heard) = talk_short_of_memory(&mut io, &talk, Some(nth)) else {
+                continue;
+            };
+            unnoticed = if heard == whole { unnoticed + 1 } else { 0 };
+            if refused > 0 && unnoticed == 64 {
+                break;
+            }
+            for two in heard[..4].chunks(2) {
+                let answered = two[0].is_ok() && two[1].is_ok();
+                assert!(
+                    answered || two == refusal || heard[1] != whole[1],
+                    "{heard:?}"
+                );
+            }
+            if heard[..2] != whole[..2] {
+                continue;
+            }
+            if heard[2..4] != whole[2..4] {
+                assert_eq!(heard[4..], whole[4..], "allocation {nth}");
+            }
+            if heard[2..4] == refusal {
+                refused += 1;
+                assert_eq!(io.ext4_stat("a"), Err("enoent"));
+            }
+            let (asked, told) = heard[4..].split_at(4);
+            let taken = asked.iter().filter(|asked| asked.is_ok()).count();
+            assert!(told[..taken].iter().all(Result::is_ok), "{heard:?}");
+            assert!(told[taken..].iter().all(|told| *told == refusal[1]));
+        }
+        // The copy of the request, then the bytes of its answer at least.
+        assert!(refused >= 2 && unnoticed == 64, "{refused} {unnoticed}");
+
+        // A channel of the program's own that holds one message shows each place that is lost.
+        let elf = three_segment_elf(62, 6);
+        let run = |script: &[LoadedStop], fail_at| {
+            let (_, seen, _) =
+                boot_loaded_with_service::<NoLoadedIo>(&elf, script, fail_at, false, None, None);
+            seen
+        };
+        let (create, exit) = (call(CHANNEL_CREATE_ID, 1), call(THREAD_EXIT_ID, 0));
+        let Seen::Call(ours, theirs) = run(&[create, exit], None)[1] else {
+            panic!("no channel");
+        };
+        let text = WINDOW.base + 2 * PAGE as u64;
+        let send = call_args(CHANNEL_SEND_ID, ours, 0, [text, 4, 0, 0]);
+        let take = call_args(CHANNEL_RECEIVE_ID, theirs, text + 64, [64, 0, 0, 0]);
+        let script = [create, send, send, take, exit];
+        let (sent, got) = (Seen::Call(4, 0), Seen::Call(4, 0));
+        let [full, short] =
+            [AbiErr::RingFull, no_memory].map(|err| Seen::Call(0, abi_err_bits(err)));
+        let whole = [Seen::Call(ours, theirs), sent, full, got];
+        assert_eq!(run(&script, None)[1..5], whole);
+        let (mut refused, mut unnoticed) = (0, 0);
+        for nth in 1..2_000 {
+            let seen = run(&script, Some(nth));
+            unnoticed = if seen.get(1..5) == Some(&whole[..]) {
+                unnoticed + 1
+            } else {
+                0
+            };
+            if refused > 0 && unnoticed == 64 {
+                break;
+            }
+            if seen.get(1..3) == Some(&[whole[0], short][..]) {
+                assert_eq!(seen[3..5], [sent, got], "allocation {nth}");
+                refused += 1;
+            }
+        }
+        // The copy of the message, its place, then the message itself.
+        assert!(refused >= 3 && unnoticed == 64, "{refused} {unnoticed}");
+    }
+
+    /// Once an answer has its place, no lack of memory can lose it. If it gets none, it leaves
+    /// nothing behind (`fos-gmu0o.19`).
+    #[test]
+    fn fos_gmu0o_19_an_answer_with_a_place_needs_no_memory() {
+        let budget = &mut AllocBudget::unlimited();
+        let mut ipc_box = Vec::new();
+        let ipc = ensure_loaded_ipc(&mut ipc_box, 1, budget).unwrap();
+        let ends =
+            ipc.channels
+                .create_channel(ipc.user_tid, ipc.svc_tid, 4, MAX_LOADED_IO, 1, budget);
+        let (user, service) = ends.unwrap();
+        let mut refused = 0;
+        let first = loop {
+            let short = &mut AllocBudget::fail_on(refused + 1);
+            match ServiceAnswer::reserve(&mut ipc.channels, service, short) {
+                Ok(answer) => break answer,
+                Err(e) => assert_eq!(e, AbiErr::NoMemory),
+            }
+            refused += 1;
+        };
+        // The bytes, the place in the queue and the first permit.
+        assert_eq!(refused, 3);
+        let mut answers = std::vec![first];
+        for _ in 1..4 {
+            answers.push(ServiceAnswer::reserve(&mut ipc.channels, service, budget).unwrap());
+        }
+        let fifth = ServiceAnswer::reserve(&mut ipc.channels, service, budget);
+        assert_eq!(fifth.err(), Some(AbiErr::RingFull));
+        let longest = [b'x'; MAX_LOADED_IO];
+        for (answer, number) in answers.into_iter().zip(1..) {
+            let none = &mut AllocBudget::fail_on(1);
+            let sent = answer.send(&mut ipc.channels, &longest, none);
+            assert_eq!((sent, none.allocations), (Some(number), 0));
+        }
+        for _ in 0..4 {
+            let heard = ipc.channels.channel_receive(user, budget).unwrap();
+            assert_eq!(heard.unwrap().payload.as_slice(), longest);
+        }
+        assert!(
+            ipc.channels
+                .channel_receive(user, budget)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A handover is whole, or the program hears that it is not. Whatever fails, the closed session
+    /// has no right left, and the new one has none that the old one gave up (`fos-gmu0o.19`).
+    #[test]
+    fn fos_gmu0o_19_a_handover_is_whole_or_says_so() {
+        let mut stopped = std::collections::BTreeSet::new();
+        // Each list grows at a length of its own, so each start lets another step fail.
+        for (before, calls) in [(0, 0), (1, 0), (3, 0), (0, 1), (1, 1)] {
+            for nth in 1.. {
+                let budget = &mut AllocBudget::unlimited();
+                let mut io = SimLoadedIo::new(b"");
+                let mut procs = lone_linux_proc(&io, budget);
+                let proc = &mut procs[0];
+                for text in std::iter::repeat_n("handoff 0 0", before)
+                    .chain(std::iter::repeat_n("call 101 7", calls))
+                {
+                    let done = linux_mcp_execute(proc, Some(&mut io), text.as_bytes(), budget);
+                    assert!(done.unwrap().starts_with(b"OK "));
+                }
+                let old = proc.agent.active_session_id;
+                let short = &mut AllocBudget::fail_on(nth);
+                let answer = linux_mcp_execute(proc, Some(&mut io), b"handoff 0 0", short);
+                let failed = short.allocations == nth;
+
+                let agent = &proc.agent;
+                let new = agent.active_session_id;
+                let known = |id| {
+                    agent
+                        .gateway
+                        .discover_core_tools(id, &mut AllocBudget::unlimited())
+                };
+                let views = agent.sessions.replay_session(new, 2, budget).unwrap();
+                let owns = agent
+                    .sessions
+                    .access_zone_handle(new, agent.active_handle_id);
+                assert_eq!(agent.gateway.verify_invariants(), Ok(()));
+                assert_eq!(agent.sessions.verify_invariants(), Ok(()));
+                assert_eq!(new != old, known(old).is_err());
+                if !failed {
+                    assert!(answer.unwrap().starts_with(b"OK handoff old="));
+                    assert_eq!(known(new).unwrap().as_slice(), [101, 102]);
+                    assert_eq!((owns, views.len()), (Ok(()), 2));
+                    break;
+                }
+                let step = match answer {
+                    Err(errno) => {
+                        assert_eq!((errno, new), (-LINUX_ENOMEM, old));
+                        "answer"
+                    }
+                    Ok(text) => {
+                        assert_eq!(text, b"ERR handoff_failed\n");
+                        let refused = "kind=mcp_call dec=DENY out=12 target=session_handoff";
+                        assert_eq!(said(&mut io).last().unwrap(), refused);
+                        match (owns.is_ok(), known(new).is_ok(), views.len()) {
+                            _ if new == old => "session",
+                            (false, false, 0) => {
+                                assert_eq!(agent.active_handle_id, 0);
+                                "handle"
+                            }
+                            (true, false, 0) => "rights",
+                            (true, true, 0) => "first note",
+                            (true, true, 1) => "second note",
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                };
+                stopped.insert(step);
+            }
+        }
+        let steps = [
+            "answer",
+            "session",
+            "handle",
+            "rights",
+            "first note",
+            "second note",
+        ];
+        assert_eq!(stopped, steps.into());
+
+        let budget = &mut AllocBudget::unlimited();
+        let mut io = SimLoadedIo::new(b"");
+        let mut procs = lone_linux_proc(&io, budget);
+        let given_up = std::format!("revoke {CAP_ATLAS_QUERY}");
+        for (text, answer) in [
+            ("discover", "OK discover=101,102\n"),
+            (&given_up, "OK caps=10\n"),
+            ("discover", "OK discover=102\n"),
+            (
+                "handoff 0 0",
+                "OK handoff old=1 new=2 principal=101 zone=1001 budget=0 old_handle_denied=1\n",
+            ),
+            ("discover", "OK discover=102\n"),
+        ] {
+            let heard = linux_mcp_execute(&mut procs[0], Some(&mut io), text.as_bytes(), budget);
+            assert_eq!(core::str::from_utf8(&heard.unwrap()), Ok(answer));
+        }
+    }
+
+    /// A tool call that the journal does not take gets no answer and no record, only `ENOMEM`
+    /// (`fos-gmu0o.19`).
+    #[test]
+    fn fos_gmu0o_19_a_call_that_the_journal_misses_gets_no_answer() {
+        for (call, kind, answer) in [
+            ("call 101 7", JournalEventKind::ToolCall, "OK tool=101 "),
+            (
+                "call 401 7",
+                JournalEventKind::EffectDenied,
+                "ERR tool_denied ",
+            ),
+        ] {
+            let budget = &mut AllocBudget::unlimited();
+            let mut io = SimLoadedIo::new(b"");
+            let mut procs = lone_linux_proc(&io, budget);
+            let proc = &mut procs[0];
+            let mut missed = 0;
+            for heard in 0..8 {
+                // The first allocation is for the answer, the second one for the journal.
+                let short = &mut AllocBudget::fail_on(2);
+                let mut said_so = linux_mcp_execute(proc, Some(&mut io), call.as_bytes(), short);
+                if short.allocations == 2 {
+                    assert_eq!(said_so, Err(-LINUX_ENOMEM));
+                    assert_eq!(said(&mut io).len(), heard);
+                    missed += 1;
+                    said_so = linux_mcp_execute(proc, Some(&mut io), call.as_bytes(), budget);
+                }
+                assert!(said_so.unwrap().starts_with(answer.as_bytes()));
+                assert_eq!(said(&mut io).len(), heard + 1);
+                let session = proc.agent.active_session_id;
+                let views = proc.agent.sessions.replay_session(session, 2, budget);
+                let views = views.unwrap();
+                assert_eq!(views.len(), 2 + heard + 1);
+                assert_eq!(views.as_slice().last().unwrap().kind, kind);
+            }
+            assert_eq!(missed, 2);
+        }
     }
 
     /// A Linux process under the policy of `io`, without a program: a test calls the kernel for it.
@@ -33037,6 +33523,10 @@ mod tests {
             for &one in &values {
                 met.extend(values.iter().map(|&other| (one, other)));
             }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the first case has none yet"
+            )]
             let _ = io.ext4_unlink("made/t", false);
             if target == "file" {
                 io.ext4_write_file("made/t", 0o644, b"abcdef").unwrap();
@@ -35076,6 +35566,76 @@ mod tests {
                 let (res, seen, _) =
                     boot_linux(&d_elf, TargetIsa::X86_64, &all, false, Some(&mut io), None);
                 assert_eq!((res, seen), (Ok(()), want));
+            }
+
+            // A filter ends a child at its first `getpid`, and its parent goes on. If the log
+            // does not take the record of that, no process goes on (`fos-gmu0o.19`).
+            let mut f_elf = linux_elf.clone();
+            let mut filter = std::vec::Vec::new();
+            for (code, no, k) in [
+                (0x20u16, 0u8, 0u32), // the number of the call
+                (0x15, 1, 39),        // `getpid`, or skip one
+                (0x06, 0, 0x8000_0000),
+                (0x06, 0, SECCOMP_RET_ALLOW),
+            ] {
+                filter.extend_from_slice(&code.to_le_bytes());
+                filter.extend_from_slice(&[0, no]);
+                filter.extend_from_slice(&k.to_le_bytes());
+            }
+            let f_insns = put_str(&mut f_elf, 0x300, &filter);
+            let f_prog = put_str(&mut f_elf, 0x320, &4u64.to_le_bytes());
+            put_str(&mut f_elf, 0x328, &f_insns.to_le_bytes());
+            for loses_it in [false, true] {
+                let mut io = SimLoadedIo::new(b"");
+                // The first block of the log has room for the record of the filter, and none for
+                // the next one.
+                for _ in 0..6 {
+                    let allow = WITNESS_DECISION_ALLOW;
+                    io.witness_append(WITNESS_KIND_SANDBOX_LOAD, allow, 0, "before")
+                        .unwrap();
+                }
+                let second = io.audit_area().first_lba + 1;
+                io.ext4_disk.raw.bad = (second..second + 1, u32::from(loses_it) * u32::MAX);
+                let mut ram = Vec::new();
+                let (res, seen, _) = boot_linux(
+                    &f_elf,
+                    TargetIsa::X86_64,
+                    &[
+                        sys(157, [LINUX_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0]),
+                        sys(317, [1, 0, f_prog, 0, 0, 0]),
+                        sys(57, [0; 6]),
+                        sys(61, [any, b_st, 0, 0, 0, 0]), // wait4: waits
+                        sys(39, [0; 6]),                  // child
+                        exit(231, 0),
+                    ],
+                    false,
+                    Some(&mut io),
+                    Some(&mut ram),
+                );
+                let mut want = std::vec![
+                    Seen::Start,
+                    Seen::Linux(0),
+                    Seen::Linux(0),
+                    Seen::Fork(0, 0),
+                    Seen::Linux(5),
+                    Seen::Swap(0),
+                    Seen::Linux(0),
+                ];
+                let recorded = said(&mut io);
+                let killed = "kind=policy_deny dec=DENY out=1 target=seccomp_kill:39";
+                if loses_it {
+                    assert_eq!(res, Err("reason=loaded_refused"));
+                    assert!(!recorded.iter().any(|line| line == killed));
+                    // Both are scrubbed, and neither goes on.
+                    want.extend([Seen::Reap, Seen::Swap(0), Seen::Retire]);
+                    assert_eq!(seen, want);
+                } else {
+                    assert_eq!(res, Ok(()));
+                    assert_eq!(recorded.last().unwrap(), killed);
+                    want.extend([Seen::Reap, Seen::Swap(0), Seen::Linux(5), Seen::Retire]);
+                    assert_eq!(seen, want);
+                    assert_eq!(ram[at(b_st)..at(b_st) + 4], [31, 0, 0, 0]);
+                }
             }
 
             // The pair of sockets over which a library hears how `execve` went:

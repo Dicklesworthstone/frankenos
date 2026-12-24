@@ -279,6 +279,10 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   `DNS` answer `ERR:DENIED` where a Linux call returns `EACCES`, and
   `ERR:IO:witness` if the audit log took no record. A sector that it writes
   leaves a `blk_write` record (kind 18) with the sector's number.
+* A service takes a request only if its answer has a place in the program's
+  queue and the memory for it (`fos-gmu0o.19`). Otherwise nothing is done, and
+  the program gets `RingFull` or `NoMemory`. So no lack of either can lose the
+  answer to something that has been done.
 * An R2 or R3 effect needs an intent that survives a crash (`FOS-INV-13`). In
   this guest intents are in memory only (`intent_log=audit-volatile`), so each
   is refused with `EACCES` before the disk or the network hears of it, and

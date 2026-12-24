@@ -32,6 +32,7 @@ This specification covers work item `AGT.05`, no design decision of its own (`DE
 * **Cross-zone handle access (`HandleIsolationDenied`):** Attempting to read or inherit a handle minted in another session's execution zone — even under the same alias — fails closed.
 * **Closed or fenced session (`SessionClosed`):** Appending events or executing after handoff/close fails closed.
 * **Duplicate handoff or budget over-grant (`AlreadyHandedOff` / `BudgetOvercommitted`):** Predecessor can hand off to at most one successor within `total - unresolved_reserved`.
+* **Handoff or tool call without memory in the boot kernel (`fos-gmu0o.19`):** If a step of a handoff finds no memory after the predecessor is closed, the predecessor stays closed. The successor is active without what it did not get, the answer is `ERR handoff_failed`, and the audit log has a refusal. The successor never has a right that the predecessor had given up. A tool call that the journal does not take gets `ENOMEM` and no answer.
 * **Withheld prompt (`prompt_withheld = true`):** Low-clearance callers observe exact denial reason and causal event order with zero prompt bytes disclosed.
 
 ## Nerve interface
