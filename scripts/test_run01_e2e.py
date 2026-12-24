@@ -207,6 +207,45 @@ def main(argv: list[str] | None = None) -> int:
             "replay_cmd": "fos-sh --run01-self-test --nerve-dir nerve",
         })
 
+    # 4. Nobody reads the output (fos-gmu0o.19). The shell fails and says why, and it runs no
+    # command after that.
+    with tempfile.TemporaryDirectory(prefix="run01-") as scratch:
+        script = f"echo lost\ntouch {scratch}/later\n"
+        for how, argv, stdin, later in (
+            ("-c", ["-c", "echo lost"], b"", False),
+            ("stdin", [], script.encode(), False),
+            ("stdin-read", [], script.encode(), True),
+        ):
+            step += 1
+            t0 = time.monotonic()
+            read_end, write_end = os.pipe()
+            if not later:
+                os.close(read_end)
+            proc = subprocess.run([str(bin_path), *argv], input=stdin, stdout=write_end,
+                                  stderr=subprocess.PIPE, check=False, timeout=15)
+            os.close(write_end)
+            if later:
+                os.close(read_end)
+            raw_err = proc.stderr.decode("utf-8", "replace")
+            expected = {"exit": 0 if later else 1, "says_why": not later, "later_command_ran": later}
+            observed = {
+                "exit": proc.returncode,
+                "says_why": raw_err.startswith("fos-sh: input or output failed: "),
+                "later_command_ran": os.path.exists(f"{scratch}/later"),
+            }
+            events.append({
+                "run": run_id,
+                "attempt": "attempt-1",
+                "step": step,
+                "case": f"fos-gmu0o.19:unread-output:{how}",
+                "evidence_class": "Hosted",
+                "expected": expected,
+                "observed": observed,
+                "first_divergence": None if observed == expected else f"{observed} {raw_err[:200]!r}",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                "replay_cmd": "fos-sh with a closed pipe as its standard output",
+            })
+
     deterministic = len(digests) == 2 and digests[0] == digests[1]
     failed = sum(1 for e in events if e["first_divergence"] is not None) + (0 if deterministic else 1)
 

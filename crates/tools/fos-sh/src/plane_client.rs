@@ -897,8 +897,10 @@ impl PlaneClient {
         let mut stream = UnixStream::connect(&self.sock_path).map_err(|e| {
             PlaneError::BeforeDispatch(format!("connect {}: {e}", self.sock_path.display()))
         })?;
-        let _ = stream.set_read_timeout(Some(self.deadline.patience()));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        stream
+            .set_read_timeout(Some(self.deadline.patience()))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
+            .map_err(|e| PlaneError::BeforeDispatch(format!("no time limit: {e}")))?;
 
         let mut wire = req.to_json_string();
         wire.push('\n');

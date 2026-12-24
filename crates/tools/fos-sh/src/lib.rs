@@ -2,6 +2,7 @@
 //! Native FrankenOS shell (`fos-sh`) with POSIX parser, funded job regions, `.nerve`-driven
 //! completion with injection-safe quoting, and `FOS-INV-04` quiescence.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod completion;
 pub mod exec;

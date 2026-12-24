@@ -7697,7 +7697,10 @@ impl ShellState {
                             [] => "admin",
                             [user] => user.as_str(),
                             _ => {
-                                return secret_as_word("fos identity password-login <user>", stderr);
+                                return secret_as_word(
+                                    "fos identity password-login <user>",
+                                    stderr,
+                                );
                             }
                         };
                         match self.call_hosted_plane(
@@ -8954,7 +8957,11 @@ impl ShellState {
                     zm.exec_count = zm.exec_count.saturating_add(1);
                     zm.last_exec_mode = "confined_builtin".into();
                 }
-                let _ = self.persist_zones_if_mounted();
+                if let Err(e) = self.persist_zones_if_mounted() {
+                    stderr.push_str(&format!("fos zone exec: persist failed: {e}\n"));
+                    // What the command itself says about a failure comes first.
+                    return if status == 0 { INTERNAL } else { status };
+                }
                 status
             }
             "destroy" => {
@@ -9153,21 +9160,27 @@ impl ShellState {
         remove_ext4_tree(&mut vol, &stage, 0)?;
         remove_ext4_tree(&mut vol, &old, 0)?;
         vol.mkdir_p(&stage)?;
+        let absent = |e: &str| is_ext4_not_found(e) || e.contains("not found");
         let placed = fill(&mut vol, &stage).and_then(|()| {
             match vol.rename(root, &old) {
-                Err(e) if !is_ext4_not_found(&e) && !e.contains("not found") => return Err(e),
+                Err(e) if !absent(&e) => return Err(e),
                 _ => {}
             }
             vol.rename(&stage, root)
         });
-        if placed.is_err() {
-            // The first reason counts. The next zone of that name removes the rest.
-            let _ = vol.rename(&old, root);
-            let _ = remove_ext4_tree(&mut vol, &stage, 0);
-        } else {
-            remove_ext4_tree(&mut vol, &old, 0)?;
+        let Err(mut why) = placed else {
+            return remove_ext4_tree(&mut vol, &old, 0);
+        };
+        // The next zone of that name would remove what was here before.
+        if let Err(e) = vol.rename(&old, root)
+            && !absent(&e)
+        {
+            why.push_str(&format!("; the files from before are in {old}: {e}"));
         }
-        placed
+        if let Err(e) = remove_ext4_tree(&mut vol, &stage, 0) {
+            why.push_str(&format!("; {stage} is left over: {e}"));
+        }
+        Err(why)
     }
 }
 
@@ -10330,12 +10343,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
             *slot = slot.wrapping_add(delta);
         }
     }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{word:08x}");
-    }
-    out
+    h.map(|word| format!("{word:08x}")).concat()
 }
 
 #[cfg(test)]
@@ -10344,7 +10352,9 @@ mod zone_confinement_tests {
 
     fn zone_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("fos-sh-jump3-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::create_dir_all(dir.join("etc")).unwrap();
         fs::write(dir.join("etc/os-release"), b"NAME=image\n").unwrap();
@@ -10477,6 +10487,23 @@ mod zone_confinement_tests {
         );
         assert!(dir.join("made").exists());
         assert_eq!(sh.zones.zones["dev"].exec_count, 2);
+
+        // The table of zones cannot be saved in a volume without a free block. That is no
+        // success, and what the command itself says about its failure stays.
+        let full = dir.join("full.img");
+        let mut vol = Ext4Volume::create_file(&full, 32, "full").unwrap();
+        let mut filled = 0;
+        while vol.write_file(&format!("/{filled}"), b"x").is_ok() {
+            filled += 1;
+        }
+        assert!(filled > 0);
+        sh.ext4_root_path = Some(full);
+        for (cmd, code) in [("true", INTERNAL), ("false", 1)] {
+            let (status, _, err) = told(&mut sh, &format!("fos zone exec dev --builtin -- {cmd}"));
+            assert_eq!(status, code, "{cmd}: {err}");
+            assert!(err.contains("fos zone exec: persist failed: "), "{err}");
+        }
+        sh.ext4_root_path = None;
 
         #[cfg(unix)]
         {
@@ -10726,7 +10753,7 @@ mod zone_confinement_tests {
         let pwd_in = sh.eval_script("cd /sub && pwd").expect("eval cd && pwd");
         assert_eq!(pwd_in.exit_code, 0);
         assert_eq!(pwd_in.stdout, "/sub\n");
-        let _ = sh.eval_script("cd /").expect("cd back to /");
+        sh.eval_script("cd /").expect("cd back to /");
 
         let mv_dir = sh
             .eval_script("mv /src.txt /sub")
@@ -11070,6 +11097,6 @@ mod zone_confinement_tests {
         assert_eq!(prefix_utf8("éééééééééé", 16), "éééééééé");
         assert_eq!(prefix_utf8("aééééééééé", 16), "aééééééé");
 
-        let _ = fs::remove_dir_all(&base);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

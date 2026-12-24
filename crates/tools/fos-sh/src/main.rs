@@ -4,8 +4,8 @@
 //! `--run01-self-test [--nerve-dir <dir>]`, `--plane-self-test --person <command> [--hosted-plane <path>]`,
 //! and `--ffsd-self-test [--ffsd <path>]`.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
-use fos_sh::completion::LineEditor;
 use fos_sh::exec::{ShellState, sha256_hex};
 use fos_sh::ffsd_client::FfsdClient;
 use fos_sh::plane_client::{JsonVal, PlaneClient, PlaneError, exit_for_class, parse_json};
@@ -19,58 +19,62 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn run_repl(sh: &mut ShellState, show_prompt: bool) -> ExitCode {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let mut stderr = io::stderr();
-    let mut history: Vec<String> = Vec::new();
-    let mut last_code = 0i32;
+/// Write what a command said. An error means that somebody did not get all of it.
+fn show(stdout: &str, stderr: &str) -> io::Result<()> {
+    let (mut out, mut err) = (io::stdout(), io::stderr());
+    out.write_all(stdout.as_bytes())?;
+    out.flush()?;
+    err.write_all(stderr.as_bytes())?;
+    err.flush()
+}
 
+/// The end of a shell. If its output did not arrive, it has failed, whatever its commands say.
+fn exit_with(ended: io::Result<i32>) -> ExitCode {
+    match ended {
+        Ok(code) => ExitCode::from(code.rem_euclid(256) as u8),
+        Err(e) => {
+            // The exit code says it as well, in case nobody hears this either.
+            drop(writeln!(
+                io::stderr(),
+                "fos-sh: input or output failed: {e}"
+            ));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_repl(sh: &mut ShellState, show_prompt: bool) -> io::Result<i32> {
+    let mut last_code = 0i32;
     if show_prompt {
-        let _ = writeln!(stdout, "FrankenOS");
-        let _ = stdout.flush();
+        show("FrankenOS\n", "")?;
     }
 
-    let mut lines = stdin.lock().lines();
+    let mut lines = io::stdin().lock().lines();
     loop {
         if show_prompt {
-            let _ = write!(stdout, "FrankenOS:{}$ ", sh.cwd());
-            let _ = stdout.flush();
+            show(&format!("FrankenOS:{}$ ", sh.cwd()), "")?;
         }
-        let Some(line_res) = lines.next() else {
-            break;
-        };
-        let Ok(raw_line) = line_res else {
-            let _ = writeln!(stderr, "fos-sh: failed reading input");
-            return ExitCode::from(1);
+        let Some(raw_line) = lines.next().transpose()? else {
+            return Ok(last_code);
         };
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut editor = LineEditor::new(trimmed);
-        history.push(editor.commit_history(&[]));
-
         match sh.eval_script(trimmed) {
             Ok(res) => {
-                let _ = write!(stdout, "{}", res.stdout);
-                let _ = write!(stderr, "{}", res.stderr);
-                let _ = stdout.flush();
-                let _ = stderr.flush();
+                show(&res.stdout, &res.stderr)?;
                 last_code = res.exit_code;
                 if let Some(code) = sh.exit_requested {
-                    return ExitCode::from(code.rem_euclid(256) as u8);
+                    return Ok(code);
                 }
             }
             Err(e) => {
-                let _ = writeln!(stderr, "fos-sh: syntax error: {e}");
-                let _ = stderr.flush();
+                show("", &format!("fos-sh: syntax error: {e}\n"))?;
                 last_code = 2;
             }
         }
     }
-    let _ = history.len();
-    ExitCode::from(last_code.rem_euclid(256) as u8)
 }
 
 fn main() -> ExitCode {
@@ -291,30 +295,27 @@ fn main() -> ExitCode {
     }
 
     if let Some(script) = script_arg {
-        match sh.eval_script(&script) {
-            Ok(res) => {
-                print!("{}", res.stdout);
-                eprint!("{}", res.stderr);
-                ExitCode::from(res.exit_code.rem_euclid(256) as u8)
-            }
-            Err(e) => {
-                eprintln!("fos-sh: syntax error: {e}");
-                ExitCode::from(2)
-            }
-        }
+        exit_with(match sh.eval_script(&script) {
+            Ok(res) => show(&res.stdout, &res.stderr).map(|()| res.exit_code),
+            Err(e) => show("", &format!("fos-sh: syntax error: {e}\n")).map(|()| 2),
+        })
     } else {
         let terminal = io::stdin().is_terminal();
         if !terminal {
             sh.commands_come_on_stdin();
         }
         let interactive = force_prompt || terminal;
-        run_repl(&mut sh, interactive)
+        exit_with(run_repl(&mut sh, interactive))
     }
 }
 
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "both fail only if somebody has waited for the process already"
+    )]
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -953,22 +954,19 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         let listener =
             UnixListener::bind(&hostile_sock).map_err(|e| format!("bind hostile.sock: {e}"))?;
         let srv = thread::spawn(move || {
-            if let Ok((mut conn, _)) = listener.accept() {
-                let mut req = String::new();
-                if let Ok(cloned) = conn.try_clone() {
-                    let _ = BufReader::new(cloned).read_line(&mut req);
-                }
-                let _ = conn.write_all(
-                    b"{\"ok\":true,\"meta\":{\"request_id\":\"SPOOFED-ID\",\"posture\":\"COOPERATIVE_GATE\"},\"data\":{}}\n",
-                );
-            }
+            let (mut conn, _) = listener.accept()?;
+            BufReader::new(conn.try_clone()?).read_line(&mut String::new())?;
+            conn.write_all(
+                b"{\"ok\":true,\"meta\":{\"request_id\":\"SPOOFED-ID\",\"posture\":\"COOPERATIVE_GATE\"},\"data\":{}}\n",
+            )
         });
         let mut hostile_sh = ShellState::new();
         hostile_sh.set_nerve_socket(hostile_sock);
         let hostile = hostile_sh.eval_script("fos situation");
         let hostile = hostile.map_err(|e| format!("T12 parse: {e}"))?;
         let (code, err) = (hostile.exit_code, hostile.stderr);
-        let _ = srv.join();
+        let served = srv.join().map_err(|_| "T12: the hostile server panicked")?;
+        served.map_err(|e| format!("T12: the hostile server failed: {e}"))?;
         if code != 7 || !err.contains("MISMATCHED_REQUEST_ID") {
             return Err(format!(
                 "T12 hostile request_id negative failed: code={code} err={err}"
@@ -2854,8 +2852,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         ))
     })();
 
-    let _ = fs::remove_dir_all(&root);
-    result
+    let cleaned = fs::remove_dir_all(&root);
+    let report = result?;
+    cleaned.map_err(|e| format!("remove {}: {e}", root.display()))?;
+    Ok(report)
 }
 
 struct UstarEntry<'a> {
@@ -3024,8 +3024,8 @@ fn spawn_ffsd_daemon(
         .read_line(&mut ready_line)
         .map_err(|e| format!("read ffsd readiness line: {e}"))?;
     if n == 0 || !ready_line.contains("\"status\":\"ready\"") {
-        let _ = child.kill();
-        let out = child.wait_with_output().ok();
+        let killed = child.kill();
+        let out = killed.and_then(|()| child.wait_with_output()).ok();
         let stderr = out
             .as_ref()
             .map(|o| String::from_utf8_lossy(&o.stderr).to_string())
@@ -3492,11 +3492,16 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
             .ffsd_client()
             .ok_or("missing ffsd_client")?
             .shutdown()?;
-        let _ = srv1.0.wait();
+        let ended = srv1.0.wait().map_err(|e| format!("wait for ffsd: {e}"))?;
+        if !ended.success() {
+            return Err(format!("ffsd ended with {ended}"));
+        }
     }
 
     // 3. Reboot / restart `ffsd serve --mount-gen 2` on the EXACT SAME socket & ext4 image!
-    let _ = fs::remove_file(&sock1);
+    if sock1.exists() {
+        fs::remove_file(&sock1).map_err(|e| format!("remove {}: {e}", sock1.display()))?;
+    }
     let srv2 = spawn_ffsd_daemon(&ffsd_bin, &img_path, &sock1, 2)?;
     // Verify BOTH:
     // (a) existing live gen-1 shell handle pinned to mount_gen=1 fails closed with STALE_MOUNT_GEN!
@@ -3606,7 +3611,7 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         }
     }
 
-    let _ = fs::remove_dir_all(&scratch);
+    fs::remove_dir_all(&scratch).map_err(|e| format!("remove {}: {e}", scratch.display()))?;
     Ok(format!(
         "{{\"all_passed\":true,\"cases_passed\":13,\"cases_total\":13,\"e2fsck_status\":\"{e2fsck_status}\",\"embedding\":\"Hosted\",\"mount_gens_verified\":[1,2],\"reboot_persistence\":true,\"stale_mount_gen_fenced\":true,\"client_cancellation_isolated\":true}}"
     ))

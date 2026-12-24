@@ -335,14 +335,14 @@ impl FfsdClient {
     pub fn unlink(&self, path: &str) -> Result<(), String> {
         let mut fields = self.base_fields("rm", true)?;
         fields.push(("path", JsonVal::s(path)));
-        let _ = self.call_checked("rm", &JsonVal::obj(fields))?;
+        self.call_checked("rm", &JsonVal::obj(fields))?;
         Ok(())
     }
 
     pub fn rmdir(&self, path: &str) -> Result<(), String> {
         let mut fields = self.base_fields("rmdir", true)?;
         fields.push(("path", JsonVal::s(path)));
-        let _ = self.call_checked("rmdir", &JsonVal::obj(fields))?;
+        self.call_checked("rmdir", &JsonVal::obj(fields))?;
         Ok(())
     }
 
@@ -350,7 +350,7 @@ impl FfsdClient {
         let mut fields = self.base_fields("mv", true)?;
         fields.push(("path", JsonVal::s(src)));
         fields.push(("dst", JsonVal::s(dst)));
-        let _ = self.call_checked("mv", &JsonVal::obj(fields))?;
+        self.call_checked("mv", &JsonVal::obj(fields))?;
         Ok(())
     }
 
@@ -719,13 +719,13 @@ impl FfsdClient {
     pub fn cancel_client(&self, target_client: &str) -> Result<(), String> {
         let mut fields = self.base_fields("cancel_client", false)?;
         fields.push(("target_client", JsonVal::s(target_client)));
-        let _ = self.call_checked("cancel_client", &JsonVal::obj(fields))?;
+        self.call_checked("cancel_client", &JsonVal::obj(fields))?;
         Ok(())
     }
 
     pub fn shutdown(&self) -> Result<(), String> {
         let fields = self.base_fields("shutdown", false)?;
-        let _ = self.call_checked("shutdown", &JsonVal::obj(fields))?;
+        self.call_checked("shutdown", &JsonVal::obj(fields))?;
         Ok(())
     }
 }
@@ -844,8 +844,10 @@ fn send_frame(sock_path: &Path, payload: &JsonVal) -> Result<JsonVal, Failure> {
         let why = format!("FFSD_UNAVAILABLE: connect {}: {e}", sock_path.display());
         Failure::NotSent(why)
     })?;
-    let _ = stream.set_read_timeout(Some(FFSD_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(FFSD_IO_TIMEOUT));
+    stream
+        .set_read_timeout(Some(FFSD_IO_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(FFSD_IO_TIMEOUT)))
+        .map_err(|e| Failure::NotSent(format!("FFSD_UNAVAILABLE: no time limit: {e}")))?;
     stream
         .write_all(encoded.as_bytes())
         .and_then(|()| stream.write_all(b"\n"))
