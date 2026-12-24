@@ -4014,15 +4014,22 @@ impl Calls {
         let make = is(O_RDWR | O_CREAT | O_EXCL);
         calls.ask(Openat, &[top, file, make, is(0o600)], 4);
 
+        // /proc/self/fd names include the entire temporary directory.
+        // readlinkat returns only the bytes that fit, even when a cut
+        // falls inside a UTF-8 character. Keep a guard beyond the limit.
+        let read_name = |calls: &mut Self, base, path, text: &str, limit: usize| {
+            let bytes = &text.as_bytes()[..text.len().min(limit)];
+            let room = calls.room(limit.max(128) + 8, bytes);
+            let args = [base, path, room, is(limit as u64)];
+            calls.ask(Readlinkat, &args, bytes.len() as i64);
+        };
         let named = format!("{dir}/plain");
-        for (path, size, text) in [
-            (of_dir, 128, dir),
-            (of_dir, 2, &dir[..2]),
-            (of_file, 128, named.as_str()),
-        ] {
-            let room = calls.room(128, text.as_bytes());
-            let args = [is(CLOSED), path, room, is(size)];
-            calls.ask(Readlinkat, &args, text.len() as i64);
+        let closed = is(CLOSED);
+        read_name(&mut calls, closed, of_dir, dir, 128);
+        read_name(&mut calls, closed, of_dir, dir, 2);
+        read_name(&mut calls, closed, of_file, &named, 128);
+        for (path, text) in [(of_dir, dir), (of_file, named.as_str())] {
+            read_name(&mut calls, closed, path, text, text.len() + 1);
         }
         // The number of the process, of which only the first digit is asked for.
         let room = calls.room(8, &[]);
@@ -4088,9 +4095,8 @@ impl Calls {
         calls.ask(Readlinkat, &[is(6), empty, room, is(8)], 5);
         calls.ask(Close, &[is(6)], 0);
         let named = format!("{dir}/to-plain");
-        let room = calls.room(128, named.as_bytes());
-        let args = [here, of_link, room, is(128)];
-        calls.ask(Readlinkat, &args, named.len() as i64);
+        read_name(&mut calls, here, of_link, &named, 128);
+        read_name(&mut calls, here, of_link, &named, named.len() + 1);
         calls.ask(Chdir, &[of_link], -ENOTDIR);
         calls.ask(Truncate, &[of_link, is(0)], E);
         // Its mode stays as it is, and so does that of the file.

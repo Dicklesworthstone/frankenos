@@ -1,5 +1,5 @@
 # fos-kd6q3. scripts/probe_linux_connections.py --flags, uid 1000.
-# Linux 6.12.123 on x86_64 and aarch64, loopback only. Three passes
+# Linux 6.12.123 on x86_64 and 6.12.115 on aarch64, loopback only. Three passes
 # per kernel. Each form used a fresh connection, including grouped
 # answers. recv, recvfrom and recvmsg use caller buffers filled with
 # five dots. recvmsg splits the buffer after the second byte.
@@ -14,8 +14,12 @@
 #
 # family complete|signal forms flags first read SO_ERROR signals
 # Block for five with abc queued. Another thread sends de (complete)
-# or a timer interrupts the call (signal). Record any signal actually
+# or signals the receiver (signal). Record any signal actually
 # delivered before return, even when that count is zero.
+#
+# family fault recvmsg flags result/buffer read SO_ERROR
+# One send of abcde. The first two bytes fit, the second iovec points
+# into a read-only page. Keep the buffer contents even on error.
 #
 # family open|shut forms flags result delivery SIGPIPE-count
 # Send x, optionally following shutdown of the write end. sendto passes
@@ -123,6 +127,11 @@ tcp complete recv,recvfrom,recvmsg WAITALL 5/6162636465 EAGAIN 0 signals=0
 tcp complete recv,recvfrom,recvmsg PEEK+WAITALL 5/6162636465 6162636465 0 signals=0
 tcp signal recv,recvfrom,recvmsg WAITALL 3/6162632e2e EAGAIN 0 signals=1
 tcp signal recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 616263 0 signals=1
+tcp fault recvmsg plain EFAULT/61622e2e2e 6162636465 0
+tcp fault recvmsg PEEK EFAULT/61622e2e2e 6162636465 0
+tcp fault recvmsg TRUNC 5/2e2e2e2e2e EAGAIN 0
+tcp fault recvmsg WAITALL EFAULT/61622e2e2e 6162636465 0
+tcp fault recvmsg PEEK+TRUNC 5/2e2e2e2e2e 6162636465 0
 tcp open send,sendto,sendmsg plain 1 data/78 0
 tcp open send,sendto,sendmsg CONFIRM 1 data/78 0
 tcp open send,sendto,sendmsg DONTROUTE 1 data/78 0
@@ -242,6 +251,11 @@ unix complete recv,recvfrom,recvmsg WAITALL 5/6162636465 EAGAIN 0 signals=0
 unix complete recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 6162636465 0 signals=0
 unix signal recv,recvfrom,recvmsg WAITALL 3/6162632e2e EAGAIN 0 signals=1
 unix signal recv,recvfrom,recvmsg PEEK+WAITALL 3/6162632e2e 616263 0 signals=0
+unix fault recvmsg plain EFAULT/61622e2e2e 6162636465 0
+unix fault recvmsg PEEK EFAULT/61622e2e2e 6162636465 0
+unix fault recvmsg TRUNC EFAULT/61622e2e2e 6162636465 0
+unix fault recvmsg WAITALL EFAULT/61622e2e2e 6162636465 0
+unix fault recvmsg PEEK+TRUNC EFAULT/61622e2e2e 6162636465 0
 unix open send,sendmsg plain 1 data/78 0
 unix open sendto plain EISCONN EAGAIN 0
 unix open send,sendmsg CONFIRM 1 data/78 0

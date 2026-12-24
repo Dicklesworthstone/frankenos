@@ -27,11 +27,12 @@ pub enum Gap {
 
 impl Gap {
     pub fn reason(self) -> &'static str {
+        // These names must fit in the 16-byte Witness target.
         match self {
             Self::Urgent => "stream:urgent",
-            Self::ErrorQueue => "stream:error-queue",
+            Self::ErrorQueue => "stream:errqueue",
             Self::Cork => "stream:more",
-            Self::PeekWindow => "stream:peek-window",
+            Self::PeekWindow => "stream:peek-cap",
             Self::Flags => "stream:flags",
         }
     }
@@ -235,6 +236,7 @@ mod tests {
             match state {
                 "some" | "fin-data" | "reset-data" | "signal" | "complete" => bytes.extend(b"abc"),
                 "full" => bytes.extend(b"abcdefg"),
+                "fault" => bytes.extend(b"abcde"),
                 "fin" | "reset" | "empty" | "open" | "shut" => {}
                 _ => panic!("unknown starting state {state}"),
             }
@@ -319,6 +321,13 @@ mod tests {
                     Next::Wait => true,
                     Next::Move(piece) => {
                         if piece.copy {
+                            if state == "fault" {
+                                assert_eq!((form, done, piece.count), ("recvmsg", 0, 5));
+                                // The second iovec is read-only. Fail before
+                                // committing this transfer to the stream.
+                                buffer[..2].copy_from_slice(&self.bytes[..2]);
+                                return format!("EFAULT/{}", hex(&buffer));
+                            }
                             buffer[done..done + piece.count].copy_from_slice(
                                 &self.bytes[piece.offset..piece.offset + piece.count],
                             );
@@ -373,6 +382,8 @@ mod tests {
                     self.error(),
                     self.signals
                 )
+            } else if state == "fault" {
+                format!("{first} {} {}", self.ordinary(), self.error())
             } else {
                 let second = self.recv(how, form, state, blocking);
                 format!("{first} {second} {} {}", self.ordinary(), self.error())
@@ -517,7 +528,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 678);
+        assert_eq!(seen.len(), 688);
         (answered, refused, differences)
     }
 
@@ -525,7 +536,7 @@ mod tests {
     fn fos_kd6q3_stream_flags_match_linux_or_identify_the_gap() {
         // Each TCP observation runs against an Internet connection and a
         // loopback pair. The AF_UNIX observations run on a socket pair.
-        assert_eq!(replay(""), (783, 234, 0));
+        assert_eq!(replay(""), (798, 234, 0));
     }
 
     #[test]

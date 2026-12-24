@@ -46,6 +46,23 @@ pub const LONGEST_ADDRESS: usize = 128;
 /// The most bytes that a datagram of IPv4 can carry (`udp(7)`).
 const LARGEST: u64 = 65_507;
 
+/// The unsupported part of a send. Audit the first use of each separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gap {
+    Control,
+    Cork,
+}
+
+impl Gap {
+    /// Each name fits in a 16-byte Witness target.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Control => "sendmsg:control",
+            Self::Cork => "datagram:more",
+        }
+    }
+}
+
 /// The datagram sockets of the zone whose program made the call.
 pub trait Datagrams: Program {
     /// The sockets, and the budget for the memory that a call takes.
@@ -76,7 +93,7 @@ pub trait Datagrams: Program {
 
     /// Write down that the program asked for `what`, and that Linux may do it and
     /// nothing here does. The answer is what the program is told.
-    fn refuse(&mut self, what: &'static str) -> Result<i64, Self::Stop>;
+    fn refuse(&mut self, what: Gap) -> Result<i64, Self::Stop>;
 }
 
 fn table<D: Datagrams>(calls: &mut D) -> &mut DatagramTable {
@@ -433,7 +450,7 @@ fn send<D: Datagrams>(
         return Ok(Err(-EPIPE));
     }
     if flags & MSG_MORE != 0 {
-        return calls.refuse("datagram:MSG_MORE").map(Err);
+        return calls.refuse(Gap::Cork).map(Err);
     }
     // Nothing here cuts a datagram in pieces for the wire, and one that is
     // larger than all that may wait could never arrive.
@@ -667,7 +684,7 @@ fn send_message<D: Datagrams>(
         if let Err(errno) = calls.read(header.control_va, &mut [0; 1])? {
             return Ok(Err(errno));
         }
-        return calls.refuse("sendmsg:control").map(Err);
+        return calls.refuse(Gap::Control).map(Err);
     }
     send(calls, number, to, parts.as_slice(), flags)
 }
@@ -997,8 +1014,8 @@ mod tests {
             self.waits
         }
 
-        fn refuse(&mut self, what: &'static str) -> Result<i64, Infallible> {
-            self.refused.push(what);
+        fn refuse(&mut self, what: Gap) -> Result<i64, Infallible> {
+            self.refused.push(what.reason());
             Ok(-EOPNOTSUPP)
         }
     }
@@ -1473,7 +1490,7 @@ mod tests {
         ] {
             assert_eq!(machine.step(line), "EOPNOTSUPP");
         }
-        assert_eq!(machine.refused, ["datagram:MSG_MORE", "sendmsg:control"]);
+        assert_eq!(machine.refused, ["datagram:more", "sendmsg:control"]);
         assert_eq!(machine.step("recv t 64"), "EAGAIN");
     }
 
