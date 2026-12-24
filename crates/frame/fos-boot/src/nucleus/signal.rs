@@ -844,9 +844,9 @@ pub(super) fn linux_interrupt(
         return Err("reason=loaded_process");
     };
     let call = decode_linux_syscall(proc.isa, nr);
-    // A write that has begun returns how far it came.
-    let wrote = core::mem::take(&mut proc.task.wrote);
-    let mut ret = if wrote > 0 { wrote as i64 } else { -EINTR };
+    // A partial write or WAITALL receive returns its count and never restarts.
+    let moved = core::mem::take(&mut proc.task.moved);
+    let mut ret = if moved > 0 { moved as i64 } else { -EINTR };
     let left_va = match call {
         Some(LinuxSyscall::Nanosleep) => args[1],
         Some(LinuxSyscall::ClockNanosleep) if args[1] & LINUX_TIMER_ABSTIME == 0 => args[3],
@@ -875,7 +875,7 @@ pub(super) fn linux_interrupt(
                 | LinuxSyscall::Pause
         )
     );
-    linux_deliver(enter, proc, ret as u64, !ends && wrote == 0)
+    linux_deliver(enter, proc, ret as u64, !ends && moved == 0)
 }
 
 /// Let the process in the window go on with `ret` from its call, after what its

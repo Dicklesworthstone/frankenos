@@ -2146,28 +2146,40 @@ fn run_nic_session<'n, T>(
 /// how many there are.
 const HEARD_AT_ONCE: usize = 32;
 
-/// Give the sockets what has arrived at the card. If the call `waits`, the first look is as long
-/// as a quiet step of a connection. The machine says where it is (ARP) if it `answers`. The card
-/// stops once no socket can hear from another machine.
+impl DatagramSockets {
+    /// All descriptors count, including those consumed by TCP, ARP and rejects.
+    const fn receive_limit(receive: StreamPoll) -> usize {
+        match receive {
+            StreamPoll::None => 0,
+            StreamPoll::Once => 1,
+            StreamPoll::Ready | StreamPoll::Wait => HEARD_AT_ONCE,
+        }
+    }
+}
+
+/// Give the sockets what has arrived within this turn's receive allowance.
+/// Only the first look of an idle wait may block. The machine says where
+/// it is (ARP) if it `answers`. Start or stop the card even without a look.
 #[inline(never)]
 pub fn datagram_hear_on_nic(
     port: NetPort<'_, '_>,
-    (waits, answers): (bool, bool),
+    (receive, answers): (StreamPoll, bool),
     budget: &mut AllocBudget,
 ) -> Result<(), &'static str> {
     let arp = port.arp;
     run_nic_session(port, |session| {
-        if !session.sockets.datagrams.listens() && session.sockets.tcp.is_empty() {
+        let limit = DatagramSockets::receive_limit(receive);
+        if limit == 0 || !session.sockets.datagrams.listens() && session.sockets.tcp.is_empty() {
             return Ok(());
         }
         // Closing the last socket stops the card even with no heap left.
         let mut frame = alloc_zeroed_buf(MAX_FRAME, budget).ok_or("net_heap")?;
         let mut answer = [0; 64];
-        for nth in 0..HEARD_AT_ONCE {
-            let polls = if waits && nth == 0 {
+        for nth in 0..limit {
+            let polls = if receive == StreamPoll::Wait && nth == 0 {
                 NET_TCP_RX_POLLS
             } else {
-                1
+                NET_LOOK_POLLS
             };
             let came = session.look(None, &mut frame, NET_POLLS, polls, None, answers);
             let len = match came.map_err(probe_reason)? {
@@ -7637,7 +7649,7 @@ pub trait LoadedIo {
             return false;
         }
         if sockets.stop_failure.is_none()
-            && let Err(reason) = self.drive_card(false, false, budget)
+            && let Err(reason) = self.drive_card(StreamPoll::None, false, budget)
         {
             self.sockets().stop_failure = Some(reason);
         }
@@ -7653,13 +7665,13 @@ pub trait LoadedIo {
         payload: &[u8],
         budget: &mut AllocBudget,
     ) -> Result<(), &'static str>;
-    /// Give the sockets what has arrived from other machines. With `waits`, wait a moment for the
-    /// first of it. Without `answers`, nothing leaves the machine, not even where it is. Whoever
+    /// Give the sockets what has arrived within the shared allowance for this turn.
+    /// Without `answers`, nothing leaves the machine, not even where it is. Whoever
     /// takes a socket's address or port away calls this too: the card stops receiving when none
     /// is left that can hear it.
     fn datagram_hear(
         &mut self,
-        waits: bool,
+        receive: StreamPoll,
         answers: bool,
         budget: &mut AllocBudget,
     ) -> Result<(), &'static str> {
@@ -7667,13 +7679,13 @@ pub trait LoadedIo {
         match self.sockets().stop_failure {
             Some(reason) => Err(reason),
             None if idle => Ok(()),
-            None => self.drive_card(waits, answers, budget),
+            None => self.drive_card(receive, answers, budget),
         }
     }
     /// Drive the card once, including a stop if the last receiver went away.
     fn drive_card(
         &mut self,
-        waits: bool,
+        receive: StreamPoll,
         answers: bool,
         budget: &mut AllocBudget,
     ) -> Result<(), &'static str>;
@@ -7866,7 +7878,7 @@ impl LoadedIo for NoLoadedIo {
 
     fn drive_card(
         &mut self,
-        _waits: bool,
+        _receive: StreamPoll,
         _answers: bool,
         _budget: &mut AllocBudget,
     ) -> Result<(), &'static str> {
@@ -8463,7 +8475,7 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
 
     fn drive_card(
         &mut self,
-        waits: bool,
+        receive: StreamPoll,
         answers: bool,
         budget: &mut AllocBudget,
     ) -> Result<(), &'static str> {
@@ -8473,7 +8485,7 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         if self.net.is_none() || link.is_none() && !table.listens() && tcp.is_empty() {
             return Ok(());
         }
-        datagram_hear_on_nic(self.port()?, (waits, answers), budget)
+        datagram_hear_on_nic(self.port()?, (receive, answers), budget)
     }
 
     #[inline(never)]
@@ -12106,7 +12118,7 @@ use fos_nucleus_region::graft_tier0::name_calls::{
 use fos_nucleus_region::graft_tier0::process_calls;
 use fos_nucleus_region::graft_tier0::socket_pairs::{StreamEnd, Write as PairWrite};
 use fos_nucleus_region::graft_tier0::stat_calls::{self, About, FileTimes, Holds, Moment, date_at};
-use fos_nucleus_region::graft_tier0::stream_calls::{Attempt, Connection, Wire};
+use fos_nucleus_region::graft_tier0::stream_calls::{Attempt, Connection, Wire, messages};
 pub use pair::{PairFault, PairService, RouteSink, write_route_line};
 use zone_files::Place;
 
@@ -13986,8 +13998,7 @@ impl LinuxStream {
         if let Some(svc) = services {
             let ordinary = accepted && !self.tcp.opening() && self.tcp.ready().is_empty();
             if ordinary && !self.tcp.was_reset() {
-                self.tcp.hear_no_more();
-                let sent = self.step(warden, svc, (StreamCall::Finish, turn), budget);
+                let sent = self.step(warden, svc, (StreamCall::Close, turn), budget);
                 pending = sent.is_ok() && self.tcp.unacknowledged() && !self.tcp.was_reset();
             }
             if (!ordinary || !self.tcp.ready().is_empty()) && !self.tcp.was_reset() {
@@ -14081,8 +14092,9 @@ struct LinuxTask {
     /// Bitmask of 2 MiB window blocks (`0..LOADED_BLOCKS`) currently backed by a Frame run.
     backed_blocks: u8,
     signals: signal::Signals,
-    /// How much the write that it waits in has put in its pipe.
-    wrote: usize,
+    /// Bytes already transferred by the suspended operation, including a
+    /// receive that wrote a prefix into user memory before waiting for more.
+    moved: usize,
     fs_base: u64,
     /// The base of GS, which only x86_64 has.
     gs_base: u64,
@@ -14319,7 +14331,7 @@ struct LinuxProcState {
     csprng: Option<fos_kernel_crypto::csprng::ProcessCsprng>,
     ext4_ready: Option<Ext4Access>,
     /// Which kinds of [`LinuxGap`] are on record, one bit each.
-    gaps: u8,
+    gaps: u16,
     /// The paths and controls on record that this kernel does not have.
     unlisted: zone_files::Unlisted,
     audit_degraded: bool,
@@ -14396,7 +14408,7 @@ impl LinuxProcState {
         let warden = &mut self.warden;
         self.closing.retain_mut(|(until, stream)| {
             if turn.now_ms < *until && warden.may_be_heard() {
-                let sent = stream.step(warden, svc, (StreamCall::Finish, turn), budget);
+                let sent = stream.step(warden, svc, (StreamCall::Close, turn), budget);
                 turn = turn.after_look();
                 if sent.is_ok() && stream.tcp.unacknowledged() && !stream.tcp.was_reset() {
                     return true;
@@ -14868,6 +14880,20 @@ impl LinuxProcState {
                                 _ => true,
                             };
                         }
+                        if want == WAIT_FOR_STEP
+                            && let Some(LinuxFd::UnixSocket { rx_pipe, .. }) = self.fds[file]
+                        {
+                            // A loopback WAITALL peek left its prefix readable.
+                            // Wait for a change to it or the end behind it.
+                            let Some(pipe) = self.pipes[rx_pipe].as_ref() else {
+                                return true;
+                            };
+                            return pipe.waiting() != task.moved
+                                || pipe
+                                    .stream
+                                    .as_ref()
+                                    .is_none_or(|end| end.clone().read(1, 0).is_some());
+                        }
                         let end = want | LINUX_POLLERR | LINUX_POLLHUP | LINUX_POLLNVAL;
                         let fits = wait.room.is_some_and(|room| self.sink_room(file) >= room);
                         fits || linux_fd_poll_mask(self, file) & end != 0
@@ -15019,7 +15045,7 @@ fn alloc_linux_proc_state(
         cwd: HeldDir::ROOT,
         backed_blocks: 0,
         signals: signal::Signals::default(),
-        wrote: 0,
+        moved: 0,
         fs_base: 0,
         gs_base: 0,
         binds: SandboxBinds::default(),
@@ -15461,6 +15487,24 @@ enum LinuxGap {
     Discard = 32,
     /// An access that `mprotect` was asked to give to pages that keep theirs.
     OwnPages = 64,
+    StreamUrgent = 128,
+    StreamErrorQueue = 256,
+    StreamCork = 512,
+    StreamPeekWindow = 1024,
+    StreamFlags = 2048,
+}
+
+impl LinuxProcState {
+    fn stream_gap<I: LoadedIo>(&mut self, services: Option<&mut I>, why: messages::Gap) -> i64 {
+        let gap = match why {
+            messages::Gap::Urgent => LinuxGap::StreamUrgent,
+            messages::Gap::ErrorQueue => LinuxGap::StreamErrorQueue,
+            messages::Gap::Cork => LinuxGap::StreamCork,
+            messages::Gap::PeekWindow => LinuxGap::StreamPeekWindow,
+            messages::Gap::Flags => LinuxGap::StreamFlags,
+        };
+        linux_gap(self, services, gap, -LINUX_EOPNOTSUPP, why.reason())
+    }
 }
 
 /// The error `errno` for a call that ran into `gap` at `path`. The audit log
@@ -15473,13 +15517,13 @@ fn linux_gap<I: LoadedIo>(
     errno: i64,
     path: &str,
 ) -> i64 {
-    if proc.gaps & gap as u8 != 0 {
+    if proc.gaps & gap as u16 != 0 {
         return errno;
     }
     let (kind, refused) = (WITNESS_KIND_LINUX_GAP, WITNESS_DECISION_DENY);
     match linux_witness_record(services, kind, refused, errno.unsigned_abs() as u8, path) {
         Ok(()) => {
-            proc.gaps |= gap as u8;
+            proc.gaps |= gap as u16;
             errno
         }
         Err(unrecorded) => unrecorded,
@@ -17467,7 +17511,7 @@ fn linux_pipe_write(
 ) -> Result<i64, &'static str> {
     let all = parts.iter().map(|part| part.1);
     let all = usize::try_from(all.fold(0, u64::saturating_add)).unwrap_or(usize::MAX);
-    let mut wrote = proc.task.wrote;
+    let mut wrote = proc.task.moved;
     // What went in before counts, whatever happens now.
     let or = |wrote: usize, errno: i64| if wrote > 0 { wrote as i64 } else { errno };
     if let Some(LinuxFd::UnixSocket { rx_pipe, .. }) = proc.fds[file]
@@ -17544,7 +17588,7 @@ fn linux_pipe_write(
     if !proc.may_wait || proc.nonblock >> file & 1 != 0 {
         return Ok(or(wrote, -LINUX_EAGAIN));
     }
-    proc.task.wrote = wrote;
+    proc.task.moved = wrote;
     let mut files = [0; BOOT_MAX_FDS];
     files[file] = LINUX_POLLOUT;
     proc.wait = Some(LinuxWait {
@@ -17580,17 +17624,30 @@ fn linux_read_parts(
     Ok(Ok(()))
 }
 
-/// Put `bytes` into `parts` in order, and say how many went in before a part
-/// that the program does not have. The errno is for the first part.
+/// Write after the prefix of `skip` bytes, counting only the bytes copied
+/// now. A fault after the first successful copy returns that short count.
 fn linux_fill_parts(
     enter: &mut LoadedEntry<'_>,
     parts: &[Part],
+    skip: usize,
     bytes: &[u8],
 ) -> Result<Result<usize, i64>, &'static str> {
+    let mut skip = skip as u64;
     let mut done = 0;
     for &(va, len) in parts {
+        if done == bytes.len() {
+            break;
+        }
+        if skip >= len {
+            skip -= len;
+            continue;
+        }
         let left = &bytes[done..];
-        let take = usize::try_from(len).map_or(left.len(), |len| len.min(left.len()));
+        let take = usize::try_from(len - skip).map_or(left.len(), |len| len.min(left.len()));
+        let Some(va) = va.checked_add(skip) else {
+            return Ok(Err(-LINUX_EFAULT));
+        };
+        skip = 0;
         if let Err(errno) = linux_write_user(enter, va, &left[..take])? {
             return Ok(if done > 0 { Ok(done) } else { Err(errno) });
         }
@@ -17633,7 +17690,7 @@ fn linux_read_counter(
     let Some(value) = value else {
         return Ok(-LINUX_EAGAIN);
     };
-    if let Err(errno) = linux_fill_parts(enter, parts, &value.to_le_bytes())? {
+    if let Err(errno) = linux_fill_parts(enter, parts, 0, &value.to_le_bytes())? {
         return Ok(errno);
     }
     match &mut proc.fds[file] {
@@ -17901,7 +17958,7 @@ fn linux_stream_write<I: LoadedIo>(
     let warden = &mut proc.warden;
     let all = parts.iter().map(|part| part.1);
     let all = usize::try_from(all.fold(0, u64::saturating_add)).unwrap_or(usize::MAX);
-    let mut wrote = proc.task.wrote;
+    let mut wrote = proc.task.moved;
     // What went out before counts, whatever happens now.
     let or = |wrote: usize, errno: i64| if wrote > 0 { wrote as i64 } else { errno };
     // Once the program has read a secret, each attempt gets the policy's answer and a record of
@@ -17973,7 +18030,7 @@ fn linux_stream_write<I: LoadedIo>(
     if !proc.may_wait || proc.nonblock >> file & 1 != 0 {
         return Ok(or(wrote, -LINUX_EAGAIN));
     }
-    proc.task.wrote = wrote;
+    proc.task.moved = wrote;
     Ok(proc.goes_on(file))
 }
 
@@ -18382,6 +18439,7 @@ fn linux_listen<I: LoadedIo>(
     fd: u64,
     budget: &mut AllocBudget,
 ) -> i64 {
+    let receive = proc.network_turn(false).receive;
     let free = proc.free_port();
     let entry = match proc.fd_mut(fd) {
         Ok(f) => f,
@@ -18420,7 +18478,7 @@ fn linux_listen<I: LoadedIo>(
             Err(_) => return -LINUX_EADDRINUSE,
         };
         // Start the card before the first accept. Listen grants no right to send.
-        if svc.datagram_hear(false, false, budget).is_err() {
+        if svc.datagram_hear(receive, false, budget).is_err() {
             svc.tcp().close(inbox);
             svc.stop_idle_card(budget);
             return -LINUX_EIO;
@@ -18655,31 +18713,42 @@ fn linux_accept_loopback(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn linux_sendto<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     services: Option<&mut I>,
-    fd: u64,
-    buf_va: u64,
-    len: u64,
-    dest_va: u64,
+    (fd, flags): (u64, u64),
+    parts: &[Part],
+    (dest_va, dest_len): (u64, u64),
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
-    let idx = match usize::try_from(fd) {
-        Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
-        _ => return Ok(-LINUX_EBADF),
+    let unix = match proc.fds.get(fd as usize).and_then(Option::as_ref) {
+        Some(LinuxFd::UnixSocket { loopback, .. }) => loopback.is_none(),
+        Some(LinuxFd::TcpSocket { .. }) => false,
+        Some(_) => return Ok(-LINUX_ENOTSOCK),
+        None => return Ok(-LINUX_EBADF),
     };
-    if !matches!(
-        proc.fds[idx],
-        Some(LinuxFd::TcpSocket { .. } | LinuxFd::UnixSocket { .. })
-    ) {
-        return Ok(-LINUX_ENOTSOCK);
+    // TCP checks a supplied address but always uses its connected peer.
+    let named = dest_va != 0 && dest_len != 0;
+    if named {
+        let mut addr = [0; datagram_calls::LONGEST_ADDRESS];
+        let Some(to) = addr.get_mut(..dest_len as usize) else {
+            return Ok(-LINUX_EINVAL);
+        };
+        if let Err(errno) = linux_read_user(enter, dest_va, to)? {
+            return Ok(errno);
+        }
     }
-    if dest_va != 0 {
-        return Ok(-LINUX_EISCONN);
+    match messages::sending(flags, named && unix) {
+        Err(why) => return Ok(proc.stream_gap(services, why)),
+        Ok(Some(n)) => return Ok(n),
+        Ok(None) => {}
     }
-    linux_write_fd(enter, proc, services, fd, buf_va, len, None, budget)
+    let file = fd as usize;
+    if let Some(sink) = linux_sink(proc, fd) {
+        return linux_pipe_write(enter, proc, (file, sink), parts, budget);
+    }
+    linux_stream_write(enter, proc, services, file, parts, budget)
 }
 
 /// The datagram sockets of the zone, for a call of the process in the window on one of them
@@ -18753,13 +18822,10 @@ impl<I: LoadedIo> Datagrams for GuestDatagrams<'_, '_, I> {
         let table = self.services.datagrams();
         let quiet = datagram_calls::events(table, number)
             .is_ok_and(|events| events & (LINUX_POLLIN | LINUX_POLLERR) == 0);
-        let waits = self.receives
-            && quiet
-            && table.hears(number) == Ok(true)
-            && self.waits()
-            && self.proc.next_ready().is_none();
+        let waits = self.receives && quiet && table.hears(number) == Ok(true) && self.waits();
+        let receive = self.proc.network_turn(waits).receive;
         let answers = self.proc.warden.may_be_heard();
-        let heard = self.services.datagram_hear(waits, answers, self.budget);
+        let heard = self.services.datagram_hear(receive, answers, self.budget);
         Ok(heard.map_err(|_| -LINUX_EIO))
     }
 
@@ -18852,12 +18918,13 @@ fn linux_datagram_call<I: LoadedIo>(
     let told = datagram_calls::answer(&mut calls, socket.1, call, args)?;
     if let LinuxSyscall::Bind | LinuxSyscall::Connect | LinuxSyscall::Shutdown = call {
         // From here on the card receives for it, or no longer.
+        let receive = calls.proc.network_turn(false).receive;
         let answers = calls.proc.warden.may_be_heard();
         #[expect(
             clippy::let_underscore_must_use,
             reason = "if the card fails, a read says so"
         )]
-        let _ = (calls.services).datagram_hear(false, answers, calls.budget);
+        let _ = (calls.services).datagram_hear(receive, answers, calls.budget);
     }
     Ok(told)
 }
@@ -18888,13 +18955,14 @@ fn linux_open_datagrams<I: LoadedIo>(proc: &mut LinuxProcState, services: Option
     reason = "the socket is there, and if the card fails, its next user is told"
 )]
 fn linux_close_datagrams<I: LoadedIo>(
-    proc: &LinuxProcState,
+    proc: &mut LinuxProcState,
     svc: &mut I,
     number: u64,
     budget: &mut AllocBudget,
 ) {
     let _ = svc.datagrams().close(number);
-    let _ = svc.datagram_hear(false, proc.warden.may_be_heard(), budget);
+    let receive = proc.network_turn(false).receive;
+    let _ = svc.datagram_hear(receive, proc.warden.may_be_heard(), budget);
 }
 
 /// Look at the datagram sockets again after a call that can have changed them. A process that
@@ -18925,56 +18993,202 @@ fn linux_see_datagrams<I: LoadedIo>(
     }
 }
 
+/// A single stream receive, whether the caller supplied one buffer or many.
+/// Only the first missing byte can need a new turn. Preserve the prefix
+/// across that wait, including the offset into the stream for a peek.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+fn linux_stream_receive<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    file: usize,
+    parts: &[Part],
+    how: messages::Receive,
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    use messages::{Next, Piece, Source};
+    let total = parts.iter().map(|part| part.1).fold(0, u64::saturating_add);
+    let want = total.min(EXT4_MAX_FILE_BYTES as u64) as usize;
+    let done = proc.task.moved;
+    let or = |errno| if done > 0 { done as i64 } else { errno };
+    let can_wait = proc.may_wait && proc.nonblock >> file & 1 == 0;
+    let mut transfer = |piece: Piece, bytes: &[u8]| {
+        if !piece.copy {
+            return Ok(Ok(piece.count));
+        }
+        let Some(slice) = bytes.get(piece.offset..piece.offset + piece.count) else {
+            return Ok(Err(-LINUX_EIO));
+        };
+        linux_fill_parts(enter, parts, done, slice)
+    };
+    let local = match proc.fds[file] {
+        Some(LinuxFd::UnixSocket { rx_pipe, .. }) => Some(rx_pipe),
+        _ => None,
+    };
+    let (piece, moved) = if let Some(rx) = local {
+        let Some(pipe) = proc.pipes.get_mut(rx).and_then(Option::as_mut) else {
+            return Ok(or(-LINUX_EBADF));
+        };
+        let Some(end) = &mut pipe.stream else {
+            return Ok(or(-LINUX_EIO));
+        };
+        if can_wait
+            && !end.is_unix()
+            && let Err(why) = how.check_window(want, BOOT_PIPE_CAP)
+        {
+            return Ok(proc.stream_gap(services, why));
+        }
+        let bytes = &pipe.buf[pipe.pos..];
+        let source = Source::Pair(end, bytes.len());
+        let piece = match how.next(source, want, done, can_wait) {
+            Next::Answer(n) => return Ok(n),
+            Next::Wait if how.peeks() && done > 0 => return Ok(proc.goes_on(file)),
+            Next::Wait => return Ok(-LINUX_EAGAIN),
+            Next::Move(piece) => piece,
+        };
+        let moved = match transfer(piece, bytes)? {
+            Ok(n) => n,
+            Err(errno) => return Ok(or(errno)),
+        };
+        piece.delivered(end, moved);
+        if piece.consume {
+            pipe.pos += moved;
+            if pipe.pos == pipe.buf.len() {
+                pipe.buf = Vec::new();
+                pipe.pos = 0;
+            }
+        }
+        (piece, moved)
+    } else {
+        if can_wait
+            && let Err(why) = how.check_window(want, fos_nucleus_region::net_proto::STREAM_WINDOW)
+        {
+            return Ok(proc.stream_gap(services, why));
+        }
+        let turn = proc.network_turn(can_wait);
+        let Some(LinuxFd::TcpSocket { is, stream, .. }) = &mut proc.fds[file] else {
+            return Ok(or(-LINUX_ENOTSOCK));
+        };
+        let mut looked = false;
+        let piece = loop {
+            let source = Source::Internet(is, linux_wire(stream));
+            match how.next(source, want, done, can_wait) {
+                Next::Move(piece) => break piece,
+                // Even a nonblocking call may look at the card once.
+                Next::Answer(n) if n != -LINUX_EAGAIN || looked => return Ok(n),
+                Next::Wait if looked => return Ok(proc.goes_on(file)),
+                _ => looked = true,
+            }
+            let Some(pair) = stream.first_mut().zip(services.as_deref_mut()) else {
+                return Ok(or(-LINUX_EIO));
+            };
+            let call = if is.asks() {
+                StreamCall::Connect
+            } else {
+                StreamCall::Receive
+            };
+            let (first, svc) = pair;
+            if let Err(errno) =
+                linux_stream_step(&mut proc.warden, svc, (is, first), (call, turn), budget)
+            {
+                return Ok(or(errno));
+            }
+        };
+        let Some(LinuxStream { tcp, .. }) = stream.first_mut() else {
+            return Ok(or(-LINUX_EIO));
+        };
+        if let Err(errno) = label_before_read(&mut proc.warden, services, LabelSource::Net, budget)
+        {
+            return Ok(or(errno));
+        }
+        let moved = match transfer(piece, tcp.ready())? {
+            Ok(n) => n,
+            Err(errno) => return Ok(or(errno)),
+        };
+        if piece.consume {
+            tcp.consume(moved);
+        }
+        (piece, moved)
+    };
+    if piece.wait_after && moved == piece.count {
+        proc.task.moved = done + moved;
+        if local.is_none() || how.peeks() {
+            return Ok(proc.goes_on(file));
+        }
+        return Ok(-LINUX_EAGAIN);
+    }
+    Ok((done + moved) as i64)
+}
+
+#[inline(never)]
 fn linux_recvfrom<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     services: Option<&mut I>,
-    fd: u64,
-    buf_va: u64,
-    len: u64,
-    src_va: u64,
-    srclen_va: u64,
+    (fd, flags): (u64, u64),
+    parts: &[Part],
+    from: (u64, u64),
     budget: &mut AllocBudget,
-) -> Result<i64, &'static str> {
-    let idx = match usize::try_from(fd) {
-        Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
-        _ => return Ok(-LINUX_EBADF),
-    };
-    if !matches!(
-        proc.fds[idx],
-        Some(LinuxFd::TcpSocket { .. } | LinuxFd::UnixSocket { .. })
-    ) {
-        return Ok(-LINUX_ENOTSOCK);
-    }
-    let peer = match proc.fds[idx].as_ref() {
+) -> Result<(i64, u32), &'static str> {
+    let file = fd as usize;
+    let (peer, message) = match proc.fds.get(file).and_then(Option::as_ref) {
         Some(LinuxFd::TcpSocket {
             remote_ip,
             remote_port,
-            stream,
             ..
-        }) if !stream.is_empty() => Some((*remote_ip, *remote_port)),
-        _ => None,
+        }) => (Some((*remote_ip, *remote_port)), None),
+        Some(LinuxFd::UnixSocket {
+            rx_pipe, loopback, ..
+        }) => {
+            let peer = loopback.map(|(_, other)| (LOOPBACK_IP, other));
+            let message = proc.pipes[*rx_pipe]
+                .as_ref()
+                .filter(|pipe| pipe.messages)
+                .map(|pipe| (*rx_pipe, pipe.next_read().len()));
+            (peer, message)
+        }
+        Some(_) => return Ok((-LINUX_ENOTSOCK, 0)),
+        None => return Ok((-LINUX_EBADF, 0)),
     };
-    let unnamed = matches!(
-        proc.fds[idx],
-        Some(LinuxFd::UnixSocket { loopback: None, .. })
-    );
-    let n = linux_read_fd(enter, proc, services, fd, buf_va, len, None, budget)?;
-    if n >= 0
-        && let Some((ip, port)) = peer
-        && let Err(errno) = linux_write_sockaddr_in(enter, src_va, srclen_va, ip, port)?
-    {
-        return Ok(errno);
+    let how = match messages::receiving(flags) {
+        Ok(how) => how,
+        Err(why) => return Ok((proc.stream_gap(services, why), 0)),
+    };
+    let mut result_flags = how.result_flags();
+    let n = if let Some((pipe, whole)) = message {
+        // A message-preserving pair has no stream on which to apply
+        // PEEK, TRUNC or WAITALL. No unsupported flag may consume a message.
+        if flags & !(LINUX_MSG_DONTWAIT | u64::from(result_flags)) != 0 {
+            let n = linux_gap(
+                proc,
+                services,
+                LinuxGap::Message,
+                -LINUX_EOPNOTSUPP,
+                "unix:message-flags",
+            );
+            return Ok((n, 0));
+        }
+        if parts.iter().all(|part| part.1 == 0) {
+            return Ok((0, result_flags));
+        }
+        let n = linux_read_message(enter, proc, pipe, parts)?;
+        if n >= 0 && (n as usize) < whole {
+            result_flags |= LINUX_MSG_TRUNC as u32;
+        }
+        n
+    } else {
+        linux_stream_receive(enter, proc, services, file, parts, how, budget)?
+    };
+    if n >= 0 {
+        let name = match peer {
+            Some((ip, port)) => linux_write_sockaddr_in(enter, from.0, from.1, ip, port)?,
+            None => linux_write_unnamed(enter, from)?,
+        };
+        if let Err(errno) = name {
+            return Ok((errno, 0));
+        }
     }
-    if n >= 0
-        && unnamed
-        && let Err(errno) = linux_write_unnamed(enter, (src_va, srclen_va))?
-    {
-        return Ok(errno);
-    }
-    Ok(n)
+    Ok((n, result_flags))
 }
 
 /// The address of the peer of one of a pair of sockets, which has no name:
@@ -18997,20 +19211,14 @@ fn linux_message<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     mut services: Option<&mut I>,
-    (fd, msg_va, way): (u64, u64, Way),
+    (fd, msg_va, flags, way): (u64, u64, u64, Way),
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
-    let Some(idx) = proc.usable_file_of(fd) else {
-        return Ok(-LINUX_EBADF);
-    };
-    let file = idx as u64;
-    let (unnamed, rx) = match &proc.fds[idx] {
-        Some(LinuxFd::UnixSocket {
-            loopback, rx_pipe, ..
-        }) => (loopback.is_none(), Some(*rx_pipe)),
-        Some(LinuxFd::TcpSocket { .. }) => (false, None),
-        _ => return Ok(-LINUX_ENOTSOCK),
-    };
+    match proc.fds.get(fd as usize).and_then(Option::as_ref) {
+        Some(LinuxFd::UnixSocket { .. } | LinuxFd::TcpSocket { .. }) => {}
+        Some(_) => return Ok(-LINUX_ENOTSOCK),
+        None => return Ok(-LINUX_EBADF),
+    }
     let sends = matches!(way, Way::Write);
     let mut msg = [0u8; LINUX_MSGHDR_BYTES];
     if let Err(errno) = linux_read_user(enter, msg_va, &mut msg)? {
@@ -19045,53 +19253,18 @@ fn linux_message<I: LoadedIo>(
         Ok(read) => read,
         Err(errno) => return Ok(errno),
     };
-    let mut full = parts.as_slice().iter().copied().filter(|part| part.1 > 0);
-    let lone = match (full.next(), full.next()) {
-        (None, _) => Some((0, 0)),
-        (Some(part), None) => Some(part),
-        _ => None,
-    };
-    // How long the message is that a read takes next, if it keeps its bounds.
-    let pipe = rx
-        .and_then(|rx| proc.pipes.get(rx))
-        .and_then(Option::as_ref);
-    let whole = pipe
-        .filter(|pipe| pipe.messages && pipe.pos < pipe.buf.len())
-        .map(|pipe| pipe.next_read().len());
-    let moved = match (sends, lone) {
-        (true, Some((va, len))) => {
-            linux_sendto(enter, proc, services, file, va, len, name_va, budget)?
-        }
-        (false, Some((va, len))) => {
-            let from = (name_va, namelen_va);
-            linux_recvfrom(enter, proc, services, file, va, len, from.0, from.1, budget)?
-        }
-        (true, None) if name_va != 0 => return Ok(-LINUX_EISCONN),
-        (_, None) => {
-            let mut files = GuestFiles {
-                enter,
-                proc,
-                services,
-                budget,
-                outside: false,
-            };
-            let parts = parts.as_slice();
-            let moved = file_calls::Files::transfer(&mut files, fd as u32, way, None, parts)?;
-            if moved >= 0
-                && unnamed
-                && !sends
-                && let Err(errno) = linux_write_unnamed(enter, (name_va, namelen_va))?
-            {
-                return Ok(errno);
-            }
-            moved
-        }
-    };
-    if moved < 0 || sends {
+    let parts = parts.as_slice();
+    let socket = (fd, flags);
+    if sends {
+        let len = word(LINUX_MSGHDR_NAMELEN) as u32 as u64;
+        let to = (name_va, len.min(datagram_calls::LONGEST_ADDRESS as u64));
+        return linux_sendto(enter, proc, services, socket, parts, to, budget);
+    }
+    let from = (name_va, namelen_va);
+    let (moved, flags) = linux_recvfrom(enter, proc, services, socket, parts, from, budget)?;
+    if moved < 0 {
         return Ok(moved);
     }
-    let cut = whole.is_some_and(|whole| (moved as u64) < whole as u64);
-    let flags = if cut { LINUX_MSG_TRUNC as u32 } else { 0 };
     // No control bytes came, and the flags say whether the message was cut.
     let mut tail = [0u8; LINUX_MSGHDR_FLAGS - LINUX_MSGHDR_CONTROLLEN + 4];
     tail[LINUX_MSGHDR_FLAGS - LINUX_MSGHDR_CONTROLLEN..].copy_from_slice(&flags.to_le_bytes());
@@ -19192,7 +19365,7 @@ fn linux_setsockopt<I: LoadedIo>(
 /// `SO_ERROR` of the datagram socket `number`: whether its peer was not there, which it tells
 /// once.
 fn linux_datagram_refusal<I: LoadedIo>(
-    proc: &LinuxProcState,
+    proc: &mut LinuxProcState,
     services: Option<&mut I>,
     number: u64,
     budget: &mut AllocBudget,
@@ -19200,11 +19373,12 @@ fn linux_datagram_refusal<I: LoadedIo>(
     let Some(svc) = services else {
         return 0;
     };
+    let receive = proc.network_turn(false).receive;
     #[expect(
         clippy::let_underscore_must_use,
         reason = "if the card fails, nothing new has come, and a read says why"
     )]
-    let _ = svc.datagram_hear(false, proc.warden.may_be_heard(), budget);
+    let _ = svc.datagram_hear(receive, proc.warden.may_be_heard(), budget);
     if svc.datagrams().take_refusal(number) == Ok(true) {
         LINUX_ECONNREFUSED as u32
     } else {
@@ -20381,6 +20555,10 @@ impl calls::Caller for GuestCaller<'_, '_> {
     fn now(&mut self) -> Result<u64, Self::Stop> {
         self.proc.read_clock(self.enter, 0)?;
         Ok(self.proc.now)
+    }
+
+    fn usage(&mut self) -> Result<process_calls::Usage, Self::Stop> {
+        self.proc.sampled_usage(self.enter)
     }
 
     fn until(&self) -> Option<u64> {
@@ -22265,13 +22443,13 @@ fn linux_hear<I: LoadedIo>(
     if let Some((quiet, svc)) = quiet.zip(services) {
         // A TCP turn may already have put the datagram in its queue.
         // Report it without taking a second descriptor from the card.
-        let broken = turn.receive != StreamPoll::None
+        let receive = match turn.receive {
+            StreamPoll::Wait if !quiet => StreamPoll::Ready,
+            other => other,
+        };
+        let broken = receive != StreamPoll::None
             && svc
-                .datagram_hear(
-                    turn.receive == StreamPoll::Wait && quiet,
-                    proc.warden.may_be_heard(),
-                    budget,
-                )
+                .datagram_hear(receive, proc.warden.may_be_heard(), budget)
                 .is_err();
         linux_see_datagrams(proc, Some(svc), broken);
     }
@@ -23160,17 +23338,26 @@ fn linux_dispatch_syscall<I: LoadedIo>(
         ),
         LinuxSyscall::Setsockopt => linux_setsockopt(enter, proc, services, args),
         LinuxSyscall::Getsockopt => linux_getsockopt(enter, proc, services, args, budget),
-        LinuxSyscall::Sendto => linux_sendto(
-            enter, proc, services, args[0], args[1], args[2], args[4], budget,
-        ),
-        LinuxSyscall::Recvfrom => linux_recvfrom(
-            enter, proc, services, args[0], args[1], args[2], args[4], args[5], budget,
-        ),
-        LinuxSyscall::Sendmsg => {
-            linux_message(enter, proc, services, (raw[0], args[1], Way::Write), budget)
+        LinuxSyscall::Sendto | LinuxSyscall::Recvfrom => {
+            let [fd, va, len, flags, addr, size] = args;
+            let socket = (fd, flags);
+            let parts = &[(va, len)];
+            if call == LinuxSyscall::Sendto {
+                let to = (addr, u64::from(size as u32));
+                linux_sendto(enter, proc, services, socket, parts, to, budget)
+            } else {
+                let from = (addr, size);
+                linux_recvfrom(enter, proc, services, socket, parts, from, budget).map(|(n, _)| n)
+            }
         }
-        LinuxSyscall::Recvmsg => {
-            linux_message(enter, proc, services, (raw[0], args[1], Way::Read), budget)
+        LinuxSyscall::Sendmsg | LinuxSyscall::Recvmsg => {
+            let way = if call == LinuxSyscall::Sendmsg {
+                Way::Write
+            } else {
+                Way::Read
+            };
+            let request = (args[0], args[1], args[2], way);
+            linux_message(enter, proc, services, request, budget)
         }
         LinuxSyscall::Shutdown => {
             let Ok(idx) = usize::try_from(args[0]) else {
@@ -23261,7 +23448,7 @@ fn linux_read_message(
     let Some(message) = pipe.buf.get(next) else {
         return Ok(-LINUX_EIO);
     };
-    let got = match linux_fill_parts(enter, parts, message)? {
+    let got = match linux_fill_parts(enter, parts, 0, message)? {
         Ok(got) => got,
         Err(errno) => return Ok(errno),
     };
@@ -23339,7 +23526,10 @@ fn linux_file_wait(
 ) -> Option<LinuxWait> {
     let until = match call {
         LinuxSyscall::Read | LinuxSyscall::Readv => LINUX_POLLIN,
-        LinuxSyscall::Write | LinuxSyscall::Writev | LinuxSyscall::Sendmsg => LINUX_POLLOUT,
+        LinuxSyscall::Write
+        | LinuxSyscall::Writev
+        | LinuxSyscall::Sendto
+        | LinuxSyscall::Sendmsg => LINUX_POLLOUT,
         LinuxSyscall::Recvfrom | LinuxSyscall::Recvmsg => LINUX_POLLIN,
         _ => return None,
     };
@@ -23433,7 +23623,7 @@ fn linux_call<I: LoadedIo>(
         }
     }
     proc.task.signals.waited();
-    proc.task.wrote = 0;
+    proc.task.moved = 0;
     // Linux sends the signal for a pipe or a connection, and for no datagram.
     let is_datagram =
         (proc.file_of(args[0])).is_some_and(|file| proc.datagram_socket(file as u64).is_some());
@@ -23469,8 +23659,13 @@ impl LinuxProcState {
     }
 
     /// Nothing else runs on the boot CPU during the turn. Its elapsed
-    /// time less the intervals in user mode is time in the kernel.
-    fn pause_cpu(&mut self, enter: &mut LoadedEntry<'_>) -> Result<(), &'static str> {
+    /// time less the intervals in user mode is time in the kernel. A
+    /// query includes the active turn without ending it or charging twice.
+    fn sampled_usage(
+        &self,
+        enter: &mut LoadedEntry<'_>,
+    ) -> Result<process_calls::Usage, &'static str> {
+        let mut usage = self.task.usage;
         if let Some((start, before)) = self.cpu_since {
             let (end, after) = linux_cpu_now(enter)?;
             let user_ns = after.checked_sub(before).ok_or("reason=clock")?;
@@ -23479,9 +23674,14 @@ impl LinuxProcState {
                 .and_then(|elapsed| elapsed.checked_sub(user_ns))
                 .ok_or("reason=clock")?;
             let used = process_calls::CpuTime { user_ns, system_ns };
-            self.task.usage.own = self.task.usage.own.plus(used);
-            self.cpu_since = None;
+            usage.own = usage.own.plus(used);
         }
+        Ok(usage)
+    }
+
+    fn pause_cpu(&mut self, enter: &mut LoadedEntry<'_>) -> Result<(), &'static str> {
+        self.task.usage = self.sampled_usage(enter)?;
+        self.cpu_since = None;
         Ok(())
     }
 }
@@ -29527,7 +29727,7 @@ mod tests {
 
         fn drive_card(
             &mut self,
-            waits: bool,
+            receive: StreamPoll,
             answers: bool,
             budget: &mut AllocBudget,
         ) -> Result<(), &'static str> {
@@ -29538,7 +29738,12 @@ mod tests {
                 }
                 return Ok(());
             }
-            self.udp_looks.push((waits, answers));
+            let mut left = DatagramSockets::receive_limit(receive);
+            if left == 0 {
+                self.udp_card = true;
+                return Ok(());
+            }
+            self.udp_looks.push((receive == StreamPoll::Wait, answers));
             // No program of a test has to look this often. One that never stops fails here.
             assert!(self.udp_looks.len() < 10_000, "it looks for ever");
             if self.udp_fails {
@@ -29546,9 +29751,12 @@ mod tests {
             }
             self.udp_card = true;
             for (looks, frame) in core::mem::take(&mut self.udp_wire) {
-                if let Some(looks) = looks.checked_sub(1) {
+                if left == 0 {
+                    self.udp_wire.push((looks, frame));
+                } else if let Some(looks) = looks.checked_sub(1) {
                     self.udp_wire.push((looks, frame));
                 } else {
+                    left -= 1;
                     let mut sockets = SocketRx {
                         own: (SIM_CARD, LAB_IP),
                         tcp: &mut self.sockets.tcp,
@@ -30871,6 +31079,12 @@ mod tests {
         run.set(20_000_000);
         linux_go_on(&mut enter, proc, next, false, budget).unwrap();
         clock.set(clock.get() + 73_000);
+        let observed = proc.sampled_usage(&mut enter).unwrap();
+        assert_eq!(observed.own.user_ns, 20_000_000);
+        assert_eq!(observed.own.system_ns, 73_000);
+        assert_eq!(observed.waited, process_calls::CpuTime::default());
+        assert_eq!(proc.sampled_usage(&mut enter), Ok(observed));
+        assert_eq!(proc.task.usage, process_calls::Usage::default());
         let before = clock.get();
         let wait = LinuxWake::Files(
             LoadedStop::Tick,
@@ -30904,6 +31118,9 @@ mod tests {
         assert_eq!(proc.task.pid, child as u64);
         assert!(clock.get() >= before + 5_000_000_000);
         clock.set(clock.get() + 43_000);
+        let observed = proc.sampled_usage(&mut enter).unwrap();
+        assert_eq!(observed.own.user_ns, 20_000_000);
+        assert_eq!(observed.own.system_ns, 116_000);
         linux_end_child(&mut enter, proc, Some(&mut io), 0, budget).unwrap();
         assert_eq!(proc.task.pid, parent);
         assert_eq!(proc.task.usage.own.user_ns, 600_000_000);
@@ -31263,11 +31480,10 @@ mod tests {
     }
 
     impl PairCalls<'_> {
-        fn call(&mut self, call: LinuxSyscall, args: [u64; 6]) -> i64 {
-            let isa = self.proc.isa;
-            let nr = linux_calls::number(isa, call);
-            let memory = &mut self.memory;
-            let mut enter = |step: LoadedStep<'_>| {
+        fn enter(
+            memory: &mut [u8],
+        ) -> impl FnMut(LoadedStep<'_>) -> Result<LoadedStop, &'static str> + '_ {
+            move |step: LoadedStep<'_>| {
                 let offset = |va: u64| {
                     va.checked_sub(WINDOW.base)
                         .and_then(|n| usize::try_from(n).ok())
@@ -31296,10 +31512,15 @@ mod tests {
                     LoadedStep::Clock { .. } => Ok(LoadedStop::Time(1_000_000)),
                     _ => Err("reason=unexpected_socket_step"),
                 }
-            };
+            }
+        }
+
+        fn call(&mut self, call: LinuxSyscall, args: [u64; 6]) -> i64 {
+            let isa = self.proc.isa;
+            let nr = linux_calls::number(isa, call);
             self.proc.may_wait = false;
             linux_dispatch_syscall::<SimLoadedIo>(
-                &mut enter,
+                &mut Self::enter(&mut self.memory),
                 self.proc,
                 None,
                 isa,
@@ -31308,6 +31529,58 @@ mod tests {
                 &mut AllocBudget::unlimited(),
             )
             .unwrap()
+        }
+
+        fn turn(
+            &mut self,
+            io: &mut SimLoadedIo,
+            call: LinuxSyscall,
+            args: [u64; 6],
+            again: Option<bool>,
+        ) -> LinuxTurn {
+            let isa = self.proc.isa;
+            let nr = linux_calls::number(isa, call);
+            let stop = LoadedStop::LinuxSyscall {
+                root: 0,
+                instruction: WINDOW.base,
+                nr,
+                args,
+                exit_status: None,
+                is_yield: false,
+            };
+            linux_call(
+                &mut Self::enter(&mut self.memory),
+                self.proc,
+                Some(io),
+                isa,
+                (nr, args),
+                (stop, again),
+                &mut AllocBudget::unlimited(),
+            )
+            .unwrap()
+        }
+
+        /// Two iovecs with a guard between them and room for five bytes.
+        fn vector(&mut self, fd: u64, flags: u64) -> [u64; 6] {
+            use linux_abi::{aarch64::layout::iovec as arm, x86_64::layout::iovec as x86};
+            let (stride, base, len) = match self.proc.isa {
+                TargetIsa::X86_64 => (x86::STRIDE, x86::IOV_BASE_OFFSET, x86::IOV_LEN_OFFSET),
+                TargetIsa::Aarch64 => (arm::STRIDE, arm::IOV_BASE_OFFSET, arm::IOV_LEN_OFFSET),
+            };
+            let iov = LINUX_MSGHDR_BYTES;
+            assert_eq!(iov + 2 * stride, 88);
+            self.memory.fill(0);
+            self.memory[88..].fill(b'.');
+            let mut put = |at: usize, n: u64| {
+                self.memory[at..at + 8].copy_from_slice(&n.to_le_bytes());
+            };
+            put(LINUX_MSGHDR_IOV, WINDOW.base + iov as u64);
+            put(LINUX_MSGHDR_IOVLEN, 2);
+            put(iov + base, WINDOW.base + 88);
+            put(iov + len, 2);
+            put(iov + stride + base, WINDOW.base + 92);
+            put(iov + stride + len, 3);
+            [fd, WINDOW.base, flags, 0, 0, 0]
         }
 
         fn close(&mut self, fd: u64) {
@@ -31534,6 +31807,386 @@ mod tests {
             assert_eq!(pair.send(caller, b"z"), -LINUX_EPIPE);
             pair.close(caller);
             assert!(pair.proc.pipes.iter().all(Option::is_none));
+        }
+    }
+
+    #[test]
+    fn fos_kd6q3_both_dispatchers_peek_twice_without_taking_a_byte() {
+        use linux_abi::common::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, MSG_WAITALL};
+        let io = SimLoadedIo::new(b"");
+        let budget = &mut AllocBudget::unlimited();
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            for family in ["tcp", "unix"] {
+                let proc = &mut lone_linux_proc(&io, budget)[0];
+                proc.isa = isa;
+                let mut pair = PairCalls {
+                    proc,
+                    memory: [0; 96],
+                };
+                let (fd, peer) = pair.open(family);
+                assert_eq!(pair.send(peer, b"abc"), 3);
+                for flags in [MSG_PEEK, MSG_PEEK | MSG_DONTWAIT | MSG_WAITALL] {
+                    pair.memory[..5].fill(b'.');
+                    let args = [fd, WINDOW.base, 5, flags, 0, 0];
+                    assert_eq!(
+                        pair.call(LinuxSyscall::Recvfrom, args),
+                        3,
+                        "{isa:?} {family}"
+                    );
+                    assert_eq!(&pair.memory[..5], b"abc..");
+                }
+                let fault = [fd, 0, 2, MSG_PEEK, 0, 0];
+                assert_eq!(pair.call(LinuxSyscall::Recvfrom, fault), -LINUX_EFAULT);
+                assert_eq!(pair.read(fd, LinuxSyscall::Read, 5), 3);
+                assert_eq!(&pair.memory[..3], b"abc");
+                assert_eq!(pair.read(fd, LinuxSyscall::Read, 1), -LINUX_EAGAIN);
+                assert_eq!(pair.send(peer, b"xyz"), 3);
+                pair.memory[..5].fill(b'.');
+                let args = [fd, WINDOW.base, 2, MSG_TRUNC, 0, 0];
+                assert_eq!(pair.call(LinuxSyscall::Recvfrom, args), 2);
+                let expected = if family == "tcp" { b"....." } else { b"xy..." };
+                assert_eq!(&pair.memory[..5], expected);
+                assert_eq!(pair.read(fd, LinuxSyscall::Read, 1), 1);
+                assert_eq!(pair.memory[0], b'z');
+                pair.close(peer);
+                assert_eq!(pair.read(fd, LinuxSyscall::Recvfrom, 1), 0);
+                pair.close(fd);
+            }
+        }
+    }
+
+    #[test]
+    fn fos_kd6q3_refusals_neither_send_nor_take_ordinary_data() {
+        use linux_abi::common::msg::{MSG_ERRQUEUE, MSG_MORE, MSG_OOB};
+        let io = SimLoadedIo::new(b"");
+        let budget = &mut AllocBudget::unlimited();
+        for family in ["tcp", "unix"] {
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            let mut pair = PairCalls {
+                proc,
+                memory: [0; 96],
+            };
+            let (fd, peer) = pair.open(family);
+            assert_eq!(pair.send(peer, b"data"), 4);
+            for flag in [MSG_ERRQUEUE, MSG_OOB] {
+                let got = pair.call(LinuxSyscall::Recvfrom, [fd, WINDOW.base, 1, flag, 0, 0]);
+                assert_eq!(got, -LINUX_EOPNOTSUPP);
+            }
+            for flag in [MSG_OOB, MSG_MORE] {
+                let got = pair.call(LinuxSyscall::Sendto, [fd, WINDOW.base, 1, flag, 0, 0]);
+                assert_eq!(got, -LINUX_EOPNOTSUPP);
+            }
+            assert_ne!(pair.proc.gaps, 0);
+            assert_eq!(pair.read(peer, LinuxSyscall::Read, 4), -LINUX_EAGAIN);
+            assert_eq!(pair.read(fd, LinuxSyscall::Read, 4), 4);
+            assert_eq!(&pair.memory[..4], b"data");
+            pair.close(peer);
+            pair.close(fd);
+        }
+    }
+
+    #[test]
+    fn fos_kd6q3_waitall_resumes_inside_an_iovec_after_a_child_runs() {
+        use linux_abi::common::msg::{MSG_CMSG_CLOEXEC, MSG_PEEK, MSG_WAITALL};
+        let budget = &mut AllocBudget::unlimited();
+        let mut io = SimLoadedIo::new(b"");
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            for (family, extra) in [("tcp", 0), ("tcp", MSG_PEEK), ("unix", 0)] {
+                let proc = &mut lone_linux_proc(&io, budget)[0];
+                proc.isa = isa;
+                let parent = proc.task.pid;
+                let mut pair = PairCalls {
+                    proc,
+                    memory: [0; 96],
+                };
+                let (fd, peer) = pair.open(family);
+                let file = pair.proc.file_of(fd).unwrap();
+                pair.proc.nonblock &= !(1 << file);
+                assert_eq!(pair.send(peer, b"abc"), 3);
+                runnable_child(pair.proc, budget);
+                let args = pair.vector(fd, MSG_WAITALL | MSG_CMSG_CLOEXEC | extra);
+                let turn = pair.turn(&mut io, LinuxSyscall::Recvmsg, args, None);
+                assert!(matches!(turn, LinuxTurn::Wait(_)));
+                assert_eq!(&pair.memory[88..], b"ab..c...");
+                let held = pair.memory;
+                linux_turn(&mut socket_turn, pair.proc, turn, Some(&mut io), budget).unwrap();
+                assert_ne!(pair.proc.task.pid, parent);
+                assert_eq!(pair.proc.task.moved, 0);
+                assert_eq!(pair.proc.next_ready(), None);
+                assert_eq!(pair.send(peer, b"de"), 2);
+                assert_eq!(pair.proc.next_ready(), Some(0));
+                let (stop, again) = linux_turn(
+                    &mut socket_turn,
+                    pair.proc,
+                    LinuxTurn::Tick,
+                    Some(&mut io),
+                    budget,
+                )
+                .unwrap();
+                assert_eq!(pair.proc.task.pid, parent);
+                assert!(matches!(stop, LoadedStop::LinuxSyscall { args: a, .. } if a == args));
+                assert_eq!(again, Some(false));
+                pair.memory = held;
+                let turn = pair.turn(&mut io, LinuxSyscall::Recvmsg, args, again);
+                assert!(matches!(turn, LinuxTurn::Return(5)));
+                assert_eq!(&pair.memory[88..], b"ab..cde.");
+                assert_eq!(pair.proc.task.moved, 0);
+                let flags = &pair.memory[LINUX_MSGHDR_FLAGS..LINUX_MSGHDR_FLAGS + 4];
+                assert_eq!(flags, &(MSG_CMSG_CLOEXEC as u32).to_le_bytes());
+                let after = pair.read(fd, LinuxSyscall::Read, 8);
+                if extra == MSG_PEEK {
+                    assert_eq!(after, 5);
+                    assert_eq!(&pair.memory[..5], b"abcde");
+                } else {
+                    assert_eq!(after, -LINUX_EAGAIN);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fos_kd6q3_an_interrupted_receive_returns_only_the_delivered_prefix() {
+        use linux_abi::common::{
+            errno::EINTR,
+            msg::{MSG_DONTWAIT, MSG_PEEK, MSG_WAITALL},
+        };
+        let budget = &mut AllocBudget::unlimited();
+        let mut io = SimLoadedIo::new(b"");
+        for (family, extra) in [("tcp", 0), ("tcp", MSG_PEEK), ("unix", 0)] {
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            let mut pair = PairCalls {
+                proc,
+                memory: [0; 96],
+            };
+            let (fd, peer) = pair.open(family);
+            let file = pair.proc.file_of(fd).unwrap();
+            pair.proc.nonblock &= !(1 << file);
+            let flags = MSG_WAITALL | extra;
+            let mut args = [fd, WINDOW.base, 5, flags | MSG_DONTWAIT, 0, 0];
+            let recv = LinuxSyscall::Recvfrom;
+            let first = pair.turn(&mut io, recv, args, None);
+            assert!(matches!(first, LinuxTurn::Return(n) if n == -LINUX_EAGAIN));
+            args[3] = flags;
+            for n in [-EINTR, 3] {
+                if n > 0 {
+                    assert_eq!(pair.send(peer, b"abc"), 3);
+                }
+                pair.memory[..5].fill(b'.');
+                let LinuxTurn::Wait(wake) = pair.turn(&mut io, recv, args, None) else {
+                    panic!("WAITALL did not wait");
+                };
+                assert!(!pair.proc.is_ready(&pair.proc.task, &wake));
+                let mut interrupted = |step: LoadedStep<'_>| match step {
+                    LoadedStep::AfterLinuxSyscall(ret) => Ok(LoadedStop::Time(ret)),
+                    _ => Err("unexpected delivery"),
+                };
+                let stopped = signal::linux_interrupt(&mut interrupted, pair.proc, &wake);
+                assert_eq!(stopped, Ok(LoadedStop::Time(n as u64)));
+                assert_eq!(pair.proc.task.moved, 0);
+                let expected = if n == 3 { b"abc.." } else { b"....." };
+                assert_eq!(&pair.memory[..5], expected);
+            }
+            if extra == MSG_PEEK {
+                assert_eq!(pair.read(fd, LinuxSyscall::Read, 5), 3);
+                assert_eq!(&pair.memory[..3], b"abc");
+            }
+            assert_eq!(pair.read(fd, LinuxSyscall::Read, 5), -LINUX_EAGAIN);
+        }
+    }
+
+    #[test]
+    fn fos_kd6q3_a_peek_requires_the_read_label_and_its_record() {
+        use linux_abi::common::msg::{MSG_PEEK, MSG_WAITALL};
+        let budget = &mut AllocBudget::unlimited();
+        for broken in [true, false] {
+            let mut io = SimLoadedIo::new(b"FOS_WARDEN_NET_SINKS=10.0.2.2:8\n");
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            let fd = card_connection(proc, &mut io, 8, budget);
+            let file = proc.file_of(fd).unwrap();
+            on_wire(&mut io.peers[0], b"abc", budget);
+            let mut pair = PairCalls {
+                proc,
+                memory: [b'.'; 96],
+            };
+            let net = LabelSource::Net.label();
+            assert!(!net.flows_to(pair.proc.warden.current_label()));
+            if broken {
+                break_log(&mut io);
+            }
+            let peek = [fd, WINDOW.base, 3, MSG_PEEK, 0, 0];
+            let recv = LinuxSyscall::Recvfrom;
+            let answer = pair.turn(&mut io, recv, peek, None);
+            assert!(net.flows_to(pair.proc.warden.current_label()));
+            let Some(LinuxFd::TcpSocket { stream, .. }) = &pair.proc.fds[file] else {
+                panic!("missing TCP file");
+            };
+            assert_eq!(stream[0].tcp.ready(), b"abc");
+            if broken {
+                assert!(matches!(answer, LinuxTurn::Return(n) if n == -LINUX_EIO));
+                assert_eq!(&pair.memory[..5], b".....");
+                assert!(pair.proc.warden.unrecorded[LabelSource::Net as usize]);
+                continue;
+            }
+            assert!(matches!(answer, LinuxTurn::Return(3)));
+            assert_eq!(&pair.memory[..5], b"abc..");
+            pair.memory.fill(b'.');
+            let all = [fd, WINDOW.base, 5, MSG_PEEK | MSG_WAITALL, 0, 0];
+            let turn = pair.turn(&mut io, recv, all, None);
+            let LinuxTurn::Wait(wake) = turn else {
+                panic!("no wait for a second segment");
+            };
+            assert!(pair.proc.listens(&wake));
+            on_wire(&mut io.peers[0], b"de", budget);
+            let answer = pair.turn(&mut io, recv, all, Some(false));
+            assert!(matches!(answer, LinuxTurn::Return(5)));
+            assert_eq!(&pair.memory[..5], b"abcde");
+            pair.memory.fill(b'.');
+            let read = [fd, WINDOW.base, 5, 0, 0, 0];
+            let answer = pair.turn(&mut io, recv, read, None);
+            assert!(matches!(answer, LinuxTurn::Return(5)));
+            assert_eq!(&pair.memory[..5], b"abcde");
+            let log = said(&mut io);
+            let raised = log.iter().filter(|line| line.contains("taint=net_raw"));
+            assert_eq!(raised.count(), 1, "{log:?}");
+        }
+    }
+
+    #[test]
+    fn fos_kd6q3_gaps_are_recorded_before_a_stream_moves() {
+        use linux_abi::common::msg::{
+            MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
+        };
+        let budget = &mut AllocBudget::unlimited();
+        for broken in [false, true] {
+            let mut io = SimLoadedIo::new(b"");
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            let mut pair = PairCalls {
+                proc,
+                memory: [0; 96],
+            };
+            let (fd, peer) = pair.open("tcp");
+            let file = pair.proc.file_of(fd).unwrap();
+            pair.proc.nonblock &= !(1 << file);
+            assert_eq!(pair.send(peer, b"still here"), 10);
+            if broken {
+                break_log(&mut io);
+            }
+            let send = LinuxSyscall::Sendmsg;
+            let recv = LinuxSyscall::Recvmsg;
+            let cases = [
+                (recv, MSG_OOB, "stream:urgent"),
+                (recv, MSG_ERRQUEUE, "stream:error-queue"),
+                (send, MSG_MORE, "stream:more"),
+                (send, MSG_TRUNC, "stream:flags"),
+            ];
+            let expected = if broken {
+                -LINUX_EIO
+            } else {
+                -LINUX_EOPNOTSUPP
+            };
+            for _ in 0..2 {
+                for (op, flags, _) in cases {
+                    let args = pair.vector(fd, flags);
+                    let answer = pair.turn(&mut io, op, args, None);
+                    assert!(matches!(answer, LinuxTurn::Return(n) if n == expected));
+                    assert_eq!(&pair.memory[88..], b"........");
+                }
+                let too_many = BOOT_PIPE_CAP as u64 + 1;
+                let args = [fd, WINDOW.base, too_many, MSG_PEEK | MSG_WAITALL, 0, 0];
+                let answer = pair.turn(&mut io, LinuxSyscall::Recvfrom, args, None);
+                assert!(matches!(answer, LinuxTurn::Return(n) if n == expected));
+            }
+            if broken {
+                assert_eq!(pair.proc.gaps, 0);
+            } else {
+                let log = said(&mut io);
+                let gaps = log.iter().filter(|line| line.starts_with("kind=linux_gap"));
+                let wanted = cases.iter().map(|case| case.2);
+                let wanted = wanted.chain(core::iter::once("stream:peek-window"));
+                let wanted = wanted.map(|target| {
+                    std::format!("kind=linux_gap dec=DENY out={LINUX_EOPNOTSUPP} target={target}")
+                });
+                assert!(gaps.cloned().eq(wanted), "{log:?}");
+            }
+            assert_eq!(pair.read(peer, LinuxSyscall::Read, 1), -LINUX_EAGAIN);
+            assert_eq!(pair.read(fd, LinuxSyscall::Read, 10), 10);
+            assert_eq!(&pair.memory[..10], b"still here");
+        }
+    }
+
+    #[test]
+    fn fos_82bch_a_datagram_burst_shares_one_look_with_a_runnable_child() {
+        for busy in [true, false] {
+            let budget = &mut AllocBudget::unlimited();
+            let mut io = SimLoadedIo::new(b"FOS_WARDEN_NET_SINKS=:41001\n");
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            if busy {
+                runnable_child(proc, budget);
+            }
+            let fd = u64::try_from(linux_open_datagrams(proc, Some(&mut io))).unwrap();
+            let file = proc.file_of(fd).unwrap();
+            let (_, number) = proc.datagram_socket(file as u64).unwrap();
+            io.datagrams()
+                .bind(number, (LAB_IP, 41001), || unreachable!())
+                .unwrap();
+            for payload in [b"one", b"two"] {
+                let mut frame = std::vec![0; MAX_FRAME];
+                let n = encode_udp_eth_frame(
+                    SIM_GATEWAY,
+                    SIM_CARD,
+                    LAB_GATEWAY,
+                    LAB_IP,
+                    4,
+                    9000,
+                    41001,
+                    payload,
+                    &mut frame,
+                    budget,
+                )
+                .unwrap();
+                frame.truncate(n);
+                io.udp_wire.push((0, frame));
+            }
+            // A TCP SYN on the same card cannot be answered ahead of its turn.
+            let stray = SimCaller::new(8081, 51_235, b"");
+            io.udp_wire
+                .push((0, stray.dials().1.wire.pop_front().unwrap()));
+            proc.service_ends(&mut io, budget);
+            let read = core::iter::once((file, LINUX_POLLIN));
+            linux_hear(proc, Some(&mut io), read, true, budget);
+            assert_eq!(io.udp_looks, [(!busy, true)]);
+            assert_eq!(io.udp_wire.len(), if busy { 2 } else { 0 });
+            assert_eq!(
+                io.datagrams().take(number).unwrap().unwrap().payload,
+                b"one"
+            );
+            if busy {
+                assert!(io.datagrams().first(number).unwrap().is_none());
+                assert_eq!(
+                    linux_datagram_refusal(proc, Some(&mut io), number, budget),
+                    0
+                );
+                assert_eq!(io.udp_wire.len(), 2);
+                proc.service_ends(&mut io, budget);
+                assert_eq!(
+                    linux_datagram_refusal(proc, Some(&mut io), number, budget),
+                    0
+                );
+                assert_eq!(io.udp_wire.len(), 1);
+                assert_eq!(io.tcp_resets, 0);
+                proc.service_ends(&mut io, budget);
+                let read = core::iter::once((file, LINUX_POLLIN));
+                linux_hear(proc, Some(&mut io), read, true, budget);
+                assert!(io.udp_looks.iter().all(|&(wait, _)| !wait));
+            }
+            assert_eq!(
+                io.datagrams().take(number).unwrap().unwrap().payload,
+                b"two"
+            );
+            assert!(io.udp_wire.is_empty());
+            assert_eq!(io.tcp_resets, 1);
+            assert_eq!(linux_close(proc, Some(&mut io), fd, budget), Some(0));
+            assert!(io.is_deaf());
         }
     }
 
@@ -31966,7 +32619,8 @@ mod tests {
         for (answers, resets) in [(false, 0), (true, 1)] {
             io.udp_wire
                 .push((0, stray.dials().1.wire.pop_front().unwrap()));
-            io.datagram_hear(false, answers, budget).unwrap();
+            io.datagram_hear(StreamPoll::Ready, answers, budget)
+                .unwrap();
             assert_eq!(io.tcp_resets, resets);
         }
         assert_eq!(linux_close(proc, Some(&mut io), listen, budget), Some(0));
@@ -32197,10 +32851,10 @@ mod tests {
         let mut turn = |proc: &mut LinuxProcState, io: &mut SimLoadedIo| {
             write_turn(proc, io, (file, 6_000), budget)
         };
-        while proc.task.wrote == 0 {
+        while proc.task.moved == 0 {
             assert_eq!(turn(proc, &mut io), None);
         }
-        let gone = proc.task.wrote as i64;
+        let gone = proc.task.moved as i64;
         assert!(gone < 6_000, "{gone}");
         proc.audit_degraded = true;
         assert_eq!(turn(proc, &mut io), Some(gone));
@@ -32208,7 +32862,7 @@ mod tests {
         let done = [Ok(3), Ok(0), Err(StreamError::TimedOut)].map(went_out);
         assert_eq!(done, [Ok(3), broken, broken]);
 
-        (proc.audit_degraded, proc.task.wrote) = (false, 0);
+        (proc.audit_degraded, proc.task.moved) = (false, 0);
         io.peers[0].silent = usize::MAX;
         assert!((0..2 * STREAM_PATIENCE / 50).any(|_| turn(proc, &mut io).is_some()));
         let frames = io.peers[0].frames;
@@ -32228,19 +32882,19 @@ mod tests {
         // Another process ends the writing while the peer hears nothing.
         let (number, file) = lone_socket(proc, 0);
         linux_begin_stream(proc, Some(&mut io), file, (LAB_GATEWAY, PORT_DEAF), budget).unwrap();
-        proc.task.wrote = 0;
+        proc.task.moved = 0;
         let mut turn = |proc: &mut LinuxProcState, io: &mut SimLoadedIo| {
             write_turn(proc, io, (file, 6_000), budget)
         };
-        while proc.task.wrote == 0 {
+        while proc.task.moved == 0 {
             assert_eq!(turn(proc, &mut io), None);
         }
-        let gone = proc.task.wrote as i64;
+        let gone = proc.task.moved as i64;
         io.peers[1].silent = usize::MAX;
         let budget = &mut AllocBudget::unlimited();
         let done = linux_shutdown_stream(proc, Some(&mut io), (file, 1), budget);
         assert_eq!((done, turn(proc, &mut io)), (0, Some(gone)));
-        proc.task.wrote = 0;
+        proc.task.moved = 0;
         assert_eq!(turn(proc, &mut io), Some(-LINUX_EPIPE));
         linux_close(proc, None::<&mut SimLoadedIo>, number, budget).unwrap();
     }

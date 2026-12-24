@@ -895,17 +895,27 @@ fn datagrams() -> std::io::Result<String> {
         .map_err(|error| error.kind());
     // The answer from 9 is in flight when 8 asks. Each peer sends its
     // eight bytes only once and checks which connection returns them.
-    let crossed = {
+    let (crossed, peeked) = {
         let mut first = TcpStream::connect(gateway(8))?;
         let mut second = TcpStream::connect(gateway(9))?;
         second.write_all(&[9])?;
         first.write_all(&[8])?;
+        // Each challenge arrives as one segment. Looking at it twice
+        // must neither release it nor take anything from the other peer.
+        let (mut look, mut again) = ([0; 8], [0; 8]);
+        let n = first.peek(&mut look)?;
+        // If a peek consumed the challenge, fail on the first missing
+        // byte instead of sleeping until the harness times out.
+        first.set_nonblocking(true)?;
+        let m = first.peek(&mut again)?;
         let (mut a, mut b) = ([0; 8], [0; 8]);
         first.read_exact(&mut a)?;
+        first.set_nonblocking(false)?;
         second.read_exact(&mut b)?;
         first.write_all(&a)?;
         second.write_all(&b)?;
-        a != b
+        let same = n == a.len() && m == n && look == a && again == a;
+        (a != b, same)
     };
     // Port 7 never answers TCP. A child waits for it, and this program runs meanwhile
     // and kills it (`fos-zqnn7`).
@@ -915,7 +925,7 @@ fn datagrams() -> std::io::Result<String> {
     Ok(format!(
         "found={found:?} local={local:?} open={open:?} own={} port={} peer={first} short={:?} rest={rest:?} \
          late={late:?} refused={refused:?} again={again:?} denied={denied:?} \
-         crossed={crossed} connects={connects} killed={killed:?}",
+         crossed={crossed} peeked={peeked} connects={connects} killed={killed:?}",
         own.ip(),
         own.port() != 0,
         &short[..size]
