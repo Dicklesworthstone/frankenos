@@ -230,7 +230,7 @@ FILES_OUTPUT = (b'many files: all=true right=3 long=[65, 255] still=199 rmdir="d
     b"busy: woke first=true killed=Some(9) same=[true, true]\n"
     # fos-9xdjs.2: what /proc, /sys and /dev say about the program, against what it knows of itself. The
     # same file prints this line on Linux too, when it is started with `zone`.
-    b"zone: right=40 wrong=[]\n")
+    b"zone: right=41 wrong=[]\n")
 
 
 def tcp_args(gateway: str, observer: milestones.LiveObserver | None = None) -> list[str]:
@@ -251,7 +251,8 @@ SLOT_LIMITS = {"dev-linux": ("--net-sink", "10.0.2.2:7", "--net-sink", "10.0.2.2
                "dev-linux-udp": tuple(word for place in ("10.0.2.3:53", "10.0.2.2:7", "10.0.2.2:8", "10.0.2.2:9")
                                       for word in ("--net-sink", place))}
 SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"], "dev-linux-killed": ["arp", "tcp 10.0.2.2:7"],
-        "dev-linux-udp": ["arp", "tcp 10.0.2.2:7", "udp 10.0.2.2:7", "udp 10.0.2.2:8", "udp 10.0.2.2:9",
+        "dev-linux-udp": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8", "tcp 10.0.2.2:9",
+                          "udp 10.0.2.2:7", "udp 10.0.2.2:8", "udp 10.0.2.2:9",
                           "udp 10.0.2.3:53"]}
 HELD = b"held"
 
@@ -330,6 +331,120 @@ def internet_sum(data: bytes) -> bytes:
     return (~total & 0xFFFF).to_bytes(2, "big")
 
 
+class PairedTcp:
+    """Two connections on one card. Hold the reply from port 9 until port 8 is waiting for its own."""
+
+    def __init__(self) -> None:
+        self.clients: dict[int, int] = {}
+        self.next_byte: dict[int, int] = {}
+        self.challenge: dict[int, bytes] = {}
+        self.acked: set[int] = set()
+        self.returned: set[int] = set()
+        self.closed: set[int] = set()
+        self.finished: set[int] = set()
+        self.frames: list[bytes] = []
+        self.pending: bytes | None = None
+
+    def answer(self, frame: bytes, gateway: tuple[bytes, bytes]) -> list[bytes]:
+        """Send each reply once. An acknowledgement alone cannot prove which bytes arrived."""
+        packet = frame[14:]
+        size = int.from_bytes(packet[2:4], "big")
+        ip, target = packet[12:16], packet[16:20]
+        head = (packet[0] & 15) * 4
+        segment = packet[head:size]
+        pseudo = ip + target + struct.pack(">BBH", 0, 6, len(segment))
+        if (packet[0] >> 4 != 4 or head < 20 or size > len(packet) or packet[6:8] not in (b"\0\0", b"\x40\0")
+                or (target, frame[:6]) != gateway or ip != bytes([10, 0, 2, 15])
+                or internet_sum(packet[:head]) != bytes(2) or internet_sum(pseudo + segment) != bytes(2)):
+            raise ValueError("invalid TCP packet")
+        client, port, seq, ack, offset, flags, room = struct.unpack_from(">HHIIBBH", segment)
+        start = (offset >> 4) * 4
+        if not 20 <= start <= len(segment) or not client:
+            raise ValueError("invalid TCP header")
+        data = segment[start:]
+        if port == 7:  # The child killed during connect never gets an answer.
+            if flags != 2 or data:
+                raise ValueError("traffic after unanswered connect")
+            return []
+        self.frames.append(frame[:14 + size])
+        if port not in (8, 9) or flags not in (2, 16, 24, 17):
+            raise ValueError("unexpected port or flags in paired TCP")
+        first = port * 1000 + 1
+
+        def reply(number: int, bits: int, payload: bytes = b"") -> bytes:
+            body = struct.pack(">HHIIBBHHH", port, client, number, self.next_byte[port],
+                               0x50, bits, 4096, 0, 0) + payload
+            checksum = internet_sum(target + ip + struct.pack(">BBH", 0, 6, len(body)) + body)
+            header = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(body), 0, 0, 64, 6, 0) + target + ip
+            header = header[:10] + internet_sum(header) + header[12:]
+            return (frame[6:12] + gateway[1] + b"\x08\0" + header + body[:16] + checksum + body[18:]).ljust(60, b"\0")
+
+        if flags == 2:
+            if port in self.clients or client in self.clients.values() or data or ack or self.closed:
+                raise ValueError("extra opening in paired TCP")
+            self.clients[port] = client
+            self.next_byte[port] = (seq + 1) % 2**32
+            return [reply(first - 1, 18)]
+        if self.clients.get(port) != client or seq != self.next_byte[port]:
+            raise ValueError("wrong connection or repeated bytes")
+        if port in self.closed:
+            if flags != 16 or ack != first + 9 or data:
+                raise ValueError("wrong final acknowledgement")
+            self.finished.add(port)
+            return []
+        if ack == first + 8 and len(self.challenge) == 2:
+            self.acked.add(port)
+        elif ack != first or port in self.acked:
+            raise ValueError("wrong acknowledgement in paired TCP")
+        self.next_byte[port] = (seq + len(data) + (flags & 1)) % 2**32
+        if flags & 1:
+            if data or port not in self.returned:
+                raise ValueError("closed without returning the reply")
+            self.closed.add(port)
+            return [reply(first + 8, 17)]
+        if not data:
+            return []
+        if port in self.challenge:
+            if port not in self.acked or port in self.returned or data != self.challenge[port]:
+                raise ValueError("wrong reply on paired TCP")
+            self.returned.add(port)
+            return [reply(first + 8, 16)]
+        if len(self.clients) != 2 or data != bytes([port]) or room < 8 or (port == 9) != (self.pending is None):
+            raise ValueError("requests did not overlap in the expected order")
+        self.challenge[port] = hashlib.sha256(segment).digest()[:8]
+        answer = reply(first, 24, self.challenge[port])
+        if port == 9:
+            self.pending = answer
+            return [reply(first, 16)]
+        other, self.pending = self.pending, None
+        return [other, answer]
+
+    def verify(self, dump: bytes, mac: bytes) -> list[dict[str, int | str]]:
+        """Compare the peer's input with QEMU's separate capture, ignoring Ethernet padding."""
+        seen = []
+        for frame in guest_frames(dump, mac):
+            if frame[12:14] == b"\x08\0" and len(frame) >= 34 and frame[23] == 6:
+                start = 14 + (frame[14] & 15) * 4
+                if int.from_bytes(frame[start + 2:start + 4], "big") in (8, 9):
+                    seen.append(frame[:14 + int.from_bytes(frame[16:18], "big")])
+        if seen != self.frames or self.finished != {8, 9} or len(set(self.challenge.values())) != 2:
+            raise ValueError("incomplete paired TCP exchange or capture mismatch")
+        # Retain the peer's challenge and the guest's answer on the wire
+        # separately. A list of destinations alone would admit just two SYNs.
+        echoes = []
+        for frame in seen:
+            start = 14 + (frame[14] & 15) * 4
+            client, port = struct.unpack_from(">HH", frame, start)
+            payload = frame[start + (frame[start + 12] >> 4) * 4:]
+            if len(payload) == 8:
+                echoes.append(dict(server=port, client=client,
+                                   challenge_sha256=hashlib.sha256(self.challenge[port]).hexdigest(),
+                                   echo_sha256=hashlib.sha256(payload).hexdigest()))
+        if [entry["server"] for entry in echoes] != [8, 9]:
+            raise ValueError("missing or out-of-order echoes on paired TCP")
+        return echoes
+
+
 class WholeNetwork:
     """All that the guest's card can reach: a gateway, a name server, and a stranger that nobody asked. QEMU's own
     user network hands port 53 on to this machine's name server, and answers in an order of its own.
@@ -338,7 +453,8 @@ class WholeNetwork:
     sent something else, and its port 8 answers one datagram with three. The name server waits for both questions of
     a lookup and answers the second one first, after the stranger has answered both wrong. A question that comes once
     more it answers once more: a resolver on a busy machine repeats what it has asked. Of every other port both say
-    that nobody listens there. TCP has no answer at all. `heard` has each datagram once for every time that it came, whoever sent it."""
+    that nobody listens there. TCP ports 8 and 9 answer in the other connection's turn. Port 7 never answers TCP.
+    `heard` has each datagram once for every time that it came, whoever sent it."""
 
     GATEWAY = (bytes([10, 0, 2, 2]), bytes.fromhex("52550a000202"))
     NAMES = (bytes([10, 0, 2, 3]), bytes.fromhex("52550a000203"))
@@ -346,6 +462,7 @@ class WholeNetwork:
 
     def __init__(self) -> None:
         self.heard: list[tuple[int, str, int, bytes]] = []
+        self.pair = PairedTcp()
         self.fault: str | None = None
         self._asked: dict[tuple[bytes, int], list[bytes]] = {}
 
@@ -396,6 +513,8 @@ class WholeNetwork:
             reply = bytes.fromhex("0001080006040002") + mac + packet[24:28] + packet[8:18]
             return [(guest + mac + kind + reply).ljust(60, b"\0")]
         # Whoever does not ask for the name server's hardware address reaches it through the gateway.
+        if kind == b"\x08\x00" and packet[9] == 6:
+            return self.pair.answer(frame, self.GATEWAY)
         if kind != b"\x08\x00" or frame[:6] not in hosts.values() or packet[9] != 17:
             return []
         head = (packet[0] & 15) * 4
@@ -546,12 +665,12 @@ DATAGRAMS_OUTPUT = (
     b'datagrams: found=[192.0.2.7:80, [2001:db8::7]:80] local=[127.0.0.1:80] '
     b'open=["stranger@10.0.2.66:7", "open@10.0.2.2:7"] own=10.0.2.15 port=true peer=peer@10.0.2.2:7 short=[108, 111, 110, 103] rest=Err(WouldBlock) '
     b'late=["late1@10.0.2.2:8", "late2@10.0.2.2:8", "late3@10.0.2.2:8"] '
-    b'refused=Err(ConnectionRefused) again=Err(WouldBlock) denied=Err(PermissionDenied) connects=true killed=Some(9)\n')
+    b'refused=Err(ConnectionRefused) again=Err(WouldBlock) denied=Err(PermissionDenied) crossed=true connects=true killed=Some(9)\n')
 
 
 def datagram_audit(heard: list[tuple[int, str, int, bytes]], after: bytes) -> tuple[tuple[int, int, int, bytes], ...]:
     """The audit records that belong to what `WholeNetwork` heard from the program: a permit for each datagram, in
-    their order, then the denial and the permit for the connection that nobody answers. A resolver that waits too long asks again, so the number of its questions
+    their order, then the denial and three permits for TCP. A resolver that waits too long asks again, so the number of its questions
     is not fixed, nor how many have left when the first answer raises the program's label."""
     questions = [(port, data) for port, where, to, data in heard if (where, to) == ("10.0.2.3", 53)]
     rest = heard[len(questions):]
@@ -568,7 +687,7 @@ def datagram_audit(heard: list[tuple[int, str, int, bytes]], after: bytes) -> tu
         raise ValueError(f"the label was raised at the records {labels}, after {len(questions)} questions")
     sent = [(8, 1, 0, f"{where}:{to}".encode("ascii")) for _, where, to, _ in heard]
     return (*sent[:labels[0]], (10, 1, 0, b"taint=net_raw"), *sent[labels[0]:], (7, 2, 13, b"10.0.2.2:10"),
-            (5, 1, 0, b"10.0.2.2:7"))
+            (5, 1, 0, b"10.0.2.2:8"), (5, 1, 0, b"10.0.2.2:9"), (5, 1, 0, b"10.0.2.2:7"))
 
 
 class ProgramRun(NamedTuple):
@@ -1674,6 +1793,7 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
             event["heard"] = [f"{port} {where}:{to} {data!r}" for port, where, to, data in net.heard]
             if net.fault:
                 raise ValueError(net.fault)
+            event["tcp_echoes"] = net.pair.verify(dump, mac)
             expected = audited(before, datagram_audit(net.heard, after))
         printed, output = result.get("console") or b"", PROGRAM_RUNS[case].output
         if not printed.endswith(output):
@@ -1795,6 +1915,8 @@ def gate_rows(native: dict[str, Any], tree: str) -> list[str]:
     rows = []
     for event in native["events"]:
         row = {key: event.get(key) for key in ROW_KEYS}
+        if event["case"] == "dev-linux-udp":
+            row["tcp_echoes"] = event.get("tcp_echoes")
         row.update(tree=tree, embedding="Native", builder_sha256=native["builder_sha256"],
                    marker_lines=event.get("markers"))
         rows.append("row=rel01 " + json.dumps(row, sort_keys=True))

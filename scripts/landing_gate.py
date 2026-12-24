@@ -509,6 +509,10 @@ ISOLATED = {
                 "mail_leases::tests::funding_failures_leave_no_delivery_admission_probe_or_session",
                 "mail_leases::tests::repair_and_unknown_outcomes_pin_only_their_own_session",
                 "mail_leases::tests::retired_prefix_survives_restart_and_does_not_consume_a_live_slot",
+                "net_proto::receive_tests::fos_rhdgw_two_replies_arrive_in_the_other_turn",
+                "net_proto::receive_tests::fos_rhdgw_a_waiting_connection_keeps_a_caller_and_a_datagram",
+                "net_proto::receive_tests::fos_rhdgw_a_full_socket_cannot_displace_another_or_survive_close",
+                "net_proto::receive_tests::fos_rhdgw_closed_and_listening_ports_answer_only_valid_requests",
             ],
             "rtm07_route": [
                 "a_request_reaches_only_the_instance_that_is_ready",

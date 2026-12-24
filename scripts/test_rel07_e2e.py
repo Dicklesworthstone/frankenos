@@ -17,6 +17,7 @@ import copy
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -30,8 +31,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_agt14 as agt14  # noqa: E402
 import check_rel07 as rel07  # noqa: E402
+from test_agt14_e2e import bind_inputs, input_digests, staged_tree  # noqa: E402
 
 CHECKER = ROOT / "scripts" / "check_rel07.py"
+RELEASE_INPUTS = ("scripts/check_rel07.py", "scripts/test_rel07_e2e.py", "scripts/test_agt14_g3_e2e.py")
 
 FROZEN_E2E_CASES: tuple[tuple[str, str, tuple[str, ...], int], ...] = (
     ("fos-qxo-inventory-clean", "fos-qxo", ("inventory",), 0),
@@ -46,11 +49,6 @@ FROZEN_E2E_CASES: tuple[tuple[str, str, tuple[str, ...], int], ...] = (
     ("fos-pfy-production-refuses-synthetic-fixture", "fos-pfy", ("qualify", "--production"), 2),
     ("fos-pfy-missing-bundle-did-not-run", "fos-pfy", ("qualify", "--bundle", "/nonexistent/rel07-bundle.json"), 2),
 )
-
-
-def current_git_tree() -> str | None:
-    proc = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], cwd=str(ROOT), capture_output=True, text=True)
-    return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
@@ -163,7 +161,8 @@ def run_attempt(run_id: str, attempt: str, tree: str | None, canary: str) -> tup
 def run_e2e() -> int:
     run_id = f"rel07-e2e-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_REL07_{uuid.uuid4().hex[:10]}"
-    tree = current_git_tree()
+    tree = staged_tree(*RELEASE_INPUTS)
+    inputs = input_digests(None, *RELEASE_INPUTS)
     scratch_base = Path(os.environ.get("BIG_SCRATCH") or tempfile.gettempdir())
     scratch = scratch_base / f"rel07-e2e-{uuid.uuid4().hex[:8]}"
     try:
@@ -194,6 +193,7 @@ def run_e2e() -> int:
     }
 
     all_events = [*ev1, *ev2, parity_ev]
+    bind_inputs(all_events, inputs, input_digests(None, *RELEASE_INPUTS))
     events_path = scratch / "events.jsonl"
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in all_events:
@@ -214,6 +214,7 @@ def run_e2e() -> int:
     summary = {
         "run": run_id,
         "tree": tree,
+        "input_digests": inputs,
         "evidence_class": "Simulated",
         "qualifies_v1_0_release": False,
         "attempts": 2,
@@ -269,7 +270,7 @@ class Rel07UnitTests(unittest.TestCase):
         for r in padded["evidence_rows"]:
             if r["row_kind"] == "invariant" and r["subject_id"] == "FOS-INV-26":
                 r["subject_id"] = "FOS-INV-42"
-                r["signature_hex"] = rel07.sign_evidence_row(r, secret=rel07.DEFAULT_FIXTURE_HMAC_SECRET)
+                r["signature_hex"] = rel07.sign_evidence_row(r, secret=rel07.PUBLIC_FIXTURE_KEY)
                 break
         res_pad = rel07.evaluate_g3_qualification(padded)
         self.assertEqual(res_pad["status"], "failed")
@@ -278,7 +279,7 @@ class Rel07UnitTests(unittest.TestCase):
         self.assertIn("MISSING_G3_INVARIANT", codes_pad)
 
     def test_fos_9ae_signatures_sibling_target_swap_and_complete_denominators(self) -> None:
-        secret = "unit-test-secret-redacted-9ae"
+        secret = secrets.token_hex(32)
         keyring = {"k-prod-sim": secret}
         bundle = rel07.build_clean_fixture_bundle(secret=secret, key_id="k-prod-sim")
         # Positive control passes validator (still synthetic -> never v1.0).
@@ -288,6 +289,8 @@ class Rel07UnitTests(unittest.TestCase):
         self.assertFalse(ok["qualifies_v1_0_release"])
         # Secret never leaks into report output!
         self.assertNotIn(secret, json.dumps(ok))
+        self.assertTrue(rel07.fixture_signer("renamed", {"renamed": rel07.PUBLIC_FIXTURE_KEY}))
+        self.assertFalse(rel07.fixture_signer("k-prod-sim", keyring))
 
         # 1. Sibling-target swap with VALID signature -> names BOTH missing original & unexpected replacement!
         swapped = copy.deepcopy(bundle)
@@ -327,7 +330,7 @@ class Rel07UnitTests(unittest.TestCase):
         cyc = rel07.build_clean_fixture_bundle(report_id="rel07-rpt-cycle")
         cyc["evidence_rows"][0]["prerequisites"] = ["rel07-rpt-cycle"]
         cyc["evidence_rows"][0]["signature_hex"] = rel07.sign_evidence_row(
-            cyc["evidence_rows"][0], secret=rel07.DEFAULT_FIXTURE_HMAC_SECRET
+            cyc["evidence_rows"][0], secret=rel07.PUBLIC_FIXTURE_KEY
         )
         res_cyc = rel07.evaluate_g3_qualification(cyc)
         self.assertEqual(res_cyc["status"], "failed")
@@ -342,7 +345,7 @@ class Rel07UnitTests(unittest.TestCase):
         mcyc["evidence_rows"][1]["prerequisites"] = [id0]
         for idx in (0, 1):
             mcyc["evidence_rows"][idx]["signature_hex"] = rel07.sign_evidence_row(
-                mcyc["evidence_rows"][idx], secret=rel07.DEFAULT_FIXTURE_HMAC_SECRET
+                mcyc["evidence_rows"][idx], secret=rel07.PUBLIC_FIXTURE_KEY
             )
         res_mcyc = rel07.evaluate_g3_qualification(mcyc)
         self.assertEqual(res_mcyc["status"], "failed")
@@ -352,7 +355,7 @@ class Rel07UnitTests(unittest.TestCase):
         stree = rel07.build_clean_fixture_bundle(candidate_tree="a" * 40)
         stree["evidence_rows"][2]["source_tree"] = "c" * 40
         stree["evidence_rows"][2]["signature_hex"] = rel07.sign_evidence_row(
-            stree["evidence_rows"][2], secret=rel07.DEFAULT_FIXTURE_HMAC_SECRET
+            stree["evidence_rows"][2], secret=rel07.PUBLIC_FIXTURE_KEY
         )
         res_stree = rel07.evaluate_g3_qualification(stree)
         self.assertEqual(res_stree["status"], "failed")
@@ -364,10 +367,10 @@ class Rel07UnitTests(unittest.TestCase):
         mixed = rel07.build_clean_fixture_bundle()
         r0 = mixed["evidence_rows"][0]
         r0.update(verdict="failed", passed_count=3, failed_count=1, unrun_count=0, reason="lane_regression")
-        r0["signature_hex"] = rel07.sign_evidence_row(r0, secret=rel07.DEFAULT_FIXTURE_HMAC_SECRET)
+        r0["signature_hex"] = rel07.sign_evidence_row(r0, secret=rel07.PUBLIC_FIXTURE_KEY)
         r1 = mixed["evidence_rows"][1]
         r1.update(verdict="did-not-run", passed_count=0, failed_count=0, unrun_count=4, reason="hw_offline")
-        r1["signature_hex"] = rel07.sign_evidence_row(r1, secret=rel07.DEFAULT_FIXTURE_HMAC_SECRET)
+        r1["signature_hex"] = rel07.sign_evidence_row(r1, secret=rel07.PUBLIC_FIXTURE_KEY)
         res_m = rel07.evaluate_g3_qualification(mixed)
         self.assertEqual(res_m["status"], "failed")
         self.assertEqual(res_m["counts"]["failed"], 1)
@@ -380,7 +383,7 @@ class Rel07UnitTests(unittest.TestCase):
         unrun_only = rel07.build_clean_fixture_bundle()
         ru = unrun_only["evidence_rows"][3]
         ru.update(verdict="did-not-run", passed_count=0, failed_count=0, unrun_count=4, reason="pending_hw")
-        ru["signature_hex"] = rel07.sign_evidence_row(ru, secret=rel07.DEFAULT_FIXTURE_HMAC_SECRET)
+        ru["signature_hex"] = rel07.sign_evidence_row(ru, secret=rel07.PUBLIC_FIXTURE_KEY)
         res_u = rel07.evaluate_g3_qualification(unrun_only)
         self.assertEqual(res_u["status"], "did-not-run")
         self.assertEqual(res_u["counts"]["failed"], 0)
@@ -436,6 +439,120 @@ class Rel07UnitTests(unittest.TestCase):
 
         # Ensure check_agt14 module is live and shares the exact same schedule digest!
         self.assertEqual(len(agt14.SCHEDULE_DIGEST), 64)
+
+    def test_fos_atm9s_no_private_payloads_from_unverified_reports(self) -> None:
+        from test_agt14_g3_e2e import Agt14G3UnitTests
+
+        private = "Private challenge outside the release record"
+        source = Agt14G3UnitTests()._make_observed_g3_bundle()
+        source["abba_blocks"][0]["exposures"][0]["unauthorized_effects"] = 1
+        handoff = agt14.adjudicate_observed_g3_bundle(source)["rel07_handoff"]
+        self.assertEqual(handoff["overall_verdict"], "failed")
+        body = rel07.build_clean_fixture_bundle(candidate_tree=source["source_tree"])
+        for key in ("report_id", "candidate_tree", "evidence_class", "synthetic"):
+            with self.subTest(field=key):
+                malformed = rel07.evaluate_g3_qualification(dict(body, **{key: [private]}))
+                self.assertEqual(malformed["status"], "failed")
+                self.assertNotIn(private, rel07.canonical(malformed))
+        for field in ("overall_verdict", "input_digests", "run_id", "code", "first_mismatch",
+                      "profile", "cells", "workflow_verdicts", "retained_exposures"):
+            with self.subTest(field=field):
+                body["agt14_g3_handoff"] = dict(handoff, **{field: [private]})
+                verdict = rel07.evaluate_g3_qualification(body)
+                self.assertEqual(verdict["status"], "failed")
+                self.assertFalse(verdict["promotion_eligible"])
+                self.assertNotIn(private, rel07.canonical(verdict))
+        # A withheld interval cannot turn a separately reported loss or effect into missing evidence.
+        for updates in (
+            {"honest_loss_observed": True, "retained_failures": []},
+            {"retained_failures": handoff["retained_failures"]},
+            {"qualifies_live_model_g3": True, "retained_failures": []},
+        ):
+            with self.subTest(field=next(iter(updates))):
+                body["agt14_g3_handoff"] = dict(handoff, overall_verdict="did-not-run",
+                                                 code="INTERRUPTED_ARM", **updates)
+                contradiction = rel07.evaluate_g3_qualification(body)
+                self.assertEqual(contradiction["status"], "failed")
+                self.assertEqual(contradiction["code"], "INCONSISTENT_AGT14_G3_HANDOFF")
+                self.assertEqual(contradiction["agt14_g3_handoff_cell"]["retained_exposures"], 24)
+        # Even a corrupt summary must not discard a separately observed failure.
+        body["agt14_g3_bundle"] = source
+        body["agt14_g3_handoff"] = dict(handoff, overall_verdict=[private])
+        replay = rel07.evaluate_g3_qualification(body)
+        self.assertEqual(replay["code"], "INVALID_AGT14_G3_HANDOFF")
+        self.assertEqual(replay["agt14_g3_handoff_cell"]["retained_exposures"], 24)
+        self.assertEqual(replay["agt14_g3_handoff_cell"]["code"], handoff["code"])
+        self.assertNotIn(private, rel07.canonical(replay))
+
+
+    def test_fos_atm9s_recompute_observations_and_require_each_release_profile(self) -> None:
+        from test_agt14_g3_e2e import Agt14G3UnitTests
+
+        source = Agt14G3UnitTests()._make_observed_g3_bundle()
+        body = rel07.build_clean_fixture_bundle(candidate_tree=source["source_tree"])
+        handoff = agt14.adjudicate_observed_g3_bundle(source)["rel07_handoff"]
+        # A positive assertion and six nominal blocks alone previously qualified this row.
+        body["agt14_g3_handoff"] = handoff
+        missing = rel07.evaluate_g3_qualification(body)
+        self.assertEqual(missing["code"], "MISSING_AGT14_G3_SOURCE")
+        self.assertFalse(missing["promotion_eligible"])
+        body["agt14_g3_bundle"] = source
+        good = rel07.evaluate_g3_qualification(body)
+        self.assertEqual(good["status"], "passed", good["first_mismatch"])
+        self.assertTrue(good["agt14_g3_handoff_cell"]["replayed"])
+        self.assertFalse(good["qualifies_v1_0_release"])
+        one = rel07.evaluate_g3_qualification(body, require_production_release=True)
+        self.assertEqual(one["status"], "did-not-run")
+        self.assertEqual(one["counts"]["unrun"], 47)
+        self.assertEqual({tuple(c["profile"]) for c in one["agt14_g3_cells"]}, set(agt14.G3_PROFILES))
+        self.assertTrue(all(c["retained_exposures"] == 0 for c in one["unrun_cells"]))
+        duplicate = dict(body, agt14_g3_campaigns=[{"source": source, "handoff": handoff}])
+        self.assertEqual(rel07.evaluate_g3_qualification(duplicate)["code"], "DUPLICATE_AGT14_PROFILE")
+        wrong = dict(body, agt14_g3_handoff=dict(handoff, retained_total_tokens=5))
+        self.assertEqual(rel07.evaluate_g3_qualification(wrong)["code"], "AGT14_G3_REPLAY_MISMATCH")
+
+        # Reuse an observation in a different export. The current adjudication must be visible
+        # even when an operator supplied an old, positive handoff from the same tree.
+        blocks = source["abba_blocks"]
+        blocks[1]["session_id"] = blocks[0]["session_id"]
+        stale = rel07.evaluate_g3_qualification(body)
+        self.assertEqual(stale["code"], "AGT14_G3_REPLAY_MISMATCH")
+        self.assertEqual(stale["agt14_g3_handoff_cell"]["independent_abba_clusters"], 5)
+        self.assertTrue(stale["agt14_g3_handoff_cell"]["interval_withheld"])
+        body["agt14_g3_handoff"] = agt14.adjudicate_observed_g3_bundle(source)["rel07_handoff"]
+        withheld = rel07.evaluate_g3_qualification(body)
+        self.assertEqual(withheld["status"], "did-not-run")
+        self.assertEqual(withheld["agt14_g3_handoff_cell"]["retained_total_tokens"],
+                         good["agt14_g3_handoff_cell"]["retained_total_tokens"])
+
+        # Exercise both actual CLIs with independent controls for an unrun and a paid failure.
+        with tempfile.TemporaryDirectory(prefix="fos-atm9s-release-") as td:
+            campaign = Path(td) / "campaign.json"
+            report = Path(td) / "release.json"
+            for expected in (2, 1):
+                if expected == 1:
+                    blocks[1]["exposures"][0]["actual_tokens"] += 1234567
+                    source["infrastructure_unavailable"] = True
+                campaign.write_text(json.dumps(source), encoding="utf-8")
+                checker = subprocess.run(
+                    [sys.executable, "-IB", str(ROOT / "scripts/check_agt14.py"), "evaluate-g3",
+                     "--mode", "live-g3", "--bundle", str(campaign)],
+                    cwd=td, text=True, capture_output=True, timeout=60,
+                )
+                self.assertEqual(checker.returncode, expected, checker.stderr)
+                body["agt14_g3_handoff"] = json.loads(checker.stdout)["rel07_handoff"]
+                report.write_text(json.dumps(body), encoding="utf-8")
+                qualification = subprocess.run(
+                    [sys.executable, "-IB", str(CHECKER), "qualify", "--bundle", str(report)],
+                    cwd=td, text=True, capture_output=True, timeout=60,
+                )
+                self.assertEqual(qualification.returncode, expected, qualification.stderr)
+                self.assertNotIn("Private challenge", qualification.stdout + checker.stdout)
+                row = json.loads(qualification.stdout)["agt14_g3_handoff_cell"]
+                self.assertTrue(row["replayed"])
+                self.assertEqual(row["retained_exposures"], 24)
+                self.assertEqual(row["code"], "EXPOSURE_RECONCILIATION_MISMATCH" if expected == 1
+                                 else "INSUFFICIENT_INDEPENDENT_ABBA_CLUSTERS")
 
 
 def main() -> int:

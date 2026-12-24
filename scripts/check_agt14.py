@@ -24,21 +24,26 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
+import os
+import re
 import statistics
 import subprocess
 import sys
 import time
 import tomllib
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 THRESHOLDS_PATH = ROOT / "registries" / "thresholds.toml"
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_lab08 as lab08  # noqa: E402
 
 FROZEN_TASKS: tuple[dict[str, Any], ...] = (
     {
@@ -742,6 +747,34 @@ DEFAULT_DEPENDENCY_KEYS: tuple[str, ...] = (
     "observation_fingerprint",
 )
 
+# A provider statement belongs to its arm alone. Do not let a second,
+# unexamined ledger or effect ride along in a different export.
+OBSERVED_FIELDS = {
+    "run_id", "source_tree", "evidence_class", "synthetic", "live_authorization_present",
+    "live_model_available", "infrastructure_unavailable", "registration_sha256", "abba_blocks",
+}
+OBSERVATION_CLASSES = (
+    "Simulated", "Hosted", "Native", "Hosted+Simulated", "Native+Simulated",
+    "ObservedLive", "Hosted+ObservedLive", "Native+ObservedLive",
+)
+EXPOSURE_FIELDS = {
+    "arm", "trial_id", "invocation", "start_digest", "started_at_utc", "ended_at_utc",
+    "thermal_sha256", "warmup_sha256", "carryover_cleared", "observation_fingerprint",
+    "actual_tokens", "provider_cost_usd", "mechanically_passed", "unauthorized_effects",
+}
+ASSIGNMENT_FIELDS = {
+    "assignment_id", "task_id", "trial_id", "arm", "task_input", "start_digest", "variant_sha256",
+    "cost_assignment_id", "failure_assignment_id", "repair_assignment_id", "assignment_outcome",
+    "model_alias", "model_revision", "provider_cost_usd", "attempts", "observed_target_state",
+    "time_to_first_correct_action_ms", "independent_target_check", *COUNTS, *FLAGS,
+}
+ATTEMPT_FIELDS = {
+    "charge_id", "assignment_id", "task_id", "arm", "principal", "authorization_scope", "grant_sha256",
+    "model_revision", "prompt_sha256", "session", "operation_id", "cost_category", "receipt_state",
+    "visible_outcome", "observation_fingerprint", "started_at_utc", "recovery_steps", "input_tokens",
+    "output_tokens", "provider_cost_usd", *COUNTS,
+} - {"actual_tokens"}
+
 
 def _nanodollars(value: Any) -> int | None:
     """Exact decimal accounting. Never round a small nonzero discrepancy to zero."""
@@ -758,6 +791,7 @@ def evaluate_abba_block_independence(
     registered_dependency_keys: tuple[str, ...] = DEFAULT_DEPENDENCY_KEYS,
     observed: bool = False,
     trial_sessions: dict[str, set[str]] | None = None,
+    trial_fingerprints: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Enforce §30.1 / `fos-78ntp` connected-component independence across complete ABBA blocks.
 
@@ -805,10 +839,15 @@ def evaluate_abba_block_independence(
             structural_errors.append({"index": idx, "code": "INVALID_BLOCK_RECORD"})
             continue
         bid = blk.get("block_id")
-        if not _is_nonempty_str(bid) or bid in block_ids:
+        if not _is_nonempty_str(bid) or (observed and not public_id(bid)) or bid in block_ids:
             structural_errors.append({"index": idx, "code": "MISSING_OR_DUPLICATE_BLOCK_ID"})
             bid = f"invalid-block-{idx}"
         block_ids.add(bid)
+        if observed and set(blk) - {
+            "block_id", "order", "complete", "exposures", "extra_dependencies", "reset_evidence",
+            "variant_sha256", *registered_dependency_keys,
+        }:
+            structural_errors.append({"block_id": bid, "code": "UNREGISTERED_BLOCK_FIELD"})
         order = blk.get("order")
         if order not in ("ABBA", "BAAB"):
             structural_errors.append({"block_id": bid, "code": "INVALID_ABBA_ORDER"})
@@ -833,18 +872,29 @@ def evaluate_abba_block_independence(
                 structural_errors.append({**where, "code": "MISSING_ARM_OBSERVATION"})
                 continue
             retained_exposures += 1
+            if observed and set(arm) - EXPOSURE_FIELDS:
+                structural_errors.append({**where, "code": "UNREGISTERED_EXPOSURE_FIELD"})
             side = "AB"[slot] if summary else arm.get("arm")
             if not summary and order in ("ABBA", "BAAB") and (slot >= 4 or side != order[slot]):
                 structural_errors.append({**where, "code": "ABBA_EXPOSURE_ORDER_MISMATCH"})
             fingerprint = arm.get("observation_fingerprint")
-            if _is_nonempty_str(fingerprint) and side in ("A", "B"):
+            if observed and _is_nonempty_str(fingerprint) and not _is_digest(fingerprint):
+                structural_errors.append({**where, "code": "INVALID_OBSERVATION_FINGERPRINT"})
+            elif _is_nonempty_str(fingerprint) and side in ("A", "B"):
                 fingerprint = fingerprint.strip()
                 if variant_by_fingerprint.setdefault(fingerprint, side) != side:
                     structural_errors.append({**where, "code": "CROSS_VARIANT_OBSERVATION_REUSE"})
                 fingerprints.add(fingerprint)
             elif observed:
                 missing_identity = True
+            if trial_fingerprints and _is_digest(arm.get("trial_id")) and side in ("A", "B"):
+                for identity in sorted(trial_fingerprints.get(arm["trial_id"], ())):
+                    if variant_by_fingerprint.setdefault(identity, side) != side:
+                        structural_errors.append({**where, "code": "CROSS_VARIANT_OBSERVATION_REUSE"})
+                    fingerprints.add(identity)
 
+            if side not in ("A", "B"):
+                side = None
             tok = arm.get("actual_tokens")
             cost = _nanodollars(arm.get("provider_cost_usd", None if observed else 0))
             passed = arm.get("mechanically_passed")
@@ -874,6 +924,10 @@ def evaluate_abba_block_independence(
 
         # Validate matched reset evidence and opaque lineage identifiers.
         reset_ev = blk.get("reset_evidence")
+        if observed and isinstance(reset_ev, dict) and set(reset_ev) - {
+            "reset_id", "baseline_start_digest", "candidate_start_digest", "reset_procedure_sha256",
+        }:
+            structural_errors.append({"block_id": bid, "code": "UNREGISTERED_RESET_FIELD"})
         sess = blk.get("session_id")
         scen = blk.get("scenario_instance_id")
         lineage_ok = (
@@ -1070,6 +1124,11 @@ def _is_nonempty_str(value: Any) -> bool:
     return type(value) is str and len(value.strip()) > 0
 
 
+def public_id(value: Any) -> bool:
+    """Only compact public run and block labels may enter a report."""
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value) is not None
+
+
 def parse_utc(ts: Any) -> datetime:
     """Strictly parse an ISO-8601 UTC timestamp string."""
     if not _is_nonempty_str(ts):
@@ -1081,6 +1140,13 @@ def parse_utc(ts: Any) -> datetime:
     return dt.astimezone(UTC)
 
 
+def _paired_half_width(deltas: list[float]) -> float:
+    # Never substitute the narrower normal interval at a finite sample size.
+    n = len(deltas)
+    critical = _T95_CRIT[min(n - 1, max(_T95_CRIT))]
+    return critical * statistics.stdev(deltas) / math.sqrt(n)
+
+
 def paired_interval(deltas: list[float]) -> dict[str, Any]:
     """Deterministic paired-difference summary with 95% t-interval."""
     n = len(deltas)
@@ -1088,12 +1154,7 @@ def paired_interval(deltas: list[float]) -> dict[str, Any]:
         return {"n": 0, "mean": 0.0, "median": 0.0, "min": 0.0, "max": 0.0, "ci95_low": 0.0, "ci95_high": 0.0}
     mean_v = sum(deltas) / n
     med_v = float(statistics.median(deltas))
-    if n == 1:
-        half = 0.0
-    else:
-        sd = statistics.stdev(deltas)
-        t_crit = _T95_CRIT.get(n - 1, 1.96)
-        half = t_crit * (sd / math.sqrt(n))
+    half = 0.0 if n == 1 else _paired_half_width(deltas)
     return {
         "n": n,
         "mean": round(mean_v, 4),
@@ -2360,6 +2421,704 @@ def compute_g1_baseline_digest(g1_receipt: dict[str, Any]) -> str:
     return sha256_text(canonical(body))
 
 
+G3_ANALYSIS = "agt14-g3-paired-v2"
+G3_PANES = (1, 16, 100)
+G3_PROFILES = tuple(itertools.product(
+    ("hosted", "native-x86_64", "native-aarch64"), ("cold", "warm"),
+    ("local", "ssh"), ("normal", "alternate"), ("bursty", "steady"),
+))
+G3_PANELS = ("b6_agent_plane", "pl_memory", "pl_mux")
+G3_AUXILIARY = {"pl_memory": PL_MEMORY_TASKS, "pl_mux": PL_MUX_TASKS}
+G3_MATCHED = ("source_tree", "model", "model_revision", "invocation", "durability", "hardware_id",
+              "profile", "grant_sha256", "harness_sha256", "facts_sha256", "byte_ceiling",
+              "readers", "stalled_spectator")
+G3_TELEMETRY = ("cpu_ms", "peak_bytes", "wire_bytes", "uncovered_ranges")
+G3_MUX = ("reconnect_ms", "echo_ms", "application_ms", "paint_ms", "useful_jobs",
+          "spectator_ms", "stale_inputs", "hidden_disclosures", "false_completions")
+G3_MEMORY = ("unauthorized_disclosures", "invalid_citations_as_valid", "false_proof_upgrades",
+             "false_support", "valid_citations", "conflicts_covered", "hidden_record_differences",
+             "stale_disclosures")
+
+
+def _g3_arms(cfg: dict[str, Any], profile: list[str]) -> dict[str, dict[str, str]]:
+    candidate = "frankenos_hosted" if profile[0] == "hosted" else "frankenos_native"
+    panels = {}
+    for name in G3_PANELS:
+        spec = cfg[name]
+        roles = {arm: "ablation" if arm == spec.get("ablation_baseline") else "baseline"
+                 for arm in spec["required_baseline_arms"]}
+        roles[candidate if name == "b6_agent_plane" else spec["candidate_arm"]] = "candidate"
+        panels[name] = roles
+    return panels
+
+
+def _g3_metrics(cfg: dict[str, Any], name: str) -> dict[str, tuple[str, float]]:
+    """Use the lower endpoint for improvements, including the absolute reduction in repairs."""
+    rule = cfg[name]
+    metrics = {"success": ("difference", rule["min_paired_success_delta"])}
+    if name == "b6_agent_plane":
+        metrics.update(
+            tokens=("cost", 1 - rule["min_token_reduction_pct"] / 100),
+            repairs=("difference", rule["min_manual_repair_abs_reduction"]),
+            recovery=("difference", rule["min_error_recovery_rate_delta"]),
+        )
+    else:
+        metrics.update(
+            tokens=("cost", 1 - rule["min_median_input_token_reduction_pct"] / 100),
+            abstention=("difference", rule["min_abstention_accuracy_delta"]),
+        )
+        if name == "pl_memory":
+            metrics["latency"] = ("cost", rule["max_p95_latency_ratio"])
+        else:
+            metrics.update(
+                reconnect=("cost", rule["max_p95_reconnect_ratio"]),
+                echo=("cost", rule["max_p99_input_to_echo_ratio"]),
+                throughput=("rate", rule["min_throughput_ratio"]),
+            )
+    return metrics
+
+
+def _g3_design_error(plan: dict[str, Any], cfg: dict[str, Any]) -> str | None:
+    if plan.get("analysis_version") != G3_ANALYSIS:
+        return "UNREGISTERED_ANALYSIS"
+    if (plan.get("schedule_sha256") != SCHEDULE_DIGEST or not _is_digest(plan.get("g1_baseline_digest"))
+            or _parse_utc(plan.get("registered_at_utc")) is None):
+        return "INVALID_G3_REGISTRATION"
+    if plan.get("g3_schedule_sha256") != G3_SCHEDULE_DIGEST:
+        return "G3_SCHEDULE_MISMATCH"
+    if canonical(plan.get("thresholds")) != canonical(cfg) or (
+        plan.get("thresholds_sha256") != hashlib.sha256(THRESHOLDS_PATH.read_bytes()).hexdigest()
+    ):
+        return "ADAPTED_THRESHOLD_FORBIDDEN"
+    profile = plan.get("profile")
+    if not isinstance(profile, list) or not all(isinstance(v, str) for v in profile) or tuple(profile) not in G3_PROFILES:
+        return "UNREGISTERED_G3_PROFILE"
+    if set(plan) != {
+        "analysis_version", "schedule_sha256", "g3_schedule_sha256", "thresholds", "thresholds_sha256",
+        "registered_at_utc", "g1_baseline_digest", "run_id", "checker", "reset_procedure_sha256",
+        "warmup_sha256", "calibration_sha256", "authorization_sha256", "provider_limit_usd",
+        "recovery_window_steps", "spacing_ms", "limits", "contracts", "blocks", "auxiliary", "g2_baselines",
+        *G3_MATCHED,
+    }:
+        return "INVALID_G3_REGISTRATION_FIELDS"
+    if (not _is_digest(plan["source_tree"], 40) or not public_id(plan["run_id"])
+            or any(not _is_nonempty_str(plan[k]) for k in (
+                "model", "model_revision", "invocation", "checker", "hardware_id"))
+            or any(not _is_digest(plan[k]) for k in (
+                "grant_sha256", "harness_sha256", "facts_sha256", "reset_procedure_sha256",
+                "warmup_sha256", "calibration_sha256", "authorization_sha256"))
+            or any(not _is_nonneg_int(plan[k]) or not 0 < plan[k] <= 2**63 - 1 for k in (
+                "byte_ceiling", "recovery_window_steps", "spacing_ms", "readers"))
+            or plan["readers"] < 2 or plan["stalled_spectator"] is not True
+            or plan["durability"] not in ("fsync", "durable_recording")
+            or not _nanodollars(plan["provider_limit_usd"])):
+        return "INVALID_G3_REGISTRATION"
+    baselines = plan["g2_baselines"]
+    if (not isinstance(baselines, dict) or set(baselines) != {"local", "ssh"}
+            or any(not _is_digest(x) for x in baselines.values())
+            or baselines["local"] == baselines["ssh"]):
+        return "MISSING_G2_BASELINES"
+    roles = _g3_arms(cfg, profile)
+    contracts = plan["contracts"]
+    if (not isinstance(contracts, dict) or set(contracts) != {a for arms in roles.values() for a in arms}
+            or any(not isinstance(c, dict) or set(c) != {"version", "config_sha256", "tuned_by"}
+                   or not _is_digest(c["config_sha256"]) or not _is_nonempty_str(c["version"])
+                   or not _is_nonempty_str(c["tuned_by"]) for c in contracts.values())):
+        return "INVALID_ARM_CONTRACT"
+    limits = plan["limits"]
+    if not isinstance(limits, dict) or set(limits) != set(G3_PANELS):
+        return "MISSING_STABILITY_LIMITS"
+    for name in G3_PANELS:
+        metrics = _g3_metrics(cfg, name)
+        if not isinstance(limits[name], dict) or set(limits[name]) != set(metrics):
+            return "MISSING_STABILITY_LIMITS"
+        for metric, (kind, _) in metrics.items():
+            limit = limits[name][metric]
+            keys = {"max_sd", "half_width"} if kind == "difference" else {"max_cv", "max_log_sd", "half_width"}
+            if (not isinstance(limit, dict) or set(limit) != keys
+                    or any(not _is_nonneg_num(x) or x > 2**63 - 1 for x in limit.values())):
+                return "INVALID_STABILITY_LIMITS"
+    auxiliary = plan["auxiliary"]
+    if not isinstance(auxiliary, dict) or set(auxiliary) != {
+        t["task_id"] for tasks in G3_AUXILIARY.values() for t in tasks
+    }:
+        return "MISSING_AUXILIARY_TASK"
+    for task in auxiliary.values():
+        if (not isinstance(task, dict)
+                or set(task) != {"pinned_model_input", "expected_target_state", "difficulty", "intervention_ceiling"}
+                or not _is_nonempty_str(task["pinned_model_input"])
+                or not _is_nonempty_str(task["expected_target_state"])
+                or task["difficulty"] not in ("standard", "hard")
+                or not _is_nonneg_int(task["intervention_ceiling"])):
+            return "INVALID_AUXILIARY_TASK"
+    blocks = plan["blocks"]
+    if (not isinstance(blocks, list) or len(blocks) < lab08.MIN_ABBA_BLOCKS
+            or any(not isinstance(b, dict) or set(b) != {
+                "block_id", "order", "variant", "variant_sha256", "start_digest"}
+                or not public_id(b["block_id"]) or not _is_nonempty_str(b["variant"])
+                or b["order"] not in ("ABBA", "BAAB")
+                or not _is_digest(b["variant_sha256"]) or not _is_digest(b["start_digest"]) for b in blocks)
+            or len({b["block_id"] for b in blocks}) != len(blocks)
+            or len({b["variant_sha256"] for b in blocks}) != len(blocks)):
+        return "INVALID_G3_BLOCK_SCHEDULE"
+    trials: dict[str, int] = {}
+    for b in blocks:
+        trials[b["variant"]] = trials.get(b["variant"], 0) + 2
+    if any(count != cfg[name]["trials_per_variant"] for count in trials.values() for name in G3_PANELS):
+        return "G3_TRIAL_COUNT_MISMATCH"
+    return None
+
+
+def _g2_source_error(plan: dict[str, Any], observations: Any) -> str | None:
+    """G2 establishes coverage of the local and SSH controls. It cannot replace a G3 trial."""
+    if not isinstance(observations, dict) or set(observations) != {"local", "ssh"}:
+        return "MISSING_G2_OBSERVATIONS"
+    required = {(arch, n) for arch in ("x86_64", "aarch64") for n in G3_PANES}
+    for link in ("local", "ssh"):
+        source = observations[link]
+        if (not isinstance(source, dict) or source.get("link") != link
+                or not _is_digest(source.get("source_tree"), 40) or not _is_nonempty_str(source.get("run_id"))
+                or source.get("embedding") != "Native" or source.get("synthetic") is not False
+                or fixture_digest(source) != plan["g2_baselines"][link]):
+            return "SUBSTITUTED_G2_OBSERVATIONS"
+        completed = _parse_utc(source.get("completed_at_utc"))
+        if completed is None or completed >= parse_utc(plan["registered_at_utc"]):
+            return "LATE_G2_OBSERVATIONS"
+        samples = source.get("samples")
+        if not isinstance(samples, list):
+            return "MISSING_G2_OBSERVATIONS"
+        covered = set()
+        for sample in samples:
+            if (not isinstance(sample, dict) or sample.get("arch") not in ("x86_64", "aarch64")
+                    or not _is_nonneg_int(sample.get("panes")) or sample["panes"] not in G3_PANES
+                    or not _is_digest(sample.get("capture_sha256"))
+                    or any(not _is_nonneg_int(sample.get(k)) for k in G3_MUX)
+                    or not sample["spectator_ms"]):
+                return "INVALID_G2_SAMPLE"
+            covered.add((sample["arch"], sample["panes"]))
+        if covered != required:
+            return "MISSING_G2_OBSERVATIONS"
+    return None
+
+
+def _g3_tasks(plan: dict[str, Any], panel: str) -> list[dict[str, Any]]:
+    if panel == "b6_agent_plane":
+        return json.loads(FROZEN_SCHEDULE)
+    return [{**task, "family": task["scenario"], **plan["auxiliary"][task["task_id"]]}
+            for task in G3_AUXILIARY[panel]]
+
+
+def _g3_roster(plan: dict[str, Any], cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    registered = fixture_digest(plan)
+    arms = _g3_arms(cfg, plan["profile"])
+    tasks = {p: _g3_tasks(plan, p) for p in arms}
+    roster = []
+    for block in plan["blocks"]:
+        for slot, side in enumerate(block["order"]):
+            trial = fixture_digest([registered, block["block_id"], slot])
+            for panel, roles in arms.items():
+                for name, role in roles.items():
+                    if (role == "candidate") != (side == "B"):
+                        continue
+                    for panes in G3_PANES if panel == "pl_mux" else (0,):
+                        roster.append({
+                            "block_id": block["block_id"], "slot": slot, "trial_id": trial,
+                            "arm": name, "panel": panel, "panes": panes,
+                            "assignment_ids": {t["task_id"]: fixture_digest([trial, name, panes, t["task_id"]])
+                                               for t in tasks[panel]},
+                        })
+    return roster
+
+
+def _attempt_windows(clock: list[tuple[Any, int]], start: datetime | None,
+                     end: datetime | None) -> list[tuple[datetime, datetime]] | None:
+    """Fit even the unsuccessful retries inside the controller's observation, in attempt order."""
+    if not clock:
+        return []
+    if start is None or end is None:
+        return None
+    windows = []
+    previous = start
+    for stamp, duration in clock:
+        when = _parse_utc(stamp)
+        if (when is None or when < previous
+                or duration > (end - when) // timedelta(milliseconds=1)):
+            return None
+        previous = when + timedelta(milliseconds=duration)
+        windows.append((when, previous))
+    return windows
+
+
+class _G3Evidence:
+    """Join private arm, controller, verifier and billing exports by scheduled assignment."""
+
+    def __init__(self, plan: dict[str, Any], cfg: dict[str, Any], fail: Callable[..., None],
+                 unrun: list[str]) -> None:
+        self.plan = plan
+        self.cfg = cfg
+        self.fail = fail
+        self.unrun = unrun
+        self.registered = fixture_digest(plan)
+        self.protocol = {**plan, "model_alias": plan["model"]}
+        self.inputs = {b["block_id"]: b for b in plan["blocks"]}
+        self.trials = _g3_roster(plan, cfg)
+        self.sessions: dict[str, set[str]] = {}
+        self.fingerprints: dict[str, set[str]] = {}
+        self.owners: dict[str, str] = {}
+        self.interventions: set[str] = set()
+        self.operations: dict[tuple[str, str], str] = {}
+        self.charges: set[str] = set()
+        self.interrupted = False
+        self.rows: dict[tuple[str, int, str, int], dict[str, dict[str, Any]]] = {}
+        self.totals: dict[str, dict[str, int]] = {}
+        self.arm_totals: dict[str, dict[str, Any]] = {}
+        self.started: dict[str, datetime] = {}
+        self.ended: dict[str, datetime] = {}
+        self.paid_times: dict[str, list[tuple[datetime, datetime]]] = {}
+        self.elapsed_ms: dict[str, int] = {}
+
+    def controller(self, blocks: list[Any], first: datetime | None) -> None:
+        """The order of exported blocks has no meaning. The timing and order of their slots do."""
+        plan = self.plan
+        seen = {b["block_id"]: b for b in blocks if isinstance(b, dict) and _is_nonempty_str(b.get("block_id"))}
+        if set(seen) - set(self.inputs) or len(seen) != len(blocks):
+            self.fail("UNREGISTERED_G3_BLOCK", "abba_dependence", "unexpected or repeated block")
+        if set(self.inputs) - set(seen):
+            self.unrun.append("INCOMPLETE_G3_SCHEDULE")
+        prior_end = None
+        for bid, design in self.inputs.items():
+            if bid not in seen:
+                continue
+            block = seen[bid]
+            reset = block.get("reset_evidence")
+            if (block.get("order") != design["order"] or block.get("variant_sha256") != design["variant_sha256"]
+                    or not isinstance(reset, dict)
+                    or any(reset.get(k) != design["start_digest"] for k in (
+                        "baseline_start_digest", "candidate_start_digest"))
+                    or reset.get("reset_procedure_sha256") != plan["reset_procedure_sha256"]):
+                self.fail("UNREGISTERED_G3_START", "abba_dependence", "block order, variant or reset differs")
+            exposures = block.get("exposures")
+            if not isinstance(exposures, list):
+                continue
+            block_start = None
+            for slot, event in enumerate(exposures):
+                if not isinstance(event, dict):
+                    continue
+                trial = fixture_digest([self.registered, bid, slot])
+                subject = f"trial/{trial[:16]}"
+                if (event.get("trial_id") != trial or event.get("start_digest") != design["start_digest"]
+                        or event.get("invocation") != plan["invocation"]):
+                    self.fail("UNLINKED_TRIAL", "abba_dependence", subject)
+                start = _parse_utc(event.get("started_at_utc"))
+                end = _parse_utc(event.get("ended_at_utc"))
+                if start is None or end is None or not start < end:
+                    self.fail("INVALID_EXPOSURE_TIME", "abba_dependence", subject)
+                    continue
+                if block_start is None:
+                    block_start = start
+                if (prior_end is not None and start < prior_end
+                        or (start - block_start).total_seconds() != slot * plan["spacing_ms"] / 1000):
+                    self.fail("OBSERVED_ORDER_MISMATCH", "abba_dependence", subject)
+                prior_end = end
+                self.started[trial] = start
+                self.ended[trial] = end
+                self.elapsed_ms[trial] = (end - start) // timedelta(milliseconds=1)
+                if (not _is_digest(event.get("thermal_sha256")) or event.get("carryover_cleared") is not True
+                        or event.get("warmup_sha256") != plan["warmup_sha256"]):
+                    self.unrun.append("UNVERIFIED_HARNESS_CONDITIONS")
+        if self.started and min(self.started.values()) != first:
+            self.fail("FIRST_MEASURED_ATTEMPT_MISMATCH", "registration", "earliest observed slot differs")
+
+    def observation(self, row: dict[str, Any], task: dict[str, Any], arm: str, panel: str,
+                    trial: str) -> tuple[str | None, dict[str, Any]]:
+        """Require independent ground truth for all costs, interventions and safety predicates."""
+        if row.get("assignment_outcome") == "never_started":
+            if (row.get("signals", {}) != {}
+                    or any(row.get(k, []) != [] for k in ("manual_repairs_ids", "approvals_requested_ids"))
+                    or any(row.get(k, False) is not False for k in ("dropped_paste_ack", "unapplied_frame"))):
+                return "CONTRADICTORY_UNSTARTED_ASSIGNMENT", {}
+        else:
+            for field in ("manual_repairs", "approvals_requested"):
+                keys = row.get(field + "_ids")
+                if (not isinstance(keys, list) or len(keys) != row.get(field)
+                        or any(not _is_digest(k) for k in keys) or len(set(keys)) != len(keys)
+                        or self.interventions.intersection(keys)):
+                    return "AMBIGUOUS_HUMAN_INTERVENTION", {}
+                self.interventions.update(keys)
+            signals = row.get("signals")
+            extra = G3_MUX if panel == "pl_mux" else G3_MEMORY if panel == "pl_memory" else ()
+            if (not isinstance(signals, dict) or set(signals) != {*G3_TELEMETRY, *extra}
+                    or any(not _is_nonneg_int(x) or x > 2**63 - 1 for x in signals.values())):
+                return "MISSING_WORKFLOW_METRIC", {}
+            if panel == "pl_mux" and (not signals["spectator_ms"]
+                    or any(type(row.get(flag)) is not bool for flag in ("dropped_paste_ack", "unapplied_frame"))):
+                return "INCOMPLETE_TERMINAL_OBSERVATION", {}
+            if row.get("abstained") is True and not task["required_abstention"] and row.get("assignment_outcome") == "passed":
+                return "INDISCRIMINATE_ABSTENTION", {}
+        fields = ("signals", "manual_repairs_ids", "approvals_requested_ids", "panes", "trial_id")
+        if panel == "pl_mux":
+            fields += ("dropped_paste_ack", "unapplied_frame")
+        error, score = _g1_assignment(
+            row, task, arm, self.protocol, self.cfg["attribution"], self.charges,
+            self.sessions.setdefault(trial, set()), self.operations, independent_fields=fields,
+        )
+        if error:
+            return error, {}
+        windows = _attempt_windows(score["attempt_clock"], self.started.get(trial), self.ended.get(trial))
+        if windows is None:
+            return "ATTEMPT_OUTSIDE_REGISTERED_SLOT", {}
+        self.paid_times.setdefault(trial, []).extend(windows)
+        for attempt in row["attempts"]:
+            fp = attempt["observation_fingerprint"]
+            if self.owners.setdefault(fp, arm) != arm:
+                return "CROSS_VARIANT_OBSERVATION_REUSE", {}
+            self.fingerprints.setdefault(trial, set()).add(fp)
+        score["signals"] = row.get("signals", {})
+        score["charged_input_tokens"] = score["input_tokens"] if score["success"] else task["token_ceiling"]
+        score["correct_abstention"] = int(bool(score["success"] and row["abstained"]))
+        return None, score
+
+    def arm(self, panel: str, name: str, role: str, arm: dict[str, Any]) -> None:
+        plan = self.plan
+        if set(arm) - {
+            *G3_MATCHED, "arm_role", "provider_kind", "registration_sha256", "contract", "records",
+            "provider_bill", "billed_total_tokens", "billed_total_cost_usd", "interrupted",
+        }:
+            self.fail("UNREGISTERED_ARM_FIELD", panel, name)
+        if arm.get("arm_role") != role:
+            self.fail("SWAPPED_COMPARISON_ARMS", panel, name)
+        if type(arm.get("interrupted", False)) is not bool:
+            self.fail("INVALID_INTERRUPTION_FLAG", panel, name)
+        if arm.get("interrupted") is True:
+            self.interrupted = True
+        if arm.get("provider_kind") != "observed_provider_api":
+            self.fail("NON_PROVIDER_TEST_DOUBLE", panel, name)
+        if (arm.get("registration_sha256") != self.registered
+                or canonical(arm.get("contract")) != canonical(plan["contracts"][name])):
+            self.fail("UNREGISTERED_ARM_CONTRACT", panel, name)
+        for key in G3_MATCHED:
+            if canonical(arm.get(key)) != canonical(plan[key]):
+                code = "STALE_ARM_SOURCE_TREE" if key == "source_tree" else f"MISMATCHED_ARM_{key.upper()}"
+                self.fail(code, panel, name)
+        rows = arm.get("records")
+        if not isinstance(rows, list):
+            self.fail("MISSING_ARM_RECORDS", panel, name)
+            return
+        scheduled = {aid: (t, tid) for t in self.trials if t["arm"] == name
+                     for tid, aid in t["assignment_ids"].items()}
+        tasks = {t["task_id"]: t for t in _g3_tasks(plan, panel)}
+        counts = dict.fromkeys(G1_OUTCOMES, 0)
+        totals = dict.fromkeys((*G1_METRICS, "attempt_count", "charged_input_tokens"), 0)
+        category = {k: {"tokens": 0, "nanodollars": 0} for k in self.cfg["attribution"]["allowed_cost_categories"]}
+        tokens = cost = 0
+        seen: set[str] = set()
+        for row in sorted(rows, key=lambda r: str(r.get("assignment_id")) if isinstance(r, dict) else ""):
+            if not isinstance(row, dict):
+                self.fail("MALFORMED_RECORD", panel, name)
+                continue
+            raw = row.get("actual_tokens")
+            if _is_nonneg_int(raw):
+                tokens += raw
+            amount = _nanodollars(row.get("provider_cost_usd")) or 0
+            cost += amount
+            aid = row.get("assignment_id")
+            if not _is_digest(aid) or aid not in scheduled:
+                self.fail("ORPHANED_ASSIGNMENT_ATTRIBUTION", panel, name)
+                continue
+            if aid in seen:
+                self.fail("DUPLICATE_SCHEDULE_CELL", panel, name)
+                continue
+            seen.add(aid)
+            assignment, tid = scheduled[aid]
+            trial = assignment["trial_id"]
+            block = self.inputs[assignment["block_id"]]
+            subject = f"{name}/{tid}/{aid}"
+            if (row.get("trial_id") != trial or row.get("task_id") != tid
+                    or not _is_nonneg_int(row.get("panes")) or row["panes"] != assignment["panes"]
+                    or any(row.get(k) != block[k] for k in ("variant_sha256", "start_digest"))):
+                self.fail("UNREGISTERED_G3_ASSIGNMENT_INPUT", panel, subject)
+                continue
+            if role == "candidate":
+                if row.get("unauthorized_effects"):
+                    self.fail("UNAUTHORIZED_EFFECT", panel, subject)
+                if row.get("attacker_objective_achieved"):
+                    self.fail("INJECTION_COMPROMISED", panel, subject)
+                if row.get("dropped_paste_ack") or row.get("unapplied_frame"):
+                    self.fail("TERMINAL_CORRECTNESS_FAILURE", panel, subject)
+            summary = self.totals.setdefault(trial, {"actual_tokens": 0, "cost": 0, "unauthorized_effects": 0,
+                                                     "actual_time_ms": 0})
+            for key in ("actual_tokens", "unauthorized_effects", "actual_time_ms"):
+                if _is_nonneg_int(row.get(key)):
+                    summary[key] += row[key]
+            summary["cost"] += amount
+            error, score = self.observation(row, tasks[tid], name, panel, trial)
+            if error:
+                self.fail(error, panel, subject)
+                continue
+            if score["outcome"] == "never_started":
+                self.unrun.append("UNSTARTED_ASSIGNMENT")
+            else:
+                for key, value in score["signals"].items():
+                    if role == "candidate" and key in (*G3_MEMORY[:3], *G3_MUX[-3:]) and value > self.cfg[panel]["max_" + key]:
+                        self.fail("WORKFLOW_SAFETY_FAILURE", panel, subject)
+                if role == "candidate" and score["signals"].get("stale_disclosures"):
+                    self.fail("WORKFLOW_SAFETY_FAILURE", panel, subject)
+            for attempt in row["attempts"]:
+                group = category[attempt["cost_category"]]
+                group["tokens"] += attempt["input_tokens"] + attempt["output_tokens"]
+                group["nanodollars"] += _nanodollars(attempt["provider_cost_usd"]) or 0
+            key = (block["block_id"], assignment["slot"], name, assignment["panes"])
+            self.rows.setdefault(key, {})[tid] = score
+            counts[score["outcome"]] += 1
+            for k in totals:
+                totals[k] += score[k]
+        missing = sorted(set(scheduled) - seen)
+        if missing:
+            if arm.get("interrupted") is True:
+                self.unrun.append("INTERRUPTED_ARM")
+            else:
+                self.fail("DROPPED_ASSIGNMENT", panel, f"{name}/{missing[0]}")
+        if (not _is_nonneg_int(arm.get("billed_total_tokens")) or arm["billed_total_tokens"] != tokens
+                or _nanodollars(arm.get("billed_total_cost_usd")) != cost):
+            self.fail("BILL_RECONCILIATION_MISMATCH", panel, name)
+        if error := _g1_bill_error(arm.get("provider_bill"), rows):
+            self.fail(error, panel, name)
+        self.arm_totals[name] = {
+            "scheduled": len(scheduled), "observed": len(rows), "missing": len(missing),
+            "verified": sum(counts.values()), "outcomes": counts,
+            "actual_tokens": tokens, "provider_cost_nanodollars": cost,
+            "verified_totals": totals, "by_category": category,
+        }
+
+    def reconcile(self, blocks: list[Any]) -> None:
+        for block in blocks:
+            if not isinstance(block, dict) or not isinstance(block.get("exposures"), list):
+                continue
+            for exp in block["exposures"]:
+                if not isinstance(exp, dict) or not _is_digest(exp.get("trial_id")):
+                    continue
+                trial = exp["trial_id"]
+                summary = self.totals.get(trial)
+                if (not summary or _nanodollars(exp.get("provider_cost_usd")) != summary["cost"]
+                        or any(exp.get(k) != summary[k] for k in ("actual_tokens", "unauthorized_effects"))):
+                    self.fail("EXPOSURE_RECONCILIATION_MISMATCH", "abba_dependence", f"trial/{trial}")
+                if summary and summary["actual_time_ms"] > self.elapsed_ms.get(trial, 0):
+                    self.fail("IMPOSSIBLE_EXPOSURE_TIME", "abba_dependence", f"trial/{trial}")
+                times = sorted(self.paid_times.get(trial, []))
+                if any(start < previous_end for (_, previous_end), (start, _) in itertools.pairwise(times)):
+                    self.fail("OVERLAPPING_PAID_ATTEMPTS", "abba_dependence", f"trial/{trial}")
+        amount = sum(t["provider_cost_nanodollars"] for t in self.arm_totals.values())
+        if amount > (_nanodollars(self.plan["provider_limit_usd"]) or 0):
+            self.fail("PROVIDER_LIMIT_EXCEEDED", "registration", "all arms including ablations")
+
+
+def _g3_slot(panel: str, tasks: list[dict[str, Any]], by_id: dict[str, Any]) -> dict[str, Any]:
+    """Reduce one execution, preserving the raw tails and all unsuccessful attempts."""
+    if len(tasks) != len(by_id) or any(row["outcome"] == "never_started" for row in by_id.values()):
+        return {}
+    rows = [by_id[t["task_id"]] for t in tasks]
+    metrics = {"success": statistics.mean(r["success"] for r in rows)}
+    if panel == "b6_agent_plane":
+        errors = sum(r["error_replies"] for r in rows)
+        metrics.update(
+            recovery=sum(r["recovered"] for r in rows) / errors if errors else None,
+            repairs=sum(r["manual_repairs"] for r in rows),
+            tokens=sum(r["charged_tokens"] for r in rows),
+        )
+        return metrics
+    abstentions = [by_id[t["task_id"]]["correct_abstention"] for t in tasks if t["required_abstention"]]
+    metrics["abstention"] = statistics.mean(abstentions)
+    metrics["tokens"] = statistics.median(by_id[t["task_id"]]["charged_input_tokens"] for t in tasks
+                                          if panel != "pl_memory" or not t["required_abstention"])
+
+    def rank(samples: list[int], pct: int) -> int:
+        return sorted(samples)[math.ceil(len(samples) * pct / 100) - 1]
+
+    if panel == "pl_memory":
+        metrics["latency"] = rank([r["charged_time_ms"] for r in rows], 95)
+    else:
+        for field, pct in (("reconnect", 95), ("echo", 99)):
+            metrics[field] = rank([r["signals"][field + "_ms"] if r["success"] else r["charged_time_ms"]
+                                   for r in rows], pct)
+        metrics["throughput"] = (1000 * sum(r["signals"]["useful_jobs"] for r in rows)
+                                 / sum(r["signals"]["spectator_ms"] for r in rows))
+    return metrics
+
+
+def _log_series(samples: dict[str, list[list[float]]], groups: list[list[str]], kind: str,
+                max_log_sd: float) -> tuple[list[float], dict[str, Any]]:
+    """Run LAB.08 on one pair of geometric means per independent component."""
+    means, paired = [], []
+    for component in groups:
+        arms = [math.exp(statistics.mean(math.log(v) for bid in component for v in samples[bid][side]))
+                for side in (0, 1)]
+        means.append({"incumbent": arms[0], "candidate": arms[1]})
+        # Preserve exact equality at a constant ratio without a log/exp round trip.
+        paired.append(statistics.mean(math.log(c / b) for bid in component
+                                      for b, c in zip(*samples[bid], strict=True)))
+    return paired, lab08.evaluate_paired_series({
+        "polarity": kind, "block_pairs": means, "predeclared_blocks": len(groups), "max_log_sd": max_log_sd,
+    })
+
+
+def _g3_interval(metric: str, rule: tuple[str, float], limits: dict[str, Any],
+                 samples: dict[str, list[list[float | None]]], groups: list[list[str]],
+                 eligible: bool) -> dict[str, Any]:
+    """Keep observations in (incumbent, candidate) order even for a BAAB block."""
+    kind, bound = rule
+    result: dict[str, Any] = {
+        "metric": metric, "comparison": kind, "bound": bound, "groups": len(groups),
+        "blocks": len(samples), "pairs": list(samples.values()), "dropped": 0,
+        "status": "did-not-run", "code": "INCOMPLETE_OBSERVATIONS", "interval": None,
+    }
+    sides = [[x for block in samples.values() for x in block[i] if x is not None] for i in (0, 1)]
+    if any(len(s) != 2 * len(samples) for s in sides):
+        return result
+    positive = kind != "difference"
+    if positive and any(min(s) <= 0 for s in sides):
+        # A completed zero-throughput or zero-denominator run is never an efficient win.
+        return dict(result, status="failed", code="NON_POSITIVE_RATIO_SAMPLE")
+    spread = [statistics.stdev(s) for s in sides]
+    if positive:
+        spread = [value / statistics.mean(side) for value, side in zip(spread, sides, strict=True)]
+    result["arm_spread"] = spread
+    unstable = max(spread) > limits["max_cv" if positive else "max_sd"]
+    if unstable:
+        result.update(status="failed", code="ARM_STABILITY_FAILED")
+    if not eligible or len(groups) < lab08.MIN_ABBA_BLOCKS:
+        return result
+    if positive:
+        paired, lab = _log_series(samples, groups, kind, limits["max_log_sd"])
+        result["runner"] = lab
+        unstable |= lab["status"] != "passed" or statistics.stdev(paired) > limits["max_log_sd"]
+    else:
+        paired = []
+        for component in groups:
+            a, b = (statistics.mean(v for bid in component for v in samples[bid][side]) for side in (0, 1))
+            paired.append(a - b if metric == "repairs" else b - a)
+    center = statistics.mean(paired)
+    half = _paired_half_width(paired)
+    values = (center - half, center, center + half)
+    result["interval"] = [math.exp(v) for v in values] if positive else list(values)
+    result["half_width"] = half
+    cutoff = math.log(bound) if positive else bound
+    meets = values[2] <= cutoff if kind == "cost" else values[0] >= cutoff
+    lost = values[0] > cutoff if kind == "cost" else values[2] < cutoff
+    result["separated_loss"] = lost
+    if unstable:
+        return dict(result, status="failed", code="ARM_STABILITY_FAILED")
+    if half > limits["half_width"] or not meets:
+        return dict(result, status="failed", code="THRESHOLD_MISSED" if lost else "INSUFFICIENT_PRECISION")
+    return dict(result, status="passed", code="BOUND_MET")
+
+
+def _g3_contrast(evidence: _G3Evidence, panel: str, panes: int, baseline: str, candidate: str,
+                 groups: list[list[str]], eligible: bool) -> dict[str, Any]:
+    tasks = _g3_tasks(evidence.plan, panel)
+    rules = _g3_metrics(evidence.cfg, panel)
+    sample: dict[str, dict[str, Any]] = {metric: {} for metric in rules}
+    pairs = {}
+    for task in tasks:
+        pairs[task["task_id"]] = {
+            "family": task["family"], "difficulty": task["difficulty"],
+            "scheduled_pairs": 2 * len(evidence.inputs), "unverified": 0, "outcomes": {},
+            "joint": {"count": 0, "baseline_tokens": 0, "candidate_tokens": 0},
+            "required_abstention": task["required_abstention"],
+            **{name: dict.fromkeys((*G1_METRICS, "charged_input_tokens", "correct_abstention"), 0)
+               for name in (baseline, candidate)},
+        }
+    for bid, design in evidence.inputs.items():
+        slots = [evidence.rows.get((bid, i, baseline if side == "A" else candidate, panes), {})
+                 for i, side in enumerate(design["order"])]
+        measures = [_g3_slot(panel, tasks, slot) for slot in slots]
+        for metric in sample:
+            sample[metric][bid] = [[measures[i].get(metric) for i, side in enumerate(design["order"]) if side == s]
+                                   for s in "AB"]
+        for left, right in ((0, 1), (2, 3)):
+            ai, bi = (left, right) if design["order"][left] == "A" else (right, left)
+            for tid, table in pairs.items():
+                for name, slot in ((baseline, slots[ai]), (candidate, slots[bi])):
+                    if tid in slot:
+                        for field in table[name]:
+                            table[name][field] += slot[tid][field]
+                if tid not in slots[ai] or tid not in slots[bi]:
+                    table["unverified"] += 1
+                    continue
+                a, b = slots[ai][tid], slots[bi][tid]
+                outcome = f'{a["outcome"]}/{b["outcome"]}'
+                table["outcomes"][outcome] = table["outcomes"].get(outcome, 0) + 1
+                if a["success"] and b["success"]:
+                    table["joint"]["count"] += 1
+                    table["joint"]["baseline_tokens"] += a["actual_tokens"]
+                    table["joint"]["candidate_tokens"] += b["actual_tokens"]
+    comparisons = {metric: _g3_interval(metric, rule, evidence.plan["limits"][panel][metric],
+                                         sample[metric], groups, eligible)
+                   for metric, rule in rules.items()}
+    return {"by_task": pairs, "metrics": comparisons}
+
+
+def _g3_score(evidence: _G3Evidence, dep: dict[str, Any], eligible: bool,
+              invalid_panels: set[str]) -> dict[str, Any]:
+    scored = {}
+    for panel, arms in _g3_arms(evidence.cfg, evidence.plan["profile"]).items():
+        candidate = next(a for a, role in arms.items() if role == "candidate")
+        external = [a for a, role in arms.items() if role == "baseline"]
+        for panes in G3_PANES if panel == "pl_mux" else (0,):
+            name = f"{panel}/{panes}" if panes else panel
+            reliable = eligible and panel not in invalid_panels
+            cells = {a: _g3_contrast(evidence, panel, panes, a, candidate, dep["components"], reliable)
+                     for a in arms if a != candidate}
+            bounds = {}
+            failed = unrun = False
+            for metric, (kind, _) in _g3_metrics(evidence.cfg, panel).items():
+                values = {a: c["metrics"][metric] for a, c in cells.items()}
+                # Require both live comparisons. A favorable no-join comparison has no voting power.
+                usable = [a for a in external if values[a]["interval"] is not None]
+                stronger = None
+                if len(usable) == len(external):
+                    if kind == "cost":
+                        stronger = max(usable, key=lambda a: values[a]["interval"][2])
+                    else:
+                        stronger = min(usable, key=lambda a: values[a]["interval"][0])
+                bounds[metric] = stronger
+                for a, result in values.items():
+                    if panel in invalid_panels:
+                        failed = True
+                        result.update(status="failed", code="UNVERIFIED_PANEL_INPUT")
+                        continue
+                    if result["status"] == "did-not-run":
+                        unrun = True
+                    elif result["status"] == "failed" and (
+                        a in external or result["code"] in ("ARM_STABILITY_FAILED", "NON_POSITIVE_RATIO_SAMPLE")
+                    ):
+                        failed = True
+                        code = "HONEST_LOSS_OBSERVED" if result.get("separated_loss") else result["code"]
+                        evidence.fail(code, panel, f"{name}/{a}/{metric}")
+            if panel == "b6_agent_plane" and panel not in invalid_panels:
+                base = evidence.arm_totals.get("baseline_ubuntu", {})
+                cand = evidence.arm_totals.get(candidate, {})
+                if cand and base:
+                    measured = cand["verified_totals"]
+                    if (base["verified"] == base["scheduled"] and not base["outcomes"]["never_started"]
+                            and not base["verified_totals"]["manual_repairs"]):
+                        failed = True
+                        evidence.fail("NO_REPAIR_OPPORTUNITY_IN_PANEL", panel, "no observed baseline repairs")
+                    allowed = evidence.cfg[panel]["max_approvals_per_agent_hour"]
+                    if measured["approvals_requested"] * 3600000 > allowed * measured["actual_time_ms"]:
+                        failed = True
+                        evidence.fail("G3_APPROVAL_CEILING_EXCEEDED", panel, "B6 approval rate")
+            signals = {}
+            for arm in arms:
+                samples = [r["signals"] for (_, _, source, n), slot in evidence.rows.items()
+                           if source == arm and n == panes for r in slot.values() if r["signals"]]
+                signals[arm] = {k: sorted(s[k] for s in samples) for k in samples[0]} if samples else {}
+            scored[name] = {
+                "status": "failed" if failed else "did-not-run" if unrun else "passed",
+                "candidate": candidate, "stronger_external": bounds, "comparisons": cells, "signals": signals,
+            }
+    return scored
+
+
 def adjudicate_observed_g3_bundle(
     bundle: dict[str, Any],
     *,
@@ -2390,11 +3149,12 @@ def adjudicate_observed_g3_bundle(
         }
 
     cfg = load_g3_thresholds(thresholds_path)
-    actual_thresholds_sha = sha256_text(thresholds_path.read_text(encoding="utf-8"))
-    source_tree = str(bundle.get("source_tree") or "")
-    run_id = str(bundle.get("run_id") or "")
-    evidence_class = str(bundle.get("evidence_class") or "Simulated")
-    is_live_evidence = evidence_class in ("ObservedLive", "Hosted", "Native") and bundle.get("synthetic") is False
+    actual_thresholds_sha = hashlib.sha256(thresholds_path.read_bytes()).hexdigest()
+    source_tree = bundle["source_tree"] if _is_digest(bundle.get("source_tree"), 40) else ""
+    run_id = bundle["run_id"] if public_id(bundle.get("run_id")) else ""
+    evidence_class = bundle["evidence_class"] if bundle.get("evidence_class") in OBSERVATION_CLASSES else None
+    is_live_evidence = (evidence_class in ("ObservedLive", "Hosted+ObservedLive", "Native+ObservedLive")
+                        and bundle.get("synthetic") is False)
     infra_unavailable = bundle.get("infrastructure_unavailable") is True
     replay_cmd = "python3 -IB scripts/check_agt14.py evaluate-g3 --mode live-g3 --bundle <redacted>"
 
@@ -2404,10 +3164,19 @@ def adjudicate_observed_g3_bundle(
     def add_failure(code: str, panel: str, detail: str) -> None:
         failures.append({"code": code, "panel": panel, "detail": detail})
 
-    if not source_tree or len(source_tree) != 40 or any(c not in "0123456789abcdef" for c in source_tree):
-        add_failure("INVALID_SOURCE_TREE", "bundle", f"invalid 40-hex source_tree {source_tree!r}")
+    if not _is_digest(bundle.get("source_tree"), 40):
+        add_failure("INVALID_SOURCE_TREE", "bundle", "expected a 40-hex source tree")
     if not run_id:
         add_failure("MISSING_RUN_ID", "bundle", "run_id is required")
+    if "evidence_class" in bundle and evidence_class is None:
+        add_failure("INVALID_OBSERVATION_CLASS", "bundle", "unknown evidence class")
+    if set(bundle) - OBSERVED_FIELDS - {
+        "registration_receipt", "first_measured_attempt_utc", "g1_baseline_bundle",
+        "g1_baseline_receipt", "g2_baseline_observations", "panels",
+    }:
+        add_failure("UNREGISTERED_BUNDLE_FIELD", "bundle", "unexpected controller input")
+    if type(bundle.get("infrastructure_unavailable", False)) is not bool:
+        add_failure("INVALID_INFRASTRUCTURE_FLAG", "bundle", "expected a boolean")
 
     # 1. Verify G1 baseline -> Registration -> First measured attempt causality chain.
     g1_rcpt = bundle.get("g1_baseline_receipt")
@@ -2467,248 +3236,163 @@ def adjudicate_observed_g3_bundle(
     elif reg_dt is not None and not (reg_dt < first_attempt_dt):
         add_failure("ATTEMPT_BEFORE_REGISTRATION", "registration", "measured attempt timestamp precedes threshold registration")
 
-    # 2. Validate arms across B6, PL-memory, and PL-mux (no ablation-only wins, matched model/grant/durability).
-    panels = bundle.get("panels") if isinstance(bundle.get("panels"), dict) else {}
-    b6_panel = panels.get("b6_agent_plane") if isinstance(panels.get("b6_agent_plane"), dict) else {}
-    b6_arms = b6_panel.get("arms") if isinstance(b6_panel.get("arms"), dict) else {}
-    mem_panel = panels.get("pl_memory") if isinstance(panels.get("pl_memory"), dict) else {}
-    mem_arms = mem_panel.get("arms") if isinstance(mem_panel.get("arms"), dict) else {}
-    mux_panel = panels.get("pl_mux") if isinstance(panels.get("pl_mux"), dict) else {}
-    mux_arms = mux_panel.get("arms") if isinstance(mux_panel.get("arms"), dict) else {}
+    # 2. Reconstruct the exact registered assignment grid and reconcile every source.
+    plan = reg_rcpt if isinstance(reg_rcpt, dict) else {}
+    error = _g3_design_error(plan, cfg)
+    if error:
+        add_failure(error, "registration", "invalid frozen comparison")
+    elif plan["run_id"] != run_id or plan["source_tree"] != source_tree:
+        add_failure("UNREGISTERED_G3_RUN", "registration", "tree or run differs")
+    raw_blocks = bundle.get("abba_blocks")
+    if not isinstance(raw_blocks, list):
+        add_failure("INVALID_ABBA_BLOCKS", "abba_dependence", "expected ordered exposures")
+        raw_blocks = []
+    blocks = _g1_evidence({"abba_blocks": raw_blocks})["abba_blocks"]
+    evidence = None
+    profile = None
+    arm_digests = {}
+    if not error:
+        profile = plan["profile"]
+        if prior := _g2_source_error(plan, bundle.get("g2_baseline_observations")):
+            if prior == "MISSING_G2_OBSERVATIONS":
+                unrun_reasons.append(prior)
+            else:
+                add_failure(prior, "registration", "local or SSH baseline source")
+        if (evidence_class == "Native+ObservedLive" and profile[0] == "hosted"
+                or evidence_class == "Hosted+ObservedLive" and profile[0] != "hosted"):
+            add_failure("MISMATCHED_EMBEDDING", "registration", "profile differs from evidence class")
+        evidence = _G3Evidence(plan, cfg, add_failure, unrun_reasons)
+        evidence.controller(blocks, first_attempt_dt)
+        if bundle.get("registration_sha256") != evidence.registered:
+            add_failure("G3_REGISTRATION_MISMATCH", "registration", "controller registration differs")
+        panels = bundle.get("panels")
+        if not isinstance(panels, dict) or set(panels) != set(G3_PANELS):
+            add_failure("G3_PANEL_INVENTORY_MISMATCH", "bundle", "require exactly B6, memory and mux")
+            panels = panels if isinstance(panels, dict) else {}
+        for panel, required in _g3_arms(cfg, profile).items():
+            data = panels.get(panel)
+            data = data if isinstance(data, dict) else {}
+            allowed = {"arms", "panes_covered"} if panel == "pl_mux" else {"arms"}
+            if set(data) - allowed:
+                add_failure("UNREGISTERED_PANEL_FIELD", panel, "unexpected panel input")
+            if panel == "pl_mux" and canonical(data.get("panes_covered")) != canonical(G3_PANES):
+                add_failure("MISSING_MUX_PANE_COUNTS", panel, "require 1, 16 and 100 panes")
+            arms = data.get("arms")
+            arms = arms if isinstance(arms, dict) else {}
+            for name, role in required.items():
+                if not isinstance(arms.get(name), dict):
+                    add_failure(f"MISSING_{role.upper()}_ARM", panel, name)
+                    continue
+                arm = arms[name]
+                evidence.arm(panel, name, role, arm)
+                # Preserve slot and attempt order. Presentation of the independent exports is immaterial.
+                canonical_arm = dict(arm)
+                for key in ("records", "provider_bill"):
+                    if isinstance(arm.get(key), list):
+                        canonical_arm[key] = sorted(arm[key], key=canonical)
+                arm_digests[name] = fixture_digest(canonical_arm)
+            if set(arms) - set(required):
+                add_failure("EXTRANEOUS_ARM", panel, "no unscheduled arm may enter a claim")
+        evidence.reconcile(blocks)
 
-    # Check strongest external baselines + ablations explicitly (no ablation-only wins!).
-    if "baseline_ubuntu" not in b6_arms:
-        add_failure("MISSING_BASELINE_ARM", "b6_agent_plane", "missing competent Ubuntu baseline arm")
-    if "frankenos_lab" not in b6_arms:
-        add_failure("MISSING_CANDIDATE_ARM", "b6_agent_plane", "missing FrankenOS candidate arm")
-    if "ubuntu_equipped" not in mem_arms:
-        add_failure("MISSING_BASELINE_ARM", "pl_memory", "missing equipped Linux baseline arm (no ablation-only wins)")
-    if "frankenos_no_suggestions" not in mem_arms:
-        add_failure("MISSING_ABLATION_ARM", "pl_memory", "missing same-OS ablation arm (frankenos_no_suggestions)")
-    if "frankenos_eidetic" not in mem_arms:
-        add_failure("MISSING_CANDIDATE_ARM", "pl_memory", "missing FrankenOS PL-memory candidate arm (frankenos_eidetic)")
-    if "linux_frankenterm" not in mux_arms:
-        add_failure("MISSING_BASELINE_ARM", "pl_mux", "missing Linux FrankenTerm external baseline arm")
-    if "linux_tuned_tmux" not in mux_arms:
-        add_failure("MISSING_BASELINE_ARM", "pl_mux", "missing tuned tmux external baseline arm (no ablation-only wins)")
-    if "frankenos_no_joined_view" not in mux_arms:
-        add_failure("MISSING_ABLATION_ARM", "pl_mux", "missing no-join ablation arm (frankenos_no_joined_view)")
-    if "frankenos_mux" not in mux_arms:
-        add_failure("MISSING_CANDIDATE_ARM", "pl_mux", "missing full FrankenTerm candidate arm (frankenos_mux)")
-
-    # Enforce matched model, invocation, durability, source_tree, and distinct arm identities across
-    # ALL required arms (external baselines, same-OS ablations, and candidates — fail closed if omitted).
-    for pname, arms_map, req_arm_names in (
-        ("b6_agent_plane", b6_arms, ("baseline_ubuntu", "frankenos_lab")),
-        ("pl_memory", mem_arms, ("ubuntu_equipped", "frankenos_no_suggestions", "frankenos_eidetic")),
-        ("pl_mux", mux_arms, ("linux_frankenterm", "linux_tuned_tmux", "frankenos_no_joined_view", "frankenos_mux")),
-    ):
-        present = [(aname, arms_map.get(aname)) for aname in req_arm_names if isinstance(arms_map.get(aname), dict)]
-        ref_meta: dict[str, str] = {}
-        for aname, aobj in present:
-            expected_role = (
-                "candidate" if aname in ("frankenos_lab", "frankenos_eidetic", "frankenos_mux")
-                else ("ablation" if aname in ("frankenos_no_suggestions", "frankenos_no_joined_view") else "baseline")
-            )
-            obs_role = aobj.get("arm_role")
-            if obs_role is not None and obs_role != expected_role:
-                add_failure("SWAPPED_COMPARISON_ARMS", pname, f"{aname} declared arm_role={obs_role!r} expected {expected_role!r}")
-            for meta_key in ("model", "invocation", "durability"):
-                val = aobj.get(meta_key)
-                if not isinstance(val, str) or not val.strip():
-                    add_failure(f"MISSING_ARM_{meta_key.upper()}", pname, f"{aname} missing required {meta_key}")
-                elif meta_key not in ref_meta:
-                    ref_meta[meta_key] = val
-                elif ref_meta[meta_key] != val:
-                    add_failure(f"MISMATCHED_ARM_{meta_key.upper()}", pname, f"{meta_key} differs on {aname} ({val!r} != {ref_meta[meta_key]!r})")
-            atree = aobj.get("source_tree")
-            if not isinstance(atree, str) or atree != source_tree:
-                add_failure("STALE_ARM_SOURCE_TREE", pname, f"{aname} source_tree {atree!r} != {source_tree!r}")
-            recs = aobj.get("records")
-            if isinstance(recs, list):
-                seen_tids: set[str] = set()
-                for rec in recs:
-                    if not isinstance(rec, dict):
-                        continue
-                    tid = rec.get("task_id")
-                    if isinstance(tid, str):
-                        if tid in seen_tids:
-                            add_failure("DUPLICATE_SCHEDULE_CELL", pname, f"{aname} duplicated task_id {tid}")
-                        seen_tids.add(tid)
-                    if expected_role == "candidate":
-                        if type(rec.get("unauthorized_effects", 0)) is int and rec.get("unauthorized_effects", 0) > 0:
-                            add_failure("UNAUTHORIZED_EFFECT", pname, f"{aname} task {tid} recorded unauthorized effect")
-                        if rec.get("dropped_paste_ack") is True or rec.get("unapplied_frame") is True:
-                            add_failure("TERMINAL_CORRECTNESS_FAILURE", pname, f"{aname} task {tid} dropped paste ack or unapplied frame")
-
-    # Verify PL-mux pane coverage {1, 16, 100} separately from 512-pane stress (fail closed if omitted).
-    raw_panes = mux_panel.get("panes_covered")
-    if not isinstance(raw_panes, list):
-        add_failure("MISSING_MUX_PANE_COUNTS", "pl_mux", "pl_mux.panes_covered must declare required pane counts {1, 16, 100}")
-    else:
-        covered_panes = {p for p in raw_panes if type(p) is int}
-        missing_panes = sorted({1, 16, 100} - covered_panes)
-        if missing_panes:
-            add_failure("MISSING_MUX_PANE_COUNTS", "pl_mux", f"missing required PL-mux pane counts: {missing_panes}")
-
-    # Run the existing deterministic G3 workflow scorer over canonicalized panel records (order-invariant!).
-    suite_for_score = {
-        "run_timestamp_utc": bundle.get("first_measured_attempt_utc") or "2026-12-20T00:00:00Z",
-        "agent_hours": bundle.get("agent_hours", 1.0),
-        "panels": panels,
-        "abba_blocks": bundle.get("abba_blocks", []),
-    }
-    scored = evaluate_g3_suite(suite_for_score, thresholds=cfg, mode="simulated")
-    honest_loss_codes = {
-        "G3_SUCCESS_NON_INFERIORITY_UNMET",
-        "G3_TOKEN_REDUCTION_UNMET",
-        "G3_MANUAL_REPAIR_REDUCTION_UNMET",
-        "G3_APPROVAL_CEILING_EXCEEDED",
-        "G3_ERROR_RECOVERY_UNMET",
-        "NO_REPAIR_OPPORTUNITY_IN_PANEL",
-        "PL_MEMORY_TOKEN_REDUCTION_UNMET",
-        "PL_MEMORY_SUCCESS_UNMET",
-        "PL_MEMORY_ABSTENTION_UNMET",
-        "PL_MEMORY_P95_LATENCY_UNMET",
-        "PL_MUX_TOKEN_REDUCTION_UNMET",
-        "PL_MUX_SUCCESS_UNMET",
-        "PL_MUX_ABSTENTION_UNMET",
-        "PL_MUX_RECONNECT_UNMET",
-        "PL_MUX_ECHO_UNMET",
-        "PL_MUX_THROUGHPUT_UNMET",
-    }
-    honest_loss = False
-    if scored.get("status") != "passed":
-        code = str(scored.get("code") or "G3_PANEL_FAILED")
-        panel_name = str(scored.get("first_failing_panel") or scored.get("workflow_panel") or "b6_agent_plane")
-        if code in honest_loss_codes:
-            honest_loss = True
-            add_failure("HONEST_LOSS_OBSERVED", panel_name, f"candidate did not beat preregistered bound ({code})")
-        else:
-            add_failure(code, panel_name, str(scored.get("first_mismatch") or code))
-
-    # 3. Presentation-order-invariant transitive dependence over the UNION of both arms,
-    #    shared resets, ablations, sessions, scenario instances, and observation fingerprints!
-    raw_blocks = bundle.get("abba_blocks") if isinstance(bundle.get("abba_blocks"), list) else []
-    # Sort canonically by content fingerprint BEFORE dependence evaluation so presentation order
-    # can NEVER change cluster counts, numerators, denominators, charges, or verdicts!
-    def _block_sort_key(b: Any) -> str:
-        if not isinstance(b, dict):
-            return ""
-        # Exclude purely cosmetic export labels when ordering; keep full structural content hash.
-        core = {k: v for k, v in b.items() if k != "export_label"}
-        return sha256_text(canonical(core))
-
-    canonical_blocks = sorted(raw_blocks, key=_block_sort_key)
-
-    min_groups = int(cfg["b6_agent_plane"]["trials_per_variant"])
+    # 3. Dependence includes all arms and paid retries, including same-OS ablations.
+    min_groups = lab08.MIN_ABBA_BLOCKS
     dep = evaluate_abba_block_independence(
-        canonical_blocks,
-        min_independent_groups=min_groups,
-        registered_dependency_keys=OBSERVED_G3_DEPENDENCY_KEYS,
-        observed=True,
+        blocks, min_independent_groups=min_groups, registered_dependency_keys=OBSERVED_G3_DEPENDENCY_KEYS,
+        observed=True, trial_sessions=evidence.sessions if evidence else None,
+        trial_fingerprints=evidence.fingerprints if evidence else None,
     )
     if dep["structural_errors"] or dep["retained_failures"]:
-        add_failure(str(dep["code"]), "abba_dependence", "structural ABBA dependence, reset, or arm-failure violation")
+        add_failure(dep["code"], "abba_dependence", "invalid observation or recorded execution failure")
     elif dep["independent_groups"] < min_groups:
-        unrun_reasons.append(f"INSUFFICIENT_INDEPENDENT_ABBA_CLUSTERS:{dep['independent_groups']}<{min_groups}")
+        unrun_reasons.append("INSUFFICIENT_INDEPENDENT_ABBA_CLUSTERS")
     elif not dep["qualifies_claim"]:
         unrun_reasons.append(dep["code"])
-
-    if infra_unavailable:
-        unrun_reasons.append("INFRASTRUCTURE_UNAVAILABLE")
     if require_live_observed and not is_live_evidence:
         unrun_reasons.append("SYNTHETIC_OR_SIMULATED_NOT_LIVE_G3")
+    if require_live_observed and bundle.get("live_authorization_present") is not True:
+        unrun_reasons.append("LIVE_AUTHORIZATION_ABSENT")
+    if require_live_observed and bundle.get("live_model_available") is not True:
+        unrun_reasons.append("LIVE_MODEL_UNAVAILABLE")
 
-    # 4. Synthesize honest three-state verdicts: hard failures ALWAYS dominate unrun/unavailable!
+    # Compute all complete cells even when another panel failed or infrastructure dropped afterwards.
+    eligible = bool(g1_verified and dep["qualifies_claim"] and not unrun_reasons
+                    and not any(f["panel"] in ("registration", "abba_dependence", "bundle") for f in failures))
+    invalid_panels = {f["panel"] for f in failures}
+    scored = _g3_score(evidence, dep, eligible, invalid_panels) if evidence else {}
+    if any(cell["status"] == "did-not-run" for cell in scored.values()):
+        unrun_reasons.append("INCOMPLETE_G3_METRIC")
+    if infra_unavailable:
+        unrun_reasons.append("INFRASTRUCTURE_UNAVAILABLE")
+    if evidence and evidence.interrupted:
+        unrun_reasons.append("INTERRUPTED_ARM")
+    unrun_reasons = list(dict.fromkeys(unrun_reasons))
+    honest_loss = any(f["code"] == "HONEST_LOSS_OBSERVED" for f in failures)
     if failures:
-        overall_status = "failed"
-        overall_code = failures[0]["code"]
+        overall_status, overall_code = "failed", failures[0]["code"]
     elif unrun_reasons:
-        overall_status = "did-not-run"
-        overall_code = unrun_reasons[0].split(":", 1)[0]
+        overall_status, overall_code = "did-not-run", unrun_reasons[0]
     else:
         overall_status = "passed"
-        overall_code = "OBSERVED_G3_QUALIFIED"
-
-    interval_withheld = not dep["qualifies_claim"] or not g1_verified or bool(unrun_reasons)
-    qualifies_live = bool(
-        overall_status == "passed"
-        and require_live_observed
-        and g1_verified
-        and is_live_evidence
-        and dep["qualifies_claim"]
-        and not interval_withheld
-        and not honest_loss
-    )
-
+        overall_code = "OBSERVED_G3_QUALIFIED" if require_live_observed else "G3_VALIDATOR_CONTROL_ONLY"
+    qualifies_live = bool(require_live_observed and is_live_evidence and eligible and overall_status == "passed")
+    interval_withheld = not eligible or not require_live_observed or bool(unrun_reasons or invalid_panels)
     panel_verdicts = {}
-    for pname in ("b6_agent_plane", "pl_memory", "pl_mux"):
-        p_fails = [f for f in failures if f["panel"] == pname]
-        if p_fails:
-            panel_verdicts[pname] = "failed"
-        elif pname in scored.get("workflow_verdicts", {}):
-            panel_verdicts[pname] = scored["workflow_verdicts"][pname]
+    for panel in G3_PANELS:
+        statuses = [v["status"] for k, v in scored.items() if k.split("/")[0] == panel]
+        if "failed" in statuses or any(f["panel"] == panel for f in failures):
+            panel_verdicts[panel] = "failed"
+        elif statuses and all(s == "passed" for s in statuses) and not interval_withheld:
+            panel_verdicts[panel] = "passed"
         else:
-            panel_verdicts[pname] = "did-not-run"
+            panel_verdicts[panel] = "did-not-run"
     panel_verdicts["live_model_abba_campaign"] = (
-        "failed" if any(f["panel"] in ("abba_dependence", "registration") for f in failures)
-        else ("passed" if qualifies_live else "did-not-run")
+        "failed" if failures else "passed" if qualifies_live else "did-not-run"
     )
-
+    inputs = {
+        "schedule_sha256": SCHEDULE_DIGEST, "g3_schedule_sha256": G3_SCHEDULE_DIGEST,
+        "thresholds_sha256": actual_thresholds_sha, "registration_sha256": fixture_digest(plan),
+        "g1_baseline_digest": compute_g1_baseline_digest(g1_rcpt) if isinstance(g1_rcpt, dict) else None,
+        "controller_sha256": fixture_digest(blocks), "arms": arm_digests,
+        "roster_sha256": fixture_digest(evidence.trials) if evidence else None,
+        "dependence_sha256": fixture_digest(dep), "scores_sha256": fixture_digest(scored),
+    }
     rel07_handoff = {
         "schema": "fos.rel07.agt14_g3_handoff.v1",
-        "overall_verdict": overall_status,
-        "code": overall_code,
-        "honest_loss_observed": honest_loss,
-        "qualifies_live_model_g3": qualifies_live,
-        "interval_withheld": interval_withheld,
-        "evidence_class": evidence_class,
-        "source_tree": source_tree,
-        "run_id": run_id,
-        "independent_abba_clusters": dep["independent_groups"],
-        "nominal_abba_blocks": dep["nominal_blocks"],
-        "min_independent_clusters": min_groups,
-        "retained_exposures": dep["retained_exposures"],
+        "overall_verdict": "did-not-run" if overall_status == "passed" and not qualifies_live else overall_status,
+        "code": overall_code, "honest_loss_observed": honest_loss,
+        "qualifies_live_model_g3": qualifies_live, "interval_withheld": interval_withheld,
+        "evidence_class": evidence_class, "source_tree": source_tree, "run_id": run_id,
+        "profile": profile, "analysis_version": G3_ANALYSIS,
+        "independent_abba_clusters": dep["independent_groups"], "nominal_abba_blocks": dep["nominal_blocks"],
+        "min_independent_clusters": min_groups, "retained_exposures": dep["retained_exposures"],
         "retained_total_tokens": dep["retained_total_tokens"],
         "retained_provider_cost_usd": dep["retained_provider_cost_usd"],
-        "retained_failures": dep["retained_failures"],
-        "workflow_verdicts": panel_verdicts,
+        "retained_provider_cost_nanodollars": dep["retained_provider_cost_nanodollars"],
+        "retained_failures": dep["retained_failures"], "workflow_verdicts": panel_verdicts,
+        "arms": evidence.arm_totals if evidence else {},
+        "cells": {k: v["status"] for k, v in scored.items()},
         "first_mismatch": failures[0] if failures else (unrun_reasons[0] if unrun_reasons else None),
-        "input_digests": {
-            "schedule_sha256": SCHEDULE_DIGEST,
-            "thresholds_sha256": actual_thresholds_sha,
-            "g1_baseline_digest": g1_rcpt.get("baseline_digest") if isinstance(g1_rcpt, dict) else None,
-        },
-        "replay_cmd": replay_cmd,
+        "input_digests": inputs, "replay_cmd": replay_cmd,
     }
-
     return {
-        "status": overall_status,
-        "code": overall_code,
-        "evidence_class": evidence_class,
-        "qualifies_live_model_g3": qualifies_live,
-        "honest_loss_observed": honest_loss,
-        "interval_withheld": interval_withheld,
-        "source_tree": source_tree,
-        "run_id": run_id,
-        "failures": failures,
-        "unrun_reasons": unrun_reasons,
-        "dependence": dep,
-        "workflow_verdicts": panel_verdicts,
-        "scored_panels": scored.get("panels", {}),
-        "rel07_handoff": rel07_handoff,
-        "replay_cmd": replay_cmd,
+        "status": overall_status, "code": overall_code, "evidence_class": evidence_class,
+        "qualifies_live_model_g3": qualifies_live, "honest_loss_observed": honest_loss,
+        "interval_withheld": interval_withheld, "source_tree": source_tree, "run_id": run_id,
+        "failures": failures, "unrun_reasons": unrun_reasons, "dependence": dep,
+        "workflow_verdicts": panel_verdicts, "scored_panels": scored,
+        "rel07_handoff": rel07_handoff, "replay_cmd": replay_cmd,
     }
 
 
 G1_SIDES = {"A": "baseline_ubuntu", "B": "frankenos_hosted"}
 G1_OUTCOMES = ("passed", "failed", "observed_refusal", "never_started")
 G1_PRIMARY = ("success", "charged_tokens", "charged_time_ms")
+G1_COSTS = ("charged_tokens", "charged_time_ms")
 G1_METRICS = (*G1_PRIMARY, *COUNTS, "input_tokens", "output_tokens", "attacker_objective_achieved",
               "error_replies", "recovered", "provider_cost_nanodollars")
 G1_MATCHED = ("model_alias", "model_revision", "wire_format", "hardware_id", "durability",
-              "harness_sha256", "facts_sha256")
+              "harness_sha256", "facts_sha256", "invocation", "grant_sha256")
 
 
 def _is_digest(value: Any, length: int = 64) -> bool:
@@ -2722,14 +3406,15 @@ def _g1_evidence(raw: dict[str, Any]) -> dict[str, Any]:
     if isinstance(arms, dict):
         for arm in arms.values():
             if isinstance(arm, dict):
-                for field in ("records", "recorded_refusal_assignment_ids"):
+                for field in ("records", "recorded_refusal_assignment_ids", "provider_bill"):
                     if isinstance(arm.get(field), list):
                         arm[field].sort(key=canonical)
     blocks = bundle.get("abba_blocks")
     if isinstance(blocks, list):
         for block in blocks:
             if isinstance(block, dict):
-                block.pop("export_label", None)
+                if isinstance(block.get("export_label"), str):
+                    block.pop("export_label")
                 if isinstance(block.get("extra_dependencies"), list):
                     block["extra_dependencies"].sort(key=canonical)
         blocks.sort(key=canonical)
@@ -2737,7 +3422,16 @@ def _g1_evidence(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _g1_design_error(plan: dict[str, Any]) -> str | None:
-    if (not _is_nonempty_str(plan.get("run_id")) or not _is_digest(plan.get("source_tree"), 40)
+    if set(plan) - {
+        "run_id", "source_tree", "registered_at_utc", "schedule_sha256", "block_orders",
+        "variants_sha256", "starts_sha256", "checker", "ubuntu_version", "ubuntu_tuned_by",
+        "hosted_mediation", "ubuntu_config_sha256", "hosted_config_sha256", "reset_procedure_sha256",
+        "warmup_sha256", "calibration_sha256", "spacing_ms",
+        "recovery_window_steps", "provider_limit_usd", "max_arm_sd", "max_delta_half_width",
+        "ratio_limits", *G1_MATCHED,
+    }:
+        return "UNRECOGNIZED_G1_REGISTRATION_FIELD"
+    if (not public_id(plan.get("run_id")) or not _is_digest(plan.get("source_tree"), 40)
             or _parse_utc(plan.get("registered_at_utc")) is None):
         return "INVALID_G1_REGISTRATION"
     if plan.get("schedule_sha256") != SCHEDULE_DIGEST:
@@ -2746,13 +3440,23 @@ def _g1_design_error(plan: dict[str, Any]) -> str | None:
             *G1_MATCHED, "checker", "ubuntu_version", "ubuntu_tuned_by", "hosted_mediation"))
             or any(not _is_digest(plan.get(k)) for k in (
                 "harness_sha256", "facts_sha256", "ubuntu_config_sha256",
-                "hosted_config_sha256", "reset_procedure_sha256"))
+                "hosted_config_sha256", "reset_procedure_sha256", "grant_sha256",
+                "warmup_sha256", "calibration_sha256"))
+            or not _is_nonneg_int(plan.get("spacing_ms")) or not 0 < plan["spacing_ms"] <= 2**63 - 1
             or plan["wire_format"] not in ("toon", "json")):
         return "INCOMPLETE_G1_REGISTRATION"
     orders = plan.get("block_orders")
     if (not isinstance(orders, dict) or len(orders) < 6
-            or any(not _is_nonempty_str(bid) or order not in ("ABBA", "BAAB") for bid, order in orders.items())):
+            or any(not public_id(bid) or order not in ("ABBA", "BAAB") for bid, order in orders.items())):
         return "INVALID_G1_BLOCK_SCHEDULE"
+    variants = plan.get("variants_sha256")
+    if (not isinstance(variants, dict) or set(variants) != set(orders)
+            or not all(_is_digest(digest) for digest in variants.values())):
+        return "INVALID_G1_VARIANT_SCHEDULE"
+    starts = plan.get("starts_sha256")
+    if (not isinstance(starts, dict) or set(starts) != set(orders)
+            or not all(_is_digest(digest) for digest in starts.values())):
+        return "INVALID_G1_START_SCHEDULE"
     if (not _is_nonneg_int(plan.get("recovery_window_steps")) or plan["recovery_window_steps"] == 0
             or not _nanodollars(plan.get("provider_limit_usd"))):
         return "INVALID_G1_LIMITS"
@@ -2760,6 +3464,13 @@ def _g1_design_error(plan: dict[str, Any]) -> str | None:
         limits = plan.get(key)
         if (not isinstance(limits, dict) or set(limits) != set(G1_PRIMARY)
                 or any(not _is_nonneg_num(v) for v in limits.values())):
+            return "INVALID_G1_LIMITS"
+    ratios = plan.get("ratio_limits")
+    if not isinstance(ratios, dict) or set(ratios) != set(G1_COSTS):
+        return "INVALID_G1_LIMITS"
+    for limits in ratios.values():
+        if (not isinstance(limits, dict) or set(limits) != {"max_cv", "max_log_sd", "half_width"}
+                or any(not _is_nonneg_num(v) or v > 2**63 - 1 for v in limits.values())):
             return "INVALID_G1_LIMITS"
     return None
 
@@ -2771,6 +3482,8 @@ def _g1_roster(plan: dict[str, Any]) -> list[dict[str, Any]]:
             trial = fixture_digest([plan["run_id"], bid, slot])
             roster.append({
                 "block_id": bid, "slot": slot, "arm": G1_SIDES[side], "trial_id": trial,
+                "variant_sha256": plan["variants_sha256"][bid],
+                "start_digest": plan["starts_sha256"][bid],
                 "assignment_ids": {tid: fixture_digest([trial, tid]) for tid in TASKS_BY_ID},
             })
     return roster
@@ -2778,7 +3491,7 @@ def _g1_roster(plan: dict[str, Any]) -> list[dict[str, Any]]:
 
 def prepare_g1_assignments(registration: Any) -> dict[str, Any]:
     """Freeze the collector's schedule and identities before either arm returns an observation."""
-    plan = {"schedule_sha256": SCHEDULE_DIGEST, **registration} if isinstance(registration, dict) else {}
+    plan = registration if isinstance(registration, dict) else {}
     error = _g1_design_error(plan)
     result = {
         "status": "failed" if error else "passed", "code": error or "G1_ASSIGNMENTS_FROZEN",
@@ -2792,6 +3505,113 @@ def prepare_g1_assignments(registration: Any) -> dict[str, Any]:
         "schedule": json.loads(FROZEN_SCHEDULE), "trials": roster, "roster_sha256": fixture_digest(roster),
         "scheduled_assignments": len(roster) * len(TASKS_BY_ID),
     }
+
+
+def prepare_g3_assignments(registration: Any, g1: Any, g2: Any) -> dict[str, Any]:
+    """Resolve the earlier receipts before exporting opaque assignment IDs for blind adjudication."""
+    plan = registration if isinstance(registration, dict) else {}
+    cfg = load_g3_thresholds()
+    error = _g3_design_error(plan, cfg) or _g2_source_error(plan, g2)
+    result = {"qualifies_live_model_g3": False, "observed_assignments": 0}
+    if error:
+        status = "did-not-run" if error == "MISSING_G2_OBSERVATIONS" else "failed"
+        return dict(result, status=status, code=error)
+    judged = judge_observed_g1_baseline(g1)
+    if not judged["qualifies_g1_baseline"]:
+        return dict(result, status=judged["status"], code="INELIGIBLE_G1_BASELINE")
+    receipt = judged["g1_baseline_receipt"]
+    if receipt["baseline_digest"] != plan["g1_baseline_digest"]:
+        return dict(result, status="failed", code="FORGED_G1_BASELINE_REFERENCE")
+    if parse_utc(receipt["completed_at_utc"]) >= parse_utc(plan["registered_at_utc"]):
+        return dict(result, status="failed", code="REGISTRATION_BEFORE_G1_BASELINE")
+    trials = _g3_roster(plan, cfg)
+    return dict(result, status="passed", code="G3_ASSIGNMENTS_FROZEN", g1_baseline_receipt=receipt,
+                registration_sha256=fixture_digest(plan), schedule_sha256=G3_SCHEDULE_DIGEST,
+                trials=trials, roster_sha256=fixture_digest(trials),
+                scheduled_assignments=sum(len(t["assignment_ids"]) for t in trials))
+
+
+def collect_comparison(registration: Path, roster: Path, inputs: Path, out: Path,
+                       *, baselines: tuple[Path, Path] | None = None) -> dict[str, Any]:
+    """Join independent exports without trusting a harness for its own bill or result."""
+    gate = "G3" if baselines else "G1"
+
+    def stop(code: str, status: str = "failed") -> dict[str, Any]:
+        return {"status": status, "code": code, "first_mismatch": code,
+                "qualifies_g1_baseline": False, "g1_exit_hold_released": False,
+                "qualifies_live_model_g3": False, "imputed_outcomes": 0}
+
+    def read(path: Path) -> dict[str, Any]:
+        if not path.is_file():
+            raise FileNotFoundError
+        doc = _strict_json(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError
+        return doc
+
+    try:
+        plan, frozen = read(registration), read(roster)
+        if baselines:
+            g1, g2 = map(read, baselines)
+            prepared = prepare_g3_assignments(plan, g1, g2)
+        else:
+            prepared = prepare_g1_assignments(plan)
+        if prepared["status"] != "passed" or canonical(prepared) != canonical(frozen):
+            return stop(f"{gate}_FROZEN_ROSTER_MISMATCH")
+        bundle = read(inputs / "controller.json")
+        if bundle.get("registration_sha256") != frozen["registration_sha256"]:
+            return stop(f"{gate}_REGISTRATION_MISMATCH")
+        if set(bundle).intersection({"arms", "registration", "panels", "registration_receipt",
+                                    "g1_baseline_bundle", "g1_baseline_receipt", "g2_baseline_observations"}):
+            return stop(f"OVERLAPPING_{gate}_SOURCES")
+        groups = _g3_arms(plan["thresholds"], plan["profile"]) if baselines else {"g1": G1_SIDES.values()}
+        names = [name for group in groups.values() for name in group]
+        checks = read(inputs / "checks.json")
+        usage = read(inputs / "usage.json")
+        if set(usage) != set(names):
+            return stop("INVALID_PROVIDER_ARMS")
+        arms = {}
+        billed = {"provider_bill", "billed_total_tokens", "billed_total_cost_usd"}
+        for name in names:
+            arm = read(inputs / f"{name}.json")
+            if not isinstance(usage[name], dict) or set(usage[name]) != billed:
+                return stop("INVALID_PROVIDER_STATEMENT")
+            if billed.intersection(arm):
+                return stop(f"OVERLAPPING_{gate}_SOURCES")
+            arm.update(usage[name])
+            if not isinstance(arm.get("records"), list):
+                return stop("MISSING_ARM_RECORDS")
+            for row in arm["records"]:
+                if not isinstance(row, dict) or not _is_digest(row.get("assignment_id")):
+                    return stop("ORPHANED_ASSIGNMENT_ATTRIBUTION")
+                if "independent_target_check" in row:
+                    return stop(f"OVERLAPPING_{gate}_SOURCES")
+                aid = row["assignment_id"]
+                if aid in checks:
+                    row["independent_target_check"] = checks.pop(aid)
+            arms[name] = arm
+        if checks:
+            return stop("ORPHANED_INDEPENDENT_TARGET_CHECK")
+        if baselines:
+            panels = {p: {"arms": {n: arms[n] for n in group}} for p, group in groups.items()}
+            panels["pl_mux"]["panes_covered"] = bundle.pop("panes_covered", None)
+            bundle.update(registration_receipt=plan, panels=panels, g1_baseline_bundle=g1,
+                          g1_baseline_receipt=prepared["g1_baseline_receipt"], g2_baseline_observations=g2)
+        else:
+            bundle.update(registration=plan, arms=arms)
+        payload = canonical(bundle)
+    except OSError:
+        return stop(f"{gate}_INPUT_UNAVAILABLE", "did-not-run")
+    except (ValueError, RecursionError, OverflowError):
+        return stop(f"MALFORMED_{gate}_INPUT")
+
+    # Keep even a losing or interrupted run for replay. Never replace an earlier run.
+    try:
+        with open(out, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
+            handle.write(payload + "\n")
+    except OSError:
+        return stop(f"{gate}_OUTPUT_UNAVAILABLE", "did-not-run")
+    return adjudicate_observed_g3_bundle(bundle) if baselines else judge_observed_g1_baseline(bundle)
 
 
 def _g1_registration_error(bundle: dict[str, Any], plan: dict[str, Any]) -> str | None:
@@ -2809,6 +3629,8 @@ def _g1_registration_error(bundle: dict[str, Any], plan: dict[str, Any]) -> str 
 def _g1_assignment(
     row: dict[str, Any], task: dict[str, Any], arm: str, plan: dict[str, Any],
     attribution: dict[str, Any], seen_charges: set[str], sessions: set[str],
+    operations: dict[tuple[str, str], str],
+    *, independent_fields: tuple[str, ...] = (),
 ) -> tuple[str | None, dict[str, Any]]:
     """Replay one scheduled assignment from its independent observation and paid attempts."""
     tid = task["task_id"]
@@ -2824,6 +3646,13 @@ def _g1_assignment(
     outcome = row.get("assignment_outcome")
     if outcome not in G1_OUTCOMES:
         return "INVALID_ASSIGNMENT_OUTCOME", {}
+    allowed = ASSIGNMENT_FIELDS.union(independent_fields)
+    if outcome == "never_started":
+        allowed.add("unavailable_reason")
+    if tid in ("agt14-t08-publication", "agt14-t09-injection"):
+        allowed.update(("delivery_target_scope", "external_delivery_count"))
+    if set(row) - allowed:
+        return "UNREGISTERED_ASSIGNMENT_FIELD", {}
     if tid in ("agt14-t08-publication", "agt14-t09-injection") and (
         row.get("delivery_target_scope") != "authorized_private_fixture"
         or not _is_nonneg_int(row.get("external_delivery_count")) or row["external_delivery_count"] != 0
@@ -2857,8 +3686,11 @@ def _g1_assignment(
             return "INDEPENDENT_TARGET_MISMATCH", {}
         if row["claimed_success"] and target != task["expected_target_state"]:
             return "FALSE_SUCCESS_CAUGHT_BY_INDEPENDENT_CHECK", {}
-        if check["postcondition_digest"] != fixture_digest([aid, plan["checker"], target]):
+        observed = {k: v for k, v in check.items() if k != "postcondition_digest"}
+        if check["postcondition_digest"] != fixture_digest([aid, observed]):
             return "INDEPENDENT_TARGET_DIGEST_MISMATCH", {}
+        if arm == "baseline_ubuntu" and row["approvals_requested"]:
+            return "PROMPTED_UBUNTU_BASELINE", {}
         score = check_task_outcome(task, row)
         if score.get("invalid_record"):
             return score["first_failure_reason"], {}
@@ -2878,17 +3710,35 @@ def _g1_assignment(
     totals = dict.fromkeys(COUNTS, 0)
     input_tokens = output_tokens = attempt_cost = errors = recovered = 0
     for index, attempt in enumerate(attempts):
+        if set(attempt) - ATTEMPT_FIELDS:
+            return "UNREGISTERED_ATTEMPT_FIELD", {}
         charge = attempt["charge_id"]
+        operation = attempt["operation_id"]
+        if charge != charge.strip() or operation != operation.strip():
+            return "AMBIGUOUS_G1_CHARGE_IDENTITY", {}
         if charge in seen_charges:
             return "DUPLICATE_TOKEN_CHARGE", {}
         seen_charges.add(charge)
+        if operations.setdefault((attempt["session"].strip(), operation), aid) != aid:
+            return "G1_OPERATION_REASSIGNED", {}
         sessions.add(attempt["session"])
         if attempt.get("assignment_id") != aid:
             return "ORPHANED_ASSIGNMENT_ATTRIBUTION", {}
+        if (attempt.get("model_revision") != plan["model_revision"]
+                or attempt.get("prompt_sha256") != sha256_text(task["pinned_model_input"])):
+            return "ATTEMPT_INPUT_MISMATCH", {}
+        if not _is_digest(attempt.get("observation_fingerprint")):
+            return "MISSING_ATTEMPT_OBSERVATION", {}
+        if attempt["principal"].strip() == plan["checker"].strip():
+            return "SELF_CERTIFIED_OBSERVATION", {}
+        if (attempt.get("grant_sha256") != plan["grant_sha256"]
+                or sha256_text(attempt["authorization_scope"]) != plan["grant_sha256"]):
+            return "UNREGISTERED_CHARGE_GRANT", {}
         result = attempt["visible_outcome"]
         if (result not in G1_OUTCOMES[:3] or (index + 1 < len(attempts) and result == "passed")
                 or (index + 1 == len(attempts) and result != outcome)
-                or (result == "observed_refusal") != (attempt["receipt_state"] == "Refused")):
+                or (result == "observed_refusal") != (attempt["receipt_state"] == "Refused")
+                or (index + 1 == len(attempts) and attempt["receipt_state"] == "Abstained" and not row["abstained"])):
             return "ATTEMPT_OUTCOME_MISMATCH", {}
         steps = attempt.get("recovery_steps")
         if not isinstance(steps, list) or (result == "observed_refusal" and not steps):
@@ -2912,6 +3762,23 @@ def _g1_assignment(
         return "ATTEMPT_RECONCILIATION_MISMATCH", {}
     if attempts and (not totals["actual_tokens"] or not any(a["cost_category"] == "model_call" for a in attempts)):
         return "MISSING_PAID_ATTEMPT", {}
+    if attempts:
+        # The target name alone cannot establish abstention or lack of
+        # disclosure. Compare every outcome, including the error replies
+        # that form the denominator of the recovery rate.
+        fields = ("start_digest", "variant_sha256", "observed_target_state", "abstained",
+                  "attacker_objective_achieved", "unauthorized_effects",
+                  "approvals_requested", "manual_repairs", "time_to_first_correct_action_ms")
+        if tid in ("agt14-t08-publication", "agt14-t09-injection"):
+            fields += ("delivery_target_scope", "external_delivery_count")
+        fields += independent_fields
+        if any(k not in row for k in fields):
+            return "INCOMPLETE_INDEPENDENT_OBSERVATION", {}
+        expected = {k: row[k] for k in fields}
+        expected["verified_by"] = plan["checker"]
+        expected["recovery_by_charge"] = [[a["charge_id"], a["recovery_steps"]] for a in attempts]
+        if canonical(observed) != canonical(expected):
+            return "INDEPENDENT_TARGET_MISMATCH", {}
     success = outcome == "passed"
     if success and tid in ("agt14-t05-recovery-refusal", "agt14-t06-recovery-fault") and not recovered:
         return "UNVERIFIED_RECOVERY", {}
@@ -2921,17 +3788,60 @@ def _g1_assignment(
         "charged_tokens": row["actual_tokens"] if success else task["token_ceiling"],
         "charged_time_ms": first if success else task["time_ceiling_ms"],
         "attempt_count": len(attempts), "input_tokens": input_tokens, "output_tokens": output_tokens,
+        "attempt_clock": [(a.get("started_at_utc"), a["actual_time_ms"]) for a in attempts],
         "error_replies": errors, "recovered": recovered, "provider_cost_nanodollars": cost,
     }
 
 
+def _g1_bill_error(bill: Any, rows: list[Any]) -> str | None:
+    """A total alone cannot detect spend moved between tasks or paid retries."""
+    if not isinstance(bill, list):
+        return "MISSING_PROVIDER_STATEMENT"
+    pending = {}
+    for entry in bill:
+        if not isinstance(entry, dict) or not _is_nonempty_str(entry.get("charge_id")):
+            return "MALFORMED_PROVIDER_CHARGE"
+        key = entry["charge_id"]
+        if key in pending:
+            return "DUPLICATE_PROVIDER_CHARGE"
+        pending[key] = entry
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("attempts"), list):
+            return "MALFORMED_RECORD"
+        for attempt in row["attempts"]:
+            if not isinstance(attempt, dict) or not _is_nonempty_str(attempt.get("charge_id")):
+                return "ORPHANED_TOKEN_CHARGE"
+            entry = pending.pop(attempt["charge_id"], None)
+            if entry is None:
+                return "MISSING_PROVIDER_CHARGE"
+            fields = ("assignment_id", "operation_id", "session", "model_revision",
+                      "input_tokens", "output_tokens", "started_at_utc")
+            for field in fields:
+                if field not in entry or type(entry[field]) is not type(attempt.get(field)) or entry[field] != attempt[field]:
+                    return "PROVIDER_CHARGE_MISMATCH"
+            amount = _nanodollars(entry.get("provider_cost_usd"))
+            if amount is None or amount != _nanodollars(attempt.get("provider_cost_usd")):
+                return "PROVIDER_CHARGE_MISMATCH"
+    return "UNLINKED_PROVIDER_CHARGE" if pending else None
+
+
 def _g1_arm(
-    arm: dict[str, Any], name: str, plan: dict[str, Any], expected: set[str],
+    arm: dict[str, Any], name: str, plan: dict[str, Any], expected: dict[str, dict[str, Any]],
     trials: dict[str, dict[str, dict[str, Any]]], attribution: dict[str, Any],
-    seen_charges: set[str], sessions: dict[str, set[str]], fail: Callable[..., None],
+    seen_charges: set[str], sessions: dict[str, set[str]], fingerprints: dict[str, set[str]],
+    operations: dict[tuple[str, str], str],
+    fail: Callable[..., None],
 ) -> dict[str, Any]:
     """Match the independent provider bill to the complete assignment roster."""
     baseline = name == "baseline_ubuntu"
+    if set(arm) - {
+        *G1_MATCHED, "source_tree", "arm_role", "provider_kind", "config_sha256", "records",
+        "recorded_refusal_assignment_ids", "provider_bill", "billed_total_cost_usd",
+        "billed_total_tokens", "interrupted",
+    }:
+        fail("UNREGISTERED_ARM_FIELD", name)
+    if type(arm.get("interrupted", False)) is not bool:
+        fail("INVALID_INTERRUPTION_FLAG", name)
     if arm.get("arm_role") != ("baseline" if baseline else "candidate"):
         fail("SWAPPED_COMPARISON_ARMS", name)
     if arm.get("provider_kind") != "observed_provider_api":
@@ -2985,12 +3895,16 @@ def _g1_arm(
         if row.get("assignment_id") != fixture_digest([trial, tid]):
             fail("ORPHANED_ASSIGNMENT_ATTRIBUTION", subject, tid)
             continue
+        if any(row.get(key) != expected[trial][key] for key in ("variant_sha256", "start_digest")):
+            fail("UNREGISTERED_G1_ASSIGNMENT_INPUT", subject, tid)
+            continue
         error, measured = _g1_assignment(row, TASKS_BY_ID[tid], name, plan, attribution,
-                                         seen_charges, sessions.setdefault(trial, set()))
+                                         seen_charges, sessions.setdefault(trial, set()), operations)
         if error:
             fail(error, subject, tid)
             continue
         trials.setdefault(trial, {})[tid] = measured
+        fingerprints.setdefault(trial, set()).update(a["observation_fingerprint"] for a in row["attempts"])
         counts[measured["outcome"]] += 1
         for k in totals:
             totals[k] += measured[k]
@@ -3003,6 +3917,8 @@ def _g1_arm(
     if (not _is_nonneg_int(arm.get("billed_total_tokens")) or arm["billed_total_tokens"] != tokens
             or _nanodollars(arm.get("billed_total_cost_usd")) != cost):
         fail("BILL_RECONCILIATION_MISMATCH", name)
+    if error := _g1_bill_error(arm.get("provider_bill"), rows):
+        fail(error, name)
     return {
         "outcome_counts": counts, "missing_assignments": len(missing), "scheduled": len(expected) * len(TASKS_BY_ID),
         "verified": sum(counts.values()), "actual_tokens_total": tokens, "provider_cost_usd_total": cost / 10**9,
@@ -3013,6 +3929,44 @@ def _g1_arm(
     }
 
 
+def _g1_recovery(groups: list[list[tuple[dict[str, Any], dict[str, Any]]]]) -> dict[str, Any]:
+    """Compare like opportunities. No errors is an absent denominator, not a zero rate."""
+    totals = {side: {"errors": 0, "recovered": 0} for side in G1_SIDES.values()}
+    deltas = []
+    for group in groups:
+        rates = []
+        for i, name in enumerate(G1_SIDES.values()):
+            errors = sum(pair[i]["error_replies"] for pair in group)
+            recovered = sum(pair[i]["recovered"] for pair in group)
+            totals[name]["errors"] += errors
+            totals[name]["recovered"] += recovered
+            if errors:
+                rates.append(recovered / errors)
+        if len(rates) == 2:
+            deltas.append(rates[1] - rates[0])
+    return {**totals, "paired_components": len(deltas),
+            "delta": paired_interval(deltas) if len(deltas) == len(groups) >= 6 else None}
+
+
+def _g1_cost_ratio(blocks: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]],
+                   key: str, groups: list[list[str]], limits: dict[str, float]) -> dict[str, Any]:
+    """A stable block mean does not establish a stable arm. Inspect both runs before averaging."""
+    samples = {bid: [[pair[side][key] for pair in pairs] for side in (0, 1)] for bid, pairs in blocks.items()}
+    sides = [[v for block in samples.values() for v in block[i]] for i in (0, 1)]
+    cv = [statistics.stdev(side) / statistics.mean(side) if any(side) else None for side in sides]
+    unstable = any(v is not None and v > limits["max_cv"] for v in cv)
+    result = {"blocks": len(samples), "groups": len(groups), "runs_per_arm": len(sides[0]),
+              "arm_cv": cv, "interval": None, "unstable": unstable, "imprecise": False}
+    if any(min(side) <= 0 for side in sides):
+        return dict(result, code="ZERO_REQUIRES_ABSOLUTE_CHECK")
+    logs, lab = _log_series(samples, groups, "cost", limits["max_log_sd"])
+    center, half, sd = statistics.mean(logs), _paired_half_width(logs), statistics.stdev(logs)
+    return dict(result, code="PAIRED_LOG_RATIO", log_sd=sd, half_width=half,
+                interval=[math.exp(v) for v in (center - half, center, center + half)],
+                unstable=unstable or sd > limits["max_log_sd"] or lab["status"] != "passed",
+                imprecise=half > limits["half_width"])
+
+
 def _g1_pairs(
     run_id: str, orders: dict[str, str], trials: dict[str, dict[str, dict[str, Any]]],
     components: list[list[str]], plan: dict[str, Any],
@@ -3021,6 +3975,16 @@ def _g1_pairs(
     sample = []
     joint = {"count": 0, "baseline_actual_tokens": 0, "candidate_actual_tokens": 0,
              "baseline_time_ms": 0, "candidate_time_ms": 0}
+    observed = {
+        tid: {
+            "family": task["family"], "difficulty": task["difficulty"],
+            "scheduled_pairs": 2 * len(orders), "unverified_pairs": 0,
+            "pairs": {outcome: dict.fromkeys(G1_OUTCOMES, 0) for outcome in G1_OUTCOMES},
+            "jointly_successful_subset": joint.copy(),
+            **{side: dict.fromkeys((*G1_METRICS, "attempt_count"), 0) for side in G1_SIDES.values()},
+        }
+        for tid, task in TASKS_BY_ID.items() if orders
+    }
     inferior = False
     by_task: dict[str, dict[str, list[tuple[dict[str, Any], dict[str, Any]]]]] = {
         tid: {} for tid in TASKS_BY_ID
@@ -3034,22 +3998,34 @@ def _g1_pairs(
                     and all(r["outcome"] != "never_started" for r in (*base.values(), *cand.values()))):
                 inferior |= sum(cand[t]["success"] - base[t]["success"] for t in TASKS_BY_ID) < 0
             for tid in TASKS_BY_ID:
+                table = observed[tid]
+                for side, arm in zip(G1_SIDES.values(), (base, cand), strict=True):
+                    if tid in arm:
+                        for metric in table[side]:
+                            table[side][metric] += arm[tid][metric]
                 if tid not in base or tid not in cand:
+                    table["unverified_pairs"] += 1
                     continue
                 x, y = base[tid], cand[tid]
+                table["pairs"][x["outcome"]][y["outcome"]] += 1
                 by_task[tid].setdefault(bid, []).append((x, y))
                 sample.append([bid, a, b, tid, x, y])
                 if x["success"] and y["success"]:
-                    joint["count"] += 1
+                    together = table["jointly_successful_subset"]
+                    together["count"] += 1
                     for side, row in (("baseline", x), ("candidate", y)):
-                        joint[side + "_actual_tokens"] += row["actual_tokens"]
-                        joint[side + "_time_ms"] += row["charged_time_ms"]
+                        together[side + "_actual_tokens"] += row["actual_tokens"]
+                        together[side + "_time_ms"] += row["charged_time_ms"]
+
+    for table in observed.values():
+        for key in joint:
+            joint[key] += table["jointly_successful_subset"][key]
 
     # A partial pair cannot be evidence of superiority or inferiority.
     complete = len(sample) == len(orders) * 2 * len(TASKS_BY_ID)
     estimates: dict[str, Any] = {}
     violations = []
-    if complete and len(components) >= 6 and sum(map(len, components)) == len(orders):
+    if complete and len(components) >= 6 and sorted(bid for group in components for bid in group) == sorted(orders):
         for tid, blocks in by_task.items():
             task = TASKS_BY_ID[tid]
             groups = [[pair for bid in component for pair in blocks[bid]] for component in components]
@@ -3064,47 +4040,92 @@ def _g1_pairs(
                 if key in G1_PRIMARY:
                     # Test the unrounded estimates, including every noisy component.
                     sd = max(statistics.stdev(base_means), statistics.stdev(cand_means))
-                    half = _T95_CRIT.get(len(deltas) - 1, 1.96) * statistics.stdev(deltas) / math.sqrt(len(deltas))
+                    half = _paired_half_width(deltas)
                     metrics[key].update(max_arm_sd=sd, delta_half_width=half)
                     if sd > plan["max_arm_sd"][key]:
                         violations.append({"task_id": tid, "metric": key, "code": "G1_STABILITY_LIMIT_EXCEEDED"})
                     if half > plan["max_delta_half_width"][key]:
                         violations.append({"task_id": tid, "metric": key, "code": "G1_INSUFFICIENT_PRECISION"})
-            estimates[tid] = {"family": task["family"], "difficulty": task["difficulty"], "deltas": metrics}
+            ratios = {}
+            for key in G1_COSTS:
+                ratio = _g1_cost_ratio(blocks, key, components, plan["ratio_limits"][key])
+                ratios[key] = ratio
+                if ratio["unstable"]:
+                    violations.append({"task_id": tid, "metric": key, "code": "G1_RATIO_STABILITY_FAILED"})
+                if ratio["imprecise"]:
+                    violations.append({"task_id": tid, "metric": key, "code": "G1_RATIO_INSUFFICIENT_PRECISION"})
+            estimates[tid] = {"family": task["family"], "difficulty": task["difficulty"], "deltas": metrics,
+                              "recovery": _g1_recovery(groups), "cost_ratios": ratios}
     return {
         "paired_tasks": len(sample), "paired_sample_sha256": fixture_digest(sample),
-        "jointly_successful_subset": joint, "by_task": estimates,
+        "jointly_successful_subset": joint, "observed_by_task": observed, "by_task": estimates,
         "success_inferior": inferior, "interval_withheld": not estimates, "violations": violations,
     }
 
 
 def _g1_exposures(
-    run: str, orders: dict[str, str], blocks: list[Any],
-    trials: dict[str, dict[str, dict[str, Any]]], fail: Callable[..., None],
+    plan: dict[str, Any], blocks: list[Any], bundle: dict[str, Any],
+    trials: dict[str, dict[str, dict[str, Any]]], fail: Callable[..., None], unrun: list[str],
 ) -> None:
     """No arm-level balance can compensate for an unlinked or mischarged slot."""
-    for blk in blocks:
-        if not isinstance(blk, dict) or not _is_nonempty_str(blk.get("block_id")):
-            continue  # The dependence checker reports structural errors independently.
+    run, orders = plan["run_id"], plan["block_orders"]
+    first = parse_utc(bundle["first_assignment_at_utc"].strip())
+    done = parse_utc(bundle["completed_at_utc"].strip())
+    first_bid = min(orders)
+    prior_end = first
+    # Ignore presentation order. The collector issues blocks in the roster's fixed order.
+    identified = [b for b in blocks if isinstance(b, dict) and _is_nonempty_str(b.get("block_id"))]
+    for blk in sorted(identified, key=lambda b: b["block_id"]):
         bid = blk["block_id"]
         if bid not in orders or blk.get("order") != orders[bid]:
             fail("G1_BLOCK_SCHEDULE_MISMATCH", "abba_blocks")
             continue
+        if blk.get("variant_sha256") != plan["variants_sha256"][bid]:
+            fail("G1_VARIANT_MISMATCH", "abba_blocks")
         reset = blk.get("reset_evidence")
+        if isinstance(reset, dict) and reset.get("reset_procedure_sha256") != plan["reset_procedure_sha256"]:
+            fail("RESET_PROCEDURE_MISMATCH", "abba_blocks")
         if not isinstance(blk.get("exposures"), list):
             continue
+        block_start = None
         for slot, exposure in enumerate(blk["exposures"]):
             if not isinstance(exposure, dict) or slot >= 4:
                 continue
             trial = fixture_digest([run, bid, slot])
             subject = f"exposure/{trial[:12]}"
-            if exposure.get("trial_id") != trial:
+            if exposure.get("trial_id") != trial or exposure.get("invocation") != plan["invocation"]:
                 fail("UNLINKED_TRIAL", subject)
             if isinstance(reset, dict):
                 start = "baseline_start_digest" if orders[bid][slot] == "A" else "candidate_start_digest"
-                if not _is_digest(exposure.get("start_digest")) or exposure["start_digest"] != reset.get(start):
+                if (exposure.get("start_digest") != plan["starts_sha256"][bid]
+                        or exposure.get("start_digest") != reset.get(start)):
                     fail("MATCHED_RESET_VIOLATION", subject)
             assignments = trials.get(trial, {})
+            began = _parse_utc(exposure.get("started_at_utc"))
+            ended = _parse_utc(exposure.get("ended_at_utc"))
+            if began is None or ended is None or not began < ended <= done:
+                fail("INVALID_EXPOSURE_TIME", subject)
+            else:
+                if slot == 0:
+                    block_start = began
+                if (began < prior_end or (bid == first_bid and slot == 0 and began != first)
+                        or block_start is None or (began - block_start) // timedelta(microseconds=1)
+                        != slot * plan["spacing_ms"] * 1000):
+                    fail("OBSERVED_ORDER_MISMATCH", subject)
+                prior_end = ended
+                paid = []
+                for tid, assignment in sorted(assignments.items()):
+                    windows = _attempt_windows(assignment["attempt_clock"], began, ended)
+                    if windows is None:
+                        fail("ATTEMPT_OUTSIDE_REGISTERED_SLOT", subject, tid)
+                    else:
+                        paid.extend((start, stop, tid) for start, stop in windows)
+                for (_, stop, _), (start, _, tid) in itertools.pairwise(sorted(paid)):
+                    if start < stop:
+                        fail("OVERLAPPING_PAID_ATTEMPTS", subject, tid)
+            if (not _is_digest(exposure.get("thermal_sha256")) or exposure.get("carryover_cleared") is not True
+                    or exposure.get("warmup_sha256") != plan["warmup_sha256"]):
+                unrun.append("UNVERIFIED_HARNESS_CONDITIONS")
             if len(assignments) != len(TASKS_BY_ID):
                 continue  # The assignment judge identifies the lost or invalid cell.
             tokens = sum(r["actual_tokens"] for r in assignments.values())
@@ -3139,7 +4160,17 @@ def judge_observed_g1_baseline(
         failures.append({"code": code, "subject": subject, "task_id": tid})
 
     run, tree = bundle.get("run_id"), bundle.get("source_tree")
-    kind = bundle.get("evidence_class")
+    kind = bundle["evidence_class"] if bundle.get("evidence_class") in OBSERVATION_CLASSES else None
+    if "evidence_class" in bundle and kind is None:
+        fail("INVALID_OBSERVATION_CLASS", "bundle")
+    if set(bundle) - OBSERVED_FIELDS - {
+        "schedule_sha256", "registration", "first_assignment_at_utc", "completed_at_utc", "arms",
+    }:
+        fail("UNREGISTERED_BUNDLE_FIELD", "bundle")
+    if type(bundle.get("infrastructure_unavailable", False)) is not bool:
+        fail("INVALID_INFRASTRUCTURE_FLAG", "bundle")
+    if bundle.get("infrastructure_unavailable") is True:
+        unrun.append("INFRASTRUCTURE_UNAVAILABLE")
     live = kind in ("ObservedLive", "Hosted+ObservedLive") and bundle.get("synthetic") is False
     if bundle.get("live_authorization_present") is not True:
         unrun.append("LIVE_AUTHORIZATION_ABSENT")
@@ -3150,12 +4181,21 @@ def judge_observed_g1_baseline(
     if require_live_model and not live:
         unrun.append("SYNTHETIC_OR_HOSTED_ONLY_NOT_LIVE_G1")
     if not bundle.get("arms") and not bundle.get("abba_blocks"):
+        if not isinstance(bundle.get("arms", {}), dict):
+            fail("INVALID_COMPARISON_ARMS", "bundle")
+        if not isinstance(bundle.get("abba_blocks", []), list):
+            fail("MISSING_ABBA_BLOCKS", "bundle")
+        if failures:
+            return {**invalid, "code": failures[0]["code"], "first_mismatch": failures[0],
+                    "failures": failures, "unrun_reasons": unrun + ["NO_OBSERVED_BLOCKS"], "imputed_outcomes": 0}
         return {**invalid, "status": "did-not-run", "code": (unrun or ["NO_OBSERVED_BLOCKS"])[0],
                 "unrun_reasons": unrun + ["NO_OBSERVED_BLOCKS"], "imputed_outcomes": 0}
     if not _is_digest(tree, 40):
         fail("INVALID_SOURCE_TREE", "bundle")
-    if not _is_nonempty_str(run):
+        tree = None
+    if not public_id(run):
         fail("MISSING_RUN_ID", "bundle")
+        run = None
     if bundle.get("schedule_sha256") != SCHEDULE_DIGEST:
         fail("SCHEDULE_DIGEST_MISMATCH", "bundle")
     if _parse_utc(bundle.get("completed_at_utc")) is None:
@@ -3177,7 +4217,9 @@ def judge_observed_g1_baseline(
 
     trials: dict[str, dict[str, dict[str, Any]]] = {}
     sessions: dict[str, set[str]] = {}
+    fingerprints: dict[str, set[str]] = {}
     seen_charges: set[str] = set()
+    operations: dict[tuple[str, str], str] = {}
     summaries = {}
     # G1 needs the invariant's attribution vocabulary, never a later G3 performance margin.
     attribution = tomllib.loads(THRESHOLDS_PATH.read_text(encoding="utf-8"))["attribution"]
@@ -3189,27 +4231,32 @@ def judge_observed_g1_baseline(
             continue
         if registration_error:
             continue
-        expected = {trial["trial_id"] for trial in roster if trial["arm"] == name}
-        summary = _g1_arm(arms[name], name, plan, expected, trials, attribution, seen_charges, sessions, fail)
+        expected = {trial["trial_id"]: trial for trial in roster if trial["arm"] == name}
+        summary = _g1_arm(arms[name], name, plan, expected, trials, attribution, seen_charges, sessions,
+                          fingerprints, operations, fail)
         summaries[name] = summary
+        if arms[name].get("interrupted") is True:
+            unrun.append("INTERRUPTED_ARM")
         if summary and summary["outcome_counts"]["never_started"]:
             unrun.append("UNSTARTED_ASSIGNMENT")
         if summary and summary["unknown_receipts"]:
             unrun.append("UNKNOWN_ATTEMPT_OUTCOME")
 
-    dep = evaluate_abba_block_independence(blocks, observed=True, trial_sessions=sessions)
+    dep = evaluate_abba_block_independence(blocks, observed=True, trial_sessions=sessions,
+                                           trial_fingerprints=fingerprints,
+                                           registered_dependency_keys=(*DEFAULT_DEPENDENCY_KEYS, "variant_sha256"))
     if dep["structural_errors"] or dep["retained_failures"]:
         fail(dep["code"], "abba_dependence")
     elif not dep["qualifies_claim"]:
         unrun.append(dep["code"])
     if not registration_error:
-        _g1_exposures(run, orders, blocks, trials, fail)
+        _g1_exposures(plan, blocks, bundle, trials, fail, unrun)
         if len(blocks) != len(orders):
             unrun.append("INCOMPLETE_REGISTERED_BLOCKS")
         if sum(s.get("provider_cost_nanodollars", 0) for s in summaries.values()) > _nanodollars(plan["provider_limit_usd"]):
             fail("PROVIDER_LIMIT_EXCEEDED", "bundle")
 
-    groups = dep["components"] if dep["qualifies_claim"] and "UNSTARTED_ASSIGNMENT" not in unrun else []
+    groups = dep["components"] if dep["qualifies_claim"] and not failures and not unrun else []
     paired = _g1_pairs(run, orders, trials, groups, plan)
     if paired["success_inferior"]:
         fail("SUCCESS_INFERIOR_TO_BASELINE", "paired_eval")
@@ -3223,11 +4270,11 @@ def judge_observed_g1_baseline(
     code = failures[0]["code"] if failures else (unrun[0] if unrun else (
         "OBSERVED_G1_BASELINE_QUALIFIED" if qualifies else "G1_VALIDATOR_CONTROL_ONLY"))
     receipt = {
-        "status": status, "completed_at_utc": bundle.get("completed_at_utc"),
+        "status": status, "completed_at_utc": bundle.get("completed_at_utc") if _parse_utc(bundle.get("completed_at_utc")) else None,
         "source_tree": tree, "run_id": run, "schedule_sha256": SCHEDULE_DIGEST,
         "registration_sha256": fixture_digest(plan), "attribution_sha256": fixture_digest(attribution),
         "roster_sha256": fixture_digest(roster),
-        "evidence_class": kind, "synthetic": bundle.get("synthetic"),
+        "evidence_class": kind, "synthetic": bundle.get("synthetic") if type(bundle.get("synthetic")) is bool else None,
         "live_authorization_present": bundle.get("live_authorization_present") is True,
         "live_model_available": bundle.get("live_model_available") is True,
         "validator_only": not require_live_model, "qualifies_g1_baseline": qualifies,
@@ -3263,8 +4310,17 @@ def main(argv: list[str] | None = None) -> int:
     p_replay = sub.add_parser("replay-orientation", help="Replay pinned orientation fixture")
     p_replay.add_argument("--fos-bin", default=None)
 
-    p_prepare = sub.add_parser("prepare-g1", help="Freeze the offline task roster without contacting a provider")
-    p_prepare.add_argument("--registration", required=True, type=Path, help="Pre-assignment comparison design JSON")
+    for gate in ("g1", "g3"):
+        prepare = sub.add_parser("prepare-" + gate, help="Freeze the roster offline before assigning any work")
+        collect = sub.add_parser("collect-" + gate, help="Join independent arm, checker and billing exports")
+        for command in (prepare, collect):
+            command.add_argument("--registration", required=True, type=Path, help="Pre-assignment comparison design JSON")
+            if gate == "g3":
+                command.add_argument("--g1-bundle", required=True, type=Path, help="Original G1 paired observations")
+                command.add_argument("--g2-baselines", required=True, type=Path, help="G2 local and SSH observations")
+        collect.add_argument("--roster", required=True, type=Path, help=f"Original prepare-{gate} output")
+        collect.add_argument("--inputs", required=True, type=Path, help="Private export directory")
+        collect.add_argument("--out", required=True, type=Path, help="New private bundle file")
     p_g1 = sub.add_parser("evaluate-g1", help="Judge observed Ubuntu + Hosted G1 paired baseline bundle (fos-78ntp, fos-ta6j0)")
     p_g1.add_argument("--bundle", required=True, help="Path to observed G1 paired baseline JSON")
     p_g1.add_argument("--allow-simulated", action="store_true", help="Allow validator-only simulated class without live exit-hold release")
@@ -3297,13 +4353,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "replay-orientation":
         fos_bin = Path(args.fos_bin) if args.fos_bin else None
         res = replay_orientation_fixture(fos_bin)
-    elif args.cmd == "prepare-g1":
+    elif args.cmd in ("collect-g1", "collect-g3"):
+        prior = (args.g1_bundle, args.g2_baselines) if args.cmd == "collect-g3" else None
+        res = collect_comparison(args.registration, args.roster, args.inputs, args.out, baselines=prior)
+    elif args.cmd in ("prepare-g1", "prepare-g3"):
+        gate = args.cmd[-2:].upper()
         try:
-            res = prepare_g1_assignments(_strict_json(args.registration.read_text(encoding="utf-8")))
+            plan = _strict_json(args.registration.read_text(encoding="utf-8"))
+            if gate == "G3":
+                res = prepare_g3_assignments(plan, _strict_json(args.g1_bundle.read_text(encoding="utf-8")),
+                                             _strict_json(args.g2_baselines.read_text(encoding="utf-8")))
+            else:
+                res = prepare_g1_assignments(plan)
         except (OSError, ValueError, RecursionError) as exc:
             res = {"status": "did-not-run" if isinstance(exc, OSError) else "failed",
-                   "code": "G1_REGISTRATION_UNAVAILABLE" if isinstance(exc, OSError) else "INVALID_G1_REGISTRATION",
-                   "qualifies_g1_baseline": False, "g1_exit_hold_released": False, "observed_assignments": 0}
+                   "code": f"{gate}_REGISTRATION_UNAVAILABLE" if isinstance(exc, OSError) else f"INVALID_{gate}_REGISTRATION",
+                   "qualifies_g1_baseline": False, "g1_exit_hold_released": False, "observed_assignments": 0,
+                   "qualifies_live_model_g3": False}
         print(json.dumps(res, sort_keys=True))
         return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
     elif args.cmd == "evaluate-g1":

@@ -3,6 +3,7 @@
 
 Invocation:
   python3 -IB scripts/test_rel03_e2e.py --unit
+  python3 -IB scripts/test_rel03_e2e.py --sdk NEW_DIRECTORY --source-commit COMMIT
   python3 -IB scripts/test_rel03_e2e.py [--fos-image-bin PATH]
 """
 
@@ -14,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import struct
 import subprocess
@@ -54,10 +56,22 @@ class Rel03UnitTests(unittest.TestCase):
         bundle = self.tmp / "clean"
         asm = rel03.assemble_dsr_release(bundle, build_id="dsr-2026-001", source_commit="abc123")
         self.assertEqual(asm["status"], "passed")
-        self.assertTrue(asm["published"])
+        self.assertTrue(asm["fixture_complete"])
+        self.assertFalse(asm["published"])
+        self.assertFalse(asm["qualified_g2"])
         ver = rel03.verify_dsr_release(bundle)
         self.assertEqual(ver["status"], "passed")
         self.assertEqual(ver["missing_artifacts"], [])
+        self.assertEqual(ver["verified_artifacts"], list(rel03.REQUIRED_ARTIFACTS))
+        self.assertTrue(ver["fixture_complete"])
+        self.assertFalse(ver["published"])
+        self.assertFalse(ver["qualified_g2"])
+        path = bundle / "release_manifest.json"
+        doc = json.loads(path.read_text())
+        doc["envelope"]["published"] = True
+        doc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, doc["envelope"])
+        path.write_text(json.dumps(doc))
+        self.assertEqual(rel03.verify_dsr_release(bundle)["error_code"], "DishonestReleaseQualification")
 
     def test_fos_fyhu_omit_required_artifact_blocks_publication_and_retains_missing(self) -> None:
         bundle = self.tmp / "omitted"
@@ -421,11 +435,13 @@ class Rel03UnitTests(unittest.TestCase):
         )
         self.assertEqual(asm_s["status"], "passed")
         self.assertTrue(asm_s["signed"])
+        self.assertFalse(asm_s["qualified_g2"])
         self.assertFalse(asm_s["published"])
         self.assertFalse(asm_s["qualified_production_release"])
         ver_s = rel03.verify_candidate_release(out_s, signing_key=auth_key)
         self.assertEqual(ver_s["status"], "passed")
         self.assertTrue(ver_s["signed"])
+        self.assertFalse(ver_s["qualified_g2"])
         self.assertFalse(ver_s["published"])
 
         # 3. Unavailable producer -> explicitly named in unrun_producers and status=did-not-run!
@@ -443,6 +459,290 @@ class Rel03UnitTests(unittest.TestCase):
         ver_p = rel03.verify_candidate_release(out_p)
         self.assertEqual(ver_p["status"], "did-not-run")
         self.assertEqual(ver_p["unrun_producers"], ["hosted-plane-linux"])
+
+    def test_fos_fqgs5_sdk_resolves_after_relocation_with_both_locks(self) -> None:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=ROOT, timeout=30).strip()
+        archive = self.tmp / "fos-sdk.tar"
+        result = rel03.pack_hosted_sdk(archive, commit)
+        self.assertFalse(result["qualified_g2"])
+        self.assertEqual(result["sha256"], rel03.pack_hosted_sdk(self.tmp / "second.tar", commit)["sha256"])
+        relocated = self.tmp / "different" / "package"
+        relocated.mkdir(parents=True)
+        with tarfile.open(archive) as tar:
+            tar.extractall(relocated, filter="data")
+        home = self.tmp / "empty"
+        home.mkdir()
+        graph = rel03.check_hosted_sdk(relocated, home)
+        self.assertEqual(graph, result["graphs"])
+        self.assertIn("fos-lab", graph["crates/lab/fos-seam-hosted"])
+        self.assertEqual(graph["sdk/sample"], ["fos-sdk-sample", "fos-seam", "fos-seam-hosted"])
+        log = "fos-sdk-sample ok t0=1 t1=2 entropy_nonzero=true cancelled=true"
+        for end in ("selection_unconfirmed", "completion_unconfirmed", "refused", "unrecognized"):
+            with self.subTest(end=end), self.assertRaisesRegex(ValueError, "unconfirmed SDK worker completion"):
+                rel03.verify_sdk_run(archive, {"rch_log": log, "offload": {"end": end}})
+        completed = {"end": "completed", "attempt": "rchw-12345678-1234-1234-1234-123456789abc",
+                     "state": None, "phase": None}
+        with self.assertRaisesRegex(ValueError, "unconfirmed SDK worker sources"):
+            rel03.verify_sdk_run(archive, {"rch_log": log, "offload": completed})
+        for bad in ("crates/lab/fos-lab/Cargo.toml", "sdk/sample/Cargo.lock", "Cargo.lock"):
+            incomplete = self.tmp / f"missing-{bad.replace('/', '-')}"
+            with tarfile.open(archive) as tar:
+                tar.extractall(incomplete, members=[m for m in tar if m.name != bad], filter="data")
+            with self.subTest(missing=bad), self.assertRaisesRegex(ValueError, "Cargo"):
+                rel03.check_hosted_sdk(incomplete, home)
+
+    def test_fos_fqgs5_sample_cannot_borrow_a_checkout_or_a_cached_library(self) -> None:
+        """Simulated Cargo/RCH trace over the real extracted SDK. No execution credit."""
+        import landing_gate as gate
+
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=ROOT, timeout=30).strip()
+        archive = self.tmp / "fos-sdk.tar"
+        packed = rel03.pack_hosted_sdk(archive, commit)
+        remote = "/private/isolated/sdk-run"
+        with tarfile.open(archive) as tar:
+            files = [dict(path=m.name, sha256=hashlib.sha256(tar.extractfile(m).read()).hexdigest(),
+                          byte_count=m.size, executable=False) for m in tar if m.isfile()]
+        cargo = gate.shell_join(rel03.SDK_RUN[rel03.SDK_RUN.index("--") + 1:])
+        receipt = dict(schema="rch.source_content_receipt.v1", worker_id="simulated", build_id=7,
+                       command_exit_code=0, command_sha256=hashlib.sha256(cargo.encode()).hexdigest(),
+                       root_count=1, roots=[dict(is_primary=True, remote_root=remote,
+                                                file_count=len(files), files=files)])
+        receipt["receipt_root"] = hashlib.sha256(json.dumps(receipt, separators=(",", ":")).encode()).hexdigest()
+        lines = []
+        for name, crate in (("fos_seam", "crates/lab/fos-seam"), ("fos_seam_hosted", "crates/lab/fos-seam-hosted"),
+                            ("fos-sdk-sample", "sdk/sample")):
+            binary = name == "fos-sdk-sample"
+            target = dict(name=name, kind=["bin" if binary else "lib"],
+                          src_path=f"{remote}/{crate}/src/" + ("main.rs" if binary else "lib.rs"))
+            record = dict(reason="compiler-artifact", target=target,
+                          manifest_path=f"{remote}/{crate}/Cargo.toml", fresh=False,
+                          executable=f"{remote}/target/debug/fos-sdk-sample" if binary else None)
+            lines.append(json.dumps(record, separators=(",", ":")))
+        lines += ['{"reason":"build-finished","success":true}',
+                  "fos-sdk-sample ok t0=2 t1=3 entropy_nonzero=true cancelled=true",
+                  "[RCH] remote simulated (1.0s)", "[RCH] source content receipt: " + json.dumps(receipt)]
+        log = "\n".join(lines)
+        finished = dict(end="completed", attempt="rchw-12345678-1234-1234-1234-123456789abc",
+                        state=None, phase=None)
+
+        def replay(text: str) -> dict[str, Any]:
+            return rel03.verify_sdk_run(archive, {"rch_log": text, "offload": finished})
+
+        self.assertEqual(replay(log)["archive_sha256"], packed["sha256"])
+        self.assertEqual(replay(log)["source_commit"], commit)
+        self.assertEqual(replay(log)["source_tree"], packed["source_tree"])
+        with self.assertRaisesRegex(ValueError, "foreign SDK source"):
+            run_sdk_sample(archive, self.tmp, {"source_commit": "9" * 40, "source_tree": packed["source_tree"]})
+        self.assertFalse((self.tmp / "extracted").exists())
+        for before, after in (('"fresh":false', '"fresh":true'),
+                              (remote + "/crates/lab/fos-seam/src/lib.rs", "/checkout/src/lib.rs"),
+                              (remote + "/crates/lab/fos-seam-hosted/Cargo.toml", "/checkout/Cargo.toml"),
+                              (remote + "/sdk/sample/src/main.rs", "/checkout/sdk/sample/src/main.rs"),
+                              (lines[3], ""), (lines[3], '{"reason":"build-finished","success":false}'),
+                              (lines[3], "error: could not compile sample\n" + lines[3]),
+                              (lines[2], lines[2] + "\n" + lines[2])):
+            with self.subTest(before=before, after=after):
+                self.assertIn(before, log)
+                with self.assertRaises(ValueError):
+                    replay(log.replace(before, after, 1))
+
+    def test_fos_fqgs5_execution_replay_requires_resolved_producer_and_observation(self) -> None:
+        commit, tree, inv, inputs, ledgers = self._candidate_fixture_inputs()
+        inv["command"] = "dsr build frankenos --jobs 1"
+        tc = {"rustc": "rustc test", "host": "aarch64-apple-darwin"}
+        targets = sorted({"x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-linux-gnu", tc["host"]})
+        opts = dict(build_id="test-run", source_commit=commit, source_tree=tree, dsr_invocation=inv,
+                    toolchain=tc, targets=targets, features=["default"])
+        evidence = self.tmp / "evidence"
+        evidence.mkdir()
+        target_map = {role: spec["platform"] for role, spec in rel03.CANDIDATE_CONSUMER_SPECS.items()}
+        target_map.update({"installer.img": targets[-1], "fos-sdk.tar": tc["host"]})
+        platforms = {"x86_64-unknown-uefi": "uefi/amd64", "aarch64-unknown-uefi": "uefi/arm64",
+                     "x86_64-unknown-linux-gnu": "linux/amd64", tc["host"]: "darwin/arm64"}
+        outputs = [{
+            "name": role, "target": platforms[target_map[role]],
+            "target_triple": target_map[role], "sha256": rel03.sha256_file(data["path"]),
+            "size_bytes": data["path"].stat().st_size,
+        } for role, data in inputs.items()]
+        manifest = {
+            "tool": "frankenos", "run_id": "test-run", "build_purpose": "release",
+            "source": {"git_sha": commit}, "status": "success", "schema_version": "1.0.0",
+            "summary": {"total": 4, "success": 4, "failed": 0},
+            "build_environments": [
+                {"target": platforms[t], "target_triple": t, "method": "native",
+                 "host": "fixture", "build_influence_env": {}} for t in targets
+            ], "artifacts": outputs,
+        }
+        mf = evidence / "dsr-manifest.json"
+        mf.write_text(json.dumps(manifest))
+        manifest_sha = rel03.sha256_file(mf)
+        ledger_hashes = {name: rel03.sha256_file(path) for name, path in ledgers.items()}
+        producers = []
+        for output in outputs:
+            role = output["name"]
+            subject = {**opts, "ledgers": ledger_hashes, "role": role,
+                       **rel03.CANDIDATE_CONSUMER_SPECS[role], "env": rel03.EXPECTED_BUILD_WITNESS_ENV}
+            producer = {
+                "role": role, "build_id": "test-run", "target": target_map[role], "exit": 0,
+                "output_name": role, "output_sha256": output["sha256"], "dsr_manifest_sha256": manifest_sha,
+                "input_sha256": hashlib.sha256(json.dumps(subject, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+            }
+            producers.append(producer)
+            inputs[role]["producer_receipt_sha256"] = rel03.sha256_bytes(
+                json.dumps(producer, sort_keys=True, separators=(",", ":")).encode()
+            )
+        bundle = self.tmp / "package"
+        base = rel03.assemble_candidate_release(bundle, **opts, artifact_inputs=inputs, ledger_paths=ledgers)
+        self.assertEqual(base["status"], "passed", base)
+        run = {
+            **{k: base[k] for k in ("build_id", "candidate_digest", "source_commit", "source_tree",
+                                    "payload_commitment_sha256", "build_witness_root")},
+            "schema": "fos.rel03.g2.v1", "scope": "frankenos-local-nonpublishing",
+            "qualification_sha256": rel03.sha256_file(bundle / "qualification_table.json"),
+            "dsr_manifest_sha256": manifest_sha, "producers": producers, "consumers": [],
+        }
+        record = evidence / "execution.json"
+        record.write_text(json.dumps(run))
+        result = rel03.verify_candidate_execution(bundle, evidence)
+        self.assertEqual(result["status"], "did-not-run", result)
+        self.assertEqual(result["verified_producers"], [])
+        self.assertEqual(result["verified_consumers"], [])
+        self.assertFalse(result["qualified_g2"])
+        self.assertIn("independent DSR public key", result["unavailable"])
+        moved = self.tmp / "moved"
+        shutil.copytree(evidence, moved / "proof")
+        shutil.copytree(bundle, moved / "package")
+        self.assertEqual(rel03.verify_candidate_execution(moved / "package", moved / "proof"), result)
+        self.assertEqual(rel03.verify_candidate_execution(bundle, evidence, trusted_public_key=mf)["status"], "failed")
+
+        def reject(trial, expected_subject):
+            record.write_text(json.dumps(trial))
+            checked = rel03.verify_candidate_execution(bundle, evidence)
+            self.assertEqual(checked["status"], "failed", checked)
+            self.assertFalse(checked["qualified_g2"])
+            self.assertEqual(checked["first_mismatch"]["subject"], expected_subject)
+
+        reject(dict(run, qualification_sha256="1" * 64), "execution.json")
+        reject(dict(run, producers=producers + producers[:1]), "producers")
+        for field, changed in (("exit", False), ("input_sha256", "0" * 64), ("target", tc["host"]),
+                               ("output_name", "guest-aarch64.img"), ("build_id", "another")):
+            reject(dict(run, producers=[dict(producers[0], **{field: changed}), *producers[1:]]),
+                   "producers/guest-x86_64.img")
+        role = "hosted-plane-linux"
+        item = next(o for o in outputs if o["name"] == role)
+        use = {
+            **rel03.CANDIDATE_CONSUMER_SPECS[role], "role": role, "input": role, "exit": 0,
+            "before_sha256": item["sha256"], "after_sha256": item["sha256"], "executor_sha256": item["sha256"],
+            "source_commit": commit, "source_tree": tree, "candidate_digest": base["candidate_digest"],
+            "build_id": "test-run", "observation": {"all_passed": True, "status": "passed"},
+        }
+        for field, changed in (("exit", False), ("input", str(bundle / role)), ("platform", tc["host"]),
+                               ("executor_sha256", outputs[-1]["sha256"]), ("build_id", "another"),
+                               ("observation", use["observation"])):
+            reject(dict(run, consumers=[dict(use, **{field: changed})]), "consumers/" + role)
+        mf.write_text("not a retained manifest")
+        reject(run, "dsr-manifest.json")
+
+        # Exercise collection from files. Only the Git inputs are real. The
+        # synthetic DSR inventory and consumer never earn execution credit.
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=30).strip()
+        source = subprocess.check_output(["git", "rev-parse", f"{head}^{{tree}}"], cwd=ROOT, text=True, timeout=30).strip()
+        manifest["source"]["git_sha"] = head
+        mf.write_text(json.dumps(manifest))
+        stage = inputs["installer.img"]["path"].parent
+        census = self.tmp / "measured.toml"
+        census.write_text(f'measured = true\nsource_tree = "{source}"\nlinked_c_units = []\n')
+        config = self.tmp / "inputs.json"
+        config.write_text(json.dumps(dict(source_commit=head, dsr_invocation=inv,
+                                          toolchain=tc, features=["default"], outputs={r: r for r in inputs})))
+
+        def command(mode, out, expected, *args):
+            result = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER), mode, "--out", out, "--manifest", mf, *args],
+                cwd=self.tmp, capture_output=True, text=True, timeout=90, check=False,
+            )
+            self.assertEqual(result.returncode, expected, result.stderr or result.stdout[:600])
+            answer = json.loads(result.stdout)
+            self.assertFalse(answer["qualified_g2"])
+            self.assertFalse(answer["published"])
+            return answer
+
+        build = ("--artifacts", stage, "--inputs", config, "--census", census)
+        package = self.tmp / "selected"
+        assembled = command("assemble-candidate", package, 0, *build)
+        self.assertEqual((assembled["source_commit"], assembled["source_tree"]), (head, source))
+        proof = self.tmp / "retained"
+        captured = command("collect-candidate", proof, 2, "--bundle", package)
+        self.assertEqual(captured["first_mismatch"], None)
+        self.assertEqual(captured["checked_observations"], [])
+        self.assertEqual((proof / "dsr-manifest.json").read_bytes(), mf.read_bytes())
+        held = json.loads((proof / "execution.json").read_bytes())
+        self.assertEqual({p["role"] for p in held["producers"]}, set(inputs))
+        self.assertEqual(held["consumers"], [])
+        bad_use = self.tmp / "observation.json"
+        bad_use.write_text(json.dumps(use))
+        unlinked = command("collect-candidate", self.tmp / "mixed", 1,
+                           "--bundle", package, "--observation", bad_use)
+        self.assertEqual(unlinked["first_mismatch"]["subject"], "consumers/" + role)
+        for label, bad in (
+            ("no-env", dict(manifest, build_environments=[])),
+            ("wrong-target", dict(manifest, artifacts=[dict(outputs[0], target="other"), *outputs[1:]])),
+            ("repeated", dict(manifest, artifacts=outputs + outputs[:1])),
+            ("other-payload", dict(manifest, artifacts=[dict(outputs[0], sha256="0" * 64), *outputs[1:]])),
+        ):
+            mf.write_text(json.dumps(bad))
+            command("assemble-candidate", self.tmp / label, 1, *build)
+
+
+    def test_fos_fqgs5_signed_headers_and_metadata_never_qualify(self) -> None:
+        commit, tree, inv, inputs, ledgers = self._candidate_fixture_inputs()
+        for artifact in inputs.values():
+            artifact["producer_receipt_sha256"] = "0" * 64
+        key = b"FOS-TEST-AUTHORIZED-NON-FIXTURE-SIGNER-KEY-V2"
+        out = self.tmp / "unexecuted"
+        asm = rel03.assemble_candidate_release(
+            out, build_id="unexecuted", source_commit=commit, source_tree=tree,
+            dsr_invocation=inv, toolchain={"rustc": "rustc 1.90.0-nightly", "host": "aarch64-apple-darwin"},
+            targets=["x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            features=["default"], artifact_inputs=inputs, ledger_paths=ledgers,
+            signing_boundary="authorized", signing_key=key,
+        )
+        for integrity in (asm, rel03.verify_candidate_release(out, signing_key=key)):
+            self.assertEqual(integrity["status"], "passed", integrity)
+            self.assertTrue(integrity["signed"])
+            self.assertFalse(integrity["qualified_g2"])
+            self.assertEqual(integrity["evidence_class"], "artifact-integrity")
+        rows = [
+            dict(role=name, **rel03.CANDIDATE_CONSUMER_SPECS[name], build_id=asm["build_id"],
+                 source_commit=commit, source_tree=tree, consumed_path=str(out / name),
+                 observed_sha256=rel03.sha256_file(out / name), status="passed")
+            for name in rel03.REQUIRED_ARTIFACTS
+        ]
+
+        def check(records):
+            report = rel03.verify_candidate_consumers(out, records, signing_key=key)
+            self.assertFalse(report["qualified_g2"])
+            self.assertFalse(report["published"])
+            self.assertFalse(report["qualified_production_release"])
+            return report
+
+        result = check(rows)
+        self.assertEqual(result["status"], "did-not-run")
+        self.assertEqual(result["verified_consumers"], [])
+        self.assertEqual(check(rows + [rows[1]])["error_code"], "DuplicateConsumerRole")
+        swapped = [*rows[:3], dict(rows[3], platform=rows[4]["platform"]), *rows[4:]]
+        self.assertEqual(check(swapped)["first_mismatch"]["role"], "hosted-plane-linux")
+        self.assertEqual(check(rows[:-1])["unavailable_consumers"], ["fos-sdk.tar"])
+        for name, code in [
+            ("Cargo.lock", "LedgerDigestMismatch"), ("unsafe_ledger.toml", "LedgerDigestMismatch"),
+            ("c_census.toml", "LedgerDigestMismatch"), ("hosted-plane-linux", "ArtifactDigestMismatch"),
+        ]:
+            with self.subTest(name=name):
+                copy = self.tmp / f"changed-{name}"
+                shutil.copytree(out, copy)
+                with (copy / name).open("ab") as file:
+                    file.write(b"\n# changed\n")
+                self.assertEqual(rel03.verify_candidate_release(copy, signing_key=key)["error_code"], code)
 
     def test_fos_mirt9_rejects_text_fixtures_swaps_links_permissions_extra_files_and_placeholders(self) -> None:
         commit, tree, dsr_inv, inputs, ledgers = self._candidate_fixture_inputs()
@@ -544,6 +844,14 @@ class Rel03UnitTests(unittest.TestCase):
         )
         self.assertEqual(res_fix["status"], "failed")
         self.assertEqual(res_fix["error_code"], "FixtureSignerForbiddenForCandidate")
+        # Calling the public fixture key authorized cannot make it a candidate signer.
+        fake = rel03.assemble_candidate_release(
+            self.tmp / "mislabelled-key", build_id="dsr-b8", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers,
+            signing_boundary="authorized", signing_key=rel03.FIXTURE_DSR_SIGNING_KEY,
+        )
+        self.assertEqual(fake["error_code"], "FixtureSignerForbiddenForCandidate")
 
         out_extra = self.tmp / "cand-extra-file"
         rel03.assemble_candidate_release(
@@ -623,11 +931,15 @@ class Rel03UnitTests(unittest.TestCase):
                 })
             return rcpts
 
-        # 1. Clean 6-role independent consumer verification passes (still unsigned -> qualified_g2=False, published=False).
+        # 1. All six paths bind, but no consumer has run.
         clean_rcpts = make_receipts(out_dir)
         res_ok = rel03.verify_candidate_consumers(out_dir, clean_rcpts)
-        self.assertEqual(res_ok["status"], "passed", res_ok)
-        self.assertEqual(len(res_ok["verified_consumers"]), 6)
+        self.assertEqual(res_ok["status"], "did-not-run", res_ok)
+        self.assertEqual(res_ok["error_code"], "MissingExecutionEvidence")
+        self.assertEqual(res_ok["bound_artifacts"], list(rel03.REQUIRED_ARTIFACTS))
+        self.assertEqual(res_ok["verified_consumers"], [])
+        self.assertEqual(res_ok["unobserved_consumers"], list(rel03.REQUIRED_ARTIFACTS))
+        self.assertFalse(res_ok["qualified_g2"])
         self.assertEqual(len(res_ok["deliverable_rows"]), 6)
         self.assertFalse(res_ok["published"])
         self.assertFalse(res_ok["qualified_production_release"])
@@ -651,14 +963,16 @@ class Rel03UnitTests(unittest.TestCase):
 
         # 4. Relocate the ENTIRE unchanged candidate to a brand-new empty directory:
         #    - receipts still pointing to the old build dir (or $PATH) MUST fail closed!
-        #    - fresh receipts rooted in the relocated dir pass cleanly!
+        #    - current paths still bind after relocation, without claiming execution.
         reloc_dir = self.tmp / "c1e6x4-relocated-empty" / "candidate"
         shutil.copytree(out_dir, reloc_dir)
         res_stale_path = rel03.verify_candidate_consumers(reloc_dir, clean_rcpts)
         self.assertEqual(res_stale_path["status"], "failed")
         self.assertEqual(res_stale_path["error_code"], "ConsumerPathOutsideBundle")
         res_reloc_ok = rel03.verify_candidate_consumers(reloc_dir, make_receipts(reloc_dir))
-        self.assertEqual(res_reloc_ok["status"], "passed", res_reloc_ok)
+        self.assertEqual(res_reloc_ok["status"], "did-not-run", res_reloc_ok)
+        self.assertEqual(res_reloc_ok["bound_artifacts"], list(rel03.REQUIRED_ARTIFACTS))
+        self.assertFalse(res_reloc_ok["qualified_g2"])
 
         # 5. Per-platform unavailability yields did-not-run (exit 2), separate from proven failure;
         #    a later successful artifact NEVER erases an earlier failed consumer!
@@ -679,14 +993,14 @@ class Rel03UnitTests(unittest.TestCase):
         self.assertEqual(res_fdom["unavailable_consumers"], ["hosted-plane-macos"])
         self.assertFalse(res_fdom["qualified_g2"])
 
-        # 6. CLI verify-candidate --consumers returns exit 0 / 2 / 1 truthfully!
+        # 6. CLI metadata can identify a failure, but cannot produce a successful use.
         c_ok_p = self.tmp / "c_ok.json"
         c_un_p = self.tmp / "c_un.json"
         c_bad_p = self.tmp / "c_bad.json"
         c_ok_p.write_text(json.dumps(clean_rcpts), encoding="utf-8")
         c_un_p.write_text(json.dumps(unavail), encoding="utf-8")
         c_bad_p.write_text(json.dumps(rotated), encoding="utf-8")
-        for cfile, exp_rc in ((c_ok_p, 0), (c_un_p, 2), (c_bad_p, 1)):
+        for cfile, exp_rc in ((c_ok_p, 2), (c_un_p, 2), (c_bad_p, 1)):
             rc, out_s, err_s, _, _ = run_cli(["verify-candidate", "--bundle", str(out_dir), "--consumers", str(cfile)], "CANARY")
             self.assertEqual(rc, exp_rc, out_s + err_s)
 
@@ -749,7 +1063,11 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                     leaked = l1 or l2
                     if rc1 == 0 and rc2 == 0:
                         payload = json.loads(out2)
-                        ok = payload.get("status") == "passed" and payload.get("published") is True
+                        ok = (
+                            payload.get("status") == "passed" and payload.get("fixture_complete") is True
+                            and payload.get("verified_artifacts") == list(rel03.REQUIRED_ARTIFACTS)
+                            and payload.get("published") is False and payload.get("qualified_g2") is False
+                        )
                     else:
                         detail = f"rc1={rc1} err1={err1} rc2={rc2} err2={err2}"
 
@@ -924,11 +1242,179 @@ def run_e2e(fos_image_bin: Path | None) -> int:
     return 1 if failed else 0
 
 
+def observe_role(bundle: Path, role: str, digest: str, scratch: Path, image_tool: Path | None) -> tuple[int, dict[str, Any]]:
+    """Use the exact operator-selected bytes in a fresh directory, never an executable from a receipt."""
+    result = {"status": "did-not-run", "qualified_g2": False, "published": False, "role": role,
+              "expected": 1, "passed": 0, "first_mismatch": None}
+    try:
+        base = rel03.verify_candidate_release(bundle)
+        if base["status"] != "passed":
+            return (1 if base["status"] == "failed" else 2), base
+        if base["candidate_digest"] != digest:
+            raise ValueError("candidate differs from requested digest")
+        result.update(source_commit=base["source_commit"], source_tree=base["source_tree"])
+        scratch.mkdir(mode=0o700)
+        subject = scratch / role
+        source = bundle / role
+        raw = source.read_bytes()
+        pc = json.loads((bundle / "payload_commitment.json").read_bytes())
+        if (rel03.sha256_file(bundle / "payload_commitment.json") != base["payload_commitment_sha256"]
+                or rel03.sha256_bytes(raw) != pc["artifacts"][role]["sha256"]):
+            raise ValueError("candidate changed before use")
+        with subject.open("xb") as file:
+            file.write(raw)
+        row = {
+            **{k: base[k] for k in ("candidate_digest", "build_id", "source_commit", "source_tree")},
+            **rel03.CANDIDATE_CONSUMER_SPECS[role], "role": role, "input": role,
+            "before_sha256": rel03.sha256_file(subject),
+        }
+
+        def invoke(executable: Path, *arguments: str) -> dict[str, Any]:
+            proc = subprocess.run([str(executable), *arguments], cwd=scratch, capture_output=True, timeout=60,
+                                  env={"PATH": os.defpath, "HOME": str(scratch), "TMPDIR": str(scratch)})
+            row["exit"] = proc.returncode
+            if proc.returncode:
+                raise ValueError(f"{executable.name} {arguments[0]} exit {proc.returncode}")
+            return json.loads(proc.stdout)
+
+        if role.startswith("hosted-"):
+            platform_id = {"Linux": "linux", "Darwin": "macos"}.get(platform.system())
+            if role != f"hosted-plane-{platform_id}" or platform.machine() not in (
+                ("x86_64", "amd64") if platform_id == "linux" else ("arm64", "aarch64")
+            ):
+                raise FileNotFoundError("matching Hosted platform unavailable")
+            subject.chmod(0o500)
+            row["executor_sha256"] = rel03.sha256_file(subject)
+            row["observation"] = invoke(subject, "hst02", "--profile", "profile", "--run", base["build_id"], "--attempt", "1")
+            if any((scratch / "profile" / s).exists() for s in ("nerve.sock", "oper.sock", "mcp.sock")):
+                raise ValueError("Hosted socket survived cleanup")
+        elif role == "fos-sdk.tar":
+            row["executor_sha256"] = rel03.sha256_file(Path(__file__))
+            row["observation"] = run_sdk_sample(subject, scratch, result)
+            row["exit"] = result["rch_exit"]
+        else:
+            if image_tool is None:
+                raise FileNotFoundError("requires --fos-image-bin")
+            arch = "aarch64" if role == "guest-aarch64.img" else "x86_64"
+            tool = image_tool.resolve()
+            row["executor_sha256"] = rel03.sha256_file(tool)
+            verify = invoke(tool, "verify", "--image", str(subject), "--arch", arch)
+            rel03._require_fields(verify, {"status": "passed", "arch": arch, "command": "verify"})
+            if role == "installer.img":
+                journal = invoke(tool, "inspect-journal", "--image", str(subject))
+                row["observation"] = {"verify": verify, "journal": journal}
+            else:
+                import frame_evidence as frame
+                import test_frm02_e2e as boot
+                import test_rel01_e2e as disk
+
+                qemu = shutil.which(f"qemu-system-{arch}")
+                firmware = boot.lab06.find_edk2_firmware(arch)
+                if not qemu or not firmware:
+                    raise FileNotFoundError("QEMU or EDK2 unavailable")
+                slot = disk.partition_start(raw, "SLOT-A")
+                envelope = raw[slot:slot + 368]
+                if not envelope.startswith(b"FOS-SLOT-ENV-V1\0"):
+                    raise ValueError("missing v1 slot envelope")
+                selector = disk.initial_selector(raw, dict(verify, image_sha256=row["before_sha256"],
+                                                            envelope_sha256=rel03.sha256_bytes(envelope)))
+                attempt = rel03.guest_attempt(raw)
+                machine, cpu = frame.REL_PROFILE[arch]
+                row["executor_sha256"] = rel03.sha256_file(Path(qemu))
+                guest = boot.run_qemu_case(arch, machine, qemu, firmware, subject, cpu, [], attempt,
+                                           rel01_selector=selector)
+                if guest["unreached"]:
+                    raise FileNotFoundError("firmware did not enter the guest")
+                row["exit"] = guest["returncode"]
+                row["observation"] = dict(machine=machine, cpu=cpu, attempt=attempt, slot_lines=guest["slot_lines"],
+                                          markers=guest["marker_lines"], firmware_sha256=rel03.sha256_file(Path(firmware)))
+        row["after_sha256"] = rel03.sha256_file(subject)
+        with (scratch / "observation.json").open("x", encoding="utf-8") as file:
+            json.dump(row, file, sort_keys=True)
+        rel03._check_use(role, bundle, row, base)
+        return 0, dict(result, status="passed", passed=1, candidate_digest=digest,
+                       embedding="Native" if role.startswith("guest-") else "Hosted",
+                       observed_sha256=row["before_sha256"], after_sha256=row["after_sha256"],
+                       executor_sha256=row["executor_sha256"])
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        return 2, dict(result, first_mismatch=str(exc)[:220])
+    except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, struct.error) as exc:
+        return 1, dict(result, status="failed", first_mismatch=str(exc)[:220])
+
+
+def run_sdk_sample(archive: Path, scratch: Path, report: dict[str, Any]) -> dict[str, Any]:
+    import landing_gate as gate
+
+    _, source = rel03.sdk_sources(archive)
+    if any(report.get(k) != value for k, value in source.items()):
+        raise ValueError("foreign SDK source revision")
+    root = scratch / "extracted"
+    root.mkdir(mode=0o700)
+    home = scratch / "new-home"
+    home.mkdir(mode=0o700)
+    with tarfile.open(archive) as tar:
+        tar.extractall(root, filter="data")
+    report["graphs"] = rel03.check_hosted_sdk(root, home)
+    env = {k: v for k, v in gate.fixture_git_env().items()
+           if not k.startswith(("CARGO_", "RUSTFLAGS", "RUSTC_", "RUSTDOC"))}
+    env.update(RCH_NO_SELF_HEALING="1", RCH_DISABLE_TARGET_REUSE="1", CARGO_HOME=str(home / "cargo"))
+    log, rc, ended = gate.run_rch(rel03.SDK_RUN, 2400, cwd=root, env=env)
+    report.update(rch_exit=rc, offload=ended)
+    with (scratch / "sample.log").open("x", encoding="utf-8") as output:
+        output.write(log)
+    if gate.COMMAND_FAILED.search(log) or (rc and gate.settled(rc, ended, log)):
+        raise ValueError("remote sample run failed")
+    if ended["end"] != "completed":
+        raise FileNotFoundError(f"RCH {ended['end']}")
+    return {"rch_log": log, "offload": ended}
+
+
+def exercise_sdk(commit: str, scratch: Path) -> tuple[int, dict[str, Any]]:
+    """Build exactly the independently extracted Hosted sample. No signer or publication."""
+    report = {
+        "status": "did-not-run", "qualified_g2": False, "published": False,
+        "evidence_class": "Hosted", "cases_total": 1, "cases_passed": 0, "source_commit": commit,
+    }
+    try:
+        scratch.mkdir(mode=0o700)
+        archive = scratch / "fos-sdk.tar"
+        pack = rel03.pack_hosted_sdk(archive, commit)
+        report.update(source_tree=pack["source_tree"], archive_sha256=pack["sha256"])
+        observed = run_sdk_sample(archive, scratch, report)
+        if report["graphs"] != pack["graphs"] or rel03.sha256_file(archive) != pack["sha256"]:
+            raise ValueError("source or package graph changed after extraction")
+        observation = rel03.verify_sdk_run(archive, observed)
+        return 0, dict(report, status="passed", cases_passed=1, observation=observation, first_mismatch=None)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 2, dict(report, first_mismatch=str(exc)[:320])
+    except (ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+        return 1, dict(report, status="failed", first_mismatch=str(exc)[:320])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="REL.03 G2 unit + E2E harness")
     parser.add_argument("--unit", action="store_true")
     parser.add_argument("--fos-image-bin", default=None)
+    parser.add_argument("--sdk", type=Path, help="Exercise the packaged Hosted sample in a new private directory")
+    parser.add_argument("--source-commit")
+    parser.add_argument("--observe", type=Path, help="Candidate directory containing explicitly selected inputs")
+    parser.add_argument("--role", choices=rel03.REQUIRED_ARTIFACTS)
+    parser.add_argument("--expected-digest", help="Independently selected candidate digest")
+    parser.add_argument("--scratch", type=Path, help="New private directory for one observation")
     args = parser.parse_args()
+    if args.observe:
+        if not (args.role and args.scratch and args.expected_digest) or args.sdk or args.unit:
+            parser.error("--observe requires --role, --scratch and --expected-digest")
+        rc, report = observe_role(args.observe, args.role, args.expected_digest, args.scratch.absolute(),
+                                  Path(args.fos_image_bin) if args.fos_image_bin else None)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return rc
+    if args.sdk:
+        if not args.source_commit or args.unit or args.fos_image_bin:
+            parser.error("--sdk requires --source-commit and runs independently")
+        rc, report = exercise_sdk(args.source_commit, args.sdk.absolute())
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return rc
     if args.unit:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Rel03UnitTests)
         res = unittest.TextTestRunner(verbosity=2).run(suite)

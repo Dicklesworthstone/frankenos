@@ -363,7 +363,8 @@ REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", 
                "init_sha256")
 # Where all goes that such a machine sends, by QEMU's own dump of its wire. The other programs have nobody to send to.
 REL_SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"], "dev-linux-killed": ["arp", "tcp 10.0.2.2:7"],
-            "dev-linux-udp": ["arp", "tcp 10.0.2.2:7", "udp 10.0.2.2:7", "udp 10.0.2.2:8", "udp 10.0.2.2:9",
+            "dev-linux-udp": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8", "tcp 10.0.2.2:9",
+                              "udp 10.0.2.2:7", "udp 10.0.2.2:8", "udp 10.0.2.2:9",
                               "udp 10.0.2.3:53"]}
 REL_PROC = {"clean-1": "pages=335 yields=2 status=0 ok", "clean-2": "pages=335 yields=2 status=0 ok",
             "dev-root": "pages=335 yields=2 status=0 ok", "dev-root-init": "pages=335 yields=0 status=6 ok",
@@ -407,6 +408,24 @@ def rel_sent(case):
     return REL_SENT.get(case, ["arp"] if case.startswith("dev-linux") and case in REL_PROC else None)
 
 
+def verify_tcp_echoes(echoes):
+    """Each of two distinct requests returned the right bytes once on its own connection."""
+    if not isinstance(echoes, list) or len(echoes) != 2:
+        raise ValueError("tcp_echoes")
+    clients, challenges = set(), set()
+    for port, entry in zip((8, 9), echoes):
+        if not isinstance(entry, dict) or set(entry) != {"server", "client", "challenge_sha256", "echo_sha256"}:
+            raise ValueError("tcp_echoes")
+        client, challenge = entry["client"], entry["challenge_sha256"]
+        if (type(entry["server"]) is not int or entry["server"] != port
+                or type(client) is not int or not 0 < client < 65536 or client in clients
+                or not isinstance(challenge, str) or not re.fullmatch("[0-9a-f]{64}", challenge)
+                or challenge == "0" * 64 or challenge in challenges or entry["echo_sha256"] != challenge):
+            raise ValueError("tcp_echoes")
+        clients.add(client)
+        challenges.add(challenge)
+
+
 def rel_observation(row, manifest, arch, step, cases=REL_CASES):
     """One planned disk of this run: its ESP loader is the EFI byte for byte and within the stack
     budget, it boots under the named firmware, and it reaches ready or its own refusal."""
@@ -421,6 +440,8 @@ def rel_observation(row, manifest, arch, step, cases=REL_CASES):
                     first_stage="loader", stop="exit", returncode=0)
     measured = {*REL_DIGESTS, "service_sha256", "program_sha256", "vars_template_sha256", "stack_depth", "marker_lines", "slot_lines",
                 "proc_lines", "sent"}
+    if case == "dev-linux-udp":
+        measured.add("tcp_echoes")
     if set(row) != expected.keys() | measured:
         raise ValueError("row schema")
     for key, value in expected.items():
@@ -446,6 +467,8 @@ def rel_observation(row, manifest, arch, step, cases=REL_CASES):
         raise ValueError("loader_sha256")
     if row["sent"] != rel_sent(case):
         raise ValueError("sent")
+    if case == "dev-linux-udp":
+        verify_tcp_echoes(row["tcp_echoes"])
     depth = row["stack_depth"]
     if type(depth) is not int or not 0 < depth <= STACK_BUDGET:
         raise ValueError("stack_depth")

@@ -7,8 +7,8 @@ Standing policy (AGENTS.md):
   or workflow-runner attestation is rejected fail-closed (`PolicyViolation`).
 
 Design:
-  1. Assembles a local DSR release bundle from a clean source snapshot using
-     deterministic settings (`CARGO_INCREMENTAL=0`, `SOURCE_DATE_EPOCH=0`).
+  1. The assemble/verify commands exercise the local fixture contract.
+     Candidate inspection and actual execution evidence are separate.
      When `--fos-image-bin` is supplied, invokes the compiled `fos-image` binary
      to generate real GPT/Ed25519 guest images for `x86_64` and `aarch64` and
      verifies them independently.
@@ -35,8 +35,8 @@ Design:
      `qualification_table.json` (`fos-fyhu`).
 
 Evidence honesty (Doctrine C5):
-  Reports `Embedding: Hosted` (`qualifies_production_release: false` unless
-  signed by hardware/production release keys and all G2/G3 criteria pass).
+  Fixture completeness, package integrity and successful execution have
+  distinct meanings. No command in this module publishes a release.
 """
 
 from __future__ import annotations
@@ -44,20 +44,24 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import io
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 import zlib
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
 
 REQUIRED_ARTIFACTS: tuple[str, ...] = (
     "guest-x86_64.img",
@@ -356,7 +360,7 @@ def assemble_dsr_release(
 
     # 6. Publication gate: block publication if ANY required artifact is missing or provenance violates DSR-only!
     provenance_bad = not is_allowed_dsr_provenance(provenance_tool)
-    published = (len(missing_artifacts) == 0) and (not provenance_bad)
+    complete = not missing_artifacts and not provenance_bad
 
     manifest_body = {
         "schema": 1,
@@ -365,7 +369,9 @@ def assemble_dsr_release(
         "source_commit": source_commit,
         "candidate_digest": candidate_digest,
         "build_witness_root": build_witness_root,
-        "published": published,
+        "fixture_complete": complete,
+        "published": False,
+        "qualified_g2": False,
         "missing_artifacts": missing_artifacts,
         "artifacts": present_artifacts,
         "artifact_signatures": artifact_sigs,
@@ -387,14 +393,18 @@ def assemble_dsr_release(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return {
-        "status": "passed" if published else "failed",
-        "published": published,
+        "status": "passed" if complete else "failed",
+        "fixture_complete": complete,
+        "evidence_class": "Hosted",
+        "qualified_g2": False,
+        "qualifies_production_release": False,
+        "published": False,
         "build_id": build_id,
         "candidate_digest": candidate_digest,
         "build_witness_root": build_witness_root,
         "missing_artifacts": missing_artifacts,
         "reason": "ok"
-        if published
+        if complete
         else (
             "PolicyViolation:GitHubActionsForbidden"
             if provenance_bad
@@ -496,10 +506,10 @@ def verify_dsr_release(
         return fail("BundleSignatureInvalid", "outer release manifest signature mismatch", "manifest")
     if type(env_body.get("schema")) is not int or env_body["schema"] != 1:
         return fail("MalformedManifest", f"unsupported manifest schema {env_body.get('schema')!r}", "manifest")
-    if signing_key == FIXTURE_DSR_SIGNING_KEY and env_body.get("qualifies_production_release") is not False:
+    if any(env_body.get(k) is not False for k in ("qualifies_production_release", "qualified_g2", "published")):
         return fail(
             "DishonestReleaseQualification",
-            "fixture-signed bundle must set qualifies_production_release=false",
+            "fixture-signed bundle cannot claim qualification or publication",
             "manifest",
         )
     if env_body.get("embedding") != "Hosted":
@@ -531,7 +541,7 @@ def verify_dsr_release(
         return fail("MalformedManifest", "missing_artifacts must be a list of strings", "manifest")
     declared_missing = list(raw_declared_missing)
     all_missing = sorted(set(missing_art) | set(declared_missing))
-    if all_missing or env_body.get("published") is not True:
+    if all_missing or env_body.get("fixture_complete") is not True:
         return fail(
             "MissingRequiredArtifact",
             f"publication blocked; missing required artifacts: {all_missing}",
@@ -777,7 +787,9 @@ def verify_dsr_release(
 
     return {
         "status": "passed",
-        "published": True,
+        "fixture_complete": True,
+        "published": False,
+        "qualified_g2": False,
         "build_id": build_id,
         "source_commit": source_commit,
         "candidate_digest": candidate_digest,
@@ -896,6 +908,236 @@ def _validate_macos_macho(path: Path) -> tuple[bool, dict[str, Any], str]:
     return False, {}, "hosted-plane-macos: not a 64-bit or universal Mach-O executable"
 
 
+SDK_SAMPLE_MANIFEST = b"""[package]
+name = "fos-sdk-sample"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+fos-seam = { path = "../../crates/lab/fos-seam" }
+fos-seam-hosted = { path = "../../crates/lab/fos-seam-hosted" }
+
+[lints.rust]
+unsafe_code = "forbid"
+"""
+
+SDK_SAMPLE_SOURCE = b"""#![forbid(unsafe_code)]
+use fos_seam::{Clock, Entropy, Failure, Request};
+use fos_seam_hosted::Host;
+
+fn main() {
+    let mut host = Host::new().expect("host seam");
+    let t0 = *host.now().value();
+    let cx = Request::new(16);
+    let mut buf = [0u8; 16];
+    assert_eq!(host.fill(&cx, &mut buf).value(), &Ok(()));
+    let t1 = *host.now().value();
+    assert!(t1 >= t0);
+    let saved = buf;
+    cx.cancel();
+    assert_eq!(host.fill(&cx, &mut buf).value(), &Err(Failure::Cancelled));
+    assert_eq!(buf, saved);
+    let nonzero = buf.iter().any(|&b| b != 0);
+    println!("fos-sdk-sample ok t0={t0} t1={t1} entropy_nonzero={nonzero} cancelled=true");
+}
+"""
+
+
+def _sdk_metadata(root: Path, entry: str, home: Path, *, locked: bool = True) -> dict[str, Any]:
+    """Resolve the complete package graph, including dev dependencies, without inherited Cargo state."""
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(home), "CARGO_HOME": str(home / "cargo"),
+        "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+    }
+    command = ["cargo", "metadata", "--format-version", "1", "--offline"]
+    if locked:
+        command.append("--locked")
+    run = subprocess.run(command, cwd=root / entry, env=env, capture_output=True, timeout=45)
+    if run.returncode:
+        raise ValueError(f"{entry}: Cargo resolution failed: {run.stderr.decode(errors='replace')[:1000]}")
+    graph = json.loads(run.stdout)
+    if not graph["packages"] or not graph["resolve"]["nodes"]:
+        raise ValueError(f"{entry}: no packages resolved")
+    for package in graph["packages"]:
+        if package["source"] is not None or not Path(package["manifest_path"]).resolve().is_relative_to(root):
+            raise ValueError(f"{entry}: nonportable dependency {package['name']}")
+    return graph
+
+
+def check_hosted_sdk(root: Path, home: Path) -> dict[str, list[str]]:
+    """Inspect all supported Cargo entry points of a private, extracted SDK."""
+    for item in ("Cargo.lock", "sdk/sample/Cargo.lock"):
+        if not (root / item).is_file() or (root / item).is_symlink():
+            raise ValueError(f"missing or nonlocal {item}")
+    entries = (".", "crates/lab/fos-seam-hosted", "sdk/sample")
+    graphs = {}
+    for entry in entries:
+        graph = _sdk_metadata(root.resolve(), entry, home)
+        names = sorted(p["name"] for p in graph["packages"])
+        if not {"fos-seam", "fos-seam-hosted"}.issubset(names):
+            raise ValueError(f"{entry}: missing Hosted adapter")
+        if entry == "sdk/sample" and (
+            names != ["fos-sdk-sample", "fos-seam", "fos-seam-hosted"]
+            or Path(graph["workspace_root"]).resolve() != (root / entry).resolve()
+        ):
+            raise ValueError("sample must build in its own locked workspace")
+        graphs[entry] = names
+    return graphs
+
+
+def pack_hosted_sdk(output: Path, commit: str) -> dict[str, Any]:
+    """Reproduce the Hosted SDK from the selected Git objects, never a dirty checkout."""
+    if not HEX40_RE.fullmatch(commit):
+        raise ValueError("expected a full source commit")
+    tree = subprocess.check_output(["git", "rev-parse", f"{commit}^{{tree}}"], cwd=ROOT, text=True, timeout=30).strip()
+    paths = ["Cargo.toml", "Cargo.lock", "LICENSE", "rust-toolchain.toml", "abi/native.toml",
+             "nerve/*.nerve", "crates/lab/fos-seam-hosted/tests/services.rs"]
+    manifest = subprocess.check_output(["git", "show", f"{commit}:Cargo.toml"], cwd=ROOT, timeout=30)
+    # Keep the real workspace, including fos-lab and fos-reference. Stripping
+    # dev-dependencies would change which API contract the archive can exercise.
+    for member in tomllib.loads(manifest.decode())["workspace"]["members"]:
+        paths.extend([f"{member}/Cargo.toml", f"{member}/src"])
+    paths.extend(["crates/lab/fos-seam/CONTRACT.md", "crates/lab/fos-seam-hosted/CONTRACT.md"])
+    objects = subprocess.check_output(["git", "archive", "--format=tar", commit, "--", *paths],
+                                      cwd=ROOT, timeout=120)
+    stage = Path(tempfile.mkdtemp(prefix="fos-sdk-", dir=output.parent)).resolve()
+    root = stage / "package"
+    root.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(objects)) as archive:
+        if any(not (m.isfile() or m.isdir()) for m in archive):
+            raise ValueError("SDK sources must be regular files")
+        archive.extractall(root, filter="data")
+    sample = root / "sdk/sample"
+    (sample / "src").mkdir(parents=True)
+    (sample / "Cargo.toml").write_bytes(SDK_SAMPLE_MANIFEST)
+    (sample / "src/main.rs").write_bytes(SDK_SAMPLE_SOURCE)
+    metadata = {
+        "schema": "fos.sdk.manifest.v1", "abi": "abi/native.toml", "source_commit": commit,
+        "source_tree": tree, "crates": ["fos-seam", "fos-seam-hosted"], "sample": "sdk/sample",
+    }
+    (root / "sdk-manifest.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+    home = stage / "home"
+    home.mkdir()
+    # Cargo creates the standalone lock once in the packaging directory.
+    _sdk_metadata(root, "sdk/sample", home, locked=False)
+    graphs = check_hosted_sdk(root, home)
+    files = sorted(p for p in root.rglob("*") if p.is_file())
+    with output.open("xb") as stream, tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for file in files:
+            info = tarfile.TarInfo(file.relative_to(root).as_posix())
+            info.size = file.stat().st_size
+            with file.open("rb") as content:
+                tar.addfile(info, content)
+    return {**metadata, "status": "passed", "graphs": graphs, "sha256": sha256_file(output),
+            "files": len(files), "evidence_class": "artifact-integrity", "qualified_g2": False,
+            "published": False, "qualified_production_release": False}
+
+
+SDK_RUN = [
+    "rch", "exec", "--require-remote", "--source-content-receipt", "--", "cargo", "run",
+    "--locked", "--offline", "--manifest-path", "sdk/sample/Cargo.toml", "-j", "1", "--message-format=json",
+]
+
+
+def sdk_sources(archive: Path) -> tuple[dict[str, list[Any]], dict[str, str]]:
+    """Check the supported package before resolving any Cargo manifest and again on replay."""
+    import landing_gate as gate
+
+    ok, _, reason = _validate_sdk_tar(archive)
+    if not ok:
+        raise ValueError(reason)
+    with tarfile.open(archive) as tar:
+        files = {
+            m.name: [sha256_bytes(tar.extractfile(m).read()), m.size, bool(m.mode & 0o111)]
+            for m in tar if m.isfile()
+        }
+        if "sdk-manifest.json" not in files:
+            raise ValueError("missing SDK source identity")
+        manifest = gate.decode(tar.extractfile("sdk-manifest.json").read().decode())
+    _require_fields(manifest, {"schema": "fos.sdk.manifest.v1", "abi": "abi/native.toml",
+                               "crates": ["fos-seam", "fos-seam-hosted"], "sample": "sdk/sample"})
+    source = {k: manifest.get(k) for k in ("source_commit", "source_tree")}
+    if not all(isinstance(v, str) and HEX40_RE.fullmatch(v) for v in source.values()):
+        raise ValueError("invalid SDK source identity")
+    if any(".cargo" in Path(n).parts or Path(n).name == "build.rs" for n in files):
+        raise ValueError("unexpected SDK build override")
+    for path in ("Cargo.toml", "Cargo.lock", "crates/lab/fos-lab/Cargo.toml",
+                 "crates/lab/fos-seam-hosted/Cargo.toml", "sdk/sample/Cargo.lock", "abi/native.toml"):
+        if path not in files:
+            raise ValueError(f"missing SDK input {path}")
+    for path, data in (("sdk/sample/Cargo.toml", SDK_SAMPLE_MANIFEST), ("sdk/sample/src/main.rs", SDK_SAMPLE_SOURCE)):
+        if files.get(path) != [sha256_bytes(data), len(data), False]:
+            raise ValueError(f"substituted SDK sample {path}")
+    return files, source
+
+
+def verify_sdk_run(archive: Path, observed: dict[str, Any]) -> dict[str, Any]:
+    """Rejudge a retained RCH run against the tar bytes, without a checkout or an executable."""
+    import landing_gate as gate
+
+    files, source = sdk_sources(archive)
+    log, ended = observed.get("rch_log"), observed.get("offload")
+    if not isinstance(log, str) or not isinstance(ended, dict) or ended.get("end") != "completed":
+        raise ValueError("unconfirmed SDK worker completion")
+    gate.check_end(ended, 0, log)
+    if gate.COMMAND_FAILED.search(log):
+        raise ValueError("SDK build failed")
+    if gate.RCH_UNCONFIRMED.search(log) or not gate.verify_source(log, SDK_RUN, files):
+        raise ValueError("unconfirmed SDK worker sources")
+    marker = "[RCH] source content receipt: "
+    receipt = gate.decode(next(line[len(marker):] for line in log.splitlines() if line.startswith(marker)))
+    remote = receipt["roots"][0].get("remote_root")
+    if not isinstance(remote, str) or not Path(remote).is_absolute() or ".." in Path(remote).parts:
+        raise ValueError("missing SDK worker root")
+    # Source paths are Cargo's observations on the original worker. Never
+    # resolve them against the replay machine or follow them to run a binary.
+    expected = {"fos_seam": "crates/lab/fos-seam", "fos_seam_hosted": "crates/lab/fos-seam-hosted",
+                "fos-sdk-sample": "sdk/sample"}
+    finished = False
+    for line in log.splitlines():
+        if line.startswith("fos-sdk-sample") and not finished:
+            raise ValueError("sample output before build completion")
+        if not line.startswith('{"reason"'):
+            continue
+        event = gate.decode(line)
+        if event["reason"] == "build-finished":
+            if finished or expected or event.get("success") is not True:
+                raise ValueError("missing or failed SDK build")
+            finished = True
+        elif event["reason"] == "compiler-artifact":
+            target = event["target"]
+            name = target["name"]
+            folder = expected.pop(name, None)
+            if folder is None or event.get("fresh") is not False:
+                raise ValueError("stale or substituted SDK artifact")
+            binary = name == "fos-sdk-sample"
+            manifest_path = folder + "/Cargo.toml"
+            src = folder + ("/src/main.rs" if binary else "/src/lib.rs")
+            if (manifest_path not in files or src not in files
+                    or event.get("manifest_path") != str(Path(remote) / manifest_path)
+                    or target.get("src_path") != str(Path(remote) / src)
+                    or target.get("kind") != ["bin" if binary else "lib"]):
+                raise ValueError("SDK artifact was not built from the extracted sources")
+            exe = event.get("executable")
+            if ((binary and (not isinstance(exe, str) or Path(exe).name != name))
+                    or (not binary and exe is not None)):
+                raise ValueError("unexpected SDK executable")
+        elif event["reason"] != "compiler-message" or event["message"]["level"] == "error":
+            raise ValueError("unexpected SDK build event")
+    if not finished:
+        raise ValueError("incomplete SDK build")
+    lines = [line for line in log.splitlines() if line.startswith("fos-sdk-sample")]
+    match = re.fullmatch(r"fos-sdk-sample ok t0=(\d+) t1=(\d+) entropy_nonzero=(?:true|false) cancelled=true",
+                         lines[0]) if len(lines) == 1 else None
+    if not match or int(match[2]) < int(match[1]):
+        raise ValueError("sample did not observe a monotonic Hosted clock, entropy read and cancelled request")
+    return {**source, "worker": receipt["worker_id"], "build": receipt["build_id"], "receipt": receipt["receipt_root"],
+            "archive_sha256": sha256_file(archive), "observation": lines[0], "embedding": "Hosted"}
+
+
 def _validate_sdk_tar(path: Path) -> tuple[bool, dict[str, Any], str]:
     """Independently verify a POSIX tar archive for `fos-sdk.tar` with safe paths and SDK entries."""
     raw = path.read_bytes()
@@ -908,15 +1150,18 @@ def _validate_sdk_tar(path: Path) -> tuple[bool, dict[str, Any], str]:
         return False, {}, f"fos-sdk.tar: unreadable tar archive ({exc})"
     if not members:
         return False, {}, "fos-sdk.tar: archive is empty"
-    names: list[str] = []
+    names: set[str] = set()
     for m in members:
-        if m.issym() or m.islnk() or m.isdev() or m.isfifo():
+        if not (m.isfile() or m.isdir()):
             return False, {}, f"fos-sdk.tar: forbidden link or special entry {m.name!r}"
-        norm = m.name.lstrip("./")
         parts = Path(m.name).parts
-        if m.name.startswith("/") or ".." in parts:
+        if not parts or m.name.startswith("/") or ".." in parts or "\\" in m.name:
             return False, {}, f"fos-sdk.tar: unsafe path traversal entry {m.name!r}"
-        names.append(norm)
+        norm = "/".join(parts)
+        if norm in names:
+            return False, {}, f"fos-sdk.tar: duplicate entry {m.name!r}"
+        if m.isfile():
+            names.add(norm)
     has_manifest = any(n in ("sdk-manifest.json", "Cargo.toml") or n.endswith("/Cargo.toml") for n in names)
     has_payload = any(
         n.startswith(("crates/", "include/", "sdk/", "src/")) and not n.endswith("/")
@@ -1008,6 +1253,35 @@ def validate_candidate_ledgers(
     return True, digests, "ok"
 
 
+def _same_json(left: Any, right: Any) -> bool:
+    # In particular an exit status of false is not an integer zero.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _valid_toolchain(value: Any) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(value.get(k), str) and value[k].strip() for k in ("host", "rustc")
+    )
+
+
+def _valid_configuration(targets: Any, features: Any) -> bool:
+    return bool(targets) and all(
+        isinstance(items, list) and all(isinstance(x, str) and x.strip() for x in items)
+        and len(items) == len(set(items)) for items in (targets, features)
+    )
+
+
+def _inspection_rows(tool: str, boundary: str, signed: bool) -> list[dict[str, str]]:
+    return [
+        {"criterion": "provenance:dsr_only_no_github_actions", "verdict": "passed", "decision": tool},
+        {"criterion": "ledgers:non_placeholder_and_measured_c_census", "verdict": "passed", "decision": "verified"},
+        {"criterion": "signing:authorized_release_boundary", "verdict": "passed" if signed else "did not run", "decision": boundary},
+        {"criterion": "reproducibility:double_build_g3", "verdict": "did not run", "decision": "independent_g3_obligation"},
+        {"criterion": "hardware:bare_metal_qualification", "verdict": "did not run", "decision": "independent_hardware_obligation"},
+        {"criterion": "release:production_publication", "verdict": "did not run", "decision": "local_nonpublishing_mode"},
+    ]
+
+
 def _is_valid_dsr_invocation(inv: Any) -> tuple[bool, str]:
     if not isinstance(inv, dict):
         return False, "dsr_invocation must be an object"
@@ -1052,7 +1326,7 @@ def assemble_candidate_release(
     `did not run` (exit 2), and never claims `published=true`, `signed=true` without an
     authorized non-fixture signer, or `qualified_production_release=true`.
     """
-    if not HEX40_RE.fullmatch(source_commit) or not HEX40_RE.fullmatch(source_tree):
+    if not all(isinstance(v, str) and HEX40_RE.fullmatch(v) for v in (source_commit, source_tree)) or not isinstance(build_id, str) or not build_id.strip():
         return {
             "status": "failed",
             "error_code": "InvalidSourceIdentity",
@@ -1075,7 +1349,7 @@ def assemble_candidate_release(
             "qualified_g2": False,
             "qualified_production_release": False,
         }
-    if not isinstance(toolchain, dict) or not toolchain.get("rustc") or not toolchain.get("host"):
+    if not _valid_toolchain(toolchain):
         return {
             "status": "failed",
             "error_code": "InvalidToolchain",
@@ -1086,18 +1360,22 @@ def assemble_candidate_release(
             "qualified_g2": False,
             "qualified_production_release": False,
         }
-    if not targets or not all(isinstance(t, str) and t for t in targets):
+    if not _valid_configuration(targets, features):
         return {
             "status": "failed",
             "error_code": "InvalidTargets",
-            "detail": "targets must be a non-empty list of target triples",
+            "detail": "expected distinct target triples and features",
             "local": True,
             "signed": False,
             "published": False,
             "qualified_g2": False,
             "qualified_production_release": False,
         }
-    if signing_boundary == "fixture" or (signing_key is not None and signing_key == FIXTURE_DSR_SIGNING_KEY):
+    if signing_boundary not in ("unavailable", "authorized") or (
+        signing_key is not None and (
+            not isinstance(signing_key, bytes) or hmac.compare_digest(signing_key, FIXTURE_DSR_SIGNING_KEY)
+        )
+    ):
         return {
             "status": "failed",
             "error_code": "FixtureSignerForbiddenForCandidate",
@@ -1122,7 +1400,7 @@ def assemble_candidate_release(
             "qualified_production_release": False,
         }
 
-    if out_dir.exists() and any(out_dir.iterdir()):
+    if out_dir.is_symlink() or (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))):
         return {
             "status": "failed",
             "error_code": "NonEmptyOutputDirectory",
@@ -1209,21 +1487,14 @@ def assemble_candidate_release(
     failed_by_name = {f["artifact"]: f for f in failures}
     for name in REQUIRED_ARTIFACTS:
         if name in committed_artifacts:
-            qual_rows.append({"criterion": f"artifact:{name}", "verdict": "passed", "sha256": committed_artifacts[name]["sha256"], "decision": "verified_real_payload"})
+            qual_rows.append({"criterion": f"artifact:{name}", "verdict": "passed", "sha256": committed_artifacts[name]["sha256"], "decision": "format_checked"})
         elif name in failed_by_name:
             qual_rows.append({"criterion": f"artifact:{name}", "verdict": "failed", "sha256": None, "decision": failed_by_name[name]["error_code"]})
         else:
             qual_rows.append({"criterion": f"artifact:{name}", "verdict": "did not run", "sha256": None, "decision": "unavailable_producer"})
 
-    signed = bool(signing_boundary == "authorized" and signing_key is not None and not failures and not unrun_producers)
-    qual_rows.extend([
-        {"criterion": "provenance:dsr_only_no_github_actions", "verdict": "passed", "decision": dsr_invocation["tool"]},
-        {"criterion": "ledgers:non_placeholder_and_measured_c_census", "verdict": "passed", "decision": "verified"},
-        {"criterion": "signing:authorized_release_boundary", "verdict": "passed" if signed else "did not run", "decision": signing_boundary},
-        {"criterion": "reproducibility:double_build_g3", "verdict": "did not run", "decision": "independent_g3_obligation"},
-        {"criterion": "hardware:bare_metal_qualification", "verdict": "did not run", "decision": "independent_hardware_obligation"},
-        {"criterion": "release:production_publication", "verdict": "did not run", "decision": "local_nonpublishing_mode"},
-    ])
+    signed = bool(signing_boundary == "authorized" and signing_key and not failures and not unrun_producers)
+    qual_rows.extend(_inspection_rows(dsr_invocation["tool"], signing_boundary, signed))
     qual_doc = {
         "schema": CANDIDATE_SCHEMA,
         "build_id": build_id,
@@ -1354,7 +1625,8 @@ def assemble_candidate_release(
         "signed": signed,
         "signing_status": "passed" if signed else "did not run",
         "published": False,
-        "qualified_g2": bool(status == "passed" and signed),
+        "qualified_g2": False,
+        "evidence_class": "artifact-integrity",
         "qualified_g3_reproducible": False,
         "qualified_production_release": False,
         "build_id": build_id,
@@ -1393,6 +1665,8 @@ def verify_candidate_release(
             "qualified_production_release": False,
         }
 
+    if bundle_dir.is_symlink():
+        return fail("SymlinkNotPermitted", "candidate directory is a symlink", "preflight")
     if not bundle_dir.is_dir():
         return {
             "status": "did-not-run",
@@ -1425,8 +1699,10 @@ def verify_candidate_release(
         return fail("MalformedCandidateManifest", c_err or "invalid json", "manifest")
     if c_doc.get("schema") != CANDIDATE_SCHEMA:
         return fail("MalformedCandidateManifest", f"unexpected schema {c_doc.get('schema')!r}", "manifest")
-    if c_doc.get("published") is not False or c_doc.get("qualified_production_release") is not False:
-        return fail("DishonestReleaseClaim", "local G2 candidate cannot claim published=true or qualified_production_release=true", "manifest")
+    if any(c_doc.get(k) is not False for k in (
+        "published", "qualified_production_release", "qualified_g2", "qualified_g3_reproducible",
+    )):
+        return fail("DishonestReleaseClaim", "assembly cannot qualify or publish a release", "manifest")
 
     # Reject any unexpected extra files in the bundle directory!
     allowed_names = (
@@ -1463,14 +1739,24 @@ def verify_candidate_release(
     source_commit = pc_doc.get("source_commit", "")
     source_tree = pc_doc.get("source_tree", "")
     build_id = pc_doc.get("build_id", "")
-    if not HEX40_RE.fullmatch(str(source_commit)) or not HEX40_RE.fullmatch(str(source_tree)) or not build_id:
+    if not all(isinstance(v, str) and HEX40_RE.fullmatch(v) for v in (source_commit, source_tree)) or not isinstance(build_id, str) or not build_id.strip():
         return fail("InvalidSourceIdentity", "invalid source_commit/source_tree/build_id", "commitment")
+    if not _valid_toolchain(pc_doc.get("toolchain")) or not _valid_configuration(pc_doc.get("targets"), pc_doc.get("features")):
+        return fail("InvalidConfiguration", "invalid tools, features or targets", "commitment")
+    if pc_doc.get("kind") != "payload_commitment" or any(
+        type(d.get("schema")) is not int or d["schema"] != CANDIDATE_SCHEMA
+        for d in (pc_doc, bw_doc, qual_doc, att_doc, c_doc)
+    ):
+        return fail("InvalidEvidenceSchema", "candidate evidence schema mismatch", "evidence")
 
     inv_ok, inv_err = _is_valid_dsr_invocation(pc_doc.get("dsr_invocation"))
     if not inv_ok:
         return fail("PolicyViolation", inv_err, "provenance")
-    if bw_doc.get("dsr_invocation") != pc_doc.get("dsr_invocation"):
-        return fail("BuildWitnessMismatch", "build_witness dsr_invocation differs from payload_commitment", "witness")
+    if bw_doc.get("provenance_tool") != pc_doc["dsr_invocation"]["tool"] or any(
+        not _same_json(bw_doc.get(k), pc_doc[k])
+        for k in ("dsr_invocation", "toolchain", "targets", "features", "source_commit", "source_tree", "build_id")
+    ):
+        return fail("BuildWitnessMismatch", "witness differs from committed build inputs", "witness")
 
     ledgers_ok, ledger_digests, ledger_err = validate_candidate_ledgers(
         {k: bundle_dir / k for k in ("constellation.lock", "Cargo.lock", "unsafe_ledger.toml", "unsafe-crates.toml", "c_census.toml")},
@@ -1483,8 +1769,8 @@ def verify_candidate_release(
 
     # Verify every present artifact on disk for format, target, size, permissions, uniqueness, and digest.
     committed = pc_doc.get("artifacts")
-    if not isinstance(committed, dict):
-        return fail("MalformedCommitment", "artifacts must be a dict", "commitment")
+    if not isinstance(committed, dict) or set(committed).difference(REQUIRED_ARTIFACTS):
+        return fail("MalformedCommitment", "expected only known artifact roles", "commitment")
     seen_digests: dict[str, str] = {}
     unrun_producers: list[str] = []
     for name in REQUIRED_ARTIFACTS:
@@ -1506,13 +1792,15 @@ def verify_candidate_release(
             return fail("ArtifactDigestMismatch", f"{name} digest disagrees with payload_commitment", "artifacts")
         if cinfo.get("source_commit") != source_commit or cinfo.get("source_tree") != source_tree:
             return fail("MixedBuildSourceMismatch", f"{name} source identity disagrees with bundle", "artifacts")
-        if cinfo.get("format") != meta["format"] or cinfo.get("target") != meta["target"]:
-            return fail("ArtifactMetadataMismatch", f"{name} format/target disagrees with inspected binary", "artifacts")
+        if not all(_same_json(cinfo.get(k), v) for k, v in meta.items()):
+            return fail("ArtifactMetadataMismatch", f"{name} metadata disagrees with inspected binary", "artifacts")
+        producer_ref = cinfo.get("producer_receipt_sha256")
+        if not isinstance(producer_ref, str) or not HEX64_RE.fullmatch(producer_ref):
+            return fail("MissingProducerReceipt", f"{name} lacks a producer reference", "artifacts")
         sha_path = bundle_dir / f"{name}.sha256"
         if sha_path.is_symlink() or not sha_path.is_file():
             return fail("MissingSidecar", f"missing {name}.sha256", "sidecar")
-        sha_parts = sha_path.read_text(encoding="utf-8").strip().split()
-        if len(sha_parts) != 2 or not _const_eq(sha_parts[0], actual_sha) or sha_parts[1] != name:
+        if sha_path.read_bytes() != f"{actual_sha}  {name}\n".encode():
             return fail("ChecksumMismatch", f"{name}.sha256 mismatch", "checksum")
 
     # Verify Build Witness Merkle DAG, env, leaves, and ensure attestation never leaks into commitment or witness.
@@ -1556,14 +1844,33 @@ def verify_candidate_release(
     if not _const_eq(bw_doc.get("candidate_digest"), expected_cand):
         return fail("CandidateDigestMismatch", "recomputed candidate_digest disagrees with build_witness.json", "witness")
 
-    # Verify attestation independently without letting fixture signers claim signed=True!
+    # A valid signature covers the payload, not a use of it or an authorization to ship it.
     att_signed = att_doc.get("signed") is True
-    if att_doc.get("signing_boundary") == "fixture" and att_signed:
-        return fail("FixtureSignerForbiddenForCandidate", "fixture signer cannot assert signed=true", "attestation")
+    boundary = att_doc.get("signing_boundary")
+    if boundary not in ("authorized", "unavailable") or (att_signed and boundary != "authorized"):
+        return fail("FixtureSignerForbiddenForCandidate", "invalid candidate signing boundary", "attestation")
+    shared = {
+        "signed": att_signed, "signing_status": "passed" if att_signed else "did not run",
+        "payload_commitment_sha256": pc_sha, "build_witness_root": recomputed_root,
+        "candidate_digest": expected_cand,
+    }
+    if any(not _same_json(doc.get(k), v) for k, v in shared.items() for doc in (c_doc, att_doc)):
+        return fail("AttestationBindingMismatch", "manifest or attestation names a different candidate", "attestation")
+    if not isinstance(att_doc.get("artifact_signatures"), dict) or (
+        set(att_doc["artifact_signatures"]) != (set(committed) if att_signed else set())
+        or (not att_signed and att_doc.get("envelope_signature") is not None)
+    ):
+        return fail("InvalidSignatureInventory", "signature inventory differs from attested roles", "attestation")
+    for role in REQUIRED_ARTIFACTS:
+        if role not in committed and f"{role}.sha256" in actual_entries:
+            return fail("OrphanSidecar", role, "sidecar")
+        if not att_signed and f"{role}.sig.json" in actual_entries:
+            return fail("OrphanSidecar", role, "sidecar")
     if att_signed and unrun_producers:
         return fail("SignedIncompleteBundle", f"signed candidate cannot omit required producers: {unrun_producers}", "attestation")
     if att_signed:
-        if signing_key is None or signing_key == FIXTURE_DSR_SIGNING_KEY:
+        if (not isinstance(signing_key, bytes) or not signing_key
+                or hmac.compare_digest(signing_key, FIXTURE_DSR_SIGNING_KEY)):
             return fail("SigningKeyUnavailableForSignedBundle", "signed bundle requires matching non-fixture verification key", "attestation")
         exp_env = sign_bundle_envelope(signing_key, {
             "build_id": build_id,
@@ -1588,21 +1895,48 @@ def verify_candidate_release(
                 artifact_sha256=ainfo["sha256"],
                 build_witness_root=recomputed_root,
             )
-            if not _const_eq(sdoc.get("signature"), exp_asig) or not _const_eq(att_doc.get("artifact_signatures", {}).get(aname), exp_asig):
+            if not _same_json(sdoc, {
+                "schema": CANDIDATE_SCHEMA, "build_id": build_id, "candidate_digest": expected_cand,
+                "artifact": aname, "sha256": ainfo["sha256"], "build_witness_root": recomputed_root,
+                "signature": exp_asig,
+            }) or not _const_eq(att_doc["artifact_signatures"].get(aname), exp_asig):
                 return fail("ArtifactSignatureInvalid", f"{aname} attestation signature mismatch", "attestation")
 
-    qual_failures = [r for r in qual_doc.get("rows", []) if isinstance(r, dict) and r.get("verdict") == "failed"]
-    if qual_failures:
-        return fail("QualificationCriterionFailed", f"qualification failed: {qual_failures[0].get('criterion')}", "qualification")
-
     status = "did-not-run" if unrun_producers else "passed"
+    identity = {"build_id": build_id, "source_commit": source_commit, "source_tree": source_tree}
+    manifest_fields = {
+        **identity, "status": status, "verified_artifacts": sorted(committed),
+        "unrun_producers": sorted(unrun_producers), "failures": [], "local": True, "embedding": "Hosted",
+    }
+    if any(not _same_json(c_doc.get(k), v) for k, v in manifest_fields.items()):
+        return fail("CandidateManifestMismatch", "summary differs from inspected artifacts", "manifest")
+    # The original unsigned v2 package used 'verified_real_payload' for header checks.
+    # Its inspection is reproducible, but the label never counts as execution.
+    old_format = "evidence_class" not in c_doc and not att_signed
+    if not old_format and c_doc.get("evidence_class") != "artifact-integrity":
+        return fail("InvalidEvidenceClass", "expected an integrity-only summary", "manifest")
+    expected_rows = [
+        {"criterion": f"artifact:{name}", "verdict": "passed", "sha256": committed[name]["sha256"],
+         "decision": "verified_real_payload" if old_format else "format_checked"}
+        if name in committed else
+        {"criterion": f"artifact:{name}", "verdict": "did not run", "sha256": None, "decision": "unavailable_producer"}
+        for name in REQUIRED_ARTIFACTS
+    ]
+    expected_rows.extend(_inspection_rows(pc_doc["dsr_invocation"]["tool"], boundary, att_signed))
+    if not _same_json(qual_doc, {
+        "schema": CANDIDATE_SCHEMA, **identity, "rows": expected_rows, "failed_checks": [],
+        "unrun_producers": sorted(unrun_producers), "missing_artifacts": sorted(unrun_producers),
+    }):
+        return fail("QualificationTableMismatch", "qualification differs from actual checks", "qualification")
+
     return {
         "status": status,
         "local": True,
         "signed": att_signed,
         "signing_status": "passed" if att_signed else "did not run",
         "published": False,
-        "qualified_g2": bool(status == "passed" and att_signed),
+        "qualified_g2": False,
+        "evidence_class": "artifact-integrity",
         "qualified_g3_reproducible": False,
         "qualified_production_release": False,
         "build_id": build_id,
@@ -1627,6 +1961,446 @@ CANDIDATE_CONSUMER_SPECS: dict[str, dict[str, str]] = {
 }
 
 
+def _digest_record(value: Any) -> str:
+    return sha256_bytes(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+
+
+def _require_fields(document: Any, expected: dict[str, Any]) -> None:
+    if not isinstance(document, dict):
+        raise ValueError("expected a JSON object")
+    for field, value in expected.items():
+        if field not in document or not _same_json(document[field], value):
+            raise ValueError(f"mismatched {field}")
+
+
+def _dsr_outputs(manifest: dict[str, Any], commitment: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Only dsr build's collected manifest identifies the final output, including any renaming."""
+    command = shlex.split(commitment["dsr_invocation"]["command"])
+    if (command[:3] != ["dsr", "build", "frankenos"] or any(
+        x in command for x in ("--dry-run", "-n", "--allow-dirty", "--sync-only", "--diagnostic-native")
+    )):
+        raise ValueError("expected a clean DSR build of frankenos")
+    _require_fields(manifest, {"schema_version": "1.0.0", "tool": "frankenos", "status": "success",
+                               "run_id": commitment["build_id"], "build_purpose": "release"})
+    _require_fields(manifest["source"], {"git_sha": commitment["source_commit"]})
+    summary = manifest["summary"]
+    total = summary["total"]
+    if type(total) is not int or total <= 0:
+        raise ValueError("empty DSR run")
+    _require_fields(summary, {"success": total, "failed": 0})
+    envs = manifest.get("build_environments")
+    if not isinstance(envs, list) or len(envs) != total:
+        raise ValueError("missing DSR build environments")
+    platforms = set()
+    for env in envs:
+        target = env["target"]
+        triple = env.get("target_triple")
+        if (not isinstance(target, str) or not target or env["method"] not in ("act", "native")
+                or not isinstance(env["host"], str) or not isinstance(env["build_influence_env"], dict)
+                or not all(isinstance(v, str) for v in env["build_influence_env"].values())
+                or (triple is not None and (not isinstance(triple, str) or not triple))
+                or (target, triple) in platforms):
+            raise ValueError("ambiguous or malformed DSR build environment")
+        platforms.add((target, triple))
+    outputs = {}
+    for item in manifest["artifacts"]:
+        name = item["name"]
+        if (not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name
+                or "\\" in name or name in outputs):
+            raise ValueError("invalid or duplicate DSR artifact")
+        if sum(platform == item["target"] and triple in (None, item.get("target_triple"))
+               for platform, triple in platforms) != 1:
+            raise ValueError("artifact has no unique DSR build environment")
+        outputs[name] = item
+    return outputs
+
+
+def _producer_inputs(pc: dict[str, Any], role: str) -> str:
+    # This projection is available before assembly. The qualification table
+    # comes later and is bound independently in the signed execution record.
+    return _digest_record({
+        **{k: pc[k] for k in ("build_id", "source_commit", "source_tree", "dsr_invocation",
+                               "toolchain", "targets", "features", "ledgers")},
+        "env": EXPECTED_BUILD_WITNESS_ENV, "role": role, **CANDIDATE_CONSUMER_SPECS[role],
+    })
+
+
+def _verify_producer(pc: dict[str, Any], manifest_sha: str, outputs: dict[str, Any],
+                     role: str, producer: dict[str, Any]) -> None:
+    info = pc["artifacts"][role]
+    item = outputs[producer["output_name"]]
+    _require_fields(item, {"sha256": info["sha256"], "size_bytes": info["size_bytes"]})
+    _require_fields(producer, {
+        "role": role, "build_id": pc["build_id"], "input_sha256": _producer_inputs(pc, role),
+        "dsr_manifest_sha256": manifest_sha, "output_sha256": info["sha256"],
+        "target": item["target_triple"], "exit": 0,
+    })
+    if item["target_triple"] not in pc["targets"]:
+        raise ValueError("producer target absent from committed targets")
+    if role.startswith(("guest-", "hosted-")) and item["target_triple"] != CANDIDATE_CONSUMER_SPECS[role]["platform"]:
+        raise ValueError("producer target belongs to a different platform")
+    if _digest_record(producer) != info["producer_receipt_sha256"]:
+        raise ValueError("producer receipt digest differs from payload commitment")
+
+
+def _candidate_input(path: Path) -> tuple[dict[str, Any], bytes]:
+    if path.is_symlink():
+        raise ValueError(f"symlink input {path.name}")
+    if not path.is_file():
+        raise FileNotFoundError(path.name)
+    raw = path.read_bytes()
+    obj, error = _load_json_object(path)
+    if obj is None or path.read_bytes() != raw:
+        raise ValueError(error or f"changed {path.name}")
+    return obj, raw
+
+
+def _producer_record(pc: dict[str, Any], role: str, output: dict[str, Any], manifest_sha: str) -> dict[str, Any]:
+    return {
+        "role": role, "build_id": pc["build_id"], "target": output["target_triple"], "exit": 0,
+        "output_name": output["name"], "output_sha256": output["sha256"],
+        "dsr_manifest_sha256": manifest_sha, "input_sha256": _producer_inputs(pc, role),
+    }
+
+
+def assemble_from_dsr(manifest: Path, inputs: Path, artifacts: Path, census: Path, out: Path) -> dict[str, Any]:
+    """Select exact DSR outputs. Do not take ledger bytes from the shared checkout."""
+    dsr, raw = _candidate_input(manifest)
+    config, _ = _candidate_input(inputs)
+    commit = config["source_commit"]
+    if not isinstance(commit, str) or not HEX40_RE.fullmatch(commit):
+        raise ValueError("expected a full source commit")
+    tree = subprocess.check_output(["git", "rev-parse", "--verify", f"{commit}^{{tree}}"],
+                                   cwd=ROOT, text=True, timeout=30).strip()
+    params = dict(build_id=dsr["run_id"], source_commit=commit, source_tree=tree,
+                  dsr_invocation=config["dsr_invocation"], toolchain=config["toolchain"])
+    outputs = _dsr_outputs(dsr, params)
+    names = config["outputs"]
+    if (not isinstance(names, dict) or set(names) != set(REQUIRED_ARTIFACTS)
+            or len(set(names.values())) != len(names) or artifacts.is_symlink()):
+        raise ValueError("ambiguous DSR role selection")
+    if any(name not in outputs for name in names.values()):
+        raise FileNotFoundError("missing DSR output")
+    targets = sorted({outputs[name]["target_triple"] for name in names.values()})
+    if not _valid_configuration(targets, config["features"]):
+        raise ValueError("invalid DSR target or feature list")
+    params.update(targets=targets, features=sorted(config["features"]))
+    stage = Path(tempfile.mkdtemp(prefix="fos-dsr-ledgers-", dir=out.parent))
+    paths = {"c_census.toml": census}
+    for path in ("constellation.lock", "Cargo.lock", "registries/unsafe_ledger.toml", "registries/unsafe-crates.toml"):
+        file = stage / Path(path).name
+        data = subprocess.check_output(["git", "show", f"{tree}:{path}"], cwd=ROOT, timeout=30)
+        with file.open("xb") as stream:
+            stream.write(data)
+        paths[file.name] = file
+    if not census.is_file():
+        raise FileNotFoundError(census.name)
+    valid, digests, error = validate_candidate_ledgers(paths, tree)
+    if not valid:
+        raise ValueError(error)
+    files, committed = {}, {}
+    subject = dict(params, ledgers=digests, artifacts=committed)
+    for role, name in names.items():
+        path = artifacts / name
+        if path.is_symlink():
+            raise ValueError(f"symlink artifact {role}")
+        if not path.is_file():
+            raise FileNotFoundError(role)
+        producer = _producer_record(subject, role, outputs[name], sha256_bytes(raw))
+        digest = _digest_record(producer)
+        files[role] = dict(path=path, source_commit=commit, source_tree=tree, producer_receipt_sha256=digest)
+        committed[role] = dict(sha256=sha256_file(path), size_bytes=path.stat().st_size, producer_receipt_sha256=digest)
+        _verify_producer(subject, sha256_bytes(raw), outputs, role, producer)
+    result = assemble_candidate_release(out, **params, artifact_inputs=files, ledger_paths=paths)
+    if result["status"] == "passed":
+        packed, _ = _candidate_input(out / "payload_commitment.json")
+        _require_fields(packed, {**params, "ledgers": digests})
+        for role, info in committed.items():
+            _require_fields(packed["artifacts"][role], info)
+        return verify_candidate_release(out)
+    return result
+
+
+def collect_candidate(bundle: Path, manifest: Path, observations: list[Path], out: Path) -> dict[str, Any]:
+    """Make a portable, unsigned record from the independent site runs. No command from a record is executed."""
+    base = verify_candidate_release(bundle)
+    if base["status"] != "passed":
+        return base
+    pc, commitment = _candidate_input(bundle / "payload_commitment.json")
+    if sha256_bytes(commitment) != base["payload_commitment_sha256"]:
+        raise ValueError("changed payload commitment")
+    dsr, raw = _candidate_input(manifest)
+    outputs = _dsr_outputs(dsr, pc)
+    producers = []
+    manifest_sha = sha256_bytes(raw)
+    for role in REQUIRED_ARTIFACTS:
+        artifact = pc["artifacts"][role]
+        matching = [o for o in outputs.values() if o["sha256"] == artifact["sha256"]]
+        if len(matching) != 1:
+            raise ValueError(f"no unique DSR output for {role}")
+        producer = _producer_record(pc, role, matching[0], manifest_sha)
+        _verify_producer(pc, manifest_sha, outputs, role, producer)
+        producers.append(producer)
+    consumers = {}
+    for path in observations:
+        row, _ = _candidate_input(path)
+        role = row["role"]
+        if role not in REQUIRED_ARTIFACTS or role in consumers:
+            raise ValueError("unknown or duplicate consumer")
+        consumers[role] = row
+    run = {
+        "schema": "fos.rel03.g2.v1", "scope": "frankenos-local-nonpublishing",
+        **{k: base[k] for k in ("build_id", "candidate_digest", "source_commit", "source_tree",
+                               "payload_commitment_sha256", "build_witness_root")},
+        "qualification_sha256": sha256_file(bundle / "qualification_table.json"),
+        "dsr_manifest_sha256": manifest_sha, "producers": producers,
+        "consumers": [consumers[r] for r in REQUIRED_ARTIFACTS if r in consumers],
+    }
+    out.mkdir(mode=0o700)
+    with (out / "dsr-manifest.json").open("xb") as file:
+        file.write(raw)
+    with (out / "execution.json").open("x", encoding="utf-8") as file:
+        json.dump(run, file, sort_keys=True, allow_nan=False)
+    return verify_candidate_execution(bundle, out)
+
+
+def guest_attempt(image: bytes) -> str:
+    from test_rel01_e2e import esp_file, partition_start
+
+    esp = image[partition_start(image, "ESP-A"):partition_start(image, "ESP-B")]
+    config = esp_file(esp, (b"EFI        ", b"FOS        ", b"BOOT    CFG"))
+    match = re.fullmatch(rb"attempt=([a-zA-Z0-9._-]{1,64})\nprobe_boot_info=1\n", config)
+    if not match:
+        raise ValueError("expected the validation-only guest configuration")
+    return match[1].decode("ascii")
+
+
+def _hosted_transitions(observed: dict[str, Any], identity: dict[str, Any]) -> None:
+    # HST.02 emits one ordered sequence. A surviving case ID can otherwise
+    # conceal a dropped step, such as the second attempt after a lost ACK.
+    seq, cut = observed["applied_seq"], observed["cut_digest"]
+    if type(seq) is not int or seq <= 0 or not re.fullmatch(r"blake3:[a-f0-9]{64}", cut):
+        raise ValueError("missing Hosted cut")
+    expected = (
+        ("mcp_tools_list", r"tools=(?:[89]|[1-9][0-9]+)"),
+        ("fos_mismatched_request_id", "rejected_without_satisfying_sibling"),
+        ("mcp_mismatched_request_id", "rejected_without_satisfying_sibling"),
+        ("register_participating_alpha", "COOPERATIVE_GATE,kernel_fencing=false"),
+        ("register_observe_only_beta", "OBSERVE_ONLY"),
+        ("isolated_depot_publish", r"blake3:[a-f0-9]{64}"),
+        ("acquire_advisory_lease_alpha", "ok=true"),
+        ("inject_lost_mail_ack", "TransportInterrupted"),
+        ("lease_contention_conflict", "LEASE_CONFLICT"),
+        ("mail_retry_dedup_single_delivery", "delivered_count=1,replayed=true"),
+        ("interrupt_after_durable_intent", "TransportInterrupted"),
+        ("refuse_blind_repeat_of_unresolved_intent", "UNRESOLVED_OP_REQUIRES_RECONCILE"),
+        ("reconcile_unresolved_intent_by_op_id", "UnresolvedAfterDurableIntent,exec=0,repeated=false"),
+        ("session_replay_and_redaction", r"events=(?:[4-9]|[1-9][0-9]+),redacted=true"),
+        ("empty_atlas_rebuild_drill", f"seq={seq},cut={cut},matched=true"),
+        ("clean_teardown_and_offline_rebuild", "sockets_clean=true,offline_cut_match=true"),
+    )
+    for i, ((name, pattern), step) in enumerate(zip(expected, observed["steps"], strict=True), 1):
+        _require_fields(step, {**identity, "step": i, "step_name": name, "passed": True, "kernel_fencing": False})
+        if not re.fullmatch(pattern, step["observed"]):
+            raise ValueError(f"Hosted outcome differs at {name}")
+        if name == "isolated_depot_publish" and step["observed"] != step["expected"]:
+            raise ValueError("Hosted Depot digest mismatch")
+
+
+def _check_use(role: str, candidate: Path, row: dict[str, Any], base: dict[str, Any]) -> None:
+    """Re-evaluate the actual consumer output. Never launch a program during replay."""
+    path = candidate / role
+    sha = sha256_file(path)
+    after = sha
+    if role.startswith("guest-"):
+        from test_frm02_e2e import written_image
+
+        # REL.01 requires exactly the probe sector, with its ESP fingerprint,
+        # on the disposable disk. A pristine post-boot disk also fails.
+        after = sha256_bytes(written_image(path.read_bytes()))
+        if after == sha:
+            raise ValueError("missing or prepopulated guest probe sector")
+    spec = CANDIDATE_CONSUMER_SPECS[role]
+    _require_fields(row, {
+        **spec, "role": role, "input": role, "before_sha256": sha, "after_sha256": after, "exit": 0,
+        "build_id": base["build_id"], "candidate_digest": base["candidate_digest"],
+        "source_commit": base["source_commit"], "source_tree": base["source_tree"],
+    })
+    if not isinstance(row.get("executor_sha256"), str) or not HEX64_RE.fullmatch(row["executor_sha256"]):
+        raise ValueError("missing consumer identity")
+    if row["executor_sha256"] == "0" * 64:
+        raise ValueError("placeholder consumer identity")
+    observed = row["observation"]
+    if role.startswith("guest-"):
+        import frame_evidence as frame
+
+        arch = spec["platform"].split("-")[0]
+        machine, cpu = frame.REL_PROFILE[arch]
+        attempt = guest_attempt((candidate / role).read_bytes())
+        _require_fields(observed, {"attempt": attempt, "machine": machine, "cpu": cpu, "slot_lines": [
+            f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
+            "authority=validate init=withheld ok",
+        ]})
+        frame.marker_stream(observed["markers"], arch, machine, cpu, attempt, None, 128)
+    elif role == "installer.img":
+        from test_rel01_e2e import cold_partition_start
+
+        image = (candidate / role).read_bytes()
+        offset = cold_partition_start(image) + 8192
+        sector = image[offset:offset + 512]
+        if len(sector) != 512 or sector[:8] != b"FOSJRNL1" or int.from_bytes(sector[8:16], "little") != 1:
+            raise ValueError("invalid initial installer sector")
+        _require_fields(observed["verify"], {
+            "command": "verify", "status": "passed", "arch": "x86_64", "payload_sha256": sector[32:64].hex(),
+        })
+        _require_fields(observed["journal"], {
+            "command": "inspect-journal", "status": "passed", "generation": 1,
+            "state": "idle", "committed_slot": 1, "sector_digest": sha256_bytes(sector),
+        })
+    elif role.startswith("hosted-"):
+        from test_hst02_e2e import FROZEN_CASES
+
+        if row["executor_sha256"] != sha:
+            raise ValueError("substituted Hosted executable")
+        identity = {"embedding": "Hosted", "os": role.removeprefix("hosted-plane-"),
+                    "run": base["build_id"], "attempt": 1, "adapter": "unix-domain-socket"}
+        _require_fields(observed, {**identity, "cleanup_state": "clean", "all_passed": True})
+        steps = observed["steps"]
+        if not isinstance(steps, list) or {s["case"] for s in steps} != set(FROZEN_CASES):
+            raise ValueError("incomplete Hosted use")
+        _hosted_transitions(observed, identity)
+    else:
+        sample = verify_sdk_run(candidate / role, observed)
+        _require_fields(sample, {k: base[k] for k in ("source_commit", "source_tree")})
+
+
+def _verify_detached(data: bytes, signature: bytes, key: Path) -> None:
+    """Use only the operator's independent DSR public key and private snapshots of the signed bytes."""
+    work = Path(tempfile.mkdtemp(prefix="fos-dsr-verify-", dir=os.environ.get("BIG_SCRATCH")))
+    signed = work / "subject"
+    signed.write_bytes(data)
+    (work / "subject.minisig").write_bytes(signature)
+    result = subprocess.run(["dsr", "signing", "verify", str(signed), "--public-key", str(key)],
+                            check=False, capture_output=True, timeout=30)
+    if result.returncode == 3:
+        raise FileNotFoundError("DSR public verifier unavailable")
+    if result.returncode:
+        raise ValueError("invalid detached DSR signature")
+
+
+def verify_candidate_execution(
+    bundle: Path, evidence: Path, *, trusted_public_key: Path | None = None, signing_key: bytes | None = None,
+) -> dict[str, Any]:
+    """Portable replay. No path or executable in the retained documents is followed."""
+    base = verify_candidate_release(bundle, signing_key=signing_key)
+    if base["status"] != "passed":
+        return base
+    report = dict(base, evidence_class="local-dsr-execution", status="did-not-run",
+                  expected=len(REQUIRED_ARTIFACTS), verified_producers=[], verified_consumers=[],
+                  checked_observations=[], unavailable=[], first_mismatch=None, authorized=False,
+                  installer_boot="did-not-run", replay="verify-candidate --bundle PACKAGE --evidence EVIDENCE")
+    subject = "execution.json"
+
+    def mismatch(reason: str) -> None:
+        report.update(status="failed", error_code="InvalidExecutionEvidence")
+        if report["first_mismatch"] is None:
+            report["first_mismatch"] = {"subject": subject, "detail": reason[:200]}
+
+    def retained(name: str) -> bytes:
+        path = evidence / name
+        if evidence.is_symlink() or path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"invalid evidence file: {name}")
+        return path.read_bytes()
+
+    try:
+        raw = retained("execution.json")
+        run, error = _load_json_object(evidence / "execution.json")
+        if run is None or retained("execution.json") != raw:
+            raise ValueError(error or "changed execution record")
+        _require_fields(run, {
+            "schema": "fos.rel03.g2.v1", "scope": "frankenos-local-nonpublishing",
+            **{k: base[k] for k in ("build_id", "candidate_digest", "source_commit", "source_tree",
+                                    "payload_commitment_sha256", "build_witness_root")},
+            "qualification_sha256": sha256_file(bundle / "qualification_table.json"),
+        })
+        subject = "dsr-manifest.json"
+        manifest_raw = retained(subject)
+        manifest, error = _load_json_object(evidence / subject)
+        if manifest is None or retained(subject) != manifest_raw:
+            raise ValueError(error or "changed DSR manifest")
+        manifest_sha = sha256_bytes(manifest_raw)
+        _require_fields(run, {"dsr_manifest_sha256": manifest_sha})
+        pc, error = _load_json_object(bundle / "payload_commitment.json")
+        if pc is None or sha256_file(bundle / "payload_commitment.json") != base["payload_commitment_sha256"]:
+            raise ValueError(error or "changed payload commitment")
+        outputs = _dsr_outputs(manifest, pc)
+        if trusted_public_key is None:
+            report["unavailable"].append("independent DSR public key")
+        else:
+            key = trusted_public_key.resolve()
+            if (trusted_public_key.is_symlink() or any(key.is_relative_to(p.resolve()) for p in (bundle, evidence))):
+                raise ValueError("the bundle cannot choose its own trust root")
+            if not key.is_file():
+                raise FileNotFoundError("independent DSR public key")
+            subject = "execution.json.minisig"
+            try:
+                _verify_detached(raw, retained(subject), key)
+                report["authorized"] = True
+            except FileNotFoundError:
+                report["unavailable"].append(subject)
+        for group in ("producers", "consumers"):
+            subject = group
+            rows = run[group]
+            if not isinstance(rows, list):
+                raise ValueError(f"invalid {group}")
+            by_role = {}
+            for row in rows:
+                role = row["role"]
+                if role not in REQUIRED_ARTIFACTS or role in by_role:
+                    raise ValueError(f"unknown or duplicate {group} role")
+                by_role[role] = row
+            for role in REQUIRED_ARTIFACTS:
+                subject = f"{group}/{role}"
+                if role not in by_role:
+                    report["unavailable"].append(subject)
+                    continue
+                try:
+                    if group == "producers":
+                        _verify_producer(pc, manifest_sha, outputs, role, by_role[role])
+                    else:
+                        _check_use(role, bundle, by_role[role], base)
+                        report["checked_observations"].append(role)
+                    if report["authorized"]:
+                        if group == "producers":
+                            data = (bundle / role).read_bytes()
+                            if sha256_bytes(data) != pc["artifacts"][role]["sha256"]:
+                                raise ValueError("changed artifact")
+                            _verify_detached(data, retained(role + ".minisig"), key)
+                        report["verified_" + group].append(role)
+                except FileNotFoundError:
+                    report["unavailable"].append(subject)
+                except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+                    mismatch(str(exc))
+        if report["status"] == "failed":
+            return report
+        if report["unavailable"]:
+            report["error_code"] = "ExecutionEvidenceUnavailable"
+            return report
+        if any(report["verified_" + k] != list(REQUIRED_ARTIFACTS) for k in ("producers", "consumers")):
+            raise ValueError("incomplete authorized inventory")
+        # All six artifacts and the detached evidence have independent DSR signatures.
+        # No G3 result, publication or production authorization follows from G2.
+        return dict(report, status="passed", signed=True, signing_status="passed", qualified_g2=True)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        report["unavailable"].append(subject)
+        report["error_code"] = "ExecutionEvidenceUnavailable"
+        if report["first_mismatch"] is None:
+            report["first_mismatch"] = {"subject": subject, "detail": type(exc).__name__}
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError, struct.error) as exc:
+        mismatch(str(exc))
+    return report
+
+
 def verify_candidate_consumers(
     bundle_dir: Path,
     consumer_receipts: list[dict[str, Any]],
@@ -1634,8 +2408,7 @@ def verify_candidate_consumers(
     signing_key: bytes | None = None,
     fos_image_bin: Path | None = None,
 ) -> dict[str, Any]:
-    """Bind each required role, declared platform, build receipt, exact bytes, and independent consumer observation
-    (`fos-mirt9` AC4, `fos-1e6x4`).
+    """Check local role and path bindings. Supplied statuses cannot establish execution.
 
     Catches:
       - Rotated consumer-to-artifact bindings while total inventory & individual digests remain valid
@@ -1658,8 +2431,8 @@ def verify_candidate_consumers(
             "qualified_production_release": False,
         }
 
-    base = verify_candidate_release(bundle_resolved, signing_key=signing_key, fos_image_bin=fos_image_bin)
-    if base.get("status") == "failed":
+    base = verify_candidate_release(bundle_dir, signing_key=signing_key, fos_image_bin=fos_image_bin)
+    if base.get("status") == "failed" or "build_id" not in base:
         return base
 
     pc_doc, pc_err = _load_json_object(bundle_resolved / "payload_commitment.json")
@@ -1695,7 +2468,7 @@ def verify_candidate_consumers(
     mismatches: list[dict[str, Any]] = []
     failed_consumers: list[str] = []
     unavailable_consumers: list[str] = []
-    verified_consumers: list[str] = []
+    bound_artifacts: list[str] = []
     deliverable_rows: list[dict[str, Any]] = []
 
     for idx, rcpt in enumerate(consumer_receipts):
@@ -1766,7 +2539,7 @@ def verify_candidate_consumers(
             deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "platform_or_invocation_mismatch"})
             continue
 
-        # Verify consumer opened the EXACT file inside the (possibly relocated) candidate bundle directory!
+        # This binds a local name. Only a retained execution can establish what was opened.
         consumed_path_raw = rcpt.get("consumed_path")
         if not isinstance(consumed_path_raw, str) or not consumed_path_raw.strip():
             mismatches.append({"code": "MissingConsumedPath", "role": role, "detail": "consumed_path is required"})
@@ -1777,9 +2550,9 @@ def verify_candidate_consumers(
         raw_path_obj = Path(consumed_path_raw)
         try:
             consumed_resolved = raw_path_obj.resolve()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             consumed_resolved = Path("/__invalid__")
-        if raw_path_obj.is_symlink() or consumed_resolved != expected_file:
+        if consumed_resolved != expected_file or raw_path_obj.is_symlink():
             mismatches.append({
                 "code": "ConsumerPathOutsideBundle",
                 "role": role,
@@ -1819,12 +2592,13 @@ def verify_candidate_consumers(
             deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "invalid_status"})
             continue
 
-        verified_consumers.append(role)
+        bound_artifacts.append(role)
         deliverable_rows.append({
             "role": role,
             "platform": spec["platform"],
             "consumer_kind": spec["consumer_kind"],
-            "status": "passed",
+            "status": "did-not-run",
+            "reason": "missing_execution_evidence",
             "observed_sha256": obs_sha,
         })
 
@@ -1832,12 +2606,9 @@ def verify_candidate_consumers(
     if mismatches or failed_consumers:
         overall_status = "failed"
         err_code = mismatches[0]["code"] if mismatches else "ConsumerExecutionFailed"
-    elif base["status"] == "did-not-run" or unavailable_consumers:
-        overall_status = "did-not-run"
-        err_code = "ConsumerOrProducerUnavailable"
     else:
-        overall_status = "passed"
-        err_code = None
+        overall_status = "did-not-run"
+        err_code = "ConsumerOrProducerUnavailable" if unavailable_consumers or base["unrun_producers"] else "MissingExecutionEvidence"
 
     return {
         "status": overall_status,
@@ -1846,7 +2617,8 @@ def verify_candidate_consumers(
         "signed": base["signed"] if overall_status != "failed" else False,
         "signing_status": base["signing_status"],
         "published": False,
-        "qualified_g2": bool(overall_status == "passed" and base["signed"]),
+        "qualified_g2": False,
+        "evidence_class": "local-bindings",
         "qualified_g3_reproducible": False,
         "qualified_production_release": False,
         "build_id": expected_build_id,
@@ -1854,7 +2626,9 @@ def verify_candidate_consumers(
         "source_tree": expected_tree,
         "candidate_digest": base["candidate_digest"],
         "build_witness_root": base["build_witness_root"],
-        "verified_consumers": verified_consumers,
+        "bound_artifacts": bound_artifacts,
+        "verified_consumers": [],
+        "unobserved_consumers": [r for r in REQUIRED_ARTIFACTS if r not in failed_consumers],
         "failed_consumers": failed_consumers,
         "unavailable_consumers": unavailable_consumers,
         "unrun_producers": base["unrun_producers"],
@@ -1881,12 +2655,54 @@ def main() -> int:
     p_ver.add_argument("--bundle", required=True)
     p_ver.add_argument("--fos-image-bin", default=None)
 
+    sdk = sub.add_parser("pack-sdk", help="Package the Hosted seam and a locked sample from a commit")
+    sdk.add_argument("--out", required=True, type=Path)
+    sdk.add_argument("--source-commit", required=True)
+
+    assemble = sub.add_parser("assemble-candidate", help="Assemble exact artifacts from one local DSR build")
+    assemble.add_argument("--inputs", required=True, type=Path, help="Build inputs and output names by role")
+    assemble.add_argument("--artifacts", required=True, type=Path, help="Collected DSR artifact directory")
+    assemble.add_argument("--census", required=True, type=Path, help="Measured c_census.toml")
+    collect = sub.add_parser("collect-candidate", help="Collect independent site observations without signing")
+    collect.add_argument("--bundle", required=True, type=Path)
+    collect.add_argument("--observation", action="append", default=[], type=Path, help="Retained observation.json")
+    for operation in (assemble, collect):
+        operation.add_argument("--manifest", required=True, type=Path, help="Original DSR manifest.json")
+        operation.add_argument("--out", required=True, type=Path, help="New private output directory")
+
     p_vc = sub.add_parser("verify-candidate")
     p_vc.add_argument("--bundle", required=True)
-    p_vc.add_argument("--consumers", default=None, help="Path to JSON list of independent consumer receipts (fos-1e6x4)")
+    mode = p_vc.add_mutually_exclusive_group()
+    mode.add_argument("--consumers", help="Local path bindings only. These cannot prove use")
+    mode.add_argument("--evidence", type=Path, help="Replay retained DSR producers and consumer observations")
+    p_vc.add_argument("--trusted-public-key", type=Path, help="Independent operator-approved DSR G2 verification key")
     p_vc.add_argument("--fos-image-bin", default=None)
 
     args = parser.parse_args()
+    if args.cmd in ("assemble-candidate", "collect-candidate"):
+        try:
+            if args.cmd == "assemble-candidate":
+                result = assemble_from_dsr(args.manifest, args.inputs, args.artifacts, args.census, args.out)
+            else:
+                result = collect_candidate(args.bundle, args.manifest, args.observation, args.out)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+                tarfile.TarError, subprocess.SubprocessError) as exc:
+            missing = isinstance(exc, (FileNotFoundError, subprocess.TimeoutExpired))
+            result = {"status": "did-not-run" if missing else "failed",
+                      "first_mismatch": str(exc)[:240], "qualified_g2": False, "published": False,
+                      "qualified_production_release": False}
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return {"passed": 0, "failed": 1, "did-not-run": 2}[result["status"]]
+    if args.cmd == "pack-sdk":
+        try:
+            result = pack_hosted_sdk(args.out, args.source_commit)
+        except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:
+            missing = isinstance(exc, (FileNotFoundError, subprocess.TimeoutExpired))
+            result = {"status": "did-not-run" if missing else "failed",
+                      "error_code": "SdkPackagingUnavailable" if missing else "SdkPackagingFailed", "detail": str(exc),
+                      "qualified_g2": False, "published": False}
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return {"passed": 0, "failed": 1, "did-not-run": 2}[result["status"]]
     if args.cmd == "assemble":
         res = assemble_dsr_release(
             Path(args.out),
@@ -1900,7 +2716,13 @@ def main() -> int:
         return 0 if res["status"] == "passed" else 1
 
     if args.cmd == "verify-candidate":
-        if args.consumers:
+        if args.evidence is not None:
+            if args.fos_image_bin:
+                parser.error("portable replay cannot invoke a supplied image tool")
+            res = verify_candidate_execution(Path(args.bundle), args.evidence, trusted_public_key=args.trusted_public_key)
+        elif args.trusted_public_key:
+            parser.error("--trusted-public-key requires --evidence")
+        elif args.consumers:
             cpath = Path(args.consumers)
             if not cpath.is_file():
                 res = {"status": "did-not-run", "error_code": "MissingConsumerReceiptsFile", "published": False, "qualified_production_release": False}

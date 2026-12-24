@@ -433,6 +433,10 @@ def build_rel_log(manifest, arch, efi_digest, builder, program):
                         + gate.frame.REL_PROC[case].replace("[1-9][0-9]{1,3}", "510")]
             if case in gate.frame.REL_PROC else [],
         )
+        if case == "dev-linux-udp":
+            row["tcp_echoes"] = [dict(server=port, client=40000 + port,
+                                      challenge_sha256=str(port) * 64, echo_sha256=str(port) * 64)
+                                 for port in (8, 9)]
         lines.append("row=rel01 " + json.dumps(row, sort_keys=True))
     return "\n".join(lines)
 

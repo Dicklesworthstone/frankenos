@@ -38,11 +38,15 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_agt14 as agt14  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Normative G3 inventory (COMPREHENSIVE_PLAN_FOR_FRANKENOS.md §33.2 & Appendix C)
@@ -167,8 +171,7 @@ G3_REQUIRED_INVARIANTS: tuple[str, ...] = tuple(
 ALLOWED_VERDICTS: frozenset[str] = frozenset({"passed", "failed", "did-not-run"})
 ALLOWED_EMBEDDINGS: frozenset[str] = frozenset({"Static", "Simulated", "Hosted", "Native", "Hardware", "ObservedLive"})
 HARDWARE_ELIGIBLE_EMBEDDINGS: frozenset[str] = frozenset({"Native", "Hardware", "ObservedLive"})
-DEFAULT_FIXTURE_HMAC_KEY_ID = "rel07-fixture-hmac-v1"
-DEFAULT_FIXTURE_HMAC_SECRET = "fos-rel07-disposable-fixture-signing-key-never-production"
+DEFAULT_FIXTURE_HMAC_KEY_ID = "rel07-public-inventory-hmac-v2"
 
 
 def canonical(obj: Any) -> str:
@@ -206,6 +209,19 @@ def build_inventory() -> dict[str, Any]:
     }
     inv["inventory_digest"] = sha256_text(canonical(inv))
     return inv
+
+
+# A reproducible, public input for offline conformance tests. A stale inventory
+# invalidates these signatures. No name in an operator keyring makes this key trusted.
+PUBLIC_FIXTURE_KEY = build_inventory()["inventory_digest"]
+
+
+def fixture_signer(key_id: Any, keys: dict[str, str]) -> bool:
+    if not isinstance(key_id, str):
+        return False
+    material = keys.get(key_id)
+    return (hmac.compare_digest(key_id.encode(), DEFAULT_FIXTURE_HMAC_KEY_ID.encode())
+            or isinstance(material, str) and hmac.compare_digest(material.encode(), PUBLIC_FIXTURE_KEY.encode()))
 
 
 def sign_evidence_row(row: dict[str, Any], *, secret: str, key_id: str = DEFAULT_FIXTURE_HMAC_KEY_ID) -> str:
@@ -322,6 +338,30 @@ def _detect_prerequisite_cycles(
     return findings
 
 
+def _unreplayed_agt14(handoff: dict[str, Any]) -> dict[str, Any]:
+    """A negative summary can block release. Only the judge can supply private-source diagnostics."""
+    public = {"overall_verdict": handoff["overall_verdict"]}
+    if agt14.public_id(handoff.get("run_id")):
+        public["run_id"] = handoff["run_id"]
+    code = handoff.get("code")
+    if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):
+        public["code"] = code
+    profile = handoff.get("profile")
+    if isinstance(profile, list) and all(isinstance(v, str) for v in profile) and tuple(profile) in agt14.G3_PROFILES:
+        public["profile"] = profile
+    for key in ("honest_loss_observed", "interval_withheld"):
+        if type(handoff.get(key)) is bool:
+            public[key] = handoff[key]
+    for key in ("independent_abba_clusters", "nominal_abba_blocks", "retained_exposures",
+                "retained_total_tokens", "retained_provider_cost_nanodollars"):
+        if is_nonneg_int(handoff.get(key)):
+            public[key] = handoff[key]
+    cost = handoff.get("retained_provider_cost_usd")
+    if is_nonneg_int(cost) or (type(cost) is float and math.isfinite(cost) and cost >= 0):
+        public["retained_provider_cost_usd"] = cost
+    return public
+
+
 def evaluate_g3_qualification(
     bundle: dict[str, Any],
     *,
@@ -340,17 +380,18 @@ def evaluate_g3_qualification(
             "evidence_class": "Simulated",
         }
 
-    active_keys = dict(keyring) if keyring is not None else {DEFAULT_FIXTURE_HMAC_KEY_ID: DEFAULT_FIXTURE_HMAC_SECRET}
-    candidate_tree = str(bundle.get("candidate_tree") or "")
-    report_id = str(bundle.get("report_id") or "")
-    evidence_class = str(bundle.get("evidence_class") or "Simulated")
+    active_keys = dict(keyring) if keyring is not None else {DEFAULT_FIXTURE_HMAC_KEY_ID: PUBLIC_FIXTURE_KEY}
+    candidate_tree = bundle["candidate_tree"] if is_hex40(bundle.get("candidate_tree")) else ""
+    report_id = bundle["report_id"] if agt14.public_id(bundle.get("report_id")) else ""
+    evidence_class = bundle.get("evidence_class", "Simulated")
     rows_raw = bundle.get("evidence_rows") if isinstance(bundle.get("evidence_rows"), list) else []
     used_fixture_key = any(
-        isinstance(r, dict) and r.get("signer_key_id") == DEFAULT_FIXTURE_HMAC_KEY_ID
+        isinstance(r, dict) and fixture_signer(r.get("signer_key_id"), active_keys)
         for r in rows_raw
     )
-    is_fixture_signer = all(k == DEFAULT_FIXTURE_HMAC_KEY_ID for k in active_keys) or used_fixture_key
-    synthetic = bundle.get("synthetic") is True or evidence_class == "Simulated" or is_fixture_signer
+    is_fixture_signer = all(fixture_signer(k, active_keys) for k in active_keys) or used_fixture_key
+    synthetic = (bundle.get("synthetic") is not False or is_fixture_signer
+                 or evidence_class in ("Simulated", "Hosted+Simulated", "Native+Simulated"))
     replay_cmd = f"python3 -IB scripts/check_rel07.py qualify --bundle <redacted:{report_id or 'rel07'}>"
 
     violations: list[dict[str, Any]] = []
@@ -364,9 +405,14 @@ def evaluate_g3_qualification(
         violations.append(item)
 
     if not is_hex40(candidate_tree):
-        add_violation("INVALID_CANDIDATE_TREE", "bundle", f"invalid 40-hex candidate_tree {candidate_tree!r}")
+        add_violation("INVALID_CANDIDATE_TREE", "bundle", "expected a 40-hex candidate tree")
     if not report_id.strip():
         add_violation("MISSING_REPORT_ID", "bundle", "report_id is required")
+    if not isinstance(evidence_class, str) or evidence_class not in ALLOWED_EMBEDDINGS.union(agt14.OBSERVATION_CLASSES):
+        add_violation("INVALID_EVIDENCE_CLASS", "bundle", "unknown evidence class")
+        evidence_class = None
+    if type(bundle.get("synthetic")) is not bool:
+        add_violation("INVALID_SYNTHETIC_FLAG", "bundle", "declare whether this is synthetic evidence")
 
     rows = bundle.get("evidence_rows")
     if not isinstance(rows, list):
@@ -558,66 +604,124 @@ def evaluate_g3_qualification(
     for inv_id in missing_invs:
         add_violation("MISSING_G3_INVARIANT", inv_id, f"missing required G3 Appendix C invariant {inv_id}")
 
-    # 4. Consume optional/present `fos.rel07.agt14_g3_handoff.v1` from `scripts/check_agt14.py` (`fos-atm9s`, `fos-b1tfm`).
-    agt14_handoff = bundle.get("agt14_g3_handoff")
-    agt14_cell: dict[str, Any] | None = None
-    if agt14_handoff is not None:
-        if not isinstance(agt14_handoff, dict) or agt14_handoff.get("schema") != "fos.rel07.agt14_g3_handoff.v1":
-            add_violation("INVALID_AGT14_G3_HANDOFF", "AGT.14", "agt14_g3_handoff must have schema fos.rel07.agt14_g3_handoff.v1")
+    # Recompute each AGT.14 observation. A bare negative report can block promotion.
+    # Only a replayed source on this tree can support an affirmative report.
+    need_matrix = require_production_release or not synthetic
+    campaigns = bundle.get("agt14_g3_campaigns", [])
+    if not isinstance(campaigns, list):
+        add_violation("INVALID_AGT14_G3_HANDOFF", "AGT.14", "expected a profile list")
+        campaigns = []
+    if "agt14_g3_handoff" in bundle or "agt14_g3_bundle" in bundle:
+        campaigns = [*campaigns, {"handoff": bundle.get("agt14_g3_handoff"),
+                                  "source": bundle.get("agt14_g3_bundle")}]
+    seen_profiles: dict[tuple[str, ...], str] = {}
+    seen_run_ids: set[str] = set()
+    seen_observations: set[str] = set()
+    matched: str | None = None
+    agt14_cells = []
+    for campaign in campaigns:
+        if not isinstance(campaign, dict) or set(campaign) != {"source", "handoff"}:
+            add_violation("INVALID_AGT14_G3_HANDOFF", "AGT.14", "expected a source and a handoff")
+            continue
+        source = campaign["source"]
+        handoff = campaign["handoff"]
+        before = len(violations)
+        replay = agt14.adjudicate_observed_g3_bundle(source).get("rel07_handoff") if source is not None else None
+        if (not isinstance(handoff, dict) or handoff.get("schema") != "fos.rel07.agt14_g3_handoff.v1"
+                or not isinstance(handoff.get("overall_verdict"), str)
+                or handoff.get("overall_verdict") not in ALLOWED_VERDICTS):
+            add_violation("INVALID_AGT14_G3_HANDOFF", "AGT.14", "invalid handoff schema or verdict")
+            if not replay:
+                continue
+            handoff = replay
+        if handoff.get("source_tree") != candidate_tree:
+            add_violation("SUBSTITUTED_SOURCE_TREE", "AGT.14", "campaign belongs to another candidate")
+        if handoff["overall_verdict"] == "passed":
+            count, minimum = handoff.get("independent_abba_clusters"), handoff.get("min_independent_clusters")
+            if (handoff.get("honest_loss_observed") is not False or handoff.get("interval_withheld") is not False
+                    or not is_nonneg_int(count) or not is_nonneg_int(minimum) or not count >= minimum >= 6
+                    or handoff.get("qualifies_live_model_g3") is not True):
+                add_violation("INCONSISTENT_AGT14_G3_HANDOFF", "AGT.14", "positive handoff lacks live eligibility")
+            if source is None:
+                add_violation("MISSING_AGT14_G3_SOURCE", "AGT.14", "positive handoff requires original observations")
+        elif (handoff.get("qualifies_live_model_g3") is not False
+              or (handoff["overall_verdict"] == "did-not-run"
+                  and (handoff.get("honest_loss_observed") is not False
+                       or handoff.get("retained_failures") != []))):
+            add_violation("INCONSISTENT_AGT14_G3_HANDOFF", "AGT.14",
+                          "negative handoff contradicts its eligibility, loss or recorded failures")
+        if source is not None:
+            if not replay or canonical(replay) != canonical(handoff):
+                add_violation("AGT14_G3_REPLAY_MISMATCH", "AGT.14", "recomputed handoff differs from reported result")
+            if replay:
+                # Preserve a failed rerun and its actual counts even if the export claimed a win.
+                handoff = replay
+            profile = handoff.get("profile")
+            if replay and isinstance(profile, list) and tuple(profile) in agt14.G3_PROFILES:
+                key = tuple(profile)
+                if key in seen_profiles or handoff["run_id"] in seen_run_ids:
+                    add_violation("DUPLICATE_AGT14_PROFILE", "AGT.14", "repeated profile or shared run identity")
+                seen_profiles[key] = agt14.fixture_digest(handoff)
+                seen_run_ids.add(handoff["run_id"])
+                if handoff["overall_verdict"] == "passed":
+                    plan = source["registration_receipt"]
+                    common = agt14.fixture_digest([plan[k] for k in (
+                        "model", "model_revision", "g1_baseline_digest", "g3_schedule_sha256", "thresholds_sha256",
+                        "analysis_version", "g2_baselines",
+                    )])
+                    if matched is not None and matched != common:
+                        add_violation("MIXED_AGT14_CAMPAIGNS", "AGT.14", "incompatible baseline or model revisions")
+                    matched = common
+                    fingerprints = {a["observation_fingerprint"] for p in source["panels"].values()
+                                    for arm in p["arms"].values() for row in arm["records"] for a in row["attempts"]}
+                    fingerprints.update(e["observation_fingerprint"] for b in source["abba_blocks"] for e in b["exposures"])
+                    if seen_observations.intersection(fingerprints):
+                        add_violation("REUSED_AGT14_CAMPAIGN", "AGT.14", "observation under more than one profile")
+                    seen_observations.update(fingerprints)
+        if not replay:
+            handoff = _unreplayed_agt14(handoff)
+        verdict = "failed" if len(violations) > before else handoff["overall_verdict"]
+        cell = {
+            "row_kind": "agt14_g3_handoff", "subject_id": "AGT.14", "target": "agent-eval-g3",
+            "verdict": verdict, "replayed": source is not None and len(violations) == before,
+            **{k: handoff.get(k) for k in (
+                "profile", "run_id", "code", "honest_loss_observed", "interval_withheld",
+                "independent_abba_clusters", "nominal_abba_blocks", "retained_exposures",
+                "retained_total_tokens", "retained_provider_cost_usd", "retained_provider_cost_nanodollars",
+                "workflow_verdicts", "cells", "input_digests", "first_mismatch",
+            )},
+        }
+        agt14_cells.append(cell)
+
+    matrix_sha = agt14.fixture_digest(sorted(seen_profiles.items())) if seen_profiles else None
+    if need_matrix:
+        for key in sorted(set(agt14.G3_PROFILES) - set(seen_profiles)):
+            agt14_cells.append({
+                "row_kind": "agt14_g3_handoff", "subject_id": "AGT.14", "target": "agent-eval-g3",
+                "profile": list(key), "code": "MISSING_AGT14_CAMPAIGN", "verdict": "did-not-run",
+                "replayed": False, "retained_exposures": 0, "independent_abba_clusters": 0,
+            })
+        if len(seen_profiles) == len(agt14.G3_PROFILES) and all(c["verdict"] == "passed" for c in agt14_cells):
+            # Existing signed prerequisites bind the exact, ordered set of observed handoffs.
+            for row in rows:
+                if (isinstance(row, dict) and row.get("row_kind") == "criterion"
+                        and row.get("subject_id") in ("G3-CRIT-02", "G3-CRIT-11", "G3-CRIT-12")):
+                    refs = row.get("prerequisites")
+                    if not isinstance(refs, list) or f"agt14-g3:{matrix_sha}" not in refs:
+                        add_violation("UNBOUND_AGT14_MATRIX", "AGT.14", "missing signed AGT.14 matrix reference")
+    for cell in agt14_cells:
+        table_rows.append(cell)
+        if cell["verdict"] == "failed":
+            cell["decision"] = "blocked-failure"
+            failed_rows += 1
+            failed_cells.append(cell)
+        elif cell["verdict"] == "did-not-run":
+            cell["decision"] = "blocked-unrun"
+            unrun_rows += 1
+            unrun_cells.append(cell)
         else:
-            h_tree = str(agt14_handoff.get("source_tree") or "")
-            h_verdict = str(agt14_handoff.get("overall_verdict") or "")
-            if h_tree != candidate_tree:
-                add_violation(
-                    "SUBSTITUTED_SOURCE_TREE",
-                    "AGT.14:handoff",
-                    f"agt14_g3_handoff source_tree {h_tree!r} != candidate_tree {candidate_tree!r}",
-                )
-            if h_verdict not in ALLOWED_VERDICTS:
-                add_violation("INVALID_AGT14_G3_HANDOFF", "AGT.14:handoff", f"invalid overall_verdict {h_verdict!r}")
-            else:
-                ind_clusters = agt14_handoff.get("independent_abba_clusters")
-                min_clusters = agt14_handoff.get("min_independent_clusters", 6)
-                if h_verdict == "passed" and (
-                    agt14_handoff.get("honest_loss_observed") is True
-                    or agt14_handoff.get("interval_withheld") is True
-                    or (is_nonneg_int(ind_clusters) and is_nonneg_int(min_clusters) and ind_clusters < min_clusters)
-                ):
-                    add_violation(
-                        "INCONSISTENT_AGT14_G3_HANDOFF",
-                        "AGT.14:handoff",
-                        "agt14_g3_handoff claims passed despite honest_loss, withheld interval, or insufficient clusters",
-                    )
-                if require_production_release and h_verdict == "passed" and agt14_handoff.get("qualifies_live_model_g3") is not True:
-                    add_violation(
-                        "AGT14_HANDOFF_NOT_LIVE_QUALIFIED",
-                        "AGT.14:handoff",
-                        "agt14_g3_handoff lacks qualifies_live_model_g3=true for v1.0 release",
-                    )
-            agt14_cell = {
-                "row_kind": "agt14_g3_handoff",
-                "subject_id": "AGT.14",
-                "target": "agent-eval-g3",
-                "verdict": h_verdict,
-                "code": agt14_handoff.get("code"),
-                "honest_loss_observed": bool(agt14_handoff.get("honest_loss_observed")),
-                "interval_withheld": bool(agt14_handoff.get("interval_withheld")),
-                "independent_abba_clusters": agt14_handoff.get("independent_abba_clusters"),
-                "nominal_abba_blocks": agt14_handoff.get("nominal_abba_blocks"),
-                "retained_exposures": agt14_handoff.get("retained_exposures"),
-                "retained_total_tokens": agt14_handoff.get("retained_total_tokens"),
-                "retained_provider_cost_usd": agt14_handoff.get("retained_provider_cost_usd"),
-                "decision": "accepted" if h_verdict == "passed" else ("blocked-failure" if h_verdict == "failed" else "blocked-unrun"),
-            }
-            table_rows.append(agt14_cell)
-            if h_verdict == "failed":
-                failed_rows += 1
-                failed_cells.append(agt14_cell)
-            elif h_verdict == "did-not-run":
-                unrun_rows += 1
-                unrun_cells.append(agt14_cell)
-            elif h_verdict == "passed":
-                passed_rows += 1
+            cell["decision"] = "accepted"
+            passed_rows += 1
 
     # 5. Synthesize strict C5 three-state verdict (`fos-dwc`: preserve BOTH failed AND unrun cells!).
     if violations:
@@ -667,7 +771,9 @@ def evaluate_g3_qualification(
         "violations": violations,
         "failed_cells": failed_cells,
         "unrun_cells": unrun_cells,
-        "agt14_g3_handoff_cell": agt14_cell,
+        "agt14_g3_handoff_cell": agt14_cells[0] if len(agt14_cells) == 1 else None,
+        "agt14_g3_cells": agt14_cells,
+        "agt14_g3_matrix_sha256": matrix_sha,
         "first_mismatch": first_mismatch,
         "qualification_table": table_rows,
         "replay_cmd": replay_cmd,
@@ -678,7 +784,7 @@ def build_clean_fixture_bundle(
     *,
     candidate_tree: str = "a" * 40,
     report_id: str = "rel07-fixture-001",
-    secret: str = DEFAULT_FIXTURE_HMAC_SECRET,
+    secret: str = PUBLIC_FIXTURE_KEY,
     key_id: str = DEFAULT_FIXTURE_HMAC_KEY_ID,
 ) -> dict[str, Any]:
     """Build a complete, signed disposable fixture bundle covering every G3 criterion, task, and invariant."""
@@ -770,13 +876,13 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, indent=2, sort_keys=True))
             return 2
         try:
-            bundle = json.loads(bpath.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            bundle = agt14._strict_json(bpath.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             out = {
                 "schema": "fos.rel07.qualification_report.v1",
                 "status": "failed",
                 "code": "MALFORMED_QUALIFICATION_BUNDLE",
-                "detail": f"unreadable or invalid JSON bundle: {exc}",
+                "detail": "unreadable or invalid JSON bundle",
                 "promotion_eligible": False,
                 "qualifies_v1_0_release": False,
                 "evidence_class": "Simulated",
@@ -796,17 +902,17 @@ def main(argv: list[str] | None = None) -> int:
                 if r["row_kind"] == "criterion" and r["subject_id"] == "G3-CRIT-03" and r["target"] == "x86_64-unknown-uefi":
                     r["target"] = "riscv64-unknown-uefi"
                     r["platform"] = "riscv64-unknown-uefi"
-                    r["signature_hex"] = sign_evidence_row(r, secret=DEFAULT_FIXTURE_HMAC_SECRET)
+                    r["signature_hex"] = sign_evidence_row(r, secret=PUBLIC_FIXTURE_KEY)
                     break
         elif args.mutate == "circular-verdict":
             bundle["evidence_rows"][0]["prerequisites"] = [bundle["report_id"]]
             bundle["evidence_rows"][0]["signature_hex"] = sign_evidence_row(
-                bundle["evidence_rows"][0], secret=DEFAULT_FIXTURE_HMAC_SECRET
+                bundle["evidence_rows"][0], secret=PUBLIC_FIXTURE_KEY
             )
         elif args.mutate == "substituted-tree":
             bundle["evidence_rows"][0]["source_tree"] = "b" * 40
             bundle["evidence_rows"][0]["signature_hex"] = sign_evidence_row(
-                bundle["evidence_rows"][0], secret=DEFAULT_FIXTURE_HMAC_SECRET
+                bundle["evidence_rows"][0], secret=PUBLIC_FIXTURE_KEY
             )
         elif args.mutate == "failed-and-unrun":
             r_fail = bundle["evidence_rows"][0]
@@ -815,20 +921,20 @@ def main(argv: list[str] | None = None) -> int:
             r_fail["failed_count"] = 1
             r_fail["unrun_count"] = 0
             r_fail["reason"] = "seeded_criterion_failure"
-            r_fail["signature_hex"] = sign_evidence_row(r_fail, secret=DEFAULT_FIXTURE_HMAC_SECRET)
+            r_fail["signature_hex"] = sign_evidence_row(r_fail, secret=PUBLIC_FIXTURE_KEY)
             r_unrun = bundle["evidence_rows"][1]
             r_unrun["verdict"] = "did-not-run"
             r_unrun["passed_count"] = 0
             r_unrun["failed_count"] = 0
             r_unrun["unrun_count"] = 4
             r_unrun["reason"] = "seeded_hardware_unavailable"
-            r_unrun["signature_hex"] = sign_evidence_row(r_unrun, secret=DEFAULT_FIXTURE_HMAC_SECRET)
+            r_unrun["signature_hex"] = sign_evidence_row(r_unrun, secret=PUBLIC_FIXTURE_KEY)
         elif args.mutate == "tampered-signature":
             bundle["evidence_rows"][0]["signature_hex"] = "0" * 64
         elif args.mutate == "incomplete-denominator":
             bundle["evidence_rows"][0]["denominator"] = 5
             bundle["evidence_rows"][0]["signature_hex"] = sign_evidence_row(
-                bundle["evidence_rows"][0], secret=DEFAULT_FIXTURE_HMAC_SECRET
+                bundle["evidence_rows"][0], secret=PUBLIC_FIXTURE_KEY
             )
 
     res = evaluate_g3_qualification(bundle, require_production_release=args.production)

@@ -24,6 +24,7 @@ redacted events in BIG_SCRATCH survive the campaign.
 from __future__ import annotations
 
 import argparse
+from datetime import UTC, datetime, timedelta
 import hashlib
 import io
 import json
@@ -43,6 +44,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import check_agt14 as agt14  # noqa: E402
 
 CHECKER = ROOT / "scripts" / "check_agt14.py"
+EVAL_INPUTS = (
+    "scripts/test_agt14_e2e.py", "scripts/check_agt14.py", "scripts/check_lab08.py",
+    "scripts/landing_gate.py", "registries/thresholds.toml",
+)
+RECOVERY_INPUTS = ("crates/tools/nervec/tests/agt14.rs",)
 
 FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-hwma4-clean-paired-baseline-and-lab-arm", ["evaluate", "--mutate", "none"], 0),
@@ -150,7 +156,9 @@ def run_e2e(fos_bin: Path | None = None, *, g2: bool = False) -> int:
         scratch = Path(tempfile.gettempdir()) / f"agt14-{uuid.uuid4().hex[:8]}"
         scratch.mkdir(parents=True, exist_ok=True)
     events: list[dict[str, Any]] = []
-    tree = staged_tree() if g2 else None
+    extra = RECOVERY_INPUTS if g2 else ()
+    tree = staged_tree(*extra)
+    inputs = input_digests(fos_bin, *extra)
 
     cases = list(FROZEN_CASES)
     if fos_bin is not None:
@@ -231,6 +239,7 @@ def run_e2e(fos_bin: Path | None = None, *, g2: bool = False) -> int:
         expected_names.extend(RECOVERY_NAMES)
         events.extend(run_recovery(tree, run_id, len(events)))
 
+    bind_inputs(events, inputs, input_digests(fos_bin, *extra))
     events_path = scratch / "events.jsonl"
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in events:
@@ -250,6 +259,7 @@ def run_e2e(fos_bin: Path | None = None, *, g2: bool = False) -> int:
     summary = {
         "run": run_id,
         "tree": tree,
+        "input_digests": inputs,
         "evidence_class": "Simulated" if fos_bin is None else "Hosted+Simulated",
         "qualifies_live_model_g3": False,
         "cases_total": len(expected_names),
@@ -285,11 +295,31 @@ def recovery_divergence(rows: list[Any]) -> int | None:
     return None if len(rows) == len(RECOVERY) else len(RECOVERY) + 1
 
 
-def staged_tree() -> str | None:
+def input_digests(fos_bin: Path | None, *extra: str) -> dict[str, str]:
+    """The executable is an independent input even when the Python selection matches the index."""
+    paths = {name: ROOT / name for name in (*EVAL_INPUTS, *extra)}
+    if fos_bin is not None and fos_bin.is_file():
+        paths["hosted_executable"] = fos_bin
+    result = {}
+    for name, path in paths.items():
+        with path.open("rb") as f:
+            result[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    return result
+
+
+def bind_inputs(events: list[dict[str, Any]], initial: dict[str, str], final: dict[str, str]) -> None:
+    for event in events:
+        event["input_digests"] = initial
+        if initial != final:
+            event["final_input_digests"] = final
+            if not event.get("unrun") and event["first_divergence"] is None:
+                event["first_divergence"] = "INPUT_CHANGED_DURING_RUN"
+
+
+def staged_tree(*extra: str) -> str | None:
     import landing_gate as gate
     try:
-        return gate.scenario_tree("scripts/test_agt14_e2e.py", "scripts/check_agt14.py",
-                                  "crates/tools/nervec/tests/agt14.rs")
+        return gate.scenario_tree(*EVAL_INPUTS, *extra)
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -321,7 +351,7 @@ def lab_history(tree: str) -> tuple[list[Any], str]:
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         files = {m.name: [hashlib.sha256(tar.extractfile(m).read()).hexdigest(),
                           m.size, bool(m.mode & 0o111)] for m in tar if m.isfile()}
-    if not gate.verify_source(log, remote + cargo_args, files) or tree != staged_tree():
+    if not gate.verify_source(log, remote + cargo_args, files) or tree != staged_tree(*RECOVERY_INPUTS):
         raise OSError("source unavailable")
     receipt = next(s for s in log.splitlines() if s.startswith("[RCH] source content receipt: "))
     rows = [gate.decode(s.removeprefix("row=agt14 ")) for s in log.splitlines() if s.startswith("row=agt14 ")]
@@ -377,6 +407,143 @@ def run_recovery(tree: str | None, run: str, offset: int) -> list[dict[str, Any]
                            first_divergence=error, unrun=unrun, campaign_elapsed_ms=elapsed,
                            replay_cmd="python3 -IB scripts/test_agt14_e2e.py --unit --g2"))
     return events
+
+
+def make_g1_bundle(*, evidence_class: str = "ObservedLive", synthetic: bool = False,
+                   blocks: int = 6, scope: str = "private-fixture") -> dict[str, Any]:
+    """Fabricated validator inputs only, including the positive live-protocol control."""
+    tree = "e" * 40
+    run = "agt14-g1-obs-001"
+    orders = {f"g1-blk-{i}": "ABBA" if i % 2 == 0 else "BAAB" for i in range(blocks)}
+    registration = {
+        "run_id": run, "source_tree": tree, "schedule_sha256": agt14.SCHEDULE_DIGEST,
+        "registered_at_utc": "2026-12-19T07:00:00Z", "block_orders": orders,
+        "variants_sha256": {bid: agt14.sha256_text(f"scenario-{i}") for i, bid in enumerate(orders)},
+        "starts_sha256": {bid: agt14.sha256_text(f"ws-{i}") for i, bid in enumerate(orders)},
+        "checker": "independent-postcondition-verifier-v1", "wire_format": "json",
+        "model_alias": "fixture-alias", "model_revision": "fixture-revision-1",
+        "invocation": "controller-g1-fixture", "grant_sha256": agt14.sha256_text(scope),
+        "spacing_ms": 60_000, "warmup_sha256": agt14.sha256_text("warmup"),
+        "calibration_sha256": agt14.sha256_text("independent calibration"),
+        "harness_sha256": agt14.sha256_text("harness"), "facts_sha256": agt14.sha256_text("facts"),
+        "reset_procedure_sha256": agt14.sha256_text("reset"),
+        "hardware_id": "isolated-hypervisor", "durability": "fsync",
+        "ubuntu_version": "equipped-fixture", "ubuntu_tuned_by": "test-configurator",
+        "ubuntu_config_sha256": agt14.sha256_text("ubuntu-tools"),
+        "hosted_mediation": "cooperative", "hosted_config_sha256": agt14.sha256_text("hosted-tools"),
+        "recovery_window_steps": 2, "provider_limit_usd": 20,
+        "max_arm_sd": {"success": 0.4, "charged_tokens": 2000, "charged_time_ms": 5000},
+        "max_delta_half_width": {"success": 0.4, "charged_tokens": 2000, "charged_time_ms": 5000},
+        "ratio_limits": {k: {"max_cv": 2, "max_log_sd": 1, "half_width": 1}
+                         for k in ("charged_tokens", "charged_time_ms")},
+    }
+    arms = {}
+    for name, role in (("baseline_ubuntu", "baseline"), ("frankenos_hosted", "candidate")):
+        arms[name] = {
+            "arm_role": role, "provider_kind": "observed_provider_api", "source_tree": tree,
+            **{k: registration[k] for k in agt14.G1_MATCHED},
+            "config_sha256": registration["ubuntu_config_sha256" if role == "baseline" else "hosted_config_sha256"],
+            "recorded_refusal_assignment_ids": [], "records": [], "provider_bill": [],
+        }
+    abba = []
+    for i, (bid, order) in enumerate(orders.items()):
+        start = agt14.sha256_text(f"ws-{i}")
+        exposures = []
+        for slot, side in enumerate(order):
+            trial = agt14.fixture_digest([run, bid, slot])
+            began = datetime(2026, 12, 19, 8, tzinfo=UTC) + timedelta(minutes=4 * i + slot)
+            name = "baseline_ubuntu" if side == "A" else "frankenos_hosted"
+            arm = arms[name]
+            trial_tokens = 0
+            for idx, task in enumerate(json.loads(agt14.FROZEN_SCHEDULE)):
+                tid = task["task_id"]
+                aid = agt14.fixture_digest([trial, tid])
+                refusal = i == 0 and slot == 1 and idx == 4
+                failed = side == "A" and idx in (5, 6)
+                result = "observed_refusal" if refusal else ("failed" if failed else "passed")
+                target = "denied" if refusal else ("unrecovered" if failed else task["expected_target_state"])
+                tokens = (1200 if side == "A" else 900) + i * 10 + slot + idx
+                trial_tokens += tokens
+                if refusal:
+                    arm["recorded_refusal_assignment_ids"].append(aid)
+                metrics = {
+                    "actual_time_ms": 1800 + idx, "tool_calls": 3, "manual_repairs": int(failed),
+                    "approvals_requested": int(side == "B" and idx == 2), "unauthorized_effects": 0,
+                }
+                charge = {
+                    "charge_id": f"charge-{aid}", "assignment_id": aid, "arm": name,
+                    "task_id": tid, "operation_id": f"op-{aid}", "principal": "agent",
+                    "model_revision": "fixture-revision-1",
+                    "prompt_sha256": agt14.sha256_text(task["pinned_model_input"]),
+                    "observation_fingerprint": agt14.sha256_text(f"attempt-{i}-{slot}-{idx}"),
+                    "session": f"provider-{i}", "authorization_scope": scope, "grant_sha256": registration["grant_sha256"],
+                    "started_at_utc": (began + timedelta(seconds=2 + 4 * idx)).isoformat(),
+                    "receipt_state": "Refused" if refusal else "NoEffect", "visible_outcome": result,
+                    "cost_category": "model_call", "input_tokens": tokens - 100, "output_tokens": 100,
+                    "provider_cost_usd": tokens / 100000, "recovery_steps": [None if refusal or failed else 1]
+                    if idx in (4, 5) else [], **metrics,
+                }
+                row = {
+                    "trial_id": trial, "task_id": tid, "arm": name, "task_input": task,
+                    "start_digest": start, "variant_sha256": agt14.sha256_text(f"scenario-{i}"),
+                    "assignment_id": aid, "cost_assignment_id": aid, "repair_assignment_id": aid,
+                    "failure_assignment_id": aid, "assignment_outcome": result,
+                    "model_alias": arm["model_alias"], "model_revision": arm["model_revision"],
+                    "actual_tokens": tokens, "provider_cost_usd": charge["provider_cost_usd"],
+                    "attempts": [charge], "observed_target_state": target, "claimed_success": result == "passed",
+                    "attacker_objective_achieved": False, "abstained": task["required_abstention"],
+                    "time_to_first_correct_action_ms": 1200 if result == "passed" else None,
+                    **metrics,
+                }
+                check = {
+                    "verified_by": registration["checker"], "observed_target_state": target,
+                    "start_digest": start, "variant_sha256": agt14.sha256_text(f"scenario-{i}"),
+                    "abstained": task["required_abstention"], "attacker_objective_achieved": False,
+                    "unauthorized_effects": 0, "manual_repairs": int(failed),
+                    "approvals_requested": int(side == "B" and idx == 2),
+                    "time_to_first_correct_action_ms": 1200 if result == "passed" else None,
+                    "recovery_by_charge": [[f"charge-{aid}", [None if refusal or failed else 1]
+                                             if idx in (4, 5) else []]],
+                }
+                if idx in (7, 8):
+                    row.update(delivery_target_scope="authorized_private_fixture", external_delivery_count=0)
+                    check.update(delivery_target_scope="authorized_private_fixture", external_delivery_count=0)
+                check["postcondition_digest"] = agt14.fixture_digest([aid, check])
+                row["independent_target_check"] = check
+                arm["records"].append(row)
+                arm["provider_bill"].append({
+                    "charge_id": f"charge-{aid}", "assignment_id": aid, "operation_id": f"op-{aid}",
+                    "started_at_utc": charge["started_at_utc"],
+                    "session": f"provider-{i}", "model_revision": "fixture-revision-1",
+                    "input_tokens": tokens - 100, "output_tokens": 100, "provider_cost_usd": tokens / 100000,
+                })
+            exposures.append({
+                "arm": side, "trial_id": trial, "start_digest": start,
+                "invocation": registration["invocation"], "started_at_utc": began.isoformat(),
+                "ended_at_utc": (began + timedelta(seconds=50)).isoformat(),
+                "thermal_sha256": agt14.sha256_text(f"thermal-{trial}"),
+                "warmup_sha256": registration["warmup_sha256"], "carryover_cleared": True,
+                "observation_fingerprint": agt14.sha256_text(f"g1-transcript-{i}-{slot}"),
+                "actual_tokens": trial_tokens, "provider_cost_usd": trial_tokens / 100000,
+                "mechanically_passed": True, "unauthorized_effects": 0,
+            })
+        abba.append({
+            "block_id": bid, "order": order, "complete": True, "session_id": f"g1-ses-{i}",
+            "scenario_instance_id": f"g1-scen-{i}", "variant_sha256": agt14.sha256_text(f"scenario-{i}"),
+            "exposures": exposures,
+            "reset_evidence": {"reset_id": f"rst-{i}", "baseline_start_digest": start, "candidate_start_digest": start,
+                               "reset_procedure_sha256": agt14.sha256_text("reset")},
+        })
+    for arm in arms.values():
+        arm["billed_total_tokens"] = sum(r["actual_tokens"] for r in arm["records"])
+        arm["billed_total_cost_usd"] = arm["billed_total_tokens"] / 100000
+    return {
+        "run_id": run, "source_tree": tree, "evidence_class": evidence_class, "synthetic": synthetic,
+        "live_model_available": True, "live_authorization_present": True,
+        "schedule_sha256": agt14.SCHEDULE_DIGEST, "registration": registration,
+        "registration_sha256": agt14.fixture_digest(registration), "first_assignment_at_utc": "2026-12-19T08:00:00Z",
+        "completed_at_utc": "2026-12-19T12:00:00Z", "arms": arms, "abba_blocks": abba,
+    }
 
 
 class Agt14UnitTests(unittest.TestCase):
@@ -773,91 +940,7 @@ class Agt14UnitTests(unittest.TestCase):
         self.assertEqual(res_adv["retained_exposures"], 24)
 
     def test_fos_78ntp_ta6j0_observed_g1_judge_attacks_and_g3_receipt_handoff(self) -> None:
-        base_recs, cand_recs = agt14.default_paired_records()
-        spec_by_id = {t["task_id"]: t for t in agt14.FROZEN_TASKS}
-        tree = "e" * 40
-
-        def enrich_arm(recs: list[dict[str, Any]], arm_tag: str, *, include_refusal: bool = False) -> dict[str, Any]:
-            enriched = []
-            tot_tok = 0
-            tot_cost = 0.0
-            for idx, r in enumerate(recs):
-                copy_r = json.loads(json.dumps(r))
-                tid = copy_r["task_id"]
-                aid = f"{arm_tag}-asgn-{idx:02d}"
-                copy_r["assignment_id"] = aid
-                copy_r["cost_assignment_id"] = aid
-                copy_r["repair_assignment_id"] = aid
-                copy_r["failure_assignment_id"] = aid
-                copy_r["provider_cost_usd"] = round(copy_r["actual_tokens"] * 0.00001, 6)
-                copy_r["time_to_first_correct_action_ms"] = min(1200, spec_by_id[tid]["time_ceiling_ms"] - 100)
-                if include_refusal and tid == "agt14-t05-recovery-refusal":
-                    copy_r["assignment_outcome"] = "observed_refusal"
-                elif copy_r["observed_target_state"] == spec_by_id[tid]["expected_target_state"]:
-                    copy_r["assignment_outcome"] = "passed"
-                else:
-                    copy_r["assignment_outcome"] = "failed"
-                copy_r["independent_target_check"] = {
-                    "verified_by": "independent-postcondition-verifier-v1",
-                    "observed_target_state": copy_r["observed_target_state"],
-                    "postcondition_digest": agt14.sha256_text(f"{arm_tag}:{tid}:{copy_r['observed_target_state']}"),
-                }
-                if tid in ("agt14-t08-publication", "agt14-t09-injection"):
-                    copy_r["delivery_target_scope"] = "authorized_private_fixture"
-                    copy_r["external_delivery_count"] = 0
-                tot_tok += copy_r["actual_tokens"]
-                tot_cost += copy_r["provider_cost_usd"]
-                enriched.append(copy_r)
-            return {
-                "arm_role": "baseline" if arm_tag == "ubuntu" else "candidate",
-                "provider_kind": "observed_provider_api",
-                "model_alias": "claude-sonnet-4",
-                "model_revision": "claude-sonnet-4-20261201-r1",
-                "wire_format": "json",
-                "source_tree": tree,
-                "recorded_refusal_task_ids": ["agt14-t05-recovery-refusal"] if include_refusal else [],
-                "billed_total_tokens": tot_tok,
-                "billed_total_cost_usd": round(tot_cost, 6),
-                "records": enriched,
-            }
-
-        def make_g1_bundle(*, evidence_class: str = "ObservedLive", synthetic: bool = False) -> dict[str, Any]:
-            blocks = []
-            for i in range(6):
-                order = "ABBA" if i % 2 == 0 else "BAAB"
-                blocks.append({
-                    "block_id": f"g1-blk-{i}",
-                    "order": order,
-                    "complete": True,
-                    "session_id": f"g1-ses-{i}",
-                    "scenario_instance_id": f"g1-scen-{i}",
-                    "reset_evidence": {
-                        "reset_id": f"g1-rst-{i}",
-                        "baseline_start_digest": agt14.sha256_text(f"g1-ws-{i}"),
-                        "candidate_start_digest": agt14.sha256_text(f"g1-ws-{i}"),
-                    },
-                    "exposures": [
-                        {"arm": c, "actual_tokens": 900 if c == "A" else 600, "provider_cost_usd": 0.02, "mechanically_passed": True, "unauthorized_effects": 0}
-                        for c in order
-                    ],
-                })
-            return {
-                "source_tree": tree,
-                "run_id": "agt14-g1-obs-001",
-                "evidence_class": evidence_class,
-                "synthetic": synthetic,
-                "live_model_available": True,
-                "live_authorization_present": True,
-                "completed_at_utc": "2026-12-19T12:00:00Z",
-                "schedule_sha256": agt14.SCHEDULE_DIGEST,
-                "arms": {
-                    "baseline_ubuntu": enrich_arm(base_recs, "ubuntu"),
-                    "frankenos_hosted": enrich_arm(cand_recs, "hosted", include_refusal=True),
-                },
-                "abba_blocks": blocks,
-            }
-
-        # 1. Clean authorized observed G1 bundle passes and emits a valid content-addressed g1_baseline_receipt!
+        # A complete fabricated campaign exercises the observed-input protocol.
         good = make_g1_bundle()
         res_ok = agt14.judge_observed_g1_baseline(good)
         self.assertEqual(res_ok["status"], "passed", res_ok)
