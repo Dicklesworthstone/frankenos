@@ -14,7 +14,7 @@ Differential refinement harness comparing the real Nucleus `fos-nucleus-object` 
 - **Effects:** R0 (deterministic differential comparison and oracle verification; stdout/stderr diagnostic emission only).
 - **Payer:** Host operator CPU and memory budget.
 - **Limits:** Bounded per-seed step counts, bounded fault-injection campaign budgets, explicit `AllocBudget` ceilings on Nucleus allocations.
-- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-02`, `FOS-INV-03`, `FOS-INV-04`, `FOS-INV-05`, `FOS-INV-06`, `FOS-INV-07`, `FOS-INV-09` (`src/lib.rs`, `tests/refine.rs` — cross-checks every transition against `fos-reference` and `fos-lab` oracles, reporting the earliest diverging step).
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-02`, `FOS-INV-03`, `FOS-INV-04`, `FOS-INV-05`, `FOS-INV-06`, `FOS-INV-07`, `FOS-INV-09` (`src/lib.rs`, `tests/refine.rs` — cross-checks every transition against `fos-reference` and `fos-lab` oracles, reporting the earliest diverging step). For `FOS-INV-17` and `FOS-INV-37`, `tests/sta01_device.rs` checks the two-group Witness recovery model against surviving lab sectors. It assumes a separate truthful domain with an atomic authority head.
 - **Refusal:** Fails closed on any state divergence, rights amplification, stale-generation acceptance, budget conservation mismatch, premature close, or incomplete campaign; stops at the first violation with exact step coordinates.
 - **Cancellation:** Stateless per run; interrupting a campaign yields no passing verdict and leaves no durable state behind.
 - **Recovery:** Purely in-memory; re-running with the identical seed and tree reproduces the exact trace byte-for-byte.

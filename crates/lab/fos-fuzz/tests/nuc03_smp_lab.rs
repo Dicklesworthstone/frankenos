@@ -28,9 +28,25 @@ fn fos_gmu0o_3_2_lab_seeded_multicpu_campaign_and_offline_topology() {
                 entry.cpus
             );
         }
+        if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+            println!(
+                "wake {run} cpus-{} {} {} {} {}",
+                entry.cpus,
+                entry.seeds_run,
+                entry.unique_queue_locks,
+                entry.total_dispatches,
+                entry.total_migrations
+            );
+        }
     }
     assert!(report.offline_topology_passed);
     assert!(report.deterministic_replay_passed);
+    if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+        println!(
+            "wake {run} replay {} {}",
+            report.offline_topology_passed, report.deterministic_replay_passed
+        );
+    }
 }
 
 #[test]
@@ -51,6 +67,9 @@ fn fos_gmu0o_3_2_lab_catches_all_three_seeded_smp_scheduler_faults() {
             "control {} missed: {}",
             ctrl.name, ctrl.diagnostic
         );
+        if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+            println!("wake {run} {} {}", ctrl.name, ctrl.diagnostic);
+        }
     }
 }
 
@@ -64,6 +83,7 @@ fn sound(name: &str, seeds: u64, campaign: impl Fn(u64) -> Result<Outcome, Strin
         let run = campaign(seed).unwrap();
         assert_eq!(run.first, None, "{name} seed {seed}: {:?}", run.tally);
         total.add(&run.tally);
+        *total.counts.entry("completed seed").or_default() += 1;
     }
     println!("Simulated {name}: {seeds} seeds, {:?}", total.counts);
     total
@@ -118,6 +138,15 @@ fn fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets() {
         }
         let [first, again] = [(); 2].map(|()| churn(kind, 5, Plant::None, None));
         assert_eq!(first, again, "one seed gave two histories");
+        if let Ok(run) = std::env::var("FOS_G1_RUN") {
+            let seeds = total.counts["completed seed"];
+            let reached = common
+                .iter()
+                .chain(own)
+                .filter(|name| total.counts.get(**name).is_some_and(|n| *n > 0))
+                .count();
+            println!("row=g1-observation {run} lanes-{kind:?} {seeds} 0 {reached}");
+        }
     }
 }
 
@@ -147,9 +176,80 @@ fn fos_8jmrg_lab_groups_keep_their_weighted_share() {
     assert!(total.longest_neglect_ns < GROUP_WAIT_NS, "{total:?}");
 }
 
+/// Hold order checking aside, just as in the demoted-cancellation campaign.
+/// With one pinned cancellation waiter, the third bypass is the first late
+/// turn. This checks the boundary independently of the campaign's seed.
+fn check_cancel_bound(kind: Kind) {
+    use fos_fuzz::nuc03::Judge;
+    use fos_nucleus_sched::{
+        BudgetMode, CpuTopology, DispatchAction, ExhaustionPolicy, LaneKind, ThreadSpec,
+    };
+
+    for (label, last) in [("served", 1), ("bypassed", 4)] {
+        let mut judge = Judge::new(
+            kind,
+            &[CpuTopology::uniform(0, 0, 0)],
+            4,
+            Some(Oracle::Starvation),
+        );
+        judge.group(1, 100, None);
+        let lane = |id| {
+            if id == 1 {
+                LaneKind::Cancel
+            } else {
+                LaneKind::Ready
+            }
+        };
+        for id in 1..=4 {
+            judge.spawned(&ThreadSpec {
+                id,
+                home_region: 1,
+                group: 1,
+                base_priority: 4,
+                budget_ceiling: 7,
+                lane: lane(id),
+                deadline_ns: None,
+                cancel_severity: 0,
+                initial_cpu: 0,
+                home_node: 0,
+                pinned: true,
+                budget: BudgetMode::Own {
+                    remaining_ns: 1_000_000,
+                    exhaustion: ExhaustionPolicy::Throttle,
+                },
+            });
+        }
+        let mut from = None;
+        for to in [2, 3, last] {
+            assert_eq!(judge.first, None, "early cancellation starvation");
+            let action = DispatchAction::Switch {
+                from,
+                to,
+                lane: lane(to),
+                next_deadline_ns: None,
+            };
+            judge.turned(0, from.is_some(), &action);
+            from = Some(to);
+        }
+        let turns = judge.tally.counts["switch"];
+        let (step, detail) = match judge.first {
+            Some(fault) => (fault.step, format!("{:?}-{}", fault.oracle, fault.cpu)),
+            None => (0, String::from("clean")),
+        };
+        if let Ok(run) = std::env::var("FOS_G1_RUN") {
+            println!("row=g1-observation {run} cancel-{kind:?}-{label} {turns} {step} {detail}");
+        }
+        assert_eq!(turns, 3);
+        assert_eq!(step, if last == 1 { 0 } else { 3 });
+    }
+}
+
 /// Each rule has to find, alone, the defect that was planted for it.
 #[test]
 fn fos_8jmrg_lab_judge_catches_each_planted_defect() {
+    for kind in KINDS {
+        check_cancel_bound(kind);
+    }
     type Campaign = fn(Kind, u64, Plant, Option<Oracle>) -> Result<Outcome, String>;
     let starve: Campaign = |kind, seed, _, only| flood(kind, seed, true, only);
     let planted = [
@@ -235,7 +335,7 @@ fn fos_8jmrg_lab_race_catches_each_planted_mistake() {
         (false, Slip::Switched, "has its registers"),
         (false, Slip::Seen, "letters"),
         (false, Slip::Slot, "run, cap"),
-        (false, Slip::Grant, ""),
+        (false, Slip::Grant, "granted and run"),
         (false, Slip::Mask, "locks at once"),
         (false, Slip::Rest, "is not clean"),
         (false, Slip::Help, "is not clean"),
