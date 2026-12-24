@@ -294,6 +294,49 @@ def nic_observation(row, manifest, arch):
             raise ValueError(key)
 
 
+# fos-gmu0o.3.2: threads of the kernel do their work on every processor of the verified EFI, and each
+# mistake planted in them is noticed by the guest itself.
+THREADS_SCRIPT = "scripts/test_nuc03_smp_e2e.py"
+THREADS_LANES = {"NUC.03 QEMU threads x86_64": "x86_64", "NUC.03 QEMU threads aarch64": "aarch64"}
+THREADS_EFI = {"x86_64": "--x86-efi", "aarch64": "--arm-efi"}
+THREADS_CASES = {
+    "x86_64": (
+        "x86-1cpu-live", "x86-2cpu-live", "x86-4cpu-live", "x86-12cpu-numa-live", "x86-12cpu-numa-memory",
+        "x86-planted-call", "x86-planted-deaf", "x86-planted-count", "x86-planted-twice", "x86-planted-letter",
+        "x86-planted-mask", "x86-planted-record", "x86-planted-deep", "x86-planted-wide",
+        "neg-dropped-wake-detected", "neg-unlocked-counter-detected", "neg-reg-corruption-detected",
+        "neg-idle-secondary-detected", "neg-missing-efi-did-not-run"),
+    "aarch64": (
+        "aarch64-1cpu-live", "aarch64-2cpu-live", "aarch64-4cpu-live", "aarch64-4cpu-gicv2-live",
+        "aarch64-8cpu-numa-live", "aarch64-4cpu-gap-live",
+        "aarch64-planted-call", "aarch64-planted-deaf", "aarch64-planted-count", "aarch64-planted-twice",
+        "aarch64-planted-letter", "aarch64-planted-mask", "aarch64-planted-record", "aarch64-planted-deep",
+        "aarch64-planted-wide",
+        "neg-double-queued-detected", "neg-shared-queue-lock-detected", "neg-linearizability-break-detected",
+        "neg-missing-efi-did-not-run"),
+}
+
+
+def threads_observation(row, manifest, arch):
+    """One closing row for this run: every guest of the architecture did what its case asks."""
+    if not isinstance(row, dict):
+        raise ValueError("unexpected row")
+    expected = dict(arch=arch, run="threads-" + uuid.UUID(manifest["run"]).hex, tree=manifest["tree"],
+                    embedding="Native", status="passed")
+    if set(row) != expected.keys() | {"efi_sha256", "workload", "cases"}:
+        raise ValueError("row schema")
+    for key, value in expected.items():
+        if type(row[key]) is not str or row[key] != value:
+            raise ValueError(key)
+    digest = row["efi_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
+        raise ValueError("efi_sha256")
+    if type(row["workload"]) is not int or not 0 <= row["workload"] < 1 << 32:
+        raise ValueError("workload")
+    if row["cases"] != dict.fromkeys(THREADS_CASES[arch], "pass"):
+        raise ValueError("cases")
+
+
 # fos-pi7oj: one program makes every call of the frozen Tier 0 list in the guest, and each answer is
 # compared with a recorded run on stock Linux.
 TIER0_SCRIPT = "scripts/test_tier0_e2e.py"

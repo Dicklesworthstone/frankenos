@@ -28,6 +28,10 @@ Exercises the real booted `fos-boot.efi` images on BOTH `x86_64` (`q35`) and
     unlocked shared counter, shared run-queue lock, register corruption, broken
     linearizability, idle secondary CPU) and real subprocess missing-EFI exit 2.
 
+This script reports what the images it was given did. It cannot know which source they were built
+from, so it calls no result qualifying. The landing gate does: it builds both images itself and
+runs `--arch` once for each (`frame_evidence.threads_observation`).
+
 Strict Doctrine C5 exit contract:
   0 = passed
   1 = failed
@@ -115,6 +119,27 @@ PLANTED = {
     "deep": "reason=overflow stack=",
     "wide": "reason=overflow stack=",
 }
+# One damaged line of a sound guest for each rule of `judge_sched_smp`, and the answer it has to get.
+DAMAGED = (
+    ("neg-dropped-wake-detected", "x86_64", "drop_wake=0", "drop_wake=1", "dropped_wake_detected"),
+    ("neg-double-queued-detected", "aarch64", "dq_err=0", "dq_err=1", "double_queued_detected"),
+    ("neg-unlocked-counter-detected", "x86_64", "counter=32", "counter=31", "unlocked_shared_counter_mismatch"),
+    ("neg-shared-queue-lock-detected", "aarch64", "unique_locks=4", "unique_locks=1", "shared_queue_lock_or_cpu_mismatch"),
+    ("neg-reg-corruption-detected", "x86_64", "reg_err=0", "reg_err=1", "reg_corruption_detected"),
+    ("neg-linearizability-break-detected", "aarch64", "lin_objs=3/3", "lin_objs=2/3", "linearizability_failed"),
+    ("neg-idle-secondary-detected", "x86_64", "active_cpus=4", "active_cpus=3", "idle_secondary_cpu"),
+)
+PREFIX = "fos-gmu0o.3.2-"
+ISA_OF = {PREFIX + case: arch for case, arch, *_ in DAMAGED} | {
+    case: arch for case in ALL_CASES for short, arch in (("x86", "x86_64"), ("aarch64", "aarch64"))
+    if case.startswith(f"{PREFIX}{short}-")}
+
+
+def cases_of(arch: str | None) -> list[str]:
+    """The cases of one architecture, or all. The missing image belongs to both."""
+    return [case for case in ALL_CASES if arch is None or ISA_OF.get(case, arch) == arch]
+
+
 # What a guest has to say to 32 rounds on 12 processors, and what the largest guests can carry.
 MEMORY = "reason=memory"
 MOST_ROUNDS = 8
@@ -267,12 +292,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="NUC.03 multicore secondary-CPU scheduler dual-ISA E2E verifier")
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
-    parser.add_argument("--timeout", type=int, default=45)
+    parser.add_argument("--arch", choices=("x86_64", "aarch64"), help="only the cases of this architecture")
+    parser.add_argument("--timeout", type=int, default=120, help="seconds without a word before a guest counts as hung")
     parser.add_argument("--at-once", type=int, default=2, help="how many guests run at a time")
     parser.add_argument("--workload", type=int, default=secrets.randbits(32),
                         help="what the seeds and rounds of all boots are drawn from")
     parser.add_argument("--keep-scratch", action="store_true")
     args = parser.parse_args(argv)
+    planned = cases_of(args.arch)
+    x86, arm = (args.arch in (None, isa) for isa in ("x86_64", "aarch64"))
 
     run_id = f"nuc03-smp-{uuid.uuid4().hex[:8]}"
     tree = xcpu.current_git_tree()
@@ -289,17 +317,17 @@ def main(argv: list[str] | None = None) -> int:
     aavmf = lab06.find_edk2_firmware("aarch64")
 
     missing: list[str] = []
-    if not args.x86_efi.is_file():
+    if x86 and not args.x86_efi.is_file():
         missing.append(f"missing x86_64 EFI: {args.x86_efi}")
-    if not args.arm_efi.is_file():
+    if arm and not args.arm_efi.is_file():
         missing.append(f"missing aarch64 EFI: {args.arm_efi}")
-    if not x86_qemu:
+    if x86 and not x86_qemu:
         missing.append("missing qemu-system-x86_64")
-    if not arm_qemu:
+    if arm and not arm_qemu:
         missing.append("missing qemu-system-aarch64")
-    if not ovmf:
+    if x86 and not ovmf:
         missing.append("missing OVMF firmware")
-    if not aavmf:
+    if arm and not aavmf:
         missing.append("missing AAVMF firmware")
 
     if missing:
@@ -309,10 +337,10 @@ def main(argv: list[str] | None = None) -> int:
             "tree": tree,
             "status": "did_not_run",
             "missing": missing,
-            "expected": len(ALL_CASES),
+            "expected": len(planned),
             "passed": 0,
             "failed": 0,
-            "unrun": len(ALL_CASES),
+            "unrun": len(planned),
             "exit_code": 2,
         }
         print(json.dumps(summary, sort_keys=True))
@@ -320,10 +348,9 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(work_dir, ignore_errors=True)
         return 2
 
-    x86_efi_bytes = args.x86_efi.read_bytes()
-    arm_efi_bytes = args.arm_efi.read_bytes()
-    x86_sha = sha256_bytes(x86_efi_bytes)
-    arm_sha = sha256_bytes(arm_efi_bytes)
+    x86_efi_bytes = args.x86_efi.read_bytes() if x86 else b""
+    arm_efi_bytes = args.arm_efi.read_bytes() if arm else b""
+    efi_sha = {isa: sha256_bytes(data) for isa, data in (("x86_64", x86_efi_bytes), ("aarch64", arm_efi_bytes)) if data}
     x86_info, _, _ = frm01.staging_inputs("x86_64")
     x86_wire = frm01.encode_boot_info(x86_info)
     frm01.decode_and_validate_boot_info(x86_wire)
@@ -343,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
          ["-smp", "4", "-machine", "gic-version=2"]),
         ("fos-gmu0o.3.2-aarch64-8cpu-numa-live", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu, 8, xcpu.ARM_NUMA_8_ARGS),
     ]
+    matrix = [row for row in matrix if row[0] in planned]
 
     # What each boot has to do is drawn before it starts.
     draw = random.Random(args.workload)
@@ -351,8 +379,9 @@ def main(argv: list[str] | None = None) -> int:
         boots.append((cid, arch, efi_b, wire, fw, qbin, ncpus, extra_args, None))
         if ncpus == 12:
             boots.append((cid.removesuffix("live") + "memory", arch, efi_b, wire, fw, qbin, ncpus, extra_args, "memory"))
-    boots.append(("fos-gmu0o.3.2-aarch64-4cpu-gap-live", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu, 4,
-                  gap_args(arm_qemu, work_dir), "gap"))
+    if arm:
+        boots.append(("fos-gmu0o.3.2-aarch64-4cpu-gap-live", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu, 4,
+                      gap_args(arm_qemu, work_dir), "gap"))
     for cid, arch, efi_b, wire, fw, qbin, ncpus, extra_args in matrix:
         if cid.endswith("-4cpu-live"):
             boots += [(f"{cid.removesuffix('-4cpu-live')}-planted-{slip}", arch, efi_b, wire, fw, qbin, ncpus,
@@ -424,19 +453,14 @@ def main(argv: list[str] | None = None) -> int:
             extra={**workload, "marker": kv},
         )
 
-    for cid, arch, mut_fn, expect_sub in (
-        ("fos-gmu0o.3.2-neg-dropped-wake-detected", "x86_64", lambda s: s.replace("drop_wake=0", "drop_wake=1", 1), "dropped_wake_detected"),
-        ("fos-gmu0o.3.2-neg-double-queued-detected", "aarch64", lambda s: s.replace("dq_err=0", "dq_err=1", 1), "double_queued_detected"),
-        ("fos-gmu0o.3.2-neg-unlocked-counter-detected", "x86_64", lambda s: s.replace("counter=32", "counter=31", 1), "unlocked_shared_counter_mismatch"),
-        ("fos-gmu0o.3.2-neg-shared-queue-lock-detected", "aarch64", lambda s: s.replace("unique_locks=4", "unique_locks=1", 1), "shared_queue_lock_or_cpu_mismatch"),
-        ("fos-gmu0o.3.2-neg-reg-corruption-detected", "x86_64", lambda s: s.replace("reg_err=0", "reg_err=1", 1), "reg_corruption_detected"),
-        ("fos-gmu0o.3.2-neg-linearizability-break-detected", "aarch64", lambda s: s.replace("lin_objs=3/3", "lin_objs=2/3", 1), "linearizability_failed"),
-        ("fos-gmu0o.3.2-neg-idle-secondary-detected", "x86_64", lambda s: s.replace("active_cpus=4", "active_cpus=3", 1), "idle_secondary_cpu"),
-    ):
+    for case, arch, sound, damaged, expect_sub in DAMAGED:
+        cid = PREFIX + case
+        if cid not in planned:
+            continue
         step += 1
         if arch in captures:
             att, ser, ncpus = captures[arch]
-            ok_m, reason_m, _kv = judge_sched_smp(mut_fn(ser), arch, att, ncpus)
+            ok_m, reason_m, _kv = judge_sched_smp(ser.replace(sound, damaged, 1), arch, att, ncpus)
             caught = (not ok_m) and (expect_sub in reason_m)
         else:
             caught, reason_m = False, "missing_live_capture"
@@ -502,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     seen = Counter(str(e["case_id"]) for e in events)
-    expected_set = set(ALL_CASES)
+    expected_set = set(planned)
     missing_cases = sorted(expected_set - set(seen))
     foreign_cases = sorted(set(seen) - expected_set)
     dup_cases = sorted(cid for cid, cnt in seen.items() if cnt != 1)
@@ -521,29 +545,36 @@ def main(argv: list[str] | None = None) -> int:
     replay_cmd = (
         f"python3 -IB scripts/test_nuc03_smp_e2e.py --x86-efi {args.x86_efi} "
         f"--arm-efi {args.arm_efi} --timeout {args.timeout} --workload {args.workload}"
+        + (f" --arch {args.arch}" if args.arch else "")
     )
     assert canary not in replay_cmd
 
-    overall_rc = 0 if failed == 0 and passed == len(ALL_CASES) else 1
+    overall_rc = 0 if failed == 0 and passed == len(planned) else 1
     summary = {
         "schema": "fos.nuc03.smp.e2e.summary.v1",
         "run_id": run_id,
         "tree": tree,
-        "x86_efi_sha256": x86_sha,
-        "arm_efi_sha256": arm_sha,
-        "expected": len(ALL_CASES),
+        "efi_sha256": efi_sha,
+        "expected": len(planned),
         "passed": passed,
         "failed": failed,
         "unrun": len(missing_cases),
         "missing_cases": missing_cases,
         "foreign_cases": foreign_cases,
         "duplicate_cases": dup_cases,
-        "qualifies_qemu_tcg_dual_isa_smp_sched": overall_rc == 0,
         "events_path": str(events_path),
         "replay_cmd": replay_cmd,
         "exit_code": overall_rc,
     }
     print(json.dumps(summary, sort_keys=True))
+    landing = os.environ.get("FOS_FRAME_RUN")
+    if landing and args.arch:
+        # The only line that the landing gate keeps: public fields, no host paths or guest bytes.
+        print("row=threads " + json.dumps({
+            "arch": args.arch, "run": "threads-" + uuid.UUID(landing).hex, "tree": tree, "embedding": "Native",
+            "efi_sha256": efi_sha[args.arch], "status": "failed" if overall_rc else "passed", "workload": args.workload,
+            "cases": {str(e["case_id"]).removeprefix(PREFIX): e["status"] for e in events},
+        }, sort_keys=True))
     return overall_rc
 
 

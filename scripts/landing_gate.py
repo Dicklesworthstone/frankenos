@@ -4465,6 +4465,32 @@ def nic_verdict(log, rc, manifest, arch, efi):
     return closing_verdict(log, rc, "row=nic ", lambda line: nic_row(line, manifest, arch), {"efi_sha256": efi})
 
 
+def threads_row(line, manifest, arch):
+    if not line.startswith("row=threads "):
+        raise ValueError("row prefix")
+    try:
+        row = decode(line.removeprefix("row=threads "))
+    except (ValueError, RecursionError):
+        raise ValueError("row encoding") from None
+    frame.threads_observation(row, manifest, arch)
+    return row
+
+
+def threads_failed(line, arch):
+    """The cases of a refused run that did not pass, by their frozen names only."""
+    try:
+        row = decode(line.removeprefix("row=threads "))
+    except (ValueError, RecursionError):
+        return ""
+    cases = row.get("cases") if isinstance(row, dict) else None
+    wrong = [name for name in frame.THREADS_CASES[arch] if isinstance(cases, dict) and cases.get(name) != "pass"]
+    return " failed=" + ",".join(wrong) if wrong else ""
+
+
+def threads_verdict(log, rc, manifest, arch, efi):
+    return closing_verdict(log, rc, "row=threads ", lambda line: threads_row(line, manifest, arch), {"efi_sha256": efi})
+
+
 def tier0_row(line, manifest, arch):
     if not line.startswith("row=tier0 "):
         raise ValueError("row prefix")
@@ -4536,7 +4562,7 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         for name, v in active_verifiers.items()
     }
     lab02_result, lab02_binaries = ("", None), None
-    frame_logs, nic_logs, rel_logs, tier0_logs, efi = {}, {}, {}, {}, {}
+    frame_logs, nic_logs, threads_logs, rel_logs, tier0_logs, efi = {}, {}, {}, {}, {}, {}
     rel01_builder = None
     programs = {}
     seen = set()
@@ -4562,7 +4588,7 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         else:
             # A local QEMU lane runs exported files and is bound to the verified EFI instead.
             needs_source = (
-                target not in ("fmt", mir.G2_LANE) and target not in frame.NIC_LANES
+                target not in ("fmt", mir.G2_LANE) and target not in frame.NIC_LANES | frame.THREADS_LANES
                 and target not in frame.REL_LANES and target not in frame.TIER0_LANES
                 and (target not in lanes or target in (mir.LANE, gov02.LANE, agt01.LANE))
             )
@@ -4574,6 +4600,8 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
             frame_logs[target] = (log, rc)
         elif target in frame.NIC_LANES:
             nic_logs[target] = (log, rc)
+        elif target in frame.THREADS_LANES:
+            threads_logs[target] = (log, rc)
         elif target in frame.REL_LANES:
             rel_logs[target] = (log, rc)
         elif target in frame.TIER0_LANES:
@@ -4679,6 +4707,9 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     for name, (log, rc) in nic_logs.items():
         arch = frame.NIC_LANES[name]
         results[name] = nic_verdict(log, rc, expected, arch, efi.get(arch))
+    for name, (log, rc) in threads_logs.items():
+        arch = frame.THREADS_LANES[name]
+        results[name] = threads_verdict(log, rc, expected, arch, efi.get(arch))
     for name, (log, rc) in rel_logs.items():
         arch = frame.REL_LANES[name]
         suite = {isa: lane for lane, isa in frame.LANES.items()}[arch]
@@ -4743,6 +4774,14 @@ def record(manifest, target, rc, log, ended=None):
                 lines.append("row=nic " + json.dumps(row, sort_keys=True))
             except ValueError as exc:
                 lines.append(f"row=invalid-nic mismatch={exc}")
+        elif target in frame.THREADS_LANES:
+            if not line.startswith("row="):
+                continue
+            arch = frame.THREADS_LANES[target]
+            try:
+                lines.append("row=threads " + json.dumps(threads_row(line, manifest, arch), sort_keys=True))
+            except ValueError as exc:
+                lines.append(f"row=invalid-threads mismatch={exc}{threads_failed(line, arch)}")
         elif target in frame.REL_LANES:
             if not line.startswith("row="):
                 continue
@@ -5054,7 +5093,7 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
     verified_rel01 = None
     verified_programs = {}
     # Every QEMU lane boots the EFI this run built and verified, from the export.
-    guests = frame.LANES | frame.NIC_LANES | frame.REL_LANES | frame.TIER0_LANES
+    guests = frame.LANES | frame.NIC_LANES | frame.THREADS_LANES | frame.REL_LANES | frame.TIER0_LANES
     disks = frame.REL_LANES | frame.TIER0_LANES
 
     def is_local(name):
@@ -5382,6 +5421,8 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
         commands[name] = ["python3", "-IB", frame.script(isa), "--efi", frame.product(isa)]
     for name, isa in frame.NIC_LANES.items():
         commands[name] = ["python3", "-IB", frame.NIC_SCRIPT, "--arch", isa, "--efi", frame.product(isa)]
+    for name, isa in frame.THREADS_LANES.items():
+        commands[name] = ["python3", "-IB", frame.THREADS_SCRIPT, "--arch", isa, frame.THREADS_EFI[isa], frame.product(isa)]
     commands[REL01_BUILD] = rel01_build_command(remote, lab02_target)
     for name, isa in frame.PROGRAMS.items():
         commands[name] = remote + frame.program_build(isa)

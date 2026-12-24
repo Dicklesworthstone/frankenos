@@ -449,6 +449,13 @@ def build_nic_log(manifest, arch, efi_digest):
     return "row=nic " + json.dumps(row, sort_keys=True)
 
 
+def build_threads_log(manifest, arch, efi_digest):
+    row = dict(arch=arch, run="threads-" + uuid.UUID(manifest["run"]).hex, tree=manifest["tree"], embedding="Native",
+               efi_sha256=efi_digest, status="passed", workload=7,
+               cases=dict.fromkeys(gate.frame.THREADS_CASES[arch], "pass"))
+    return "row=threads " + json.dumps(row, sort_keys=True)
+
+
 def build_tier0_log(manifest, arch, efi_digest, builder):
     row = dict(gate.tier0.planned(arch), arch=arch, run="tier0-" + uuid.UUID(manifest["run"]).hex,
                tree=manifest["tree"], embedding="Native", status="passed", changed=[],
@@ -520,6 +527,9 @@ def build_complete_positive_receipts(manifest, verifiers, lab10_stdout):
         elif name in gate.frame.NIC_LANES:
             arch = gate.frame.NIC_LANES[name]
             receipts.append(gate.record(manifest, name, 0, build_nic_log(manifest, arch, efi_digests[arch])))
+        elif name in gate.frame.THREADS_LANES:
+            arch = gate.frame.THREADS_LANES[name]
+            receipts.append(gate.record(manifest, name, 0, build_threads_log(manifest, arch, efi_digests[arch])))
         elif name == gate.REL01_BUILD:
             body = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.2s\n"
             log = signed_rch_log(cmd, body, files) + f"row=rel01-build {rel01_builder}\n"
@@ -729,7 +739,8 @@ def offload_ends(ctrl_repo, scratch, record_event):
         files = {name: row for name, row in gate.exported_files().items() if not name.startswith(".git/")}
     lanes = (*gate.frame.BUILDS, *gate.frame.PROGRAMS, gate.REL01_BUILD)
     attempts = {name: f"rchw-{uuid.uuid4()}" for name in lanes}
-    guests = {*gate.frame.LANES, *gate.frame.NIC_LANES, *gate.frame.REL_LANES, *gate.frame.TIER0_LANES}
+    guests = {*gate.frame.LANES, *gate.frame.NIC_LANES, *gate.frame.THREADS_LANES, *gate.frame.REL_LANES,
+              *gate.frame.TIER0_LANES}
     open_ends = {"efi-x86_64": "selection_unconfirmed", "efi-aarch64": "completion_unconfirmed",
                  gate.REL01_BUILD: "completion_unconfirmed"}
     ends = {"efi-x86_64": "selection", "efi-aarch64": "lost", gate.REL01_BUILD: "lost", "linux-program-x86_64": "built"}
