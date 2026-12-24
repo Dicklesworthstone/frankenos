@@ -427,6 +427,49 @@ fn scheduled_cleanup_stays_with_the_original_model_if_callback_replaces_backend(
 }
 
 #[test]
+fn selective_flush_loss_keeps_old_sectors_despite_a_successful_reply() {
+    use fos_lab::devices::{BlockFaultPlan, DeviceError, FlushOutcome, SimulatedBlockDevice};
+
+    for reorder in [false, true] {
+        let plan = BlockFaultPlan {
+            reorder_unflushed_writes: reorder,
+            ..BlockFaultPlan::default()
+        };
+        let mut dev = SimulatedBlockDevice::new(3, 128, plan);
+        let payload = |value| vec![value; 100];
+        dev.write_block(0, &payload(1)).unwrap();
+        dev.flush().unwrap();
+        dev.write_block(0, &payload(2)).unwrap();
+        dev.write_block(1, &payload(3)).unwrap();
+        dev.write_block(2, &payload(4)).unwrap();
+        dev.write_block(0, &payload(5)).unwrap();
+        assert_eq!(
+            dev.flush_losing_writes_to(&[1, 3]),
+            Err(DeviceError::OutOfBoundsLba(3))
+        );
+        let mut honest = dev.clone();
+        let success = honest.flush().unwrap();
+        assert_eq!(success, FlushOutcome::Committed { epoch: 2 });
+        assert_eq!(dev.flush_losing_writes_to(&[0, 2]), Ok(success));
+        assert_ne!(dev.raw_sector(0), honest.raw_sector(0));
+        assert_eq!(dev.raw_sector(1), honest.raw_sector(1));
+        assert_ne!(dev.raw_sector(2), honest.raw_sector(2));
+        dev.flush().unwrap();
+        assert!(dev.inject_power_loss().is_empty());
+        let old = dev.raw_read_verified(0).unwrap().unwrap();
+        assert_eq!((old.epoch, old.payload), (1, payload(1).as_slice()));
+        let new = dev.raw_read_verified(1).unwrap().unwrap();
+        assert_eq!((new.epoch, new.payload), (2, payload(3).as_slice()));
+        assert_eq!(dev.raw_read_verified(2), Ok(None));
+        assert!(dev.dropped_flush_epochs.is_empty());
+        let recovered = dev.recover_durable_prefix().unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[&0], payload(1));
+        assert_eq!(recovered[&1], payload(3));
+    }
+}
+
+#[test]
 fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
     use fos_lab::services::LabTurn;
     use fos_seam::{Pending, Submit};

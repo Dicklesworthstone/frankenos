@@ -100,7 +100,7 @@ pub struct SimulatedBlockDevice {
     sector_count: usize,
     /// Authoritative raw disk media (may hold torn or bit-flipped bytes after a fault).
     media: Vec<Vec<u8>>,
-    /// Durable clean snapshot as of the last acknowledged flush barrier.
+    /// Snapshot of writes that actually reached media at a flush barrier.
     last_flushed_media: Vec<Vec<u8>>,
     /// Volatile write-back queue of unflushed writes.
     staged: Vec<PendingWrite>,
@@ -246,10 +246,20 @@ impl SimulatedBlockDevice {
         Ok(seq)
     }
 
-    /// Flush barrier: persists staged writes to media, advancing `committed_epoch`.
+    /// An honest barrier persists every staged write before replying.
     pub fn flush(&mut self) -> Result<FlushOutcome, DeviceError> {
+        self.flush_losing_writes_to(&[])
+    }
+
+    /// Model a dishonest barrier (§18.12). The caller sees the same success
+    /// as a normal flush, but every pending write to a selected LBA vanishes.
+    /// Read raw media to determine which version survived.
+    pub fn flush_losing_writes_to(&mut self, lost: &[usize]) -> Result<FlushOutcome, DeviceError> {
         if self.disappeared {
             return Err(DeviceError::DeviceDisappeared);
+        }
+        if let Some(&lba) = lost.iter().find(|&&lba| lba >= self.sector_count) {
+            return Err(DeviceError::OutOfBoundsLba(lba));
         }
         let attempted_epoch = self.next_epoch;
         if self.fault_plan.drop_next_flush_completion {
@@ -259,6 +269,18 @@ impl SimulatedBlockDevice {
                 .push(format!("flush_completion_lost epoch={attempted_epoch}"));
             return Ok(FlushOutcome::CompletionLost {
                 epoch_attempted: attempted_epoch,
+            });
+        }
+        if !lost.is_empty() {
+            self.staged.retain(|w| {
+                if lost.contains(&w.lba) {
+                    self.trace.push(format!(
+                        "flush_lost epoch={attempted_epoch} seq={} lba={}",
+                        w.seq, w.lba
+                    ));
+                    return false;
+                }
+                true
             });
         }
         if self.fault_plan.reorder_unflushed_writes {
