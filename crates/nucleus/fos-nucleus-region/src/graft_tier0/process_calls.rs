@@ -7,12 +7,59 @@
 
 use super::calls::Program;
 use super::linux_abi::common::{
-    errno::{ECHILD, EINVAL, ENOSYS, ESRCH},
+    errno::{ECHILD, EINVAL, ESRCH},
+    rusage::{RU_BYTES, RU_MAXRSS, RU_STIME, RU_UTIME},
     wait::{__WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WNOHANG, WUNTRACED},
 };
 
 /// The options that `wait4` knows.
 const OPTIONS: u64 = WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE;
+
+/// Time on the CPU. Keep fractions of a microsecond until the last addition,
+/// including the time of children that a child itself waited for (fos-1sq19).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CpuTime {
+    pub user_ns: u64,
+    pub system_ns: u64,
+}
+
+impl CpuTime {
+    pub const fn plus(self, other: Self) -> Self {
+        Self {
+            user_ns: self.user_ns.saturating_add(other.user_ns),
+            system_ns: self.system_ns.saturating_add(other.system_ns),
+        }
+    }
+
+    /// Linux getrusage(2). Each time is a timeval, in seconds and microseconds.
+    /// Leave the rest, which neither embedding measures, zero.
+    fn rusage(self) -> [u8; RU_BYTES] {
+        let mut wire = [0; RU_BYTES];
+        for (place, ns) in [
+            (RU_UTIME..RU_STIME, self.user_ns),
+            (RU_STIME..RU_MAXRSS, self.system_ns),
+        ] {
+            let (seconds, micros) = wire[place].split_at_mut(8);
+            seconds.copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+            micros.copy_from_slice(&(ns % 1_000_000_000 / 1_000).to_le_bytes());
+        }
+        wire
+    }
+}
+
+/// A fork starts both accounts at zero. An exec keeps both.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Usage {
+    pub own: CpuTime,
+    pub waited: CpuTime,
+}
+
+impl Usage {
+    /// What the parent receives on reaping this process.
+    pub const fn total(self) -> CpuTime {
+        self.own.plus(self.waited)
+    }
+}
 
 /// A process that its parent has not waited for yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,8 +79,9 @@ pub trait Parent: Program {
     /// Its children, in any order.
     fn children(&self) -> impl Iterator<Item = Child>;
 
-    /// Forget the child `pid`, which has ended.
-    fn forget(&mut self, pid: u64);
+    /// Remove the ended child and add its total to the caller's waited time.
+    /// Return just that child's total, once.
+    fn reap(&mut self, pid: u64) -> Option<CpuTime>;
 }
 
 /// What a `wait4` finds among the children that it is about.
@@ -115,14 +163,18 @@ pub fn wait4<P: Parent>(parent: &mut P, args: [u64; 6]) -> Result<Outcome, P::St
         Found::Running => return Ok(Outcome::Wait(want)),
         Found::Ended { pid, status } => (pid, status),
     };
-    if args[3] != 0 {
-        // Nothing measures what one child used.
-        return Ok(Outcome::Return(-ENOSYS));
-    }
-    // The child is gone even if its parent cannot be told how it ended.
-    parent.forget(pid);
+    // Both bad addresses consume the child. Linux copies status first, so
+    // a fault there leaves usage alone, and overlapping buffers end in usage.
+    let Some(used) = parent.reap(pid) else {
+        return Ok(Outcome::Return(-ECHILD));
+    };
     if args[1] != 0
         && let Err(errno) = parent.write(args[1], &status.to_le_bytes())?
+    {
+        return Ok(Outcome::Return(errno));
+    }
+    if args[3] != 0
+        && let Err(errno) = parent.write(args[3], &used.rusage())?
     {
         return Ok(Outcome::Return(errno));
     }
@@ -137,9 +189,14 @@ mod tests {
     use super::*;
     use crate::elf_loader::TargetIsa;
     use crate::graft_tier0::linux_abi::common::errno::EFAULT;
-    use crate::graft_tier0::linux_calls::Calls;
+    use crate::graft_tier0::linux_calls::{Calls, Who};
+    use crate::graft_tier0::{
+        GraftTier0Runtime, GraftZoneExec, PagePerm, ProcessPersona, UserAddressSpace,
+    };
     use alloc::{vec, vec::Vec};
     use core::convert::Infallible;
+    use fos_frame_sync::AllocBudget;
+    use fos_nucleus_object::Rights;
 
     #[test]
     fn fos_v32sw_the_lab_waits_for_a_child_as_linux_does() {
@@ -205,8 +262,13 @@ mod tests {
             self.children.iter().copied()
         }
 
-        fn forget(&mut self, pid: u64) {
-            self.children.retain(|child| child.pid != pid);
+        fn reap(&mut self, pid: u64) -> Option<CpuTime> {
+            let at = self
+                .children
+                .iter()
+                .position(|c| c.pid == pid && c.ended.is_some())?;
+            self.children.remove(at);
+            Some(CpuTime::default())
         }
     }
 
@@ -266,22 +328,155 @@ mod tests {
         assert_eq!(wait(&mut bare, -1, 0, 0), Outcome::Return(6));
         assert_eq!(wait(&mut bare, -1, 0, 0), Outcome::Wait(-1));
         assert_eq!(wait(&mut bare, -1, WNOHANG, 0), Outcome::Return(0));
-        bare.forget(7);
+        assert_eq!(bare.reap(7), None);
+        bare.children[0].ended = Some(ended_with(9));
+        assert_eq!(wait(&mut bare, 7, 0, 0), Outcome::Return(7));
         assert_eq!(find(bare.children(), 4, -1), Found::Nobody);
         assert_eq!(wait(&mut bare, -1, 0, 0), Outcome::Return(-ECHILD));
     }
 
-    /// Nothing measures what a child used. A program that asks is told so, and
-    /// can still learn how the child ended.
+    /// A bad second destination cannot undo a successful first copy.
     #[test]
-    fn fos_v32sw_a_child_whose_use_is_asked_for_is_not_lost() {
+    fn fos_1sq19_a_fault_writing_usage_leaves_status_and_consumes_the_child() {
         let mut bare = Bare {
             status: [0xA5; 4],
             children: vec![child(5, 4, Some(3))],
         };
-        assert_eq!(wait(&mut bare, -1, 0, 0x2000), Outcome::Return(-ENOSYS));
-        assert_eq!((bare.status, bare.children.len()), ([0xA5; 4], 1));
-        assert_eq!(wait(&mut bare, -1, 0, 0), Outcome::Return(5));
+        assert_eq!(wait(&mut bare, -1, 0, 0x2000), Outcome::Return(-EFAULT));
         assert_eq!(bare.status, [0, 3, 0, 0]);
+        assert_eq!(wait(&mut bare, -1, 0, 0), Outcome::Return(-ECHILD));
+    }
+
+    /// Run both lab interpreters through sleeps and futex waits.
+    #[test]
+    fn fos_1sq19_the_lab_charges_instructions_and_calls_but_no_wait() {
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let budget = &mut AllocBudget::unlimited();
+            let rights = Rights::READ.union(Rights::WRITE);
+            let mut zone =
+                GraftZoneExec::try_new_confined_zone(rights, 100, 1_000_000, budget).unwrap();
+            let who = Who {
+                pid: 1,
+                ppid: 0,
+                uid: 1000,
+                gid: 1000,
+                children: [0; 3],
+            };
+            let elf = Calls::time_and_identity().program(isa, who, false);
+            let before = zone.graft.now_ms();
+            let report = zone
+                .exec_static_elf64(&elf, isa, &["calls"], &[], b"", 100_000, budget)
+                .unwrap();
+            assert_eq!((report.fault, report.pid), (None, who.pid));
+            assert_eq!(zone.graft.now_ms() - before, 28);
+            let used = zone.graft.process(report.pid).unwrap().usage.own;
+            assert!(used.user_ns > 0 && used.system_ns > 0);
+            assert_eq!(used.system_ns, report.syscalls_executed);
+            assert_eq!(used.user_ns + used.system_ns, report.steps_executed);
+        }
+    }
+
+    /// One grandchild is reaped, one is not. Fractions must cross the
+    /// microsecond boundary before conversion, even on a failed copy.
+    #[test]
+    fn fos_1sq19_only_waited_time_follows_a_child_through_exec_and_exit() {
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut lab = GraftTier0Runtime::new();
+            let mut budget = AllocBudget::unlimited();
+            let mut memory = UserAddressSpace::new();
+            let rw = PagePerm {
+                read: true,
+                write: true,
+                exec: false,
+            };
+            memory.map_page(0x1000, rw, &mut budget).unwrap();
+            let parent = lab
+                .spawn_process(0, isa, ProcessPersona::PureLinux, 1, &mut budget)
+                .unwrap();
+            let run = |lab: &mut GraftTier0Runtime, pid, user_ns, system_ns| {
+                let at = lab
+                    .procs
+                    .as_slice()
+                    .iter()
+                    .position(|p| p.pid == pid)
+                    .unwrap();
+                lab.procs.get_mut(at).unwrap().usage.own = CpuTime { user_ns, system_ns };
+            };
+            run(&mut lab, parent, 9_000_000_000, 9_000_000_000);
+            let child = lab.sys_fork(parent, &mut budget).unwrap();
+            assert_eq!(lab.process(child).unwrap().usage, Usage::default());
+            run(&mut lab, child, 999_999_900, 1_250_000_800);
+            let first = lab.sys_fork(child, &mut budget).unwrap();
+            let second = lab.sys_fork(child, &mut budget).unwrap();
+            run(&mut lab, first, 1_125, 400);
+            run(&mut lab, second, 7_000_000_000, 4_000_000_000);
+            lab.sys_exit(first, 2).unwrap();
+            lab.sys_exit(second, 3).unwrap();
+            assert_eq!(lab.process(child).unwrap().usage.waited, CpuTime::default());
+            let fault = [first, 0, 0, 8, 0, 0];
+            assert_eq!(
+                lab.sys_wait4(child, fault, &mut memory),
+                Ok(Outcome::Return(-EFAULT))
+            );
+            assert_eq!(
+                lab.sys_wait4(child, fault, &mut memory),
+                Ok(Outcome::Return(-ECHILD))
+            );
+            lab.sys_exec(child, 2).unwrap();
+            let later = lab.sys_fork(child, &mut budget).unwrap();
+            assert_eq!(lab.process(later).unwrap().usage, Usage::default());
+            run(&mut lab, later, 80, 15);
+            lab.sys_exit(later, 0).unwrap();
+            let neither = [later, 0, 0, 0, 0, 0];
+            assert_eq!(
+                lab.sys_wait4(child, neither, &mut memory),
+                Ok(Outcome::Return(later as i64))
+            );
+            lab.advance_clock(60_000);
+            lab.sys_exit(child, 37).unwrap();
+            let usage = 0x1011;
+            memory
+                .write_bytes(usage - 1, &[0xA5; RU_BYTES + 2])
+                .unwrap();
+            // Deliberately overlap the destinations, as in the Linux probe.
+            let args = [child, usage, 0, usage, 0, 0];
+            assert_eq!(
+                lab.sys_wait4(parent, args, &mut memory),
+                Ok(Outcome::Return(child as i64))
+            );
+            assert_eq!(
+                lab.sys_wait4(parent, args, &mut memory),
+                Ok(Outcome::Return(-ECHILD))
+            );
+            let mut got = [0; RU_BYTES + 2];
+            memory.read_bytes(usage - 1, &mut got).unwrap();
+            let mut expected = [0; RU_BYTES + 2];
+            expected[0] = 0xA5;
+            expected[RU_BYTES + 1] = 0xA5;
+            for (offset, value) in [
+                (RU_UTIME, 1u64),
+                (RU_UTIME + 8, 1),
+                (RU_STIME, 1),
+                (RU_STIME + 8, 250_001),
+            ] {
+                expected[1 + offset..9 + offset].copy_from_slice(&value.to_le_bytes());
+            }
+            assert_eq!(got, expected);
+            let totals = lab.process(parent).unwrap().usage;
+            assert_eq!(
+                totals.own,
+                CpuTime {
+                    user_ns: 9_000_000_000,
+                    system_ns: 9_000_000_000
+                }
+            );
+            assert_eq!(
+                totals.waited,
+                CpuTime {
+                    user_ns: 1_000_001_105,
+                    system_ns: 1_250_001_215
+                }
+            );
+        }
     }
 }

@@ -233,6 +233,7 @@ pub struct GraftProcess {
     pub sigmask: u64,
     pub active_signal_frame: Option<SignalFrame>,
     pub settings: calls::Settings,
+    pub usage: process_calls::Usage,
 }
 
 /// How many descriptors a program that the lab runs may have.
@@ -355,11 +356,21 @@ impl process_calls::Parent for LabCaller<'_> {
             })
     }
 
-    fn forget(&mut self, pid: u64) {
-        let at = self.procs.as_slice().iter().position(|p| p.pid == pid);
-        if let Some(child) = at.and_then(|at| self.procs.get_mut(at)) {
-            child.state = ProcState::Reaped;
-        }
+    fn reap(&mut self, pid: u64) -> Option<process_calls::CpuTime> {
+        let parent = self.process.pid;
+        let procs = self.procs.as_slice();
+        let caller = procs
+            .iter()
+            .position(|p| p.pid == parent && p.state == ProcState::Running)?;
+        let at = procs.iter().position(|p| {
+            p.pid == pid && p.ppid == parent && matches!(p.state, ProcState::Zombie(_))
+        })?;
+        let child = self.procs.get_mut(at)?;
+        let used = child.usage.total();
+        child.state = ProcState::Reaped;
+        let usage = &mut self.procs.get_mut(caller)?.usage;
+        usage.waited = usage.waited.plus(used);
+        Some(used)
     }
 }
 
@@ -453,6 +464,7 @@ impl GraftTier0Runtime {
                     sigmask: 0,
                     active_signal_frame: None,
                     settings: calls::Settings::new(LAB_DESCRIPTORS),
+                    usage: process_calls::Usage::default(),
                 },
                 budget,
             )
@@ -2007,6 +2019,7 @@ struct ZoneProcIo<'a> {
     openings: FallibleVec<ZoneOpening>,
     next_inode_id: u64,
     exited: Option<i32>,
+    steps: u64,
     syscalls_executed: u64,
     fsync_calls: u64,
 }
@@ -2061,9 +2074,29 @@ impl<'a> ZoneProcIo<'a> {
             openings,
             next_inode_id,
             exited: None,
+            steps: 0,
             syscalls_executed: 0,
             fsync_calls: 0,
         })
+    }
+
+    /// The lab's CPU clock counts one virtual nanosecond per interpreter
+    /// step. A trap spends its step in the handler. A change to the wall
+    /// clock (including a sleep) spends no steps. Sample on calls and exit.
+    fn sample_cpu(&self, graft: &mut GraftTier0Runtime) -> Result<(), GraftExecFault> {
+        let missing = GraftExecFault::Graft(GraftError::InvalidProcess);
+        let at = graft
+            .procs
+            .as_slice()
+            .iter()
+            .position(|p| p.pid == self.pid)
+            .ok_or(missing)?;
+        let proc = graft.procs.get_mut(at).ok_or(missing)?;
+        proc.usage.own = process_calls::CpuTime {
+            user_ns: self.steps.saturating_sub(self.syscalls_executed),
+            system_ns: self.syscalls_executed,
+        };
+        Ok(())
     }
 
     /// Every descriptor that the process may get is below this one.
@@ -2418,6 +2451,7 @@ impl<'a> ZoneProcIo<'a> {
         budget: &mut AllocBudget,
     ) -> Result<i64, GraftExecFault> {
         self.syscalls_executed += 1;
+        self.sample_cpu(graft)?;
         vfs.set_date(graft.date());
         let Some(call) = decode_probed_syscall(self.isa, nr) else {
             // Unfiltered unknown syscall -> record gap via GraftTier0Runtime and return -ENOSYS!
@@ -2476,20 +2510,7 @@ impl<'a> ZoneProcIo<'a> {
             Tier0Call::Wait4 => {
                 let waited = graft.sys_wait4(self.pid, args, mem);
                 match waited.map_err(GraftExecFault::Graft)? {
-                    process_calls::Outcome::Return(answer) => {
-                        if answer == -ENOSYS {
-                            let gap = UnsupportedCallGapRecord {
-                                pid: self.pid,
-                                isa: self.isa,
-                                syscall_nr: nr,
-                                in_part: true,
-                                returned_errno: answer,
-                            };
-                            let recorded = graft.record_gap(gap, budget);
-                            recorded.map_err(GraftExecFault::Graft)?;
-                        }
-                        Ok(answer)
-                    }
+                    process_calls::Outcome::Return(answer) => Ok(answer),
                     // The lab runs nothing else until this program has ended.
                     process_calls::Outcome::Wait(_) => Err(GraftExecFault::WaitsForChild),
                 }
@@ -4924,17 +4945,16 @@ impl GraftZoneExec {
 
         // 5. Execute real dual-ISA ELF64 instructions bounded by BOTH `max_steps` AND `zone.free_cpu`!
         let effective_max_steps = max_steps.min(zone_free_cpu);
-        let mut steps = 0u64;
         let mut fault: Option<GraftExecFault> = None;
         match isa {
             TargetIsa::X86_64 => {
                 let mut cpu = X86Cpu::new(entry_va, init_stack.initial_sp);
                 while io.exited.is_none() {
-                    if steps >= effective_max_steps {
-                        fault = Some(GraftExecFault::StepBudgetExhausted { steps });
+                    if io.steps >= effective_max_steps {
+                        fault = Some(GraftExecFault::StepBudgetExhausted { steps: io.steps });
                         break;
                     }
-                    steps += 1;
+                    io.steps += 1;
                     if let Err(f) =
                         cpu.step(&mut mem, &mut io, &mut self.vfs, &mut self.graft, budget)
                     {
@@ -4946,11 +4966,11 @@ impl GraftZoneExec {
             TargetIsa::Aarch64 => {
                 let mut cpu = Aarch64Cpu::new(entry_va, init_stack.initial_sp);
                 while io.exited.is_none() {
-                    if steps >= effective_max_steps {
-                        fault = Some(GraftExecFault::StepBudgetExhausted { steps });
+                    if io.steps >= effective_max_steps {
+                        fault = Some(GraftExecFault::StepBudgetExhausted { steps: io.steps });
                         break;
                     }
-                    steps += 1;
+                    io.steps += 1;
                     if let Err(f) =
                         cpu.step(&mut mem, &mut io, &mut self.vfs, &mut self.graft, budget)
                     {
@@ -4962,6 +4982,10 @@ impl GraftZoneExec {
         }
 
         // 6. Mandatory zero-leak retirement on BOTH exit AND fault!
+        let steps = io.steps;
+        if let Err(f) = io.sample_cpu(&mut self.graft) {
+            fault = Some(f);
+        }
         self.next_inode_id = io.next_inode_id;
         io.close_all(&mut self.vfs, &mut self.graft);
         #[expect(
