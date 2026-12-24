@@ -11270,14 +11270,18 @@ fn cmd_sta01(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let reclaim_blocked_unpinned = ws.reclaim_segment(1)
                 == Err(WitnessError::UnresolvedIntentPinned { intent_id: 777 });
-            let (intents, cnt) = ws.recover_unresolved_intents();
+            let (intents, cnt) = ws
+                .recover_unresolved_intents()
+                .map_err(|e| format!("{e:?}"))?;
             let intent_recovered = cnt == 1 && intents[0] == 777;
             // Now publish complete checkpoint covering s1 -> segment 1 can be reclaimed safely while intent stays recoverable!
             let _ = ws
                 .rotate_checkpoint(s1, false)
                 .map_err(|e| format!("{e:?}"))?;
             let reclaimed = ws.reclaim_segment(1).map_err(|e| format!("{e:?}"))?;
-            let (intents2, cnt2) = ws.recover_unresolved_intents();
+            let (intents2, cnt2) = ws
+                .recover_unresolved_intents()
+                .map_err(|e| format!("{e:?}"))?;
             let reclaim_after_ckpt_ok = reclaimed == 1 && cnt2 == 1 && intents2[0] == 777;
             // Regression: an UNFLUSHED receipt in segment 2 MUST NOT allow reclaiming segment 1's
             // uncheckpointed intent (otherwise a crash drops the receipt and loses the intent!).

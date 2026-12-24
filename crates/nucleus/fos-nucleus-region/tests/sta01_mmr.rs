@@ -410,6 +410,171 @@ fn fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_
     legacy.verify_invariants().expect("verified legacy prefix");
 }
 
+fn flushed(store: &mut WitnessStore, kind: WitnessKind) -> u64 {
+    store
+        .append_framed(
+            42,
+            42,
+            1,
+            1,
+            0,
+            DurabilityClass::Sync,
+            kind,
+            b"operation",
+            true,
+            &mut AllocBudget::unlimited(),
+        )
+        .expect("flush test record")
+}
+
+#[test]
+fn fos_im684_an_upgraded_stream_cannot_discard_its_sync_proof() {
+    let mut store = WitnessStore::new_for_stream(77, 42, 8, 2);
+    assert_eq!(flushed(&mut store, WitnessKind::Ordinary), 1);
+    assert_eq!(store.publish_legacy_commit_slot(true), Ok(1));
+    assert!(!store.recover_after_power_loss().unwrap().has_mmr_root);
+    let expected = store.flush_frontier_prefix().unwrap();
+    assert_eq!(store.publish_commit_slot(true), Ok(1));
+    store.acknowledge_sync(1).unwrap();
+    let journal = store.boot_journal();
+
+    let downgrade = store.publish_legacy_commit_slot(true);
+    let report = store.recover_after_power_loss().unwrap();
+    let kept = report.has_mmr_root
+        && report.mmr_root == expected.mmr_root
+        && store.committed_mmr_root() == Some(expected.mmr_root)
+        && journal == store.boot_journal();
+    let checked = store.verify_invariants();
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} sync-downgrade {} 1 {downgrade:?}-{kept}-{}",
+            report.recovered_seq,
+            checked.is_ok()
+        );
+    }
+    assert_eq!(downgrade, Err(WitnessError::InvalidConfig));
+    assert!(kept);
+    assert_eq!(checked, Ok(()));
+    assert_eq!(store.acknowledge_sync(1), Ok(()));
+    assert_eq!(flushed(&mut store, WitnessKind::Ordinary), 2);
+    assert_eq!(
+        store.publish_legacy_commit_slot(false),
+        Err(WitnessError::InvalidConfig)
+    );
+    assert_eq!(store.publish_commit_slot(true), Ok(2));
+    store.acknowledge_sync(2).unwrap();
+}
+
+#[test]
+fn fos_im684_a_broken_prefix_cannot_advance_or_be_reclaimed() {
+    let mut store = WitnessStore::new(42, 8, 2);
+    assert_eq!(flushed(&mut store, WitnessKind::EffectIntent(9)), 1);
+    assert_eq!(store.publish_commit_slot(true), Ok(1));
+    store.acknowledge_sync(1).unwrap();
+    assert_eq!(store.rotate_checkpoint(1, false), Ok(1));
+    let head = (store.boot_journal(), store.committed_mmr_root());
+    store.advance_segment();
+    assert_eq!(flushed(&mut store, WitnessKind::EffectReceipt(9)), 2);
+    store.inject_corrupt_record_hash(1).unwrap();
+    let publication = store.publish_commit_slot(true);
+    let rotation = store.rotate_checkpoint(1, false);
+    let reclaim = store.reclaim_segment(1);
+    let held = (store.boot_journal(), store.committed_mmr_root()) == head;
+    let broken = WitnessError::IntegrityBrokenChain { seq: 1 };
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} sync-corrupt-cut {} 1 {}-{}-{}-{held}",
+            store.boot_journal().warm_seq,
+            publication == Err(broken),
+            rotation == Err(broken),
+            reclaim == Err(broken)
+        );
+    }
+    assert_eq!(publication, Err(broken));
+    assert_eq!(rotation, Err(broken));
+    assert_eq!(reclaim, Err(broken));
+    assert_eq!(store.recover_unresolved_intents(), Err(broken));
+    assert!(held);
+    assert!(!store.records_slice()[0].reclaimed);
+    assert_eq!(store.verify_chain(), Err(broken));
+}
+
+#[test]
+fn fos_im684_a_flushed_receipt_cannot_settle_a_checkpointed_intent() {
+    let mut store = WitnessStore::new(42, 8, 2);
+    assert_eq!(flushed(&mut store, WitnessKind::EffectIntent(777)), 1);
+    assert_eq!(store.publish_commit_slot(true), Ok(1));
+    store.acknowledge_sync(1).unwrap();
+    assert_eq!(store.rotate_checkpoint(1, false), Ok(1));
+    store.advance_segment();
+    assert_eq!(store.reclaim_segment(1), Ok(1));
+    assert_eq!(flushed(&mut store, WitnessKind::EffectReceipt(777)), 2);
+    let (ids, count) = store.recover_unresolved_intents().unwrap();
+    let stable = store.boot_journal().warm_seq;
+    assert_eq!(store.publish_commit_slot(true), Ok(2));
+    let (_, settled) = store.recover_unresolved_intents().unwrap();
+    let restart = store.recover_after_power_loss().unwrap();
+    let (_, reopened) = store.recover_unresolved_intents().unwrap();
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} sync-intent {} 2 {stable}-{count}-{}-{settled}-{reopened}",
+            restart.recovered_seq, ids[0]
+        );
+    }
+    assert_eq!(&ids[..count], &[777]);
+    assert_eq!(
+        (stable, settled, restart.recovered_seq, reopened),
+        (1, 0, 2, 0)
+    );
+}
+
+#[test]
+fn fos_im684_checkpoint_overflow_never_returns_a_partial_intent_list() {
+    let mut store = WitnessStore::new(42, 32, 2);
+    // The receipt precedes intent 17. It cannot settle that later operation.
+    assert_eq!(flushed(&mut store, WitnessKind::EffectReceipt(17)), 1);
+    for id in 1..=16 {
+        assert_eq!(flushed(&mut store, WitnessKind::EffectIntent(id)), id + 1);
+    }
+    assert_eq!(store.publish_commit_slot(true), Ok(17));
+    assert_eq!(store.reclaim_segment(1), Err(WitnessError::PrefixNotStable));
+    assert!(!store.records_slice().iter().any(|r| r.reclaimed));
+    assert_eq!(store.rotate_checkpoint(17, false), Ok(16));
+    store.advance_segment();
+    assert_eq!(store.reclaim_segment(1), Ok(17));
+    assert_eq!(flushed(&mut store, WitnessKind::EffectIntent(17)), 18);
+    assert_eq!(store.publish_commit_slot(true), Ok(18));
+    let full = store.recover_unresolved_intents();
+    let refused = store.rotate_checkpoint(18, false);
+    assert_eq!(full, Err(WitnessError::CheckpointCapacityExceeded));
+    assert_eq!(refused, Err(WitnessError::CheckpointCapacityExceeded));
+    assert_eq!(store.recover_after_power_loss().unwrap().recovered_seq, 18);
+    assert_eq!(store.recover_unresolved_intents(), full);
+
+    // A newer receipt frees one slot, but only after its publication.
+    assert_eq!(flushed(&mut store, WitnessKind::EffectReceipt(1)), 19);
+    assert_eq!(store.recover_unresolved_intents(), full);
+    assert_eq!(store.publish_commit_slot(true), Ok(19));
+    assert_eq!(store.rotate_checkpoint(19, true), Ok(16));
+    let (pending, count) = store.recover_unresolved_intents().unwrap();
+    let expected: Vec<u64> = (2..=17).collect();
+    assert_eq!(&pending[..count], expected.as_slice());
+    assert_eq!(store.rotate_checkpoint(19, false), Ok(16));
+    let stale = store.rotate_checkpoint(17, false);
+    assert_eq!(stale, Err(WitnessError::InvalidSequence));
+    assert_eq!(store.reclaim_segment(2), Ok(2));
+    let report = store.recover_after_power_loss().unwrap();
+    let (again, n) = store.recover_unresolved_intents().unwrap();
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} sync-overflow {} 18 {refused:?}-{stale:?}-{n}-{}",
+            report.recovered_seq,
+            again[..n] == expected
+        );
+    }
+    assert_eq!(&again[..n], expected.as_slice());
+}
+
 #[test]
 fn fos_im684_sync_survives_successive_torn_slot_repairs() {
     // Retain the client's receipts independently of the slots and the recovered log.

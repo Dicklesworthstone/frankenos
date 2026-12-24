@@ -125,9 +125,15 @@ fn nuc02_e2e_harness_passes_controls() {
     // Keep observations from this Cargo binary in the bound libtest receipt.
     // Run before the full suites so an earlier disagreement cannot hide them.
     if std::env::var_os("FOS_G1_RUN").is_some() {
+        // Pin Cargo's file across the Python runner. A command-line pathname
+        // alone cannot establish that the observations came from this build.
+        let subject = std::fs::File::open(bin).expect("open the region executable built by Cargo");
         let trace = std::process::Command::new("python3")
-            .args(["-IB", "scripts/g1_invariants_evidence.py", "--region", bin])
-            .current_dir(&root_dir)
+            .arg("-IB")
+            .arg(root_dir.join("scripts/g1_invariants_evidence.py"))
+            .arg("--region")
+            .current_dir(std::path::Path::new(bin).parent().unwrap())
+            .stdin(subject)
             .output()
             .expect("execute the region invariant cases");
         print!("{}", std::str::from_utf8(&trace.stdout).unwrap());

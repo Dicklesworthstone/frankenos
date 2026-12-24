@@ -46,6 +46,7 @@ pub const DEFAULT_WITNESS_STREAM_ID: u64 = 1;
 pub enum WitnessError {
     OutOfMemory,
     InvalidConfig,
+    CheckpointCapacityExceeded,
     ForgedProducerPrincipal,
     InvalidSequence,
     PrefixNotStable,
@@ -1758,6 +1759,9 @@ impl WitnessStore {
             }
         }
         self.check_successor_group(committed, flushed_seq)?;
+        // A damaged payload can leave both the recorded hashes and the MMR
+        // intact. Check the bytes before either slot or the journal moves.
+        self.verified_prefix(flushed_seq)?;
         let next = generation
             .unwrap_or(0)
             .checked_add(1)
@@ -1809,6 +1813,11 @@ impl WitnessStore {
             return Err(WitnessError::PrefixNotStable);
         }
         let (idx, slot_gen) = self.next_commit_slot(flushed_seq)?;
+        // Legacy import is one-way. Clearing the proof here after an
+        // upgrade would invalidate every outstanding Sync acknowledgement.
+        if self.has_mmr_root() {
+            return Err(WitnessError::InvalidConfig);
+        }
         self.persisted_frontier = None;
         self.frontier_flushed_seq = 0;
         self.commit_slots[idx] = CommitSlot {
@@ -1939,9 +1948,19 @@ impl WitnessStore {
         Ok(slot.committed_seq)
     }
 
-    /// A genesis-based projector needs the bytes of every covered record.
+    fn verified_prefix(&self, cut: u64) -> Result<&[WitnessRecord], WitnessError> {
+        let count = usize::try_from(cut).map_err(|_| WitnessError::IntegrityRepairRequired)?;
+        let prefix = self
+            .records
+            .as_slice()
+            .get(..count)
+            .ok_or(WitnessError::IntegrityRepairRequired)?;
+        Self::verify_records(prefix)?;
+        Ok(prefix)
+    }
+
     /// A flushed successor is not part of the snapshot until publication.
-    pub(crate) fn projection_prefix(&self) -> Result<&[WitnessRecord], WitnessError> {
+    fn committed_records(&self) -> Result<&[WitnessRecord], WitnessError> {
         let cut = self.sync_prefix()?;
         if self
             .highest_intact_slot()
@@ -1949,16 +1968,15 @@ impl WitnessStore {
         {
             return Err(WitnessError::PrefixNotStable);
         }
-        let count = usize::try_from(cut).map_err(|_| WitnessError::IntegrityRepairRequired)?;
-        let prefix = self
-            .records
-            .as_slice()
-            .get(..count)
-            .ok_or(WitnessError::IntegrityRepairRequired)?;
+        self.verified_prefix(cut)
+    }
+
+    /// A genesis-based projector needs the bytes of every covered record.
+    pub(crate) fn projection_prefix(&self) -> Result<&[WitnessRecord], WitnessError> {
+        let prefix = self.committed_records()?;
         if prefix.iter().any(|record| record.reclaimed) {
             return Err(WitnessError::PrefixNotStable);
         }
-        Self::verify_records(prefix)?;
         Ok(prefix)
     }
 
@@ -2269,27 +2287,61 @@ impl WitnessStore {
         })
     }
 
-    fn collect_unresolved_intents_up_to(
-        &self,
-        max_seq: u64,
+    fn checkpoint_for(&self, committed: &[WitnessRecord]) -> Result<CheckpointArea, WitnessError> {
+        let Some(checkpoint) = self
+            .checkpoints
+            .iter()
+            .filter(|c| c.complete)
+            .max_by_key(|c| c.generation)
+        else {
+            return Ok(CheckpointArea::empty());
+        };
+        let head = committed
+            .iter()
+            .find(|r| r.seq == checkpoint.covered_seq)
+            .ok_or(WitnessError::IntegrityRepairRequired)?;
+        if head.record_hash != checkpoint.head_hash
+            || checkpoint.unresolved_count > CHECKPOINT_INTENT_CAP
+        {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
+        Ok(*checkpoint)
+    }
+
+    fn unresolved_at(
+        checkpoint: &CheckpointArea,
+        prefix: &[WitnessRecord],
     ) -> Result<([u64; CHECKPOINT_INTENT_CAP], usize), WitnessError> {
+        // Only the checkpoint can speak for reclaimed records. An older
+        // cut could lose the only remaining copy of an unsettled operation.
+        let start =
+            usize::try_from(checkpoint.covered_seq).map_err(|_| WitnessError::InvalidSequence)?;
+        let tail = prefix.get(start..).ok_or(WitnessError::InvalidSequence)?;
+        if tail.iter().any(|r| r.reclaimed) {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
         let mut out = [0u64; CHECKPOINT_INTENT_CAP];
         let mut count = 0usize;
-        for r in self.records.as_slice() {
-            if r.seq > max_seq {
-                break;
+        // Bound the outstanding list at the requested cut. A receipt in
+        // the same batch can settle an intent before it needs a slot.
+        let mut retain = |id, later: &[WitnessRecord]| -> Result<(), WitnessError> {
+            if !out[..count].contains(&id)
+                && !later
+                    .iter()
+                    .any(|r| r.kind == WitnessKind::EffectReceipt(id))
+            {
+                *out.get_mut(count)
+                    .ok_or(WitnessError::CheckpointCapacityExceeded)? = id;
+                count += 1;
             }
-            if let WitnessKind::EffectIntent(iid) = r.kind {
-                let resolved = self.records.as_slice().iter().any(|o| {
-                    o.flushed && o.seq <= max_seq && o.kind == WitnessKind::EffectReceipt(iid)
-                });
-                if !resolved && !out[..count].contains(&iid) {
-                    if count >= out.len() {
-                        return Err(WitnessError::InvalidConfig);
-                    }
-                    out[count] = iid;
-                    count += 1;
-                }
+            Ok(())
+        };
+        for &id in &checkpoint.unresolved_intents[..checkpoint.unresolved_count] {
+            retain(id, tail)?;
+        }
+        for (i, r) in tail.iter().enumerate() {
+            if let WitnessKind::EffectIntent(id) = r.kind {
+                retain(id, &tail[i + 1..])?;
             }
         }
         Ok((out, count))
@@ -2303,23 +2355,19 @@ impl WitnessStore {
         cover_seq: u64,
         interrupt_mid_publish: bool,
     ) -> Result<usize, WitnessError> {
-        if self.has_damaged_commit_slot() {
-            return Err(WitnessError::IntegrityRepairRequired);
-        }
-        let (flushed_seq, _) = self.contiguous_flushed_prefix();
-        let committed_seq = self.highest_intact_slot().map_or(0, |s| s.committed_seq);
-        if cover_seq == 0 || cover_seq > flushed_seq || cover_seq > committed_seq {
-            return Err(WitnessError::PrefixNotStable);
-        }
-        let head = self
-            .records
-            .as_slice()
-            .iter()
-            .find(|r| r.seq == cover_seq)
-            .map(|r| r.record_hash)
-            .ok_or(WitnessError::InvalidSequence)?;
-        let (unresolved, cnt) = self.collect_unresolved_intents_up_to(cover_seq)?;
+        let committed = self.committed_records()?;
+        let checkpoint = self.checkpoint_for(committed)?;
+        let cut = usize::try_from(cover_seq).map_err(|_| WitnessError::PrefixNotStable)?;
+        let prefix = committed.get(..cut).ok_or(WitnessError::PrefixNotStable)?;
+        let head = prefix
+            .last()
+            .ok_or(WitnessError::PrefixNotStable)?
+            .record_hash;
+        let (unresolved, cnt) = Self::unresolved_at(&checkpoint, prefix)?;
         let ckpt_gen = self.next_ckpt_gen;
+        let next = ckpt_gen
+            .checked_add(1)
+            .ok_or(WitnessError::IntegrityRepairRequired)?;
         let idx = ((ckpt_gen - 1) as usize) % 2;
         self.checkpoints[idx] = CheckpointArea {
             generation: ckpt_gen,
@@ -2330,89 +2378,46 @@ impl WitnessStore {
             complete: !interrupt_mid_publish,
         };
         if !interrupt_mid_publish {
-            self.next_ckpt_gen += 1;
+            self.next_ckpt_gen = next;
         }
         Ok(cnt)
     }
 
-    /// `fos-uh8b`: Recover active unresolved intents from the highest complete checkpoint area PLUS
-    /// any pinned non-reclaimed segments!
-    pub fn recover_unresolved_intents(&self) -> ([u64; CHECKPOINT_INTENT_CAP], usize) {
-        let mut out = [0u64; CHECKPOINT_INTENT_CAP];
-        let mut cnt = 0usize;
-        if let Some(best) = self
-            .checkpoints
-            .iter()
-            .filter(|c| c.complete)
-            .max_by_key(|c| c.generation)
-        {
-            for &iid in &best.unresolved_intents[..best.unresolved_count] {
-                if !self
-                    .records
-                    .as_slice()
-                    .iter()
-                    .any(|r| r.flushed && r.kind == WitnessKind::EffectReceipt(iid))
-                    && cnt < out.len()
-                {
-                    out[cnt] = iid;
-                    cnt += 1;
-                }
-            }
-        }
-        // Also scan any non-reclaimed segments for intents not yet in a complete checkpoint!
-        for r in self.records.as_slice() {
-            if r.reclaimed {
-                continue;
-            }
-            if let WitnessKind::EffectIntent(iid) = r.kind {
-                let resolved = self
-                    .records
-                    .as_slice()
-                    .iter()
-                    .any(|o| o.flushed && o.kind == WitnessKind::EffectReceipt(iid));
-                if !resolved && !out[..cnt].contains(&iid) && cnt < out.len() {
-                    out[cnt] = iid;
-                    cnt += 1;
-                }
-            }
-        }
-        (out, cnt)
+    /// Recover every unresolved intent at the verified commitment. A
+    /// flushed receipt above that cut cannot release an operation yet.
+    pub fn recover_unresolved_intents(
+        &self,
+    ) -> Result<([u64; CHECKPOINT_INTENT_CAP], usize), WitnessError> {
+        let committed = self.committed_records()?;
+        Self::unresolved_at(&self.checkpoint_for(committed)?, committed)
     }
 
-    /// `fos-uh8b`: Reclaim records in `segment_id` — STRICTLY REFUSED if any record in `segment_id`
-    /// is uncommitted/unflushed OR if any unresolved intent in `segment_id` is NOT safely captured
-    /// in a COMPLETE checkpoint area!
+    /// Reclaim only a fully checkpointed segment. Validate all records and
+    /// intent pins before releasing any quota.
     pub fn reclaim_segment(&mut self, segment_id: u64) -> Result<usize, WitnessError> {
-        if self.has_damaged_commit_slot() {
-            return Err(WitnessError::IntegrityRepairRequired);
-        }
-        let committed_seq = self.highest_intact_slot().map_or(0, |s| s.committed_seq);
-        let best_complete = self
-            .checkpoints
-            .iter()
-            .filter(|c| c.complete)
-            .max_by_key(|c| c.generation)
-            .copied();
+        let committed = self.committed_records()?;
+        let committed_seq = committed.last().map_or(0, |r| r.seq);
+        let checkpoint = self.checkpoint_for(committed)?;
         for r in self.records.as_slice() {
             if !r.reclaimed && r.segment_id == segment_id {
                 if !r.flushed || r.seq > committed_seq {
                     return Err(WitnessError::PrefixNotStable);
                 }
                 if let WitnessKind::EffectIntent(iid) = r.kind {
-                    let resolved = self.records.as_slice().iter().any(|o| {
-                        o.flushed
-                            && o.seq <= committed_seq
-                            && o.kind == WitnessKind::EffectReceipt(iid)
-                    });
+                    let resolved = committed
+                        .iter()
+                        .any(|o| o.seq > r.seq && o.kind == WitnessKind::EffectReceipt(iid));
                     if !resolved {
-                        let captured = best_complete.is_some_and(|c| {
-                            c.covered_seq >= r.seq
-                                && c.unresolved_intents[..c.unresolved_count].contains(&iid)
-                        });
+                        let captured = checkpoint.covered_seq >= r.seq
+                            && checkpoint.unresolved_intents[..checkpoint.unresolved_count]
+                                .contains(&iid);
                         if !captured {
                             return Err(WitnessError::UnresolvedIntentPinned { intent_id: iid });
                         }
                     }
+                }
+                if r.seq > checkpoint.covered_seq {
+                    return Err(WitnessError::PrefixNotStable);
                 }
             }
         }

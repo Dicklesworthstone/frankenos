@@ -485,7 +485,7 @@ fn fos_9hul_fos_9vb1_unapproved_upgrade_and_warden_crash_recovery_fail_closed() 
                 &mut alloc,
             )
             .unwrap();
-        let (intents, cnt) = ws.recover_unresolved_intents();
+        let (intents, cnt) = ws.recover_unresolved_intents().unwrap();
         assert_eq!(cnt, 1);
         assert_eq!(intents[0], 909);
 
