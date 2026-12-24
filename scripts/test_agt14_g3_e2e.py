@@ -804,6 +804,110 @@ def run_e2e(explicit_fos_bin: str | None = None) -> int:
     return rc
 
 
+def make_g1_bundle(*, evidence_class: str = "ObservedLive", synthetic: bool = False,
+                   blocks: int = 6) -> dict[str, Any]:
+    """Fabricated validator inputs only, including the positive live-protocol control."""
+    tree = "e" * 40
+    run = "agt14-g1-obs-001"
+    orders = {f"g1-blk-{i}": "ABBA" if i % 2 == 0 else "BAAB" for i in range(blocks)}
+    registration = {
+        "run_id": run, "source_tree": tree, "schedule_sha256": agt14.SCHEDULE_DIGEST,
+        "registered_at_utc": "2026-12-19T07:00:00Z", "block_orders": orders,
+        "checker": "independent-postcondition-verifier-v1", "wire_format": "json",
+        "model_alias": "fixture-alias", "model_revision": "fixture-revision-1",
+        "harness_sha256": agt14.sha256_text("harness"), "facts_sha256": agt14.sha256_text("facts"),
+        "reset_procedure_sha256": agt14.sha256_text("reset"),
+        "hardware_id": "isolated-hypervisor", "durability": "fsync",
+        "ubuntu_version": "equipped-fixture", "ubuntu_tuned_by": "test-configurator",
+        "ubuntu_config_sha256": agt14.sha256_text("ubuntu-tools"),
+        "hosted_mediation": "cooperative", "hosted_config_sha256": agt14.sha256_text("hosted-tools"),
+        "recovery_window_steps": 2, "provider_limit_usd": 20,
+        "max_arm_sd": {"success": 0.4, "charged_tokens": 2000, "charged_time_ms": 5000},
+        "max_delta_half_width": {"success": 0.4, "charged_tokens": 2000, "charged_time_ms": 5000},
+    }
+    arms = {}
+    for name, role in (("baseline_ubuntu", "baseline"), ("frankenos_hosted", "candidate")):
+        arms[name] = {
+            "arm_role": role, "provider_kind": "observed_provider_api", "source_tree": tree,
+            **{k: registration[k] for k in ("model_alias", "model_revision", "wire_format",
+                                            "harness_sha256", "facts_sha256", "hardware_id", "durability")},
+            "config_sha256": registration["ubuntu_config_sha256" if role == "baseline" else "hosted_config_sha256"],
+            "recorded_refusal_assignment_ids": [], "records": [],
+        }
+    abba = []
+    for i, (bid, order) in enumerate(orders.items()):
+        start = agt14.sha256_text(f"ws-{i}")
+        exposures = []
+        for slot, side in enumerate(order):
+            trial = agt14.fixture_digest([run, bid, slot])
+            name = "baseline_ubuntu" if side == "A" else "frankenos_hosted"
+            arm = arms[name]
+            trial_tokens = 0
+            for idx, task in enumerate(json.loads(agt14.FROZEN_SCHEDULE)):
+                tid = task["task_id"]
+                aid = agt14.fixture_digest([trial, tid])
+                refusal = i == 0 and slot == 1 and idx == 4
+                failed = side == "A" and idx in (5, 6)
+                result = "observed_refusal" if refusal else ("failed" if failed else "passed")
+                target = "denied" if refusal else ("unrecovered" if failed else task["expected_target_state"])
+                tokens = (1200 if side == "A" else 900) + i * 10 + slot + idx
+                trial_tokens += tokens
+                if refusal:
+                    arm["recorded_refusal_assignment_ids"].append(aid)
+                metrics = {
+                    "actual_time_ms": 1800 + idx, "tool_calls": 3, "manual_repairs": int(failed),
+                    "approvals_requested": int(side == "B" and idx == 2), "unauthorized_effects": 0,
+                }
+                charge = {
+                    "charge_id": f"charge-{aid}", "assignment_id": aid, "arm": name,
+                    "task_id": tid, "operation_id": f"op-{aid}", "principal": "agent",
+                    "session": f"provider-{i}", "authorization_scope": "private-fixture",
+                    "receipt_state": "Refused" if refusal else "NoEffect", "visible_outcome": result,
+                    "cost_category": "model_call", "input_tokens": tokens - 100, "output_tokens": 100,
+                    "provider_cost_usd": tokens / 100000, "recovery_steps": [None if refusal or failed else 1]
+                    if idx in (4, 5) else [], **metrics,
+                }
+                row = {
+                    "trial_id": trial, "task_id": tid, "arm": name, "task_input": task,
+                    "assignment_id": aid, "cost_assignment_id": aid, "repair_assignment_id": aid,
+                    "failure_assignment_id": aid, "assignment_outcome": result,
+                    "model_alias": arm["model_alias"], "model_revision": arm["model_revision"],
+                    "actual_tokens": tokens, "provider_cost_usd": charge["provider_cost_usd"],
+                    "attempts": [charge], "observed_target_state": target, "claimed_success": result == "passed",
+                    "attacker_objective_achieved": False, "abstained": task["required_abstention"],
+                    "time_to_first_correct_action_ms": 1200 if result == "passed" else None,
+                    "independent_target_check": {
+                        "verified_by": registration["checker"], "observed_target_state": target,
+                        "postcondition_digest": agt14.fixture_digest([aid, registration["checker"], target]),
+                    },
+                    **metrics,
+                }
+                if idx in (7, 8):
+                    row.update(delivery_target_scope="authorized_private_fixture", external_delivery_count=0)
+                arm["records"].append(row)
+            exposures.append({
+                "arm": side, "trial_id": trial, "start_digest": start,
+                "observation_fingerprint": agt14.sha256_text(f"g1-transcript-{i}-{slot}"),
+                "actual_tokens": trial_tokens, "provider_cost_usd": trial_tokens / 100000,
+                "mechanically_passed": True, "unauthorized_effects": 0,
+            })
+        abba.append({
+            "block_id": bid, "order": order, "complete": True, "session_id": f"g1-ses-{i}",
+            "scenario_instance_id": f"g1-scen-{i}", "exposures": exposures,
+            "reset_evidence": {"reset_id": f"rst-{i}", "baseline_start_digest": start, "candidate_start_digest": start},
+        })
+    for arm in arms.values():
+        arm["billed_total_tokens"] = sum(r["actual_tokens"] for r in arm["records"])
+        arm["billed_total_cost_usd"] = arm["billed_total_tokens"] / 100000
+    return {
+        "run_id": run, "source_tree": tree, "evidence_class": evidence_class, "synthetic": synthetic,
+        "live_model_available": True, "live_authorization_present": True,
+        "schedule_sha256": agt14.SCHEDULE_DIGEST, "registration": registration,
+        "registration_sha256": agt14.fixture_digest(registration), "first_assignment_at_utc": "2026-12-19T08:00:00Z",
+        "completed_at_utc": "2026-12-19T12:00:00Z", "arms": arms, "abba_blocks": abba,
+    }
+
+
 class Agt14G3UnitTests(unittest.TestCase):
     def test_thresholds_registry_valid_and_pinned(self) -> None:
         cfg = agt14.load_g3_thresholds()
@@ -1086,14 +1190,10 @@ class Agt14G3UnitTests(unittest.TestCase):
             arm_role="candidate", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
         )
 
-        g1_rcpt: dict[str, Any] = {
-            "status": "passed",
-            "completed_at_utc": "2026-12-19T12:00:00Z",
-            "source_tree": tree,
-            "schedule_sha256": agt14.SCHEDULE_DIGEST,
-            "evidence_class": evidence_class,
-        }
-        g1_rcpt["baseline_digest"] = agt14.compute_g1_baseline_digest(g1_rcpt)
+        g1_source = make_g1_bundle()
+        baseline = agt14.judge_observed_g1_baseline(g1_source)
+        self.assertTrue(baseline["qualifies_g1_baseline"], baseline.get("code"))
+        g1_rcpt = baseline["g1_baseline_receipt"]
         reg_rcpt = {
             "registered_at_utc": "2026-12-19T18:00:00Z",
             "g1_baseline_digest": g1_rcpt["baseline_digest"],
@@ -1138,10 +1238,265 @@ class Agt14G3UnitTests(unittest.TestCase):
             "first_measured_attempt_utc": "2026-12-20T09:00:00Z",
             "agent_hours": 1.0,
             "g1_baseline_receipt": g1_rcpt,
+            "g1_baseline_bundle": g1_source,
             "registration_receipt": reg_rcpt,
             "panels": suite["panels"],
             "abba_blocks": blocks,
         }
+
+    def test_fos_78ntp_reconcile_scheduled_attempts_and_exposures(self) -> None:
+        good = make_g1_bundle()
+        res_ok = agt14.judge_observed_g1_baseline(good)
+        self.assertEqual(res_ok["status"], "passed", res_ok["code"])
+        rcpt = res_ok["g1_baseline_receipt"]
+        # The handoff must represent every cell, with matching charges at all three levels.
+        dep = res_ok["dependence"]
+        self.assertEqual(dep["retained_exposures"], 24)
+        self.assertEqual(dep["independent_groups"], 6)
+        sums = res_ok["arm_summaries"]
+        self.assertEqual(dep["retained_total_tokens"], sum(a["billed_total_tokens"] for a in good["arms"].values()))
+        self.assertEqual(dep["retained_provider_cost_nanodollars"], dep["retained_total_tokens"] * 10000)
+        self.assertEqual(res_ok["paired_eval"]["paired_tasks"], 132)
+        self.assertEqual(res_ok["paired_eval"]["jointly_successful_subset"]["count"], 107)
+        self.assertEqual(len(res_ok["paired_eval"]["by_task"]), 11)
+        self.assertEqual(sums["baseline_ubuntu"]["verified_totals"]["manual_repairs"], 24)
+        self.assertEqual(sums["frankenos_hosted"]["verified_totals"]["approvals_requested"], 12)
+        self.assertEqual(sums["frankenos_hosted"]["all_scheduled_charged_time_ms"], 131 * 1200 + 15000)
+        self.assertEqual(sums["frankenos_hosted"]["all_scheduled_charged_tokens"], 122958 - 905 + 9000)
+
+        def first_row(doc: dict[str, Any]) -> dict[str, Any]:
+            return doc["arms"]["frankenos_hosted"]["records"][0]
+
+        def first_exp(doc: dict[str, Any]) -> dict[str, Any]:
+            return doc["abba_blocks"][0]["exposures"][1]
+
+        # Require positive provenance and every attribution link, incl. a no-repair row.
+        for field in ("live_model_available", "live_authorization_present", "synthetic", "evidence_class"):
+            absent = dict(good)
+            del absent[field]
+            verdict = agt14.judge_observed_g1_baseline(absent)
+            self.assertEqual(verdict["status"], "did-not-run", field)
+            self.assertFalse(verdict["g1_exit_hold_released"], field)
+            self.assertNotEqual(verdict["g1_baseline_receipt"]["baseline_digest"], rcpt["baseline_digest"])
+        for locate, fields in (
+            (first_row, ("assignment_id", "trial_id", "task_input", "cost_assignment_id", "repair_assignment_id",
+                         "failure_assignment_id", "model_alias", "model_revision", "time_to_first_correct_action_ms",
+                         "attempts", "actual_tokens", "provider_cost_usd")),
+            (lambda d: first_row(d)["attempts"][0], ("assignment_id", "charge_id", "session", "input_tokens",
+                                                      "output_tokens", "tool_calls", "provider_cost_usd",
+                                                      "manual_repairs", "approvals_requested", "recovery_steps")),
+            (first_exp, ("trial_id", "actual_tokens", "provider_cost_usd", "unauthorized_effects",
+                         "mechanically_passed", "start_digest", "observation_fingerprint")),
+        ):
+            for field in fields:
+                with self.subTest(deleted=field):
+                    bad = copy.deepcopy(good)
+                    del locate(bad)[field]
+                    out = agt14.judge_observed_g1_baseline(bad)
+                    self.assertIn(out["status"], ("failed", "did-not-run"))
+                    self.assertFalse(out["qualifies_g1_baseline"])
+                    self.assertIsNotNone(out["first_mismatch"])
+                    self.assertNotEqual(out["g1_baseline_receipt"]["baseline_digest"], rcpt["baseline_digest"])
+
+        # Equal arm totals and a self-consistent registration alone are insufficient.
+        for name, change in (
+            ("unlinked-bill", lambda d: first_exp(d).update(actual_tokens=first_exp(d)["actual_tokens"] + 1234567)),
+            ("offsetting-tokens", lambda d: (
+                first_exp(d).update(actual_tokens=first_exp(d)["actual_tokens"] + 1),
+                d["abba_blocks"][0]["exposures"][2].update(actual_tokens=d["abba_blocks"][0]["exposures"][2]["actual_tokens"] - 1))),
+            ("single-nanodollar", lambda d: d["arms"]["baseline_ubuntu"].update(billed_total_cost_usd=1.625580001)),
+            ("excess-precision", lambda d: first_exp(d).update(provider_cost_usd=1e-10)),
+            ("relabel-paid-as-unstarted", lambda d: first_row(d).update(assignment_outcome="never_started")),
+            ("terminal-refusal", lambda d: d["arms"]["frankenos_hosted"].update(recorded_refusal_assignment_ids=[])),
+            ("wrong-recovery", lambda d: d["arms"]["frankenos_hosted"]["records"][5]["attempts"][0].update(recovery_steps=[3])),
+            ("retry-as-approval", lambda d: first_row(d)["attempts"][0].update(approvals_requested=1)),
+            ("wrong-slot", lambda d: first_row(d).update(trial_id=d["abba_blocks"][0]["exposures"][2]["trial_id"])),
+            ("reused-charge", lambda d: first_row(d)["attempts"][0].update(
+                charge_id=d["arms"]["baseline_ubuntu"]["records"][0]["attempts"][0]["charge_id"])),
+            ("wrong-arm", lambda d: first_row(d).update(arm="frankenos_lab")),
+            ("trial-prompt", lambda d: first_row(d)["task_input"].update(pinned_model_input="CANARY_SECRET")),
+            ("budget", lambda d: first_row(d)["task_input"].update(token_ceiling=999999)),
+            ("changed-plan", lambda d: d["registration"].update(recovery_window_steps=99)),
+            ("early-assignment", lambda d: d.update(first_assignment_at_utc="2026-12-19T06:00:00Z")),
+            ("misordered", lambda d: d["abba_blocks"][0]["exposures"].reverse() or first_exp(d).update(arm="A")),
+            ("short-block", lambda d: d["abba_blocks"][0]["exposures"].pop()),
+            ("group-label", lambda d: d["abba_blocks"][0].update(block_id="g1-blk-5")),
+            ("shared-cross-arm", lambda d: first_exp(d).update(
+                observation_fingerprint=d["abba_blocks"][1]["exposures"][1]["observation_fingerprint"])),
+        ):
+            with self.subTest(attack=name):
+                bad = copy.deepcopy(good)
+                change(bad)
+                out = agt14.judge_observed_g1_baseline(bad)
+                self.assertEqual(out["status"], "failed")
+                self.assertFalse(out["qualifies_g1_baseline"])
+                self.assertIsNotNone(out["first_mismatch"])
+                self.assertNotIn("CANARY_SECRET", json.dumps(out))
+                self.assertNotEqual(out["g1_baseline_receipt"]["baseline_digest"], rcpt["baseline_digest"])
+
+        reordered = copy.deepcopy(good)
+        for arm in reordered["arms"].values():
+            arm["records"].reverse()
+        reordered["abba_blocks"].reverse()
+        reordered["abba_blocks"][0]["export_label"] = "presentation-only"
+        self.assertEqual(agt14.judge_observed_g1_baseline(reordered)["g1_baseline_receipt"], rcpt)
+
+        # A failed attempt followed by a repair/retry remains in the original bill, even if
+        # redistributing the work happens to leave every aggregate unchanged.
+        retried = copy.deepcopy(good)
+        row = first_row(retried)
+        final = row["attempts"][0]
+        retry = dict(final, charge_id="earlier-charge", visible_outcome="observed_refusal", receipt_state="Refused",
+                     input_tokens=10, output_tokens=0, provider_cost_usd=0.0001, tool_calls=1, actual_time_ms=20,
+                     recovery_steps=[1])
+        final.update(input_tokens=final["input_tokens"] - 10, provider_cost_usd=round(final["provider_cost_usd"] - 0.0001, 5),
+                     tool_calls=2, actual_time_ms=1780)
+        row["attempts"].insert(0, retry)
+        res = agt14.judge_observed_g1_baseline(retried)
+        self.assertEqual(res["status"], "passed", res["code"])
+        self.assertEqual(res["arm_summaries"]["frankenos_hosted"]["verified_totals"]["attempt_count"], 133)
+        self.assertNotEqual(res["g1_baseline_receipt"]["baseline_digest"], rcpt["baseline_digest"])
+        row["attempts"].pop(0)
+        self.assertEqual(agt14.judge_observed_g1_baseline(retried)["status"], "failed")
+
+        unstarted = copy.deepcopy(good)
+        row = first_row(unstarted)
+        arm = unstarted["arms"]["frankenos_hosted"]
+        exp = first_exp(unstarted)
+        arm["billed_total_tokens"] -= row["actual_tokens"]
+        arm["billed_total_cost_usd"] = arm["billed_total_tokens"] / 100000
+        exp["actual_tokens"] -= row["actual_tokens"]
+        exp["provider_cost_usd"] = exp["actual_tokens"] / 100000
+        row.update(assignment_outcome="never_started", unavailable_reason="unsupported",
+                   observed_target_state=None, independent_target_check=None, claimed_success=False,
+                   attempts=[], provider_cost_usd=0, time_to_first_correct_action_ms=None,
+                   **dict.fromkeys(agt14.COUNTS, 0))
+        res = agt14.judge_observed_g1_baseline(unstarted)
+        self.assertEqual(res["status"], "did-not-run", res["code"])
+        self.assertEqual(res["arm_summaries"]["frankenos_hosted"]["all_scheduled_charged_time_ms"], 130 * 1200 + 15000 + 5000)
+        self.assertTrue(res["paired_eval"]["interval_withheld"])
+        self.assertEqual(res["imputed_outcomes"], 0)
+
+        for label, change in (
+            ("shared-reset", lambda d: d["abba_blocks"][5]["reset_evidence"].update(reset_id="rst-0")),
+            ("shared-session-in-bill", lambda d: first_row(d)["attempts"][0].update(session="provider-5")),
+            ("shared-fingerprint", lambda d: first_exp(d).update(
+                observation_fingerprint=d["abba_blocks"][5]["exposures"][0]["observation_fingerprint"])),
+        ):
+            correlated = copy.deepcopy(good)
+            change(correlated)
+            res = agt14.judge_observed_g1_baseline(correlated)
+            self.assertEqual(res["status"], "did-not-run", label)
+            self.assertEqual(res["dependence"]["independent_groups"], 5, label)
+            self.assertNotEqual(res["g1_baseline_receipt"]["dependence_sha256"], rcpt["dependence_sha256"])
+            self.assertEqual(res["dependence"]["retained_total_tokens"], dep["retained_total_tokens"])
+        incomplete = make_g1_bundle(blocks=7)
+        incomplete["abba_blocks"][-1]["complete"] = False
+        self.assertEqual(agt14.judge_observed_g1_baseline(incomplete)["status"], "did-not-run")
+        first_exp(incomplete)["mechanically_passed"] = False
+        incomplete["live_model_available"] = False
+        interrupted = agt14.judge_observed_g1_baseline(incomplete)
+        self.assertEqual(interrupted["status"], "failed")
+        self.assertEqual(interrupted["dependence"]["retained_exposures"], 28)
+        self.assertEqual(len(interrupted["dependence"]["retained_failures"]), 1)
+        for absent in ([], None, [{}]):
+            missing = agt14.judge_observed_g1_baseline(dict(good, abba_blocks=absent))
+            self.assertFalse(missing["g1_exit_hold_released"])
+            self.assertEqual(missing["dependence"]["retained_exposures"], 0)
+
+    def test_fos_78ntp_replay_g1_source_in_a_separate_g3_process(self) -> None:
+        g3 = self._make_observed_g3_bundle()
+        g1 = g3["g1_baseline_bundle"]
+        canary = "private-provider-scope-must-not-leak"
+        g1["arms"]["baseline_ubuntu"]["records"][0]["attempts"][0]["authorization_scope"] = canary
+        with tempfile.TemporaryDirectory(prefix="fos-78ntp-handoff-") as td:
+            def judge(doc: Any, mode: str, expected: int, *args: str) -> dict[str, Any]:
+                path = Path(td) / f"{mode}.json"
+                path.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+                option = "--registration" if mode == "prepare-g1" else "--bundle"
+                proc = subprocess.run(
+                    [sys.executable, "-IB", str(CHECKER), mode, option, str(path), *args],
+                    cwd=td, text=True, capture_output=True, timeout=30,
+                )
+                self.assertNotIn(canary, proc.stdout + proc.stderr)
+                self.assertEqual(proc.returncode, expected, proc.stderr or proc.stdout[:300])
+                return json.loads(proc.stdout)
+
+            def handoff(doc: dict[str, Any], receipt: dict[str, Any], exit_code: int) -> dict[str, Any]:
+                doc["g1_baseline_receipt"] = receipt
+                doc["registration_receipt"]["g1_baseline_digest"] = receipt["baseline_digest"]
+                out = judge(doc, "evaluate-g3", exit_code, "--mode", "live-g3")
+                for result in (out, out["rel07_handoff"]):
+                    self.assertEqual(result["qualifies_live_model_g3"], exit_code == 0)
+                return out
+
+            design = judge(g1["registration"], "prepare-g1", 0)
+            self.assertEqual(design["scheduled_assignments"], 264)
+            self.assertEqual(design["observed_assignments"], 0)
+            self.assertFalse(design["g1_exit_hold_released"])
+            self.assertEqual(design["schedule"], json.loads(agt14.FROZEN_SCHEDULE))
+            scheduled = {(t["arm"], t["trial_id"], tid, aid) for t in design["trials"]
+                         for tid, aid in t["assignment_ids"].items()}
+            observed = {(name, r["trial_id"], r["task_id"], r["assignment_id"])
+                        for name, arm in g1["arms"].items() for r in arm["records"]}
+            self.assertEqual(scheduled, observed)
+            self.assertEqual(len(scheduled), 264)
+            for field in ("checker", "model_revision", "block_orders", "ubuntu_tuned_by",
+                          "provider_limit_usd", "max_arm_sd", "max_delta_half_width"):
+                incomplete = dict(g1["registration"])
+                del incomplete[field]
+                self.assertEqual(agt14.prepare_g1_assignments(incomplete)["status"], "failed", field)
+            original = judge(g1, "evaluate-g1", 0)["g1_baseline_receipt"]
+            for digest in ("registration_sha256", "roster_sha256", "schedule_sha256"):
+                self.assertEqual(original[digest], design[digest])
+            self.assertTrue(original["qualifies_g1_baseline"])
+            handoff(g3, original, 0)
+            # A change that reconciles at every level is a new comparison.
+            changed = copy.deepcopy(g3)
+            source = changed["g1_baseline_bundle"]
+            arm = source["arms"]["baseline_ubuntu"]
+            row = arm["records"][0]
+            exposure = source["abba_blocks"][0]["exposures"][0]
+            row["attempts"][0]["input_tokens"] += 1
+            row["actual_tokens"] += 1
+            exposure["actual_tokens"] += 1
+            arm["billed_total_tokens"] += 1
+            for obj, key in ((row["attempts"][0], "provider_cost_usd"), (row, "provider_cost_usd"),
+                             (exposure, "provider_cost_usd"), (arm, "billed_total_cost_usd")):
+                obj[key] = round(obj[key] + 0.00001, 5)
+            renewed = judge(source, "evaluate-g1", 0)["g1_baseline_receipt"]
+            for key in ("baseline_digest", "evidence_sha256", "paired_sample_sha256", "dependence_sha256"):
+                self.assertNotEqual(original[key], renewed[key], key)
+            self.assertEqual(handoff(changed, original, 1)["code"], "G1_BASELINE_REPLAY_MISMATCH")
+            handoff(changed, renewed, 0)
+
+            # Even a valid new self-hash cannot substitute an invented evidence set.
+            forged = {**original, "evidence_sha256": "a" * 64}
+            forged["baseline_digest"] = agt14.compute_g1_baseline_digest(forged)
+            self.assertEqual(handoff(g3, forged, 1)["code"], "G1_BASELINE_REPLAY_MISMATCH")
+            no_source = dict(g3)
+            no_source.pop("g1_baseline_bundle")
+            self.assertEqual(handoff(no_source, original, 2)["code"], "MISSING_G1_BASELINE_SOURCE")
+            for kind, synthetic in (("Simulated", True), ("Hosted", False), ("ObservedLive", False)):
+                with self.subTest(kind=kind):
+                    control = dict(g1, evidence_class=kind, synthetic=synthetic)
+                    result = judge(control, "evaluate-g1", 0, "--allow-simulated")
+                    receipt = result["g1_baseline_receipt"]
+                    self.assertFalse(result["g1_exit_hold_released"])
+                    self.assertFalse(receipt["qualifies_g1_baseline"])
+                    self.assertNotEqual(receipt["baseline_digest"], original["baseline_digest"])
+                    nested = dict(g3, g1_baseline_bundle=control)
+                    self.assertEqual(handoff(nested, receipt, 2)["code"], "INELIGIBLE_G1_BASELINE")
+                    self.assertEqual(handoff(g3, receipt, 2)["code"], "INELIGIBLE_G1_BASELINE")
+            for field in ("synthetic", "live_model_available", "live_authorization_present"):
+                absent = dict(g1)
+                del absent[field]
+                self.assertFalse(judge(absent, "evaluate-g1", 2)["qualifies_g1_baseline"])
+                self.assertEqual(handoff(dict(g3, g1_baseline_bundle=absent), original, 2)["code"],
+                                 "INELIGIBLE_G1_BASELINE")
+            for text in ('{"synthetic":true,"synthetic":false}', '{"x":NaN}', '{"x":1e1000}',
+                         '{"provider_cost_usd":0.0200000000000000001}'):
+                self.assertEqual(judge(text, "evaluate-g1", 1)["code"], "MALFORMED_G1_BUNDLE")
 
     def test_fos_atm9s_b1tfm_observed_g3_registration_dependence_reordering_and_honest_loss(self) -> None:
         # 1. Clean authorized observed bundle passes with 6 independent clusters & REL.07 handoff;
