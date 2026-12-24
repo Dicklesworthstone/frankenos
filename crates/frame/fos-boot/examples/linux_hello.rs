@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -116,8 +116,10 @@ fn children() -> std::io::Result<String> {
     let input: Vec<u8> = (0..20_000u32).map(|i| (i % 253) as u8).collect();
     let answer: Vec<u8> = input.iter().map(|byte| byte + 1).collect();
     let mut ends = Vec::new();
-    for (name, path) in [("/data/bin/hello", "/"), ("hello", "/data:/data/bin")] {
-        let mut command = Command::new(name);
+    for (mut command, path) in [
+        (Command::new("/data/bin/hello"), "/"),
+        (Command::new("hello"), "/data:/data/bin"),
+    ] {
         command.arg("child").env("ADD", "1").env("PATH", path);
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = command.spawn()?;
@@ -147,6 +149,9 @@ fn naps() -> std::io::Result<String> {
     let later = begun.elapsed() >= Duration::from_secs(1);
     // By the name that this program was given at its own start (`fos-6e1q9`).
     let own = std::env::args_os().next().unwrap_or_default();
+    if own != "/data/bin/hello" {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let mut child = Command::new(own).arg("sleep").spawn()?;
     child.kill()?;
     let signal = child.wait()?.signal();
@@ -771,12 +776,20 @@ fn zone() -> std::io::Result<String> {
     let empty = kind(near.read(&mut some).map(drop));
     check("nonblocking", empty == Some(ErrorKind::WouldBlock));
 
-    // A child has files of its own, and they go with it. It waits for input.
-    let mut child = Command::new(&exe);
-    let mut child = child.arg("child").stdin(Stdio::piped()).spawn()?;
+    // Start through the kernel's link to this program. The child's comm
+    // comes from the name passed to exec, independently of argv[0].
+    let mut child = Command::new("/proc/self/exe")
+        .arg0(&exe)
+        .arg("child")
+        .stdin(Stdio::piped())
+        .spawn()?;
     let of = |file: &str| read_to_string(format!("/proc/{}/{file}", child.id()));
     check("child waits", becomes(child.id(), 'S'));
-    check("child comm", of("comm")?.trim_end() == name);
+    check("child comm", of("comm")?.trim_end() == "exe");
+    check(
+        "child exe",
+        read_link(format!("/proc/{}/exe", child.id()))? == exe,
+    );
     check(
         "child cmdline",
         of("cmdline")? == format!("{}\0child\0", args[0]),
@@ -843,7 +856,21 @@ fn datagrams() -> std::io::Result<String> {
     let denied = asked(10, b"denied")
         .map(|_| ())
         .map_err(|error| error.kind());
-    // No connection gets an answer here. A child waits for one, and this program runs meanwhile
+    // The answer from 9 is in flight when 8 asks. Each peer sends its
+    // eight bytes only once and checks which connection returns them.
+    let crossed = {
+        let mut first = TcpStream::connect(gateway(8))?;
+        let mut second = TcpStream::connect(gateway(9))?;
+        second.write_all(&[9])?;
+        first.write_all(&[8])?;
+        let (mut a, mut b) = ([0; 8], [0; 8]);
+        first.read_exact(&mut a)?;
+        second.read_exact(&mut b)?;
+        first.write_all(&a)?;
+        second.write_all(&b)?;
+        a != b
+    };
+    // Port 7 never answers TCP. A child waits for it, and this program runs meanwhile
     // and kills it (`fos-zqnn7`).
     let (mut child, connects) = holder("asks")?;
     child.kill()?;
@@ -851,7 +878,7 @@ fn datagrams() -> std::io::Result<String> {
     Ok(format!(
         "found={found:?} local={local:?} open={open:?} own={} port={} peer={first} short={:?} rest={rest:?} \
          late={late:?} refused={refused:?} again={again:?} denied={denied:?} \
-         connects={connects} killed={killed:?}",
+         crossed={crossed} connects={connects} killed={killed:?}",
         own.ip(),
         own.port() != 0,
         &short[..size]
