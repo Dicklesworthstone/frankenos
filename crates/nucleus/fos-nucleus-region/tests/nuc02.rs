@@ -7509,6 +7509,7 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     use fos_nucleus_object::Rights;
     use fos_nucleus_region::elf_loader::{EM_AARCH64, EM_X86_64, ElfError, TargetIsa};
     use fos_nucleus_region::graft_tier0::{GraftExecFault, GraftZoneExec};
+    use fos_nucleus_region::vfs::NodeKind;
 
     let mut alloc = AllocBudget::unlimited();
 
@@ -7592,8 +7593,6 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     .expect("create confined zone");
     zone.seed_file("etc/os-release", b"NAME=\"FrankenOS\"\n", 0o644, &mut alloc)
         .expect("seed /etc/os-release");
-    zone.seed_symlink("escape_link", "../../outside_secret", &mut alloc)
-        .expect("seed hostile escape symlink");
 
     let x86_rep = zone
         .exec_static_elf64(
@@ -7781,20 +7780,52 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     assert_eq!(arm_rep.live_images_after, 0);
     assert_eq!(arm_rep.live_staged_pages_after, 0);
 
-    // 3. Negative control: Zone escape via `../../outside` AND hostile symlink `/escape_link`!
-    //    Both openat calls MUST return -1 (-EPERM); binary exits with (-ret1) + (-ret2) == 2.
+    // 3. Negative control: Zone escape via `../../outside_secret` AND hostile symlink
+    //    `/escape_link`! As on Linux, `..` stays at the root of the zone, in a path and in a link.
+    //    Two directories above the root of this zone is a file of that name.
+    let read_write = Rights::READ.union(Rights::WRITE);
+    let mut held = GraftZoneExec::try_new_confined_zone(read_write, 100, 100_000, &mut alloc)
+        .expect("create the zone that is to hold");
+    held.seed_file("outside_secret", b"outside\n", 0o644, &mut alloc)
+        .expect("seed the file above the root");
+    let mut root = held.zone_root_key;
+    for (name, number) in [("zones", 90), ("root", 91)] {
+        root = (held.vfs)
+            .create_entry(
+                root,
+                name,
+                number,
+                NodeKind::Directory,
+                None,
+                1000,
+                1000,
+                0o755,
+                0,
+                &mut alloc,
+            )
+            .expect("make the directories down to the root of the zone");
+    }
+    (held.vfs.close_handle(held.zone_root_dir_handle)).expect("close the outer directory");
+    let zone_id = held.zone_id.0 as u64;
+    held.zone_root_dir_handle = (held.vfs)
+        .open_node(0, zone_id, root, read_write, 0, None, &mut alloc)
+        .expect("open the root of the zone");
+    held.zone_root_key = root;
+    held.seed_symlink("escape_link", "../../outside_secret", &mut alloc)
+        .expect("seed hostile escape symlink");
+    //    Both openat calls MUST return -2 (-ENOENT); binary exits with (-ret1) + (-ret2) == 4.
     let escape_code: &[u8] = &[
         0xB8, 0x01, 0x01, 0x00, 0x00, // openat
         0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, // AT_FDCWD
         0xBE, 0x00, 0x80, 0x40, 0x00, // "../../outside_secret"
         0x31, 0xD2, // O_RDONLY
-        0x0F, 0x05, 0x49, 0x89, 0xC4, // r12 = ret1 (-1)
+        0x0F, 0x05, 0x49, 0x89, 0xC4, // r12 = ret1 (-2)
         0xB8, 0x01, 0x01, 0x00, 0x00, // openat
         0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, 0xBE, 0x40, 0x80, 0x40,
         0x00, // "/escape_link"
-        0x31, 0xD2, 0x0F, 0x05, 0x49, 0x01, 0xC4, // add r12, rax (ret1 + ret2 == -2)
+        0x31, 0xD2, 0x0F, 0x05, 0x49, 0x01, 0xC4, // add r12, rax (ret1 + ret2 == -4)
         0x31, 0xFF, // xor edi, edi
-        0x4C, 0x29, 0xE7, // sub rdi, r12 (0 - (-2) == 2)
+        0x4C, 0x29, 0xE7, // sub rdi, r12 (0 - (-4) == 4)
         0xB8, 0xE7, 0x00, 0x00, 0x00, // exit_group(rdi)
         0x0F, 0x05,
     ];
@@ -7802,7 +7833,7 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     escape_data[0x00..0x15].copy_from_slice(b"../../outside_secret\0");
     escape_data[0x40..0x4D].copy_from_slice(b"/escape_link\0");
     let escape_elf = build_real_static_elf64(EM_X86_64, escape_code, &escape_data);
-    let esc_rep = zone
+    let esc_rep = held
         .exec_static_elf64(
             &escape_elf,
             TargetIsa::X86_64,
@@ -7812,12 +7843,31 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
             512,
             &mut alloc,
         )
-        .expect("escape control runs and returns EPERM");
+        .expect("escape control runs and returns ENOENT");
     assert_eq!(
         esc_rep.exit_code,
-        Some(2),
-        "both zone escape attempts must return -EPERM (-1)"
+        Some(4),
+        "both zone escape attempts must return -ENOENT (-2)"
     );
+    //    Once the zone has a file of that name, both ways lead to this one.
+    held.seed_file("outside_secret", b"inside\n", 0o644, &mut alloc)
+        .expect("seed the file in the zone");
+    for path in ["../../outside_secret", "/escape_link"] {
+        let found = held
+            .exec_static_elf64(
+                &x86_elf,
+                TargetIsa::X86_64,
+                &["/bin/zone_cat", path],
+                &[],
+                b"",
+                4096,
+                &mut alloc,
+            )
+            .expect("read the zone's own file");
+        assert_eq!(found.exit_code, Some(0));
+        assert_eq!(found.stdout.as_slice(), b"inside\nPIPE:OK\n", "{path}");
+    }
+    assert_eq!(held.vfs.outside_nodes_consulted(), 0);
 
     // 4. Negative control: W^X `.text` write fault + non-executable stack jump fault (both ISAs)!
     let wx_write_elf = build_real_static_elf64(
