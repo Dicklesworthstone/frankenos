@@ -485,7 +485,9 @@ ISOLATED = {
                 "graft_tier0::stat_calls::tests::fos_k2d41_this_linux_tells_what_a_file_is_as_recorded",
                 "graft_tier0::stat_calls::tests::fos_k2d41_who_may_set_the_times_of_a_file",
                 "graft_tier0::process_calls::tests::fos_v32sw_a_caller_waits_until_the_child_it_asked_for_ends",
-                "graft_tier0::process_calls::tests::fos_v32sw_a_child_whose_use_is_asked_for_is_not_lost",
+                "graft_tier0::process_calls::tests::fos_1sq19_a_fault_writing_usage_leaves_status_and_consumes_the_child",
+                "graft_tier0::process_calls::tests::fos_1sq19_only_waited_time_follows_a_child_through_exec_and_exit",
+                "graft_tier0::process_calls::tests::fos_1sq19_the_lab_charges_instructions_and_calls_but_no_wait",
                 "graft_tier0::process_calls::tests::fos_v32sw_a_group_is_waited_for_by_its_number",
                 "graft_tier0::process_calls::tests::fos_v32sw_the_check_notices_each_wrong_answer",
                 "graft_tier0::process_calls::tests::fos_v32sw_the_lab_waits_for_a_child_as_linux_does",
@@ -1079,6 +1081,8 @@ ISOLATED = {
                 "nucleus::tests::fos_sqciw_native_programs_ask_the_policy_for_the_disk",
                 "nucleus::tests::fos_sqciw_a_signed_policy_counts_whole_or_not_at_all",
                 "nucleus::tests::fos_pi7oj_statfs_counts_the_data_blocks_of_the_volume",
+                "nucleus::tests::fos_1sq19_a_wait_and_another_process_use_none_of_the_childs_cpu",
+                "nucleus::tests::fos_1sq19_inconsistent_cpu_samples_cannot_pay_for_a_turn",
                 "nucleus::tests::fos_pi7oj_an_empty_file_has_no_block",
                 "nucleus::zone_files::tests::fos_9xdjs_2_stat_line_is_the_recorded_one",
                 "nucleus::zone_files::tests::fos_9xdjs_2_status_has_the_recorded_lines",
@@ -1689,7 +1693,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 104),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 105),
     "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 4),
     "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 5),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),

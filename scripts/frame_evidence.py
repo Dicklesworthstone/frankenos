@@ -300,6 +300,27 @@ TIER0_SCRIPT = "scripts/test_tier0_e2e.py"
 TIER0_LANES = {"GFT.03 QEMU Tier 0 x86_64": "x86_64", "GFT.03 QEMU Tier 0 aarch64": "aarch64"}
 
 
+def child_cpu(times):
+    """fos-1sq19. Elapsed nanoseconds and the two CPU times in microseconds.
+    A half-second alarm bounds the loop from below in wall time. Allow for
+    delivery and ticks, but require a quarter second in the loop itself.
+    Charging the one-second nap to either account must fail."""
+    if not isinstance(times, dict) or set(times) != {"sleep", "compute"}:
+        raise ValueError("child records")
+    for name, elapsed_min in (("sleep", 1_000_000_000), ("compute", 500_000_000)):
+        row = times[name]
+        if (not isinstance(row, list) or len(row) != 3 or
+                any(type(n) is not int or not 0 <= n < 1 << 64 for n in row)):
+            raise ValueError("child time fields")
+        elapsed, user, system = row
+        if elapsed < elapsed_min or (user + system) * 1000 > elapsed:
+            raise ValueError("child time outside elapsed interval")
+        if name == "sleep" and user + system >= 250_000:
+            raise ValueError("sleep charged as CPU")
+        if name == "compute" and user < 250_000:
+            raise ValueError("missing user time")
+
+
 def tier0_observation(row, manifest, arch, planned):
     """One closing row for this run. `planned` is what the committed Linux record and its list of open
     rows leave: a call that breaks and an open one that starts to work both miss it."""
@@ -308,8 +329,9 @@ def tier0_observation(row, manifest, arch, planned):
     expected = dict(planned, arch=arch, run="tier0-" + uuid.UUID(manifest["run"]).hex, tree=manifest["tree"],
                     embedding="Native", status="passed", changed=[])
     digests = {"efi_sha256", "builder_sha256"}
-    if set(row) != expected.keys() | digests:
+    if set(row) != expected.keys() | digests | {"child_usages"}:
         raise ValueError("row schema")
+    child_cpu(row["child_usages"])
     for key, value in expected.items():
         if type(row[key]) is not type(value) or row[key] != value:
             raise ValueError(key)

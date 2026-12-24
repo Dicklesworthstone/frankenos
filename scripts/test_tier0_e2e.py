@@ -1226,6 +1226,12 @@ def build(arch: str, registry: dict[str, Any], leave_out: str | None = None) -> 
         t.call("write", 1, t.data(line), len(line))
         t.row = t.rows[name] = ([], [])
         make(t)
+    return emit(t, CODE[arch])
+
+
+def emit(t: Table, code: bytes) -> Program:
+    """Link the table and its output routine. The recorded Tier 0 ELF and the
+    separate, timed wait4 program use the same loop and file format."""
     t.row = ([], [])
     out = t.call("openat", t.AT_FDCWD, t.text(OUTPUT), t.O_WRONLY | t.O_CREAT | t.O_TRUNC, 0o644)
     count = len(t.main) + sum(map(len, t.children))
@@ -1266,7 +1272,6 @@ def build(arch: str, registry: dict[str, Any], leave_out: str | None = None) -> 
     for blob in t.blobs:
         data = b"".join(part if isinstance(part, bytes) else struct.pack("<Q", place(part)[0]) for part in blob.parts)
         memory[blob.at - DATA_AT:blob.at - DATA_AT + len(data)] = data
-    code = CODE[arch]
     head = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\2\1\1", 2, 62 if t.x86 else 183, 1, CODE_AT + ENTRY, 64, 0, 0,
                        64, 56, 3, 64, 0, 0)
     size = ENTRY + len(code)
@@ -1274,6 +1279,93 @@ def build(arch: str, registry: dict[str, Any], leave_out: str | None = None) -> 
     head += struct.pack("<IIQQQQQQ", 1, 6, 4096, DATA_AT, DATA_AT, len(memory), len(memory), 4096)
     head += struct.pack("<IIQQQQQQ", 0x6474E551, 6, 0, 0, 0, 0, 0, 16)
     return Program(t, (head.ljust(ENTRY, b"\0") + code).ljust(4096, b"\0") + bytes(memory), end)
+
+
+def child_program(arch: str, rows: dict[str, Any]) -> Program:
+    """fos-1sq19. A single-threaded parent prints the exit digit from wait4.
+    A second child loops in user mode until its half-second timer kills it.
+    Keep both the Linux record and the program it describes byte for byte."""
+    t = Table(arch, rows)
+    # Two signal handlers after the usual code. The first converts the exit
+    # byte of the status at COUNT_AT to ASCII. The other just branches to itself.
+    if t.x86:
+        digit = bytes.fromhex("810425f8ff400000300000 c3")  # add dword [0x40fff8], 0x3000 ; ret
+        spin = bytes.fromhex("ebfe")                        # jmp .
+    else:
+        # mov x9, TABLE_AT ; ldur w10,[x9,-8] ; add w10,w10,3,lsl 12 ; stur w10,[x9,-8] ; ret
+        digit = struct.pack("<5I", 0xD2A00829, 0xB85F812A, 0x11400D4A, 0xB81F812A, 0xD65F03C0)
+        spin = struct.pack("<I", 0x14000000)                # b .
+    base = CODE_AT + ENTRY
+
+    def handler(offset: int) -> None:
+        action = struct.pack("<4Q", base + len(CODE[arch]) + offset, t.SA_RESTORER, base + RESTORER[arch], 0)
+        t.call("rt_sigaction", t.SIGPIPE, t.data(action), 0, 8)
+
+    def sleep() -> None:
+        t.call("nanosleep", t.data(struct.pack("<QQ", 1, 0)), 0)
+        t.call("exit_group", 9)
+
+    def compute() -> None:
+        handler(len(digit))
+        pid = t.call("getpid")
+        t.call("setitimer", t.ITIMER_REAL, t.data(struct.pack("<4Q", 0, 0, 0, 500_000)), 0)
+        t.call("kill", pid, t.SIGPIPE)
+
+    for name, work in (("sleep", sleep), ("compute", compute)):
+        t.row = t.rows[name] = ([], [])
+        t.call("clock_gettime", t.CLOCK_MONOTONIC, t.out(16))
+        child = t.child(work)
+        size = t.RU_BYTES + 2
+        usage = t.out(size, fill=b"\xa5" * size)
+        status = COUNT_AT if name == "sleep" else t.out(4)
+        t.call("wait4", child, status, 0, At(usage.target, 1))
+        t.call("clock_gettime", t.CLOCK_MONOTONIC, t.out(16))
+        t.call("wait4", child, 0, t.WNOHANG, 0)
+    t.row = ([], [])
+    handler(0)
+    t.call("kill", t.call("getpid"), t.SIGPIPE)
+    t.call("write", 1, t.data(b"child exit="), 11)
+    t.call("write", 1, COUNT_AT + 1, 1)
+    t.call("write", 1, t.data(b"\n"), 1)
+    return emit(t, CODE[arch] + digit + spin)
+
+
+def child_times(program: Program, data: bytes) -> dict[str, list[int]]:
+    """Read the raw wait results, their guards and the independent wall clock.
+    No normalization of the time fields as in the frozen portability table."""
+    t = program.table
+    if len(data) != program.end - TABLE_AT:
+        raise ValueError("incomplete child record")
+
+    def at(blob: Blob) -> bytes:
+        start = blob.at - TABLE_AT
+        return data[start:start + blob.size]
+
+    def clock(blob: Blob) -> int:
+        seconds, nanos = struct.unpack("<qq", at(blob))
+        if seconds < 0 or not 0 <= nanos < 1_000_000_000:
+            raise ValueError("bad child clock")
+        return seconds * 1_000_000_000 + nanos
+
+    result = {}
+    for name in ("sleep", "compute"):
+        calls, buffers = t.rows[name]
+        start, pid, waited, end, again = (signed(data, rec.at + RESULT) for rec in calls)
+        if start or end or pid <= 0 or pid != waited or again != -t.ECHILD:
+            raise ValueError(f"{name} child did not run and reap once")
+        if name == "compute" and int.from_bytes(at(buffers[2]), "little") != t.SIGALRM:
+            raise ValueError("computing child did not end on its timer")
+        wire = at(buffers[1])
+        if wire[0] != 0xa5 or wire[-1] != 0xa5 or any(wire[1 + t.RU_MAXRSS:-1]):
+            raise ValueError(f"{name} child corrupted a guard or returned unmeasured fields")
+        times = [clock(buffers[-1]) - clock(buffers[0])]
+        for offset in (t.RU_UTIME, t.RU_STIME):
+            seconds, micros = struct.unpack_from("<qq", wire, 1 + offset)
+            if seconds < 0 or not 0 <= micros < 1_000_000:
+                raise ValueError(f"{name} child returned a bad timeval")
+            times.append(seconds * 1_000_000 + micros)
+        result[name] = times
+    return result
 
 
 def written(volume: bytes | memoryview, name: str = OUTPUT.rpartition("/")[2]) -> bytes | None:
@@ -1414,17 +1506,21 @@ def planned(arch: str, root: Path = ROOT) -> dict[str, Any]:
     """What a passing run of this tree has to report: the Linux record with its open rows, against the frozen list."""
     entry = reference(root)[arch]
     found = {name: "open" if name in entry["open"] else None for name in entry["rows"]}
-    return {"linux": entry["kernel"], "program_sha256": entry["program_sha256"], **counts(arch, found, registry(root))}
+    rows = registry(root)
+    return {"linux": entry["kernel"], "program_sha256": entry["program_sha256"],
+            "child_sha256": hashlib.sha256(child_program(arch, rows).elf).hexdigest(), **counts(arch, found, rows)}
 
 
 def gate_row(event: dict[str, Any], tree: str) -> str:
     """The closing row for the landing gate (frame_evidence.tier0_observation)."""
-    keys = ("run", "arch", "status", "linux", "efi_sha256", "builder_sha256", "program_sha256", "changed")
+    keys = ("run", "arch", "status", "linux", "efi_sha256", "builder_sha256", "program_sha256", "changed",
+            "child_sha256", "child_usages")
     row = {key: event.get(key) for key in keys} | {"tree": tree, "embedding": "Native"} | event.get("counts", {})
     return "row=tier0 " + json.dumps(row, sort_keys=True)
 
 
-def boot(tool: Path, efi: Path, event: dict[str, Any], program: Program, timeout_s: float) -> bytes | None:
+def boot(tool: Path, efi: Path, event: dict[str, Any], program: Program, timeout_s: float,
+         *, done: bytes = DONE) -> bytes | None:
     """What the program wrote in the guest, None with the reason in `event` if no guest ran it."""
     import test_frm02_e2e as frame
     import test_rel01_e2e as rel
@@ -1446,7 +1542,7 @@ def boot(tool: Path, efi: Path, event: dict[str, Any], program: Program, timeout
         return None
     console = result.get("console") or b""
     began = [line[3:].decode("ascii", "replace") for line in console.split(b"\n") if line.startswith(b"t0 ")]
-    if DONE not in console:
+    if done not in console:
         raise ValueError(f"the program stopped in {began[-1].strip() if began else 'its first calls'}")
     if not (lines and lines[-1].startswith("FOS_BOOT:ready ") and lines[-1].endswith(" ok")):
         raise ValueError(f"the guest did not end well: {lines[-1][:200] if lines else 'no marker'}")
@@ -1498,6 +1594,28 @@ def run(tool: Path, images: dict[str, Path], timeout_s: float) -> dict[str, Any]
         event.update(status="failed" if problems else "passed", problems=problems, counts=counts(arch, found, rows),
                      changed=[name for name, why in found.items() if (name in entry["open"]) != bool(why)],
                      table={name: why or "as Linux" for name, why in found.items()}, detail=problems[0] if problems else "ok")
+        # Even a known difference elsewhere in the table must not mask the
+        # timing check. Use a fresh signed disk and the very same EFI.
+        child = child_program(arch, rows)
+        child_event = dict(arch=arch, case="dev-linux", attempt=event["attempt"] + "-cpu")
+        event.update(child=child_event, child_sha256=hashlib.sha256(child.elf).hexdigest())
+        try:
+            data = boot(tool, efi, child_event, child, timeout_s, done=b"child exit=9\n" + DONE)
+            if data is None:
+                raise FileNotFoundError(child_event["detail"])
+            if child_event["efi_sha256"] != event["efi_sha256"] or child_event["program_sha256"] != event["child_sha256"]:
+                raise ValueError("child boot used different inputs")
+            event["child_usages"] = child_times(child, data)
+            frame.frame_evidence.child_cpu(event["child_usages"])
+            child_event["status"] = "passed"
+        except FileNotFoundError as exc:
+            child_event.update(status="did-not-run", detail=str(exc))
+            if not problems:
+                event.update(status="did-not-run", detail=str(exc))
+        except (OSError, ValueError) as exc:
+            child_event.update(status="failed", detail=str(exc))
+            problems.append(f"wait4 usage: {exc}")
+            event.update(status="failed", detail=problems[0])
     states = [event["status"] for event in report["events"]]
     report["status"] = next((s for s in ("failed", "did-not-run") if s in states), "passed" if states else "did-not-run")
     return report
