@@ -21,6 +21,18 @@ This specification fixes the `FRM.06` safe Frame contract for `Clock`, `Deadline
    * *Loaded programs (`fos-mgrdz`):* `LoadedStep::Clock` reads the clock on the boot CPU. On Arm it is the generic counter at `CNTFRQ_EL0`. On x86_64 it is KVM's clock if the guest took that route and the clock passed its check. Otherwise it is the ACPI PM timer, which wraps after 4.7 s at 24 bits, so `WrappingClock` extends it. The TSC only tells how often the timer wrapped between two readings, at the rate that both counted since the start, so no rate of it has to be trusted. A wrap is lost only if that rate errs by half a wrap (2.3 s) between two readings. The first hundredth of a second of readings sets the rate. If the timer or the TSC stands still then, or the loader found no PM timer in I/O space, there is no clock. A counter that goes back is refused (`reason=clock`).
    * *Cross-CPU monotonicity (`fos-i1e28`):* After secondary CPUs come online (`FOS_SMP:start`), every online CPU repeatedly acquires one dedicated leaf `IrqSpinLock` (`CLOCK_AUDIT_LOCK_ID`, [locking.md](locking.md)), reads its hardware counter (`lfence; rdtsc` on x86_64, `isb; cntpct_el0` on aarch64: without the barrier a processor may read the counter before it holds the lock, which emulation never shows, and neither read may be marked `nomem`), checks the wrap-aware reading against the published monotonic watermark (`CrossCpuClockAudit`), publishes its reading, and releases. CPUs stagger startup and pause mid-run so late-starting and post-idle interleavings occur across every ordered distinct pair `(a, b)` of online CPUs (`N * (N - 1)` pairs). Once a CPU has its fixed number of samples, it samples only when it is the one that can close a missing pair, and it decides that while it holds the lock (`CrossCpuClockAudit::wants`): a choice made before it waited for the lock may be out of date, and CPUs that act on such choices can keep a pair open until the probe gives up. Any backward step or missing pair fails (`FOS_CLOCK:cross_cpu ... fail`); raw timestamps are never printed, only bounded sample/pair/lock counts. Dedicated non-default test-only features `lab-clock-skew` (small negative offset on CPU 1) and `lab-clock-unlocked` (clock read outside the lock) verify both negative controls on live guests. `test_frm06_cross_cpu_e2e.py --kvm` runs the image on real processors, with the TSC-deadline and invariant-TSC bits each shown and hidden, and requires the timer route that the shown bits call for. On AMD processors `lfence` holds `rdtsc` back only while it is dispatch-serializing. The start does not check that yet.
 
+   * A Linux process on the boot CPU (`fos-1sq19`) gets a turn in the
+     loaded window. `LoadedStep::CpuClock` reads the same clock and the
+     nanoseconds Frame has counted around transfers to user mode and back.
+     Both span image changes. The kernel takes their differences for each
+     turn and charges the elapsed time less the user time to the kernel
+     work of that process. It stops the turn before swapping images or
+     waiting for a wake, even when the same process wakes next. A backwards
+     counter or more user time than elapsed time stops the run (`reason=clock`).
+     This includes the cost of entering and leaving user mode in the user
+     interval, synchronous work in calls in the kernel interval, and time
+     the host takes away from the virtual CPU in whichever interval it falls.
+
 2. **One-shot deadline timer (`DeadlineTimer`).**
    * *Owner:* Single CPU (paired with its `CpuRunQueue` in [sched.md](sched.md)).
    * *Precondition:* Calibrated clock frequency > 0; one-shot hardware countdown or deadline comparator programmed to earliest of wheel expiry, timeslice end, and timed-lane deadline (§8.10).

@@ -223,13 +223,27 @@ The lab and the boot kernel decide these groups of calls with the same code
   in pieces of 256.
 - The end of a process (`exit` and `exit_group`): `graft_tier0::calls::exit_code`.
   The parent is told the low eight bits of the argument.
-- Waiting for a child (`wait4`, `fos-v32sw`): `graft_tier0::process_calls::wait4`.
-  It decides which child is meant and in which order wrong arguments are found.
-  Each embedding supplies the caller's children through the `Parent` trait and
-  forgets the one it is told to. The boot kernel asks `process_calls::find` again
-  to learn whether a waiting parent can go on. Of several children that ended,
-  the one made first comes first. A child is gone once a `wait4` found it, even
-  if the address for its status is bad.
+- Waiting for a child (`wait4`, `fos-v32sw`, `fos-1sq19`) goes through
+  `graft_tier0::process_calls::wait4`. Each embedding supplies the caller's
+  children through the `Parent` trait. The boot kernel asks `process_calls::find`
+  again to learn whether a waiting parent can go on. Of several matching
+  children that ended, the one made first comes first. Until one is reaped,
+  neither output is touched. Reaping removes the child and adds its CPU time
+  to the parent's account even if both output addresses are null or a copy
+  fails. Copy the status first, then the 144 bytes of `rusage`, skipping null
+  addresses. A bad status address leaves usage alone. A bad usage address
+  leaves the status written. When the destinations overlap, usage wins.
+- Each process keeps its own user and system time and a separate sum for the
+  children it has reaped. Fork starts both at zero. Exec keeps both. A parent
+  receives the sum of the two accounts of just the child it reaps. This
+  includes descendants that child waited for. Add nanoseconds before
+  truncating each time to seconds and microseconds in `ru_utime` and
+  `ru_stime`. The fields we do not measure are zero. The lab charges a
+  virtual nanosecond per instruction, charging the system call instruction
+  to the handler. Advancing the lab clock during a wait costs no instructions.
+  The guest uses the [boot CPU's clock](time-and-irq.md). The Tier 0 guest
+  check also runs a single-threaded parent that prints its child's exit code
+  and asks for the time of a sleeping child and one that loops until an alarm.
 - Calls on open files (`read`, `write`, `pread64`, `pwrite64`, `readv`,
   `writev`, `preadv`, `pwritev`, `lseek`, `ftruncate`, `fsync`, `fdatasync`,
   `sync`, `syncfs`, `getcwd`, `pipe`, `pipe2` and `close`):
@@ -445,11 +459,9 @@ has acknowledged the bytes, and Linux returns once it has taken them.
 `F_SETFL` that newly asks for `O_DIRECT` or `O_ASYNC`, and any other command of
 `fcntl`, is a gap with `EINVAL` (`F_GETOWN`, `F_GETPIPE_SZ`, `F_GET_SEALS` and the
 leases among them). The boot kernel carries no control bytes in `sendmsg`
-(descriptors, credentials): that is a gap (`EOPNOTSUPP`). Nothing measures what a child used, so a `wait4` that finds an ended
-child and asks for its usage answers `ENOSYS`, and the child can still be waited
-for without that. The lab runs one program at a time, so its programs make no
-children: a test makes them first, and a program that would have to wait for one
-stops with a fault. The lab has no handlers for the socket group, so there is
+(descriptors, credentials): that is a gap (`EOPNOTSUPP`). The lab runs one
+program at a time. A test makes its children first, and a program that would
+have to wait for one stops with a fault. The lab has no handlers for the socket group, so there is
 nothing to share there yet.
 
 About file locks these remain. Linux tells a process of a deadlock only if it asks

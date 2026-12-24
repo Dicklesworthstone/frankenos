@@ -458,15 +458,18 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   because nothing here knows the real one yet (`DRV.09`). `nanosleep` and
   `clock_nanosleep`, the timeouts of polls and `timerfd` follow it, with
   absolute times where Linux has them. A machine without a clock ends the
-  first program that asks for the time (`reason=no_clock`).
+  first Linux program when its CPU accounting starts (`reason=no_clock`).
 * A child starts with its parent's open files, working directory, signal mask
   and sandbox rules, and later changes to them are its own. A file closes when
   no process has a descriptor for it. `execve` closes the descriptors marked
   with `FD_CLOEXEC`. `wait4` returns each ended child once, then `ECHILD`. A
   fault ends only the child that made it, and its status says `SIGSEGV`,
-  whatever the fault was. A request for resource usage is `ENOSYS`. A child
-  whose parent has ended is waited for by
-  nobody. When the first process ends, the instance ends, and every other
+  whatever the fault was. Each process keeps its own user and kernel times
+  through a switch or an `execve`. `wait4` can return the child's times,
+  including the children it reaped. It copies the status before the usage
+  and consumes the child even if a copy fails (see [Graft](graft.md)).
+  Nobody waits for a child whose parent has ended.
+  When the first process ends, the instance ends, and every other
   process with it.
 * `execve` starts only the file the instance was started from, checked against
   the same SHA-256, under any name on the data volume. That is enough for a
