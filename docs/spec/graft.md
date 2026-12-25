@@ -477,6 +477,43 @@ The lab and the boot kernel decide these groups of calls with the same code
   connection was refused or reset. The embedding has the connection itself. It says
   when the peer has answered or gone, how many bytes wait and whether there is room
   for more, and it waits where a call has no answer yet.
+- Local streams (`fos-8sgz`, plan §14.6 and Appendix B.2) live in one zone.
+  For both `socket` and `socketpair` distinguish an invalid type field,
+  an unsupported protocol and an unsupported type. On Linux 6.12.121 a
+  stray flag prevents any write to the pair array. Otherwise the call
+  writes the two proposed numbers even on a later type or protocol
+  error, leaving both free. Probe that order with an inaccessible array
+  too. A fault on the second number leaves the first one in memory.
+  If only one descriptor is available, expect `EMFILE` before either
+  write. In this family `SOCK_RAW` names a datagram.
+  Use `stream_calls::local` before a connection and the two ends of
+  `socket_pairs` once there is one. Even an unaccepted connection owns both
+  ends. Its caller can send, shut down or close before the listener accepts.
+  Reserve room for the entire connection before anyone can see it.
+  A nonblocking caller on a full queue may try again. A blocking caller
+  walks the path again when woken. On Linux 6.12.121 after a rename, one
+  accept woke one blocked caller. A backlog increase or the last close
+  woke both. This held even when a queue stayed full after its backlog
+  had been reduced. Neither the rename alone, shutdown nor repeating the
+  backlog woke a caller. Check the wakeup after refilling the queue and
+  after reusing the listener's open file slot for a full, unlinked socket.
+  Closing the last descriptor for a listener resets each caller still
+  waiting for acceptance. After an
+  `accept` fault copying the peer name the call has taken the connection
+  and closed its end. Check the next accept and the caller's next two reads.
+  An exhausted descriptor table leaves the connection queued.
+  A pathname binding creates a socket on the zone's writable volume under
+  the caller's umask, directory and Landlock rights and the Warden. Only
+  bind the descriptor after the audit write. A failed receipt after the
+  disk change leaves an unreachable node and returns `EIO`. As for other
+  volume changes, refuse the next one until the log accepts writes. Check
+  write permission on the resolved node when connecting. Only a listener in
+  this zone bound to that inode can answer. An unlink, replacement or reuse
+  of an inode must never route a new call to the old listener.
+  Reuse the number of a watched listener while a duplicate keeps the
+  original open. Only the original sends news under its registration.
+  Close its last descriptor, reuse its open file slot for another listener
+  and require silence until the new listener has a watch of its own.
 - Waiting for files, and the files that are made to be waited for (`poll`, `ppoll`,
   `select`, `pselect6`, `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`,
   `epoll_pwait`, `epoll_pwait2`, `eventfd`, `eventfd2`, `timerfd_create`,
@@ -531,6 +568,16 @@ those. What Linux answers about datagrams depends
 on the calls before, so `tests/linux_datagrams.txt` holds whole sequences of calls
 with the answers of a running Linux, and `datagram_calls` is held to those.
 `tests/linux_connections.txt` does the same for connections and `stream_calls`.
+
+For local streams retain the original address independently of the path
+that currently leads to the inode (`unix(7)`). A hard link or rename reaches
+the same listener. The accepted socket reports its address even after the
+listener closes. A late client bind changes what the other end sees.
+An unnamed end reports only the family. A pathname ends at the first zero
+or the supplied length. Include its final zero in the reported size even
+for a full name and a shortened result. Refuse automatic and abstract
+binding and abstract connections with a gap. Local datagrams made with
+`socket` and rights passing remain outside this increment.
 
 For stream messages (`fos-kd6q3`), replay `tests/linux_stream_flags.txt` from
 `scripts/probe_linux_connections.py --flags` against `stream_calls::messages`.
@@ -755,6 +802,32 @@ same tree.
 - An unlisted name gives `ENOENT`, an unlisted `ioctl` `ENOTTY` and an unlisted
   `prctl` option `EINVAL`. Each leaves one gap record per instance and name. The
   table holds 32 names, and the last one stands for all that follow.
+
+The two Tier 0 terminal reads (`fos-pi9y`, Appendix B.3) follow the open
+file through duplication and inheritance. Reusing a descriptor for a regular
+file must give `ENOTTY` even with a bad pointer. An invalid descriptor gives
+`EBADF`. An inaccessible output on the console gives `EFAULT`. An unknown
+control still goes through the gap log.
+
+Measure `TCGETS` itself. Its wire record differs from the C library's
+`termios` object (Linux `TCGETS(2const)`, `termios(3)`). In a private PTY,
+change the input, output, control and local flags and the control characters.
+Check `TIOCGWINSZ` against both a fresh line and a controlled size including
+pixel dimensions (`TIOCGWINSZ(2const)`). Compare the complete records and
+the guards on each ISA. The boot console has no known screen dimensions and
+reports zeroes. Its read-only starting settings match the QEMU Linux 6.12.121
+serial lines, 9600 on x86_64 and 38400 on aarch64. The layout probe configures
+the private PTY to match each line. Keep the control characters of that fresh
+line only. These reads grant no terminal control, PTY creation or job control.
+
+The frozen Tier 0 programs also return the two output buffers for fd 1.
+The general Linux record masks these buffers because the recording may
+have used a different terminal. Before applying that mask in the guest,
+compare both full buffers with the serial profile for this architecture,
+including the zeroed space beyond each record. Bind their digests to the
+landing result. A different local flag, a nonzero column count, or a
+store beyond either record must fail the run even if the calls succeed.
+The page and guard tests above check writes of zeroes to nonzero memory.
 
 `sysinfo` (`fos-kz7jx`) takes its memory figures from the same place as
 `/proc/meminfo`, in bytes. It gives the time since the start, where a second that
