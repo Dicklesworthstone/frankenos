@@ -767,7 +767,7 @@ const SENTINEL_UTSNAME_FIELDS: [&str; 6] = [
 ];
 const SENTINEL_IOVEC_FIELDS: [&str; 2] = ["iov_base", "iov_len"];
 const SENTINEL_PIPEFD_PAIR_FIELDS: [&str; 2] = ["read_fd", "write_fd"];
-const SHARED_CALLS: [&str; 14] = [
+const SHARED_CALLS: [&str; 17] = [
     "ppoll",
     "pselect6",
     "epoll_pwait",
@@ -778,12 +778,15 @@ const SHARED_CALLS: [&str; 14] = [
     "timerfd_gettime",
     "read",
     "write",
+    "bind",
+    "getsockname",
+    "ioctl",
     "capget",
     "get_robust_list",
     "gettimeofday",
     "prlimit64",
 ];
-const SENTINEL_SHARED: [(&str, &[&str]); 15] = [
+const SENTINEL_SHARED: [(&str, &[&str]); 18] = [
     ("pollfd", &["fd", "events", "revents"]),
     ("timespec", &["tv_sec", "tv_nsec"]),
     ("itimerspec", &["it_interval", "it_value"]),
@@ -799,8 +802,14 @@ const SENTINEL_SHARED: [(&str, &[&str]); 15] = [
     ("cap_data", &["bytes"]),
     ("timezone", &["bytes"]),
     ("robust_list_head", &["bytes"]),
+    ("sockaddr_un", &["sun_family", "sun_path"]),
+    (
+        "kernel_termios",
+        &["c_iflag", "c_oflag", "c_cflag", "c_lflag", "control_bytes"],
+    ),
+    ("winsize", &["ws_row", "ws_col", "ws_xpixel", "ws_ypixel"]),
 ];
-const LAYOUT_KEYS: [&str; 10] = [
+const LAYOUT_KEYS: [&str; 11] = [
     "source",
     "isa",
     "embedding",
@@ -811,6 +820,7 @@ const LAYOUT_KEYS: [&str; 10] = [
     "variants",
     "cross_checks",
     "layouts",
+    "console",
 ];
 /// `scripts/probe_linux_constants.py` (`probe:constants-v1`): single-bit groups enforce powers of two,
 /// `dirfd`, `si_code`, `rlim` and `rusage_who` carry signed values including `RUSAGE_CHILDREN`.
@@ -1129,7 +1139,13 @@ fn validate_layout_record(
                 }
             }
             LayoutMode::Shared(member) => {
-                let (width, natural) = member.unwrap_or((span, span));
+                // Both tails are measured arrays of bytes.
+                let alignment = if matches!(name, "sun_path" | "control_bytes") {
+                    1
+                } else {
+                    span
+                };
+                let (width, natural) = member.unwrap_or((span, alignment));
                 if width != span
                     || !natural.is_power_of_two()
                     || offset != end
@@ -1182,13 +1198,17 @@ fn validate_layout_record(
     Some((stride, align, parsed))
 }
 
+struct ObservedField<'a> {
+    metrics: [u64; 3],
+    console: Option<&'a str>,
+}
+
+type ObservedLayout<'a> = BTreeMap<(&'static str, &'static str), ObservedField<'a>>;
+
 /// Recheck the sentinel derivation and multi-library / dual-compiler agreement:
 /// both `musl` and `glibc`, each with both `gcc` and `clang`, `byte_identical == true`,
 /// consistent traced calls per library, and identical stat and shared layouts.
-fn sentinel_layout(
-    record: &Observation,
-    doc: &Document,
-) -> Option<BTreeMap<(&'static str, &'static str), [u64; 3]>> {
+fn sentinel_layout<'a>(record: &'a Observation, doc: &Document) -> Option<ObservedLayout<'a>> {
     let ints = |key: &str| -> Option<Vec<u64>> {
         record
             .get(key)?
@@ -1229,7 +1249,13 @@ fn sentinel_layout(
         let entry = layouts.get(layout_name)?.as_obj()?;
         let validated = validate_layout_record(entry, expected_fields, mode)?;
         for (&name, &(offset, _span)) in &validated.2 {
-            found.insert((layout_name, name), [offset, validated.0, validated.1]);
+            found.insert(
+                (layout_name, name),
+                ObservedField {
+                    metrics: [offset, validated.0, validated.1],
+                    console: None,
+                },
+            );
         }
         if layout_name == "stat" {
             canonical_stat = Some(validated);
@@ -1237,6 +1263,8 @@ fn sentinel_layout(
     }
     let canonical_stat = canonical_stat?;
     let mut shared = BTreeMap::new();
+    let console = record.get("console")?.as_str()?;
+    let hex_index = |n: u64| usize::try_from(n).ok()?.checked_mul(2);
     let mut timespec = None;
     let mut timeval = None;
     for (name, fields) in SENTINEL_SHARED {
@@ -1252,12 +1280,42 @@ fn sentinel_layout(
             timespec = Some((stride, align));
         } else if name == "timeval" {
             timeval = Some((stride, align));
+        } else if name == "kernel_termios" {
+            if console.len() != hex_index(stride)?
+                || !console
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return None;
+            }
+            let bytes = console
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let digits = std::str::from_utf8(pair).ok()?;
+                    u8::from_str_radix(digits, 16).ok().map(u64::from)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            shared.insert("console", bytes);
         }
         let mut words = vec![stride, align];
         for &field in fields {
             let &(offset, span) = parsed.get(field)?;
             words.extend([offset, span]);
-            found.insert((name, field), [offset, stride, align]);
+            let initial = if name == "kernel_termios" {
+                Some(console.get(hex_index(offset)?..hex_index(offset.checked_add(span)?)?)?)
+            } else {
+                None
+            };
+            found.insert(
+                (name, field),
+                ObservedField {
+                    metrics: [offset, stride, align],
+                    console: initial,
+                },
+            );
         }
         shared.insert(name, words);
     }
@@ -1370,15 +1428,18 @@ fn check_linux_layouts(doc: &Document, text: &str) -> Result<(), RegistryFinding
     for (arch, record) in records {
         let observed = sentinel_layout(record, doc).ok_or_else(invalid)?;
         let source = format!("probe:sentinel-v1-{arch}");
+        let console = format!("{arch}_console");
         let mut bound = BTreeSet::new();
         for (idx, row) in rows.iter().enumerate() {
             let name = row.get_str("name").unwrap_or_default();
             let field = row.get_str("field").unwrap_or_default();
             let fact =
                 ["offset", "stride", "align"].map(|key| row.get_int(&format!("{arch}_{key}")));
-            let matched = observed
-                .get(&(name, field))
-                .is_some_and(|value| value.map(Some) == fact);
+            let matched = observed.get(&(name, field)).is_some_and(|value| {
+                value.metrics.map(Some) == fact
+                    && row.fields.contains_key(&console) == value.console.is_some()
+                    && row.get_str(&console) == value.console
+            });
             if row.get_str(&format!("{arch}_source")) != Some(source.as_str())
                 || !matched
                 || !bound.insert((name, field))
@@ -1412,6 +1473,18 @@ fn observed_constants<'a>(
     let mut found = BTreeMap::new();
     for group in CONSTANT_GROUPS {
         let values = record.get(group)?.as_obj()?;
+        if group == "sock" {
+            let packet = values.get("SOCK_PACKET")?.as_u64()?;
+            let mask = values.get("SOCK_TYPE_MASK")?.as_u64()?;
+            if packet >= mask || mask >= 32 || !(mask + 1).is_power_of_two() {
+                return None;
+            }
+            for name in ["SOCK_STREAM", "SOCK_DGRAM", "SOCK_RAW", "SOCK_SEQPACKET"] {
+                if !(1..packet).contains(&values.get(name)?.as_u64()?) {
+                    return None;
+                }
+            }
+        }
         let mut distinct = BTreeSet::new();
         let is_signed = SIGNED_FLAG_GROUPS.contains(&group);
         for (name, value) in values {
@@ -1423,6 +1496,9 @@ fn observed_constants<'a>(
                 ObservedValue::Signed(v)
             } else {
                 let v = value.as_u64()?;
+                if group == "dirent" && !(1..=u64::from(u8::MAX)).contains(&v) {
+                    return None;
+                }
                 if SINGLE_BIT_GROUPS.contains(&group) && !v.is_power_of_two() {
                     return None;
                 }

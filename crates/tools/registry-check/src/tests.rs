@@ -1126,6 +1126,9 @@ aarch64_source = "probe:other-aarch64"
             "cap_data",
             "timezone",
             "robust_list_head",
+            "sockaddr_un",
+            "kernel_termios",
+            "winsize",
         ] {
             let row = format!("[[layouts]]\nname = \"{name}\"\nfield = \"");
             let start = live.linux_abi.find(&row).expect("shared layout") + row.len();
@@ -1176,6 +1179,31 @@ aarch64_source = "probe:other-aarch64"
                 "{name}"
             );
         }
+        for arch in ["aarch64", "x86_64"] {
+            let mut regs = live.clone();
+            let key = format!("{arch}_console = \"");
+            let at = regs.linux_abi.rfind(&key).expect("controls") + key.len();
+            let byte = &regs.linux_abi[at..at + 2];
+            let changed = if byte == "ff" { "00" } else { "ff" };
+            regs.linux_abi.replace_range(at..at + 2, changed);
+            let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+            assert_eq!(err.key, format!("kernel_termios.control_bytes:{arch}"));
+            assert_eq!(err.reason, UnsupportedAbiSource);
+        }
+        for (prefix, extra) in [
+            ("\"console\": [", "256, "),
+            ("\"console\": \"", "00"),
+            ("\"console\": \"", "X"),
+        ] {
+            let mut regs = live.clone();
+            let at = regs.linux_layouts.rfind(prefix).expect("console") + prefix.len();
+            regs.linux_layouts.insert_str(at, extra);
+            let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+            assert_eq!(
+                (err.key.as_str(), err.reason),
+                ("layout_reference", ParseError)
+            );
+        }
         let digest = live
             .linux_constants
             .find("\"observer_sha256\": \"")
@@ -1186,7 +1214,21 @@ aarch64_source = "probe:other-aarch64"
             .split_once("\"scanner_sha256\": \"")
             .expect("scanner digest")
             .1;
+        let (before, value) = live
+            .linux_constants
+            .rsplit_once("\"DT_SOCK\": ")
+            .expect("socket file type");
+        let rest = value.trim_start_matches(|c: char| c.is_ascii_digit());
+        let (field, value) = live
+            .linux_constants
+            .rsplit_once("\"SOCK_TYPE_MASK\": ")
+            .expect("socket type field");
+        let after = value.trim_start_matches(|c: char| c.is_ascii_digit());
         let constant_cases = [
+            format!("{before}\"DT_SOCK\": 0{rest}"),
+            format!("{before}\"DT_SOCK\": 256{rest}"),
+            format!("{field}\"SOCK_TYPE_MASK\": 0{after}"),
+            format!("{field}\"SOCK_TYPE_MASK\": 14{after}"),
             live.linux_constants
                 .replace(&scanner[..64], &"0".repeat(64)),
             last(&live.linux_constants, "\"POLLIN\": 1,", "\"POLLIN\": 3,"),
