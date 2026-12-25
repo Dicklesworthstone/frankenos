@@ -174,6 +174,7 @@ impl BootCfg {
                         "entry" => LoadedDefect::Entry,
                         "trap" => LoadedDefect::Trap,
                         "divide" if !is_aarch64 => LoadedDefect::Divide,
+                        "kernel" => LoadedDefect::Kernel,
                         "status" => LoadedDefect::Status,
                         _ => return Err(BootCfgError::InvalidFlag),
                     });
@@ -597,6 +598,7 @@ mod tests {
             ("entry", LoadedDefect::Entry),
             ("trap", LoadedDefect::Trap),
             ("status", LoadedDefect::Status),
+            ("kernel", LoadedDefect::Kernel),
         ] {
             for is_aarch64 in [false, true] {
                 let input = format!("probe_loaded = {value}\n");

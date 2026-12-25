@@ -325,8 +325,8 @@ fn replay_node(
     path: &[SmallOp],
     masks: &[AtomicIrqMask; SMALL_CPUS],
 ) -> Result<ConcreteNode, String> {
-    pool.init_with_hole(0, core::iter::once(0..SMALL_FRAMES as u64 * PAGE), None)
-        .map_err(|e| format!("init_with_hole failed: {e}"))?;
+    pool.init(0, core::iter::once(0..SMALL_FRAMES as u64 * PAGE))
+        .map_err(|e| format!("init failed: {e}"))?;
     let mut cur = ConcreteNode::initial();
     for &op in path {
         cur = apply_small_op(pool, &cur, op, masks)?;
@@ -616,7 +616,7 @@ pub fn run_lab_multicpu_campaign(
             640 * MIB..640 * MIB + 32 * PAGE,
             4 * GIB..4 * GIB + 8 * PAGE,
         ];
-        if let Err(err) = pool.init_with_hole(0, ranges, None) {
+        if let Err(err) = pool.init(0, ranges) {
             first_divergence = Some(format!("seed={seed} init failed: {err}"));
             break;
         }
@@ -988,7 +988,7 @@ pub fn run_lab_multicpu_campaign(
             });
         }
 
-        // `init_with_hole` resets `pool.lock` stats at the start of every seed,
+        // `init` resets `pool.lock` stats at the start of every seed,
         // so summing `pool.lock_stats()` once per seed gives exact totals.
         let st = pool.lock_stats();
         agg_stats.acquires += st.acquires;
@@ -1055,8 +1055,7 @@ pub fn run_seeded_fault_controls() -> FaultControlsReport {
     let mask1 = AtomicIrqMask::new(false);
 
     // 1. Frame returned twice (`AllocFault::ReturnFrameTwice`).
-    pool.init_with_hole(0, core::iter::once(0..4 * PAGE), None)
-        .expect("init");
+    pool.init(0, core::iter::once(0..4 * PAGE)).expect("init");
     let first = pool.alloc_id(0, &mask0, &NoopYield).expect("first alloc");
     pool.set_fault_mode(AllocFault::ReturnFrameTwice);
     let second = pool.alloc_id(1, &mask1, &NoopYield).expect("faulty alloc");
@@ -1073,8 +1072,7 @@ pub fn run_seeded_fault_controls() -> FaultControlsReport {
     });
 
     // 2. Missing lock (`AllocFault::SkipLock`) under 2-CPU `fos-lab` scheduling.
-    pool.init_with_hole(0, core::iter::once(0..4 * PAGE), None)
-        .expect("init");
+    pool.init(0, core::iter::once(0..4 * PAGE)).expect("init");
     pool.set_fault_mode(AllocFault::SkipLock);
     let got: Mutex<[Option<FrameId>; 2]> = Mutex::new([None, None]);
     let masks = [AtomicIrqMask::new(false), AtomicIrqMask::new(false)];
@@ -1109,8 +1107,7 @@ pub fn run_seeded_fault_controls() -> FaultControlsReport {
     });
 
     // 3. Quarantined frame reused (`AllocFault::ReuseQuarantined`).
-    pool.init_with_hole(0, core::iter::once(0..4 * PAGE), None)
-        .expect("init");
+    pool.init(0, core::iter::once(0..4 * PAGE)).expect("init");
     let q_frame = pool.alloc_id(0, &mask0, &NoopYield).expect("alloc");
     pool.quarantine_id(q_frame, 0, &mask0, &NoopYield)
         .expect("quarantine");
@@ -1132,8 +1129,7 @@ pub fn run_seeded_fault_controls() -> FaultControlsReport {
 
     // 4. Interrupt taken while lock is held (`AllocFault::UnmaskedIrqWhileHeld` +
     //    `UnmaskedFaultIrq` + mid-hold unmask + `CpuLockState` enforcement).
-    pool.init_with_hole(0, core::iter::once(0..4 * PAGE), None)
-        .expect("init");
+    pool.init(0, core::iter::once(0..4 * PAGE)).expect("init");
     pool.set_fault_mode(AllocFault::UnmaskedIrqWhileHeld);
     let err_fault = pool.alloc_id(0, &mask0, &NoopYield);
     pool.set_fault_mode(AllocFault::None);

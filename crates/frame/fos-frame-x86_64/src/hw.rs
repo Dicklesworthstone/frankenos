@@ -11,14 +11,14 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering
 use crate::HandoffConfig;
 use crate::cpuid::{RawCpuid, X86Features};
 use crate::entropy::condition_boot_entropy;
-use crate::idt::{
-    Idt, VECTOR_BP, VECTOR_CALL, VECTOR_LOOK, VECTOR_MSIX, VECTOR_NMI, VECTOR_PF, VECTOR_SPURIOUS,
-    VECTOR_TICK, VECTOR_TIMER,
-};
+use crate::entry::EntryFrames;
+use crate::idt::{VECTOR_MSIX, VECTOR_SPURIOUS, VECTOR_TICK, VECTOR_TIMER};
 use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
-use crate::paging::{ADDR_MASK_4K, EarlyPageTables, LOADED, PagingError, USER_DATA_PAGES};
+use crate::paging::{
+    ADDR_MASK_4K, EarlyPageTables, LOADED, PageTable, PagingError, USER_DATA_PAGES,
+};
 use crate::smp;
-use crate::user::{self, TaskState, Tss, UserImage, UserStep, UserTrap};
+use crate::user::{self, TaskState, UserImage, UserStep, UserTrap};
 use fos_frame_api::time::{CpuTimerCaps, IrqController, IrqCx, IrqLine, WrappingClock};
 use fos_frame_api::trap::{
     BlockPiece, DebugRegs, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage, LoadedRecord,
@@ -33,8 +33,7 @@ const COM1_LCR: u16 = 0x3FB;
 const COM1_MCR: u16 = 0x3FC;
 const COM1_LSR: u16 = 0x3FD;
 
-/// Invalid opcode and general protection: fatal in the kernel, typed traps in ring 3.
-const VECTOR_UD: usize = 6;
+/// General protection: fatal in the kernel, a typed trap in ring 3.
 const VECTOR_GP: usize = 13;
 
 const MSR_IA32_APIC_BASE: u32 = 0x1B;
@@ -90,7 +89,6 @@ impl<T> BootCell<T> {
 struct AlignedPage([u8; 4096]);
 
 static EARLY_TABLES: BootCell<EarlyPageTables> = BootCell::new(EarlyPageTables::empty());
-static EARLY_IDT: BootCell<Idt> = BootCell::new(Idt::empty());
 static STACKS: BootCell<BootStacks> = BootCell::new(BootStacks::EMPTY);
 static HANDOFF: BootCell<BootPages> = BootCell::new(BootPages::EMPTY);
 
@@ -122,12 +120,12 @@ static USER_DATA: BootCell<[AlignedPage; USER_DATA_PAGES as usize]> =
 struct UserCpu {
     /// The kernel continuation of the one ring-3 entry in flight, or zero.
     kernel_rsp: AtomicU64,
+    /// Where the words of this processor's entry part are.
+    words: AtomicU64,
     /// Whether that entry is of a Linux program, whose turn the timer ends
     /// (`fos-3k4gv`).
     ticking: AtomicBool,
     trap: UnsafeCell<UserTrap>,
-    gdt: UnsafeCell<[u64; 7]>,
-    tss: UnsafeCell<Tss>,
 }
 // SAFETY: Each processor touches its own block only, with interrupts masked,
 // and holds no reference to a cell while ring 3 or an entry stub runs.
@@ -136,6 +134,7 @@ unsafe impl Sync for UserCpu {}
 static USER_CPUS: [UserCpu; 1 + smp::MAX_APS] = [const {
     UserCpu {
         kernel_rsp: AtomicU64::new(0),
+        words: AtomicU64::new(0),
         ticking: AtomicBool::new(false),
         trap: UnsafeCell::new(UserTrap {
             pc: 0,
@@ -147,8 +146,6 @@ static USER_CPUS: [UserCpu; 1 + smp::MAX_APS] = [const {
             mask: 0,
             regs: [0; 16],
         }),
-        gdt: UnsafeCell::new([0; 7]),
-        tss: UnsafeCell::new(Tss::new()),
     }
 }; 1 + smp::MAX_APS];
 
@@ -228,7 +225,7 @@ fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
             regs: [0; 16],
         };
     }
-    end_entry(f, fos_x86_user_resume as *const () as u64, kernel);
+    end_entry(f, entry::fos_x86_user_resume as *const () as u64, kernel);
     true
 }
 
@@ -297,7 +294,8 @@ fn msix_line(cx: &mut IrqCx<'_>) {
 
 // SAFETY: Bare-metal x86_64 IDT entry stubs enforce `cld` + `clac` (SMAP §6.5), preserve all
 // caller-saved GPRs, maintain 16-byte stack alignment before `sysv64` calls, pop `#PF` error
-// code, and exit strictly through architectural `iretq`.
+// code, and exit strictly through architectural `iretq`. Interrupts leave through
+// `fos_x86_return`, which knows the way back into a program.
 #[allow(unsafe_code)]
 mod asm_stubs {
     use super::{
@@ -387,7 +385,7 @@ mod asm_stubs {
         "pop rdx",
         "pop rcx",
         "pop rax",
-        "iretq",
+        "jmp fos_x86_return",
 
         ".global fos_x86_msix_stub",
         "fos_x86_msix_stub:",
@@ -412,15 +410,16 @@ mod asm_stubs {
         "pop rdx",
         "pop rcx",
         "pop rax",
-        "iretq",
+        "jmp fos_x86_return",
 
         ".global fos_x86_spurious_stub",
         "fos_x86_spurious_stub:",
-        "iretq",
+        "jmp fos_x86_return",
 
         // Every other fault ring 3 can raise (`fos-yyv4z`): #DE, #DB, #NM,
-        // #MF and #XM push no error code; #NP, #SS and #AC do.
-        ".irp v,0,1,7,16,19",
+        // #MF and #XM push no error code; #NP, #SS and #AC do. An NMI comes here only
+        // before the entry part is in use.
+        ".irp v,0,1,2,7,16,19",
         ".global fos_x86_fault\\v",
         "fos_x86_fault\\v:",
         "cld",
@@ -489,29 +488,13 @@ mod asm_stubs {
     );
 }
 
-// SAFETY: Entered only from `enter_ring3` with interrupts masked and R9 naming
-// this processor's block, which IA32_KERNEL_GS_BASE names too. The
-// kernel continuation is six callee-saved registers and a return address on the
-// caller's stack. The block's kernel_rsp and TSS.RSP0 name it while ring 3 runs, so SYSCALL,
-// a ring-3 #PF and the end of a program's turn all resume exactly there. Each
-// privilege-lowering transfer installs constant selectors, a RIP, RSP and RFLAGS
-// from a checked `EntryPlan`, RAX and only the required SYSRET operands. SYSCALL
-// masks IF, TF, DF and AC via FMASK and moves to the kernel stack before any
-// access through RSP. The tick stub runs on an interrupt gate with IF clear. It
-// clears DF and AC and leaves the interrupted frame for that continuation only
-// for one the CPU pushed with a ring-3 CS while the block's ticking is set. From anywhere
-// else it only acknowledges the APIC, with the registers it uses restored.
-// Each stub that swaps GS swaps it back before it jumps or falls through to
-// `fos_x86_user_resume`, and no handler reads GS (fos-n1sn). LFENCE keeps the
-// tick stub from reading through the program's GS ahead of its own SWAPGS. The
-// program, gateway and tasks' pages
-// are separately aligned, padded with INT3 and hold no privileged code or data.
+// SAFETY: Nothing in the kernel calls this. It runs in ring 3 only, entered through
+// `enter_ring3`. The program, gateway and tasks' pages are separately aligned, padded
+// with INT3 and hold no privileged code or data.
 #[allow(unsafe_code)]
 mod user_stubs {
-    use super::{MSR_X2APIC_EOI, UserCpu};
-    use crate::user::{self, TaskState, UserTrap};
+    use crate::user::TaskState;
     use core::arch::global_asm;
-    use core::mem::offset_of;
     use fos_frame_api::trap::{
         BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_REPLACE_OFFSET, MAILBOX_READ_MASK,
         THREAD_EXIT_OFFSET, THREAD_YIELD_OFFSET,
@@ -519,169 +502,6 @@ mod user_stubs {
 
     global_asm!(
         ".text",
-        ".global fos_x86_user_enter",
-        "fos_x86_user_enter:",
-        "push rbx",
-        "push rbp",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        "mov [r9 + {kernel_rsp}], rsp",
-        "mov [r9 + {tss} + {rsp0}], rsp",
-        // RDI names the 16 registers to install, in encoding order, and R8 is
-        // RFLAGS.
-        "test ecx, ecx",
-        "jnz 2f",
-        "push {udata}",
-        "push rdx",
-        "push r8",
-        "push {ucode}",
-        "push rsi",
-        "mov rax, [rdi]",
-        "mov rcx, [rdi + 8]",
-        "mov rdx, [rdi + 16]",
-        "mov rbx, [rdi + 24]",
-        "mov rbp, [rdi + 40]",
-        "mov rsi, [rdi + 48]",
-        "mov r8, [rdi + 64]",
-        "mov r9, [rdi + 72]",
-        "mov r10, [rdi + 80]",
-        "mov r11, [rdi + 88]",
-        "mov r12, [rdi + 96]",
-        "mov r13, [rdi + 104]",
-        "mov r14, [rdi + 112]",
-        "mov r15, [rdi + 120]",
-        "mov rdi, [rdi + 56]",
-        ".global fos_x86_user_iretq",
-        "fos_x86_user_iretq:", // a refusal here ends the entry (`refuse_return`)
-        "iretq",
-        "2:",
-        "mov rcx, rsi",
-        "mov r11, r8",
-        "mov rsp, rdx",
-        ".global fos_x86_user_leave",
-        "fos_x86_user_leave:",
-        "mov rax, [rdi]",
-        "mov rdx, [rdi + 16]",
-        "mov rbx, [rdi + 24]",
-        "mov rbp, [rdi + 40]",
-        "mov rsi, [rdi + 48]",
-        "mov r8, [rdi + 64]",
-        "mov r9, [rdi + 72]",
-        "mov r10, [rdi + 80]",
-        "mov r12, [rdi + 96]",
-        "mov r13, [rdi + 104]",
-        "mov r14, [rdi + 112]",
-        "mov r15, [rdi + 120]",
-        "mov rdi, [rdi + 56]",
-        "sysretq",
-        ".global fos_x86_user_left",
-        "fos_x86_user_left:",
-
-        ".global fos_x86_syscall_entry",
-        "fos_x86_syscall_entry:",
-        "swapgs",
-        ".global fos_x86_syscall_swapped",
-        "fos_x86_syscall_swapped:",
-        "mov gs:[{trap} + {t_sp}], rsp",
-        "mov rsp, gs:[{kernel_rsp}]",
-        "mov gs:[{trap} + {t_pc}], rcx",
-        "mov gs:[{trap} + {t_status}], r11",
-        "mov gs:[{trap} + {t_value}], rax",
-        "mov gs:[{trap} + {t_mask}], rdx",
-        // Every integer register but RSP, in encoding order (`fos-jotdz`).
-        "mov gs:[{trap} + {t_regs}], rax",
-        "mov gs:[{trap} + {t_regs} + 8], rcx",
-        "mov gs:[{trap} + {t_regs} + 16], rdx",
-        "mov gs:[{trap} + {t_regs} + 24], rbx",
-        "mov gs:[{trap} + {t_regs} + 40], rbp",
-        "mov gs:[{trap} + {t_regs} + 48], rsi",
-        "mov gs:[{trap} + {t_regs} + 56], rdi",
-        "mov gs:[{trap} + {t_regs} + 64], r8",
-        "mov gs:[{trap} + {t_regs} + 72], r9",
-        "mov gs:[{trap} + {t_regs} + 80], r10",
-        "mov gs:[{trap} + {t_regs} + 88], r11",
-        "mov gs:[{trap} + {t_regs} + 96], r12",
-        "mov gs:[{trap} + {t_regs} + 104], r13",
-        "mov gs:[{trap} + {t_regs} + 112], r14",
-        "mov gs:[{trap} + {t_regs} + 120], r15",
-        "mov qword ptr gs:[{trap} + {t_far}], 0",
-        "movabs rax, {syscall}",
-        "mov gs:[{trap} + {t_syndrome}], rax",
-        "swapgs",
-        ".global fos_x86_user_resume",
-        "fos_x86_user_resume:",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbp",
-        "pop rbx",
-        "ret",
-
-        // The end of a Linux program's turn (`fos-3k4gv`). The CPU pushed RIP,
-        // CS, RFLAGS, RSP and SS.
-        ".global fos_x86_tick_stub",
-        "fos_x86_tick_stub:",
-        "test byte ptr [rsp + 8], 3",
-        "jz 2f",
-        "swapgs",
-        "lfence",
-        "cmp byte ptr gs:[{ticking}], 0",
-        "je 3f",
-        "cld",
-        "clac",
-        "mov gs:[{trap} + {t_value}], rax",
-        "mov gs:[{trap} + {t_mask}], rdx",
-        "mov gs:[{trap} + {t_regs}], rax",
-        "mov gs:[{trap} + {t_regs} + 8], rcx",
-        "mov gs:[{trap} + {t_regs} + 16], rdx",
-        "mov gs:[{trap} + {t_regs} + 24], rbx",
-        "mov gs:[{trap} + {t_regs} + 40], rbp",
-        "mov gs:[{trap} + {t_regs} + 48], rsi",
-        "mov gs:[{trap} + {t_regs} + 56], rdi",
-        "mov gs:[{trap} + {t_regs} + 64], r8",
-        "mov gs:[{trap} + {t_regs} + 72], r9",
-        "mov gs:[{trap} + {t_regs} + 80], r10",
-        "mov gs:[{trap} + {t_regs} + 88], r11",
-        "mov gs:[{trap} + {t_regs} + 96], r12",
-        "mov gs:[{trap} + {t_regs} + 104], r13",
-        "mov gs:[{trap} + {t_regs} + 112], r14",
-        "mov gs:[{trap} + {t_regs} + 120], r15",
-        "mov rax, [rsp]",
-        "mov gs:[{trap} + {t_pc}], rax",
-        "mov rax, [rsp + 16]",
-        "mov gs:[{trap} + {t_status}], rax",
-        "mov rax, [rsp + 24]",
-        "mov gs:[{trap} + {t_sp}], rax",
-        "mov qword ptr gs:[{trap} + {t_far}], 0",
-        "movabs rax, {tick}",
-        "mov gs:[{trap} + {t_syndrome}], rax",
-        "mov ecx, {eoi}",
-        "xor eax, eax",
-        "xor edx, edx",
-        "wrmsr",
-        "mov eax, {kdata}", // the CPU left a null SS
-        "mov ss, eax",
-        "mov rsp, gs:[{kernel_rsp}]",
-        "swapgs",
-        "jmp fos_x86_user_resume",
-        "3:",
-        "swapgs",
-        "2:",
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "mov ecx, {eoi}",
-        "xor eax, eax",
-        "xor edx, edx",
-        "wrmsr",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "iretq",
-
         ".balign 4096, 0xcc",
         ".global fos_x86_user_program",
         "fos_x86_user_program:",
@@ -889,25 +709,6 @@ mod user_stubs {
         word1 = const TaskState::WORD[1],
         watched0 = const TaskState::words(0) + TaskState::WATCHED,
         watched1 = const TaskState::words(1) + TaskState::WATCHED,
-        kernel_rsp = const offset_of!(UserCpu, kernel_rsp),
-        tss = const offset_of!(UserCpu, tss),
-        trap = const offset_of!(UserCpu, trap),
-        rsp0 = const user::TSS_RSP0,
-        t_pc = const offset_of!(UserTrap, pc),
-        t_sp = const offset_of!(UserTrap, sp),
-        t_status = const offset_of!(UserTrap, status),
-        t_syndrome = const offset_of!(UserTrap, syndrome),
-        t_far = const offset_of!(UserTrap, far),
-        t_value = const offset_of!(UserTrap, value),
-        t_mask = const offset_of!(UserTrap, mask),
-        t_regs = const offset_of!(UserTrap, regs),
-        udata = const user::USER_DATA,
-        ucode = const user::USER_CODE,
-        kdata = const user::KERNEL_DATA,
-        ticking = const offset_of!(UserCpu, ticking),
-        eoi = const MSR_X2APIC_EOI,
-        syscall = const user::SYSCALL_SYNDROME,
-        tick = const user::TICK_SYNDROME,
         bad_handle = const BAD_HANDLE_RESULT,
         close_offset = const HANDLE_CLOSE_OFFSET,
         // call gateway shares close_offset/exit_gap/yield_gap above.
@@ -1035,10 +836,6 @@ unsafe extern "C" {
     static fos_x86_ap_stub_end: u8;
     fn fos_x86_ap_entry32();
     fn fos_x86_ap_entry64();
-    fn fos_x86_user_enter();
-    fn fos_x86_syscall_entry();
-    fn fos_x86_user_resume();
-    fn fos_x86_user_iretq();
     static fos_x86_user_program: u8;
     static fos_x86_user_gateway: u8;
     static fos_x86_call_gateway: u8;
@@ -1050,13 +847,13 @@ unsafe extern "C" {
     fn fos_x86_bp_stub();
     fn fos_x86_pf_stub();
     fn fos_x86_timer_stub();
-    fn fos_x86_tick_stub();
     fn fos_x86_msix_stub();
     fn fos_x86_spurious_stub();
     fn fos_x86_ud_stub();
     fn fos_x86_gp_stub();
     fn fos_x86_fault0();
     fn fos_x86_fault1();
+    fn fos_x86_fault2();
     fn fos_x86_fault7();
     fn fos_x86_fault8();
     fn fos_x86_fault11();
@@ -1312,16 +1109,6 @@ pub fn poweroff_qemu() -> ! {
 }
 
 #[allow(unsafe_code)]
-fn read_cs() -> u16 {
-    let cs: u16;
-    // SAFETY: Reading the active 64-bit code segment selector has no side effects.
-    unsafe {
-        asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
-    }
-    cs
-}
-
-#[allow(unsafe_code)]
 fn rdtsc() -> u64 {
     let lo: u32;
     let hi: u32;
@@ -1338,51 +1125,15 @@ struct GdtPointer {
     base: u64,
 }
 
-/// Replace this processor's GDT with that of its block, `cpu`, and its TSS,
-/// with the fault stacks that end at `faults` and its own `nmi` area, then
-/// program SYSCALL. An IDT must follow: every gate names the kernel code
-/// selector.
-#[allow(unsafe_code)]
-fn install_user_cpu(cpu: &'static UserCpu, faults: [u64; 2], nmi: &'static NmiArea) {
-    // SAFETY: Each processor does this once per start, with IRQs masked and
-    // before it runs ring 3, for the one block it owns. The block lives
-    // forever and stays mapped RW+NX. The far return reloads CS from the new
-    // table, and SS, DS and ES are reloaded before any interrupt can arrive.
-    // LTR marks the TSS descriptor busy in place.
-    unsafe {
-        *cpu.tss.get() = Tss::new();
-        init_tss_ists(&mut *cpu.tss.get(), faults);
-        let _ = (*cpu.tss.get()).set_ist(NMI_IST, nmi.landing());
-        *cpu.gdt.get() = user::gdt(cpu.tss.get() as u64);
-        let ptr = GdtPointer {
-            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
-            base: cpu.gdt.get() as u64,
-        };
-        asm!(
-            "lgdt [{ptr}]",
-            "push {code}",
-            "lea {tmp}, [rip + 2f]",
-            "push {tmp}",
-            "retfq",
-            "2:",
-            "mov {tmp:e}, {data}",
-            "mov ss, {tmp:x}",
-            "mov ds, {tmp:x}",
-            "mov es, {tmp:x}; xor {tmp:e}, {tmp:e}; mov fs, {tmp:x}; mov gs, {tmp:x}",
-            "mov {tmp:e}, {tss}",
-            "ltr {tmp:x}",
-            ptr = in(reg) &ptr,
-            code = const user::KERNEL_CODE,
-            data = const user::KERNEL_DATA,
-            tss = const user::TSS_SELECTOR,
-            tmp = out(reg) _,
-        );
-    }
+/// Give the processor whose block has the number `at` its own part of the entry part,
+/// then program SYSCALL. The kernel's root is the live one.
+fn install_user_cpu(at: usize) {
+    let Some(cpu) = USER_CPUS.get(at) else {
+        return;
+    };
+    let call = entry::install(at, cpu);
     wrmsr(MSR_IA32_STAR, user::STAR);
-    wrmsr(
-        MSR_IA32_LSTAR,
-        fos_x86_syscall_entry as *const () as usize as u64,
-    );
+    wrmsr(MSR_IA32_LSTAR, call);
     wrmsr(MSR_IA32_FMASK, user::FMASK);
     wrmsr(MSR_IA32_KERNEL_GS_BASE, core::ptr::from_ref(cpu) as u64);
     wrmsr(MSR_IA32_EFER, rdmsr(MSR_IA32_EFER) | 1); // SCE
@@ -1403,13 +1154,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     unsafe {
         asm!("cli", options(nomem, nostack));
     }
-    let top = |stack: &BootCell<AlignedPage>| stack.get() as u64 + 4096;
-    install_user_cpu(
-        &USER_CPUS[0],
-        [top(&IST_DB_STACK), top(&IST_DF_STACK)],
-        &NMI_AREAS[0],
-    );
-    install_idt()?;
+    entry::install_early()?;
 
     // 2. Enable EFER.NXE (bit 11) BEFORE loading PTEs with bit 63 (NO_EXECUTE) set!
     let efer = rdmsr(MSR_IA32_EFER);
@@ -1480,6 +1225,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
             .install_user_image(pml4_phys, user)
             .map_err(|_| "user_mappings")?;
         threads::guard_stacks(tables, pml4_phys)?;
+        entry::link(tables, pml4_phys, cfg)?;
         asm!("mov {}, rsp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
         prepare_fb_for_cr3(cfg, tables, pml4_phys);
         let mapped = |start, len| tables.maps_boot_data(pml4_phys, start, len);
@@ -1534,84 +1280,11 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     {
         return Err("handoff_changed_across_cr3");
     }
+    // 6. The root has the entry part, so exceptions and calls go through it from here on.
+    install_user_cpu(0);
     // Whatever the firmware left in the user run never reaches a program.
     with_run(run, |window| window.fill(0)).map_err(|_| "user_run_mapping")?;
     Ok(guards[0])
-}
-
-#[allow(unsafe_code)]
-fn install_idt() -> Result<(), &'static str> {
-    let cs = read_cs();
-    // SAFETY: Single-core BSP early bring-up; `EARLY_IDT` is static and lives forever.
-    unsafe {
-        let idt = &mut *EARLY_IDT.get();
-        idt.set_gate(
-            VECTOR_BP,
-            fos_x86_bp_stub as *const () as usize as u64,
-            cs,
-            0,
-        )?;
-        idt.set_gate(
-            VECTOR_PF,
-            fos_x86_pf_stub as *const () as usize as u64,
-            cs,
-            0,
-        )?;
-        idt.set_gate(
-            VECTOR_TIMER,
-            fos_x86_timer_stub as *const () as usize as u64,
-            cs,
-            0,
-        )?;
-        idt.set_gate(
-            VECTOR_TICK,
-            fos_x86_tick_stub as *const () as usize as u64,
-            cs,
-            0,
-        )?;
-        idt.set_gate(VECTOR_LOOK, threads::look_stub(), cs, 0)?;
-        idt.set_gate(VECTOR_CALL, threads::call_stub(), cs, 0)?;
-        idt.set_gate(
-            VECTOR_MSIX,
-            fos_x86_msix_stub as *const () as usize as u64,
-            cs,
-            0,
-        )?;
-        idt.set_gate(
-            VECTOR_SPURIOUS,
-            fos_x86_spurious_stub as *const () as usize as u64,
-            cs,
-            0,
-        )?;
-        idt.set_gate(
-            VECTOR_UD,
-            fos_x86_ud_stub as *const () as usize as u64,
-            cs,
-            0,
-        )?;
-        idt.set_gate(
-            VECTOR_GP,
-            fos_x86_gp_stub as *const () as usize as u64,
-            cs,
-            0,
-        )?;
-        for (vector, stub, ist) in [
-            (0, fos_x86_fault0 as *const (), 0),
-            (1, fos_x86_fault1 as *const (), 1),
-            (VECTOR_NMI, fos_x86_nmi_stub as *const (), NMI_IST as u8),
-            (7, fos_x86_fault7 as *const (), 0),
-            (8, fos_x86_fault8 as *const (), 2),
-            (11, fos_x86_fault11 as *const (), 0),
-            (12, fos_x86_fault12 as *const (), 0),
-            (16, fos_x86_fault16 as *const (), 0),
-            (17, fos_x86_fault17 as *const (), 0),
-            (19, fos_x86_fault19 as *const (), 0),
-        ] {
-            idt.set_gate(vector, stub as usize as u64, cs, ist)?;
-        }
-    }
-    load_idt();
-    Ok(())
 }
 
 #[allow(unsafe_code)]
@@ -2016,7 +1689,6 @@ fn start_secondaries(cfg: &HandoffConfig<'_>) -> Result<smp::SmpReport, smp::Smp
     for report in &AP_REPORTS {
         report.store(0, Ordering::Relaxed);
     }
-    AP_STACKS.store(plan.stacks(), Ordering::Release);
     // SAFETY: The stub is the bytes between two labels of one `global_asm`
     // block in `.text`, which stays mapped and readable. The startup page is
     // the one the loader reserved below 640 KiB as loader data, never in the
@@ -2500,7 +2172,7 @@ fn enter_ring3_with_gs(
             "mov es, eax",
             "mov fs, eax",
             "mov gs, eax",
-            enter = sym fos_x86_user_enter,
+            enter = sym entry::fos_x86_user_enter,
             in("r12") thread.fx_area(),
             in("rdi") regs.as_ptr(),
             in("rsi") plan.pc,
@@ -2525,8 +2197,8 @@ fn enter_ring3_with_gs(
 #[allow(unsafe_code)]
 fn with_run<R>(run: u64, op: impl FnOnce(&mut [u8]) -> R) -> Result<R, &'static str> {
     // SAFETY: The shared read of the BSP-owned tables ends at the check. It
-    // found the run's one identity block writable and no user table linked,
-    // so the whole slice is mapped and ring 3 cannot reach it. The pool took
+    // found the run's one identity block writable and nothing in a program's
+    // root, so the whole slice is mapped and ring 3 cannot reach it. The pool took
     // the loaded runs out for good and only this function names them, on the
     // BSP. A call inside another names another run (`with_runs`).
     let window = unsafe {
@@ -2578,8 +2250,6 @@ struct LoadedRun {
     tick: u32,
     free: [Option<u64>; LOADED_POOL],
     parked: [Option<Parked>; LOADED_SPARES],
-    /// Whether the pool set the fixed window's frames aside (`fos-1njuo`).
-    hole: bool,
     boot_file: bool,
     bootstrap_retired: bool,
     kept: Option<KeptImage>,
@@ -2670,10 +2340,21 @@ impl LoadedRun {
         // privilege transfer.
         let mapped = unsafe { (*EARLY_TABLES.get()).maps_loaded(root, frames, image) };
         let cpu = user_cpu().ok_or("reason=user_cpu")?;
+        let at = USER_CPUS.iter().position(|own| core::ptr::eq(own, cpu));
+        let own_root = entry::program_root(at.ok_or("reason=user_cpu")?);
         if !mapped || cpu.kernel_rsp.load(Ordering::Acquire) != 0 {
             return Err("reason=loaded_root");
         }
-        let trap = self.enter_for_a_tick(cpu, image, plan, regs)?;
+        // Until it stops, each way back to ring 3 on this processor takes the
+        // program's root.
+        let root = EarlyPageTables::program_root(root);
+        let before = own_root.swap(root, Ordering::Relaxed);
+        let trap = self.enter_for_a_tick(cpu, image, plan, regs);
+        own_root.store(before, Ordering::Relaxed);
+        let trap = trap?;
+        if user::met_foreign_page(image, &trap) {
+            return Err("reason=loaded_foreign_page");
+        }
         let stop = user::loaded_stop(image, &trap, root);
         self.last = Some((trap, stop));
         Ok(stop)
@@ -3376,10 +3057,6 @@ fn nvme_low_mmio_allowed(cfg: &HandoffConfig<'_>, root: u64, base: u64, len: u64
         (cfg.text_start, cfg.text_end.saturating_sub(cfg.text_start)),
         (root, core::mem::size_of::<EarlyPageTables>() as u64),
         (
-            EARLY_IDT.get().expose_provenance() as u64,
-            core::mem::size_of::<Idt>() as u64,
-        ),
-        (
             STACKS.get().expose_provenance() as u64,
             core::mem::size_of::<BootStacks>() as u64,
         ),
@@ -3400,8 +3077,6 @@ fn nvme_low_mmio_allowed(cfg: &HandoffConfig<'_>, root: u64, base: u64, len: u64
             IRQS.get().expose_provenance() as u64,
             core::mem::size_of::<IrqController>() as u64,
         ),
-        (IST_DB_STACK.get().expose_provenance() as u64, 4096),
-        (IST_DF_STACK.get().expose_provenance() as u64, 4096),
         (
             DISK_PAGES.get().expose_provenance() as u64,
             (fos_frame_pci::DISK_PAGES * 4096) as u64,
@@ -3420,7 +3095,11 @@ fn nvme_low_mmio_allowed(cfg: &HandoffConfig<'_>, root: u64, base: u64, len: u64
         ),
         (stack_lo, 256 * 1024),
     ];
-    if protected_spans.iter().any(|&(s, l)| overlaps(s, l)) {
+    if protected_spans
+        .into_iter()
+        .chain(entry::spans())
+        .any(|(s, l)| overlaps(s, l))
+    {
         return false;
     }
     if core::iter::once(cfg.frames.user_run())
@@ -3520,23 +3199,11 @@ fn scrub_raw_entropy(
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Dedicated 4 KiB IST stacks for `#DB` (IST1, isolating the `POPFQ(TF); SYSCALL`
-/// Ring-3 entry race) and `#DF` (IST2, fail-closed double-fault reporting).
-static IST_DB_STACK: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
-static IST_DF_STACK: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
-
-fn init_tss_ists(tss: &mut Tss, [db_top, df_top]: [u64; 2]) {
-    let _ = tss.set_ist(1, db_top);
-    let _ = tss.set_ist(2, df_top);
-}
-
 /// Detect a Ring-3 `POPFQ(TF=1); SYSCALL` `#DB` delivered on the first instruction
-/// of `fos_x86_syscall_entry` (with `CS = KERNEL_CODE`, `RSP = user_rsp`, `RCX = user_rip`,
+/// that this processor's calls come to (with `CS = KERNEL_CODE`, `RSP = user_rsp`, `RCX = user_rip`,
 /// `R11 = user_rflags`). Because Vector 1 runs on IST1, user `RSP` is never touched.
 fn is_syscall_entry_db(f: &PfFrame, vector: u8) -> bool {
-    vector == 1
-        && f.cs == u64::from(user::KERNEL_CODE)
-        && f.rip == fos_x86_syscall_entry as *const () as usize as u64
+    vector == 1 && f.cs == u64::from(user::KERNEL_CODE) && f.rip == rdmsr(MSR_IA32_LSTAR)
 }
 
 /// Scrub an optional 32-byte handoff seed slot in place.
@@ -3653,15 +3320,9 @@ impl LoadedRun {
     fn over(cfg: &HandoffConfig<'_>) -> Self {
         let clock = RunClock::start(cfg);
         let mut free = [None; LOADED_POOL];
-        let hole_lo = LoadedWindow::FIXED.base;
-        let hole_hi = hole_lo + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
         let runs = core::iter::once(cfg.frames.user_run()).chain(cfg.frames.spare_runs());
         for (slot, run) in free.iter_mut().zip(runs) {
-            *slot = run.filter(|&run| {
-                run.checked_add(fos_frame_mm::USER_BYTES)
-                    .is_some_and(|end| end <= hole_lo || run >= hole_hi)
-                    && Self::scrub(run).is_ok()
-            });
+            *slot = run.filter(|&run| Self::scrub(run).is_ok());
         }
         let calibrated = CALIBRATED_TICK.load(Ordering::Acquire);
         Self {
@@ -3672,7 +3333,6 @@ impl LoadedRun {
                 user::tick_count(0, 0)
             },
             clock,
-            hole: cfg.frames.hole() == Some(LoadedWindow::FIXED.base),
             boot_file: cfg.boot.is_some(),
             bootstrap_retired: false,
             ..Self::default()
@@ -3687,7 +3347,7 @@ impl LoadedRun {
         if self.staged.is_some_and(|w| w != window) {
             return Err("reason=loaded_layout");
         }
-        let offset = self.place(va, src.len())?;
+        let offset = Self::place(va, src.len())?;
         self.put(offset, src)?;
         self.staged = Some(window);
         Ok(LoadedStop::MemoryOk(src.len()))
@@ -3709,13 +3369,9 @@ impl LoadedRun {
         Ok(())
     }
 
-    /// Where `len` bytes at `va` lie in their window. A fixed program runs
-    /// only where the pool set its window's frames aside (`fos-1njuo`).
-    fn place(&self, va: u64, len: usize) -> Result<usize, &'static str> {
-        let window = LOADED.at(va);
-        let offset = window
-            .offset(va, len)
-            .filter(|_| window == LOADED || self.hole);
+    /// Where `len` bytes at `va` lie in their window.
+    fn place(va: u64, len: usize) -> Result<usize, &'static str> {
+        let offset = LOADED.at(va).offset(va, len);
         offset.ok_or("reason=loaded_layout")
     }
 
@@ -3982,7 +3638,7 @@ impl LoadedRun {
         staged_window: LoadedWindow,
     ) -> Result<(), &'static str> {
         let window = LOADED.at(image.entry);
-        if window != staged_window || (window != LOADED && !self.hole) {
+        if window != staged_window {
             return Err("reason=loaded_layout");
         }
         let blocks = image.blocks(LOADED);
@@ -4856,7 +4512,7 @@ type Now<'a> = dyn FnMut() -> Result<u64, TimeError> + 'a;
 /// How KVM names itself in EBX, ECX and EDX, and where its features are
 /// (<https://docs.kernel.org/virt/kvm/x86/cpuid.html>).
 const CPUID_HYPERVISOR: u32 = 0x4000_0000;
-const KVM_SIGNATURE: (u32, u32, u32) = (0x4b4d_564b, 0x564b_4d56, 0x4d);
+const KVM_VENDOR: (u32, u32, u32) = (0x4b4d_564b, 0x564b_4d56, 0x4d);
 const KVM_FEATURE_CLOCKSOURCE2: u32 = 1 << 3;
 /// Where a processor says in which page KVM is to keep its time
 /// (<https://docs.kernel.org/virt/kvm/x86/msr.html>).
@@ -4874,7 +4530,7 @@ fn timer_caps() -> CpuTimerCaps {
     let features = X86Features::from_raw(probe_cpuid());
     let (_, ebx, ecx, edx) = cpuid_query(CPUID_HYPERVISOR, 0);
     let kvm_clock = cpuid_query(1, 0).2 >> 31 != 0
-        && (ebx, ecx, edx) == KVM_SIGNATURE
+        && (ebx, ecx, edx) == KVM_VENDOR
         && cpuid_query(CPUID_HYPERVISOR + 1, 0).0 & KVM_FEATURE_CLOCKSOURCE2 != 0;
     CpuTimerCaps {
         cpuid_tsc_deadline: features.tsc_deadline,
@@ -5341,37 +4997,14 @@ fn take_debug_status() -> u64 {
     status
 }
 
-/// Where the secondaries' stacks begin, once they are about to start.
-static AP_STACKS: AtomicU64 = AtomicU64::new(0);
-
 /// Give a secondary what the boot processor has before it runs anything else
-/// (`fos-zpsb`): its own GDT, TSS, fault stacks and SYSCALL registers, the
-/// common IDT, and a local APIC that delivers its timer, at the same rate.
+/// (`fos-zpsb`): its own part of the entry part, its SYSCALL registers, and a local
+/// APIC that delivers its timer, at the same rate.
 fn prepare_secondary(slot: usize) {
-    let stacks = AP_STACKS.load(Ordering::Acquire);
-    let (Some(cpu), Some(nmi)) = (USER_CPUS.get(slot + 1), NMI_AREAS.get(slot + 1)) else {
-        return;
-    };
-    if stacks == 0 {
-        return;
-    }
-    install_user_cpu(cpu, smp::ApPlan::fault_stacks(stacks, slot), nmi);
-    load_idt();
+    install_user_cpu(slot + 1);
     wrmsr(MSR_X2APIC_TPR, 0);
     wrmsr(MSR_X2APIC_SVR, 0x100 | VECTOR_SPURIOUS as u64);
     wrmsr(MSR_X2APIC_DIV_CFG, 0x3);
-}
-
-/// Use the IDT that `install_idt` filled in.
-#[allow(unsafe_code)]
-fn load_idt() {
-    // SAFETY: The boot processor filled the static IDT in before any other
-    // started, and nobody changes it. Its gates name the kernel code selector,
-    // which every processor's own GDT has.
-    unsafe {
-        let ptr = (*EARLY_IDT.get()).pointer();
-        asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
-    }
 }
 
 /// This processor's own block, or none before `install_user_cpu`. The register
@@ -5386,7 +5019,7 @@ use crate::nmi::{self, NmiFault, NmiFrame, NmiPlace, NmiReport, NmiWindows, Paus
 use core::sync::atomic::AtomicU32;
 use fos_frame_api::trap::CodeRange;
 
-/// The interrupt stack of NMIs, after those of `#DB` and `#DF`.
+/// The TSS's entry for the stack of NMIs, after those of `#DB` and `#DF`.
 const NMI_IST: usize = 3;
 /// An NMI to one processor: asserted, physical.
 const ICR_NMI: u64 = 0x4400;
@@ -5424,106 +5057,16 @@ static NMI_AREAS: [NmiArea; 1 + smp::MAX_APS] = [const {
     }
 }; 1 + smp::MAX_APS];
 
-impl NmiArea {
-    /// The end of the landing, for the TSS.
-    fn landing(&self) -> u64 {
-        core::ptr::from_ref(&self.latch) as u64
-    }
-}
-
-// SAFETY: Entered only by the CPU, through the interrupt gate of vector 2, at
-// the end of this processor's `NmiArea::stack`, which is 16-byte aligned. It
-// uses no GS base and no other stack. NMIs stay blocked until an IRETQ, and
-// before the first one the frame and the three scratch registers have moved
-// off the landing. One that comes later finds the latch set and only notes
-// itself. After the last look at `pending` nobody would see the note, and once
-// the latch is clear a new NMI would write over the frame that is still needed:
-// so one that interrupts that part, known by its RIP and a kernel CS, goes on
-// with the frame there. All other registers are the interrupted code's again
-// by then. The handler gets the moved frame, 16-byte aligned. The probe's
-// copy sets AC only while it reads the page of the tasks, which is mapped, and
-// swaps GS twice. The component runs on a stack of its own, and its caller's
-// callee-saved registers wait on the caller's, which the handler makes the
-// abandoned component return to.
+// SAFETY: The probe's copy sets AC only while it reads the page of the tasks, which is
+// mapped, and swaps GS twice. The component runs on a stack of its own, and its caller's
+// callee-saved registers wait on the caller's, which the handler makes the abandoned
+// component return to.
 #[allow(unsafe_code)]
 mod nmi_stubs {
-    use super::{NMI_STACK_BYTES, NmiArea, fos_x86_nmi_handler};
     use core::arch::global_asm;
-    use core::mem::offset_of;
-
-    const FRAME: usize = core::mem::size_of::<crate::nmi::NmiFrame>();
 
     global_asm!(
         ".text",
-        ".global fos_x86_nmi_stub",
-        "fos_x86_nmi_stub:",
-        "cld",
-        ".if {keep_ac} == 0",
-        "clac",
-        ".endif",
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "test byte ptr [rsp + {cs}], 3",
-        "jnz 2f",
-        "mov rax, [rsp + {rip}]",
-        "lea rcx, [rip + fos_x86_nmi_last]",
-        "cmp rax, rcx",
-        "jb 2f",
-        "lea rcx, [rip + fos_x86_nmi_gone]",
-        "cmp rax, rcx",
-        "jae 2f",
-        "inc qword ptr [rsp + {frame} + {last}]",
-        ".if {forget_last} == 0",
-        "mov qword ptr [rsp + {frame} + {latch}], 1",
-        "sub rsp, {frame}",
-        "jmp 3f",
-        ".endif",
-        "2:",
-        "cmp qword ptr [rsp + {frame} + {latch}], 0",
-        "jne 4f",
-        "mov qword ptr [rsp + {frame} + {latch}], 1",
-        ".irp at,0,8,16,24,32,40,48,56",
-        "mov rax, [rsp + \\at]",
-        "mov [rsp + \\at - {frame}], rax",
-        ".endr",
-        "sub rsp, {frame}",
-        "3:",
-        "push rsi",
-        "push rdi",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "lea rdi, [rsp + 48]",
-        "call {handler}",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdi",
-        "pop rsi",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        ".global fos_x86_nmi_last",
-        "fos_x86_nmi_last:",
-        "cmp qword ptr [rsp + 2 * {frame} - {rip} + {pending}], 0",
-        "jne 5f",
-        "mov qword ptr [rsp + 2 * {frame} - {rip} + {latch}], 0",
-        "iretq",
-        ".global fos_x86_nmi_gone",
-        "fos_x86_nmi_gone:",
-        "5:",
-        "sub rsp, {rip}",
-        "jmp 3b",
-        "4:",
-        "mov qword ptr [rsp + {frame} + {pending}], 1",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "iretq",
-
         // Add up the RSI words at RDI twice, into RAX and RDX, with AC set.
         // The second time GS is swapped.
         ".global fos_x86_nmi_copies",
@@ -5553,7 +5096,6 @@ mod nmi_stubs {
         "fos_x86_nmi_copied:",
         "clac",
         "ret",
-
         // Leave the caller's stack at [RDI], move to the one that ends at RSI
         // and count at [RDX] for ever.
         ".global fos_x86_component_enter",
@@ -5583,25 +5125,11 @@ mod nmi_stubs {
         "pop rbp",
         "pop rbx",
         "ret",
-
-        keep_ac = const cfg!(feature = "lab-nmi-keep-ac") as u8,
-        forget_last = const cfg!(feature = "lab-nmi-forget-last") as u8,
-        frame = const FRAME,
-        rip = const offset_of!(crate::nmi::NmiFrame, rip),
-        cs = const offset_of!(crate::nmi::NmiFrame, cs),
-        latch = const offset_of!(NmiArea, latch) - NMI_STACK_BYTES,
-        pending = const offset_of!(NmiArea, pending) - NMI_STACK_BYTES,
-        last = const offset_of!(NmiArea, last) - NMI_STACK_BYTES,
-        handler = sym fos_x86_nmi_handler,
     );
 }
 
 #[allow(unsafe_code)]
 unsafe extern "C" {
-    fn fos_x86_nmi_stub();
-    static fos_x86_user_leave: u8;
-    static fos_x86_user_left: u8;
-    static fos_x86_syscall_swapped: u8;
     static fos_x86_nmi_copy: u8;
     static fos_x86_nmi_copy_swapped: u8;
     static fos_x86_nmi_copied: u8;
@@ -5617,20 +5145,16 @@ fn nmi_windows() -> NmiWindows {
         start: start as u64,
         end: end as u64,
     };
-    let swapped = &raw const fos_x86_syscall_swapped;
-    NmiWindows {
-        entry: range(fos_x86_syscall_entry as *const u8, swapped),
-        swapped: range(swapped, fos_x86_user_resume as *const u8),
-        leave: range(&raw const fos_x86_user_leave, &raw const fos_x86_user_left),
-        copy: range(
+    entry::nmi_windows(
+        range(
             &raw const fos_x86_nmi_copy,
             &raw const fos_x86_nmi_copy_swapped,
         ),
-        copy_swapped: range(
+        range(
             &raw const fos_x86_nmi_copy_swapped,
             &raw const fos_x86_nmi_copied,
         ),
-    }
+    )
 }
 
 /// How many NMIs the probe sends each of its processors.
@@ -5683,24 +5207,30 @@ static NMI_PROBES: [NmiProbe; 2] = [const {
 }; 2];
 
 static COMPONENT_STACK: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
+/// For each of the two processors a root that leads to the same tables as the kernel's.
+static PROBE_ROOTS: [BootCell<PageTable>; 2] = [const { BootCell::new(PageTable::empty()) }; 2];
 
-/// What every NMI runs, on this processor's [`NmiArea`]. Nobody but the probe
+/// What every NMI runs, on this processor's [`NmiArea`], with the root that it found. Nobody but the probe
 /// sends any, so another one ends the boot. The screen may be what it
 /// interrupted, so that goes to the serial port alone.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-extern "sysv64" fn fos_x86_nmi_handler(frame: *mut NmiFrame) {
+extern "sysv64" fn fos_x86_nmi_handler(frame: *mut NmiFrame, root: u64) {
     let flags: u64;
     // SAFETY: Reads the flags over one word of this stack.
     unsafe { asm!("pushfq", "pop {}", out(reg) flags) };
-    let size = core::mem::size_of::<NmiArea>();
-    let at = (frame as usize).wrapping_sub(NMI_AREAS.as_ptr() as usize) / size;
-    let probe =
-        (NMI_PROBES.iter()).find(|probe| probe.block.load(Ordering::Acquire) == at as u32 + 1);
+    let at = crate::entry::processor_at(frame as u64).unwrap_or(usize::MAX);
+    let probe = (NMI_PROBES.iter())
+        .find(|probe| probe.block.load(Ordering::Acquire) as usize == at.wrapping_add(1));
     if let (Some(probe), Some(area), Some(cpu)) = (probe, NMI_AREAS.get(at), USER_CPUS.get(at)) {
         // SAFETY: The stub passes the moved frame, which it reads again only
         // after this returns. An NMI that comes meanwhile leaves it alone.
-        probe.interrupted(area, cpu, unsafe { &mut *frame }, flags);
+        let frame = unsafe { &mut *frame };
+        let program = entry::program_root(at).load(Ordering::Relaxed);
+        if !nmi_windows().has_root(frame, root, entry::kernel_root(), program) {
+            probe.fail(NmiFault::Root);
+        }
+        probe.interrupted(area, cpu, frame, flags);
         return;
     }
     for byte in "FOS_BOOT:trap arch=x86_64 attempt=unhandled reason=unexpected_nmi fail\n".bytes() {
@@ -5776,7 +5306,8 @@ impl NmiProbe {
     /// The interrupted processor's part: enter ring 3 and copy from a
     /// program's page, over and over, until no more NMIs come, then run
     /// components that hang.
-    fn suffer(&self) -> bool {
+    #[allow(unsafe_code)]
+    fn suffer(&self, root: &BootCell<PageTable>) -> bool {
         let block = user_cpu().and_then(|cpu| {
             let at = USER_CPUS
                 .iter()
@@ -5801,6 +5332,11 @@ impl NmiProbe {
         if undisturbed.0 != undisturbed.1 || undisturbed.0 == 0 {
             self.fail(NmiFault::Copy);
         }
+        // SAFETY: Only this processor uses this page, and no root is in it yet. The
+        // kernel's top-level table stays as it is for the whole step.
+        unsafe { root.get().write((*EARLY_TABLES.get()).pml4) };
+        let program_root = entry::program_root(block as usize - 1);
+        let before = program_root.swap(root.get() as u64, Ordering::Relaxed);
         self.apic
             .store(rdmsr(MSR_X2APIC_ID) as u32, Ordering::Relaxed);
         self.block.store(block, Ordering::Release);
@@ -5831,6 +5367,7 @@ impl NmiProbe {
         if self.sound() {
             self.block.store(0, Ordering::Release);
         }
+        program_root.store(before, Ordering::Relaxed);
         self.sound()
     }
 
@@ -5944,7 +5481,7 @@ fn run_component(caller: &AtomicU64, beats: &AtomicU64) -> bool {
 /// This processor's part in the NMI probe, by its number in the gate.
 fn interrupt_probe(id: u32, victim: u32) -> bool {
     match NMI_PROBES.get(victim as usize) {
-        Some(probe) if id == victim => probe.suffer(),
+        Some(probe) if id == victim => probe.suffer(&PROBE_ROOTS[victim as usize]),
         Some(probe) if id == 1 - victim => probe.send(NMI_COUNT.load(Ordering::Relaxed)),
         _ => true,
     }
@@ -5976,27 +5513,27 @@ fn emit_nmi_probe(cfg: &HandoffConfig<'_>) {
 use crate::idt::{FaultFixup, lookup_fixup};
 use fos_frame_api::trap::{AddrWidth, CallReport, ReturnReport, X86UserContext};
 
-/// The processor refused the IRETQ of `fos_x86_user_enter` (`fos-10ij`).
+/// The processor refused the IRETQ of the entry part (`fos-10ij`).
 /// `X86UserContext::validate` is there so that this never happens. If it
 /// does, the entry ends with a typed trap and the machine goes on. False,
 /// changing nothing, for any other fault.
 #[allow(unsafe_code)]
 fn refuse_return(f: &mut PfFrame, vector: u8) -> bool {
     let entry = FaultFixup {
-        fault_ip: fos_x86_user_iretq as *const () as u64,
-        recover_ip: fos_x86_user_resume as *const () as u64,
+        fault_ip: entry::iretq(),
+        recover_ip: entry::fos_x86_user_resume as *const () as u64,
     };
     let (Some(resume), Some(cpu)) = (lookup_fixup(&[entry], f.rip), user_cpu()) else {
         return false;
     };
     let kernel = cpu.kernel_rsp.load(Ordering::Acquire);
-    // IRETQ left RSP at its five words, the last that the entry pushed.
-    if f.cs & 3 != 0 || kernel == 0 || f.rsp.wrapping_add(40) != kernel {
+    // IRETQ left RSP at its five words, the first that the entry put on the stack there.
+    if f.cs & 3 != 0 || kernel == 0 || f.rsp.wrapping_add(40) != EntryFrames::top(threads::cpu()) {
         return false;
     }
-    // SAFETY: The five words are on this processor's kernel stack, just below
-    // `kernel`, and the CPU pushed this exception's frame below them. Only this
-    // processor touches its block's trap, and no reference to it is live.
+    // SAFETY: The five words are at the end of the stack of this processor's entry part,
+    // and the CPU pushed this exception's frame below them. Only this processor touches
+    // that stack and its block's trap, and no reference to it is live.
     unsafe {
         let [pc, _, status, sp, _] = *(f.rsp as *const [u64; 5]);
         *cpu.trap.get() = UserTrap {
@@ -6012,15 +5549,14 @@ fn refuse_return(f: &mut PfFrame, vector: u8) -> bool {
 }
 
 // SAFETY: Called only by `refuses`, with RDI naming five words and RSI this
-// processor's block. It saves the callee-saved registers and notes the stack
-// as `fos_x86_user_enter` does, and pushes the words where that entry pushes
-// its frame. The IRETQ it ends with is the entry's own. The processor refuses
-// it, and the fault handler goes on at `fos_x86_user_resume`, which takes the
-// registers off the stack and returns.
+// processor's block. It saves the callee-saved registers, notes the stack and leaves
+// through the entry part as `fos_x86_user_enter` does, with these words for IRETQ. The
+// processor refuses it, and the fault handler goes on at `fos_x86_user_resume`, which
+// takes the registers off the stack and returns.
 #[allow(unsafe_code)]
 mod return_stub {
     use super::UserCpu;
-    use crate::user;
+    use crate::entry::{EntryFrames, LEAVE};
     use core::arch::global_asm;
     use core::mem::offset_of;
 
@@ -6035,16 +5571,22 @@ mod return_stub {
         "push r14",
         "push r15",
         "mov [rsi + {kernel_rsp}], rsp",
-        "mov [rsi + {tss} + {rsp0}], rsp",
+        "mov r10, [rsi + {words}]",
+        "mov [r10 + {kernel_sp}], rsp",
+        "mov rax, [r10]", // the program's root
+        "mov rsp, r10",
         "push qword ptr [rdi + 32]",
         "push qword ptr [rdi + 24]",
         "push qword ptr [rdi + 16]",
         "push qword ptr [rdi + 8]",
         "push qword ptr [rdi]",
-        "jmp fos_x86_user_iretq",
+        "push 0",
+        "movabs rcx, {leave}",
+        "jmp rcx",
         kernel_rsp = const offset_of!(UserCpu, kernel_rsp),
-        tss = const offset_of!(UserCpu, tss),
-        rsp0 = const user::TSS_RSP0,
+        words = const offset_of!(UserCpu, words),
+        kernel_sp = const offset_of!(EntryFrames, kernel_sp) - offset_of!(EntryFrames, program_root),
+        leave = const LEAVE,
     );
 }
 
@@ -6230,5 +5772,6 @@ fn finish(cfg: &HandoffConfig<'_>, ready: bool) -> ! {
 }
 
 mod component;
+mod entry;
 /// Kernel threads. They are here because they use this module's registers.
 pub mod threads;

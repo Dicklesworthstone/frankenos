@@ -15,6 +15,7 @@
 pub mod discovery;
 pub mod ecam;
 pub mod entropy;
+pub mod entry;
 pub mod features;
 pub mod markers;
 pub mod mmu;

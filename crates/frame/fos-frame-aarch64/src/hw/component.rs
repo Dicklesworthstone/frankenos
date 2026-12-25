@@ -6,7 +6,7 @@ use super::{
     AlignedPage, BootCell, BootStacks, EARLY_TABLES, HandoffConfig, MarkerBuf, STACKS, active_root,
     pl011_write_str,
 };
-use crate::mmu::make_el1_page_4k;
+use crate::mmu::{COMPONENT_SPACE, make_el1_page_4k, translation_base};
 use core::arch::asm;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,8 @@ static PHASE: BootCell<AtomicU64> = BootCell::new(AtomicU64::new(0));
 // call on SP_EL0. SP_EL1 only changes by one fixed frame. The restricted
 // interval fits one RX page. x7, x10..x12 and LR stay in registers throughout.
 // The handler returns only to the fixed continuation after restoring TTBR0
-// and invalidating both global translations and the reused ASID.
+// and invalidating both global translations and the reused ASID. Meanwhile
+// TCR_EL1.EPD1 is set, so the entry part is not in the restricted view.
 #[allow(unsafe_code)]
 mod stub {
     use super::Registers;
@@ -59,6 +60,9 @@ mod stub {
         .endr
     .Lcomponent_invalid:
         dsb ish
+        mrs x9, tcr_el1
+        and x9, x9, #0xffffffffff7fffff
+        msr tcr_el1, x9
         msr ttbr0_el1, x12
         isb
         tlbi vmalle1is
@@ -91,6 +95,9 @@ mod stub {
         csel x9, x17, x9, hs
         stlr x9, [x6]
         dsb ishst
+        mrs x9, tcr_el1
+        orr x9, x9, #0x800000
+        msr tcr_el1, x9
         msr ttbr0_el1, x3
         isb
         tlbi vmalle1is
@@ -185,6 +192,9 @@ mod stub {
         mov x15, sp
         msr spsel, #1
         dsb ish
+        mrs x9, tcr_el1
+        and x9, x9, #0xffffffffff7fffff
+        msr tcr_el1, x9
         msr ttbr0_el1, x12
         isb
         tlbi vmalle1is
@@ -199,6 +209,9 @@ mod stub {
         isb
         stp x14, x15, [sp, #-16]!
         dsb ish
+        mrs x9, tcr_el1
+        and x9, x9, #0xffffffffff7fffff
+        msr tcr_el1, x9
         msr ttbr0_el1, x12
         isb
         tlbi vmalle1is
@@ -312,8 +325,6 @@ fn trap(r: &Registers) -> Result<Option<Cut>, Fault> {
 }
 
 const SENTINEL: u64 = 0xd54e_a037_17b9_4031;
-// ASID 1 for the architectural eight-bit ASID regime. The core uses ASID 0.
-const COMPONENT_TAG: u64 = 1 << 56;
 
 struct Arm {
     root: u64,
@@ -346,7 +357,8 @@ impl Machine for Arm {
             let root = (*TABLES.get()).install(view, |address, writable, executable| {
                 make_el1_page_4k(address, writable, executable, false, true).ok()
             })?;
-            let mut registers = Registers::new(view, root | COMPONENT_TAG, transfer);
+            let root = translation_base(root, COMPONENT_SPACE);
+            let mut registers = Registers::new(view, root, transfer);
             let sentinel = PRIVATE.get().cast::<u64>();
             sentinel.write_volatile(SENTINEL);
             (*PHASE.get()).store(0, Ordering::Release);
@@ -486,13 +498,21 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
             options(nostack, nomem, preserves_flags),
         );
         stub::fos_component_on_core(core::ptr::from_mut(&mut trial).cast(), top);
-        let (installed, restored_sp, restored_bank, restored_masks): (u64, u64, u64, u64);
+        let (installed, restored_sp, restored_bank, restored_masks, restored_tcr): (
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+        );
         asm!(
             "mrs {}, vbar_el1",
             "mov {}, sp",
             "mrs {}, sp_el0",
             "mrs {}, daif",
+            "mrs {}, tcr_el1",
             out(reg) installed, out(reg) restored_sp, out(reg) restored_bank, out(reg) restored_masks,
+            out(reg) restored_tcr,
             options(nostack, nomem, preserves_flags),
         );
         if active_root() != root
@@ -500,6 +520,7 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
             || restored_sp != saved_sp
             || restored_bank != saved_bank
             || restored_masks != masks
+            || restored_tcr != tcr
             || !scrub(Storage::Core)
         {
             return Err("component_retirement");

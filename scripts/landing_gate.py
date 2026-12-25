@@ -895,7 +895,6 @@ ISOLATED = {
         targets={"src/lib.rs": ("lib", "fos_frame_mm", "fos-frame-mm")},
         cases={"fos-frame-mm": [
             "tests::carves_one_aligned_user_run_for_good",
-            "tests::carves_the_fixed_hole_from_every_free_frame_of_its_runs",
             "tests::carves_spare_runs_and_keeps_half_of_the_pool",
             "tests::covers_ram_above_512m_and_overflow_extents_with_quarantine_and_locking",
             "tests::fos_ay93u_a_missing_processor_is_named_and_the_pool_left_alone",
@@ -953,6 +952,7 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "fos_frame_x86_64", None),
             "tests/frm02.rs": ("test", "frm02", "frm02"),
+            "tests/two_roots.rs": ("test", "two_roots", "two_roots"),
         },
         cases={
             "frm02": [
@@ -994,8 +994,9 @@ ISOLATED = {
                 "fos_w4qs_x86_smp_admits_a_report_only_inside_the_window_of_its_own_generation",
                 "fos_w4qs_x86_smp_line_reports_counts_missing_and_refusals",
                 "fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly",
-                "fos_1njuo_x86_fixed_program_takes_the_hole_on_any_run",
+                "fos_gmu0o_3_3_a_loaded_program_has_a_root_of_its_own",
                 "fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact",
+                "fos_gmu0o_3_3_a_fault_tells_whose_page_it_met",
                 "fos_lsuqz_x86_thread_state_starts_clear_and_takes_only_user_fs_bases",
                 "fos_9xdjs_2_x86_thread_state_takes_only_user_gs_bases",
                 "fos_3k4gv_x86_tick_goes_on_where_it_was",
@@ -1003,7 +1004,7 @@ ISOLATED = {
                 "fos_bezq_x86_seam_vectors_and_unsupported_classification",
                 "fos_op9q_x86_acpi_dmar_ivrs_tpm2_and_pptt_parse_and_refuse_hostile_tables",
                 "fos_op9q_x86_acpi_fuzzed_dmar_ivrs_tpm2_and_pptt_never_panic_and_keep_invariants",
-                "fos_zyju8_probe_page_borrows_the_empty_program_window_and_gives_it_back",
+                "fos_zyju8_the_page_of_the_probe_is_the_only_leaf_of_its_tables",
                 "fos_zpsb_x86_watchpoints_stay_in_the_program_window",
                 "fos_zpsb_x86_tasks_differ_in_every_register_they_check",
                 "fos_zpsb_x86_a_task_says_what_it_lost",
@@ -1015,6 +1016,12 @@ ISOLATED = {
                 "fos_n1sn_pauses_reach_both_a_window_and_a_whole_round",
                 "fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map",
             ],
+            "two_roots": [
+                "fos_gmu0o_3_3_an_nmi_at_any_instruction_of_the_entry_part_leaves_no_trace",
+                "fos_gmu0o_3_3_the_check_of_an_nmi_misses_none_of_its_ranges",
+                "fos_gmu0o_3_3_the_model_finds_each_planted_mistake_of_the_entry_part",
+                "fos_gmu0o_3_3_the_tables_map_the_entry_part_and_nothing_else",
+            ],
         },
     ),
     "fos-frame-aarch64": dict(
@@ -1023,6 +1030,7 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "fos_frame_aarch64", None),
             "tests/frm03.rs": ("test", "frm03", "frm03"),
+            "tests/two_roots.rs": ("test", "two_roots", "two_roots"),
         },
         cases={
             "frm03": [
@@ -1042,8 +1050,9 @@ ISOLATED = {
                 "fos_m65l_aarch64_numa_from_srat_and_slit_and_from_the_tree",
                 "fos_m65l_aarch64_discovery_names_each_listed_processor",
                 "fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly",
-                "fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block",
+                "fos_gmu0o_3_3_a_loaded_program_has_a_root_of_its_own",
                 "fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact",
+                "fos_gmu0o_3_3_a_fault_tells_whose_page_it_met",
                 "fos_3k4gv_arm_tick_goes_on_where_it_was",
                 "fos_bezq_arm_seam_vectors_and_16k_granule_classification",
                 "fos_op9q_arm_dtb_acpi_and_pptt_parsers_are_fuzz_clean",
@@ -1060,6 +1069,12 @@ ISOLATED = {
                 "fos_vggb_a_processor_signs_with_both_kinds_of_keys_or_not_at_all",
                 "fos_91zi_arm_call_from_a_program_page_needs_the_gateway_there",
                 "fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map",
+            ],
+            "two_roots": [
+                "fos_gmu0o_3_3_a_program_and_the_kernel_get_back_all_that_was_theirs",
+                "fos_gmu0o_3_3_the_model_misses_each_instruction_that_is_left_out",
+                "fos_gmu0o_3_3_the_model_finds_each_planted_mistake_of_the_entry_part",
+                "fos_gmu0o_3_3_the_tables_map_the_entry_part_and_nothing_else",
             ],
         },
     ),

@@ -50,7 +50,8 @@ EXPECTED = (
     "fos-n2tl3-usable-overlaps-kernel",
     "fos-n2tl3-x86_64-granule",
     "fos-bx7y4-x86_64-loaded-wx", "fos-bx7y4-x86_64-loaded-entry", "fos-bx7y4-x86_64-loaded-trap",
-    "fos-bx7y4-x86_64-loaded-status", "fos-yyv4z-x86_64-loaded-divide", "fos-lbmwn-x86_64-kill-restart",
+    "fos-bx7y4-x86_64-loaded-status", "fos-yyv4z-x86_64-loaded-divide",
+    "fos-gmu0o.3.3-x86_64-loaded-kernel", "fos-lbmwn-x86_64-kill-restart",
     "fos-lsuqz-x86_64-linux-restart", "fos-w6o81-x86_64-disk-stands-still",
     "fos-nfxov-x86_64-service", "fos-nfxov-x86_64-service-received", "fos-nfxov-x86_64-service-dispatched",
     "fos-nfxov-x86_64-service-suspended",
@@ -2173,6 +2174,10 @@ def main() -> int:
     # fos-yyv4z: a divide error in ring 3 stops the program, as an undefined instruction does.
     cases.append(("fos-yyv4z-x86_64-loaded-divide", "frm02-loaded-divide", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
                   "attempt=frm02-loaded-divide\nprobe_loaded=divide\n", "loaded", ("reason=loaded_refused", None)))
+    # fos-gmu0o.3.3: the program reads the local APIC, which only the kernel's root has. If the CPU found the
+    # page and refused it, the program was not on its own root, and the reason is loaded_foreign_page.
+    cases.append(("fos-gmu0o.3.3-x86_64-loaded-kernel", "frm02-loaded-kernel", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
+                  "attempt=frm02-loaded-kernel\nprobe_loaded=kernel\n", "loaded", ("reason=loaded_refused", None)))
     cases.append(("fos-lbmwn-x86_64-kill-restart", "frm02-restart", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
                   "attempt=frm02-restart\nsupervise=restart\n", "restart", ("bp_count=1",)))
     cases.append(("fos-lsuqz-x86_64-linux-restart", "frm02-linux", "qemu64,+smep,+smap,+x2apic,+rdrand", [],

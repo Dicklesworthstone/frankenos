@@ -9,6 +9,7 @@
 //! afterwards, from the saved CS and the linked code, so that the probe can
 //! hold the hardware against it.
 
+use crate::entry;
 use crate::user::{
     self, AC, ARITHMETIC, DF, EntryPlan, R11, RCX, RSP, SYSCALL_SYNDROME, USER_RFLAGS, UserTrap,
 };
@@ -90,29 +91,99 @@ impl NmiPlace {
     }
 }
 
+/// Where the labels `fos_x86_entry_*` of the entry part are, in its first copy, and
+/// then where the kernel has the others.
+#[derive(Clone, Copy, Debug)]
+pub struct EntryLabels {
+    pub leave: u64,
+    pub left: u64,
+    pub sysret: u64,
+    pub sysret_left: u64,
+    pub syscall: u64,
+    pub called: u64,
+    pub gates: u64,
+    pub text_end: u64,
+    pub syscall_entry: u64,
+    pub syscall_swapped: u64,
+    pub user_resume: u64,
+    pub tick_swapped: u64,
+    pub tick_kept: u64,
+}
+
 /// The linked code in which the kernel is not in its usual state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NmiWindows {
-    pub entry: CodeRange,
-    pub swapped: CodeRange,
+    /// In the entry part, and then where the kernel is linked.
+    pub entry: [CodeRange; 2],
+    /// In a call, and in the end of a turn.
+    pub swapped: [CodeRange; 2],
     pub leave: CodeRange,
     pub copy: CodeRange,
     pub copy_swapped: CodeRange,
+    /// The parts of `leave` and `entry` that run on the program's root.
+    pub on_program_root: [CodeRange; 3],
+    /// The entry part's code for exceptions. It has the root of what they interrupted
+    /// until it loads the kernel's.
+    pub gates: CodeRange,
 }
 
 impl NmiWindows {
+    pub const fn new(at: &EntryLabels, copy: CodeRange, copy_swapped: CodeRange) -> Self {
+        const fn code(start: u64, end: u64) -> CodeRange {
+            CodeRange { start, end }
+        }
+        Self {
+            entry: [
+                code(at.syscall, at.gates),
+                code(at.syscall_entry, at.syscall_swapped),
+            ],
+            swapped: [
+                code(at.syscall_swapped, at.user_resume),
+                code(at.tick_swapped, at.tick_kept),
+            ],
+            leave: code(at.leave, at.syscall),
+            copy,
+            copy_swapped,
+            on_program_root: [
+                code(at.left, at.sysret),
+                code(at.sysret_left, at.syscall),
+                code(at.syscall, at.called),
+            ],
+            gates: code(at.gates, at.text_end),
+        }
+    }
+
     /// Whether each window has code and no two share any.
     pub fn valid(&self) -> bool {
+        let [part, linked] = self.entry;
+        let [call, tick] = self.swapped;
         let all = [
-            self.entry,
-            self.swapped,
+            part,
+            linked,
+            call,
+            tick,
             self.leave,
             self.copy,
             self.copy_swapped,
+            self.gates,
         ];
-        all.iter().enumerate().all(|(at, window)| {
-            window.is_valid() && !all[..at].iter().any(|other| other.overlaps(*window))
-        })
+        let apart = |windows: &[CodeRange]| {
+            windows.iter().enumerate().all(|(at, window)| {
+                window.is_valid() && !windows[..at].iter().any(|other| other.overlaps(*window))
+            })
+        };
+        apart(&all) && apart(&self.on_program_root)
+    }
+
+    /// Whether `found` is the root that the interrupted code has, with `kernel` and
+    /// `program` for the two that this processor uses.
+    pub fn has_root(&self, frame: &NmiFrame, found: u64, kernel: u64, program: u64) -> bool {
+        let rip = entry::in_first(frame.rip);
+        if frame.cs & 3 != 0 || self.on_program_root.iter().any(|part| part.contains(rip)) {
+            found == program
+        } else {
+            found == kernel || self.gates.contains(rip) && found == program
+        }
     }
 
     /// What `frame` interrupted. A program can hold a window's address in RIP,
@@ -121,15 +192,19 @@ impl NmiWindows {
         if frame.cs & 3 != 0 {
             return NmiPlace::User;
         }
+        // The entry part's code is at another address for each processor.
+        let rip = entry::in_first(frame.rip);
         [
-            (self.entry, NmiPlace::Entry),
-            (self.swapped, NmiPlace::Swapped),
+            (self.entry[0], NmiPlace::Entry),
+            (self.entry[1], NmiPlace::Entry),
+            (self.swapped[0], NmiPlace::Swapped),
+            (self.swapped[1], NmiPlace::Swapped),
             (self.leave, NmiPlace::Leave),
             (self.copy, NmiPlace::Copy),
             (self.copy_swapped, NmiPlace::CopySwapped),
         ]
         .into_iter()
-        .find(|(window, _)| window.contains(frame.rip))
+        .find(|(window, _)| window.contains(rip))
         .map_or(NmiPlace::Kernel, |(_, place)| place)
     }
 
@@ -203,10 +278,12 @@ pub enum NmiFault {
     Trap = 6,
     /// An abandoned stack was used, or its code ran on.
     Abandoned = 7,
+    /// The root was not the one that the interrupted code has there.
+    Root = 8,
 }
 
 impl NmiFault {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Flags,
         Self::GsBase,
         Self::Registers,
@@ -214,6 +291,7 @@ impl NmiFault {
         Self::Lost,
         Self::Trap,
         Self::Abandoned,
+        Self::Root,
     ];
 
     pub fn from_code(code: u32) -> Option<Self> {
@@ -229,6 +307,7 @@ impl NmiFault {
             Self::Lost => "lost",
             Self::Trap => "trap",
             Self::Abandoned => "abandoned",
+            Self::Root => "root",
         }
     }
 }

@@ -379,8 +379,6 @@ struct BootFramesState {
     user_run: AtomicU64,
     spares: [AtomicU64; USER_SPARES],
     spares_carved: AtomicBool,
-    has_hole: AtomicBool,
-    hole: AtomicU64,
     audited: AtomicBool,
     extra_extents: [ExtraExtent; MAX_EXTRA_EXTENTS],
     extra_count: AtomicUsize,
@@ -412,8 +410,6 @@ impl BootFramesState {
             user_run: AtomicU64::new(0),
             spares: [const { AtomicU64::new(0) }; USER_SPARES],
             spares_carved: AtomicBool::new(false),
-            has_hole: AtomicBool::new(false),
-            hole: AtomicU64::new(0),
             audited: AtomicBool::new(false),
             extra_extents: [const { ExtraExtent::empty() }; MAX_EXTRA_EXTENTS],
             extra_count: AtomicUsize::new(0),
@@ -461,8 +457,6 @@ impl BootFramesState {
             s.store(0, Ordering::Relaxed);
         }
         self.spares_carved.store(false, Ordering::Relaxed);
-        self.has_hole.store(false, Ordering::Relaxed);
-        self.hole.store(0, Ordering::Relaxed);
         self.audited.store(false, Ordering::Relaxed);
         let prev_ext = self
             .extra_count
@@ -533,68 +527,6 @@ impl BootFramesState {
         }
         self.audited.store(false, Ordering::Relaxed);
         run_addr
-    }
-
-    fn carve_hole_locked(&self, fixed: u64, runs: usize) -> Result<(), &'static str> {
-        if self.has_hole.load(Ordering::Relaxed)
-            || self.has_user_run.load(Ordering::Relaxed)
-            || !self.is_idle()
-        {
-            return Err("fixed_hole_order");
-        }
-        let base = self.base.load(Ordering::Relaxed);
-        let first = fixed
-            .checked_sub(base)
-            .filter(|offset| offset.is_multiple_of(USER_BYTES))
-            .and_then(|offset| usize::try_from(offset / USER_BYTES).ok())
-            .filter(|&first| {
-                runs != 0
-                    && first
-                        .checked_add(runs)
-                        .is_some_and(|end| end <= self.bitmap_runs())
-            })
-            .ok_or("no_fixed_hole")?;
-        const RUN: usize = USER_PAGES / 64;
-        let mut removed = 0usize;
-        let mut removed_high = 0usize;
-        for w in first * RUN..(first + runs) * RUN {
-            let bits = self.free[w].swap(0, Ordering::Relaxed);
-            self.managed[w].store(0, Ordering::Relaxed);
-            self.mapped[w].store(0, Ordering::Relaxed);
-            self.quarantined[w].store(0, Ordering::Relaxed);
-            let count = bits.count_ones() as usize;
-            removed += count;
-            if count > 0 {
-                let word_start = base + (w as u64 * 64) * PAGE;
-                if self.is_above_512m(word_start) {
-                    removed_high += count;
-                } else {
-                    let mut m = bits;
-                    while m != 0 {
-                        let bit = m.trailing_zeros() as usize;
-                        let addr = base + ((w * 64 + bit) as u64) * PAGE;
-                        if self.is_above_512m(addr) {
-                            removed_high += 1;
-                        }
-                        m &= m - 1;
-                    }
-                }
-            }
-        }
-        let new_total = self.total.load(Ordering::Relaxed) - removed;
-        let new_bm = self.bitmap_total.load(Ordering::Relaxed) - removed;
-        self.total.store(new_total, Ordering::Relaxed);
-        self.bitmap_total.store(new_bm, Ordering::Relaxed);
-        self.available.store(new_total, Ordering::Relaxed);
-        let cur_ht = self.above_512m_total.load(Ordering::Relaxed);
-        self.above_512m_total
-            .store(cur_ht.saturating_sub(removed_high), Ordering::Relaxed);
-        self.above_512m_free
-            .store(cur_ht.saturating_sub(removed_high), Ordering::Relaxed);
-        self.audited.store(false, Ordering::Relaxed);
-        self.hole.store(fixed, Ordering::Relaxed);
-        self.has_hole.store(true, Ordering::Relaxed);
-        Ok(())
     }
 
     fn take_bitmap_locked(&self) -> Option<usize> {
@@ -964,18 +896,8 @@ impl BootFrames {
         base: u64,
         ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
     ) -> Result<Self, &'static str> {
-        Self::with_hole(base, ranges, None)
-    }
-
-    /// [`Self::from_ranges`], with the `hole` of so many runs at an address
-    /// set aside as [`Self::carve_hole`] does (`fos-1njuo`).
-    pub fn with_hole(
-        base: u64,
-        ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
-        hole: Option<(u64, usize)>,
-    ) -> Result<Self, &'static str> {
         let pool = Self::empty();
-        pool.init_with_hole(base, ranges, hole)?;
+        pool.init(base, ranges)?;
         Ok(pool)
     }
 
@@ -983,11 +905,10 @@ impl BootFrames {
     /// stacks for [`SMP_BOOT_FRAMES`]). Admits every page-aligned conventional
     /// RAM range inside `[base, base + WINDOW)` into the dense bitmap and any
     /// conventional RAM above `base + WINDOW` into the extra-extent ledger.
-    pub fn init_with_hole(
+    pub fn init(
         &self,
         base: u64,
         ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
-        hole: Option<(u64, usize)>,
     ) -> Result<(), &'static str> {
         let end = base.checked_add(WINDOW).ok_or("frame_window_overflow")?;
         if !base.is_multiple_of(PAGE) {
@@ -1093,17 +1014,6 @@ impl BootFrames {
         state.available.store(total, Ordering::Relaxed);
         state.above_512m_total.store(high_total, Ordering::Relaxed);
         state.above_512m_free.store(high_total, Ordering::Relaxed);
-
-        if let Some((fixed, runs)) = hole {
-            if let Err(err) = state.carve_hole_locked(fixed, runs) {
-                state.clear_all();
-                return Err(err);
-            }
-            if state.available.load(Ordering::Relaxed) == 0 {
-                state.clear_all();
-                return Err("no_boot_frames");
-            }
-        }
         Ok(())
     }
 
@@ -1168,22 +1078,6 @@ impl BootFrames {
         state.user_run.store(run_base, Ordering::Relaxed);
         state.has_user_run.store(true, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Set the `runs` aligned runs from `fixed` aside for good, and lend
-    /// them to nobody (`fos-1njuo`).
-    pub fn carve_hole(&self, fixed: u64, runs: usize) -> Result<(), &'static str> {
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        state.carve_hole_locked(fixed, runs)
-    }
-
-    /// The base of the runs [`Self::carve_hole`] set aside.
-    pub fn hole(&self) -> Option<u64> {
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        state
-            .has_hole
-            .load(Ordering::Relaxed)
-            .then(|| state.hole.load(Ordering::Relaxed))
     }
 
     /// The run [`Self::carve_user`] set aside.
@@ -2142,17 +2036,7 @@ mod tests {
         ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
     ) -> Result<Box<BootFrames>, &'static str> {
         let pool = Box::new(BootFrames::empty());
-        pool.init_with_hole(base, ranges, None)?;
-        Ok(pool)
-    }
-
-    fn boxed_pool_with_hole(
-        base: u64,
-        ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
-        hole: Option<(u64, usize)>,
-    ) -> Result<Box<BootFrames>, &'static str> {
-        let pool = Box::new(BootFrames::empty());
-        pool.init_with_hole(base, ranges, hole)?;
+        pool.init(base, ranges)?;
         Ok(pool)
     }
 
@@ -2178,7 +2062,7 @@ mod tests {
         for offset in 0..4 {
             let free_pg = (8 + offset) * PAGE;
             scratch_pool
-                .init_with_hole(PAGE, [PAGE..2 * PAGE, free_pg..free_pg + PAGE], None)
+                .init(PAGE, [PAGE..2 * PAGE, free_pg..free_pg + PAGE])
                 .unwrap();
             assert!(!scratch_pool.excludes_boot_span(8 * PAGE, BootPages::BYTES));
         }
@@ -2203,11 +2087,7 @@ mod tests {
             || ([5 * PAGE, 10 * PAGE].contains(&addr) && len == 4 * PAGE)));
         for alias in [4, 8, 9, 13, 16, 42, 80] {
             scratch_pool
-                .init_with_hole(
-                    0,
-                    [alias * PAGE..(alias + 1) * PAGE, WINDOW..WINDOW + PAGE],
-                    None,
-                )
+                .init(0, [alias * PAGE..(alias + 1) * PAGE, WINDOW..WINDOW + PAGE])
                 .unwrap();
             assert!(!BootStacks::check_backing(
                 base,
@@ -2275,85 +2155,12 @@ mod tests {
         assert_eq!(odd.carve_user(), Err("unaligned_frame_window"));
     }
 
-    /// `fos-1njuo`: the fixed hole is exactly the runs asked for.
-    #[test]
-    fn carves_the_fixed_hole_from_every_free_frame_of_its_runs() {
-        const MIB: u64 = 1 << 20;
-        let taken = 6 * MIB + 5 * PAGE;
-        let ranges = [MIB..taken, taken + PAGE..9 * MIB];
-        let pages = |mib: u64| (mib * MIB / PAGE) as usize;
-        let pool = Box::new(BootFrames::empty());
-        for (fixed, runs, hole, user) in [
-            (2 * MIB, 1, Ok(pages(2)), Ok(4 * MIB)),
-            (4 * MIB, 1, Ok(pages(2)), Ok(2 * MIB)),
-            (6 * MIB, 1, Ok(pages(2) - 1), Ok(4 * MIB)),
-            (8 * MIB, 1, Ok(pages(1)), Ok(4 * MIB)),
-            (0, 1, Ok(pages(1)), Ok(4 * MIB)),
-            (4 * MIB, 3, Ok(pages(5) - 1), Ok(2 * MIB)),
-            (2 * MIB, 3, Ok(pages(6) - 1), Err("no_user_run")),
-            (2 * MIB + PAGE, 1, Err("no_fixed_hole"), Ok(4 * MIB)),
-            (2 * MIB, 0, Err("no_fixed_hole"), Ok(4 * MIB)),
-            (WINDOW - USER_BYTES, 2, Err("no_fixed_hole"), Ok(4 * MIB)),
-            (WINDOW, 1, Err("no_fixed_hole"), Ok(4 * MIB)),
-            (
-                u64::MAX - USER_BYTES + 1,
-                1,
-                Err("no_fixed_hole"),
-                Ok(4 * MIB),
-            ),
-        ] {
-            pool.init_with_hole(0, ranges.clone(), None).unwrap();
-            let total = pool.available();
-            let carved = pool.carve_hole(fixed, runs);
-            assert_eq!(
-                carved.map(|()| total - pool.available()),
-                hole,
-                "{fixed:#x}"
-            );
-            assert_eq!(pool.hole(), carved.ok().map(|()| fixed), "{fixed:#x}");
-            let left = pool.available();
-            assert_eq!(pool.carve_user().map(|()| pool.user_run().unwrap()), user);
-            let end = fixed.saturating_add(runs as u64 * USER_BYTES);
-            let hole_r = pool.hole().map_or(0..0, |base| base..end);
-            let user_r = pool.user_run().map_or(0..0, |run| run..run + USER_BYTES);
-            assert!(hole_r.start >= user_r.end || user_r.start >= hole_r.end);
-            assert!(user_r.is_empty() || pool.excludes_boot_span(user_r.start, USER_BYTES));
-            let held = left - usize::from(!user_r.is_empty()) * USER_PAGES;
-            assert_eq!(pool.census_twice(), Ok(held));
-            while let Some(frame) = pool.allocate() {
-                assert!(!hole_r.contains(&frame.address()) && !user_r.contains(&frame.address()));
-                core::mem::forget(frame);
-            }
-            assert_eq!(pool.carve_hole(4 * MIB, 1), Err("fixed_hole_order"));
-        }
-        let carved = boxed_pool(0, ranges.clone()).unwrap();
-        carved.carve_hole(4 * MIB, 3).unwrap();
-        let made = boxed_pool_with_hole(0, ranges.clone(), Some((4 * MIB, 3))).unwrap();
-        assert_eq!(
-            (made.hole(), made.available()),
-            (carved.hole(), carved.available())
-        );
-        let odd = boxed_pool_with_hole(0, ranges.clone(), Some((2 * MIB + PAGE, 1)));
-        assert_eq!(odd.err(), Some("no_fixed_hole"));
-        assert!(boxed_pool_with_hole(0, ranges.clone(), None).is_ok_and(|p| p.hole().is_none()));
-        pool.init_with_hole(0, ranges.clone(), None).unwrap();
-        pool.carve_user().unwrap();
-        assert_eq!(pool.carve_hole(2 * MIB, 1), Err("fixed_hole_order"));
-        pool.init_with_hole(0, ranges, None).unwrap();
-        let lent = pool.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
-        assert_eq!(pool.carve_hole(2 * MIB, 1), Err("fixed_hole_order"));
-        pool.free_id(lent, 0, &AlreadyMaskedIrq, &NoopYield)
-            .unwrap();
-        assert_eq!(pool.carve_hole(2 * MIB, 1), Ok(()));
-    }
-
     #[test]
     fn carves_spare_runs_and_keeps_half_of_the_pool() {
         const MIB: u64 = 1 << 20;
         let pool = Box::new(BootFrames::empty());
         let spares = |end: u64| {
-            pool.init_with_hole(0, core::iter::once(MIB..end * MIB), None)
-                .unwrap();
+            pool.init(0, core::iter::once(MIB..end * MIB)).unwrap();
             pool.carve_spares();
             assert_eq!(pool.spare_runs(), [None; USER_SPARES]);
             pool.carve_user().unwrap();
@@ -2384,13 +2191,11 @@ mod tests {
         assert_eq!(spares(10), first(&[6]));
         assert_eq!(spares(6), [None; USER_SPARES]);
         assert_eq!(spares(200).iter().flatten().count(), USER_SPARES);
-        let x86_128 =
-            boxed_pool_with_hole(0, core::iter::once(MIB..84 * MIB), Some((4 * MIB, 8))).unwrap();
+        let x86_128 = boxed_pool(0, core::iter::once(MIB..84 * MIB)).unwrap();
         x86_128.carve_user().unwrap();
         x86_128.carve_spares();
         let total_runs = 1 + x86_128.spare_runs().iter().flatten().count();
-        assert_eq!(total_runs, 25);
-        assert!(x86_128.available() >= 4096);
+        assert_eq!((total_runs, x86_128.available()), (31, 5376));
     }
 
     #[test]

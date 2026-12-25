@@ -54,7 +54,8 @@ EXPECTED = (
     "fos-m65l-aarch64-numa-acpi", "fos-m65l-aarch64-numa-dtb",
     "fos-n2tl3-dumpable-transfer", "fos-n2tl3-foreign-isa",
     "fos-bx7y4-aarch64-loaded-wx", "fos-bx7y4-aarch64-loaded-entry", "fos-bx7y4-aarch64-loaded-trap",
-    "fos-bx7y4-aarch64-loaded-status", "fos-lbmwn-aarch64-kill-restart", "fos-lsuqz-aarch64-linux-restart",
+    "fos-bx7y4-aarch64-loaded-status", "fos-gmu0o.3.3-aarch64-loaded-kernel",
+    "fos-lbmwn-aarch64-kill-restart", "fos-lsuqz-aarch64-linux-restart",
     "fos-w6o81-aarch64-disk-stands-still",
     "fos-nfxov-aarch64-service", "fos-nfxov-aarch64-service-received", "fos-nfxov-aarch64-service-dispatched",
     "fos-nfxov-aarch64-service-suspended",
@@ -272,6 +273,10 @@ def main() -> int:
     for key, (reason, facts) in LOADED.items():
         cases.append((f"fos-bx7y4-aarch64-loaded-{key}", f"frm03-loaded-{key}", "virt,gic-version=3", "max", [],
                       f"attempt=frm03-loaded-{key}\nprobe_loaded={key}\n", "loaded", (f"reason={reason}", facts)))
+    # fos-gmu0o.3.3: the program reads the serial port, which only the kernel's root has. If the processor
+    # found the page and refused it, the program was not on its own root, and the reason is loaded_foreign_page.
+    cases.append(("fos-gmu0o.3.3-aarch64-loaded-kernel", "frm03-loaded-kernel", "virt,gic-version=3", "max", [],
+                  "attempt=frm03-loaded-kernel\nprobe_loaded=kernel\n", "loaded", ("reason=loaded_refused", None)))
     cases.append(("fos-lbmwn-aarch64-kill-restart", "frm03-restart", "virt,gic-version=3", "max", [],
                   "attempt=frm03-restart\nsupervise=restart\n", "restart", ("desc=acpi",)))
     cases.append(("fos-lsuqz-aarch64-linux-restart", "frm03-linux", "virt,gic-version=3", "max", [],

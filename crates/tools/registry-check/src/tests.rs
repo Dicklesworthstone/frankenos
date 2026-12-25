@@ -555,6 +555,12 @@ mod gov02_tests {
                 "fos-frame-aarch64",
                 "lib",
                 "fos_frame_aarch64",
+                "crates/frame/fos-frame-aarch64/src/hw/entry.rs",
+            ),
+            (
+                "fos-frame-aarch64",
+                "lib",
+                "fos_frame_aarch64",
                 "crates/frame/fos-frame-aarch64/src/lib.rs",
             ),
             (
@@ -598,6 +604,12 @@ mod gov02_tests {
                 "lib",
                 "fos_frame_x86_64",
                 "crates/frame/fos-frame-x86_64/src/hw/component.rs",
+            ),
+            (
+                "fos-frame-x86_64",
+                "lib",
+                "fos_frame_x86_64",
+                "crates/frame/fos-frame-x86_64/src/hw/entry.rs",
             ),
             (
                 "fos-frame-x86_64",
@@ -650,8 +662,8 @@ mod gov02_tests {
         .expect("live workspace + freestanding registries must pass");
         assert_eq!(report.invariants, 57);
         assert_eq!(report.allowlist, 16);
-        assert_eq!(report.ledger_sites, 233);
-        assert_eq!(report.unsafe_sites, 233);
+        assert_eq!(report.ledger_sites, 241);
+        assert_eq!(report.unsafe_sites, 241);
         assert_eq!(report.models, 22);
         assert_eq!(report.abi_paths, 4);
 

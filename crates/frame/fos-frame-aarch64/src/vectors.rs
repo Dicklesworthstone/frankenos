@@ -734,6 +734,22 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
     }
 }
 
+/// Whether the CPU refused an access to a page that `image` does not have but
+/// the root does (`fos-gmu0o.3.3`). The lower half of a program's root has the
+/// program's own pages only, so then the processor was on another root.
+pub fn met_foreign_page(image: &LoadedImage, trap: &UserTrap) -> bool {
+    /// An instruction abort and a data abort from EL0.
+    const ABORTS: [u64; 2] = [0x20, 0x24];
+    /// A permission fault, at whatever level.
+    const PERMISSION: u64 = 0b0011;
+    let gateway = image.gateway..image.gateway.saturating_add(4096);
+    let own = image.access(trap.far).is_some() || image.gateway != 0 && gateway.contains(&trap.far);
+    ABORTS.contains(&(trap.syndrome >> 26 & 0x3F))
+        && trap.syndrome >> 2 & 0xF == PERMISSION
+        && trap.far < 1 << 39
+        && !own
+}
+
 impl UserImage {
     pub fn valid(self) -> bool {
         fos_frame_mm::BootPages::valid_user_layout(

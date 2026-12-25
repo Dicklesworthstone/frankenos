@@ -140,7 +140,8 @@ pub mod layout {
     pub const SCTLR: usize = 24;
     pub const STACKS: usize = 32;
     pub const COUNT: usize = 40;
-    pub const WORDS: usize = 6;
+    pub const TTBR1: usize = 48;
+    pub const WORDS: usize = 7;
 }
 
 /// What a secondary reads with its MMU off: the boot processor's
@@ -153,6 +154,7 @@ pub struct Boot {
     pub sctlr: u64,
     pub stacks: u64,
     pub count: u64,
+    pub ttbr1: u64,
 }
 
 impl Boot {
@@ -165,6 +167,7 @@ impl Boot {
             self.sctlr,
             self.stacks,
             self.count,
+            self.ttbr1,
         ]
     }
 }
@@ -239,7 +242,13 @@ impl ApPlan {
     }
 
     /// The boot record, given the boot processor's live registers.
-    pub fn boot(&self, mair: u64, tcr: u64, ttbr0: u64, sctlr: u64) -> Result<Boot, SmpRefusal> {
+    pub fn boot(
+        &self,
+        mair: u64,
+        tcr: u64,
+        [ttbr0, ttbr1]: [u64; 2],
+        sctlr: u64,
+    ) -> Result<Boot, SmpRefusal> {
         if self.stacks == 0 {
             return Err(SmpRefusal::NoPage);
         }
@@ -250,6 +259,7 @@ impl ApPlan {
             sctlr,
             stacks: self.stacks,
             count: self.listed() as u64,
+            ttbr1,
         })
     }
 }

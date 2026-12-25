@@ -2,8 +2,8 @@
 //! instructions are in a single page. No Rust frames live on a component stack.
 
 use super::{
-    AlignedPage, BootCell, BootStacks, EARLY_TABLES, GdtPointer, HandoffConfig, IST_DB_STACK,
-    IST_DF_STACK, MarkerBuf, NMI_AREAS, STACKS, USER_CPUS, active_root, com1_write_str,
+    AlignedPage, BootCell, BootStacks, EARLY_TABLES, GdtPointer, HandoffConfig, MarkerBuf,
+    NMI_AREAS, STACKS, active_root, com1_write_str, entry,
 };
 use crate::idt::{Idt, IdtPointer, VECTOR_BP, VECTOR_NMI, VECTOR_PF};
 use crate::paging::make_leaf_4k;
@@ -403,13 +403,6 @@ fn scrub(storage: Storage) -> bool {
     }
 }
 
-fn original_ists() -> [u64; 2] {
-    [
-        IST_DB_STACK.get() as u64 + PAGE,
-        IST_DF_STACK.get() as u64 + PAGE,
-    ]
-}
-
 #[allow(unsafe_code)]
 fn install() -> Result<IdtPointer, &'static str> {
     // SAFETY: Exclusive early BSP ownership before any secondary starts.
@@ -443,19 +436,17 @@ fn install() -> Result<IdtPointer, &'static str> {
             5,
         )?;
         let descriptors = &mut *GDT.get();
-        super::init_tss_ists(&mut descriptors.tss, original_ists());
-        if !descriptors
-            .tss
-            .set_ist(super::NMI_IST, NMI_AREAS[0].landing())
+        let [debug, double] = entry::fault_stacks();
+        let nmi = NMI_AREAS[0].latch.as_ptr() as u64;
+        if !descriptors.tss.set_ist(1, debug)
+            || !descriptors.tss.set_ist(2, double)
+            || !descriptors.tss.set_ist(super::NMI_IST, nmi)
             || !descriptors.tss.set_ist(4, LANDING.get() as u64 + PAGE)
             || !descriptors.tss.set_ist(5, LANDING.get() as u64 + PAGE / 2)
         {
             return Err("component_ist");
         }
         descriptors.gdt = user::gdt(core::ptr::from_ref(&descriptors.tss) as u64);
-        // The restricted mapping is read-only. Pre-set descriptor accessed bits.
-        descriptors.gdt[1] |= 1 << 40;
-        descriptors.gdt[2] |= 1 << 40;
         let gdtr = GdtPointer {
             limit: (core::mem::size_of_val(&descriptors.gdt) - 1) as u16,
             base: descriptors.gdt.as_ptr() as u64,
@@ -531,23 +522,9 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
             outcome: None,
         };
         stub::fos_component_on_core(core::ptr::from_mut(&mut trial).cast(), top, drive);
-        // The stub restored IDTR before returning to Rust. Reload the same
-        // BSP task segment without reinitializing its stacks, syscall state
-        // or debug state. LTR requires the inactive TSS descriptor available.
-        let gdt = USER_CPUS[0].gdt.get();
-        let tss = usize::from(user::TSS_SELECTOR) / 8;
-        (*gdt)[tss] &= !(1 << 41);
-        let original = GdtPointer {
-            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
-            base: gdt as u64,
-        };
-        asm!(
-            "lgdt [{}]",
-            "ltr {:x}",
-            in(reg) &original,
-            in(reg) user::TSS_SELECTOR,
-            options(nostack),
-        );
+        // The stub restored IDTR before returning to Rust. Load the boot processor's
+        // own descriptors again, without its syscall or debug state.
+        entry::reload_segments();
         if active_root() != root || !scrub(Storage::Core) {
             return Err("component_retirement");
         }

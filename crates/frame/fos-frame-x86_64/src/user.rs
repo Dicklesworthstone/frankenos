@@ -893,6 +893,19 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
     }
 }
 
+/// Whether the CPU refused an access to a page that `image` does not have but
+/// the root does (`fos-gmu0o.3.3`). The lower half of a program's root has the
+/// program's own pages only, so then the processor was on another root.
+pub fn met_foreign_page(image: &LoadedImage, trap: &UserTrap) -> bool {
+    const PRESENT: u64 = 1;
+    let gateway = image.gateway..image.gateway.saturating_add(4096);
+    let own = image.access(trap.far).is_some() || image.gateway != 0 && gateway.contains(&trap.far);
+    trap.syndrome & !0xFFFF_FFFF == fault_syndrome(14, 0)
+        && trap.syndrome & PRESENT != 0
+        && is_user_canonical(trap.far, AddrWidth::Bits48)
+        && !own
+}
+
 /// 64-bit task-state segment. Only RSP0 is used: the kernel stack the CPU
 /// loads when an interrupt or exception arrives from ring 3. The I/O map base
 /// lies past the limit, so ring 3 has no port access.
@@ -903,8 +916,6 @@ pub struct Tss {
 }
 
 pub const TSS_BYTES: u32 = 104;
-/// Byte offset of RSP0 inside [`Tss`].
-pub const TSS_RSP0: usize = 4;
 
 impl Tss {
     pub const fn new() -> Self {
@@ -915,6 +926,11 @@ impl Tss {
 
     pub fn rsp0(&self) -> u64 {
         u64::from(self.words[1]) | (u64::from(self.words[2]) << 32)
+    }
+
+    pub fn set_rsp0(&mut self, rsp: u64) {
+        self.words[1] = rsp as u32;
+        self.words[2] = (rsp >> 32) as u32;
     }
 
     /// Install an Interrupt Stack Table pointer (`index` in `1..=7`, byte offset `36 + (index-1)*8`).
@@ -947,7 +963,8 @@ impl Default for Tss {
     }
 }
 
-/// Null, kernel code and data, user data and code, then the 16-byte TSS descriptor.
+/// Null, kernel code and data, user data and code, then the 16-byte TSS descriptor. All
+/// segments are marked accessed, so that the CPU never writes to the table for them.
 pub const fn gdt(tss_base: u64) -> [u64; 7] {
     let limit = (TSS_BYTES - 1) as u64;
     let low = (limit & 0xffff)
@@ -957,10 +974,10 @@ pub const fn gdt(tss_base: u64) -> [u64; 7] {
         | (((tss_base >> 24) & 0xff) << 56);
     [
         0,
-        0x00af_9a00_0000_ffff, // kernel code: present, DPL 0, execute/read, L=1
-        0x00cf_9200_0000_ffff, // kernel data: present, DPL 0, read/write
-        0x00cf_f200_0000_ffff, // user data: present, DPL 3, read/write
-        0x00af_fa00_0000_ffff, // user code: present, DPL 3, execute/read, L=1
+        0x00af_9b00_0000_ffff, // kernel code: present, DPL 0, execute/read, L=1
+        0x00cf_9300_0000_ffff, // kernel data: present, DPL 0, read/write
+        0x00cf_f300_0000_ffff, // user data: present, DPL 3, read/write
+        0x00af_fb00_0000_ffff, // user code: present, DPL 3, execute/read, L=1
         low,
         tss_base >> 32,
     ]

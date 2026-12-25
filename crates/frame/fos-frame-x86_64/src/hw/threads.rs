@@ -68,8 +68,8 @@ static TIMER: Rate = Rate::new();
 
 // SAFETY: The two look stubs are the timer's with another handler and its one
 // argument: they run on interrupt gates, save what a call may change, keep the stack
-// aligned and end with IRETQ, perhaps on another processor, because their frame lies on
-// the thread's own stack. `fos_x86_thread_switch` has a word that the caller may write, a mask
+// aligned and end in `fos_x86_return`, perhaps on another processor, because their frame
+// lies on the thread's own stack. `fos_x86_thread_switch` has a word that the caller may write, a mask
 // of all ones or zero, and the stack pointer of a stack that `Saved::take` gave to
 // this processor and that this same code or `spawn` has saved. It pushes the
 // registers that a call keeps, and after the one store that gives the old stack
@@ -103,7 +103,7 @@ mod stubs {
         "pop \\r",
         ".endr",
         "pop rdi",
-        "iretq",
+        "jmp fos_x86_return",
         ".global fos_x86_thread_switch",
         "fos_x86_thread_switch:",
         ".irp r,rbp,rbx,r12,r13,r14,r15",

@@ -13,11 +13,15 @@ use core::sync::atomic::{
 use crate::HandoffConfig;
 use crate::discovery::{DiscoverySource, MAX_CPUS, PlatformResources};
 use crate::entropy::condition_boot_entropy;
+use crate::entry::EntryFrames;
 use crate::features::{ArmFeatures, BootTimer, RawArmIds};
 use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
-use crate::mmu::{EarlyArmTables, LOADED, MAIR_VALUE, MmuError, TCR_VALUE_4K_39BIT};
+use crate::mmu::{
+    EarlyArmTables, LOADED, MAIR_VALUE, MmuError, PROGRAM_SPACE, TCR_VALUE_4K_39BIT,
+    translation_base,
+};
 use crate::smp;
-use crate::vectors::{EntryPlan, ExceptionClass, UserTrap, decode_esr_el1, is_valid_vbar_el1};
+use crate::vectors::{EntryPlan, ExceptionClass, UserTrap, decode_esr_el1};
 use fos_frame_api::trap::{
     ArmProcessor, BlockPiece, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage,
     LoadedRecord, LoadedStep, LoadedStop, LoadedWindow, Machine, PageAccess, Processor,
@@ -244,59 +248,24 @@ extern "C" fn fos_aarch64_unhandled_handler() -> ! {
     psci_system_off();
 }
 
-// SAFETY: 2048-byte aligned EL1 exception vector table per ARMv8 ARM D1.10.2.
-// Every slot is 128-byte aligned; Current-EL Synchronous (+0x000, +0x200) and IRQ
-// (+0x080, +0x280) preserve all caller-saved registers (x0..x18, x29, x30) on a
+// SAFETY: Where the vectors in `hw::entry` go on after an exception or an interrupt that
+// came at EL1. The frame is there already, with X0 and X1 in it for the first one and X30
+// for the second. Both preserve all caller-saved registers (x0..x18, x29, x30) on a
 // 16-byte aligned stack and return strictly through architectural `eret`. An IRQ keeps
-// ELR_EL1 and SPSR_EL1 there too, so another one may come inside it. The first slot of
-// each pair is for a kernel thread, which runs on SP_EL0. Its faults come to SP_EL1, the
-// boot stack. Its interrupts go on the thread's stack, because it may move from in there.
+// ELR_EL1 and SPSR_EL1 there too, so another one may come inside it. A kernel thread runs
+// on SP_EL0. Its faults come to SP_EL1, the boot stack. Its interrupts go on the thread's
+// stack, because it may move from in there.
 #[allow(unsafe_code)]
 mod asm_stubs {
-    use super::{fos_aarch64_irq_handler, fos_aarch64_sync_handler, fos_aarch64_unhandled_handler};
+    use super::{fos_aarch64_irq_handler, fos_aarch64_sync_handler};
     use core::arch::global_asm;
 
     global_asm!(
         ".text",
-        ".balign 2048",
-        ".global fos_aarch64_vectors",
-        "fos_aarch64_vectors:",
-        ".balign 128",
-        "b fos_aarch64_sync_spx",
-        ".balign 128",
-        "msr spsel, #0; b fos_aarch64_irq_spx",
-        ".balign 128",
-        "b {unhandled}",
-        ".balign 128",
-        "b {unhandled}",
-        ".balign 128",
-        "b fos_aarch64_sync_spx",
-        ".balign 128",
-        "b fos_aarch64_irq_spx",
-        ".balign 128",
-        "b {unhandled}",
-        ".balign 128",
-        "b {unhandled}",
-        ".balign 128",
-        "b fos_el0_sync",
-        ".balign 128",
-        "b fos_el0_irq",
-        ".balign 128",
-        "b {unhandled}",
-        ".balign 128",
-        "b {unhandled}",
-        ".balign 128",
-        "b {unhandled}",
-        ".balign 128",
-        "b {unhandled}",
-        ".balign 128",
-        "b {unhandled}",
-        ".balign 128",
-        "b {unhandled}",
-
+        ".balign 4",
+        ".global fos_aarch64_sync_spx",
         "fos_aarch64_sync_spx:",
-        "sub sp, sp, #704",
-        "stp x0, x1, [sp, #0]; stp x2, x3, [sp, #16]; stp x4, x5, [sp, #32]",
+        "stp x2, x3, [sp, #16]; stp x4, x5, [sp, #32]",
         "stp x6, x7, [sp, #48]; stp x8, x9, [sp, #64]; stp x10, x11, [sp, #80]",
         "stp x12, x13, [sp, #96]; stp x14, x15, [sp, #112]; stp x16, x17, [sp, #128]",
         "stp x18, x29, [sp, #144]; str x30, [sp, #160]",
@@ -327,8 +296,8 @@ mod asm_stubs {
         "add sp, sp, #704",
         "eret",
 
+        ".global fos_aarch64_irq_spx",
         "fos_aarch64_irq_spx:",
-        "sub sp, sp, #720; str x30, [sp, #704]", // The first store hits the guard of a full stack.
         "stp x0, x1, [sp, #0]; stp x2, x3, [sp, #16]; stp x4, x5, [sp, #32]",
         "stp x6, x7, [sp, #48]; stp x8, x9, [sp, #64]; stp x10, x11, [sp, #80]",
         "stp x12, x13, [sp, #96]; stp x14, x15, [sp, #112]; stp x16, x17, [sp, #128]",
@@ -357,13 +326,11 @@ mod asm_stubs {
 
         sync_handler = sym fos_aarch64_sync_handler,
         irq_handler = sym fos_aarch64_irq_handler,
-        unhandled = sym fos_aarch64_unhandled_handler,
     );
 }
 
 #[allow(unsafe_code)]
 unsafe extern "C" {
-    static fos_aarch64_vectors: u8;
     static fos_aarch64_ap_entry: u8;
 }
 
@@ -432,12 +399,7 @@ fn install_el1(
     ecam: &[Option<fos_frame_pci::Ecam>],
 ) -> Result<(u64, bool), &'static str> {
     let (text_start, text_end) = (cfg.text_start, cfg.text_end);
-    let vbar = &raw const fos_aarch64_vectors as u64;
-    if !is_valid_vbar_el1(vbar) || vbar < text_start || text_end.saturating_sub(vbar) < 2048 {
-        return Err("vectors_outside_text_range");
-    }
-
-    // Mask all EL1 interrupts/exceptions while switching VBAR_EL1 and TTBR0_EL1.
+    // Mask all EL1 interrupts/exceptions while switching VBAR_EL1 and both roots.
     // SAFETY: Single-core BSP early bring-up before enabling timer IRQs.
     unsafe {
         asm!("msr daifset, #0xf", "isb", options(nomem, nostack));
@@ -460,7 +422,7 @@ fn install_el1(
 
     // SAFETY: Only the BSP owns the two aligned statics. Initialize the
     // copy under the firmware map. Only a shared borrow survives the switch.
-    let (l1_phys, snapshot) = unsafe {
+    let (l1_phys, entry_root, snapshot) = unsafe {
         let page = &mut *HANDOFF.get();
         page.install(cfg.boot)?;
         let tables = &mut *EARLY_TABLES.get();
@@ -473,9 +435,6 @@ fn install_el1(
                 l2_phys, l3_a_phys, l3_b_phys, text_start, text_end, guards, info_addr,
             )
             .map_err(|_| "early_arm_mmu_build_failed")?;
-        if !tables.maps_vectors(l1_phys, vbar) {
-            return Err("vector_mapping_invalid");
-        }
         let user = user_image(cfg.boot.is_some());
         if !cfg.frames.excludes_boot_span(user.program, 4096)
             || !cfg.frames.excludes_boot_span(user.gateway, 4096)
@@ -520,13 +479,13 @@ fn install_el1(
         {
             return Err("handoff_mapping_invalid");
         }
-        (l1_phys, &*page)
+        (l1_phys, entry::link(tables, l1_phys, cfg)?, &*page)
     };
-    install_vbar_el1();
     threads::call_me(0);
     prepare_el0();
 
     // Switch TTBR0_EL1 cleanly to our strict W^X 3-level 4 KiB tables and enforce SCTLR_EL1.WXN=1, SPAN=0.
+    // TTBR1_EL1 gets the entry part, and then the vectors are the ones there.
     // ARMv8 Break-Before-Make: briefly clear SCTLR_EL1.M while running at 1:1 identity PC (zero memory
     // accesses, all operands in registers, DAIF masked) so changing TCR_EL1.T0SZ + TTBR0_EL1 + MAIR_EL1
     // cannot fault against EDK2's old table depth.
@@ -548,16 +507,21 @@ fn install_el1(
             "msr mair_el1, {mair}",
             "msr tcr_el1, {tcr}",
             "msr ttbr0_el1, {ttbr}",
+            "msr ttbr1_el1, {entry}",
             "tlbi vmalle1is",
             "dsb ish",
             "isb",
             "msr sctlr_el1, {on}",
+            "isb",
+            "msr vbar_el1, {vbar}",
             "isb",
             cpacr = in(reg) 0b11u64 << 20,
             off = in(reg) sctlr_mmu_off,
             mair = in(reg) MAIR_VALUE,
             tcr = in(reg) TCR_VALUE_4K_39BIT,
             ttbr = in(reg) l1_phys,
+            entry = in(reg) entry_root,
+            vbar = in(reg) crate::entry::VECTORS,
             on = in(reg) sctlr,
             options(nostack),
         );
@@ -586,7 +550,7 @@ fn install_el1(
         } else {
             installed
         };
-        installed == vbar && (&*EARLY_TABLES.get()).maps_vectors(active, candidate)
+        installed == crate::entry::VECTORS && entry::is_text(candidate)
     };
     // Whatever the firmware left in the user run never reaches a program.
     with_run(run, |window| window.fill(0)).map_err(|_| "user_run_mapping")?;
@@ -595,10 +559,10 @@ fn install_el1(
 
 #[allow(unsafe_code)]
 fn install_vbar_el1() {
-    let vbar = &raw const fos_aarch64_vectors as u64;
-    // SAFETY: `fos_aarch64_vectors` is 2048-byte aligned and permanently resident.
+    // SAFETY: The entry part begins with the vectors, and TTBR1_EL1 leads to it on every
+    // processor that has its MMU on.
     unsafe {
-        asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nomem, nostack));
+        asm!("msr vbar_el1, {}", "isb", in(reg) crate::entry::VECTORS, options(nomem, nostack));
     }
 }
 
@@ -1198,23 +1162,25 @@ fn start_secondaries(
         cfg.ap_entry.unwrap_or(fos_aarch64_ap_main) as *const () as u64,
         Ordering::Release,
     );
-    let (mair, tcr, ttbr0, sctlr): (u64, u64, u64, u64);
-    // SAFETY: Reads the BSP's own live MAIR_EL1, TCR_EL1, TTBR0_EL1 and
-    // SCTLR_EL1, which reading does not change.
+    let (mair, tcr, ttbr0, ttbr1, sctlr): (u64, u64, u64, u64, u64);
+    // SAFETY: Reads the BSP's own live MAIR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1
+    // and SCTLR_EL1, which reading does not change.
     unsafe {
         asm!(
             "mrs {}, mair_el1",
             "mrs {}, tcr_el1",
             "mrs {}, ttbr0_el1",
+            "mrs {}, ttbr1_el1",
             "mrs {}, sctlr_el1",
             out(reg) mair,
             out(reg) tcr,
             out(reg) ttbr0,
+            out(reg) ttbr1,
             out(reg) sctlr,
             options(nomem, nostack, preserves_flags),
         );
     }
-    let boot = plan.boot(mair, tcr, ttbr0, sctlr)?;
+    let boot = plan.boot(mair, tcr, [ttbr0, ttbr1], sctlr)?;
     for (word, value) in AP_BOOT.0.iter().zip(boot.words()) {
         word.store(value, Ordering::Relaxed);
     }
@@ -1271,11 +1237,13 @@ mod ap_stubs {
         "ldr x6, [x1, #{tcr}]",
         "ldr x7, [x1, #{sctlr}]",
         "ldr x8, [x1, #{stacks}]",
+        "ldr x10, [x1, #{ttbr1}]",
         "adr x9, fos_aarch64_ap_vectors",
         "msr vbar_el1, x9",
         "msr mair_el1, x5",
         "msr tcr_el1, x6",
         "msr ttbr0_el1, x4",
+        "msr ttbr1_el1, x10",
         "isb",
         "tlbi vmalle1is",
         "dsb ish",
@@ -1295,6 +1263,7 @@ mod ap_stubs {
         entry = sym AP_ENTRY_FN,
         count = const layout::COUNT,
         ttbr0 = const layout::TTBR0,
+        ttbr1 = const layout::TTBR1,
         mair = const layout::MAIR,
         tcr = const layout::TCR,
         sctlr = const layout::SCTLR,
@@ -1736,7 +1705,9 @@ fn enter_el0(
     // never an EL0 LR. It keeps `thread`'s address the same way and stores
     // TPIDR_EL0, FPCR, FPSR and Q0..Q31 there. Both outlive the call. The C
     // ABI's clobbers cover every vector register; EL1's FPCR and TPIDR_EL0
-    // come back from the frame.
+    // come back from the frame. X7 is the end of this processor's own stack in
+    // the entry part, which nothing else uses, and the caller stays on this
+    // processor: it is on its boot stack.
     unsafe {
         asm!(
             "bl fos_el0_enter",
@@ -1745,7 +1716,7 @@ fn enter_el0(
             inout("x2") trap.sp,
             inout("x3") core::ptr::from_mut(thread) => trap.status,
             inout("x4") plan.flags => trap.syndrome, out("x5") trap.far,
-            out("x8") trap.mask,
+            inout("x7") EntryFrames::top(threads::cpu()) => _, out("x8") trap.mask,
             clobber_abi("C"),
         );
     }
@@ -1962,7 +1933,17 @@ impl LoadedRun {
         if !unsafe { (*EARLY_TABLES.get()).maps_loaded(root, frames, image) } {
             return Err("reason=loaded_root");
         }
-        let trap = self.enter_for_a_tick(image, plan, regs)?;
+        // Until it stops, each way back to EL0 on this processor takes the
+        // program's root.
+        let root = EarlyArmTables::program_root(root);
+        let own_root = entry::program_root(threads::cpu());
+        let before = own_root.swap(translation_base(root, PROGRAM_SPACE), Ordering::Relaxed);
+        let trap = self.enter_for_a_tick(image, plan, regs);
+        own_root.store(before, Ordering::Relaxed);
+        let trap = trap?;
+        if crate::vectors::met_foreign_page(image, &trap) {
+            return Err("reason=loaded_foreign_page");
+        }
         let stop = crate::vectors::loaded_stop(image, &trap, root);
         self.last = Some((trap, stop));
         Ok(stop)
@@ -1980,8 +1961,8 @@ impl LoadedRun {
     }
 }
 
-// SAFETY: Only the lower A64 synchronous and IRQ vectors use this frame. SP_EL1
-// is retained on entry. All values consumed by the privileged return, including
+// SAFETY: Only the lower A64 synchronous and IRQ vectors use this frame. They bring
+// SP_EL1 back to it (`hw::entry`). All values consumed by the privileged return, including
 // LR, come from the kernel stack or constants. EL0 has exactly two RX pages,
 // separately aligned and padded, containing no privileged instructions or data.
 // SPSR_EL1 for the entry comes from a checked `EntryPlan`. The IRQ vector
@@ -2040,7 +2021,16 @@ mod user_stubs {
         "msr sp_el0, x2",
         "msr elr_el1, x1",
         "msr spsr_el1, x4",
-        "ldp x1, x2, [x0, #8]",
+        // The last steps are in the entry part, on its stack, whose end is in X7. There
+        // the program's root takes the place of the kernel's. The words behind the stack
+        // are that root and the stack pointer to come back to. X1 has the stack pointer
+        // for there until all other registers are the program's.
+        "mov x6, sp",
+        "str x6, [x7, #{kernel_sp}]",
+        "ldp x5, x6, [x0]",
+        "sub x1, x7, #16",
+        "stp x5, x6, [x1]",
+        "ldr x2, [x0, #16]",
         "ldp x3, x4, [x0, #24]",
         "ldp x5, x6, [x0, #40]",
         "ldp x7, x8, [x0, #56]",
@@ -2055,8 +2045,10 @@ mod user_stubs {
         "ldp x25, x26, [x0, #200]",
         "ldp x27, x28, [x0, #216]",
         "ldp x29, x30, [x0, #232]",
-        "ldr x0, [x0]",
-        "eret",
+        "mov x0, x1",
+        "orr x1, xzr, #0xffffff8000000000",
+        "add x1, x1, #2048",
+        "br x1", // `entry::LEAVE`
         // ERET refused to leave EL1 (`fos-10ij`). The handler comes here with
         // the entry's frame on the stack and X0..X30 as they were.
         ".global fos_el0_refused",
@@ -2066,17 +2058,15 @@ mod user_stubs {
         "msr elr_el1, x0",
         "mov x0, #{refused}",
         "b 1f",
-        // The end of a Linux program's turn (`fos-3k4gv`).
+        // The end of a Linux program's turn (`fos-3k4gv`). The entry part has put X0 and
+        // X1 on this stack, above the entry's frame.
         "fos_el0_irq:",
-        "stp x0, x1, [sp, #-16]!",
         "mov x0, #{tick}",
         "1:",
         "msr esr_el1, x0",
         "msr far_el1, xzr",
-        "ldp x0, x1, [sp], #16",
         "fos_el0_sync:",
         // Save X0..X30 in order (`fos-jotdz`), then restore X0 and X1.
-        "stp x0, x1, [sp, #-16]!",
         "ldr x0, [sp, #136]",
         "stp x2, x3, [x0, #16]",
         "stp x4, x5, [x0, #32]",
@@ -2359,6 +2349,8 @@ mod user_stubs {
         keys = const TaskLoss::Keys as u32,
         tick = const crate::vectors::TICK_SYNDROME,
         refused = const crate::vectors::REFUSED_RETURN,
+        kernel_sp = const core::mem::offset_of!(crate::entry::EntryFrames, kernel_sp)
+            - core::mem::offset_of!(crate::entry::EntryFrames, program_root),
         close_offset = const fos_frame_api::trap::HANDLE_CLOSE_OFFSET,
         // call gateway shares close_offset/duplicate_gap/replace_gap/exit_gap above.
         read_mask = const fos_frame_api::trap::MAILBOX_READ_MASK,
@@ -3289,7 +3281,7 @@ impl LoadedRun {
     }
 
     /// Two-phase ARMv8 break-before-make retirement: unlink and broadcast TLBI
-    /// before zeroing `l2_user`/`l3_user`.
+    /// before zeroing the program's tables.
     fn retire_tables(&self, frames: LoadedFrames, image: &LoadedImage) -> Result<(), &'static str> {
         with_live_tables(|tables, root| tables.hide_loaded(root, frames, image))?;
         with_live_tables(|tables, root| tables.clear_loaded_tables(root, frames))
@@ -4759,5 +4751,7 @@ fn finish(cfg: &HandoffConfig<'_>, psci_hvc: bool, frequency_hz: u64, ready: boo
 }
 
 mod component;
+/// The way into a program and out of it.
+mod entry;
 /// Kernel threads. They are here because they use this module's registers.
 pub mod threads;

@@ -9004,6 +9004,11 @@ pub enum LoadedDefect {
     /// The entry divides by zero, which x86_64 raises as a fault of its own
     /// (`fos-yyv4z`, `reason=loaded_refused`). aarch64 has no such trap.
     Divide,
+    /// The entry reads the registers of the local APIC, or on aarch64 of the
+    /// first serial port, a page that the kernel's root always has. The
+    /// program's own root does not (`fos-gmu0o.3.3`, `reason=loaded_refused`):
+    /// Frame names a page that is there and refused with a reason of its own.
+    Kernel,
     /// The first data byte is inverted, so the program's own check fails and
     /// it exits with that check's number (`reason=loaded_status`).
     Status,
@@ -9080,7 +9085,7 @@ impl LoadedDefect {
                 let (.., vaddr, _) = loads.find(|l| l.1 & PF_X == 0)?;
                 (24, &vaddr.to_le_bytes())
             }
-            Self::Trap | Self::Divide => {
+            Self::Trap | Self::Divide | Self::Kernel => {
                 let (_, _, offset, vaddr, _) =
                     loads.find(|l| l.1 & PF_X != 0 && entry >= l.3 && entry - l.3 < l.4)?;
                 let code: &[u8] = match (self, word(18, 2)?) {
@@ -9088,6 +9093,10 @@ impl LoadedDefect {
                     (Self::Trap, 183) => &[0; 4],      // UDF #0
                     // XOR EDX, EDX; XOR ECX, ECX; DIV ECX
                     (Self::Divide, 62) => &[0x31, 0xD2, 0x31, 0xC9, 0xF7, 0xF1],
+                    // MOV ECX, 0xFEE00000; MOV EAX, [RCX]
+                    (Self::Kernel, 62) => &[0xB9, 0x00, 0x00, 0xE0, 0xFE, 0x8B, 0x01],
+                    // MOVZ X1, #0x900, LSL #16; LDR W0, [X1]
+                    (Self::Kernel, 183) => &[0x01, 0x20, 0xA1, 0xD2, 0x20, 0x00, 0x40, 0xB9],
                     _ => return None,
                 };
                 (offset.checked_add(entry - vaddr)?, code)
@@ -28570,6 +28579,7 @@ mod tests {
         // program headers are cut off.
         assert_eq!(LoadedDefect::Trap.apply(&three_segment_elf(3, 6)), None);
         assert_eq!(LoadedDefect::Divide.apply(&three_segment_elf(183, 6)), None);
+        assert_eq!(LoadedDefect::Kernel.apply(&three_segment_elf(3, 6)), None);
         let elf = three_segment_elf(62, 6);
         let divide = LoadedDefect::Divide.apply(&elf).unwrap();
         assert_eq!(divide[0x1010..0x1016], [0x31, 0xD2, 0x31, 0xC9, 0xF7, 0xF1]);
@@ -28577,11 +28587,25 @@ mod tests {
             (&divide[..0x1010], &divide[0x1016..]),
             (&elf[..0x1010], &elf[0x1016..])
         );
+        for (machine, code) in [
+            (62, &[0xB9, 0x00, 0x00, 0xE0, 0xFE, 0x8B, 0x01][..]),
+            (183, &[0x01, 0x20, 0xA1, 0xD2, 0x20, 0x00, 0x40, 0xB9]),
+        ] {
+            let elf = three_segment_elf(machine, 6);
+            let kernel = LoadedDefect::Kernel.apply(&elf).unwrap();
+            let end = 0x1010 + code.len();
+            assert_eq!(kernel[0x1010..end], *code);
+            assert_eq!(
+                (&kernel[..0x1010], &kernel[end..]),
+                (&elf[..0x1010], &elf[end..])
+            );
+        }
         for defect in [
             LoadedDefect::WriteExecute,
             LoadedDefect::Entry,
             LoadedDefect::Trap,
             LoadedDefect::Divide,
+            LoadedDefect::Kernel,
             LoadedDefect::Status,
         ] {
             assert_eq!(defect.apply(&elf[..64]), None, "{defect:?}");
@@ -44917,6 +44941,7 @@ mod tests {
             LoadedDefect::Entry,
             LoadedDefect::Trap,
             LoadedDefect::Divide,
+            LoadedDefect::Kernel,
             LoadedDefect::Status,
         ];
 

@@ -830,7 +830,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 45), ("aarch64", arm.EXPECTED, 48)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 46), ("aarch64", arm.EXPECTED, 49)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)

@@ -1353,7 +1353,6 @@ mod uefi_entry {
         .ok_or("reason=map_buffer_busy")??;
         let frames = *slot.insert(pool);
         // Reserve user + spare runs before lending any frame (`fos-1njuo`).
-        // `free_frames_into` already carved any fixed-window hole first.
         frames.carve_user().map_err(|_| "reason=user_run_missing")?;
         frames.carve_spares();
         Ok(frames)

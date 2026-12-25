@@ -17,6 +17,7 @@ pub mod acpi;
 pub mod cpuid;
 pub mod ecam;
 pub mod entropy;
+pub mod entry;
 pub mod fb;
 pub mod idt;
 pub mod markers;

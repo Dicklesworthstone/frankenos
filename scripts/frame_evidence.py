@@ -48,6 +48,8 @@ CASES = {
           for key, reason in LOADED_DEFECTS),
         # fos-yyv4z: a divide error in ring 3.
         ("fos-yyv4z-x86_64-loaded-divide", "loaded-divide", "q35", Q35, ("ready", "reason=loaded_refused")),
+        # fos-gmu0o.3.3: a program reads what only the kernel's root has.
+        ("fos-gmu0o.3.3-x86_64-loaded-kernel", "loaded-kernel", "q35", Q35, ("ready", "reason=loaded_refused")),
         # fos-lbmwn: BOOT.CFG supervise=restart, with the usual ready record.
         ("fos-lbmwn-x86_64-kill-restart", "restart", "q35", Q35, None),
         # fos-lsuqz: the same with personality=linux.
@@ -76,6 +78,7 @@ CASES = {
         ("fos-n2tl3-foreign-isa", "foreign-isa", VIRT, "max", ("loader", "reason=boot_info_isa")),
         *((f"fos-bx7y4-aarch64-loaded-{key}", "loaded-" + key, VIRT, "max", ("ready", "reason=" + reason))
           for key, reason in LOADED_DEFECTS),
+        ("fos-gmu0o.3.3-aarch64-loaded-kernel", "loaded-kernel", VIRT, "max", ("ready", "reason=loaded_refused")),
         ("fos-lbmwn-aarch64-kill-restart", "restart", VIRT, "max", None),
         ("fos-lsuqz-aarch64-linux-restart", "linux", VIRT, "max", None),
         ("fos-w6o81-aarch64-disk-stands-still", "still", VIRT, "max", None),
