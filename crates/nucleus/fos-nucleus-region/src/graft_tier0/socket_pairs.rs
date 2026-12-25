@@ -41,6 +41,8 @@ enum Local {
 pub struct StreamEnd {
     local: Local,
     peer: Shutdown,
+    /// The peer closed, and what it had not read went with it.
+    gone: bool,
 }
 
 /// Decide before copying from the program. A failed copy must not
@@ -65,6 +67,7 @@ impl StreamEnd {
         Self {
             local: Local::Tcp(Connection::accepted()),
             peer: Shutdown::default(),
+            gone: false,
         }
     }
 
@@ -75,6 +78,7 @@ impl StreamEnd {
                 reset: false,
             },
             peer: Shutdown::default(),
+            gone: false,
         }
     }
 
@@ -109,6 +113,7 @@ impl StreamEnd {
     /// `unread` is what the departing peer did not take from its own pipe,
     /// never the number of bytes that it left here for us.
     pub fn peer_closed(&mut self, unread: usize) {
+        self.gone = true;
         if unread > 0 {
             self.reset();
         } else {
@@ -210,7 +215,9 @@ impl StreamEnd {
                 if end || ready > 0 {
                     events |= POLLIN;
                 }
-                if room || broken {
+                // Whoever may not write any more hears so when it writes. A pair
+                // that is full stays so until its bytes are read or its peer closes.
+                if room || self.gone {
                     events |= POLLOUT;
                 }
                 if end && broken {
@@ -386,6 +393,42 @@ mod tests {
             }] += 1;
         }
         assert_eq!((calls, families), (1016, [8, 52, 52]));
+    }
+
+    /// What Linux 6.12 shows of an end after it wrote until its peer had no more room,
+    /// the same for a stream and for `SOCK_SEQPACKET` (fos-6ne5g).
+    #[test]
+    fn fos_6ne5g_a_full_pair_takes_more_only_after_its_peer_closed() {
+        const ENDED: u32 = POLLIN | POLLRDHUP;
+        const LOST: u32 = ENDED | POLLHUP | POLLERR | POLLOUT;
+        for (own, peers, closes, shows) in [
+            (None, None, false, 0),
+            (Some(0), None, false, ENDED),
+            (Some(1), None, false, 0),
+            (Some(2), None, false, ENDED | POLLHUP),
+            (None, Some(0), false, 0),
+            (None, Some(1), false, ENDED),
+            (None, Some(2), false, ENDED | POLLHUP),
+            (Some(0), Some(0), false, ENDED | POLLHUP),
+            (Some(1), Some(0), false, 0),
+            (Some(1), Some(1), false, ENDED | POLLHUP),
+            (None, None, true, LOST),
+            (Some(1), None, true, LOST),
+            (None, Some(2), true, LOST),
+        ] {
+            let mut end = StreamEnd::unix();
+            if let Some(how) = own {
+                end.shutdown(how).unwrap();
+            }
+            if let Some(how) = peers {
+                end.peer_shutdown(StreamEnd::unix().shutdown(how).unwrap());
+            }
+            if closes {
+                end.peer_closed(1);
+            }
+            let steps = (own, peers, closes);
+            assert_eq!(end.events(0, false), shows, "{steps:?}");
+        }
     }
 
     #[test]

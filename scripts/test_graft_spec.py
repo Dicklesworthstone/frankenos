@@ -28,6 +28,7 @@ CONSTANTS = ROOT / "registries/linux_abi_constants.json"
 CENSUS = ROOT / "registries/linux_abi_census.json"
 TIER0 = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0.rs"
 STAT_CALLS = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/stat_calls.rs"
+WAIT_CALLS = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/wait_calls.rs"
 CONSUMER = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs"
 BOOT_SRC = ROOT / "crates/frame/fos-boot/src"
 BOOT_NUCLEUS = BOOT_SRC / "nucleus.rs"
@@ -456,6 +457,12 @@ def stat_bypasses(text):
     return boot_file_bypasses("stat_calls.rs", text) + [f"missing {needle}" for needle in needles if needle not in text]
 
 
+def wait_bypasses(text):
+    """fos-6ne5g: the same for `struct epoll_event`, whose fields are at other places on each ISA."""
+    needles = [f" {isa}::layout::epoll_event::{{DATA_OFFSET, EVENTS_OFFSET, STRIDE}}" for isa in ARCHES]
+    return boot_file_bypasses("wait_calls.rs", text) + [f"missing {needle}" for needle in needles if needle not in text]
+
+
 def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
     """Every way fos-boot could hold a Linux ABI constant, layout, or dispatch outside linux_abi."""
     found = []
@@ -469,9 +476,8 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
         "linux_abi::aarch64::lookup(nr)",
         "linux_abi::x86_64::open::O_DIRECTORY",
         "linux_abi::aarch64::open::O_DIRECTORY",
-        "linux_abi::x86_64::layout::epoll_event::STRIDE",
-        "linux_abi::aarch64::layout::epoll_event::STRIDE",
         "stat_calls::answer(",
+        "wait_calls::answer(",
         "linux_abi::x86_64::audit::AUDIT_ARCH",
         "linux_abi::aarch64::audit::AUDIT_ARCH",
         "landlock_access_fs::{",
@@ -1362,6 +1368,15 @@ class GraftSpec(unittest.TestCase):
         for isa in ARCHES:
             removed = f"linux_abi::{isa}::{{layout::stat as at,"
             self.assertIn(f"missing {removed}", stat_bypasses(text.replace(removed, "")))
+        text = WAIT_CALLS.read_text()
+        self.assertEqual(wait_bypasses(text), [])
+        for injected, needle in (("\nconst EPOLL_EVENT_SIZE: usize = 12;\n", "EPOLL_EVENT_SIZE"),
+                                 ("\nconst POLLIN: u32 = 1;\n", "POLLIN"),
+                                 ("\nconst TFD_TIMER_ABSTIME: u64 = 1;\n", "TFD_TIMER_ABSTIME")):
+            self.assertTrue(any(needle in f for f in wait_bypasses(text + injected)), needle)
+        for isa in ARCHES:
+            removed = f" {isa}::layout::epoll_event::{{DATA_OFFSET, EVENTS_OFFSET, STRIDE}}"
+            self.assertIn(f"missing {removed}", wait_bypasses(text.replace(removed, "")))
         # A status change on a non-refused call or Tier 4 refusal is rejected by the inventory check.
         rows = copy.deepcopy(self.rows)
         next(r for r in rows["syscalls"] if r["name"] == "exit_group").update(
@@ -1509,8 +1524,8 @@ class GraftSpec(unittest.TestCase):
             "linux_abi::x86_64::lookup(nr)",
             "linux_abi::aarch64::lookup(nr)",
             "linux_abi::aarch64::open::O_DIRECTORY",
-            "linux_abi::aarch64::layout::epoll_event::STRIDE",
             "stat_calls::answer(",
+            "wait_calls::answer(",
             "landlock_access_fs::{",
         ):
             hits = boot_consumer_bypasses(nucleus_override=text.replace(removed, "0"))

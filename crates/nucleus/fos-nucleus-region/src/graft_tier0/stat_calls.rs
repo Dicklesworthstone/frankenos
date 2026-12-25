@@ -541,16 +541,12 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             extern crate std;
-            use crate::graft_tier0::linux_calls::{place_to_work, this_isa};
+            use crate::graft_tier0::linux_calls::{place_to_work, this_isa, this_version};
             use std::fs;
             use std::os::unix::fs::symlink;
             use std::path::Path;
             use std::time::{Duration, UNIX_EPOCH};
 
-            let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
-            let mut numbers = release.split(|c: char| !c.is_ascii_digit()).map(str::parse);
-            let mut number = || numbers.next().unwrap().unwrap();
-            let version: (u32, u32) = (number(), number());
             // In the first and the last second that an ext4 holds, Linux 7.0 drops the
             // nanoseconds and 6.12 keeps them. Where there is room for more, both keep them.
             let nanos = Duration::from_nanos(999_999_999);
@@ -576,7 +572,7 @@ mod tests {
             }
             let (isa, at) = (this_isa(), dir.to_str().unwrap());
             // 6.12 and 7.0 were asked. Before 6.11 a path has to be there.
-            let without_path = match version {
+            let without_path = match this_version() {
                 (7.., _) => Some(Calls::stats_with_no_path_as_empty(isa, at)),
                 (6, 11..) => Some(Calls::stats_without_path(isa, at)),
                 _ => None,

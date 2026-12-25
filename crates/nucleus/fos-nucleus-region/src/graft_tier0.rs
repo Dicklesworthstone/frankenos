@@ -21,6 +21,7 @@ use self::name_calls::{
     At, Change, End, Entry, FileSystem, LONGEST_PATH, Next, OF_A_LINK, There, Through,
 };
 use self::stat_calls::{About, FileTimes, Holds, Moment};
+use self::wait_calls::{Event, Key, Made, READS, Sets, WRITES, Waited};
 use crate::Budget;
 use crate::cx::LabelSet;
 use crate::elf_loader::{
@@ -51,6 +52,7 @@ pub mod process_calls;
 pub mod socket_pairs;
 pub mod stat_calls;
 pub mod stream_calls;
+pub mod wait_calls;
 
 #[cfg(any(test, feature = "linux-calls"))]
 pub mod linux_calls;
@@ -159,17 +161,6 @@ struct FdSlot {
     ofd_gen: u64,
     cloexec: bool,
     open: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WatchEntry {
-    watcher_pid: u64,
-    epoll_ofd_id: u64,
-    watched_fd: i32,
-    target_ofd_id: u64,
-    target_ofd_gen: u64,
-    events_mask: u32,
-    active: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,7 +386,9 @@ pub struct GraftTier0Runtime {
     ofds: FallibleVec<GraftOfd>,
     pipes: FallibleVec<PipeChannel>,
     fds: FallibleVec<FdSlot>,
-    watches: FallibleVec<WatchEntry>,
+    /// What is in each [`OfdKind::EpollInstance`], and in each set of the program that the
+    /// lab runs.
+    sets: Sets,
     locks: Locks,
     anon_pages: FallibleVec<AnonPage>,
     gap_records: FallibleVec<UnsupportedCallGapRecord>,
@@ -414,7 +407,7 @@ impl GraftTier0Runtime {
             ofds: FallibleVec::new(),
             pipes: FallibleVec::new(),
             fds: FallibleVec::new(),
-            watches: FallibleVec::new(),
+            sets: Sets::new(),
             locks: Locks::new(),
             anon_pages: FallibleVec::new(),
             gap_records: FallibleVec::new(),
@@ -425,9 +418,14 @@ impl GraftTier0Runtime {
         self.now_ms
     }
 
+    /// The nanoseconds since the machine started.
+    const fn now_ns(&self) -> u64 {
+        self.now_ms.saturating_mul(1_000_000)
+    }
+
     /// What `clock_gettime` says is the date.
     pub const fn date(&self) -> Moment {
-        stat_calls::date_at(self.now_ms.saturating_mul(1_000_000))
+        stat_calls::date_at(self.now_ns())
     }
 
     pub fn advance_clock(&mut self, delta_ms: u64) {
@@ -894,6 +892,7 @@ impl GraftTier0Runtime {
                         {
                             pm.writers_open = pm.writers_open.saturating_sub(1);
                         }
+                        self.news(OfdKind::PipeRead { pipe_id }, POLLHUP);
                     }
                     OfdKind::PipeRead { pipe_id } => {
                         if let Some(ppos) = self
@@ -905,11 +904,21 @@ impl GraftTier0Runtime {
                         {
                             pm.readers_open = pm.readers_open.saturating_sub(1);
                         }
+                        self.news(OfdKind::PipeWrite { pipe_id }, WRITES | POLLERR);
                     }
                     OfdKind::RegularFile { .. } => self.locks.ended(ofd_id),
                     _ => {}
                 }
+                self.sets.closed(ofd_id);
             }
+        }
+    }
+
+    /// Tell the sets that there is news with `bits` about the open file that is `kind`.
+    fn news(&mut self, kind: OfdKind, bits: u32) {
+        let mut ofds = self.ofds.as_slice().iter();
+        if let Some(&GraftOfd { ofd_id, .. }) = ofds.find(|ofd| ofd.kind == kind) {
+            self.sets.news(ofd_id, bits);
         }
     }
 
@@ -938,6 +947,9 @@ impl GraftTier0Runtime {
         if let Some(pm) = self.pipes.get_mut(ppos) {
             pm.buf[cur_len..cur_len + n].copy_from_slice(&data[..n]);
             pm.len += n;
+        }
+        if n > 0 {
+            self.news(OfdKind::PipeRead { pipe_id }, READS);
         }
         Ok(n)
     }
@@ -980,14 +992,18 @@ impl GraftTier0Runtime {
             }
             pm.len -= n;
         }
+        if n > 0 && p.len == PIPE_BUF_BYTES {
+            let pipe_id = p.pipe_id;
+            self.news(OfdKind::PipeWrite { pipe_id }, WRITES);
+        }
         Ok(n)
     }
 
     /// Close `(pid, fd)`:
     /// - Releases POSIX process locks for `(pid, file_id)` on ANY fd close (`fos-0wt7`).
-    /// - Detaches epoll watches on `(fd, ofd_id, ofd_gen)` so FD number reuse NEVER inherits old
-    ///   readiness (`fos-8sgz`)!
-    /// - Decrements OFD ref_count (releasing OFD locks / pipe ends ONLY on final close!).
+    /// - Decrements OFD ref_count (releasing OFD locks / pipe ends ONLY on final close!). With
+    ///   the last one it leaves each set that it is in, so FD number reuse NEVER inherits old
+    ///   readiness (`fos-8sgz`). Until then it stays there, also under a number that is closed.
     pub fn sys_close(&mut self, pid: u64, fd: i32) -> Result<(), GraftError> {
         let fpos = self
             .fds
@@ -998,19 +1014,6 @@ impl GraftTier0Runtime {
         let slot = self.fds.as_slice()[fpos];
         if let Some(fm) = self.fds.get_mut(fpos) {
             fm.open = false;
-        }
-        // Detach this process's watches on `(pid, fd, ofd_id, ofd_gen)` so FD reuse gets ZERO old readiness!
-        for i in 0..self.watches.len() {
-            let w = self.watches.as_slice()[i];
-            if w.active
-                && w.watcher_pid == pid
-                && w.watched_fd == fd
-                && w.target_ofd_id == slot.ofd_id
-                && w.target_ofd_gen == slot.ofd_gen
-                && let Some(wm) = self.watches.get_mut(i)
-            {
-                wm.active = false;
-            }
         }
         // Traditional POSIX process locks drop on ANY close of the underlying file by `pid`!
         if let Ok(ofd) = self.find_ofd(slot.ofd_id)
@@ -1031,111 +1034,84 @@ impl GraftTier0Runtime {
         events_mask: u32,
         budget: &mut AllocBudget,
     ) -> Result<(), GraftError> {
-        let ep_slot = self.find_open_fd(pid, epoll_fd)?;
-        let ep_ofd = self.find_ofd(ep_slot.ofd_id)?;
-        if !matches!(ep_ofd.kind, OfdKind::EpollInstance) {
+        let set = self.epoll_of(pid, epoll_fd)?;
+        let file = self.find_open_fd(pid, watched_fd)?.ofd_id;
+        if file == set {
             return Err(GraftError::Errno(EINVAL));
         }
-        let target_slot = self.find_open_fd(pid, watched_fd)?;
-        if target_slot.ofd_id == ep_slot.ofd_id {
-            return Err(GraftError::Errno(EINVAL));
-        }
-        self.watches
-            .try_push(
-                WatchEntry {
-                    watcher_pid: pid,
-                    epoll_ofd_id: ep_slot.ofd_id,
-                    watched_fd,
-                    target_ofd_id: target_slot.ofd_id,
-                    target_ofd_gen: target_slot.ofd_gen,
-                    events_mask,
-                    active: true,
-                },
-                budget,
-            )
-            .map_err(|_| GraftError::OutOfMemory)
+        let is_set = self.find_ofd(file)?.kind == OfdKind::EpollInstance;
+        let shown = self.shows(file).ok_or(GraftError::Errno(EPERM))?;
+        let key = Key {
+            set,
+            file,
+            number: watched_fd as u32,
+        };
+        let asks = Event {
+            bits: events_mask,
+            data: watched_fd as u64,
+        };
+        let added = self.sets.add((key, is_set), asks, shown, budget);
+        added.map_err(|errno| GraftError::Errno(-errno))
     }
 
-    fn eval_ofd_readiness(&self, ofd_id: u64, depth: usize) -> u32 {
-        if depth > 4 {
-            return 0;
-        }
-        let Ok(ofd) = self.find_ofd(ofd_id) else {
-            return 0;
-        };
+    /// The open file of the epoll instance `fd`.
+    fn epoll_of(&self, pid: u64, fd: i32) -> Result<u64, GraftError> {
+        let ofd = self.find_ofd(self.find_open_fd(pid, fd)?.ofd_id)?;
         match ofd.kind {
+            OfdKind::EpollInstance => Ok(ofd.ofd_id),
+            _ => Err(GraftError::Errno(EINVAL)),
+        }
+    }
+
+    /// What an open file shows to who waits for it, or `None` if nobody can.
+    fn shows(&self, ofd_id: u64) -> Option<u32> {
+        match self.find_ofd(ofd_id).ok()?.kind {
+            OfdKind::EpollInstance => {
+                let shown = |file| self.shows_itself(file).unwrap_or(0);
+                Some(self.sets.shows(ofd_id, shown))
+            }
+            _ => self.shows_itself(ofd_id),
+        }
+    }
+
+    /// The same of one that is no epoll instance.
+    fn shows_itself(&self, ofd_id: u64) -> Option<u32> {
+        let pipe = |id: u64| self.pipes.as_slice().iter().find(|pipe| pipe.pipe_id == id);
+        let on = |on: bool, bits: u32| if on { bits } else { 0 };
+        match self.find_ofd(ofd_id).ok()?.kind {
             OfdKind::PipeRead { pipe_id } => {
-                let Some(p) = self.pipes.as_slice().iter().find(|p| p.pipe_id == pipe_id) else {
-                    return 0;
-                };
-                let mut mask = 0u32;
-                if p.len > 0 {
-                    mask |= POLLIN;
-                }
-                if p.writers_open == 0 {
-                    mask |= POLLHUP;
-                }
-                mask
+                let pipe = pipe(pipe_id)?;
+                Some(on(pipe.len > 0, READS) | on(pipe.writers_open == 0, POLLHUP))
             }
             OfdKind::PipeWrite { pipe_id } => {
-                let Some(p) = self.pipes.as_slice().iter().find(|p| p.pipe_id == pipe_id) else {
-                    return 0;
-                };
-                let mut mask = 0u32;
-                if p.readers_open == 0 {
-                    mask |= POLLERR;
-                } else if p.len < PIPE_BUF_BYTES {
-                    mask |= POLLOUT;
-                }
-                mask
+                let pipe = pipe(pipe_id)?;
+                let has_room = pipe.len < PIPE_BUF_BYTES;
+                Some(on(has_room, WRITES) | on(pipe.readers_open == 0, POLLERR))
             }
-            OfdKind::EpollInstance => {
-                // Nested readiness (`fos-0wt7`): inner epoll is POLLIN-ready iff any active watch is ready!
-                for w in self.watches.as_slice() {
-                    if w.active && w.epoll_ofd_id == ofd_id {
-                        let ev = self.eval_ofd_readiness(w.target_ofd_id, depth + 1);
-                        if (ev & (w.events_mask | POLLHUP | POLLERR)) != 0 {
-                            return POLLIN;
-                        }
-                    }
-                }
-                0
-            }
-            _ => 0,
+            // Nobody types at it.
+            OfdKind::ConsoleTty { .. } => Some(WRITES),
+            OfdKind::RegularFile { .. } | OfdKind::EpollInstance => None,
         }
     }
 
     /// `fos-8sgz` + `fos-0wt7`: Poll active ready watches on `epoll_fd`, returning `(watched_fd, events)`.
     pub fn epoll_wait(
-        &self,
+        &mut self,
         pid: u64,
         epoll_fd: i32,
         budget: &mut AllocBudget,
     ) -> Result<FallibleVec<(i32, u32)>, GraftError> {
-        let ep_slot = self.find_open_fd(pid, epoll_fd)?;
-        let ep_ofd = self.find_ofd(ep_slot.ofd_id)?;
-        if !matches!(ep_ofd.kind, OfdKind::EpollInstance) {
-            return Err(GraftError::Errno(EINVAL));
-        }
+        let set = self.epoll_of(pid, epoll_fd)?;
+        let end = self.sets.end();
         let mut ready = FallibleVec::new();
-        for w in self.watches.as_slice() {
-            if !w.active || w.epoll_ofd_id != ep_slot.ofd_id {
-                continue;
-            }
-            // Verify watch STILL binds to the EXACT original `(ofd_id, ofd_gen)`!
-            let Ok(target_ofd) = self.find_ofd(w.target_ofd_id) else {
-                continue;
-            };
-            if target_ofd.ofd_gen != w.target_ofd_gen || target_ofd.ref_count == 0 {
-                continue;
-            }
-            let ev =
-                self.eval_ofd_readiness(w.target_ofd_id, 0) & (w.events_mask | POLLHUP | POLLERR);
-            if ev != 0 {
+        while let Some(first) = self.sets.first(set, end) {
+            let bits = self.shows(first.file).unwrap_or(0) & first.wants;
+            if bits != 0 {
                 ready
-                    .try_push((w.watched_fd, ev), budget)
+                    .try_push((first.data as i32, bits), budget)
                     .map_err(|_| GraftError::OutOfMemory)?;
             }
+            self.sets.gave(first, bits == 0);
         }
         Ok(ready)
     }
@@ -1599,6 +1575,8 @@ pub enum GraftExecFault {
     WaitsForChild,
     /// Another process holds the lock that it wants.
     WaitsForLock,
+    /// It waits for a file, and no time ends that.
+    WaitsForFile,
     Elf(ElfError),
     Zone(ZoneError),
     Vfs(VfsError),
@@ -1951,18 +1929,24 @@ enum ZoneFdKind {
         data: FallibleVec<u8>,
         offset: usize,
     },
+    Made(Made),
 }
 
 /// From here up are the openings of the programs that the lab runs, and below it
 /// those of [`GraftTier0Runtime`]. Both count from 1.
 const LAB_OPENING: u64 = 1 << 62;
 
+/// The number of the open file at `at` in the list of process `pid`, below 2^16.
+const fn own_opening(pid: u64, at: usize) -> u64 {
+    LAB_OPENING << 1 | pid << 16 | at as u64
+}
+
 impl ZoneFdKind {
     /// What locks on this open file are about, number `at` of those of process
     /// `pid`. What is in the VFS is the same file for two openings, and so are the
     /// two ends of a pipe. Nothing else is.
     fn opened(&self, pid: u64, at: usize) -> Opened {
-        let own = LAB_OPENING << 1 | pid << 16 | at as u64;
+        let own = own_opening(pid, at);
         match self {
             Self::VfsFile {
                 vfs_handle,
@@ -2024,6 +2008,8 @@ struct ZoneProcIo<'a> {
     stdout: FallibleVec<u8>,
     stderr: FallibleVec<u8>,
     fds: FallibleVec<ZoneFdSlot>,
+    /// The highest descriptor that it ever had.
+    highest: i32,
     openings: FallibleVec<ZoneOpening>,
     next_inode_id: u64,
     exited: Option<i32>,
@@ -2079,6 +2065,7 @@ impl<'a> ZoneProcIo<'a> {
             stdout: FallibleVec::new(),
             stderr: FallibleVec::new(),
             fds,
+            highest: 2,
             openings,
             next_inode_id,
             exited: None,
@@ -2126,6 +2113,50 @@ impl<'a> ZoneProcIo<'a> {
     /// Where in `openings` the file is that descriptor `fd` names.
     fn opening_of(&self, fd: i32) -> Option<usize> {
         self.slot(fd).map(|slot| slot.opening)
+    }
+
+    /// The number of the file at `at` in `openings` for the sets that it is in. That of a
+    /// pipe is the one that [`GraftTier0Runtime`] gives to this end of it.
+    fn number_of(&self, at: usize, graft: &GraftTier0Runtime) -> Option<u64> {
+        match self.openings.get(at)?.kind {
+            ZoneFdKind::GraftPipeRead { graft_fd, .. }
+            | ZoneFdKind::GraftPipeWrite { graft_fd, .. } => {
+                let slot = graft.find_open_fd(self.pid, graft_fd);
+                slot.ok().map(|slot| slot.ofd_id)
+            }
+            _ => Some(own_opening(self.pid, at)),
+        }
+    }
+
+    /// The open files that the program made to wait for them, with their numbers.
+    fn made(&self) -> impl Iterator<Item = (u64, &Made)> {
+        let openings = self.openings.as_slice().iter().enumerate();
+        openings.filter_map(|(at, opening)| match &opening.kind {
+            ZoneFdKind::Made(made) if opening.names > 0 => Some((own_opening(self.pid, at), made)),
+            _ => None,
+        })
+    }
+
+    /// Where in `openings` the file with this number is, unless it is a pipe.
+    fn numbered(&self, file: u64) -> Option<usize> {
+        let at = usize::from(file as u16);
+        (file == own_opening(self.pid, at)).then_some(at)
+    }
+
+    /// What the file with this number shows to who waits for it, or `None` if nobody can.
+    /// Nothing is said of what is in a set.
+    fn shows(&self, file: u64, graft: &GraftTier0Runtime) -> Option<u32> {
+        let Some(at) = self.numbered(file) else {
+            return graft.shows(file);
+        };
+        match &self.openings.get(at)?.kind {
+            // It is like a pipe that all of it was written to, and that was closed then.
+            ZoneFdKind::Stdin { offset } if *offset < self.stdin.len() => Some(READS | POLLHUP),
+            ZoneFdKind::Stdin { .. } => Some(POLLHUP),
+            ZoneFdKind::Stdout | ZoneFdKind::Stderr => Some(WRITES),
+            ZoneFdKind::Made(made) => Some(made.shows(graft.now_ns())),
+            _ => None,
+        }
     }
 
     fn close_all(&mut self, vfs: &mut VfsRuntime, graft: &mut GraftTier0Runtime) {
@@ -2181,6 +2212,8 @@ impl<'a> ZoneProcIo<'a> {
                 graft_fd: *graft_fd,
             },
             ZoneFdKind::Memfd { .. } => Action::Memfd,
+            // `wait_calls` writes to it.
+            ZoneFdKind::Made(_) => return -EINVAL,
         };
         match action {
             Action::Stdout => {
@@ -2280,6 +2313,8 @@ impl<'a> ZoneProcIo<'a> {
                 graft_fd: *graft_fd,
             },
             ZoneFdKind::Memfd { .. } => Action::Memfd,
+            // `wait_calls` reads from it.
+            ZoneFdKind::Made(_) => return -EINVAL,
         };
         match action {
             Action::Stdin { offset } => {
@@ -2361,6 +2396,7 @@ impl<'a> ZoneProcIo<'a> {
                 node_key, offset, ..
             } => (vfs.node(*node_key).map_or(0, |n| n.size_bytes), *offset),
             ZoneFdKind::Memfd { data, offset } => (data.len(), *offset),
+            ZoneFdKind::Made(_) => return Err(-EINVAL),
         };
         Ok(size.saturating_sub(pos_override.unwrap_or(place)))
     }
@@ -2400,6 +2436,7 @@ impl<'a> ZoneProcIo<'a> {
             let _ = self.fds.pop();
             return Err(-ENOMEM);
         }
+        self.highest = self.highest.max(fd);
         Ok(fd)
     }
 
@@ -2445,6 +2482,7 @@ impl<'a> ZoneProcIo<'a> {
             }
             _ => {}
         }
+        graft.sets.closed(own_opening(self.pid, at));
         Some(0)
     }
 
@@ -2488,27 +2526,25 @@ impl<'a> ZoneProcIo<'a> {
             budget,
         };
         // First, as `fcntl` does more than lock.
-        let Ok(shared) = lock_calls::answer(&mut files, call, args);
-        match shared {
+        match lock_calls::answer(&mut files, call, args)? {
             Some(lock_calls::Outcome::Return(answer)) => return Ok(answer),
             // The lab runs nothing else until this program has ended.
             Some(lock_calls::Outcome::Wait(_)) => return Err(GraftExecFault::WaitsForLock),
             None => {}
         }
-        let Ok(shared) = file_calls::answer(&mut files, call, args);
-        if let Some(answer) = shared {
+        if let Some(answer) = file_calls::answer(&mut files, call, args)? {
             return Ok(answer);
         }
-        let Ok(shared) = name_calls::answer(&mut files, call, args);
-        if let Some(answer) = shared {
+        if let Some(answer) = name_calls::answer(&mut files, call, args)? {
             return Ok(answer);
         }
-        let Ok(shared) = stat_calls::answer(&mut files, call, args);
-        if let Some(answer) = shared {
+        if let Some(answer) = stat_calls::answer(&mut files, call, args)? {
             return Ok(answer);
         }
-        let Ok(shared) = memory_calls::answer(&mut files, call, args);
-        if let Some(answer) = shared {
+        if let Some(answer) = memory_calls::answer(&mut files, call, args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = wait_calls::answer(&mut files, call, args)? {
             return Ok(answer);
         }
 
@@ -2909,7 +2945,8 @@ impl LabFiles<'_, '_> {
 }
 
 impl calls::Program for LabFiles<'_, '_> {
-    type Stop = core::convert::Infallible;
+    /// What a program that waits for ever ends with.
+    type Stop = GraftExecFault;
 
     fn isa(&self) -> TargetIsa {
         self.io.isa
@@ -2953,6 +2990,7 @@ impl file_calls::Files for LabFiles<'_, '_> {
                 Open::new(kind, *can_read, *can_write)
             }
             ZoneFdKind::Memfd { .. } => Open::new(Kind::File, true, true),
+            ZoneFdKind::Made(_) => Open::new(Kind::Counter, true, true),
         })
     }
 
@@ -2986,6 +3024,9 @@ impl file_calls::Files for LabFiles<'_, '_> {
         at: Option<u64>,
         parts: &[file_calls::Part],
     ) -> Result<i64, Self::Stop> {
+        if let Some(ZoneFdKind::Made(_)) = self.kind(fd) {
+            return wait_calls::transfer(self, fd, way, parts);
+        }
         file_calls::part_by_part(at, parts, |at, part| Ok(self.move_part(fd, way, at, part)))
     }
 
@@ -3081,6 +3122,7 @@ impl file_calls::Files for LabFiles<'_, '_> {
         };
         let named = self.io.fds.try_push(slot, self.budget);
         named.map_err(|_| -ENOMEM)?;
+        self.io.highest = self.io.highest.max(new as i32);
         if let Some(opening) = self.io.openings.get_mut(opening) {
             opening.names += 1;
         }
@@ -3141,6 +3183,90 @@ impl file_calls::Files for LabFiles<'_, '_> {
 
     fn budget(&mut self) -> &mut AllocBudget {
         self.budget
+    }
+}
+
+impl wait_calls::Waiting for LabFiles<'_, '_> {
+    fn file(&self, fd: u32) -> Option<u64> {
+        if self.opening(fd)?.flags & O_PATH != 0 {
+            return None;
+        }
+        self.io
+            .number_of(self.io.opening_of(fd as i32)?, self.graft)
+    }
+
+    fn table(&self) -> u32 {
+        let above = self.io.highest.unsigned_abs() + 1;
+        above.next_power_of_two().max(u64::BITS)
+    }
+
+    fn shows(&self, file: u64) -> Option<u32> {
+        let shown = |file| self.io.shows(file, self.graft);
+        let at = self.io.numbered(file);
+        let opening = at.and_then(|at| self.io.openings.get(at));
+        if opening.is_some_and(|of| matches!(of.kind, ZoneFdKind::Made(Made::Set))) {
+            let sets = &self.graft.sets;
+            return Some(sets.shows(file, |file| shown(file).unwrap_or(0)));
+        }
+        shown(file)
+    }
+
+    fn made(&mut self, file: u64) -> Option<&mut Made> {
+        let at = self.io.numbered(file)?;
+        match &mut self.io.openings.get_mut(at)?.kind {
+            ZoneFdKind::Made(made) => Some(made),
+            _ => None,
+        }
+    }
+
+    fn sets(&mut self) -> (&mut Sets, &mut AllocBudget) {
+        (&mut self.graft.sets, self.budget)
+    }
+
+    fn open_made(&mut self, made: Made, flags: u64) -> Result<u32, i64> {
+        let kind = ZoneFdKind::Made(made);
+        let opened = self
+            .io
+            .open_fd(kind, O_RDWR | flags, self.graft, self.budget);
+        opened.map(|fd| fd as u32)
+    }
+
+    fn now(&mut self) -> Result<u64, Self::Stop> {
+        let now = self.graft.now_ns();
+        while let Some(file) = wait_calls::rings(self.io.made(), now) {
+            if let Some(made) = self.made(file) {
+                made.rang();
+            }
+            self.graft.sets.news(file, POLLIN);
+        }
+        Ok(now)
+    }
+
+    /// No call of a program in the lab is made again.
+    fn until(&self) -> Option<u64> {
+        None
+    }
+
+    /// The lab sends no signals.
+    fn block(&mut self, _: u64) {}
+
+    fn want(&mut self, _: u64, _: u32) {}
+
+    fn want_set(&mut self, _: u64) {}
+
+    fn want_room(&mut self, _: u64, _: u64) {}
+
+    fn listen(&mut self, _: bool) {}
+
+    /// The lab runs nothing else until this program has ended. While it waits, only its
+    /// own timers expire.
+    fn wait(&mut self, until: Option<u64>) -> Result<Waited, Self::Stop> {
+        let now = self.graft.now_ns();
+        let timers = self.io.made().filter_map(|(_, made)| made.next(now));
+        let next = timers.chain(until).min();
+        let next = next.ok_or(GraftExecFault::WaitsForFile)?;
+        self.graft.now_ms = next.div_ceil(1_000_000).max(self.graft.now_ms);
+        Ok(Waited::Again)
     }
 }
 

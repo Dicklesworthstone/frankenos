@@ -925,9 +925,9 @@ fn open_name(proc: &LinuxProcState, file: usize, out: &mut BoundedSlice<'_>) -> 
         LinuxFd::UnixSocket { .. } | LinuxFd::TcpSocket { .. } | LinuxFd::UdpSocket { .. } => {
             numbered(out, b"socket")
         }
-        LinuxFd::EventFd { .. } => out.push_bytes(b"anon_inode:[eventfd]"),
-        LinuxFd::TimerFd { .. } => out.push_bytes(b"anon_inode:[timerfd]"),
-        LinuxFd::Epoll(_) => out.push_bytes(b"anon_inode:[eventpoll]"),
+        LinuxFd::Made(Made::Counter(_)) => out.push_bytes(b"anon_inode:[eventfd]"),
+        LinuxFd::Made(Made::Timer(_)) => out.push_bytes(b"anon_inode:[timerfd]"),
+        LinuxFd::Made(Made::Set) => out.push_bytes(b"anon_inode:[eventpoll]"),
         LinuxFd::LandlockRuleset(_) => out.push_bytes(b"anon_inode:[landlock-ruleset]"),
     }
     Ok(())
@@ -2331,7 +2331,7 @@ fn waiting(proc: &LinuxProcState, file: usize) -> Result<usize, i64> {
             minor: RANDOM_MINOR | URANDOM_MINOR,
             ..
         }
-        | LinuxFd::Epoll(_) => return Err(-LINUX_EINVAL),
+        | LinuxFd::Made(Made::Set) => return Err(-LINUX_EINVAL),
         _ => return Err(-LINUX_ENOTTY),
     })
 }
@@ -2355,7 +2355,7 @@ pub(super) fn ioctl<I: LoadedIo>(
     let is_terminal = matches!(entry, LinuxFd::ConsoleIn | LinuxFd::Console);
     let has_none = matches!(
         entry,
-        LinuxFd::Epoll(_)
+        LinuxFd::Made(Made::Set)
             | LinuxFd::Memory {
                 minor: RANDOM_MINOR | URANDOM_MINOR,
                 ..

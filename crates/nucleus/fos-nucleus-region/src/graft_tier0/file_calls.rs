@@ -1082,6 +1082,26 @@ mod tests {
         }
     }
 
+    /// Each of these tests looks for its place with a program of the same name, and tests run side
+    /// by side. This one naps, so that all eight are there at once.
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "asks a Linux kernel")]
+    fn fos_gmu0o_3_7_this_linux_runs_programs_of_one_name_side_by_side() {
+        #[cfg(target_os = "linux")]
+        {
+            extern crate std;
+            use std::thread;
+
+            let starts = [(); 8].map(|()| {
+                thread::spawn(|| Calls::time_and_identity().wrong_on_this_linux("side-by-side"))
+            });
+            for start in starts {
+                let wrong = start.join().expect("the program starts");
+                assert!(wrong.is_empty(), "{wrong:#?}");
+            }
+        }
+    }
+
     /// Each set of the flags that decide an `open`, on each kind of target and
     /// with each permission, is decided as this Linux does it: the same errno or
     /// none, and the same files afterwards.

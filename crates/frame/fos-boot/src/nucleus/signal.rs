@@ -8,6 +8,7 @@
 
 use super::*;
 use fos_frame_api::trap::LoadedContext;
+use fos_nucleus_region::graft_tier0::wait_calls::Clock;
 use linux_abi::common::{
     altstack::{STACK_FLAGS, STACK_SIZE, STACK_SP},
     errno::{EINTR, ESRCH},
@@ -283,6 +284,12 @@ impl Signals {
             *room = Some((signal, info));
         }
         self.pending |= bit(signal);
+    }
+
+    /// Block `signals` instead until the call returns. One that is made again does so once.
+    pub(super) fn block(&mut self, signals: u64) {
+        self.before.get_or_insert(self.mask);
+        self.mask = signals & !ALWAYS;
     }
 
     /// The call returned for which the process blocked others, if it did.
@@ -741,59 +748,8 @@ fn block_meanwhile(
     if let Err(errno) = linux_read_user(enter, va, &mut wire)? {
         return Ok(Err(errno));
     }
-    let signals = &mut proc.task.signals;
-    signals.before = Some(signals.mask);
-    signals.mask = u64::from_le_bytes(wire) & !ALWAYS;
+    proc.task.signals.block(u64::from_le_bytes(wire));
     Ok(Ok(()))
-}
-
-/// How long a call may wait that names a time of its own, or without end if it
-/// names none.
-pub(super) fn linux_wait_time(
-    enter: &mut LoadedEntry<'_>,
-    va: u64,
-) -> Result<Result<Option<u64>, i64>, &'static str> {
-    if va == 0 {
-        return Ok(Ok(None));
-    }
-    let mut wire = [0; 16];
-    Ok(match linux_read_user(enter, va, &mut wire)? {
-        Ok(()) => calls::from_timespec(&wire).map(Some).ok_or(-LINUX_EINVAL),
-        Err(errno) => Err(errno),
-    })
-}
-
-/// Block what a poll that takes a mask says, unless it did when the call was
-/// first made. One that also names a time has to name a good one first.
-pub(super) fn linux_wait_mask(
-    enter: &mut LoadedEntry<'_>,
-    proc: &mut LinuxProcState,
-    call: LinuxSyscall,
-    args: &[u64; 6],
-) -> Result<Result<(), i64>, &'static str> {
-    let (time_va, va, size) = match call {
-        LinuxSyscall::Ppoll => (args[2], args[3], args[4]),
-        LinuxSyscall::EpollPwait => (0, args[4], args[5]),
-        LinuxSyscall::EpollPwait2 => (args[3], args[4], args[5]),
-        // The mask and its size are at an address of their own.
-        LinuxSyscall::Pselect6 if args[5] != 0 && proc.task.signals.before.is_none() => {
-            let mut wire = [0; 16];
-            if let Err(errno) = linux_read_user(enter, args[5], &mut wire)? {
-                return Ok(Err(errno));
-            }
-            let (va, size) = wire.split_at(8);
-            let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap_or_default());
-            (args[4], word(va), word(size))
-        }
-        _ => return Ok(Ok(())),
-    };
-    if va == 0 || proc.task.signals.before.is_some() {
-        return Ok(Ok(()));
-    }
-    if let Err(errno) = linux_wait_time(enter, time_va)? {
-        return Ok(Err(errno));
-    }
-    block_meanwhile(enter, proc, va, size)
 }
 
 /// `rt_sigsuspend` with the `mask` at an address and of a size, and `pause`
@@ -818,13 +774,8 @@ pub(super) fn linux_sigsuspend(
         proc.task.signals.waited();
         return Ok(LinuxTurn::Return(-EINTR));
     }
-    let wait = LinuxWait {
-        files: [0; BOOT_MAX_FDS],
-        room: None,
-        eventfd_add: None,
-        until: None,
-    };
-    Ok(LinuxTurn::Wait(LinuxWake::Files(call, wait)))
+    let wake = LinuxWake::Files(call, LinuxWait::default());
+    Ok(LinuxTurn::Wait(wake))
 }
 
 /// A signal ends the wait of the process in the window, whose call has found
@@ -847,14 +798,26 @@ pub(super) fn linux_interrupt(
     // A partial write or WAITALL receive returns its count and never restarts.
     let moved = core::mem::take(&mut proc.task.moved);
     let mut ret = if moved > 0 { moved as i64 } else { -EINTR };
-    let left_va = match call {
-        Some(LinuxSyscall::Nanosleep) => args[1],
-        Some(LinuxSyscall::ClockNanosleep) if args[1] & LINUX_TIMER_ABSTIME == 0 => args[3],
-        _ => 0,
+    let (left_va, clock) = match call {
+        Some(LinuxSyscall::Nanosleep) => (args[1], Clock::Nanoseconds),
+        Some(LinuxSyscall::ClockNanosleep) if args[1] & LINUX_TIMER_ABSTIME == 0 => {
+            (args[3], Clock::Nanoseconds)
+        }
+        Some(LinuxSyscall::Ppoll) => (args[2], Clock::Nanoseconds),
+        Some(LinuxSyscall::Pselect6) => (args[4], Clock::Nanoseconds),
+        Some(LinuxSyscall::Select) => (args[4], Clock::Microseconds),
+        _ => (0, Clock::Nanoseconds),
     };
     if left_va != 0 {
         let left = until.unwrap_or(proc.now).saturating_sub(proc.now);
-        if let Err(errno) = linux_write_user(enter, left_va, &calls::to_timespec(left))? {
+        let sleeps = matches!(
+            call,
+            Some(LinuxSyscall::Nanosleep | LinuxSyscall::ClockNanosleep)
+        );
+        // Only a sleep fails if its time cannot be written.
+        if let Err(errno) = linux_write_user(enter, left_va, &clock.write(left))?
+            && sleeps
+        {
             ret = errno;
         }
     }

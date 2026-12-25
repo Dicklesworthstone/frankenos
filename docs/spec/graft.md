@@ -109,7 +109,10 @@ and `iov_len`, stride 16, align 8) and the `pipe2` descriptor pair (`read_fd`
 and `write_fd`, stride 8, align 4) across both C libraries and both ISAs, with
 Tier 0 handlers consuming only generated layout and `O_ACCMODE` constants
 (`fos-zfp6a`). These remain Hosted Linux observations and grant no Graft
-implementation credit.
+implementation credit. No record exists yet for `struct pollfd`, `struct timespec`,
+`struct itimerspec`, `struct timeval`, the signal set of the waiting calls and the
+number that `eventfd` and `timerfd` move. `wait_calls.rs` has their sizes by hand
+(`fos-hk5ih`).
 
 Tier 0 consumes 27 more flag values and two more call numbers. These are 15
 errno values, the create, truncate and close-on-exec open flags, three whence
@@ -415,12 +418,57 @@ The lab and the boot kernel decide these groups of calls with the same code
   connection was refused or reset. The embedding has the connection itself. It says
   when the peer has answered or gone, how many bytes wait and whether there is room
   for more, and it waits where a call has no answer yet.
+- Waiting for files, and the files that are made to be waited for (`poll`, `ppoll`,
+  `select`, `pselect6`, `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`,
+  `epoll_pwait`, `epoll_pwait2`, `eventfd`, `eventfd2`, `timerfd_create`,
+  `timerfd_settime` and `timerfd_gettime`, `fos-6ne5g`): `graft_tier0::wait_calls`.
+  A `Counter` and a `Timer` say themselves what a read, a write or a new time does to
+  them. `Sets` holds the entries of every `epoll` set. An embedding supplies through
+  the `Waiting` trait what each of its open files shows now, and it parks the process
+  until one of the files a call names shows something, a time comes or a signal does.
+
+  An entry belongs to an open file under one number, as `epoll(7)` has it. Another
+  number of the same file can have an entry of its own, the entry stays when that
+  number is closed and the file is still open under another one, and it goes with the
+  last of them. After a fork both processes have the same set.
+
+  What a file *shows* and what is *news* about it are two things. An edge-triggered
+  entry is given once for each piece of news, and a file that shows the same as before
+  can have news: more bytes in a pipe that nobody has read are news. So whatever
+  changes a file says with which bits the change is news. News reaches an entry if the
+  entry asks for one of those bits; `POLLERR` and `POLLHUP` always count as asked for.
+  The entry then stands in the queue of its set. When the set is asked, each entry of
+  the queue is given with the bits that its file shows *then*, or leaves the queue if
+  there are none. A level-triggered entry goes to the back of the queue after it was
+  given, an edge-triggered one leaves it, and a one-shot entry also gets no more news
+  until `EPOLL_CTL_MOD`. News for an entry is news, `POLLIN`, for each set that has
+  the entry's set as a file.
+
+  | File | News, and its bits |
+  |---|---|
+  | end of a pipe to read from | a write that put bytes in: `POLLIN`; the last writer closed: `POLLHUP` |
+  | end of a pipe to write to | a read that gave room to a full pipe: `POLLOUT`; the last reader closed: `POLLERR`, `POLLOUT` |
+  | counter | an add, also of 0: `POLLIN`; a read that took something: `POLLOUT` |
+  | timer | the first expiry since it was read or set: `POLLIN` |
+  | socket of a stream | bytes arrived: `POLLIN`, for TCP also after `shutdown(SHUT_RD)`; the peer has read all that waited for it: `POLLOUT`, but not for TCP; each `shutdown`, one's own or the peer's, and the peer's close: every bit. For TCP the peer's `shutdown(SHUT_RD)` is none, nor is its second `shutdown(SHUT_WR)`, and a send that the closed peer answers with a reset is news with every bit |
+  | socket of datagrams | one arrived: `POLLIN`; the peer of a pair read one: `POLLOUT`; one's own send over UDP, or one's own `shutdown(SHUT_WR)`: `POLLOUT`; any other `shutdown` of one's own: every bit |
+  | socket that listens | a connection came: `POLLIN` |
+  | set | news for one of its entries, or a new or changed entry whose file shows something: `POLLIN` |
+
+  `POLLRDNORM` goes with `POLLIN`, and `POLLWRNORM` and `POLLWRBAND` with `POLLOUT`,
+  for the files that show them. An end that has given up its writing hears of its peer as
+  before, also that the peer has read all it had been sent.
+
+  Whatever changes a file tells the sets at once, where it changes it. A timer has nobody
+  who does that, so an embedding looks which timers have expired whenever it reads the
+  clock for one of these calls. A process that waits for a set is woken when the set has
+  something to give, not when a file in it shows something.
 
 `graft_tier0/linux_calls.rs` holds the calls at their edges with the answers of
 a running Linux. The lab, the boot kernel's host tests and the Linux host that
 runs the tests of these modules are all held to those rows. The lab has no
-devices, counters, timers, `epoll` or sockets, so only the boot kernel and the
-Linux host answer the rows about those. What Linux answers about datagrams depends
+devices or sockets, so only the boot kernel and the Linux host answer the rows about
+those. What Linux answers about datagrams depends
 on the calls before, so `tests/linux_datagrams.txt` holds whole sequences of calls
 with the answers of a running Linux, and `datagram_calls` is held to those.
 `tests/linux_connections.txt` does the same for connections and `stream_calls`.
@@ -529,6 +577,33 @@ leases among them). The boot kernel carries no control bytes in `sendmsg`
 program at a time. A test makes its children first, and a program that would
 have to wait for one stops with a fault. The lab has no handlers for the socket group, so there is
 nothing to share there yet.
+
+About waiting for files these remain. `timerfd_create` refuses the two alarm clocks with
+`EINVAL`, and Linux tells a user without the privilege for them `EPERM`. The sets of a
+zone have 64 entries together, and one more is `ENOSPC`. `EPOLLEXCLUSIVE` is taken as
+Linux takes it, but wakes all who wait. A pipe has room again after one byte was read
+from it, where Linux needs a whole page of it to be free. A sender on a stream pair hears
+that it can write again when its peer has read all there is, or when a full pair has room;
+on Linux it does for each of its writes that was read whole. A `writev` to a counter
+returns after the first number that has to wait, with what it has added so far, and Linux
+waits for each. A read of a timer counts only the pieces that it could fill whole; Linux
+also counts some or all of the bytes at the start of one that runs into memory that is
+not there. A set takes no file of `/proc`, and `poll` says of all of them that they
+can be read and written. On Linux some of them can be in a set, `/proc/meminfo` and
+`/proc/self/mounts` among them, and `poll` finds the second only readable. A read of the
+console gives nothing at once if nothing was typed, so `poll` always finds it readable.
+The guest does not tell the two kinds of socket pair apart that keep messages apart.
+Both end as `SOCK_SEQPACKET` does on Linux: who has a peer that closed or stopped writing
+hears of it. With `SOCK_DGRAM` Linux says nothing there. On such a pair
+`shutdown(SHUT_RD)` changes nothing here, a message without bytes is not sent, and
+`poll` shows no `POLLERR` if the peer closed before it read all that was sent to it. A
+message has at most 8,190 bytes, and it can be written for as long as one of that length
+would fit beside those not read yet, 16 KiB in all; Linux takes longer ones and more. The
+lab has no `stat` for counters, timers and sets, which is a gap.
+`epoll_pwait` and `epoll_pwait2` refuse room for no event before they look at the set, as
+Linux 6.12 does; 7.0 looks at the set first. After `shutdown(SHUT_WR)` of a connection a
+set on Linux says once more that it can be written when the other machine has acknowledged
+the end, and here it does not.
 
 About file locks these remain. Linux tells a process of a deadlock only if it asks
 for a record lock. Both embeddings do the same and look at every ring that its wait

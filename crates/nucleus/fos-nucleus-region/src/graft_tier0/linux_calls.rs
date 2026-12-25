@@ -30,11 +30,15 @@ use super::linux_abi::{
         },
         close_range::{CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE},
         dirfd::AT_FDCWD,
+        epoll::{EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD},
+        epoll_flag::{EPOLLET, EPOLLEXCLUSIVE, EPOLLONESHOT, EPOLLWAKEUP},
         errno::{
-            EACCES, EAGAIN, EBADF, EBUSY, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, EISDIR, ELOOP,
-            EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTCONN, ENOTDIR, ENOTEMPTY,
-            EOPNOTSUPP, EOVERFLOW, EPERM, ERANGE, EROFS, ESPIPE, ESRCH, ETIMEDOUT, EXDEV,
+            EACCES, EAGAIN, EBADF, EBUSY, ECHILD, ECONNRESET, EEXIST, EFAULT, EINTR, EINVAL,
+            EISDIR, ELOOP, EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTCONN, ENOTDIR,
+            ENOTEMPTY, EOPNOTSUPP, EOVERFLOW, EPERM, EPIPE, ERANGE, EROFS, ESPIPE, ESRCH,
+            ETIMEDOUT, EXDEV,
         },
+        eventfd::EFD_SEMAPHORE,
         fcntl::{F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL},
         file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG},
         file_type_mask::S_IFMT,
@@ -49,11 +53,16 @@ use super::linux_abi::{
         lock_place::{FLOCK_BYTES, L_LEN, L_PID, L_START, L_TYPE, L_WHENCE},
         lock_type::{F_RDLCK, F_UNLCK, F_WRLCK},
         map::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE},
+        msg::{MSG_NOSIGNAL, MSG_PEEK},
         open::{
             O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NOATIME, O_NOCTTY,
             O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
         },
         open_whole::O_SYNC,
+        poll::{
+            POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDHUP, POLLRDNORM, POLLWRBAND,
+            POLLWRNORM,
+        },
         prot::{PROT_EXEC, PROT_READ, PROT_WRITE},
         record_lock::{F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW},
         rename_flag::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT},
@@ -61,7 +70,7 @@ use super::linux_abi::{
         seek::{SEEK_CUR, SEEK_END, SEEK_SET},
         sigmask::SIG_BLOCK,
         signal::SIGCHLD,
-        sock::SOCK_STREAM,
+        sock::{SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM},
         st_flag::ST_VALID,
         statfs::{
             STATFS_BAVAIL, STATFS_BFREE, STATFS_BLOCKS, STATFS_BSIZE, STATFS_BYTES, STATFS_FFREE,
@@ -485,6 +494,317 @@ impl Steps {
 
 /// The access and the modification that the steps set.
 const SET: [(i64, i64); 2] = [(5, 6), (7, 8)];
+
+/// What a set of files is asked to say of one, or what it says: the bits, and the number that
+/// was given with them.
+type Event = (u32, u64);
+
+/// An event as a program has it. Where nothing belongs the kernel leaves what was there.
+fn event(isa: TargetIsa, (bits, data): Event) -> Vec<u8> {
+    let between: &[u8] = match isa {
+        TargetIsa::X86_64 => &[],
+        TargetIsa::Aarch64 => &[UNTOUCHED; 4],
+    };
+    [&bits.to_le_bytes()[..], between, &data.to_le_bytes()].concat()
+}
+
+/// What the entries of [`Watching::asks`] ask for, each of them.
+const ASKS: [u32; 7] = [
+    POLLIN,
+    POLLOUT,
+    POLLIN | POLLOUT,
+    POLLRDNORM,
+    POLLWRNORM,
+    POLLRDHUP,
+    0,
+];
+const UNASKED_BITS: u32 = POLLERR | POLLHUP;
+
+/// The first of the numbers that [`Watching::asks`] gives a file for the entries of `set`.
+const fn first_name(set: u64) -> u64 {
+    100 + 10 * set
+}
+
+/// Calls about files in sets.
+struct Watching {
+    isa: TargetIsa,
+    calls: Calls,
+    /// What is sent may take a moment to get to the other end, as over the loopback.
+    takes_a_moment: bool,
+}
+
+impl Watching {
+    fn new(isa: TargetIsa) -> Self {
+        Self {
+            isa,
+            calls: Calls::afresh(),
+            takes_a_moment: false,
+        }
+    }
+
+    fn ask(&mut self, call: Syscall, args: &[Arg], want: i64) {
+        self.calls.ask(call, args, want);
+    }
+
+    /// Make a set, which gets this descriptor.
+    fn set(&mut self, fd: u64) {
+        self.ask(Syscall::EpollCreate1, &[Arg::Is(0)], fd as i64);
+    }
+
+    /// Make a counter, which gets this descriptor.
+    fn counter(&mut self, fd: u64) {
+        let args = [Arg::Is(0), Arg::Is(O_NONBLOCK)];
+        self.ask(Syscall::Eventfd2, &args, fd as i64);
+    }
+
+    fn close(&mut self, fd: u64) {
+        self.ask(Syscall::Close, &[Arg::Is(fd)], 0);
+    }
+
+    fn write(&mut self, fd: u64, len: usize) {
+        let bytes = self.calls.put(&DIGITS[..len]);
+        let args = [Arg::Is(fd), bytes, Arg::Is(len as u64)];
+        self.ask(Syscall::Write, &args, len as i64);
+    }
+
+    fn read(&mut self, fd: u64, len: usize) {
+        let room = self.calls.room_for(len, Fill::Any(len));
+        let args = [Arg::Is(fd), room, Arg::Is(len as u64)];
+        self.ask(Syscall::Read, &args, len as i64);
+    }
+
+    fn control(&mut self, (set, op, fd): (u64, u64, u64), what: Event, want: i64) {
+        let what = self.calls.put(&event(self.isa, what));
+        let args = [Arg::Is(set), Arg::Is(op), Arg::Is(fd), what];
+        self.ask(Syscall::EpollCtl, &args, want);
+    }
+
+    fn adds(&mut self, set: u64, fd: u64, what: Event) {
+        self.control((set, EPOLL_CTL_ADD, fd), what, 0);
+    }
+
+    fn changes(&mut self, set: u64, fd: u64, what: Event) {
+        self.control((set, EPOLL_CTL_MOD, fd), what, 0);
+    }
+
+    fn drops(&mut self, set: u64, fd: u64) {
+        self.control((set, EPOLL_CTL_DEL, fd), (0, 0), 0);
+    }
+
+    /// Ask the set for `most` events. It gives these, in this order, and no others.
+    fn gives_of(&mut self, set: u64, most: u64, events: &[Event]) {
+        let bytes: Vec<_> = events.iter().flat_map(|&e| event(self.isa, e)).collect();
+        let room = self.calls.room(bytes.len() + 16, &bytes);
+        // A second, which only a wait takes that would be wrong without it.
+        let time = Arg::Is(u64::from(self.takes_a_moment && !events.is_empty()) * 1_000);
+        let args = [Arg::Is(set), room, Arg::Is(most), time, NULL, NULL];
+        self.ask(Syscall::EpollPwait, &args, events.len() as i64);
+    }
+
+    fn gives(&mut self, set: u64, events: &[Event]) {
+        self.gives_of(set, 8, events);
+    }
+
+    /// Put a file in the set once for each of [`ASKS`], under numbers of their own. It shows
+    /// these bits.
+    fn asks(&mut self, set: u64, fd: u64, shows: u32) {
+        let mut given = Vec::new();
+        for (at, asks) in (0..).zip(ASKS) {
+            let name = first_name(set) + at;
+            let dup = [Arg::Is(fd), Arg::Is(F_DUPFD), Arg::Is(name)];
+            self.ask(Syscall::Fcntl, &dup, name as i64);
+            self.adds(set, name, (asks | EPOLLET, at));
+            let found = shows & (asks | UNASKED_BITS);
+            given.extend((found != 0).then_some((found, at)));
+        }
+        self.gives(set, &given);
+        self.gives(set, &[]);
+    }
+
+    /// Something happened to the file of [`Self::asks`]. The entries that ask for a bit of
+    /// the news give what the file shows now, once.
+    fn news(&mut self, set: u64, news: u32, shows: u32) {
+        let told = |&(at, asks): &(u64, u32)| {
+            let asks = asks | UNASKED_BITS;
+            let found = shows & asks;
+            (news & asks != 0 && found != 0).then_some((found, at))
+        };
+        let mut given: Vec<_> = (0..)
+            .zip(ASKS)
+            .collect::<Vec<_>>()
+            .iter()
+            .filter_map(told)
+            .collect();
+        // The one that was put there last hears it first.
+        given.reverse();
+        self.settles();
+        self.gives(set, &given);
+        self.gives(set, &[]);
+    }
+
+    /// Let what was sent arrive.
+    fn settles(&mut self) {
+        if self.takes_a_moment {
+            self.calls.naps();
+        }
+    }
+
+    /// Put `near` in the new set 3, to be told `how` when something can be read, and send things
+    /// from `far`. `times` says in how many of two waits the entry is there after each step.
+    /// `ended` is what it shows after `far` was closed.
+    fn reads_each_way(
+        &mut self,
+        (how, times): (u32, [usize; 9]),
+        [near, far]: [u64; 2],
+        ended: u32,
+    ) {
+        let mut times = times.into_iter();
+        let mut looks = |w: &mut Self, given: Event| {
+            let times = times.next().unwrap();
+            w.settles();
+            for at in 0..2 {
+                w.gives(3, &[given][..usize::from(at < times)]);
+            }
+        };
+        self.adds(3, near, (POLLIN | how, 1));
+        looks(self, (POLLIN, 1));
+        self.write(far, 2);
+        looks(self, (POLLIN, 1));
+        self.write(far, 1);
+        looks(self, (POLLIN, 1));
+        self.read(near, 1);
+        looks(self, (POLLIN, 1));
+        self.read(near, 2);
+        looks(self, (POLLIN, 1));
+        self.write(far, 1);
+        looks(self, (POLLIN, 1));
+        let add = (3, EPOLL_CTL_ADD, near);
+        self.control(add, (POLLIN | how, 2), -EEXIST);
+        self.changes(3, near, (POLLIN | how, 2));
+        looks(self, (POLLIN, 2));
+        self.close(far);
+        looks(self, (ended, 2));
+        self.changes(3, near, (POLLIN | how, 3));
+        looks(self, (ended, 3));
+        self.close(near);
+        self.gives(3, &[]);
+    }
+
+    /// Bind the socket to a port of the loopback that is free. Its address is there afterwards.
+    fn binds(&mut self, fd: u64) -> Arg {
+        let mut address = [0; 16];
+        address[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let any = self.calls.put(&address);
+        self.ask(Syscall::Bind, &[Arg::Is(fd), any, Arg::Is(16)], 0);
+        let named = self.calls.room_for(16, Fill::Any(16));
+        let len = self.calls.put(&16u32.to_le_bytes());
+        self.ask(Syscall::Getsockname, &[Arg::Is(fd), named, len], 0);
+        named
+    }
+
+    /// Make a socket of this kind for the loopback, which gets this descriptor.
+    fn socket(&mut self, kind: u64, fd: u64) {
+        let args = [Arg::Is(u64::from(AF_INET)), Arg::Is(kind), NULL];
+        self.ask(Syscall::Socket, &args, fd as i64);
+    }
+
+    fn connects(&mut self, fd: u64, to: Arg) {
+        self.ask(Syscall::Connect, &[Arg::Is(fd), to, Arg::Is(16)], 0);
+    }
+
+    /// The listener 4 takes the connection that waits, which gets this descriptor.
+    fn accepts(&mut self, fd: u64) {
+        let args = [Arg::Is(4), NULL, NULL, Arg::Is(O_NONBLOCK)];
+        self.ask(Syscall::Accept4, &args, fd as i64);
+    }
+
+    /// Two sockets that `socketpair` connects and that never wait. They get these descriptors.
+    fn pairs(&mut self, kind: Connected, ends: [u32; 2]) {
+        let Connected::Unix(kind) = kind else {
+            return;
+        };
+        let is = Arg::Is;
+        let ends = ends.map(u32::to_le_bytes);
+        let room = self.calls.room(8, ends.as_flattened());
+        let args = [is(u64::from(AF_UNIX)), is(kind | O_NONBLOCK), NULL, room];
+        self.ask(Syscall::Socketpair, &args, 0);
+    }
+
+    /// Two sockets that are connected and never wait, 5 and 6. Descriptor 4 is what listened
+    /// for the connection, or a counter.
+    fn connected(&mut self, kind: Connected) {
+        let is = Arg::Is;
+        self.takes_a_moment = matches!(kind, Connected::Tcp | Connected::Udp);
+        match kind {
+            Connected::Unix(_) => {
+                self.counter(4);
+                self.pairs(kind, [5, 6]);
+            }
+            Connected::Tcp => {
+                self.socket(SOCK_STREAM, 4);
+                let address = self.binds(4);
+                self.ask(Syscall::Listen, &[is(4), is(8)], 0);
+                self.socket(SOCK_STREAM, 5);
+                self.connects(5, address);
+                self.ask(Syscall::Fcntl, &[is(5), is(F_SETFL), is(O_NONBLOCK)], 0);
+                self.accepts(6);
+            }
+            Connected::Udp => {
+                self.counter(4);
+                self.socket(SOCK_DGRAM | O_NONBLOCK, 5);
+                let address = self.binds(5);
+                self.socket(SOCK_DGRAM | O_NONBLOCK, 6);
+                self.connects(6, address);
+            }
+        }
+    }
+
+    /// End reading with 0, writing with 1, or both with 2.
+    fn shuts(&mut self, fd: u64, how: u64) {
+        self.ask(Syscall::Shutdown, &[Arg::Is(fd), Arg::Is(how)], 0);
+    }
+
+    /// Read with `recvfrom`, which takes flags.
+    fn receives(&mut self, fd: u64, len: usize, flags: u64) {
+        let room = self.calls.room_for(len, Fill::Any(len));
+        let [fd, size, flags] = [fd, len as u64, flags].map(Arg::Is);
+        let args = [fd, room, size, flags, NULL, NULL];
+        self.ask(Syscall::Recvfrom, &args, len as i64);
+    }
+
+    /// Send a byte, which is refused. No signal tells of it.
+    fn cannot_send(&mut self, fd: u64) {
+        let byte = self.calls.put(DIGITS);
+        let args = [fd, 1, MSG_NOSIGNAL].map(Arg::Is);
+        let args = [args[0], byte, args[1], args[2], NULL, NULL];
+        self.ask(Syscall::Sendto, &args, -EPIPE);
+    }
+
+    /// Ask for a byte, and get this instead.
+    fn cannot_read(&mut self, fd: u64, want: i64) {
+        let room = self.calls.room(1, &[]);
+        self.ask(Syscall::Read, &[Arg::Is(fd), room, Arg::Is(1)], want);
+    }
+}
+
+/// How two sockets are connected: with `socketpair`, for a type of socket, or over the loopback.
+#[derive(Clone, Copy)]
+enum Connected {
+    Unix(u64),
+    Tcp,
+    /// Only the second is.
+    Udp,
+}
+
+/// The ways to be told that something can be read, and in how many of two waits an entry is
+/// there after each step of [`Watching::reads_each_way`].
+const WAYS: [(u32, [usize; 9]); 4] = [
+    (0, [0, 2, 2, 2, 0, 2, 2, 2, 2]),
+    (EPOLLET, [0, 1, 1, 0, 0, 1, 1, 1, 1]),
+    (EPOLLONESHOT, [0, 1, 0, 0, 0, 0, 1, 0, 1]),
+    (EPOLLET | EPOLLONESHOT, [0, 1, 0, 0, 0, 0, 1, 0, 1]),
+];
 
 /// A `struct flock`: the kind of lock, what its start counts from, the start, the
 /// length, and the process.
@@ -5372,6 +5692,1677 @@ impl Calls {
         calls
     }
 
+    /// A program that has only its first three files open.
+    fn afresh() -> Self {
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        for fd in 3..=15 {
+            calls.ask_for(Syscall::Close, &[Arg::Is(fd)], Want::Any);
+        }
+        calls
+    }
+
+    /// Close this descriptor and all that are higher.
+    fn closes_from(&mut self, first: u64) {
+        let all = [Arg::Is(first), Arg::Is(u64::from(u32::MAX)), NULL];
+        self.ask(Syscall::CloseRange, &all, 0);
+    }
+
+    /// Open a pipe that never waits. Its ends have these descriptors.
+    fn pipes(&mut self, ends: [u64; 2]) {
+        let wire = ends.map(|fd| (fd as u32).to_le_bytes());
+        let room = self.room(8, wire.as_flattened());
+        self.ask(Syscall::Pipe2, &[room, Arg::Is(O_NONBLOCK)], 0);
+    }
+
+    /// What the descriptor `fd` says of itself.
+    fn says(&mut self, fd: u64, flags: u64, closes: bool) {
+        let fd = Arg::Is(fd);
+        self.ask(Syscall::Fcntl, &[fd, Arg::Is(F_GETFL)], flags as i64);
+        self.ask(Syscall::Fcntl, &[fd, Arg::Is(F_GETFD)], closes.into());
+    }
+
+    /// A read of the counter or timer `fd` gives this number.
+    fn counts(&mut self, fd: u64, number: u64) {
+        let room = self.room(8, &number.to_le_bytes());
+        self.ask(Syscall::Read, &[Arg::Is(fd), room, Arg::Is(8)], 8);
+    }
+
+    /// A read of the counter or timer `fd` finds nothing.
+    fn counts_nothing(&mut self, fd: u64) {
+        self.ask(Syscall::Read, &[Arg::Is(fd), NOWHERE, Arg::Is(8)], -EAGAIN);
+    }
+
+    /// Add `more` to the counter `fd`.
+    fn grows(&mut self, fd: u64, more: u64, want: i64) {
+        let more = self.put(&more.to_le_bytes());
+        self.ask(Syscall::Write, &[Arg::Is(fd), more, Arg::Is(8)], want);
+    }
+
+    /// The counters of `eventfd2`.
+    pub fn counters(isa: TargetIsa) -> Self {
+        const A: i64 = -EAGAIN;
+        const I: i64 = -EINVAL;
+        const F: i64 = -EFAULT;
+        const MOST: u64 = u64::MAX - 1;
+        let is = Arg::Is;
+        let (make, read, write) = (Syscall::Eventfd2, Syscall::Read, Syscall::Write);
+        let mut calls = Self::afresh();
+        let nothing = calls.room(8, &[]);
+        let five = calls.put(&5u64.to_le_bytes());
+        for flag in (0..32).map(|bit| 1 << bit) {
+            if flag & (EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) == 0 {
+                calls.ask(make, &[is(0), is(flag)], I);
+            }
+        }
+
+        // It starts with 32 bits.
+        calls.ask(make, &[is(HIGH | 5), is(HIGH)], 3);
+        calls.says(3, O_RDWR, false);
+        calls.counts(3, 5);
+        let quiet = is(O_NONBLOCK | O_CLOEXEC);
+        calls.ask(make, &[is(u64::MAX), quiet], 4);
+        calls.says(4, O_RDWR | O_NONBLOCK, true);
+        calls.counts(4, u32::MAX.into());
+        for (room, len, want) in [
+            (nothing, 8, A),
+            (nothing, 9, A),
+            (NOWHERE, 8, A),
+            (nothing, 0, I),
+            (nothing, 7, I),
+            (NOWHERE, 7, I),
+        ] {
+            calls.ask(read, &[is(4), room, is(len)], want);
+        }
+        for (from, len, want) in [
+            (five, 0, I),
+            (five, 7, I),
+            (five, 9, I),
+            (five, 16, I),
+            (NOWHERE, 7, I),
+            (NOWHERE, 8, F),
+        ] {
+            calls.ask(write, &[is(4), from, is(len)], want);
+        }
+        calls.counts_nothing(4);
+
+        // The largest number of all is no number, and the one before is the most.
+        calls.grows(4, u64::MAX, I);
+        calls.grows(4, 0, 8);
+        calls.counts_nothing(4);
+        calls.grows(4, MOST, 8);
+        calls.grows(4, u64::MAX, I);
+        calls.grows(4, 1, A);
+        calls.grows(4, 0, 8);
+        let more = calls.room(16, &MOST.to_le_bytes());
+        calls.ask(read, &[is(4), more, is(16)], 8);
+        calls.counts_nothing(4);
+
+        // What there is no place for is gone all the same.
+        calls.grows(4, 5, 8);
+        calls.ask(read, &[is(4), NOWHERE, is(8)], F);
+        calls.counts_nothing(4);
+
+        calls.ask(make, &[is(2), is(EFD_SEMAPHORE | O_NONBLOCK)], 5);
+        calls.counts(5, 1);
+        calls.grows(5, 2, 8);
+        for _ in 0..3 {
+            calls.counts(5, 1);
+        }
+        calls.counts_nothing(5);
+
+        // However a read is parted, it is one. Each part of a write is one of its own.
+        let (readv, writev) = (Syscall::Readv, Syscall::Writev);
+        let number = 0x0807_0605_0403_0201u64;
+        for lens in [&[4, 4][..], &[8, 8], &[0, 8], &[3, 5, 8], &[16]] {
+            calls.grows(4, number, 8);
+            let bytes = number.to_le_bytes();
+            let mut rest = &bytes[..];
+            let parts: Vec<_> = lens
+                .iter()
+                .map(|&len| {
+                    let (part, more) = rest.split_at(rest.len().min(len));
+                    rest = more;
+                    (calls.room(len.max(1), part), len as u64)
+                })
+                .collect();
+            let list = calls.list(&parts);
+            calls.ask(readv, &[is(4), list, is(parts.len() as u64)], 8);
+            calls.counts_nothing(4);
+        }
+        calls.grows(4, 5, 8);
+        let short = calls.list(&[(nothing, 4)]);
+        calls.ask(readv, &[is(4), short, is(1)], I);
+        calls.ask(readv, &[is(4), NULL, is(0)], 0);
+        calls.counts(4, 5);
+        calls.grows(4, 5, 8);
+        let half = calls.room_for(8, Fill::Any(8));
+        let hole = calls.list(&[(half, 4), (NOWHERE, 4)]);
+        calls.ask(readv, &[is(4), hole, is(2)], F);
+        calls.counts_nothing(4);
+
+        let (one, most) = (1u64.to_le_bytes(), MOST.to_le_bytes());
+        let (one, most) = (calls.put(&one), calls.put(&most));
+        let ones = calls.put(&u64::MAX.to_le_bytes());
+        for (parts, want, left) in [
+            (&[(five, 4), (five, 4)][..], I, None),
+            (&[(five, 0), (five, 8)], I, None),
+            (&[(five, 16)], I, None),
+            (&[], 0, None),
+            (&[(one, 8), (five, 8)], 16, Some(6)),
+            (&[(one, 8), (five, 0)], 8, Some(1)),
+            (&[(one, 8), (NOWHERE, 8)], 8, Some(1)),
+            (&[(five, 8), (most, 8)], 8, Some(5)),
+            (&[(five, 8), (ones, 8), (one, 8)], 8, Some(5)),
+        ] {
+            let list = calls.list(parts);
+            calls.ask(writev, &[is(4), list, is(parts.len() as u64)], want);
+            match left {
+                Some(number) => calls.counts(4, number),
+                None => calls.counts_nothing(4),
+            }
+        }
+        calls.ask(Syscall::Lseek, &[is(4), is(5), is(SEEK_SET)], 0);
+        if isa == TargetIsa::X86_64 {
+            calls.ask(Syscall::Eventfd, &[is(HIGH | 7), is(u64::MAX)], 6);
+            calls.says(6, O_RDWR, false);
+            calls.counts(6, 7);
+        }
+        calls
+    }
+
+    /// A `struct itimerspec`.
+    fn timer(&mut self, every: (i64, i64), first: (i64, i64)) -> Arg {
+        self.two_times([every, first])
+    }
+
+    /// Set the timer `fd` to expire once, and wait until it has.
+    fn rings(&mut self, fd: u64) {
+        let soon = self.timer((0, 0), (0, NAP_NS / 4));
+        let args = [Arg::Is(fd), Arg::Is(0), soon, NULL];
+        self.ask(Syscall::TimerfdSettime, &args, 0);
+        self.naps();
+    }
+
+    /// Let a while pass that is longer than the timers here take.
+    fn naps(&mut self) {
+        self.naps_for(NAP_NS);
+    }
+
+    fn naps_for(&mut self, nanos: i64) {
+        let nap = self.time(0, nanos);
+        self.ask(Syscall::Nanosleep, &[nap, NULL], 0);
+    }
+
+    /// The other end of a connection may keep an acknowledgment back, for less than half a
+    /// second (RFC 1122, 4.2.3.2).
+    fn outlasts_an_acknowledgment(&mut self) {
+        self.naps_for(500_000_000);
+    }
+
+    /// The timers of `timerfd_create`.
+    pub fn timers() -> Self {
+        const A: i64 = -EAGAIN;
+        const B: i64 = -EBADF;
+        const I: i64 = -EINVAL;
+        const F: i64 = -EFAULT;
+        // Some days, of which some seconds may have passed.
+        const FAR: i64 = 0x10_00FF;
+        const MINUTES: u64 = !0xFF;
+        let is = Arg::Is;
+        let make = Syscall::TimerfdCreate;
+        let (set, get) = (Syscall::TimerfdSettime, Syscall::TimerfdGettime);
+        let mut calls = Self::afresh();
+        let nothing = calls.room(8, &[]);
+        for clock in [u64::MAX, 2, 3, 4, 5, 6, 10, 11, 12, 13] {
+            calls.ask(make, &[is(clock), is(0)], I);
+            calls.ask(make, &[is(clock), is(1)], I);
+        }
+        for flag in (0..32).map(|bit| 1 << bit) {
+            if flag & (O_NONBLOCK | O_CLOEXEC) == 0 {
+                calls.ask(make, &[is(CLOCK_MONOTONIC), is(flag)], I);
+            }
+        }
+        calls.ask(make, &[is(HIGH | CLOCK_REALTIME), is(HIGH)], 3);
+        calls.says(3, O_RDWR, false);
+        let quiet = is(O_NONBLOCK | O_CLOEXEC);
+        calls.ask(make, &[is(CLOCK_MONOTONIC), quiet], 4);
+        calls.says(4, O_RDWR | O_NONBLOCK, true);
+        calls.ask(make, &[is(CLOCK_BOOTTIME), is(O_NONBLOCK)], 5);
+        calls.pipes([6, 7]);
+
+        // What it is told is looked at first, then the time, and only then the descriptor.
+        let far = calls.timer((0, 0), (FAR, 0));
+        for (fd, flags, new, want) in [
+            (4, 0, NULL, F),
+            (4, 0, NOWHERE, F),
+            (4, 4, NULL, F),
+            (6, 0, NULL, F),
+            (CLOSED, 0, NOWHERE, F),
+            (CLOSED, 4, far, I),
+            (CLOSED, 0, far, B),
+            (6, 4, far, I),
+            (6, 0, far, I),
+        ] {
+            calls.ask(set, &[is(fd), is(flags), new, NULL], want);
+        }
+        for flag in (2..32).map(|bit| 1 << bit) {
+            calls.ask(set, &[is(4), is(flag), far, NULL], I);
+        }
+        for (every, first) in [
+            ((0, 0), (1, 1_000_000_000)),
+            ((0, 0), (1, -1)),
+            ((0, 0), (-1, 0)),
+            ((1, 1_000_000_000), (1, 0)),
+            ((1, -1), (1, 0)),
+            ((-1, 0), (1, 0)),
+            ((1, 1_000_000_000), (0, 0)),
+        ] {
+            let bad = calls.timer(every, first);
+            calls.ask(set, &[is(4), is(0), bad, NULL], I);
+            calls.ask(set, &[is(CLOSED), is(0), bad, NULL], I);
+        }
+        let never = [0; 32];
+        let room = calls.room(32, &never);
+        calls.ask(get, &[is(4), room], 0);
+        for (fd, want) in [(4, F), (CLOSED, B), (6, I)] {
+            calls.ask(get, &[is(fd), NOWHERE], want);
+        }
+
+        // It is set even if there is no place for what it was.
+        let runs = |calls: &mut Self, every: i64| {
+            let place = calls.next();
+            let room = calls.put(&[UNTOUCHED; 32]);
+            let every = [every, 0].map(i64::to_le_bytes);
+            calls.holds(place, Fill::These(every.as_flattened().to_vec()));
+            calls.holds(place + 16, Fill::Bits(MINUTES, FAR as u64, 8));
+            calls.holds(place + 24, Fill::Any(8));
+            room
+        };
+        let every = calls.timer((3, 0), (FAR, 0));
+        calls.ask(set, &[is(4), is(0), every, NOWHERE], F);
+        let room = runs(&mut calls, 3);
+        calls.ask(get, &[is(4), room], 0);
+        let room = runs(&mut calls, 3);
+        let stop = calls.timer((0, 0), (0, 0));
+        calls.ask(set, &[is(4), is(HIGH), stop, room], 0);
+        let room = calls.room(32, &never);
+        calls.ask(set, &[is(4), is(0), far, room], 0);
+        // Without a first time it never expires, and still says how often it would.
+        let only = calls.timer((5, 0), (0, 0));
+        calls.ask(set, &[is(4), is(0), only, NULL], 0);
+        let mut said = never;
+        said[0] = 5;
+        let room = calls.room(32, &said);
+        calls.ask(get, &[is(4), room], 0);
+        calls.counts_nothing(4);
+
+        for (room, len, want) in [(nothing, 8, A), (NOWHERE, 8, A), (nothing, 7, I)] {
+            calls.ask(Syscall::Read, &[is(4), room, is(len)], want);
+        }
+        for len in [0, 4, 8, 16] {
+            calls.ask(Syscall::Write, &[is(4), nothing, is(len)], I);
+        }
+        calls.ask(Syscall::Lseek, &[is(4), is(5), is(SEEK_SET)], 0);
+
+        // One that expired says so until somebody reads it.
+        calls.rings(4);
+        let room = calls.room(32, &never);
+        calls.ask(get, &[is(4), room], 0);
+        calls.ask(Syscall::Read, &[is(4), nothing, is(7)], I);
+        calls.counts(4, 1);
+        calls.counts_nothing(4);
+        calls.rings(4);
+        calls.ask(Syscall::Read, &[is(4), NOWHERE, is(8)], F);
+        calls.counts_nothing(4);
+        calls.rings(4);
+        let halves = [
+            (calls.room(4, &[1, 0, 0, 0]), 4),
+            (calls.room(4, &[0; 4]), 4),
+        ];
+        let halves = calls.list(&halves);
+        calls.ask(Syscall::Readv, &[is(4), halves, is(2)], 8);
+        // The pieces before one that is nowhere count, and the rest is lost.
+        for (size, want) in [(2, 2), (0, F)] {
+            calls.rings(4);
+            let start = calls.room(2, &[1, 0][..size]);
+            let hole = calls.list(&[(start, size as u64), (NOWHERE, 8 - size as u64)]);
+            calls.ask(Syscall::Readv, &[is(4), hole, is(2)], want);
+            calls.counts_nothing(4);
+        }
+        // Nobody reads this one any more.
+        calls.rings(4);
+        calls.ask(set, &[is(4), is(0), far, NULL], 0);
+        calls.counts_nothing(4);
+        // One that nobody read for a while counts how often it expired.
+        let often = calls.timer((0, NAP_NS / 8), (0, NAP_NS / 8));
+        calls.ask(set, &[is(4), is(0), often, NULL], 0);
+        calls.naps();
+        let room = calls.room_for(8, Fill::New(8));
+        calls.ask(Syscall::Read, &[is(4), room, is(8)], 8);
+        calls.ask(set, &[is(4), is(0), stop, NULL], 0);
+        calls.counts_nothing(4);
+
+        // At a time of its clock. If that has passed, it expires, if perhaps only after a moment.
+        let past = calls.timer((0, 0), (0, 1));
+        for some in [&[(3, 1), (4, 1), (5, 1)][..], &[(4, 3), (5, 3)]] {
+            for &(fd, flags) in some {
+                calls.ask(set, &[is(fd), is(flags), past, NULL], 0);
+            }
+            calls.naps();
+            for &(fd, _) in some {
+                calls.counts(fd, 1);
+            }
+        }
+        // Every 400,000,000 seconds of the date, four of which have passed until 2033. A read
+        // tells of all of them, once.
+        calls.ask(make, &[is(CLOCK_REALTIME), quiet], 8);
+        let dates = calls.timer((400_000_000, 0), (400_000_000, 0));
+        calls.ask(set, &[is(8), is(1), dates, NULL], 0);
+        calls.naps();
+        calls.counts(8, 4);
+        calls.counts_nothing(8);
+        calls.ask(set, &[is(4), is(2), far, NULL], 0);
+        let room = runs(&mut calls, 0);
+        calls.ask(get, &[is(4), room], 0);
+        // No machine has run for this long.
+        let later = calls.timer((0, 0), (HIGH as i64, 0));
+        calls.ask(set, &[is(5), is(1), later, NULL], 0);
+        calls.counts_nothing(5);
+        // This one waits until it expires.
+        let soon = calls.timer((0, 0), (0, NAP_NS / 4));
+        calls.ask(set, &[is(3), is(0), soon, NULL], 0);
+        calls.counts(3, 1);
+        calls
+    }
+
+    /// A list of `struct pollfd`: a descriptor, what is asked, and what the calls find.
+    fn polled(&mut self, entries: &[(u64, u32, u32)]) -> Arg {
+        let wire = |finds: bool| -> Vec<u8> {
+            let one = |&(fd, asks, found): &(u64, u32, u32)| {
+                let found = if finds { found } else { 0x5A5A };
+                (u64::from(found) << 48 | u64::from(asks) << 32 | u64::from(fd as u32))
+                    .to_le_bytes()
+            };
+            entries.iter().flat_map(one).collect()
+        };
+        self.changes(&wire(false), &wire(true))
+    }
+
+    /// Ask each of these files, which shows what is said with it, for several things.
+    fn polls_each(&mut self, files: &[(u64, u32)]) {
+        const ANYWAY: u32 = POLLERR | POLLHUP | POLLNVAL;
+        let asks = [0x7FFF, 0, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM];
+        let entries: Vec<_> = files
+            .iter()
+            .flat_map(|&(fd, shows)| asks.map(|asks| (fd, asks, shows & (asks | ANYWAY))))
+            .collect();
+        let found = entries.iter().filter(|(_, _, found)| *found != 0).count();
+        let (list, now) = (self.polled(&entries), self.time(0, 0));
+        let args = [list, Arg::Is(entries.len() as u64), now, NULL, NULL];
+        self.ask(Syscall::Ppoll, &args, found as i64);
+    }
+
+    /// Ask `pselect6` for the descriptors below `count` in three sets, each with what it is
+    /// before and after, if there is one.
+    fn selects(&mut self, count: u64, sets: [&[(u64, u64)]; 3], want: i64) {
+        let mut args = [Arg::Is(count), NULL, NULL, NULL, self.time(0, 0), NULL];
+        for (arg, words) in args[1..4].iter_mut().zip(sets) {
+            if !words.is_empty() {
+                let (before, after): (Vec<u64>, Vec<u64>) = words.iter().copied().unzip();
+                let bytes = |words: Vec<u64>| -> Vec<u8> {
+                    words.into_iter().flat_map(u64::to_le_bytes).collect()
+                };
+                *arg = self.changes(&bytes(before), &bytes(after));
+            }
+        }
+        self.ask(Syscall::Pselect6, &args, want);
+    }
+
+    /// `poll` and `select` in all their forms. `file` is a new file, and `dir` a directory.
+    pub fn polls(isa: TargetIsa, file: &str, dir: &str) -> Self {
+        const B: i64 = -EBADF;
+        const I: i64 = -EINVAL;
+        const F: i64 = -EFAULT;
+        const READS: u32 = POLLIN | POLLRDNORM;
+        const WRITES: u32 = POLLOUT | POLLWRNORM;
+        const BOTH: u32 = READS | WRITES;
+        const NOBODY: u64 = u64::MAX;
+        let is = Arg::Is;
+        let bits = |fds: &[u64]| fds.iter().fold(0u64, |bits, fd| bits | 1 << fd);
+        let mut calls = Self::afresh();
+        let path = calls.put(format!("{file}\0").as_bytes());
+        let dir = calls.put(format!("{dir}\0").as_bytes());
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let some = calls.put(DIGITS);
+        for (path, flags, fd) in [
+            (path, O_RDWR | O_CREAT, 3),
+            (path, O_WRONLY, 4),
+            (dir, O_RDONLY, 5),
+            (path, O_PATH, 6),
+        ] {
+            calls.ask(Syscall::Openat, &[here, path, is(flags), is(0o600)], fd);
+        }
+        calls.pipes([7, 8]);
+        calls.pipes([9, 10]);
+        calls.ask(Syscall::Write, &[is(10), some, is(2)], 2);
+        calls.ask(Syscall::Eventfd2, &[is(0), is(O_NONBLOCK)], 11);
+        calls.ask(Syscall::Eventfd2, &[is(1), is(O_NONBLOCK)], 12);
+        let timer = [is(CLOCK_MONOTONIC), is(O_NONBLOCK)];
+        calls.ask(Syscall::TimerfdCreate, &timer, 13);
+        calls.ask(Syscall::EpollCreate1, &[is(0)], 14);
+
+        // What each file shows.
+        calls.polls_each(&[
+            (3, BOTH),
+            (4, BOTH),
+            (5, BOTH),
+            (6, POLLNVAL),
+            (7, 0),
+            (8, WRITES),
+            (9, READS),
+            (10, WRITES),
+            (11, POLLOUT),
+            (12, POLLIN | POLLOUT),
+            (13, 0),
+            (14, 0),
+            (CLOSED, POLLNVAL),
+            (NOBODY, 0),
+        ]);
+        let all = bits(&[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        let after = [
+            bits(&[3, 4, 5, 6, 9, 12]),
+            bits(&[3, 4, 5, 6, 8, 10, 11, 12]),
+            bits(&[6]),
+        ];
+        let sets = after.map(|after| [(all, after), (NOBODY, NOBODY)]);
+        calls.selects(15, [&sets[0], &sets[1], &sets[2]], 6 + 8 + 1);
+
+        // The ends of a pipe without the other one, a counter that is full, a timer that has
+        // expired, and a set that has something to give.
+        calls.ask(Syscall::Close, &[is(8)], 0);
+        calls.ask(Syscall::Close, &[is(9)], 0);
+        calls.pipes([8, 9]);
+        calls.ask(Syscall::Write, &[is(9), some, is(2)], 2);
+        calls.ask(Syscall::Close, &[is(9)], 0);
+        calls.grows(12, u64::MAX - 2, 8);
+        calls.rings(13);
+        let event = calls.put(&event(isa, (POLLIN, 1)));
+        let add = [is(14), is(EPOLL_CTL_ADD), is(12), event];
+        calls.ask(Syscall::EpollCtl, &add, 0);
+        calls.polls_each(&[
+            (7, POLLHUP),
+            (8, READS | POLLHUP),
+            (10, WRITES | POLLERR),
+            (12, POLLIN),
+            (13, POLLIN),
+            (14, READS),
+        ]);
+        let all = bits(&[7, 8, 10, 12, 13, 14]);
+        let sets = [all, bits(&[10])].map(|after| [(all, after)]);
+        calls.selects(15, [&sets[0], &sets[1], &[(all, 0)]], 7);
+        for fd in 3..=6 {
+            calls.ask(Syscall::Close, &[is(fd)], 0);
+        }
+        calls.pipes([3, 4]);
+        // More than fits in a pipe, and behind it a page that is closed.
+        let len = 16 * PAGE;
+        let private = is(MAP_PRIVATE | MAP_ANONYMOUS);
+        let access = is(PROT_READ | PROT_WRITE);
+        let memory = calls.maps([NULL, is(len + PAGE), access, private, is(NOBODY), NULL]);
+        let (start, end) = (Arg::Got(memory, 0), Arg::Got(memory, len as i64));
+        calls.ask(Syscall::Mprotect, &[end, is(PAGE), NULL], 0);
+        calls.ask_for(Syscall::Write, &[is(4), start, is(len)], Want::Any);
+        calls.polls_each(&[(3, READS), (4, 0)]);
+        // Nobody reads it any more, and it is still full. An error is something to read and to
+        // write for `select`.
+        calls.ask(Syscall::Close, &[is(3)], 0);
+        calls.polls_each(&[(4, POLLERR)]);
+        let four = bits(&[4]);
+        calls.selects(5, [&[(four, four)], &[(four, four)], &[(four, 0)]], 2);
+
+        // What `ppoll` refuses, and in which order.
+        let now = calls.time(0, 0);
+        let bad_times = [(-1, 0), (0, 1_000_000_000), (0, -1)].map(|(s, ns)| calls.time(s, ns));
+        let nobody = calls.polled(&[(NOBODY, READS, 0); 17]);
+        let mask = calls.put(&[0; 8]);
+        let poll = Syscall::Ppoll;
+        for (list, count, want) in [
+            (NULL, 0, 0),
+            (NOWHERE, 0, 0),
+            (NOWHERE, HIGH, 0),
+            (NOWHERE, 1, F),
+            (NULL, 1, F),
+            (Arg::Got(memory, len as i64 - 8), 2, F),
+            (nobody, u64::MAX, I),
+            (nobody, u64::from(u32::MAX), I),
+        ] {
+            calls.ask(poll, &[list, is(count), now, NULL, NULL], want);
+        }
+        for time in bad_times {
+            calls.ask(poll, &[NULL, NULL, time, NULL, NULL], I);
+            calls.ask(poll, &[NOWHERE, is(1), time, NOWHERE, is(8)], I);
+        }
+        for (time, mask, size, want) in [
+            (NOWHERE, NULL, 0, F),
+            (NOWHERE, mask, 4, F),
+            (now, mask, 4, I),
+            (now, NOWHERE, 4, I),
+            (now, NOWHERE, 8, F),
+            (now, mask, 8, 0),
+            (now, NULL, 4, 0),
+        ] {
+            calls.ask(poll, &[nobody, is(1), time, mask, is(size)], want);
+        }
+        // A program that can have fewer files open can ask about fewer at once.
+        let limit = |calls: &mut Self, soft: u64| {
+            let limits = calls.put(&soft_and_hard(soft, 256));
+            calls.ask(Syscall::Setrlimit, &[is(RLIMIT_NOFILE), limits], 0);
+        };
+        limit(&mut calls, 16);
+        calls.ask(poll, &[nobody, is(16), now, NULL, NULL], 0);
+        calls.ask(poll, &[nobody, is(17), now, NULL, NULL], I);
+        calls.ask(poll, &[NOWHERE, is(17), now, NULL, NULL], I);
+        calls.ask(poll, &[nobody, is(17), now, NOWHERE, is(8)], F);
+        calls.ask(poll, &[nobody, is(17), NOWHERE, NULL, NULL], F);
+        limit(&mut calls, 256);
+        calls.ask(poll, &[nobody, is(17), now, NULL, NULL], 0);
+
+        // How much of the time is left is written over it, whatever became of the call.
+        const FAR: i64 = 0x10_00FF;
+        let far = |calls: &mut Self| {
+            let place = calls.next();
+            let time = calls.time(FAR, 0);
+            calls.holds(place, Fill::Bits(!0xFF, FAR as u64, 8));
+            calls.holds(place + 8, Fill::Any(8));
+            time
+        };
+        let soon = [0, NAP_NS / 4].map(i64::to_le_bytes).concat();
+        let time = calls.changes(&soon, &[0; 16]);
+        calls.ask(poll, &[NULL, NULL, time, NULL, NULL], 0);
+        let time = calls.changes(&soon, &[0; 16]);
+        let select = Syscall::Pselect6;
+        calls.ask(select, &[NULL, NULL, NULL, NULL, time, NULL], 0);
+        let ready = calls.polled(&[(12, POLLIN, POLLIN)]);
+        let time = far(&mut calls);
+        calls.ask(poll, &[ready, is(1), time, NULL, NULL], 1);
+        let twelve = bits(&[12]);
+        let set = calls.put(&twelve.to_le_bytes());
+        let time = far(&mut calls);
+        calls.ask(select, &[is(13), set, NULL, NULL, time, NULL], 1);
+        // The program can only read this page of zeros.
+        let access = is(PROT_READ);
+        calls.ask(Syscall::Mprotect, &[start, is(PAGE), access], 0);
+        calls.ask(poll, &[start, is(1), now, NULL, NULL], F);
+        calls.ask(poll, &[NULL, NULL, start, NULL, NULL], 0);
+        calls.ask(select, &[NULL, NULL, NULL, NULL, start, NULL], 0);
+        calls.ask(select, &[is(1), start, NULL, NULL, now, NULL], F);
+
+        // What `pselect6` refuses, and in which order.
+        let good = calls.list(&[(mask, 8)]);
+        let short = calls.list(&[(mask, 4)]);
+        let hole = calls.list(&[(NOWHERE, 8)]);
+        let none = calls.list(&[(NULL, 4)]);
+        for (count, set, time, pair, want) in [
+            (0, NOWHERE, now, NULL, 0),
+            (HIGH, NOWHERE, now, NULL, 0),
+            (NOBODY, NULL, now, NULL, I),
+            (NOBODY, NOWHERE, now, NULL, I),
+            (13, NOWHERE, now, NULL, F),
+            (13, NOWHERE, bad_times[1], NULL, I),
+            (NOBODY, set, NOWHERE, NULL, F),
+            (13, set, bad_times[0], NOWHERE, F),
+            (13, set, bad_times[1], hole, I),
+            (13, set, now, NOWHERE, F),
+            (NOBODY, set, now, short, I),
+            (NOBODY, set, now, hole, F),
+            (13, set, now, none, 1),
+            (13, set, now, good, 1),
+            (HIGH | 13, set, NULL, NULL, 1),
+        ] {
+            calls.ask(select, &[is(count), set, NULL, NULL, time, pair], want);
+        }
+        // The numbers that the program's table has room for are looked at and no others,
+        // however many it asks for.
+        let more = bits(&[12, 40]);
+        for count in [41, 64, 1024, 1_000_000] {
+            calls.selects(count, [&[(more, more), (NOBODY, NOBODY)], &[], &[]], B);
+        }
+        calls.selects(40, [&[(more, twelve)], &[(more, 0)], &[]], 1);
+        calls.selects(12, [&[(more, 0)], &[], &[]], 0);
+        calls.selects(
+            1_000_000,
+            [&[(twelve, twelve), (NOBODY, NOBODY)], &[], &[]],
+            1,
+        );
+        calls.ask(Syscall::Fcntl, &[is(12), is(F_DUPFD), is(70)], 70);
+        let (seventy, hundred) = (bits(&[70 - 64]), bits(&[100 - 64]));
+        let words = [(twelve, twelve), (seventy, seventy), (NOBODY, NOBODY)];
+        calls.selects(1_000_000, [&words, &[], &[]], 2);
+        calls.selects(70, [&[(twelve, twelve), (seventy, 0)], &[], &[]], 1);
+        calls.ask(Syscall::Close, &[is(70)], 0);
+        for word in [seventy, hundred] {
+            let words = [(twelve, twelve), (word, word), (NOBODY, NOBODY)];
+            calls.selects(1025, [&words, &[], &[]], B);
+        }
+
+        if isa == TargetIsa::X86_64 {
+            let list = calls.polled(&[(12, POLLIN, POLLIN), (11, POLLIN, 0)]);
+            let (poll, select) = (Syscall::Poll, Syscall::Select);
+            for (count, time, want) in [(2, 0, 1), (2, u64::MAX, 1), (2, HIGH, 1)] {
+                calls.ask(poll, &[list, is(count), is(time)], want);
+            }
+            calls.ask(poll, &[NULL, NULL, is(5)], 0);
+            calls.ask(poll, &[NOWHERE, is(1), NULL], F);
+            calls.ask(select, &[is(13), set, NULL, NULL, NULL], 1);
+            let micros = [0, NAP_NS / 4_000].map(i64::to_le_bytes).concat();
+            let time = calls.changes(&micros, &[0; 16]);
+            calls.ask(select, &[NULL, NULL, NULL, NULL, time], 0);
+            calls.ask(select, &[NULL, NULL, NULL, NULL, NOWHERE], F);
+            // The microseconds may be whole seconds too, and only the sum has to be good. How
+            // much is left of nothing is not written.
+            for (sec, micros, want) in [
+                (0, -1, I),
+                (1, -1, I),
+                (1, -999_999, I),
+                (1, -1_000_001, I),
+                (0, -1_000_000, I),
+                (-1, 0, I),
+                (-1, 999_999, I),
+                (i64::MAX, 1_000_000, I),
+                (1, -1_000_000, 1),
+                (-1, 1_000_000, 1),
+                (-2, 2_000_000, 1),
+            ] {
+                let time = calls.time(sec, micros);
+                calls.ask(select, &[is(13), set, NULL, NULL, time], want);
+            }
+            for (sec, micros) in [(0, 1_000_000), (0, 1_999_999), (2, -1_000_000)] {
+                let place = calls.next();
+                let time = calls.time(sec, micros);
+                calls.holds(place, Fill::Any(16));
+                calls.ask(select, &[is(13), set, NULL, NULL, time], 1);
+            }
+        }
+        calls
+    }
+
+    /// What a set takes and what it refuses, under which name it knows a file, and what a wait
+    /// refuses. `file` is a new file, and `dir` a directory.
+    pub fn sets(isa: TargetIsa, file: &str, dir: &str) -> Self {
+        const B: i64 = -EBADF;
+        const I: i64 = -EINVAL;
+        const F: i64 = -EFAULT;
+        const P: i64 = -EPERM;
+        const N: i64 = -ENOENT;
+        const ADD: u64 = EPOLL_CTL_ADD;
+        const DEL: u64 = EPOLL_CTL_DEL;
+        const MOD: u64 = EPOLL_CTL_MOD;
+        const SET: u64 = 3;
+        const OTHER: u64 = 4;
+        const REGULAR: u64 = 5;
+        const PIPE: u64 = 8;
+        const COUNTER: u64 = 10;
+        const NOBODY: u64 = u64::MAX;
+        let is = Arg::Is;
+        let mut w = Watching::new(isa);
+        let make = Syscall::EpollCreate1;
+        for flag in (0..32).map(|bit| 1 << bit) {
+            if flag != O_CLOEXEC {
+                w.ask(make, &[is(flag)], I);
+            }
+        }
+        w.ask(make, &[is(HIGH)], SET as i64);
+        w.calls.says(SET, O_RDWR, false);
+        w.ask(make, &[is(O_CLOEXEC)], OTHER as i64);
+        w.calls.says(OTHER, O_RDWR, true);
+        let path = w.calls.put(format!("{file}\0").as_bytes());
+        let dir = w.calls.put(format!("{dir}\0").as_bytes());
+        let here = is(i64::from(AT_FDCWD) as u64);
+        for (path, flags, fd) in [
+            (path, O_RDWR | O_CREAT, REGULAR),
+            (dir, O_RDONLY, 6),
+            (path, O_PATH, 7),
+        ] {
+            let args = [here, path, is(flags), is(0o600)];
+            w.ask(Syscall::Openat, &args, fd as i64);
+        }
+        w.calls.pipes([PIPE, 9]);
+        w.counter(COUNTER);
+        let some = w.calls.put(DIGITS);
+        for (at, len) in [(some, 8), (some, 0), (NOWHERE, 8)] {
+            w.ask(Syscall::Read, &[is(SET), at, is(len)], I);
+            w.ask(Syscall::Write, &[is(SET), at, is(len)], I);
+        }
+        w.ask(Syscall::Lseek, &[is(SET), is(5), is(SEEK_SET)], 0);
+
+        for (fd, wants) in [
+            (REGULAR, [P; 4]),
+            (6, [P; 4]),
+            (7, [B; 4]),
+            (CLOSED, [B; 4]),
+            (NOBODY, [B; 4]),
+            (SET, [I; 4]),
+            (OTHER, [0, 0, 0, N]),
+            (PIPE, [0, 0, 0, N]),
+            (9, [0, 0, 0, N]),
+            (COUNTER, [0, 0, 0, N]),
+        ] {
+            for (op, want) in [ADD, MOD, DEL, DEL].into_iter().zip(wants) {
+                w.control((SET, op, fd), (POLLIN, 1), want);
+            }
+        }
+        // Which reason comes first.
+        let what = w.calls.put(&event(isa, (POLLIN, 1)));
+        for (set, op, fd, what, want) in [
+            (CLOSED, ADD, COUNTER, NOWHERE, F),
+            (CLOSED, ADD, COUNTER, NULL, F),
+            (CLOSED, 9, COUNTER, what, B),
+            (CLOSED, DEL, COUNTER, NOWHERE, B),
+            (PIPE, ADD, COUNTER, NOWHERE, F),
+            (SET, ADD, CLOSED, NOWHERE, F),
+            (CLOSED, ADD, CLOSED, what, B),
+            (PIPE, ADD, CLOSED, what, B),
+            (PIPE, ADD, REGULAR, what, P),
+            (PIPE, ADD, PIPE, what, I),
+            (PIPE, ADD, COUNTER, what, I),
+            (SET, 9, COUNTER, what, I),
+            (SET, 0, COUNTER, what, I),
+            (SET, 9, COUNTER, NOWHERE, F),
+            (SET, 9, CLOSED, what, B),
+            (SET, 9, REGULAR, what, P),
+            (SET, MOD, COUNTER, what, N),
+            (SET, MOD, COUNTER, NOWHERE, F),
+            (SET, ADD, REGULAR, NOWHERE, F),
+            (SET, DEL, REGULAR, NOWHERE, P),
+            (SET, ADD, SET, NOWHERE, F),
+            (SET, DEL, SET, NOWHERE, I),
+            (SET, HIGH | ADD, COUNTER, what, 0),
+            (SET, ADD, COUNTER, what, -EEXIST),
+            (SET, ADD, COUNTER, NOWHERE, F),
+            (SET, DEL, COUNTER, NOWHERE, 0),
+            (SET, DEL, COUNTER, NOWHERE, N),
+        ] {
+            let args = [is(set), is(op), is(fd), what];
+            w.ask(Syscall::EpollCtl, &args, want);
+        }
+
+        // It knows an open file by a number that it was given for it. Whoever closes that
+        // number takes the way to its entry away, and not the entry.
+        w.calls.grows(COUNTER, 1, 8);
+        w.ask(Syscall::Dup, &[is(COUNTER)], 11);
+        w.control((SET, ADD, COUNTER), (POLLIN, 1), 0);
+        for op in [MOD, DEL] {
+            w.control((SET, op, 11), (POLLIN, 1), N);
+        }
+        w.adds(SET, 11, (POLLIN, 3));
+        w.gives(SET, &[(POLLIN, 1), (POLLIN, 3)]);
+        w.close(11);
+        w.gives(SET, &[(POLLIN, 1), (POLLIN, 3)]);
+        for op in [MOD, DEL] {
+            w.control((SET, op, 11), (POLLIN, 1), B);
+        }
+        w.counter(11);
+        // All of its word comes back.
+        const WIDE: u64 = 0x8877_6655_4433_2211;
+        w.adds(SET, 11, (POLLIN, WIDE));
+        w.gives(SET, &[(POLLIN, 1), (POLLIN, 3)]);
+        w.calls.grows(11, 1, 8);
+        w.gives(SET, &[(POLLIN, 1), (POLLIN, 3), (POLLIN, WIDE)]);
+        w.drops(SET, 11);
+        w.gives(SET, &[(POLLIN, 1), (POLLIN, 3)]);
+        w.close(COUNTER);
+        w.gives(SET, &[]);
+        w.close(11);
+
+        // What a wait refuses, and in which order.
+        let wait = Syscall::EpollPwait;
+        let mask = w.calls.put(&[0; 8]);
+        let most = i32::MAX as u64 / event(isa, (0, 0)).len() as u64;
+        for (set, room, most, mask, size, want) in [
+            (SET, NOWHERE, 0, NULL, 8, I),
+            (SET, NOWHERE, NOBODY, NULL, 8, I),
+            (SET, NOWHERE, u64::from(u32::MAX), NULL, 8, I),
+            (SET, NOWHERE, most + 1, NULL, 8, I),
+            (SET, NOWHERE, most, NULL, 8, 0),
+            (SET, NOWHERE, HIGH | 1, NULL, 8, 0),
+            (SET, NULL, 1, NULL, 8, 0),
+            (SET, NULL, 1, mask, 8, 0),
+            (SET, NULL, 1, NULL, 4, 0),
+            (CLOSED, NULL, 1, NULL, 8, B),
+            (PIPE, NULL, 1, NULL, 8, I),
+            (REGULAR, NULL, 1, NULL, 8, I),
+            (SET, NULL, 1, mask, 4, I),
+            (SET, NULL, 1, NOWHERE, 4, I),
+            (SET, NULL, 1, NOWHERE, 8, F),
+            (SET, NULL, 0, NOWHERE, 8, F),
+            (CLOSED, NULL, 1, NOWHERE, 8, F),
+            (CLOSED, NULL, 1, mask, 4, I),
+            (PIPE, NULL, 1, NOWHERE, 8, F),
+        ] {
+            let args = [is(set), room, is(most), NULL, mask, is(size)];
+            w.ask(wait, &args, want);
+        }
+        let now = w.calls.time(0, 0);
+        let bad = w.calls.time(0, 1_000_000_000);
+        for (set, most, time, mask, size, want) in [
+            (SET, 1, now, NULL, 8, 0),
+            (SET, 1, NOWHERE, NULL, 8, F),
+            (SET, 0, NOWHERE, NULL, 8, F),
+            (CLOSED, 1, NOWHERE, NULL, 8, F),
+            (SET, 1, bad, NULL, 8, I),
+            (CLOSED, 1, bad, NULL, 8, I),
+            (SET, 1, bad, NOWHERE, 8, I),
+            (SET, 1, now, mask, 4, I),
+            (SET, 0, now, NOWHERE, 8, F),
+            (CLOSED, 1, now, NOWHERE, 8, F),
+            (CLOSED, 1, now, NULL, 8, B),
+            (PIPE, 1, now, NULL, 8, I),
+        ] {
+            let args = [is(set), NULL, is(most), time, mask, is(size)];
+            w.ask(Syscall::EpollPwait2, &args, want);
+        }
+
+        // It says nothing of an event that there is no room for.
+        w.counter(10);
+        w.counter(11);
+        for fd in [10, 11] {
+            w.calls.grows(fd, 1, 8);
+            w.adds(SET, fd, (POLLIN | EPOLLET, fd));
+        }
+        w.ask(wait, &[is(SET), NOWHERE, is(8), NULL, NULL, NULL], F);
+        let access = is(PROT_READ | PROT_WRITE);
+        let private = is(MAP_PRIVATE | MAP_ANONYMOUS);
+        let args = [NULL, is(2 * PAGE), access, private, is(NOBODY), NULL];
+        let memory = w.calls.maps(args);
+        let hole = Arg::Got(memory, PAGE as i64);
+        w.ask(Syscall::Mprotect, &[hole, is(PAGE), NULL], 0);
+        let one = Arg::Got(memory, PAGE as i64 - event(isa, (0, 0)).len() as i64);
+        w.ask(wait, &[is(SET), one, is(8), NULL, NULL, NULL], 1);
+        w.gives(SET, &[(POLLIN, 11)]);
+        w.gives(SET, &[]);
+
+        // A wait ends when its time is over, and when there is something.
+        let soon = is(NAP_NS as u64 / 4_000_000);
+        w.ask(wait, &[is(SET), NOWHERE, is(8), soon, NULL, NULL], 0);
+        let time = w.calls.time(0, NAP_NS / 4);
+        let args = [is(SET), NOWHERE, is(8), time, NULL, NULL];
+        w.ask(Syscall::EpollPwait2, &args, 0);
+        w.ask(Syscall::TimerfdCreate, &[is(CLOCK_MONOTONIC), is(0)], 12);
+        w.adds(SET, 12, (POLLIN | EPOLLET, 12));
+        for forever in [NOBODY, i32::MIN as u32 as u64] {
+            let once = w.calls.timer((0, 0), (0, NAP_NS / 4));
+            w.ask(Syscall::TimerfdSettime, &[is(12), is(0), once, NULL], 0);
+            let given = event(isa, (POLLIN, 12));
+            let room = w.calls.room(given.len() + 16, &given);
+            w.ask(wait, &[is(SET), room, is(8), is(forever), NULL, NULL], 1);
+        }
+        if isa == TargetIsa::X86_64 {
+            w.ask(Syscall::EpollWait, &[is(SET), NOWHERE, is(8), soon], 0);
+            w.ask(Syscall::EpollWait, &[is(SET), NOWHERE, is(0), soon], I);
+            w.ask(Syscall::EpollCreate, &[is(0)], I);
+            w.ask(Syscall::EpollCreate, &[is(NOBODY)], I);
+            w.ask(Syscall::EpollCreate, &[is(HIGH | 1)], 13);
+            w.calls.says(13, O_RDWR, false);
+        }
+        w.calls
+    }
+
+    /// Waits on a closed number with room for no event. Linux 6.12 looks at the room first and
+    /// answers `EINVAL`, which is `refused` here, and 7.0 looks at the number and answers `EBADF`.
+    pub fn waits_on_no_set_without_room(refused: i64) -> Self {
+        let is = Arg::Is;
+        let mut calls = Self::afresh();
+        let now = calls.time(0, 0);
+        for (call, time) in [(Syscall::EpollPwait, NULL), (Syscall::EpollPwait2, now)] {
+            let args = [is(CLOSED), NULL, is(0), time, NULL, is(8)];
+            calls.ask(call, &args, refused);
+        }
+        calls
+    }
+
+    /// When a set says something of a pipe, a counter, a timer or another set.
+    pub fn edges(isa: TargetIsa) -> Self {
+        const READS: u32 = POLLIN | POLLRDNORM;
+        const WRITES: u32 = POLLOUT | POLLWRNORM;
+        const MOST: u64 = u64::MAX - 1;
+        const I: i64 = -EINVAL;
+        const L: i64 = -ELOOP;
+        let is = Arg::Is;
+        let mut w = Watching::new(isa);
+        let access = is(PROT_READ | PROT_WRITE);
+        let private = is(MAP_PRIVATE | MAP_ANONYMOUS);
+        let len = 16 * PAGE;
+        let args = [NULL, is(len), access, private, is(u64::MAX), NULL];
+        let memory = Arg::Got(w.calls.maps(args), 0);
+        let fills = |w: &mut Watching, fd: u64| {
+            let args = [is(fd), memory, is(len)];
+            w.calls.ask_for(Syscall::Write, &args, Want::Any);
+        };
+        let reads_page = |w: &mut Watching, fd: u64| {
+            let args = [is(fd), memory, is(PAGE)];
+            w.calls.ask_for(Syscall::Read, &args, Want::Any);
+        };
+
+        // Both ends of a pipe, and in how many of two waits an entry is there after each step.
+        for (way, into) in WAYS.into_iter().zip([
+            [2, 2, 2, 0, 2, 2, 2],
+            [1, 0, 0, 0, 1, 0, 1],
+            [1, 0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0, 0],
+        ]) {
+            let (how, _) = way;
+            w.set(3);
+            w.calls.pipes([4, 5]);
+            w.reads_each_way(way, [4, 5], POLLIN | POLLHUP);
+
+            let mut waits = into.into_iter();
+            let mut looks = |w: &mut Watching, bits: u32| {
+                let times = waits.next().unwrap();
+                for at in 0..2 {
+                    w.gives(3, &[(bits, 1)][..usize::from(at < times)]);
+                }
+            };
+            w.calls.pipes([4, 5]);
+            w.adds(3, 5, (POLLOUT | how, 1));
+            looks(&mut w, POLLOUT);
+            w.write(5, 1);
+            looks(&mut w, POLLOUT);
+            w.read(4, 1);
+            looks(&mut w, POLLOUT);
+            fills(&mut w, 5);
+            looks(&mut w, POLLOUT);
+            reads_page(&mut w, 4);
+            looks(&mut w, POLLOUT);
+            reads_page(&mut w, 4);
+            looks(&mut w, POLLOUT);
+            w.close(4);
+            looks(&mut w, POLLOUT | POLLERR);
+            w.close(5);
+            w.close(3);
+        }
+
+        // Which news reaches an entry goes by what it asks for, and what it then says by what
+        // the file shows.
+        w.set(3);
+        w.counter(4);
+        w.asks(3, 4, POLLOUT);
+        w.calls.grows(4, 1, 8);
+        w.news(3, POLLIN, POLLIN | POLLOUT);
+        w.calls.grows(4, 1, 8);
+        w.news(3, POLLIN, POLLIN | POLLOUT);
+        w.calls.counts(4, 2);
+        w.news(3, POLLOUT, POLLOUT);
+        w.calls.grows(4, 0, 8);
+        w.news(3, POLLIN, POLLOUT);
+        w.calls.grows(4, MOST, 8);
+        w.news(3, POLLIN, POLLIN);
+        w.calls.grows(4, 1, -EAGAIN);
+        w.news(3, 0, POLLIN);
+        w.calls.counts(4, MOST);
+        w.news(3, POLLOUT, POLLOUT);
+        w.calls.counts_nothing(4);
+        w.news(3, 0, POLLOUT);
+
+        w.set(5);
+        let timer = [is(CLOCK_MONOTONIC), is(O_NONBLOCK)];
+        w.ask(Syscall::TimerfdCreate, &timer, 6);
+        w.asks(5, 6, 0);
+        let set = |w: &mut Watching, every: i64, first: (i64, i64)| {
+            let time = w.calls.timer((0, every), first);
+            w.ask(Syscall::TimerfdSettime, &[is(6), is(0), time, NULL], 0);
+        };
+        w.calls.rings(6);
+        w.news(5, POLLIN, POLLIN);
+        set(&mut w, 0, (1 << 20, 0));
+        w.news(5, 0, 0);
+        w.calls.rings(6);
+        w.news(5, POLLIN, POLLIN);
+        set(&mut w, 0, (0, 0));
+        w.news(5, 0, 0);
+        // It expires many times, and nobody reads that.
+        set(&mut w, NAP_NS / 8, (0, NAP_NS / 8));
+        w.calls.naps();
+        w.news(5, POLLIN, POLLIN);
+        w.calls.naps();
+        w.news(5, 0, POLLIN);
+        let room = w.calls.room_for(8, Fill::New(8));
+        w.ask(Syscall::Read, &[is(6), room, is(8)], 8);
+        set(&mut w, 0, (0, 0));
+        w.news(5, 0, 0);
+        w.calls.rings(6);
+        w.news(5, POLLIN, POLLIN);
+
+        w.set(7);
+        w.calls.pipes([8, 9]);
+        w.asks(7, 8, 0);
+        w.write(9, 2);
+        w.news(7, READS, READS);
+        let nothing = [is(9), memory, is(0)];
+        w.ask(Syscall::Write, &nothing, 0);
+        w.news(7, 0, READS);
+        let one = w.calls.put(b"a");
+        let two = w.calls.list(&[(one, 1), (one, 1)]);
+        w.ask(Syscall::Writev, &[is(9), two, is(2)], 2);
+        w.news(7, READS, READS);
+        w.read(8, 1);
+        w.news(7, 0, READS);
+        w.read(8, 3);
+        w.news(7, 0, 0);
+        w.write(9, 1);
+        w.read(8, 1);
+        w.gives(7, &[]);
+        w.write(9, 1);
+        w.write(9, 1);
+        w.news(7, READS, READS);
+        w.ask(Syscall::Dup, &[is(9)], 10);
+        w.close(10);
+        w.news(7, 0, READS);
+        w.close(9);
+        w.news(7, POLLHUP, READS | POLLHUP);
+
+        w.set(9);
+        w.calls.pipes([10, 11]);
+        w.asks(9, 11, WRITES);
+        w.write(11, 1);
+        w.news(9, 0, WRITES);
+        w.read(10, 1);
+        w.news(9, 0, WRITES);
+        fills(&mut w, 11);
+        w.news(9, 0, 0);
+        reads_page(&mut w, 10);
+        w.news(9, WRITES, WRITES);
+        reads_page(&mut w, 10);
+        w.news(9, 0, WRITES);
+        w.close(10);
+        w.news(9, WRITES | POLLERR, WRITES | POLLERR);
+        w.calls.closes_from(3);
+
+        // A timer that goes on says so each time after somebody has read it.
+        w.set(3);
+        w.ask(Syscall::TimerfdCreate, &timer, 4);
+        w.adds(3, 4, (POLLIN | EPOLLET, 1));
+        let often = w.calls.timer((0, NAP_NS), (0, NAP_NS / 8));
+        w.ask(Syscall::TimerfdSettime, &[is(4), is(0), often, NULL], 0);
+        for _ in 0..3 {
+            let given = event(isa, (POLLIN, 1));
+            let room = w.calls.room(given.len() + 16, &given);
+            let forever = is(u64::MAX);
+            let args = [is(3), room, is(8), forever, NULL, NULL];
+            w.ask(Syscall::EpollPwait, &args, 1);
+            let room = w.calls.room_for(8, Fill::New(8));
+            w.ask(Syscall::Read, &[is(4), room, is(8)], 8);
+        }
+        w.calls.closes_from(3);
+
+        // What nobody asked for in time, and what an entry hears that asks for something else
+        // than before.
+        w.set(3);
+        w.calls.pipes([4, 5]);
+        w.adds(3, 4, (POLLIN | EPOLLONESHOT, 1));
+        w.write(5, 1);
+        w.read(4, 1);
+        w.gives(3, &[]);
+        w.write(5, 1);
+        w.gives(3, &[(POLLIN, 1)]);
+        w.write(5, 1);
+        w.changes(3, 4, (0, 2));
+        w.gives(3, &[]);
+        w.changes(3, 4, (POLLIN | EPOLLET, 3));
+        w.gives(3, &[(POLLIN, 3)]);
+        w.changes(3, 4, (POLLOUT | EPOLLET, 4));
+        w.gives(3, &[]);
+        w.write(5, 1);
+        w.gives(3, &[]);
+        // Two sets hear of the same file.
+        w.changes(3, 4, (POLLIN | EPOLLET, 5));
+        w.set(6);
+        w.adds(6, 4, (POLLIN | EPOLLET, 6));
+        w.gives(3, &[(POLLIN, 5)]);
+        w.gives(6, &[(POLLIN, 6)]);
+        w.write(5, 1);
+        w.gives(6, &[(POLLIN, 6)]);
+        w.gives(3, &[(POLLIN, 5)]);
+        for set in [3, 6] {
+            w.gives(set, &[]);
+        }
+        w.calls.closes_from(3);
+
+        // The files as they became ready. One that was given and stays goes behind the others.
+        w.set(3);
+        for fd in 4..8 {
+            w.counter(fd);
+            w.adds(3, fd, (POLLIN, fd));
+        }
+        for fd in [6, 4, 7, 5] {
+            w.calls.grows(fd, 1, 8);
+        }
+        let all = |fds: &[u64]| -> Vec<Event> { fds.iter().map(|&fd| (POLLIN, fd)).collect() };
+        for _ in 0..2 {
+            w.gives(3, &all(&[6, 4, 7, 5]));
+        }
+        for fd in [6, 4, 7, 5, 6, 4] {
+            w.gives_of(3, 1, &all(&[fd]));
+        }
+        for fds in [[7, 5], [6, 4], [7, 5], [6, 4]] {
+            w.gives_of(3, 2, &all(&fds));
+        }
+        w.calls.counts(4, 1);
+        w.gives(3, &all(&[7, 5, 6]));
+        w.calls.grows(4, 1, 8);
+        w.gives(3, &all(&[7, 5, 6, 4]));
+        w.set(8);
+        for fd in 4..8 {
+            w.adds(8, fd, (POLLIN | EPOLLET, fd));
+        }
+        for fd in 4..8 {
+            w.gives_of(8, 1, &all(&[fd]));
+        }
+        w.gives(8, &[]);
+        w.set(9);
+        for fd in [7, 5, 4, 6] {
+            w.adds(9, fd, (POLLIN, fd));
+        }
+        w.gives(9, &all(&[7, 5, 4, 6]));
+        w.changes(9, 5, (POLLIN, 5));
+        w.gives(9, &all(&[7, 5, 4, 6]));
+        // The same file under some names.
+        w.set(10);
+        w.counter(11);
+        w.adds(10, 11, (POLLIN, 11));
+        for name in [20, 21] {
+            w.ask(
+                Syscall::Fcntl,
+                &[is(11), is(F_DUPFD), is(name)],
+                name as i64,
+            );
+            w.adds(10, name, (POLLIN, name));
+        }
+        w.calls.grows(11, 1, 8);
+        for _ in 0..2 {
+            w.gives(10, &all(&[21, 20, 11]));
+        }
+        for fd in [21, 20, 11, 21] {
+            w.gives_of(10, 1, &all(&[fd]));
+        }
+        w.calls.counts(4, 1);
+        w.adds(10, 4, (POLLIN, 4));
+        w.gives(10, &all(&[20, 11, 21]));
+        w.calls.counts(11, 1);
+        w.gives(10, &[]);
+        w.calls.grows(4, 1, 8);
+        w.calls.grows(11, 1, 8);
+        w.gives(10, &all(&[4, 21, 20, 11]));
+        w.calls.closes_from(3);
+
+        // A set in a set: 3 has 4, which has the counter 5.
+        let nested = |w: &mut Watching, inside: u32, outside: u32| {
+            w.calls.closes_from(3);
+            w.set(3);
+            w.set(4);
+            w.counter(5);
+            w.adds(4, 5, (POLLIN | inside, 1));
+            w.adds(3, 4, (POLLIN | outside, 2));
+            w.gives(3, &[]);
+            w.calls.grows(5, 1, 8);
+        };
+        let (inner, outer) = (&[(POLLIN, 1)][..], &[(POLLIN, 2)][..]);
+        nested(&mut w, 0, 0);
+        w.calls.polls_each(&[(3, READS), (4, READS)]);
+        w.gives(3, outer);
+        w.gives(3, outer);
+        w.gives(4, inner);
+        w.gives(3, outer);
+        w.control((4, EPOLL_CTL_ADD, 3), (POLLIN, 3), L);
+        w.calls.counts(5, 1);
+        w.gives(3, &[]);
+
+        nested(&mut w, EPOLLET, 0);
+        for (set, given) in [(3, outer), (4, inner), (3, &[]), (4, &[])] {
+            w.gives(set, given);
+        }
+
+        nested(&mut w, 0, EPOLLET);
+        w.gives(3, outer);
+        w.gives(3, &[]);
+        w.calls.grows(5, 1, 8);
+        w.gives(3, outer);
+        w.gives(3, &[]);
+
+        nested(&mut w, EPOLLET, EPOLLET);
+        w.gives(3, outer);
+        w.gives(3, &[]);
+        w.calls.grows(5, 1, 8);
+        for (set, given) in [(3, outer), (3, &[]), (4, inner), (3, &[])] {
+            w.gives(set, given);
+        }
+        w.changes(4, 5, (POLLIN | EPOLLET, 1));
+        w.gives(3, outer);
+        w.gives(3, &[]);
+        w.drops(4, 5);
+        w.gives(3, &[]);
+        w.adds(4, 5, (POLLIN | EPOLLET, 1));
+        w.gives(3, outer);
+        w.gives(3, &[]);
+        w.changes(3, 4, (0x7FFF, 2));
+        w.gives(3, &[(READS, 2)]);
+        w.close(4);
+        w.gives(3, &[]);
+        w.calls.closes_from(3);
+
+        // No more than four sets are above or below one that is in a set.
+        for upwards in [true, false] {
+            for fd in 3..=10 {
+                w.set(fd);
+            }
+            w.counter(11);
+            for (low, want) in (3..10).zip([0, 0, 0, 0, L, 0, 0]) {
+                let (set, fd) = if upwards {
+                    (low + 1, low)
+                } else {
+                    (low, low + 1)
+                };
+                w.control((set, EPOLL_CTL_ADD, fd), (POLLIN, 1), want);
+            }
+            for set in [3, 7, 10] {
+                w.adds(set, 11, (POLLIN, 1));
+            }
+            w.calls.closes_from(3);
+        }
+
+        // An entry that wakes only one of those who wait cannot be one of a set, cannot be
+        // changed, and goes with some bits only.
+        const ONE: u32 = EPOLLEXCLUSIVE;
+        const URGENT: u32 = 1 << 1;
+        const TAKEN: [i64; 3] = [0, I, I];
+        const REFUSED: [i64; 3] = [I, -ENOENT, I];
+        w.set(3);
+        w.counter(4);
+        for (bits, wants) in [
+            (ONE | POLLIN, TAKEN),
+            (ONE | POLLOUT, TAKEN),
+            (ONE | POLLIN | EPOLLET, TAKEN),
+            (ONE | POLLIN | EPOLLWAKEUP, TAKEN),
+            (ONE | POLLIN | POLLHUP | POLLERR, TAKEN),
+            (ONE | POLLIN | EPOLLONESHOT, REFUSED),
+            (ONE | POLLIN | POLLRDHUP, REFUSED),
+            (ONE | URGENT, REFUSED),
+            (u32::MAX, REFUSED),
+            (EPOLLWAKEUP | POLLIN, [0; 3]),
+            (1 << 27 | POLLIN, [0; 3]),
+            (1 << 16 | POLLIN, [0; 3]),
+        ] {
+            w.set(5);
+            let [add, change, set] = wants;
+            w.control((5, EPOLL_CTL_ADD, 4), (bits, 1), add);
+            w.control((5, EPOLL_CTL_MOD, 4), (ONE | POLLIN, 1), I);
+            w.control((5, EPOLL_CTL_MOD, 4), (POLLIN, 1), change);
+            w.control((5, EPOLL_CTL_ADD, 3), (bits, 1), set);
+            w.close(5);
+        }
+        w.calls
+    }
+
+    /// The same of sockets that are connected to each other, and what `poll` finds of them. The
+    /// lab has none.
+    pub fn sets_of_sockets(isa: TargetIsa) -> Self {
+        const READS: u32 = POLLIN | POLLRDNORM;
+        const WRITES: u32 = POLLOUT | POLLWRNORM;
+        const BOTH: u32 = READS | WRITES;
+        /// Whatever an entry asks for, it hears of this.
+        const ALL: u32 = u32::MAX;
+        const OVER: u32 = BOTH | POLLRDHUP | POLLHUP;
+        let stream = Connected::Unix(SOCK_STREAM);
+        let mut w = Watching::new(isa);
+
+        for (kind, ended) in [(stream, POLLIN | POLLHUP), (Connected::Tcp, POLLIN)] {
+            for way in WAYS {
+                w.set(3);
+                w.connected(kind);
+                w.reads_each_way(way, [5, 6], ended);
+                w.calls.closes_from(3);
+            }
+        }
+
+        // What each kind shows when it is new, and with something to read.
+        for (kind, band) in [
+            (stream, POLLWRBAND),
+            (Connected::Unix(SOCK_DGRAM), POLLWRBAND),
+            (Connected::Unix(SOCK_SEQPACKET), POLLWRBAND),
+            (Connected::Udp, POLLWRBAND),
+            (Connected::Tcp, 0),
+        ] {
+            w.set(3);
+            w.connected(kind);
+            w.calls
+                .polls_each(&[(5, WRITES | band), (6, WRITES | band)]);
+            w.adds(3, 5, (POLLIN, 5));
+            w.write(6, 1);
+            w.gives(3, &[(POLLIN, 5)]);
+            w.calls.polls_each(&[(5, BOTH | band), (6, WRITES | band)]);
+            w.calls.closes_from(3);
+        }
+
+        // A stream inside the machine. Its sender hears when all that one call sent was read.
+        w.set(3);
+        w.connected(stream);
+        w.asks(3, 5, WRITES);
+        w.write(6, 2);
+        w.news(3, READS, BOTH);
+        w.read(5, 1);
+        w.news(3, 0, BOTH);
+        w.read(5, 1);
+        w.news(3, 0, WRITES);
+        w.write(5, 2);
+        w.news(3, 0, WRITES);
+        w.read(6, 1);
+        w.news(3, 0, WRITES);
+        w.read(6, 1);
+        w.news(3, WRITES, WRITES);
+        // Each end that is shut is news to both, again and again.
+        for _ in 0..2 {
+            w.shuts(6, 1);
+            w.news(3, ALL, BOTH | POLLRDHUP);
+        }
+        w.cannot_read(5, 0);
+        w.news(3, 0, BOTH | POLLRDHUP);
+        w.shuts(5, 0);
+        w.news(3, ALL, BOTH | POLLRDHUP);
+        w.shuts(5, 1);
+        w.news(3, ALL, OVER);
+        w.cannot_send(5);
+        w.news(3, 0, OVER);
+        w.close(6);
+        w.news(3, ALL, OVER);
+        w.calls.polls_each(&[(5, OVER | POLLWRBAND)]);
+        w.calls.closes_from(3);
+
+        // The same with `recvfrom`. A look at what is there tells the sender nothing.
+        w.set(3);
+        w.connected(stream);
+        w.asks(3, 5, WRITES);
+        w.write(5, 2);
+        w.receives(6, 2, MSG_PEEK);
+        w.news(3, 0, WRITES);
+        w.receives(6, 1, 0);
+        w.news(3, 0, WRITES);
+        w.receives(6, 1, 0);
+        w.news(3, WRITES, WRITES);
+        w.calls.closes_from(3);
+
+        // One end does not read any more.
+        w.set(3);
+        w.connected(stream);
+        w.set(7);
+        w.asks(3, 5, WRITES);
+        w.asks(7, 6, WRITES);
+        w.write(6, 1);
+        w.news(3, READS, BOTH);
+        w.news(7, 0, WRITES);
+        w.shuts(5, 0);
+        w.news(3, ALL, BOTH | POLLRDHUP);
+        w.news(7, ALL, WRITES);
+        w.cannot_send(6);
+        w.news(3, 0, BOTH | POLLRDHUP);
+        w.news(7, 0, WRITES);
+        w.read(5, 1);
+        w.cannot_read(5, 0);
+        w.news(3, 0, BOTH | POLLRDHUP);
+        w.calls.closes_from(3);
+
+        // Closed, and closed with something there that nobody read.
+        for (kind, unread) in [
+            (stream, false),
+            (stream, true),
+            (Connected::Tcp, false),
+            (Connected::Tcp, true),
+        ] {
+            w.set(3);
+            w.connected(kind);
+            w.asks(3, 5, WRITES);
+            if unread {
+                w.write(5, 1);
+                w.settles();
+            }
+            w.close(6);
+            // The other end of a connection could still be there.
+            let over = match kind {
+                Connected::Tcp if !unread => BOTH | POLLRDHUP,
+                _ => OVER,
+            };
+            let error = if unread { POLLERR } else { 0 };
+            w.news(3, ALL, over | error);
+            if unread {
+                w.cannot_read(5, -ECONNRESET);
+            }
+            w.cannot_read(5, 0);
+            w.news(3, 0, over);
+            if matches!(kind, Connected::Tcp) && !unread {
+                // It learns that nobody is there from what it sends, once.
+                w.write(5, 1);
+                w.news(3, ALL, OVER | POLLERR);
+                w.cannot_send(5);
+                w.news(3, 0, OVER);
+            }
+            w.calls.closes_from(3);
+        }
+
+        // Messages, with an end that writes no more. It still hears of each one that is read.
+        let messages = Connected::Unix(SOCK_SEQPACKET);
+        w.set(3);
+        w.connected(messages);
+        w.set(7);
+        w.asks(3, 5, WRITES);
+        w.asks(7, 6, WRITES);
+        w.write(5, 1);
+        w.write(5, 2);
+        w.news(3, 0, WRITES);
+        w.news(7, READS, BOTH);
+        // The end of the writing is news to both, again and again.
+        for _ in 0..2 {
+            w.shuts(5, 1);
+            w.news(3, ALL, WRITES);
+            w.news(7, ALL, BOTH | POLLRDHUP);
+        }
+        for len in [1, 2] {
+            w.read(6, len);
+            w.news(3, WRITES, WRITES);
+            w.news(7, 0, BOTH | POLLRDHUP);
+        }
+        w.cannot_read(6, 0);
+        w.shuts(6, 1);
+        w.news(3, ALL, OVER);
+        w.news(7, ALL, OVER);
+        // It is closed with the last of its numbers, and the second set has more of them.
+        w.close(6);
+        w.news(3, 0, OVER);
+        w.calls.closes_from(first_name(7));
+        w.news(3, ALL, OVER);
+        w.calls.closes_from(3);
+
+        // Who asks only for the band of `POLLOUT` hears of each thing that was read too.
+        for kind in [stream, messages, Connected::Unix(SOCK_DGRAM)] {
+            let told = [(POLLWRBAND, 5)];
+            w.set(3);
+            w.connected(kind);
+            w.adds(3, 5, (POLLWRBAND | EPOLLET, 5));
+            w.gives(3, &told);
+            w.write(5, 1);
+            w.gives(3, &[]);
+            w.read(6, 1);
+            w.gives(3, &told);
+            w.gives(3, &[]);
+            w.calls.closes_from(3);
+        }
+
+        // Whoever outlived its peer does not hear of the sockets that were made after that.
+        for kind in [stream, messages] {
+            w.set(3);
+            w.connected(kind);
+            w.adds(3, 5, (POLLOUT | EPOLLET, 5));
+            w.shuts(5, 1);
+            w.close(6);
+            w.gives(3, &[(POLLOUT | POLLHUP, 5)]);
+            w.pairs(kind, [6, 7]);
+            for (from, to) in [(6, 7), (7, 6)] {
+                w.write(from, 1);
+                w.read(to, 1);
+            }
+            w.close(7);
+            w.gives(3, &[]);
+            w.calls.closes_from(3);
+        }
+
+        // A pair that is full stays so, whichever end is shut, until it is read or the peer
+        // closes.
+        let is = Arg::Is;
+        let access = is(PROT_READ | PROT_WRITE);
+        let private = is(MAP_PRIVATE | MAP_ANONYMOUS);
+        let much = 16 * PAGE;
+        let args = [NULL, is(much), access, private, is(u64::MAX), NULL];
+        let memory = Arg::Got(w.calls.maps(args), 0);
+        let ended = READS | POLLRDHUP;
+        let lost = OVER | POLLERR | POLLWRBAND;
+        for (kind, steps, shows) in [
+            (stream, &[][..], 0),
+            (stream, &[(5, Some(0))], ended),
+            (stream, &[(5, Some(1))], 0),
+            (stream, &[(5, Some(2))], ended | POLLHUP),
+            (stream, &[(6, Some(0))], 0),
+            (stream, &[(6, Some(1))], ended),
+            (stream, &[(6, Some(2))], ended | POLLHUP),
+            (stream, &[(6, None)], lost),
+            (stream, &[(5, Some(1)), (6, None)], lost),
+            (stream, &[(6, Some(2)), (6, None)], lost),
+            (messages, &[], 0),
+            (messages, &[(5, Some(1))], 0),
+            (messages, &[(6, Some(1))], ended),
+            (messages, &[(5, Some(1)), (6, Some(1))], ended | POLLHUP),
+        ] {
+            w.set(3);
+            w.connected(kind);
+            let (size, times) = match kind {
+                Connected::Unix(SOCK_STREAM) => (much, 8),
+                _ => (PAGE, 64),
+            };
+            for _ in 0..times {
+                let args = [is(5), memory, is(size)];
+                w.calls.ask_for(Syscall::Write, &args, Want::Any);
+            }
+            for &(fd, how) in steps {
+                match how {
+                    Some(how) => w.shuts(fd, how),
+                    None => w.close(fd),
+                }
+            }
+            w.calls.polls_each(&[(5, shows)]);
+            w.calls.closes_from(3);
+        }
+        // Nor is it any other file that is full, made after the peer closed.
+        for kind in [stream, messages] {
+            w.set(3);
+            w.connected(kind);
+            w.shuts(5, 1);
+            w.close(6);
+            w.calls.pipes([6, 7]);
+            let args = [is(7), memory, is(much)];
+            w.calls.ask_for(Syscall::Write, &args, Want::Any);
+            w.calls.polls_each(&[(5, OVER | POLLWRBAND), (7, 0)]);
+            w.calls.closes_from(3);
+        }
+
+        // A connection. Nothing tells who sent that it was read.
+        w.set(3);
+        w.connected(Connected::Tcp);
+        w.set(7);
+        w.asks(3, 5, WRITES);
+        w.asks(7, 6, WRITES);
+        w.write(6, 2);
+        w.news(3, READS, BOTH);
+        w.news(7, 0, WRITES);
+        w.read(5, 2);
+        w.news(3, 0, WRITES);
+        w.news(7, 0, WRITES);
+        w.shuts(6, 1);
+        // The acknowledgment of that end tells the writer once more.
+        w.calls.outlasts_an_acknowledgment();
+        w.news(3, ALL, BOTH | POLLRDHUP);
+        w.news(7, ALL, WRITES);
+        w.shuts(5, 1);
+        w.calls.outlasts_an_acknowledgment();
+        for set in [3, 7] {
+            w.news(set, ALL, OVER);
+        }
+        w.calls.closes_from(3);
+        // Who does not read any more still hears of what comes.
+        w.set(3);
+        w.connected(Connected::Tcp);
+        w.set(7);
+        w.asks(3, 5, WRITES);
+        w.asks(7, 6, WRITES);
+        w.shuts(5, 0);
+        w.news(3, ALL, BOTH | POLLRDHUP);
+        w.news(7, 0, WRITES);
+        w.write(6, 1);
+        w.news(3, READS, BOTH | POLLRDHUP);
+        w.read(5, 1);
+        w.cannot_read(5, 0);
+        w.news(3, 0, BOTH | POLLRDHUP);
+        w.calls.closes_from(3);
+
+        // Messages. Their sender hears of each that was read, but over the loopback of each
+        // that it sent.
+        for kind in [
+            Connected::Unix(SOCK_DGRAM),
+            Connected::Unix(SOCK_SEQPACKET),
+            Connected::Udp,
+        ] {
+            let over_loopback = matches!(kind, Connected::Udp);
+            let (sent, read) = if over_loopback {
+                (WRITES, 0)
+            } else {
+                (0, WRITES)
+            };
+            w.set(3);
+            w.connected(kind);
+            w.set(7);
+            w.asks(3, 5, WRITES);
+            w.asks(7, 6, WRITES);
+            for len in [1, 2] {
+                w.write(6, len);
+                w.news(3, READS, BOTH);
+                w.news(7, sent, WRITES);
+            }
+            for (len, shows) in [(1, BOTH), (2, WRITES)] {
+                w.read(5, len);
+                w.news(3, 0, shows);
+                w.news(7, read, WRITES);
+            }
+            w.calls.closes_from(3);
+        }
+
+        // Who listens hears of each connection, and who connects when there is one.
+        w.set(3);
+        w.socket(SOCK_STREAM, 4);
+        let address = w.binds(4);
+        w.ask(Syscall::Listen, &[Arg::Is(4), Arg::Is(8)], 0);
+        w.set(5);
+        w.socket(SOCK_STREAM, 6);
+        w.asks(3, 4, 0);
+        w.asks(5, 6, WRITES | POLLHUP);
+        w.connects(6, address);
+        w.news(3, READS, READS);
+        w.news(5, WRITES, WRITES);
+        w.socket(SOCK_STREAM, 7);
+        w.connects(7, address);
+        w.news(3, READS, READS);
+        w.calls.polls_each(&[(4, READS)]);
+        w.accepts(8);
+        w.news(3, 0, READS);
+        w.accepts(9);
+        w.news(3, 0, 0);
+        w.calls
+    }
+
     /// Ask for memory, and get it.
     fn maps(&mut self, args: [Arg; 6]) -> usize {
         self.ask_for(Syscall::Mmap, &args, Want::Page);
@@ -7108,9 +9099,6 @@ impl Calls {
         isa: TargetIsa,
         whole: bool,
     ) -> Option<super::GraftExecFault> {
-        use fos_frame_sync::AllocBudget;
-        use fos_nucleus_object::Rights;
-
         let is = Arg::Is;
         let mut calls = Self::new(Left::Bytes(Vec::new()));
         let file = calls.put(b"/calls\0");
@@ -7127,6 +9115,46 @@ impl Calls {
             calls.locks_bytes(3, F_OFD_SETLK, all, 0);
             calls.locks_bytes(4, F_OFD_SETLKW, all, 0);
         }
+        calls.fault_in_the_lab(isa)
+    }
+
+    /// Why the lab stops a program whose last call waits for a file that nobody will write to.
+    pub(super) fn stopped_by_its_own_wait(isa: TargetIsa) -> Vec<Option<super::GraftExecFault>> {
+        let (is, ever) = (Arg::Is, Arg::Is(u64::MAX));
+        let number = is(8);
+        let mut starts = Watching::new(isa);
+        starts.set(3);
+        starts.counter(4);
+        starts.adds(3, 4, (POLLIN, 1));
+        // These two do wait when they are read or written.
+        starts.ask(Syscall::Eventfd2, &[NULL, NULL], 5);
+        let timer = [is(CLOCK_MONOTONIC), NULL];
+        starts.ask(Syscall::TimerfdCreate, &timer, 6);
+        starts.calls.grows(5, u64::MAX - 1, 8);
+        let one = starts.calls.put(&1u64.to_le_bytes());
+        let list = starts.calls.polled(&[(4, POLLIN, 0)]);
+        let four = starts.calls.put(&(1u64 << 4).to_le_bytes());
+        [
+            (Syscall::EpollPwait, [is(3), one, is(1), ever, NULL, NULL]),
+            (Syscall::Ppoll, [list, is(1), NULL, NULL, NULL, NULL]),
+            (Syscall::Pselect6, [is(5), four, NULL, NULL, NULL, NULL]),
+            (Syscall::Ppoll, [NULL; 6]),
+            (Syscall::Read, [is(6), one, number, NULL, NULL, NULL]),
+            (Syscall::Write, [is(5), one, number, NULL, NULL, NULL]),
+        ]
+        .map(|(call, args)| {
+            let mut calls = starts.calls.clone();
+            calls.ask(call, &args, 0);
+            calls.fault_in_the_lab(isa)
+        })
+        .to_vec()
+    }
+
+    /// Why the lab stops the program, if it does.
+    fn fault_in_the_lab(&self, isa: TargetIsa) -> Option<super::GraftExecFault> {
+        use fos_frame_sync::AllocBudget;
+        use fos_nucleus_object::Rights;
+
         let who = Who {
             pid: 1,
             ppid: 0,
@@ -7134,7 +9162,7 @@ impl Calls {
             gid: 1000,
             children: [0; MOST_CHILDREN],
         };
-        let program = calls.program(isa, who, false);
+        let program = self.program(isa, who, false);
         let (rights, mut budget) = (Rights::READ.union(Rights::WRITE), AllocBudget::unlimited());
         super::GraftZoneExec::try_new_confined_zone(rights, 100, 1_000_000, &mut budget)
             .expect("a zone")
@@ -7231,6 +9259,7 @@ impl Calls {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::{Mutex, PoisonError};
         use std::thread;
         use std::time::{Duration, Instant};
@@ -7240,6 +9269,8 @@ impl Calls {
         // Linux does not start a program while anybody has its file open to
         // write, not even a child that another test is just starting.
         static STARTING: Mutex<()> = Mutex::new(());
+        // Tests run side by side, and some of them start a program of the same name.
+        static STARTED: AtomicU32 = AtomicU32::new(0);
 
         let isa = this_isa();
         let this = std::fs::metadata("/proc/self").expect("this process");
@@ -7263,8 +9294,9 @@ impl Calls {
         // one in memory may be full, and nothing may be started from some others.
         let places = [std::env::temp_dir(), "/var/tmp".into(), "/tmp".into()];
         let mut refused = Vec::new();
+        let nth = STARTED.fetch_add(1, Ordering::Relaxed);
         let started = places.iter().find_map(|place| {
-            let path = place.join(format!("fos-linux-{name}-{}", who.ppid));
+            let path = place.join(format!("fos-linux-{name}-{}-{nth}", who.ppid));
             let mut command = Command::new(&path);
             command.stdout(Stdio::piped()).current_dir("/");
             // It leads a group of its own, as it does here.
@@ -7411,6 +9443,15 @@ pub(super) fn place_to_work(
         refused.push(format!("{}: {why}", place.display()));
     }
     panic!("the program has no place for its files: {refused:#?}");
+}
+
+/// The first two numbers of the release that this runs on. Some answers changed between two.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn this_version() -> (u32, u32) {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("a release");
+    let mut numbers = release.split(|c: char| !c.is_ascii_digit()).map(str::parse);
+    let mut number = || numbers.next().expect("a number").expect("a number");
+    (number(), number())
 }
 
 /// The architecture that this runs on.

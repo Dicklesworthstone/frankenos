@@ -1078,6 +1078,46 @@ def _(t: Table, name: str) -> None:
     t.close(poller, *pipe)
 
 
+@probe("epoll_ctl:edges", "epoll_ctl:once")
+def _(t: Table, name: str) -> None:
+    """Bytes come from another process and nobody reads them (`fos-6ne5g`). An edge-triggered wait ends once for
+    each piece and then sleeps its whole time. A one-shot one ends once, and again only when it is asked for again.
+    A piece is sent only after the wait before it has ended, so a slow machine cannot make two of them one."""
+    once = name == "epoll_ctl:once"
+    bits = t.POLLIN | (t.EPOLLONESHOT if once else t.EPOLLET)
+    event = t.data(struct.pack("<IQ" if t.x86 else "<I4xQ", bits, 0x1234567890))
+    server, address = listener(t)
+    client = t.call("socket", t.AF_INET, t.SOCK_STREAM, 0)
+    t.call("connect", client, address, 16)
+    served, poller = t.call("accept", server, 0, 0), t.call("epoll_create1", 0)
+    t.call("epoll_ctl", poller, t.EPOLL_CTL_ADD, served, event)
+    ends = t.out(8)
+    t.call("pipe2", ends, 0)
+    seen = t.halves(ends)
+    pieces = 2 if once else 3
+
+    def sends() -> None:
+        for _ in range(pieces):
+            t.call("nanosleep", t.data(struct.pack("<QQ", 0, 50_000_000)), 0)
+            t.call("write", client, t.data(b"x"), 1)
+            t.call("read", seen[0], t.spare(1), 1)
+
+    def wait(milliseconds: int) -> None:
+        t.call("epoll_pwait", poller, t.out(32), 2, milliseconds, 0, 8)
+    child = t.child(sends)
+    for _ in range(1 if once else pieces):
+        wait(10_000)
+        t.call("write", seen[1], t.data(b"x"), 1)
+    wait(300)
+    if once:
+        t.call("epoll_ctl", poller, t.EPOLL_CTL_MOD, served, event)
+        wait(10_000)
+        t.call("write", seen[1], t.data(b"x"), 1)
+    t.reap(child)
+    t.call("read", served, t.out(8), 8)
+    t.close(poller, *seen, served, client, server)
+
+
 @probe("ppoll", "poll")
 def _(t: Table, name: str) -> None:
     pipe = t.pipe()
