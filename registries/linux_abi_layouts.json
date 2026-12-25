@@ -3,7 +3,7 @@
     "source": "probe:sentinel-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "373bc3ed31c592e579699302fc1bcb31f45ea8b93ca2401d760d5bfc26eb24b1",
+    "observer_sha256": "576950ac93b94f0b335287384ba166290eb203b87bf81961307ef62125c250ba",
     "probe_c_sha256": "a7145e530439bb153f9195efb158ab31a709ac468c494a1096b9697bab03640a",
     "alignments": [
       0,
@@ -314,7 +314,18 @@
                 1,
                 0,
                 24
-              ]
+              ],
+              "sockaddr_un": [
+                110,
+                2,
+                0,
+                2,
+                2,
+                108
+              ],
+              "console": [0, 5, 0, 0, 5, 0, 0, 0, 189, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+              "kernel_termios": [36, 4, 0, 4, 4, 4, 8, 4, 12, 4, 16, 20],
+              "winsize": [8, 2, 0, 2, 2, 2, 4, 2, 6, 2]
             }
           },
           "clang": {
@@ -536,7 +547,18 @@
                 1,
                 0,
                 24
-              ]
+              ],
+              "sockaddr_un": [
+                110,
+                2,
+                0,
+                2,
+                2,
+                108
+              ],
+              "console": [0, 5, 0, 0, 5, 0, 0, 0, 189, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+              "kernel_termios": [36, 4, 0, 4, 4, 4, 8, 4, 12, 4, 16, 20],
+              "winsize": [8, 2, 0, 2, 2, 2, 4, 2, 6, 2]
             }
           }
         },
@@ -554,7 +576,10 @@
           "capget": 125,
           "get_robust_list": 274,
           "gettimeofday": 96,
-          "prlimit64": 302
+          "prlimit64": 302,
+          "bind": 49,
+          "getsockname": 51,
+          "ioctl": 16
         }
       },
       "glibc": {
@@ -854,7 +879,18 @@
                 1,
                 0,
                 24
-              ]
+              ],
+              "sockaddr_un": [
+                110,
+                2,
+                0,
+                2,
+                2,
+                108
+              ],
+              "console": [0, 5, 0, 0, 5, 0, 0, 0, 189, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+              "kernel_termios": [36, 4, 0, 4, 4, 4, 8, 4, 12, 4, 16, 20],
+              "winsize": [8, 2, 0, 2, 2, 2, 4, 2, 6, 2]
             }
           },
           "clang": {
@@ -1076,7 +1112,18 @@
                 1,
                 0,
                 24
-              ]
+              ],
+              "sockaddr_un": [
+                110,
+                2,
+                0,
+                2,
+                2,
+                108
+              ],
+              "console": [0, 5, 0, 0, 5, 0, 0, 0, 189, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+              "kernel_termios": [36, 4, 0, 4, 4, 4, 8, 4, 12, 4, 16, 20],
+              "winsize": [8, 2, 0, 2, 2, 2, 4, 2, 6, 2]
             }
           }
         },
@@ -1094,7 +1141,10 @@
           "capget": 125,
           "get_robust_list": 274,
           "gettimeofday": 96,
-          "prlimit64": 302
+          "prlimit64": 302,
+          "bind": 49,
+          "getsockname": 51,
+          "ioctl": 16
         }
       }
     },
@@ -1398,14 +1448,77 @@
             "span": 24
           }
         }
+      },
+      "sockaddr_un": {
+        "stride": 110,
+        "align": 2,
+        "fields": {
+          "sun_family": {
+            "offset": 0,
+            "span": 2
+          },
+          "sun_path": {
+            "offset": 2,
+            "span": 108
+          }
+        }
+      },
+      "kernel_termios": {
+        "stride": 36,
+        "align": 4,
+        "fields": {
+          "c_iflag": {
+            "offset": 0,
+            "span": 4
+          },
+          "c_oflag": {
+            "offset": 4,
+            "span": 4
+          },
+          "c_cflag": {
+            "offset": 8,
+            "span": 4
+          },
+          "c_lflag": {
+            "offset": 12,
+            "span": 4
+          },
+          "control_bytes": {
+            "offset": 16,
+            "span": 20
+          }
+        }
+      },
+      "winsize": {
+        "stride": 8,
+        "align": 2,
+        "fields": {
+          "ws_row": {
+            "offset": 0,
+            "span": 2
+          },
+          "ws_col": {
+            "offset": 2,
+            "span": 2
+          },
+          "ws_xpixel": {
+            "offset": 4,
+            "span": 2
+          },
+          "ws_ypixel": {
+            "offset": 6,
+            "span": 2
+          }
+        }
       }
-    }
+    },
+    "console": "0005000005000000bd0c00003b8a000000031c7f150400010011131a00120f1716000000"
   },
   "aarch64": {
     "source": "probe:sentinel-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "373bc3ed31c592e579699302fc1bcb31f45ea8b93ca2401d760d5bfc26eb24b1",
+    "observer_sha256": "576950ac93b94f0b335287384ba166290eb203b87bf81961307ef62125c250ba",
     "probe_c_sha256": "a7145e530439bb153f9195efb158ab31a709ac468c494a1096b9697bab03640a",
     "alignments": [
       0,
@@ -1716,7 +1829,18 @@
                 1,
                 0,
                 24
-              ]
+              ],
+              "sockaddr_un": [
+                110,
+                2,
+                0,
+                2,
+                2,
+                108
+              ],
+              "console": [0, 5, 0, 0, 5, 0, 0, 0, 191, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+              "kernel_termios": [36, 4, 0, 4, 4, 4, 8, 4, 12, 4, 16, 20],
+              "winsize": [8, 2, 0, 2, 2, 2, 4, 2, 6, 2]
             }
           },
           "clang": {
@@ -1938,7 +2062,18 @@
                 1,
                 0,
                 24
-              ]
+              ],
+              "sockaddr_un": [
+                110,
+                2,
+                0,
+                2,
+                2,
+                108
+              ],
+              "console": [0, 5, 0, 0, 5, 0, 0, 0, 191, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+              "kernel_termios": [36, 4, 0, 4, 4, 4, 8, 4, 12, 4, 16, 20],
+              "winsize": [8, 2, 0, 2, 2, 2, 4, 2, 6, 2]
             }
           }
         },
@@ -1956,7 +2091,10 @@
           "capget": 90,
           "get_robust_list": 100,
           "gettimeofday": 169,
-          "prlimit64": 261
+          "prlimit64": 261,
+          "bind": 200,
+          "getsockname": 204,
+          "ioctl": 29
         }
       },
       "glibc": {
@@ -2256,7 +2394,18 @@
                 1,
                 0,
                 24
-              ]
+              ],
+              "sockaddr_un": [
+                110,
+                2,
+                0,
+                2,
+                2,
+                108
+              ],
+              "console": [0, 5, 0, 0, 5, 0, 0, 0, 191, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+              "kernel_termios": [36, 4, 0, 4, 4, 4, 8, 4, 12, 4, 16, 20],
+              "winsize": [8, 2, 0, 2, 2, 2, 4, 2, 6, 2]
             }
           },
           "clang": {
@@ -2478,7 +2627,18 @@
                 1,
                 0,
                 24
-              ]
+              ],
+              "sockaddr_un": [
+                110,
+                2,
+                0,
+                2,
+                2,
+                108
+              ],
+              "console": [0, 5, 0, 0, 5, 0, 0, 0, 191, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0],
+              "kernel_termios": [36, 4, 0, 4, 4, 4, 8, 4, 12, 4, 16, 20],
+              "winsize": [8, 2, 0, 2, 2, 2, 4, 2, 6, 2]
             }
           }
         },
@@ -2496,7 +2656,10 @@
           "capget": 90,
           "get_robust_list": 100,
           "gettimeofday": 169,
-          "prlimit64": 261
+          "prlimit64": 261,
+          "bind": 200,
+          "getsockname": 204,
+          "ioctl": 29
         }
       }
     },
@@ -2800,7 +2963,70 @@
             "span": 24
           }
         }
+      },
+      "sockaddr_un": {
+        "stride": 110,
+        "align": 2,
+        "fields": {
+          "sun_family": {
+            "offset": 0,
+            "span": 2
+          },
+          "sun_path": {
+            "offset": 2,
+            "span": 108
+          }
+        }
+      },
+      "kernel_termios": {
+        "stride": 36,
+        "align": 4,
+        "fields": {
+          "c_iflag": {
+            "offset": 0,
+            "span": 4
+          },
+          "c_oflag": {
+            "offset": 4,
+            "span": 4
+          },
+          "c_cflag": {
+            "offset": 8,
+            "span": 4
+          },
+          "c_lflag": {
+            "offset": 12,
+            "span": 4
+          },
+          "control_bytes": {
+            "offset": 16,
+            "span": 20
+          }
+        }
+      },
+      "winsize": {
+        "stride": 8,
+        "align": 2,
+        "fields": {
+          "ws_row": {
+            "offset": 0,
+            "span": 2
+          },
+          "ws_col": {
+            "offset": 2,
+            "span": 2
+          },
+          "ws_xpixel": {
+            "offset": 4,
+            "span": 2
+          },
+          "ws_ypixel": {
+            "offset": 6,
+            "span": 2
+          }
+        }
       }
-    }
+    },
+    "console": "0005000005000000bf0c00003b8a000000031c7f150400010011131a00120f1716000000"
   }
 }

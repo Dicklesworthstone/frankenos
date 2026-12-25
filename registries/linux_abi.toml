@@ -324,6 +324,14 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "errno"
+name = "ESOCKTNOSUPPORT"
+x86_64_value = 94
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 94
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
 name = "EOPNOTSUPP"
 x86_64_value = 95
 x86_64_source = "probe:constants-v1-x86_64"
@@ -786,6 +794,12 @@ x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 512
 aarch64_source = "probe:constants-v1-aarch64"
 
+# TCGETS and TIOCGWINSZ return EFAULT with a visible prefix on a short
+# writable range. Observed on Linux 6.12.121-0-virt by unprivileged ELFs
+# (fos-pi9y). Replay scripts/test_graft_spec.py --probe-layouts on each ISA.
+# On x86_64 the prefix fills the available bytes. On aarch64 it ends at
+# the last complete word from the start, or after the first byte if only
+# part of the first word fits. This describes these two controls only.
 [[flags]]
 group = "ioctl"
 name = "TCGETS"
@@ -880,6 +894,30 @@ name = "SOCK_SEQPACKET"
 x86_64_value = 5
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 5
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sock"
+name = "SOCK_RAW"
+x86_64_value = 3
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sock"
+name = "SOCK_PACKET"
+x86_64_value = 10
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 10
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sock"
+name = "SOCK_TYPE_MASK"
+x86_64_value = 15
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 15
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -1236,6 +1274,14 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_MAKE_SOCK"
+x86_64_value = 512
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 512
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
 name = "LANDLOCK_ACCESS_FS_REFER"
 x86_64_value = 8192
 x86_64_source = "probe:constants-v1-x86_64"
@@ -1288,6 +1334,14 @@ name = "DT_LNK"
 x86_64_value = 10
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 10
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "dirent"
+name = "DT_SOCK"
+x86_64_value = 12
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 12
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -8153,4 +8207,150 @@ x86_64_source = "probe:sentinel-v1-x86_64"
 aarch64_offset = 0
 aarch64_stride = 24
 aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "sockaddr_un"
+field = "sun_family"
+x86_64_offset = 0
+x86_64_stride = 110
+x86_64_align = 2
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 110
+aarch64_align = 2
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "sockaddr_un"
+field = "sun_path"
+x86_64_offset = 2
+x86_64_stride = 110
+x86_64_align = 2
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 2
+aarch64_stride = 110
+aarch64_align = 2
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+# TCGETS returns the kernel record. A libc termios can have extra storage.
+# Each console value gives this field's initial bytes on the reference serial
+# line, in memory order. The probe also changes each field on a private PTY.
+
+[[layouts]]
+name = "kernel_termios"
+field = "c_iflag"
+x86_64_offset = 0
+x86_64_stride = 36
+x86_64_align = 4
+x86_64_console = "00050000"
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 36
+aarch64_align = 4
+aarch64_console = "00050000"
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "kernel_termios"
+field = "c_oflag"
+x86_64_offset = 4
+x86_64_stride = 36
+x86_64_align = 4
+x86_64_console = "05000000"
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 4
+aarch64_stride = 36
+aarch64_align = 4
+aarch64_console = "05000000"
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "kernel_termios"
+field = "c_cflag"
+x86_64_offset = 8
+x86_64_stride = 36
+x86_64_align = 4
+x86_64_console = "bd0c0000"
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 8
+aarch64_stride = 36
+aarch64_align = 4
+aarch64_console = "bf0c0000"
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "kernel_termios"
+field = "c_lflag"
+x86_64_offset = 12
+x86_64_stride = 36
+x86_64_align = 4
+x86_64_console = "3b8a0000"
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 12
+aarch64_stride = 36
+aarch64_align = 4
+aarch64_console = "3b8a0000"
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "kernel_termios"
+field = "control_bytes"
+x86_64_offset = 16
+x86_64_stride = 36
+x86_64_align = 4
+x86_64_console = "00031c7f150400010011131a00120f1716000000"
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 16
+aarch64_stride = 36
+aarch64_align = 4
+aarch64_console = "00031c7f150400010011131a00120f1716000000"
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "winsize"
+field = "ws_row"
+x86_64_offset = 0
+x86_64_stride = 8
+x86_64_align = 2
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 8
+aarch64_align = 2
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "winsize"
+field = "ws_col"
+x86_64_offset = 2
+x86_64_stride = 8
+x86_64_align = 2
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 2
+aarch64_stride = 8
+aarch64_align = 2
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "winsize"
+field = "ws_xpixel"
+x86_64_offset = 4
+x86_64_stride = 8
+x86_64_align = 2
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 4
+aarch64_stride = 8
+aarch64_align = 2
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "winsize"
+field = "ws_ypixel"
+x86_64_offset = 6
+x86_64_stride = 8
+x86_64_align = 2
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 6
+aarch64_stride = 8
+aarch64_align = 2
 aarch64_source = "probe:sentinel-v1-aarch64"

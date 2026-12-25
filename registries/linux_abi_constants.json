@@ -3,7 +3,7 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "5e75485cbabd5f805a1b19226277d8083d084777a4e3c6203f4f18f3f8a047d5",
+    "observer_sha256": "c6fb2fb1b8ab9aebab6ea2a001a26cd843817fb80895b978b7d80a1df3958f8a",
     "scanner_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "syscalls": {
       "exit": 60,
@@ -97,6 +97,7 @@
       "ENOTSOCK": 88,
       "EDESTADDRREQ": 89,
       "EPROTONOSUPPORT": 93,
+      "ESOCKTNOSUPPORT": 94,
       "EOPNOTSUPP": 95,
       "EAFNOSUPPORT": 97,
       "EADDRINUSE": 98,
@@ -190,7 +191,10 @@
     "sock": {
       "SOCK_STREAM": 1,
       "SOCK_DGRAM": 2,
-      "SOCK_SEQPACKET": 5
+      "SOCK_SEQPACKET": 5,
+      "SOCK_RAW": 3,
+      "SOCK_PACKET": 10,
+      "SOCK_TYPE_MASK": 15
     },
     "sockopt_level": {
       "SOL_SOCKET": 1,
@@ -267,6 +271,7 @@
       "LANDLOCK_ACCESS_FS_REMOVE_FILE": 32,
       "LANDLOCK_ACCESS_FS_MAKE_DIR": 128,
       "LANDLOCK_ACCESS_FS_MAKE_REG": 256,
+      "LANDLOCK_ACCESS_FS_MAKE_SOCK": 512,
       "LANDLOCK_ACCESS_FS_MAKE_SYM": 4096,
       "LANDLOCK_ACCESS_FS_REFER": 8192,
       "LANDLOCK_ACCESS_FS_TRUNCATE": 16384
@@ -275,7 +280,8 @@
       "DT_CHR": 2,
       "DT_DIR": 4,
       "DT_REG": 8,
-      "DT_LNK": 10
+      "DT_LNK": 10,
+      "DT_SOCK": 12
     },
     "fcntl": {
       "F_DUPFD": 0,
@@ -657,7 +663,7 @@
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "5e75485cbabd5f805a1b19226277d8083d084777a4e3c6203f4f18f3f8a047d5",
+    "observer_sha256": "c6fb2fb1b8ab9aebab6ea2a001a26cd843817fb80895b978b7d80a1df3958f8a",
     "scanner_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "syscalls": {
       "exit": 93,
@@ -739,6 +745,7 @@
       "ENOTSOCK": 88,
       "EDESTADDRREQ": 89,
       "EPROTONOSUPPORT": 93,
+      "ESOCKTNOSUPPORT": 94,
       "EOPNOTSUPP": 95,
       "EAFNOSUPPORT": 97,
       "EADDRINUSE": 98,
@@ -832,7 +839,10 @@
     "sock": {
       "SOCK_STREAM": 1,
       "SOCK_DGRAM": 2,
-      "SOCK_SEQPACKET": 5
+      "SOCK_SEQPACKET": 5,
+      "SOCK_RAW": 3,
+      "SOCK_PACKET": 10,
+      "SOCK_TYPE_MASK": 15
     },
     "sockopt_level": {
       "SOL_SOCKET": 1,
@@ -909,6 +919,7 @@
       "LANDLOCK_ACCESS_FS_REMOVE_FILE": 32,
       "LANDLOCK_ACCESS_FS_MAKE_DIR": 128,
       "LANDLOCK_ACCESS_FS_MAKE_REG": 256,
+      "LANDLOCK_ACCESS_FS_MAKE_SOCK": 512,
       "LANDLOCK_ACCESS_FS_MAKE_SYM": 4096,
       "LANDLOCK_ACCESS_FS_REFER": 8192,
       "LANDLOCK_ACCESS_FS_TRUNCATE": 16384
@@ -917,7 +928,8 @@
       "DT_CHR": 2,
       "DT_DIR": 4,
       "DT_REG": 8,
-      "DT_LNK": 10
+      "DT_LNK": 10,
+      "DT_SOCK": 12
     },
     "fcntl": {
       "F_DUPFD": 0,
