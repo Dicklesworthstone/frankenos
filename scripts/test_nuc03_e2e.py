@@ -422,7 +422,7 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
         if name == "race, crowd false":
             due.extend((
                 "wake before the block", "slot left in two steps", "slot left after the next dispatch",
-                "refused by a full inbox", "budget spent", "no memory", "region refused",
+                "refused by a full inbox", "budget spent", "no memory", "goes on without memory", "region refused",
                 "region without a place", "region that takes its place along",
                 "region cleaned by its own CPU", "region cleaned by another CPU",
                 "region left half clean", "region left half clean while its CPU sleeps",

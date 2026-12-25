@@ -2884,8 +2884,9 @@ impl Racer<'_> {
 
             let now = self.now();
             let short = if self.race.many { 2 } else { 8 };
+            // Memory that is short stays short for the whole dispatch, however often it tries.
             let mut budget = if !self.race.crowd && self.below(short) == 0 {
-                AllocBudget::fail_on(1)
+                AllocBudget::fail_from(1)
             } else {
                 AllocBudget::unlimited()
             };
@@ -2899,10 +2900,16 @@ impl Racer<'_> {
                 Ok(outcome) => outcome,
                 Err(SchedError::OutOfMemory) => {
                     self.race.account().tally.hit("no memory");
+                    // The boot's loop sends these calls too.
+                    let kicks = port.take_kicks();
+                    self.kick(kicks);
                     continue;
                 }
                 Err(error) => return self.blame(|| format!("dispatch: {error:?}")),
             };
+            if budget.lasting && budget.allocations != 0 {
+                self.race.account().tally.hit("goes on without memory");
+            }
             if let Some((id, _)) = port.take_sent() {
                 let mut seen = self.race.account();
                 seen.tally.hit("thread sent where its group runs");

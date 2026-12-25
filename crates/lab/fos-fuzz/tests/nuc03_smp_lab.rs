@@ -305,6 +305,7 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
                 "refused by a full inbox",
                 "budget spent",
                 "no memory",
+                "goes on without memory",
                 "region refused",
                 "region without a place",
                 "region that takes its place along",
