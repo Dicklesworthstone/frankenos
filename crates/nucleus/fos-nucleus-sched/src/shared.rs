@@ -340,6 +340,8 @@ struct CpuShared {
     finalizers: IrqSpinMutex<FinalizerLane>,
     /// Closed regions that wait there. Changes under that lock.
     unclean: AtomicUsize,
+    /// How long slices of cleanup have taken on this CPU, for whatever lane.
+    cleaned_ns: AtomicU64,
     /// What runs, or is about to: [`IDLE`], [`OFFLINE`] or the priority plus one.
     runs: AtomicU64,
     /// The thread whose registers are on this CPU, plus one. It is not saved.
@@ -480,6 +482,11 @@ impl CpuPort {
         self.current.as_ref()
     }
 
+    /// Whether the last dispatch named another thread and [`SchedCore::switched`] has not come yet.
+    pub fn is_switching(&self) -> bool {
+        self.switching
+    }
+
     /// The CPUs that have to be interrupted after the last calls.
     #[must_use]
     pub fn take_kicks(&mut self) -> CpuSet {
@@ -566,6 +573,7 @@ impl SchedCore {
                     FinalizerLane::new(cpu),
                 ),
                 unclean: AtomicUsize::new(0),
+                cleaned_ns: AtomicU64::new(0),
                 runs: AtomicU64::new(OFFLINE),
                 loaded: AtomicU64::new(FREE),
                 parts: FallibleVec::new(),
@@ -619,11 +627,13 @@ impl SchedCore {
             };
             slots.try_push(slot, budget)?;
         }
-        self.groups.try_reserve(1, budget)?;
+        // Every CPU has its own part of these lists, so room to spare would add up.
+        self.groups.try_reserve_exact(1, budget)?;
         for cpu in 0..self.cpus.len() {
             let shared = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
-            shared.parts.try_reserve(1, budget)?;
-            shared.queue.get_mut().history.try_reserve(1, budget)?;
+            shared.parts.try_reserve_exact(1, budget)?;
+            let history = &mut shared.queue.get_mut().history;
+            history.try_reserve_exact(1, budget)?;
             let finalizers = shared.finalizers.get_mut();
             finalizers.admits_group(weight, 0, budget)?;
         }
@@ -1187,7 +1197,7 @@ impl SchedCore {
         Ok(1 << ticket.cpu)
     }
 
-    /// A slice of cleanup for this CPU to run now, on the thread that it has. That one does not
+    /// A slice of cleanup for this CPU to run now. The thread that it has stays here and does not
     /// pay for it. Ask after each dispatch and after [`Self::switched`], and then
     /// [`CpuPort::take_kicks`]. After the slice report [`Self::finalizer_ran`] and dispatch
     /// again. A CPU without a thread helps another one.
@@ -1233,6 +1243,36 @@ impl SchedCore {
         Ok(None)
     }
 
+    /// When this CPU has to ask [`Self::next_finalizer`] again for its own lane. A dispatch has
+    /// that in its next look. This is for a caller whose dispatch got no memory.
+    pub fn next_cleanup_ns<M: IrqMask>(
+        &self,
+        port: &CpuPort,
+        at: At<'_, M>,
+    ) -> Result<Option<u64>, SchedError> {
+        let me = self.cpu(port.cpu)?;
+        if me.unclean.load(Ordering::Relaxed) == 0 {
+            return Ok(None);
+        }
+        let level = port.current.as_ref().map(ThreadRecord::effective_priority);
+        Ok(locked(&me.finalizers, at).next_look_ns(port.now_ns, level))
+    }
+
+    /// This CPU has gone to another thread. What its lane has for others does not wait until it
+    /// looks there again.
+    pub fn share_cleanup<M: IrqMask>(
+        &self,
+        port: &mut CpuPort,
+        at: At<'_, M>,
+    ) -> Result<(), SchedError> {
+        let me = self.cpu(port.cpu)?;
+        if me.unclean.load(Ordering::Relaxed) != 0 {
+            let lane = locked(&me.finalizers, at);
+            self.leave_cleanup(port, me, lane, at);
+        }
+        Ok(())
+    }
+
     /// This CPU has taken from the lane of `owner` what it does now. If more is left that
     /// others may do, it calls the nearest CPU without a thread.
     fn leave_cleanup<M: IrqMask>(
@@ -1249,18 +1289,15 @@ impl SchedCore {
             return;
         }
         at.hook.yield_at("sched_unclean");
-        // A CPU that becomes idle says so and then looks for work like this.
-        fence(Ordering::SeqCst);
-        let idle = self.idle.read();
-        let free = self.cpus.as_slice().iter().filter(|cpu| {
-            let id = cpu.topology.cpu;
-            let other = id != port.cpu && id != owner.topology.cpu;
-            other && idle >> id & 1 != 0
+        self.call_idle(port, at, |cpu| {
+            let other = cpu.topology.cpu != owner.topology.cpu;
+            other.then(|| distance(&owner.topology, &cpu.topology))
         });
-        let nearest = free.min_by_key(|cpu| distance(&owner.topology, &cpu.topology));
-        if let Some(helper) = nearest {
-            port.kicks |= self.idle.take(1 << helper.topology.cpu);
-        }
+    }
+
+    /// The time that slices of cleanup have taken on this CPU.
+    pub fn cleaned_ns(&self, cpu: CpuId) -> Result<u64, SchedError> {
+        Ok(self.cpu(cpu)?.cleaned_ns.load(Ordering::Relaxed))
     }
 
     /// The slice is over after `ran_ns`. `done` means that the region is clean. The answer is
@@ -1278,6 +1315,9 @@ impl SchedCore {
         lane.ran(run, ran_ns, done)?;
         owner.unclean.store(lane.waiting(), Ordering::Relaxed);
         drop(lane);
+        self.cpu(port.cpu)?
+            .cleaned_ns
+            .fetch_add(ran_ns, Ordering::Relaxed);
         port.now_ns = port.now_ns.saturating_add(ran_ns);
         let helped = run.ticket.cpu != port.cpu;
         Ok(CpuSet::from(helped && !done) << run.ticket.cpu)
@@ -1357,7 +1397,7 @@ impl SchedCore {
         let loaded = port.loaded.map_or(FREE, |tid| tid + 1);
         me.loaded.store(loaded, Ordering::Release);
         at.hook.yield_at("sched_switched");
-        self.offer(port, me);
+        self.offer(port, me, at);
         Ok(())
     }
 
@@ -1409,6 +1449,10 @@ impl SchedCore {
                 // The caller goes on with its thread, or with none, as before. It
                 // cannot go back to a thread that has left: then go on with who is here.
                 if port.current.is_some() || port.loaded.is_none() {
+                    // Others can still call an idle CPU. Cleanup gives memory back.
+                    if port.current.is_none() {
+                        self.enter_idle(port, me);
+                    }
                     return Err(err);
                 }
                 port.again = true;
@@ -1425,14 +1469,10 @@ impl SchedCore {
             // Say that this CPU is idle, then look once more. Whoever has work
             // for it looks in the other order.
             let quiet = self.says(me, IDLE, at);
-            if me.topology.leased_to.is_none() {
-                self.idle.add(port.cpu);
-                port.idle = true;
-                fence(Ordering::SeqCst);
-                if quiet && self.steal(port, me, at) {
-                    self.leave_idle(port);
-                    break;
-                }
+            self.enter_idle(port, me);
+            if port.idle && quiet && self.steal(port, me, at) {
+                self.leave_idle(port);
+                break;
             }
             if quiet {
                 break;
@@ -1448,12 +1488,7 @@ impl SchedCore {
             let slice = t.wall_slice_ns(me.topology.capacity);
             (t.id, t.lane.kind(), port.now_ns.saturating_add(slice))
         });
-        let cleanup = if me.unclean.load(Ordering::Relaxed) == 0 {
-            None
-        } else {
-            let level = port.current.as_ref().map(ThreadRecord::effective_priority);
-            locked(&me.finalizers, at).next_look_ns(port.now_ns, level)
-        };
+        let cleanup = self.next_cleanup_ns(port, at)?;
         let soon = |deadline_ns: Option<u64>| {
             if port.again {
                 Some(port.now_ns)
@@ -1480,13 +1515,22 @@ impl SchedCore {
         };
         port.switching = next.map(|(tid, ..)| tid) != from;
         if !port.switching {
-            self.offer(port, me);
+            self.offer(port, me, at);
         }
         Ok(TickOutcome {
             action,
             budget_event: mem::replace(&mut port.event, BudgetEvent::None),
             charged_ns: mem::take(&mut port.charged_ns),
         })
+    }
+
+    /// From now on others may call this CPU for work. Look for some after this.
+    fn enter_idle(&self, port: &mut CpuPort, me: &CpuShared) {
+        if me.topology.leased_to.is_none() {
+            self.idle.add(port.cpu);
+            port.idle = true;
+            fence(Ordering::SeqCst);
+        }
     }
 
     fn leave_idle(&self, port: &mut CpuPort) {
@@ -2012,7 +2056,7 @@ impl SchedCore {
         let priority = t.effective_priority();
         port.runs(t, slot, broke);
         port.again |= !self.says(me, u64::from(priority) + 1, at);
-        self.offer(port, other);
+        self.offer(port, other, at);
         true
     }
 
@@ -2134,25 +2178,54 @@ impl SchedCore {
         port.sent = Some((tid, to));
     }
 
-    /// A ready thread waits in the queue of `owner`. Call an idle CPU for it, the
-    /// nearest one. That CPU has listed itself first and looked for work then.
-    fn offer(&self, port: &mut CpuPort, owner: &CpuShared) {
+    /// A ready thread may wait in the queue of `owner`. Call an idle CPU for it.
+    fn offer<M: IrqMask>(&self, port: &mut CpuPort, owner: &CpuShared, at: At<'_, M>) {
+        if owner.count.has_some_for(0) {
+            self.call_idle(port, at, |cpu| {
+                let far = distance(&cpu.topology, &owner.topology);
+                owner.count.has_some_for(far).then_some(far)
+            });
+        }
+    }
+
+    /// Call the nearest CPU without a thread. `far` says how far away one is, or nothing if it
+    /// cannot help. One that has found something else to do since it was read is passed over.
+    fn call_idle<M: IrqMask>(
+        &self,
+        port: &mut CpuPort,
+        at: At<'_, M>,
+        far: impl Fn(&CpuShared) -> Option<u8>,
+    ) {
+        // A CPU that becomes idle says so and then looks for work.
         fence(Ordering::SeqCst);
-        if !owner.count.has_some_for(0) {
-            return;
+        let mut idle = self.idle.read() & !(1 << port.cpu);
+        loop {
+            let cpus = self.cpus.as_slice().iter();
+            let free = cpus.filter(|cpu| idle >> cpu.topology.cpu & 1 != 0);
+            let near = free.filter_map(|cpu| Some((far(cpu)?, cpu.topology.cpu)));
+            let Some((_, cpu)) = near.min() else {
+                return;
+            };
+            at.hook.yield_at("sched_call");
+            let called = self.idle.take(1 << cpu);
+            if called != 0 {
+                port.kicks |= called;
+                return;
+            }
+            idle &= !(1 << cpu);
         }
-        let idle = self.idle.read() & !(1 << port.cpu);
-        let nearest = self
-            .cpus
-            .as_slice()
-            .iter()
-            .filter(|cpu| idle >> cpu.topology.cpu & 1 != 0)
-            .map(|cpu| (distance(&cpu.topology, &owner.topology), cpu.topology.cpu))
-            .filter(|(far, _)| owner.count.has_some_for(*far))
-            .min();
-        if let Some((_, cpu)) = nearest {
-            port.kicks |= self.idle.take(1 << cpu);
-        }
+    }
+
+    /// This CPU is in the middle of a slice and cannot see to what it has been called for. The
+    /// nearest CPU without a thread looks instead, and it may take any of that.
+    pub fn pass_call_on<M: IrqMask>(
+        &self,
+        port: &mut CpuPort,
+        at: At<'_, M>,
+    ) -> Result<(), SchedError> {
+        let here = &self.cpu(port.cpu)?.topology;
+        self.call_idle(port, at, |cpu| Some(distance(here, &cpu.topology)));
+        Ok(())
     }
 
     // Clocks (§8.3).

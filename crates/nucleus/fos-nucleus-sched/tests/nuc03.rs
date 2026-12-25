@@ -3475,10 +3475,26 @@ fn check_pinned_winner() {
     }
 }
 
+/// Each group asks for its own place in every list. With room to spare in the lists, the
+/// second one would ask for less than the first.
+fn check_group_room() {
+    let cpus = [0, 1, 2].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+    let mut b = AllocBudget::unlimited();
+    let mut core = SchedCore::try_new(&cpus, 2, 8, &mut b).unwrap();
+    let mut before = b.allocations;
+    let asked = [1, 2, 3, 4, 5].map(|id| {
+        core.add_group(id, 100, None, &mut b).unwrap();
+        b.allocations - std::mem::replace(&mut before, b.allocations)
+    });
+    // The groups themselves, and three lists for each CPU.
+    assert_eq!(asked, [1 + 3 * cpus.len(); 5]);
+}
+
 /// Fallible allocation rollback (`AllocBudget`) and DEC-19 double-runqueue lock refusal.
 #[test]
 fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
     check_port_retry();
+    check_group_room();
     let mut zero = AllocBudget::fail_on(1);
     assert_eq!(
         Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut zero).err(),
@@ -5628,6 +5644,7 @@ fn fos_8jmrg_a_cpu_that_does_not_use_its_slot_passes_it_on() {
     );
     check_free_slots();
     check_held_queue();
+    check_missed_call();
 }
 
 /// The thread on CPU 3 leaves the only slot of its group, at once or in two steps. Other
@@ -5802,6 +5819,71 @@ fn check_held_queue() {
     let (_, mut near, slept) = others.into_inner();
     assert_eq!(slept, Some((None, Some(1))), "CPU 2 has to look again");
     assert_eq!(tick(&mut near, quiet(2, &mask)).0, Some(2));
+}
+
+/// CPU 0 has a second thread or a second cleanup and calls CPU 1, which has just got a thread of
+/// its own. Then CPU 2 has to come.
+fn check_missed_call() {
+    for cleans in [false, true] {
+        let mut budget = AllocBudget::unlimited();
+        let topologies = [0, 1, 2].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+        let mut core = SchedCore::try_new(&topologies, 8, 4, &mut budget).unwrap();
+        core.add_group(1, 100, None, &mut budget).unwrap();
+        core.add_finalizer_places(2, &mut budget).unwrap();
+        let ports = [0, 1, 2].map(|cpu| core.open_port(cpu, 0, &mut budget).unwrap());
+        let [mut busy, mut near, mut free] = ports;
+        let mask = AtomicIrqMask::new(true);
+        let tick = |port: &mut CpuPort, at: At<'_, AtomicIrqMask>| {
+            let action = core.tick(port, 1, &mut AllocBudget::unlimited(), at);
+            if matches!(action.unwrap().action, DispatchAction::Switch { .. }) {
+                core.switched(port, at).unwrap();
+            }
+            port.current().map(|t| t.id)
+        };
+        let pinned = |id, cpu| ThreadSpec {
+            pinned: true,
+            ..spec(id, 1, 5, LaneKind::Ready, cpu, None)
+        };
+        core.spawn(&pinned(10, 0), quiet(0, &mask)).unwrap();
+        assert_eq!(tick(&mut busy, quiet(0, &mask)), Some(10));
+        assert_eq!(tick(&mut near, quiet(1, &mask)), None);
+        assert_eq!(tick(&mut free, quiet(2, &mask)), None);
+        if cleans {
+            for region in [1, 2] {
+                let work = FinalizerWork {
+                    region,
+                    group: None,
+                    work_ns: 1_000,
+                    window: 1,
+                    pinned: false,
+                };
+                let ticket = core.reserve_finalizer(work, 0, 1, quiet(0, &mask));
+                let closed = core.close_finalizer(ticket.unwrap(), 0, 1, quiet(0, &mask));
+                assert_eq!(closed, Ok(1));
+            }
+        } else {
+            let ready = spec(1, 1, 4, LaneKind::Ready, 0, None);
+            core.spawn(&ready, quiet(0, &mask)).unwrap();
+        }
+        let near = std::cell::RefCell::new(near);
+        let meanwhile = |point: &'static str| {
+            let near = &mut *near.borrow_mut();
+            if point == "sched_call" && near.current().is_none() {
+                core.spawn(&pinned(20, 1), quiet(1, &mask)).unwrap();
+                assert_eq!(tick(near, quiet(1, &mask)), Some(20));
+            }
+        };
+        let own_mask = AtomicIrqMask::new(true);
+        let at = At {
+            cpu: 0,
+            mask: &own_mask,
+            hook: &Meanwhile(&meanwhile),
+        };
+        assert_eq!(tick(&mut busy, at), Some(10));
+        let run = core.next_finalizer(&mut busy, at).unwrap();
+        assert_eq!(run.is_some(), cleans);
+        assert_eq!(busy.take_kicks(), 1 << 2, "cleans: {cleans}");
+    }
 }
 
 /// Two CPUs want the last slot of a group at the same time. One of them gets it.

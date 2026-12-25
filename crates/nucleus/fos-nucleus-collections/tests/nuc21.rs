@@ -112,6 +112,24 @@ fn fos_c6l_fallible_vec_and_map_match_std_models_and_rollback_on_alloc_failure()
     );
     assert_eq!(fv, snap);
 
+    // An exact reservation leaves no room to spare. A refused one changes nothing.
+    let mut exact = FallibleVec::new();
+    for len in 1..=5 {
+        let mut refuse = AllocBudget::fail_on(1);
+        assert_eq!(
+            exact.try_reserve_exact(1, &mut refuse),
+            Err(CollectionError::AllocFailed)
+        );
+        assert_eq!((exact.len(), exact.capacity()), (len - 1, len - 1));
+        let mut budget = AllocBudget::unlimited();
+        exact.try_reserve_exact(1, &mut budget).expect("reserve");
+        exact
+            .try_reserve_exact(1, &mut budget)
+            .expect("there is room");
+        exact.try_push(len, &mut budget).expect("push");
+        assert_eq!((exact.capacity(), budget.allocations), (len, 1));
+    }
+
     // A successful reservation funds the entire batch. A refusal cannot
     // even change capacity, and ordered compaction needs no new storage.
     let capacity = fv.capacity();

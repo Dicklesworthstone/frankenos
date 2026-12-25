@@ -128,7 +128,8 @@ the two. A waker posts first and then reads what the CPU runs, with the same
 fence. One of the two sees the other. An idle CPU also enters itself in the set
 of idle CPUs and then tries once more to steal. Whoever leaves a thread ready
 that others may take looks into that set afterwards and has the nearest idle CPU
-interrupted (`CpuPort::take_kicks`). A CPU that finds the queue of another one
+interrupted (`CpuPort::take_kicks`). One that has left the set in the meantime has
+found something else to do, and then the next one is called. A CPU that finds the queue of another one
 locked does not know what waits there. It does not sleep but looks again.
 
 **No forgotten waiter for a slot, and no unfair one.** A CPU that leaves a ready
@@ -154,7 +155,8 @@ did not change while it read. Service after the noted count stays in its local
 clock, so none is lost or counted twice.
 
 **After an error** the running thread keeps running. If none ran, the caller
-dispatches again. Tickets that could not be taken in for want of memory stay in
+dispatches again. Until then the CPU counts as idle, so that others can still call
+it for cleanup, which gives memory back. Tickets that could not be taken in for want of memory stay in
 the inbox, in their order. A CPU whose thread has just blocked or ended cannot go
 back to it. Without memory it chooses among the threads that it already has, or
 idles, and its next deadline is now.
@@ -194,10 +196,11 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   SMT lease management belong to NUC.04.
 * **Dispatch order (DEC-55):**
   1. Drain the local `MpscInbox`.
-  2. After the choice of a thread, and before the CPU goes to it, ask for a slice of
-     cleanup (`next_finalizer`), see **Finalizers** below. The CPU runs it on the
-     stack and at the expense of nobody, reports it (`finalizer_ran`) and dispatches
-     again. The thread stays where it is meanwhile and keeps its slice.
+  2. After the choice of a thread, ask for a slice of cleanup (`next_finalizer`), see
+     **Finalizers** below. A CPU on its way to another thread asks when it has left the
+     old one. It runs the slice on the stack and at the expense of nobody, in its idle
+     thread ([smp.md](smp.md), "Kernel threads"), reports it (`finalizer_ran`) and
+     dispatches again. The chosen thread stays where it is meanwhile and keeps its slice.
   3. Select the highest non-empty effective priority level
      `min(base_priority, budget_ceiling).max(pi_boost)`.
   4. Within the level, pick the eligible `SchedulingGroup` whose clock on this
@@ -276,7 +279,9 @@ verified independently for linearizability over the cross-CPU monotonic clock.
     stops before the region is clean, it calls the CPU that has the place. Whoever has
     taken from a lane what it does now, and leaves more that others may do, calls the
     nearest CPU without a thread. So does a CPU at each dispatch whose own lane has such
-    work that it may not do yet. Leased CPUs are not called.
+    work that it may not do yet. Leased CPUs are not called. A CPU that is called in the
+    middle of a slice cannot see to it. It calls the nearest CPU without a thread, which
+    looks for itself.
   - *Moves.* The place for an open region can move to another CPU. That one accepts it
     first, and only then the old one gives it up. Pinned work stays.
   - *One end.* A region that has a place closes only through its lane (`fos-gmu0o.3.11`).

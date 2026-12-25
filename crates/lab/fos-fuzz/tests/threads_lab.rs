@@ -23,7 +23,7 @@ fn all(cpus: usize) -> u128 {
 
 #[test]
 fn fos_gmu0o_3_2_lab_threads_do_their_work_on_every_cpu() {
-    let (mut moved, mut calls, mut turns) = (0, 0, 0);
+    let (mut moved, mut calls, mut turns, mut helped) = (0, 0, 0, 0);
     for seed in 0..112 {
         let cpus = cpus(seed);
         let kind = if seed < 96 { Kind::Strict } else { Kind::Guest };
@@ -33,8 +33,12 @@ fn fos_gmu0o_3_2_lab_threads_do_their_work_on_every_cpu() {
         moved += report.moved;
         calls += report.calls;
         turns += got.turns;
+        helped += report.helped;
     }
-    println!("Simulated threads: 112 seeds, {turns} turns, {moved} moves, {calls} calls compared");
+    println!(
+        "Simulated threads: 112 seeds, {turns} turns, {moved} moves, {calls} calls compared, \
+         {helped} slices of cleanup for another CPU"
+    );
     let [first, again] =
         [(); 2].map(|()| run(5, 4, all(4), plan(5, 4, Slip::None), Kind::Strict).unwrap());
     assert_eq!(first, again, "one seed gave two histories");
@@ -61,6 +65,41 @@ fn fos_gmu0o_3_2_lab_a_cpu_that_never_starts_gets_no_work() {
         (127, u128::MAX, None),
     ] {
         assert_eq!(seats(listed, online), want, "{listed} listed, {online:#b}");
+    }
+}
+
+#[test]
+fn fos_gmu0o_3_11_lab_one_cpu_cleans_all_regions_itself() {
+    for seed in 0..16 {
+        let got = run(seed, 1, all(1), plan(seed, 1, Slip::None), Kind::Strict).unwrap();
+        assert!(got.passed(), "seed {seed}: {got:?}");
+        assert_eq!(got.report.unwrap().helped, 0, "seed {seed}");
+    }
+}
+
+/// Each mistake shows in every run, and where it has to.
+#[test]
+fn fos_gmu0o_3_11_lab_each_mistake_of_a_cleanup_shows() {
+    let go = |seed, slip| {
+        let cpus = 1 + (seed % 4) as usize;
+        run(seed, cpus, all(cpus), plan(seed, cpus, slip), Kind::Strict).unwrap()
+    };
+    for seed in 0..16 {
+        for slip in [Slip::Whole, Slip::Unpaid, Slip::Early] {
+            let got = go(seed, slip);
+            let shows = got.report.as_ref().is_some_and(|report| match slip {
+                Slip::Whole => report.late != 0,
+                Slip::Unpaid => report.unpaid != 0,
+                _ => report.dirty != 0,
+            });
+            assert!(shows && !got.passed(), "{slip:?}, seed {seed}: {got:?}");
+        }
+        let got = go(seed, Slip::Unhanded);
+        let stands = got
+            .fault
+            .as_ref()
+            .is_some_and(|fault| fault.contains("every CPU waits"));
+        assert!(stands, "a lost close, seed {seed}: {got:?}");
     }
 }
 

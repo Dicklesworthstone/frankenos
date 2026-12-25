@@ -134,6 +134,22 @@ impl<T> FallibleVec<T> {
         Ok(())
     }
 
+    /// As [`Self::try_reserve`], but without room to spare. For lists that seldom grow:
+    /// each growth may move the whole list.
+    pub fn try_reserve_exact(
+        &mut self,
+        additional: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), CollectionError> {
+        if additional > self.inner.capacity() - self.inner.len() {
+            budget.charge()?;
+            self.inner
+                .try_reserve_exact(additional)
+                .map_err(|_| CollectionError::AllocFailed)?;
+        }
+        Ok(())
+    }
+
     /// Push one element, handing it back in `Refused` if growth is refused.
     pub fn try_push_owned(&mut self, value: T, budget: &mut AllocBudget) -> Result<(), Refused<T>> {
         if let Err(error) = self.try_reserve(1, budget) {

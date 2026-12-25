@@ -85,8 +85,10 @@ static COUNTER: Rate = Rate::new();
 // the old stack away it touches the new one only. A new thread begins in
 // `fos_aarch64_thread_start` on an empty, aligned stack with its number in x19.
 // `fos_aarch64_hold` and `fos_aarch64_keep` keep to their own frames, which have the
-// registers that a call keeps, and leave x18 alone. The second one calls its second
-// argument with the third one, on an aligned stack.
+// registers that a call keeps, and leave x18 alone. The first one is called with
+// interrupts off, lets them in on an ordinary frame of this stack, and turns them off
+// again. The second one calls its second argument with the third one, on an aligned
+// stack.
 #[allow(unsafe_code)]
 mod stubs {
     use super::{fos_aarch64_thread_main, global_asm};
@@ -125,9 +127,9 @@ mod stubs {
         "brk #1",
         // Every general register but SP, x1, x18, x29 and x30, and every vector
         // register, holds a number that follows from x0, and goes up for as many
-        // turns as x1 says. x29 is zero at the end if they still differ by what they
-        // differed at first. The number of turns waits on the stack, and tells from
-        // x0 what it was.
+        // turns as x1 says. Interrupts come only while they do. x29 is zero at the end
+        // if they still differ by what they differed at first. The number of turns
+        // waits on the stack, and tells from x0 what it was.
         ".global fos_aarch64_hold",
         "fos_aarch64_hold:",
         "FOS_KEEP",
@@ -141,6 +143,7 @@ mod stubs {
         ".irp n,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28",
         "add x\\n, x0, #\\n",
         ".endr",
+        "msr daifclr, #2",
         "2:",
         "add x0, x0, #1",
         ".irp n,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28",
@@ -151,6 +154,7 @@ mod stubs {
         ".endr",
         "subs x1, x1, #1",
         "b.ne 2b",
+        "msr daifset, #2",
         "mov x29, xzr",
         ".irp n,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28",
         "sub x\\n, x\\n, x0",
@@ -477,12 +481,13 @@ pub fn wait() {
     take_pending_irq();
 }
 
-/// Fill the registers from `pattern`, count with them and compare.
+/// Fill the registers from `pattern`, count with them and compare. Interrupts are off
+/// before and after, and come only while it counts.
 #[allow(unsafe_code)]
 pub fn hold(pattern: u64) -> bool {
     const TURNS: u64 = 10_000;
     // SAFETY: It has no memory but its own frame, and it saves the registers that a
-    // call keeps.
+    // call keeps. An interrupt keeps all of them.
     let held = unsafe { fos_aarch64_hold(pattern, TURNS) };
     held.differs == 0 && held.pattern == pattern
 }

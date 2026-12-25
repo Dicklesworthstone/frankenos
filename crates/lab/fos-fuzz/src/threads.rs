@@ -457,7 +457,12 @@ impl Platform for Lab {
         // others to change its space meanwhile.
         let part = if self.programs.is_some() { 64 } else { 4 };
         let step = 1 + self.below(DEFAULT_TIMESLICE_NS / part);
-        self.clock.fetch_add(step, Ordering::Relaxed) + step
+        let now = self.clock.fetch_add(step, Ordering::Relaxed) + step;
+        // An interrupt comes wherever it may, and not only while a thread computes.
+        if CPU.get().is_some() {
+            self.deliver();
+        }
+        now
     }
 
     fn budget(&self) -> AllocBudget {
@@ -538,10 +543,12 @@ impl Platform for Lab {
         // The host's stack and registers keep these, whatever happens in between.
         let turns = 1 + self.below(6) as u32;
         let mut held = [pattern, !pattern, pattern.rotate_left(17)];
+        self.own_mask().restore(false);
         for _ in 0..turns {
             self.yield_at("threads_hold");
             held = held.map(|word| word.rotate_left(1));
         }
+        self.own_mask().save_and_mask();
         held.map(|word| word.rotate_right(turns)) == [pattern, !pattern, pattern.rotate_left(17)]
     }
 

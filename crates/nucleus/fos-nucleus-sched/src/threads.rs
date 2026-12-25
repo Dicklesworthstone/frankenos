@@ -5,11 +5,18 @@
 //! after a switch the thread may be on another CPU, so nothing here goes on
 //! behind one. The caller has interrupts masked from before the call until it
 //! has switched, and calls [`KernelThreads::arrived`] on the new stack.
+//!
+//! A slice of cleanup runs in the idle thread of a CPU (`fos-gmu0o.3.11`). So the
+//! CPU can be there although the scheduler has a thread on it.
+
+use core::mem;
 
 use fos_frame_sync::{AllocBudget, IrqMask, IrqSpinMutex, IrqSpinMutexGuard};
 use fos_nucleus_collections::FallibleVec;
 
+use crate::finalizers::{FinalizerRun, FinalizerTicket, FinalizerWork};
 use crate::shared::{At, CpuPort, CpuSet, SchedCore};
+use crate::timer::TimerError;
 use crate::{
     CpuId, DEFAULT_TIMESLICE_NS, DispatchAction, SchedError, ThreadId, ThreadRecord, ThreadSpec,
     TickOutcome,
@@ -46,7 +53,7 @@ pub enum Turn {
     /// It stays on the stack that it is on.
     Stay,
     Thread(ThreadId),
-    /// To the thread in which this CPU waits for work.
+    /// To the thread in which this CPU waits for work and cleans.
     Idle,
 }
 
@@ -65,8 +72,41 @@ enum Stage {
 struct Own {
     port: CpuPort,
     stage: Stage,
+    /// The last call has sent it to another stack, and it has not arrived yet.
+    on_its_way: bool,
+    /// It is in its idle thread, or on its way there.
+    idles: bool,
+    /// The slice of cleanup that its idle thread runs.
+    slice: Option<FinalizerRun>,
     /// It ended here, and the CPU has not left its stack yet.
     ended: Option<ThreadId>,
+}
+
+impl Own {
+    /// Where the CPU has to be now: with its thread, unless it has none or cleans.
+    fn turn(&mut self) -> Turn {
+        let thread = self.port.current().filter(|_| self.slice.is_none());
+        let turn = match thread.map(|thread| thread.id) {
+            Some(thread) if self.idles || self.port.is_switching() => Turn::Thread(thread),
+            None if !self.idles => Turn::Idle,
+            _ => Turn::Stay,
+        };
+        self.on_its_way = turn != Turn::Stay;
+        if self.on_its_way {
+            self.idles = turn == Turn::Idle;
+        }
+        turn
+    }
+
+    /// These calls are for the thread that runs. In its idle thread the CPU has none, also if
+    /// one waits for the end of a slice.
+    fn is_in_a_thread(&self) -> Result<(), SchedError> {
+        if self.idles {
+            Err(SchedError::WrongState)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 type OwnGuard<'a, M> = IrqSpinMutexGuard<'a, Option<Own>, M>;
@@ -93,6 +133,9 @@ impl KernelThreads {
                 Some(Own {
                     port: core.open_port(cpu, now_ns, budget)?,
                     stage: Stage::Out,
+                    on_its_way: false,
+                    idles: false,
+                    slice: None,
                     ended: None,
                 })
             } else {
@@ -123,7 +166,10 @@ impl KernelThreads {
     pub fn come_in<M: Machine>(&self, machine: &M) -> Result<Turn, SchedError> {
         let mut own = self.own(machine.at())?;
         match own.as_mut() {
-            Some(own) if own.stage == Stage::Out => own.stage = Stage::Coming,
+            Some(own) if own.stage == Stage::Out => {
+                own.stage = Stage::Coming;
+                (own.on_its_way, own.idles) = (true, true);
+            }
             _ => return Err(SchedError::WrongState),
         }
         Ok(Turn::Idle)
@@ -134,8 +180,14 @@ impl KernelThreads {
     pub fn go_out<M: Machine>(&self, machine: &M) -> Result<(), SchedError> {
         let mut own = self.own(machine.at())?;
         match own.as_mut() {
-            Some(own) if own.stage == Stage::In && own.port.current().is_none() => {
+            Some(own)
+                if own.stage == Stage::In
+                    && own.idles
+                    && own.slice.is_none()
+                    && own.port.current().is_none() =>
+            {
                 own.stage = Stage::Leaving;
+                (own.on_its_way, own.idles) = (true, false);
             }
             _ => return Err(SchedError::WrongState),
         }
@@ -150,12 +202,25 @@ impl KernelThreads {
         let at = machine.at();
         let mut guard = self.own(at)?;
         let own = guard.as_mut().ok_or(SchedError::WrongState)?;
+        if !mem::take(&mut own.on_its_way) {
+            return Err(SchedError::WrongState);
+        }
         match own.stage {
             Stage::Out => return Err(SchedError::WrongState),
             Stage::Coming => own.stage = Stage::In,
             Stage::Leaving => own.stage = Stage::Out,
             Stage::In => {
-                self.core.switched(&mut own.port, at)?;
+                // To a slice and back it keeps its thread.
+                if own.port.is_switching() {
+                    self.core.switched(&mut own.port, at)?;
+                    if own.idles {
+                        // Nobody calls it for a region of another CPU that has waited since
+                        // before it became idle.
+                        own.slice = self.core.next_finalizer(&mut own.port, at)?;
+                    } else {
+                        self.core.share_cleanup(&mut own.port, at)?;
+                    }
+                }
                 let (kicks, ended) = (own.port.take_kicks(), own.ended.take());
                 drop(guard);
                 self.interrupt(machine, kicks);
@@ -169,16 +234,43 @@ impl KernelThreads {
 
     // The thread that runs, or the idle thread.
 
-    /// An interrupt has come, the time is over, or the CPU has nothing to do.
+    /// An interrupt has come, the time is over, or the CPU has nothing to do. In the middle of a
+    /// slice it only calls another CPU, because a dispatch follows each of them.
     pub fn look<M: Machine>(&self, machine: &M) -> Result<Turn, SchedError> {
         self.act(machine, |own, now, budget, at| {
+            if own.slice.is_some() {
+                self.core.pass_call_on(&mut own.port, at)?;
+                return Ok(None);
+            }
             self.core.tick(&mut own.port, now, budget, at).map(Some)
         })
+    }
+
+    /// The slice of cleanup that this CPU has to run now. Its idle thread asks before it waits.
+    /// It turns interrupts on, cleans, masks them again and calls [`Self::cleaned`].
+    pub fn slice<M: Machine>(&self, machine: &M) -> Result<Option<FinalizerRun>, SchedError> {
+        let own = self.own(machine.at())?;
+        Ok(own.as_ref().and_then(|own| own.slice))
+    }
+
+    /// The slice is over. `done` means that the region is clean.
+    pub fn cleaned<M: Machine>(&self, machine: &M, done: bool) -> Result<Turn, SchedError> {
+        let mut owner = 0;
+        let turn = self.act(machine, |own, now, budget, at| {
+            let run = own.slice.take().ok_or(SchedError::WrongState)?;
+            let ran = now.checked_sub(run.began_ns);
+            let ran = ran.ok_or(TimerError::ClockRegression)?;
+            owner = self.core.finalizer_ran(&mut own.port, run, ran, done, at)?;
+            self.core.tick(&mut own.port, now, budget, at).map(Some)
+        })?;
+        self.interrupt(machine, owner);
+        Ok(turn)
     }
 
     /// The running thread gives up the rest of its slice.
     pub fn give_way<M: Machine>(&self, machine: &M) -> Result<Turn, SchedError> {
         self.act(machine, |own, now, budget, at| {
+            own.is_in_a_thread()?;
             let got = self.core.yield_current(&mut own.port, now, budget, at);
             got.map(Some)
         })
@@ -189,6 +281,7 @@ impl KernelThreads {
     /// came since, the thread goes on.
     pub fn sleep<M: Machine>(&self, machine: &M, seen: u64) -> Result<Turn, SchedError> {
         self.act(machine, |own, now, budget, at| {
+            own.is_in_a_thread()?;
             match self.core.block(&mut own.port, now, seen, false, at) {
                 Ok(_) => self.core.tick(&mut own.port, now, budget, at).map(Some),
                 Err(SchedError::WakePending) => Ok(None),
@@ -200,6 +293,7 @@ impl KernelThreads {
     /// The running thread has ended. The answer is never [`Turn::Stay`].
     pub fn end<M: Machine>(&self, machine: &M) -> Result<Turn, SchedError> {
         let turn = self.act(machine, |own, now, budget, at| {
+            own.is_in_a_thread()?;
             own.ended = Some(self.core.exit(&mut own.port, now, at)?);
             self.core.tick(&mut own.port, now, budget, at).map(Some)
         })?;
@@ -226,44 +320,58 @@ impl KernelThreads {
         let own = own.ok_or(SchedError::WrongState)?;
         let now = machine.now_ns();
         let outcome = match dispatch(own, now, &mut machine.budget(), at) {
-            Ok(Some(outcome)) => outcome,
-            Ok(None) => return Ok(Turn::Stay),
-            // Whoever ran goes on, or the CPU waits on. Those who came in stay in
-            // the inbox, so it has to look again.
-            Err(SchedError::OutOfMemory) => {
+            Ok(Some(outcome)) => Some(outcome),
+            Ok(None) => {
                 let kicks = own.port.take_kicks();
                 drop(guard);
-                machine.look_at(Some(now.saturating_add(DEFAULT_TIMESLICE_NS)));
                 self.interrupt(machine, kicks);
                 return Ok(Turn::Stay);
             }
+            // Whoever ran goes on, or the CPU waits on. Those who came in stay in
+            // the inbox, so it has to look again.
+            Err(SchedError::OutOfMemory) => None,
             Err(error) => return Err(error),
         };
-        let (turn, deadline) = match outcome.action {
-            DispatchAction::Continue {
-                next_deadline_ns, ..
-            } => (Turn::Stay, next_deadline_ns),
-            DispatchAction::Switch {
-                to,
-                next_deadline_ns,
-                ..
-            } => (Turn::Thread(to), next_deadline_ns),
-            DispatchAction::Idle {
-                from,
-                next_deadline_ns,
-            } => {
-                let turn = from.map_or(Turn::Stay, |_| Turn::Idle);
-                (turn, next_deadline_ns)
+        let mut deadline = match outcome.as_ref().map(|outcome| &outcome.action) {
+            Some(
+                DispatchAction::Continue {
+                    next_deadline_ns, ..
+                }
+                | DispatchAction::Switch {
+                    next_deadline_ns, ..
+                }
+                | DispatchAction::Idle {
+                    next_deadline_ns, ..
+                },
+            ) => *next_deadline_ns,
+            None => Some(now.saturating_add(DEFAULT_TIMESLICE_NS)),
+        };
+        // From its idle thread the CPU has left the stack of every other one.
+        if own.idles && own.port.is_switching() {
+            self.core.switched(&mut own.port, at)?;
+        }
+        if !own.port.is_switching() {
+            own.slice = self.core.next_finalizer(&mut own.port, at)?;
+            if own.slice.is_some() {
+                deadline = None;
+            } else if outcome.is_none() {
+                // Cleanup gives memory back, so it does not wait that long.
+                let cleanup = self.core.next_cleanup_ns(&own.port, at)?;
+                deadline = deadline.into_iter().chain(cleanup).min();
             }
-        };
+        }
         // Before a switch the others wait until this CPU has left the stack.
-        let kicks = match turn {
-            Turn::Stay => own.port.take_kicks(),
-            Turn::Thread(_) | Turn::Idle => 0,
+        let kicks = if own.port.is_switching() {
+            0
+        } else {
+            own.port.take_kicks()
         };
+        let turn = own.turn();
         drop(guard);
         machine.look_at(deadline);
-        machine.told(&outcome);
+        if let Some(outcome) = &outcome {
+            machine.told(outcome);
+        }
         self.interrupt(machine, kicks);
         Ok(turn)
     }
@@ -294,13 +402,54 @@ impl KernelThreads {
         self.ask(machine, |core, at| core.refill(thread, grant_ns, at))
     }
 
+    /// Before a region opens: the place for its cleanup on the CPU `home`. A refusal changes
+    /// nothing.
+    pub fn reserve_cleanup<M: Machine>(
+        &self,
+        machine: &M,
+        work: FinalizerWork,
+        home: CpuId,
+    ) -> Result<FinalizerTicket, SchedError> {
+        let now = machine.now_ns();
+        let at = self.here(machine)?;
+        self.core.reserve_finalizer(work, home, now, at)
+    }
+
+    /// The region did not open, or it needs no cleanup.
+    pub fn release_cleanup<M: Machine>(
+        &self,
+        machine: &M,
+        ticket: FinalizerTicket,
+    ) -> Result<(), SchedError> {
+        self.core.release_finalizer(ticket, self.here(machine)?)
+    }
+
+    /// The region has closed. `priority` is the highest of those who wait for its end.
+    pub fn start_cleanup<M: Machine>(
+        &self,
+        machine: &M,
+        ticket: FinalizerTicket,
+        priority: u8,
+    ) -> Result<(), SchedError> {
+        let now = machine.now_ns();
+        let at = self.here(machine)?;
+        let owner = self.core.close_finalizer(ticket, priority, now, at)?;
+        self.interrupt(machine, owner);
+        Ok(())
+    }
+
     /// See [`Self::sleep`].
     pub fn wakes_of<M: Machine>(&self, machine: &M, thread: ThreadId) -> Result<u64, SchedError> {
+        self.core.wakes_of(thread, self.here(machine)?)
+    }
+
+    fn here<'a, M: Machine>(&self, machine: &'a M) -> Result<At<'a, M::Mask>, SchedError> {
         let at = machine.at();
-        if !at.mask.is_masked() {
-            return Err(SchedError::WrongState);
+        if at.mask.is_masked() {
+            Ok(at)
+        } else {
+            Err(SchedError::WrongState)
         }
-        self.core.wakes_of(thread, at)
     }
 
     fn ask<M: Machine>(
@@ -308,11 +457,7 @@ impl KernelThreads {
         machine: &M,
         what: impl FnOnce(&SchedCore, At<'_, M::Mask>) -> Result<Option<CpuId>, SchedError>,
     ) -> Result<(), SchedError> {
-        let at = machine.at();
-        if !at.mask.is_masked() {
-            return Err(SchedError::WrongState);
-        }
-        if let Some(cpu) = what(&self.core, at)? {
+        if let Some(cpu) = what(&self.core, self.here(machine)?)? {
             machine.interrupt(cpu);
         }
         Ok(())

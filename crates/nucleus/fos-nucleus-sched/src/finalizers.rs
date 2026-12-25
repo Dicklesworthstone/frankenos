@@ -61,7 +61,7 @@ pub struct FinalizerTicket {
     generation: u64,
 }
 
-/// A slice of cleanup that the caller runs now, on the thread that it has.
+/// A slice of cleanup that the caller runs now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct FinalizerRun {
@@ -192,7 +192,7 @@ impl FinalizerLane {
                 return Err(SchedError::FinalizerOvercommitted);
             }
         }
-        Ok(self.groups.try_reserve(1, budget)?)
+        Ok(self.groups.try_reserve_exact(1, budget)?)
     }
 
     /// Add a group that [`Self::admits_group`] has let in.

@@ -285,6 +285,8 @@ ISOLATED = {
                 "fos_gmu0o_3_2_lab_threads_do_their_work_on_every_cpu",
                 "fos_gmu0o_3_2_lab_a_cpu_that_never_starts_gets_no_work",
                 "fos_gmu0o_3_2_lab_threads_catch_each_planted_mistake",
+                "fos_gmu0o_3_11_lab_one_cpu_cleans_all_regions_itself",
+                "fos_gmu0o_3_11_lab_each_mistake_of_a_cleanup_shows",
             ],
             "programs_lab": [
                 "fos_gmu0o_3_3_lab_the_boots_programs_do_their_work_on_every_cpu",
@@ -800,6 +802,7 @@ ISOLATED = {
                 "fos_lwt2_the_order_and_the_rests_of_one_lane",
                 "fos_gmu0o_3_11_closed_regions_are_cleaned_in_the_lane",
                 "fos_gmu0o_3_11_each_planted_mistake_is_found",
+                "fos_gmu0o_3_11_the_loop_cleans_in_the_idle_threads",
             ],
             "nuc03": [
                 "two_thread_timer_driven_preemption_and_tickless_deadlines",

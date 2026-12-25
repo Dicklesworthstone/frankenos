@@ -19,7 +19,9 @@ Exercises the real booted `fos-boot.efi` images on BOTH `x86_64` (`q35`) and
     goes on with interrupts off, a call that leaves no record, a thread that uses more stack than it
     has in many calls or in one; for the programs no shootdown, a shared page that can be written, an
     entry that stays, a page that is not copied, the space of another family), which the guest itself
-    has to notice.
+    has to notice. Four are about the cleanup of closed regions (`fos-gmu0o.3.11`): all of it in one
+    slice, a slice that the scheduler does not book, a close that no lane learns of, and a region
+    that closes after its first slice.
   - Requires `FOS_SCHED:smp ... ok` (the records of the lock-sharded per-CPU `SmpScheduler`):
       * Every online CPU dispatches scheduled threads (`active_cpus == online`, `min_disp >= 1`)
       * Zero shared run-queue locks (`unique_locks == cpus`)
@@ -101,6 +103,10 @@ ALL_CASES: tuple[str, ...] = (
     "fos-gmu0o.3.2-x86-planted-record",
     "fos-gmu0o.3.2-x86-planted-deep",
     "fos-gmu0o.3.2-x86-planted-wide",
+    "fos-gmu0o.3.2-x86-planted-whole",
+    "fos-gmu0o.3.2-x86-planted-unpaid",
+    "fos-gmu0o.3.2-x86-planted-unhanded",
+    "fos-gmu0o.3.2-x86-planted-early",
     "fos-gmu0o.3.2-aarch64-planted-call",
     "fos-gmu0o.3.2-aarch64-planted-deaf",
     "fos-gmu0o.3.2-aarch64-planted-count",
@@ -110,6 +116,10 @@ ALL_CASES: tuple[str, ...] = (
     "fos-gmu0o.3.2-aarch64-planted-record",
     "fos-gmu0o.3.2-aarch64-planted-deep",
     "fos-gmu0o.3.2-aarch64-planted-wide",
+    "fos-gmu0o.3.2-aarch64-planted-whole",
+    "fos-gmu0o.3.2-aarch64-planted-unpaid",
+    "fos-gmu0o.3.2-aarch64-planted-unhanded",
+    "fos-gmu0o.3.2-aarch64-planted-early",
     "fos-gmu0o.3.3-x86-programs-flush",
     "fos-gmu0o.3.3-x86-programs-write",
     "fos-gmu0o.3.3-x86-programs-clear",
@@ -133,6 +143,10 @@ PLANTED = {
     "record": "/0x0/0x0/late",
     "deep": "reason=overflow stack=",
     "wide": "reason=overflow stack=",
+    "whole": "threads late=",
+    "unpaid": "threads unpaid=",
+    "unhanded": 'reason=Work("stands still")',
+    "early": "threads dirty=",
 }
 # The same for the programs: the step at which an answer is wrong, or why the machine had to stop. The
 # threads have done their own work by then, and their line is sound.

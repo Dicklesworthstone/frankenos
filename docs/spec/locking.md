@@ -97,8 +97,8 @@ Use stable object keys for identity, never host pointer order.
   allocation instead of failing its own. It is the innermost lock of all: its
   holder takes no other one, so it may be taken beneath another. Apart from the
   address spaces, no other `IrqSpinLock` may. The scheduler allocates only while it holds no lock but its
-  port. The objects that the boot's threads share (`docs/spec/smp.md`) lie
-  behind one `IrqSpinMutex` each and allocate while it is held. No two of them
+  port. The objects that the boot's threads share (`docs/spec/smp.md`), their tree of
+  regions included, lie behind one `IrqSpinMutex` each and allocate while it is held. No two of them
   are ever held together.
   To transfer a ready thread, the destination CPU may try the source
   queue, reserve its own next hold and detach the entry. It releases the

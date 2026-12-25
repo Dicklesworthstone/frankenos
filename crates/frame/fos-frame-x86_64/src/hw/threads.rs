@@ -73,8 +73,9 @@ static TIMER: Rate = Rate::new();
 // registers that a call keeps, and after the one store that gives the old stack
 // away it touches the new one only. A new thread begins in `fos_x86_thread_start`
 // on an empty, aligned stack with its number in RBX. `fos_x86_hold` and
-// `fos_x86_keep` keep to their own frames. The second one calls its second argument
-// with the third one, on an aligned stack.
+// `fos_x86_keep` keep to their own frames. The first one is called with interrupts
+// off, lets them in on an ordinary frame of this stack, and turns them off again. The
+// second one calls its second argument with the third one, on an aligned stack.
 #[allow(unsafe_code)]
 mod stubs {
     use super::{fos_x86_thread_main, global_asm};
@@ -101,8 +102,9 @@ mod stubs {
         "ud2",
         // Every register but RSP and the counter RSI holds a number that follows
         // from the first argument, and goes up for as many turns as the second one
-        // says. RAX is zero if they still differ by what they differed at first.
-        // RDX is the first argument, as RDI and the word on the stack know it.
+        // says. Interrupts come only while they do. RAX is zero if they still differ
+        // by what they differed at first. RDX is the first argument, as RDI and the
+        // word on the stack know it.
         ".global fos_x86_hold",
         "fos_x86_hold:",
         ".irp r,rbp,rbx,r12,r13,r14,r15,rsi",
@@ -121,12 +123,14 @@ mod stubs {
         "lea r13, [rdi + 11]",
         "lea r14, [rdi + 12]",
         "lea r15, [rdi + 13]",
+        "sti",
         "2:",
         ".irp r,rdi,rax,rbx,rcx,rdx,rbp,r8,r9,r10,r11,r12,r13,r14,r15",
         "inc \\r",
         ".endr",
         "dec rsi",
         "jnz 2b",
+        "cli",
         "sub rax, rdi",
         "xor rax, 1",
         "sub rbx, rdi",
@@ -417,12 +421,13 @@ pub fn wait() {
     halt_once();
 }
 
-/// Fill the registers from `pattern`, count with them and compare.
+/// Fill the registers from `pattern`, count with them and compare. Interrupts are off
+/// before and after, and come only while it counts.
 #[allow(unsafe_code)]
 pub fn hold(pattern: u64) -> bool {
     const TURNS: u64 = 20_000;
     // SAFETY: It has no memory but its own frame, which it leaves as it was, and it
-    // saves the registers that a call keeps.
+    // saves the registers that a call keeps. An interrupt keeps all of them.
     let held = unsafe { fos_x86_hold(pattern, TURNS) };
     held.differs == 0 && held.pattern == pattern
 }

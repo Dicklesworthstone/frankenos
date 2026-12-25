@@ -2,11 +2,16 @@
 //!
 //! [`storm`] has the lane of one CPU, alone. It simulates the CPU, one that helps when it is
 //! idle, and whoever opens and closes regions elsewhere. [`Judge`] keeps its own books. It
-//! reads nothing from the lane. [`closes`] has the whole scheduler and real regions.
+//! reads nothing from the lane. [`closes`] has the whole scheduler and real regions. [`Board`]
+//! has the loop of the kernel's threads.
 //! Evidence class: Simulated.
 #![forbid(unsafe_code)]
 
-use fos_frame_sync::{AllocBudget, NoopYield};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
+
+use fos_frame_sync::{AllocBudget, AtomicIrqMask, IrqMask, NoopYield};
 use fos_nucleus_region::{
     Budget, RegionAccount, RegionCensus, RegionError, RegionOp, RegionReply, RegionRuntime,
 };
@@ -14,9 +19,11 @@ use fos_nucleus_sched::finalizers::{
     FINALIZER_DELAY_NS, FINALIZER_SLICE_NS, FINALIZER_WINDOWS_NS, FinalizerLane, FinalizerRun,
     FinalizerTicket, FinalizerWork, MASKED_NS,
 };
+use fos_nucleus_sched::shared::{At, SchedCore};
+use fos_nucleus_sched::threads::{self, KernelThreads, Turn};
 use fos_nucleus_sched::{
-    BudgetMode, CpuTopology, ExhaustionPolicy, GroupId, LaneKind, SchedError, Scheduler,
-    SchedulerOracle, ThreadSpec,
+    BudgetMode, CpuTopology, DispatchAction, ExhaustionPolicy, GroupId, LaneKind, SchedError,
+    Scheduler, SchedulerOracle, ThreadId, ThreadRecord, ThreadSpec, TickOutcome,
 };
 
 struct Rng(u64);
@@ -1122,5 +1129,744 @@ fn fos_gmu0o_3_11_each_planted_mistake_is_found() {
             );
             println!("Simulated control {slip:?}: {cpus} CPUs, seed {seed}, {said}");
         }
+    }
+}
+
+/// A stack of [`Board`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Stack {
+    Boot(usize),
+    Idle(usize),
+    Thread(ThreadId),
+}
+
+/// A CPU of [`Board`].
+struct Station {
+    /// It is on this one.
+    stack: Stack,
+    raised: bool,
+    timer_ns: Option<u64>,
+    /// The slice that its idle thread runs, and when that is over.
+    slice: Option<(FinalizerRun, u64)>,
+    /// The scheduler has a thread on it.
+    has_thread: bool,
+    judge: Judge,
+    /// So long it has had nothing to do although there was cleanup for it.
+    idle_ns: u64,
+    /// So long nobody has cleaned any of the closed regions in its lane.
+    waits_ns: u64,
+}
+
+/// A CPU without a thread hears of cleanup at once.
+const IDLE_NS: u64 = 0;
+/// The floor of a lane.
+const FLOOR_NS: u64 = FINALIZER_DELAY_NS + STEP_NS;
+
+struct Job {
+    acts: u64,
+    /// So long it computes before it does something.
+    left_ns: u64,
+    ran_ns: u64,
+    wake_ns: Option<u64>,
+    open: Vec<Region>,
+}
+
+/// What came up in the runs of [`Board`].
+#[derive(Debug, Default)]
+struct Seen {
+    cleaned: u64,
+    refused: u64,
+    /// Slices for which a thread had to wait, on a CPU without one, and for another CPU.
+    beside: u64,
+    idle: u64,
+    helped: u64,
+    /// Interrupts in the middle of a slice.
+    looks: u64,
+    no_memory: u64,
+    /// The longest [`Station::idle_ns`] and [`Station::waits_ns`].
+    longest_idle_ns: u64,
+    longest_wait_ns: u64,
+}
+
+struct Desk {
+    rng: Rng,
+    runs_dry: bool,
+    /// Interrupts come only if somebody sends them. Others would hide a lost one.
+    is_quiet: bool,
+    now_ns: u64,
+    stations: Vec<Station>,
+    /// No CPU is on these, and registers lie there.
+    left: BTreeSet<Stack>,
+    jobs: BTreeMap<ThreadId, Job>,
+    regions: usize,
+    seen: Seen,
+    wrong: Option<String>,
+}
+
+/// `fos-gmu0o.3.11`: the loop of the kernel's threads, on CPUs with stacks, timers and
+/// interrupts. Each call is whole, so this says nothing about races inside the scheduler. The
+/// campaign of `fos-fuzz` has those.
+struct Board {
+    threads: KernelThreads,
+    masks: Vec<AtomicIrqMask>,
+    desk: RefCell<Desk>,
+}
+
+/// A CPU as the loop sees it.
+struct Here<'b> {
+    board: &'b Board,
+    cpu: usize,
+}
+
+impl threads::Machine for Here<'_> {
+    type Mask = AtomicIrqMask;
+
+    fn at(&self) -> At<'_, AtomicIrqMask> {
+        At {
+            cpu: self.cpu,
+            mask: &self.board.masks[self.cpu],
+            hook: &NoopYield,
+        }
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.board.desk.borrow().now_ns
+    }
+
+    fn budget(&self) -> AllocBudget {
+        let desk = &mut *self.board.desk.borrow_mut();
+        if desk.runs_dry && (desk.now_ns / 30_000_000).is_multiple_of(2) {
+            // For 30 ms there is no memory at all, also at the start, when the queues have to grow.
+            AllocBudget::fail_from(1)
+        } else if desk.rng.one_in(3) {
+            AllocBudget::fail_on(1)
+        } else {
+            AllocBudget::unlimited()
+        }
+    }
+
+    fn interrupt(&self, cpu: usize) {
+        self.board.desk.borrow_mut().stations[cpu].raised = true;
+    }
+
+    fn look_at(&self, deadline_ns: Option<u64>) {
+        let desk = &mut *self.board.desk.borrow_mut();
+        desk.stations[self.cpu].timer_ns = deadline_ns;
+        // `told` takes it back, unless there was no memory.
+        desk.seen.no_memory += 1;
+    }
+
+    fn told(&self, outcome: &TickOutcome) {
+        let desk = &mut *self.board.desk.borrow_mut();
+        let idle = matches!(outcome.action, DispatchAction::Idle { .. });
+        desk.stations[self.cpu].has_thread = !idle;
+        desk.seen.no_memory -= 1;
+    }
+
+    fn gone(&self, thread: ThreadRecord) {
+        let desk = &mut *self.board.desk.borrow_mut();
+        let left = desk.left.remove(&Stack::Thread(thread.id));
+        let job = desk.jobs.remove(&thread.id).unwrap();
+        // It paid for its own time and for no slice.
+        if !left || job.ran_ns != thread.total_runtime_ns {
+            let paid = thread.total_runtime_ns;
+            let wrong = format!("thread {} ran {} and paid {paid}", thread.id, job.ran_ns);
+            desk.wrong.get_or_insert(wrong);
+        }
+    }
+}
+
+impl Board {
+    fn new(seed: u64, cpus: usize) -> Self {
+        let b = &mut AllocBudget::unlimited();
+        let topology: Vec<_> = (0..cpus)
+            .map(|cpu| CpuTopology::uniform(cpu, 0, 0))
+            .collect();
+        let mut core = SchedCore::try_new(&topology, 64, 64, b).unwrap();
+        core.add_group(1, 100, None, b).unwrap();
+        core.add_group(2, 300, None, b).unwrap();
+        core.add_finalizer_places(60, b).unwrap();
+        let stations = (0..cpus).map(|cpu| Station {
+            stack: Stack::Boot(cpu),
+            raised: false,
+            timer_ns: None,
+            slice: None,
+            has_thread: false,
+            judge: Judge::default(),
+            idle_ns: 0,
+            waits_ns: 0,
+        });
+        Self {
+            threads: KernelThreads::try_new(core, cpus, (1 << cpus) - 1, 0, b).unwrap(),
+            masks: (0..cpus).map(|_| AtomicIrqMask::new(true)).collect(),
+            desk: RefCell::new(Desk {
+                rng: Rng(seed),
+                runs_dry: seed % 2 == 1,
+                is_quiet: (seed / 2).is_multiple_of(2),
+                now_ns: 0,
+                stations: stations.collect(),
+                left: (0..cpus).map(Stack::Idle).collect(),
+                jobs: BTreeMap::new(),
+                regions: 0,
+                seen: Seen::default(),
+                wrong: None,
+            }),
+        }
+    }
+
+    fn here(&self, cpu: usize) -> Here<'_> {
+        Here { board: self, cpu }
+    }
+
+    /// Ask the loop on this CPU, without a change of the stack.
+    fn ask<T>(&self, cpu: usize, what: impl FnOnce(&KernelThreads, &Here<'_>) -> T) -> T {
+        let was = self.masks[cpu].save_and_mask();
+        let got = what(&self.threads, &self.here(cpu));
+        self.masks[cpu].restore(was);
+        got
+    }
+
+    /// Ask it, and go where it says. In its idle thread the CPU begins the slice that it has.
+    fn call(
+        &self,
+        cpu: usize,
+        what: impl FnOnce(&KernelThreads, &Here<'_>) -> Result<Turn, SchedError>,
+    ) -> Result<(), String> {
+        self.ask(cpu, |threads, here| {
+            let next = match what(threads, here).map_err(|error| format!("{error:?}"))? {
+                Turn::Stay => return self.begin(cpu),
+                Turn::Thread(thread) => Stack::Thread(thread),
+                Turn::Idle => Stack::Idle(cpu),
+            };
+            self.go(cpu, next)?;
+            let there = threads.arrived(here);
+            there.map_err(|error| format!("{error:?} at {next:?}"))?;
+            self.begin(cpu)
+        })
+    }
+
+    fn go(&self, cpu: usize, next: Stack) -> Result<(), String> {
+        let desk = &mut *self.desk.borrow_mut();
+        let station = &mut desk.stations[cpu];
+        if station.slice.is_some() {
+            return Err(format!("CPU {cpu} leaves a slice for {next:?}"));
+        }
+        if !desk.left.remove(&next) {
+            return Err(format!("{next:?} is in use, and CPU {cpu} goes there"));
+        }
+        desk.left.insert(mem::replace(&mut station.stack, next));
+        Ok(())
+    }
+
+    fn begin(&self, cpu: usize) -> Result<(), String> {
+        let is_there = self.desk.borrow().stations[cpu].stack == Stack::Idle(cpu);
+        let is_busy = self.desk.borrow().stations[cpu].slice.is_some();
+        if !is_there || is_busy {
+            return Ok(());
+        }
+        let Some(run) = self.threads.slice(&self.here(cpu)).unwrap() else {
+            return Ok(());
+        };
+        let desk = &mut *self.desk.borrow_mut();
+        let closed = &mut desk.stations[run.ticket.cpu].judge.closed;
+        let region = closed.iter_mut().find(|region| region.ticket == run.ticket);
+        let region = region.ok_or_else(|| format!("{run:?} is for no closed region"))?;
+        if mem::replace(&mut region.runs, true) || run.began_ns != desk.now_ns {
+            return Err(format!("{run:?} at {} of {region:?}", desk.now_ns));
+        }
+        // The CPU looks at the time after each step.
+        let slice_ns = run.run_ns.next_multiple_of(STEP_NS);
+        let end_ns = desk.now_ns + slice_ns.min(region.needs_ns - region.had_ns);
+        let station = &mut desk.stations[cpu];
+        station.slice = Some((run, end_ns));
+        *match (station.has_thread, run.ticket.cpu == cpu) {
+            (true, _) => &mut desk.seen.beside,
+            (false, true) => &mut desk.seen.idle,
+            (false, false) => &mut desk.seen.helped,
+        } += 1;
+        Ok(())
+    }
+
+    /// The slice of this CPU is over.
+    fn clean(&self, cpu: usize) -> Result<(), String> {
+        let done = {
+            let desk = &mut *self.desk.borrow_mut();
+            let (run, end_ns) = desk.stations[cpu].slice.take().unwrap();
+            let closed = &mut desk.stations[run.ticket.cpu].judge.closed;
+            let is_it = |region: &Region| region.ticket == run.ticket;
+            let place = closed.iter().position(is_it).unwrap();
+            closed[place].runs = false;
+            closed[place].had_ns += end_ns - run.began_ns;
+            let done = closed[place].had_ns == closed[place].needs_ns;
+            if done {
+                closed.swap_remove(place);
+                desk.seen.cleaned += 1;
+            }
+            done
+        };
+        self.call(cpu, |threads, here| threads.cleaned(here, done))
+    }
+
+    /// An interrupt or the timer.
+    fn look(&self, cpu: usize) -> Result<(), String> {
+        let cleans = {
+            let desk = &mut *self.desk.borrow_mut();
+            let station = &mut desk.stations[cpu];
+            station.raised = false;
+            station.timer_ns = station.timer_ns.filter(|&at_ns| at_ns > desk.now_ns);
+            desk.seen.looks += u64::from(station.slice.is_some());
+            station.slice.is_some()
+        };
+        if cleans {
+            // Nobody speaks for the thread that waits, and the CPU does not leave.
+            self.ask(cpu, |threads, here| {
+                let wrong = SchedError::WrongState;
+                assert_eq!(threads.give_way(here).unwrap_err(), wrong);
+                assert_eq!(threads.sleep(here, 0).unwrap_err(), wrong);
+                assert_eq!(threads.end(here).unwrap_err(), wrong);
+                assert_eq!(threads.come_in(here).unwrap_err(), wrong);
+                assert_eq!(threads.go_out(here).unwrap_err(), wrong);
+                assert_eq!(threads.arrived(here).unwrap_err(), wrong);
+            });
+        }
+        // With interrupts on a caller could be moved to another CPU in the middle.
+        let here = self.here(cpu);
+        let looked = self.threads.look(&here);
+        assert_eq!(looked.unwrap_err(), SchedError::WrongState);
+        let woken = self.threads.wake(&here, 0);
+        assert_eq!(woken.unwrap_err(), SchedError::WrongState);
+        self.call(cpu, |threads, here| threads.look(here))
+    }
+
+    /// Someone on this CPU wakes the thread.
+    fn wake(&self, cpu: usize, thread: ThreadId) {
+        let woken = self.ask(cpu, |threads, here| threads.wake(here, thread));
+        let desk = &mut *self.desk.borrow_mut();
+        let again_ns = desk.now_ns + 10_000;
+        desk.jobs.get_mut(&thread).unwrap().wake_ns = match woken {
+            Ok(()) => None,
+            Err(error) => {
+                assert_eq!(error, SchedError::InboxFull);
+                Some(again_ns)
+            }
+        };
+    }
+
+    /// The thread on this CPU has computed and does something.
+    fn act(&self, cpu: usize, thread: ThreadId) -> Result<(), String> {
+        let (what, region) = {
+            let desk = &mut *self.desk.borrow_mut();
+            let job = desk.jobs.get_mut(&thread).unwrap();
+            job.left_ns = 1 + desk.rng.below(400_000);
+            let is_last = job.acts == 0;
+            job.acts = job.acts.saturating_sub(1);
+            let what = desk.rng.below(8);
+            let region = if (is_last || what < 3) && !job.open.is_empty() {
+                let place = desk.rng.below(job.open.len() as u64) as usize;
+                Some(job.open.swap_remove(place))
+            } else {
+                None
+            };
+            (if is_last { 9 } else { what }, region)
+        };
+        if let Some(region) = region {
+            self.close(cpu, region);
+            return Ok(());
+        }
+        match what {
+            0..5 => {
+                self.open(cpu, thread);
+                Ok(())
+            }
+            5 => self.call(cpu, |threads, here| threads.give_way(here)),
+            9 => self.call(cpu, |threads, here| threads.end(here)),
+            _ => {
+                let seen = self.ask(cpu, |threads, here| threads.wakes_of(here, thread));
+                let seen = seen.unwrap();
+                if self.desk.borrow_mut().rng.one_in(4) {
+                    self.wake(cpu, thread);
+                } else {
+                    let desk = &mut *self.desk.borrow_mut();
+                    let pause_ns = desk.rng.below(300_000);
+                    let job = desk.jobs.get_mut(&thread).unwrap();
+                    job.wake_ns = Some(desk.now_ns + pause_ns);
+                }
+                self.call(cpu, |threads, here| threads.sleep(here, seen))
+            }
+        }
+    }
+
+    fn open(&self, cpu: usize, thread: ThreadId) {
+        let (work, home, needs_ns, stays) = {
+            let desk = &mut *self.desk.borrow_mut();
+            let rng = &mut desk.rng;
+            let work_ns = STEP_NS * (1 + rng.below(600));
+            let work = FinalizerWork {
+                region: desk.regions,
+                group: [None, Some(1), Some(2)][rng.below(3) as usize],
+                work_ns,
+                window: 1 + rng.below(6) as usize,
+                pinned: rng.one_in(4),
+            };
+            desk.regions += 1;
+            let home = rng.below(self.masks.len() as u64) as usize;
+            let needs_ns = STEP_NS * (1 + rng.below(work_ns / STEP_NS));
+            (work, home, needs_ns, !rng.one_in(8))
+        };
+        let ticket = self.ask(cpu, |threads, here| {
+            let ticket = threads.reserve_cleanup(here, work, home);
+            match ticket {
+                Ok(ticket) if !stays => {
+                    threads.release_cleanup(here, ticket).unwrap();
+                    let again = threads.release_cleanup(here, ticket);
+                    assert_eq!(again, Err(SchedError::DuplicateTicketDebit));
+                    None
+                }
+                Ok(ticket) => Some(ticket),
+                Err(error) => {
+                    assert_eq!(error, SchedError::FinalizerOvercommitted);
+                    None
+                }
+            }
+        });
+        let desk = &mut *self.desk.borrow_mut();
+        let Some(ticket) = ticket else {
+            desk.seen.refused += u64::from(stays);
+            return;
+        };
+        desk.jobs.get_mut(&thread).unwrap().open.push(Region {
+            ticket,
+            work,
+            needs_ns,
+            had_ns: 0,
+            closed_ns: None,
+            runs: false,
+        });
+    }
+
+    fn close(&self, cpu: usize, mut region: Region) {
+        let ticket = region.ticket;
+        let priority = {
+            let desk = &mut *self.desk.borrow_mut();
+            region.closed_ns = Some(desk.now_ns);
+            desk.stations[ticket.cpu].judge.closed.push(region);
+            desk.rng.below(8) as u8
+        };
+        let closed = self.ask(cpu, |threads, here| {
+            threads.start_cleanup(here, ticket, priority)
+        });
+        closed.unwrap();
+    }
+
+    /// What comes next, and when.
+    fn next(&self) -> Option<(u64, Event)> {
+        let desk = &mut *self.desk.borrow_mut();
+        let mut all = Vec::new();
+        for (cpu, station) in desk.stations.iter().enumerate() {
+            if station.raised {
+                all.push((desk.now_ns, Event::Looks(cpu)));
+            } else if let Some(at_ns) = station.timer_ns {
+                all.push((at_ns.max(desk.now_ns), Event::Looks(cpu)));
+            }
+            match (station.stack, station.slice) {
+                (Stack::Thread(thread), _) => {
+                    let end_ns = desk.now_ns + desk.jobs[&thread].left_ns;
+                    all.push((end_ns, Event::Acts(cpu, thread)));
+                }
+                (_, Some((_, end_ns))) => all.push((end_ns, Event::Cleans(cpu))),
+                _ => {}
+            }
+        }
+        for (&thread, job) in &desk.jobs {
+            if let Some(at_ns) = job.wake_ns {
+                all.push((at_ns.max(desk.now_ns), Event::Wakes(thread)));
+            }
+        }
+        // An interrupt from outside, without a reason.
+        if !desk.is_quiet && desk.rng.one_in(10) {
+            let cpu = desk.rng.below(desk.stations.len() as u64) as usize;
+            all.push((desk.now_ns, Event::Looks(cpu)));
+        }
+        let first_ns = all.iter().map(|&(at_ns, _)| at_ns).min()?;
+        all.retain(|&(at_ns, _)| at_ns == first_ns);
+        Some(all[desk.rng.below(all.len() as u64) as usize])
+    }
+
+    fn pass(&self, now_ns: u64) -> Result<(), String> {
+        let desk = &mut *self.desk.borrow_mut();
+        let passed = now_ns - mem::replace(&mut desk.now_ns, now_ns);
+        let waits = |region: &&Region| !region.runs;
+        let for_all = desk.stations.iter().any(|station| {
+            let mut left = station.judge.closed.iter().filter(waits);
+            left.any(|region| !region.work.pinned)
+        });
+        for (cpu, station) in desk.stations.iter_mut().enumerate() {
+            let closed = &station.judge.closed;
+            let is_idle = !station.has_thread && station.slice.is_none();
+            let has_work = for_all || closed.iter().any(|region| !region.runs);
+            let is_left = !closed.is_empty() && !closed.iter().any(|region| region.runs);
+            let more = |sum_ns: u64, goes_on| if goes_on { sum_ns + passed } else { 0 };
+            station.idle_ns = more(station.idle_ns, is_idle && has_work);
+            station.waits_ns = more(station.waits_ns, is_left && station.slice.is_none());
+            let seen = &mut desk.seen;
+            seen.longest_idle_ns = seen.longest_idle_ns.max(station.idle_ns);
+            seen.longest_wait_ns = seen.longest_wait_ns.max(station.waits_ns);
+            if station.idle_ns > IDLE_NS {
+                let idle_ns = station.idle_ns;
+                return Err(format!("CPU {cpu} idles for {idle_ns} beside cleanup"));
+            }
+            if station.waits_ns > FLOOR_NS {
+                let waits_ns = station.waits_ns;
+                return Err(format!("the lane of CPU {cpu} waits for {waits_ns}"));
+            }
+            if let Stack::Thread(thread) = station.stack {
+                let job = desk.jobs.get_mut(&thread).unwrap();
+                job.ran_ns += passed;
+                job.left_ns -= passed;
+            }
+            let thread = station.has_thread.then_some(0);
+            station
+                .judge
+                .time(now_ns, thread, station.slice.is_some())?;
+        }
+        desk.wrong.take().map_or(Ok(()), Err)
+    }
+
+    fn is_over(&self) -> bool {
+        let desk = self.desk.borrow();
+        let mut stations = desk.stations.iter();
+        desk.jobs.is_empty() && stations.all(|station| station.judge.closed.is_empty())
+    }
+
+    fn run(&self) -> Result<(), String> {
+        let cpus = self.masks.len();
+        let threads = 1 + self.desk.borrow_mut().rng.below(24);
+        for thread in 0..threads {
+            let desk = &mut *self.desk.borrow_mut();
+            let job = Job {
+                acts: 30,
+                left_ns: 1 + desk.rng.below(100_000),
+                ran_ns: 0,
+                wake_ns: None,
+                open: Vec::new(),
+            };
+            desk.jobs.insert(thread, job);
+            desk.left.insert(Stack::Thread(thread));
+        }
+        let all: Vec<_> = self.desk.borrow().jobs.keys().copied().collect();
+        for thread in all {
+            let spec = ThreadSpec {
+                id: thread,
+                home_region: 0,
+                group: 1 + thread % 2,
+                base_priority: [0, 4, 7][self.desk.borrow_mut().rng.below(3) as usize],
+                budget_ceiling: 7,
+                lane: LaneKind::Ready,
+                deadline_ns: None,
+                cancel_severity: 1,
+                initial_cpu: 0,
+                home_node: 0,
+                pinned: false,
+                budget: BudgetMode::Own {
+                    remaining_ns: u64::MAX / 4,
+                    exhaustion: ExhaustionPolicy::Throttle,
+                },
+            };
+            let spawned = self.ask(0, |threads, here| threads.spawn(here, &spec));
+            spawned.unwrap();
+        }
+        for cpu in 0..cpus {
+            self.call(cpu, |threads, here| threads.come_in(here))?;
+            self.call(cpu, |threads, here| threads.look(here))?;
+            self.masks[cpu].set_masked(false);
+        }
+        let mut events = 0;
+        while !self.is_over() {
+            let desk = || {
+                let desk = self.desk.borrow();
+                let jobs: Vec<_> = desk.jobs.keys().copied().collect();
+                let closed = desk.stations.iter().map(|cpu| cpu.judge.closed.len());
+                format!("threads {jobs:?}, regions {:?}", closed.collect::<Vec<_>>())
+            };
+            let (at_ns, event) = self
+                .next()
+                .ok_or_else(|| format!("no end for {}", desk()))?;
+            self.pass(at_ns)?;
+            match event {
+                Event::Looks(cpu) => self.look(cpu)?,
+                Event::Acts(cpu, thread) => self.act(cpu, thread)?,
+                Event::Cleans(cpu) => self.clean(cpu)?,
+                Event::Wakes(thread) => {
+                    let cpu = self.desk.borrow_mut().rng.below(cpus as u64) as usize;
+                    self.wake(cpu, thread);
+                }
+            }
+            events += 1;
+            if events > 200_000 {
+                return Err(format!("no end in sight for {}", desk()));
+            }
+        }
+        for cpu in 0..cpus {
+            self.ask(cpu, |threads, here| {
+                assert_eq!(threads.look(here).unwrap(), Turn::Stay);
+                threads.go_out(here).map_err(|error| format!("{error:?}"))?;
+                self.go(cpu, Stack::Boot(cpu))?;
+                threads.arrived(here).map_err(|error| format!("{error:?}"))
+            })?;
+        }
+        let now_ns = self.desk.borrow().now_ns;
+        self.pass(now_ns)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    Looks(usize),
+    Acts(usize, ThreadId),
+    Cleans(usize),
+    Wakes(ThreadId),
+}
+
+/// A CPU that notes whom it calls.
+struct Caller<'m> {
+    mask: &'m AtomicIrqMask,
+    cpu: usize,
+    now_ns: u64,
+    called: RefCell<Vec<usize>>,
+}
+
+impl threads::Machine for Caller<'_> {
+    type Mask = AtomicIrqMask;
+
+    fn at(&self) -> At<'_, AtomicIrqMask> {
+        At {
+            cpu: self.cpu,
+            mask: self.mask,
+            hook: &NoopYield,
+        }
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+
+    fn budget(&self) -> AllocBudget {
+        AllocBudget::unlimited()
+    }
+
+    fn interrupt(&self, cpu: usize) {
+        self.called.borrow_mut().push(cpu);
+    }
+
+    fn look_at(&self, _deadline_ns: Option<u64>) {}
+
+    fn told(&self, _outcome: &TickOutcome) {}
+
+    fn gone(&self, _thread: ThreadRecord) {}
+}
+
+/// CPU 0 gets a thread of a higher priority and in the same moment a cleanup that it may not do
+/// yet. It goes to the thread and calls CPU 1, which has none, for the cleanup.
+fn check_call_after_a_switch() {
+    let b = &mut AllocBudget::unlimited();
+    let topology = [0, 1].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+    let mut core = SchedCore::try_new(&topology, 8, 8, b).unwrap();
+    core.add_group(1, 100, None, b).unwrap();
+    core.add_finalizer_places(4, b).unwrap();
+    let threads = KernelThreads::try_new(core, 2, 3, 0, b).unwrap();
+    let mask = AtomicIrqMask::new(true);
+    let caller = |cpu, now_ns| Caller {
+        mask: &mask,
+        cpu,
+        now_ns,
+        called: RefCell::default(),
+    };
+    let spawn = |here: &Caller<'_>, id, base_priority| {
+        let spec = ThreadSpec {
+            id,
+            home_region: 0,
+            group: 1,
+            base_priority,
+            budget_ceiling: 7,
+            lane: LaneKind::Ready,
+            deadline_ns: None,
+            cancel_severity: 1,
+            initial_cpu: 0,
+            home_node: 0,
+            pinned: true,
+            budget: BudgetMode::Own {
+                remaining_ns: u64::MAX / 4,
+                exhaustion: ExhaustionPolicy::Throttle,
+            },
+        };
+        threads.spawn(here, &spec).unwrap();
+    };
+    let close = |here: &Caller<'_>, region| {
+        let work = FinalizerWork {
+            region,
+            group: None,
+            work_ns: 100_000,
+            window: 1,
+            pinned: false,
+        };
+        let ticket = threads.reserve_cleanup(here, work, 0).unwrap();
+        threads.start_cleanup(here, ticket, 0).unwrap();
+    };
+    let goes = |here: &Caller<'_>, turn: Result<Turn, SchedError>, to| {
+        assert_eq!(turn, Ok(to));
+        threads.arrived(here).unwrap();
+    };
+
+    let (first, other) = (caller(0, 0), caller(1, 0));
+    spawn(&first, 1, 4);
+    goes(&other, threads.come_in(&other), Turn::Idle);
+    assert_eq!(threads.look(&other), Ok(Turn::Stay));
+    goes(&first, threads.come_in(&first), Turn::Idle);
+    goes(&first, threads.look(&first), Turn::Thread(1));
+    // The first cleanup uses up the floor for a while.
+    close(&first, 1);
+    goes(&first, threads.look(&first), Turn::Idle);
+    assert!(threads.slice(&first).unwrap().is_some());
+    let then = caller(0, 100_000);
+    goes(&then, threads.cleaned(&then, true), Turn::Thread(1));
+
+    let now = caller(0, 100_001);
+    close(&now, 2);
+    spawn(&now, 2, 7);
+    now.called.borrow_mut().clear();
+    goes(&now, threads.look(&now), Turn::Thread(2));
+    assert_eq!(*now.called.borrow(), [1], "CPU 1 could do the cleanup");
+}
+
+#[test]
+fn fos_gmu0o_3_11_the_loop_cleans_in_the_idle_threads() {
+    check_call_after_a_switch();
+    for cpus in [1, 4] {
+        let mut all = Seen::default();
+        for seed in 0..80 {
+            let board = Board::new(seed, cpus);
+            board
+                .run()
+                .unwrap_or_else(|wrong| panic!("{cpus} CPUs, seed {seed}: {wrong}"));
+            let seen = board.desk.into_inner().seen;
+            all.cleaned += seen.cleaned;
+            all.refused += seen.refused;
+            all.beside += seen.beside;
+            all.idle += seen.idle;
+            all.helped += seen.helped;
+            all.looks += seen.looks;
+            all.no_memory += seen.no_memory;
+            all.longest_idle_ns = all.longest_idle_ns.max(seen.longest_idle_ns);
+            all.longest_wait_ns = all.longest_wait_ns.max(seen.longest_wait_ns);
+        }
+        println!("Simulated: {cpus} CPUs, seeds 0 to 79: {all:?}");
+        assert!(all.cleaned > 1_000 && all.refused > 20, "{all:?}");
+        assert!(all.beside > 500 && all.idle > 100, "{all:?}");
+        // Each CPU sets its timer once more when it goes out.
+        assert!(all.no_memory > 80 * cpus as u64 + 20, "{all:?}");
+        assert!(
+            all.looks > 100 && (all.helped > 100) == (cpus > 1),
+            "{all:?}"
+        );
     }
 }

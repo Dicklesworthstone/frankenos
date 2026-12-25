@@ -671,6 +671,30 @@ pub enum RegionError {
     LockOrderViolation,
 }
 
+impl RegionError {
+    /// Its name, for places where a derived `Debug` is too deep for the stack.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Exhausted => "Exhausted",
+            Self::DeadlineElapsed => "DeadlineElapsed",
+            Self::ClockRegression => "ClockRegression",
+            Self::Closing => "Closing",
+            Self::Busy => "Busy",
+            Self::ForcedFinalizationRequired => "ForcedFinalizationRequired",
+            Self::WrongPhase => "WrongPhase",
+            Self::NoRegion => "NoRegion",
+            Self::NoTicket => "NoTicket",
+            Self::Settled => "Settled",
+            Self::Stale => "Stale",
+            Self::Revoked => "Revoked",
+            Self::Denied => "Denied",
+            Self::OutOfMemory => "OutOfMemory",
+            Self::InvalidPageSize => "InvalidPageSize",
+            Self::LockOrderViolation => "LockOrderViolation",
+        }
+    }
+}
+
 impl From<CollectionError> for RegionError {
     fn from(err: CollectionError) -> Self {
         match err {
