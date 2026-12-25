@@ -1,12 +1,12 @@
-//! `NUC.05` G1 (`fos-i2be`): address spaces that several CPUs change at the same time
-//! (`docs/spec/vm.md`, lab scenario 16).
+//! `NUC.05` G1 (`fos-i2be`, `fos-gmu0o.3.3`): address spaces that several CPUs change and fork at the
+//! same time (`docs/spec/vm.md`, lab scenarios 16 and 17).
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fos_fuzz::nuc05::{Campaign, PARTS, Slip, crowded_region, run};
+use fos_fuzz::nuc05::{Campaign, FORK_PARTS, PARTS, Slip, crowded_region, run};
 
 /// Run a campaign without a mistake. The first broken rule stops it and names the seed.
 fn sound(campaign: Campaign, seeds: u64) -> BTreeMap<&'static str, u64> {
@@ -85,6 +85,10 @@ fn fos_i2be_lab_cpus_that_share_address_spaces_agree_with_the_reference() {
             "shootdown without a translation of its own",
             "walk that starts again",
             "wait for a lock",
+            "fork",
+            "page copied",
+            "parked",
+            "object of another space",
         ],
     );
     let [first, again] = [(); 2].map(|()| run(Campaign::Mixed, 5, Slip::None));
@@ -95,6 +99,7 @@ fn fos_i2be_lab_cpus_that_share_address_spaces_agree_with_the_reference() {
 fn fos_i2be_lab_refusals_for_lack_of_memory_change_nothing() {
     let total = sound(Campaign::Short, 192);
     reached(&total, &["no memory", "access", "map", "unmap", "busy"]);
+    reached(&total, &["fork", "page copied"]);
 }
 
 /// Two CPUs take a page for the same place, and one of them goes back.
@@ -122,6 +127,17 @@ fn fos_i2be_lab_any_two_operations_agree_with_the_reference() {
     reached(&total, &["busy with a part"]);
 }
 
+/// Every pair of operations in a space that has forked, or in the space and its child, with one CPU
+/// stopped before each of its steps in turn: forks, writes that copy a page, and what takes the page
+/// or the mapping away meanwhile.
+#[test]
+fn fos_gmu0o_3_3_lab_a_fork_has_the_contents_of_one_moment() {
+    let total = every_stop(Campaign::Forks);
+    let classes = ["fork", "page copied", "parked", "busy", "access", "map"];
+    reached(&total, &classes);
+    reached(&total, &["unmap", "protect", "space destroyed"]);
+}
+
 /// Calls in different root slots, with different objects, have no lock in common.
 #[test]
 fn fos_i2be_lab_separate_root_slots_share_no_lock() {
@@ -137,19 +153,64 @@ fn fos_i2be_lab_separate_root_slots_share_no_lock() {
 fn fos_i2be_lab_judge_catches_each_planted_mistake() {
     // The parts of the two CPUs that show it, so none depends on a lucky seed.
     let planted = [
-        (Slip::NoShootdown, [1, 9], "still reaches"),
-        (Slip::IdleShootdown, [1, 1], "one still reaches"),
-        (Slip::Masked, [1, 9], "with interrupts masked"),
-        (Slip::EarlyTable, [1, 10], "through a table of the pool"),
-        (Slip::TwoSteps, [1, 0], "gave Ok"),
-        (Slip::EarlyClose, [1, 6], "gave Ok"),
-        (Slip::TwoPages, [7, 7], "gave Ok(3)"),
+        (Campaign::Pairs, Slip::NoShootdown, [1, 9], "still reaches"),
+        (
+            Campaign::Pairs,
+            Slip::IdleShootdown,
+            [1, 1],
+            "one still reaches",
+        ),
+        (
+            Campaign::Pairs,
+            Slip::Masked,
+            [1, 9],
+            "with interrupts masked",
+        ),
+        (
+            Campaign::Pairs,
+            Slip::EarlyTable,
+            [1, 10],
+            "through a table of the pool",
+        ),
+        (Campaign::Pairs, Slip::TwoSteps, [1, 0], "gave Ok"),
+        (Campaign::Pairs, Slip::EarlyClose, [1, 6], "gave Ok"),
+        (Campaign::Pairs, Slip::TwoPages, [7, 7], "gave Ok(3)"),
+        (
+            Campaign::Forks,
+            Slip::NoShootdown,
+            [3, 1],
+            "which has two holders",
+        ),
+        (
+            Campaign::Forks,
+            Slip::NoShootdown,
+            [0, 2],
+            "holders left, and spaces",
+        ),
+        (Campaign::Forks, Slip::LostHolder, [8, 2], "still has it"),
+        (
+            Campaign::Forks,
+            Slip::StaysWritable,
+            [0, 2],
+            "which has two holders",
+        ),
+        (
+            Campaign::Forks,
+            Slip::EmptyCopy,
+            [0, 2],
+            "has value 0, reference",
+        ),
     ];
-    for (slip, [first, second], words) in planted {
+    for (campaign, slip, [first, second], words) in planted {
+        let parts = match campaign {
+            Campaign::Forks => FORK_PARTS,
+            _ => PARTS,
+        };
+        let cases = campaign.cases().unwrap();
         let (mut stops, mut found) = (0, Vec::new());
         loop {
-            let seed = first + second * PARTS + stops * PARTS * PARTS;
-            let ran = run(Campaign::Pairs, seed, slip).unwrap();
+            let seed = first + second * parts + stops * cases;
+            let ran = run(campaign, seed, slip).unwrap();
             stops += 1;
             found.extend(ran.fault.filter(|fault| fault.contains(words)));
             if !ran.tally.contains_key("stopped") {

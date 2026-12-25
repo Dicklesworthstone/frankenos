@@ -1,4 +1,4 @@
-//! `NUC.05` G1 (`fos-i2be`): several virtual CPUs change and use the same address spaces.
+//! `NUC.05` G1 (`fos-i2be`, `fos-gmu0o.3.3`): several virtual CPUs change and use the same address spaces.
 //!
 //! [`run`] gives each `fos-lab` CPU a seeded script of calls to one [`VmCore`]. The machine under
 //! it is a fake: each CPU has a TLB and remembers leaf tables, a page walk reads one table at a
@@ -8,6 +8,11 @@
 //! effect, what it does in [`VmCore`], and both have to give the same answer. A CPU may use a
 //! translation that the reference no longer has only until the call that revoked it returns. When
 //! a call returns, all that was revoked in its range up to its own moment is out of reach.
+//!
+//! Each page has a value (`fos-gmu0o.3.3`). A CPU that writes stores a new one, there and in the
+//! reference, which copies the values of the private objects in the moment of a fork. Whoever reads
+//! compares the two.
+//!
 //! With a [`Slip`] the machine or a caller makes a mistake that the judge has to find.
 //!
 //! All evidence from here is Simulated.
@@ -54,6 +59,9 @@ pub enum Campaign {
     /// Two CPUs with one part of [`PARTS`] each, around a single mapping of which both have used two
     /// pages before. They take [`Turns`]. See [`Campaign::cases`] for the seed.
     Pairs,
+    /// The same with one part of [`FORK_PARTS`] each, in a space with a private and a shared object, or
+    /// CPU 1 in the child that it has forked before.
+    Forks,
 }
 
 impl Campaign {
@@ -63,6 +71,7 @@ impl Campaign {
     pub const fn cases(self) -> Option<u64> {
         match self {
             Self::Pairs => Some(PARTS * PARTS),
+            Self::Forks => Some(2 * FORK_PARTS * FORK_PARTS),
             _ => None,
         }
     }
@@ -74,6 +83,17 @@ impl Campaign {
 /// the object with the region that pays for its pages, or read the two pages that are there: with
 /// their translations at hand, with their leaf tables only, or with nothing.
 pub const PARTS: u64 = 12;
+
+/// What a CPU does in [`Campaign::Forks`]: write a page that both spaces have, write one that only the
+/// parent has, read all three, fork and use the new space, unmap everything or the middle, protect,
+/// close the region of the mappings, end the space with its object, put another private object in
+/// the place of the first and end that one, write a page of the shared object, read all three with
+/// only their leaf tables at hand, or resolve a write to the first page while no thread is there and
+/// read it then.
+pub const FORK_PARTS: u64 = 13;
+
+/// Places for spaces, objects and regions.
+const PLACES: [usize; 3] = [5, 12, 5];
 
 /// A mistake of the machine or of a caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +113,12 @@ pub enum Slip {
     EarlyClose,
     /// The machine charges the reader of a page that is there already for a new one.
     TwoPages,
+    /// The machine does not count another holder of a page.
+    LostHolder,
+    /// The machine lets a page be written that should only be read.
+    StaysWritable,
+    /// A copy has zeros and not the contents of the page.
+    EmptyCopy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -103,7 +129,7 @@ pub struct Outcome {
 
 /// One page table of the pool.
 pub struct Sheet(usize);
-/// One page of the pool.
+/// One holder of a page of the pool.
 pub struct Page(usize);
 
 /// When the reference gave up a translation that is still in a table or a TLB.
@@ -138,6 +164,8 @@ enum What {
     CloseRegion(RegionKey),
     DestroySpace(SpaceKey),
     DestroyObject(ObjectKey),
+    /// The new space is at home in this region.
+    Fork(SpaceKey, RegionKey),
 }
 
 impl What {
@@ -150,6 +178,7 @@ impl What {
             Self::CloseRegion(_) => "region closed",
             Self::DestroySpace(_) => "space destroyed",
             Self::DestroyObject(_) => "object destroyed",
+            Self::Fork(..) => "fork",
         }
     }
 }
@@ -165,6 +194,8 @@ struct Call {
     removed: u64,
     /// The ranges in which other CPUs may still use what this call revoked, and when it did.
     leaves: Vec<(usize, Span, u64)>,
+    /// The private objects of a space, each with its copy in the fork.
+    born: Vec<(ObjectId, ObjectId)>,
 }
 
 #[derive(Default)]
@@ -180,6 +211,10 @@ struct Processor {
     /// Its call has removed a translation from the tables.
     cleared: bool,
     installed: Option<usize>,
+    /// Its call has copied one page to another.
+    copied: Option<(usize, usize)>,
+    /// What its last fork has made: the space and its private objects.
+    forked: Option<(SpaceKey, Vec<ObjectKey>)>,
     call: Option<Call>,
     /// At its last step it had its interrupts masked.
     masked: bool,
@@ -204,6 +239,16 @@ struct Turns {
     each: bool,
 }
 
+struct Object {
+    /// A fork names its objects when it returns.
+    key: Option<ObjectKey>,
+    id: ObjectId,
+    home: RegionId,
+    /// The only space that can map it.
+    owner: Option<SpaceKey>,
+    life: Life,
+}
+
 struct World {
     slip: Slip,
     short: bool,
@@ -213,14 +258,21 @@ struct World {
     /// Tables that [`Slip::EarlyTable`] has given back.
     early: BTreeSet<usize>,
     free_pages: Vec<usize>,
-    pages: usize,
+    /// How many holders each page has, and its value.
+    pages: Vec<(u32, u64)>,
+    /// The value that was stored last.
+    stored: u64,
+    /// Where each space begins and ends.
+    ends: Span,
     cpus: Vec<Processor>,
     model: Vm,
     spaces: Vec<(SpaceKey, SpaceId, AreaId, Life)>,
-    objects: Vec<(ObjectKey, ObjectId, Life)>,
+    objects: Vec<Object>,
     regions: Vec<(RegionKey, RegionId, Life)>,
     /// The page that an object page has.
     backing: BTreeMap<(ObjectId, u64), usize>,
+    /// The value of an object page in the reference, if it is not zero.
+    values: BTreeMap<(ObjectId, u64), u64>,
     /// Counts the moments in which something was revoked.
     clock: u64,
     /// Spaces that nobody enters any more.
@@ -272,9 +324,31 @@ impl World {
         region.map_or(Life::Gone, |region| region.2)
     }
 
+    fn object(&self, key: ObjectKey) -> Option<&Object> {
+        let mut objects = self.objects.iter().rev();
+        objects.find(|object| object.key == Some(key))
+    }
+
     fn life_of_object(&self, key: ObjectKey) -> Life {
-        let object = self.objects.iter().rev().find(|object| object.0 == key);
-        object.map_or(Life::Gone, |object| object.2)
+        self.object(key).map_or(Life::Gone, |object| object.life)
+    }
+
+    fn is_private(&self, id: ObjectId) -> bool {
+        let mut objects = self.objects.iter();
+        objects.any(|object| object.id == id && object.owner.is_some())
+    }
+
+    /// A map of a private object in another space, or while the object is mapped already.
+    fn breaks_ownership(&self, what: &What) -> (bool, bool) {
+        let What::Map(space, request) = what else {
+            return (false, false);
+        };
+        let object = self.object(request.object);
+        let Some((id, owner)) = object.and_then(|o| Some((o.id, o.owner?))) else {
+            return (false, false);
+        };
+        let mapped = self.model.mappings().any(|(_, m)| m.object == id);
+        (owner != *space, mapped)
     }
 
     fn life_of_space(&self, key: SpaceKey) -> Life {
@@ -296,6 +370,9 @@ impl World {
             What::CloseRegion(region) => self.life_of_region(*region) == Life::Gone,
             What::DestroySpace(space) => self.life_of_space(*space) == Life::Gone,
             What::DestroyObject(object) => self.life_of_object(*object) != Life::Live,
+            What::Fork(space, region) => {
+                self.life_of_space(*space).max(self.life_of_region(*region)) != Life::Live
+            }
         }
     }
 
@@ -336,14 +413,35 @@ impl World {
         let found = space.and_then(|space| self.mapped(space.1, entry.page));
         found.is_some_and(|(mapping, number)| {
             let backing = self.backing.get(&(mapping.object, number));
-            mapping.perm == entry.perm && backing == Some(&entry.frame)
+            let writes = mapping.perm.writable();
+            let shared = self.pages[entry.frame].0 > 1;
+            // Only a write finds out that a private page can be written again.
+            let less = writes && entry.perm == Perm::R && self.is_private(mapping.object);
+            backing == Some(&entry.frame)
+                && (less || mapping.perm == entry.perm && !(writes && shared))
         })
+    }
+
+    /// A holder has given `page` up. Each space in which a CPU reaches it needs one that is left.
+    fn judge_holders(&mut self, page: usize) {
+        let cached = self.cpus.iter().flat_map(|cpu| &cpu.tlb);
+        let cached = cached.filter(|entry| entry.frame == page);
+        let places: BTreeSet<_> = cached.map(|entry| entry.place).collect();
+        let left = self.pages[page].0;
+        if places.len() > left as usize {
+            self.blame(|| {
+                format!("page {page:x} has {left} holders left, and spaces {places:?} reach it")
+            });
+        }
     }
 
     /// CPU `cpu` uses `entry`. The reference has it too, or the call that revoked it still runs.
     fn judge_use(&mut self, cpu: usize, entry: Cached) {
         if self.free_pages.contains(&entry.frame) {
             return self.blame(|| format!("CPU {cpu} reaches {entry:x?}, which is in the pool"));
+        }
+        if entry.perm.writable() && self.pages[entry.frame].0 > 1 {
+            return self.blame(|| format!("CPU {cpu} can write {entry:x?}, which has two holders"));
         }
         let calls = self.cpus.iter().filter_map(|cpu| cpu.call.as_ref());
         let mut leaves = calls.flat_map(|call| &call.leaves);
@@ -353,6 +451,35 @@ impl World {
         };
         if !good {
             self.blame(|| format!("CPU {cpu} still reaches {entry:x?}"));
+        }
+    }
+
+    /// CPU `cpu` reads or writes a word through `entry`.
+    fn access(&mut self, cpu: usize, entry: Cached, access: Access) {
+        self.judge_use(cpu, entry);
+        self.count("access");
+        if access == Access::Write {
+            // A page that can be written has one holder. So this is the page of one object.
+            self.stored += 1;
+            self.pages[entry.frame].1 = self.stored;
+            let backing = self.backing.iter();
+            let here = backing.filter(|(_, frame)| **frame == entry.frame);
+            self.values.extend(here.map(|(&key, _)| (key, self.stored)));
+        } else if entry.revoked.is_none() {
+            let mut spaces = self.spaces.iter().rev();
+            let space = spaces.find(|space| space.0.place() == entry.place);
+            let found = space.and_then(|space| self.mapped(space.1, entry.page));
+            if let Some(key) = found.map(|(mapping, number)| (mapping.object, number)) {
+                self.compare_value(cpu, entry.page, key, entry.frame);
+            }
+        }
+    }
+
+    fn compare_value(&mut self, cpu: usize, page: u64, key: (ObjectId, u64), frame: usize) {
+        let wanted = self.values.get(&key).copied().unwrap_or(0);
+        let value = self.pages[frame].1;
+        if value != wanted {
+            self.blame(|| format!("CPU {cpu}: {page:#x} has value {value}, reference {wanted}"));
         }
     }
 
@@ -449,6 +576,7 @@ impl World {
             call.company = true;
         }
         self.cpus[cpu].cleared = false;
+        self.cpus[cpu].copied = None;
         self.cpus[cpu].call = Some(Call {
             what,
             late,
@@ -456,6 +584,7 @@ impl World {
             answer: None,
             removed: 0,
             leaves: Vec::new(),
+            born: Vec::new(),
         });
     }
 
@@ -464,10 +593,10 @@ impl World {
         match *what {
             What::Map(space, request) => {
                 let area = self.space(space).ok_or(VmError::Stale)?.2;
-                let object = self.objects.iter().rev().find(|o| o.0 == request.object);
+                let object = self.object(request.object);
                 let region = self.regions.iter().rev().find(|r| r.0 == request.region);
                 let handle = ObjectHandle {
-                    object: object.ok_or(VmError::Stale)?.1,
+                    object: object.ok_or(VmError::Stale)?.id,
                     rights: request.rights,
                 };
                 let request = MapRequest {
@@ -493,8 +622,12 @@ impl World {
             }
             What::Fault(space, addr, access) => {
                 let space = self.space(space).ok_or(VmError::Stale)?.1;
+                let found = self.mapped(space, addr & !(PAGE - 1));
+                let key = found.map(|(mapping, number)| (mapping.object, number));
+                let had = key.is_some_and(|key| self.backing.contains_key(&key));
                 Ok(match self.model.fault(space, addr, access, alloc)? {
-                    vm::Resolved::Mapped { committed, .. } => 2 + u64::from(committed),
+                    // It calls a copy committed too.
+                    vm::Resolved::Mapped { committed, .. } => 2 + u64::from(committed && !had),
                     vm::Resolved::Event(vm::FaultEvent::NoMapping) => 0,
                     _ => 1,
                 })
@@ -509,11 +642,108 @@ impl World {
                 self.model.space_destroy(space).map(|()| 0)
             }
             What::DestroyObject(key) => {
-                let object = self.objects.iter().rev().find(|o| o.0 == key);
-                let object = object.ok_or(VmError::Stale)?.1;
-                self.model.vmo_destroy(object).map(|()| 0)
+                let object = self.object(key).ok_or(VmError::Stale)?.id;
+                self.model.vmo_destroy(object)?;
+                self.backing.retain(|key, _| key.0 != object);
+                self.values.retain(|key, _| key.0 != object);
+                Ok(0)
+            }
+            // See `fork`. It is never refused there.
+            What::Fork(..) => Ok(0),
+        }
+    }
+
+    /// The reference makes the same mappings in a new space, with a copy of each private object. The
+    /// copy is at home where the object is.
+    fn fork(
+        &mut self,
+        (space, region): (SpaceKey, RegionKey),
+        child: SpaceKey,
+    ) -> Result<Vec<(ObjectId, ObjectId)>, VmError> {
+        if self.is_dead(&What::Fork(space, region)) {
+            return Err(VmError::Stale);
+        }
+        let alloc = &mut unlimited();
+        let parent = self.space(space).ok_or(VmError::Stale)?.1;
+        let region = self.regions.iter().rev().find(|r| r.0 == region);
+        let region = region.ok_or(VmError::Stale)?.1;
+        let mappings = self.model.mappings().map(|(_, mapping)| *mapping);
+        let mappings: Vec<_> = mappings.filter(|m| m.space == parent).collect();
+        let (start, end) = self.ends;
+        let (id, area) = self.model.space_create(region, start, end, alloc)?;
+        self.spaces.push((child, id, area, Life::Live));
+        let mut born: Vec<(ObjectId, ObjectId)> = Vec::new();
+        for m in mappings {
+            let known = born.iter().find(|pair| pair.0 == m.object);
+            let object = if let Some(pair) = known {
+                pair.1
+            } else if self.is_private(m.object) {
+                let source = self.objects.iter().find(|object| object.id == m.object);
+                let home = source.ok_or(VmError::Stale)?.home;
+                let handle = ObjectHandle {
+                    object: m.object,
+                    rights: Rights::READ,
+                };
+                let id = self.model.vmo_clone(handle, home, alloc)?.object;
+                self.objects.push(Object {
+                    key: None,
+                    id,
+                    home,
+                    owner: Some(child),
+                    life: Life::Live,
+                });
+                born.push((m.object, id));
+                id
+            } else {
+                m.object
+            };
+            let handle = ObjectHandle {
+                object,
+                rights: m.ceiling,
+            };
+            let request = MapRequest {
+                start: m.start,
+                len: m.end - m.start,
+                offset: m.offset,
+                perm: m.perm,
+                sharing: Sharing::Shared,
+                region,
+            };
+            self.model.vm_map(area, handle, request, alloc)?;
+        }
+        for &(old, new) in &born {
+            let same = |key: ObjectId| (key == old).then_some(new);
+            let backing = self.backing.iter();
+            let backing: Vec<_> = backing
+                .filter_map(|(key, frame)| Some(((same(key.0)?, key.1), *frame)))
+                .collect();
+            self.backing.extend(backing);
+            let values = self.values.iter();
+            let values: Vec<_> = values
+                .filter_map(|(key, value)| Some(((same(key.0)?, key.1), *value)))
+                .collect();
+            self.values.extend(values);
+        }
+        Ok(born)
+    }
+
+    /// The fork of `cpu` returns with these objects.
+    fn name_objects(&mut self, cpu: usize, space: SpaceKey, objects: &[(ObjectKey, ObjectKey)]) {
+        let call = self.cpus[cpu].call.as_ref();
+        let born = call.map_or(Vec::new(), |call| call.born.clone());
+        for (old, new) in objects {
+            let old = self.object(*old).map(|object| object.id);
+            let copy = born.iter().find(|pair| Some(pair.0) == old);
+            let copy = copy.and_then(|pair| self.objects.iter_mut().find(|o| o.id == pair.1));
+            match copy {
+                Some(copy) if copy.key.is_none() => copy.key = Some(*new),
+                _ => self.blame(|| format!("CPU {cpu}: {new:?} is a copy of nothing")),
             }
         }
+        if objects.len() != born.len() {
+            self.blame(|| format!("CPU {cpu}: {objects:?}, reference {born:?}"));
+        }
+        self.cpus[cpu].forked = Some((space, objects.iter().map(|pair| pair.1).collect()));
     }
 
     fn live(&mut self, what: &What, now: Life) {
@@ -528,7 +758,8 @@ impl World {
             }
             What::DestroyObject(key) => {
                 let mut objects = self.objects.iter_mut().rev();
-                objects.find(|o| o.0 == *key).expect("made here").2 = now;
+                let object = objects.find(|o| o.key == Some(*key));
+                object.expect("made here").life = now;
             }
             _ => {}
         }
@@ -539,6 +770,25 @@ impl World {
             return self.blame(|| format!("CPU {cpu}: {step:x?} without a call"));
         };
         match step {
+            Step::Forked { child } => {
+                let made = match call.what {
+                    What::Fork(space, region) if call.answer.is_none() => {
+                        let made = self.fork((space, region), child);
+                        call.leaves.push(self.revoke(space.place(), self.ends));
+                        made
+                    }
+                    _ => Err(VmError::Rule),
+                };
+                match made {
+                    Ok(born) => call.born = born,
+                    Err(error) => {
+                        self.blame(|| format!("CPU {cpu}: {:x?} forks, {error:?}", call.what));
+                    }
+                }
+                call.answer = Some(Ok(0));
+            }
+            // What a fork does to its new space before that, nobody else can see.
+            _ if matches!(call.what, What::Fork(..)) => {}
             Step::Closed => {
                 self.live(&call.what, Life::Closing);
                 if matches!(call.what, What::DestroyObject(_)) {
@@ -570,7 +820,11 @@ impl World {
                 }
             }
             Step::Answer => {
+                let broken = self.breaks_ownership(&call.what);
                 let mut answer = self.ask_model(&call.what);
+                if answer.is_ok() && broken != (false, false) {
+                    self.blame(|| format!("CPU {cpu}: {:x?} breaks {broken:?}", call.what));
+                }
                 match call.what {
                     // Its object can have gone since. Then two rules refuse it.
                     What::Map(space, request) if answer == Err(VmError::Stale) => {
@@ -589,7 +843,12 @@ impl World {
                         call.leaves.push(leaves);
                     }
                     What::Fault(space, addr, _) if matches!(answer, Ok(2..)) => {
-                        self.check_page(cpu, space, addr & !(PAGE - 1), answer == Ok(3));
+                        let page = addr & !(PAGE - 1);
+                        if self.check_page(cpu, space, page, answer == Ok(3)) {
+                            // Nobody has a translation to the page before that.
+                            let leaves = self.revoke(space.place(), (page, page + PAGE));
+                            call.leaves.push(leaves);
+                        }
                     }
                     _ => {}
                 }
@@ -605,20 +864,36 @@ impl World {
         self.cpus[cpu].call = Some(call);
     }
 
-    /// The fault has installed the one page that the object has there.
-    fn check_page(&mut self, cpu: usize, space: SpaceKey, page: u64, first: bool) {
+    /// The fault has installed the one page that the object has there, or now has a copy of it there.
+    /// The answer is whether it is a copy.
+    fn check_page(&mut self, cpu: usize, space: SpaceKey, page: u64, first: bool) -> bool {
         let installed = self.cpus[cpu].installed.take();
+        let copied = self.cpus[cpu].copied.take();
         let space = self.space(space).map(|space| space.1);
         let found = space.and_then(|space| self.mapped(space, page));
         let key = found.map(|(mapping, number)| (mapping.object, number));
         let had = key.and_then(|key| self.backing.get(&key).copied());
-        if let (true, None, Some(key), Some(frame)) = (first, had, key, installed) {
+        let is_copy = !first && had.is_some() && copied == had.zip(installed);
+        if let (true, Some(key), Some(frame)) = (first && had.is_none() || is_copy, key, installed)
+        {
             self.backing.insert(key, frame);
         } else if first || had.is_none() || had != installed {
             self.blame(|| {
                 format!("CPU {cpu}: page {page:#x} got {installed:?}, had {had:?}, first {first}")
             });
         }
+        if let (Some(key), Some(frame)) = (key, installed) {
+            self.compare_value(cpu, page, key, frame);
+        }
+        is_copy
+    }
+
+    /// Whether a fork of this space can lack a place.
+    fn is_full(&self, space: SpaceKey) -> bool {
+        let spaces = self.spaces.iter().filter(|space| space.3 != Life::Gone);
+        let objects = self.objects.iter().filter(|o| o.life != Life::Gone);
+        let own = self.objects.iter().filter(|o| o.owner == Some(space));
+        spaces.count() >= PLACES[0] || objects.count() + own.count() > PLACES[1]
     }
 
     /// The call of `cpu` has returned with `got`.
@@ -638,11 +913,22 @@ impl World {
                 *expected == got
                     || matches!(call.what, What::Protect(..)) && shape(expected) && shape(&got)
             }
+            // The thread has to wait until another CPU has forked the space or copied the page.
+            (None, Ok(4)) if matches!(call.what, What::Fault(..)) => {
+                self.count("parked");
+                call.company
+            }
             (None, Ok(_) | Err(VmError::Overlap)) => false,
             (None, Err(VmError::Stale)) => self.is_dead(&call.what),
             (None, Err(VmError::Busy)) => {
                 self.count("busy");
-                call.company || self.ask_model(&call.what) == got
+                call.company
+                    || self.breaks_ownership(&call.what).1
+                    || self.ask_model(&call.what) == got
+            }
+            (None, Err(VmError::Rule)) if self.breaks_ownership(&call.what).0 => {
+                self.count("object of another space");
+                true
             }
             (None, Err(VmError::NoMemory)) => {
                 self.count("no memory");
@@ -663,6 +949,7 @@ impl World {
                         let met = met.fold(span, |all, m| (all.0.min(m.start), all.1.max(m.end)));
                         call.company || slots(met) > MAX_LOCKED_ROOTS as u64
                     }
+                    What::Fork(space, _) => call.company || self.is_full(space),
                     _ => false,
                 }
             }
@@ -771,14 +1058,57 @@ impl Hardware for Board {
     fn take_frame(&self) -> Option<Page> {
         let mut world = self.world();
         world.count("page taken");
-        world.free_pages.pop().map(Page)
+        let page = world.free_pages.pop()?;
+        world.pages[page] = (1, 0);
+        Some(Page(page))
     }
 
-    fn give_frame(&self, Page(page): Page) {
+    fn give_frame(&self, Page(page): Page) -> bool {
         let mut world = self.world();
+        let holders = world.pages[page].0;
+        world.pages[page].0 = holders.saturating_sub(1);
+        if holders > 1 {
+            world.judge_holders(page);
+            return false;
+        }
         world.count("page given back");
-        world.backing.retain(|_, backing| *backing != page);
+        let owner = world.backing.iter().find(|(_, backing)| **backing == page);
+        if let Some(owner) = owner.map(|(key, _)| *key) {
+            world.blame(|| format!("page {page:x} goes back, and {owner:?} still has it"));
+        }
+        if holders == 0 {
+            world.blame(|| format!("page {page:x} goes back a second time"));
+            return false;
+        }
+        world.judge_holders(page);
         world.free_pages.push(page);
+        true
+    }
+
+    fn share(&self, page: &Page) -> Page {
+        let mut world = self.world();
+        if world.slip != Slip::LostHolder {
+            world.pages[page.0].0 += 1;
+        }
+        Page(page.0)
+    }
+
+    fn is_shared(&self, page: &Page) -> bool {
+        self.world().pages[page.0].0 > 1
+    }
+
+    fn copy(&self, from: &Page, to: &mut Page) {
+        let mut world = self.world();
+        let me = CPU.get();
+        world.count("page copied");
+        let ((holders, value), new) = (world.pages[from.0], world.pages[to.0]);
+        let alone = world.cpus[me].call.as_ref().is_some_and(|c| !c.company);
+        if holders == 0 || new.0 != 1 || holders == 1 && alone {
+            world.blame(|| format!("CPU {me} copies {:x} with {holders} holders", from.0));
+        }
+        let empty = world.slip == Slip::EmptyCopy;
+        world.pages[to.0].1 = if empty { 0 } else { value };
+        world.cpus[me].copied = Some((from.0, to.0));
     }
 
     fn link(&self, above: Above<'_, Sheet>, index: usize, below: Option<&Sheet>) {
@@ -796,6 +1126,8 @@ impl Hardware for Board {
 
     fn install(&self, leaf: &mut Sheet, index: usize, page: &Page, perm: Perm) {
         let mut world = self.world();
+        let writes = world.slip == Slip::StaysWritable && perm == Perm::R;
+        let perm = if writes { Perm::RW } else { perm };
         let entry = &mut world.tables[leaf.0][index];
         let old = std::mem::replace(entry, Entry::Page(page.0, perm, None));
         if !matches!(old, Entry::Empty) && !matches!(old, Entry::Page(at, ..) if at == page.0) {
@@ -1004,6 +1336,7 @@ fn call<M: IrqMask>(
                     Resolved::Mapped { committed } => 2 + u64::from(committed),
                     Resolved::Event(vm::FaultEvent::NoMapping) => 0,
                     Resolved::Event(_) => 1,
+                    Resolved::Parked => 4,
                 })
         }
         What::CloseRegion(region) => core
@@ -1011,6 +1344,11 @@ fn call<M: IrqMask>(
             .map(|removed| removed as u64),
         What::DestroySpace(space) => core.space_destroy(at, space, alloc).map(|()| 0),
         What::DestroyObject(object) => core.object_destroy(at, object).map(|()| 0),
+        What::Fork(space, region) => core.fork(at, space, region, alloc).map(|forked| {
+            let mut world = core.hardware().world();
+            world.name_objects(at.cpu, forked.space, &forked.objects);
+            0
+        }),
     };
     let closes = matches!(what, What::CloseRegion(_) | What::DestroySpace(_));
     let got = if slip == Slip::EarlyClose && closes && got == Err(VmError::Busy) {
@@ -1043,7 +1381,8 @@ impl<M: IrqMask> Script<'_, M> {
         // One of its first allocations is refused.
         let refuses = self.campaign == Campaign::Short && self.one_in(4);
         let mut alloc = if refuses {
-            AllocBudget::fail_on(1 + self.below(6) as usize)
+            let forks = matches!(what, What::Fork(..));
+            AllocBudget::fail_on(1 + self.below(if forks { 24 } else { 6 }) as usize)
         } else {
             unlimited()
         };
@@ -1070,22 +1409,36 @@ impl<M: IrqMask> Script<'_, M> {
             _ => perm != Perm::None,
         };
         // Others can take the page away again after each fault.
-        for _ in 0..8 {
+        let mut tries = 0;
+        while tries < 8 {
+            tries += 1;
             self.at.hook.yield_at("vm_user");
             let mut world = self.world();
             let mut cached = world.cpus[me].tlb.iter();
             let hit = cached.find(|entry| entry.place == place && entry.page == page);
-            if let Some(entry) = hit.copied().filter(|entry| allows(entry.perm)) {
-                world.judge_use(me, entry);
-                world.count("access");
+            let hit = hit.copied();
+            if let Some(entry) = hit.filter(|entry| allows(entry.perm)) {
+                world.access(me, entry, access);
                 break;
             }
             drop(world);
-            if self.walk(place, page).is_some_and(allows) {
+            // One that allows less stays there until somebody drops it.
+            if hit.is_none() && self.walk(place, page).is_some_and(allows) {
                 continue;
             }
             match self.call(What::Fault(space, addr, access)) {
-                Ok(2..) => {}
+                Ok(4) => {
+                    tries -= 1;
+                    if self.world().fault.is_some() {
+                        break;
+                    }
+                    self.at.hook.yield_at("vm_idle");
+                }
+                Ok(2..) => {
+                    let mut world = self.world();
+                    let tlb = &mut world.cpus[me].tlb;
+                    tlb.retain(|old| (old.place, old.page) != (place, page));
+                }
                 Ok(0) => {
                     self.world().count("fault without a mapping");
                     break;
@@ -1185,13 +1538,19 @@ impl<M: IrqMask> Script<'_, M> {
             }
         }
         let home = slots.regions[pick % slots.regions.len()];
-        for at in 0..slots.objects.len() {
+        // Behind these are the ones of forks. They come with a fork only.
+        let mixed = matches!(self.campaign, Campaign::Mixed | Campaign::Short);
+        let ours = if mixed { 5 } else { slots.objects.len() };
+        for at in 0..ours {
             if world.life_of_object(slots.objects[at].0) == Life::Gone {
                 let pages = [1 << 28, 1 << 28, 600][at % 3];
-                self.new_object(&mut world, &mut slots.objects[at], home, pages);
+                let owner = (at >= 3).then(|| slots.spaces[at - 3]);
+                if owner.is_none_or(|owner| world.life_of_space(owner) == Life::Live) {
+                    self.new_object(&mut world, &mut slots.objects[at], home, pages, owner);
+                }
             }
         }
-        for at in 0..slots.spaces.len() {
+        for at in 0..slots.spaces.len().min(2) {
             if world.life_of_space(slots.spaces[at]) == Life::Gone {
                 drop(world);
                 self.new_space(&mut slots.spaces[at], home);
@@ -1206,8 +1565,9 @@ impl<M: IrqMask> Script<'_, M> {
         slot: &mut (ObjectKey, Rights),
         home: RegionKey,
         pages: u64,
+        owner: Option<SpaceKey>,
     ) {
-        match self.core.object_create(home, pages) {
+        match self.core.object_create(home, pages, owner) {
             Ok(made) => {
                 let region = world.regions.iter().rev().find(|r| r.0 == home);
                 let region = region.expect("made here").1;
@@ -1218,7 +1578,13 @@ impl<M: IrqMask> Script<'_, M> {
                 if world.life_of_region(home) != Life::Live || handle.rights != made.1 {
                     world.blame(|| format!("{made:?} in a region that is closed"));
                 }
-                world.objects.push((made.0, handle.object, Life::Live));
+                world.objects.push(Object {
+                    key: Some(made.0),
+                    id: handle.object,
+                    home: region,
+                    owner,
+                    life: Life::Live,
+                });
                 *slot = made;
             }
             Err(VmError::Limit) => {}
@@ -1229,16 +1595,15 @@ impl<M: IrqMask> Script<'_, M> {
 
     fn new_space(&self, slot: &mut SpaceKey, home: RegionKey) {
         // This one asks the machine for a top table.
-        let made = self.core.space_create(home, USER_START, USER_END);
+        let (start, end) = self.world().ends;
+        let made = self.core.space_create(home, start, end);
         let mut world = self.world();
         match made {
             Ok(key) => {
                 let region = world.regions.iter().rev().find(|r| r.0 == home);
                 let region = region.expect("made here").1;
                 let alloc = &mut unlimited();
-                let space = world
-                    .model
-                    .space_create(region, USER_START, USER_END, alloc);
+                let space = world.model.space_create(region, start, end, alloc);
                 let (space, area) = space.expect("the reference has room");
                 if world.life_of_region(home) != Life::Live {
                     world.blame(|| format!("{key:?} in a region that is closed"));
@@ -1278,10 +1643,20 @@ impl<M: IrqMask> Script<'_, M> {
         if self.one_in(2) { start } else { end - PAGE }
     }
 
+    /// The first or the last page of a mapping of `space`, or any page if it has none.
+    fn page_of(&mut self, space: SpaceKey) -> u64 {
+        let (other, first) = (self.page(), self.one_in(2));
+        let pick = self.below(1 << 20) as usize;
+        let world = self.world();
+        let all = || world.meets(space, (USER_START, USER_END));
+        let mapping = all().nth(pick % all().count().max(1));
+        mapping.map_or(other, |m| if first { m.start } else { m.end - PAGE })
+    }
+
     /// One step of the mixed script.
     fn act(&mut self) {
         let closes = matches!(self.campaign, Campaign::Mixed | Campaign::Short);
-        let dice = self.below(if closes { 100 } else { 84 });
+        let dice = self.below(if closes { 108 } else { 84 });
         let pick = self.below(1 << 20) as usize;
         let (space, object, region) = {
             let (slots, world) = (self.slots(), self.world());
@@ -1296,15 +1671,24 @@ impl<M: IrqMask> Script<'_, M> {
                 Campaign::Apart => self.at.cpu,
                 _ => pick / 2 % slots.objects.len(),
             };
+            let object = slots.objects[object % slots.objects.len()];
+            // Most maps of a private object are in its space.
+            let owner = world.object(object.0).and_then(|object| object.owner);
+            let own = (45..63).contains(&dice) && !pick.is_multiple_of(8);
             (
-                space,
-                slots.objects[object % slots.objects.len()],
+                owner.filter(|_| own).unwrap_or(space),
+                object,
                 slots.regions[pick / 8 % slots.regions.len()],
             )
         };
         match dice {
             0..45 => {
-                let page = self.page() + 8 * self.below(PAGE / 8);
+                let page = if closes && !self.one_in(4) {
+                    self.page_of(space)
+                } else {
+                    self.page()
+                };
+                let page = page + 8 * self.below(PAGE / 8);
                 let access = if self.one_in(2) {
                     Access::Read
                 } else {
@@ -1342,9 +1726,12 @@ impl<M: IrqMask> Script<'_, M> {
             84..90 if region != self.slots().regions[0] => {
                 self.make(What::CloseRegion(region));
             }
-            90..94 => self.destroy_space(space),
-            94.. => {
+            90..94 => self.leave(space),
+            94..100 => {
                 self.make(What::DestroyObject(object.0));
+            }
+            100.. => {
+                self.fork(space, region);
             }
             _ => {}
         }
@@ -1385,6 +1772,146 @@ impl<M: IrqMask> Script<'_, M> {
             }
         };
         self.make(what);
+    }
+
+    /// Fork, and put the new space where the scripts find it, or end it if there are too many.
+    fn fork(&mut self, space: SpaceKey, region: RegionKey) -> Option<SpaceKey> {
+        self.call(What::Fork(space, region)).ok()?;
+        let me = self.at.cpu;
+        let (child, objects) = {
+            let mut world = self.world();
+            world.count("fork");
+            world.cpus[me].forked.take()?
+        };
+        let kept = {
+            let (mut slots, world) = (self.slots(), self.world());
+            let gone = |space: &&mut SpaceKey| world.life_of_space(**space) == Life::Gone;
+            let kept = if slots.spaces.len() < 4 {
+                slots.spaces.push(child);
+                true
+            } else if let Some(space) = slots.spaces.iter_mut().skip(2).find(gone) {
+                *space = child;
+                true
+            } else {
+                false
+            };
+            let rights = slots.objects[0].1;
+            for &object in objects.iter().filter(|_| kept) {
+                let mut old = slots.objects.iter_mut().skip(5);
+                match old.find(|old| world.life_of_object(old.0) == Life::Gone) {
+                    Some(old) => old.0 = object,
+                    None => slots.objects.push((object, rights)),
+                }
+            }
+            kept
+        };
+        if !kept {
+            self.leave(child);
+        }
+        Some(child)
+    }
+
+    /// The space goes, and then the objects that only it could map.
+    fn leave(&mut self, space: SpaceKey) {
+        self.destroy_space(space);
+        for object in self.own_objects(space) {
+            self.make(What::DestroyObject(object));
+        }
+    }
+
+    fn own_objects(&self, space: SpaceKey) -> Vec<ObjectKey> {
+        let world = self.world();
+        let own = world.objects.iter();
+        let own = own.filter(|o| o.owner == Some(space) && o.life == Life::Live);
+        own.filter_map(|object| object.key).collect()
+    }
+
+    /// Try again while something in the same space is under way.
+    fn insist(&mut self, what: What) -> Answer {
+        loop {
+            let got = self.call(what);
+            if got != Err(VmError::Busy) || self.world().fault.is_some() {
+                return got;
+            }
+            self.at.hook.yield_at("vm_idle");
+        }
+    }
+
+    /// A part of [`Campaign::Forks`], in the parent or in its child.
+    fn fork_part(&mut self, part: u64, side: usize) {
+        let (space, region, payer) = {
+            let slots = self.slots();
+            let region = slots.regions[[1, 3][side]];
+            (slots.spaces[side], region, slots.regions[2])
+        };
+        match part {
+            0 => self.touch(space, ROOT, Access::Write),
+            1 => self.touch(space, ROOT + PAGE, Access::Write),
+            2 | 11 => {
+                if part == 11 {
+                    self.world().cpus[self.at.cpu].tlb.clear();
+                }
+                for page in [ROOT - PAGE, ROOT, ROOT + PAGE] {
+                    self.touch(space, page, Access::Read);
+                }
+            }
+            3 => {
+                if self.insist(What::Fork(space, payer)).is_err() {
+                    return;
+                }
+                self.world().count("fork");
+                let forked = self.world().cpus[self.at.cpu].forked.take();
+                let Some((child, _)) = forked else { return };
+                self.touch(child, ROOT, Access::Write);
+                for space in [child, space] {
+                    self.touch(space, ROOT + PAGE, Access::Read);
+                }
+            }
+            4 => self.make(What::Unmap(space, HALVES)),
+            5 => self.make(What::Unmap(space, (ROOT - LEAF, ROOT + LEAF))),
+            6 => self.make(What::Protect(space, HALVES, Perm::R)),
+            7 => self.make(What::CloseRegion(region)),
+            8 => self.leave(space),
+            9 => {
+                let old = self.own_objects(space);
+                if self.insist(What::Unmap(space, HALVES)).is_err() {
+                    return;
+                }
+                // The pages of this one are zero, whoever is just copying one of the other.
+                let mut made = self.slots().objects[1];
+                let mut world = self.world();
+                self.new_object(&mut world, &mut made, payer, 1 << 28, Some(space));
+                drop(world);
+                self.make(What::Map(space, whole(made, region)));
+                self.touch(space, ROOT + PAGE, Access::Read);
+                // Another CPU can still copy a page of the first. It gets the time to come back and find
+                // the new one. It can also map one that it has just made in the same way.
+                for object in old {
+                    let what = What::DestroyObject(object);
+                    for tries in 1.. {
+                        let got = self.call(what);
+                        if got.is_ok() {
+                            self.world().count(what.class());
+                        }
+                        if got != Err(VmError::Busy) || self.world().fault.is_some() {
+                            break;
+                        }
+                        if tries % 64 == 0 {
+                            self.make(What::Unmap(space, HALVES));
+                        }
+                        self.at.hook.yield_at("vm_idle");
+                    }
+                }
+            }
+            12 => {
+                self.make(What::Fault(space, ROOT, Access::Write));
+                self.touch(space, ROOT, Access::Read);
+            }
+            _ => {
+                self.touch(space, 2 * ROOT, Access::Write);
+                self.touch(space, 2 * ROOT, Access::Read);
+            }
+        }
     }
 
     /// The object goes, and then the region that pays for its pages. The next one in that place
@@ -1430,22 +1957,25 @@ impl<M: IrqMask> Script<'_, M> {
 
 /// A machine whose CPUs have not done anything yet.
 fn machine(cpus: usize, short: bool, slip: Slip) -> Board {
-    let (tables, pages) = if short { (16, 5) } else { (160, 256) };
+    let (tables, pages) = if short { (24, 7) } else { (320, 256) };
     Board(Mutex::new(World {
         slip,
         short,
-        tops: vec![vec![Entry::Poison; ROOTS]; 3],
+        tops: vec![vec![Entry::Poison; ROOTS]; PLACES[0]],
         tables: vec![vec![Entry::Poison; FANOUT]; tables],
         free_tables: (0..tables).collect(),
         early: BTreeSet::new(),
         free_pages: (0..pages).collect(),
-        pages,
+        pages: vec![(0, 0); pages],
+        stored: 0,
+        ends: (USER_START, USER_END),
         cpus: (0..cpus).map(|_| Processor::default()).collect(),
         model: Vm::new(),
         spaces: Vec::new(),
         objects: Vec::new(),
         regions: Vec::new(),
         backing: BTreeMap::new(),
+        values: BTreeMap::new(),
         clock: 0,
         doomed: Vec::new(),
         alone: true,
@@ -1462,10 +1992,10 @@ pub fn crowded_region() -> Result<(usize, bool), VmError> {
     let core = VmCore::try_new(machine(1, false, Slip::None), [1, 1 << 14, 1], alloc)?;
     let region = core.region_create(u64::MAX)?;
     let space = core.space_create(region, USER_START, USER_END)?;
-    let object = core.object_create(region, 1 << 28)?;
+    let object = core.object_create(region, 1 << 28, None)?;
     let mut objects = 1;
     loop {
-        match core.object_create(region, 1) {
+        match core.object_create(region, 1, None) {
             Ok(_) => objects += 1,
             Err(VmError::Limit) => break,
             Err(error) => return Err(error),
@@ -1478,17 +2008,21 @@ pub fn crowded_region() -> Result<(usize, bool), VmError> {
 
 /// Run one campaign with one seed. `Err` says that the run itself did not come to its end.
 pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String> {
-    let cpus = match campaign {
-        Campaign::Pairs => 2,
-        _ => 2 + (seed % 3) as usize,
+    let cpus = match campaign.cases() {
+        Some(_) => 2,
+        None => 2 + (seed % 3) as usize,
     };
     let board = machine(cpus, campaign == Campaign::Short, slip);
+    if campaign == Campaign::Forks {
+        // A fork looks at each root slot, so there are only a few.
+        board.world().ends = (USER_START, 4 * ROOT);
+    }
     let failed = |error: VmError| format!("no core: {error:?}");
-    let mut core = VmCore::try_new(board, [3, 6, 5], &mut unlimited()).map_err(failed)?;
+    let mut core = VmCore::try_new(board, PLACES, &mut unlimited()).map_err(failed)?;
     let slots = Mutex::new(first_slots(&core, campaign, cpus).map_err(failed)?);
 
     let steps = match campaign {
-        Campaign::OnePage | Campaign::Pairs => 1,
+        Campaign::OnePage | Campaign::Pairs | Campaign::Forks => 1,
         _ => 40,
     };
     // PCT stops a CPU once, at one of so many yields. A CPU that waits makes no progress then. The
@@ -1543,6 +2077,11 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
             }
             match campaign {
                 Campaign::Pairs => script.part(seed / PARTS.pow(id as u32) % PARTS),
+                Campaign::Forks => {
+                    let part = seed / FORK_PARTS.pow(id as u32) % FORK_PARTS;
+                    let other = seed / (FORK_PARTS * FORK_PARTS) % 2;
+                    script.fork_part(part, id * other as usize);
+                }
                 Campaign::OnePage => {
                     let space = script.slots().spaces[0];
                     script.touch(space, ROOT + 5 * LEAF, Access::Write);
@@ -1593,6 +2132,12 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
         Campaign::Apart | Campaign::Together => (2, cpus, 1),
         Campaign::OnePage => (2, 1, 1),
         Campaign::Pairs => (3, 1, 1),
+        Campaign::Forks => (4, 1, 1),
+    };
+    let owners = match campaign {
+        Campaign::Mixed | Campaign::Short => 2,
+        Campaign::Forks => 1,
+        _ => 0,
     };
     let mut slots = Slots {
         spaces: Vec::new(),
@@ -1608,29 +2153,42 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
     }
     let home = (slots.regions[0], 0);
     let owner = match campaign {
-        Campaign::Pairs => (slots.regions[2], 2),
+        Campaign::Pairs | Campaign::Forks => (slots.regions[2], 2),
         _ => home,
     };
-    for at in 0..objects {
+    for _ in 0..spaces {
+        let (start, end) = core.hardware().world().ends;
+        let key = core.space_create(home.0, start, end)?;
+        let mut world = core.hardware().world();
+        let (space, area) = world.model.space_create(home.1, start, end, alloc)?;
+        world.spaces.push((key, space, area, Life::Live));
+        slots.spaces.push(key);
+    }
+    let private = slots.spaces.iter().take(owners).map(|space| Some(*space));
+    for (at, only) in std::iter::repeat_n(None, objects)
+        .chain(private)
+        .enumerate()
+    {
         let pages = if at == 2 && regions == 3 {
             600
         } else {
             1 << 28
         };
-        let made = core.object_create(owner.0, pages)?;
+        let made = core.object_create(owner.0, pages, only)?;
         let mut world = core.hardware().world();
         let model = &mut world.model;
         let handle = model.vmo_create(owner.1, pages, ObjectKind::Anonymous, false, alloc)?;
-        world.objects.push((made.0, handle.object, Life::Live));
+        world.objects.push(Object {
+            key: Some(made.0),
+            id: handle.object,
+            home: owner.1,
+            owner: only,
+            life: Life::Live,
+        });
         slots.objects.push(made);
     }
-    for _ in 0..spaces {
-        let key = core.space_create(home.0, USER_START, USER_END)?;
-        let mut world = core.hardware().world();
-        let model = &mut world.model;
-        let (space, area) = model.space_create(home.1, USER_START, USER_END, alloc)?;
-        world.spaces.push((key, space, area, Life::Live));
-        slots.spaces.push(key);
+    if campaign == Campaign::Forks {
+        first_fork(core, &mut slots)?;
     }
     if matches!(campaign, Campaign::OnePage | Campaign::Pairs) {
         let (mask, space) = (Nest::default(), slots.spaces[0]);
@@ -1650,6 +2208,46 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
         }
     }
     Ok(slots)
+}
+
+/// A space with a private and a shared object, and its child. Both have the page on each side of the
+/// border, and the parent has written a third one since. Every CPU has used all of them.
+fn first_fork(core: &VmCore<Board>, slots: &mut Slots) -> Result<(), VmError> {
+    let (mask, parent) = (Nest::default(), slots.spaces[0]);
+    let go = |what| call(core, rest(&mask), what, &mut unlimited());
+    let write = |page| {
+        go(What::Fault(parent, page, Access::Write))?;
+        let mut world = core.hardware().world();
+        for (.., entry) in world.installed(parent.place(), (page, page + PAGE)) {
+            world.access(0, entry, Access::Write);
+        }
+        Ok::<(), VmError>(())
+    };
+    let shared = whole(slots.objects[0], slots.regions[1]);
+    go(What::Map(parent, whole(slots.objects[1], slots.regions[1])))?;
+    let (start, len) = (2 * ROOT, LEAF);
+    go(What::Map(
+        parent,
+        Request {
+            start,
+            len,
+            ..shared
+        },
+    ))?;
+    let both = [ROOT - PAGE, ROOT, 2 * ROOT];
+    both.into_iter().try_for_each(write)?;
+    go(What::Fork(parent, slots.regions[3]))?;
+    let forked = core.hardware().world().cpus[0].forked.take();
+    let child = forked.ok_or(VmError::Stale)?.0;
+    slots.spaces.push(child);
+    write(ROOT + PAGE)?;
+    for space in [parent, child] {
+        for page in both {
+            go(What::Fault(space, page, Access::Read))?;
+        }
+        core.hardware().world().warm(space.place());
+    }
+    Ok(())
 }
 
 /// Where a call runs when no virtual CPU does.
@@ -1672,7 +2270,7 @@ fn clean_up(core: &mut VmCore<Board>) {
     let mut world = core.hardware().world();
     let left = (
         world.tables.len() - world.free_tables.len(),
-        world.pages - world.free_pages.len(),
+        world.pages.len() - world.free_pages.len(),
         world.cpus.iter().map(|cpu| cpu.tlb.len()).sum::<usize>(),
     );
     if left != (0, 0, 0) {
@@ -1684,11 +2282,11 @@ fn clean_up(core: &mut VmCore<Board>) {
 fn take_apart(core: &VmCore<Board>, state: Life) {
     let world = core.hardware().world();
     let spaces = world.spaces.iter().filter(|space| space.3 == state);
-    let objects = world.objects.iter().filter(|object| object.2 == state);
+    let objects = world.objects.iter().filter(|object| object.life == state);
     let regions = world.regions.iter().filter(|region| region.2 == state);
     let all: Vec<_> = spaces
         .map(|space| What::DestroySpace(space.0))
-        .chain(objects.map(|object| What::DestroyObject(object.0)))
+        .chain(objects.filter_map(|object| Some(What::DestroyObject(object.key?))))
         .chain(regions.map(|region| What::CloseRegion(region.0)))
         .collect();
     drop(world);
@@ -1703,12 +2301,22 @@ fn take_apart(core: &VmCore<Board>, state: Life) {
 
 fn census(core: &mut VmCore<Board>) {
     let tables = core.hardware().world().tables.clone();
-    let result = core.census(|table, index, expected| {
+    let shows = |table: &Sheet, index: usize, expected: Option<(&Page, Perm)>| {
         tables[table.0][index]
             == expected.map_or(Entry::Empty, |(page, perm)| Entry::Page(page.0, perm, None))
+    };
+    let mut seen = vec![0; core.hardware().world().pages.len()];
+    let result = core.census(shows, |page| {
+        seen[page.0] += 1;
+        seen[page.0] == 1
     });
+    let mut world = core.hardware().world();
     if let Err(fault) = result {
-        core.hardware().world().blame(|| fault.to_string());
+        world.blame(|| fault.to_string());
+    }
+    let holders: Vec<u32> = world.pages.iter().map(|page| page.0).collect();
+    if holders != seen {
+        world.blame(|| format!("pages have {holders:?} holders, and objects have {seen:?}"));
     }
 }
 
@@ -1732,11 +2340,11 @@ fn compare(core: &VmCore<Board>) {
             let same = match (found, wanted) {
                 (Ok(None), None) => true,
                 (Ok(Some(m)), Some(w)) => {
-                    let object = world.objects.iter().rev().find(|o| o.0 == m.object);
+                    let object = world.object(m.object);
                     let region = world.regions.iter().rev().find(|r| r.0 == m.region);
                     (m.start, m.end, m.offset, m.perm, m.ceiling)
                         == (w.start, w.end, w.offset, w.perm, w.ceiling)
-                        && object.is_some_and(|o| o.1 == w.object)
+                        && object.is_some_and(|o| o.id == w.object)
                         && region.is_some_and(|r| r.1 == w.region)
                 }
                 _ => false,

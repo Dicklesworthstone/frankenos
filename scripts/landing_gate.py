@@ -270,6 +270,7 @@ ISOLATED = {
                 "fos_i2be_lab_separate_root_slots_share_no_lock",
                 "fos_i2be_lab_judge_catches_each_planted_mistake",
                 "fos_i2be_lab_a_region_full_of_objects_still_pays_for_a_page",
+                "fos_gmu0o_3_3_lab_a_fork_has_the_contents_of_one_moment",
             ],
             "threads_lab": [
                 "fos_gmu0o_3_2_lab_threads_do_their_work_on_every_cpu",
