@@ -15,6 +15,10 @@ Fixes the `STO.03 G1` contract (`fos-sukll`: `fos-9koh`, `fos-qlbo`, `fos-izui`,
 3. **Name cache (`NameCacheEntry`) & Attribute lease (`AttributeLease`).** Caches only `Present` and `ProvenAbsent` (never `Unknown`), validated by `mount.rename_seq`. Server kill invalidates all leases for that mount immediately.
 4. **Times (`FileTimes`, `fos-k2d41`).** A node keeps when it was read, modified and changed last, and when it was made. The runtime has no clock: its owner says what time it is (`set_date`) before it asks for a change, and every change that succeeds takes that moment. Data and length change `modified` and `changed` of the file; a name that comes, goes or moves changes both of each directory concerned, and `changed` of the file it names; mode and owner change `changed`. A change that is refused leaves all times alone. Reading changes none.
 5. **File locks (`FileLock`).** `PosixProcess` locks release when the owning PID closes ANY descriptor to that `NodeKey`; `OpenFileDescription` locks persist until `ofd.ref_count` drops to `0`.
+6. **Special inodes.** A FIFO or local socket has a `NodeKey`, permissions, times and
+   link count like a regular file. It has no file bytes. Read, write, truncate and
+   file mappings of its backing inode must fail. The bytes of a pipe belong to the
+   open endpoints. No VFS operation on such an inode creates a device.
 
 ## Invariants
 

@@ -338,7 +338,19 @@ The lab and the boot kernel decide these groups of calls with the same code
   A file that a descriptor is open for can be opened once more through
   `/proc/self/fd/N`. A policy is asked about its path as for any other `open`, also for
   the console (`/dev/console`), so a program that may only read there gets no right to
-  write by it. A pipe has no path, and no policy is asked about it.
+  write by it. An anonymous pipe has no path. A FIFO has a name and the policies on
+  that name apply.
+  All names of a FIFO lead to one queue for that inode in the zone. Its last
+  unlink releases the name. Its last open end releases the bytes. A descriptor
+  for the path alone counts for neither reading nor writing. A blocking open for
+  one direction waits for the other end, even if it closes before the caller
+  runs again. Opening for both directions never waits. A nonblocking writer
+  without a reader gets `ENXIO`. A nonblocking reader can open alone. With no
+  writer it reads to the end, but `poll` shows a hangup only if a writer has
+  been there since this opening, independently for each reader. While a writer
+  is present an empty read waits or gets `EAGAIN`. A copy of a descriptor shares
+  its opening. File offsets, truncation and sync have no place on the queue.
+  `Calls::fifos` asks Linux and both embeddings about the same calls.
   `openat2` first reads its `struct open_how`: fewer than 24 bytes are `EINVAL`, more
   than a page is `E2BIG`, and so is anything but zero after the 24 bytes, even if the
   memory ends behind it. It refuses a flag, a mode or a way that it does not know,
@@ -380,7 +392,7 @@ The lab and the boot kernel decide these groups of calls with the same code
   in it and none can be made, and `getcwd` answers `ENOENT`. Another directory that
   gets the same name is not it. A child starts in its parent's directory, and where
   one of them goes afterwards does not concern the other.
-- Names in directories and modes (`mkdir`, `rmdir`, `unlink`, `rename`, `access`,
+- Names in directories and modes (`mkdir`, `mknod`, `rmdir`, `unlink`, `rename`, `access`,
   `chmod`, their `at` forms, `renameat2`, `faccessat2`, `fchmod` and `umask`), and
   `chdir`, `fchdir`, `truncate`, `readlink` and `readlinkat`:
   `graft_tier0::name_calls::answer`.
@@ -396,6 +408,17 @@ The lab and the boot kernel decide these groups of calls with the same code
   directory that is to go still has something in it. A file whose last name is
   removed stays as it is for whoever has it open. In the boot kernel the Warden
   decides on each change that gets this far and has a record of it.
+  `mknod` and `mknodat` take a type and the mode before the umask. Without a type
+  they make a regular file. They can also make a FIFO or a socket inode. The latter
+  has no listener. A FIFO has no file data on disk. Each kind needs its own Landlock
+  right to make the name, also to add a hard link or move the name to another
+  directory. A directory request gets `EPERM` and any unknown type gets `EINVAL`
+  before lookup. A final link, even a dangling one, occupies the name. An existing
+  name gets `EEXIST` before the mode of the directory is checked. Section 18.8
+  forbids creation of block and character devices on the volume. Refuse them with
+  `EPERM` and record the refusal, including character device 0,0 which the Linux
+  memory file system lets this user create. No device number grants authority.
+  `Calls::nodes` checks the types, modes, times, names and refusals on both ISAs.
   `chdir` and `fchdir` need the right to search the directory each time, whoever
   opened it. `truncate` refuses in this order: a length below zero, the path, a
   directory, anything else that is no regular file, a read-only file system, a missing
@@ -673,7 +696,7 @@ Times come from the date clock that `clock_gettime` shows, which starts at one f
 date with each start of the machine until `DRV.09` reads the real one, so a file can
 be younger than the present. Reading a file or listing a directory leaves its access
 time alone, as on a Linux file system that is mounted with `noatime`, and `statfs`
-says so. What is not on the volume (devices, pipes, `/proc`, the boot image) shows
+says so. What is not on the volume (devices, anonymous pipes, `/proc`, the boot image) shows
 the start of the machine for all of its times, and to set them is a gap with
 `EINVAL`. The three streams that a program starts with in the lab have no `stat`,
 which is a gap too. A write of a whole file by a native program gives it one moment
