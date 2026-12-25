@@ -11,6 +11,7 @@
 
 use fos_frame_api::trap::{ArmProcessor, Machine, Processor, X86Processor};
 use fos_nucleus_region::graft_tier0::console::Console;
+use fos_nucleus_region::memfs_pipe::{MemfsError, MemfsRuntime, MountBacking};
 use linux_abi::common::ioctl::{FIOCLEX, FIONBIO, FIONCLEX, FIONREAD};
 
 use super::*;
@@ -178,9 +179,8 @@ impl Missing {
     /// Why no file is made there, if [`Self::is_last`].
     pub(super) const fn when_created(self) -> i64 {
         match self.dir {
-            // What came with the boot image cannot change. Linux keeps files in
-            // `/dev/shm`, and this kernel has nowhere to.
-            Dir::Root | Dir::Etc | Dir::Shm => -LINUX_EROFS,
+            // What came with the boot image cannot change.
+            Dir::Root | Dir::Etc => -LINUX_EROFS,
             Dir::Dev | Dir::Sys | Dir::Devices | Dir::System | Dir::Cpu => -LINUX_EACCES,
             _ => self.errno,
         }
@@ -574,7 +574,7 @@ pub(super) fn find(proc: &LinuxProcState, norm: &str) -> Result<Found, Missing> 
                 let Some(&(_, node)) = entry else {
                     let why = match dir {
                         Dir::Root | Dir::Etc => Why::Outside,
-                        Dir::Fds | Dir::Tasks => Why::Absent,
+                        Dir::Fds | Dir::Tasks | Dir::Shm => Why::Absent,
                         _ => Why::Unlisted,
                     };
                     return Err(Missing {
@@ -696,12 +696,17 @@ pub(super) fn records(
     found: Found,
     budget: &mut AllocBudget,
 ) -> Result<Vec<u8>, i64> {
-    const RECORDS_BYTES: usize = 1024;
     let Node::Dir(dir) = found.node else {
         return Err(-LINUX_ENOTDIR);
     };
-    let mut records = alloc_zeroed_buf(RECORDS_BYTES, budget).ok_or(-LINUX_ENOMEM)?;
-    ext4_put_u16(&mut records, 4, RECORDS_BYTES as u16);
+    // Leave room for all names even at the maximum component length.
+    let size = if dir == Dir::Shm {
+        EXT4_BLOCK_BYTES
+    } else {
+        1024
+    };
+    let mut records = alloc_zeroed_buf(size, budget).ok_or(-LINUX_ENOMEM)?;
+    ext4_put_u16(&mut records, 4, size as u16);
     // A process that is gone has nothing in its directories.
     if found.pid != 0 && proc.state_of(found.pid).is_none() {
         return Ok(records);
@@ -763,6 +768,17 @@ pub(super) fn records(
                 numbered(fd as u64, found.at(Node::Link(Link::Fd(fd as u8))))?;
             }
         }
+        Dir::Shm => {
+            for (name, id) in proc.shm.files.names(Shm::MOUNT) {
+                ext4_append_dir_entry_typed(
+                    &mut records,
+                    Shm::ino(id)?,
+                    EXT4_FT_REG_FILE,
+                    name.as_bytes(),
+                )
+                .map_err(linux_map_ext4_err)?;
+            }
+        }
         _ => {}
     }
     Ok(records)
@@ -792,6 +808,8 @@ fn exe_is_there<I: LoadedIo>(proc: &LinuxProcState, services: Option<&mut I>, pi
 /// Where a path leads.
 pub(super) enum Place<'a> {
     Zone(Found),
+    /// To a regular memory file, including one with no current opening.
+    Shm(u64),
     /// To the volume, by the path from the root.
     Volume(&'a str),
     /// To what a process has open, an index into [`LinuxProcState::fds`].
@@ -807,6 +825,21 @@ pub(super) fn locate<'a, I: LoadedIo>(
     follows: bool,
     named: &'a mut [u8; BOOT_MAX_NORM_PATH],
 ) -> Result<Place<'a>, Missing> {
+    if let Some(name) = norm.strip_prefix("dev/shm/")
+        && !name.contains('/')
+    {
+        return proc
+            .shm
+            .files
+            .lookup_file(Shm::MOUNT, name)
+            .map(|file| Place::Shm(file.id))
+            .map_err(|e| Missing {
+                errno: Shm::error(e),
+                why: Why::Absent,
+                dir: Dir::Shm,
+                is_last: true,
+            });
+    }
     let mut found = find(proc, norm)?;
     if follows {
         found = found.follow(proc);
@@ -910,6 +943,13 @@ fn open_name(proc: &LinuxProcState, file: usize, out: &mut BoundedSlice<'_>) -> 
             out.push_bytes(b"/");
             out.push_bytes(dir.path.as_slice());
             if dir.gone > 0 {
+                out.push_bytes(b" (deleted)");
+            }
+        }
+        LinuxFd::Shm { path, removed, .. } => {
+            out.push_bytes(b"/");
+            out.push_bytes(path.as_slice());
+            if *removed {
                 out.push_bytes(b" (deleted)");
             }
         }
@@ -2061,6 +2101,319 @@ pub(super) fn missing<I: LoadedIo>(
     unlisted(proc, services, name, missing.errno)
 }
 
+/// One flat memory mount for this zone. A process holds its own descriptor
+/// numbers, all processes in the zone share the openings, and the mount
+/// outlives both. No number here names a file on the volume.
+pub(super) struct Shm {
+    files: MemfsRuntime,
+    home: u64,
+}
+
+impl Shm {
+    const MOUNT: u64 = 2;
+    const SLOTS: u16 = 16;
+    const BYTES: usize = 512 * 1024;
+    const FIRST: u32 = 1 << 29;
+
+    pub(super) fn start(home: u64, budget: &mut AllocBudget) -> Result<Self, &'static str> {
+        let mut files = MemfsRuntime::new();
+        let backing = MountBacking::MemoryFiles {
+            region: home,
+            slots: Self::SLOTS,
+        };
+        files
+            .create_region(home, Self::BYTES, budget)
+            .and_then(|()| files.create_mount(Self::MOUNT, backing, budget))
+            .map_err(|_| "reason=loaded_memory")?;
+        Ok(Self { files, home })
+    }
+
+    pub(super) fn retire(&mut self) -> Result<(), MemfsError> {
+        self.files.retire_files(Self::MOUNT)?;
+        self.files.close_region(self.home)?;
+        self.files.verify_invariants()
+    }
+
+    fn error(e: MemfsError) -> i64 {
+        match e {
+            MemfsError::PathNotFound => -LINUX_ENOENT,
+            MemfsError::PathExists => -LINUX_EEXIST,
+            MemfsError::OutOfMemory => -LINUX_ENOMEM,
+            MemfsError::BudgetExhausted | MemfsError::NoSpace => -LINUX_ENOSPC,
+            MemfsError::HandleInvalid => -LINUX_EBADF,
+            MemfsError::InvalidConfig => -LINUX_EINVAL,
+            _ => -LINUX_EIO,
+        }
+    }
+
+    pub(super) fn holds(&self, mut usage: Holds) -> Result<Holds, i64> {
+        let home = self.files.region_budget(self.home).ok_or(-LINUX_EIO)?;
+        let free = self.files.free_inodes(Self::MOUNT).map_err(Self::error)?;
+        usage.blocks = home.limit_bytes as u64 / usage.block;
+        usage.free = (home.limit_bytes - home.used_bytes) as u64 / usage.block;
+        usage.available = usage.free;
+        usage.files = Self::SLOTS.into();
+        usage.free_files = free as u64;
+        Ok(usage)
+    }
+
+    /// The whole component, once the path has been walked. A slash in
+    /// this suffix would mean the caller continued through a file.
+    pub(super) fn name(path: &GuestPath) -> Result<&str, i64> {
+        path.text()?
+            .strip_prefix("dev/shm/")
+            .filter(|n| !n.is_empty() && !n.contains('/'))
+            .ok_or(-LINUX_EXDEV)
+    }
+
+    /// Distinct from device, disk and synthetic inodes, also after reuse
+    /// of a descriptor or a directory slot.
+    fn ino(file: u64) -> Result<u32, i64> {
+        let id = u32::try_from(file).map_err(|_| -LINUX_ENOSPC)?;
+        if id >= Self::FIRST {
+            return Err(-LINUX_ENOSPC);
+        }
+        Ok(Self::FIRST + id)
+    }
+
+    /// Only a path on this mount or an opening here can name a memory
+    /// file. In particular the inode number alone grants no access.
+    pub(super) fn id(proc: &LinuxProcState, node: &Sought) -> Option<u64> {
+        if let Some(file) = node.file {
+            return match proc.fds.get(file)?.as_ref()? {
+                LinuxFd::Shm { id, .. } => Some(*id),
+                _ => None,
+            };
+        }
+        let name = Self::name(node.path.as_ref()?).ok()?;
+        let file = proc.shm.files.lookup_file(Self::MOUNT, name).ok()?;
+        (Self::ino(file.id).ok()? == node.stat.ino).then_some(file.id)
+    }
+
+    pub(super) fn stat(&self, id: u64) -> Result<Ext4Stat, i64> {
+        let f = self.files.file_info(id).map_err(Self::error)?;
+        Ok(Ext4Stat {
+            ino: Self::ino(id)?,
+            mode: NewNode::File.file_type() | f.mode,
+            nlink: f.links,
+            size: f.size as u32,
+            blocks_512: (f.size.div_ceil(PAGE) * (PAGE / SECTOR)) as u32,
+            times: f.times,
+            born: Some(f.born),
+            special: (0, 0),
+        })
+    }
+
+    /// Test the mode of that inode even if the path which led to it
+    /// has since acquired another file.
+    pub(super) fn find(
+        &self,
+        path: GuestPath,
+        file: Option<u64>,
+        removed: bool,
+    ) -> Result<(LinuxOpens, super::Found), i64> {
+        let what = LinuxOpens::Shm {
+            path,
+            file,
+            removed,
+        };
+        let Some(id) = file else {
+            return Ok((what, super::Found::Nothing(Ok(()))));
+        };
+        let stat = self.stat(id)?;
+        let access = |bit| {
+            if permits(&stat, bit) {
+                Ok(())
+            } else {
+                Err(-LINUX_EACCES)
+            }
+        };
+        let found = super::Found::File {
+            reads: access(LINUX_R_OK as u16),
+            writes: access(LINUX_W_OK as u16),
+        };
+        Ok((what, found))
+    }
+
+    fn create(
+        &mut self,
+        name: &str,
+        mode: u16,
+        date: Moment,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, i64> {
+        let id = self
+            .files
+            .create_named(Self::MOUNT, name, mode, date, budget)
+            .map_err(Self::error)?;
+        if let Err(errno) = Self::ino(id) {
+            self.files
+                .unlink_mem_file(Self::MOUNT, name, date)
+                .map_err(Self::error)?;
+            self.close(id)?;
+            return Err(errno);
+        }
+        Ok(id)
+    }
+
+    pub(super) fn close(&mut self, id: u64) -> Result<(), i64> {
+        self.files.close_mem_file(id).map_err(Self::error)
+    }
+
+    pub(super) fn open(
+        proc: &mut LinuxProcState,
+        (path, file, removed): (GuestPath, Option<u64>, bool),
+        how: super::How,
+        date: Moment,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, i64> {
+        // Both slots are known before a file can be created or emptied.
+        // Neither operation can schedule another call before publication.
+        let slots = proc.free_open()?;
+        let resizes = proc.sandbox.allows_path(
+            proc.task.binds,
+            path.as_slice(),
+            LINUX_LANDLOCK_ACCESS_FS_TRUNCATE,
+        );
+        let fs = &mut proc.shm;
+        let id = match (file, how.step) {
+            (None, Step::Create) => fs.create(Self::name(&path)?, how.mode, date, budget)?,
+            (Some(id), Step::Empty | Step::Open) => {
+                fs.files.open_mem_file(id).map_err(Self::error)?;
+                if how.step == Step::Empty
+                    && let Err(errno) = fs.resize(id, (0, date), budget)
+                {
+                    fs.close(id)?;
+                    return Err(errno);
+                }
+                id
+            }
+            _ => return Err(-LINUX_EIO),
+        };
+        let new = LinuxFd::Shm {
+            id,
+            path,
+            removed,
+            pos: 0,
+            readable: how.opening.reads(),
+            writable: how.opening.writes(),
+            resizes,
+        };
+        proc.publish_open(slots, new);
+        Ok(slots.0)
+    }
+
+    pub(super) fn read(&self, id: u64) -> Result<&[u8], i64> {
+        self.files.read_mem_file(id).map_err(Self::error)
+    }
+
+    pub(super) fn mode(&mut self, id: u64, (mode, date): (u16, Moment)) -> Result<(), i64> {
+        self.files
+            .set_file_mode(id, mode, date)
+            .map_err(Self::error)
+    }
+
+    pub(super) fn times(&mut self, id: u64, times: FileTimes) -> Result<(), i64> {
+        self.files.set_file_times(id, times).map_err(Self::error)
+    }
+
+    pub(super) fn resize(
+        &mut self,
+        id: u64,
+        (size, date): (u64, Moment),
+        budget: &mut AllocBudget,
+    ) -> Result<(), i64> {
+        let mut times = self.stat(id)?.times;
+        let size = usize::try_from(size).map_err(|_| -LINUX_EFBIG)?;
+        self.files
+            .truncate_mem_file(id, size, budget)
+            .map_err(Self::error)?;
+        times.wrote(date);
+        self.times(id, times)
+    }
+
+    pub(super) fn write(
+        &mut self,
+        id: u64,
+        at: usize,
+        bytes: &[u8],
+        date: Moment,
+        budget: &mut AllocBudget,
+    ) -> Result<(), i64> {
+        let mut times = self.stat(id)?.times;
+        self.files
+            .write_mem_file_at(id, at, bytes, budget)
+            .map_err(Self::error)?;
+        times.wrote(date);
+        self.times(id, times)
+    }
+
+    /// The common walk has checked the parents, modes, sticky directory,
+    /// mount, and Landlock rights. No directory below this one is mutable.
+    pub(super) fn change(
+        proc: &mut LinuxProcState,
+        change: &Change<'_, HeldDir, Sought>,
+        (from, to): (Option<GuestPath>, GuestPath),
+        date: Moment,
+        budget: &mut AllocBudget,
+    ) -> Result<(), i64> {
+        let name = Self::name(&to)?;
+        let mut exchange = false;
+        match *change {
+            Change::MakeNode {
+                kind: NewNode::File,
+                mode,
+                ..
+            } => {
+                let id = proc.shm.create(name, mode, date, budget)?;
+                return proc.shm.close(id);
+            }
+            Change::AddName { file, .. } => {
+                let id = Self::id(proc, &file.node).ok_or(-LINUX_EXDEV)?;
+                return proc
+                    .shm
+                    .files
+                    .link_mem_file(Self::MOUNT, id, name, date, budget)
+                    .map_err(Self::error);
+            }
+            Change::Remove { is_dir: false, .. } => {
+                proc.shm
+                    .files
+                    .unlink_mem_file(Self::MOUNT, name, date)
+                    .map_err(Self::error)?;
+            }
+            Change::Rename { exchange: swap, .. } => {
+                let old = Self::name(from.as_ref().ok_or(-LINUX_EXDEV)?)?;
+                proc.shm
+                    .files
+                    .rename_mem_file(Self::MOUNT, old, name, swap, date)
+                    .map_err(Self::error)?;
+                exchange = swap;
+            }
+            _ => return Err(-LINUX_EOPNOTSUPP),
+        }
+        // Each opening follows the name by which it was opened, even if
+        // other names still lead to that inode. A detached opening can
+        // never reattach to a new file at the same path.
+        for fd in proc.fds.iter_mut().flatten() {
+            if let LinuxFd::Shm { path, removed, .. } = fd
+                && !*removed
+            {
+                if Some(*path) == from {
+                    *path = to;
+                } else if *path == to {
+                    if let Some(other) = from.filter(|_| exchange) {
+                        *path = other;
+                    } else {
+                        *removed = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What an `open` asks for.
 #[derive(Clone, Copy)]
 pub(super) struct How {
@@ -2324,6 +2677,7 @@ fn waiting(proc: &LinuxProcState, file: usize) -> Result<usize, i64> {
             reply_pos,
             ..
         } => reply_buf.len().saturating_sub(*reply_pos),
+        LinuxFd::Shm { id, pos, .. } => proc.shm.read(*id)?.len().saturating_sub(*pos),
         LinuxFd::Ext4 { file, pos, .. } => {
             let file = proc.files.get(*file).and_then(Option::as_ref);
             file.map_or(0, OpenFile::size).saturating_sub(*pos)

@@ -12183,7 +12183,7 @@ use fos_nucleus_region::graft_tier0::stat_calls::{self, About, FileTimes, Holds,
 use fos_nucleus_region::graft_tier0::stream_calls::{Attempt, Connection, Wire, local, messages};
 use fos_nucleus_region::graft_tier0::wait_calls::{self, Made, READS, Sets, WRITES, Waited};
 pub use pair::{PairFault, PairService, RouteSink, write_route_line};
-use zone_files::Place;
+use zone_files::{Place, Shm};
 
 const BOOT_MAX_FDS: usize = 16;
 /// The descriptors of one process, of which more than one may name a file.
@@ -13925,6 +13925,17 @@ enum LinuxFd {
         readable: bool,
         writable: bool,
     },
+    /// The inode belongs to this mount, the offset to this opening.
+    /// A removed name remains only as the text of /proc/<pid>/fd.
+    Shm {
+        id: u64,
+        path: GuestPath,
+        removed: bool,
+        pos: usize,
+        readable: bool,
+        writable: bool,
+        resizes: bool,
+    },
     Dir {
         dir: HeldDir,
         /// What it is, if it is not on the disk.
@@ -14434,6 +14445,8 @@ struct LinuxProcState {
     signals: ZoneSignals,
     /// What `/proc` shows of each process.
     shown: zone_files::ShownAll,
+    /// Private to the instance and shared across fork and exec.
+    shm: Shm,
     /// How many processors the zone was granted.
     cpus: u16,
     /// The signal that ends the process in the window, if one does.
@@ -14567,16 +14580,24 @@ impl LinuxProcState {
 
     /// Reserve both the process's descriptor and the shared opening.
     fn alloc_open(&mut self, file: LinuxFd) -> Result<(usize, usize), i64> {
+        let slots = self.free_open()?;
+        self.publish_open(slots, file);
+        Ok(slots)
+    }
+
+    fn free_open(&self) -> Result<(usize, usize), i64> {
         let number = self.free_number(0)?;
         // All processes together can have fewer files open than one has numbers.
         let slot = self.fds.iter().position(Option::is_none);
-        let slot = slot.ok_or(-LINUX_ENFILE)?;
+        Ok((number, slot.ok_or(-LINUX_ENFILE)?))
+    }
+
+    fn publish_open(&mut self, (number, slot): (usize, usize), file: LinuxFd) {
         self.nonblock &= !(1 << slot);
         self.kept[slot] = linux_access_mode(&file) as u32;
         self.fds[slot] = Some(file);
         self.options[slot] = 0;
         self.task.descriptors.name(number, slot);
-        Ok((number, slot))
     }
 
     /// Open one more end of a pipe, or the console again. Returns the descriptor.
@@ -14982,9 +15003,8 @@ impl LinuxProcState {
             .ok_or(-LINUX_EBADF)
     }
 
-    /// What locks on open file `index` are about. Both ends of a pipe are one
-    /// file. What is neither that, nor on the volume, nor a memory device shares
-    /// its locks with no other opening.
+    /// Both ends of a pipe share locks. All openings of the same file
+    /// on a mount or of one memory device share locks as well.
     fn opened(&self, index: usize) -> Opened {
         let (kind, number) = match self.fds.get(index).and_then(Option::as_ref) {
             Some(LinuxFd::Ext4 { file, .. } | LinuxFd::Fifo { file, .. }) => (0, *file as u64),
@@ -14993,6 +15013,7 @@ impl LinuxProcState {
             }) => (1, u64::from(dir.stat.ino)),
             Some(LinuxFd::Memory { minor, .. }) => (2, u64::from(*minor)),
             Some(LinuxFd::PipeRead(pipe) | LinuxFd::PipeWrite(pipe)) => (3, *pipe as u64),
+            Some(LinuxFd::Shm { id, .. }) => (5, *id),
             _ => (4, index as u64),
         };
         Opened {
@@ -15061,6 +15082,7 @@ impl LinuxProcState {
                 }
             }
             LinuxFd::Ext4 { file, .. } => self.forget_unused(file),
+            LinuxFd::Shm { id, .. } => return self.shm.close(id).is_ok(),
             _ => {}
         }
         true
@@ -15446,6 +15468,7 @@ fn alloc_linux_proc_state(
         now: 0,
         signals,
         shown,
+        shm: Shm::start(pid, budget)?,
         // Every zone gets one processor until it can be granted more.
         cpus: 1,
         fatal: None,
@@ -16128,6 +16151,7 @@ fn linux_stat_of_fd(proc: &LinuxProcState, fd: u64) -> Result<Ext4Stat, i64> {
             zone_files::stat(proc, zone_files::Found::CONSOLE, 0)?
         }
         LinuxFd::Zone { found, data, .. } => zone_files::stat(proc, *found, data.len() as u32)?,
+        LinuxFd::Shm { id, .. } => proc.shm.stat(*id)?,
         LinuxFd::Dir {
             found: Some(found), ..
         } => zone_files::stat(proc, *found, 0)?,
@@ -16164,6 +16188,7 @@ fn linux_resolve_stat<I: LoadedIo>(
     let io = services.as_deref_mut();
     let norm = match zone_files::locate(proc, io, norm, follows, &mut named) {
         Ok(Place::Volume(norm)) => norm,
+        Ok(Place::Shm(id)) => return proc.shm.stat(id),
         Ok(Place::Zone(found)) => {
             let len = zone_files::snapshot_len(proc, services, found, budget)?;
             return zone_files::stat(proc, found, len);
@@ -17490,6 +17515,24 @@ fn linux_read_fd<I: LoadedIo>(
             *reply_pos += take;
             Ok(take as i64)
         }
+        LinuxFd::Shm { id, pos, .. } => {
+            let data = match proc.shm.read(*id) {
+                Ok(data) => data,
+                Err(errno) => return Ok(errno),
+            };
+            let start = explicit_off.unwrap_or(*pos);
+            let take = data.len().saturating_sub(start).min(want);
+            if take == 0 {
+                return Ok(0);
+            }
+            if let Err(errno) = linux_write_user(enter, buf_va, &data[start..start + take])? {
+                return Ok(errno);
+            }
+            if explicit_off.is_none() {
+                *pos = start + take;
+            }
+            Ok(take as i64)
+        }
         LinuxFd::Ext4 { file, pos, .. } => {
             let Some(file) = proc.files.get_mut(*file).and_then(Option::as_mut) else {
                 return Ok(-LINUX_EBADF);
@@ -17815,6 +17858,33 @@ fn linux_write_fd<I: LoadedIo>(
         | LinuxFd::Made(_)
         | LinuxFd::McpDevice { .. }
         | LinuxFd::LandlockRuleset(_) => Ok(-LINUX_EBADF),
+        LinuxFd::Shm { id, pos, .. } => {
+            if want == 0 {
+                return Ok(0);
+            }
+            let start = if proc.kept[idx] & LINUX_O_APPEND as u32 != 0 {
+                match proc.shm.read(*id) {
+                    Ok(data) => data.len(),
+                    Err(errno) => return Ok(errno),
+                }
+            } else {
+                explicit_off.unwrap_or(*pos)
+            };
+            let Some(mut data) = alloc_zeroed_buf(want, budget) else {
+                return Ok(-LINUX_ENOMEM);
+            };
+            if let Err(errno) = linux_read_user(enter, buf_va, &mut data)? {
+                return Ok(errno);
+            }
+            let date = loaded_date(enter);
+            if let Err(errno) = proc.shm.write(*id, start, &data, date, budget) {
+                return Ok(errno);
+            }
+            if explicit_off.is_none() {
+                *pos = start + want;
+            }
+            Ok(want as i64)
+        }
         LinuxFd::Ext4 { file, pos, .. } => {
             let Some(file) = proc.files.get_mut(*file).and_then(Option::as_mut) else {
                 return Ok(-LINUX_EBADF);
@@ -19725,6 +19795,7 @@ fn linux_fsync<I: LoadedIo>(
     };
     match proc.fds.get(idx).and_then(Option::as_ref) {
         Some(&LinuxFd::Ext4 { file, .. }) => linux_sync_file(proc, services, file, budget),
+        Some(LinuxFd::Shm { .. }) => 0,
         None => -LINUX_EBADF,
         Some(&LinuxFd::Dir { dir, .. }) if dir.gone == 0 => {
             linux_sync_dir(proc, services, dir.path.text().unwrap_or(""), budget)
@@ -20057,6 +20128,7 @@ fn linux_path_of_open(proc: &LinuxProcState, file: usize) -> Option<GuestPath> {
         LinuxFd::ConsoleIn | LinuxFd::Console => of_zone(zone_files::Found::CONSOLE),
         LinuxFd::McpDevice { .. } => of_zone(zone_files::Found::MCP),
         LinuxFd::Zone { found, .. } => of_zone(*found),
+        LinuxFd::Shm { path, removed, .. } => (!removed).then_some(*path),
         LinuxFd::Dir { dir, .. } => (dir.gone == 0).then_some(dir.path),
         LinuxFd::Ext4 { file, .. } | LinuxFd::Fifo { file, .. } => {
             let name = proc.files.get(*file)?.as_ref()?.name();
@@ -20495,6 +20567,9 @@ fn linux_cut<I: LoadedIo>(
     let norm = node.path.as_ref().map_or(Ok(""), GuestPath::text)?;
     let io = services.as_deref_mut();
     linux_landlock_check_path(proc, io, norm, LINUX_LANDLOCK_ACCESS_FS_TRUNCATE)?;
+    if let Some(id) = Shm::id(proc, node) {
+        return proc.shm.resize(id, to, budget);
+    }
     let open = match node.file.map(|file| proc.fds.get(file)) {
         Some(Some(Some(LinuxFd::Ext4 { file, .. }))) => Some(*file),
         _ => None,
@@ -20780,8 +20855,11 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
             }
             LinuxFd::Ext4 {
                 readable, writable, ..
-            } => (Kind::File, *readable, *writable),
-            LinuxFd::Zone {
+            }
+            | LinuxFd::Shm {
+                readable, writable, ..
+            }
+            | LinuxFd::Zone {
                 readable, writable, ..
             } => (Kind::File, *readable, *writable),
             LinuxFd::Dir { .. } => (Kind::Dir, true, false),
@@ -20829,6 +20907,9 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
                 ..
             })) => (*pos, Some(0)),
             Some(Some(LinuxFd::Dir { pos, dir, .. })) => (*pos, Some(dir.stat.size as usize)),
+            Some(Some(LinuxFd::Shm { id, pos, .. })) => {
+                (*pos, self.proc.shm.read(*id).ok().map(<[u8]>::len))
+            }
             Some(Some(LinuxFd::Ext4 { file, pos, .. })) => {
                 let file = self.proc.files.get(*file).and_then(Option::as_ref);
                 (*pos, Some(file.map_or(0, OpenFile::size)))
@@ -20841,7 +20922,10 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
     fn set_place(&mut self, fd: u32, place: u64) {
         let file = self.file(fd);
         if let Some(Some(
-            LinuxFd::Zone { pos, .. } | LinuxFd::Dir { pos, .. } | LinuxFd::Ext4 { pos, .. },
+            LinuxFd::Zone { pos, .. }
+            | LinuxFd::Dir { pos, .. }
+            | LinuxFd::Shm { pos, .. }
+            | LinuxFd::Ext4 { pos, .. },
         )) = file.and_then(|file| self.proc.fds.get_mut(file))
         {
             *pos = place as usize;
@@ -20954,6 +21038,16 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
         let io = self.services.as_deref_mut();
         let proc = &mut *self.proc;
         let (file, resizes) = match proc.fds.get(file) {
+            Some(&Some(LinuxFd::Shm {
+                id, path, resizes, ..
+            })) => {
+                if !resizes {
+                    let name = path.text().unwrap_or("");
+                    return Ok(linux_landlock_deny(proc, io, name, LINUX_EACCES));
+                }
+                let done = proc.shm.resize(id, to, self.budget);
+                return Ok(done.err().unwrap_or(0));
+            }
             Some(&Some(LinuxFd::Ext4 { file, resizes, .. })) => (file, resizes),
             _ => return Ok(-LINUX_EINVAL),
         };
@@ -21156,6 +21250,17 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
         if let Some(path) = dir.path.join(name) {
             return Ok(path);
         }
+        if dir.path.as_slice() == b"dev/shm" {
+            // Never convert a too-long name into an existing prefix.
+            let io = self.services.as_deref_mut();
+            return Err(linux_gap(
+                self.proc,
+                io,
+                LinuxGap::Path,
+                -LINUX_ENAMETOOLONG,
+                "dev/shm",
+            ));
+        }
         if dir.path.on_volume()?.is_none() {
             // This kernel gave all the names here, and each is shorter than the room that is
             // left. Nothing has the start of this one either.
@@ -21193,6 +21298,7 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
         let io = self.services.as_deref_mut();
         let path = match zone_files::locate(self.proc, io, norm, follows, &mut named) {
             Ok(Place::Volume(norm)) => GuestPath::ROOT.join(norm.as_bytes()),
+            Ok(Place::Shm(_)) => Some(*path),
             Ok(Place::Zone(found)) => GuestPath::ROOT.join(found.path(&mut named).as_bytes()),
             Ok(Place::Open(file)) => return self.sought_open(file),
             Err(missing) => return Err(missing.errno),
@@ -21273,10 +21379,15 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
     }
 
     /// What has a name, if anything has it. A link counts as itself. That a name is free is
-    /// no gap, whatever Linux has there, and also if no path here can say it.
+    /// no gap, whatever Linux has there. The memory mount checks the full
+    /// name at join, even when looking it up for removal.
     #[inline(never)]
     fn named(&mut self, at: At<'_, HeldDir>) -> Result<Option<Sought>, i64> {
-        if at.dir.gone == 0 && !linux_can_say(at) && !self.is_listed(at)? {
+        if at.dir.gone == 0
+            && at.dir.path.as_slice() != b"dev/shm"
+            && !linux_can_say(at)
+            && !self.is_listed(at)?
+        {
             return Ok(None);
         }
         let path = self.join(at.dir, at.name)?;
@@ -21350,8 +21461,7 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
                     Err(errno) => return Err(errno),
                 }
             }
-            // Nothing can be kept there yet.
-            (Some(b"dev"), Some(b"shm")) => (2, true),
+            (Some(b"dev"), Some(b"shm")) => (2, false),
             (Some(b"dev"), _) => (3, false),
             (Some(b"proc"), _) => (4, false),
             (Some(b"sys"), _) => (5, false),
@@ -21371,6 +21481,7 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
             // One that was removed is still on the volume.
             _ if node.removed.is_some() => 1,
             Some(LinuxFd::Ext4 { .. } | LinuxFd::Fifo { .. }) => 1,
+            Some(LinuxFd::Shm { .. }) => 2,
             Some(LinuxFd::PipeRead(_) | LinuxFd::PipeWrite(_)) => 7,
             Some(
                 LinuxFd::Local(_)
@@ -21401,6 +21512,7 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
             LinuxOpens::Removed(dir) => (dir.path.text()?, true),
             LinuxOpens::Again(_) => return Ok(()),
             LinuxOpens::Zone(zone) => (zone.path(&mut own), zone.is_dir()),
+            LinuxOpens::Shm { path, .. } => (path.text()?, false),
             LinuxOpens::Volume { path, stat } => {
                 (path.text()?, stat.as_ref().is_some_and(is_directory))
             }
@@ -21417,6 +21529,12 @@ enum LinuxOpens {
     /// One more of what is open already and has no path.
     Again(LinuxFd),
     Zone(zone_files::Found),
+    /// Opening by descriptor can name an inode even after unlink.
+    Shm {
+        path: GuestPath,
+        file: Option<u64>,
+        removed: bool,
+    },
     /// On the volume, with its status unless the file is new.
     Volume {
         path: GuestPath,
@@ -21547,6 +21665,10 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
         self.file_system_of(&dir.path)
     }
 
+    fn exchanges(&self, dir: &HeldDir) -> bool {
+        dir.path.as_slice() == b"dev/shm"
+    }
+
     fn find(&mut self, at: At<'_, HeldDir>) -> Result<Option<Entry>, i64> {
         Ok(self.named(at)?.map(|there| Entry {
             file: there.stat.ino.into(),
@@ -21606,7 +21728,16 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
     #[inline(never)]
     fn apply(&mut self, change: &Change<'_, HeldDir, Sought>) -> Result<(), i64> {
         let (old, new) = self.names_of(change)?;
-        // Nowhere else does the user have a directory that can be changed.
+        if new.as_slice().starts_with(b"dev/shm/") {
+            let date = loaded_date(self.enter);
+            let result = Shm::change(self.proc, change, (old, new), date, self.budget);
+            if result == Err(-LINUX_EOPNOTSUPP) {
+                let io = self.services.as_deref_mut();
+                let errno = zone_files::unlisted(self.proc, io, new.text()?, -LINUX_EOPNOTSUPP);
+                return Err(errno);
+            }
+            return result;
+        }
         let new = new.on_volume()?.ok_or(-LINUX_EROFS)?;
         let old = match &old {
             Some(old) => Some(old.on_volume()?.ok_or(-LINUX_EROFS)?),
@@ -21629,6 +21760,9 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
 
     fn set_mode(&mut self, node: &Sought, mode: u16) -> Result<(), i64> {
         let to = (mode, loaded_date(self.enter));
+        if let Some(id) = Shm::id(self.proc, node) {
+            return self.proc.shm.mode(id, to);
+        }
         if let Some(dir) = &node.removed {
             let mut stat = node.stat;
             stat.mode = stat.mode & 0xF000 | mode;
@@ -21716,6 +21850,13 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
             End::Other(there) => (there.node.path, there.node.file),
             End::Nothing { dir, name } => (Some(self.join(&dir, name.as_slice())?), None),
         };
+        if let Some(index) = file
+            && let Some(&Some(LinuxFd::Shm {
+                id, path, removed, ..
+            })) = self.proc.fds.get(index)
+        {
+            return self.proc.shm.find(path, Some(id), removed);
+        }
         let path = match (file, path) {
             // It is opened as what it is, whichever path it has now.
             (Some(file), _) if !opening.path_only() => {
@@ -21736,6 +21877,7 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
         let mut named = [0; BOOT_MAX_NORM_PATH];
         let (norm, io) = (path.text()?, self.services.as_deref_mut());
         match zone_files::locate(self.proc, io, norm, false, &mut named) {
+            Ok(Place::Shm(id)) => self.proc.shm.find(path, Some(id), false),
             Ok(Place::Volume(_)) => {
                 let io = self.services.as_deref_mut();
                 let (found, stat) = linux_open_finds(self.proc, io, norm, opening)?;
@@ -21755,6 +21897,9 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
             }
             // Only a link that is followed leads there.
             Ok(Place::Open(_)) => Err(-LINUX_ENXIO),
+            Err(missing) if missing.errno == -LINUX_ENOENT && Shm::name(&path).is_ok() => {
+                self.proc.shm.find(path, None, false)
+            }
             Err(mut missing) => {
                 if missing.is_last {
                     let nothing = Found::Nothing(Err(missing.when_created()));
@@ -21793,6 +21938,15 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
                 opened.map_or_else(|errno| errno, |number| number as i64)
             }
             LinuxOpens::Again(file) => self.proc.open_end(file),
+            LinuxOpens::Shm {
+                path,
+                file,
+                removed,
+            } => {
+                let date = loaded_date(self.enter);
+                Shm::open(self.proc, (path, file, removed), how, date, self.budget)
+                    .map_or_else(|errno| errno, |fd| fd as i64)
+            }
             LinuxOpens::Zone(zone) => {
                 let how = zone_files::How {
                     access: opening.flags() & LINUX_O_ACCMODE,
@@ -21877,8 +22031,8 @@ impl<I: LoadedIo> stat_calls::Stats for GuestFiles<'_, '_, I> {
         Ok(loaded_date(self.enter))
     }
 
-    /// Only the volume has a size. The others say 0, as Linux does of a file system
-    /// that keeps nothing or has no limit.
+    /// The volume and the memory mount have limits. The other file systems
+    /// report zero, as Linux does for those without storage.
     fn holds(&mut self, node: &Sought) -> Result<Holds, i64> {
         let FileSystem { id, is_read_only } = self.file_system_with(node)?;
         let kind = match id {
@@ -21904,6 +22058,9 @@ impl<I: LoadedIo> stat_calls::Stats for GuestFiles<'_, '_, I> {
             mounted,
             ..Holds::default()
         };
+        if id == 2 {
+            return self.proc.shm.holds(empty);
+        }
         if id != 1 {
             return Ok(empty);
         }
@@ -21931,6 +22088,9 @@ impl<I: LoadedIo> stat_calls::Stats for GuestFiles<'_, '_, I> {
             modified: modified.unwrap_or(was.modified),
             changed: date,
         };
+        if let Some(id) = Shm::id(self.proc, node) {
+            return self.proc.shm.times(id, times);
+        }
         if let Some(dir) = &node.removed {
             let stat = Ext4Stat { times, ..node.stat };
             self.proc.change_removed(dir, stat);
@@ -22717,6 +22877,7 @@ fn linux_shows_alone(proc: &LinuxProcState, idx: usize) -> Option<u32> {
     Some(match entry {
         LinuxFd::Memory { .. }
         | LinuxFd::Zone { .. }
+        | LinuxFd::Shm { .. }
         | LinuxFd::Ext4 { .. }
         | LinuxFd::Dir { .. }
         | LinuxFd::LandlockRuleset(_) => return None,
@@ -24566,6 +24727,9 @@ fn run_linux_instance<I: LoadedIo>(
     // not sync it, and for any other the last try has failed.
     let mut unsaved = false;
     for file in 0..BOOT_MAX_FDS {
+        if matches!(proc.fds[file], Some(LinuxFd::Shm { .. })) {
+            proc.close_fd_index(file);
+        }
         unsaved |= linux_lose_file(proc, services.as_deref_mut(), file).is_err();
         // The peers of a killed program hear of it too.
         if let Some(LinuxFd::TcpSocket { .. }) = proc.fds[file] {
@@ -24582,6 +24746,7 @@ fn run_linux_instance<I: LoadedIo>(
         svc.sockets().stop_failure.is_some()
     });
     // Drop all Linux FD state and unmap user pages.
+    let retired_shm = proc.shm.retire();
     drop(proc_box);
     if let Err(reason) = ended {
         return Err(outcome.err().unwrap_or(reason));
@@ -24595,6 +24760,7 @@ fn run_linux_instance<I: LoadedIo>(
         return Err("reason=loaded_retire");
     }
     let was_killed = outcome?;
+    retired_shm.map_err(|_| "reason=loaded_memory_retire")?;
     if unsaved {
         return Err("reason=loaded_unsaved");
     }
@@ -32023,6 +32189,239 @@ mod tests {
                 "kind=ext4_socket dec=ALLOW out=0 target=below/s",
             ]
         );
+    }
+
+    /// Data belongs to this mount even after every descriptor has closed.
+    /// An unlinked opening keeps its charge too. Failed growth, including a
+    /// bad user slice, leaves both the old file and the opening intact.
+    #[test]
+    fn fos_9tcu_the_memory_mount_keeps_one_budget_per_zone() {
+        use LinuxSyscall::{Ftruncate, Lseek, Openat, Pread64, Pwrite64, Unlinkat, Write};
+        let io = &mut SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let mut calls = PairCalls {
+            proc,
+            memory: [0; 160],
+        };
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let a = WINDOW.base;
+        let b = a + 16;
+        calls.memory[..11].copy_from_slice(b"/dev/shm/a\0");
+        calls.memory[16..27].copy_from_slice(b"/dev/shm/b\0");
+        calls.memory[32..35].copy_from_slice(b"old");
+        let new = LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_RDWR;
+        let open = |path, flags| [here, path, flags, 0o600, 0, 0];
+        let remove = |path| [here, path, 0, 0, 0, 0];
+        let max = 512 * 1024;
+        assert_eq!(calls.returns(io, Openat, open(a, new)), 3);
+        assert_eq!(calls.returns(io, Write, [3, a + 32, 3, 0, 0, 0]), 3);
+        assert_eq!(
+            calls.returns(io, Pwrite64, [3, a + 159, 2, 1, 0, 0]),
+            -LINUX_EFAULT
+        );
+        let tell = [3, 0, LINUX_SEEK_CUR, 0, 0, 0];
+        assert_eq!(calls.returns(io, Lseek, tell), 3);
+        calls.close(3);
+        let second = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let mut separate = PairCalls {
+            proc: second,
+            memory: calls.memory,
+        };
+        assert_eq!(
+            separate.returns(io, Openat, open(a, LINUX_O_RDONLY)),
+            -LINUX_ENOENT
+        );
+        assert_eq!(separate.returns(io, Openat, open(a, new)), 3);
+        assert_eq!(separate.returns(io, Ftruncate, [3, max, 0, 0, 0, 0]), 0);
+        separate.close(3);
+        separate.proc.shm.retire().unwrap();
+
+        assert_eq!(calls.returns(io, Openat, open(a, LINUX_O_RDWR)), 3);
+        assert_eq!(calls.returns(io, Unlinkat, remove(a)), 0);
+        assert_eq!(calls.returns(io, Openat, open(b, new)), 4);
+        let cut = |to| [4, to, 0, 0, 0, 0];
+        assert_eq!(calls.returns(io, Ftruncate, cut(max - 3)), 0);
+        assert_eq!(calls.returns(io, Ftruncate, cut(max - 2)), -LINUX_ENOSPC);
+        assert_eq!(
+            calls.returns(io, Pwrite64, [3, a + 32, 3, 1, 0, 0]),
+            -LINUX_ENOSPC
+        );
+        assert_eq!(calls.returns(io, Lseek, tell), 0);
+        assert_eq!(calls.returns(io, Pread64, [3, a + 40, 5, 0, 0, 0]), 3);
+        assert_eq!(&calls.memory[40..43], b"old");
+        calls.close(3);
+        assert_eq!(calls.returns(io, Ftruncate, cut(max)), 0);
+        calls.close(4);
+        assert_eq!(calls.returns(io, Openat, open(b, LINUX_O_RDONLY)), 3);
+        assert_eq!(
+            calls.returns(io, Lseek, [3, 0, LINUX_SEEK_END, 0, 0, 0]),
+            max as i64
+        );
+        calls.close(3);
+        calls.proc.shm.retire().unwrap();
+    }
+
+    /// The opening table can fill before the process runs out of descriptor
+    /// numbers. A refused open at that point must neither publish nor empty.
+    #[test]
+    fn fos_9tcu_reserve_the_opening_before_changing_a_memory_file() {
+        use LinuxSyscall::{Openat, Pread64, Write};
+        let io = &mut SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let mut calls = PairCalls {
+            proc,
+            memory: [0; 160],
+        };
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let (a, b) = (WINDOW.base, WINDOW.base + 16);
+        calls.memory[..11].copy_from_slice(b"/dev/shm/a\0");
+        calls.memory[16..27].copy_from_slice(b"/dev/shm/b\0");
+        let make = |path| [here, path, LINUX_O_CREAT | LINUX_O_RDWR, 0o600, 0, 0];
+        for fd in 3..BOOT_MAX_FDS {
+            assert_eq!(calls.returns(io, Openat, make(a)), fd as i64);
+        }
+        assert_eq!(calls.returns(io, Write, [3, a, 4, 0, 0, 0]), 4);
+        let empty = [here, a, LINUX_O_TRUNC | LINUX_O_RDWR, 0, 0, 0];
+        for args in [make(b), empty] {
+            assert_eq!(calls.returns(io, Openat, args), -LINUX_ENFILE);
+        }
+        calls.close(4);
+        assert_eq!(
+            calls.returns(io, Openat, [here, b, 0, 0, 0, 0]),
+            -LINUX_ENOENT
+        );
+        assert_eq!(calls.returns(io, Pread64, [5, a + 64, 4, 0, 0, 0]), 4);
+        assert_eq!(&calls.memory[64..68], b"/dev");
+        assert_eq!(calls.returns(io, Openat, empty), 4);
+        assert_eq!(calls.returns(io, Pread64, [5, a + 64, 4, 0, 0, 0]), 0);
+        for fd in 3..BOOT_MAX_FDS {
+            calls.close(fd as u64);
+        }
+        calls.proc.shm.retire().unwrap();
+    }
+
+    /// A rule on the volume cannot grant access here. Truncation by
+    /// descriptor asks the policy captured at open, including after unlink.
+    #[test]
+    fn fos_9tcu_landlock_follows_the_memory_mount_through_proc() {
+        use LinuxSyscall::{Ftruncate, Linkat, Openat, Truncate, Unlinkat, Write};
+        let io = &mut SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let mut calls = PairCalls {
+            proc,
+            memory: [0; 160],
+        };
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let (a, b, by_fd) = (WINDOW.base, WINDOW.base + 16, WINDOW.base + 32);
+        calls.memory[..11].copy_from_slice(b"/dev/shm/a\0");
+        calls.memory[16..27].copy_from_slice(b"/dev/shm/b\0");
+        calls.memory[32..48].copy_from_slice(b"/proc/self/fd/3\0");
+        let open = |path, flags| [here, path, flags, 0o600, 0, 0];
+        let make = LINUX_O_RDWR | LINUX_O_CREAT;
+        assert_eq!(calls.returns(io, Openat, open(a, make)), 3);
+        assert_eq!(calls.returns(io, Write, [3, a, 4, 0, 0, 0]), 4);
+        let denied = LINUX_LANDLOCK_ACCESS_FS_TRUNCATE | LINUX_LANDLOCK_ACCESS_FS_MAKE_REG;
+        let allowed = LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LINUX_LANDLOCK_ACCESS_FS_READ_FILE
+            | LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE;
+        let mut layer = KernelLandlockLayer::empty(denied | allowed, false, false);
+        layer.add_path(b"data", denied | allowed).unwrap();
+        layer.add_path(b"proc", denied | allowed).unwrap();
+        layer.add_path(b"dev/shm", allowed).unwrap();
+        calls.proc.sandbox.landlock_layers.push(layer);
+        calls.proc.task.binds.layers = SandboxBinds::next(0).unwrap();
+        for (call, args) in [
+            (Openat, open(b, make)),
+            (Linkat, [here, a, here, b, 0, 0]),
+            (Openat, open(by_fd, LINUX_O_RDWR | LINUX_O_TRUNC)),
+            (Truncate, [a, 0, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(calls.returns(io, call, args), -LINUX_EACCES);
+        }
+        assert_eq!(
+            calls.returns(io, Openat, open(b, LINUX_O_RDONLY)),
+            -LINUX_ENOENT
+        );
+        assert_eq!(calls.returns(io, Openat, open(by_fd, LINUX_O_RDWR)), 4);
+        assert_eq!(calls.returns(io, Unlinkat, [here, a, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            calls.returns(io, Ftruncate, [4, 0, 0, 0, 0, 0]),
+            -LINUX_EACCES
+        );
+        let opening = calls.proc.file_of(4).unwrap() as u64;
+        assert_eq!(linux_stat_of_fd(calls.proc, opening).unwrap().size, 4);
+        assert_eq!(calls.returns(io, Ftruncate, [3, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(linux_stat_of_fd(calls.proc, opening).unwrap().size, 0);
+        assert_eq!(calls.proc.sandbox.landlock_denies, 5);
+        // FOSWIT01 keeps the first 16 bytes of each target.
+        assert_eq!(
+            said(io),
+            ["kind=policy_deny dec=DENY out=13 target=landlock:/dev/sh"; 5]
+        );
+        calls.close(3);
+        calls.close(4);
+        calls.proc.shm.retire().unwrap();
+    }
+
+    /// Full-size names must be distinguishable right through the last
+    /// byte. Reading the directory in pieces sees every one exactly once.
+    #[test]
+    fn fos_9tcu_memory_directory_keeps_every_byte_of_its_names() {
+        use LinuxSyscall::{Getdents64, Mknodat, Openat, Unlinkat};
+        let io = &mut SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let mut calls = PairCalls {
+            proc,
+            memory: [0; 320],
+        };
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let a = WINDOW.base;
+        calls.memory[..9].copy_from_slice(b"/dev/shm\0");
+        assert_eq!(calls.returns(io, Openat, [here, a, 0, 0, 0, 0]), 3);
+        calls.memory[8] = b'/';
+        calls.memory[9..69].fill(b'x');
+        let make = [here, a, 0o600, 0, 0, 0];
+        for i in 0..16 {
+            calls.memory[69] = b'a' + i;
+            assert_eq!(calls.returns(io, Mknodat, make), 0);
+        }
+        calls.memory[69] = b'q';
+        assert_eq!(calls.returns(io, Mknodat, make), -LINUX_ENOSPC);
+        calls.memory[69] = b'p';
+        calls.memory[70] = b'p';
+        assert_eq!(
+            calls.returns(io, Openat, [here, a, 0, 0, 0, 0]),
+            -LINUX_ENAMETOOLONG
+        );
+        assert_eq!(
+            calls.returns(io, Unlinkat, [here, a, 0, 0, 0, 0]),
+            -LINUX_ENAMETOOLONG
+        );
+        calls.memory[70] = 0;
+        assert_eq!(calls.returns(io, Openat, [here, a, 0, 0, 0, 0]), 4);
+        let mut names = [0; 16];
+        for _ in 0..20 {
+            let got = calls.returns(io, Getdents64, [3, a + 128, 192, 0, 0, 0]);
+            if got == 0 {
+                break;
+            }
+            let mut block = &calls.memory[128..128 + usize::try_from(got).unwrap()];
+            while !block.is_empty() {
+                let size = usize::from(u16::from_le_bytes([block[16], block[17]]));
+                assert!(size >= 20 && size <= block.len());
+                if block[18] == LINUX_DT_REG {
+                    assert_eq!(&block[19..79], &[b'x'; 60]);
+                    assert_eq!(block[80], 0);
+                    names[usize::from(block[79] - b'a')] += 1;
+                }
+                block = &block[size..];
+            }
+        }
+        assert_eq!(names, [1; 16]);
+        assert_eq!(calls.returns(io, Getdents64, [3, a + 128, 192, 0, 0, 0]), 0);
+        calls.close(4);
+        calls.close(3);
+        calls.proc.shm.retire().unwrap();
     }
 
     /// A sleeping open counts as an end. If interrupted, it must leave
@@ -40853,9 +41252,10 @@ mod tests {
                     linux_calls::Calls::names(isa, "/data"),
                     linux_calls::Calls::nodes(isa, "/data"),
                     linux_calls::Calls::fifos(isa, "/data"),
+                    linux_calls::Calls::memory_files(isa, "/dev/shm"),
                     // It does not know a directory that was removed after what was in it.
                     linux_calls::Calls::working_directory(isa, "/data", false),
-                    linux_calls::Calls::names_elsewhere("/data", false),
+                    linux_calls::Calls::names_elsewhere("/data"),
                     linux_calls::Calls::fixed_names(isa, "/data", "/etc", "os-release"),
                     linux_calls::Calls::no_links(isa, "/data"),
                     linux_calls::Calls::links_of_proc(isa, "/data"),
