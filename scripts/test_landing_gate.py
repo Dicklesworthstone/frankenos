@@ -34,6 +34,12 @@ import test_landing_e2e as campaign
 import test_hst01_e2e as hosted
 
 
+CENSUS_GUARD_CASES = (
+    "test_census_child_needs_both_a_guard_and_a_start_byte",
+    "test_census_needs_agreement_on_every_candidate",
+)
+
+
 def source_graph(edges, optional=()):
     # Same name and version, independent Cargo IDs. IDs and aliases carry
     # no information about which package implements the runtime or codec.
@@ -1554,7 +1560,10 @@ class Landing(unittest.TestCase):
         # fos-vqa0s: historical incomplete 20/26 graft-spec receipt (six docstring methods
         # printed on two lines) stays MISSING under both record() and python_controls().
         graft_fixture = gate.freeze_python()["graft-spec"]
-        graft_cases = graft_fixture["cases"]
+        current = graft_fixture["cases"]
+        self.assertEqual(len(current), 28)
+        self.assertTrue(set(CENSUS_GUARD_CASES) <= set(current))
+        graft_cases = [m for m in current if m not in CENSUS_GUARD_CASES]
         self.assertEqual(len(graft_cases), 26)
         six_doc_methods = {
             "test_census_observation_rechecks_its_own_derivation",
@@ -1573,7 +1582,16 @@ class Landing(unittest.TestCase):
         ) + "Ran 26 tests in 0.123s\n\nOK\n"
         hist_rec = gate.record(expected, "graft-spec", 0, old_two_line_log)
         self.assertEqual(len(gate.UNIT_RESULT.findall(hist_rec["log"])), 20)
+        historical = dict(graft_fixture, cases=graft_cases)
+        self.assertEqual(gate.python_controls(historical, hist_rec["log"]), gate.MISSING)
         self.assertEqual(gate.python_controls(graft_fixture, hist_rec["log"]), gate.MISSING)
+
+        # A complete log from before the two guard tests covers only the old inventory.
+        old_complete = "".join(
+            f"{m} (__main__.GraftSpec.{m}) ... ok\n" for m in graft_cases
+        ) + "Ran 26 tests in 0.123s\n\nOK\n"
+        self.assertEqual(gate.python_controls(historical, old_complete), gate.PASS)
+        self.assertEqual(gate.python_controls(graft_fixture, old_complete), gate.MISSING)
 
         # fos-vqa0s: live --run-python-suite subprocess controls for docstrings, canary/spoof
         # isolation, skips, zero-count suites, and assertion failure surviving a later timeout.
@@ -1666,7 +1684,7 @@ class Landing(unittest.TestCase):
     def test_python_suite_discovery_and_authentic_new_case_invalidation(self):
         # fos-4johf: independently derive GraftSpec's current methods from AST, verify the
         # six ba8a5ac regression methods exist with docstrings, reject duplicate defs/low
-        # floors, and prove an authentic new test makes an older saved 26-test receipt incomplete.
+        # floors, and prove an authentic new test makes an older saved receipt incomplete.
         graft_path = gate.ROOT / "scripts/test_graft_spec.py"
         graft_src = graft_path.read_text(encoding="utf-8")
         tree = ast.parse(graft_src, filename="scripts/test_graft_spec.py")
@@ -1692,7 +1710,8 @@ class Landing(unittest.TestCase):
         frozen = gate.freeze_python()["graft-spec"]
         self.assertEqual(frozen["cases"], derived)
         self.assertEqual(frozen["fixture"], gate.sha(graft_path))
-        self.assertGreaterEqual(len(derived), 26)
+        self.assertGreaterEqual(gate.PYTHON_SUITES["graft-spec"][2], 28)
+        self.assertGreaterEqual(len(derived), 28)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1714,7 +1733,7 @@ class Landing(unittest.TestCase):
 
                 # Negative discovery control (fos-4johf): appending a function under the module
                 # `__main__` guard changes the file fixture digest while preserving the exact
-                # 26-method GraftSpec inventory (its AST parent is NOT class GraftSpec).
+                # GraftSpec inventory (its AST parent is the guard).
                 out_of_class_src = (
                     graft_src
                     + "\n    def test_out_of_class_under_main_guard(self):\n"
@@ -1742,7 +1761,7 @@ class Landing(unittest.TestCase):
                 # Positive discovery control (fos-4johf): select the insertion line directly from
                 # the AST (`cls.end_lineno`), append a genuine method inside `class GraftSpec`,
                 # verify its AST parent, `unittest.TestLoader` discovery, `freeze_python` inventory
-                # (+1 method and changed fixture digest), and invalidation of the older 26-method log.
+                # (+1 method and changed fixture digest), and invalidation of the older log.
                 src_lines = graft_src.splitlines(keepends=True)
                 insert_at = cls.end_lineno
                 assert insert_at is not None
@@ -2078,7 +2097,7 @@ class Landing(unittest.TestCase):
 
     def test_python_three_state_aggregation_and_defect_controls(self):
         # fos-4johf: independently verify every GraftSpec defect & acceptance comparison:
-        # drop each documented test + duplicate another (count=26), wrong class, missing trailer,
+        # duplicate another test in place of a required one, wrong class, missing trailer,
         # skipped case, misleading OK after FAIL, cutoff after FAIL vs cutoff before FAIL,
         # duplicate extra line, and historical two-line counterexample.
         graft_fix = gate.freeze_python()["graft-spec"]
@@ -2115,10 +2134,11 @@ class Landing(unittest.TestCase):
 
         self.assertEqual(eval_graft(good_log, 0), gate.PASS)
 
-        # Drop each one of the six documented methods and repeat another to keep count fixed at 26.
-        for dropped in six_doc_methods:
+        # Keep the total unchanged while omitting each required case in turn.
+        for dropped in graft_cases:
+            replacement = next(m for m in graft_cases if m != dropped)
             swapped = (
-                "".join(line_for(plain_method if m == dropped else m) for m in graft_cases)
+                "".join(line_for(replacement if m == dropped else m) for m in graft_cases)
                 + f"Ran {len(graft_cases)} tests in 0.250s\n\nOK\n"
             )
             with self.subTest(dropped=dropped):
@@ -2141,7 +2161,7 @@ class Landing(unittest.TestCase):
                                               line_for(six_doc_methods[0], status="skipped"))
                              .replace("\nOK\n", "\nOK (skipped=1)\n"), 0),
             ("extra-duplicate", line_for(plain_method) + good_log, 0),
-            ("old-two-line-20-of-26", old_two_line, 0),
+            ("two-line-docstrings-current-suite", old_two_line, 0),
             ("cutoff-before-failure", line_for(six_doc_methods[0]) + "runner timeout\n", None),
         ]
         for label, log_text, rc in missing_cases:

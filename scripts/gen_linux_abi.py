@@ -280,7 +280,8 @@ def constant_groups(target: str) -> dict[str, tuple[str, ...]]:
     }
 
 
-CONSTANT_KEYS = {"source", "isa", "embedding", "observer_sha256", *constant_groups("x86_64")}
+CONSTANT_KEYS = {"source", "isa", "embedding", "observer_sha256", "scanner_sha256",
+                 *constant_groups("x86_64")}
 # The C type each flag group has at the Graft/fos-boot boundary.
 CONSUMER_TYPES = {
     "errno": "i64",
@@ -466,6 +467,7 @@ def reference_numbers(target: str) -> dict[str, int]:
 
 def _validate_layout_record(
     record: dict, expected_fields: tuple[str, ...], mode: str,
+    member: tuple[int, int] | None = None,
 ) -> dict[str, tuple[int, int, int, int]]:
     """Recheck sentinel derivation for one layout record; return `{field: (offset, span, stride, align)}`."""
     stride, align, fields = record["stride"], record["align"], record["fields"]
@@ -476,6 +478,7 @@ def _validate_layout_record(
     widths = []
     parsed: dict[str, tuple[int, int, int, int]] = {}
     slot_span = None
+    end = 0
     for idx, name in enumerate(expected_fields):
         field = fields[name]
         offset, width = field["offset"], field["span"]
@@ -487,6 +490,14 @@ def _validate_layout_record(
                 slot_span = width
             if width != slot_span or offset != idx * slot_span:
                 raise ValueError("wrong byte_array slot")
+        elif mode == "shared":
+            # Shared records have consecutive scalar fields, except that
+            # each timer member is itself a complete time.
+            span, natural = member or (width, width)
+            if width != span or natural & (natural - 1) or offset != end or offset % natural:
+                raise ValueError("wrong shared field")
+            widths.append(natural)
+            end += width
         else:
             nat = layout_probe.natural(width)
             req_align = min(align, nat) if mode == "packed" else nat
@@ -494,6 +505,8 @@ def _validate_layout_record(
                 raise ValueError("wrong field")
             widths.append(nat)
         parsed[name] = (offset, width, stride, align)
+    if mode == "shared" and end != stride:
+        raise ValueError("wrong shared stride")
     if mode == "byte_array":
         if align != 1 or slot_span is None or slot_span * len(expected_fields) != stride:
             raise ValueError("wrong byte_array alignment")
@@ -524,25 +537,37 @@ def reference_layouts(target: str) -> dict[tuple[str, str], tuple[int, int, int]
             "utsname": (layout_probe.UTSNAME_FIELDS, "byte_array"),
             "iovec": (layout_probe.IOVEC_FIELDS, "natural"),
             "pipefd_pair": (layout_probe.PIPEFD_PAIR_FIELDS, "natural"),
+            **{name: (fields, "byte_array" if fields == ("bytes",) else "shared")
+               for name, fields in layout_probe.SHARED_FIELDS.items()},
         }
         if set(row["layouts"]) != set(expected_layouts):
             raise ValueError("unexpected layout")
         result: dict[tuple[str, str], tuple[int, int, int]] = {}
         canonical_stat = None
+        nested = {"itimerspec": "timespec", "itimerval": "timeval"}
         for layout_name, (expected_fields, mode) in expected_layouts.items():
-            parsed = _validate_layout_record(row["layouts"][layout_name], expected_fields, mode)
+            member = None
+            if layout_name in nested:
+                time = row["layouts"][nested[layout_name]]
+                member = (time["stride"], time["align"])
+            parsed = _validate_layout_record(row["layouts"][layout_name], expected_fields, mode, member)
             if layout_name == "stat":
                 canonical_stat = parsed
             for name, (offset, _span, stride, align) in parsed.items():
                 result[(layout_name, name)] = (offset, stride, align)
 
+        shared = layout_probe.shared_record(row["layouts"])
+        census = reference_census(target)
+        call_numbers = {name: census[name] for name in (*layout_probe.LIBRARY_CALLS, *layout_probe.PROCESS_CALLS)}
         cross_checks = row["cross_checks"]
         if not isinstance(cross_checks, dict) or set(cross_checks) != set(layout_probe.REQUIRED_LIBCS):
             raise ValueError("missing cross_checks")
         for libc_name in layout_probe.REQUIRED_LIBCS:
             cc = cross_checks[libc_name]
             if (not isinstance(cc, dict)
-                    or set(cc) != {"libc_version", "call", "events", "compilers"}
+                    or set(cc) != {"libc_version", "call", "events", "compilers", "shared_calls"}
+                    or cc["shared_calls"] != call_numbers
+                    or any(type(nr) is not int for nr in cc["shared_calls"].values())
                     or not isinstance(cc["libc_version"], str)
                     or not layout_probe.VERSION_RE.fullmatch(cc["libc_version"])
                     or cc["call"] not in layout_probe.SUPPORTED_CALLS):
@@ -558,7 +583,7 @@ def reference_layouts(target: str) -> dict[tuple[str, str], tuple[int, int, int]
             for cname in layout_probe.REQUIRED_COMPILERS:
                 comp = compilers[cname]
                 if (not isinstance(comp, dict)
-                        or set(comp) != {"version", "events", "byte_identical", "stat"}
+                        or set(comp) != {"version", "events", "byte_identical", "stat", "shared"}
                         or not isinstance(comp["version"], str)
                         or not layout_probe.VERSION_RE.fullmatch(comp["version"])
                         or comp["byte_identical"] is not True):
@@ -571,6 +596,9 @@ def reference_layouts(target: str) -> dict[tuple[str, str], tuple[int, int, int]
                 comp_stat = _validate_layout_record(comp["stat"], layout_probe.FIELDS, "natural")
                 if comp_stat != canonical_stat:
                     raise ValueError(f"mismatched compiler stat {libc_name}.{cname}")
+                if (comp["shared"] != shared
+                        or any(type(n) is not int for values in comp["shared"].values() for n in values)):
+                    raise ValueError(f"mismatched compiler layouts {libc_name}.{cname}")
         return result
     except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError) as error:
         raise ValidationError(target, "layout_reference", "InvalidObservation") from error
@@ -584,6 +612,7 @@ def reference_constants(target: str) -> dict[tuple[str, str], int]:
         if (set(observations) != set(ARCHES) or set(row) != CONSTANT_KEYS
                 or row["isa"] != target or row["embedding"] != "Hosted"
                 or row["source"] != f"probe:constants-v1-{target}"
+                or row["scanner_sha256"] != hashlib.sha256(Path(census_probe.__file__).read_bytes()).hexdigest()
                 or row["observer_sha256"] != hashlib.sha256(Path(constant_probe.__file__).read_bytes()).hexdigest()):
             raise ValueError("wrong observation")
         found = {}
@@ -617,8 +646,8 @@ def reference_census(target: str) -> dict[str, int]:
                 or type(row["scan_limit"]) is not int or row["scan_limit"] != census_probe.SCAN_LIMIT):
             raise ValueError("wrong census observation")
         syscalls = row["syscalls"]
-        if not isinstance(syscalls, dict) or len(syscalls) < 250:
-            raise ValueError("census too small")
+        if not isinstance(syscalls, dict) or len(syscalls) != census_probe.EXPECTED_COUNTS[target]:
+            raise ValueError("wrong census size")
         seen_nrs: set[int] = set()
         for name, nr in syscalls.items():
             if (not isinstance(name, str) or not IDENT_RE.fullmatch(name)
@@ -1514,8 +1543,48 @@ def render_consumer_module(extracted: dict[str, dict], registry_sha256: str) -> 
             *layout_mods(extracted[target]["layouts"], "    "),
             "}",
         ]
-    lines += ["", "/// Flags every ISA observes with the same value.", "pub mod common {"]
+    lines += ["", "/// Flags and layouts shared by all ISAs.", "pub mod common {"]
     lines += groups(shared, "    ")[1:] if shared else []
+    # Emit a field of a shared layout only when every ISA observes the
+    # entire same record. These layouts were checked for gaps and overlap,
+    # so the next offset or the stride gives the end of each field.
+    def shape(target, name):
+        return sorted((offset, field, stride, align) for n, field, offset, stride, align, _
+                      in extracted[target]["layouts"] if n == name)
+
+    lines += [
+        "",
+        "    pub mod layout {",
+        "        /// A field at a fixed byte offset in one measured record.",
+        "        pub struct Field<const SIZE: usize, const AT: usize, const WIDTH: usize>;",
+        "",
+        "        impl<const SIZE: usize, const AT: usize, const WIDTH: usize> Field<SIZE, AT, WIDTH> {",
+        "            pub fn read(self, record: &[u8; SIZE]) -> [u8; WIDTH] {",
+        "                const { assert!(AT + WIDTH <= SIZE) };",
+        "                core::array::from_fn(|i| record[AT + i])",
+        "            }",
+        "",
+        "            pub fn write(self, record: &mut [u8; SIZE], value: [u8; WIDTH]) {",
+        "                const { assert!(AT + WIDTH <= SIZE) };",
+        "                record[AT..AT + WIDTH].copy_from_slice(&value);",
+        "            }",
+        "        }",
+    ]
+    for name in layout_probe.SHARED_FIELDS:
+        fields = shape(ARCHES[0], name)
+        if not fields or any(shape(target, name) != fields for target in ARCHES[1:]):
+            continue
+        lines += [
+            "",
+            f"        pub mod {name} {{",
+            f"            pub use super::super::super::{ARCHES[0]}::layout::{name}::*;",
+        ]
+        for i, (offset, field, stride, _) in enumerate(fields):
+            end = fields[i + 1][0] if i + 1 < len(fields) else stride
+            key = field.upper()
+            lines.append(f"            pub const {key}: super::Field<STRIDE, {key}_OFFSET, {end - offset}> = super::Field;")
+        lines.append("        }")
+    lines.append("    }")
     lines += ["}", ""]
     return "\n".join(lines)
 

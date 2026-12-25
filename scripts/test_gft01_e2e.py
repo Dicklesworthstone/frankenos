@@ -320,7 +320,7 @@ class Gft01UnitControls(unittest.TestCase):
         with self.assertRaisesRegex(gen.ValidationError, "layouts.stat.st_mode .*UntraceableLayout"):
             gen.validate_and_extract(bad, "aarch64")
         # x86_64 remains unaffected until its own row is disturbed.
-        self.assertEqual(len(gen.validate_and_extract(bad, "x86_64")["layouts"]), 21)
+        self.assertEqual(len(gen.validate_and_extract(bad, "x86_64")["layouts"]), 45)
 
     def test_sa9y_omit_arm_number_fails_coverage_even_when_x86_passes(self) -> None:
         bad = copy.deepcopy(self.rows)

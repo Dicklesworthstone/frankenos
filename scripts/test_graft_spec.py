@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gen_linux_abi as gen
@@ -27,6 +28,7 @@ LAYOUTS = ROOT / "registries/linux_abi_layouts.json"
 CONSTANTS = ROOT / "registries/linux_abi_constants.json"
 CENSUS = ROOT / "registries/linux_abi_census.json"
 TIER0 = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0.rs"
+CALLS = TIER0.with_suffix("") / "calls.rs"
 STAT_CALLS = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/stat_calls.rs"
 WAIT_CALLS = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/wait_calls.rs"
 CONSUMER = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs"
@@ -205,6 +207,8 @@ ABI_NAME = re.compile(
     r"MSGSIZE|PROTOTYPE|NOPROTOOPT|PROTONOSUPPORT|SOCKTNOSUPPORT|OPNOTSUPP|AFNOSUPPORT|ADDRINUSE|"
     r"ADDRNOTAVAIL|NETDOWN|NETUNREACH|CONNRESET|NOBUFS|ISCONN|NOTCONN|TIMEDOUT|CONNREFUSED|"
     r"HOSTUNREACH|ALREADY|INPROGRESS)|O_\w+|SEEK_\w+|POLL\w+|IOCTL_\w+|SYS_\w+|AT_\w+|"
+    r"(?:TIMES?|NUMBER|SIGNALS?|TIMEVAL|TIMESPEC|ITIMER(?:VAL|SPEC)|KERNEL_SIGSET|PSELECT6_SIGARG|"
+    r"FDSET_WORD|COUNTER|RLIMIT64|CAP_HEADER|CAP_DATA(?:_LEGACY)?|TIMEZONE|ROBUST_LIST_HEAD)_(?:BYTES|SIZE|STRIDE)|LOCKS_HEAD|"
     r"TC(?:GET|SET)\w+|TIOC\w+|AF_(?:UNIX|LOCAL|INET\w*)|SOCK_\w+|EPOLL\w+|EFD_\w+|"
     r"RUSAGE_\w+|TMS_\w+|CLK_TCK|TFD_TIMER_CANCEL_ON_SET|"
     r"SOL_\w+|SO_\w+|IPPROTO_\w+|TCP_NODELAY|"
@@ -235,6 +239,7 @@ LAYOUT_SPECS = {
     "utsname": layout_probe.UTSNAME_FIELDS,
     "iovec": layout_probe.IOVEC_FIELDS,
     "pipefd_pair": layout_probe.PIPEFD_PAIR_FIELDS,
+    **layout_probe.SHARED_FIELDS,
 }
 DIVERGENT_LAYOUTS = ("stat", "epoll_event")
 
@@ -373,6 +378,21 @@ def check_consumer(module, rows):
                 expected_per_isa[isa].append((row["name"], kind, str(val)))
     if sorted(consts) != sorted(expected_common):
         raise ValueError("common flags differ from the registry")
+    # Check the width and offset named by every shared field against the
+    # observation itself, independently of the generator's offset differences.
+    observed = json.loads(LAYOUTS.read_text())
+    for name, fields in layout_probe.SHARED_FIELDS.items():
+        measured = [observed[isa]["layouts"][name] for isa in ARCHES]
+        sub = common.partition(f"        pub mod {name} {{\n")[2].partition("\n        }")[0]
+        if measured[0] != measured[1]:
+            if sub:
+                raise ValueError(f"ISA-specific layout {name} in common")
+            continue
+        uses = f"pub use super::super::super::{ARCHES[0]}::layout::{name}::*;"
+        want = [f"pub const {key.upper()}: super::Field<STRIDE, {key.upper()}_OFFSET, "
+                f"{measured[0]['fields'][key]['span']}> = super::Field;" for key in fields]
+        if [line.strip() for line in sub.splitlines()] != [uses, *want]:
+            raise ValueError(f"common layout {name} differs from the observation")
     for isa in ARCHES:
         block = module.split(f"\npub mod {isa} {{\n", 1)[-1].split("\n}\n", 1)[0]
         arms = re.findall(r"^            (\d+) => Some\(Syscall::(\w+)\),$", block, re.M)
@@ -448,6 +468,25 @@ def boot_file_bypasses(label, text):
         for i, line in enumerate(text.splitlines(), 1)
         if re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+LinuxSyscall\b", line)
     ]
+    if label in ("calls.rs", "wait_calls.rs", "nucleus/signal.rs", "nucleus.rs"):
+        # A cfg(test) item can be followed by production code. Keep all
+        # lines, including continuations of a type or a slice expression.
+        code = re.sub(r"//[^\n]*", "", text)
+        if label == "nucleus.rs":
+            rules = (
+                (r"\bfrom_timespec\s*\([^;{}]*?\+\s*16(?:_?usize)?\b", "handwritten timespec size"),
+            )
+        else:
+            width = r"(?:8|12|16|24|32)(?:_?usize)?\s*\]"
+            rules = (
+                (r"\bsize_of\s*::\s*<\s*Polled\s*>", "host pollfd size"),
+                (r"=\s*\[\s*0(?:_?u8)?\s*;\s*" + width, "handwritten structure size"),
+                (r"(?::|->)\s*(?:&\s*(?:mut\s+)?)?\[\s*u8\s*;\s*" + width, "handwritten structure type"),
+            )
+        for pattern, reason in rules:
+            for hit in re.finditer(pattern, code):
+                line = code.count("\n", 0, hit.start()) + 1
+                found.append(f"{label}:{line}: {reason}")
     return found
 
 
@@ -519,7 +558,7 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
 
 
 def check_layout_rows(rows, observed):
-    """One row per observed stat and epoll_event field, each ISA bound to its own sentinel observation."""
+    """One row per observed field, each ISA bound to its own sentinel observation."""
     total_fields = sum(len(fields) for fields in LAYOUT_SPECS.values())
     if not isinstance(rows, list) or len(rows) != total_fields:
         raise ValueError("wrong layout inventory")
@@ -535,17 +574,19 @@ def check_layout_rows(rows, observed):
 
 
 def generated_layouts(module, isa, layouts):
-    """Read the emitted offset constants back and compare them with one observation (all layouts)."""
-    total = 0
+    """Read back each field by full name. One layout name can prefix another."""
+    expected = []
     for lname, layout in layouts.items():
-        prefix = lname.upper()
-        constants = dict(re.findall(rf"^pub const LAYOUT_{prefix}_(\w+)_OFFSET: usize = (\d+);$", module, re.M))
-        strides = set(re.findall(rf"^pub const LAYOUT_{prefix}_\w+_STRIDE: usize = (\d+);$", module, re.M))
-        expected = {name.upper(): str(field["offset"]) for name, field in layout["fields"].items()}
-        if constants != expected or strides != {str(layout["stride"])}:
-            raise ValueError(f"{isa}: wrong generated layout")
-        total += len(constants)
-    return total
+        for name, field in layout["fields"].items():
+            prefix = f"LAYOUT_{lname.upper()}_{name.upper()}"
+            for key, value in (("OFFSET", field["offset"]), ("STRIDE", layout["stride"]),
+                               ("ALIGN", layout["align"])):
+                expected.append(f"pub const {prefix}_{key}: usize = {value};")
+    actual = [line for line in module.splitlines() if line.startswith("pub const LAYOUT_")
+              and not line.startswith("pub const LAYOUT_FIELDS:")]
+    if sorted(actual) != sorted(expected):
+        raise ValueError(f"{isa}: wrong generated layout")
+    return sum(len(record["fields"]) for record in layouts.values())
 
 
 def generated_modes(module, isa, digest):
@@ -689,7 +730,7 @@ def compiled_probe_violations(source_text):
 
 
 def probe_layouts():
-    """Observe struct stat and struct epoll_event afresh on this Linux ISA and compare with generated."""
+    """Compare the local Linux observations with the retained measurements and generated tables."""
     total_fields = sum(len(fields) for fields in LAYOUT_SPECS.values())
     try:
         observation = layout_probe.observe()
@@ -714,6 +755,8 @@ def probe_layouts():
                 first = f"cross_checks.{libc}.call"
             elif cc["events"] != observation["events"]:
                 first = f"cross_checks.{libc}.events"
+            elif cc["shared_calls"] != observation["shared_calls"]:
+                first = f"cross_checks.{libc}.shared_calls"
             else:
                 for cname in layout_probe.REQUIRED_COMPILERS:
                     exp_c = cc["compilers"][cname]
@@ -726,6 +769,9 @@ def probe_layouts():
                         break
                     if exp_c["stat"] != obs_c["stat"]:
                         first = f"cross_checks.{libc}.compilers.{cname}.stat"
+                        break
+                    if exp_c["shared"] != obs_c["shared"]:
+                        first = f"cross_checks.{libc}.compilers.{cname}.shared"
                         break
     except (OSError, subprocess.TimeoutExpired):
         print(json.dumps(dict(status="unavailable", expected=total_fields, verified=0)))
@@ -861,6 +907,7 @@ class GraftSpec(unittest.TestCase):
     def test_layout_rows_trace_to_their_own_isa_observation(self):
         observed = json.loads(LAYOUTS.read_text())
         total_layouts = sum(len(fields) for fields in LAYOUT_SPECS.values())
+        self.assertEqual(layout_probe.FIELD_COUNT, total_layouts)
         for isa, other in (("x86_64", "aarch64"), ("aarch64", "x86_64")):
             self.assertEqual(len(gen.validate_and_extract(self.rows, isa)["layouts"]), total_layouts)
             for index, row in enumerate(self.rows["layouts"]):
@@ -890,6 +937,18 @@ class GraftSpec(unittest.TestCase):
                     gen.validate_and_extract(rows, isa)
                 with self.assertRaisesRegex(ValueError, "wrong layout inventory"):
                     check_registry(rows)
+            for name, fields in layout_probe.SHARED_FIELDS.items():
+                # Double the whole stride so even a consistent, aligned
+                # change across every field must fail its source check.
+                changed = copy.deepcopy(self.rows)
+                for row in changed["layouts"]:
+                    if row["name"] == name:
+                        row[f"{isa}_stride"] *= 2
+                with self.assertRaisesRegex(gen.ValidationError, f"layouts.{name}.{fields[0]} .*UntraceableLayout"):
+                    gen.validate_and_extract(changed, isa)
+                with self.assertRaisesRegex(ValueError, f"wrong layout {name}.{fields[0]}"):
+                    check_registry(changed)
+                self.assertEqual(len(gen.validate_and_extract(changed, other)["layouts"]), total_layouts)
             # fos-zfp6a seeded control: changed iovec stride (16 -> 24) on all iovec rows fails admission.
             bad_iov = copy.deepcopy(self.rows)
             for row in bad_iov["layouts"]:
@@ -920,6 +979,14 @@ class GraftSpec(unittest.TestCase):
             self.assertEqual(generated_layouts(module, isa, observed[isa]["layouts"]), total_layouts)
             with self.assertRaisesRegex(ValueError, f"{isa}: wrong generated layout"):
                 generated_layouts(module, isa, observed[other]["layouts"])
+            # Both spellings must be checked, even when one prefixes the other.
+            for block in ("CAP_DATA", "CAP_DATA_LEGACY"):
+                for suffix in ("OFFSET", "STRIDE", "ALIGN"):
+                    prefix = f"pub const LAYOUT_{block}_BYTES_{suffix}:"
+                    line, = [s for s in module.splitlines() if s.startswith(prefix)]
+                    for changed in ("", line + "\n" + line, re.sub(r"\d+;$", "1234;", line)):
+                        with self.assertRaisesRegex(ValueError, f"{isa}: wrong generated layout"):
+                            generated_layouts(module.replace(line, changed), isa, observed[isa]["layouts"])
 
     def test_layout_observation_rechecks_its_own_derivation(self):
         import tempfile
@@ -969,6 +1036,23 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d.pop("x86_64")),
             json.dumps(original)[:-1] + ', "aarch64": {}}',
         )
+        for name, keys in layout_probe.SHARED_FIELDS.items():
+            for metric in ("offset", "span"):
+                changed = copy.deepcopy(original)
+                changed["aarch64"]["layouts"][name]["fields"][keys[0]][metric] += 1
+                cases += (json.dumps(changed),)
+            for libc in layout_probe.REQUIRED_LIBCS:
+                for compiler in layout_probe.REQUIRED_COMPILERS:
+                    changed = copy.deepcopy(original)
+                    witness = changed["aarch64"]["cross_checks"][libc]["compilers"][compiler]["shared"]
+                    witness[name][0] *= 2
+                    cases += (json.dumps(changed),)
+        # A boolean can compare equal to the first offset but is not a byte count.
+        changed = copy.deepcopy(original)
+        changed["aarch64"]["cross_checks"]["musl"]["compilers"]["clang"]["shared"]["pollfd"][2] = False
+        cases += (json.dumps(changed),)
+        cases += (corrupt(lambda d: d["aarch64"]["cross_checks"]["glibc"]["shared_calls"].pop("ppoll")),
+                  corrupt(lambda d: d["aarch64"]["cross_checks"]["musl"]["shared_calls"].update(pselect6=0)),)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "layouts.json"
             saved = gen.LAYOUT_OBSERVATIONS
@@ -1037,6 +1121,20 @@ class GraftSpec(unittest.TestCase):
 
     def test_compiled_probe_is_clean_room_and_struct_free(self):
         """fos-rmv01: compiled probe declares no composite type and includes only ISO C11 headers."""
+        # Discovery and execution must agree even with a different caller search path.
+        with patch.dict(os.environ, PATH=str(ROOT / "scripts"), LD_LIBRARY_PATH=str(ROOT)):
+            self.assertEqual(layout_probe.clean_env(), {"PATH": os.defpath, "LC_ALL": "C"})
+            for family in ("gcc", "clang"):
+                choices = [Path(root) / family for root in os.defpath.split(os.pathsep)]
+                tools = [p for p in choices if p.is_file() and os.access(p, os.X_OK)]
+                if tools:
+                    self.assertEqual(Path(layout_probe.compiler_path(family)), tools[0])
+                else:
+                    with self.assertRaisesRegex(OSError, "missing_compiler"):
+                        layout_probe.compiler_path(family)
+            for other in ("cc", "./gcc", "/usr/bin/clang"):
+                with self.assertRaisesRegex(ValueError, "unknown_compiler_family"):
+                    layout_probe.compiler_path(other)
         source = PROBE_C.read_text(encoding="utf-8")
         self.assertEqual(compiled_probe_violations(source), [])
         for injected, needle in (
@@ -1072,6 +1170,7 @@ class GraftSpec(unittest.TestCase):
                 observer_sha256=observed["observer_sha256"], probe_c_sha256=observed["probe_c_sha256"],
                 alignments=observed["alignments"], sentinels=observed["sentinels"], variants=observed["variants"],
                 libc=libc_name, libc_version=cc["libc_version"], call=cc["call"], events=cc["events"],
+                shared_calls=copy.deepcopy(cc["shared_calls"]),
                 compilers=copy.deepcopy(cc["compilers"]), layouts=copy.deepcopy(observed["layouts"]),
             )
 
@@ -1270,6 +1369,8 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d["aarch64"]["errno"].pop("ENOSYS")),
             corrupt(lambda d: d["aarch64"]["ioctl"].update(TCGETS=-1)),
             corrupt(lambda d: d["aarch64"].update(observer_sha256="0" * 64)),
+            corrupt(lambda d: d["aarch64"].pop("scanner_sha256")),
+            corrupt(lambda d: d["aarch64"].update(scanner_sha256="0" * 64)),
             corrupt(lambda d: d["aarch64"].update(source="probe:constants-v1-x86_64")),
             corrupt(lambda d: d["aarch64"].update(extra=1)),
             corrupt(lambda d: d.pop("x86_64")),
@@ -1337,8 +1438,47 @@ class GraftSpec(unittest.TestCase):
             self.digest)
         self.assertNotIn("        pub const POLLIN: u32", split.split("pub mod common {", 1)[1])
         self.assertEqual(split.count("pub const POLLIN: u32"), 2)
+        # A single differing field must hide the complete record from common.
+        changed = copy.deepcopy(extracted)
+        arm = changed["aarch64"]["layouts"]
+        for i, (name, key, offset, stride, align, source) in enumerate(arm):
+            if (name, key) == ("pollfd", "revents"):
+                arm[i] = (name, key, offset + 1, stride, align, source)
+        common = gen.render_consumer_module(changed, self.digest).split("pub mod common {", 1)[1]
+        self.assertNotIn("pub mod pollfd {", common)
+        self.assertIn("pub mod timespec {", common)
+        wrong = module.replace("Field<STRIDE, REVENTS_OFFSET, 2>", "Field<STRIDE, REVENTS_OFFSET, 4>")
+        self.assertNotEqual(module, wrong)
+        with self.assertRaisesRegex(ValueError, "common layout pollfd"):
+            check_consumer(wrong, self.rows)
 
     def test_tier0_consumes_only_generated_tables(self):
+        for path in (CALLS, WAIT_CALLS, BOOT_NUCLEUS, BOOT_SRC / "nucleus/signal.rs"):
+            source = path.read_text()
+            label = path.relative_to(BOOT_SRC).as_posix() if path.is_relative_to(BOOT_SRC) else path.name
+            self.assertEqual(boot_file_bypasses(label, source), [])
+            for constant, width in (("TIME_BYTES", 16), ("TIMES_BYTES", 32), ("NUMBER_BYTES", 8),
+                                    ("SIGNALS_BYTES", 8), ("POLLED_BYTES", 8)):
+                edited = source + f"\nconst {constant}: usize = {width};\n"
+                self.assertTrue(any(constant in item for item in boot_file_bypasses(label, edited)), (label, constant))
+        for literal in ("const EACH: usize = size_of::<Polled>();", "let mut wire = [0u8; 16];"):
+            self.assertTrue(boot_file_bypasses("wait_calls.rs", literal))
+        self.assertTrue(boot_file_bypasses("nucleus.rs", "calls::from_timespec(&mem[a..a + 16])"))
+        # Substitute the right numerical value in real consumers. These still compile
+        # and answer correctly. The missing source of the size must fail on its own.
+        for path, original, literal in (
+            (CALLS, "wire: &[u8; kernel_sigset::STRIDE]", "wire: &[u8; 8]"),
+            (WAIT_CALLS, "bytes = [0; counter::STRIDE]", "bytes = [0; 8]"),
+            (WAIT_CALLS, "wire = [0; itimerspec::STRIDE]", "wire = [0;\n                     32usize]"),
+            (BOOT_SRC / "nucleus/signal.rs", "wire = [0; itimerval::STRIDE]", "wire = [0; 32]"),
+            (BOOT_NUCLEUS, "from_timespec(&ram[at(va)..at(va) + timespec::STRIDE])",
+             "from_timespec(\n        &ram[at(va)..at(va) + 16])"),
+        ):
+            source = path.read_text()
+            self.assertIn(original, source)
+            label = path.relative_to(BOOT_SRC).as_posix() if path.is_relative_to(BOOT_SRC) else path.name
+            hits = boot_file_bypasses(label, source.replace(original, literal, 1))
+            self.assertTrue(any("handwritten" in hit for hit in hits), (label, literal))
         text = TIER0.read_text()
         self.assertEqual(consumer_bypasses(text), [])
         for injected, needle in (("\npub const EPERM: i64 = 1;\n", "EPERM"),
@@ -1434,6 +1574,7 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d["aarch64"].update(source="probe:census-v1-x86_64")),
             corrupt(lambda d: d["aarch64"]["syscalls"].update(bpf=d["aarch64"]["syscalls"]["read"])),
             corrupt(lambda d: d["aarch64"]["syscalls"].update(bpf=512)),
+            corrupt(lambda d: d["aarch64"]["syscalls"].pop("bpf")),
             corrupt(lambda d: d["aarch64"].update(syscalls={"read": 63, "write": 64})),
             corrupt(lambda d: d.pop("x86_64")),
         )
@@ -1450,18 +1591,60 @@ class GraftSpec(unittest.TestCase):
                 self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["syscalls"]), 379)
             finally:
                 gen.CENSUS_OBSERVATIONS = saved
-        # Unit-test parse_scan_log error handling.
+
+    def test_census_child_needs_both_a_guard_and_a_start_byte(self):
+        from unittest.mock import Mock, patch
+        lib = Mock()
         baseline = {"read": 0, "write": 1, "exit_group": 231}
-        valid_lines = [f"[{i:4d}] call_{i}(-1) = -1 ENOSYS (INJECTED)" for i in range(2, 260) if i != 231]
-        parsed = census_probe.parse_scan_log("\n".join(valid_lines), baseline)
-        self.assertEqual(len(parsed), 260)
-        for bad_log, reason in (
-            ("\n".join(valid_lines[:10]), "census_too_small"),
-            ("\n".join(valid_lines + ["[   2] dup_call(-1) = -1 ENOSYS (INJECTED)"]), "duplicate_nr_2"),
-            ("\n".join(valid_lines + ["[ 512] oob_call(-1) = -1 ENOSYS (INJECTED)"]), "nr_out_of_range"),
+        requests = [(2, ())]
+        with patch.object(census_probe, "os") as io, patch.object(census_probe, "confine") as guard:
+            guard.side_effect = census_probe.ProbeError("filter_failed")
+            with self.assertRaisesRegex(census_probe.ProbeError, "filter_failed"):
+                census_probe.scan_child(3, lib, baseline, (), requests)
+            io.write.assert_not_called()
+            guard.side_effect = None
+            io.write.return_value = 1
+            for message in (b"", b"R", b"X"):
+                io.read.return_value = message
+                with self.assertRaisesRegex(census_probe.ProbeError, "scan_start"):
+                    census_probe.scan_child(3, lib, baseline, (), requests)
+        lib.syscall.assert_not_called()
+
+    def test_census_needs_agreement_on_every_candidate(self):
+        # Synthetic trace. No unassigned call is made on the development host.
+        baseline = {"read": 0, "write": 1, "exit_group": 231}
+        numbers = [i for i in range(512) if i not in baseline.values()]
+        lines = [f"[{i:4d}] call_{i}(-1) = -1 ENOSYS (Function not implemented) (INJECTED)"
+                 if i < 379 else f"[{i:4d}] syscall_{i:#x}(-1) = -1 EPERM (Operation not permitted)"
+                 for i in numbers]
+        replies = bytes(errno.ENOSYS if i < 379 else errno.EPERM for i in numbers)
+        parsed = census_probe.parse_scan_log("\n".join(lines), baseline, replies)
+        self.assertEqual(parsed, baseline | {f"call_{i}": i for i in numbers if i < 379})
+        holes = [f"[{i:4d}] syscall_{i:#x}(-1) = -1 EPERM (Operation not permitted)" for i in numbers]
+        with self.assertRaisesRegex(census_probe.ProbeError, "census_too_small"):
+            census_probe.parse_scan_log("\n".join(holes), baseline, bytes([errno.EPERM] * len(numbers)))
+        for rows, answers, reason in (
+            (lines[:10], replies, "incomplete_scan"),
+            (lines[:-1], replies, "incomplete_scan"),
+            (lines[1:], replies, "scan_order"),
+            (lines[:23] + lines[24:], replies, "scan_order"),
+            (list(reversed(lines)), replies, "scan_order"),
+            (lines + lines[:1], replies, "duplicate_nr_2"),
+            (lines + ["[ 512] oob_call(-1) = -1 ENOSYS (INJECTED)"], replies, "nr_out_of_range"),
+            ([lines[0].replace(" (INJECTED)", "")] + lines[1:], replies, "not_injected_2"),
+            ([lines[0].replace("ENOSYS", "EPERM")] + lines[1:], replies, "not_injected_2"),
+            ([lines[0].replace("call_2", "read")] + lines[1:], replies, "duplicate_name_read"),
+            (lines[:-1] + [lines[-1].replace("0x1ff", "0x1fe")], replies, "wrong_hole_511"),
+            (lines[:-1] + [lines[-1].replace("EPERM", "ENOSYS")], replies, "unguarded_hole_511"),
+            (lines, replies[:-1], "reply_count"),
+            (lines, bytes([errno.EPERM]) + replies[1:], "reply_mismatch_2"),
+            (lines, replies[:-1] + bytes([errno.ENOSYS]), "reply_mismatch_511"),
         ):
-            with self.assertRaisesRegex(census_probe.ProbeError, reason):
-                census_probe.parse_scan_log(bad_log, baseline)
+            with self.subTest(reason=reason), self.assertRaisesRegex(census_probe.ProbeError, reason):
+                census_probe.parse_scan_log("\n".join(rows), baseline, answers)
+        for bad in ({"read": 0}, baseline | {"write": 0}, baseline | {"exit_group": 512}):
+            with self.assertRaises(census_probe.ProbeError):
+                census_probe.parse_scan_log("\n".join(lines), bad, replies)
 
     def test_tier_boundaries_refusals_decoders_and_interface_requirements(self):
         """fos-sa9y: tier boundaries, Tier 4 refusals, argument decoders, fuzzing, coverage, §14.2 reqs."""

@@ -71,7 +71,8 @@ independent witness agrees:
   both allow it, and a TCP option means nothing to a UDP socket.
 
 The output keeps names and numbers only, never paths, descriptors, addresses or process IDs.
-Run as root on Linux with strace and devpts mounted: `python3 -IB scripts/probe_linux_constants.py`.
+Run as root in a disposable Linux guest with strace and devpts mounted:
+`python3 -IB scripts/probe_linux_constants.py`.
 Exit 0 with one JSON observation, 1 when a witness disagrees or a check fails, and 2 when the host
 cannot run the probe.
 """
@@ -86,6 +87,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import runpy
 import select
 import shutil
 import signal
@@ -101,6 +103,7 @@ import time
 
 
 ARCHES = ("x86_64", "aarch64")
+SCANNER = Path(__file__).resolve().with_name("probe_linux_census.py")
 NOBODY = 65534
 EXIT_STATUS = 23
 WINDOW = (37, 91)
@@ -730,8 +733,12 @@ def provoke(name, tmp, lib):
         call, asks = {"ENOLCK": ("flock", "fcntl.flock(0, fcntl.LOCK_SH)"),
                       "EMLINK": ("linkat", "os.link('/a', '/b', follow_symlinks=False)")}[name]
         code = f"import fcntl, os\ntry: {asks}\nexcept OSError as error: os.write(1, b'%d' % error.errno)\n"
-        told = subprocess.run(["strace", "-qq", "-o", "/dev/null", "-e", f"inject={call}:error={name}", sys.executable, "-ISB", "-c", code],
-                              capture_output=True, text=True, timeout=PATIENCE)
+        told = subprocess.run(
+            ["strace", "-qq", "-o", "/dev/null", "-e", f"inject={call}:error={name}",
+             sys.executable, "-ISB", "-c", code],
+            cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=PATIENCE,
+        )
+        require(told.returncode == 0, f"errno_trace_{name}")
         return integer(told.stdout)
     raise ProbeError("unknown_case")
 
@@ -780,11 +787,11 @@ def observe_errno(lib):
 
 
 def inherits(fd):
-    """Whether fd survives execve into a fresh shell."""
+    """Whether fd survives execve into a new program."""
     pid = os.fork()
     if pid == 0:
         try:
-            os.execv("/bin/sh", ["sh", "-c", f"[ -e /proc/self/fd/{fd} ]"])
+            os.execv("/bin/busybox", ["busybox", "test", "-e", f"/proc/self/fd/{fd}"])
         finally:
             os._exit(127)
     _, status = os.waitpid(pid, 0)
@@ -1232,75 +1239,20 @@ def confirm_ioctl(requests, enotty):
 
 
 def scan_syscall_table(lib):
-    """Discover this ISA's syscall table via strace fault-injection (zero kernel handlers executed)."""
-    p0 = subprocess.run(
-        ["strace", "-n", "-qq", "-e", "trace=read,write,exit_group",
-         sys.executable, "-ISB", "-c",
-         "import os; r, w = os.pipe(); os.write(w, b'X'); os.read(r, 1); os._exit(0)"],
-        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=PATIENCE,
-    )
-    known = {}
-    for line in p0.stderr.splitlines():
-        m = re.match(r"^\[\s*(\d+)\]\s+(\w+)\(", line)
-        if m:
-            known[m[2]] = int(m[1])
-    require({"read", "write", "exit_group"} <= set(known), "scan_baseline_failed")
-
-    with tempfile.TemporaryDirectory() as td:
-        log = os.path.join(td, "scan.log")
-        r1, w1 = os.pipe()
-        r2, w2 = os.pipe()
-        pid = os.fork()
-        if pid == 0:
-            try:
-                os.close(r1)
-                os.close(w2)
-                os.write(w1, b"R")
-                os.read(r2, 1)
-                skip = {known["read"], known["write"], known["exit_group"]}
-                for nr in range(460):
-                    if nr not in skip:
-                        lib.syscall(
-                            ctypes.c_long(nr), ctypes.c_long(-1), ctypes.c_long(-1),
-                            ctypes.c_long(-1), ctypes.c_long(-1), ctypes.c_long(-1), ctypes.c_long(-1),
-                        )
-                os._exit(0)
-            except BaseException:  # noqa: BLE001
-                os._exit(99)
-        os.close(w1)
-        os.close(r2)
-        require(os.read(r1, 1) == b"R", "scan_sync")
-        st = subprocess.Popen(
-            ["strace", "-p", str(pid), "-n", "-o", log, "-e", "trace=all",
-             "-e", "inject=!read,write,exit_group:error=ENOSYS"],
-            cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"},
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        attached = st.stderr.readline()
-        require("attached" in attached, "scan_attach")
-        os.write(w2, b"G")
-        _, status = os.waitpid(pid, 0)
-        st.wait(timeout=PATIENCE)
-        os.close(r1)
-        os.close(w2)
-        require(os.waitstatus_to_exitcode(status) == 0, "scan_child_failed")
-        text = Path(log).read_text(encoding="ascii", errors="replace")
-    found = {}
-    for line in text.splitlines():
-        m = re.match(r"^\[\s*(\d+)\]\s+(\w+)\(.*\(INJECTED\)", line)
-        if m and not m[2].startswith("syscall_"):
-            found[m[2]] = int(m[1])
-    found.update(known)
-    return found
+    """Use the census probe's confined child. Do not repeat its direct tail checks."""
+    scanner = runpy.run_path(str(SCANNER))
+    try:
+        return scanner["scan_syscall_table"](lib)
+    except scanner["ProbeError"] as error:
+        raise ProbeError(str(error)) from error
 
 
 def strace_run(trace_expr, code, raw_expr=None):
-    cmd = ["strace", "-n", "-qq", "-s", "64"]
-    if raw_expr:
-        cmd += ["-e", f"raw={raw_expr}"]
-    cmd += ["-e", f"trace={trace_expr}", sys.executable, "-ISB", "-c", code]
+    raw = ["-e", f"raw={raw_expr}"] if raw_expr else []
     proc = subprocess.run(
-        cmd, cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"},
+        ["strace", "-n", "-qq", "-s", "64", *raw, "-e", f"trace={trace_expr}",
+         sys.executable, "-ISB", "-c", code],
+        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"},
         capture_output=True, text=True, timeout=PATIENCE,
     )
     require(proc.returncode == 0, f"strace_child_failed:{trace_expr}")
@@ -2884,42 +2836,20 @@ def observe_signal(lib, table, isa):
 def observe_arch_prctl(lib, table, isa):
     if isa != "x86_64":
         return {}
-    # Discover ARCH_SET_FS and ARCH_GET_FS via strace -p inject (after dynamic-linker TLS setup).
-    with tempfile.TemporaryDirectory() as td:
-        log = os.path.join(td, "arch_prctl.log")
-        r1, w1 = os.pipe()
-        r2, w2 = os.pipe()
-        pid = os.fork()
-        if pid == 0:
-            try:
-                os.close(r1)
-                os.close(w2)
-                os.write(w1, b"R")
-                os.read(r2, 1)
-                for c in range(0x1000, 0x1010):
-                    lib.syscall(ctypes.c_long(table["arch_prctl"]), ctypes.c_long(c), ctypes.c_void_p(0))
-                os._exit(0)
-            except BaseException:  # noqa: BLE001
-                os._exit(99)
-        os.close(w1)
-        os.close(r2)
-        require(os.read(r1, 1) == b"R", "arch_prctl_sync")
-        st = subprocess.Popen(
-            ["strace", "-p", str(pid), "-n", "-o", log, "-e", "trace=arch_prctl",
-             "-e", "inject=arch_prctl:error=ENOSYS"],
-            cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"},
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        require("attached" in st.stderr.readline(), "arch_prctl_attach")
-        os.write(w2, b"G")
-        _, status = os.waitpid(pid, 0)
-        st.wait(timeout=PATIENCE)
-        os.close(r1)
-        os.close(w2)
-        require(os.waitstatus_to_exitcode(status) == 0, "arch_prctl_scan")
-        text = Path(log).read_text(encoding="ascii", errors="replace")
-    lines = [ln for ln in text.splitlines() if "(INJECTED)" in ln and "arch_prctl(" in ln]
-    require(len(lines) == 16, "arch_prctl_count")
+    # The dynamic linker has already set the thread pointer. Do not let a
+    # missed injection change it while decoding the names of the operations.
+    nr = table["arch_prctl"]
+    requests = [(nr, (ctypes.c_long(c), ctypes.c_void_p(0))) for c in range(0x1000, 0x1010)]
+    scanner = runpy.run_path(str(SCANNER))
+    try:
+        _, text, replies = scanner["guarded_trace"](lib, requests)
+    except scanner["ProbeError"] as error:
+        raise ProbeError(str(error)) from error
+    lines = [ln for ln in text.splitlines() if "arch_prctl(" in ln]
+    require(len(lines) == len(requests) and replies == bytes([errno.ENOSYS] * len(requests)),
+            "arch_prctl_count")
+    require(all(re.fullmatch(rf"\[\s*{nr}\]\s+arch_prctl\(.*\)\s+= -1 ENOSYS .* \(INJECTED\)", line)
+                for line in lines), "arch_prctl_injection")
     set_fs = next((0x1000 + i for i, ln in enumerate(lines) if "ARCH_SET_FS" in ln), None)
     get_fs = next((0x1000 + i for i, ln in enumerate(lines) if "ARCH_GET_FS" in ln), None)
     set_gs = next((0x1000 + i for i, ln in enumerate(lines) if "ARCH_SET_GS" in ln), None)
@@ -4040,7 +3970,8 @@ def observe_fs_magic(lib, table):
 def observe():
     isa = os.uname().machine
     if (sys.platform != "linux" or isa not in ARCHES or sys.maxsize != 2**63 - 1 or os.geteuid() != 0
-            or not shutil.which("strace") or not os.path.exists("/bin/sh")):
+            or not shutil.which("strace", path=os.defpath) or not os.path.exists("/bin/busybox")
+            or not SCANNER.is_file() or not hasattr(os, "pidfd_open")):
         raise OSError("unsupported observer")
     try:
         for fd in os.openpty():
@@ -4048,10 +3979,10 @@ def observe():
     except OSError as error:
         raise OSError("no pseudo-terminal") from error
     lib = libc()
+    table = scan_syscall_table(lib)
     errnos = observe_errno(lib)
     requests, exit_numbers = observe_traced()
     confirm_ioctl(requests, errnos["ENOTTY"])
-    table = scan_syscall_table(lib)
     require(table.get("exit") == exit_numbers["exit"] and table.get("exit_group") == exit_numbers["exit_group"],
             "exit_scan_mismatch")
     requests |= observe_ioctl_any(lib, table, errnos["ENOTTY"])
@@ -4091,6 +4022,7 @@ def observe():
         isa=isa,
         embedding="Hosted",
         observer_sha256=hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest(),
+        scanner_sha256=hashlib.sha256(SCANNER.read_bytes()).hexdigest(),
         syscalls=syscalls,
         errno=errnos,
         open=open_vals,

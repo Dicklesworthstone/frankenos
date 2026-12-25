@@ -1764,7 +1764,7 @@ PYTHON_SUITES = {
     "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 4),
     "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 5),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
-    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 26),
+    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 28),
     # The default GOV.07 command also compiles for two targets. Keep the
     # independent generator controls runnable on a static-only preview.
     "graft-generator": ("scripts/test_gov07_e2e.py", "Gov07UnitControls", 8, "--unit"),

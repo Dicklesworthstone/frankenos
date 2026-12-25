@@ -54,6 +54,24 @@ static int write_exact(int fd, const unsigned char *buf, size_t len) {
     return 0;
 }
 
+/* A byte buffer for one of the waiting calls. No C layout or syscall
+ * number is built into either compiler's entry point. Use the same
+ * alignment and full prefix/suffix comparison as the Python caller. */
+long wait_buffer(long number, const long *args, size_t slot, unsigned char *page, size_t at) {
+    _Alignas(16) unsigned char local[BUFFER_LEN];
+    long a[6];
+    long result;
+    if (slot >= sizeof(a) / sizeof(a[0]) || at >= sizeof(local)) {
+        return -2;
+    }
+    memcpy(a, args, sizeof(a));
+    memcpy(local, page, sizeof(local));
+    a[slot] = (long)(uintptr_t)(local + at);
+    result = syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    memcpy(page, local, sizeof(local));
+    return result;
+}
+
 int main(int argc, char **argv) {
     long call_kind = 0;
     long syscall_nr = 0;
