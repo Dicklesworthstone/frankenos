@@ -34,6 +34,93 @@ fn grant(cost: u64, cpu: u64, memory_guarantee: u64) -> Budget {
     }
 }
 
+/// The next channel takes the record of one with both ends closed. Nothing of the old one reaches
+/// it: no message, no place in a queue and no reference (`fos-7jp8h`).
+#[test]
+fn fos_7jp8h_a_closed_channel_gives_its_record_back() {
+    use fos_nucleus_region::channel::{ChannelError, EndpointRef, IpcRuntime, ThreadConfig};
+    use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
+    const PLACES: usize = 3;
+    let b = &mut AllocBudget::unlimited();
+    let mut ipc = IpcRuntime::new(1);
+    let config = |home_region| ThreadConfig {
+        principal: PrincipalRef::default(),
+        home_region,
+        cpu_id: 0,
+        affinity_mask: 1,
+        security_tag: 1,
+        smt_sibling_tag: None,
+        team_id: 0,
+        lease_epoch: 1,
+        priority: 4,
+        budget_cost: 0,
+        budget_cpu: 0,
+        label: LabelSet::new(0, 0, 0, 1),
+        dispatcher: None,
+    };
+    let one = ipc.spawn_thread(config(1), b).unwrap();
+    let two = ipc.spawn_thread(config(2), b).unwrap();
+    let gone = |ipc: &mut IpcRuntime, end: EndpointRef| {
+        let b = &mut AllocBudget::unlimited();
+        let stale = ChannelError::StaleEndpoint;
+        assert_eq!(ipc.channel_receive(end, b).err(), Some(stale));
+        assert_eq!(ipc.reserve_send_permit(end, b), Err(stale));
+        let sent = ipc.channel_send_one_way(None, end, b"old", &[], b);
+        assert_eq!(sent, Err(stale));
+        assert_eq!(ipc.close_endpoint(end, false), Err(stale));
+    };
+    let mut old = None;
+    for round in 0..if cfg!(miri) { 40 } else { 10_000 } {
+        let (from, to) = ipc.create_channel(one, two, PLACES, 16, 1, b).unwrap();
+        assert_eq!(ipc.channel_census(), (1, 0), "round {round}");
+        let [send, back, keep] = [(); PLACES].map(|()| ipc.reserve_send_permit(from, b).unwrap());
+        if let Some((ends, permit)) = old {
+            for end in ends {
+                gone(&mut ipc, end);
+            }
+            // Its place was in the old queue. The new one stays full.
+            assert_eq!(ipc.abort_send_permit(permit), Ok(()));
+        }
+        assert_eq!(
+            ipc.reserve_send_permit(from, b),
+            Err(ChannelError::QueueFull)
+        );
+        // One message is read, one is not, and one permit outlives the channel.
+        let text = [round as u8, 1];
+        let sent = ipc.channel_send_one_way(Some(send), from, &text, &[], b);
+        assert_eq!(sent, Ok(1));
+        let got = ipc.channel_receive(to, b).unwrap().unwrap();
+        assert_eq!((got.payload.as_slice(), got.meta.seq), (&text[..], 1));
+        assert_eq!(ipc.abort_send_permit(back), Ok(()));
+        let sent = ipc.channel_send_one_way(None, from, &text, &[], b);
+        assert_eq!(sent, Ok(2));
+        assert_eq!(ipc.channel_census(), (1, 1));
+        let order = if round % 2 == 0 {
+            [from, to]
+        } else {
+            [to, from]
+        };
+        for end in order {
+            ipc.close_endpoint(end, round % 3 == 0).unwrap();
+        }
+        assert_eq!(ipc.channel_census(), (1, 0), "round {round}");
+        ipc.verify_invariants().unwrap();
+        old = Some(([from, to], keep));
+    }
+
+    // One open end keeps the record, and still gets what the other one has sent.
+    let (from, to) = ipc.create_channel(one, two, PLACES, 16, 1, b).unwrap();
+    ipc.channel_send_one_way(None, from, b"last", &[], b)
+        .unwrap();
+    ipc.close_endpoint(from, false).unwrap();
+    let other = ipc.create_channel(one, two, PLACES, 16, 1, b).unwrap();
+    assert_eq!(ipc.channel_census(), (2, 1));
+    let got = ipc.channel_receive(to, b).unwrap().unwrap();
+    assert_eq!(got.payload.as_slice(), b"last");
+    assert!(ipc.channel_receive(to, b).unwrap().is_none());
+    assert!(ipc.channel_receive(other.1, b).unwrap().is_none());
+}
+
 fn child(reply: Result<RegionReply, RegionError>) -> usize {
     match reply {
         Ok(RegionReply::Child(id)) => id,

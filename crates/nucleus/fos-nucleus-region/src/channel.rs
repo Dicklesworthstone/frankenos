@@ -414,6 +414,18 @@ struct ChannelRecord {
     ep_b: EndpointState,
 }
 
+impl ChannelRecord {
+    /// The generation in which another channel can have this record: nobody can use either end any
+    /// more. A record at its last generation stays unused.
+    fn next_generation(&self) -> Option<u64> {
+        let ends = [&self.ep_a, &self.ep_b];
+        if ends.iter().any(|end| end.phase == EndpointPhase::Open) {
+            return None;
+        }
+        self.ep_a.generation.checked_add(1)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SendPreconditions {
     sender_tid: ThreadId,
@@ -726,6 +738,8 @@ impl IpcRuntime {
         Ok(*slot)
     }
 
+    /// A channel between two threads. It takes the record of one with both ends closed, in the next
+    /// generation, so a reference to an end of that one is stale from here on.
     pub fn create_channel(
         &mut self,
         owner_a: ThreadId,
@@ -751,57 +765,43 @@ impl IpcRuntime {
                 .ok_or(ChannelError::InvalidThread)?;
             (tb.home_region, tb.label)
         };
-        let cid = ChannelId(self.channels.len());
-        self.channels
-            .try_push(
-                ChannelRecord {
-                    max_messages: max_messages.max(1),
-                    max_bytes,
-                    max_handles,
-                    ep_a: EndpointState {
-                        generation: 1,
-                        owner: owner_a,
-                        region: reg_a,
-                        label: lbl_a,
-                        phase: EndpointPhase::Open,
-                        bound_port: None,
-                        queue: FallibleVec::new(),
-                        reserved_permits: 0,
-                        next_send_seq: 1,
-                        next_recv_seq: 1,
-                        shared_ring_pending: None,
-                        shared_ring_active: false,
-                    },
-                    ep_b: EndpointState {
-                        generation: 1,
-                        owner: owner_b,
-                        region: reg_b,
-                        label: lbl_b,
-                        phase: EndpointPhase::Open,
-                        bound_port: None,
-                        queue: FallibleVec::new(),
-                        reserved_permits: 0,
-                        next_send_seq: 1,
-                        next_recv_seq: 1,
-                        shared_ring_pending: None,
-                        shared_ring_active: false,
-                    },
-                },
-                budget,
-            )
-            .map_err(|_| ChannelError::OutOfMemory)?;
-        Ok((
-            EndpointRef {
-                channel: cid,
-                side: EndpointSide::A,
-                generation: 1,
-            },
-            EndpointRef {
-                channel: cid,
-                side: EndpointSide::B,
-                generation: 1,
-            },
-        ))
+        let mut records = self.channels.as_slice().iter().enumerate();
+        let free = records.find_map(|(i, record)| Some((i, record.next_generation()?)));
+        let (index, generation) = free.unwrap_or((self.channels.len(), 1));
+        let end = |owner, region, label| EndpointState {
+            generation,
+            owner,
+            region,
+            label,
+            phase: EndpointPhase::Open,
+            bound_port: None,
+            queue: FallibleVec::new(),
+            reserved_permits: 0,
+            next_send_seq: 1,
+            next_recv_seq: 1,
+            shared_ring_pending: None,
+            shared_ring_active: false,
+        };
+        let record = ChannelRecord {
+            max_messages: max_messages.max(1),
+            max_bytes,
+            max_handles,
+            ep_a: end(owner_a, reg_a, lbl_a),
+            ep_b: end(owner_b, reg_b, lbl_b),
+        };
+        match self.channels.get_mut(index) {
+            Some(place) => *place = record,
+            None => self
+                .channels
+                .try_push(record, budget)
+                .map_err(|_| ChannelError::OutOfMemory)?,
+        }
+        let end = |side| EndpointRef {
+            channel: ChannelId(index),
+            side,
+            generation,
+        };
+        Ok((end(EndpointSide::A), end(EndpointSide::B)))
     }
 
     pub fn bind_endpoint_to_port(
@@ -964,16 +964,29 @@ impl IpcRuntime {
         Ok(record)
     }
 
-    /// Give the place back, or take it for the message that is being sent.
+    /// How many records of channels there are, with those that wait for another channel, and how
+    /// many messages are in them.
+    pub fn channel_census(&self) -> (usize, usize) {
+        let records = self.channels.as_slice();
+        let waiting = records
+            .iter()
+            .map(|record| record.ep_a.queue.len() + record.ep_b.queue.len());
+        (records.len(), waiting.sum())
+    }
+
+    /// Give the place back, or take it for the message that is being sent. The channel may have
+    /// ended meanwhile, and its places with it.
     pub fn abort_send_permit(&mut self, permit: SendPermitId) -> Result<(), ChannelError> {
         let ep = self.live_permit(permit)?.sender_ep;
         if let Some(record) = self.permits.get_mut(permit.slot) {
             record.used = true;
         }
-        let peer_ref = self.peer_endpoint_ref(ep)?;
-        if let Ok(peer_mut) = self.endpoint_mut(peer_ref) {
-            peer_mut.reserved_permits = peer_mut.reserved_permits.saturating_sub(1);
+        if self.endpoint(ep).is_err() {
+            return Ok(());
         }
+        let peer_ref = self.peer_endpoint_ref(ep)?;
+        let peer = self.endpoint_mut(peer_ref)?;
+        peer.reserved_permits = peer.reserved_permits.saturating_sub(1);
         Ok(())
     }
 
@@ -2546,7 +2559,8 @@ impl IpcRuntime {
         Ok(self.settle_call_once(call_id, CallTerminal::Cancelled(kind), true))
     }
 
-    /// Close an endpoint (`fos-wwtn`): peer's pending calls settle with `PeerClosed`!
+    /// Close an endpoint (`fos-wwtn`): peer's pending calls settle with `PeerClosed`! The messages
+    /// that wait at this end go, since nobody can receive them any more. Those that it has sent stay.
     pub fn close_endpoint(
         &mut self,
         ep: EndpointRef,
@@ -2559,6 +2573,7 @@ impl IpcRuntime {
             } else {
                 EndpointPhase::Closed
             };
+            st.queue = FallibleVec::new();
         }
         let outcome = if region_faulted {
             CallTerminal::ServerPanicked

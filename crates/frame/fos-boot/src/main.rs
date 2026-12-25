@@ -1516,7 +1516,9 @@ fn heap_range() -> (u64, u64) {
 /// 300 zero pages past it, and its stack is not executable. All references
 /// are RIP-relative, so it needs no relocation. It checks its System V stack
 /// and auxiliary vector and its data, then writes every zero page and the
-/// stack's lowest one and reads each back (`fos-xm6wm`), and yields twice
+/// stack's lowest one and reads each back (`fos-xm6wm`). It makes, uses and
+/// closes 32 channels, more than its region can pay for at a time
+/// (`fos-1zh46`, `fos-7jp8h`), and yields twice
 /// with every free register patterned, checking each one after the return. It
 /// exits with status 0, or the number of the first check that failed.
 ///
@@ -1771,6 +1773,54 @@ mod init_program {
         "mov eax, 15",
         "jne fos_x86_init_exit",
         "2:",
+        // 32 channels, one after the other. Each carries the first data word
+        // from one end to the other, and then both ends are closed.
+        "mov r12, [rip + fos_x86_init_gateway]",
+        "test r12, r12",
+        "jz 5f",
+        "mov r13d, 32",
+        "4:",
+        "mov eax, 1",           // room for one message
+        "lea rcx, [r12 + 224]", // channel_create
+        "call rcx",
+        "mov rbx, rax",
+        "mov rbp, rdx",
+        "mov eax, 16",
+        "test rbx, rbx",
+        "jz fos_x86_init_exit",
+        "mov rax, rbx",
+        "xor edx, edx",
+        "lea rdi, [rip + fos_x86_init_data]",
+        "mov esi, 8",
+        "xor r8d, r8d",
+        "lea rcx, [r12 + 240]", // channel_send
+        "call rcx",
+        "mov eax, 17",
+        "test rdx, rdx",
+        "jnz fos_x86_init_exit",
+        "mov rax, rbp",
+        "lea rdx, [rip + fos_x86_init_rand]",
+        "mov edi, 32",
+        "lea rcx, [r12 + 256]", // channel_receive
+        "call rcx",
+        "cmp rax, 8",
+        "mov eax, 18",
+        "jne fos_x86_init_exit",
+        "mov rdx, [rip + fos_x86_init_rand]",
+        "cmp rdx, [rip + fos_x86_init_data]",
+        "jne fos_x86_init_exit",
+        ".irp end,rbx,rbp",
+        "mov rax, \\end",
+        "xor edx, edx",
+        "lea rcx, [r12 + 16]", // handle_close
+        "call rcx",
+        "test rax, rax",
+        "mov eax, 19",
+        "jnz fos_x86_init_exit",
+        ".endr",
+        "dec r13d",
+        "jnz 4b",
+        "5:",
         // Two yields, each with its own pattern in every register the call
         // must preserve: all but RAX (the result), RCX and R11 (SYSCALL's).
         ".irp seed,0x1122334455667788,0x99aabbccddeeff00",
@@ -2377,6 +2427,51 @@ mod init_program {
         "mov x0, #15",
         "b.ne fos_arm_init_exit",
         "10:",
+        // 32 channels, one after the other, as on x86_64.
+        "ldr x19, fos_arm_init_gateway",
+        "cbz x19, 13f",
+        "mov x20, #32",
+        "12:",
+        "mov x0, #1",        // room for one message
+        "add x9, x19, #224", // channel_create
+        "blr x9",
+        "mov x21, x0",
+        "mov x22, x1",
+        "mov x0, #16",
+        "cbz x21, fos_arm_init_exit",
+        "mov x0, x21",
+        "mov x1, #0",
+        "adr x2, fos_arm_init_data",
+        "mov x3, #8",
+        "mov x4, #0",
+        "add x9, x19, #240", // channel_send
+        "blr x9",
+        "mov x0, #17",
+        "cbnz x1, fos_arm_init_exit",
+        "mov x0, x22",
+        "adr x1, fos_arm_init_rand",
+        "mov x2, #32",
+        "add x9, x19, #256", // channel_receive
+        "blr x9",
+        "cmp x0, #8",
+        "mov x0, #18",
+        "b.ne fos_arm_init_exit",
+        "ldr x10, fos_arm_init_rand",
+        "ldr x11, fos_arm_init_data",
+        "cmp x10, x11",
+        "b.ne fos_arm_init_exit",
+        ".irp end,x21,x22",
+        "mov x0, \\end",
+        "mov x1, #0",
+        "add x9, x19, #16", // handle_close
+        "blr x9",
+        "cmp x0, #0",
+        "mov x0, #19",
+        "b.ne fos_arm_init_exit",
+        ".endr",
+        "subs x20, x20, #1",
+        "b.ne 12b",
+        "13:",
         // Two yields, each with its own pattern in every register the call
         // must preserve: X1..X29. X0 carries the result, X30 the return.
         ".irp seed,fos_arm_init_seed0,fos_arm_init_seed1",

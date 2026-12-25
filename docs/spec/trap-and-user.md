@@ -616,6 +616,15 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   and `ERET` still resume only at a sealed site; the program's own return
   address is used only by that `RET`, in user mode. `thread_exit` takes the
   status from RAX or X0, and the boot requires zero.
+* A channel that a program makes has two ends, with one handle each. An end
+  closes when no handle names it any more (`fos-7jp8h`). The messages that
+  wait there go, with the handles that they carry, and that can close the
+  end of another channel. The end of a service closes with the program's.
+  What a closed end has sent can still be read at the other one. With both
+  ends closed the channel's place serves again, in the next generation, and
+  nothing of the old channel works there. A program has `MAX_LOADED_CHANNELS`
+  (8) at a time and gets `LIMIT_EXCEEDED` for one more. Before its first
+  yield, the linked program makes, uses and closes 32, one after the other.
 * At retirement Frame empties the program's table, restores its own block,
   flushes the TLB, then scrubs the window and checks it is zero. Nucleus cancels, drains,
   finalizes and closes the region, refunds it, and checks the tombstone: one

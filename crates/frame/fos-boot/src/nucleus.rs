@@ -30,8 +30,8 @@ pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
 use fos_frame_pci::{Arp, Console, Device, Disk, Nic, SECTOR};
 use fos_frame_sync::{AllocBudget, NoopYield};
 use fos_nucleus_object::{
-    CreateOptions, HandleValue, ObjectError, ObjectKind, RegionId, RegionPhase, Rights, TableId,
-    TransferSpec,
+    CreateOptions, HandleValue, ObjectError, ObjectId, ObjectKind, RegionId, RegionPhase, Rights,
+    TableId, TransferSpec,
 };
 use fos_nucleus_region::atlas::{
     AtlasError, AtlasLogRecord, AtlasRecordKind, AtlasReplica, CallerScope,
@@ -10150,6 +10150,101 @@ fn drop_handle(
     debug_assert_eq!(released, Ok(()));
 }
 
+/// The end of a channel that `handle` names, with its object.
+fn end_named(
+    sched: &Scheduler<'_>,
+    table: TableId,
+    handle: HandleValue,
+) -> Option<(ObjectId, usize)> {
+    let root = sched.regions().ok()?;
+    let kind = Some(ObjectKind::ChannelEndpoint);
+    let found = root
+        .objects
+        .authorize(&root.core, table, handle, kind, Rights::NONE);
+    let (entry, object) = found.ok()?;
+    Some((entry.object_id, usize::try_from(object.value).ok()?))
+}
+
+/// Whether the last handle to `object` is gone.
+fn unnamed(sched: &Scheduler<'_>, object: ObjectId) -> bool {
+    let root = sched.regions().ok();
+    root.and_then(|root| root.objects.objects().get(object))
+        .is_none_or(|object| object.refcount == 0)
+}
+
+/// No handle names the program's end `end` of a channel any more. What was on its way to it goes
+/// too, which can take the last handle of another end. The kernel's end of a service goes with the
+/// program's. A channel with both ends closed gives its place back.
+#[inline(never)]
+fn end_closed(
+    sched: &mut Scheduler<'_>,
+    ipc: &mut LoadedIpcState,
+    end: usize,
+    budget: &mut AllocBudget,
+) {
+    const { assert!(MAX_LOADED_CHANNELS * 2 <= u16::BITS as usize) };
+    let mut left = 1u16 << end;
+    while left != 0 {
+        let end = left.trailing_zeros() as usize;
+        left &= left - 1;
+        let Some(open) = ipc.endpoints[end].filter(|_| !ipc.closed[end]) else {
+            continue;
+        };
+        ipc.close_ends([open]);
+        ipc.closed[end] = true;
+        if ipc.service_kinds[end].is_some() {
+            left |= 1 << (end ^ 1);
+        }
+        for slot in 0..MAX_LOADED_ESCROW {
+            let carried = ipc.escrow_entries[slot].take_if(|(to, ..)| *to == end);
+            if let Some((_, _, handle, _, _)) = carried
+                && let Some(last) = release_carried(sched, ipc.escrow_table, handle, budget)
+            {
+                left |= 1 << last;
+            }
+        }
+        if ipc.closed[end ^ 1] {
+            for place in [end, end ^ 1] {
+                ipc.endpoints[place] = None;
+                ipc.closed[place] = false;
+                ipc.service_kinds[place] = None;
+            }
+        }
+    }
+}
+
+/// Let go of a handle that a message carried and nobody gets now. Returns the end of a channel that
+/// it was the last handle of.
+fn release_carried(
+    sched: &mut Scheduler<'_>,
+    table: Option<TableId>,
+    handle: HandleValue,
+    budget: &mut AllocBudget,
+) -> Option<usize> {
+    let table = table?;
+    let named = end_named(sched, table, handle);
+    let mut access = sched.process_access().ok()?;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "only a handle that has been revoked on its way cannot be released"
+    )]
+    let _ = access.release_handle(table, handle, budget);
+    let (object, end) = named?;
+    unnamed(sched, object).then_some(end)
+}
+
+/// [`release_carried`], and close the end that nobody names any more.
+fn drop_carried(
+    sched: &mut Scheduler<'_>,
+    ipc: &mut LoadedIpcState,
+    handle: HandleValue,
+    budget: &mut AllocBudget,
+) {
+    if let Some(end) = release_carried(sched, ipc.escrow_table, handle, budget) {
+        end_closed(sched, ipc, end, budget);
+    }
+}
+
 /// The answer of a service to one request. It has its place in the program's queue and its memory
 /// before the request is taken. So nothing that a service has done stays without an answer.
 struct ServiceAnswer {
@@ -10266,8 +10361,6 @@ fn attach_service_channel(
         .map_err(|_| REGION)?;
     ipc.endpoints[0] = Some(user_ep);
     ipc.endpoints[1] = Some(kernel_ep);
-    ipc.closed[0] = false;
-    ipc.closed[1] = false;
     ipc.service_kinds[0] = Some(ServiceKind::Bootstrap);
     ipc.record_issued_service_handle(hv);
     encode_handle(hv).map_err(|_| REGION)
@@ -10426,24 +10519,15 @@ fn loaded_handle_revoke(
         let c = abi_err_bits(AbiErr::BadHandle);
         return (c, c);
     };
-    let ep_idx = sched.regions().ok().and_then(|root| {
-        let (_, obj) = root
-            .objects
-            .authorize(&root.core, handles.table, hv, None, Rights::REVOKE)
-            .ok()?;
-        (obj.kind == ObjectKind::ChannelEndpoint).then_some(obj.value as usize)
-    });
+    let named = end_named(sched, handles.table, hv);
     let Ok(mut access) = sched.process_access() else {
         let c = abi_err_bits(AbiErr::BadState);
         return (c, c);
     };
     match access.revoke_whole_object(handles.table, hv, 16, budget) {
         Ok(_) => {
-            if let (Some(idx), Some(ipc)) = (ep_idx, ipc_box.first_mut())
-                && let Some(ep) = ipc.endpoints.get(idx).copied().flatten()
-            {
-                ipc.close_ends([ep]);
-                ipc.closed[idx] = true;
+            if let (Some((_, end)), Some(ipc)) = (named, ipc_box.first_mut()) {
+                end_closed(sched, ipc, end, budget);
             }
             (0, 0)
         }
@@ -10528,8 +10612,6 @@ fn loaded_channel_create(
     };
     ipc.endpoints[idx_a] = Some(ep_a);
     ipc.endpoints[idx_b] = Some(ep_b);
-    ipc.closed[idx_a] = false;
-    ipc.closed[idx_b] = false;
     (bits_a, bits_b)
 }
 
@@ -10674,8 +10756,6 @@ fn open_service_endpoint(
     };
     ipc.endpoints[idx_u] = Some(user_ep);
     ipc.endpoints[idx_k] = Some(kernel_ep);
-    ipc.closed[idx_u] = false;
-    ipc.closed[idx_k] = false;
     ipc.service_kinds[idx_u] = Some(kind);
     ipc.escrow_entries[esc_slot] = Some((dst_ep_idx, reply_seq, esc_hv, rights, true));
 }
@@ -11351,10 +11431,8 @@ fn loaded_channel_send<I: LoadedIo>(
                 if let Some((_, answer, _)) = service {
                     ipc.give_back(answer.place);
                 }
-                if let (Some((_, esc_hv, _)), Some(esc_table)) = (escrowed, ipc.escrow_table)
-                    && let Ok(mut access) = sched.process_access()
-                {
-                    drop_handle(&mut access, esc_table, esc_hv, budget);
+                if let Some((_, esc_hv, _)) = escrowed {
+                    drop_carried(sched, ipc, esc_hv, budget);
                 }
                 return Ok((0, abi_err_bits(map_channel_err(e))));
             }
@@ -11429,10 +11507,8 @@ fn loaded_channel_receive(
         Some((hv, rights, record_dead))
     };
     if (payload.len() as u64) > max_len {
-        if let (Some((esc_hv, _, _)), Some(esc_table)) = (take_escrow(ipc), ipc.escrow_table)
-            && let Ok(mut access) = sched.process_access()
-        {
-            drop_handle(&mut access, esc_table, esc_hv, budget);
+        if let Some((esc_hv, _, _)) = take_escrow(ipc) {
+            drop_carried(sched, ipc, esc_hv, budget);
         }
         return Ok((abi_err_bits(AbiErr::BufferTooSmall), 0));
     }
@@ -11443,11 +11519,8 @@ fn loaded_channel_receive(
         })? {
             LoadedStop::MemoryOk(n) if n == payload.len() => {}
             LoadedStop::MemoryDenied => {
-                if let (Some((esc_hv, _, _)), Some(esc_table)) =
-                    (take_escrow(ipc), ipc.escrow_table)
-                    && let Ok(mut access) = sched.process_access()
-                {
-                    drop_handle(&mut access, esc_table, esc_hv, budget);
+                if let Some((esc_hv, _, _)) = take_escrow(ipc) {
+                    drop_carried(sched, ipc, esc_hv, budget);
                 }
                 return Ok((abi_err_bits(AbiErr::BadAddress), 0));
             }
@@ -11484,7 +11557,7 @@ fn loaded_channel_receive(
                 }
             },
             Err(e) => {
-                drop_handle(&mut access, esc_table, esc_hv, budget);
+                drop_carried(sched, ipc, esc_hv, budget);
                 return Ok((abi_err_bits(map_obj_err(e)), 0));
             }
         }
@@ -11762,15 +11835,8 @@ fn run_instance<I: LoadedIo>(
                     }
                 },
                 HANDLE_CLOSE_ID => {
-                    let closed_ep = decode_handle(argument).ok().and_then(|hv| {
-                        let root = sched.regions().ok()?;
-                        let (entry, obj) = root
-                            .objects
-                            .authorize(&root.core, handles.table, hv, None, Rights::NONE)
-                            .ok()?;
-                        (obj.kind == ObjectKind::ChannelEndpoint)
-                            .then_some((entry.object_id, obj.value as usize))
-                    });
+                    let handle = decode_handle(argument).ok();
+                    let named = handle.and_then(|hv| end_named(sched, handles.table, hv));
                     let Ok(mut access) = sched.process_access() else {
                         return AbiOutcome::Err(AbiErr::BadState);
                     };
@@ -11782,21 +11848,10 @@ fn run_instance<I: LoadedIo>(
                         budget,
                     );
                     if out == AbiOutcome::Ok(0)
-                        && let (Some((obj_id, ep_idx)), Some(ipc)) =
-                            (closed_ep, ipc_box.first_mut())
-                        && sched
-                            .regions()
-                            .ok()
-                            .and_then(|r| r.objects.objects().get(obj_id))
-                            .is_none_or(|o| o.refcount == 0)
-                        && let Some(ep) = ipc.endpoints.get(ep_idx).copied().flatten()
+                        && let (Some((object, end)), Some(ipc)) = (named, ipc_box.first_mut())
+                        && unnamed(sched, object)
                     {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "only an end that is not there cannot be closed"
-                        )]
-                        let _ = ipc.channels.close_endpoint(ep, false);
-                        ipc.closed[ep_idx] = true;
+                        end_closed(sched, ipc, end, budget);
                     }
                     out
                 }
@@ -30857,6 +30912,151 @@ mod tests {
             std::format!("kind=ext4_fsync dec=ALLOW out=0 target={name}")
         });
         assert_eq!(said(&mut io), done);
+    }
+
+    /// What a native program calls, with what it gets back.
+    type Calls = std::vec::Vec<(LoadedStop, Seen)>;
+
+    const fn nth_handle(slot: u64, generation: u64) -> u64 {
+        (generation << 32) | slot
+    }
+
+    /// `channel_create`, `handle_close`, `channel_send` and `channel_receive` of a program whose
+    /// messages are the first eight bytes of its data.
+    fn opens(ours: u64, theirs: u64) -> (LoadedStop, Seen) {
+        (call(CHANNEL_CREATE_ID, 4), Seen::Call(ours, theirs))
+    }
+
+    fn closes(handle: u64) -> (LoadedStop, Seen) {
+        (call(HANDLE_CLOSE_ID, handle), Seen::Call(0, 0))
+    }
+
+    fn sends(via: u64, carried: u64) -> (LoadedStop, Seen) {
+        let rights = Rights::READ.bits();
+        let args = [WINDOW.base + 2 * PAGE as u64, 8, rights, 0];
+        (
+            call_args(CHANNEL_SEND_ID, via, carried, args),
+            Seen::Call(8, 0),
+        )
+    }
+
+    fn hears(via: u64, back: Result<(u64, u64), AbiErr>) -> (LoadedStop, Seen) {
+        let into = WINDOW.base + 2 * PAGE as u64 + 64;
+        let (value, status) = back.unwrap_or_else(|err| (abi_err_bits(err), 0));
+        (
+            call_args(CHANNEL_RECEIVE_ID, via, into, [64, 0, 0, 0]),
+            Seen::Call(value, status),
+        )
+    }
+
+    fn full() -> (LoadedStop, Seen) {
+        let limit = abi_err_bits(AbiErr::LimitExceeded);
+        (call(CHANNEL_CREATE_ID, 4), Seen::Call(0, limit))
+    }
+
+    /// Run a program that makes these calls and exits.
+    fn makes(calls: &Calls, io: Option<&mut SimLoadedIo>) {
+        let mut elf = three_segment_elf(62, 6);
+        elf[0x2000..0x2008].copy_from_slice(b"OPEN:BLK");
+        let mut script: std::vec::Vec<_> = calls.iter().map(|(call, _)| *call).collect();
+        script.push(call(THREAD_EXIT_ID, 0));
+        let (result, seen, _) = boot_loaded_with_service(&elf, &script, None, false, io, None);
+        for (nth, (_, wanted)) in calls.iter().enumerate() {
+            assert_eq!(seen.get(nth + 1), Some(wanted), "call {nth}");
+        }
+        assert_eq!(result, Ok(()));
+    }
+
+    /// A program has eight channels at a time and as many as it likes one after the other. Each has
+    /// an unread message when it is closed, and the last one works like the first (`fos-7jp8h`).
+    #[test]
+    fn fos_7jp8h_a_program_opens_channels_all_its_life() {
+        let mut calls = Calls::new();
+        for round in 1..=60 {
+            let [ours, theirs] = [1, 2].map(|slot| nth_handle(slot, round));
+            calls.extend([opens(ours, theirs), sends(ours, 0), sends(ours, 0)]);
+            calls.push(hears(theirs, Ok((8, 0))));
+            let order = if round % 2 == 0 {
+                [ours, theirs]
+            } else {
+                [theirs, ours]
+            };
+            calls.extend(order.map(closes));
+        }
+        makes(&calls, None);
+
+        // With the handle that it starts with closed, its table holds eight pairs.
+        let mut calls = std::vec![closes(nth_handle(0, 1))];
+        calls.push(opens(nth_handle(0, 2), nth_handle(1, 1)));
+        calls
+            .extend((1..8).map(|pair| opens(nth_handle(2 * pair, 1), nth_handle(2 * pair + 1, 1))));
+        calls.push(full());
+        for generation in 1..4 {
+            let [ours, theirs] = [6, 7].map(|slot| nth_handle(slot, generation));
+            calls.extend([closes(ours), full(), closes(theirs)]);
+            calls.push(opens(
+                nth_handle(6, generation + 1),
+                nth_handle(7, generation + 1),
+            ));
+            calls.push(full());
+        }
+        makes(&calls, None);
+    }
+
+    /// A handle on its way to a closed end never comes out of a later channel in the same place. If
+    /// it was the last one of another end, that end is closed as well, but not before
+    /// (`fos-7jp8h`).
+    #[test]
+    fn fos_7jp8h_a_closed_channel_takes_along_what_it_carries() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(|slot| nth_handle(slot, 1));
+        let [later_a, later_b] = [1, 2].map(|slot| nth_handle(slot, 2));
+        // The end `c` is on its way to `b`. Its own peer `d` waits.
+        let start = [opens(a, b), opens(c, d), sends(a, c)];
+        let waits = hears(d, Err(AbiErr::WouldBlock));
+        let ended = hears(d, Err(AbiErr::PeerClosed));
+        let later = [
+            opens(later_a, later_b),
+            sends(later_a, 0),
+            hears(later_b, Ok((8, 0))),
+        ];
+        let mut calls = start.to_vec();
+        calls.extend([waits, closes(b), ended, closes(a)]);
+        calls.extend(later);
+        makes(&calls, None);
+        // The sender may close first. What it has sent still arrives, and `c` with it.
+        let mut calls = start.to_vec();
+        calls.extend([closes(a), waits, hears(b, Ok((8, nth_handle(1, 2))))]);
+        calls.push(hears(b, Err(AbiErr::PeerClosed)));
+        calls.extend([waits, closes(nth_handle(1, 2)), ended]);
+        makes(&calls, None);
+        // An end with two handles stays open until both are closed.
+        let both = Rights::READ.union(Rights::WRITE).bits();
+        let copy = nth_handle(3, 1);
+        let mut calls = std::vec![opens(a, b)];
+        calls.push((call_mask(HANDLE_DUPLICATE_ID, a, both), Seen::Call(copy, 0)));
+        calls.extend([closes(a), sends(copy, 0), hears(b, Ok((8, 0)))]);
+        calls.push(hears(b, Err(AbiErr::WouldBlock)));
+        calls.extend([closes(copy), hears(b, Err(AbiErr::PeerClosed))]);
+        makes(&calls, None);
+    }
+
+    /// The kernel's end of a service goes with the program's, so a program can open services as often
+    /// as it likes (`fos-7jp8h`).
+    #[test]
+    fn fos_7jp8h_a_program_opens_services_all_its_life() {
+        let first = nth_handle(1, 1);
+        let mut calls = Calls::new();
+        for round in 1..=20 {
+            let service = nth_handle(2, round);
+            calls.push(sends(first, 0));
+            calls.push(hears(first, Ok((b"OK:BLK".len() as u64, service))));
+            calls.push(closes(service));
+        }
+        // After that the place serves an ordinary channel.
+        let [ours, theirs] = [nth_handle(2, 21), nth_handle(3, 1)];
+        calls.extend([opens(ours, theirs), sends(ours, 0)]);
+        calls.push(hears(theirs, Ok((8, 0))));
+        makes(&calls, Some(&mut SimLoadedIo::new(b"")));
     }
 
     /// If an allocation fails, the request that needed it is refused and does nothing, or it gets
