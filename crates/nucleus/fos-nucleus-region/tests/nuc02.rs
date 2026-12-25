@@ -6878,6 +6878,193 @@ fn verify_sto04_unit_suite() {
     m.verify_invariants().unwrap();
 }
 
+/// The owner is the mount, even after the opening that made the file closes.
+/// Names and open descriptions can go away in either order.
+#[test]
+fn fos_9tcu_names_and_openings_keep_one_charge() {
+    use fos_nucleus_region::memfs_pipe::{MemfsError as Error, MemfsRuntime, MountBacking};
+    use fos_nucleus_region::vfs::Moment;
+    let mut a = AllocBudget::unlimited();
+    let mut fs = MemfsRuntime::new();
+    let date = Moment::default();
+    for owner in [10, 20] {
+        fs.create_region(owner, 8, &mut a).unwrap();
+        let files = MountBacking::MemoryFiles {
+            region: owner,
+            slots: 3,
+        };
+        fs.create_mount(owner + 1, files, &mut a).unwrap();
+    }
+    let old = fs.create_named(11, "item", 0o640, date, &mut a).unwrap();
+    let other = fs.create_named(21, "item", 0o600, date, &mut a).unwrap();
+    assert_ne!(old, other);
+    fs.write_mem_file_at(old, 3, b"abc", &mut a).unwrap();
+    fs.write_mem_file(other, b"separate", &mut a).unwrap();
+    fs.link_mem_file(11, old, "alias", date, &mut a).unwrap();
+    assert_eq!(
+        fs.link_mem_file(21, old, "cross", date, &mut a),
+        Err(Error::InvalidConfig)
+    );
+    fs.close_mem_file(old).unwrap();
+    assert_eq!(fs.read_mem_file(old), Err(Error::HandleInvalid));
+    assert_eq!(fs.region_budget(10).unwrap().used_bytes, 6);
+    assert!(fs.close_region(10).is_err());
+    let by_name = fs.lookup_file(11, "alias").unwrap();
+    assert_eq!((by_name.id, by_name.links, by_name.mode), (old, 2, 0o640));
+    assert_eq!(fs.lookup_file(11, "item").unwrap(), by_name);
+    fs.open_mem_file(by_name.id).unwrap();
+    fs.open_mem_file(by_name.id).unwrap();
+    assert_eq!(fs.read_mem_file(old).unwrap(), b"\0\0\0abc");
+    fs.unlink_mem_file(11, "item", date).unwrap();
+    fs.unlink_mem_file(11, "alias", date).unwrap();
+    assert_eq!(fs.lookup_file(11, "alias"), Err(Error::PathNotFound));
+    assert_eq!(fs.file_info(old).unwrap().links, 0);
+    let new = fs.create_named(11, "item", 0o600, date, &mut a).unwrap();
+    assert_ne!(old, new);
+    fs.write_mem_file(new, b"xy", &mut a).unwrap();
+    assert_eq!(fs.region_budget(10).unwrap().used_bytes, 8);
+    fs.close_mem_file(old).unwrap();
+    assert_eq!(fs.read_mem_file(old).unwrap(), b"\0\0\0abc");
+    fs.close_mem_file(old).unwrap();
+    assert_eq!(fs.file_info(old), Err(Error::HandleInvalid));
+    assert_eq!(fs.region_budget(10).unwrap().used_bytes, 2);
+    assert_eq!(fs.read_mem_file(new).unwrap(), b"xy");
+    let victim = fs.create_named(11, "victim", 0o600, date, &mut a).unwrap();
+    fs.write_mem_file(victim, b"lose", &mut a).unwrap();
+    fs.close_mem_file(victim).unwrap();
+    fs.rename_mem_file(11, "item", "victim", false, date)
+        .unwrap();
+    assert_eq!(fs.lookup_file(11, "victim").unwrap().id, new);
+    assert_eq!(fs.lookup_file(11, "item"), Err(Error::PathNotFound));
+    assert_eq!(fs.region_budget(10).unwrap().used_bytes, 2);
+    fs.close_mem_file(new).unwrap();
+    fs.unlink_mem_file(11, "victim", date).unwrap();
+    assert_eq!(fs.region_budget(10).unwrap().used_bytes, 0);
+    fs.close_region(10).unwrap();
+    assert_eq!(
+        fs.create_named(11, "item", 0, date, &mut a),
+        Err(Error::RegionClosed)
+    );
+    assert_eq!(fs.read_mem_file(other).unwrap(), b"separate");
+    let same_home = MountBacking::MemoryFiles {
+        region: 20,
+        slots: 2,
+    };
+    fs.create_mount(22, same_home, &mut a).unwrap();
+    let y = fs.create_named(22, "item", 0, date, &mut a).unwrap();
+    fs.link_mem_file(22, y, "two", date, &mut a).unwrap();
+    fs.close_mem_file(y).unwrap();
+    let z = fs.create_named(21, "last", 0, date, &mut a).unwrap();
+    fs.close_mem_file(z).unwrap();
+    fs.rename_mem_file(21, "last", "item", true, date).unwrap();
+    assert_eq!(fs.lookup_file(21, "last").unwrap().id, other);
+    assert_eq!(fs.free_inodes(21).unwrap(), 1);
+    assert!(fs.retire_files(21).is_err());
+    assert_eq!(fs.lookup_file(21, "item").unwrap().id, z);
+    assert_eq!(fs.region_budget(20).unwrap().used_bytes, 8);
+    fs.close_mem_file(other).unwrap();
+    fs.retire_files(21).unwrap();
+    assert_eq!(fs.region_budget(20).unwrap().used_bytes, 0);
+    assert_eq!(fs.lookup_file(21, "item"), Err(Error::MountNotFound));
+    assert_eq!(fs.lookup_file(22, "item").unwrap().links, 2);
+    fs.retire_files(22).unwrap();
+    fs.close_region(20).unwrap();
+    fs.verify_invariants().unwrap();
+}
+
+/// Refuse separately at the directory entry, inode and file body allocations.
+#[test]
+fn fos_9tcu_refused_growth_and_publication_are_atomic() {
+    use fos_nucleus_region::memfs_pipe::{MemfsError as Error, MemfsRuntime, MountBacking};
+    use fos_nucleus_region::vfs::Moment;
+    let date = Moment::default();
+    let mut a = AllocBudget::unlimited();
+    for nth in [1, 2] {
+        let mut fs = MemfsRuntime::new();
+        let files = MountBacking::MemoryFiles {
+            region: 7,
+            slots: 2,
+        };
+        fs.create_region(7, 128, &mut a).unwrap();
+        fs.create_mount(5, files, &mut a).unwrap();
+        let mut fail = AllocBudget::fail_from(nth);
+        assert_eq!(
+            fs.create_named(5, "n", 0, date, &mut fail),
+            Err(Error::OutOfMemory)
+        );
+        assert_eq!(fs.lookup_file(5, "n"), Err(Error::PathNotFound));
+        fs.verify_invariants().unwrap();
+        let id = fs.create_named(5, "n", 0o600, date, &mut a).unwrap();
+        assert_eq!(
+            fs.create_named(5, "n", 0, date, &mut a),
+            Err(Error::PathExists)
+        );
+        for invalid in ["", ".", "..", "a/b", "z\0"] {
+            assert_eq!(
+                fs.create_named(5, invalid, 0, date, &mut a),
+                Err(Error::InvalidConfig)
+            );
+        }
+        fs.write_mem_file(id, b"abcdef", &mut a).unwrap();
+        let mut fail = AllocBudget::fail_from(1);
+        // A six-byte charge cannot leave room for a seventh byte. Even
+        // the smallest extension must ask the allocator before publishing.
+        assert_eq!(
+            fs.write_mem_file(id, b"g", &mut fail),
+            Err(Error::OutOfMemory)
+        );
+        assert_eq!(
+            fs.truncate_mem_file(id, 2, &mut fail),
+            Err(Error::OutOfMemory)
+        );
+        assert_eq!(fs.read_mem_file(id).unwrap(), b"abcdef");
+        assert_eq!(fs.region_budget(7).unwrap().used_bytes, 6);
+        fs.verify_invariants().unwrap();
+        assert_eq!(
+            fs.write_mem_file_at(id, 3, &[42; 80], &mut fail),
+            Err(Error::OutOfMemory)
+        );
+        assert_eq!(
+            fs.write_mem_file_at(id, 128, b"x", &mut a),
+            Err(Error::BudgetExhausted)
+        );
+        fs.write_mem_file_at(id, usize::MAX, b"", &mut fail)
+            .unwrap();
+        assert_eq!(fs.read_mem_file(id).unwrap(), b"abcdef");
+        assert_eq!(fs.region_budget(7).unwrap().used_bytes, 6);
+        fs.write_mem_file_at(id, 1, b"BC", &mut fail).unwrap();
+        fs.truncate_mem_file(id, 3, &mut a).unwrap();
+        assert_eq!(fs.region_budget(7).unwrap().used_bytes, 3);
+        fs.truncate_mem_file(id, 128, &mut a).unwrap();
+        assert_eq!(fs.region_budget(7).unwrap().used_bytes, 128);
+        let data = fs.read_mem_file(id).unwrap();
+        assert_eq!(&data[..3], b"aBC");
+        assert_eq!(&data[3..], &[0; 125]);
+        fs.link_mem_file(5, id, "alias", date, &mut a).unwrap();
+        assert_eq!(
+            fs.link_mem_file(5, id, "extra", date, &mut a),
+            Err(Error::NoSpace)
+        );
+        fs.unlink_mem_file(5, "n", date).unwrap();
+        fs.unlink_mem_file(5, "alias", date).unwrap();
+        let next = fs.create_named(5, "n", 0o600, date, &mut a).unwrap();
+        assert_eq!(
+            fs.create_named(5, "extra", 0, date, &mut a),
+            Err(Error::NoSpace)
+        );
+        assert_eq!(
+            fs.write_mem_file(next, b"x", &mut a),
+            Err(Error::BudgetExhausted)
+        );
+        fs.close_mem_file(id).unwrap();
+        fs.write_mem_file(next, b"x", &mut a).unwrap();
+        fs.close_mem_file(next).unwrap();
+        fs.unlink_mem_file(5, "n", date).unwrap();
+        fs.close_region(7).unwrap();
+        fs.verify_invariants().unwrap();
+    }
+}
+
 fn verify_sto06_unit_suite() {
     use fos_nucleus_region::memfs_pipe::{
         MemfsError, MemfsRuntime, MountBacking, PseudoDeviceKind,
@@ -7675,22 +7862,41 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     // REAL Linux x86_64 kernel binary-identical parity check on Linux x86_64 hosts!
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let pid_tag = std::process::id();
-        let bin_path = format!("/tmp/fos-graft-parity-elf64-{pid_tag}");
-        let file_path = format!("/tmp/fos-graft-parity-osrelease-{pid_tag}");
-        let _ = std::fs::remove_file(&bin_path);
-        let _ = std::fs::remove_file(&file_path);
-        std::fs::write(&file_path, b"NAME=\"FrankenOS\"\n").expect("write parity fixture");
-        std::fs::write(&bin_path, &x86_elf).expect("write real ELF64 binary");
-        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod +x ELF64");
-        let linux_out = std::process::Command::new(&bin_path)
-            .arg(&file_path)
+        use std::fs::{DirBuilder, File, Permissions};
+        use std::io::{ErrorKind, Write};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        // Cargo can reuse a test area and Linux a PID. Only a successful
+        // exclusive mkdir admits a directory. Leave earlier runs alone.
+        let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let dir = (0..1024)
+            .find_map(|i| {
+                let path = root.join(format!("graft-parity-{}-{i}", std::process::id()));
+                match DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => Some(Ok(path)),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .expect("no free parity test directory")
+            .expect("create private parity test directory");
+        let release = dir.join("os-release");
+        File::create_new(&release)
+            .unwrap()
+            .write_all(b"NAME=\"FrankenOS\"\n")
+            .unwrap();
+        let program = dir.join("zone_cat");
+        {
+            let mut image = File::create_new(&program).unwrap();
+            image.write_all(&x86_elf).unwrap();
+            image
+                .set_permissions(Permissions::from_mode(0o500))
+                .unwrap();
+        }
+        let linux_out = std::process::Command::new(program)
+            .arg(release)
             .output()
             .expect("execute identical ELF64 directly on Linux x86_64 kernel");
-        let _ = std::fs::remove_file(&bin_path);
-        let _ = std::fs::remove_file(&file_path);
         assert!(
             linux_out.status.success(),
             "Linux kernel execution failed: status={:?}, stderr={:?}",

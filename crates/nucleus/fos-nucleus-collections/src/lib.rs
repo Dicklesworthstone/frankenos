@@ -229,6 +229,26 @@ impl<T> FallibleVec<T> {
     }
 }
 
+impl FallibleVec<u8> {
+    /// Append zero bytes without requesting spare capacity. A caller that
+    /// charges each byte of a buffer can fund the exact difference up front.
+    pub fn try_extend_zeroed(
+        &mut self,
+        additional: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), CollectionError> {
+        if additional > self.capacity() - self.len() {
+            budget.charge()?;
+            self.inner
+                .try_reserve_exact(additional)
+                .map_err(|_| CollectionError::AllocFailed)?;
+        }
+        // The reservation above bounds the sum and covers the entire fill.
+        self.inner.resize(self.len() + additional, 0);
+        Ok(())
+    }
+}
+
 /// Fallible deterministic ordered map (`fos-c6l`).
 /// Sorted `Vec<(K, V)>` backed by binary search — zero hash-DoS, zero external crates,
 /// zero allocations on lookup or in-place update, exact rollback on allocation failure.

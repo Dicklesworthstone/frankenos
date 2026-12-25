@@ -3322,6 +3322,101 @@ impl Calls {
         steps.calls
     }
 
+    /// Two names and three openings of one inode, then a different inode
+    /// at the old name. Run in a fresh directory on Linux and in the
+    /// instance's own memory mount under the boot kernel.
+    pub fn memory_files(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{
+            Close, Dup, Fchmod, Fsync, Ftruncate, Linkat, Lseek, Openat, Pread64, Pwrite64, Read,
+            Renameat2, Umask, Unlinkat, Write,
+        };
+        let mut c = Self::afresh();
+        let is = Arg::Is;
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let root = c.put(format!("{dir}\0").as_bytes());
+        let (a, b, other) = (c.put(b"one\0"), c.put(b"two\0"), c.put(b"three\0"));
+        let by_fd = c.put(b"/proc/self/fd/4\0");
+        let make = is(O_RDWR | O_CREAT | O_EXCL);
+        let (top, first, second, third) = (is(3), is(4), is(5), is(6));
+        let data = c.put(b"shared");
+        let two = c.put(b"ZZ");
+        let at_zero = |fd, buf| [fd, buf, is(10), is(0)];
+        c.ask_for(Umask, &[is(0o022)], Want::Any);
+        c.ask(Openat, &[here, root, is(directory)], 3);
+        c.ask(Openat, &[top, a, make, is(0o666)], 4);
+        c.ask(Write, &[first, data, is(6)], 6);
+        c.ask(Fsync, &[first], 0);
+        c.ask(Close, &[first], 0);
+        c.ask(Openat, &[top, a, make, is(0o600)], -EEXIST);
+        c.ask(Linkat, &[top, a, top, b, is(0)], 0);
+        c.ask(Openat, &[top, a, is(O_RDWR)], 4);
+        c.ask(Dup, &[first], 5);
+        c.ask(Openat, &[top, b, is(O_RDWR)], 6);
+        let prefix = c.room(2, b"sh");
+        c.ask(Read, &[second, prefix, is(2)], 2);
+        c.ask(Write, &[first, two, is(2)], 2);
+        c.ask(Lseek, &[second, is(0), is(SEEK_CUR)], 4);
+        c.ask(Pwrite64, &[second, two, is(2), is(8)], 2);
+        c.ask(Lseek, &[first, is(0), is(SEEK_CUR)], 4);
+        let seen = c.room(10, b"shZZed\0\0ZZ");
+        c.ask(Read, &[third, seen, is(10)], 10);
+        c.ask(Ftruncate, &[first, is(3)], 0);
+        c.ask(Ftruncate, &[third, is(6)], 0);
+        let seen = c.room(10, b"shZ\0\0\0");
+        c.ask(Pread64, &at_zero(first, seen), 6);
+        c.ask(Close, &[second], 0);
+        c.ask(Close, &[third], 0);
+
+        // The path through /proc reaches the old inode. A new opening
+        // checks its current mode and starts at zero. The old one still
+        // has write access and its own position.
+        c.ask(Unlinkat, &[top, a, is(0)], 0);
+        c.ask(Unlinkat, &[top, b, is(0)], 0);
+        c.ask(Openat, &[top, a, make, is(0o600)], 5);
+        c.ask(Write, &[second, data, is(6)], 6);
+        c.ask(Fchmod, &[first, is(0o400)], 0);
+        c.ask(Openat, &[here, by_fd, is(O_RDWR)], -EACCES);
+        c.ask(Openat, &[here, by_fd, is(O_RDONLY | O_TRUNC)], -EACCES);
+        c.ask(Write, &[first, two, is(2)], 2);
+        c.ask(Openat, &[here, by_fd, is(O_RDONLY)], 6);
+        let seen = c.room(10, b"shZ\0ZZ");
+        c.ask(Read, &[third, seen, is(10)], 6);
+        let seen = c.room(10, b"shared");
+        c.ask(Pread64, &at_zero(second, seen), 6);
+        c.ask(Close, &[first], 0);
+        c.ask(Close, &[third], 0);
+
+        // Exchanging the names leaves both openings intact. Replacing
+        // one name then detaches its victim without changing its data.
+        let swap = [top, a, top, other, is(RENAME_EXCHANGE)];
+        c.ask(Renameat2, &swap, -ENOENT);
+        c.ask(Openat, &[top, other, make, is(0o600)], 4);
+        c.ask(Write, &[first, two, is(2)], 2);
+        c.ask(Renameat2, &swap, 0);
+        c.ask(Openat, &[top, a, is(O_RDONLY)], 6);
+        let seen = c.room(10, b"ZZ");
+        c.ask(Read, &[third, seen, is(10)], 2);
+        c.ask(Close, &[third], 0);
+        c.ask(
+            Renameat2,
+            &[top, a, top, other, is(RENAME_NOREPLACE)],
+            -EEXIST,
+        );
+        c.ask(Renameat2, &[top, a, top, other, is(0)], 0);
+        c.ask(Openat, &[top, a, is(O_RDONLY)], -ENOENT);
+        c.ask(Openat, &[top, other, is(O_RDONLY)], 6);
+        let seen = c.room(10, b"ZZ");
+        c.ask(Read, &[third, seen, is(10)], 2);
+        let seen = c.room(10, b"shared");
+        c.ask(Pread64, &at_zero(second, seen), 6);
+        c.ask(Unlinkat, &[top, other, is(0)], 0);
+        for fd in [third, second, first, top] {
+            c.ask(Close, &[fd], 0);
+        }
+        c
+    }
+
     /// A FIFO is one queue through all its names. Only actual readers and
     /// writers keep it alive. Each reader hears hangup after its own first
     /// writer, even if it opened when an earlier writer had already left.
@@ -3915,9 +4010,9 @@ impl Calls {
     }
 
     /// The same of what every Linux has beside its disks, by an ordinary user, whose
-    /// directory `dir` is on none of these. Nothing is called `none` anywhere. `/dev/shm`
-    /// can be written if `keeps`.
-    pub fn names_elsewhere(dir: &str, keeps: bool) -> Self {
+    /// directory `dir` is on none of these. Nothing is called `none` anywhere.
+    /// The caller can make and remove names in `/dev/shm`.
+    pub fn names_elsewhere(dir: &str) -> Self {
         use Syscall::{
             Chdir, Faccessat2, Getcwd, Linkat, Mkdirat, Openat, Renameat, Symlinkat, Truncate,
             Unlinkat,
@@ -3962,8 +4057,7 @@ impl Calls {
             calls.ask(Symlinkat, &[own, here, name], -EEXIST);
             calls.ask(Linkat, &[here, null, here, name, is(0)], -EEXIST);
         }
-        let gone = if keeps { -ENOENT } else { -EROFS };
-        calls.ask(Unlinkat, &[here, shm, is(0)], gone);
+        calls.ask(Unlinkat, &[here, shm, is(0)], -ENOENT);
         for (name, want) in made {
             for flags in [O_CREAT, O_RDWR | O_CREAT | O_EXCL] {
                 calls.ask(Openat, &[here, name, is(flags), is(0o600)], want);

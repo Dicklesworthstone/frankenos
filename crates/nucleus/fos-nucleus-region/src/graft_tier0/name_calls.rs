@@ -313,6 +313,8 @@ pub enum Change<'a, D, N> {
         file_type: u16,
         /// Whether what `to` names so far is a directory, if it names anything.
         over: Option<bool>,
+        /// Both names must exist, and neither inode loses a name.
+        exchange: bool,
     },
 }
 
@@ -384,6 +386,12 @@ pub trait Names: Files {
     fn work_in(&mut self, dir: Self::Dir);
 
     fn file_system(&mut self, dir: &Self::Dir) -> Result<FileSystem, i64>;
+
+    /// Whether this directory can swap two regular files atomically.
+    /// The on-disk format has no such transaction yet.
+    fn exchanges(&self, _dir: &Self::Dir) -> bool {
+        false
+    }
 
     /// What is at a name, which is neither `.` nor `..` and has no slash. In a directory
     /// that was removed no name can be, which is an error of its own (`ENOENT`).
@@ -893,12 +901,12 @@ fn remove_at<N: Names>(names: &mut N, place: &Place<N>, is_dir: bool) -> Done {
 
 #[inline(never)]
 fn rename<N: Names>(names: &mut N, from: Given, to: Given, flags: u64) -> Result<Done, N::Stop> {
-    const MISSING: u64 = RENAME_EXCHANGE | RENAME_WHITEOUT;
+    const FLAGS: u64 = RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT;
     let swaps = flags & RENAME_EXCHANGE != 0;
-    if flags & !(RENAME_NOREPLACE | MISSING) != 0 || swaps && flags != RENAME_EXCHANGE {
+    if flags & !FLAGS != 0 || swaps && flags != RENAME_EXCHANGE {
         return Ok(Err(-EINVAL));
     }
-    if flags & MISSING != 0 {
+    if flags & RENAME_WHITEOUT != 0 {
         return Ok(Err(names.refuse_rename(flags)));
     }
     // Nobody looks at the new path before the way of the old one was found.
@@ -906,14 +914,18 @@ fn rename<N: Names>(names: &mut N, from: Given, to: Given, flags: u64) -> Result
         Ok(from) => from,
         Err(errno) => return Ok(Err(errno)),
     };
+    if swaps && !names.exchanges(&from.dir) {
+        return Ok(Err(names.refuse_rename(flags)));
+    }
     Ok(match Place::of(names, to)? {
-        Ok(to) => rename_at(names, &from, &to, flags == RENAME_NOREPLACE),
+        Ok(to) => rename_at(names, &from, &to, flags),
         Err(errno) => Err(errno),
     })
 }
 
-/// With `keeps`, what `to` names already stays.
-fn rename_at<N: Names>(names: &mut N, from: &Place<N>, to: &Place<N>, keeps: bool) -> Done {
+fn rename_at<N: Names>(names: &mut N, from: &Place<N>, to: &Place<N>, flags: u64) -> Done {
+    let keeps = flags == RENAME_NOREPLACE;
+    let exchange = flags == RENAME_EXCHANGE;
     let file_system = names.file_system(&from.dir)?;
     if names.file_system(&to.dir)?.id != file_system.id {
         return Err(-EXDEV);
@@ -941,6 +953,16 @@ fn rename_at<N: Names>(names: &mut N, from: &Place<N>, to: &Place<N>, keeps: boo
     if keeps && over.is_some() {
         return Err(-EEXIST);
     }
+    if exchange {
+        let other = over.ok_or(-ENOENT)?;
+        if from.dir != to.dir
+            || !names.exchanges(&to.dir)
+            || there.file_type != S_IFREG as u16
+            || other.file_type != S_IFREG as u16
+        {
+            return Err(names.refuse_rename(flags));
+        }
+    }
     if !there.is_dir() && (old_slash || new_slash) {
         return Err(-ENOTDIR);
     }
@@ -955,6 +977,7 @@ fn rename_at<N: Names>(names: &mut N, from: &Place<N>, to: &Place<N>, keeps: boo
         to: new,
         file_type: there.file_type,
         over: over.map(Entry::is_dir),
+        exchange,
     };
     names.allows(&change)?;
     // Two names of one file stay both, and no mode is asked for that.
@@ -1162,6 +1185,8 @@ mod tests {
             assert!(wrong.is_empty(), "{wrong:#?}");
             let wrong = Calls::nodes(this_isa(), at).wrong_on_this_linux("nodes");
             assert!(wrong.is_empty(), "{wrong:#?}");
+            let wrong = Calls::memory_files(this_isa(), at).wrong_on_this_linux("memory-files");
+            assert!(wrong.is_empty(), "{wrong:#?}");
             let calls = Calls::working_directory(this_isa(), at, true);
             let wrong = calls.wrong_on_this_linux("working-directory");
             assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1183,7 +1208,7 @@ mod tests {
             let calls = Calls::texts_of_links(this_isa(), at);
             let wrong = calls.wrong_on_this_linux("texts-of-links");
             assert!(wrong.is_empty(), "{wrong:#?}");
-            let wrong = Calls::names_elsewhere(at, true).wrong_on_this_linux("names-elsewhere");
+            let wrong = Calls::names_elsewhere(at).wrong_on_this_linux("names-elsewhere");
             assert!(wrong.is_empty(), "{wrong:#?}");
             for name in ["one", "to-one", "to-dir", "to-none"] {
                 fs::remove_file(dir.join(name)).unwrap();
@@ -1248,11 +1273,12 @@ mod tests {
     fn fos_gmu0o_3_7_the_check_notices_each_wrong_answer_on_names() {
         for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
             Calls::nodes(isa, "/files").assert_each_mistake_shows(0);
+            Calls::memory_files(isa, "/files").assert_each_mistake_shows(0);
         }
         Calls::names(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
         Calls::working_directory(TargetIsa::Aarch64, "/work", true).assert_each_mistake_shows(0);
         Calls::names_of_links("/files").assert_each_mistake_shows(0);
-        Calls::names_elsewhere("/files", true).assert_each_mistake_shows(0);
+        Calls::names_elsewhere("/files").assert_each_mistake_shows(0);
         Calls::no_links(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
         Calls::texts_of_links(TargetIsa::Aarch64, "/files").assert_each_mistake_shows(0);
         Calls::links_of_proc(TargetIsa::Aarch64, "/files").assert_each_mistake_shows(0);

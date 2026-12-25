@@ -14,6 +14,8 @@
 //! fallible `AllocBudget` allocation discipline.
 #![forbid(unsafe_code)]
 
+use crate::vfs::{FileTimes, FixedName, Moment};
+
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 
@@ -41,6 +43,12 @@ pub enum MemfsError {
 pub enum MountBacking {
     Persistent,
     MemoryDev,
+    /// A directory with one home, even if the process that makes a file exits.
+    /// Names and inodes each have this bound, independently of the byte charge.
+    MemoryFiles {
+        region: u64,
+        slots: u16,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,11 +68,32 @@ pub struct RegionBudget {
     pub closed: bool,
 }
 
+/// The same status through every name and every open description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryFile {
+    pub id: u64,
+    pub links: u16,
+    pub mode: u16,
+    pub size: usize,
+    pub times: FileTimes,
+    pub born: Moment,
+}
+
+#[derive(Clone, Copy)]
+struct FileName {
+    mount: u64,
+    name: FixedName,
+    file: u64,
+}
+
 struct MemFile {
     file_id: u64,
     owner_region: u64,
     open_handles: u32,
-    linked_mount: Option<(u64, u64)>, // (mount_id, name_hash)
+    mount: Option<u64>,
+    mode: u16,
+    times: FileTimes,
+    born: Moment,
     data: FallibleVec<u8>,
 }
 
@@ -113,6 +142,7 @@ pub struct MemfsRuntime {
     next_id: u64,
     regions: FallibleVec<RegionBudget>,
     mounts: FallibleVec<MountEntry>,
+    names: FallibleVec<FileName>,
     files: FallibleVec<MemFile>,
     pipes: FallibleVec<PipeObject>,
     targets: FallibleVec<PseudoTarget>,
@@ -126,6 +156,7 @@ impl MemfsRuntime {
             next_id: 1,
             regions: FallibleVec::new(),
             mounts: FallibleVec::new(),
+            names: FallibleVec::new(),
             files: FallibleVec::new(),
             pipes: FallibleVec::new(),
             targets: FallibleVec::new(),
@@ -229,9 +260,287 @@ impl MemfsRuntime {
         {
             return Err(MemfsError::InvalidConfig);
         }
+        if let MountBacking::MemoryFiles { region, slots } = backing {
+            if slots == 0 {
+                return Err(MemfsError::InvalidConfig);
+            }
+            let home = self
+                .region_budget(region)
+                .ok_or(MemfsError::RegionNotFound)?;
+            if home.closed {
+                return Err(MemfsError::RegionClosed);
+            }
+        }
         self.mounts
             .try_push(MountEntry { mount_id, backing }, budget)
             .map_err(|_| MemfsError::OutOfMemory)
+    }
+
+    fn directory(&self, mount: u64) -> Result<(u64, usize), MemfsError> {
+        let entry = self
+            .mounts
+            .as_slice()
+            .iter()
+            .find(|m| m.mount_id == mount)
+            .ok_or(MemfsError::MountNotFound)?;
+        let MountBacking::MemoryFiles { region, slots } = entry.backing else {
+            return Err(MemfsError::InvalidConfig);
+        };
+        let home = self
+            .region_budget(region)
+            .ok_or(MemfsError::RegionNotFound)?;
+        if home.closed {
+            return Err(MemfsError::RegionClosed);
+        }
+        Ok((region, usize::from(slots)))
+    }
+
+    fn component(name: &str) -> Result<FixedName, MemfsError> {
+        if matches!(name, "." | "..") || name.contains('/') {
+            return Err(MemfsError::InvalidConfig);
+        }
+        FixedName::try_from_str(name).map_err(|_| MemfsError::InvalidConfig)
+    }
+
+    fn position(&self, mount: u64, name: FixedName) -> Option<usize> {
+        self.names
+            .as_slice()
+            .iter()
+            .position(|e| e.mount == mount && e.name == name)
+    }
+
+    /// A name is the final component after the VFS walk. Compare all its bytes.
+    pub fn names(&self, mount: u64) -> impl Iterator<Item = (&str, u64)> {
+        self.names
+            .as_slice()
+            .iter()
+            .filter(move |e| e.mount == mount)
+            .map(|e| (e.name.as_str(), e.file))
+    }
+
+    /// Names and inodes have separate limits. Unlinked files still take
+    /// inodes until their last opening goes away.
+    pub fn free_inodes(&self, mount: u64) -> Result<usize, MemfsError> {
+        let (_, slots) = self.directory(mount)?;
+        let live = self
+            .files
+            .as_slice()
+            .iter()
+            .filter(|f| f.mount == Some(mount));
+        slots.checked_sub(live.count()).ok_or(MemfsError::NoSpace)
+    }
+
+    /// The namespace ends with its zone. Require all open descriptions
+    /// back before losing even one name. Another mount can share the home.
+    pub fn retire_files(&mut self, mount: u64) -> Result<(), MemfsError> {
+        self.directory(mount)?;
+        let mut live = self.files.as_slice().iter();
+        if live.any(|f| f.mount == Some(mount) && f.open_handles != 0) {
+            return Err(MemfsError::InvariantViolation("memory mount still open"));
+        }
+        let at = self
+            .mounts
+            .as_slice()
+            .iter()
+            .position(|m| m.mount_id == mount)
+            .ok_or(MemfsError::MountNotFound)?;
+        for i in (0..self.names.len()).rev() {
+            if self.names.as_slice()[i].mount == mount {
+                self.remove_name(i, Moment::default())?;
+            }
+        }
+        self.mounts
+            .try_swap_remove(at)
+            .map_err(|_| MemfsError::MountNotFound)?;
+        Ok(())
+    }
+
+    pub fn lookup_file(&self, mount: u64, name: &str) -> Result<MemoryFile, MemfsError> {
+        self.directory(mount)?;
+        let pos = self
+            .position(mount, Self::component(name)?)
+            .ok_or(MemfsError::PathNotFound)?;
+        self.file_info(self.names.as_slice()[pos].file)
+    }
+
+    fn file_pos(&self, file: u64) -> Result<usize, MemfsError> {
+        self.files
+            .as_slice()
+            .iter()
+            .position(|f| f.file_id == file)
+            .ok_or(MemfsError::HandleInvalid)
+    }
+
+    fn file_mut(&mut self, file: u64) -> Result<&mut MemFile, MemfsError> {
+        let i = self.file_pos(file)?;
+        self.files.get_mut(i).ok_or(MemfsError::HandleInvalid)
+    }
+
+    pub fn file_info(&self, file: u64) -> Result<MemoryFile, MemfsError> {
+        let f = &self.files.as_slice()[self.file_pos(file)?];
+        let names = self.names.as_slice().iter().filter(|e| e.file == file);
+        Ok(MemoryFile {
+            id: file,
+            links: u16::try_from(names.count()).map_err(|_| MemfsError::NoSpace)?,
+            mode: f.mode,
+            size: f.data.len(),
+            times: f.times,
+            born: f.born,
+        })
+    }
+
+    pub fn set_file_mode(&mut self, file: u64, mode: u16, date: Moment) -> Result<(), MemfsError> {
+        let f = self.file_mut(file)?;
+        f.mode = mode;
+        f.times.changed = date;
+        Ok(())
+    }
+
+    pub fn set_file_times(&mut self, file: u64, times: FileTimes) -> Result<(), MemfsError> {
+        self.file_mut(file)?.times = times;
+        Ok(())
+    }
+
+    fn free_name(
+        &mut self,
+        mount: u64,
+        name: &str,
+        budget: &mut AllocBudget,
+    ) -> Result<FixedName, MemfsError> {
+        let (_, slots) = self.directory(mount)?;
+        let name = Self::component(name)?;
+        if self.position(mount, name).is_some() {
+            return Err(MemfsError::PathExists);
+        }
+        if self.names(mount).count() >= slots {
+            return Err(MemfsError::NoSpace);
+        }
+        self.names
+            .try_reserve(1, budget)
+            .map_err(|_| MemfsError::OutOfMemory)?;
+        Ok(name)
+    }
+
+    /// Reserve the directory entry before making the inode visible. The caller
+    /// owns one open description in addition to the new name.
+    pub fn create_named(
+        &mut self,
+        mount: u64,
+        name: &str,
+        mode: u16,
+        date: Moment,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, MemfsError> {
+        let (region, _) = self.directory(mount)?;
+        let name = self.free_name(mount, name, budget)?;
+        if self.free_inodes(mount)? == 0 {
+            return Err(MemfsError::NoSpace);
+        }
+        let file = self.create_anon_file(region, budget)?;
+        let f = self.file_mut(file)?;
+        f.mount = Some(mount);
+        f.mode = mode;
+        f.times = FileTimes::new(date);
+        f.born = date;
+        let entry = FileName { mount, name, file };
+        if self.names.try_push(entry, budget).is_err() {
+            self.close_mem_file(file)?;
+            return Err(MemfsError::OutOfMemory);
+        }
+        Ok(file)
+    }
+
+    /// Count open descriptions, not the descriptor numbers referring to them.
+    pub fn open_mem_file(&mut self, file: u64) -> Result<(), MemfsError> {
+        let f = self.file_mut(file)?;
+        f.open_handles = f.open_handles.checked_add(1).ok_or(MemfsError::NoSpace)?;
+        Ok(())
+    }
+
+    pub fn link_mem_file(
+        &mut self,
+        mount: u64,
+        file: u64,
+        name: &str,
+        date: Moment,
+        budget: &mut AllocBudget,
+    ) -> Result<(), MemfsError> {
+        let f = &self.files.as_slice()[self.file_pos(file)?];
+        if f.mount != Some(mount) {
+            return Err(MemfsError::InvalidConfig);
+        }
+        if !self.names.as_slice().iter().any(|e| e.file == file) {
+            return Err(MemfsError::PathNotFound);
+        }
+        let name = self.free_name(mount, name, budget)?;
+        self.names
+            .try_push(FileName { mount, name, file }, budget)
+            .map_err(|_| MemfsError::OutOfMemory)?;
+        self.file_mut(file)?.times.changed = date;
+        Ok(())
+    }
+
+    fn remove_name(&mut self, at: usize, date: Moment) -> Result<(), MemfsError> {
+        let entry = self
+            .names
+            .try_swap_remove(at)
+            .map_err(|_| MemfsError::PathNotFound)?;
+        self.file_mut(entry.file)?.times.changed = date;
+        self.reclaim_file(entry.file)
+    }
+
+    pub fn unlink_mem_file(
+        &mut self,
+        mount: u64,
+        name: &str,
+        date: Moment,
+    ) -> Result<(), MemfsError> {
+        self.directory(mount)?;
+        let pos = self
+            .position(mount, Self::component(name)?)
+            .ok_or(MemfsError::PathNotFound)?;
+        self.remove_name(pos, date)
+    }
+
+    /// Both names are on this mount. A replacement or exchange needs no new
+    /// storage, including when the directory is full.
+    pub fn rename_mem_file(
+        &mut self,
+        mount: u64,
+        from: &str,
+        to: &str,
+        exchange: bool,
+        date: Moment,
+    ) -> Result<(), MemfsError> {
+        self.directory(mount)?;
+        let (from, to) = (Self::component(from)?, Self::component(to)?);
+        let i = self.position(mount, from).ok_or(MemfsError::PathNotFound)?;
+        let old = self.names.as_slice()[i].file;
+        let dest = self.position(mount, to);
+        if let Some(j) = dest {
+            let other = self.names.as_slice()[j].file;
+            if other == old {
+                return Ok(());
+            }
+            if exchange {
+                let (a, b) = self
+                    .names
+                    .get_pair_mut(i, j)
+                    .ok_or(MemfsError::InvalidConfig)?;
+                core::mem::swap(&mut a.name, &mut b.name);
+                self.file_mut(other)?.times.changed = date;
+                self.file_mut(old)?.times.changed = date;
+                return Ok(());
+            }
+        } else if exchange {
+            return Err(MemfsError::PathNotFound);
+        }
+        self.names.get_mut(i).ok_or(MemfsError::PathNotFound)?.name = to;
+        self.file_mut(old)?.times.changed = date;
+        if let Some(j) = dest {
+            self.remove_name(j, date)?;
+        }
+        Ok(())
     }
 
     /// Create an anonymous memory file funded by `owner_region` (`fos-9tcu`).
@@ -246,6 +555,9 @@ impl MemfsRuntime {
         if r.closed {
             return Err(MemfsError::RegionClosed);
         }
+        if self.next_id == u64::MAX {
+            return Err(MemfsError::NoSpace);
+        }
         let file_id = self.alloc_id();
         self.files
             .try_push(
@@ -253,13 +565,77 @@ impl MemfsRuntime {
                     file_id,
                     owner_region,
                     open_handles: 1,
-                    linked_mount: None,
+                    mount: None,
+                    mode: 0,
+                    times: FileTimes::default(),
+                    born: Moment::default(),
                     data: FallibleVec::new(),
                 },
                 budget,
             )
             .map_err(|_| MemfsError::OutOfMemory)?;
         Ok(file_id)
+    }
+
+    /// Grow by the difference. A quota refusal precedes allocation and an
+    /// allocator refusal gives the charge back before the caller sees it.
+    pub fn truncate_mem_file(
+        &mut self,
+        file: u64,
+        size: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), MemfsError> {
+        let f = self.file_mut(file)?;
+        let (owner, was) = (f.owner_region, f.data.len());
+        if size == was {
+            return Ok(());
+        }
+        if size < was {
+            // A short file must not keep a large buffer after the home has
+            // been refunded. Truncating to zero needs no allocation.
+            let smaller = &f.data.as_slice()[..size];
+            let mut body = FallibleVec::try_with_capacity(size, budget)
+                .map_err(|_| MemfsError::OutOfMemory)?;
+            body.try_extend_from_slice(smaller, budget)
+                .map_err(|_| MemfsError::OutOfMemory)?;
+            f.data = body;
+            self.refund_region(owner, was - size);
+            return Ok(());
+        }
+        let extra = size - was;
+        self.charge_region(owner, extra)?;
+        let body = &mut self.file_mut(file)?.data;
+        if body.try_extend_zeroed(extra, budget).is_err() {
+            self.refund_region(owner, extra);
+            return Err(MemfsError::OutOfMemory);
+        }
+        Ok(())
+    }
+
+    pub fn write_mem_file_at(
+        &mut self,
+        file: u64,
+        offset: usize,
+        bytes: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Result<(), MemfsError> {
+        let was = self.read_mem_file(file)?.len();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(MemfsError::BudgetExhausted)?;
+        if end > was {
+            self.truncate_mem_file(file, end, budget)?;
+        }
+        let body = &mut self.file_mut(file)?.data;
+        for (i, &byte) in (offset..end).zip(bytes) {
+            *body.get_mut(i).ok_or(MemfsError::InvariantViolation(
+                "short memory file after funded growth",
+            ))? = byte;
+        }
+        Ok(())
     }
 
     /// Append bytes to a memory file, strictly enforcing the owning region's byte limit (`fos-9tcu`).
@@ -269,26 +645,9 @@ impl MemfsRuntime {
         bytes: &[u8],
         budget: &mut AllocBudget,
     ) -> Result<usize, MemfsError> {
-        let Some(fpos) = self
-            .files
-            .as_slice()
-            .iter()
-            .position(|f| f.file_id == file_id && f.open_handles > 0)
-        else {
-            return Err(MemfsError::HandleInvalid);
-        };
-        let owner_region = self.files.as_slice()[fpos].owner_region;
-        // Charge BEFORE mutating file storage; refund cleanly on allocator OOM!
-        self.charge_region(owner_region, bytes.len())?;
-        if let Some(fm) = self.files.get_mut(fpos) {
-            if fm.data.try_extend_from_slice(bytes, budget).is_err() {
-                self.refund_region(owner_region, bytes.len());
-                return Err(MemfsError::OutOfMemory);
-            }
-            return Ok(fm.data.len());
-        }
-        self.refund_region(owner_region, bytes.len());
-        Err(MemfsError::HandleInvalid)
+        let offset = self.read_mem_file(file_id)?.len();
+        self.write_mem_file_at(file_id, offset, bytes, budget)?;
+        Ok(self.read_mem_file(file_id)?.len())
     }
 
     pub fn read_mem_file(&self, file_id: u64) -> Result<&[u8], MemfsError> {
@@ -306,26 +665,24 @@ impl MemfsRuntime {
     /// Close an open handle to a memory file; when final handle closes (and unlinked), reclaims
     /// ALL charged bytes back to the owning `RegionBudget` (`fos-9tcu`).
     pub fn close_mem_file(&mut self, file_id: u64) -> Result<(), MemfsError> {
-        let Some(fpos) = self
-            .files
-            .as_slice()
-            .iter()
-            .position(|f| f.file_id == file_id && f.open_handles > 0)
-        else {
-            return Err(MemfsError::HandleInvalid);
-        };
-        let (reclaim, owner_region, charged) = {
-            let fm = self.files.get_mut(fpos).ok_or(MemfsError::HandleInvalid)?;
-            fm.open_handles -= 1;
-            let should_reclaim = fm.open_handles == 0 && fm.linked_mount.is_none();
-            (should_reclaim, fm.owner_region, fm.data.len())
-        };
-        if reclaim {
-            let _removed = self
+        let f = self.file_mut(file_id)?;
+        f.open_handles = f
+            .open_handles
+            .checked_sub(1)
+            .ok_or(MemfsError::HandleInvalid)?;
+        self.reclaim_file(file_id)
+    }
+
+    fn reclaim_file(&mut self, file: u64) -> Result<(), MemfsError> {
+        let i = self.file_pos(file)?;
+        if self.files.as_slice()[i].open_handles == 0
+            && !self.names.as_slice().iter().any(|e| e.file == file)
+        {
+            let removed = self
                 .files
-                .try_swap_remove(fpos)
-                .expect("files index returned by lookup is in bounds");
-            self.refund_region(owner_region, charged);
+                .try_swap_remove(i)
+                .map_err(|_| MemfsError::HandleInvalid)?;
+            self.refund_region(removed.owner_region, removed.data.len());
         }
         Ok(())
     }
@@ -540,7 +897,11 @@ impl MemfsRuntime {
                     kind,
                     refcount: 0,
                     alive: true,
-                    prng_state: if seed == 0 { 0xA5A5_5A5A_1234_5678 } else { seed },
+                    prng_state: if seed == 0 {
+                        0xA5A5_5A5A_1234_5678
+                    } else {
+                        seed
+                    },
                 },
                 budget,
             )
@@ -580,7 +941,7 @@ impl MemfsRuntime {
         if m.backing == MountBacking::Persistent {
             return Err(MemfsError::DeviceNodeDeniedOnPersistentMount);
         }
-        if !authorized_cap {
+        if m.backing != MountBacking::MemoryDev || !authorized_cap {
             return Err(MemfsError::UnauthorizedDeviceTarget);
         }
         if self
@@ -635,6 +996,9 @@ impl MemfsRuntime {
         if m.backing == MountBacking::Persistent {
             return Err(MemfsError::DeviceNodeDeniedOnPersistentMount);
         }
+        if m.backing != MountBacking::MemoryDev {
+            return Err(MemfsError::UnauthorizedDeviceTarget);
+        }
         let Some(node) = self
             .dev_nodes
             .as_slice()
@@ -670,11 +1034,7 @@ impl MemfsRuntime {
     }
 
     /// Unlink a memory device node from its mount; keeps target alive if any open handle remains!
-    pub fn unlink_device_node(
-        &mut self,
-        mount_id: u64,
-        name_hash: u64,
-    ) -> Result<(), MemfsError> {
+    pub fn unlink_device_node(&mut self, mount_id: u64, name_hash: u64) -> Result<(), MemfsError> {
         let Some(pos) = self
             .dev_nodes
             .as_slice()
@@ -743,7 +1103,10 @@ impl MemfsRuntime {
         else {
             return Err(MemfsError::TargetNotFound);
         };
-        let tm = self.targets.get_mut(tpos).ok_or(MemfsError::TargetNotFound)?;
+        let tm = self
+            .targets
+            .get_mut(tpos)
+            .ok_or(MemfsError::TargetNotFound)?;
         match tm.kind {
             PseudoDeviceKind::Null => Ok(0),
             PseudoDeviceKind::Zero | PseudoDeviceKind::Full => {
@@ -796,6 +1159,26 @@ impl MemfsRuntime {
     /// - Exact target refcounts matching live mount entries + open handles; zero open handles to
     ///   dead targets!
     pub fn verify_invariants(&self) -> Result<(), MemfsError> {
+        for (i, entry) in self.names.as_slice().iter().enumerate() {
+            let (home, _) = self.directory(entry.mount)?;
+            let f = &self.files.as_slice()[self.file_pos(entry.file)?];
+            if f.owner_region != home || f.mount != Some(entry.mount) {
+                return Err(MemfsError::InvariantViolation("foreign memory file"));
+            }
+            if self.position(entry.mount, entry.name) != Some(i) {
+                return Err(MemfsError::InvariantViolation("duplicate memory file name"));
+            }
+        }
+        for f in self.files.as_slice() {
+            if f.data.capacity() != f.data.len() {
+                return Err(MemfsError::InvariantViolation(
+                    "unfunded memory file capacity",
+                ));
+            }
+            if f.open_handles == 0 && !self.names.as_slice().iter().any(|e| e.file == f.file_id) {
+                return Err(MemfsError::InvariantViolation("unreferenced memory file"));
+            }
+        }
         for r in self.regions.as_slice() {
             if r.used_bytes > r.limit_bytes {
                 return Err(MemfsError::InvariantViolation(
@@ -837,9 +1220,9 @@ impl MemfsRuntime {
             else {
                 return Err(MemfsError::InvariantViolation("dev node on unknown mount"));
             };
-            if m.backing == MountBacking::Persistent {
+            if m.backing != MountBacking::MemoryDev {
                 return Err(MemfsError::InvariantViolation(
-                    "device node existed on persistent mount",
+                    "device node outside memory devfs",
                 ));
             }
         }
