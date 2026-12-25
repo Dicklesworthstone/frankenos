@@ -12,6 +12,21 @@ This specification covers work item `STO.06`, design decision `DEC-12`, and firs
 
 * **`RegionBudget` (funded home under §7.3):** Tracks `limit_bytes` and `used_bytes`. Every byte allocated to a `MemFile` body or `PipeObject` ring buffer is charged atomically before admission and refunded atomically on truncate, shrink, or final close.
 * **`MemFile`:** Pager-less memory object backed by region-charged byte storage. Transitions: `Live -> UnlinkedOpen -> Reclaimed`. Reclaiming returns 100% of charged bytes to the owning `RegionBudget`.
+  * A regular-file mount names one funded home. Keep the complete final
+    component and mount identity for each name. An inode stays in that home
+    while it has a name or an open description. A second name or open
+    description owns no copy of the bytes. Removing the last name prevents
+    lookup. Recreating the name gives it a fresh identity, even when the old
+    open description still works.
+  * Charge growth including the zero-filled gap before changing any bytes.
+    Overwrites need no new charge. A failed growth leaves the old contents,
+    length and charge intact. Shrink refunds the removed bytes and later
+    extension reads as zeros. A zero-byte write cannot extend a file.
+  * Bound both inodes and names, including unlinked inodes still held open.
+    No new mount can use a closed home. Quota exhaustion, a name collision
+    and an allocation failure each leave the namespace intact.
+  * Refuse retirement while any file on the mount is open. Otherwise
+    release exactly that mount's names and charges without allocating.
 * **`PipeObject` (homed under §14.3):** Bounded kernel ring buffer with separate reader and writer open-file-description reference counts (`readers`, `writers`) and region byte charge for its ring capacity.
   * Producer exit closes the write end (`writers == 0`) without dropping buffered bytes; readers continue draining buffered data and observe EOF once empty.
   * Closing the final reference (`readers == 0 && writers == 0`) frees the ring buffer and reconciles the owning `RegionBudget` charge to zero.

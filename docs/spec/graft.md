@@ -415,7 +415,7 @@ The lab and the boot kernel decide these groups of calls with the same code
   and then makes the one change that it is told. Only the embedding knows whether a
   directory that is to go still has something in it. A file whose last name is
   removed stays as it is for whoever has it open. In the boot kernel the Warden
-  decides on each change that gets this far and has a record of it.
+  decides on each change to the persistent volume and has a record of it.
   `mknod` and `mknodat` take a type and the mode before the umask. Without a type
   they make a regular file. They can also make a FIFO or a socket inode. The latter
   has no listener. A FIFO has no file data on disk. Each kind needs its own Landlock
@@ -427,6 +427,26 @@ The lab and the boot kernel decide these groups of calls with the same code
   `EPERM` and record the refusal, including character device 0,0 which the Linux
   memory file system lets this user create. No device number grants authority.
   `Calls::nodes` checks the types, modes, times, names and refusals on both ISAs.
+- A zone has its own `/dev/shm` (§§14.3, 16.2, 18.8). Its regular files live
+  in the [memory filesystem](memfs.md). Like a pipe within the zone, they
+  never leave the region (R1). No name leads to another mount by a hard
+  link or rename. A copy out still needs the destination's authorization.
+  Search, owner modes, the umask and Landlock apply here too, including
+  through `/proc/self/fd`. No program can execute from this mount.
+  The boot instance funds 16 names, 16 inodes and 512 KiB of file contents.
+  Charge holes too. Refuse excess growth with `ENOSPC`. Compare the entire
+  UTF-8 component. Refuse names that exceed the boot path buffer, even when
+  their prefix names a file. Subdirectories, new symbolic links and special
+  files on this mount are outside this increment, as are file mappings.
+  A fork or a duplicate shares an opening and its position. Another open
+  has its own position, even via the descriptor directory. All names and
+  openings of an inode share its length, data, mode, times and locks.
+  Renaming over a file detaches its old openings from that name. Exchanging
+  two regular files swaps the names in one step, including in a full mount.
+  An unlink and a new file at the same name cannot redirect a live opening.
+  `fsync` has no disk work. At zone exit, close the remaining openings and
+  retire the mount with no allocation. Require its home to close at zero.
+- Path lookup and access checks continue through `name_calls`.
   `chdir` and `fchdir` need the right to search the directory each time, whoever
   opened it. `truncate` refuses in this order: a length below zero, the path, a
   directory, anything else that is no regular file, a read-only file system, a missing
