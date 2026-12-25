@@ -945,6 +945,7 @@ ISOLATED = {
     ),
     "fos-frame-x86_64": dict(
         root="frame/fos-frame-x86_64",
+        uefi=("x86_64",),
         targets={
             "src/lib.rs": ("lib", "fos_frame_x86_64", None),
             "tests/frm02.rs": ("test", "frm02", "frm02"),
@@ -1014,6 +1015,7 @@ ISOLATED = {
     ),
     "fos-frame-aarch64": dict(
         root="frame/fos-frame-aarch64",
+        uefi=("aarch64",),
         targets={
             "src/lib.rs": ("lib", "fos_frame_aarch64", None),
             "tests/frm03.rs": ("test", "frm03", "frm03"),
@@ -1059,6 +1061,7 @@ ISOLATED = {
     ),
     "fos-boot": dict(
         root="frame/fos-boot",
+        uefi=("x86_64", "aarch64"),
         targets={
             "src/lib.rs": ("lib", "fos_boot", "boot-info"),
             "src/main.rs": ("bin", "fos-boot", "fos-boot"),
@@ -2422,7 +2425,8 @@ def validate_isolated_manifest(isolated_map, *, expected_specs=None, require_all
                     and cases == want_cases,
                     f"isolated cases mismatch for {crate}/{suite}")
         if commands is not None and require_all:
-            require(f"{crate}-test" in commands and f"{crate}-clippy" in commands,
+            require({f"{crate}-test", f"{crate}-clippy",
+                     *(f"{crate}-{isa}-uefi-clippy" for isa in spec.get("uefi", ()))} <= set(commands),
                     f"missing isolated commands for {crate}")
     return True
 
@@ -2492,6 +2496,12 @@ def isolated_commands(remote):
         commands[f"{crate}-clippy"] = remote + ["clippy", *common, "--all-targets",
                                                 "--", "-D", "warnings"]
         commands[f"{crate}-test"] = remote + ["test", *common, "--no-fail-fast"]
+        # The host never compiles what is behind cfg(target_os = "uefi"), so its clippy says nothing of it.
+        for isa in spec.get("uefi", ()):
+            commands[f"{crate}-{isa}-uefi-clippy"] = remote + [
+                "clippy", "--manifest-path", manifest, "--locked", "-j", "2", "--target", isa + "-unknown-uefi",
+                "-Zbuild-std=core,alloc,compiler_builtins", "-Zbuild-std-features=compiler-builtins-mem",
+                "--", "-D", "warnings"]
     return commands
 
 

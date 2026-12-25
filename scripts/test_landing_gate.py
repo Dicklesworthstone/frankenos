@@ -3179,6 +3179,29 @@ class Landing(unittest.TestCase):
         self.assertEqual(no_doc[target], gate.MISSING)
         self.assertEqual(judged(None, "runner timeout")[target], gate.MISSING)
 
+        # fos-v9rb2: code for UEFI alone needs clippy for UEFI, or nobody ever lints it.
+        def alone(crate):
+            return any('target_os = "uefi"' in path.read_text()
+                       for path in (gate.ROOT / "crates" / gate.ISOLATED[crate]["root"]).rglob("src/**/*.rs"))
+        lanes = {name: command for name, command in commands.items() if name.endswith("-uefi-clippy")}
+        self.assertEqual({name.rsplit("-", 3)[0] for name in lanes},
+                         {crate for crate, spec in gate.ISOLATED.items() if spec["root"].startswith("frame/")
+                          and alone(crate)})
+        self.assertEqual({name: command[command.index("--target") + 1] for name, command in lanes.items()}, {
+            "fos-frame-x86_64-x86_64-uefi-clippy": "x86_64-unknown-uefi",
+            "fos-frame-aarch64-aarch64-uefi-clippy": "aarch64-unknown-uefi",
+            "fos-boot-x86_64-uefi-clippy": "x86_64-unknown-uefi",
+            "fos-boot-aarch64-uefi-clippy": "aarch64-unknown-uefi"})
+        body = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.2s\n"
+        for name, command in lanes.items():
+            with self.subTest(lane=name):
+                self.assertEqual(command[-3:], ["--", "-D", "warnings"])
+                expected = dict(self.expected, commands={name: command}, isolated={})
+                for rc, log, want in ((0, signed(command, body), gate.PASS), (101, signed(command, ""), gate.FAIL),
+                                      (0, body, gate.MISSING), (103, "", gate.MISSING), (None, "", gate.MISSING)):
+                    row = gate.record(expected, name, rc, log)
+                    self.assertEqual(gate.judge(expected, dict(manifest=expected, receipts=[row]))[name], want, (rc, log))
+
     def test_only_a_networked_crate_may_download_and_an_unreachable_host_is_not_a_failure(self):
         remote = ["rch", "exec", "--require-remote", "--", "cargo"]
         commands = gate.isolated_commands(remote)
