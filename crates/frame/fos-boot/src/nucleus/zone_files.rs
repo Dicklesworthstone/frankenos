@@ -10,6 +10,7 @@
 //! the controls of the same appendix: `ioctl`, `PR_SET_NAME` and the like.
 
 use fos_frame_api::trap::{ArmProcessor, Machine, Processor, X86Processor};
+use fos_nucleus_region::graft_tier0::console::Console;
 use linux_abi::common::ioctl::{FIOCLEX, FIONBIO, FIONCLEX, FIONREAD};
 
 use super::*;
@@ -922,9 +923,10 @@ fn open_name(proc: &LinuxProcState, file: usize, out: &mut BoundedSlice<'_>) -> 
             }
         }
         LinuxFd::PipeRead(_) | LinuxFd::PipeWrite(_) => numbered(out, b"pipe"),
-        LinuxFd::UnixSocket { .. } | LinuxFd::TcpSocket { .. } | LinuxFd::UdpSocket { .. } => {
-            numbered(out, b"socket")
-        }
+        LinuxFd::Local(_)
+        | LinuxFd::UnixSocket { .. }
+        | LinuxFd::TcpSocket { .. }
+        | LinuxFd::UdpSocket { .. } => numbered(out, b"socket"),
         LinuxFd::Made(Made::Counter(_)) => out.push_bytes(b"anon_inode:[eventfd]"),
         LinuxFd::Made(Made::Timer(_)) => out.push_bytes(b"anon_inode:[timerfd]"),
         LinuxFd::Made(Made::Set) => out.push_bytes(b"anon_inode:[eventpoll]"),
@@ -2308,6 +2310,8 @@ fn waiting(proc: &LinuxProcState, file: usize) -> Result<usize, i64> {
     let entry = proc.fds.get(file).and_then(Option::as_ref);
     Ok(match entry.ok_or(-LINUX_EBADF)? {
         LinuxFd::PipeRead(at) | LinuxFd::PipeWrite(at) => pipe(*at),
+        LinuxFd::Local(open) if open.listens() => return Err(-LINUX_EINVAL),
+        LinuxFd::Local(_) => 0,
         LinuxFd::UnixSocket { rx_pipe, .. } => pipe(*rx_pipe),
         LinuxFd::TcpSocket { is, .. } if is.listens() => return Err(-LINUX_EINVAL),
         LinuxFd::TcpSocket { stream, .. } => linux_wire(stream).ready,
@@ -2353,6 +2357,10 @@ pub(super) fn ioctl<I: LoadedIo>(
     // The ABI's request has 32 bits, as its descriptor has.
     let (request, number) = (u64::from(request as u32), number as u32 as usize);
     let is_terminal = matches!(entry, LinuxFd::ConsoleIn | LinuxFd::Console);
+    if is_terminal && let Some(reply) = Console::serial(proc.isa).read(request) {
+        let left = PAGE - arg as usize % PAGE;
+        return reply.copy_to(proc.isa, left, |bytes| linux_write_user(enter, arg, bytes));
+    }
     let has_none = matches!(
         entry,
         LinuxFd::Made(Made::Set)
@@ -3197,6 +3205,60 @@ pub(super) mod tests {
             assert_eq!((shown.exe(), shown.exe_ino), (&b"data/bin/hello"[..], ino));
             for tag in [11, 12, 13, 14] {
                 assert_eq!(told(&shown.program, tag), u64::from(GUEST_ID), "tag {tag}");
+            }
+        }
+    }
+
+    #[test]
+    fn fos_pi9y_the_console_writes_to_the_same_limit_as_linux() {
+        use linux_abi::common::ioctl::{TCGETS, TIOCGWINSZ};
+        use linux_abi::common::layout::winsize;
+
+        for (isa, initial) in [
+            (TargetIsa::X86_64, linux_abi::x86_64::CONSOLE_TERMIOS),
+            (TargetIsa::Aarch64, linux_abi::aarch64::CONSOLE_TERMIOS),
+        ] {
+            let mut instance = instance_of(isa);
+            let proc = &mut instance[0];
+            let edge = proc.window_base() + PAGE as u64;
+            for (request, record) in [
+                (TCGETS, initial.as_slice()),
+                (TIOCGWINSZ, &[0; winsize::STRIDE]),
+            ] {
+                for fd in 0..=2 {
+                    for left in 0..=record.len() + 1 {
+                        let at = edge - left as u64;
+                        let mut writes = Vec::new();
+                        let mut enter = |step: LoadedStep<'_>| match step {
+                            LoadedStep::WriteUser { va, src } if va == at => {
+                                if src.len() > left {
+                                    return Ok(LoadedStop::MemoryDenied);
+                                }
+                                writes.extend_from_slice(src);
+                                Ok(LoadedStop::MemoryOk(src.len()))
+                            }
+                            _ => Err("unexpected step"),
+                        };
+                        let result = ioctl::<NoLoadedIo>(
+                            &mut enter,
+                            proc,
+                            None,
+                            (fd, fd),
+                            (request | (1 << 40), at),
+                        );
+                        let fault = left < record.len();
+                        let count = if !fault {
+                            record.len()
+                        } else if isa == TargetIsa::Aarch64 && left > 0 {
+                            let width = size_of::<u64>();
+                            (left / width * width).max(1)
+                        } else {
+                            left
+                        };
+                        assert_eq!(result, Ok(if fault { -LINUX_EFAULT } else { 0 }));
+                        assert_eq!(writes, record[..count], "{isa:?} fd {fd} left {left}");
+                    }
+                }
             }
         }
     }
