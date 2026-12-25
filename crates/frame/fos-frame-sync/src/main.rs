@@ -1,5 +1,6 @@
 //! CLI diagnostic and verification driver for `fos-frame-sync` (`FRM.18`, `fos-4moud`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::env;
 use std::process::ExitCode;

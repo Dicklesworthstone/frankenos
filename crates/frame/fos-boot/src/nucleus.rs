@@ -24814,8 +24814,8 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
         return Err("reason=nucleus_no_memory");
     }
     let mut budget = AllocBudget {
-        allocations: 0,
         fail_at,
+        ..AllocBudget::unlimited()
     };
     let file = user.as_ref().and_then(|program| program.handoff);
     if let Some((seal, images)) = file {

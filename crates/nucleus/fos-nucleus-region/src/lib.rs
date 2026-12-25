@@ -794,6 +794,8 @@ pub enum InvariantViolation {
     },
     ObligationLeakUnrecorded(TicketId),
     TombstoneMissing(RegionId),
+    /// A close or a leak still to come has no room for its record.
+    CloseNotPaidFor,
 }
 
 /// Independent census of active regions vs tombstones (`fos-5f7m`).
@@ -1184,6 +1186,8 @@ pub struct RegionRuntime {
     leak_faults: FallibleVec<ObligationLeakRecord>,
     closed_events: FallibleVec<RegionClosedEvent>,
     cancel_evidence: FallibleVec<RegionCancelEvidence>,
+    /// Obligations that nobody has settled yet. `leak_faults` keeps room for each.
+    unsettled: usize,
 }
 
 /// A short borrow for process setup and handle calls. The scheduler keeps
@@ -1337,6 +1341,7 @@ impl RegionRuntime {
             leak_faults: FallibleVec::new(),
             closed_events: FallibleVec::new(),
             cancel_evidence: FallibleVec::new(),
+            unsettled: 0,
         })
     }
 
@@ -1468,6 +1473,12 @@ impl RegionRuntime {
             .checked_sub(grant.cpu)
             .ok_or(RegionError::Exhausted)?;
 
+        // Closing must not need memory (plan §7.5, "Paying for close"): the two records
+        // of every close still to come, this region's included, get their room now. All
+        // accounts but the root close once, and the root stands for the one opened here.
+        let closes = self.core.accounts.len() - self.closed_events.len();
+        self.closed_events.try_reserve(closes, budget)?;
+        self.cancel_evidence.try_reserve(closes, budget)?;
         // Allocate vectors fallibly with rollback before modifying parent balances.
         self.core.scratch_load.try_push(0, budget)?;
         if let Err(err) = self.core.accounts.try_push(child, budget) {
@@ -1557,6 +1568,7 @@ impl RegionRuntime {
             .escrow
             .checked_add(amount)
             .ok_or(RegionError::Exhausted)?;
+        self.reserve_leak_record(budget)?;
         let id = self.obligations.len();
         self.obligations.try_push(
             ObligationRecord {
@@ -1575,6 +1587,7 @@ impl RegionRuntime {
             return Err(err);
         }
         payer.escrow = next_escrow;
+        self.unsettled += 1;
         Ok(RegionReply::Permit(id))
     }
 
@@ -1607,6 +1620,7 @@ impl RegionRuntime {
             acc_mut.free += ticket.amount;
             rec.decision = ObligationDecision::Aborted;
         }
+        self.unsettled -= 1;
         Ok(())
     }
 
@@ -1626,6 +1640,7 @@ impl RegionRuntime {
         if self.core.account(owner)?.cpu_protected.is_none() {
             return Err(RegionError::Denied);
         }
+        self.reserve_leak_record(budget)?;
         let id = self.obligations.len();
         self.obligations.try_push(
             ObligationRecord {
@@ -1648,7 +1663,14 @@ impl RegionRuntime {
             let _ = self.obligations.pop();
             return Err(err);
         }
+        self.unsettled += 1;
         Ok(RegionReply::Queued(id))
+    }
+
+    /// Room for the leak records of all unsettled obligations and of one more, so that
+    /// reporting a leak while a region closes needs no memory.
+    fn reserve_leak_record(&mut self, budget: &mut AllocBudget) -> Result<(), RegionError> {
+        Ok(self.leak_faults.try_reserve(self.unsettled + 1, budget)?)
     }
 
     fn retire_service(
@@ -1695,6 +1717,7 @@ impl RegionRuntime {
                 .expect("ticket checked")
                 .decision = ObligationDecision::Retired;
         }
+        self.unsettled -= 1;
         Ok(())
     }
 
@@ -1756,8 +1779,8 @@ impl RegionRuntime {
         }
         let mut leaked = 0usize;
         if exiting {
-            // Phase 1: pre-record all ObligationLeakRecords fallibly BEFORE mutating any guest,
-            // account, or obligation so OOM rolls back atomically with zero partial state!
+            // Phase 1: record every leak BEFORE mutating any guest, account, or obligation.
+            // Taking the obligation reserved this room; were it missing, nothing changes.
             let mut pushed_leaks = 0usize;
             let total_tickets = self.obligations.len();
             for tid in 0..total_tickets {
@@ -1807,6 +1830,7 @@ impl RegionRuntime {
                     if let Some(rec) = self.obligations.get_mut(tid) {
                         rec.decision = ObligationDecision::Leaked;
                     }
+                    self.unsettled -= 1;
                     leaked += 1;
                 }
             }
@@ -1884,8 +1908,8 @@ impl RegionRuntime {
                     None => RegionOutcome::Ok,
                 };
 
-                // Pre-reserve the closed event & cancel-evidence slots BEFORE retiring objects or
-                // mutating balances so OOM rolls back atomically, then populate final balances
+                // Take the closed event & cancel-evidence slots, whose room `carve` reserved,
+                // BEFORE retiring objects or mutating balances, then populate final balances
                 // from LIVE post-teardown state!
                 let event_idx = self.closed_events.len();
                 self.closed_events.try_push(
@@ -2282,6 +2306,24 @@ impl RegionRuntime {
     /// FOS-INV-06 (obligation linearity/leak recording), and FOS-INV-07 (budget conservation).
     pub fn verify_invariants(&self) -> Result<(), InvariantViolation> {
         let accounts = self.core.accounts();
+
+        let closes = accounts
+            .iter()
+            .filter(|a| a.parent.is_some() && a.phase != RegionPhase::Closed)
+            .count();
+        let leaks = self
+            .obligations
+            .as_slice()
+            .iter()
+            .filter(|t| t.decision == ObligationDecision::Reserved)
+            .count();
+        if self.unsettled != leaks
+            || self.closed_events.capacity() - self.closed_events.len() < closes
+            || self.cancel_evidence.capacity() - self.cancel_evidence.len() < closes
+            || self.leak_faults.capacity() - self.leak_faults.len() < leaks
+        {
+            return Err(InvariantViolation::CloseNotPaidFor);
+        }
 
         for (id, acc) in accounts.iter().enumerate() {
             let entries = self.objects.owned_entry_count(id);

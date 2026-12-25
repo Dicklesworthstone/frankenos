@@ -1,6 +1,7 @@
 //! `atlasd query` answers one `SELECT` over the log of a hosted profile. `atlasd sta02 RUN` is one
 //! run of the engine's qualification. Both print JSON.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::io::Read as _;
 use std::process::ExitCode;

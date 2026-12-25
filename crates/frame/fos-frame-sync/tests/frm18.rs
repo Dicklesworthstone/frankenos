@@ -576,6 +576,13 @@ fn fos_pkf_allocator_failure_injection_cancellation_and_pi_donation() {
         Err(SyncError::AllocFailed)
     );
     assert_eq!(cpu, before_cpu);
+    // One failed allocation is not a full heap: the first mode recovers, the second does not.
+    let answers = |mut budget: AllocBudget| [(); 4].map(|()| budget.charge().is_ok());
+    assert_eq!(answers(AllocBudget::fail_on(2)), [true, false, true, true]);
+    assert_eq!(
+        answers(AllocBudget::fail_from(2)),
+        [true, false, false, false]
+    );
 
     // 2. Cancellation before acquire refused; cancellation inside critical section refused
     //    and delivered cleanly after release.

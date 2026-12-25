@@ -1,5 +1,6 @@
 //! Runnable CLI harness for `fos-refine` (`NUC.01/02` differential + `LAB.04` kernel oracles).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::env;
 use std::process::{Command, ExitCode};

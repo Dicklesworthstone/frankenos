@@ -1,5 +1,5 @@
 //! Focused `NUC.02` unit tests (`fos-yvfi6`), one per work unit. Expected values
-//! follow from the funding rules in `docs/spec/nucleus-regions.md` rather than from
+//! follow from the funding rules in `docs/spec/nucleus-objects.md` rather than from
 //! running the code: a funded region withholds 1 CPU unit of its own grant as its
 //! close reserve, a carve takes the child's whole grant from the parent, and each
 //! closure consumes its region's reserve once.
@@ -9,7 +9,7 @@ use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{HandleValue, RegionPhase};
 use fos_nucleus_region::{
     Budget, CancelKind, GuestId, ObligationDecision, ObligationHolder, ObligationKind,
-    ObligationLeakRecord, ROOT_REGION, RegionAccount, RegionError, RegionOp, RegionReply,
+    ObligationLeakRecord, Payer, ROOT_REGION, RegionAccount, RegionError, RegionOp, RegionReply,
     RegionRuntime, Traffic,
 };
 
@@ -1369,6 +1369,278 @@ fn fos_gmu0o_19_oom_audit_and_evidence_gap_accounting() {
     assert_eq!(sup.mode(), SupervisorMode::RecoveryMode);
     assert_eq!(sup.lost_audit_records(), 1);
     assert_eq!(sup.next_audit_seq(), seq_before + 1);
+}
+
+/// `fos-gmu0o.19`, plan §7.5 "Paying for close": opening a region and taking a
+/// permit reserve the room of every record that closing writes. So once memory
+/// has run out, each open region still reports its leaks, closes and gives its
+/// parent the whole grant back. An opening that finds no room changes nothing.
+#[test]
+fn fos_gmu0o_19_a_full_heap_keeps_no_region_open() {
+    const REGIONS: usize = 12;
+    const COST: u64 = 6;
+    let mut b = AllocBudget::unlimited();
+    let mut all = grant(400, 400, 128);
+    all.memory_limit = 128;
+    let mut rt = RegionRuntime::with_budget(all, true, 4096, &mut b).unwrap();
+    let start = balances(&rt.accounts()[ROOT_REGION]);
+
+    let mut open = Vec::new();
+    for at in 0..REGIONS {
+        let mut wants = grant(COST, 8, 0);
+        wants.traffic = traffic(0, 0);
+        let id = child(rt.step(RegionOp::CarveBudget(ROOT_REGION, wants), &mut b));
+        // Two permits and a queued turn that nobody settles, and an object.
+        permit(rt.step(RegionOp::Reserve(id, 1), &mut b));
+        permit(rt.step(RegionOp::Reserve(id, 2), &mut b));
+        let Ok(RegionReply::Queued(turn)) =
+            rt.step(RegionOp::QueueService(Payer::Member(id)), &mut b)
+        else {
+            panic!("queue");
+        };
+        handle(rt.step(RegionOp::Create(id, at as u64), &mut b));
+        rt.verify_invariants().unwrap();
+        open.push((id, turn));
+    }
+
+    let mut none = AllocBudget::fail_from(1);
+    for (done, &(id, turn)) in open.iter().enumerate() {
+        assert_eq!(
+            rt.step(RegionOp::Cancel(id), &mut none),
+            Ok(RegionReply::Done)
+        );
+        assert_eq!(
+            rt.step(RegionOp::DrainUntil(id, 10), &mut none),
+            Ok(RegionReply::Done)
+        );
+        assert_eq!(
+            rt.step(RegionOp::ExitMember(id), &mut none),
+            Ok(RegionReply::Exited { leaked: 2 }),
+            "region {id}"
+        );
+        assert_eq!(
+            rt.step(RegionOp::AbandonService(turn), &mut none),
+            Ok(RegionReply::Done)
+        );
+        for op in [RegionOp::Finalize(id), RegionOp::Close(id)] {
+            assert_eq!(rt.step(op, &mut none), Ok(RegionReply::Done), "{op:?}");
+        }
+        assert_eq!(rt.closed_events().len(), done + 1);
+        assert_eq!(rt.cancel_evidence().len(), done + 1);
+        assert_eq!(rt.leak_faults().len(), 3 * (done + 1));
+        rt.verify_invariants().unwrap();
+    }
+    assert_eq!(none.allocations, 0, "closing asked for memory");
+    let end = &rt.accounts()[ROOT_REGION];
+    assert_eq!((end.free, end.memory_unassigned), (start.1, start.4));
+
+    // Opening is where the room is paid for, so that is where it is refused.
+    let mut refused = 0;
+    for nth in 1.. {
+        for mut out in [AllocBudget::fail_on(nth), AllocBudget::fail_from(nth)] {
+            let mut fresh = RegionRuntime::new_cost(20, 4096, &mut b).unwrap();
+            let before = fresh.accounts().to_vec();
+            match fresh.carve_process(ROOT_REGION, Budget::cost(1), 2, 9, &mut out) {
+                Err(error) => {
+                    assert_eq!(error, RegionError::OutOfMemory);
+                    assert_eq!(fresh.accounts(), before, "allocation {nth}");
+                    refused += 1;
+                }
+                Ok((id, _)) => {
+                    assert!(out.allocations < nth);
+                    for op in [
+                        RegionOp::Cancel(id),
+                        RegionOp::Drain(id),
+                        RegionOp::Finalize(id),
+                        RegionOp::Close(id),
+                    ] {
+                        fresh.step(op, &mut AllocBudget::fail_from(1)).unwrap();
+                    }
+                }
+            }
+            fresh.verify_invariants().unwrap();
+        }
+        if refused < 2 * nth {
+            break;
+        }
+    }
+    // At least the two records of the close, each refused in both ways.
+    assert!(refused >= 4, "{refused}");
+}
+
+/// `fos-gmu0o.19`: a service launch that runs out of memory leaves nothing
+/// behind but the service's root mailbox, whichever of its allocations is refused
+/// and whether or not memory comes back for the undo. The same launch then
+/// succeeds, and the root region owes no more than after a launch at first try.
+#[test]
+fn fos_gmu0o_19_a_failed_launch_leaves_nothing_behind() {
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::bootfs::{
+        BootfsArchive, BootfsInput, MODE_EXEC, MODE_READ, build_bootfs,
+    };
+    use fos_nucleus_region::elf_loader::{
+        DEFAULT_PIE_LOAD_BIAS, ET_DYN, PF_R, PF_X, TargetIsa, build_minimal_elf64_image,
+    };
+    use fos_nucleus_region::init_supervisor::{
+        KernelServiceLaunchSpec, KernelServiceSupervisor, RestartPolicy, ServiceLifecycle,
+        ServiceManifest,
+    };
+    use fos_nucleus_region::process::ProcessManager;
+
+    let mut b = AllocBudget::unlimited();
+    let elf = build_minimal_elf64_image(
+        TargetIsa::X86_64,
+        ET_DYN,
+        0x0,
+        0x1000,
+        b"\x48\xc7\xc0\x3c\x00\x00\x00\x0f\x05",
+        PF_R | PF_X,
+        true,
+        false,
+        None,
+        &mut b,
+    )
+    .unwrap();
+    let built = build_bootfs(
+        &[BootfsInput {
+            path: "/bin/svc",
+            mode: MODE_READ | MODE_EXEC,
+            body: elf.as_slice(),
+        }],
+        &mut b,
+    )
+    .unwrap();
+    let launch = KernelServiceLaunchSpec {
+        service_id: 77,
+        bootfs_path: "/bin/svc",
+        isa: TargetIsa::X86_64,
+        pie_load_bias: DEFAULT_PIE_LOAD_BIAS,
+        region_grant: grant(10, 16, 4),
+        max_handle_slots: 8,
+        argv: &["/bin/svc"],
+        envp: &[],
+        stack_top: 0x0000_7FFF_F000_0000,
+        vdso_base: 0x0000_7FFF_E000_0000,
+        random_bytes: [1u8; 16],
+        service_mailbox_initial: 1,
+    };
+
+    let mut refused = 0;
+    'sweep: for nth in 1.. {
+        for (lasting, mut out) in [
+            (false, AllocBudget::fail_on(nth)),
+            (true, AllocBudget::fail_from(nth)),
+        ] {
+            let mut bootfs =
+                BootfsArchive::mount(built.image.as_slice(), Some(built.root_digest), &mut b)
+                    .unwrap();
+            let sealed = bootfs.open_sealed("/bin/svc", &mut b).unwrap();
+            let mut ksup = KernelServiceSupervisor::new(Rights::READ.bits(), 1, None, 8, 0);
+            let manifest = ServiceManifest::new(
+                77,
+                b"svc",
+                Rights::READ.bits(),
+                &[],
+                &[],
+                RestartPolicy::Permanent,
+                2,
+                100,
+                5,
+                20,
+                false,
+                false,
+            )
+            .unwrap()
+            .with_artifact_digest(sealed.file_hash);
+            ksup.register_manifest(manifest, &mut b).unwrap();
+            ksup.validate_and_plan_boot_order(&mut b).unwrap();
+            let mut regions =
+                RegionRuntime::with_budget(grant(100, 128, 8), true, 4096, &mut b).unwrap();
+            let mut processes = ProcessManager::try_new(ROOT_REGION, &mut b).unwrap();
+            let root = regions.accounts()[ROOT_REGION].clone();
+            let owes = |regions: &RegionRuntime| {
+                let root = &regions.accounts()[ROOT_REGION];
+                (root.free, root.memory_unassigned, root.memory_local)
+            };
+            let mut go = |starts_with: u64,
+                          out: &mut AllocBudget,
+                          ksup: &mut KernelServiceSupervisor,
+                          regions: &mut RegionRuntime,
+                          processes: &mut ProcessManager| {
+                let launch = KernelServiceLaunchSpec {
+                    service_mailbox_initial: starts_with,
+                    ..launch
+                };
+                ksup.launch_service(
+                    &launch,
+                    &mut bootfs,
+                    built.image.as_slice(),
+                    regions,
+                    processes,
+                    1,
+                    out,
+                )
+            };
+            // The root mailbox is one object and one handle to it.
+            let launched = (root.free - 10, root.memory_unassigned - 4, 2);
+            if go(1, &mut out, &mut ksup, &mut regions, &mut processes).is_ok() {
+                assert!(out.allocations < nth);
+                assert_eq!(owes(&regions), launched);
+                break 'sweep;
+            }
+            refused += 1;
+            let at = format!("allocation {nth}, lasting {lasting}");
+            // The parent has its grant back. It may keep the mailbox for the next launch.
+            let mailbox = regions.accounts()[ROOT_REGION].memory_local;
+            assert!([0, 2].contains(&mailbox), "{at}: {mailbox}");
+            assert_eq!(
+                owes(&regions),
+                (root.free, root.memory_unassigned, mailbox),
+                "{at}"
+            );
+            for (id, account) in regions.accounts().iter().enumerate().skip(1) {
+                assert_eq!(account.phase, RegionPhase::Closed, "{at}: region {id}");
+            }
+            for (id, _) in regions.accounts().iter().enumerate() {
+                let kept = if id == ROOT_REGION { mailbox / 2 } else { 0 };
+                assert_eq!(
+                    regions.objects.owned_entry_count(id) as u64,
+                    kept,
+                    "{at}: region {id}"
+                );
+            }
+            for pid in 0..processes.process_count() {
+                let left = processes
+                    .process(fos_nucleus_region::process::ProcessId(pid))
+                    .unwrap();
+                assert!(left.exit_result.is_some(), "{at}: process {pid}");
+            }
+            assert_eq!(processes.open_region_count(), 1, "{at}");
+            assert_eq!(ksup.loader_ledger().live_images, 0, "{at}");
+            assert_eq!(ksup.loader_ledger().live_staged_pages, 0, "{at}");
+            assert!(ksup.active_instance(77).is_none(), "{at}");
+            let slot = ksup.supervisor().service_slot(77).unwrap();
+            assert_eq!(slot.active_instances, 0, "{at}");
+            assert_ne!(slot.state, ServiceLifecycle::Starting, "{at}");
+            ksup.verify_all_invariants(&regions, &processes).unwrap();
+
+            // The mailbox starts with what the launch that succeeds says.
+            let live = go(2, &mut b, &mut ksup, &mut regions, &mut processes).unwrap();
+            assert_eq!(live.generation, 1, "{at}");
+            assert_eq!(
+                regions.objects.read_value(
+                    &regions.core,
+                    live.handle_table,
+                    live.service_mailbox_handle
+                ),
+                Ok(2),
+                "{at}"
+            );
+            assert_eq!(owes(&regions), launched, "{at}");
+            ksup.verify_all_invariants(&regions, &processes).unwrap();
+        }
+    }
+    assert!(refused >= 20, "{refused} refusals");
 }
 
 #[test]

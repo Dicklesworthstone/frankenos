@@ -10,6 +10,7 @@
 //! `registries/unsafe-crates.toml` as `fos-frame-aarch64/lib/fos_frame_aarch64`).
 #![no_std]
 #![deny(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod discovery;
 pub mod ecam;

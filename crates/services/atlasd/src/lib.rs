@@ -5,6 +5,7 @@
 //! several copies. [`project`](mod@project) and [`qualify`] belong to the qualification of the
 //! engine.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod hosted;
 pub mod project;

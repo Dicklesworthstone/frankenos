@@ -804,6 +804,8 @@ impl EpochDomain {
 pub struct AllocBudget {
     pub allocations: usize,
     pub fail_at: Option<usize>,
+    /// Every allocation after the failed one fails too, as when memory has run out.
+    pub lasting: bool,
 }
 
 impl AllocBudget {
@@ -811,19 +813,34 @@ impl AllocBudget {
         Self {
             allocations: 0,
             fail_at: None,
+            lasting: false,
         }
     }
 
+    /// Fail only the `nth` allocation. The ones after it succeed again.
     pub const fn fail_on(nth: usize) -> Self {
         Self {
             allocations: 0,
             fail_at: Some(nth),
+            lasting: false,
+        }
+    }
+
+    /// Fail the `nth` allocation and every later one: undoing the refused step gets no memory either.
+    pub const fn fail_from(nth: usize) -> Self {
+        Self {
+            allocations: 0,
+            fail_at: Some(nth),
+            lasting: true,
         }
     }
 
     pub fn charge(&mut self) -> Result<(), SyncError> {
         let next = self.allocations.saturating_add(1);
-        if self.fail_at == Some(next) {
+        if self
+            .fail_at
+            .is_some_and(|at| next == at || (self.lasting && next > at))
+        {
             self.allocations = next;
             return Err(SyncError::AllocFailed);
         }

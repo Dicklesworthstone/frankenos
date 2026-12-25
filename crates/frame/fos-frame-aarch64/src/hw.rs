@@ -19,8 +19,9 @@ use crate::mmu::{EarlyArmTables, LOADED, MAIR_VALUE, MmuError, TCR_VALUE_4K_39BI
 use crate::smp;
 use crate::vectors::{EntryPlan, ExceptionClass, UserTrap, decode_esr_el1, is_valid_vbar_el1};
 use fos_frame_api::trap::{
-    ArmProcessor, BlockPiece, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage, LoadedRecord, LoadedStep,
-    LoadedStop, LoadedWindow, Machine, PageAccess, Processor, THREAD_YIELD_ID, all_zero,
+    ArmProcessor, BlockPiece, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage,
+    LoadedRecord, LoadedStep, LoadedStop, LoadedWindow, Machine, PageAccess, Processor,
+    THREAD_YIELD_ID, all_zero,
 };
 use fos_frame_mm::{BootPages, BootStacks};
 const DEFAULT_PL011_BASE: u64 = 0x0900_0000;
@@ -492,6 +493,10 @@ fn install_el1(
         // FRM.10: map each PCI window writable. The scan and quiesce touch
         // none that failed to map, and say why.
         for w in ecam.iter().flatten() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the scan asks the live tables for each window"
+            )]
             let _ = tables.map_device(l1_phys, w.base, w.span());
         }
         asm!("mov {}, sp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
@@ -871,7 +876,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     let features = ArmFeatures::from_raw(raw_ids);
     if let Err(missing) = features.check_required(cfg.requested_granule) {
         let mut details = MarkerBuf::new();
-        let _ = write!(details, "missing={}", missing.as_str());
+        details.add(format_args!("missing={}", missing.as_str()));
         emit_marker("handoff", cfg.attempt, details.as_str(), false);
         psci_system_off();
     }
@@ -914,11 +919,10 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         psci_system_off();
     }
     let mut handoff_details = MarkerBuf::new();
-    let _ = write!(
-        handoff_details,
+    handoff_details.add(format_args!(
         "el={} granule={} desc={} pan=1 lse=1 gic={} entropy_sources={} transfer_wiped=1",
         features.current_el, cfg.requested_granule, desc_label, resources.gic_version, sources,
-    );
+    ));
     emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
 
     // 4. Enable PAN and load strict W^X EL1 translation tables (`SCTLR_EL1.WXN = 1`, guard unmapped).
@@ -926,21 +930,20 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         Ok(addr) => addr,
         Err(reason) => {
             let mut details = MarkerBuf::new();
-            let _ = write!(details, "reason={reason}");
+            details.add(format_args!("reason={reason}"));
             emit_marker("mmu", cfg.attempt, details.as_str(), false);
             psci_system_off();
         }
     };
     let mut mmu_details = MarkerBuf::new();
-    let _ = write!(
-        mmu_details,
+    mmu_details.add(format_args!(
         "granule=4096 levels=3 pan=1 wx=enforced wxn=1 guard=unmapped pl011={:x} gicd={:x} gicr={:x} hvc={} stack_mapped=1 handoff_mapped=1 bootinfo_bytes={} bootinfo_ro=1",
         resources.pl011_base,
         resources.gicd_base,
         resources.gicr_base,
         u8::from(resources.psci_hvc),
         cfg.boot.map_or(0, |b| b.wire.len()),
-    );
+    ));
     emit_marker("mmu", cfg.attempt, mmu_details.as_str(), true);
 
     // 5. Trigger real `brk #0` + guard-page Data Abort through our installed `VBAR_EL1` (`fos-hoi`).
@@ -995,10 +998,9 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     let info_dfsc = PF_LAST_ESR.load(Ordering::Acquire) & 0x3f;
     let protected = PF_COUNT.load(Ordering::Acquire).saturating_sub(pf_hits);
     let mut trap_details = MarkerBuf::new();
-    let _ = write!(
-        trap_details,
+    trap_details.add(format_args!(
         "vectors_mapped=1 brk_ec=0x3c brk_count={bp_hits} abort_ec=0x25 abort_count={pf_hits} dfsc={pf_dfsc} far_matched=1 info_write_fault=1 info_dfsc={info_dfsc} info_unchanged=1 protected={protected}",
-    );
+    ));
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
     component::check(&cfg);
     // 6. Configure GIC + Generic Timer with masked-during-init verification (`fos-hoi`).
@@ -1006,17 +1008,16 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         Ok(v) => v,
         Err(reason) => {
             let mut details = MarkerBuf::new();
-            let _ = write!(details, "reason={reason}");
+            details.add(format_args!("reason={reason}"));
             emit_marker("timer", cfg.attempt, details.as_str(), false);
             psci_system_off();
         }
     };
     let mut timer_details = MarkerBuf::new();
-    let _ = write!(
-        timer_details,
+    timer_details.add(format_args!(
         "source={source} ppi={} irqs={irqs} deferred_while_masked=1",
         resources.timer_ppi,
-    );
+    ));
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
     check_deadlines(cfg.attempt, timer.frequency_hz);
     threads::measure(timer.frequency_hz);
@@ -1086,7 +1087,12 @@ extern "C" fn fos_aarch64_ap_main(slot: u64, generation: u64) {
     let id = smp::own_affinity(mpidr_el1());
     // Fails if the window closed meanwhile: then the processor stays out.
     if word
-        .compare_exchange(open, smp::slot::reported(generation, id), Ordering::AcqRel, Ordering::Relaxed)
+        .compare_exchange(
+            open,
+            smp::slot::reported(generation, id),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
         .is_ok()
     {
         ap_joined_work(slot as usize);
@@ -1187,7 +1193,11 @@ fn start_secondaries(
         .wrapping_add(1);
     for report in &AP_REPORTS {
         report.store(0, Ordering::Relaxed);
-    } AP_ENTRY_FN.store(cfg.ap_entry.unwrap_or(fos_aarch64_ap_main) as *const () as u64, Ordering::Release);
+    }
+    AP_ENTRY_FN.store(
+        cfg.ap_entry.unwrap_or(fos_aarch64_ap_main) as *const () as u64,
+        Ordering::Release,
+    );
     let (mair, tcr, ttbr0, sctlr): (u64, u64, u64, u64);
     // SAFETY: Reads the BSP's own live MAIR_EL1, TCR_EL1, TTBR0_EL1 and
     // SCTLR_EL1, which reading does not change.
@@ -1639,10 +1649,21 @@ fn enter_user(
         let mut regs = [0; 31];
         regs[0] = value;
         // The linked worker uses integer registers only, so it keeps nothing here.
-        trap = enter_el0(EntryPlan { pc, sp, flags: 0 }, regs, &mut crate::vectors::ThreadState::FRESH.clone());
-        if step == UserStep::AfterBadHandle && (*EARLY_TABLES.get()).retire_user_image(root, image).is_ok() {
-            asm!("dsb ishst; tlbi vmalle1is; dsb ish; isb", options(nostack, preserves_flags));
-            let s = &mut (*USER_DATA.get())[0].0; s.fill(0); core::hint::black_box(s);
+        trap = enter_el0(
+            EntryPlan { pc, sp, flags: 0 },
+            regs,
+            &mut crate::vectors::ThreadState::FRESH.clone(),
+        );
+        if step == UserStep::AfterBadHandle
+            && (*EARLY_TABLES.get()).retire_user_image(root, image).is_ok()
+        {
+            asm!(
+                "dsb ishst; tlbi vmalle1is; dsb ish; isb",
+                options(nostack, preserves_flags)
+            );
+            let s = &mut (*USER_DATA.get())[0].0;
+            s.fill(0);
+            core::hint::black_box(s);
         }
     }
     if !image.accepts(step, trap) {
@@ -1844,7 +1865,10 @@ struct LoadedRun {
     user_ns: u64,
     tick: u64,
     free: [Option<u64>; LOADED_POOL],
-    parked: [Option<Parked>; LOADED_SPARES], boot_file: bool, bootstrap_retired: bool, kept: Option<KeptImage>,
+    parked: [Option<Parked>; LOADED_SPARES],
+    boot_file: bool,
+    bootstrap_retired: bool,
+    kept: Option<KeptImage>,
     /// How many processors the firmware lists.
     listed: u16,
     timer_hz: u64,
@@ -2698,6 +2722,10 @@ fn probe_nvme_if_present(
                 LoanPort::default(),
             ) {
                 Some(mut loan) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the loan keeps the result, and `close` returns it"
+                    )]
                     let _ = fos_frame_pci::nvme::probe_readonly(&mut loan);
                     loan.close()
                 }
@@ -2735,7 +2763,8 @@ fn scrub_raw_entropy(fw: &mut Option<[u8; 32]>, rndr: &mut Option<[u64; 4]>) {
     }
     *fw = None;
     if let Some(words) = rndr.as_mut() {
-        words.fill(0); core::hint::black_box(words);
+        words.fill(0);
+        core::hint::black_box(words);
     }
     *rndr = None;
     compiler_fence(Ordering::SeqCst);
@@ -2804,7 +2833,9 @@ impl LoadedRun {
         Self {
             free,
             clock: BootTimer::clock(frequency, fos_frame_api::Provenance::Native).ok(),
-            tick: crate::vectors::tick_count(frequency), boot_file, timer_hz: frequency,
+            tick: crate::vectors::tick_count(frequency),
+            boot_file,
+            timer_hz: frequency,
             ..Self::default()
         }
     }
@@ -3036,7 +3067,11 @@ impl LoadedRun {
     /// byte where it names no page, and a run for each block it names, from
     /// the pool where nothing was staged. A block it names nothing in goes
     /// back to the pool.
-    fn accept(&mut self, image: &LoadedImage, staged_window: LoadedWindow) -> Result<(), &'static str> {
+    fn accept(
+        &mut self,
+        image: &LoadedImage,
+        staged_window: LoadedWindow,
+    ) -> Result<(), &'static str> {
         self.accept_impl(image, staged_window)
         // Delegated below `set_tick` so ledgered unsafe line numbers stay fixed.
         //
@@ -3189,6 +3224,10 @@ impl LoadedRun {
             });
         if let Err(e) = remapped {
             self.last = None;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the first error, returned below, ends the boot"
+            )]
             let _ = self.release();
             return Err(e);
         }
@@ -3251,11 +3290,7 @@ impl LoadedRun {
 
     /// Two-phase ARMv8 break-before-make retirement: unlink and broadcast TLBI
     /// before zeroing `l2_user`/`l3_user`.
-    fn retire_tables(
-        &self,
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> Result<(), &'static str> {
+    fn retire_tables(&self, frames: LoadedFrames, image: &LoadedImage) -> Result<(), &'static str> {
         with_live_tables(|tables, root| tables.hide_loaded(root, frames, image))?;
         with_live_tables(|tables, root| tables.clear_loaded_tables(root, frames))
     }
@@ -3284,6 +3319,10 @@ impl LoadedRun {
                                     if orig[b].is_none()
                                         && let Some(new_run) = into[b].take()
                                     {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "the first error, returned below, ends the boot"
+                                        )]
                                         let _ = this.give(new_run);
                                     }
                                 }
@@ -3297,6 +3336,10 @@ impl LoadedRun {
                             if orig[b].is_none()
                                 && let Some(new_run) = into[b].take()
                             {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "the first error, returned below, ends the boot"
+                                )]
                                 let _ = this.give(new_run);
                             }
                         }
@@ -3379,6 +3422,10 @@ impl LoadedRun {
         if let Err(e) = released {
             self.last = None;
             self.image = None;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the first error, returned below, ends the boot"
+            )]
             let _ = self.release();
             return Err(e);
         }
@@ -3677,6 +3724,10 @@ fn run_cross_cpu_clock_rounds(cpu_id: usize, is_ap: bool) {
                 continue;
             }
             let raw = read_arm_clock_for_audit(cpu_id);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the audit keeps a step back itself, and `wants` refused a processor it does not know"
+            )]
             let _ = audit.record_locked(cpu_id, raw);
             local_samples = local_samples.saturating_add(1);
             if audit.is_complete() {
@@ -3729,11 +3780,8 @@ fn emit_cross_cpu_clock(
     SMP_CLOCK_DONE.store(0, Ordering::Relaxed);
     SMP_CLOCK_HINT.store(CROSS_CPU_HINT_NONE, Ordering::Relaxed);
     {
-        let audit = SMP_CLOCK_LOCK.lock(
-            0,
-            &fos_frame_mm::AlreadyMaskedIrq,
-            &fos_frame_mm::NoopYield,
-        );
+        let audit =
+            SMP_CLOCK_LOCK.lock(0, &fos_frame_mm::AlreadyMaskedIrq, &fos_frame_mm::NoopYield);
         audit.reset(online_cpus, CROSS_CPU_SAMPLES_PER_CPU, u64::MAX);
     }
     let before_stats = SMP_CLOCK_LOCK.stats();
@@ -3751,11 +3799,8 @@ fn emit_cross_cpu_clock(
 
     let after_stats = SMP_CLOCK_LOCK.stats();
     let summary = {
-        let audit = SMP_CLOCK_LOCK.lock(
-            0,
-            &fos_frame_mm::AlreadyMaskedIrq,
-            &fos_frame_mm::NoopYield,
-        );
+        let audit =
+            SMP_CLOCK_LOCK.lock(0, &fos_frame_mm::AlreadyMaskedIrq, &fos_frame_mm::NoopYield);
         audit.summary(
             expected_cpus,
             after_stats.acquires.saturating_sub(before_stats.acquires),
@@ -3794,8 +3839,7 @@ fn emit_cross_cpu_clock(
         if let Some((a, b)) = summary.first_missing_pair {
             suffix_ok &= write!(line, " first_missing={}->{}", a, b).is_ok();
         }
-        if suffix_ok
-            && writeln!(line, " {}", if summary.passed() { "ok" } else { "fail" }).is_ok()
+        if suffix_ok && writeln!(line, " {}", if summary.passed() { "ok" } else { "fail" }).is_ok()
         {
             pl011_write_str(line.as_str());
         }
@@ -3826,7 +3870,9 @@ pub fn read_arm_clock_serialized() -> u64 {
 /// allocator + `FRM.06` cross-CPU clock work, and returns the dense logical CPU ID (`1..`)
 /// if this processor joined the current generation.
 pub fn ap_join_and_frame_work(slot: u64, generation: u64) -> Option<usize> {
-    let word = usize::try_from(slot).ok().and_then(|at| AP_REPORTS.get(at))?;
+    let word = usize::try_from(slot)
+        .ok()
+        .and_then(|at| AP_REPORTS.get(at))?;
     let generation = generation as u16;
     let open = smp::slot::open(generation);
     if word.load(Ordering::Acquire) != open {
@@ -4414,7 +4460,7 @@ fn return_refused(elr: u64, frame: u64) -> bool {
 /// says so.
 fn refuses(pc: u64, flags: u64) -> bool {
     const SP: u64 = 0x40_0000;
-    let mut thread = crate::vectors::ThreadState::FRESH.clone();
+    let mut thread = crate::vectors::ThreadState::FRESH;
     let trap = enter_el0(EntryPlan { pc, sp: SP, flags }, [0; 31], &mut thread);
     (trap.pc, trap.sp, trap.syndrome) == (pc, SP, crate::vectors::REFUSED_RETURN)
 }

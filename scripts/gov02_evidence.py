@@ -49,7 +49,7 @@ CASES = (
         "invariants=57 allowlist=16 ledger_sites=2 models=22 abi_paths=4 unsafe_sites=2 edges=4",
     ),
     ("fn3-omitted-compiled-unsafe-site", 1, "UnsafeLedger 2 fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:14 UnledgeredUnsafeSite"),
-    ("fn3-freestanding-dropped-site", 1, "UnsafeLedger 190 fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1716 UnledgeredUnsafeSite"),
+    ("fn3-freestanding-dropped-site", 1, "UnsafeLedger 190 fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1724 UnledgeredUnsafeSite"),
     ("fn3-freestanding-orphan-ledger-row", 1, "UnsafeLedger 234 SITE-ARM-ORPHAN StaleLedgerRow"),
     ("fn3-forbidden-allowlist-facade", 1, "UnsafeCrates 17 fos-frame-api ForbiddenAllowlistEntry"),
     ("7nn-valid-graft-cap-control", 0, CLEAN.replace("edges=4", "edges=5")),

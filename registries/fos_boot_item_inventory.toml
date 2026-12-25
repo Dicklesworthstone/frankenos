@@ -1272,6 +1272,15 @@ status = "permitted"
 [[item]]
 file = "crates/frame/fos-boot/src/main.rs"
 module = "crate::uefi_entry"
+kind = "const"
+name = "OQ60_LEFT_OUT"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
 kind = "enum"
 name = "ArmTopology"
 class = "kernel_mechanism"

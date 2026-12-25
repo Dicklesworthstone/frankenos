@@ -2,6 +2,7 @@
 //! and dispatches destructor IDs. This code never follows a raw pointer.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub const UNWIND_TABLE_MAGIC: u32 = 0x554E_5731;
 pub const MAX_UNWIND_ENTRIES: usize = 32;

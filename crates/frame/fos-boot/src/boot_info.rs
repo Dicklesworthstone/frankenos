@@ -403,8 +403,8 @@ mod tests {
                     seal,
                     pages,
                     &mut fos_frame_sync::AllocBudget {
-                        allocations: 0,
                         fail_at,
+                        ..fos_frame_sync::AllocBudget::unlimited()
                     },
                 )
             };

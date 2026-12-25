@@ -9,7 +9,7 @@ use crate::idt::{Idt, IdtPointer, VECTOR_BP, VECTOR_NMI, VECTOR_PF};
 use crate::paging::make_leaf_4k;
 use crate::user::{self, Tss};
 use core::arch::asm;
-use core::fmt::Write;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 use fos_frame_api::unwind::component::{
     Bank, Boundary, Crossing, Cut, Failure, Fault, Layout, Machine, Observation, PAGE, Registers,
@@ -553,11 +553,10 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
         }
         if let Err(failure) = trial.outcome.ok_or("component_not_started")? {
             let mut line = MarkerBuf::new();
-            let _ = writeln!(
-                line,
-                "FOS_COMPONENT:failure arch=x86_64 attempt={} {failure}",
+            line.add(format_args!(
+                "FOS_COMPONENT:failure arch=x86_64 attempt={} {failure}\n",
                 cfg.attempt
-            );
+            ));
             com1_write_str(line.as_str());
             return Err("component_retirement");
         }
@@ -579,7 +578,7 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
 pub(super) fn check(cfg: &HandoffConfig<'_>) {
     if let Err(reason) = run(cfg) {
         let mut details = MarkerBuf::new();
-        let _ = write!(details, "reason={reason}");
+        details.add(format_args!("reason={reason}"));
         super::emit_marker("timer", cfg.attempt, details.as_str(), false);
         super::poweroff_qemu();
     }

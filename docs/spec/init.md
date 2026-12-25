@@ -45,6 +45,7 @@ This specification covers work item `RTM.07` (`fos-i83f3`, first gate `G1`, no d
 * `OrdinaryAuditFull`: Ordinary audit emitters fail closed when ordinary capacity is saturated without touching `init`'s reserve.
 * `AuditReserveExhausted`: Exhausting `init`'s reserve enters `SupervisorMode::AuditDegradedRecovery` without blocking on stopped `witnessd`.
 * `RestartIntensityExceeded`: Exceeding `max_restarts` within `window_ticks` rejects restart and escalates `critical` services into `SupervisorMode::RecoveryMode`.
+* A launch refused halfway, for example because memory ran out (`fos-gmu0o.19`): the new region closes and its grant goes back to the root region, the process ends, and the loaded program is released. This also holds if no memory comes back for the undo. Only the service's root mailbox stays, for the next launch. An object is charged to its home until the home closes, so a new mailbox for each failed launch would use the root region up.
 
 ## Nerve interface
 

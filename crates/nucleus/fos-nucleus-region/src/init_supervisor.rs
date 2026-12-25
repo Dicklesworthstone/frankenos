@@ -1251,6 +1251,7 @@ struct LiveServiceBinding {
 struct ServiceRootBinding {
     service_id: u64,
     root_mailbox_handle: HandleValue,
+    /// How many launches have succeeded.
     generation: u32,
 }
 
@@ -1481,11 +1482,8 @@ impl KernelServiceSupervisor {
     fn rollback_kernel_child(
         regions: &mut RegionRuntime,
         child: RegionId,
-        _budget: &mut AllocBudget,
+        budget: &mut AllocBudget,
     ) {
-        // Use a dedicated teardown reserve so caller AllocBudget exhaustion during launch/restart
-        // rollback can never prevent closing and refunding the uncommitted child region.
-        let mut teardown_budget = AllocBudget::unlimited();
         for op in [
             RegionOp::Cancel(child),
             RegionOp::Drain(child),
@@ -1494,10 +1492,11 @@ impl KernelServiceSupervisor {
         ] {
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "idempotent child-region teardown walk during failed launch rollback; earlier phases may already be settled"
+                reason = "the child is open and holds no permit, guest or child, so no step finds it busy, and opening it paid for its close, so none needs memory; the assertion below checks the end"
             )]
-            let _ = regions.step(op, &mut teardown_budget);
+            let _ = regions.step(op, budget);
         }
+        debug_assert!(regions.accounts()[child].phase == RegionPhase::Closed);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1511,7 +1510,6 @@ impl KernelServiceSupervisor {
         process_id: Option<ProcessId>,
         grant_id: Option<GrantId>,
         transient_dup: Option<HandleValue>,
-        release_root: Option<HandleValue>,
         child_region: RegionId,
         staged: Option<StagedElfImage>,
         budget: &mut AllocBudget,
@@ -1519,44 +1517,82 @@ impl KernelServiceSupervisor {
         if stop_supervisor {
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "rolling back just-started supervisor state while returning primary allocation failure"
+                reason = "only refused when the audit has no room for the stop; the launch reserved the slot whose lack brings it here, so this is a second line, and the caller already gets the first failure"
             )]
             let _ = self.supervisor.stop_service(service_id, now_tick, budget);
         }
         if let Some(pid) = process_id {
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "exiting uncommitted process during failed launch rollback"
+                reason = "only a missing process or one with live children is refused; this one was spawned by the same launch and has run nothing"
             )]
             let _ = processes.exit_process(pid, RegionOutcome::Faulted, -1);
         }
         if let Some(gid) = grant_id {
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "revoking uncommitted grant during failed launch rollback"
+                reason = "only an unknown grant is refused; the same launch registered this one"
             )]
             let _ = processes.revoke_grant(gid);
         }
         if let Some(dup) = transient_dup {
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "releasing transient duplicated mailbox handle during failed transfer rollback"
+                reason = "only a stale handle is refused, and the failed transfer left this one in its slot; the memory budget pays only for the event line, whose loss is counted"
             )]
             let _ = regions
                 .objects
                 .release(&mut regions.core, regions.table_id, dup, budget);
         }
-        if let Some(root_h) = release_root {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "releasing newly created root mailbox handle during failed launch rollback"
-            )]
-            let _ = regions.step(RegionOp::Release(root_h), budget);
-        }
         Self::rollback_kernel_child(regions, child_region, budget);
         if let Some(img) = staged {
             release_staged_elf(img, &mut self.loader_ledger);
         }
+    }
+
+    /// The place in `roots` of the service's root mailbox. The first launch creates it, and it stays
+    /// even if that launch fails. Its object is charged to the root region until that region closes,
+    /// so a new one for each failed launch would use the root region up.
+    fn root_mailbox(
+        &mut self,
+        spec: &KernelServiceLaunchSpec<'_>,
+        regions: &mut RegionRuntime,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, KernelServiceError> {
+        let known = self
+            .roots
+            .as_slice()
+            .iter()
+            .position(|root| root.service_id == spec.service_id);
+        if let Some(at) = known {
+            let root = &self.roots.as_slice()[at];
+            if root.generation == 0 {
+                // No launch has succeeded yet, so this one says what the mailbox starts with.
+                regions.objects.write_value(
+                    &regions.core,
+                    regions.table_id,
+                    root.root_mailbox_handle,
+                    spec.service_mailbox_initial,
+                )?;
+            }
+            return Ok(at);
+        }
+        self.roots
+            .try_reserve(1, budget)
+            .map_err(|_| InitError::OutOfMemory)?;
+        let create = RegionOp::Create(ROOT_REGION, spec.service_mailbox_initial);
+        let RegionReply::Handle(root_mailbox_handle) = regions.step(create, budget)? else {
+            return Err(RegionError::WrongPhase.into());
+        };
+        let root = ServiceRootBinding {
+            service_id: spec.service_id,
+            root_mailbox_handle,
+            generation: 0,
+        };
+        self.roots
+            .try_push(root, budget)
+            .map_err(|_| InitError::OutOfMemory)?;
+        Ok(self.roots.len() - 1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1615,23 +1651,13 @@ impl KernelServiceSupervisor {
             }
         }
 
-        // Pre-reserve supervisor audit, root-binding, and live-binding slots BEFORE touching
+        // Pre-reserve supervisor audit and live-binding slots BEFORE touching
         // bootfs/RegionRuntime/ProcessManager so Step 5 and binding publication can never OOM
         // and leave InitSupervisor desynchronized from KernelServiceSupervisor!
         let needed_audit = if is_restart { 2 } else { 1 };
         self.supervisor
             .ensure_audit_headroom(slot.manifest.pinned_boot_chain, needed_audit)?;
         self.supervisor.try_reserve_audit(needed_audit, budget)?;
-        if !self
-            .roots
-            .as_slice()
-            .iter()
-            .any(|r| r.service_id == spec.service_id)
-        {
-            self.roots
-                .try_reserve(1, budget)
-                .map_err(|_| InitError::OutOfMemory)?;
-        }
         self.bindings
             .try_reserve(1, budget)
             .map_err(|_| InitError::OutOfMemory)?;
@@ -1649,7 +1675,16 @@ impl KernelServiceSupervisor {
         let initial_sp = stack.initial_sp;
         let staged_pages = staged.staged_pages;
 
-        // 2. Carve funded child region & isolated per-process handle table in RegionRuntime.
+        // 2. Find or create the supervisor's root mailbox. Carve funded child region & isolated
+        //    per-process handle table in RegionRuntime.
+        let root = match self.root_mailbox(spec, regions, budget) {
+            Ok(at) => at,
+            Err(err) => {
+                release_staged_elf(staged, &mut self.loader_ledger);
+                return Err(err);
+            }
+        };
+        let root_mailbox_handle = self.roots.as_slice()[root].root_mailbox_handle;
         let granted_rights = Rights::from_bits(
             slot.manifest.capability_rights_mask & self.supervisor.root_rights_mask,
         );
@@ -1667,35 +1702,9 @@ impl KernelServiceSupervisor {
             }
         };
 
-        // 3. Create or reuse the supervisor's root mailbox handle and transfer an attenuated
-        //    duplicate into the service's isolated handle table.
-        let existing_root = self
-            .roots
-            .as_slice()
-            .iter()
-            .position(|r| r.service_id == spec.service_id);
-        let (root_mailbox_handle, created_root) = match existing_root {
-            Some(idx) => (self.roots.as_slice()[idx].root_mailbox_handle, false),
-            None => match regions.step(
-                RegionOp::Create(ROOT_REGION, spec.service_mailbox_initial),
-                budget,
-            ) {
-                Ok(RegionReply::Handle(h)) => (h, true),
-                Ok(_) => {
-                    Self::rollback_kernel_child(regions, child_region, budget);
-                    release_staged_elf(staged, &mut self.loader_ledger);
-                    return Err(RegionError::WrongPhase.into());
-                }
-                Err(err) => {
-                    Self::rollback_kernel_child(regions, child_region, budget);
-                    release_staged_elf(staged, &mut self.loader_ledger);
-                    return Err(err.into());
-                }
-            },
-        };
-
+        // 3. Transfer an attenuated duplicate of the root mailbox handle into the service's
+        //    isolated handle table.
         let dup_mask = granted_rights.union(Rights::TRANSFER);
-        let root_opt = created_root.then_some(root_mailbox_handle);
         let transient_dup = match regions.objects.duplicate(
             &mut regions.core,
             regions.table_id,
@@ -1714,7 +1723,6 @@ impl KernelServiceSupervisor {
                     None,
                     None,
                     None,
-                    root_opt,
                     child_region,
                     Some(staged),
                     budget,
@@ -1745,7 +1753,6 @@ impl KernelServiceSupervisor {
                     None,
                     None,
                     Some(transient_dup),
-                    root_opt,
                     child_region,
                     Some(staged),
                     budget,
@@ -1766,7 +1773,6 @@ impl KernelServiceSupervisor {
                     None,
                     None,
                     None,
-                    root_opt,
                     child_region,
                     Some(staged),
                     budget,
@@ -1790,7 +1796,6 @@ impl KernelServiceSupervisor {
                         None,
                         None,
                         None,
-                        root_opt,
                         child_region,
                         Some(staged),
                         budget,
@@ -1811,7 +1816,6 @@ impl KernelServiceSupervisor {
                     None,
                     Some(grant_id),
                     None,
-                    root_opt,
                     child_region,
                     Some(staged),
                     budget,
@@ -1845,7 +1849,6 @@ impl KernelServiceSupervisor {
                     None,
                     Some(grant_id),
                     None,
-                    root_opt,
                     child_region,
                     Some(staged),
                     budget,
@@ -1897,7 +1900,6 @@ impl KernelServiceSupervisor {
                     None,
                     Some(grant_id),
                     None,
-                    root_opt,
                     child_region,
                     Some(staged),
                     budget,
@@ -1926,7 +1928,6 @@ impl KernelServiceSupervisor {
                     Some(process_id),
                     Some(grant_id),
                     None,
-                    root_opt,
                     child_region,
                     Some(staged),
                     budget,
@@ -1935,46 +1936,7 @@ impl KernelServiceSupervisor {
             }
         };
 
-        let generation = match existing_root {
-            Some(idx) => {
-                let next_gen = self.roots.as_slice()[idx].generation.saturating_add(1);
-                if let Some(rm) = self.roots.get_mut(idx) {
-                    rm.generation = next_gen;
-                }
-                next_gen
-            }
-            None => {
-                if self
-                    .roots
-                    .try_push(
-                        ServiceRootBinding {
-                            service_id: spec.service_id,
-                            root_mailbox_handle,
-                            generation: 1,
-                        },
-                        budget,
-                    )
-                    .is_err()
-                {
-                    self.rollback_kernel_launch(
-                        regions,
-                        processes,
-                        spec.service_id,
-                        now_tick,
-                        true,
-                        Some(process_id),
-                        Some(grant_id),
-                        None,
-                        root_opt,
-                        child_region,
-                        Some(staged),
-                        budget,
-                    );
-                    return Err(InitError::OutOfMemory.into());
-                }
-                1
-            }
-        };
+        let generation = self.roots.as_slice()[root].generation.saturating_add(1);
 
         let instance = KernelServiceInstance {
             service_id: spec.service_id,
@@ -2007,13 +1969,6 @@ impl KernelServiceSupervisor {
             )
             .is_err()
         {
-            if created_root {
-                let _ = self.roots.pop();
-            } else if let Some(idx) = existing_root
-                && let Some(rm) = self.roots.get_mut(idx)
-            {
-                rm.generation = rm.generation.saturating_sub(1);
-            }
             self.rollback_kernel_launch(
                 regions,
                 processes,
@@ -2023,7 +1978,6 @@ impl KernelServiceSupervisor {
                 Some(process_id),
                 Some(grant_id),
                 None,
-                root_opt,
                 child_region,
                 None,
                 budget,
@@ -2034,6 +1988,9 @@ impl KernelServiceSupervisor {
                 .live_staged_pages
                 .saturating_sub(staged_pages);
             return Err(InitError::OutOfMemory.into());
+        }
+        if let Some(root) = self.roots.get_mut(root) {
+            root.generation = generation;
         }
         Ok(instance)
     }

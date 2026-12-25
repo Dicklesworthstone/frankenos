@@ -11,6 +11,7 @@
 //! (admitted in `registries/unsafe-crates.toml` as `fos-frame-x86_64/lib/fos_frame_x86_64`).
 #![no_std]
 #![deny(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod acpi;
 pub mod cpuid;

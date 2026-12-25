@@ -660,6 +660,8 @@ ISOLATED = {
                 "fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence",
                 "fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases",
                 "fos_gmu0o_19_oom_audit_and_evidence_gap_accounting",
+                "fos_gmu0o_19_a_full_heap_keeps_no_region_open",
+                "fos_gmu0o_19_a_failed_launch_leaves_nothing_behind",
                 "fos_b62dp_template_allow_egress_enforcement_all_seven_templates",
             ],
             "nuc14": [

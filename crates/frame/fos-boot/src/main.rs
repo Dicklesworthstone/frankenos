@@ -8,6 +8,7 @@
 #![cfg_attr(target_os = "uefi", no_std)]
 #![cfg_attr(target_os = "uefi", no_main)]
 #![deny(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 mod cfg;
 
@@ -497,15 +498,22 @@ mod uefi_entry {
     ];
     const EFI_VAR_NV_BS_RT: u32 = 0x0000_0007;
 
-    pub(super) fn write_oq60_nvram(rs: &EfiRuntimeServices, payload: &[u8]) {
-        let _ = (rs.set_variable)(
+    /// Whether the firmware stored `payload` in the variable. If not, the
+    /// variable holds what it held before.
+    pub(super) fn write_oq60_nvram(rs: &EfiRuntimeServices, payload: &[u8]) -> bool {
+        let status = (rs.set_variable)(
             FOS_OQ60_VAR_NAME.as_ptr(),
             &FOS_OQ60_VENDOR_GUID,
             EFI_VAR_NV_BS_RT,
             payload.len(),
             payload.as_ptr().cast::<c_void>(),
         );
+        status == EFI_SUCCESS
     }
+
+    /// In place of the lines that found no room, for the script that reads
+    /// the variable: it takes a failed `FOS_BOOT` line for a blocker.
+    const OQ60_LEFT_OUT: &str = "FOS_BOOT:probe reason=lines_left_out fail\n";
 
     /// Writes the probe's lines, each through the recorder it is given.
     type ProbeLines<'a> = dyn FnMut(&mut dyn FnMut(&str)) + 'a;
@@ -519,15 +527,27 @@ mod uefi_entry {
     fn firmware_probe(st: &EfiSystemTable, rs: &EfiRuntimeServices, lines: &mut ProbeLines) -> ! {
         let mut nvram_buf = [0u8; 2048];
         let mut nvram_len = 0usize;
+        let mut left_out = false;
         lines(&mut |s: &str| {
             con_out_write_ascii(st, s);
-            let b = s.as_bytes();
-            let avail = nvram_buf.len().saturating_sub(nvram_len);
-            let take = b.len().min(avail);
-            nvram_buf[nvram_len..nvram_len + take].copy_from_slice(&b[..take]);
-            nvram_len += take;
+            // A line goes in whole or not at all: half a number reads as
+            // another one. The room for the note stays free.
+            let end = nvram_len + s.len();
+            if left_out || end + OQ60_LEFT_OUT.len() > nvram_buf.len() {
+                left_out = true;
+                return;
+            }
+            nvram_buf[nvram_len..end].copy_from_slice(s.as_bytes());
+            nvram_len = end;
         });
-        write_oq60_nvram(rs, &nvram_buf[..nvram_len]);
+        if left_out {
+            let end = nvram_len + OQ60_LEFT_OUT.len();
+            nvram_buf[nvram_len..end].copy_from_slice(OQ60_LEFT_OUT.as_bytes());
+            nvram_len = end;
+        }
+        if !write_oq60_nvram(rs, &nvram_buf[..nvram_len]) {
+            con_out_write_ascii(st, "FOS_OQ60:nvram reason=not_stored fail\n");
+        }
         (rs.reset_system)(EFI_RESET_SHUTDOWN, 0, 0, core::ptr::null());
     }
 
@@ -834,14 +854,12 @@ mod uefi_entry {
         with_map_buffer(|buf| {
             let (map, stride, _) = memory_map(bs, buf)?;
             if probe {
-                use core::fmt::Write as _;
                 let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
-                let _ = writeln!(
-                    line,
-                    "FOS_OQ60:table_memory rsdp={:?} dtb={:?}",
+                line.add(format_args!(
+                    "FOS_OQ60:table_memory rsdp={:?} dtb={:?}\n",
                     table_memory_type(map, stride, rsdp, 36),
                     table_memory_type(map, stride, dtb, 40)
-                );
+                ));
                 con_out_write_ascii(st, line.as_str());
                 // Printed via UEFI ConOut (not hardcoded QEMU PL011) before ExitBootServices.
                 //
@@ -1082,13 +1100,11 @@ mod uefi_entry {
             firmware_probe(st, rs, &mut |record_line: &mut dyn FnMut(&str)| {
                 #[cfg(target_arch = "aarch64")]
                 {
-                    use core::fmt::Write as _;
                     let ids = fos_frame_aarch64::hw::probe_arm_ids();
                     let feats = fos_frame_aarch64::features::ArmFeatures::from_raw(ids);
                     let mut line = fos_frame_aarch64::markers::MarkerBuf::new();
-                    let _ = writeln!(
-                        line,
-                        "FOS_OQ60:probe arch=aarch64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} dtb=0x{:x} efi_rng={} el={} g4k={} g16k={} pa={} pan={} lse={} rndr={} gic_sysregs={}",
+                    line.add(format_args!(
+                        "FOS_OQ60:probe arch=aarch64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} dtb=0x{:x} efi_rng={} el={} g4k={} g16k={} pa={} pan={} lse={} rndr={} gic_sysregs={}\n",
                         boot_cfg.attempt(),
                         text_start,
                         text_end,
@@ -1103,13 +1119,12 @@ mod uefi_entry {
                         u8::from(feats.lse),
                         u8::from(feats.rndr),
                         u8::from(feats.gic_sysregs),
-                    );
+                    ));
                     record_line(line.as_str());
                     if let Some(a) = acpi {
                         let mut al = fos_frame_aarch64::markers::MarkerBuf::new();
-                        let _ = writeln!(
-                            al,
-                            "FOS_OQ60:acpi pl011=0x{:x} spcr_type={} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={} mcfg={}",
+                        al.add(format_args!(
+                            "FOS_OQ60:acpi pl011=0x{:x} spcr_type={} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={} mcfg={}\n",
                             a.pl011_base,
                             a.spcr_interface_type,
                             a.gic_version,
@@ -1121,14 +1136,13 @@ mod uefi_entry {
                             a.timer_ppi,
                             u8::from(a.psci_hvc),
                             u8::from(a.ecam[0].is_some()),
-                        );
+                        ));
                         record_line(al.as_str());
                     }
                     if let Some(d) = dtb {
                         let mut dl = fos_frame_aarch64::markers::MarkerBuf::new();
-                        let _ = writeln!(
-                            dl,
-                            "FOS_OQ60:dtb pl011=0x{:x} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={}",
+                        dl.add(format_args!(
+                            "FOS_OQ60:dtb pl011=0x{:x} gic_ver={} gicd=0x{:x} gicr=0x{:x} gicc=0x{:x} its=0x{:x} msi=0x{:x} ppi={} psci_hvc={}\n",
                             d.pl011_base,
                             d.gic_version,
                             d.gicd_base,
@@ -1138,7 +1152,7 @@ mod uefi_entry {
                             d.gic_msi_frame_base,
                             d.timer_ppi,
                             u8::from(d.psci_hvc),
-                        );
+                        ));
                         record_line(dl.as_str());
                     }
                 }
@@ -2931,6 +2945,13 @@ fn enter_nucleus(
                 arp_resolved = Some(resolved);
             }
             if cfg.net_tcp_port.is_some() || cfg.net_http_port.is_some() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "every reader of the line looks for the fields it needs"
+                )]
+                let mut add = |field: core::fmt::Arguments<'_>| {
+                    let _ = marker.write_fmt(field);
+                };
                 match arp {
                     Ok(arp) => {
                         if let Some(port) = cfg.net_tcp_port {
@@ -2946,14 +2967,13 @@ fn enter_nucleus(
                                 fos_boot::nucleus::NET_TCP_RX_POLLS,
                             ) {
                                 Ok(rep) => {
-                                    let _ = write!(
-                                        marker,
+                                    add(format_args!(
                                         " tcp=ok:{}:{}/{}",
                                         rep.echo_len, rep.frames_sent, rep.frames_received
-                                    );
+                                    ));
                                 }
                                 Err(reason) => {
-                                    let _ = write!(marker, " tcp=err:{reason}");
+                                    add(format_args!(" tcp=err:{reason}"));
                                 }
                             }
                         }
@@ -2971,23 +2991,22 @@ fn enter_nucleus(
                                 fos_boot::nucleus::NET_TCP_RX_POLLS,
                             ) {
                                 Ok(rep) => {
-                                    let _ = write!(
-                                        marker,
+                                    add(format_args!(
                                         " http=ok:{}:{}:",
                                         rep.status_code, rep.body_len
-                                    );
+                                    ));
                                     for b in rep.body_hash8 {
-                                        let _ = write!(marker, "{b:02x}");
+                                        add(format_args!("{b:02x}"));
                                     }
                                 }
                                 Err(reason) => {
-                                    let _ = write!(marker, " http=err:{reason}");
+                                    add(format_args!(" http=err:{reason}"));
                                 }
                             }
                         }
                     }
                     Err(reason) => {
-                        let _ = write!(marker, " net=err:{reason}");
+                        add(format_args!(" net=err:{reason}"));
                     }
                 }
             }
@@ -3000,6 +3019,10 @@ fn enter_nucleus(
             } else {
                 "x86_64"
             };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the claim keeps the outcome, and Frame prints it"
+            )]
             let _ =
                 fos_boot::nucleus::write_boot_console(console, arch, cfg.attempt(), CONSOLE_POLLS);
         }
@@ -3260,7 +3283,6 @@ fn report_raw_slot(
 
 #[cfg(not(target_os = "uefi"))]
 fn json_path(path: &str) -> String {
-    use std::fmt::Write;
     let mut escaped = String::new();
     for c in path.chars() {
         match c {
@@ -3269,7 +3291,7 @@ fn json_path(path: &str) -> String {
                 escaped.push(c);
             }
             '\0'..='\x1f' => {
-                let _ = write!(escaped, "\\u{:04x}", u32::from(c));
+                escaped.push_str(&format!("\\u{:04x}", u32::from(c)));
             }
             _ => escaped.push(c),
         }
@@ -3327,7 +3349,6 @@ fn inspect_kernel(path: &str) -> Result<(), &'static str> {
 mod gop_uefi {
     use super::uefi_entry::EfiGuid;
     use core::ffi::c_void;
-    use core::fmt::Write as _;
     use fos_frame_x86_64::fb::{FramebufferInfo, PixelFormat, format_gop_oq60};
 
     const EFI_SUCCESS: usize = 0;
@@ -3463,9 +3484,8 @@ mod gop_uefi {
         let (ecam_windows, ecam_base, gop_fb) = hw_info;
         let (acpi_lines, topology_lines) = tables;
         let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
-        let _ = writeln!(
-            line,
-            "FOS_OQ60:probe arch=x86_64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} efi_rng={} ecam={} ecam_base=0x{:x}",
+        line.add(format_args!(
+            "FOS_OQ60:probe arch=x86_64 attempt={} text=0x{:x}..0x{:x} acpi_rsdp=0x{:x} efi_rng={} ecam={} ecam_base=0x{:x}\n",
             attempt,
             text_start,
             text_end,
@@ -3473,7 +3493,7 @@ mod gop_uefi {
             u8::from(efi_rng),
             ecam_windows,
             ecam_base,
-        );
+        ));
         record_line(line.as_str());
 
         let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
@@ -3492,9 +3512,8 @@ mod gop_uefi {
         match mem_summary.flatten() {
             Some(m) => {
                 let rsdp_t = m.rsdp_type.map_or(-1i64, i64::from);
-                let _ = writeln!(
-                    line,
-                    "FOS_OQ60:mem present=1 descs={} stride={} conv={} usable={} conv_attr=0x{:x} low_pages={} max_conv_end=0x{:x} text_below_3g={} rsdp_type={}",
+                line.add(format_args!(
+                    "FOS_OQ60:mem present=1 descs={} stride={} conv={} usable={} conv_attr=0x{:x} low_pages={} max_conv_end=0x{:x} text_below_3g={} rsdp_type={}\n",
                     m.descs,
                     m.stride,
                     m.conv,
@@ -3504,10 +3523,12 @@ mod gop_uefi {
                     m.max_conv_end,
                     text_below_3g,
                     rsdp_t,
-                );
+                ));
             }
             None => {
-                let _ = writeln!(line, "FOS_OQ60:mem present=0 text_below_3g={text_below_3g}");
+                line.add(format_args!(
+                    "FOS_OQ60:mem present=0 text_below_3g={text_below_3g}\n"
+                ));
             }
         }
         record_line(line.as_str());
@@ -3543,6 +3564,7 @@ mod gop_uefi {
         attach_gop(gop_fb);
         if let Ok(line) = fos_frame_x86_64::markers::format_marker("loader", attempt, reason, false)
         {
+            // Without it the line is still on the screen and the serial line.
             super::uefi_entry::write_oq60_nvram(rs, line.as_bytes());
         }
     }
@@ -3709,7 +3731,6 @@ fn main() {
 
     let x86_def = cfg::BootCfg::default_for_arch(false);
     let arm_def = cfg::BootCfg::default_for_arch(true);
-    let _ = cfg::BootCfg::parse(b"attempt=frm02-g0\n", false);
     println!(
         "{{\"tool\":\"fos-boot\",\"status\":\"host-config-ready\",\"x86_64_default_attempt\":\"{}\",\"aarch64_default_attempt\":\"{}\"}}",
         x86_def.attempt(),

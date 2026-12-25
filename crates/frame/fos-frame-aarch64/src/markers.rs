@@ -33,6 +33,16 @@ impl<const N: usize> MarkerBuf<N> {
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
+
+    /// Add what fits. A piece that does not fit ends `args`, so a reader
+    /// misses a field and never reads a cut one.
+    pub fn add(&mut self, args: fmt::Arguments<'_>) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "every reader of a line looks for the fields it needs"
+        )]
+        let _ = self.write_fmt(args);
+    }
 }
 
 impl Default for MarkerBuf {

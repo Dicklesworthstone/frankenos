@@ -1,6 +1,7 @@
 //! Offline CLI vector verifier for `fos-kernel-crypto` (GOV.06 G1).
 //! Drives the `#![no_std]` library directly for `scripts/test_gov06_e2e.py`.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::env;
 use std::fs;

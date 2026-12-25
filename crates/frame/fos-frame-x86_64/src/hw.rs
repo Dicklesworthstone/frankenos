@@ -21,8 +21,9 @@ use crate::smp;
 use crate::user::{self, TaskState, Tss, UserImage, UserStep, UserTrap};
 use fos_frame_api::time::{CpuTimerCaps, IrqController, IrqCx, IrqLine, WrappingClock};
 use fos_frame_api::trap::{
-    BlockPiece, DebugRegs, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage, LoadedRecord, LoadedStep,
-    LoadedStop, LoadedWindow, Machine, Processor, THREAD_YIELD_ID, UserReturnPlan, UserStop, X86Processor, all_zero,
+    BlockPiece, DebugRegs, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage, LoadedRecord,
+    LoadedStep, LoadedStop, LoadedWindow, Machine, Processor, THREAD_YIELD_ID, UserReturnPlan,
+    UserStop, X86Processor, all_zero,
 };
 use fos_frame_mm::{BootPages, BootStacks};
 const COM1_DATA: u16 = 0x3F8;
@@ -210,7 +211,9 @@ fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
     let Some(cpu) = user_cpu() else { return false };
     let kernel = cpu.kernel_rsp.load(Ordering::Acquire);
     let syscall_db = is_syscall_entry_db(f, vector);
-    if (f.cs & 3 != 3 && !syscall_db) || kernel == 0 { return false; }
+    if (f.cs & 3 != 3 && !syscall_db) || kernel == 0 {
+        return false;
+    }
     // Handle Ring-3 faults and the POPFQ(TF); SYSCALL #DB race on IST1.
     // SAFETY: Only this processor touches its block's trap, and no reference to it is live.
     unsafe {
@@ -252,11 +255,10 @@ extern "sysv64" fn fos_x86_fault_handler(frame: *mut PfFrame, vector: u64) {
             threads::stop_at_double_fault(f.rsp);
         }
         let mut line = MarkerBuf::<128>::sized();
-        let _ = writeln!(
-            line,
-            "FOS_BOOT:trap arch=x86_64 attempt=unhandled reason=unexpected_fault vector={vector} error={:#x} fail",
+        line.add(format_args!(
+            "FOS_BOOT:trap arch=x86_64 attempt=unhandled reason=unexpected_fault vector={vector} error={:#x} fail\n",
             f.err_code
-        );
+        ));
         com1_write_str(line.as_str());
         poweroff_qemu();
     }
@@ -279,6 +281,10 @@ extern "sysv64" fn fos_x86_msix_handler() {
     // one `sti` window, so this is the only reference while it lives.
     let irqs = unsafe { &mut *IRQS.get() };
     // A vector nobody allocated is still acknowledged at the APIC.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the message is spent either way, and the APIC waits for the write below"
+    )]
     let _ = irqs.deliver(VECTOR_MSIX as u16);
     wrmsr(MSR_X2APIC_EOI, 0);
 }
@@ -1051,7 +1057,8 @@ unsafe extern "C" {
     fn fos_x86_gp_stub();
     fn fos_x86_fault0();
     fn fos_x86_fault1();
-    fn fos_x86_fault7(); fn fos_x86_fault8();
+    fn fos_x86_fault7();
+    fn fos_x86_fault8();
     fn fos_x86_fault11();
     fn fos_x86_fault12();
     fn fos_x86_fault16();
@@ -1592,7 +1599,8 @@ fn install_idt() -> Result<(), &'static str> {
             (0, fos_x86_fault0 as *const (), 0),
             (1, fos_x86_fault1 as *const (), 1),
             (VECTOR_NMI, fos_x86_nmi_stub as *const (), NMI_IST as u8),
-            (7, fos_x86_fault7 as *const (), 0), (8, fos_x86_fault8 as *const (), 2),
+            (7, fos_x86_fault7 as *const (), 0),
+            (8, fos_x86_fault8 as *const (), 2),
             (11, fos_x86_fault11 as *const (), 0),
             (12, fos_x86_fault12 as *const (), 0),
             (16, fos_x86_fault16 as *const (), 0),
@@ -1738,7 +1746,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     let features = X86Features::from_raw(raw_cpuid);
     if let Err(missing) = features.check_required() {
         let mut details = MarkerBuf::new();
-        let _ = write!(details, "missing={}", missing.as_str());
+        details.add(format_args!("missing={}", missing.as_str()));
         emit_marker("handoff", cfg.attempt, details.as_str(), false);
         poweroff_qemu();
     }
@@ -1775,14 +1783,13 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         poweroff_qemu();
     }
     let mut handoff_details = MarkerBuf::new();
-    let _ = write!(
-        handoff_details,
+    handoff_details.add(format_args!(
         "granule=4096 nx=1 smep=1 smap=1 x2apic=1 tsc_deadline={} invtsc={} entropy_sources={} acpi={} transfer_wiped=1",
         u8::from(features.tsc_deadline),
         u8::from(features.invtsc),
         sources,
         u8::from(cfg.acpi_rsdp.is_some()),
-    );
+    ));
     emit_marker("handoff", cfg.attempt, handoff_details.as_str(), true);
 
     // 3. Early 4-level strict W^X paging, SMEP/SMAP/NXE/WP enable, unmapped guard page (`mmu`).
@@ -1790,17 +1797,16 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         Ok(addr) => addr,
         Err(reason) => {
             let mut details = MarkerBuf::new();
-            let _ = write!(details, "reason={reason}");
+            details.add(format_args!("reason={reason}"));
             emit_marker("mmu", cfg.attempt, details.as_str(), false);
             poweroff_qemu();
         }
     };
     let mut mmu_details = MarkerBuf::new();
-    let _ = write!(
-        mmu_details,
+    mmu_details.add(format_args!(
         "granule=4096 levels=4 wx=enforced smep=1 smap=1 guard=unmapped stack_mapped=1 handoff_mapped=1 bootinfo_bytes={} bootinfo_ro=1",
         cfg.boot.map_or(0, |b| b.wire.len()),
-    );
+    ));
     emit_marker("mmu", cfg.attempt, mmu_details.as_str(), true);
 
     // 4. Trigger real `#BP` (int3) and `#PF` (unmapped guard page read) through installed IDT (`fos-721`).
@@ -1846,10 +1852,9 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     let info_err = PF_LAST_ERR.load(Ordering::Acquire);
     let protected = PF_COUNT.load(Ordering::Acquire).saturating_sub(pf_hits);
     let mut trap_details = MarkerBuf::new();
-    let _ = write!(
-        trap_details,
+    trap_details.add(format_args!(
         "bp_vector=3 bp_count={bp_hits} pf_vector=14 pf_count={pf_hits} pf_err={pf_err} cr2_matched=1 info_write_fault=1 info_err={info_err} info_unchanged=1 protected={protected}",
-    );
+    ));
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
     component::check(&cfg);
     // 5. Bring up x2APIC one-shot timer with masked-during-init check (`timer`).
@@ -1857,17 +1862,16 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         Ok(res) => res,
         Err(reason) => {
             let mut details = MarkerBuf::new();
-            let _ = write!(details, "reason={reason}");
+            details.add(format_args!("reason={reason}"));
             emit_marker("timer", cfg.attempt, details.as_str(), false);
             poweroff_qemu();
         }
     };
     let mut timer_details = MarkerBuf::new();
-    let _ = write!(
-        timer_details,
+    timer_details.add(format_args!(
         "source=x2apic_oneshot irqs={timer_irqs} deferred_while_masked=1 tsc_monotonic={}",
         u8::from(tsc_monotonic),
-    );
+    ));
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
     check_deadlines(&cfg);
     threads::measure(&cfg);
@@ -1935,7 +1939,12 @@ extern "sysv64" fn fos_x86_ap_main(slot: u32, generation: u32) {
     let id = rdmsr(MSR_X2APIC_ID) as u32;
     // Fails if the window closed meanwhile: then the processor stays out.
     if word
-        .compare_exchange(open, smp::slot::reported(generation, id), Ordering::AcqRel, Ordering::Relaxed)
+        .compare_exchange(
+            open,
+            smp::slot::reported(generation, id),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
         .is_ok()
     {
         prepare_secondary(slot as usize);
@@ -2130,6 +2139,10 @@ fn route_disk_msix(
     match lent.route_msix(table, route) {
         Ok(()) => Ok(Some(line)),
         Err(e) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "no message reaches a line without a route, and the refusal is returned"
+            )]
             let _ = irqs.mask(line);
             Err(e.reason())
         }
@@ -2401,11 +2414,19 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
     let trap = unsafe {
         asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
         let mapped = (*EARLY_TABLES.get()).maps_user_image(root, image);
-        if active & ADDR_MASK_4K != root || !mapped || cpu.kernel_rsp.load(Ordering::Acquire) != 0 { return Err("reason=user_root"); }
-        let mut regs = [0; 16]; regs[user::RAX] = plan.value;
+        if active & ADDR_MASK_4K != root || !mapped || cpu.kernel_rsp.load(Ordering::Acquire) != 0 {
+            return Err("reason=user_root");
+        }
+        let mut regs = [0; 16];
+        regs[user::RAX] = plan.value;
         let trap = enter_ring3(cpu, plan, &regs, &mut user::ThreadState::FRESH.clone());
-        if step == UserStep::AfterBadHandle && (*EARLY_TABLES.get()).retire_user_image(root, image).is_ok() {
-            asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)); let s = &mut (*USER_DATA.get())[0].0; s.fill(0); core::hint::black_box(s);
+        if step == UserStep::AfterBadHandle
+            && (*EARLY_TABLES.get()).retire_user_image(root, image).is_ok()
+        {
+            asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+            let s = &mut (*USER_DATA.get())[0].0;
+            s.fill(0);
+            core::hint::black_box(s);
         }
         trap
     };
@@ -2558,7 +2579,10 @@ struct LoadedRun {
     free: [Option<u64>; LOADED_POOL],
     parked: [Option<Parked>; LOADED_SPARES],
     /// Whether the pool set the fixed window's frames aside (`fos-1njuo`).
-    hole: bool, boot_file: bool, bootstrap_retired: bool, kept: Option<KeptImage>,
+    hole: bool,
+    boot_file: bool,
+    bootstrap_retired: bool,
+    kept: Option<KeptImage>,
     /// How many processors the firmware lists.
     listed: u16,
 }
@@ -3351,19 +3375,49 @@ fn nvme_low_mmio_allowed(cfg: &HandoffConfig<'_>, root: u64, base: u64, len: u64
     let protected_spans = [
         (cfg.text_start, cfg.text_end.saturating_sub(cfg.text_start)),
         (root, core::mem::size_of::<EarlyPageTables>() as u64),
-        (EARLY_IDT.get().expose_provenance() as u64, core::mem::size_of::<Idt>() as u64),
-        (STACKS.get().expose_provenance() as u64, core::mem::size_of::<BootStacks>() as u64),
+        (
+            EARLY_IDT.get().expose_provenance() as u64,
+            core::mem::size_of::<Idt>() as u64,
+        ),
+        (
+            STACKS.get().expose_provenance() as u64,
+            core::mem::size_of::<BootStacks>() as u64,
+        ),
         threads::span(),
-        (HANDOFF.get().expose_provenance() as u64, core::mem::size_of::<BootPages>() as u64),
-        (USER_CPUS.as_ptr().expose_provenance() as u64, core::mem::size_of_val(&USER_CPUS) as u64),
-        (USER_DATA.get().expose_provenance() as u64, USER_DATA_PAGES * 4096),
-        (IRQS.get().expose_provenance() as u64, core::mem::size_of::<IrqController>() as u64),
+        (
+            HANDOFF.get().expose_provenance() as u64,
+            core::mem::size_of::<BootPages>() as u64,
+        ),
+        (
+            USER_CPUS.as_ptr().expose_provenance() as u64,
+            core::mem::size_of_val(&USER_CPUS) as u64,
+        ),
+        (
+            USER_DATA.get().expose_provenance() as u64,
+            USER_DATA_PAGES * 4096,
+        ),
+        (
+            IRQS.get().expose_provenance() as u64,
+            core::mem::size_of::<IrqController>() as u64,
+        ),
         (IST_DB_STACK.get().expose_provenance() as u64, 4096),
         (IST_DF_STACK.get().expose_provenance() as u64, 4096),
-        (DISK_PAGES.get().expose_provenance() as u64, (fos_frame_pci::DISK_PAGES * 4096) as u64),
-        (NIC_PAGES.get().expose_provenance() as u64, (fos_frame_pci::NIC_PAGES * 4096) as u64),
-        (CONSOLE_PAGES.get().expose_provenance() as u64, (fos_frame_pci::CONSOLE_PAGES * 4096) as u64),
-        (NVME_PAGES.get().expose_provenance() as u64, (fos_frame_pci::nvme::NVME_PAGES * 4096) as u64),
+        (
+            DISK_PAGES.get().expose_provenance() as u64,
+            (fos_frame_pci::DISK_PAGES * 4096) as u64,
+        ),
+        (
+            NIC_PAGES.get().expose_provenance() as u64,
+            (fos_frame_pci::NIC_PAGES * 4096) as u64,
+        ),
+        (
+            CONSOLE_PAGES.get().expose_provenance() as u64,
+            (fos_frame_pci::CONSOLE_PAGES * 4096) as u64,
+        ),
+        (
+            NVME_PAGES.get().expose_provenance() as u64,
+            (fos_frame_pci::nvme::NVME_PAGES * 4096) as u64,
+        ),
         (stack_lo, 256 * 1024),
     ];
     if protected_spans.iter().any(|&(s, l)| overlaps(s, l)) {
@@ -3409,6 +3463,10 @@ fn probe_nvme_if_present(
                 LoanPort::default(),
             ) {
                 Some(mut loan) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the loan keeps the result, and `close` returns it"
+                    )]
                     let _ = fos_frame_pci::nvme::probe_readonly(&mut loan);
                     loan.close()
                 }
@@ -3793,6 +3851,10 @@ impl LoadedRun {
                                     if orig[b].is_none()
                                         && let Some(new_run) = into[b].take()
                                     {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "the first error, returned below, ends the boot"
+                                        )]
                                         let _ = this.give(new_run);
                                     }
                                 }
@@ -3806,6 +3868,10 @@ impl LoadedRun {
                             if orig[b].is_none()
                                 && let Some(new_run) = into[b].take()
                             {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "the first error, returned below, ends the boot"
+                                )]
                                 let _ = this.give(new_run);
                             }
                         }
@@ -3910,7 +3976,11 @@ impl LoadedRun {
     /// byte where it names no page, and a run for each block it names, from
     /// the pool where nothing was staged. A block it names nothing in goes
     /// back to the pool.
-    fn accept(&mut self, image: &LoadedImage, staged_window: LoadedWindow) -> Result<(), &'static str> {
+    fn accept(
+        &mut self,
+        image: &LoadedImage,
+        staged_window: LoadedWindow,
+    ) -> Result<(), &'static str> {
         let window = LOADED.at(image.entry);
         if window != staged_window || (window != LOADED && !self.hole) {
             return Err("reason=loaded_layout");
@@ -4037,7 +4107,8 @@ impl LoadedRun {
             return Ok(LoadedStop::MemoryDenied);
         }
         let frames = self.frames()?;
-        if let Err(e) = with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image)) {
+        if let Err(e) = with_live_tables(|tables, root| tables.retire_loaded(root, frames, &image))
+        {
             self.image = Some(image);
             return Err(e);
         }
@@ -4050,6 +4121,10 @@ impl LoadedRun {
             });
         if let Err(e) = remapped {
             self.last = None;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the first error, returned below, ends the boot"
+            )]
             let _ = self.release();
             return Err(e);
         }
@@ -4120,6 +4195,10 @@ impl LoadedRun {
         if let Err(e) = released {
             self.last = None;
             self.image = None;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the first error, returned below, ends the boot"
+            )]
             let _ = self.release();
             return Err(e);
         }
@@ -4449,6 +4528,10 @@ fn run_cross_cpu_clock_rounds(cpu_id: usize, is_ap: bool) {
                 continue;
             }
             let raw = read_x86_clock_for_audit(cpu_id);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the audit keeps a step back itself, and `wants` refused a processor it does not know"
+            )]
             let _ = audit.record_locked(cpu_id, raw);
             local_samples = local_samples.saturating_add(1);
             if audit.is_complete() {
@@ -4501,11 +4584,8 @@ fn emit_cross_cpu_clock(
     SMP_CLOCK_DONE.store(0, Ordering::Relaxed);
     SMP_CLOCK_HINT.store(CROSS_CPU_HINT_NONE, Ordering::Relaxed);
     {
-        let audit = SMP_CLOCK_LOCK.lock(
-            0,
-            &fos_frame_mm::AlreadyMaskedIrq,
-            &fos_frame_mm::NoopYield,
-        );
+        let audit =
+            SMP_CLOCK_LOCK.lock(0, &fos_frame_mm::AlreadyMaskedIrq, &fos_frame_mm::NoopYield);
         audit.reset(online_cpus, CROSS_CPU_SAMPLES_PER_CPU, u64::MAX);
     }
     let before_stats = SMP_CLOCK_LOCK.stats();
@@ -4523,11 +4603,8 @@ fn emit_cross_cpu_clock(
 
     let after_stats = SMP_CLOCK_LOCK.stats();
     let summary = {
-        let audit = SMP_CLOCK_LOCK.lock(
-            0,
-            &fos_frame_mm::AlreadyMaskedIrq,
-            &fos_frame_mm::NoopYield,
-        );
+        let audit =
+            SMP_CLOCK_LOCK.lock(0, &fos_frame_mm::AlreadyMaskedIrq, &fos_frame_mm::NoopYield);
         audit.summary(
             expected_cpus,
             after_stats.acquires.saturating_sub(before_stats.acquires),
@@ -4566,8 +4643,7 @@ fn emit_cross_cpu_clock(
         if let Some((a, b)) = summary.first_missing_pair {
             suffix_ok &= write!(line, " first_missing={}->{}", a, b).is_ok();
         }
-        if suffix_ok
-            && writeln!(line, " {}", if summary.passed() { "ok" } else { "fail" }).is_ok()
+        if suffix_ok && writeln!(line, " {}", if summary.passed() { "ok" } else { "fail" }).is_ok()
         {
             com1_write_str(line.as_str());
         }
@@ -4628,10 +4704,19 @@ fn probe_processor() -> X86Processor {
     let last = cpuid_query(0x8000_0000, 0).0;
     let ask = |leaf: u32| {
         let most = if leaf < 0x8000_0000 { level } else { last };
-        if leaf <= most { cpuid_query(leaf, 0) } else { (0, 0, 0, 0) }
+        if leaf <= most {
+            cpuid_query(leaf, 0)
+        } else {
+            (0, 0, 0, 0)
+        }
     };
     let mut vendor = [0; 12];
-    for (to, word) in vendor.as_chunks_mut::<4>().0.iter_mut().zip([ebx, edx, ecx]) {
+    for (to, word) in vendor
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([ebx, edx, ecx])
+    {
         *to = word.to_le_bytes();
     }
     let name = [0x8000_0002, 0x8000_0003, 0x8000_0004].map(|leaf| {
@@ -5626,7 +5711,7 @@ extern "sysv64" fn fos_x86_nmi_handler(frame: *mut NmiFrame) {
 
 impl NmiProbe {
     fn fail(&self, fault: NmiFault) {
-        // Only the first is kept.
+        #[expect(clippy::let_underscore_must_use, reason = "only the first is kept")]
         let _ = (self.fault).compare_exchange(0, fault as u32, Ordering::AcqRel, Ordering::Relaxed);
     }
 

@@ -92,6 +92,8 @@ In the funded profile, every live account including the root withholds one CPU u
 
 Creation funds both object and entry. Duplication funds another entry. Transfer moves only the entry liability, with the receiver paying before the source is released. A move within the same owner keeps its one unit. Revocation leaves the object and its entries in the census. Explicit release, commit and abort retire one liability and return its unit to ordinary free CPU. On holder exit spend one protected unit for each permit recovered by the model. Expiry alone spends none. At Close charge all remaining protected units once, including home objects with foreign aliases. Keep the receiver's liability until its own release or close. Carry the child's cumulative spend into the parent and leave zero protected units on the tombstone.
 
+Kernel memory for the records of a close is paid for in the same way (`fos-gmu0o.19`). In the kernel's region runtime (`fos-nucleus-region`), opening a region reserves the slots of its close event and its cancel evidence, and taking a permit or queuing a service turn reserves the slot of its leak record. A reservation that finds no memory refuses the opening, the permit or the turn, and changes nothing. So with a full heap every open region still reports its leaks, closes and returns its unused grant. `verify_invariants` counts these slots and refuses a runtime that lacks one (`CloseNotPaidFor`).
+
 The original cost and user-grace experiments omit teardown charges. Neither profile simulates kernel-owned I/O, forced termination or the preemption bound.
 
 ## Cooperative guest scopes (§§7.3, 7.6 and 7.11)

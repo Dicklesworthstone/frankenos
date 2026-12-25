@@ -388,8 +388,8 @@ where
     let drops = Rc::new(Cell::new(0));
     let mut container = C::default();
     let mut budget = AllocBudget {
-        allocations: 0,
         fail_at,
+        ..AllocBudget::unlimited()
     };
     let mut returned = Vec::new();
     for id in 0..OFFERED {

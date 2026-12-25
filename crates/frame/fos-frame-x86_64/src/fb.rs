@@ -395,14 +395,13 @@ impl FbConsole {
         }
         {
             let mut line = MarkerBuf::<128>::sized();
-            let _ = write!(
-                line,
+            line.add(format_args!(
                 "FrankenOS x86_64 Native Bring-Up | UEFI GOP {}x{} ({}x, {})",
                 self.fb.width,
                 self.fb.height,
                 self.fb.scale,
                 self.fb.format.as_str()
-            );
+            ));
             self.draw_row_text(
                 0,
                 line.as_str(),
@@ -413,15 +412,14 @@ impl FbConsole {
         }
         {
             let mut line = MarkerBuf::<128>::sized();
-            let _ = write!(
-                line,
+            line.add(format_args!(
                 "fb=0x{:x}..0x{:x} stride={} grid={}x{} (write-only console)",
                 self.fb.base,
                 self.fb.end(),
                 self.fb.stride,
                 self.fb.cols,
                 self.fb.rows
-            );
+            ));
             self.draw_row_text(
                 1,
                 line.as_str(),
