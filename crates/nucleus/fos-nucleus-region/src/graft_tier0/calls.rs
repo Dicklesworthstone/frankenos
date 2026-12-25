@@ -126,6 +126,16 @@ pub struct Built {
     pub processes: u64,
 }
 
+/// The processors of the machine, which are numbered from 0 on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Processors {
+    /// Those that the zone was granted are the first ones. Each of its processes may
+    /// use all of them.
+    pub granted: u16,
+    /// Those that there are, also if they do not run.
+    pub listed: u16,
+}
+
 /// The program that made the call, and its memory.
 pub trait Program {
     /// Why the machine cannot go on with the process. The program never sees it.
@@ -150,6 +160,12 @@ pub trait Caller: Program {
     /// The settings of the process `pid` of the zone, if there is one. Every
     /// process of a zone has the same user, so each may change those of each.
     fn settings(&mut self, pid: u32) -> Option<&mut Settings>;
+
+    /// Whether `pid` is a process of the zone, also one that ended and was not waited
+    /// for.
+    fn is_process(&self, pid: u32) -> bool;
+
+    fn processors(&mut self) -> Result<Processors, Self::Stop>;
 
     /// The nanoseconds since the machine started.
     fn now(&mut self) -> Result<u64, Self::Stop>;
@@ -236,9 +252,45 @@ pub fn answer<C: Caller>(
         },
         Syscall::Futex => futex(caller, args)?,
         Syscall::Getrandom => getrandom(caller, args)?,
+        Syscall::SchedGetaffinity => sched_getaffinity(caller, args)?,
+        // An embedding decides at each call whether another process has its turn.
+        Syscall::SchedYield => 0,
         _ => return Ok(None),
     };
     Ok(Some(value))
+}
+
+/// The processors that the zone was granted, one bit for each. The set has whole words
+/// of 64 bits, enough for all that there are, and returns how many bytes that is.
+#[inline(never)]
+fn sched_getaffinity<C: Caller>(
+    caller: &mut C,
+    [pid, size, to, ..]: [u64; 6],
+) -> Result<i64, C::Stop> {
+    const WORD: u64 = u64::BITS as u64 / 8;
+    let Processors { granted, listed } = caller.processors()?;
+    let len = WORD * u64::from(granted.max(listed)).div_ceil(u64::BITS as u64);
+    // The size is an `unsigned int`, and its room is looked at last.
+    let size = u64::from(size as u32);
+    if size < len || !size.is_multiple_of(WORD) {
+        return Ok(-EINVAL);
+    }
+    let pid = named(caller, pid);
+    if !caller.is_process(pid) {
+        return Ok(-ESRCH);
+    }
+    for place in (0..len).step_by(WORD as usize) {
+        let left = u64::from(granted).saturating_sub(place * 8);
+        let bits = match left {
+            0..64 => (1 << left) - 1,
+            _ => u64::MAX,
+        };
+        let word = u64::to_le_bytes(bits);
+        if let Err(errno) = caller.write(to.saturating_add(place), &word)? {
+            return Ok(errno);
+        }
+    }
+    Ok(len as i64)
 }
 
 /// The most bytes that one `getrandom` gives (`getrandom(2)`, NOTES).
@@ -773,6 +825,7 @@ mod tests {
                 Calls::time_and_identity(),
                 Calls::ids_and_clocks(isa),
                 Calls::rights_and_limits(),
+                Calls::processors(),
                 Calls::random(),
                 Calls::random_at_the_end(),
             ] {
@@ -795,6 +848,8 @@ mod tests {
             let wrong = Calls::ids_and_clocks(this_isa()).wrong_on_this_linux("ids");
             assert!(wrong.is_empty(), "{wrong:#?}");
             let wrong = Calls::rights_and_limits().wrong_on_this_linux("limits");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            let wrong = Calls::processors().wrong_on_this_linux("processors");
             assert!(wrong.is_empty(), "{wrong:#?}");
             let wrong = Calls::random().wrong_on_this_linux("random");
             assert!(wrong.is_empty(), "{wrong:#?}");
@@ -834,9 +889,16 @@ mod tests {
         settings: Settings,
         /// Those of its only child.
         child: Settings,
+        processors: Processors,
     }
 
     const CHILD: u64 = 9;
+    /// A child that ended and was not waited for.
+    const ENDED: u64 = 10;
+    const ONE: Processors = Processors {
+        granted: 1,
+        listed: 1,
+    };
 
     impl Bare {
         fn place(&mut self, va: u64, len: usize) -> Result<&mut [u8], i64> {
@@ -896,6 +958,14 @@ mod tests {
             }
         }
 
+        fn is_process(&self, pid: u32) -> bool {
+            [self.who.pid, CHILD, ENDED].contains(&u64::from(pid))
+        }
+
+        fn processors(&mut self) -> Result<Processors, Infallible> {
+            Ok(self.processors)
+        }
+
         fn now(&mut self) -> Result<u64, Infallible> {
             Ok(self.now)
         }
@@ -948,6 +1018,7 @@ mod tests {
                     until: None,
                     settings: Settings::new(16),
                     child: Settings::new(16),
+                    processors: ONE,
                 };
                 let mut answers = Vec::new();
                 for row in calls.rows() {
@@ -986,6 +1057,7 @@ mod tests {
             until: None,
             settings: Settings::new(16),
             child: Settings::new(16),
+            processors: ONE,
         };
         let seconds = 1_766_000_002u64;
         let ask = |bare: &mut Bare, call, args: [u64; 2]| {
@@ -1045,6 +1117,7 @@ mod tests {
             until: None,
             settings: Settings::new(16),
             child: Settings::new(16),
+            processors: ONE,
         };
         let words = |bare: &Bare| {
             let words = bare.data.as_chunks().0.iter().copied();
@@ -1109,6 +1182,78 @@ mod tests {
         assert_eq!(of.anew(), new);
     }
 
+    /// The set has a bit for each processor of the grant and words for all that there
+    /// are, on machines of any size. The rows cannot say so of the one they run on.
+    #[test]
+    fn fos_9xdjs_2_affinity_is_the_grant() {
+        const SET: u64 = DATA_VA;
+        const ALL: u64 = u64::MAX;
+        let mut bare = Bare {
+            isa: TargetIsa::Aarch64,
+            who: Who {
+                pid: 7,
+                ppid: 3,
+                uid: 1000,
+                gid: 1000,
+                children: [0; MOST_CHILDREN],
+            },
+            data: Vec::new(),
+            now: 0,
+            until: None,
+            settings: Settings::new(16),
+            child: Settings::new(16),
+            processors: ONE,
+        };
+        for (granted, listed, set) in [
+            (1, 1, &[1][..]),
+            (2, 5, &[3]),
+            (4, 5, &[15]),
+            (63, 64, &[ALL >> 1]),
+            (64, 64, &[ALL]),
+            (64, 65, &[ALL, 0]),
+            (65, 65, &[ALL, 1]),
+            // Never fewer words than the grant needs.
+            (66, 1, &[ALL, 3]),
+            (1, 129, &[1, 0, 0]),
+        ] {
+            bare.processors = Processors { granted, listed };
+            let len = 8 * set.len() as u64;
+            let mut ask = |pid, size, to, room: usize| {
+                bare.data = Vec::from([0xA5; 40][..room].as_ref());
+                let args = [pid, size, to, 0, 0, 0];
+                let Ok(answer) = answer(&mut bare, Syscall::SchedGetaffinity, args);
+                (answer.unwrap(), bare.data.clone())
+            };
+            let mut wrote: Vec<_> = set.iter().flat_map(|word| word.to_le_bytes()).collect();
+            wrote.resize(40, 0xA5);
+            // Of itself, of a child, and of one that nobody has waited for yet.
+            for pid in [0, 7, CHILD, ENDED, 1 << 32] {
+                for size in [len, 128, 1 << 32 | len] {
+                    let asked = ask(pid, size, SET, 40);
+                    assert_eq!(asked, (len as i64, wrote.clone()), "{granted} of {listed}");
+                }
+            }
+            for (pid, size, to, errno) in [
+                (0, len - 8, SET, EINVAL),
+                (0, len + 4, SET, EINVAL),
+                (8, 0, 8, EINVAL),
+                (8, 128, 8, ESRCH),
+                (ALL, 128, SET, ESRCH),
+                (0, 128, 8, EFAULT),
+                (0, 128, ALL, EFAULT),
+            ] {
+                let asked = ask(pid, size, to, 40);
+                assert_eq!(
+                    asked,
+                    (-errno, Vec::from([0xA5; 40])),
+                    "{granted} of {listed}"
+                );
+            }
+            // The room ends within the set.
+            assert_eq!(ask(0, 128, SET, len as usize - 1).0, -EFAULT);
+        }
+    }
+
     /// A wait that was interrupted ends when it would have ended, not later.
     #[test]
     fn fos_gmu0o_3_7_a_call_made_again_waits_no_longer() {
@@ -1126,6 +1271,7 @@ mod tests {
             until: Some(1_000),
             settings: Settings::new(16),
             child: Settings::new(16),
+            processors: ONE,
         };
         let Ok(slept) = answer(&mut bare, Syscall::Nanosleep, [DATA_VA, 0, 0, 0, 0, 0]);
         assert_eq!((slept, bare.now), (Some(0), 1_000));
@@ -1232,6 +1378,7 @@ mod tests {
                 until: None,
                 settings: Settings::new(16),
                 child: Settings::new(16),
+                processors: ONE,
             };
             for (args, want) in &cases {
                 let Ok(got) = answer(&mut bare, Syscall::Futex, *args);
@@ -1259,6 +1406,7 @@ mod tests {
         Calls::time_and_identity().assert_each_mistake_shows(5);
         Calls::ids_and_clocks(TargetIsa::X86_64).assert_each_mistake_shows(0);
         Calls::rights_and_limits().assert_each_mistake_shows(0);
+        Calls::processors().assert_each_mistake_shows(0);
         Calls::random().assert_each_mistake_shows(0);
         Calls::random_at_the_end().assert_each_mistake_shows(0);
     }

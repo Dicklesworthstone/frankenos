@@ -1422,6 +1422,62 @@ impl Calls {
         calls
     }
 
+    /// The processors that a process may use. How many those are depends on the machine
+    /// and on who started the program, so the rows only say that each process is told
+    /// the same. `calls.rs` and the guest compare the sets themselves.
+    pub fn processors() -> Self {
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const N: i64 = -ESRCH;
+        // As `cpu_set_t` of the C library, which is enough for 1,024 of them.
+        const ROOM: u64 = 128;
+        // No process has a number as high as this one (`proc(5)`, `pid_max`).
+        const NOBODY: u64 = (1 << 22) + 5;
+        let is = Arg::Is;
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        calls.kids = [Kid::Stays, Kid::Ends(7)].to_vec();
+        calls.ask_for(Syscall::Getpid, &[], Want::Pid);
+        let set = Syscall::SchedGetaffinity;
+        let nothing = calls.room(16, &[]);
+
+        // The size counts first, as 32 bits. It is a number of whole words.
+        for size in [0, 1, 4, 7, 9, 12, 129, HIGH, HIGH | 7, u64::MAX] {
+            calls.ask(set, &[is(0), is(size), nothing], I);
+            calls.ask(set, &[is(NOBODY), is(size), NOWHERE], I);
+        }
+        for pid in [NOBODY, u64::MAX] {
+            calls.ask(set, &[is(pid), is(ROOM), nothing], N);
+            calls.ask(set, &[is(pid), is(ROOM), NOWHERE], N);
+        }
+        for room in [NULL, NOWHERE] {
+            calls.ask(set, &[is(0), is(ROOM), room], F);
+        }
+
+        // A process that ended is still one until it was waited for.
+        let first = calls.next();
+        let len = ROOM as usize;
+        let room = calls.room_for(len, Fill::Any(len));
+        let own = calls.rows.len();
+        calls.ask_for(set, &[is(0), is(ROOM), room], Want::Any);
+        for (pid, size) in [
+            (MYSELF, ROOM),
+            (Arg::Got(0, HIGH as i64), ROOM),
+            (is(HIGH), HIGH | ROOM),
+            (Arg::Child(0), ROOM),
+            (Arg::Child(1), ROOM),
+        ] {
+            let room = calls.room_for(len, Fill::As(first, len));
+            calls.ask_for(set, &[pid, is(size), room], Want::Got(own, 0));
+        }
+        let ended = &[Arg::Child(1), NULL, NULL, NULL];
+        calls.ask_for(Syscall::Wait4, ended, Want::Child(1));
+        calls.ask(set, &[Arg::Child(1), is(ROOM), nothing], N);
+
+        calls.ask(Syscall::SchedYield, &[], 0);
+        calls.ask(Syscall::SchedYield, &[is(u64::MAX), NOWHERE, NOWHERE], 0);
+        calls
+    }
+
     /// What a process may do and how much of it. How much the program may at first
     /// depends on who started it, so it lowers its limits before it looks at them.
     pub fn rights_and_limits() -> Self {

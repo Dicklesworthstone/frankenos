@@ -278,6 +278,18 @@ impl calls::Caller for LabCaller<'_> {
         procs.get_mut(at).map(|of| &mut of.settings)
     }
 
+    fn is_process(&self, pid: u32) -> bool {
+        self.peers().any(|peer| peer.pid == u64::from(pid))
+    }
+
+    /// The lab runs every program on one processor.
+    fn processors(&mut self) -> Result<calls::Processors, Self::Stop> {
+        Ok(calls::Processors {
+            granted: 1,
+            listed: 1,
+        })
+    }
+
     fn now(&mut self) -> Result<u64, Self::Stop> {
         Ok(self.graft.now_ns())
     }

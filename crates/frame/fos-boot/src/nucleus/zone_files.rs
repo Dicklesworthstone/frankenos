@@ -1870,7 +1870,7 @@ fn snapshot<I: LoadedIo>(
 }
 
 /// What Frame says about the machine.
-fn machine(enter: &mut LoadedEntry<'_>) -> Result<Machine, &'static str> {
+pub(super) fn machine(enter: &mut LoadedEntry<'_>) -> Result<Machine, &'static str> {
     let mut machine = Machine::default();
     match enter(LoadedStep::Machine(&mut machine))? {
         LoadedStop::MemoryOk(_) => Ok(machine),
@@ -2450,42 +2450,6 @@ pub(super) fn get_name(
         name[..comm.len()].copy_from_slice(comm);
     }
     Ok(linux_write_user(enter, va, &name)?.err().unwrap_or(0))
-}
-
-/// `sched_getaffinity`: the processors that the zone was granted. Every
-/// process has all of them.
-#[inline(never)]
-pub(super) fn affinity(
-    enter: &mut LoadedEntry<'_>,
-    proc: &LinuxProcState,
-    (pid, size, va): (u64, u64, u64),
-) -> Result<i64, &'static str> {
-    const WORD: usize = 8;
-    let listed = machine(enter)?.listed.max(proc.cpus);
-    let words = usize::from(listed).div_ceil(64);
-    let size = size as u32 as usize;
-    if size < WORD * words || !size.is_multiple_of(WORD) {
-        return Ok(-LINUX_EINVAL);
-    }
-    let pid = u64::from(pid as u32);
-    if pid != 0 && proc.state_of(pid).is_none() {
-        return Ok(-LINUX_ESRCH);
-    }
-    for word in 0..words {
-        let left = u32::from(proc.cpus).saturating_sub(64 * word as u32);
-        let bits = if left >= 64 {
-            u64::MAX
-        } else {
-            (1 << left) - 1
-        };
-        let Some(at) = va.checked_add((WORD * word) as u64) else {
-            return Ok(-LINUX_EFAULT);
-        };
-        if let Err(errno) = linux_write_user(enter, at, &bits.to_le_bytes())? {
-            return Ok(errno);
-        }
-    }
-    Ok((WORD * words) as i64)
 }
 
 /// `sysinfo`: the memory that `/proc/meminfo` shows, the time since the start
@@ -3277,7 +3241,7 @@ pub(super) mod tests {
         for (cpus, bits) in [(1, 1u64), (2, 3), (4, 15)] {
             proc.cpus = cpus;
             let mut wrote = Vec::new();
-            let mut ask = |proc: &LinuxProcState, pid, size, va| {
+            let mut ask = |proc: &mut LinuxProcState, pid, size, va| {
                 let mut enter = |step: LoadedStep<'_>| match step {
                     LoadedStep::Machine(out) => {
                         *out = machine(isa);
@@ -3289,7 +3253,11 @@ pub(super) mod tests {
                     }
                     _ => Ok(LoadedStop::MemoryDenied),
                 };
-                affinity(&mut enter, proc, (pid, size, va)).unwrap()
+                let enter = &mut enter;
+                let args = [pid, size, va, 0, 0, 0];
+                let set = LinuxSyscall::SchedGetaffinity;
+                let answer = calls::answer(&mut GuestCaller { enter, proc }, set, args);
+                answer.unwrap().unwrap()
             };
             assert_eq!(ask(proc, 0, 128, base), 8);
             assert_eq!(ask(proc, 4, 8, base + 8), 8);
@@ -3304,6 +3272,23 @@ pub(super) mod tests {
             let status = read_of(proc, "proc/self/status").unwrap();
             let line = std::format!("\nCpus_allowed:\t{bits:x}\n");
             assert!(status.contains(&line), "{status}");
+        }
+        // There has to be room for all that the machine lists, not only for the grant.
+        let mut enter = |step: LoadedStep<'_>| match step {
+            LoadedStep::Machine(out) => {
+                *out = machine(isa);
+                out.listed = 65;
+                Ok(LoadedStop::MemoryOk(0))
+            }
+            LoadedStep::WriteUser { src, .. } => Ok(LoadedStop::MemoryOk(src.len())),
+            _ => Ok(LoadedStop::MemoryDenied),
+        };
+        let enter = &mut enter;
+        let mut caller = GuestCaller { enter, proc };
+        for (size, answer) in [(8, -LINUX_EINVAL), (16, 16)] {
+            let args = [0, size, base, 0, 0, 0];
+            let got = calls::answer(&mut caller, LinuxSyscall::SchedGetaffinity, args);
+            assert_eq!(got, Ok(Some(answer)));
         }
     }
 

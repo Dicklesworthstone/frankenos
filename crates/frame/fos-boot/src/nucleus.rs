@@ -20660,6 +20660,19 @@ impl calls::Caller for GuestCaller<'_, '_> {
             .map(|task| &mut task.settings)
     }
 
+    fn is_process(&self, pid: u32) -> bool {
+        let (pids, count) = self.proc.processes();
+        pids[..count].contains(&u64::from(pid))
+    }
+
+    #[inline(never)]
+    fn processors(&mut self) -> Result<calls::Processors, Self::Stop> {
+        Ok(calls::Processors {
+            granted: self.proc.cpus,
+            listed: zone_files::machine(self.enter)?.listed,
+        })
+    }
+
     fn now(&mut self) -> Result<u64, Self::Stop> {
         self.proc.read_clock(self.enter, 0)?;
         Ok(self.proc.now)
@@ -23044,9 +23057,6 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             let of = (raw[0], args[0]);
             zone_files::ioctl(enter, proc, services, of, (args[1], args[2]))
         }
-        LinuxSyscall::SchedGetaffinity => {
-            zone_files::affinity(enter, proc, (args[0], args[1], args[2]))
-        }
         LinuxSyscall::Sysinfo => zone_files::sysinfo(enter, proc, args[0]),
         LinuxSyscall::Prctl => linux_prctl(
             enter, proc, services, args[0], args[1], args[2], args[3], args[4], budget,
@@ -23215,7 +23225,6 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                 budget,
             ))
         }
-        LinuxSyscall::SchedYield => Ok(0),
         other => match linux_abi::syscall_meta(other).disposition {
             linux_abi::SyscallDisposition::Refused("EPERM") => Ok(-LINUX_EPERM),
             _ => Ok(-LINUX_ENOSYS),
@@ -40829,6 +40838,7 @@ mod tests {
                     linux_calls::Calls::time_and_identity(),
                     linux_calls::Calls::ids_and_clocks(isa),
                     linux_calls::Calls::rights_and_limits(),
+                    linux_calls::Calls::processors(),
                     linux_calls::Calls::open_files(isa, "/data/calls", "/data"),
                     linux_calls::Calls::other_files(isa),
                     linux_calls::Calls::flags(isa, "/data/flags", "/data"),

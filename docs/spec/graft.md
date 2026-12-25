@@ -275,6 +275,14 @@ The lab and the boot kernel decide these groups of calls with the same code
   embedding supplies its memory, clock, way to wait and source of random bytes
   through the `Caller` trait. `getrandom` gives all the bytes that it is asked for,
   in pieces of 256.
+- The processors (`sched_getaffinity` and `sched_yield`): `graft_tier0::calls::answer`
+  too. Every process of a zone may use all processors of the zone's grant, and the
+  set has a word of 64 bits for each 64 that the machine lists. The lab has one. A
+  Linux kernel built for more processors than it finds can write more words: x86_64
+  6.12.123 gave 32 bytes for four processors, aarch64 6.12.115 gave eight. A
+  child that ended is asked about like one that runs until it was waited for. The
+  answer to `sched_yield` is always 0, and each embedding decides on its own who
+  runs next.
 - The end of a process (`exit` and `exit_group`): `graft_tier0::calls::exit_code`.
   The parent is told the low eight bits of the argument.
 - Waiting for a child (`wait4`, `fos-v32sw`, `fos-1sq19`) goes through
