@@ -2126,7 +2126,15 @@ def main() -> int:
     qemu_bin = shutil.which("qemu-system-x86_64")
     firmware_path = lab06.find_edk2_firmware("x86_64")
 
-    if qemu_bin is None or firmware_path is None or not args.efi.is_file() or tree == "unbound":
+    # fos-uamkm: the check of a kernel thread's stack needs the names of the image.
+    names = unnamed = None
+    if args.efi.is_file():
+        try:
+            names = frame_evidence.image_names(args.efi)
+        except (OSError, ValueError) as err:
+            unnamed = f"{args.efi.with_name('fos_boot.pdb')}: {err}"
+
+    if qemu_bin is None or firmware_path is None or names is None or tree == "unbound":
         missing = []
         if tree == "unbound":
             missing.append("matching index snapshot for Frame and scripts")
@@ -2136,6 +2144,8 @@ def main() -> int:
             missing.append("edk2-x86_64-code.fd")
         if not args.efi.is_file():
             missing.append(str(args.efi))
+        elif names is None:
+            missing.append(unnamed)
         print(
             json.dumps(
                 {
@@ -2166,11 +2176,14 @@ def main() -> int:
         depth, chain, stack_problem = None, [], f"static stack depth not bounded: {err}"
     stack = {"stack_depth": depth, "stack_budget": budget,
              "stack_chain": [f"{rva:#x}:{size}" for rva, size in chain]}
-    if stack_problem:
+    # fos-uamkm: a thread that uses up its stack stops the machine, and only if an interrupt comes at its deepest point.
+    threads, thread_problem = frame_evidence.thread_stack_record(efi_bytes, names)
+    stack |= threads
+    if stack_problem or thread_problem:
         print(json.dumps({"run": run_id, "tree": tree, "arch": "x86_64", "evidence_class": "Native",
                           "efi_sha256": efi_sha, "status": "failed", "qualifies_frm02_qemu_x86_64": False,
                           **stack, "cases_total": len(EXPECTED), "cases_passed": 0, "cases_failed": 0,
-                          "cases_unrun": len(EXPECTED), "failures": [stack_problem]}, indent=2, sort_keys=True))
+                          "cases_unrun": len(EXPECTED), "failures": [p for p in (stack_problem, thread_problem) if p]}, indent=2, sort_keys=True))
         return 1
     scratch = safe_scratch_base() / f"frm02-e2e-{uuid.uuid4().hex[:10]}"
     scratch.mkdir(parents=True, exist_ok=True)

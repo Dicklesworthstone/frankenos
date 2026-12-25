@@ -671,6 +671,249 @@ class Lab06UnitTests(unittest.TestCase):
         ):
             self.assertEqual(frame._x86_decode(code, 0).length, length, code.hex())
 
+    def test_a_threads_stack_holds_its_deepest_call_and_an_interrupt(self) -> None:
+        from unittest import mock
+
+        import frame_evidence as frame
+
+        boot, base, data = "8fos_boot7threads", 0x140000000, 0x20000
+
+        def threads(isa: str, table: tuple = (), unnamed: tuple = (), labels: tuple = (), **changed) -> tuple[bytes, dict]:
+            """An image with the ways of a kernel thread, and its public names. An item of a function is
+            ("frame", bytes), ("call", name), ("take", name) for the address of a function or of the table,
+            "pointer" for a call through a register, or bytes. "name+8" is a place in a function. `changed`
+            replaces functions or adds some, with a public name as (name, items). `labels` names places."""
+            arm = isa == "aarch64"
+            hw = "17fos_frame_aarch642hw7threads" if arm else "16fos_frame_x86_642hw7threads"
+            hook = f"_RNvXs4_Nt{boot}INtB5_6KernelE5Hooks"
+            ret = b"\xC0\x03\x5F\xD6" if arm else b"\xC3"
+            code = {
+                "entry": ("efi_main", [ret]),
+                "begin": (f"fos_{isa}_thread_main", [("frame", 48), "pointer", ret]),
+                "arrived": (hook + "7arrivedB7_", [("frame", 16), ret]),
+                "ended": (hook + "5endedB7_", [("frame", 32), ret]),
+                "main": (hook + "4mainB7_", [("frame", 400), ("call", "page"), ("call", "wide"), ("call", "work"), ret]),
+                "work": (None, [("frame", 1008), ("call", "switch_to"), ("call", "keep"), ("call", "stop"), ret]),
+                "page": (f"_RINvNt{boot}4pageNCNvE", [("frame", 4000), ret]),
+                "wide": (f"_RNvNt{boot}4wide", [("frame", 16384), ret]),
+                "switch_to": (f"_RNvNtNt{hw}9switch_to", [("frame", 96), ("call", "switch"), "pointer", ret]),
+                "switch": (f"fos_{isa}_thread_switch", [("frame", 208), ret]),
+                "keep": (f"fos_{isa}_keep", [("frame", 96), "pointer", ret]),
+                "slept": (f"_RNSNvYNCNvMsb_Nt{boot}INtB7_6KernelE5sleep0INtNt4core3ops9call_once", [("call", "sleep"), ret]),
+                "sleep": (f"_RNCNvMsb_Nt{boot}INtB7_6KernelE5sleep0B9_", [("frame", 304), ("call", "act"), ret]),
+                "act": ("_RINvMs_Nt17fos_nucleus_sched7threadsNtB5_13KernelThreads3act", [("frame", 3008), ("call", "pick"), ret]),
+                "pick": (None, [("frame", 496), ret]),
+                "look": (hook + "4lookB7_", [("frame", 208), ("call", "act"), ret]),
+                "stop": (f"_RNvNtNt{hw}4stop", [("frame", 112), ("call", "write"), ret]),
+                "write": ("_RNvNtNt4core3fmt5write", [("frame", 9008), ret]),
+            }
+            if arm:
+                code |= {
+                    "vectors": ("fos_aarch64_entry_text", [ret + bytes(124)]),
+                    "vector": (None, [("frame", 720), b"\xC0\x03\x1F\xD6"]),  # BR X30
+                    "gone_on": ("fos_aarch64_irq_spx", [("call", "handler"), ret]),
+                    "handler": ("fos_aarch64_irq_handler", [("frame", 16), "pointer", ret]),
+                }
+            else:
+                code |= {
+                    "stub": ("fos_x86_turn_kept", [b"\x50\x51\x52\x56\x57\x41\x50\x41\x51\x41\x52", ("call", "handler"), ret]),
+                    "handler": (f"_RNvNtNt{hw}22fos_x86_look_handler", [("frame", 40), "pointer", ret]),
+                    "user": ("fos_x86_user_enter", [("frame", 64), ret]),
+                }
+            for name, items in changed.items():
+                public, items = items if isinstance(items, tuple) else (code[name][0] if name in code else None, items)
+                code[name] = (public, [*items, ret])
+
+            def size(item) -> int:
+                if isinstance(item, bytes):
+                    return len(item)
+                kind = item if isinstance(item, str) else item[0]
+                return {"frame": 8, "call": 4, "take": 8, "stale": 12, "pointer": 4}[kind] if arm else {"frame": 7, "call": 5, "take": 7, "pointer": 2}[kind]
+
+            def place(name: str) -> int:
+                return at[name.partition("+")[0]] + int(name.partition("+")[2] or 0)
+
+            at, rva = {"table": data}, 0x1000
+            for name, (_, items) in code.items():
+                at[name] = rva
+                rva += (sum(map(size, items)) // 16 + 1) * 16 if name != "vectors" else 128
+            text = bytearray()
+            for name, (_, items) in code.items():
+                text += (bytes(1) if arm else b"\xCC") * (at[name] - 0x1000 - len(text))
+                for item in items:
+                    pc = 0x1000 + len(text)
+                    if isinstance(item, bytes):
+                        text += item
+                    elif item == "pointer":
+                        text += b"\x00\x00\x3F\xD6" if arm else b"\xFF\xD0"  # BLR X0; CALL RAX
+                    elif item[0] == "frame" and arm:  # SUB SP, SP, #imm, LSL #12, then without the shift
+                        text += struct.pack("<II", 0xD14003FF | (item[1] >> 12) << 10, 0xD10003FF | (item[1] & 0xFFF) << 10)
+                    elif item[0] == "frame":
+                        text += b"\x48\x81\xEC" + struct.pack("<i", item[1])
+                    elif item[0] == "call":
+                        to = at[item[1]]
+                        text += struct.pack("<I", 0x94000000 | (to - pc) // 4 & 0x3FFFFFF) if arm else b"\xE8" + struct.pack("<i", to - pc - 5)
+                    elif arm:  # ADRP X8; ADD X0, X8, #imm. X8 is another value by then if the item is "stale".
+                        pages = (place(item[1]) >> 12) - (pc >> 12)
+                        text += struct.pack("<I", 0x90000008 | (pages & 3) << 29 | (pages >> 2 & 0x7FFFF) << 5)
+                        text += struct.pack("<I", 0xAA0103E8) if item[0] == "stale" else b""  # MOV X8, X1
+                        text += struct.pack("<I", 0x91000100 | (place(item[1]) & 0xFFF) << 10)
+                    else:  # LEA RAX, [RIP + d]
+                        text += b"\x48\x8D\x05" + struct.pack("<i", place(item[1]) - pc - 7)
+
+            # The table at `data`, the identifier of the PDB, and the places of the pointers.
+            words = b"".join(struct.pack("<Q", word if isinstance(word, int) else base + place(word)) for word in table).ljust(256, b"\0")
+            view = b"RSDS" + b"i" * 16 + struct.pack("<I", 1) + b"fos_boot.pdb\0"
+            debug = struct.pack("<12xIIII", 2, len(view), data + 512, 0x200 + len(text) + 512)
+            rdata = (words.ljust(256, b"\0") + debug).ljust(512, b"\0") + view.ljust(64, b"\0")
+            entries = [0xA000 | 8 * n for n, word in enumerate(table) if not isinstance(word, int)]
+            reloc = struct.pack(f"<II{len(entries)}H", data, 8 + 2 * len(entries), *entries)
+            head = bytearray(0x200)
+            head[:2], head[0x40:0x44] = b"MZ", b"PE\0\0"
+            struct.pack_into("<I", head, 0x3C, 0x40)
+            struct.pack_into("<HH", head, 0x44, 0xAA64 if arm else 0x8664, 3)
+            struct.pack_into("<H", head, 0x54, 0xF0)
+            struct.pack_into("<HxxxxxxxxxxxxxxI", head, 0x58, 0x20B, 0x1000)
+            struct.pack_into("<Q", head, 0x70, base)
+            struct.pack_into("<IIII", head, 0x40 + 136 + 8 * 5, data + 0x1000, len(reloc), data + 256, len(debug))
+            raw = 0x200
+            for n, (name, part, where, flags) in enumerate([(b".text", text, 0x1000, 0x60000020), (b".rdata", rdata, data, 0x40000040),
+                                                            (b".reloc", reloc, data + 0x1000, 0x42000040)]):
+                struct.pack_into("<8sIIII12xI", head, 0x148 + 40 * n, name, len(part), where, len(part), raw, flags)
+                raw += len(part)
+            public = {at[key]: [name] for key, (name, _) in code.items() if name and key not in unnamed}
+            return bytes(head + text) + rdata + reloc, public | {place(where): [name] for where, name in labels}
+
+        def pdb(names: dict, stamp: bytes = b"i" * 16, age: int = 1) -> bytes:
+            """What `pdb_names` reads of a PDB, with blocks of 512 bytes."""
+            symbols = b""
+            for rva, some in names.items():
+                for name in some:
+                    body = struct.pack("<HIIH", 0x110E, 2, rva - 0x1000, 1) + name.encode() + b"\0"
+                    body += bytes(-(len(body) + 2) % 4)
+                    symbols += struct.pack("<H", len(body)) + body
+            streams = [b"", struct.pack("<III", 20000404, 7, age) + stamp, b"", struct.pack("<iII8xH42x", -1, 0, age, 4), symbols]
+            blocks, lists = [b"", b"", b""], []
+            for stream in streams:
+                parts = [stream[k:k + 512] for k in range(0, len(stream), 512)]
+                lists += range(len(blocks), len(blocks) + len(parts))
+                blocks += parts
+            table = struct.pack(f"<{1 + len(streams) + len(lists)}I", len(streams), *map(len, streams), *lists)
+            where = len(blocks)
+            blocks += [table[k:k + 512] for k in range(0, len(table), 512)]
+            blocks[2] = struct.pack(f"<{len(blocks) - where}I", *range(where, len(blocks)))
+            blocks[0] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0" + struct.pack("<6I", 512, 1, len(blocks), len(table), 0, 2)
+            return b"".join(block.ljust(512, b"\0") for block in blocks)
+
+        for isa, call in (("x86", 8), ("aarch64", 0)):  # what a call pushes
+            with self.subTest(isa=isa):
+                def need(*args, **kwargs) -> dict:
+                    return frame.thread_stack(*threads(isa, *args, **kwargs))
+
+                def over(problem: str, *args, **kwargs) -> None:
+                    record, found = frame.thread_stack_record(*threads(isa, *args, **kwargs))
+                    self.assertIsNotNone(found)
+                    self.assertRegex(found, problem)
+                    self.assertEqual(record["thread_stack_budget"], 16384)
+
+                # Begin, main, work, keep and what it calls, which is a closure through its table. With
+                # interrupts off the scheduler comes on top, and so it does in an interrupt.
+                on = 48 + 400 + 1008 + 96 + 0 + 304 + 6 * call
+                act = 3008 + 496 + 2 * call
+                interrupt = (120 + 40 if isa == "x86" else 720 + 0 + 16) + 208 + 2 * call + act
+                good = need()
+                self.assertEqual({key: good[key] for key in ("need", "on", "off", "interrupt", "pointer")},
+                                 {"need": on + interrupt, "on": on, "off": on + act, "interrupt": interrupt, "pointer": 0})
+                self.assertEqual([size for _, size in good["chains"]["on"]][:3], [48 + call, 400 + call, 1008 + call])
+                record, problem = frame.thread_stack_record(*threads(isa))
+                self.assertIsNone(problem)
+                self.assertEqual(record["thread_stack_need"], on + interrupt)
+                self.assertIn("KernelThreads", " ".join(record["thread_stack_chains"]["interrupt"]))
+
+                rest = [("call", "switch_to"), ("call", "keep"), ("call", "stop")]
+                # One frame that is too large. The largest one that fits is accepted.
+                most = 1008 + 16384 - on - interrupt
+                self.assertEqual(need(work=[("frame", most), *rest])["need"], 16384)
+                self.assertIsNone(frame.thread_stack_record(*threads(isa, work=[("frame", most), *rest]))[1])
+                over("can need 16392 bytes", work=[("frame", most + 8), *rest])
+                # Many small ones in a row.
+                chain = {f"deep{n}": [("frame", 400), ("call", f"deep{n + 1}")] for n in range(30)}
+                over("can need", work=[("frame", 1008), *rest, ("call", "deep0")], deep30=[], **chain)
+                # A way of the interrupt that alone would fit.
+                deeper = need(look=[("frame", 208 + 11008), ("call", "act")])
+                self.assertEqual((deeper["on"], deeper["off"]), (on, on + act))
+                self.assertLess(deeper["interrupt"], 16384)
+                over("can need", look=[("frame", 208 + 11008), ("call", "act")])
+                # Only with interrupts off.
+                rests = ("_RINvMs_Nt17fos_nucleus_sched7threadsNtB5_13KernelThreads4rest", [("frame", 15008)])
+                sleep = [("frame", 304), ("call", "act"), ("call", "rests")]
+                self.assertEqual({key: need(sleep=sleep, rests=rests)[key] for key in ("on", "interrupt")}, {"on": on, "interrupt": interrupt})
+                over(f"can need {on + 15008 + call} bytes", sleep=sleep, rests=rests)
+                # A name that is left out or counted in a way of its own is gone.
+                for name in ("page", "wide", "stop", "switch_to", "switch", "keep", "sleep", "main", "look", "arrived", "ended", "handler", "begin"):
+                    over("no function has the name", unnamed=(name,))
+                # A new call through a pointer, to a function and to one in a trait object's table.
+                far = {"far": [("frame", 2000), ("call", "farther")], "farther": [("frame", 3008)]}
+                # The last two are records of a text and a function, and a trait object in a static that
+                # also leads back to itself.
+                for table, name in (([], "far"), ([0, 16, 8, "pick", "far"], "table"), (["pick", "far"], "table"),
+                                    (["table+96", 4, "pick", "table+96", 3, "far"], "table"),
+                                    (["table+96", "table+56", "table", 0, 0, 0, 0, 0, 16, 8, "far"], "table")):
+                    sleep = [("frame", 304), ("call", "act"), ("take", name), "pointer"]
+                    found = need(table=table, sleep=sleep, **far)
+                    self.assertEqual((found["pointer"], found["on"]), (5008 + 2 * call, on + 5008 + 2 * call))
+                    over("can need", table=table, sleep=sleep, **(far | {"farther": [("frame", 9008)]}))
+                # What lies further on is another table.
+                sleep = [("frame", 304), ("call", "act"), ("take", "table"), "pointer"]
+                self.assertEqual(need(table=["pick", 0, 0, 0, "far"], sleep=sleep, **far)["pointer"], 496 + call)
+                # So is the table of another trait object, if somebody names it and it is one.
+                for align, entry, pointed in ((8, [("take", "table+16")], 496 + call), (8, [], 5008 + 2 * call),
+                                              (3, [("take", "table+16")], 5008 + 2 * call)):
+                    table = ["pick", 4, "pick", 16, align, "far"]
+                    self.assertEqual(need(table=table, sleep=sleep, entry=entry, **far)["pointer"], pointed)
+                # What is called through a pointer calls through one itself.
+                sleep = [("frame", 304), ("call", "act"), ("take", "far"), ("take", "farther"), "pointer"]
+                self.assertEqual(need(sleep=sleep, **(far | {"far": [("frame", 2000), "pointer"]}))["pointer"], 5008 + 2 * call)
+                # The scan has to know each function that is found this way.
+                scan = "_x86_code" if isa == "x86" else "_arm64_code"
+                known = getattr(frame, scan)
+
+                def forgets(efi: bytes, roots=()) -> tuple:
+                    found = known(efi, roots)
+                    return found[0], {f: size for f, size in found[1].items() if size != 2000 + call}, *found[2:]
+
+                with mock.patch.object(frame, scan, forgets):
+                    over("no function at", sleep=sleep, **far)
+                if isa == "x86":
+                    over("does not call the look", stub=[b"\x50", ("call", "act")])
+                else:
+                    # A sum that the code never makes, and one that ends within a function, are no addresses of
+                    # functions, unless there is a name.
+                    for item in (("stale", "far"), ("take", "far+8"), ("take", "far+2")):
+                        self.assertEqual(need(sleep=[("frame", 304), ("call", "act"), item, "pointer"], **far)["on"], on)
+                    sleep = [("frame", 304), ("call", "act"), ("take", "far+8"), "pointer"]
+                    self.assertEqual(need(sleep=sleep, labels=(("far+8", "a_label"),), **far)["pointer"], 3008)
+                    sleep = [("frame", 304), ("call", "act"), ("take", "far+2"), "pointer"]
+                    self.assertEqual(need(sleep=sleep, labels=(("far+2", "some_bytes"),), **far)["on"], on)
+                # The two walks of a page table are three calls deep at the most. A third one is unknown.
+                walks = {f"walk{n}": [("frame", 208), ("call", f"walk{n}")] for n in range(3)}
+                self.assertEqual(need(work=[("frame", 1008), *rest, ("call", "walk0"), ("call", "walk1")], **walks)["on"],
+                                 48 + 400 + 1008 + 3 * 208 + 6 * call)
+                over("recursion", work=[("frame", 1008), *rest, *(("call", name) for name in walks)], **walks)
+                over("recursion", work=[("frame", 1008), *rest, ("call", "to")], to=[("call", "fro")], fro=[("call", "to")])
+                # Text is made by `stop` alone, on whatever way.
+                over("formats text", work=[("frame", 1008), *rest, ("call", "write")])
+                over("formats text", work=[("frame", 1008), *rest, ("call", "says")], says=[("call", "write")])
+                # What is only handed to it, with a name or without one, does not count.
+                for name in ("write", "says"):
+                    self.assertEqual(need(work=[("frame", 1008), ("take", name), *rest], says=[("call", "write")])["need"], on + interrupt)
+
+                image, names = threads(isa)
+                self.assertEqual(frame.pdb_names(image, pdb(names)), names)
+                for foreign in (pdb(names, stamp=b"j" * 16), pdb(names, age=2), pdb(names)[:2048], b"", b"not a PDB"):
+                    with self.assertRaises(ValueError):
+                        frame.pdb_names(image, foreign)
+
     def test_frame_case_stopped_before_the_firmware_handoff_did_not_run(self) -> None:
         # fos-zzfwd: a deadline in firmware leaves the case unrun; any trace of the guest keeps it a failure.
         # A comment, not a docstring: `unittest -v` prints a docstring between the method's name and its

@@ -603,18 +603,79 @@ def _sext(value, bits):
     return value - (1 << bits) if value >> (bits - 1) else value
 
 
+def _deepest(root, frames, calls, odd):
+    """The most stack that the function `root` and what it calls directly can take, and the chain
+    of (function RVA, frame bytes) that reaches it. `odd` says why the frame of a function has no
+    bound. Raises ValueError for such a function, for recursion and for a call out of the code."""
+    depth, via = {}, {}
+
+    def visit(f, active):
+        if f not in frames:
+            raise ValueError(f"code at {f:#x} outside the image's code")
+        if f in active:
+            raise ValueError(f"recursion through {f:#x}")
+        if f in depth:
+            return depth[f]
+        if f in odd:
+            raise ValueError(odd[f])
+        active.add(f)
+        best = max(((visit(t, active), t) for t in calls[f]), default=(0, None))
+        active.discard(f)
+        depth[f], via[f] = frames[f] + best[0], best[1]
+        return depth[f]
+
+    import sys
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(limit, 10 * len(frames) + 1000))
+    try:
+        total = visit(root, set())
+    finally:
+        sys.setrecursionlimit(limit)
+    chain, f = [], root
+    while f is not None:
+        chain.append((f, frames[f]))
+        f = via[f]
+    return total, chain
+
+
 def stack_depth(efi):
     """The worst-case static stack depth in bytes below an ARM64 PE32+ image's entry point, and
-    the chain of (function RVA, frame bytes) that reaches it.
+    the chain of (function RVA, frame bytes) that reaches it. Raises ValueError for anything this
+    cannot bound: another image, recursion, or a register-sized SP adjustment in a reachable prologue."""
+    entry, frames, calls, odd, _, _ = _arm64_code(efi)
+    return _deepest(entry, frames, calls, odd)
 
-    Functions are the entry, every BL target, and every B target outside the branching function
+
+def _arm64_ends_block(w):
+    """Whether nothing goes on behind this word: B, RET, BRK or UDF."""
+    return w & 0xFC000000 == 0x14000000 or w & 0xFFFFFC1F == 0xD65F0000 or w & 0xFFE0001F == 0xD4200000 or w >> 16 == 0
+
+
+def _arm64_writes(w):
+    """The general registers that this word writes for certain: those of a call, of data processing and of
+    the plain loads."""
+    if w & 0xFC000000 == 0x94000000 or w & 0xFFFFFC1F == 0xD63F0000:  # BL, BLR
+        return range(19)
+    if w & 0x3E400000 == 0x28400000:  # LDP
+        return w & 31, (w >> 10) & 31
+    immediate = (w >> 26) & 7 == 4
+    register = (w >> 25) & 7 == 5 and w & 0x1FE00000 != 0x1A400000  # not CCMP, whose low bits are flags
+    load = w & 0x3E000000 == 0x38000000 and (w >> 22) & 3 != 0 and w & 0xFEC00000 != 0xF8800000  # not PRFM
+    return (w & 31,) if immediate or register or load else ()
+
+
+def _arm64_code(efi, roots=()):
+    """The entry point of an ARM64 PE32+ image and, by function RVA, the frame bytes, the direct
+    calls, why a frame has no bound, which functions call or jump through a register, and the
+    addresses that each takes.
+
+    Functions are the entry, `roots`, every BL target, and every B target outside the branching function
     (a tail call, counted as a call). One ends at the next, or at the first RET, B, BRK or UDF that
     no branch of its own leads past: what follows is a function that only a pointer reaches, and
     not part of the one in front of it. After a BR, whose targets are not in the code, only the
     next function ends it. A frame is its prologue's pushes before the first call or
     branch out: pre-indexed STP/STR to SP, SUB SP, SP, #imm, and the __chkstk-sized
-    SUB SP, SP, X15, UXTX #4 with X15 from MOVZ/MOVK. Raises ValueError for anything this cannot
-    bound: another image, recursion, or a register-sized SP adjustment in a reachable prologue."""
+    SUB SP, SP, X15, UXTX #4 with X15 from MOVZ/MOVK. Raises ValueError for another image."""
     def get(at, fmt):
         try:
             return struct.unpack_from("<" + fmt, efi, at)[0]
@@ -651,7 +712,7 @@ def stack_depth(efi):
             return pc + 4 * _sext((w >> 5) & 0x3FFF, 14)  # TBZ / TBNZ
         return None
 
-    starts = {entry} | {branch(pc, w) for pc, w in words.items() if is_bl(w)}
+    starts = {entry, *roots} | {branch(pc, w) for pc, w in words.items() if is_bl(w)}
     while True:
         ordered = sorted(starts)
         found = set()
@@ -667,10 +728,13 @@ def stack_depth(efi):
             break
         starts |= found
     ordered = sorted(starts)
-    frames, calls, odd = {}, {}, {}
+    frames, calls, odd, jumps, takes = {}, {}, {}, set(), {}
     for n, start in enumerate(ordered):
+        if start not in words:
+            continue
         end = ordered[n + 1] if n + 1 < len(ordered) else 1 << 64
         size, x15, prologue, fp, targets, farthest, table = 0, 0, True, False, set(), start, False
+        pages, taken, near = {}, set(), set()
         i = bisect.bisect_left(addrs, start)
         while i < len(addrs) and addrs[i] < end:
             pc, w = addrs[i], words[addrs[i]]
@@ -702,11 +766,12 @@ def stack_depth(efi):
                     size += x15 * 16
                     x15 = 0
                 elif w & 0x7F20001F in (0x4B20001F, 0x0B20001F):
-                    odd.setdefault(start, pc)  # SP +/- another register
+                    odd.setdefault(start, f"register-sized stack adjustment at {pc:#x}")  # SP +/- another register
             if prologue and w & 0x7F80001F in (0x1100001F, 0x5100001F):
                 rn = (w >> 5) & 31
                 if rn != 31 and not (fp and rn == 29 and (w >> 31) == 1):
-                    odd.setdefault(start, pc)  # MOV/ADD/SUB SP, Xn (except frame-pointer restore)
+                    # MOV/ADD/SUB SP, Xn (except frame-pointer restore)
+                    odd.setdefault(start, f"register-sized stack adjustment at {pc:#x}")
             if (is_bl(w) and not chkstk) or (is_b(w) and branch(pc, w) in starts and branch(pc, w) != start):
                 targets.add(branch(pc, w))
             if is_bl(w) and not chkstk:
@@ -714,39 +779,26 @@ def stack_depth(efi):
             elif (w & 0xFFFFFC1F == 0xD65F0000 or is_b(w)) and (size > 0 or pc >= farthest):
                 prologue = False
             table |= w & 0xFFFFFC1F == 0xD61F0000  # BR
-            ends = is_b(w) or w & 0xFFFFFC1F == 0xD65F0000 or w & 0xFFE0001F == 0xD4200000 or w >> 16 == 0
-            if ends and not table and pc >= farthest:
+            if w & 0xFFDFFC1F == 0xD61F0000:  # BR, BLR
+                jumps.add(start)
+            # The compiler makes an address of an ADRP and an ADD in one block. A register that is written in
+            # between holds no page any more. A write that `_arm64_writes` does not know adds an address that
+            # the code never makes.
+            if w & 0xFF800000 == 0x91000000 and (w >> 5) & 31 in pages:  # ADD Xd, Xn, #imm{, LSL #12}
+                taken.add(pages[(w >> 5) & 31] + (((w >> 10) & 0xFFF) << (12 * ((w >> 22) & 1))))
+            for register in _arm64_writes(w):
+                pages.pop(register, None)
+            if w & 0x1F000000 == 0x10000000:
+                far = _sext(((w >> 5) & 0x7FFFF) << 2 | (w >> 29) & 3, 21)
+                if w >> 31:  # ADRP
+                    pages[w & 31] = (pc & ~0xFFF) + (far << 12)
+                else:  # ADR
+                    near.add(pc + far)
+            if _arm64_ends_block(w) and not table and pc >= farthest:
                 break
-        frames[start], calls[start] = size, targets
-    depth, via = {}, {}
-
-    def visit(f, active):
-        if f not in words:
-            raise ValueError(f"code at {f:#x} outside the image's code")
-        if f in active:
-            raise ValueError(f"recursion through {f:#x}")
-        if f in depth:
-            return depth[f]
-        if f in odd:
-            raise ValueError(f"register-sized stack adjustment at {odd[f]:#x}")
-        active.add(f)
-        best = max(((visit(t, active), t) for t in calls[f]), default=(0, None))
-        active.discard(f)
-        depth[f], via[f] = frames[f] + best[0], best[1]
-        return depth[f]
-
-    import sys
-    limit = sys.getrecursionlimit()
-    sys.setrecursionlimit(max(limit, 10 * len(ordered) + 1000))
-    try:
-        total = visit(entry, set())
-    finally:
-        sys.setrecursionlimit(limit)
-    chain, f = [], entry
-    while f is not None:
-        chain.append((f, frames[f]))
-        f = via[f]
-    return total, chain
+        # In front of a BR, an ADR is where a jump table counts from.
+        frames[start], calls[start], takes[start] = size, targets, taken if table else taken | near
+    return entry, frames, calls, odd, jumps, takes
 
 
 # One-byte opcodes, 64-bit mode.
@@ -995,15 +1047,25 @@ def _x86_frame(insns):
 
 def stack_depth_x86(efi):
     """The worst-case static stack depth in bytes below an x86_64 PE32+ image's entry point, and
-    the chain of (function RVA, frame bytes) that reaches it.
+    the chain of (function RVA, frame bytes) that reaches it. Raises ValueError for anything this
+    cannot bound: another image, an encoding it does not know in reachable code, recursion, or a write
+    to RSP that is not a push, a pop, an immediate adjustment, the __chkstk sequence or a frame-pointer
+    restore."""
+    entry, frames, calls, odd, _, _ = _x86_code(efi)
+    return _deepest(entry, frames, calls, odd)
 
-    Functions are the entry and, from there, every direct CALL target and every JMP or Jcc target
+
+def _x86_code(efi, roots=()):
+    """The entry point of an x86_64 PE32+ image and, by function RVA, the frame bytes, the direct
+    calls, why a frame has no bound, which functions call or jump through a register or memory, and
+    the addresses that each takes.
+
+    Functions are the entry, `roots` and, from there, every direct CALL target and every JMP or Jcc target
     outside the branching function (a tail call, counted as a call). A function runs from its
     first byte to the next function or the first INT3 between instructions, which the linker puts
     between functions; code that runs on into the next function calls it. A frame is the most its
-    own code moves RSP (see `_x86_frame`). Raises ValueError for anything this cannot bound: another
-    image, an encoding it does not know in reachable code, recursion, or a write to RSP that is
-    not a push, a pop, an immediate adjustment, the __chkstk sequence or a frame-pointer restore."""
+    own code moves RSP (see `_x86_frame`). Raises ValueError for another image and for an encoding it
+    does not know in reachable code."""
     def get(at, fmt):
         try:
             return struct.unpack_from("<" + fmt, efi, at)[0]
@@ -1033,7 +1095,8 @@ def stack_depth_x86(efi):
 
     def scan(start, end):
         """Decode one function: its frame, the first unbounded RSP write, its direct calls and
-        branches out, and whether it runs on into `end`."""
+        branches out, whether it runs on into `end`, whether it calls or jumps through a register
+        or memory, and the addresses that it takes."""
         if (start, end) not in cache:
             base, code = section(start)
             end = min(end, base + len(code))
@@ -1063,7 +1126,10 @@ def stack_depth_x86(efi):
                 if _x86_ends_block(n) and not indirect_jmp and pc > farthest:
                     break
             through = pc >= end and bool(insns) and not _x86_ends_block(insns[-1][1])
-            cache[start, end] = (*_x86_frame(insns), out, through)
+            indirect = any(n.op == 0xFF and n.reg in (2, 3, 4, 5) for _, n in insns)
+            # LEA with an address relative to RIP.
+            taken = {at + n.length + n.disp for at, n in insns if n.op == 0x8D and n.mod == 0 and n.rm == 5}
+            cache[start, end] = (*_x86_frame(insns), out, through, indirect, taken)
         return cache[start, end]
 
     def bounds(starts):
@@ -1071,45 +1137,294 @@ def stack_depth_x86(efi):
         for k, f in enumerate(ordered):
             yield f, ordered[k + 1] if k + 1 < len(ordered) else 1 << 64
 
-    starts = {entry}
+    starts = {entry, *roots}
     while True:
         found = set()
         for f, end in bounds(starts):
-            _, _, out, through = scan(f, end)
+            _, _, out, through, _, _ = scan(f, end)
             found |= out | ({end} if through else set())
         if found <= starts:
             break
         starts |= found
-    frames, edges, odds = {}, {}, {}
+    frames, calls, odd, jumps, takes = {}, {}, {}, set(), {}
     for f, end in bounds(starts):
-        frames[f], odd, out, through = scan(f, end)
-        edges[f] = out | ({end} if through else set())
-        if odd is not None:
-            odds[f] = odd
-    depth, via = {}, {}
+        frames[f], at, out, through, indirect, takes[f] = scan(f, end)
+        calls[f] = out | ({end} if through else set())
+        if at is not None:
+            odd[f] = f"unbounded stack adjustment at {at:#x}"
+        if indirect:
+            jumps.add(f)
+    return entry, frames, calls, odd, jumps, takes
 
-    def visit(f, active):
-        if f in active:
-            raise ValueError(f"recursion through {f:#x}")
-        if f in depth:
-            return depth[f]
-        if f in odds:
-            raise ValueError(f"unbounded stack adjustment at {odds[f]:#x}")
-        active.add(f)
-        best = max(((visit(t, active), t) for t in sorted(edges[f])), default=(0, None))
-        active.discard(f)
-        depth[f], via[f] = frames[f] + best[0], best[1]
-        return depth[f]
 
-    import sys
-    limit = sys.getrecursionlimit()
-    sys.setrecursionlimit(max(limit, 10 * len(starts) + 1000))
+# What a kernel thread has: `PAGES` in both hw/threads.rs less the guard page.
+THREAD_STACK = 4 * 4096
+# The two walks over a page table call themselves once for each level below the root.
+_THREAD_LEVELS, _THREAD_WALKS = 3, 2
+
+
+def _pe_parts(efi):
+    """The base address of a PE32+ image, its data directories as (RVA, size) and its sections as (RVA,
+    bytes in memory, file offset, bytes in the file, flags)."""
     try:
-        total = visit(entry, set())
-    finally:
-        sys.setrecursionlimit(limit)
-    chain, f = [], entry
-    while f is not None:
-        chain.append((f, frames[f]))
-        f = via[f]
-    return total, chain
+        pe = struct.unpack_from("<I", efi, 0x3C)[0]
+        count, size = struct.unpack_from("<H", efi, pe + 6)[0], struct.unpack_from("<H", efi, pe + 20)[0]
+        base = struct.unpack_from("<Q", efi, pe + 48)[0]
+        dirs = [struct.unpack_from("<II", efi, pe + 136 + 8 * i) for i in range(16)]
+        heads = [struct.unpack_from("<8xIIII12xI", efi, pe + 24 + size + 40 * i) for i in range(count)]
+    except struct.error:
+        raise ValueError("truncated PE image") from None
+    return base, dirs, [(rva, size, raw, held, flags) for size, rva, held, raw, flags in heads]
+
+
+def _pe_offset(sections, rva):
+    for start, _, raw, held, _ in sections:
+        if start <= rva < start + held:
+            return raw + rva - start
+    raise ValueError(f"{rva:#x} is not in the image's file")
+
+
+def pdb_names(efi, pdb):
+    """The public names at each RVA of a PE32+ image, from the PDB that its linker wrote beside it.
+    Raises ValueError for the PDB of another link: the two carry one identifier."""
+    _, dirs, sections = _pe_parts(efi)
+    try:
+        stamp, (rva, size) = None, dirs[6]
+        for at in range(0, size, 28):
+            kind, raw = struct.unpack_from("<12xI8xI", efi, _pe_offset(sections, rva) + at)
+            if kind == 2 and efi[raw:raw + 4] == b"RSDS":  # IMAGE_DEBUG_TYPE_CODEVIEW
+                stamp = efi[raw + 4:raw + 20], struct.unpack_from("<I", efi, raw + 20)[0]
+        if stamp is None:
+            raise ValueError("the image names no PDB")
+        if not pdb.startswith(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"):
+            raise ValueError("not a PDB")
+        block, size, where = struct.unpack_from("<I8xI4xI", pdb, 32)
+
+        def blocks(size):
+            return 0 if size == 0xFFFFFFFF else -(-size // block)
+
+        def join(numbers, size):
+            return b"".join(pdb[n * block:(n + 1) * block] for n in numbers)[:size]
+
+        table = join(struct.unpack_from(f"<{blocks(size)}I", pdb, where * block), size)
+        sizes = struct.unpack_from(f"<{struct.unpack_from('<I', table)[0]}I", table, 4)
+        at, streams = 4 + 4 * len(sizes), []
+        for size in sizes:
+            streams.append(join(struct.unpack_from(f"<{blocks(size)}I", table, at), size))
+            at += 4 * blocks(size)
+        info, debug = streams[1], streams[3]
+        if (info[12:28], struct.unpack_from("<I", debug, 8)[0]) != stamp:
+            raise ValueError("the PDB is of another image")
+        symbols, at, names = streams[struct.unpack_from("<H", debug, 20)[0]], 0, {}
+        while at < len(symbols):
+            length, kind = struct.unpack_from("<HH", symbols, at)
+            if kind == 0x110E:  # S_PUB32
+                offset, section = struct.unpack_from("<IH", symbols, at + 8)
+                if 0 < section <= len(sections):
+                    name = symbols[at + 14:at + 2 + length].split(b"\0")[0].decode()
+                    names.setdefault(sections[section - 1][0] + offset, []).append(name)
+            at += 2 + length
+    except (struct.error, IndexError):
+        raise ValueError("truncated PDB") from None
+    return names
+
+
+def image_names(efi):
+    """`pdb_names` of the image at the path `efi`. Its linker leaves the PDB beside it."""
+    return pdb_names(efi.read_bytes(), efi.with_name("fos_boot.pdb").read_bytes())
+
+
+def thread_stack_record(efi, names):
+    """What the record of a lane says of `thread_stack`, and what is wrong with the image, or None."""
+    record = {"thread_stack_need": None, "thread_stack_budget": THREAD_STACK, "thread_stack_parts": {}, "thread_stack_chains": {}}
+    try:
+        found = thread_stack(efi, names)
+    except ValueError as err:
+        return record, f"static stack of a kernel thread not bounded: {err}"
+    need, chains = found.pop("need"), found.pop("chains")
+    record |= {"thread_stack_need": need, "thread_stack_parts": found, "thread_stack_chains": {
+        part: [f"pointer:{size}" if rva < 0 else f"{rva:#x}:{size} {names.get(rva, ['?'])[0]}" for rva, size in chain]
+        for part, chain in chains.items()}}
+    return record, None if need <= THREAD_STACK else f"a kernel thread can need {need} bytes of its stack of {THREAD_STACK}"
+
+
+def thread_stack(efi, names):
+    """The most that a kernel thread of this image can need of its stack, as a dict: `need` in bytes, its
+    parts and the chains of (function RVA, frame bytes) that reach them. `names` is from `pdb_names`.
+
+    An interrupt works on the stack of the thread that it stops, and no other one comes until it is done.
+    So the need is the deepest point with interrupts on, what the processor and the entry push, and the
+    deepest way of the work, or else the deepest point with interrupts off. A call through a pointer can go
+    to each function whose address the code of a thread takes, itself or in a table. It counts as the
+    deepest of these. Everything that is called or counted in another way has a name here.
+    Raises ValueError for what has no bound, and if one of the names is gone."""
+    base, dirs, sections = _pe_parts(efi)
+    arm = efi[struct.unpack_from("<I", efi, 0x3C)[0] + 4:][:2] == b"\x64\xaa"
+    isa, scan = ("aarch64", _arm64_code) if arm else ("x86", _x86_code)
+    text = [(rva, rva + size) for rva, size, _, _, flags in sections if flags & 0x20000000]
+
+    def in_code(rva):
+        return any(lo <= rva < hi for lo, hi in text)
+
+    named = {rva: " ".join(some) for rva, some in names.items() if in_code(rva)}
+
+    def find(pattern):
+        found = {rva for rva, name in named.items() if re.search(pattern, name)}
+        if not found:
+            raise ValueError(f"no function has the name {pattern}: it is gone, or part of its caller")
+        return found
+
+    boot = "8fos_boot7threads"
+    main, look, arrived, ended = (find(rf"{boot}.*Kernel.*5Hooks{name}B") for name in ("4main", "4look", "7arrived", "5ended"))
+    # The closure in which a worker sleeps, and its entry in a table. `keep` calls nothing else.
+    sleep = find(rf"^_RNCNv.*{boot}.*Kernel.*5sleep0B") | find(rf"^_RNSNvYNCNv.*{boot}.*Kernel.*5sleep0.*9call_once")
+    [begin], [keep] = find(rf"\bfos_{isa}_thread_main\b"), find(rf"\bfos_{isa}_keep\b")
+    # Frame's `stop` masks interrupts first, and the stack may end in it: then it runs once more on
+    # another one. Whatever it calls does not count.
+    stop = find("642hw7threads4stop")
+    # Planted faults that are to fill the stack.
+    eaters = find(f"{boot}4page") | find(f"{boot}4wide")
+    # These go on on another stack, with interrupts off.
+    leave = find(rf"\bfos_{isa}_thread_switch\b") | (set() if arm else find(r"\bfos_x86_user_enter\b"))
+    hooks = {begin: arrived | main | ended, keep: sleep} | dict.fromkeys(find("642hw7threads9switch_to"), arrived)
+    if arm:
+        # The vector for a thread's interrupts. It goes on through a register.
+        [enter] = (rva + 128 for rva in find(r"\bfos_aarch64_entry_text\b"))
+        hooks |= {enter: find(r"\bfos_aarch64_irq_spx\b")}
+        # What calls the hook is a function of its own or a part of the handler.
+        hooks |= dict.fromkeys((f for f, name in named.items() if "642hw7threads4look" in name), look)
+        hooks |= dict.fromkeys(find(r"\bfos_aarch64_irq_handler\b"), look)
+        pushed = 0
+    else:
+        [enter], [at] = find("fos_x86_look_handler"), find(r"\bfos_x86_turn_kept\b")
+        hooks[enter] = look
+        # The processor's five words from an aligned address on, the vector, and the registers that are
+        # pushed before the call.
+        spot, pushed = _pe_offset(sections, at), 56
+        gap = at - spot
+        insn = _x86_decode(efi, spot)
+        while insn.op != 0xE8 and spot + gap < at + 64:
+            pushed += 8 * (0x50 <= insn.op < 0x58)
+            spot += insn.length
+            insn = _x86_decode(efi, spot)
+        if insn.op != 0xE8 or insn.target + gap != enter:
+            raise ValueError("the entry of an interrupt does not call the look")
+
+    pointers, (rva, size) = {}, dirs[5]
+    at = _pe_offset(sections, rva) if size else 0
+    end = at + size
+    while at < end:
+        page, size = struct.unpack_from("<II", efi, at)
+        for i in range(8, size, 2):
+            entry = struct.unpack_from("<H", efi, at + i)[0]
+            if entry >> 12 == 10:  # IMAGE_REL_BASED_DIR64
+                spot = page + (entry & 0xFFF)
+                pointers[spot] = struct.unpack_from("<Q", efi, _pe_offset(sections, spot))[0] - base
+        at += max(size, 8)
+
+    def begins(address):
+        """Whether a function can begin at this address in the code. On ARM the scan does not follow what
+        becomes of a register, so some of its addresses are sums that the code never makes."""
+        if not arm:
+            return True
+        if address in named:
+            return address % 4 == 0
+        while address % 4 == 0 and in_code(address - 4):
+            address -= 4
+            word = struct.unpack_from("<I", efi, _pe_offset(sections, address))[0]
+            if word != 0xD503201F:  # NOP
+                return _arm64_ends_block(word) or word & 0xFFFFFC1F == 0xD61F0000  # BR
+        return address % 4 == 0
+
+    def behind(address):
+        """The functions that an address leads to: one, or those of a table. An entry can be a record with a
+        text and a function, or lead to another table, as a trait object does. So 24 bytes without a pointer
+        do not end a table: that of a trait object may begin with nothing to drop, a size and an alignment.
+        The linker may put the table of another trait object right behind. That ends it."""
+        if in_code(address):
+            return {address} if begins(address) else set()
+        found, tables, met = set(), [address], set()
+        while tables:
+            start = last = spot = tables.pop()
+            if start in met:
+                continue
+            met.add(start)
+            while spot <= last + 24 and (spot == start or spot not in objects):
+                if spot in pointers:
+                    last = spot
+                    if in_code(pointers[spot]):
+                        found.add(pointers[spot])
+                    else:
+                        tables.append(pointers[spot])
+                spot += 8
+        return found
+
+    roots = {begin, enter}.union(*hooks.values())
+    while True:
+        _, frames, calls, odd, jumps, takes = scan(efi, roots)
+        # The tables of trait objects that some code or data names: behind the function that drops the value lie
+        # a size and an alignment, then the methods.
+        objects = {spot for spot in set(pointers.values()).union(*takes.values())
+                   if (spot in pointers or spot + 24 in pointers) and not {spot + 8, spot + 16} & pointers.keys()
+                   and struct.unpack_from("<Q", efi, _pe_offset(sections, spot + 16))[0].bit_count() == 1}
+        reach, todo, taken = set(), [begin, enter], set()
+        while todo:
+            f = todo.pop()
+            if f in reach or f not in frames:
+                continue
+            reach.add(f)
+            if f not in stop | eaters | leave:
+                made = set().union(*map(behind, takes[f]))
+                taken |= made
+                todo += calls[f] | made | hooks.get(f, set())
+        if taken <= set(frames):
+            break
+        if taken <= roots:
+            raise ValueError(f"no function at {', '.join(f'{f:#x}' for f in sorted(taken - set(frames)))}")
+        roots |= taken
+    for f in eaters | leave | stop:
+        calls[f] = set()
+        odd.pop(f, None)
+        jumps.discard(f)
+    frames |= dict.fromkeys(eaters, 0)
+    walks = [f for f in reach if f in calls[f]]
+    if len(walks) > _THREAD_WALKS:
+        raise ValueError(f"recursion through {', '.join(f'{f:#x}' for f in sorted(walks))}")
+    for f in walks:
+        frames[f] *= _THREAD_LEVELS
+        calls[f] = calls[f] - {f}
+
+    formats = {}
+
+    def prints(f):
+        """Whether `f` formats text: by its name or, without one, by what it calls."""
+        if f not in formats:
+            formats[f] = False
+            formats[f] = "3fmt" in named.get(f, "") or f not in named and any(prints(g) for g in calls.get(f, ()))
+        return formats[f]
+
+    # A thread hands functions that format to `stop` alone, so they do not count as long as nothing else formats.
+    others = {f for f in taken - sleep if not prints(f)}
+    seen, todo = set(), [begin, enter, *others]
+    while todo:
+        f = todo.pop()
+        if f not in seen and f in frames:
+            seen.add(f)
+            todo += calls[f] | hooks.get(f, set())
+            if prints(f):
+                raise ValueError(f"{named.get(f, hex(f))} formats text outside `stop`")
+
+    def deepest(root, pointed, without=()):
+        """`_deepest` with the calls through a pointer, which take `pointed` bytes, at RVA -1."""
+        some = {f: calls[f] | hooks.get(f, set()) | ({-1} if f in jumps else set()) for f in seen}
+        some |= dict.fromkeys(without, set())
+        return _deepest(root, {**frames, **dict.fromkeys(without, 0), -1: pointed}, {**some, -1: set()}, odd)
+
+    # What is called through a pointer may call through another one, as the closure does that calls a hook.
+    once = max((deepest(f, 0)[0] for f in others - jumps), default=0)
+    pointed, through = max((deepest(f, once) for f in others), default=(0, []))
+    # `KernelThreads` refuses every call with interrupts on.
+    masked = {f for f in seen if "13KernelThreads" in named.get(f, "")}
+    off, on, work = deepest(begin, pointed), deepest(begin, pointed, masked), deepest(enter, pointed)
+    return {"need": max(off[0], on[0] + pushed + work[0]), "off": off[0], "on": on[0], "interrupt": pushed + work[0],
+            "pointer": pointed, "chains": {"off": off[1], "on": on[1], "interrupt": work[1], "pointer": through}}
