@@ -279,6 +279,10 @@ verified independently for linearizability over the cross-CPU monotonic clock.
     work that it may not do yet. Leased CPUs are not called.
   - *Moves.* The place for an open region can move to another CPU. That one accepts it
     first, and only then the old one gives it up. Pinned work stays.
+  - *One end.* A region that has a place closes only through its lane (`fos-gmu0o.3.11`).
+    A slice cleans a bounded number of places (`clean_region`, see "Funded close" in
+    [nucleus-objects.md](nucleus-objects.md)). `Close` answers `Busy` from the time the
+    place is taken until the lane has heard that the region is clean.
   - *More than reserved.* A cleanup that is not done when its work is used up has no claim
     any more. It runs when no accepted work waits.
   - *Tickets.* A ticket names CPU, place and generation. It is spent when the region is

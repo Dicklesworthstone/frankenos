@@ -59,8 +59,8 @@ pub mod zone;
 use fos_frame_sync::{AllocBudget, CpuLockState, LockClass, NoopYield, SyncError};
 use fos_nucleus_collections::{CollectionError, FallibleVec};
 use fos_nucleus_object::{
-    CreateOptions, HandleValue, ObjectError, ObjectManager, RegionAccounting, RegionId,
-    RegionPhase, RevokeOutcome, Rights, SlotState, TableId, TransferSpec,
+    Cleanup, CleanupPlace, CreateOptions, HandleValue, ObjectError, ObjectManager,
+    RegionAccounting, RegionId, RegionPhase, Rights, SlotState, TableId, TransferSpec,
 };
 
 /// Root region coordinate (always index 0).
@@ -509,6 +509,8 @@ pub struct RegionAccount {
     /// Kernel-originated cancellation sub-reason attached to the winning request (`§7.7`).
     pub cancel_sub_reason: Option<CancelSubReason>,
     pub cleanup: CleanupState,
+    /// How far [`RegionRuntime::clean`] has come.
+    pub cleaned: CleanupPlace,
     pub grant: Budget,
     pub free: u64,
     pub spent: u64,
@@ -534,6 +536,7 @@ impl RegionAccount {
             first_cancel: None,
             cancel_sub_reason: None,
             cleanup: CleanupState::Untimed,
+            cleaned: CleanupPlace::Start,
             grant,
             free: grant.cost,
             spent: 0,
@@ -796,6 +799,8 @@ pub enum InvariantViolation {
     TombstoneMissing(RegionId),
     /// A close or a leak still to come has no room for its record.
     CloseNotPaidFor,
+    /// The cleanup of this region left something behind.
+    CleanupMissed(RegionId),
 }
 
 /// Independent census of active regions vs tombstones (`fos-5f7m`).
@@ -1851,6 +1856,36 @@ impl RegionRuntime {
         }
     }
 
+    /// One slice of the cleanup of a region in Finalizing: look at `steps` places for its
+    /// handles, objects and consumers. Says whether it is clean. `Busy` means that a device still
+    /// works on an object. `Close` does what is left.
+    pub fn clean(
+        &mut self,
+        id: RegionId,
+        steps: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<bool, RegionError> {
+        let acc = self.core.account(id)?;
+        if acc.phase != RegionPhase::Finalizing {
+            return Err(RegionError::WrongPhase);
+        }
+        if acc.parent.is_none() {
+            return Err(RegionError::Denied);
+        }
+        let mut place = acc.cleaned;
+        let outcome = self
+            .objects
+            .clean_region(&mut self.core, id, &mut place, steps, budget);
+        if let Some(acc) = self.core.accounts.get_mut(id) {
+            acc.cleaned = place;
+        }
+        match outcome? {
+            Cleanup::Retired => Ok(true),
+            Cleanup::More => Ok(false),
+            Cleanup::InUse => Err(RegionError::Busy),
+        }
+    }
+
     fn advance_phase(
         &mut self,
         id: RegionId,
@@ -1939,27 +1974,15 @@ impl RegionRuntime {
                     return Err(err.into());
                 }
 
-                // Retire all handles owned by `id` and whole-object-revoke all home objects via NUC.01!
-                let retire_outcome =
-                    match self
-                        .objects
-                        .retire_region_objects(&mut self.core, id, usize::MAX, budget)
-                    {
-                        Ok(out) => out,
-                        Err(err) => {
-                            let _ = self.cancel_evidence.pop();
-                            let _ = self.closed_events.pop();
-                            return Err(err.into());
-                        }
-                    };
-                if retire_outcome != RevokeOutcome::Retired {
+                // What the slices before have left.
+                if let Err(err) = self.clean(id, usize::MAX, budget) {
                     let _ = self.cancel_evidence.pop();
                     let _ = self.closed_events.pop();
-                    return Err(RegionError::Busy);
+                    return Err(err);
                 }
 
-                // Re-read LIVE post-teardown balances so any teardown CPU spent by
-                // `retire_region_objects` (e.g. foreign consumer teardown) is reflected exactly.
+                // Re-read LIVE post-teardown balances so any teardown CPU spent by the cleanup
+                // (e.g. foreign consumer teardown) is reflected exactly.
                 let (free, spent, cpu_return, cpu_spent_final, guarantee) = {
                     let retiring = self.core.accounts.get_mut(id).expect("region checked");
                     let free = retiring.free;
@@ -2327,6 +2350,13 @@ impl RegionRuntime {
 
         for (id, acc) in accounts.iter().enumerate() {
             let entries = self.objects.owned_entry_count(id);
+            let ends = matches!(acc.phase, RegionPhase::Finalizing | RegionPhase::Closed);
+            if (!ends && acc.cleaned != CleanupPlace::Start)
+                || (acc.phase == RegionPhase::Closed && acc.cleaned != CleanupPlace::Clean)
+                || !self.objects.is_clean_behind(id, acc.cleaned)
+            {
+                return Err(InvariantViolation::CleanupMissed(id));
+            }
             if acc.phase == RegionPhase::Closed {
                 if acc.tombstone.is_none() {
                     return Err(InvariantViolation::TombstoneMissing(id));

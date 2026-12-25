@@ -427,13 +427,14 @@ impl FinalizerLane {
         self.running(run).map(|_| ())
     }
 
-    /// Whether a region that has closed is not clean yet.
+    /// Whether this lane still has to clean the region: it is open and has a place here, or it
+    /// has closed and is not clean yet.
     pub fn cleans(&self, region: RegionId) -> bool {
+        let is_for = |entry: &Place| entry.work.is_some_and(|work| work.region == region);
+        let mut places = self.places.as_slice().iter();
         let mut due = self.due.as_slice().iter();
-        due.any(|due| {
-            let work = self.places.as_slice()[due.place].work;
-            !due.clean && work.is_some_and(|work| work.region == region)
-        })
+        places.any(|entry| !entry.closed && is_for(entry))
+            || due.any(|due| !due.clean && is_for(&self.places.as_slice()[due.place]))
     }
 
     /// Every place is free, held or due, and the sums of the held work are right.

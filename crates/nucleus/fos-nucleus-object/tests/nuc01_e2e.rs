@@ -3,8 +3,8 @@
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{
-    ConsumerKind, ConsumerSpec, CreateOptions, DeriveOptions, ObjectError, ObjectManager,
-    RegionPhase, RevokeOutcome, Rights, SimpleRegionLedger, TransferSpec,
+    Cleanup, CleanupPlace, ConsumerKind, ConsumerSpec, CreateOptions, DeriveOptions, ObjectError,
+    ObjectManager, RegionPhase, RevokeOutcome, Rights, SimpleRegionLedger, TransferSpec,
 };
 #[cfg(not(miri))]
 use std::path::Path;
@@ -90,9 +90,10 @@ fn nuc01_e2e_harness_passes_controls() {
 
     // Close home region -> revokes remaining object and leaves zero surviving mappings.
     ledger.set_phase(home, RegionPhase::Finalizing).unwrap();
+    let mut place = CleanupPlace::Start;
     assert_eq!(
-        mgr.retire_region_objects(&mut ledger, home, 16, &mut budget),
-        Ok(RevokeOutcome::Retired)
+        mgr.clean_region(&mut ledger, home, &mut place, usize::MAX, &mut budget),
+        Ok(Cleanup::Retired)
     );
     ledger.set_phase(home, RegionPhase::Closed).unwrap();
 

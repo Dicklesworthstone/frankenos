@@ -1929,6 +1929,19 @@ impl<'r> Scheduler<'r> {
         Ok(self.cpu_mut(owner)?.finalizers.next_for_idle(now_ns))
     }
 
+    /// Clean for the region of this slice, at `steps` places. Says whether it is clean. Tell
+    /// [`Self::finalizer_ran`].
+    pub fn clean_region(
+        &mut self,
+        run: FinalizerRun,
+        steps: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<bool, SchedError> {
+        self.cpu(run.ticket.cpu)?.finalizers.takes(run)?;
+        let regions = self.regions.as_deref_mut().ok_or(SchedError::WrongState)?;
+        Ok(regions.clean(run.region, steps, budget)?)
+    }
+
     /// The slice on `cpu` is over after `ran_ns`. A refusal changes nothing. If `cpu` helped
     /// and the region is not clean, the CPU of the ticket has to look again too.
     pub fn finalizer_ran(

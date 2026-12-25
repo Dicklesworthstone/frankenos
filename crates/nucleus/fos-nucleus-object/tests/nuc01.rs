@@ -6,10 +6,10 @@ use std::thread;
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{
-    AtomicRevocationObject, CellDrainState, ConsumerKind, ConsumerSpec, CreateOptions,
-    DeriveOptions, DescriptorAliasManager, DescriptorError, EntryFlags, HandleSlot, HandleTable,
-    HandleTableSnapshot, HandleValue, LinearizationEvent, MAX_REVOCATION_CHAIN_DEPTH, ObjectError,
-    ObjectGeneration, ObjectKind, ObjectManager, RegionPhase, RevokeOutcome, Rights,
+    AtomicRevocationObject, CellDrainState, Cleanup, CleanupPlace, ConsumerKind, ConsumerSpec,
+    CreateOptions, DeriveOptions, DescriptorAliasManager, DescriptorError, EntryFlags, HandleSlot,
+    HandleTable, HandleTableSnapshot, HandleValue, LinearizationEvent, MAX_REVOCATION_CHAIN_DEPTH,
+    ObjectError, ObjectGeneration, ObjectKind, ObjectManager, RegionPhase, RevokeOutcome, Rights,
     SimpleRegionLedger, SlotGeneration, SlotState, TicketClaimant, TransferSpec,
 };
 
@@ -846,7 +846,7 @@ fn fos_93u_fuzz_handle_calls_finds_no_rights_gain_and_preserves_census() {
 /// Pass-1 fresh-eyes regression suite:
 /// - `register_consumer(IoBuffer)` refused when owner or home is `Draining`
 /// - `replace` advances generation in-place on a 1-slot full table, and fails closed at boundary
-/// - `retire_region_objects` reports `Draining` (never false `Retired`) while DMA is stalled
+/// - `clean_region` reports `InUse` (never false `Retired`) while DMA is stalled
 #[test]
 fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retire() {
     let mut budget = AllocBudget::unlimited();
@@ -910,7 +910,8 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
     );
     ledger.set_phase(home, RegionPhase::Open).unwrap();
 
-    // Stalled DMA keeps `retire_region_objects` in `Draining` until DMA quiesces!
+    // Stalled DMA keeps the cleanup of the region at its consumers until DMA quiesces!
+    let mut place = CleanupPlace::Start;
     let dma_id = mgr
         .register_consumer(
             &mut ledger,
@@ -930,8 +931,8 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
     assert_eq!(home_pre.cpu_protected, 3);
     assert_eq!(home_pre.cpu_spent, 0);
     assert_eq!(
-        mgr.retire_region_objects(&mut ledger, home, 16, &mut budget),
-        Ok(RevokeOutcome::Draining)
+        mgr.clean_region(&mut ledger, home, &mut place, usize::MAX, &mut budget),
+        Ok(Cleanup::InUse)
     );
     assert_eq!(mgr.census().active_consumers_on_revoked_objects, 1);
     // Retiring `home`'s handle while DMA is still stalled must release the handle's `memory_local`
@@ -943,8 +944,8 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
 
     mgr.quiesce_consumer_dma(dma_id).unwrap();
     assert_eq!(
-        mgr.retire_region_objects(&mut ledger, home, 16, &mut budget),
-        Ok(RevokeOutcome::Retired)
+        mgr.clean_region(&mut ledger, home, &mut place, usize::MAX, &mut budget),
+        Ok(Cleanup::Retired)
     );
     assert_eq!(mgr.census().active_consumers_on_revoked_objects, 0);
     let home_retired = ledger.region(home).unwrap();
@@ -1612,7 +1613,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
             td_before_restored_rel - 1
         );
 
-        // OBJ-2: `retire_region_objects` must NOT mark an object retired while foreign handles live.
+        // OBJ-2: `clean_region` must NOT mark an object retired while foreign handles live.
         let h_foreign_src = mgr
             .create_object(
                 &mut ledger,
@@ -1645,9 +1646,10 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         ledger
             .set_phase(r_p7_home, RegionPhase::Finalizing)
             .unwrap();
+        let mut place = CleanupPlace::Start;
         assert_eq!(
-            mgr.retire_region_objects(&mut ledger, r_p7_home, 16, &mut budget),
-            Ok(RevokeOutcome::Retired)
+            mgr.clean_region(&mut ledger, r_p7_home, &mut place, usize::MAX, &mut budget),
+            Ok(Cleanup::Retired)
         );
         assert_eq!(mgr.objects()[oid_foreign].refcount, 1);
         assert!(!mgr.objects()[oid_foreign].retired);
@@ -2399,8 +2401,9 @@ fn object_step(
         }
         14 => mgr.release(ledger, TABLE, held[6], out)?,
         _ => {
-            let done = mgr.retire_region_objects(ledger, other, 8, out)?;
-            assert_eq!(done, RevokeOutcome::Retired);
+            let mut place = CleanupPlace::Start;
+            let done = mgr.clean_region(ledger, other, &mut place, usize::MAX, out)?;
+            assert_eq!(done, Cleanup::Retired);
         }
     }
     Ok(())
@@ -2466,6 +2469,290 @@ fn fos_gmu0o_19_lost_object_events_are_counted() {
         }
     }
     assert!(most_lost > 1, "{most_lost}");
+}
+
+/// Three regions with handles and consumers on each other's objects, in two tables.
+fn tangle(seed: u64) -> (SimpleRegionLedger, ObjectManager, Vec<(usize, HandleValue)>) {
+    let b = &mut AllocBudget::unlimited();
+    let mut rng = SplitMix64(seed);
+    let mut ledger = SimpleRegionLedger::new_root(4096, 4096, 4096, true, b).unwrap();
+    let mut mgr = ObjectManager::new(false);
+    for region in 1..=3 {
+        assert_eq!(ledger.open_child(0, 1, 512, 512, 512, b), Ok(region));
+    }
+    for table in 0..2 {
+        assert_eq!(mgr.create_table(1, 24, u64::MAX, b), Ok(table));
+    }
+    let mut held: Vec<(usize, HandleValue)> = Vec::new();
+    for _ in 0..60 {
+        let mut below = |limit: usize| rng.next_u64() as usize % limit;
+        let (region, table) = (1 + below(3), below(2));
+        let what = below(9);
+        let made = held.get(below(held.len().max(1))).copied();
+        let mask = Rights::DEFAULT_REHOMEABLE;
+        match (what, made) {
+            (0 | 1, _) | (_, None) => {
+                let memory = CreateOptions::memory_object(7, 1);
+                let made = mgr.create_object(&mut ledger, table, region, memory, None, b);
+                held.extend(made.map(|handle| (table, handle)));
+            }
+            (2 | 3, Some((src_table, handle))) => {
+                let spec = TransferSpec {
+                    src_table,
+                    handle,
+                    dst_table: table,
+                    dst_region: region,
+                    mask: None,
+                };
+                let made = mgr.duplicate_to(&mut ledger, spec, b);
+                held.extend(made.map(|handle| (table, handle)));
+            }
+            (4, Some((table, handle))) => {
+                let options = DeriveOptions { unmaps: true };
+                let made = mgr.derive_revocable(&mut ledger, table, handle, mask, options, b);
+                held.extend(made.map(|made| (table, made.0)));
+            }
+            (5..=7, Some((table_id, handle))) => {
+                let kinds = [
+                    ConsumerKind::Mapping,
+                    ConsumerKind::IoBuffer,
+                    ConsumerKind::DeviceDma,
+                ];
+                let kind = kinds[below(3)];
+                let spec = ConsumerSpec {
+                    table_id,
+                    handle,
+                    consumer_region: region,
+                    kind,
+                    dma_stalled: kind == ConsumerKind::DeviceDma && below(2) == 0,
+                };
+                assert_ne!(
+                    mgr.register_consumer(&mut ledger, spec, b),
+                    Err(ObjectError::OutOfMemory)
+                );
+            }
+            (_, Some((table, handle))) => {
+                // It may be gone already.
+                assert_ne!(
+                    mgr.release(&mut ledger, table, handle, b),
+                    Err(ObjectError::OutOfMemory)
+                );
+            }
+        }
+    }
+    (ledger, mgr, held)
+}
+
+/// Count everything again and say what is wrong. `ended` has nothing left but the charge of its
+/// objects.
+fn tangle_fault(ledger: &SimpleRegionLedger, mgr: &ObjectManager, ended: usize) -> Option<String> {
+    let mut entries = Vec::new();
+    for table in 0..2 {
+        for slot in mgr.table(table).unwrap().slots() {
+            if let SlotState::Occupied(entry) = slot.state {
+                entries.push(entry);
+            }
+        }
+    }
+    let home = |object: usize| mgr.objects()[object].home;
+    if entries.iter().any(|entry| entry.owner == ended) {
+        return Some("a handle is left".into());
+    }
+    for (id, object) in mgr.objects().iter().enumerate() {
+        let handles = entries.iter().filter(|entry| entry.object_id == id).count();
+        let uses = |c: &&fos_nucleus_object::ForeignConsumer| c.active && c.object_id == id;
+        let consumers = mgr.consumers().iter().filter(uses).count();
+        if (object.refcount, object.active_consumers) != (handles, consumers) {
+            return Some(format!("object {id} counts wrong"));
+        }
+        if object.retired != (handles == 0 && consumers == 0) {
+            return Some(format!("object {id}: retired is {}", object.retired));
+        }
+        if object.home == ended && !object.revoked {
+            return Some(format!("object {id} is not revoked"));
+        }
+    }
+    for (id, cell) in mgr.cells().iter().enumerate() {
+        if home(cell.object_id) == ended && cell.state != CellDrainState::Retired {
+            return Some(format!("cell {id} is {:?}", cell.state));
+        }
+    }
+    for region in 1..=3 {
+        let objects = mgr.objects().iter().filter(|o| o.home == region).count();
+        let handles = entries.iter().filter(|e| e.owner == region).count();
+        let has =
+            |c: &&fos_nucleus_object::ForeignConsumer| c.active && c.consumer_region == region;
+        let consumers = mgr.consumers().iter().filter(has).count();
+        if region == ended && consumers != 0 {
+            return Some("a consumer is left".into());
+        }
+        let account = ledger.region(region).unwrap();
+        let homes = mgr.objects().iter().filter(|o| o.home == region);
+        // One more unit of time ends the region itself.
+        let time = (objects + handles + consumers + 1) as u64;
+        let memory = time - 1 + homes.map(|o| o.page_charge).sum::<u64>();
+        if (account.memory_local, account.cpu_protected) != (memory, time) {
+            return Some(format!(
+                "region {region} pays for the wrong number: {account:?}"
+            ));
+        }
+    }
+    None
+}
+
+/// What has to be there after `ended` was cleaned and nobody else did anything, told from what
+/// was there before. Everything of others stays as it was.
+fn tangle_differs(before: &ObjectManager, after: &ObjectManager, ended: usize) -> Option<String> {
+    let home = |object: usize| before.objects()[object].home;
+    for table in 0..2 {
+        let [old, new] = [before, after].map(|mgr| mgr.table(table).unwrap().slots());
+        for (slot, (old, new)) in old.iter().zip(new).enumerate() {
+            let ends = matches!(old.state, SlotState::Occupied(entry) if entry.owner == ended);
+            let wrong = if ends {
+                matches!(new.state, SlotState::Occupied(_))
+            } else {
+                old != new
+            };
+            if wrong {
+                return Some(format!("slot {slot} of table {table} is {new:?}"));
+            }
+        }
+    }
+    for (id, (old, new)) in before.objects().iter().zip(after.objects()).enumerate() {
+        let voided = u64::from(old.home == ended && !old.revoked);
+        let expected = (old.revoked || voided == 1, old.generation.0 + voided);
+        if (new.revoked, new.generation.0) != expected {
+            return Some(format!("object {id} is {new:?}"));
+        }
+    }
+    for (old, new) in before.cells().iter().zip(after.cells()) {
+        let expected = match old.state {
+            _ if home(old.object_id) == ended => CellDrainState::Retired,
+            CellDrainState::Draining if new.active_consumers == 0 => CellDrainState::Retired,
+            state => state,
+        };
+        if new.state != expected {
+            return Some(format!("cell is {new:?}"));
+        }
+    }
+    for (old, new) in before.consumers().iter().zip(after.consumers()) {
+        let expected = if !old.active {
+            (false, old.ticket_claimant)
+        } else if old.consumer_region == ended {
+            (false, Some(TicketClaimant::ConsumerClose))
+        } else if home(old.object_id) == ended {
+            (false, Some(TicketClaimant::HomeClose))
+        } else {
+            (true, None)
+        };
+        if (new.active, new.ticket_claimant) != expected {
+            return Some(format!("consumer is {new:?}"));
+        }
+    }
+    None
+}
+
+/// `fos-gmu0o.3.11`: a region cleaned in slices ends like one that is cleaned at once. A slice
+/// does no more than its steps, and nobody gets hold of what is behind it.
+#[test]
+fn fos_gmu0o_3_11_a_region_is_cleaned_in_slices() {
+    let b = &mut AllocBudget::unlimited();
+    let (mut stops, mut stalled, mut refused, mut let_go) = ([0; 4], 0, 0, 0);
+    for seed in 0..if cfg!(miri) { 12 } else { 3_000 } {
+        let mut rng = SplitMix64(!seed);
+        let ends = 1 + seed as usize % 3;
+        let (mut ledger, mut mgr, held) = tangle(seed);
+        let (mut ledger_once, mut once, _) = tangle(seed);
+        let (_, before, _) = tangle(seed);
+        let slots = |table| before.table(table).unwrap().slots().len();
+        let lists = before.objects().len() + before.cells().len() + before.consumers().len();
+        let (places, mut looks) = (slots(0) + slots(1) + lists, 0);
+        for ledger in [&mut ledger, &mut ledger_once] {
+            ledger.set_phase(ends, RegionPhase::Finalizing).unwrap();
+        }
+        let others_act = seed % 2 == 1;
+        let (mut place, mut place_once) = (CleanupPlace::Start, CleanupPlace::Start);
+        for last in [false, true] {
+            let all = usize::MAX;
+            let at_once = once.clean_region(&mut ledger_once, ends, &mut place_once, all, b);
+            let in_slices = loop {
+                let steps = rng.next_u64() as usize % 4;
+                looks += steps;
+                let events = mgr.events().len();
+                let done = mgr
+                    .clean_region(&mut ledger, ends, &mut place, steps, b)
+                    .unwrap();
+                // A consumer can be the last one of its object, which makes two.
+                assert!(mgr.events().len() - events <= 2 * steps, "seed {seed}");
+                assert!(mgr.is_clean_behind(ends, place), "seed {seed}: {place:?}");
+                let mut cells = mgr.cells().iter();
+                let early =
+                    cells.any(|c| c.state == CellDrainState::Retired && c.active_consumers > 0);
+                assert!(!early, "seed {seed}: a cell retires while it is used");
+                if done != Cleanup::More {
+                    break done;
+                }
+                stops[match place {
+                    CleanupPlace::Start | CleanupPlace::Handle { .. } => 0,
+                    CleanupPlace::Object { .. } => 1,
+                    CleanupPlace::Cell { .. } => 2,
+                    _ => 3,
+                }] += 1;
+                if !others_act || held.is_empty() {
+                    continue;
+                }
+                let (table_id, handle) = held[rng.next_u64() as usize % held.len()];
+                let Ok(entry) = mgr.table(table_id).unwrap().lookup_raw(handle) else {
+                    continue;
+                };
+                if entry.owner == ends || mgr.objects()[entry.object_id].home == ends {
+                    let spec = ConsumerSpec {
+                        table_id,
+                        handle,
+                        consumer_region: 1 + ends % 3,
+                        kind: ConsumerKind::Mapping,
+                        dma_stalled: false,
+                    };
+                    mgr.register_consumer(&mut ledger, spec, b).unwrap_err();
+                    refused += 1;
+                } else {
+                    mgr.release(&mut ledger, table_id, handle, b).unwrap();
+                    let_go += 1;
+                }
+            };
+            assert_eq!(Ok(in_slices), at_once, "seed {seed}");
+            if in_slices == Cleanup::Retired {
+                break;
+            }
+            assert!(!last, "seed {seed}: no device works any more");
+            stalled += 1;
+            for mgr in [&mut mgr, &mut once] {
+                let waits = |c: &fos_nucleus_object::ForeignConsumer| c.active && c.dma_stalled;
+                let ids: Vec<_> = mgr.consumers().iter().filter(|c| waits(c)).collect();
+                for id in ids.iter().map(|c| c.id).collect::<Vec<_>>() {
+                    mgr.quiesce_consumer_dma(id).unwrap();
+                }
+            }
+        }
+        assert_eq!(place, CleanupPlace::Clean);
+        assert_eq!(tangle_fault(&ledger, &mgr, ends), None, "seed {seed}");
+        assert_eq!(tangle_fault(&ledger_once, &once, ends), None, "seed {seed}");
+        assert!(
+            looks >= places,
+            "seed {seed}: {places} places in {looks} steps"
+        );
+        assert_eq!(tangle_differs(&before, &once, ends), None, "seed {seed}");
+        if !others_act {
+            assert_eq!(tangle_differs(&before, &mgr, ends), None, "seed {seed}");
+            assert_eq!(mgr.events(), once.events(), "seed {seed}");
+        }
+    }
+    println!(
+        "Simulated: slices stopped at {stops:?} handles, objects, cells and consumers, {stalled} \
+         devices at work, {refused} refused, {let_go} let go meanwhile"
+    );
+    // A campaign that never stops somewhere shows nothing about that place.
+    assert!(stops.iter().all(|&stops| stops > 0) && stalled > 0 && refused > 0 && let_go > 0);
 }
 
 fn verify_fos_37ycc_descriptor_aliases_unit_suite() {

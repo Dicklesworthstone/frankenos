@@ -17,8 +17,8 @@ use crate::gateway::Personality;
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 use fos_nucleus_object::{
-    CreateOptions, EntryFlags, HandleValue, ObjectError, ObjectKind, ObjectManager,
-    RegionAccounting, RegionId, RegionPhase, RevokeOutcome, Rights, SlotState, TableId,
+    Cleanup, CleanupPlace, CreateOptions, EntryFlags, HandleValue, ObjectError, ObjectKind,
+    ObjectManager, RegionAccounting, RegionId, RegionPhase, Rights, SlotState, TableId,
     TransferSpec,
 };
 
@@ -3679,11 +3679,12 @@ impl NativeZonePlane {
             }
             z.root_region
         };
-        let retire = self
+        let mut place = CleanupPlace::Start;
+        let cleanup = self
             .objects
-            .retire_region_objects(&mut self.zones, root_region, usize::MAX, alloc)
+            .clean_region(&mut self.zones, root_region, &mut place, usize::MAX, alloc)
             .map_err(map_object_error)?;
-        if retire != RevokeOutcome::Retired {
+        if cleanup != Cleanup::Retired {
             return Err(ZoneError::ActiveDescriptorsRemain);
         }
         self.zones.close_zone(zone_id, alloc)

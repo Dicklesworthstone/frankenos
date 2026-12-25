@@ -390,6 +390,45 @@ pub enum RevokeOutcome {
     Draining,
 }
 
+/// Where the cleanup of a region goes on (`docs/spec/nucleus-objects.md`, "Funded close").
+///
+/// The region gets no new handle, home object, cell or consumer while it ends. So nothing is
+/// missed behind this place, and none is after the `end` that a list had when its turn came.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CleanupPlace {
+    #[default]
+    Start,
+    Handle {
+        table: TableId,
+        slot: usize,
+        end: TableId,
+    },
+    Object {
+        next: ObjectId,
+        end: ObjectId,
+    },
+    Cell {
+        next: CellId,
+        end: CellId,
+    },
+    Consumer {
+        next: ConsumerId,
+        end: ConsumerId,
+        in_use: bool,
+    },
+    Clean,
+}
+
+/// What a slice of [`ObjectManager::clean_region`] leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    Retired,
+    /// The steps are used up.
+    More,
+    /// A device still works on an object. The next slice looks at the consumers again.
+    InUse,
+}
+
 /// Lifecycle state of a selective revocation cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellDrainState {
@@ -2580,47 +2619,12 @@ impl ObjectManager {
         max_teardown_steps: usize,
         budget: &mut AllocBudget,
     ) -> Result<RevokeOutcome, ObjectError> {
-        let (already_revoked, current_gen, consumers_fenced) = {
-            let obj = self
-                .objects
-                .get(object_id)
-                .ok_or(ObjectError::StaleHandle)?;
-            (obj.revoked, obj.generation, obj.active_consumers)
-        };
-
-        if !already_revoked {
-            let next_gen = ObjectGeneration(
-                current_gen
-                    .0
-                    .checked_add(1)
-                    .ok_or(ObjectError::SlotsExhausted)?,
-            );
-            if let Some(obj) = self.objects.get_mut(object_id) {
-                obj.revoked = true;
-                obj.generation = next_gen;
-            }
-            // Fence every revocation cell targeting this object.
+        if self.void_handles_to(object_id, budget)? {
             for cell_idx in 0..self.cells.len() {
-                if let Some(cell) = self.cells.get_mut(cell_idx)
-                    && cell.object_id == object_id
-                    && cell.state == CellDrainState::Active
-                {
-                    cell.state = if cell.active_consumers == 0 {
-                        cell.retired_signal_sticky = true;
-                        CellDrainState::Retired
-                    } else {
-                        CellDrainState::Draining
-                    };
+                if self.cells.as_slice()[cell_idx].object_id == object_id {
+                    self.fence_cell(cell_idx);
                 }
             }
-            self.emit_event(
-                LinearizationEvent::ObjectRevoked {
-                    object_id,
-                    new_generation: next_gen,
-                    consumers_fenced,
-                },
-                budget,
-            );
         }
 
         // Bounded preemption-slice walk over unstalled foreign consumers targeting `object_id`.
@@ -2652,6 +2656,50 @@ impl ObjectManager {
             Ok(RevokeOutcome::Retired)
         } else {
             Ok(RevokeOutcome::Draining)
+        }
+    }
+
+    /// Revoke the object itself. Its cells and consumers are up to the caller. Says whether
+    /// this was the first time.
+    fn void_handles_to(
+        &mut self,
+        object_id: ObjectId,
+        budget: &mut AllocBudget,
+    ) -> Result<bool, ObjectError> {
+        let obj = self
+            .objects
+            .get_mut(object_id)
+            .ok_or(ObjectError::StaleHandle)?;
+        if obj.revoked {
+            return Ok(false);
+        }
+        let next = obj.generation.0.checked_add(1);
+        let new_generation = ObjectGeneration(next.ok_or(ObjectError::SlotsExhausted)?);
+        obj.revoked = true;
+        obj.generation = new_generation;
+        let consumers_fenced = obj.active_consumers;
+        self.emit_event(
+            LinearizationEvent::ObjectRevoked {
+                object_id,
+                new_generation,
+                consumers_fenced,
+            },
+            budget,
+        );
+        Ok(true)
+    }
+
+    /// No new consumer through this cell. It retires with its last one.
+    fn fence_cell(&mut self, cell_id: CellId) {
+        if let Some(cell) = self.cells.get_mut(cell_id)
+            && cell.state == CellDrainState::Active
+        {
+            cell.state = if cell.active_consumers == 0 {
+                cell.retired_signal_sticky = true;
+                CellDrainState::Retired
+            } else {
+                CellDrainState::Draining
+            };
         }
     }
 
@@ -3024,112 +3072,192 @@ impl ObjectManager {
         Ok(())
     }
 
-    /// Close a region's owned handles and whole-object-revoke all objects homed in `region`
-    /// during `Finalizing -> Closed` (`docs/spec/nucleus-objects.md`, DEC-52).
-    /// Returns `RevokeOutcome::Draining` if any consumer belonging to `region` or targeting a
-    /// home object remains active (e.g., stalled DMA or bounded step limit).
-    pub fn retire_region_objects<A: RegionAccounting>(
+    /// Take from a region that ends what it has: its handles, its home objects with their
+    /// cells, its consumers and those that use a home object (DEC-52). Look at `steps` places
+    /// and leave in `place` where to go on. An error leaves it at the place that failed.
+    pub fn clean_region<A: RegionAccounting>(
         &mut self,
         accounting: &mut A,
         region: RegionId,
-        max_teardown_steps_per_object: usize,
+        place: &mut CleanupPlace,
+        steps: usize,
         budget: &mut AllocBudget,
-    ) -> Result<RevokeOutcome, ObjectError> {
-        for tid in 0..self.tables.len() {
-            let slot_count = self.tables.as_slice()[tid].slots.len();
-            for slot_idx in 0..slot_count {
-                let target_handle =
-                    match self.tables.as_slice()[tid].slots.as_slice()[slot_idx].state {
-                        SlotState::Occupied(entry) if entry.owner == region => Some((
-                            HandleValue {
-                                slot: slot_idx,
-                                generation: entry.slot_generation,
-                            },
-                            entry.object_id,
-                        )),
-                        _ => None,
-                    };
-                if let Some((hv, object_id)) = target_handle {
-                    let (_, was_charged) = self
-                        .tables
-                        .get_mut(tid)
-                        .ok_or(ObjectError::NoTable)?
-                        .remove_slot(hv)?;
-                    if was_charged {
-                        accounting.refund_local(region, 1, 0);
-                        accounting.spend_teardown(region, 1);
-                    }
-                    let mut retired_home = None;
-                    if let Some(obj) = self.objects.get_mut(object_id) {
-                        obj.refcount = obj.refcount.saturating_sub(1);
-                        if obj.refcount == 0 && obj.active_consumers == 0 && !obj.retired {
-                            obj.retired = true;
-                            retired_home = Some(obj.home);
+    ) -> Result<Cleanup, ObjectError> {
+        for _ in 0..steps {
+            *place = match *place {
+                CleanupPlace::Start => CleanupPlace::Handle {
+                    table: 0,
+                    slot: 0,
+                    end: self.tables.len(),
+                },
+                CleanupPlace::Handle { table, slot, end } if table < end => {
+                    let slots = &self.tables.as_slice()[table].slots;
+                    let (table, slot) = match slots.get(slot).map(|slot| slot.state) {
+                        None => (table + 1, 0),
+                        Some(SlotState::Occupied(entry)) if entry.owner == region => {
+                            self.drop_handle(accounting, table, slot, &entry, budget)?;
+                            (table, slot + 1)
                         }
+                        Some(_) => (table, slot + 1),
+                    };
+                    CleanupPlace::Handle { table, slot, end }
+                }
+                CleanupPlace::Handle { .. } => CleanupPlace::Object {
+                    next: 0,
+                    end: self.objects.len(),
+                },
+                CleanupPlace::Object { next, end } if next < end => {
+                    if self.is_home(region, next) {
+                        self.void_handles_to(next, budget)?;
                     }
-                    if let Some(home) = retired_home {
-                        self.emit_event(
-                            LinearizationEvent::FinalReferenceRetired { object_id, home },
-                            budget,
-                        );
+                    CleanupPlace::Object {
+                        next: next + 1,
+                        end,
                     }
                 }
+                CleanupPlace::Object { .. } => CleanupPlace::Cell {
+                    next: 0,
+                    end: self.cells.len(),
+                },
+                CleanupPlace::Cell { next, end } if next < end => {
+                    if self.is_home(region, self.cells.as_slice()[next].object_id) {
+                        self.fence_cell(next);
+                    }
+                    CleanupPlace::Cell {
+                        next: next + 1,
+                        end,
+                    }
+                }
+                CleanupPlace::Cell { .. } => CleanupPlace::Consumer {
+                    next: 0,
+                    end: self.consumers.len(),
+                    in_use: false,
+                },
+                CleanupPlace::Consumer { next, end, in_use } if next < end => {
+                    let consumer = &self.consumers.as_slice()[next];
+                    let own = consumer.consumer_region == region;
+                    let ends = consumer.active && (own || self.is_home(region, consumer.object_id));
+                    let stalled = ends && consumer.dma_stalled;
+                    if ends && !stalled {
+                        let claimant = if own {
+                            TicketClaimant::ConsumerClose
+                        } else {
+                            TicketClaimant::HomeClose
+                        };
+                        self.teardown_consumer_once(accounting, next, claimant, budget)?;
+                    }
+                    CleanupPlace::Consumer {
+                        next: next + 1,
+                        end,
+                        in_use: in_use || stalled,
+                    }
+                }
+                CleanupPlace::Consumer {
+                    end, in_use: true, ..
+                } => {
+                    *place = CleanupPlace::Consumer {
+                        next: 0,
+                        end,
+                        in_use: false,
+                    };
+                    return Ok(Cleanup::InUse);
+                }
+                CleanupPlace::Consumer { .. } => CleanupPlace::Clean,
+                CleanupPlace::Clean => break,
+            };
+        }
+        Ok(if *place == CleanupPlace::Clean {
+            Cleanup::Retired
+        } else {
+            Cleanup::More
+        })
+    }
+
+    fn is_home(&self, region: RegionId, object_id: ObjectId) -> bool {
+        self.objects
+            .get(object_id)
+            .is_some_and(|o| o.home == region)
+    }
+
+    /// The owner of this handle ends. Its prepaid teardown pays.
+    fn drop_handle<A: RegionAccounting>(
+        &mut self,
+        accounting: &mut A,
+        table_id: TableId,
+        slot: usize,
+        entry: &HandleEntry,
+        budget: &mut AllocBudget,
+    ) -> Result<(), ObjectError> {
+        let handle = HandleValue {
+            slot,
+            generation: entry.slot_generation,
+        };
+        let (_, was_charged) = self
+            .tables
+            .get_mut(table_id)
+            .ok_or(ObjectError::NoTable)?
+            .remove_slot(handle)?;
+        if was_charged {
+            accounting.refund_local(entry.owner, 1, 0);
+            accounting.spend_teardown(entry.owner, 1);
+        }
+        if let Some(obj) = self.objects.get_mut(entry.object_id) {
+            obj.refcount = obj.refcount.saturating_sub(1);
+            if obj.refcount == 0 && obj.active_consumers == 0 && !obj.retired {
+                obj.retired = true;
+                let home = obj.home;
+                self.emit_event(
+                    LinearizationEvent::FinalReferenceRetired {
+                        object_id: entry.object_id,
+                        home,
+                    },
+                    budget,
+                );
             }
         }
+        Ok(())
+    }
 
-        let _ = self.teardown_region_consumers(
-            accounting,
-            region,
-            max_teardown_steps_per_object.saturating_mul(self.consumers.len().max(1)),
-            budget,
-        )?;
-
-        let mut any_draining = self
-            .consumers
+    /// Whether the cleanup of `region` left nothing behind `place`.
+    pub fn is_clean_behind(&self, region: RegionId, place: CleanupPlace) -> bool {
+        const ALL: usize = usize::MAX;
+        let (tables, slots, objects, cells, consumers) = match place {
+            CleanupPlace::Start => (0, 0, 0, 0, 0),
+            CleanupPlace::Handle { table, slot, .. } => (table, slot, 0, 0, 0),
+            CleanupPlace::Object { next, .. } => (ALL, 0, next, 0, 0),
+            CleanupPlace::Cell { next, .. } => (ALL, 0, ALL, next, 0),
+            CleanupPlace::Consumer { next, .. } => (ALL, 0, ALL, ALL, next),
+            CleanupPlace::Clean => (ALL, 0, ALL, ALL, ALL),
+        };
+        let stalls = matches!(place, CleanupPlace::Consumer { in_use: true, .. });
+        let tables = self
+            .tables
             .as_slice()
             .iter()
-            .any(|c| c.active && c.consumer_region == region);
-
-        let obj_count = self.objects.len();
-        for oid in 0..obj_count {
-            let is_home = self.objects.get(oid).is_some_and(|o| o.home == region);
-            if is_home {
-                let outcome = self.revoke_object_by_id(
-                    accounting,
-                    oid,
-                    max_teardown_steps_per_object,
-                    budget,
-                )?;
-                if outcome == RevokeOutcome::Draining {
-                    any_draining = true;
-                } else {
-                    let newly_retired = if let Some(obj) = self.objects.get_mut(oid)
-                        && obj.refcount == 0
-                        && obj.active_consumers == 0
-                        && !obj.retired
-                    {
-                        obj.retired = true;
-                        true
-                    } else {
-                        false
-                    };
-                    if newly_retired {
-                        self.emit_event(
-                            LinearizationEvent::FinalReferenceRetired {
-                                object_id: oid,
-                                home: region,
-                            },
-                            budget,
-                        );
-                    }
-                }
-            }
-        }
-        if any_draining {
-            Ok(RevokeOutcome::Draining)
-        } else {
-            Ok(RevokeOutcome::Retired)
-        }
+            .enumerate()
+            .flat_map(|(at, t)| {
+                let seen = match at.cmp(&tables) {
+                    core::cmp::Ordering::Less => ALL,
+                    core::cmp::Ordering::Equal => slots,
+                    core::cmp::Ordering::Greater => 0,
+                };
+                t.slots().iter().take(seen)
+            });
+        let mut handles = tables.filter_map(|slot| match slot.state {
+            SlotState::Occupied(entry) => Some(entry.owner),
+            _ => None,
+        });
+        let mut objects = self.objects.as_slice().iter().take(objects);
+        let mut cells = self.cells.as_slice().iter().take(cells);
+        let mut consumers = self.consumers.as_slice().iter().take(consumers);
+        handles.all(|owner| owner != region)
+            && objects.all(|o| o.home != region || o.revoked)
+            && cells
+                .all(|c| c.state != CellDrainState::Active || !self.is_home(region, c.object_id))
+            && consumers.all(|c| {
+                let ends = c.consumer_region == region || self.is_home(region, c.object_id);
+                !(c.active && ends) || (stalls && c.dma_stalled)
+            })
     }
 
     /// Independent census walking every object, handle table, revocation cell, and consumer.

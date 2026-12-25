@@ -2809,3 +2809,97 @@ fn fos_b62dp_template_allow_egress_enforcement_all_seven_templates() {
     plane.close_zone(z_agent, &mut alloc).unwrap();
     plane.verify_invariants().unwrap();
 }
+
+/// `fos-gmu0o.3.11`: a region that ends can be cleaned in slices. Nothing is cleaned before
+/// Finalizing or after Closed. With a device at work both the slices and Close say `Busy`, and
+/// the region stays. In the end it does not matter how it was cleaned, and a full heap does not
+/// stop it.
+#[test]
+fn fos_gmu0o_3_11_slices_and_one_close_end_alike() {
+    for steps in [1, 2, 3, 1_000] {
+        for full in [false, true] {
+            let (mut at_once, id) = region_with_a_device();
+            let (mut sliced, _) = region_with_a_device();
+            let mut b = if full {
+                AllocBudget::fail_from(1)
+            } else {
+                AllocBudget::unlimited()
+            };
+            for op in [
+                RegionOp::Cancel(id),
+                RegionOp::Drain(id),
+                RegionOp::Finalize(id),
+            ] {
+                let before = sliced.accounts().to_vec();
+                assert_eq!(sliced.clean(id, 1, &mut b), Err(RegionError::WrongPhase));
+                assert_eq!(sliced.accounts(), before, "before {op:?}");
+                for rt in [&mut at_once, &mut sliced] {
+                    assert_eq!(rt.step(op, &mut b), Ok(RegionReply::Done));
+                }
+            }
+            assert_eq!(sliced.clean(id, 0, &mut b), Ok(false), "no step, no work");
+
+            let mut slices = 0;
+            for expected in [Err(RegionError::Busy), Ok(true)] {
+                let end = loop {
+                    slices += 1;
+                    let end = sliced.clean(id, steps, &mut b);
+                    sliced.verify_invariants().unwrap();
+                    if end != Ok(false) {
+                        break end;
+                    }
+                    assert!(slices < 100, "it never ends");
+                };
+                assert_eq!(end, expected, "{steps} steps");
+                if expected == Ok(true) {
+                    break;
+                }
+                for rt in [&mut at_once, &mut sliced] {
+                    assert_eq!(rt.step(RegionOp::Close(id), &mut b), Err(RegionError::Busy));
+                    assert_eq!(rt.accounts()[id].phase, RegionPhase::Finalizing);
+                    rt.verify_invariants().unwrap();
+                    rt.objects.quiesce_consumer_dma(0).unwrap();
+                }
+            }
+            assert!(slices >= if steps == 1 { 8 } else { 2 }, "{slices} slices");
+            assert_eq!(sliced.clean(id, steps, &mut b), Ok(true), "still clean");
+
+            for rt in [&mut at_once, &mut sliced] {
+                assert_eq!(rt.step(RegionOp::Close(id), &mut b), Ok(RegionReply::Done));
+                assert_eq!(rt.clean(id, steps, &mut b), Err(RegionError::WrongPhase));
+                rt.verify_invariants().unwrap();
+            }
+            assert_eq!(sliced.accounts(), at_once.accounts());
+            assert_eq!(sliced.closed_events(), at_once.closed_events());
+            assert_eq!(sliced.census(), at_once.census());
+        }
+    }
+}
+
+/// A region with three objects. Another region has a handle to the second one, and a device
+/// that works on the third.
+fn region_with_a_device() -> (RegionRuntime, usize) {
+    use fos_nucleus_object::{ConsumerKind, ConsumerSpec};
+
+    let b = &mut AllocBudget::unlimited();
+    let mut all = grant(400, 400, 128);
+    all.memory_limit = 128;
+    let mut rt = RegionRuntime::with_budget(all, true, 4096, b).unwrap();
+    let mut wants = grant(6, 20, 0);
+    wants.traffic = traffic(0, 0);
+    let [id, other] =
+        [(); 2].map(|()| child(rt.step(RegionOp::CarveBudget(ROOT_REGION, wants), b)));
+    let made = [1, 2, 3].map(|value| handle(rt.step(RegionOp::Create(id, value), b)));
+    handle(rt.step(RegionOp::Transfer(made[1], other), b));
+    let device = ConsumerSpec {
+        table_id: rt.table_id,
+        handle: made[2],
+        consumer_region: other,
+        kind: ConsumerKind::IoBuffer,
+        dma_stalled: true,
+    };
+    let consumer = rt.objects.register_consumer(&mut rt.core, device, b);
+    assert_eq!(consumer, Ok(0));
+    rt.verify_invariants().unwrap();
+    (rt, id)
+}

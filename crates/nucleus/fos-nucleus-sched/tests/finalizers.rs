@@ -1,16 +1,23 @@
-//! `fos-lwt2` (NUC.03 G1, §8.2): the finalizer lane of one CPU, alone.
+//! `fos-lwt2`, `fos-gmu0o.3.11` (NUC.03 G1, §8.2): the finalizer lane.
 //!
-//! [`storm`] simulates the CPU, one that helps when it is idle, and whoever opens and closes
-//! regions elsewhere. [`Judge`] keeps its own books. It reads nothing from the lane.
+//! [`storm`] has the lane of one CPU, alone. It simulates the CPU, one that helps when it is
+//! idle, and whoever opens and closes regions elsewhere. [`Judge`] keeps its own books. It
+//! reads nothing from the lane. [`closes`] has the whole scheduler and real regions.
 //! Evidence class: Simulated.
 #![forbid(unsafe_code)]
 
-use fos_frame_sync::AllocBudget;
+use fos_frame_sync::{AllocBudget, NoopYield};
+use fos_nucleus_region::{
+    Budget, RegionAccount, RegionCensus, RegionError, RegionOp, RegionReply, RegionRuntime,
+};
 use fos_nucleus_sched::finalizers::{
     FINALIZER_DELAY_NS, FINALIZER_SLICE_NS, FINALIZER_WINDOWS_NS, FinalizerLane, FinalizerRun,
     FinalizerTicket, FinalizerWork, MASKED_NS,
 };
-use fos_nucleus_sched::{GroupId, SchedError};
+use fos_nucleus_sched::{
+    BudgetMode, CpuTopology, ExhaustionPolicy, GroupId, LaneKind, SchedError, Scheduler,
+    SchedulerOracle, ThreadSpec,
+};
 
 struct Rng(u64);
 
@@ -611,4 +618,509 @@ fn fos_lwt2_the_order_and_the_rests_of_one_lane() {
     one.ran(help, 90_000, true).unwrap();
     assert_eq!(one.next(190_000, Some(6)), None);
     assert!(one.next(190_000, Some(5)).is_some());
+}
+
+/// Looking at one place of a region's cleanup takes this long in [`Machine`].
+const STEP_NS: u64 = 3_000;
+/// No more objects than this, so each cleanup looks at no more than [`PLACES`]: the slots, the
+/// objects, and where each list begins and ends.
+const OBJECTS: usize = 300;
+const PLACES: u64 = 2 * OBJECTS as u64 + 10;
+/// A slice above the floor and then one of the floor, each longer by one look.
+const LONGEST_WAIT_NS: u64 = 2 * (FINALIZER_SLICE_NS + STEP_NS);
+
+/// A mistake of the kernel in how it ends a region. The judge has to see each one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slip {
+    None,
+    /// The whole cleanup in one slice.
+    AtOnce,
+    /// The lane does not learn how long a slice took.
+    Unpaid,
+    /// The region ends, and the lane does not learn of it.
+    Unhanded,
+    /// The region closes after its first slice.
+    TooEarly,
+}
+
+struct Home {
+    id: usize,
+    ticket: FinalizerTicket,
+    window: usize,
+    made: u64,
+    slices: u64,
+    ended_ns: u64,
+}
+
+struct Cpu {
+    thread: Option<u8>,
+    busy: Option<(Busy, bool)>,
+    look_ns: Option<u64>,
+    judge: Judge,
+    waits_ns: u64,
+    slices: u64,
+}
+
+#[derive(Debug, Default)]
+struct Tally {
+    closed: u64,
+    in_slices: u64,
+    no_time: u64,
+    no_money: u64,
+    slices: [u64; 4],
+    longest_wait_ns: u64,
+    /// The most of a window that a region needed, in thousandths.
+    tightest: u64,
+}
+
+/// `fos-gmu0o.3.11`: regions with real objects that open, close and are cleaned under the real
+/// scheduler. Each takes its place in a lane before it opens.
+struct Machine<'r> {
+    s: Scheduler<'r>,
+    rng: Rng,
+    slip: Slip,
+    now_ns: u64,
+    cpus: Vec<Cpu>,
+    open: Vec<Home>,
+    ending: Vec<Home>,
+    /// The reply that brought the handle, its owner, and the home of its object.
+    handles: Vec<(RegionReply, usize, usize)>,
+    tally: Tally,
+}
+
+impl<'r> Machine<'r> {
+    fn new(seed: u64, cpus: usize, slip: Slip, regions: &'r mut RegionRuntime) -> Self {
+        let b = &mut AllocBudget::unlimited();
+        let mut rng = Rng(seed);
+        let topology: Vec<_> = (0..cpus)
+            .map(|cpu| CpuTopology::uniform(cpu, 0, 0))
+            .collect();
+        let mut s = Scheduler::try_new(&topology, 8, b).unwrap();
+        s.add_group(1, 100, None, b).unwrap();
+        s.bind_regions(regions).unwrap();
+        let cpus = (0..cpus).map(|cpu| {
+            let thread = [None, Some(7), Some(7), Some(0)][rng.below(4) as usize];
+            if let Some(priority) = thread {
+                let spec = ThreadSpec {
+                    id: 1 + cpu as u64,
+                    home_region: 0,
+                    group: 1,
+                    base_priority: priority,
+                    budget_ceiling: 7,
+                    lane: LaneKind::Ready,
+                    deadline_ns: None,
+                    cancel_severity: 1,
+                    initial_cpu: cpu,
+                    home_node: 0,
+                    pinned: true,
+                    budget: BudgetMode::Own {
+                        remaining_ns: u64::MAX / 4,
+                        exhaustion: ExhaustionPolicy::Throttle,
+                    },
+                };
+                s.spawn_thread(spec, b, &NoopYield).unwrap();
+            }
+            Cpu {
+                thread,
+                busy: None,
+                look_ns: Some(0),
+                judge: Judge::default(),
+                waits_ns: 0,
+                slices: 0,
+            }
+        });
+        let cpus = cpus.collect();
+        Self {
+            s,
+            rng,
+            slip,
+            now_ns: 0,
+            cpus,
+            open: Vec::new(),
+            ending: Vec::new(),
+            handles: Vec::new(),
+            tally: Tally::default(),
+        }
+    }
+
+    fn step(&mut self, op: RegionOp) -> Result<RegionReply, SchedError> {
+        self.s.region_step(op, &mut AllocBudget::unlimited())
+    }
+
+    fn books(&self) -> (Vec<RegionAccount>, RegionCensus) {
+        let regions = self.s.regions().unwrap();
+        (regions.accounts().to_vec(), regions.census())
+    }
+
+    /// The region opens only with a place in a lane, and the place is kept only for a region.
+    fn open_one(&mut self) {
+        let before = self.books();
+        let id = before.0.len();
+        let cpu = self.rng.below(self.cpus.len() as u64) as usize;
+        let window = 3 + self.rng.below(4) as usize;
+        let work = FinalizerWork {
+            region: id,
+            group: (!self.rng.one_in(4)).then_some(1),
+            work_ns: PLACES * STEP_NS,
+            window,
+            pinned: self.rng.one_in(4),
+        };
+        let b = &mut AllocBudget::unlimited();
+        let ticket = match self.s.reserve_finalizer(cpu, work, b) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                assert_eq!(error, SchedError::FinalizerOvercommitted);
+                assert_eq!(self.books(), before);
+                self.tally.no_time += 1;
+                return;
+            }
+        };
+        let grant = Budget {
+            cpu: 100,
+            memory_guarantee: 60,
+            memory_limit: 60,
+            ..Budget::cost(1)
+        };
+        match self.step(RegionOp::CarveBudget(0, grant)) {
+            Ok(reply) => {
+                assert_eq!(reply, RegionReply::Child(id));
+                self.open.push(Home {
+                    id,
+                    ticket,
+                    window,
+                    made: 0,
+                    slices: 0,
+                    ended_ns: 0,
+                });
+            }
+            Err(error) => {
+                assert_eq!(error, SchedError::Region(RegionError::Exhausted));
+                self.s.release_finalizer(ticket).unwrap();
+                assert_eq!(self.books(), before);
+                self.tally.no_money += 1;
+            }
+        }
+    }
+
+    /// Open regions make objects, and their handles go to others or are given back.
+    fn use_one(&mut self) {
+        let full = Err(SchedError::Region(RegionError::Exhausted));
+        let at = self.rng.below(self.open.len() as u64) as usize;
+        let id = self.open[at].id;
+        let objects = self.s.regions().unwrap().objects.objects().len();
+        if self.rng.one_in(3) && !self.handles.is_empty() {
+            let at = self.rng.below(self.handles.len() as u64) as usize;
+            let (reply, _, home) = self.handles[at];
+            let RegionReply::Handle(handle) = reply else {
+                unreachable!("only these replies are kept");
+            };
+            if self.rng.one_in(3) {
+                self.step(RegionOp::Release(handle)).unwrap();
+                self.handles.swap_remove(at);
+            } else {
+                match self.step(RegionOp::Transfer(handle, id)) {
+                    Ok(moved) => self.handles[at] = (moved, id, home),
+                    refused => assert_eq!(refused, full),
+                }
+            }
+        } else if objects < OBJECTS {
+            match self.step(RegionOp::Create(id, objects as u64)) {
+                Ok(reply) => {
+                    self.open[at].made += 1;
+                    self.handles.push((reply, id, id));
+                }
+                refused => assert_eq!(refused, full),
+            }
+        }
+    }
+
+    fn close_one(&mut self) {
+        let at = self.rng.below(self.open.len() as u64) as usize;
+        let mut home = self.open.swap_remove(at);
+        let id = home.id;
+        // The lane has to see it first, whatever the phase.
+        let busy = Err(SchedError::Region(RegionError::Busy));
+        assert_eq!(self.step(RegionOp::Close(id)), busy);
+        for op in [
+            RegionOp::Cancel(id),
+            RegionOp::Drain(id),
+            RegionOp::Finalize(id),
+        ] {
+            assert_eq!(self.step(op), Ok(RegionReply::Done));
+        }
+        self.handles
+            .retain(|&(_, owner, from)| owner != id && from != id);
+        home.ended_ns = self.now_ns;
+        let priority = self.rng.below(8) as u8;
+        if self.slip != Slip::Unhanded {
+            self.s.close_finalizer(home.ticket, priority).unwrap();
+        }
+        assert_eq!(self.step(RegionOp::Close(id)), busy);
+        self.wake(home.ticket.cpu);
+        self.ending.push(home);
+    }
+
+    /// Nobody gets anything more to or from a region that ends.
+    fn bother_one(&mut self) {
+        let at = self.rng.below(self.ending.len() as u64) as usize;
+        let id = self.ending[at].id;
+        let before = self.books();
+        assert!(self.step(RegionOp::Create(id, 1)).is_err());
+        if let Some(&(RegionReply::Handle(handle), ..)) = self.handles.first() {
+            assert!(self.step(RegionOp::Transfer(handle, id)).is_err());
+        }
+        assert_eq!(self.books(), before);
+    }
+
+    fn act(&mut self) {
+        match self.rng.below(10) {
+            0..=2 => {
+                for _ in 0..=self.rng.below(6) {
+                    self.open_one();
+                }
+            }
+            3..=6 => {
+                for _ in 0..=self.rng.below(16) {
+                    if !self.open.is_empty() {
+                        self.use_one();
+                    }
+                }
+            }
+            7 if !self.ending.is_empty() => self.bother_one(),
+            8 if !self.open.is_empty() => self.close_one(),
+            9 => {
+                while !self.open.is_empty() {
+                    self.close_one();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// This CPU takes an interrupt soon after `at_ns`, or an earlier one that is under way.
+    fn interrupt(&mut self, cpu: usize, at_ns: u64) {
+        let at_ns = at_ns.max(self.now_ns) + self.rng.below(MASKED_NS + 1);
+        let look = &mut self.cpus[cpu].look_ns;
+        *look = Some(look.map_or(at_ns, |earlier| earlier.min(at_ns)));
+    }
+
+    /// Cleanup waits at `owner`. Whoever has nothing to do can help.
+    fn wake(&mut self, owner: usize) {
+        for cpu in 0..self.cpus.len() {
+            if cpu == owner || self.cpus[cpu].thread.is_none() {
+                self.interrupt(cpu, self.now_ns);
+            }
+        }
+    }
+
+    fn look(&mut self, cpu: usize) -> Result<(), String> {
+        let b = &mut AllocBudget::unlimited();
+        self.cpus[cpu].look_ns = None;
+        self.s
+            .on_timer_tick(cpu, self.now_ns, b, &NoopYield)
+            .unwrap();
+        let Some(run) = self.s.next_finalizer(cpu).unwrap() else {
+            let Some(at_ns) = self.s.compute_next_deadline(cpu).unwrap() else {
+                return Ok(());
+            };
+            if at_ns <= self.now_ns {
+                return Err(format!("nothing to run now, and look again at {at_ns}"));
+            }
+            self.interrupt(cpu, at_ns);
+            return Ok(());
+        };
+        let steps = match self.slip {
+            Slip::AtOnce => PLACES,
+            _ => (run.run_ns / STEP_NS).max(1),
+        };
+        let done = self.s.clean_region(run, steps as usize, b).unwrap();
+        let ran_ns = steps * STEP_NS;
+        let busy = Busy {
+            run,
+            ran_ns,
+            end_ns: self.now_ns + ran_ns,
+        };
+        self.cpus[cpu].busy = Some((busy, done));
+        self.cpus[cpu].slices += 1;
+        Ok(())
+    }
+
+    fn slice_ends(&mut self, cpu: usize, busy: &Busy, done: bool) -> Result<(), String> {
+        let b = &mut AllocBudget::unlimited();
+        let run = busy.run;
+        let ran_ns = if self.slip == Slip::Unpaid {
+            1
+        } else {
+            busy.ran_ns
+        };
+        let done = done || self.slip == Slip::TooEarly;
+        self.s.finalizer_ran(cpu, run, ran_ns, done, b).unwrap();
+        assert!(self.s.clean_region(run, 1, b).is_err(), "it is over");
+        SchedulerOracle::verify(&self.s).unwrap();
+        let mut ending = self.ending.iter();
+        let at = ending
+            .position(|home| home.id == run.region)
+            .ok_or("a slice for nobody")?;
+        self.ending[at].slices += 1;
+        if done {
+            let home = self.ending.swap_remove(at);
+            self.closes(&home)?;
+        } else {
+            self.wake(run.ticket.cpu);
+        }
+        self.look(cpu)
+    }
+
+    /// Nothing may be left to do for the close itself.
+    fn closes(&mut self, home: &Home) -> Result<(), String> {
+        let regions = self.s.regions().unwrap();
+        let objects = regions.objects.objects().iter();
+        let mut own = objects.filter(|object| object.home == home.id);
+        // An object without a page costs its home one unit until that has closed. Its handles
+        // cost their owners one each, and a region that ends has none left.
+        let charged = regions.accounts()[home.id].memory_local;
+        if own.any(|object| !object.revoked) || charged != home.made {
+            let made = home.made;
+            return Err(format!(
+                "region {} closes before it is clean: {made} objects, {charged} charged",
+                home.id
+            ));
+        }
+        assert_eq!(self.step(RegionOp::Close(home.id)), Ok(RegionReply::Done));
+        self.s.regions().unwrap().verify_invariants().unwrap();
+        let took = self.now_ns - home.ended_ns;
+        let share = 1000 * took / FINALIZER_WINDOWS_NS[home.window];
+        self.tally.tightest = self.tally.tightest.max(share);
+        self.tally.closed += 1;
+        self.tally.in_slices += u64::from(home.slices > 1);
+        Ok(())
+    }
+
+    fn pass(&mut self, at_ns: u64) -> Result<(), String> {
+        for cpu in &mut self.cpus {
+            let cleans = cpu.busy.is_some();
+            if at_ns != self.now_ns {
+                let waits = cleans && cpu.thread.is_some();
+                cpu.waits_ns = if waits { cpu.waits_ns } else { 0 };
+                cpu.waits_ns += u64::from(waits) * (at_ns - self.now_ns);
+            }
+            if cpu.waits_ns > LONGEST_WAIT_NS {
+                return Err(format!("a thread waits for {} ns", cpu.waits_ns));
+            }
+            cpu.judge.time(at_ns, cpu.thread, cleans)?;
+            self.tally.longest_wait_ns = self.tally.longest_wait_ns.max(cpu.waits_ns);
+        }
+        self.now_ns = at_ns;
+        for home in &self.ending {
+            let end_ns = home.ended_ns + FINALIZER_WINDOWS_NS[home.window];
+            if at_ns > end_ns {
+                return Err(format!("late: region {}, {at_ns} after {end_ns}", home.id));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_until(&mut self, end_ns: u64) -> Result<(), String> {
+        loop {
+            let next = self.cpus.iter().enumerate().filter_map(|(at, cpu)| {
+                let ends = cpu.busy.as_ref().map(|(busy, _)| busy.end_ns);
+                Some((ends.or(cpu.look_ns)?, at))
+            });
+            let Some((at_ns, cpu)) = next.min().filter(|(at_ns, _)| *at_ns <= end_ns) else {
+                return self.pass(end_ns);
+            };
+            self.pass(at_ns.max(self.now_ns))?;
+            match self.cpus[cpu].busy.take() {
+                Some((busy, done)) => self.slice_ends(cpu, &busy, done)?,
+                None => self.look(cpu)?,
+            }
+        }
+    }
+}
+
+/// Regions open, are used and close at random for a while, then all of them close at once.
+fn closes(seed: u64, cpus: usize, slip: Slip) -> Result<Tally, String> {
+    let grant = Budget {
+        cpu: 1_000_000,
+        memory_guarantee: 1_000_000,
+        memory_limit: 1_000_000,
+        ..Budget::cost(12)
+    };
+    let b = &mut AllocBudget::unlimited();
+    let mut regions = RegionRuntime::with_budget(grant, true, 4096, b).unwrap();
+    let mut machine = Machine::new(seed, cpus, slip, &mut regions);
+    for _ in 0..150 {
+        let most = [1, 100_000, 3_000_000, 20_000_000][machine.rng.below(4) as usize];
+        let pause = machine.rng.below(most);
+        machine.run_until(machine.now_ns + pause)?;
+        machine.act();
+    }
+    while !machine.open.is_empty() {
+        machine.close_one();
+    }
+    while !machine.ending.is_empty() {
+        machine.run_until(machine.now_ns + 5_000_000)?;
+    }
+    let Machine {
+        cpus, mut tally, ..
+    } = machine;
+    for (sum, cpu) in tally.slices.iter_mut().zip(cpus) {
+        *sum = cpu.slices;
+    }
+    // Whatever the regions had is back, except for the time that their cleanup took. The root
+    // keeps one unit for its own end.
+    let (root, census) = (&regions.accounts()[0], regions.census());
+    assert_eq!((root.free, root.memory_unassigned), (12, 1_000_000));
+    assert_eq!(root.cpu_protected, Some(1));
+    assert_eq!(root.cpu_free + root.cpu_spent, 999_999);
+    assert_eq!((census.live_regions, census.live_handles), (1, 0));
+    assert_eq!(census.closed_tombstones as u64, tally.closed);
+    Ok(tally)
+}
+
+#[test]
+fn fos_gmu0o_3_11_closed_regions_are_cleaned_in_the_lane() {
+    for cpus in [1, 4] {
+        let mut all = Tally::default();
+        for seed in 0..60 {
+            let tally = closes(seed, cpus, Slip::None)
+                .unwrap_or_else(|wrong| panic!("{cpus} CPUs, seed {seed}: {wrong}"));
+            all.closed += tally.closed;
+            all.in_slices += tally.in_slices;
+            all.no_time += tally.no_time;
+            all.no_money += tally.no_money;
+            for (sum, slices) in all.slices.iter_mut().zip(tally.slices) {
+                *sum += slices;
+            }
+            all.longest_wait_ns = all.longest_wait_ns.max(tally.longest_wait_ns);
+            all.tightest = all.tightest.max(tally.tightest);
+        }
+        println!("Simulated: {cpus} CPUs, seeds 0 to 59, no wait above {LONGEST_WAIT_NS}: {all:?}");
+        assert!(all.closed > 1_000 && all.in_slices > 500, "{all:?}");
+        assert!(all.no_time > 100 && all.no_money > 100, "{all:?}");
+        assert!(
+            all.slices[..cpus].iter().all(|&slices| slices > 100),
+            "{all:?}"
+        );
+    }
+}
+
+#[test]
+fn fos_gmu0o_3_11_each_planted_mistake_is_found() {
+    for (slip, words) in [
+        (Slip::AtOnce, "a thread waits"),
+        (Slip::Unpaid, "a thread waits"),
+        (Slip::Unhanded, "late"),
+        (Slip::TooEarly, "before it is clean"),
+    ] {
+        for cpus in [1, 4] {
+            let found = (0..20).find_map(|seed| Some((seed, closes(seed, cpus, slip).err()?)));
+            let (seed, said) = found.unwrap_or_else(|| panic!("nobody found {slip:?}"));
+            assert!(
+                said.contains(words),
+                "{slip:?}, {cpus} CPUs, seed {seed}: {said}"
+            );
+            println!("Simulated control {slip:?}: {cpus} CPUs, seed {seed}, {said}");
+        }
+    }
 }

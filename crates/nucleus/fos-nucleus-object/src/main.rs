@@ -10,7 +10,7 @@ use std::thread;
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 use fos_nucleus_object::{
-    AtomicRevocationObject, ConsumerKind, ConsumerSpec, CreateOptions, DeriveOptions,
+    AtomicRevocationObject, CleanupPlace, ConsumerKind, ConsumerSpec, CreateOptions, DeriveOptions,
     DescriptorAliasManager, DescriptorError, EntryFlags, Fd, HandleSlot, HandleTableSnapshot,
     HandleValue, LinearizationEvent, MAX_REVOCATION_CHAIN_DEPTH, ObjectError, ObjectKind,
     ObjectManager, RegionId, RegionPhase, RevokeOutcome, Rights, SimpleRegionLedger, SlotState,
@@ -185,16 +185,17 @@ fn cmd_revocation_race(mappings: usize) -> Result<(), String> {
             match pub_obj.publish_grant(slot, 1, false) {
                 Ok(_) => published += 1,
                 Err(ObjectError::Revoked) => rejected += 1,
-                Err(e) => panic!("unexpected publish error: {e:?}"),
+                Err(e) => return Err(format!("unexpected publish error: {e:?}")),
             }
         }
-        (published, rejected)
+        Ok((published, rejected))
     });
     let t_rev = thread::spawn(move || rev_obj.revoke_whole_object());
     let t_sel = thread::spawn(move || sel_obj.revoke_selective());
     let t_con = thread::spawn(move || con_obj.consumer_close_range(0, mappings));
 
-    let (pub_ok, pub_rej) = t_pub.join().map_err(|_| "publisher panicked".to_string())?;
+    let published = t_pub.join().map_err(|_| "publisher panicked".to_string())?;
+    let (pub_ok, pub_rej) = published?;
     let (new_gen, rev_claimed, rev_stalled) =
         t_rev.join().map_err(|_| "revoker panicked".to_string())?;
     let (sel_outcome, sel_claimed) = t_sel.join().map_err(|_| "selective panicked".to_string())?;
@@ -2101,8 +2102,9 @@ fn descriptor_fork_inheritance(steps: &mut Steps) -> Result<(), String> {
     ledger
         .set_phase(home, RegionPhase::Finalizing)
         .map_err(|e| fail("home finalizing", e))?;
+    let mut place = CleanupPlace::Start;
     let home_retire = mgr
-        .retire_region_objects(&mut ledger, home, 16, &mut budget)
+        .clean_region(&mut ledger, home, &mut place, usize::MAX, &mut budget)
         .map_err(|e| fail("home retire", e))?;
     ledger
         .set_phase(home, RegionPhase::Closed)
@@ -2379,8 +2381,9 @@ fn descriptor_scm_rights(steps: &mut Steps) -> Result<(), String> {
     ledger
         .set_phase(home, RegionPhase::Finalizing)
         .map_err(|e| fail("home fin", e))?;
+    let mut place = CleanupPlace::Start;
     let retire_res = mgr
-        .retire_region_objects(&mut ledger, home, 16, &mut budget)
+        .clean_region(&mut ledger, home, &mut place, usize::MAX, &mut budget)
         .map_err(|e| fail("home retire", e))?;
     ledger
         .set_phase(home, RegionPhase::Closed)

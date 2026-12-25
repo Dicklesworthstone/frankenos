@@ -1137,6 +1137,18 @@ impl DifferentialPair {
                 detail: format!("pre-step projection failed: {detail}"),
             })
         })?;
+        // A driver may have the region cleaned in slices before it closes (`fos-gmu0o.3.11`).
+        // The model knows nothing of that and has to agree all the same. Often a rest is left.
+        if let RefOp::Close(id) = op {
+            let mut random = seed ^ step as u64;
+            for _ in 0..draw(&mut random) % 24 {
+                let steps = draw(&mut random) as usize % 4;
+                if self.nucleus.clean(id, steps, &mut self.budget) != Ok(false) {
+                    break;
+                }
+                self.verify(seed, step, op)?;
+            }
+        }
         let ref_reply = self.reference.step(op);
         let nuc_reply =
             to_ref_result(self.nucleus.step(to_nuc_op(op), &mut self.budget)).map_err(|fatal| {
@@ -1208,19 +1220,23 @@ impl DifferentialPair {
                 }));
             }
         }
-        if let Err(v) = self.nucleus.verify_invariants() {
-            return Err(Box::new(Divergence {
+        self.verify(seed, step, op)?;
+        Ok(nuc_reply)
+    }
+
+    fn verify(&self, seed: u64, step: usize, op: RefOp) -> Result<(), Box<Divergence>> {
+        self.nucleus.verify_invariants().map_err(|v| {
+            Box::new(Divergence {
                 kind: DivergenceKind::InvariantViolation,
-                page_size,
+                page_size: self.page_size,
                 seed,
                 step,
                 op,
                 expected_transition: "verify_invariants::Ok(())".into(),
                 observed_transition: format!("verify_invariants::Err({v:?})"),
                 detail: format!("Nucleus internal invariant violation: {v:?}"),
-            }));
-        }
-        Ok(nuc_reply)
+            })
+        })
     }
 }
 
