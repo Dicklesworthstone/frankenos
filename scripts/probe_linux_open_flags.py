@@ -57,8 +57,9 @@ ARRAYS = (
 # The Landlock rights for paths, and what is tried under a policy that handles one of them, or only a right for
 # ports, and has no rule. A `link-file` or `link-dir` is `/proc/self/fd/<n>`, `sym` is a symbolic link to `file`, and
 # `a>b` gives `a` the name `b`, for `link` as one more. `symlink` makes a symbolic link to `file`.
+# `mkfile`, `mkfifo` and `mksock` are three kinds of mknodat.
 RIGHTS = ("READ_FILE", "READ_DIR", "WRITE_FILE", "TRUNCATE", "MAKE_REG", "MAKE_DIR", "MAKE_SYM", "MAKE_SOCK",
-          "REMOVE_FILE", "REMOVE_DIR", "REFER")
+          "MAKE_FIFO", "REMOVE_FILE", "REMOVE_DIR", "REFER")
 PORTS = "BIND_TCP"
 CONFINED = (
     ("RDONLY", "file dir none link-file link-dir sym"),
@@ -84,6 +85,9 @@ CONFINED = (
                "sym>none sym>far/none file>sym"),
     ("symlink", "none sym none/none"),
     ("link", "file>none file>sym file>none/none file>far/none sym>none sym>far/none dir>none dir>far/none none>other"),
+    ("mkfile", "file none none/none file/none"),
+    ("mkfifo", "file none none/none file/none"),
+    ("mksock", "file none none/none file/none"),
 )
 # What is tried under policies that handle all rights for paths and have rules. `a;b` is `a` and then `b`.
 MOVES = "MAKE_REG|REMOVE_FILE|REFER"
@@ -133,6 +137,17 @@ RULED = (
     ("far:READ_FILE,far>none,box>far", "RDONLY", "far/old"),
     (f".:{DIRS}|MAKE_REG|WRITE_FILE,dir:READ_FILE", "WRONLY|CREAT;RDONLY", "dir/none;dir/none"),
     (f".:{DIRS}|MAKE_REG|WRITE_FILE,dir:READ_FILE", "rmdir;mkdir;WRONLY|CREAT;RDONLY", "dir;dir;dir/none;dir/none"),
+    # A FIFO, a socket and a regular file each require a distinct right.
+    ("box:MAKE_REG", "mkfile", "none box/none"),
+    ("box:MAKE_FIFO", "mkfifo", "none box/none"),
+    ("box:MAKE_SOCK", "mksock", "none box/none"),
+    ("far:MAKE_FIFO|REFER,box:MAKE_SOCK|REFER", "mkfifo;link", "far/none;far/none>box/none"),
+    ("far:MAKE_FIFO|REFER,box:MAKE_FIFO|REFER", "mkfifo;link", "far/none;far/none>box/none"),
+    ("far:MAKE_SOCK|REMOVE_FILE|REFER,box:MAKE_REG|REFER", "mksock;rename", "far/none;far/none>box/none"),
+    ("far:MAKE_SOCK|REMOVE_FILE|REFER,box:MAKE_SOCK|REFER", "mksock;rename", "far/none;far/none>box/none"),
+    (".:MAKE_FIFO", "mkfifo;RDONLY|NONBLOCK", "none;none"),
+    (".:MAKE_FIFO|READ_FILE", "mkfifo;RDONLY|NONBLOCK", "none;none"),
+    (".:MAKE_FIFO|WRITE_FILE", "mkfifo;WRONLY|NONBLOCK", "none;none"),
 )
 
 
@@ -234,6 +249,8 @@ def main():
     print("link NOFOLLOW =", text(open_at(b"/proc/self/fd/%d" % fd, bits["NOFOLLOW"])))
     os.close(fd)
 
+    special = {known["file_type"]["S_IFIFO"]: "fifo", known["file_type"]["S_IFSOCK"]: "socket"}
+
     def left():
         """What there is by name: the contents of each file, and its mode if that is not the usual one. What a
         symbolic link says comes after an arrow."""
@@ -245,8 +262,12 @@ def main():
             elif os.path.isdir(name):
                 found[name] = "dir"
             elif os.path.exists(name):
-                mode = os.stat(name).st_mode & 0o7777
-                found[name] = (Path(name).read_text() or "empty") + (f",{mode:o}" if mode != 0o644 else "")
+                status = os.stat(name).st_mode
+                mode = status & 0o7777
+                value = special.get(status & known["file_type_mask"]["S_IFMT"])
+                if value is None:
+                    value = Path(name).read_text() or "empty"
+                found[name] = value + (f",{mode:o}" if mode != 0o644 else "")
         return found
 
     def mask(rights):
@@ -298,6 +319,9 @@ def main():
                         "chdir": ("chdir", path),
                         "chmod": ("fchmodat", here, path, 0o600),
                         "mkdir": ("mkdirat", here, path, 0o755),
+                        "mkfile": ("mknodat", here, path, known["file_type"]["S_IFREG"] | 0o644, 0),
+                        "mkfifo": ("mknodat", here, path, known["file_type"]["S_IFIFO"] | 0o644, 0),
+                        "mksock": ("mknodat", here, path, known["file_type"]["S_IFSOCK"] | 0o644, 0),
                         "unlink": ("unlinkat", here, path, 0),
                         "rmdir": ("unlinkat", here, path, known["at"]["AT_REMOVEDIR"]),
                         "rename": ("renameat", here, path, here, new.encode()),

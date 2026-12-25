@@ -1485,12 +1485,14 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d["aarch64"]["landlock_access_fs"].update(LANDLOCK_ACCESS_FS_TRUNCATE=1 << 64)),
             corrupt(lambda d: d["aarch64"]["landlock_access_fs"].pop("LANDLOCK_ACCESS_FS_REFER")),
             corrupt(lambda d: d["aarch64"]["landlock_access_fs"].pop("LANDLOCK_ACCESS_FS_MAKE_SOCK")),
+            corrupt(lambda d: d["aarch64"]["landlock_access_fs"].pop("LANDLOCK_ACCESS_FS_MAKE_FIFO")),
             corrupt(lambda d: d["aarch64"]["errno"].pop("ESOCKTNOSUPPORT")),
             corrupt(lambda d: d["aarch64"]["sock"].pop("SOCK_RAW")),
             corrupt(lambda d: d["aarch64"]["sock"].update(SOCK_RAW=d["aarch64"]["sock"]["SOCK_DGRAM"])),
             corrupt(lambda d: d["aarch64"]["sock"].update(SOCK_TYPE_MASK=0)),
             corrupt(lambda d: d["aarch64"]["sock"].update(SOCK_PACKET=1 << 31)),
             corrupt(lambda d: d["aarch64"]["dirent"].update(DT_SOCK=d["aarch64"]["dirent"]["DT_LNK"])),
+            corrupt(lambda d: d["aarch64"]["dirent"].update(DT_FIFO=d["aarch64"]["dirent"]["DT_SOCK"])),
             corrupt(lambda d: d["aarch64"]["dirent"].update(DT_SOCK=0)),
             corrupt(lambda d: d["aarch64"]["dirent"].update(DT_SOCK=256)),
             corrupt(lambda d: d["aarch64"]["open"].update(O_TRUNC=d["aarch64"]["open"]["O_CREAT"])),
@@ -1521,8 +1523,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 436)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 435)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 438)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 437)
                 # An invalid type field cannot become valid by changing
                 # the transcript and the registry together.
                 for isa in ARCHES:

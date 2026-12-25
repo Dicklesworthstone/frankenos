@@ -219,11 +219,12 @@ LANDLOCK_ACCESS_FS = (
     "LANDLOCK_ACCESS_FS_MAKE_DIR",
     "LANDLOCK_ACCESS_FS_MAKE_REG",
     "LANDLOCK_ACCESS_FS_MAKE_SOCK",
+    "LANDLOCK_ACCESS_FS_MAKE_FIFO",
     "LANDLOCK_ACCESS_FS_MAKE_SYM",
     "LANDLOCK_ACCESS_FS_REFER",
     "LANDLOCK_ACCESS_FS_TRUNCATE",
 )
-DIRENT = ("DT_CHR", "DT_DIR", "DT_REG", "DT_LNK", "DT_SOCK")
+DIRENT = ("DT_CHR", "DT_DIR", "DT_REG", "DT_LNK", "DT_SOCK", "DT_FIFO")
 FCNTL = ("F_DUPFD", "F_GETFD", "F_SETFD", "F_GETFL", "F_SETFL", "F_DUPFD_CLOEXEC")
 FD_FLAG = ("FD_CLOEXEC",)
 WAIT_KINDS = ("__WNOTHREAD", "__WALL", "__WCLONE")
@@ -2211,6 +2212,19 @@ def observe_landlock(lib, table, pr_map, errnos):
         require(run_ll(both, td, bit_sock, bind_socket) == 0, "ll_allow_MAKE_SOCK")
         require(stat.S_ISSOCK(os.lstat(pathname).st_mode), "ll_socket_type")
 
+        fifo = os.path.join(td, "pipe")
+
+        def make_fifo():
+            os.mkfifo(fifo)
+
+        bit_fifo = access_fs["LANDLOCK_ACCESS_FS_MAKE_FIFO"]
+        three = both | bit_fifo
+        require(run_ll(bit_fifo, None, 0, make_fifo) == errnos["EACCES"], "ll_deny_MAKE_FIFO")
+        require(run_ll(three, td, both, make_fifo) == errnos["EACCES"], "ll_fifo_is_not_sock_or_reg")
+        require(not os.path.lexists(fifo), "ll_refused_fifo_created")
+        require(run_ll(three, td, bit_fifo, make_fifo) == 0, "ll_allow_MAKE_FIFO")
+        require(stat.S_ISFIFO(os.lstat(fifo).st_mode), "ll_fifo_type")
+
     return (
         {"LANDLOCK_CREATE_RULESET_VERSION": ver_flag},
         {"LANDLOCK_RULE_PATH_BENEATH": path_rule, "LANDLOCK_RULE_NET_PORT": net_rule},
@@ -2250,17 +2264,19 @@ def observe_dirent(lib, table):
         Path(os.path.join(td, "reg")).write_bytes(b"hi")
         os.symlink("reg", os.path.join(td, "lnk"))
         local.bind(os.path.join(td, "sock"))
+        os.mkfifo(os.path.join(td, "pipe"))
         seen = read_d_types(td)
         require(stat.S_ISDIR(os.lstat(os.path.join(td, "sub")).st_mode), "dirent_dir_stat")
         require(stat.S_ISREG(os.lstat(os.path.join(td, "reg")).st_mode), "dirent_reg_stat")
         require(stat.S_ISLNK(os.lstat(os.path.join(td, "lnk")).st_mode), "dirent_lnk_stat")
         require(stat.S_ISSOCK(os.lstat(os.path.join(td, "sock")).st_mode), "dirent_sock_stat")
+        require(stat.S_ISFIFO(os.lstat(os.path.join(td, "pipe")).st_mode), "dirent_fifo_stat")
         dt_dir, dt_reg, dt_lnk = seen["sub"], seen["reg"], seen["lnk"]
     dev_seen = read_d_types("/dev")
     require("null" in dev_seen and stat.S_ISCHR(os.lstat("/dev/null").st_mode), "dirent_chr_stat")
     dt_chr = dev_seen["null"]
     found = {"DT_CHR": dt_chr, "DT_DIR": dt_dir, "DT_REG": dt_reg, "DT_LNK": dt_lnk,
-             "DT_SOCK": seen["sock"]}
+             "DT_SOCK": seen["sock"], "DT_FIFO": seen["pipe"]}
     require(len(set(found.values())) == len(found) and all(0 < v < 256 for v in found.values()), "dirent_distinct")
     return found
 
