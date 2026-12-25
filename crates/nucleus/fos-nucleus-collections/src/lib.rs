@@ -631,13 +631,13 @@ impl RadixWriter {
                 if old_entry.is_none() {
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "best-effort reclaim reservation while propagating directory-entry pack failure"
+                        reason = "only a slot whose generations are used up gets here; without room it is not used again"
                     )]
                     let _ = self.reclaim_queue.try_reserve_one(budget);
                 }
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "best-effort retirement of unpublished slot while propagating pack failure"
+                    reason = "no reader has seen this slot, and one that is not retired is only not used again"
                 )]
                 let _ = self
                     .reclaim_queue

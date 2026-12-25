@@ -487,7 +487,7 @@ pub fn install_to_disposable_image(
             .map_err(|e| InstallerError::Io(e.to_string()))?;
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "best-effort cleanup of simulated torn staging file before returning InstallInterrupted"
+            reason = "a real power cut leaves this file too, and the next install writes over it"
         )]
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::InstallInterrupted(cut));
@@ -526,7 +526,7 @@ pub fn install_to_disposable_image(
         // Power cut while staging: prior target_img stays 100% intact!
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "best-effort cleanup of uncommitted staging image during simulated pre-swap cut"
+            reason = "a real power cut leaves this file too, and the next install writes over it"
         )]
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::InstallInterrupted(cut));
@@ -543,7 +543,7 @@ pub fn install_to_disposable_image(
         // the complete new image layout is already intact and verifiable!
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "best-effort cleanup of uncommitted provisioning sidecar during simulated post-swap cut"
+            reason = "a real power cut leaves this file too, and the next install writes over it"
         )]
         let _ = fs::remove_file(&sidecar_tmp);
         return Err(InstallerError::InstallInterrupted(cut));
@@ -761,17 +761,17 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
 
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "best-effort cleanup of disposable REL.01 G3 scenario temp artifacts"
+                reason = "the folder is this scenario's own, and the results were read above"
             )]
             let _ = fs::remove_file(&img_path);
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "best-effort cleanup of disposable REL.01 G3 scenario temp artifacts"
+                reason = "the folder is this scenario's own, and the results were read above"
             )]
             let _ = fs::remove_file(&prov_path);
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "best-effort cleanup of disposable REL.01 G3 scenario temp directory"
+                reason = "the folder is this scenario's own, and the results were read above"
             )]
             let _ = fs::remove_dir(&tmp_dir);
 

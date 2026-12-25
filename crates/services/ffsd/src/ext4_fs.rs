@@ -934,7 +934,7 @@ impl Ext4Volume {
     fn rollback_allocated_inode(&mut self, ino: u32) {
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "rolling back an inode just allocated by alloc_inode while returning the primary allocation or directory-entry error"
+            reason = "only a number outside the table is refused, and `alloc_inode` gives out none"
         )]
         let _ = self.free_inode(ino);
     }

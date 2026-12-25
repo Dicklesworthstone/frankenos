@@ -1154,12 +1154,12 @@ fn run_genmc(
             Ok(None) => {
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "killing timed-out GenMC child process before returning GenmcTimeout"
+                    reason = "only a child that has ended already cannot be killed"
                 )]
                 let _ = child.kill();
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "reaping killed GenMC child process before returning GenmcTimeout"
+                    reason = "the time ran out, whatever the child's status says"
                 )]
                 let _ = child.wait();
                 return Err(fail("GenmcTimeout"));

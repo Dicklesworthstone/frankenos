@@ -705,7 +705,7 @@ impl PageCacheRuntime {
                 Err(e) => {
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "revoking partially populated snapshot VMO while propagating frame allocation error"
+                        reason = "only an unknown object is refused, and this one was made above"
                     )]
                     let _ = self.revoke_vmo(snap_id);
                     return Err(e);
@@ -754,7 +754,7 @@ impl PageCacheRuntime {
             Err(e) => {
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "revoking newly created COW child VMO while propagating frame allocation error"
+                    reason = "only an unknown object is refused, and this one was made above"
                 )]
                 let _ = self.revoke_vmo(child);
                 return Err(e);

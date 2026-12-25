@@ -400,7 +400,7 @@ impl Backing {
                 if let Err(e) = write_res {
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "best-effort removal of uncommitted temp object while returning write/sync error"
+                        reason = "nothing reads a stray file, and the caller gets the failure"
                     )]
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e);
@@ -409,7 +409,7 @@ impl Backing {
                 if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "best-effort removal of temp object after chmod 0600 failure"
+                        reason = "nothing reads a stray file, and the caller gets the failure"
                     )]
                     let _ = fs::remove_file(&tmp_path);
                     return Err(DepotError::IoError(e.to_string()));
@@ -417,7 +417,7 @@ impl Backing {
                 if let Err(e) = fs::rename(&tmp_path, &final_path) {
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "best-effort removal of temp object after failed atomic rename"
+                        reason = "nothing reads a stray file, and the caller gets the failure"
                     )]
                     let _ = fs::remove_file(&tmp_path);
                     return Err(DepotError::IoError(e.to_string()));
@@ -1278,7 +1278,7 @@ impl Depot {
             (Ok(receipt), Some(err)) => {
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "rolling back provisional publish receipt while returning prior hold-cancel failure"
+                    reason = "the caller gets the first failure, and a hold that stays only keeps its objects"
                 )]
                 let _ = self.cancel_publish(&receipt.pub_id);
                 Err(err)

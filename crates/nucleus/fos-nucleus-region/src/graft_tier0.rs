@@ -1273,7 +1273,7 @@ impl GraftTier0Runtime {
                 {
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "closing cloned child FDs during fork OOM rollback before removing partial child entry"
+                        reason = "only a descriptor that is not open is refused, and the loop just found this one open"
                     )]
                     let _ = self.sys_close(child_pid, fd);
                 }
@@ -2155,12 +2155,12 @@ impl<'a> ZoneProcIo<'a> {
     fn rollback_pipe_fds(&self, graft: &mut GraftTier0Runtime, gr: i32, gw: i32) {
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "closing uncommitted pipe ends during pipe2 OOM/EFAULT rollback"
+            reason = "only a descriptor that is not open is refused, and `pipe2` just opened this one"
         )]
         let _ = graft.sys_close(self.pid, gr);
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "closing uncommitted pipe ends during pipe2 OOM/EFAULT rollback"
+            reason = "only a descriptor that is not open is refused, and `pipe2` just opened this one"
         )]
         let _ = graft.sys_close(self.pid, gw);
     }
@@ -4776,7 +4776,7 @@ impl GraftZoneExec {
                 Err(e) => {
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "closing transient directory handle while propagating lookup error"
+                        reason = "only a handle that is closed already is refused, and this one was opened above"
                     )]
                     let _ = self.vfs.close_handle(h);
                     return Err(GraftExecFault::Vfs(e));
@@ -5059,7 +5059,7 @@ impl GraftZoneExec {
             Err(e) => {
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "settling zone obligation opened earlier in exec_static_elf64 while returning spawn error"
+                    reason = "the zone is open and owes this obligation, both since the call above"
                 )]
                 let _ = self.zones.settle_obligation(self.zone_id);
                 release_staged_elf(staged, &mut self.ledger);
@@ -5092,12 +5092,12 @@ impl GraftZoneExec {
             Err(e) => {
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "exiting freshly spawned process while propagating ZoneProcIo initialization error"
+                    reason = "only a process that does not run is refused, and this one was just started"
                 )]
                 let _ = self.graft.sys_exit(pid, -1);
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "settling zone obligation opened earlier in exec_static_elf64 while propagating ZoneProcIo error"
+                    reason = "the zone is open and owes this obligation, both since the call above"
                 )]
                 let _ = self.zones.settle_obligation(self.zone_id);
                 release_staged_elf(staged, &mut self.ledger);

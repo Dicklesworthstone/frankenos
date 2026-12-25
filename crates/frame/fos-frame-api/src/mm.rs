@@ -794,7 +794,7 @@ impl KernelSlabHeap {
         let Some(next_gen) = generation.checked_add(1) else {
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "releasing freshly allocated backing frame during generation-overflow rollback"
+                reason = "a source refuses only a token that it did not give out, and this one is from the call above"
             )]
             let _ = source.release_frame(backing);
             budget.refund_refill();
@@ -805,7 +805,7 @@ impl KernelSlabHeap {
             // Roll back backing frame AND budget if page cannot hold even one slot.
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "releasing freshly allocated backing frame during invalid-granule rollback"
+                reason = "a source refuses only a token that it did not give out, and this one is still unused"
             )]
             let _ = source.release_frame(backing);
             budget.refund_refill();

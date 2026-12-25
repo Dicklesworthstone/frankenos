@@ -706,7 +706,7 @@ impl DescriptorAliasManager {
                         let mut rollback_budget = AllocBudget::unlimited();
                         #[expect(
                             clippy::let_underscore_must_use,
-                            reason = "releasing freshly duplicated child handle while returning OFD allocation failure"
+                            reason = "a handle that stays here is closed with the child's region"
                         )]
                         let _ = mgr.release(
                             accounting,
@@ -723,7 +723,7 @@ impl DescriptorAliasManager {
                         let mut rollback_budget = AllocBudget::unlimited();
                         #[expect(
                             clippy::let_underscore_must_use,
-                            reason = "releasing freshly duplicated child handle while returning ofd_map allocation failure"
+                            reason = "a handle that stays here is closed with the child's region"
                         )]
                         let _ = mgr.release(
                             accounting,
@@ -778,7 +778,7 @@ impl DescriptorAliasManager {
             for &(_, child_handle, _, _) in ofd_map.as_slice() {
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "releasing cloned child handles during failed fork rollback"
+                    reason = "a handle that stays here is closed with the child's region"
                 )]
                 let _ = mgr.release(accounting, child_table, child_handle, &mut rollback_budget);
             }

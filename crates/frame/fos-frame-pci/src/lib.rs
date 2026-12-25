@@ -1767,7 +1767,7 @@ impl<P: Port> LentNvme<P> {
                     };
                     #[expect(
                         clippy::let_underscore_must_use,
-                        reason = "clearing bus-master bit on previously enabled bridges while returning bridge-enable error"
+                        reason = "`close` clears every bridge again, and reports one that stays on"
                     )]
                     let _ = set_command(&mut rollback_cfg, *prior, COMMAND_BUS_MASTER, false);
                 }
