@@ -6,14 +6,19 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fos_fuzz::nuc05::{Campaign, FORK_PARTS, PARTS, Slip, crowded_region, run};
+use fos_fuzz::nuc05::{Campaign, FORK_PARTS, PARTS, Slip, crowded_region, run, small_core};
 
-/// Run a campaign without a mistake. The first broken rule stops it and names the seed.
+/// Run a campaign without a mistake. The first broken rule stops it and names the seed. In one half of the
+/// runs a flush drops no more than it has to, and in the other all of the space, as `Spaces` does.
 fn sound(campaign: Campaign, seeds: u64) -> BTreeMap<&'static str, u64> {
     let mut total = BTreeMap::new();
-    for seed in 0..seeds {
-        let ran = run(campaign, seed, Slip::None).unwrap();
-        assert_eq!(ran.fault, None, "{campaign:?} seed {seed}: {:?}", ran.tally);
+    for (seed, whole) in (0..seeds).flat_map(|seed| [(seed, false), (seed, true)]) {
+        let ran = run(campaign, seed, whole, Slip::None).unwrap();
+        assert_eq!(
+            ran.fault, None,
+            "{campaign:?} seed {seed} {whole}: {:?}",
+            ran.tally
+        );
         for (class, count) in ran.tally {
             *total.entry(class).or_default() += count;
         }
@@ -28,14 +33,19 @@ fn every_stop(campaign: Campaign) -> BTreeMap<&'static str, u64> {
     let (next, total) = (AtomicU64::new(0), Mutex::new(BTreeMap::new()));
     let work = || {
         loop {
-            let case = next.fetch_add(1, Ordering::Relaxed);
+            let next = next.fetch_add(1, Ordering::Relaxed);
+            let (case, whole) = (next / 2, next % 2 == 1);
             if case >= cases {
                 break;
             }
             for stop in 0.. {
                 let seed = case + stop * cases;
-                let ran = run(campaign, seed, Slip::None).unwrap();
-                assert_eq!(ran.fault, None, "{campaign:?} seed {seed}: {:?}", ran.tally);
+                let ran = run(campaign, seed, whole, Slip::None).unwrap();
+                assert_eq!(
+                    ran.fault, None,
+                    "{campaign:?} seed {seed} {whole}: {:?}",
+                    ran.tally
+                );
                 let stopped = ran.tally.contains_key("stopped");
                 let mut total = total.lock().unwrap();
                 for (class, count) in ran.tally {
@@ -89,9 +99,10 @@ fn fos_i2be_lab_cpus_that_share_address_spaces_agree_with_the_reference() {
             "page copied",
             "parked",
             "object of another space",
+            "page of code",
         ],
     );
-    let [first, again] = [(); 2].map(|()| run(Campaign::Mixed, 5, Slip::None));
+    let [first, again] = [(); 2].map(|()| run(Campaign::Mixed, 5, true, Slip::None));
     assert_eq!(first, again, "one seed gave two histories");
 }
 
@@ -107,7 +118,7 @@ fn fos_i2be_lab_refusals_for_lack_of_memory_change_nothing() {
 fn fos_i2be_lab_racing_faults_commit_one_page() {
     let mut both = 0;
     for seed in 0..96 {
-        let ran = run(Campaign::OnePage, seed, Slip::None).unwrap();
+        let ran = run(Campaign::OnePage, seed, true, Slip::None).unwrap();
         assert_eq!(ran.fault, None, "seed {seed}: {:?}", ran.tally);
         let taken = ran.tally["page taken"];
         assert_eq!(taken, ran.tally["page given back"]);
@@ -210,7 +221,7 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
         let (mut stops, mut found) = (0, Vec::new());
         loop {
             let seed = first + second * parts + stops * cases;
-            let ran = run(campaign, seed, slip).unwrap();
+            let ran = run(campaign, seed, false, slip).unwrap();
             stops += 1;
             found.extend(ran.fault.filter(|fault| fault.contains(words)));
             if !ran.tally.contains_key("stopped") {
@@ -229,4 +240,10 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
 fn fos_i2be_lab_a_region_full_of_objects_still_pays_for_a_page() {
     // It is home to the space too.
     assert_eq!(crowded_region(), Ok((8190, true)));
+}
+
+/// A refused call keeps no place and no count. An address beyond the last root slot is a fault like any other.
+#[test]
+fn fos_gmu0o_3_3_lab_what_a_small_core_refuses_leaves_nothing() {
+    assert_eq!(small_core(), Ok(()));
 }

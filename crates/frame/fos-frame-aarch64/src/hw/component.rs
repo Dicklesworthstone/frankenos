@@ -470,7 +470,7 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
         if select != 1
             || masks & 0x3c0 != 0x3c0
             || ttbr != root
-            || tcr != super::TCR_VALUE_4K_39BIT
+            || tcr != super::TCR_VALUE_4K
             || text() < cfg.text_start
             || text() + PAGE > cfg.text_end
             || stub::fos_component_end as *const () as u64 != text() + PAGE

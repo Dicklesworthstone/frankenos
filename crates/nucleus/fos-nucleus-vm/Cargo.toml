@@ -8,6 +8,7 @@ license-file = "../../../LICENSE"
 publish = false
 
 [dependencies]
+fos-frame-api = { path = "../../frame/fos-frame-api" }
 fos-frame-sync = { path = "../../frame/fos-frame-sync" }
 fos-nucleus-collections = { path = "../fos-nucleus-collections" }
 fos-nucleus-object = { path = "../fos-nucleus-object" }

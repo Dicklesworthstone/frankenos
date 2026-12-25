@@ -53,6 +53,13 @@ pub trait Platform: Sync {
     fn keep(&self, pattern: u64, between: &dyn Fn()) -> bool;
     /// Nothing may go on after this.
     fn stop(&self, why: Stop) -> !;
+    /// What worker `me` does after its rounds. It says with [`Kernel::stamp`] that it
+    /// gets on, and waits with [`Kernel::pause`].
+    fn work(&self, _kernel: &Kernel<Self>, _me: usize)
+    where
+        Self: Sized,
+    {
+    }
 }
 
 /// Why the kernel stops.
@@ -323,12 +330,18 @@ const REFUSED: u64 = u64::MAX - 2;
 /// An error that none of these calls may give.
 const WRONG: u64 = u64::MAX - 3;
 
-/// What the workers share.
-struct Work {
-    plan: Plan,
+/// The objects that the workers use in their rounds.
+struct Shared {
     links: Vec<Object<Links>>,
     bell: Object<Bell>,
     slots: Object<Slots>,
+}
+
+/// What the workers share.
+struct Work {
+    plan: Plan,
+    /// None in a run without rounds.
+    shared: Option<Shared>,
     count: IrqSpinMutex<u64>,
     /// The same count for a run that leaves the lock out, and how far its first two workers are.
     bare_count: AtomicU64,
@@ -734,8 +747,8 @@ fn link_model() -> impl FnMut(u64) -> u64 {
     }
 }
 
-impl Work {
-    fn try_new(plan: Plan, cpus: usize, budget: &mut AllocBudget) -> Option<Self> {
+impl Shared {
+    fn try_new(plan: &Plan, budget: &mut AllocBudget) -> Option<Self> {
         // A worker is woken at most twice in a round: for the letter it gets, and for
         // the one that was taken from it. So at most two of its looks at a full or an
         // empty channel are in vain. A call that finds no place here fails the check.
@@ -755,10 +768,22 @@ impl Work {
             )?);
         }
         Some(Self {
-            plan,
             links,
             bell: Object::try_new(PORT_LOCK, Bell::try_new(budget)?, shared)?,
             slots: Object::try_new(HANDLE_LOCK, Slots::try_new(budget)?, shared)?,
+        })
+    }
+}
+
+impl Work {
+    fn try_new(plan: Plan, cpus: usize, budget: &mut AllocBudget) -> Option<Self> {
+        let shared = match plan.rounds {
+            0 => None,
+            _ => Some(Shared::try_new(&plan, budget)?),
+        };
+        Some(Self {
+            plan,
+            shared,
             count: IrqSpinMutex::new(COUNT_LOCK, 0),
             bare_count: AtomicU64::new(0),
             met: AtomicU64::new(0),
@@ -983,7 +1008,7 @@ impl<P: Platform> Kernel<P> {
 
     // The work.
 
-    fn stamp(&self) -> u64 {
+    pub fn stamp(&self) -> u64 {
         self.work.stamps.fetch_add(1, Ordering::AcqRel)
     }
 
@@ -1071,13 +1096,10 @@ impl<P: Platform> Kernel<P> {
         });
     }
 
-    /// The body of a worker. Its letters go to the next one.
+    /// The body of a worker.
     fn run(&self, me: usize) {
-        let work = &self.work;
-        let (workers, plan) = (work.plan.workers, work.plan);
-        let (next, before) = ((me + 1) % workers, (me + workers - 1) % workers);
-        let pattern = |round: u64| (plan.seed ^ (me as u64) << 48 ^ round).wrapping_mul(MIX);
-        self.spread(pattern(u64::MAX));
+        let plan = &self.work.plan;
+        self.spread(self.pattern(me, u64::MAX));
         if plan.slip == Slip::Twice && me == 0 {
             self.be_wanted(me);
         }
@@ -1089,35 +1111,80 @@ impl<P: Platform> Kernel<P> {
             }
             self.platform.stop(Stop::Work("no guard"));
         }
+        if let Some(shared) = &self.work.shared {
+            self.rounds(shared, me);
+        }
+        self.platform.work(self, me);
+    }
+
+    /// What worker `me` has in its registers in this round.
+    fn pattern(&self, me: usize, round: u64) -> u64 {
+        (self.work.plan.seed ^ (me as u64) << 48 ^ round).wrapping_mul(MIX)
+    }
+
+    /// A worker's letters go to the next one.
+    fn rounds(&self, shared: &Shared, me: usize) {
+        let work = &self.work;
+        let (workers, plan) = (work.plan.workers, work.plan);
+        let (next, before) = ((me + 1) % workers, (me + workers - 1) % workers);
+        let Shared { links, bell, slots } = shared;
         for round in 0..plan.rounds {
-            self.hold(pattern(round));
+            self.hold(self.pattern(me, round));
             self.count(me, round);
-            self.send_letter(work.letter(me, round), me);
+            self.send_letter(links, work.letter(me, round), me);
             self.wake(self.cpus + next);
 
-            self.ask(&work.bell, RAISE, |bell| bell.ask(RAISE));
-            self.ask(&work.bell, WAIT, |bell| bell.ask(WAIT));
-            self.ask(&work.bell, LOWER, |bell| bell.ask(LOWER));
-            let handle = self.ask(&work.slots, DUPLICATE, |slots| {
+            self.ask(bell, RAISE, |bell| bell.ask(RAISE));
+            self.ask(bell, WAIT, |bell| bell.ask(WAIT));
+            self.ask(bell, LOWER, |bell| bell.ask(LOWER));
+            let handle = self.ask(slots, DUPLICATE, |slots| {
                 slots.duplicate(&mut AllocBudget::unlimited())
             });
             if handle < WRONG {
                 // The second time the handle is out of date.
                 for _ in 0..2 {
-                    self.ask(&work.slots, RELEASE | handle, |slots| {
+                    self.ask(slots, RELEASE | handle, |slots| {
                         slots.release(handle, &mut AllocBudget::unlimited())
                     });
                 }
             }
 
             if plan.slip == Slip::Letter && (me, round) == (0, plan.rounds / 2) {
-                self.take_letter(before, me);
+                self.take_letter(links, before, me);
             }
-            if self.take_letter(before, me) != work.letter(before, round) {
+            if self.take_letter(links, before, me) != work.letter(before, round) {
                 self.platform.stop(Stop::Work("another letter"));
             }
             work.done.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Whether only the first CPU takes part.
+    pub fn is_alone(&self) -> bool {
+        self.online == 1
+    }
+
+    /// Worker `me` sleeps until it is so. Whoever makes it so wakes it
+    /// ([`Self::wake_worker`]).
+    pub fn sleep_until(&self, me: usize, done: impl Fn() -> bool) {
+        loop {
+            let seen = self.wakes_of(self.cpus + me);
+            if done() {
+                return;
+            }
+            self.sleep(me, seen);
+        }
+    }
+
+    pub fn wake_worker(&self, worker: usize) {
+        self.wake(self.cpus + worker);
+    }
+
+    /// A thread that asks again and again takes its interrupts and gives this CPU to
+    /// others in between.
+    pub fn pause(&self) {
+        self.platform.at().hook.yield_at("irq_spin_wait");
+        self.masked(|| self.go(self.threads.give_way(&Here(self))));
     }
 
     fn is_reached(&self, cpu: CpuId) -> bool {
@@ -1191,12 +1258,12 @@ impl<P: Platform> Kernel<P> {
     }
 
     /// Give a letter to the next worker. Sleeps while its channel is full.
-    fn send_letter(&self, letter: u64, me: usize) {
-        let objects = self.work.links.len();
+    fn send_letter(&self, links: &[Object<Links>], letter: u64, me: usize) {
+        let objects = links.len();
         let mut result = Ok(DONE);
         loop {
             let seen = self.wakes_of(self.cpus + me);
-            self.ask(&self.work.links[me % objects], SEND | letter, |links| {
+            self.ask(&links[me % objects], SEND | letter, |links| {
                 result = links.send(me / objects, letter, &mut AllocBudget::unlimited());
                 result.unwrap_or(WRONG)
             });
@@ -1209,13 +1276,13 @@ impl<P: Platform> Kernel<P> {
     }
 
     /// The next letter from worker `from`. Sleeps until there is one.
-    fn take_letter(&self, from: usize, me: usize) -> u64 {
-        let objects = self.work.links.len();
+    fn take_letter(&self, links: &[Object<Links>], from: usize, me: usize) -> u64 {
+        let objects = links.len();
         let mut result = Ok(NOTHING);
         loop {
             let seen = self.wakes_of(self.cpus + me);
             let asked = RECEIVE | (from as u64) << 24;
-            let got = self.ask(&self.work.links[from % objects], asked, |links| {
+            let got = self.ask(&links[from % objects], asked, |links| {
                 result = links.receive(from / objects, &mut AllocBudget::unlimited());
                 result.unwrap_or(WRONG)
             });
@@ -1304,13 +1371,15 @@ impl<P: Platform> Kernel<P> {
             Ok(count) => calls += count,
             Err(divergence) => first = first.or(Some(divergence)),
         };
-        add(work.bell.check(0, self.calls_of(&work.bell), Bell::model()));
-        add(work
-            .slots
-            .check(1, self.calls_of(&work.slots), Slots::model()));
-        for (link, object) in work.links.iter().enumerate() {
-            let model = Links::model(work.links.len());
-            add(object.check(2 + link, self.calls_of(object), model));
+        let mut objects = 0;
+        if let Some(Shared { links, bell, slots }) = &work.shared {
+            objects = 2 + links.len();
+            add(bell.check(0, self.calls_of(bell), Bell::model()));
+            add(slots.check(1, self.calls_of(slots), Slots::model()));
+            for (link, object) in links.iter().enumerate() {
+                let model = Links::model(links.len());
+                add(object.check(2 + link, self.calls_of(object), model));
+            }
         }
         let counted = self.masked(|| {
             let at = self.platform.at();
@@ -1325,7 +1394,7 @@ impl<P: Platform> Kernel<P> {
             moved: work.moved.load(Ordering::Relaxed),
             least_dispatched: least(&self.dispatched),
             least_worked: least(&work.worked),
-            objects: 2 + work.links.len(),
+            objects,
             calls,
             first,
             least_reached: least(&self.reached),
@@ -1336,6 +1405,11 @@ impl<P: Platform> Kernel<P> {
 
 /// No more CPUs than the boot heap can carry (`docs/spec/smp.md`).
 const MOST_CPUS: usize = 12;
+
+/// More than there are CPUs, and no more than the boot heap can carry on many.
+pub const fn workers(cpus: usize) -> usize {
+    cpus + if cpus < 4 { cpus } else { 4 }
+}
 
 /// How many CPUs a run is for, and which of them take part, on a machine that lists
 /// `listed` of which `online` are there. Frame numbers those that are listed, also one that
@@ -1350,6 +1424,7 @@ pub fn seats(listed: usize, online: CpuSet) -> Option<(usize, CpuSet)> {
 #[cfg(target_os = "uefi")]
 pub mod guest {
     use super::*;
+    use crate::programs::{Play, guest::Frame};
 
     #[cfg(target_arch = "aarch64")]
     use fos_frame_aarch64::{
@@ -1363,7 +1438,7 @@ pub mod guest {
         markers::MarkerBuf,
     };
 
-    const ARCH: &str = if cfg!(target_arch = "aarch64") {
+    pub(crate) const ARCH: &str = if cfg!(target_arch = "aarch64") {
         "aarch64"
     } else {
         "x86_64"
@@ -1380,8 +1455,10 @@ pub mod guest {
         STARTED.store(started, Ordering::Release);
     }
 
-    struct Guest<'a> {
-        attempt: &'a str,
+    pub(crate) struct Guest<'a> {
+        pub attempt: &'a str,
+        /// What the workers do after their rounds.
+        pub programs: Option<&'a Play<Frame>>,
     }
 
     impl Platform for Guest<'_> {
@@ -1435,11 +1512,47 @@ pub mod guest {
         fn stop(&self, why: Stop) -> ! {
             frame::stop(format_args!("attempt={} reason={why:?}", self.attempt))
         }
+
+        fn work(&self, kernel: &Kernel<Self>, me: usize) {
+            if let Some(play) = self.programs {
+                play.act(kernel, me);
+            }
+        }
     }
 
-    /// Run the plan on every CPU that is there, and print what came of it. When this
-    /// returns, no other CPU uses the heap and all its memory is free again. `spare`
-    /// says how many pages of it have been free at the least.
+    /// How many CPUs there are, and which of them have come.
+    pub(crate) fn machine() -> Result<(usize, CpuSet), &'static str> {
+        if !frame::has_clock() {
+            return Err("clock");
+        }
+        let online = frame::online(STARTED.load(Ordering::Acquire));
+        seats(LISTED.load(Ordering::Acquire), online).ok_or("number")
+    }
+
+    /// Run the plan on these CPUs, and let `told` ask the kernel what came of it. When this
+    /// returns, no other CPU uses the heap, and all that the kernel had of it is free again.
+    pub(crate) fn go<T>(
+        guest: Guest<'_>,
+        plan: Plan,
+        (cpus, online): (usize, CpuSet),
+        told: impl FnOnce(&Kernel<Guest<'_>>) -> T,
+    ) -> Result<T, &'static str> {
+        let mut topologies = Vec::new();
+        topologies.try_reserve_exact(cpus).map_err(|_| "memory")?;
+        topologies.extend((0..cpus).map(|cpu| CpuTopology::uniform(cpu, 0, 0)));
+        let mut budget = AllocBudget::unlimited();
+        let kernel = Kernel::try_new(guest, &topologies, online, plan, &mut budget);
+        let kernel = kernel.map_err(|error| match error {
+            SchedError::OutOfMemory => "memory",
+            _ => "plan",
+        })?;
+        kernel.prepare();
+        frame::run(&kernel, online);
+        Ok(told(&kernel))
+    }
+
+    /// Run the plan on every CPU that is there, and print what came of it. `spare` says how
+    /// many pages of the heap have been free at the least.
     #[inline(never)]
     pub fn run(attempt: &str, plan: Plan, spare: fn() -> usize) -> Result<(), &'static str> {
         let listed = LISTED.load(Ordering::Acquire);
@@ -1449,32 +1562,22 @@ pub mod guest {
             "FOS_SCHED:threads arch={ARCH} attempt={attempt} listed={listed} "
         );
         let ran = begun.map_err(|_| "line").and_then(|()| {
-            if !frame::has_clock() {
-                return Err("clock");
-            }
-            let online = frame::online(STARTED.load(Ordering::Acquire));
-            let (cpus, online) = seats(listed, online).ok_or("number")?;
-            let mut topologies = Vec::new();
-            topologies.try_reserve_exact(cpus).map_err(|_| "memory")?;
-            topologies.extend((0..cpus).map(|cpu| CpuTopology::uniform(cpu, 0, 0)));
-            // More than there are CPUs, and no more than the boot heap can carry on many.
+            let machine = machine()?;
             let plan = Plan {
-                workers: cpus + cpus.min(4),
+                workers: workers(machine.0),
                 ..plan
             };
-            let mut budget = AllocBudget::unlimited();
-            let kernel = Kernel::try_new(Guest { attempt }, &topologies, online, plan, &mut budget);
-            let kernel = kernel.map_err(|error| match error {
-                SchedError::OutOfMemory => "memory",
-                _ => "plan",
+            let guest = Guest {
+                attempt,
+                programs: None,
+            };
+            let (told, passed) = go(guest, plan, machine, |kernel| {
+                let report = kernel.report();
+                (kernel.tell(&report, &mut line), report.passed())
             })?;
-            kernel.prepare();
-            frame::run(&kernel, online);
-            let report = kernel.report();
-            let told = kernel.tell(&report, &mut line);
             told.and_then(|()| write!(line, " spare={}", spare()))
                 .map_err(|_| "line")?;
-            Ok(report.passed())
+            Ok(passed)
         });
         let ended = match ran {
             Ok(true) => line.write_str(" ok\n"),

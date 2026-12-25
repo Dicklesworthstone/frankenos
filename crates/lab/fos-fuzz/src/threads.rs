@@ -17,6 +17,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 
+use fos_boot::programs::Play;
 use fos_boot::threads::{COMPARE_NS, Kernel, Plan, Platform, Report, Stop};
 use fos_frame_api::threads::{Hooks, Next, Processor, Saved, SwitchError};
 use fos_frame_sync::{AllocBudget, IrqMask, YieldHook};
@@ -25,6 +26,7 @@ use fos_nucleus_sched::shared::{At, CpuSet};
 use fos_nucleus_sched::{CpuTopology, DEFAULT_TIMESLICE_NS};
 
 use crate::minimize::DetRng;
+use crate::programs::Virtual;
 
 const NEVER: u64 = u64::MAX;
 
@@ -115,7 +117,7 @@ struct Host {
 struct Halted;
 
 /// The machine that the kernel's threads run on.
-struct Lab {
+pub(crate) struct Lab {
     cpus: Vec<LabCpu>,
     /// One word for each thread. The boot stacks have theirs in the processors.
     stacks: Vec<Saved>,
@@ -127,6 +129,8 @@ struct Lab {
     fault: Mutex<Option<String>>,
     halted: AtomicBool,
     kind: Kind,
+    /// What the workers do after their rounds.
+    programs: Option<Play<Virtual>>,
 }
 
 /// Which machine the lab is.
@@ -150,7 +154,14 @@ fn sp_of(stack: usize) -> u64 {
 }
 
 impl Lab {
-    fn new(cpus: usize, online: CpuSet, stacks: usize, seed: u64, kind: Kind) -> Self {
+    fn new(
+        cpus: usize,
+        online: CpuSet,
+        stacks: usize,
+        seed: u64,
+        kind: Kind,
+        programs: Option<Play<Virtual>>,
+    ) -> Self {
         let cpu = |cpu| LabCpu {
             processor: Processor::new(),
             mask: Mask(AtomicBool::new(true)),
@@ -175,16 +186,42 @@ impl Lab {
             fault: Mutex::new(None),
             halted: AtomicBool::new(false),
             kind,
+            programs,
         }
     }
 
-    fn below(&self, limit: u64) -> u64 {
+    pub(crate) fn below(&self, limit: u64) -> u64 {
         let mut rng = self.rng.lock().unwrap_or_else(|error| error.into_inner());
         (rng.next_u64() >> 16) % limit
     }
 
-    fn cpu(&self) -> usize {
+    /// The CPU that this host thread acts for.
+    pub(crate) fn this_cpu() -> usize {
         CPU.get().expect("only the host of a stack acts for a CPU")
+    }
+
+    pub(crate) fn is_on_cpu() -> bool {
+        CPU.get().is_some()
+    }
+
+    fn cpu(&self) -> usize {
+        Self::this_cpu()
+    }
+
+    /// Do something with interrupts masked, so it stays on this CPU. Those that wait come then.
+    pub(crate) fn masked<R>(&self, run: impl FnOnce(usize) -> R) -> R {
+        let mask = &self.here().mask;
+        let masked = mask.save_and_mask();
+        let done = run(self.cpu());
+        mask.restore(masked);
+        self.deliver();
+        done
+    }
+
+    /// Some time goes by, less than this.
+    pub(crate) fn pass(&self, limit_ns: u64) {
+        self.clock
+            .fetch_add(self.below(limit_ns), Ordering::Relaxed);
     }
 
     fn here(&self) -> &LabCpu {
@@ -202,7 +239,7 @@ impl Lab {
         self.halted.store(true, Ordering::Relaxed);
     }
 
-    fn fail(&self, fault: String) -> ! {
+    pub(crate) fn fail(&self, fault: String) -> ! {
         self.blame(fault);
         resume_unwind(Box::new(Halted));
     }
@@ -222,13 +259,18 @@ impl Lab {
         }
     }
 
+    fn own_mask(&self) -> &Mask {
+        // Before the run its own thread makes the threads, as the first CPU.
+        &self.cpus[CPU.get().unwrap_or(0)].mask
+    }
+
     /// Whether the time that this CPU has set is over.
     fn is_due(&self) -> bool {
         self.here().deadline.load(Ordering::Relaxed) <= self.clock.load(Ordering::Relaxed)
     }
 
     /// Whether an interrupt is raised here, or its time has come.
-    fn is_raised(&self) -> bool {
+    pub(crate) fn is_raised(&self) -> bool {
         let here = self.here();
         here.raised.load(Ordering::Relaxed) || here.called.load(Ordering::Relaxed) || self.is_due()
     }
@@ -367,20 +409,41 @@ impl Lab {
 
 impl YieldHook for Lab {
     fn yield_at(&self, point: &'static str) {
-        self.step(point == "irq_spin_wait");
+        // The runs without programs explore the scheduler's own steps. Here they would leave few
+        // schedules in which something happens to an address space.
+        let known = point.starts_with("sched_") || point == "threads_hold";
+        if !(known && self.programs.is_some()) {
+            self.step(matches!(point, "irq_spin_wait" | "vm_shootdown"));
+        }
         self.deliver();
     }
 }
 
-impl Platform for Lab {
-    type Mask = Mask;
+/// The mask of the CPU that asks, wherever the thread has got this from. With the mask of one
+/// certain CPU, a thread that has gone on elsewhere would change the interrupts of the first.
+impl IrqMask for Lab {
+    fn save_and_mask(&self) -> bool {
+        self.own_mask().save_and_mask()
+    }
 
-    fn at(&self) -> At<'_, Mask> {
+    fn restore(&self, prev_masked: bool) {
+        self.own_mask().restore(prev_masked);
+    }
+
+    fn is_masked(&self) -> bool {
+        self.own_mask().is_masked()
+    }
+}
+
+impl Platform for Lab {
+    type Mask = Self;
+
+    fn at(&self) -> At<'_, Self> {
         // Before the run its own thread makes the threads, as the first CPU.
         let cpu = CPU.get().unwrap_or(0);
         At {
             cpu,
-            mask: &self.cpus[cpu].mask,
+            mask: self,
             hook: if CPU.get().is_some() {
                 self
             } else {
@@ -390,7 +453,10 @@ impl Platform for Lab {
     }
 
     fn now_ns(&self) -> u64 {
-        let step = 1 + self.below(DEFAULT_TIMESLICE_NS / 4);
+        // The scheduler's own runs want many slices. A program needs one that is long enough for
+        // others to change its space meanwhile.
+        let part = if self.programs.is_some() { 64 } else { 4 };
+        let step = 1 + self.below(DEFAULT_TIMESLICE_NS / part);
         self.clock.fetch_add(step, Ordering::Relaxed) + step
     }
 
@@ -488,6 +554,12 @@ impl Platform for Lab {
     fn stop(&self, why: Stop) -> ! {
         self.fail(format!("{why:?}"));
     }
+
+    fn work(&self, kernel: &Kernel<Self>, me: usize) {
+        if let Some(play) = &self.programs {
+            play.act(kernel, me);
+        }
+    }
 }
 
 /// How a run on virtual CPUs ended.
@@ -515,8 +587,20 @@ pub fn run(
     plan: Plan,
     kind: Kind,
 ) -> Result<Outcome, String> {
+    explore(seed, cpus, online, plan, kind, None).map(|ran| ran.0)
+}
+
+/// Such a run, in which the workers go on with the programs. Those come back.
+pub(crate) fn explore(
+    seed: u64,
+    cpus: usize,
+    online: CpuSet,
+    plan: Plan,
+    kind: Kind,
+    programs: Option<Play<Virtual>>,
+) -> Result<(Outcome, Option<Play<Virtual>>), String> {
     let stacks = Kernel::<Lab>::stacks(cpus, &plan);
-    let lab = Lab::new(cpus, online, stacks, seed, kind);
+    let lab = Lab::new(cpus, online, stacks, seed, kind, programs);
     let topology: Vec<_> = (0..cpus)
         .map(|cpu| CpuTopology::uniform(cpu, cpu / 2, 0))
         .collect();
@@ -528,6 +612,9 @@ pub fn run(
     lab.kernel
         .set(Arc::downgrade(&kernel))
         .map_err(|_| "the lab has a kernel")?;
+    if let Some(play) = &lab.programs {
+        play.runner().meet(Arc::downgrade(&kernel))?;
+    }
     kernel.prepare();
     // A CPU that waits for its turn makes no progress under PCT.
     let mode = if seed.is_multiple_of(2) {
@@ -562,9 +649,11 @@ pub fn run(
         .or_else(|| explored.err().map(|stop| format!("{stop:?}")))
         .or_else(|| left.map(|stack| format!("stack {stack} is still in use")))
         .or_else(|| (!kernel.is_over()).then(|| "threads are left".into()));
-    Ok(Outcome {
+    let outcome = Outcome {
         report: fault.is_none().then(|| kernel.report()),
         fault,
         turns,
-    })
+    };
+    let kernel = Arc::into_inner(kernel).ok_or("somebody still has the kernel")?;
+    Ok((outcome, kernel.platform.programs))
 }

@@ -1012,6 +1012,7 @@ def run_qemu_case(
         "timer_lines": deadline_lines(clean_out),
         "smp": smp_observations(raw_out),
         "threads_lines": threads_lines(clean_out),
+        "programs_lines": programs_lines(clean_out),
         "console": printed,
         "judged": judged,
         "still": still.fault if still else None,
@@ -1754,6 +1755,69 @@ def threads_divergence(lines: list[str], arch: str, attempt: str, listed: int, o
     return None if match[21] == "ok" else "threads line ends in fail"
 
 
+# The programs that these threads run then, in address spaces of their own (`fos-gmu0o.3.3`). For each
+# number of workers, how many answers two rounds have and what the lab makes of them with seed 1. The
+# lab runs the same code on virtual processors (`fos-fuzz`, `programs_lab`), and its numbers are the same
+# for every schedule and on both architectures.
+PROGRAMS_DEFAULT = (1, 2)
+PROGRAMS_ANSWERS = {
+    2: (100, "0xf3955a63752d47d1"),
+    4: (156, "0x6f00c94044827fd4"),
+    6: (212, "0xdcb1da499cb7ac63"),
+    8: (268, "0x988420c9a7209b55"),
+    12: (364, "0x324a9027daf111ca"),
+    16: (460, "0xdccb8b8faf76e8e5"),
+}
+PROGRAMS_LINE = re.compile(
+    r"FOS_VM:programs arch=(\S+) attempt=(\S+) cpus=(\d+) workers=(\d+) families=(\d+) rounds=(\d+) seed=(\d+) "
+    r"steps=(\d+) digest=(0x[0-9a-f]{16}) together=(\d+) turns=(\d+) first=(\S+) tables=(\d+) memory=(\d+) "
+    r"left=(\d+) refused=(\d+) missing=(\d+) spare=(\d+) (ok|fail)")
+
+
+def programs_lines(serial: str) -> list[str]:
+    return [ln.removesuffix("\r").strip(" \t") for ln in serial.split("\n")
+            if ln.lstrip(" \t").startswith("FOS_VM:")]
+
+
+def programs_divergence(lines: list[str], arch: str, attempt: str, listed: int, online: int | None = None,
+                        seed: int = PROGRAMS_DEFAULT[0]) -> str | None:
+    """Programs ran in address spaces of their own on the processors of `online`, all if that is not said,
+    of a machine that lists `listed`. Each answer is the one that is expected, programs of two families ran
+    at once if there are two processors for them, and no page is left. Another seed has other answers, as
+    many, so only the guest itself can compare those."""
+    if len(lines) != 1:
+        return f"{len(lines)} programs lines"
+    match = PROGRAMS_LINE.fullmatch(lines[0])
+    if match is None:
+        return f"programs stopped or malformed: {lines[0]}"
+    cpus = min(listed, THREADS_MOST)
+    here = (((1 << listed) - 1 if online is None else online) & ((1 << cpus) - 1)).bit_count()
+    workers = cpus + min(cpus, 4)
+    families = min(workers // 2, 4)
+    if match[12] != "none":
+        return f"programs answer differs at {match[12]}"
+    steps, digest = PROGRAMS_ANSWERS.get(workers, (None, None))
+    want = dict(arch=arch, attempt=attempt, cpus=here, workers=workers, families=families,
+                rounds=PROGRAMS_DEFAULT[1], seed=seed, steps=steps)
+    said = dict(zip(want, match.groups()))
+    want |= dict(tables=0, memory=0, left=0, refused=0, missing=0)
+    said |= dict(zip(("tables", "memory", "left", "refused", "missing"), match.group(13, 14, 15, 16, 17)))
+    if seed == PROGRAMS_DEFAULT[0]:
+        want["digest"], said["digest"] = digest, match[9]
+    wrong = next((key for key in want if said[key] != str(want[key])), None)
+    if wrong:
+        return f"programs {wrong}={said[wrong]}, not {want[wrong]}"
+    together, turns, spare = (int(word) for word in match.group(10, 11, 18))
+    if (together > 0) != (here > 1 and families > 1):
+        return f"programs together={together} on {here} processors with {families} families"
+    # A partner's program does not end by itself, so even one processor has to take it back.
+    if not turns:
+        return "programs turns=0"
+    if spare < THREADS_SPARE:
+        return f"programs spare={spare}, fewer than {THREADS_SPARE} pages of the boot heap"
+    return None if match[19] == "ok" else "programs line ends in fail"
+
+
 # What Frame arms at boot (`BOOT_DELAYS_NS`), and how early in ppm an interrupt may come
 # (`OQ-TIME-01`). An early interrupt must not wake anybody.
 DEADLINES_NS = (6_000_000, 2_000_000, 4_000_000)
@@ -1853,9 +1917,11 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         timed, seen = judge_deadlines(res.get("timer_lines", []), arch, attempt)
         if timed != "ok":
             return f"timer deadlines: {timed} in {seen['line']}"
-        # The second refuses a machine whose processors it does not know.
+        # The second and the third refuse a machine whose processors they do not know.
+        listed = argv_processors(arch, argv)[0] or 0
         return (smp_divergence(res.get("smp", []), arch, attempt, argv)
-                or threads_divergence(res.get("threads_lines", []), arch, attempt, argv_processors(arch, argv)[0] or 0))
+                or threads_divergence(res.get("threads_lines", []), arch, attempt, listed)
+                or programs_divergence(res.get("programs_lines", []), arch, attempt, listed))
     if res.get("svc_lines"):
         return "supervision record in an unsupervised boot"
     if res.get("route_lines"):
@@ -2256,6 +2322,7 @@ def main() -> int:
                 "route_lines": res["route_lines"] if div is None else [],
                 "timer_lines": res["timer_lines"] if div is None else [],
                 "threads_lines": res["threads_lines"] if div is None else [],
+                "programs_lines": res["programs_lines"] if div is None else [],
                 "smp_lines": [line for _, line in res["smp"]] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),

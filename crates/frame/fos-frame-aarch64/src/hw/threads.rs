@@ -9,7 +9,7 @@
 //!
 //! A thread runs at EL1 on SP_EL0. SP_EL1 stays where the processor left its boot
 //! stack, and a fault of the thread is told from there, also if its own stack is
-//! full. So a thread cannot enter EL0 yet, and an attempt is a fault.
+//! full. `fos_el0_enter` has its frame there too, for the turn of a program.
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
@@ -251,6 +251,11 @@ fn here() -> &'static Part {
     &PARTS[cpu()]
 }
 
+/// Whether this is a thread, and not the processor on its boot stack.
+pub(super) fn on_thread() -> bool {
+    here().processor.thread().is_some()
+}
+
 /// The threads, for a processor that takes part. Its interrupts are masked, or it is
 /// on its boot stack, so it stays the same one.
 #[allow(unsafe_code)]
@@ -299,9 +304,7 @@ impl IrqMask for Interrupts {
 /// the processor was on a thread and has looked. One on its boot stack waits for its
 /// call, or is on its way out.
 pub(super) fn look(intid: u32) -> bool {
-    let on_thread = PARTS
-        .get(cpu())
-        .is_some_and(|part| part.processor.thread().is_some());
+    let on_thread = on_thread();
     if on_thread && let Some(hooks) = hooks() {
         hooks.look(intid == CALL);
     }
@@ -531,26 +534,25 @@ pub(super) fn stop_at_guard(far: u64) {
     }
 }
 
-/// A secondary offers itself, stays for one run, if there is one, and parks. One
-/// that the controller cannot reach, or whose timer it cannot, does not.
+/// A secondary offers itself for one run after the other. One that the controller
+/// cannot reach, or whose timer it cannot, does not, and this returns.
 pub fn serve() {
     if route_timer_here().and_then(|()| route_look_here()).is_err() {
         return;
     }
     let seat = &here().processor.seat;
-    seat.wait();
-    while !seat.is_called() {
-        wait();
-    }
-    if let Some(hooks) = hooks() {
-        hooks.take_part();
-    }
-    be_quiet();
-    seat.leave();
-    // The call that told it of the end can still be on its way. Left pending, it
-    // would end every wait at once.
     loop {
-        wait();
+        seat.wait();
+        // The call that told it of the end of a run can still be on its way. It is
+        // taken here, because left pending it would end every wait at once.
+        while !seat.is_called() {
+            wait();
+        }
+        if let Some(hooks) = hooks() {
+            hooks.take_part();
+        }
+        be_quiet();
+        seat.leave();
     }
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""NUC.03 G1 multicore secondary-CPU scheduler dual-ISA E2E verifier (`fos-gmu0o.3.2`).
+r"""NUC.03 G1 multicore secondary-CPU scheduler dual-ISA E2E verifier (`fos-gmu0o.3.2`, `fos-gmu0o.3.3`).
 
 Exercises the real booted `fos-boot.efi` images on BOTH `x86_64` (`q35`) and
 `aarch64` (`virt`) at 1, 2, 4, and the largest configured harness processor counts
@@ -8,13 +8,18 @@ Exercises the real booted `fos-boot.efi` images on BOTH `x86_64` (`q35`) and
   - Requires `FOS_SCHED:threads ... ok`: threads of the kernel, each on a stack of its own, did on
     every CPU the work that BOOT.CFG asked for with a seed and rounds drawn for the boot. The
     expected numbers follow from QEMU's arguments and that plan (`test_frm02_e2e.threads_divergence`).
+  - Requires `FOS_VM:programs ... ok`: these threads ran programs in address spaces of their own, with
+    values from a seed drawn for the boot (`test_frm02_e2e.programs_divergence`). FRM.02 and FRM.03
+    boot with the default seed and compare the answers with those of the lab.
   - Starts one guest whose third of four processors does not exist. The others keep their numbers
     and do all the work.
   - Asks one guest for more than its boot heap can carry, which it has to refuse with `reason=memory`.
   - Boots each guest again with a planted mistake (a lost call between CPUs, a CPU that none
     reaches, a count without its lock, a CPU sent to another's thread, a lost letter, a thread that
     goes on with interrupts off, a call that leaves no record, a thread that uses more stack than it
-    has in many calls or in one), which the guest itself has to notice.
+    has in many calls or in one; for the programs no shootdown, a shared page that can be written, an
+    entry that stays, a page that is not copied, the space of another family), which the guest itself
+    has to notice.
   - Requires `FOS_SCHED:smp ... ok` (the records of the lock-sharded per-CPU `SmpScheduler`):
       * Every online CPU dispatches scheduled threads (`active_cpus == online`, `min_disp >= 1`)
       * Zero shared run-queue locks (`unique_locks == cpus`)
@@ -105,6 +110,16 @@ ALL_CASES: tuple[str, ...] = (
     "fos-gmu0o.3.2-aarch64-planted-record",
     "fos-gmu0o.3.2-aarch64-planted-deep",
     "fos-gmu0o.3.2-aarch64-planted-wide",
+    "fos-gmu0o.3.3-x86-programs-flush",
+    "fos-gmu0o.3.3-x86-programs-write",
+    "fos-gmu0o.3.3-x86-programs-clear",
+    "fos-gmu0o.3.3-x86-programs-copy",
+    "fos-gmu0o.3.3-x86-programs-root",
+    "fos-gmu0o.3.3-aarch64-programs-flush",
+    "fos-gmu0o.3.3-aarch64-programs-write",
+    "fos-gmu0o.3.3-aarch64-programs-clear",
+    "fos-gmu0o.3.3-aarch64-programs-copy",
+    "fos-gmu0o.3.3-aarch64-programs-root",
 )
 
 # The mistakes that BOOT.CFG can plant, and what the judge has to say about each guest.
@@ -119,6 +134,18 @@ PLANTED = {
     "deep": "reason=overflow stack=",
     "wide": "reason=overflow stack=",
 }
+# The same for the programs: the step at which an answer is wrong, or why the machine had to stop. The
+# threads have done their own work by then, and their line is sound.
+# With the first and the third mistake a program can never use its page. The number of its faults and its
+# time are both limited, and it depends on the clock which limit it meets first.
+ENDLESS = ('reason=Work("faults without an end")', 'reason=Work("nobody ends the program")')
+PLANTED_PROGRAMS = {
+    "flush": ENDLESS,
+    "write": ("/frozen/",),
+    "clear": ENDLESS,
+    "copy": ("/fork-beside/",),
+    "root": ("/whose/",),
+}
 # One damaged line of a sound guest for each rule of `judge_sched_smp`, and the answer it has to get.
 DAMAGED = (
     ("neg-dropped-wake-detected", "x86_64", "drop_wake=0", "drop_wake=1", "dropped_wake_detected"),
@@ -130,9 +157,16 @@ DAMAGED = (
     ("neg-idle-secondary-detected", "x86_64", "active_cpus=4", "active_cpus=3", "idle_secondary_cpu"),
 )
 PREFIX = "fos-gmu0o.3.2-"
+
+
+def name_of(case: str) -> str:
+    """The case without the bead that it belongs to."""
+    return case.split("-", 2)[2]
+
+
 ISA_OF = {PREFIX + case: arch for case, arch, *_ in DAMAGED} | {
     case: arch for case in ALL_CASES for short, arch in (("x86", "x86_64"), ("aarch64", "aarch64"))
-    if case.startswith(f"{PREFIX}{short}-")}
+    if name_of(case).startswith(f"{short}-")}
 
 
 def cases_of(arch: str | None) -> list[str]:
@@ -386,29 +420,55 @@ def main(argv: list[str] | None = None) -> int:
         if cid.endswith("-4cpu-live"):
             boots += [(f"{cid.removesuffix('-4cpu-live')}-planted-{slip}", arch, efi_b, wire, fw, qbin, ncpus,
                        extra_args, slip) for slip in PLANTED]
+            short = name_of(cid).removesuffix("-4cpu-live")
+            boots += [(f"fos-gmu0o.3.3-{short}-programs-{slip}", arch, efi_b, wire, fw, qbin, ncpus,
+                       extra_args, f"programs-{slip}") for slip in PLANTED_PROGRAMS]
     plans = [(draw.randrange(1, 1 << 24), draw.randint(4, MOST_ROUNDS)) for _ in boots]
     # The largest guests need the most of the boot heap: a draw must not spare them.
     plans = [(seed, 32 if boot[-1] == "memory" else MOST_ROUNDS if boot[6] >= 8 else rounds)
              for boot, (seed, rounds) in zip(boots, plans)]
+    # The default seed has its answers in FRM.02 and FRM.03. Here each boot has another one.
+    seeds = [draw.randrange(frm02.PROGRAMS_DEFAULT[0] + 1, 1 << 24) for _ in boots]
 
-    def start(boot: tuple, plan: tuple[int, int]) -> tuple[str, str, int | None, int]:
+    def start(boot: tuple, plan: tuple[int, int], values: int) -> tuple[str, str, int | None, int]:
         _cid, arch, efi_b, wire, fw, qbin, ncpus, extra_args, slip = boot
         attempt = f"smp-{arch[:3]}-{ncpus}c-{slip or 'live'}-{run_id}"
-        config = f"threads={plan[0]}:{plan[1]}{':' + slip if slip in PLANTED else ''}\n"
+        wrong = (slip or "").removeprefix("programs-") if slip in ("programs-" + name for name in PLANTED_PROGRAMS) else ""
+        config = (f"threads={plan[0]}:{plan[1]}{':' + slip if slip in PLANTED else ''}\n"
+                  f"programs={values}:{frm02.PROGRAMS_DEFAULT[1]}{wrong and ':' + wrong}\n")
         return attempt, *xcpu.run_guest(arch, efi_b, wire, fw, qbin, attempt, extra_args, work_dir, args.timeout,
                                         config=config)
 
     with ThreadPoolExecutor(args.at_once) as pool:
-        ran = list(pool.map(start, boots, plans))
+        ran = list(pool.map(start, boots, plans, seeds))
 
     captures: dict[str, tuple[str, str, int]] = {}
-    for boot, plan, (attempt, serial, rc, elapsed_ms) in zip(boots, plans, ran):
+    for boot, plan, values, (attempt, serial, rc, elapsed_ms) in zip(boots, plans, seeds, ran):
         cid, arch, *_, ncpus, _extra_args, slip = boot
         step += 1
         lines = frm02.threads_lines(serial)
         online = GAP if slip == "gap" else (1 << ncpus) - 1
+        programs = frm02.programs_lines(serial)
         wrong = frm02.threads_divergence(lines, arch, attempt, ncpus, online, plan)
-        workload = {"configured_cpus": ncpus, "seed": plan[0], "rounds": plan[1], "threads": lines}
+        workload = {"configured_cpus": ncpus, "seed": plan[0], "rounds": plan[1], "threads": lines,
+                    "values": values, "programs": programs}
+        ready = any("FOS_BOOT:ready" in line and line.rstrip().endswith(" ok") for line in serial.splitlines())
+        if slip and slip.startswith("programs-"):
+            # The threads' own work is done and sound. Then one line says what is wrong, that of the
+            # programs or that of the threads which had to stop, and the guest does not go on.
+            said = PLANTED_PROGRAMS[slip.removeprefix("programs-")]
+            told = lines[1:] + programs
+            sound = frm02.threads_divergence(lines[:1], arch, attempt, ncpus, online, plan)
+            caught = (sound is None and len(told) == 1 and any(words in told[0] for words in said)
+                      and told[0].endswith(" fail")
+                      and {f"arch={arch}", f"attempt={attempt}"} <= set(told[0].split(" ")) and not ready)
+            xcpu.emit_event(
+                events, run_id=run_id, attempt=attempt, case_id=cid, step=step, embedding="Native", isa=arch,
+                expected=f"refused:{' or '.join(said)}", observed=str(told), status="pass" if caught else "fail",
+                reason=f"caught:{slip}" if caught else f"uncaught:{slip}", elapsed_ms=elapsed_ms,
+                first_divergence=None if caught else f"uncaught:{sound or told}", extra=workload,
+            )
+            continue
         if slip not in (None, "gap"):
             # The guest has to say so itself, and must not go on as if nothing had happened.
             # A fault does not know the name of the boot.
@@ -416,8 +476,7 @@ def main(argv: list[str] | None = None) -> int:
             said = PLANTED.get(slip, MEMORY)
             caught = (wrong is not None and said in wrong and len(lines) == 1
                       and set(named) <= set(lines[0].split(" ")) and lines[0].endswith(" fail")
-                      and not any("FOS_BOOT:ready" in line and line.rstrip().endswith(" ok")
-                                  for line in serial.splitlines()))
+                      and not programs and not ready)
             xcpu.emit_event(
                 events, run_id=run_id, attempt=attempt, case_id=cid, step=step, embedding="Native", isa=arch,
                 expected=f"refused:{said}", observed=str(wrong), status="pass" if caught else "fail",
@@ -427,6 +486,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         here = online.bit_count()
         ok, reason, kv = judge_sched_smp(serial, arch, attempt, here)
+        wrong = wrong or frm02.programs_divergence(programs, arch, attempt, ncpus, online, values)
         if wrong:
             ok, reason = False, wrong
         gap = f"FOS_SMP:start arch={arch} attempt={attempt} listed=4 started=2 online=3 missing=1 first_missing={ABSENT} fail"
@@ -573,7 +633,7 @@ def main(argv: list[str] | None = None) -> int:
         print("row=threads " + json.dumps({
             "arch": args.arch, "run": "threads-" + uuid.UUID(landing).hex, "tree": tree, "embedding": "Native",
             "efi_sha256": efi_sha[args.arch], "status": "failed" if overall_rc else "passed", "workload": args.workload,
-            "cases": {str(e["case_id"]).removeprefix(PREFIX): e["status"] for e in events},
+            "cases": {name_of(str(e["case_id"])): e["status"] for e in events},
         }, sort_keys=True))
     return overall_rc
 

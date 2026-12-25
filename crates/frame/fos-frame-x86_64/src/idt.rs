@@ -12,8 +12,8 @@ pub const VECTOR_DF: usize = 8;
 pub const VECTOR_PF: usize = 14;
 pub const VECTOR_MC: usize = 18;
 pub const VECTOR_TIMER: usize = 32;
-/// The end of a Linux program's turn (`fos-3k4gv`). It is not `VECTOR_TIMER`,
-/// whose deliveries the boot counts exactly.
+/// The timer ends a program's turn (`fos-3k4gv`). It is not `VECTOR_TIMER`, whose
+/// deliveries the boot counts exactly. The next two end a turn as well.
 pub const VECTOR_TICK: usize = 33;
 /// A processor has to look which thread it runs (`fos-gmu0o.3.2`): its own timer
 /// raises this, or the processor itself does.

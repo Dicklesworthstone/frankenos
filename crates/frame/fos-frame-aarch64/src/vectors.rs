@@ -2,6 +2,7 @@
 //! 100% safe Rust.
 
 pub const EC_SVC64: u8 = 0x15;
+pub const EC_INSTRUCTION_ABORT_LOWER_EL: u8 = 0x20;
 pub const EC_DATA_ABORT_LOWER_EL: u8 = 0x24;
 pub const EC_DATA_ABORT_SAME_EL: u8 = 0x25;
 pub const EC_BRK64: u8 = 0x3C;
@@ -9,6 +10,7 @@ pub const EC_WATCHPOINT_LOWER_EL: u8 = 0x34;
 
 use crate::mmu::LOADED;
 use fos_frame_api::mmu::TaskLoss;
+use fos_frame_api::space::{Access, Stop};
 use fos_frame_api::trap::{
     AddrWidth, Arm64UserContext, CallReport, DebugRegs, Isa, LoadedContext, LoadedImage,
     LoadedStop, THREAD_YIELD_ID, TICK_NS, UserReturnPlan, UserStep, linux_exit_status,
@@ -538,6 +540,87 @@ fn eret_plan(pc: u64, sp: u64, regs: &[u64; 31]) -> Option<EntryPlan> {
     })
 }
 
+/// A program of an address space between two stays (`fos-gmu0o.3.3`): all that it has in registers.
+#[derive(Clone, Debug)]
+pub struct Program {
+    regs: [u64; 31],
+    sp: u64,
+    pc: u64,
+    flags: u64,
+    thread: ThreadState,
+}
+
+impl Program {
+    /// One that begins at `pc` with these arguments, where the ABI has them, and no stack. It signs
+    /// its pointers with `keys`.
+    pub fn new(pc: u64, args: [u64; 3], keys: PointerKeys) -> Self {
+        let mut regs = [0; 31];
+        regs[..3].copy_from_slice(&args);
+        Self {
+            regs,
+            sp: 0,
+            pc,
+            flags: 0,
+            thread: ThreadState::fresh(keys),
+        }
+    }
+
+    /// The way into it. `None` if its next instruction is at no address that a program can have. Its
+    /// stack pointer can be anything. Only the program uses it, and faults if that cannot be.
+    pub fn plan(&self) -> Option<EntryPlan> {
+        Some(EntryPlan {
+            sp: self.sp,
+            flags: self.flags & NZCV,
+            ..eret_plan(self.pc, 0, &self.regs)?
+        })
+    }
+
+    pub fn registers(&mut self) -> (&[u64; 31], &mut ThreadState) {
+        (&self.regs, &mut self.thread)
+    }
+
+    /// Keep what the program left, and say why it stopped.
+    pub fn stopped(&mut self, trap: &UserTrap) -> Stop {
+        self.regs = trap.regs;
+        self.sp = trap.sp;
+        self.pc = trap.pc;
+        self.flags = trap.status;
+        let address = trap.far;
+        match trap.syndrome {
+            SVC_SYNDROME => Stop::Call,
+            TICK_SYNDROME => Stop::Turn,
+            other => page_access(trap).map_or(Stop::Refused(other), |access| Stop::Fault {
+                address,
+                access,
+            }),
+        }
+    }
+
+    /// The result that a call of the page of code has.
+    pub const fn result(&self) -> u64 {
+        self.regs[0]
+    }
+}
+
+/// What a program did at the address of an abort. `None` if it was no such exception, or if it came
+/// from anything but an entry that is not there, that has no access flag or that forbids it.
+const fn page_access(trap: &UserTrap) -> Option<Access> {
+    const WRITE: u64 = 1 << 6;
+    /// An instruction for the caches. It needs what a read needs, but `WRITE` is set for it too.
+    const CACHE: u64 = 1 << 8;
+    const NO_ADDRESS: u64 = 1 << 10;
+    // The status without its two bits for the level.
+    if !matches!(trap.syndrome >> 2 & 0xF, 1..=3) || trap.syndrome & NO_ADDRESS != 0 {
+        return None;
+    }
+    match exception_class(trap) {
+        EC_INSTRUCTION_ABORT_LOWER_EL => Some(Access::Execute),
+        EC_DATA_ABORT_LOWER_EL if trap.syndrome & (WRITE | CACHE) == WRITE => Some(Access::Write),
+        EC_DATA_ABORT_LOWER_EL => Some(Access::Read),
+        _ => None,
+    }
+}
+
 /// The timer ticks that last one [`TICK_NS`] at `frequency` ticks a second.
 pub const fn tick_count(frequency: u64) -> u64 {
     let ticks = frequency.div_ceil(1_000_000_000 / TICK_NS);
@@ -738,15 +821,14 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
 /// the root does (`fos-gmu0o.3.3`). The lower half of a program's root has the
 /// program's own pages only, so then the processor was on another root.
 pub fn met_foreign_page(image: &LoadedImage, trap: &UserTrap) -> bool {
-    /// An instruction abort and a data abort from EL0.
-    const ABORTS: [u64; 2] = [0x20, 0x24];
+    const ABORTS: [u8; 2] = [EC_INSTRUCTION_ABORT_LOWER_EL, EC_DATA_ABORT_LOWER_EL];
     /// A permission fault, at whatever level.
     const PERMISSION: u64 = 0b0011;
     let gateway = image.gateway..image.gateway.saturating_add(4096);
     let own = image.access(trap.far).is_some() || image.gateway != 0 && gateway.contains(&trap.far);
-    ABORTS.contains(&(trap.syndrome >> 26 & 0x3F))
+    ABORTS.contains(&exception_class(trap))
         && trap.syndrome >> 2 & 0xF == PERMISSION
-        && trap.far < 1 << 39
+        && trap.far < 1 << 48
         && !own
 }
 

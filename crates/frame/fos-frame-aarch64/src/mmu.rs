@@ -1,6 +1,7 @@
 //! aarch64 EL1 translation-table encoding, W^X verification, and guard-page splitting (plan §6.6).
 //! 100% safe Rust.
 
+use fos_frame_api::mmu::Perm;
 use fos_frame_api::trap::{
     BLOCK_PAGES, LOADED_BLOCKS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess,
 };
@@ -26,10 +27,12 @@ pub const DESC_UXN: u64 = 1 << 54;
 /// `MAIR_EL1`: Attr0 = 0x00 (Device-nGnRnE), Attr1 = 0xFF (Normal Inner/Outer WBWA).
 pub const MAIR_VALUE: u64 = 0x0000_0000_0000_FF00;
 
-/// `TCR_EL1` for 39-bit 3-level 4 KiB translation in both halves with `A1 = 0` (TTBR0 supplies ASID per §6.6):
-/// T0SZ=T1SZ=25 (39-bit VA), IRGN=WBWA(1), ORGN=WBWA(1), SH=IS(3), TG0=4K(0), TG1=4K(2), IPS=40-bit(2),
+/// `TCR_EL1` for pages of 4 KiB in both halves with `A1 = 0` (TTBR0 supplies ASID per §6.6). The lower
+/// half has 48 bits and four levels, so programs have the same tables as on x86_64 (`docs/spec/vm.md`).
+/// The upper one has 39 bits and three levels, which is enough for the entry part:
+/// T0SZ=16, T1SZ=25, IRGN=WBWA(1), ORGN=WBWA(1), SH=IS(3), TG0=4K(0), TG1=4K(2), IPS=40-bit(2),
 /// AS=0 (8-bit ASID, the lower half of the register's field).
-pub const TCR_VALUE_4K_39BIT: u64 = 25
+pub const TCR_VALUE_4K: u64 = 16
     | (0b01 << 8)
     | (0b01 << 10)
     | (0b11 << 12)
@@ -45,10 +48,24 @@ pub const TCR_VALUE_4K_39BIT: u64 = 25
 pub const KERNEL_SPACE: u64 = 0;
 pub const PROGRAM_SPACE: u64 = 1;
 pub const COMPONENT_SPACE: u64 = 2;
+/// The identifiers from here on are those of the address spaces (`fos-gmu0o.3.3`), up to the
+/// last one that has eight bits.
+pub const FIRST_SPACE: u64 = 3;
+pub const SPACES_END: u64 = 256;
 
 /// The value of `TTBR0_EL1` for `root` with this identifier.
 pub const fn translation_base(root: u64, space: u64) -> u64 {
     root | space << 48
+}
+
+/// The value of `TTBR0_EL1` for the address space at `place`.
+pub const fn space_base(root: u64, place: usize) -> u64 {
+    translation_base(root, FIRST_SPACE + place as u64)
+}
+
+/// What `TLBI VAE1` takes for the page of `address` in the address space at `place`.
+pub const fn space_page(place: usize, address: u64) -> u64 {
+    space_base(0, place) | ((address >> 12) & ((1 << 44) - 1))
 }
 
 pub const ADDR_MASK_4K: u64 = 0x0000_FFFF_FFFF_F000;
@@ -111,7 +128,8 @@ const DEVICE_BLOCK: u64 =
     DESC_VALID | DESC_ATTR_DEVICE | DESC_AP_RW_EL1 | DESC_AF | DESC_NG | DESC_PXN | DESC_UXN;
 
 /// The L1 slot of the remap directory: virtual addresses from
-/// `0x7F_C000_0000`, the last gigabyte the 39-bit root covers.
+/// `0x7F_C000_0000`, the last gigabyte below the root's first entry, the
+/// only one that it uses.
 pub const REMAP_GIGABYTE: u64 = 511;
 /// Output addresses end here: `TCR_EL1.IPS` is 40 bits.
 const OUTPUT_LIMIT: u64 = 1 << 40;
@@ -165,6 +183,32 @@ pub const fn make_el1_page_4k(
     Ok(paddr | flags)
 }
 
+/// An entry of a leaf table for a program of an address space (`fos-gmu0o.3.3`). The access flag is
+/// set from the start, and the processor sets no dirty state (`TCR_EL1`), so none ever writes to
+/// the entry.
+pub const fn program_leaf(address: u64, perm: Perm) -> u64 {
+    let page = address & ADDR_MASK_4K
+        | DESC_VALID
+        | DESC_TABLE_OR_PAGE
+        | DESC_ATTR_NORMAL
+        | DESC_AP_USER
+        | DESC_SH_INNER
+        | DESC_AF
+        | DESC_NG
+        | DESC_PXN;
+    match perm {
+        Perm::None => 0,
+        Perm::Read => page | DESC_AP_RO_EL1 | DESC_UXN,
+        Perm::ReadWrite => page | DESC_UXN,
+        Perm::ReadExec => page | DESC_AP_RO_EL1,
+    }
+}
+
+/// An entry that leads to a lower table of such a space. The leaf decides what is allowed.
+pub const fn program_link(address: u64) -> u64 {
+    address & ADDR_MASK_4K | DESC_VALID | DESC_TABLE_OR_PAGE
+}
+
 /// Validate a leaf descriptor of the kernel's root for W^X, `UXN` (§6.6, FOS-INV-11) and `nG`.
 pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
     if (desc & DESC_VALID) == 0 {
@@ -184,8 +228,9 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
     Ok(())
 }
 
-/// Static 3-level 4 KiB EL1 translation tables covering QEMU `virt` (`0..2 GiB`) with
+/// Static 4 KiB EL1 translation tables covering QEMU `virt` (`0..2 GiB`) with
 /// strict hardware-enforced W^X (`SCTLR_EL1.WXN = 1`, FOS-INV-11):
+/// - L0[0]: the root's one entry, which leads to L1 and so to the first 512 GiB.
 /// - L1[0] (`0x0000_0000..0x4000_0000`): L2 table of 2 MiB Device-nGnRnE MMIO blocks (PL011, GIC, flash),
 ///   all `RW + UXN + PXN`.
 /// - L1[1] (`0x4000_0000..0x8000_0000`): L2 table of 512 × 2 MiB Normal WBWA blocks, all `RW + UXN + PXN`.
@@ -206,6 +251,7 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 /// addresses.
 #[repr(C, align(4096))]
 pub struct EarlyArmTables {
+    pub l0: TranslationTable,
     pub l1: TranslationTable,
     pub l2_ram: TranslationTable,
     pub l3_a: TranslationTable,
@@ -226,6 +272,7 @@ pub struct EarlyArmTables {
 /// the program have its runs.
 #[repr(C, align(4096))]
 pub struct ProgramTables {
+    pub l0: TranslationTable,
     pub l1: TranslationTable,
     pub l2: TranslationTable,
     /// A leaf table for each block of its window.
@@ -235,6 +282,7 @@ pub struct ProgramTables {
 impl ProgramTables {
     const fn empty() -> Self {
         Self {
+            l0: TranslationTable::empty(),
             l1: TranslationTable::empty(),
             l2: TranslationTable::empty(),
             l3: [TranslationTable::empty(); LOADED_BLOCKS],
@@ -243,12 +291,18 @@ impl ProgramTables {
 
     /// In place: the firmware's stack, on which this runs, has no room for a copy.
     fn clear(&mut self) {
-        for table in [&mut self.l1, &mut self.l2].into_iter().chain(&mut self.l3) {
+        let upper = [&mut self.l0, &mut self.l1, &mut self.l2];
+        for table in upper.into_iter().chain(&mut self.l3) {
             table.entries.fill(0);
         }
     }
 
-    /// The tables below the root.
+    /// Whether the root leads nowhere.
+    fn is_hidden(&self) -> bool {
+        has(&self.l0, |_| 0) && has(&self.l1, |_| 0)
+    }
+
+    /// The tables with the leaves, and what leads to them.
     fn lower(&self) -> impl Iterator<Item = &TranslationTable> {
         core::iter::once(&self.l2).chain(&self.l3)
     }
@@ -261,13 +315,20 @@ fn has(table: &TranslationTable, want: impl Fn(usize) -> u64) -> bool {
 }
 
 impl EarlyArmTables {
+    /// Whether the root has its link to the directory of the first 512 GiB.
+    fn leads_to_l1(&self, root: u64) -> bool {
+        self.l0.entries[0] == Self::bundle_link(root, core::mem::offset_of!(Self, l1))
+    }
+
     /// Follow only known links in this bundle. Never dereference a descriptor.
     fn ram_entry(&self, root: u64, addr: u64) -> Option<(u64, u64)> {
         if !(PAGE_SIZE_1G..2 * PAGE_SIZE_1G).contains(&addr) || root & !ADDR_MASK_4K != 0 {
             return None;
         }
         let link = |offset: usize| (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
-        if self.l1.entries[1] != link(core::mem::offset_of!(Self, l2_ram)) {
+        if !self.leads_to_l1(root)
+            || self.l1.entries[1] != link(core::mem::offset_of!(Self, l2_ram))
+        {
             return None;
         }
         let entry = self.l2_ram.entries[((addr >> 21) & 511) as usize];
@@ -524,12 +585,17 @@ impl EarlyArmTables {
 
     /// Where the loaded program's root is, for the bundle at `root`.
     pub const fn program_root(root: u64) -> u64 {
-        root + core::mem::offset_of!(Self, program.l1) as u64
+        root + core::mem::offset_of!(Self, program.l0) as u64
     }
 
     /// A link into the bundle at `root`, to its table at `offset`.
     fn bundle_link(root: u64, offset: usize) -> u64 {
         (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE
+    }
+
+    /// The link of the program's root.
+    fn program_link(root: u64) -> u64 {
+        Self::bundle_link(root, core::mem::offset_of!(Self, program.l1))
     }
 
     /// The link to the program's directory.
@@ -565,7 +631,7 @@ impl EarlyArmTables {
     /// nowhere, and the kernel's root to no page of the multi-CPU probe.
     pub fn holds_run(&self, root: u64, run: u64) -> bool {
         self.l1.entries[LOADED_GIGABYTE] == 0
-            && has(&self.program.l1, |_| 0)
+            && self.program.is_hidden()
             && self.run_entry_is(root, run, Self::run_block(run))
     }
 
@@ -627,18 +693,15 @@ impl EarlyArmTables {
                 self.run_entry_is(root, run, 0)
                     && frames.each().all(|(other, at)| other == block || at != run)
             });
-        let links = has(&self.program.l1, |i| {
-            if i == gigabyte {
-                Self::directory_link(root)
-            } else {
-                0
-            }
-        }) && has(&self.program.l2, |i| match i.checked_sub(first) {
-            Some(block) if block < LOADED_BLOCKS && linked & (1 << block) != 0 => {
-                Self::block_link(root, block)
-            }
-            _ => 0,
-        });
+        let only = |table, at, link| has(table, |i| if i == at { link } else { 0 });
+        let links = only(&self.program.l0, 0, Self::program_link(root))
+            && only(&self.program.l1, gigabyte, Self::directory_link(root))
+            && has(&self.program.l2, |i| match i.checked_sub(first) {
+                Some(block) if block < LOADED_BLOCKS && linked & (1 << block) != 0 => {
+                    Self::block_link(root, block)
+                }
+                _ => 0,
+            });
         let mut want = [0usize; LOADED_BLOCKS];
         for (block, _, _) in Self::loaded_leaves(frames, image) {
             want[block] += 1;
@@ -670,6 +733,7 @@ impl EarlyArmTables {
         }
         let (gigabyte, _) = way_to(LOADED.at(image.entry));
         self.program.l1.entries[gigabyte] = Self::directory_link(root);
+        self.program.l0.entries[0] = Self::program_link(root);
         Ok(())
     }
 
@@ -685,6 +749,7 @@ impl EarlyArmTables {
         if !self.maps_loaded(root, frames, image) {
             return Err(MmuError::OutOfEarlyRange);
         }
+        self.program.l0.entries.fill(0);
         self.program.l1.entries.fill(0);
         for (_, run) in frames.each() {
             self.l2_ram.entries[((run >> 21) & 511) as usize] = Self::run_block(run);
@@ -695,7 +760,7 @@ impl EarlyArmTables {
     /// Clear the loaded-program tables after [`Self::hide_loaded`] and a
     /// live TLB invalidation (ARMv8 break-before-make before zeroing tables).
     pub fn clear_loaded_tables(&mut self, root: u64, frames: LoadedFrames) -> Result<(), MmuError> {
-        if !has(&self.program.l1, |_| 0) {
+        if !self.program.is_hidden() {
             return Err(MmuError::OutOfEarlyRange);
         }
         self.program.l2.entries.fill(0);
@@ -751,8 +816,7 @@ impl EarlyArmTables {
         let alone = [&self.probe_l2, &self.probe_l3]
             .iter()
             .all(|table| table.entries[1..].iter().all(|&entry| entry == 0));
-        if !(nowhere || (leaf.is_none() && now == links)) || !alone || !has(&self.program.l1, |_| 0)
-        {
+        if !(nowhere || (leaf.is_none() && now == links)) || !alone || !self.program.is_hidden() {
             return Err(MmuError::DeviceWindowInUse);
         }
         let [top, low] = if leaf.is_some() { links } else { [0; 2] };
@@ -773,7 +837,7 @@ impl EarlyArmTables {
     /// its own L1 link. Never dereference a descriptor.
     fn device_entry(&self, root: u64, addr: u64) -> Option<(u64, u64)> {
         let gigabyte = usize::try_from(addr >> 30).ok()?;
-        if gigabyte >= LOADED_GIGABYTE {
+        if gigabyte >= LOADED_GIGABYTE || !self.leads_to_l1(root) {
             return None;
         }
         let top = *self.l1.entries.get(gigabyte)?;
@@ -904,6 +968,7 @@ impl EarlyArmTables {
             (root + core::mem::offset_of!(Self, l2_remap) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
         if len == 0
             || root & !ADDR_MASK_4K != 0
+            || !self.leads_to_l1(root)
             || self.l1.entries[REMAP_GIGABYTE as usize] != link
             || pa >> 30 != (end - 1) >> 30
         {
@@ -954,6 +1019,7 @@ impl EarlyArmTables {
 
     pub const fn empty() -> Self {
         Self {
+            l0: TranslationTable::empty(),
             l1: TranslationTable::empty(),
             l2_ram: TranslationTable::empty(),
             l3_a: TranslationTable::empty(),
@@ -1029,6 +1095,7 @@ impl EarlyArmTables {
             return Err(MmuError::OutOfEarlyRange);
         }
 
+        self.l0 = TranslationTable::empty();
         self.l1 = TranslationTable::empty();
         self.l2_ram = TranslationTable::empty();
         self.l3_a = TranslationTable::empty();
@@ -1043,6 +1110,7 @@ impl EarlyArmTables {
         // L1[0]: Device-nGnRnE blocks (`0x0000_0000..0x3FFF_FFFF`), RW + UXN + PXN. The
         // directory is in this same bundle.
         let root = l2_ram_phys.wrapping_sub(core::mem::offset_of!(Self, l2_ram) as u64);
+        self.l0.entries[0] = Self::bundle_link(root, core::mem::offset_of!(Self, l1));
         self.l1.entries[0] = Self::low_link(root);
         for (i, slot) in self.l2_low.entries.iter_mut().enumerate() {
             *slot = ((i as u64) << 21) | DEVICE_BLOCK;

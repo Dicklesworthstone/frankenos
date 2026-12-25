@@ -9,9 +9,11 @@ publish = false
 
 [dependencies]
 fos-boot = { path = "../../frame/fos-boot" }
+fos-frame-aarch64 = { path = "../../frame/fos-frame-aarch64" }
 fos-frame-api = { path = "../../frame/fos-frame-api" }
 fos-frame-mm = { path = "../../frame/fos-frame-mm" }
 fos-frame-sync = { path = "../../frame/fos-frame-sync" }
+fos-frame-x86_64 = { path = "../../frame/fos-frame-x86_64" }
 fos-lab = { path = "../fos-lab" }
 fos-nucleus-collections = { path = "../../nucleus/fos-nucleus-collections" }
 fos-nucleus-region = { path = "../../nucleus/fos-nucleus-region" }

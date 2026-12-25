@@ -16,20 +16,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::mem::offset_of;
 
-/// The two blocks of the entry part, then the stubs that it leads to. Of the threads' block
-/// these are the two that stand first.
+/// The two blocks of the entry part, then the other stubs that it leads to.
 fn source() -> String {
-    let first = |text: &'static str| text.split("global_asm!(").nth(1).expect("block");
-    let threads = first(include_str!("../src/hw/threads.rs"));
-    [
-        include_str!("../src/hw/entry.rs"),
-        first(include_str!("../src/hw.rs")),
-        threads
-            .split("\".global fos_x86_thread_switch\"")
-            .next()
-            .expect("stubs"),
-    ]
-    .join("global_asm!(")
+    let stubs = include_str!("../src/hw.rs").split("global_asm!(").nth(1);
+    [include_str!("../src/hw/entry.rs"), stubs.expect("block")].join("global_asm!(")
 }
 
 const NAMES: [&str; 16] = [
@@ -431,8 +421,8 @@ enum Event {
     Fault(u64),
     /// An interrupt after which the program goes on.
     Interrupt(u64),
-    /// The timer ends its turn.
-    Tick,
+    /// One of [`TURNS`] ends its turn.
+    Turn(u64),
     /// Its call, and a debug exception at the first instruction of the kernel.
     CallDebugged,
     /// It jumps into the part of the NMI stub that an NMI may not interrupt. Until the
@@ -445,6 +435,8 @@ enum Event {
 /// The vectors of the text. One that has no way here leaves instructions that never ran.
 const FAULTS: [u64; 14] = [0, 1, 3, 6, 7, 8, 11, 12, 13, 14, 16, 17, 19, 2];
 const INTERRUPTS: [u64; 6] = [32, 33, 34, 35, 64, 255];
+/// The timer, the look of the processor's own scheduler, and the call of another one.
+const TURNS: [u64; 3] = [33, 34, 35];
 
 fn has_error(vector: u64) -> bool {
     matches!(vector, 8 | 11..=14 | 17)
@@ -464,7 +456,9 @@ fn ways() -> Vec<Way> {
         Event::Fault(14),
         Event::Fault(6),
         Event::Fault(1),
-        Event::Tick,
+        Event::Turn(33),
+        Event::Turn(34),
+        Event::Turn(35),
         Event::CallDebugged,
     ];
     let mut ways = Vec::new();
@@ -582,21 +576,22 @@ impl<'a> Machine<'a> {
             (BLOCK + WORDS, words),
             (
                 BLOCK + TICKING,
-                u64::from(
-                    way.events
-                        .iter()
-                        .any(|event| matches!(event, Event::Tick | Event::Kernel(33))),
-                ),
+                u64::from(way.events.iter().any(|event| match event {
+                    Event::Turn(_) => true,
+                    Event::Kernel(vector) => TURNS.contains(vector),
+                    _ => false,
+                })),
             ),
             (KERNEL_STACK - 8, CALLER),
         ]);
         let own = way.events.iter().filter_map(|event| match event {
-            Event::Fault(vector) | Event::Interrupt(vector) | Event::Kernel(vector) => {
-                Some(*vector)
-            }
+            Event::Fault(vector)
+            | Event::Interrupt(vector)
+            | Event::Kernel(vector)
+            | Event::Turn(vector) => Some(*vector),
             _ => None,
         });
-        for vector in own.chain([1, 2, 13, 33]).chain(way.refused) {
+        for vector in own.chain([1, 2, 13]).chain(way.refused) {
             // No interrupt comes instead of IRETQ, and no gate takes a breakpoint of a
             // program, so the text has no way on from there.
             let text = match vector {
@@ -870,8 +865,9 @@ impl<'a> Machine<'a> {
                 }
                 Ok(())
             }
-            Event::Fault(vector) | Event::Interrupt(vector) => self.raise(vector),
-            Event::Tick => self.raise(33),
+            Event::Fault(vector) | Event::Interrupt(vector) | Event::Turn(vector) => {
+                self.raise(vector)
+            }
             Event::Jump => {
                 self.s.pc = self.program_pc();
                 Ok(())
@@ -1001,7 +997,7 @@ impl<'a> Machine<'a> {
         let (right, fault) = match vector {
             3 => (handler == 3 && first == SPOT, false),
             14 => (handler == 14 && second == FAULT_AT, true),
-            34 | 35 => (handler == 34 && first == vector - 34, false),
+            33..=35 => (handler == 34 && first == vector, false),
             32 | 64 => (handler == vector, false),
             _ => (handler == 13 && second == vector, true),
         };
@@ -1012,7 +1008,7 @@ impl<'a> Machine<'a> {
         }
         if fault {
             let (want, regs) = self.interrupted();
-            for (reg, at) in [R11, 10, 9, 8, RDI, RSI, RDX, RCX, RAX]
+            for (reg, at) in [15, 14, 13, 12, 5, 3, R11, 10, 9, 8, RDI, RSI, RDX, RCX, RAX]
                 .into_iter()
                 .zip((first..).step_by(8))
             {
@@ -1022,7 +1018,7 @@ impl<'a> Machine<'a> {
                 }
             }
             let error = if has_error(vector) { 0xE0 + vector } else { 0 };
-            let frame = first + 80;
+            let frame = first + 128;
             if self.load(frame - 8)? != error || self.frame(frame)? != want {
                 return self.finding(&format!("the handler of {vector} has another frame"));
             }
@@ -1178,6 +1174,11 @@ impl<'a> Machine<'a> {
                 };
                 self.set(into, value)?;
             }
+            ("xchg", [Reg(reg, 8), with]) => {
+                let (a, b) = (self.s.regs[*reg], self.get(with)?);
+                self.set(with, a)?;
+                self.s.regs[*reg] = b;
+            }
             ("inc", [into]) => {
                 let value = self.get(into)?;
                 self.set(into, value + 1)?;
@@ -1253,19 +1254,15 @@ impl<'a> Machine<'a> {
         if self.s.root != KERNEL_ROOT || self.s.gs != [PROGRAM_GS, BLOCK] {
             return self.finding(&format!("the end has GS {:x?}", self.s.gs));
         }
-        let ticks = self.way.events.iter().filter(|event| {
-            matches!(
-                event,
-                Event::Tick | Event::Interrupt(33) | Event::Kernel(33)
-            )
-        });
-        // The tick's stub and the one for spurious interrupts have no handler, and the
-        // breakpoint of a program has no text.
+        // The handlers finish the others.
+        let turns = (self.way.events.iter()).filter(|event| matches!(event, Event::Turn(_)));
+        // The end of a turn and a spurious interrupt have no handler, and the breakpoint of a
+        // program has no text.
         let called = self.way.events.iter().filter(|event| match event {
             Event::Fault(vector) => *vector != 3,
-            Event::Interrupt(vector) | Event::Kernel(vector) => !matches!(vector, 33 | 255),
+            Event::Interrupt(vector) | Event::Kernel(vector) => *vector != 255,
             Event::CallDebugged => true,
-            Event::Call | Event::Tick | Event::Jump => false,
+            Event::Call | Event::Turn(_) | Event::Jump => false,
         });
         let refused = self
             .way
@@ -1280,7 +1277,7 @@ impl<'a> Machine<'a> {
             Some(Event::Kernel(_)) => SPOT_FLAGS & (DF | AC),
             _ => 0,
         };
-        if (self.s.eoi, self.s.ss, self.s.flags & (DF | AC)) != (ticks.count(), KERNEL_SS, flags) {
+        if (self.s.eoi, self.s.ss, self.s.flags & (DF | AC)) != (turns.count(), KERNEL_SS, flags) {
             let (eoi, ss, flags) = (self.s.eoi, self.s.ss, self.s.flags);
             return self.finding(&format!(
                 "the end has EOI {eoi} SS {ss:#x} flags {flags:#x}"
@@ -1307,12 +1304,13 @@ impl<'a> Machine<'a> {
         if self.way.sysret {
             (want[RCX], want[R11]) = (PROGRAM_PC, PROGRAM_FLAGS);
         }
-        let (pc, syndrome) = match self.way.events.last() {
+        let (pc, syndrome, far) = match self.way.events.last() {
             Some(Event::Call) => {
                 (want[RCX], want[R11]) = (PROGRAM_PC + 2, PROGRAM_FLAGS);
-                (PROGRAM_PC + 2, SYSCALL)
+                (PROGRAM_PC + 2, SYSCALL, 0)
             }
-            Some(Event::Tick) => (PROGRAM_PC, TICK),
+            // The kernel has to know which one it was.
+            Some(Event::Turn(vector)) => (PROGRAM_PC, TICK, *vector),
             // The kernel's stub has stored it, and `stub` has checked the frame.
             _ => return Ok(()),
         };
@@ -1327,7 +1325,7 @@ impl<'a> Machine<'a> {
             (T_SP, PROGRAM_SP),
             (T_STATUS, PROGRAM_FLAGS),
             (T_SYNDROME, syndrome),
-            (T_FAR, 0),
+            (T_FAR, far),
             (T_VALUE, want[RAX]),
             (T_MASK, want[RDX]),
         ] {
@@ -1398,8 +1396,8 @@ impl Lab {
             syscall_entry: linked("fos_x86_syscall_entry"),
             syscall_swapped: linked("fos_x86_syscall_swapped"),
             user_resume: linked("fos_x86_user_resume"),
-            tick_swapped: linked("fos_x86_tick_swapped"),
-            tick_kept: linked("fos_x86_tick_kept"),
+            turn_swapped: linked("fos_x86_turn_swapped"),
+            turn_kept: linked("fos_x86_turn_kept"),
         };
         // The probe's copy is not in this text.
         let elsewhere = |start| CodeRange {
@@ -1415,9 +1413,9 @@ impl Lab {
                 13 => "fos_x86_gp_stub",
                 14 => "fos_x86_pf_stub",
                 32 => "fos_x86_timer_stub",
-                33 => "fos_x86_tick_stub",
-                34 => "fos_x86_look_stub",
-                35 => "fos_x86_call_stub",
+                33 => "fos_x86_turn_33",
+                34 => "fos_x86_turn_34",
+                35 => "fos_x86_turn_35",
                 64 => "fos_x86_msix_stub",
                 255 => "fos_x86_spurious_stub",
                 _ => return (linked(&format!("fos_x86_fault{vector}")), vector),
@@ -1573,12 +1571,12 @@ fn fos_gmu0o_3_3_the_check_of_an_nmi_misses_none_of_its_ranges() {
         mistakes.push((name, windows, words));
     };
     with("gates", "the root", &|windows| windows.gates = nowhere);
-    for (at, name) in ["a call", "a tick"].into_iter().enumerate() {
+    for (at, name) in ["a call", "a turn"].into_iter().enumerate() {
         with(name, "these GS", &|windows| windows.swapped[at] = nowhere);
         // One instruction more has the program's base.
         with(name, "these GS", &|windows| windows.swapped[at].end += 1);
     }
-    with("the tick before SWAPGS", "these GS", &|windows| {
+    with("a turn before SWAPGS", "these GS", &|windows| {
         windows.swapped[1].start -= 1;
     });
     for (at, name) in ["IRETQ", "SYSRETQ", "SYSCALL"].into_iter().enumerate() {
@@ -1608,7 +1606,7 @@ fn fos_gmu0o_3_3_the_check_of_an_nmi_misses_none_of_its_ranges() {
 }
 
 /// Mistakes in the text itself: what they replace, by what, and words of the finding.
-const MISTAKES: [(&str, &str, &str, &str); 23] = [
+const MISTAKES: [(&str, &str, &str, &str); 26] = [
     (
         "an NMI takes a RIP of the program for its own",
         "\"test byte ptr [rsp + {cs}], 3\",\n        \"jnz 2f\",\n        \"mov rax, [rsp + {rip}]\",",
@@ -1713,15 +1711,33 @@ const MISTAKES: [(&str, &str, &str, &str); 23] = [
     ),
     (
         "a look leaves RDI on the stack",
-        "\"pop rdi\",\n        \"jmp fos_x86_return\",",
-        "\"jmp fos_x86_return\",",
-        "Interrupt(34)",
+        "\"pop rdi\",\n        \".global fos_x86_return\",",
+        "\".global fos_x86_return\",",
+        "Interrupt(33)",
     ),
     (
-        "a call of another processor counts as a look",
-        "\"mov edi, 1\",",
-        "\"mov edi, 0\",",
-        "the handler of 35",
+        "nobody knows whose look it is",
+        "\"xchg rdi, [rsp]\",",
+        "\"push rdi\",\n\"mov edi, 34\",\n\"add rsp, 8\",",
+        "the handler of 33",
+    ),
+    (
+        "a turn does not say what ended it",
+        "\"pop qword ptr gs:[{trap} + {t_far}]\",",
+        "\"pop rax\",\n\"mov qword ptr gs:[{trap} + {t_far}], 33\",",
+        "events: [Turn(33)",
+    ),
+    (
+        "a look in the kernel ends a turn",
+        "\"test byte ptr [rsp + 16], 3\",\n        \"jz 2f\",\n        \"swapgs\",",
+        "\"swapgs\",",
+        "Kernel(33)",
+    ),
+    (
+        "a turn ends although nobody gave one",
+        "\"cmp byte ptr gs:[{ticking}], 0\",\n        \"je 3f\",",
+        "",
+        "Interrupt(33)",
     ),
     (
         "an undefined instruction has a frame without the word for the error code",

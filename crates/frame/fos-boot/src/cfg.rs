@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use fos_boot::nucleus::{AuditDegradedProbe, LoadedDefect, PairFault};
+use fos_boot::programs;
 use fos_boot::threads::Plan;
 use fos_frame_api::power::{AfterReady, Ending, IdleDefect, MAX_IDLE_MS};
 
@@ -50,6 +51,9 @@ pub struct BootCfg {
     /// `threads=SEED:ROUNDS`, perhaps with `:MISTAKE` (`fos-gmu0o.3.2`): the work
     /// of the kernel's threads.
     pub threads: Plan,
+    /// `programs=SEED:ROUNDS`, perhaps with `:MISTAKE` (`fos-gmu0o.3.3`): the
+    /// programs that threads run in address spaces of their own.
+    pub programs: programs::Plan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +96,7 @@ impl BootCfg {
             service: None,
             after: AfterReady::default(),
             threads: Plan::default(),
+            programs: programs::Plan::default(),
         }
     }
 
@@ -254,6 +259,11 @@ impl BootCfg {
                 "threads" => {
                     cfg.threads = Plan::parse(val).ok_or(BootCfgError::InvalidFlag)?;
                     1 << 18
+                }
+                "programs" => {
+                    let plan = programs::Plan::parse(val);
+                    cfg.programs = plan.ok_or(BootCfgError::InvalidFlag)?;
+                    1 << 19
                 }
                 _ => return Err(BootCfgError::UnknownKey),
             };
@@ -592,6 +602,42 @@ mod tests {
             assert_eq!(refused, Err(BootCfgError::InvalidFlag), "{value}");
         }
         let twice = BootCfg::parse(b"threads=7:3\nthreads=7:3", false);
+        assert_eq!(twice, Err(BootCfgError::DuplicateKey));
+        use programs::Slip as Wrong;
+        for (input, seed, rounds, slip) in [
+            ("", 1, 2, Wrong::None),
+            ("programs=7:3", 7, 3, Wrong::None),
+            ("programs = 16777215:16:flush", 0xFF_FFFF, 16, Wrong::Flush),
+            ("programs=2:1:write", 2, 1, Wrong::Write),
+            ("programs=2:1:clear", 2, 1, Wrong::Clear),
+            ("programs=2:1:copy", 2, 1, Wrong::Copy),
+            ("programs=2:1:root", 2, 1, Wrong::Root),
+        ] {
+            for is_aarch64 in [false, true] {
+                let parsed = BootCfg::parse(input.as_bytes(), is_aarch64).unwrap();
+                let programs = programs::Plan { rounds, seed, slip };
+                assert_eq!(parsed.programs, programs, "{input}");
+                assert_eq!(parsed.threads, plan(1, 8, Slip::None), "{input}");
+            }
+        }
+        for value in [
+            "",
+            "7",
+            "7:",
+            ":1",
+            "0:1",
+            "7:0",
+            "7:17",
+            "16777216:1",
+            "7:1:",
+            "7:1:none",
+            "7:1:flush:",
+            "7 : 1",
+        ] {
+            let refused = BootCfg::parse(format!("programs={value}").as_bytes(), true);
+            assert_eq!(refused, Err(BootCfgError::InvalidFlag), "{value}");
+        }
+        let twice = BootCfg::parse(b"programs=7:1\nprograms=7:1", true);
         assert_eq!(twice, Err(BootCfgError::DuplicateKey));
         for (value, defect) in [
             ("wx", LoadedDefect::WriteExecute),

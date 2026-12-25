@@ -52,6 +52,8 @@ impl Layout {
 }
 
 const TABLES: usize = 16;
+/// On both architectures.
+const LEVELS: u32 = 4;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 
 /// Fixed backing for a fresh, sparse, non-global view. The address of this
@@ -68,8 +70,7 @@ impl Tables {
         leaf: impl Fn(u64, bool, bool) -> Option<u64>,
     ) -> Result<u64, Fault> {
         let base = self.0.as_ptr() as u64;
-        let levels = if layout.descriptors.is_some() { 4 } else { 3 };
-        let limit = 1_u64 << (12 + 9 * levels);
+        let limit = 1_u64 << (12 + 9 * LEVELS);
         let bank_len = BANK_BYTES as u64;
         if base & !ADDRESS != 0
             || layout.bank > limit - bank_len
@@ -97,7 +98,7 @@ impl Tables {
                 return Err(Fault::Mapping);
             }
             let mut table = 0;
-            for depth in (1..levels).rev() {
+            for depth in (1..LEVELS).rev() {
                 let index = ((address >> (12 + depth * 9)) & 511) as usize;
                 let link = &mut self.0[table][index];
                 if *link == 0 {

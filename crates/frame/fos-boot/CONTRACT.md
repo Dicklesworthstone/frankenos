@@ -9,7 +9,7 @@ UEFI loader binary (`fos-boot`) and safe `#![no_std]` boot-information wire form
 - **Layer:** frame
 - **Principal:** Caller-owned boot executable (`UEFI firmware` invokes `efi_main` on the boot CPU before handing control to Nucleus; `fos_boot` library is caller-owned by host tools and lab fuzzers).
 - **Provided Interfaces:** `fos_boot::boot_info` wire codec and validation (`src/boot_info.rs`), UEFI `efi_main` entry (`src/main.rs`), `cfg` parser, and early Nucleus bring-up driver (`src/nucleus.rs`).
-- **Consumed Interfaces:** `fos-frame-aarch64`, `fos-frame-api`, `fos-frame-mm`, `fos-frame-pci`, `fos-frame-sync`, `fos-frame-x86_64`, `fos-kernel-crypto`, `fos-nucleus-object`, `fos-nucleus-region`, `fos-nucleus-sched`.
+- **Consumed Interfaces:** `fos-frame-aarch64`, `fos-frame-api`, `fos-frame-mm`, `fos-frame-pci`, `fos-frame-sync`, `fos-frame-x86_64`, `fos-kernel-crypto`, `fos-nucleus-object`, `fos-nucleus-region`, `fos-nucleus-sched`, `fos-nucleus-vm`.
 - **Grants:** Boot firmware handoff memory map, EFI RNG/system tables, and read/write access to ESP/DATA partitions strictly inside validated GPT extents (reason: early OS image verification, bootfs readback, and signed data-partition probe before user services exist).
 - **Effects:** R0 (firmware table discovery, UEFI GOP geometry read, signature/journal verification, GPT/ESP reads), R1 (in-memory page table and early boot heap setup), R3 (UEFI `ExitBootServices`, early hardware PCI decode/bus-mastering disabled before handoff, single validated data-partition probe write).
 - **Payer:** Boot firmware static memory and bounded 64-page conventional-RAM early boot heap (`HEAP_PAGES = 64`), reclaimed before `ready`.

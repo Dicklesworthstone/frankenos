@@ -9,7 +9,7 @@ Safe `#![no_std]` + `alloc` Nucleus virtual memory subsystem managing address-sp
 - **Layer:** nucleus
 - **Principal:** Caller-owned kernel library (Nucleus callers and lab differential models supply `AllocBudget`, `RegionId`, `Rights`, `CpuId`, and backing descriptors).
 - **Provided Interfaces:** Address-space area trees, mapping creation/attenuation/move/unmap/destroy, demand-fault commitment, sparse 4 KiB / 16 KiB companion splitting, per-root-slot lock oracle, two-phase reverse walks, per-CPU execute publication (`sync_icache_for_exec`), `FrameEpoch` COW freeze and shootdown ACKs, safe cloning (`vmo_clone`, `as_clone`, `WIPE_ON_CLONE`), pinned backing, and independent census oracles (`src/lib.rs`, `src/fault.rs`, `src/table.rs`, `src/locking.rs`, `src/reverse.rs`, `src/exec_pub.rs`, `src/cow.rs`, `src/clone.rs`).
-- **Consumed Interfaces:** `fos-frame-sync`, `fos-nucleus-collections`, `fos-nucleus-object`.
+- **Consumed Interfaces:** `fos-frame-api`, `fos-frame-sync`, `fos-nucleus-collections`, `fos-nucleus-object`.
 - **Grants:** none (caller-supplied — every map/protect/move/clone/fault operation checks caller-supplied capability `Rights` and `RegionId` ownership; zero ambient authority).
 - **Effects:** R0 (area/mapping/reverse/frame lookup, page and lock census verification), R1 (bounded in-memory area tree, mapping list, reverse index, execute-publication, and COW/clone state transitions).
 - **Payer:** Named mapping/home payer region `AllocBudget` (checked before any area, frame, or table mutation).

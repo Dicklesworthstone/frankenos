@@ -4019,7 +4019,7 @@ class Landing(unittest.TestCase):
         for name, arch in gate.frame.THREADS_LANES.items():
             # The frozen names are written out in the gate. The harness must run exactly those.
             self.assertEqual(sorted(gate.frame.THREADS_CASES[arch]),
-                             sorted(case.removeprefix(harness.PREFIX) for case in harness.cases_of(arch)))
+                             sorted(map(harness.name_of, harness.cases_of(arch))))
             row = dict(arch=arch, run="threads-" + uuid.UUID(manifest["run"]).hex, tree="a", embedding="Native",
                        efi_sha256=digest, status="passed", workload=7,
                        cases=dict.fromkeys(gate.frame.THREADS_CASES[arch], "pass"))

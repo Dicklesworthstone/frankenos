@@ -89,6 +89,7 @@ ALLOWED_PACKAGE_EDGE_EXCEPTIONS = {
     ("fos-boot", "fos-nucleus-object"),
     ("fos-boot", "fos-nucleus-region"),
     ("fos-boot", "fos-nucleus-sched"),
+    ("fos-boot", "fos-nucleus-vm"),
 }
 # Nucleus must never import unsafe Frame architecture crates or fos-boot (§32.1).
 FORBIDDEN_NUCLEUS_FRAME_DEPS = frozenset({

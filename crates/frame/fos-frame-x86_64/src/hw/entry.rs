@@ -289,14 +289,18 @@ mod part {
 // and RET takes the address there.
 //
 // SYSCALL masks IF, TF, DF and AC via FMASK. The entry part has pushed the program's
-// RSP. The tick stub clears DF and AC and takes the interrupted frame for its own only
-// if the CPU pushed it with a ring-3 CS while the block's ticking is set. From anywhere
-// else it only acknowledges the APIC, with the registers it uses restored. Each stub
-// that swaps GS swaps it back before it jumps or falls through to
-// `fos_x86_user_resume`, and no handler reads GS (`fos-n1sn`). LFENCE keeps the tick
-// stub from reading through the program's GS ahead of its own SWAPGS. `fos_x86_return`
-// ends an interrupt: to the kernel by IRETQ, and to a program by way of the entry part
-// of the processor that it runs on now, which `IA32_KERNEL_GS_BASE` leads to.
+// RSP. A tick, a look and a call of another processor share one stub, with the vector
+// below the frame. It takes the frame for its own only if the CPU pushed it with a
+// ring-3 CS while the block's ticking is set: then the program's turn is over, and all
+// that it left is in the block. From anywhere else it calls the handler, as the other
+// interrupts do: it saves what a call may change, keeps the stack aligned and ends in
+// `fos_x86_return`, perhaps on another processor, because the frame lies on the
+// thread's own stack. It clears DF and AC before both. Each stub that swaps GS swaps
+// it back before it jumps, calls or falls through to `fos_x86_user_resume`, and no
+// handler reads GS (`fos-n1sn`). LFENCE keeps it from reading through the program's GS
+// ahead of its own SWAPGS. `fos_x86_return` ends an interrupt: to the kernel by IRETQ,
+// and to a program by way of the entry part of the processor that it runs on now,
+// which `IA32_KERNEL_GS_BASE` leads to.
 #[allow(unsafe_code)]
 mod kernel {
     use super::*;
@@ -393,20 +397,26 @@ mod kernel {
         "pop rbx",
         "ret",
 
-        // The end of a Linux program's turn (`fos-3k4gv`). The frame is RIP, CS,
-        // RFLAGS, RSP and SS.
-        ".global fos_x86_tick_stub",
-        "fos_x86_tick_stub:",
-        "test byte ptr [rsp + 8], 3",
+        // The three vectors that end a program's turn, or make the scheduler look. The
+        // frame is RIP, CS, RFLAGS, RSP and SS.
+        ".irp v,33,34,35",
+        ".global fos_x86_turn_\\v",
+        "fos_x86_turn_\\v:",
+        "push \\v",
+        "jmp fos_x86_turn",
+        ".endr",
+        "fos_x86_turn:",
+        "test byte ptr [rsp + 16], 3",
         "jz 2f",
         "swapgs",
-        ".global fos_x86_tick_swapped",
-        "fos_x86_tick_swapped:",
+        ".global fos_x86_turn_swapped",
+        "fos_x86_turn_swapped:",
         "lfence",
         "cmp byte ptr gs:[{ticking}], 0",
         "je 3f",
         "cld",
         "clac",
+        "pop qword ptr gs:[{trap} + {t_far}]",
         "mov gs:[{trap} + {t_value}], rax",
         "mov gs:[{trap} + {t_mask}], rdx",
         "mov gs:[{trap} + {t_regs}], rax",
@@ -430,7 +440,6 @@ mod kernel {
         "mov gs:[{trap} + {t_status}], rax",
         "mov rax, [rsp + 24]",
         "mov gs:[{trap} + {t_sp}], rax",
-        "mov qword ptr gs:[{trap} + {t_far}], 0",
         "movabs rax, {tick}",
         "mov gs:[{trap} + {t_syndrome}], rax",
         "mov ecx, {eoi}",
@@ -443,20 +452,20 @@ mod kernel {
         "jmp fos_x86_user_over",
         "3:",
         "swapgs",
-        ".global fos_x86_tick_kept",
-        "fos_x86_tick_kept:",
+        ".global fos_x86_turn_kept",
+        "fos_x86_turn_kept:",
         "2:",
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "mov ecx, {eoi}",
-        "xor eax, eax",
-        "xor edx, edx",
-        "wrmsr",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-
+        "xchg rdi, [rsp]",
+        "cld",
+        "clac",
+        ".irp r,rax,rcx,rdx,rsi,r8,r9,r10,r11",
+        "push \\r",
+        ".endr",
+        "call {look}",
+        ".irp r,r11,r10,r9,r8,rsi,rdx,rcx,rax",
+        "pop \\r",
+        ".endr",
+        "pop rdi",
         ".global fos_x86_return",
         "fos_x86_return:",
         "test byte ptr [rsp + 8], 3",
@@ -510,6 +519,7 @@ mod kernel {
         kernel_gs = const MSR_IA32_KERNEL_GS_BASE,
         syscall = const user::SYSCALL_SYNDROME,
         tick = const user::TICK_SYNDROME,
+        look = sym super::super::threads::fos_x86_look_handler,
     );
 }
 
@@ -547,11 +557,13 @@ unsafe extern "C" {
     static fos_x86_entry_text_end: u8;
     static fos_x86_syscall_entry: u8;
     static fos_x86_syscall_swapped: u8;
-    static fos_x86_tick_swapped: u8;
-    static fos_x86_tick_kept: u8;
+    static fos_x86_turn_swapped: u8;
+    static fos_x86_turn_kept: u8;
     pub(super) fn fos_x86_user_enter();
     pub(super) fn fos_x86_user_resume();
-    fn fos_x86_tick_stub();
+    fn fos_x86_turn_33();
+    fn fos_x86_turn_34();
+    fn fos_x86_turn_35();
 }
 
 /// A vector with a handler: its code in the entry part, the kernel's stub, and the
@@ -665,19 +677,19 @@ fn gates() -> [Gate; 20] {
         gate(
             VECTOR_TICK,
             &raw const fos_x86_entry_33,
-            fos_x86_tick_stub as *const (),
+            fos_x86_turn_33 as *const (),
             0,
         ),
         gate(
             VECTOR_LOOK,
             &raw const fos_x86_entry_34,
-            super::threads::look_stub() as *const (),
+            fos_x86_turn_34 as *const (),
             0,
         ),
         gate(
             VECTOR_CALL,
             &raw const fos_x86_entry_35,
-            super::threads::call_stub() as *const (),
+            fos_x86_turn_35 as *const (),
             0,
         ),
         gate(
@@ -931,8 +943,8 @@ pub(super) fn nmi_windows(copy: CodeRange, copy_swapped: CodeRange) -> NmiWindow
         syscall_entry: &raw const fos_x86_syscall_entry as u64,
         syscall_swapped: &raw const fos_x86_syscall_swapped as u64,
         user_resume: fos_x86_user_resume as *const () as u64,
-        tick_swapped: &raw const fos_x86_tick_swapped as u64,
-        tick_kept: &raw const fos_x86_tick_kept as u64,
+        turn_swapped: &raw const fos_x86_turn_swapped as u64,
+        turn_kept: &raw const fos_x86_turn_kept as u64,
     };
     NmiWindows::new(&labels, copy, copy_swapped)
 }

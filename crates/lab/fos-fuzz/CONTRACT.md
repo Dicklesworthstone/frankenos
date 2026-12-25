@@ -46,13 +46,13 @@ test also checks one-byte truncations, rights and a missing corpus target.
 - **Purpose:** Deterministic mutation fuzzer, frozen G0 corpus replayer, and crash minimizer targeting `BootInfo` wire parsing (4 KiB and 16 KiB) and Nucleus capability handle operations (`LAB.09`, `fos-i9eez`).
 - **Layer:** lab
 - **Principal:** Caller-owned fuzzing/replay harness (invoked by `cargo test` and `scripts/test_lab09_e2e.py`; never ships in OS images).
-- **Provided Interfaces:** `boot_info`, `handle_ops`, `nuc10`, `nuc05`, and `frm04` deterministic corpus/differential/address-space/SMP-allocator runners, mutation/minimization engine, and `fos-fuzz` CLI (`src/lib.rs`, `src/main.rs`).
-- **Consumed Interfaces:** `fos-boot`, `fos-frame-api`, `fos-frame-mm`, `fos-frame-sync`, `fos-lab`, `fos-nucleus-collections`, `fos-nucleus-region`, `fos-nucleus-sched`, `fos-nucleus-vm`, and `fos-reference`.
+- **Provided Interfaces:** `boot_info`, `handle_ops`, `nuc10`, `nuc05`, `frm04`, `frm05`, `threads`, and `programs` deterministic corpus/differential/address-space/SMP-allocator/page-table/kernel-thread/program runners, mutation/minimization engine, and `fos-fuzz` CLI (`src/lib.rs`, `src/main.rs`).
+- **Consumed Interfaces:** `fos-boot`, `fos-frame-aarch64`, `fos-frame-api`, `fos-frame-mm`, `fos-frame-sync`, `fos-frame-x86_64`, `fos-lab`, `fos-nucleus-collections`, `fos-nucleus-region`, `fos-nucleus-sched`, `fos-nucleus-vm`, and `fos-reference`.
 - **Grants:** Caller-directed read-only corpus inputs and scratch artifact emission when invoked via harness (reason: deterministic fuzz replay and defect minimization with zero network or ambient writes).
 - **Effects:** R0 (pure in-memory parsing, handle-op simulation, and deterministic minimization).
 - **Payer:** Host operator CPU and memory budget.
 - **Limits:** Fixed mutation budgets, bounded corpus input sizes, explicit shrink step limits preserving defect classification and replay digest.
-- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-02`, `FOS-INV-03` (`src/lib.rs`, `tests/lab09.rs` — handle-op fuzzing forbids rights gain and stale-generation acceptance), `FOS-INV-09` (`tests/lab09.rs` — deterministic corpus replay and balanced idle timer wakeup checks), `FOS-INV-27` (`tests/nuc05_smp_lab.rs` — no CPU reaches a revoked translation after the call that revoked it has returned).
+- **Invariants:** `FOS-INV-01` (`src/lib.rs`, `#![forbid(unsafe_code)]`), `FOS-INV-02`, `FOS-INV-03` (`src/lib.rs`, `tests/lab09.rs` — handle-op fuzzing forbids rights gain and stale-generation acceptance), `FOS-INV-09` (`tests/lab09.rs` — deterministic corpus replay and balanced idle timer wakeup checks), `FOS-INV-27` (`tests/nuc05_smp_lab.rs` — no CPU reaches a revoked translation after the call that revoked it has returned; `tests/frm05_smp_lab.rs` and `tests/programs_lab.rs` — no page is in the pool while a translation or an entry leads to it).
 - **Refusal:** Fails closed on malformed/truncated/trailing `BootInfo` inputs, overflowing extents, stale generations, or classification drift during minimization.
 - **Cancellation:** Stateless per fuzz run; interrupted executions emit no passing summary.
 - **Recovery:** Purely in-memory; frozen corpora replay deterministically by digest across fresh processes.

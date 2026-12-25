@@ -149,9 +149,16 @@ static USER_CPUS: [UserCpu; 1 + smp::MAX_APS] = [const {
     }
 }; 1 + smp::MAX_APS];
 
-/// Saved caller-clobbered GPRs, then the hardware `#PF` frame.
+/// All general registers but RSP, then the hardware `#PF` frame. The stub takes back only those that
+/// a call may change: the first six are there for the program's sake.
 #[repr(C)]
 struct PfFrame {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    rbp: u64,
+    rbx: u64,
     r11: u64,
     r10: u64,
     r9: u64,
@@ -222,7 +229,10 @@ fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
             far,
             value: f.rax,
             mask: 0,
-            regs: [0; 16],
+            regs: [
+                f.rax, f.rcx, f.rdx, f.rbx, 0, f.rbp, f.rsi, f.rdi, f.r8, f.r9, f.r10, f.r11,
+                f.r12, f.r13, f.r14, f.r15,
+            ],
         };
     }
     end_entry(f, entry::fos_x86_user_resume as *const () as u64, kernel);
@@ -345,11 +355,14 @@ mod asm_stubs {
         "push r9",
         "push r10",
         "push r11",
+        ".irp r,rbx,rbp,r12,r13,r14,r15",
+        "push \\r",
+        ".endr",
         "mov rdi, rsp",
         "mov rsi, cr2",
         "sub rsp, 8",
         "call {pf_handler}",
-        "add rsp, 8",
+        "add rsp, 56", // the call has kept the six
         "pop r11",
         "pop r10",
         "pop r9",
@@ -463,11 +476,14 @@ mod asm_stubs {
         "push r9",
         "push r10",
         "push r11",
+        ".irp r,rbx,rbp,r12,r13,r14,r15",
+        "push \\r",
+        ".endr",
         "mov rdi, rsp",
         "mov esi, eax",
         "sub rsp, 8",
         "call {fault_handler}",
-        "add rsp, 8",
+        "add rsp, 56", // the call has kept the six
         "pop r11",
         "pop r10",
         "pop r9",
@@ -4955,6 +4971,7 @@ fn enter_until_tick(
     wrmsr(MSR_X2APIC_INIT_CNT, 0);
     wrmsr(MSR_X2APIC_LVT_TIMER, VECTOR_TIMER as u64);
     cpu.ticking.store(false, Ordering::Release);
+    threads::hand_on(&trap);
     trap
 }
 
@@ -5773,5 +5790,7 @@ fn finish(cfg: &HandoffConfig<'_>, ready: bool) -> ! {
 
 mod component;
 mod entry;
+/// Address spaces of programs, and the way into one.
+pub mod spaces;
 /// Kernel threads. They are here because they use this module's registers.
 pub mod threads;

@@ -31,6 +31,8 @@ const CALLER: u64 = 0x4500_0000;
 const SPOT: u64 = 0x4600_0000;
 const STACK: u64 = 0x4700_8000;
 const THREAD_STACK: u64 = 0x4710_8000;
+/// The page below a thread's stack, which nothing maps.
+const GUARD: std::ops::Range<u64> = 0x4710_3000..0x4710_4000;
 const REGS: u64 = 0x4800_0000;
 const THREAD: u64 = 0x4800_1000;
 
@@ -358,6 +360,9 @@ impl<'a> Machine<'a> {
         if !KERNEL.contains(&address) {
             return Err(format!("nothing is at {address:#x}"));
         }
+        if GUARD.contains(&address) {
+            return Err(format!("the guard is at {address:#x}"));
+        }
         Ok(())
     }
 
@@ -477,6 +482,7 @@ impl<'a> Machine<'a> {
             "orr" => self.set(args[0], self.get(args[1]) | self.get(args[2])),
             "isb" => self.pending = false,
             "msr" if args[0] == "spsel" => self.cpu.selected = self.get(args[1]) as usize,
+            "mrs" if args[1] == "spsel" => self.set(args[0], self.cpu.selected as u64),
             "msr" if args[0] == "daifset" => self.cpu.masked = true,
             "msr" | "mrs" => {
                 let (register, other) = if name == "msr" {
@@ -518,6 +524,7 @@ impl<'a> Machine<'a> {
                 self.cpu.pc = code.value(args[0], pc);
             }
             "br" => self.cpu.pc = self.get(args[0]),
+            "ret" => self.cpu.pc = self.cpu.x[30],
             "eret" => self.eret()?,
             _ => return Err(format!("{op} at {pc:#x}")),
         }
@@ -639,7 +646,9 @@ impl<'a> Machine<'a> {
     fn kept(&self, stack: u64, free: impl Fn(u64) -> bool) -> BTreeMap<u64, u64> {
         let below = stack - 1024..stack;
         let kept = |&(&at, _): &(&u64, &u64)| {
-            !below.contains(&at) && !free(at) && at & !4095 != EntryFrames::top(ME) & !4095
+            !below.contains(&at)
+                && !free(at)
+                && at & !4095 != EntryFrames::top(ME) & !4095
         };
         self.memory
             .iter()
@@ -654,9 +663,11 @@ impl<'a> Machine<'a> {
         (0..count).map(word).collect()
     }
 
-    /// Enter a program with `status`. If it runs, it changes all that it can, and then
-    /// `kind` ends its turn.
-    fn turn(&mut self, status: u64, kind: u64) -> Outcome {
+    /// Enter a program with `status`, from the boot stack or, with `SP_EL0` selected, from a
+    /// thread. If the program runs, it changes all that it can, and then `kind` ends its turn.
+    fn turn(&mut self, selected: usize, status: u64, kind: u64) -> Outcome {
+        self.cpu.selected = selected;
+        let stack = self.cpu.sp[selected];
         let mut program = self.noise.cpu();
         for (at, &value) in program.x.iter().enumerate() {
             self.memory.insert(REGS + 8 * at as u64, value);
@@ -684,9 +695,14 @@ impl<'a> Machine<'a> {
             before.x[at] = value;
         }
         self.cpu = before.clone();
-        let own =
-            |at: u64| (REGS..REGS + 31 * 8).contains(&at) || (THREAD..THREAD + 544).contains(&at);
-        let memory = self.kept(STACK, own);
+        // The frame is on the boot stack. A thread's own stack has only the way back.
+        let frame = self.cpu.sp[1];
+        let own = |at: u64| {
+            (REGS..REGS + 31 * 8).contains(&at)
+                || (THREAD..THREAD + 544).contains(&at)
+                || (stack - 16..stack).contains(&at)
+        };
+        let memory = self.kept(frame, own);
         self.run()?;
 
         let mut syndrome = REFUSED_RETURN;
@@ -733,12 +749,13 @@ impl<'a> Machine<'a> {
         }
         if kind > IRQ {
             // What `fos_el0_enter` keeps is still there.
-            return self.is_unhandled(STACK - 160);
+            return self.is_unhandled(frame - 160);
         }
 
         same("the end", self.cpu.pc, CALLER)?;
         same("the kernel's stack pointers", self.cpu.sp, before.sp)?;
-        same("the kernel's status", self.status(), PAN | DAIF | 5)?;
+        let mode = 4 | selected as u64;
+        same("the kernel's status", self.status(), PAN | DAIF | mode)?;
         same(
             "the caller's registers",
             &self.cpu.x[18..30],
@@ -764,7 +781,21 @@ impl<'a> Machine<'a> {
         thread.push(unused);
         thread.extend(program.q.as_flattened());
         same("its other registers", self.words(THREAD, 68), thread)?;
-        same("the kernel's memory", self.kept(STACK, own), memory)
+        same("the kernel's memory", self.kept(frame, own), memory)
+    }
+
+    /// A thread with `room` left on its stack enters a program. With less than it needs it
+    /// comes to the guard, and that has to be while it is on `SP_EL0`, with nothing on the
+    /// boot stack, where the fault is told.
+    fn full(&mut self, room: u64) -> Outcome {
+        self.cpu.sp[0] = GUARD.end + room;
+        match self.turn(0, 0, SYNC) {
+            Err(error) if error.contains("the guard") => {
+                same("the stack for the fault", self.cpu.selected, 0)?;
+                same("the place for it", self.cpu.sp[1], STACK)
+            }
+            other => other,
+        }
     }
 
     fn is_unhandled(&self, stack: u64) -> Outcome {
@@ -865,10 +896,9 @@ fn all_ways(code: &[Code; 3]) -> Outcome<BTreeSet<u64>> {
         Ok::<(), String>(())
     };
     for kind in [SYNC, IRQ, FIQ, SERROR] {
-        way(&format!("a program and {kind}"), &|machine| {
-            machine.turn(NZCV, kind)
-        })?;
         for selected in 0..2 {
+            let name = format!("a program from SP_EL{selected} and {kind}");
+            way(&name, &|machine| machine.turn(selected, NZCV, kind))?;
             let name = format!("the kernel on SP_EL{selected} and {kind}");
             way(&name, &|machine| machine.own(selected, kind))?;
         }
@@ -876,20 +906,31 @@ fn all_ways(code: &[Code; 3]) -> Outcome<BTreeSet<u64>> {
         way(&name, &|machine| machine.unhandled(12 + kind, PROGRAM_ROOT))?;
     }
     for status in BROKEN_RETURNS {
-        way(&format!("a refused return with {status:#x}"), &|machine| {
-            machine.turn(status, SYNC)
-        })?;
+        for selected in 0..2 {
+            let name = format!("a refused return with {status:#x} on SP_EL{selected}");
+            way(&name, &|machine| machine.turn(selected, status, SYNC))?;
+        }
     }
     for root in [KERNEL_ROOT, PROGRAM_ROOT] {
         way(&format!("the entry part with {root:#x}"), &|machine| {
             machine.unhandled(4 + SERROR, root)
         })?;
     }
-    // Two turns, one after the other.
-    way("two turns", &|machine| {
-        machine.turn(0, SYNC)?;
-        machine.turn(0, IRQ)
-    })?;
+    // Up to more than the way in and out needs, and on both sides of a page.
+    for room in (0..256).step_by(16).chain([4080, 4096, 8192]) {
+        way(&format!("a thread with {room} bytes"), &|machine| {
+            machine.full(room)
+        })?;
+    }
+    // Turns, one after the other, and then the interrupt that ended the second one.
+    for selected in 0..2 {
+        way("two turns", &|machine| {
+            machine.turn(selected, 0, SYNC)?;
+            machine.turn(selected, 0, IRQ)?;
+            machine.cpu.pc = SPOT;
+            machine.own(selected, IRQ)
+        })?;
+    }
     Ok(reached)
 }
 

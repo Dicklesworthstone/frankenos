@@ -14,7 +14,7 @@ use fos_frame_aarch64::markers::{format_marker, marker_line, ready_line};
 use fos_frame_aarch64::mmu::{
     COMPONENT_SPACE, DESC_AF, DESC_AP_RO_EL1, DESC_AP_RW_EL1, DESC_AP_USER, DESC_ATTR_NORMAL,
     DESC_NG, DESC_PXN, DESC_TABLE_OR_PAGE, DESC_UXN, DESC_VALID, EarlyArmTables, KERNEL_SPACE,
-    MAIR_VALUE, MmuError, PAGE_SIZE_4K, PROGRAM_SPACE, ProgramTables, TCR_VALUE_4K_39BIT,
+    MAIR_VALUE, MmuError, PAGE_SIZE_4K, PROGRAM_SPACE, ProgramTables, TCR_VALUE_4K,
     TranslationTable, make_el1_page_4k, translation_base, validate_el1_leaf,
 };
 use fos_frame_aarch64::vectors::{
@@ -740,9 +740,9 @@ fn el0_image_rejects_aliases_and_permission_drift() {
     let mut tables = EarlyArmTables::empty();
     tables
         .build_virt_early(
-            root + 4096,
             root + 8192,
             root + 12288,
+            root + 16384,
             image.program,
             image.stack,
             [0x4420_4000, 0x4420_5000],
@@ -831,12 +831,12 @@ fn el0_image_rejects_aliases_and_permission_drift() {
 #[test]
 fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     // TCR_EL1.A1 == 0 (§6.6 One Active ASID).
-    assert_eq!(TCR_VALUE_4K_39BIT & (1 << 22), 0);
-    // Both halves have 39 bits, pages of 4 KiB and shared tables in the caches, and both
-    // are walked (EPD0, EPD1). Identifiers have eight bits, no address is tagged and the
+    assert_eq!(TCR_VALUE_4K & (1 << 22), 0);
+    // The lower half has 48 bits and four levels, the upper one 39 and three. Both have pages
+    // of 4 KiB and shared tables in the caches, and both are walked (EPD0, EPD1). Identifiers have eight bits, no address is tagged and the
     // processor sets no accessed or dirty bit.
-    let field = |low: u32, bits: u32| TCR_VALUE_4K_39BIT >> low & ((1 << bits) - 1);
-    assert_eq!([field(0, 6), field(16, 6)], [64 - 39; 2]);
+    let field = |low: u32, bits: u32| TCR_VALUE_4K >> low & ((1 << bits) - 1);
+    assert_eq!([field(0, 6), field(16, 6)], [64 - 48, 64 - 39]);
     assert_eq!([field(14, 2), field(30, 2)], [0b00, 0b10]);
     assert_eq!([field(8, 6), field(24, 6)], [0b11_01_01; 2]);
     assert_eq!([field(7, 1), field(23, 1), field(35, 29)], [0; 3]);
@@ -877,9 +877,9 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     let info = 0x4421_0000;
     tables
         .build_virt_early(
-            0x4100_1000,
             0x4100_2000,
             0x4100_3000,
+            0x4100_4000,
             text_start,
             text_end,
             [guard, 0x4420_a000],
@@ -964,9 +964,9 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     // 2 MiB boundary straddle (`.text` in block N, `guard` in block N+1) MUST succeed cleanly!
     tables
         .build_virt_early(
-            0x4100_1000,
             0x4100_2000,
             0x4100_3000,
+            0x4100_4000,
             0x441F_E000,
             0x4420_2000,
             [0x4420_5000, 0x441f_c000],
@@ -981,9 +981,9 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     assert!(tables.maps_boot_info(root, 0x4420_6000));
     tables
         .build_virt_early(
-            root + 4096,
             root + 8192,
             root + 12288,
+            root + 16384,
             text_start,
             text_end,
             [guard, 0x4420_a000],
@@ -1006,9 +1006,9 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
         assert!(
             tables
                 .build_virt_early(
-                    0x4100_1000,
                     0x4100_2000,
                     0x4100_3000,
+                    0x4100_4000,
                     text_start,
                     text_end,
                     [guard, 0x4420_a000],
@@ -1021,9 +1021,9 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
         assert!(
             tables
                 .build_virt_early(
-                    0x4100_1000,
                     0x4100_2000,
                     0x4100_3000,
+                    0x4100_4000,
                     text_start,
                     text_end,
                     [guard, second],
@@ -1035,9 +1035,9 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     // Overlapping `.text` and `guard_vaddr` MUST fail closed!
     assert_eq!(
         tables.build_virt_early(
-            0x4100_1000,
             0x4100_2000,
             0x4100_3000,
+            0x4100_4000,
             0x4420_1000,
             0x4420_6000,
             [0x4420_5000, 0x4420_a000],
@@ -1170,6 +1170,7 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
 /// the bundle is too large for many copies on a test thread's stack.
 fn copy_arm(t: &EarlyArmTables) -> Box<EarlyArmTables> {
     Box::new(EarlyArmTables {
+        l0: t.l0,
         l1: t.l1,
         l2_ram: t.l2_ram,
         l3_a: t.l3_a,
@@ -1181,6 +1182,7 @@ fn copy_arm(t: &EarlyArmTables) -> Box<EarlyArmTables> {
         probe_l2: t.probe_l2,
         probe_l3: t.probe_l3,
         program: ProgramTables {
+            l0: t.program.l0,
             l1: t.program.l1,
             l2: t.program.l2,
             l3: t.program.l3,
@@ -1190,9 +1192,10 @@ fn copy_arm(t: &EarlyArmTables) -> Box<EarlyArmTables> {
 
 /// Every table of the bundle, in the order in which it has them.
 fn tables_of(t: &EarlyArmTables) -> Vec<&TranslationTable> {
-    let mut tables = vec![&t.l1, &t.l2_ram, &t.l3_a, &t.l3_b, &t.l2_dev, &t.l2_remap];
+    let mut tables = vec![&t.l0, &t.l1, &t.l2_ram, &t.l3_a, &t.l3_b];
+    tables.extend([&t.l2_dev, &t.l2_remap]);
     tables.extend([&t.l2_low, &t.l3_c, &t.probe_l2, &t.probe_l3]);
-    tables.extend([&t.program.l1, &t.program.l2]);
+    tables.extend([&t.program.l0, &t.program.l1, &t.program.l2]);
     tables.extend(&t.program.l3);
     assert_eq!(tables.len() * 4096, size_of::<EarlyArmTables>());
     tables
@@ -1227,14 +1230,14 @@ fn walk(t: &EarlyArmTables, root: u64, top: u64) -> Vec<Reached> {
     const FRAME: u64 = 0x0000_FFFF_FFFF_F000;
     let tables = tables_of(t);
     let mut leaves = Vec::new();
-    let mut todo = vec![(top, 30u32, 0u64)];
+    let mut todo = vec![(top, 39u32, 0u64)];
     while let Some((table, shift, base)) = todo.pop() {
         let found = tables[usize::try_from(table - root).unwrap() / 4096];
         for (i, &entry) in found.entries.iter().enumerate() {
             let at = base | (i as u64) << shift;
             match (entry & 0b11, shift) {
                 (0b00 | 0b10, _) => {}
-                (0b11, 21 | 30) => {
+                (0b11, 21 | 30 | 39) => {
                     assert_eq!(entry & !FRAME, 0b11, "a link that limits nothing");
                     todo.push((entry & FRAME, shift - 9, at));
                 }
@@ -1515,9 +1518,9 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
     let mut tables = EarlyArmTables::empty();
     tables
         .build_virt_early(
-            root + 4096,
             root + 8192,
             root + 12288,
+            root + 16384,
             0x4420_1000,
             0x4420_4000,
             [0x4420_5000, 0x4420_a000],
@@ -1588,7 +1591,7 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
 
     let fresh = copy_arm(&tables);
     tables.map_device(root, virt.base, virt.span()).unwrap();
-    let link = (root + 4 * 4096) | DESC_VALID | DESC_TABLE_OR_PAGE;
+    let link = (root + 5 * 4096) | DESC_VALID | DESC_TABLE_OR_PAGE;
     assert_eq!(tables.l1.entries[256], link);
     for (i, &entry) in tables.l2_dev.entries.iter().enumerate() {
         let want = (128..256).contains(&i).then(|| {
@@ -1606,9 +1609,9 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
     let mut rebuilt = copy_arm(&tables);
     rebuilt
         .build_virt_early(
-            root + 4096,
             root + 8192,
             root + 12288,
+            root + 16384,
             0x4420_1000,
             0x4420_4000,
             [0x4420_5000, 0x4420_a000],
@@ -1901,9 +1904,9 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
     let mut tables = EarlyArmTables::empty();
     tables
         .build_virt_early(
-            root + 4096,
             root + 8192,
             root + 12288,
+            root + 16384,
             0x4420_1000,
             0x4420_4000,
             [0x4420_5000, 0x4420_a000],
@@ -2009,7 +2012,7 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
         })
     };
     let remap = REMAP_GIGABYTE << 30;
-    let link = (root + 5 * 4096) | DESC_VALID | DESC_TABLE_OR_PAGE;
+    let link = (root + 6 * 4096) | DESC_VALID | DESC_TABLE_OR_PAGE;
     // Device-nGnRnE is attribute 0.
     let device = DESC_VALID | DESC_AF | DESC_AP_RW_EL1 | DESC_NG | DESC_PXN | DESC_UXN;
 
@@ -2201,9 +2204,9 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
     );
     // A rebuilt root starts with an empty remap directory.
     seam.build_virt_early(
-        root + 4096,
         root + 8192,
         root + 12288,
+        root + 16384,
         0x4420_1000,
         0x4420_4000,
         [0x4420_5000, 0x4420_a000],
@@ -4507,9 +4510,9 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     // Text is three pages, the last one the call gateway.
     tables
         .build_virt_early(
-            root + 4096,
             root + 8192,
             root + 12288,
+            root + 16384,
             0x441f_f000,
             0x4420_2000,
             [0x4420_4000, 0x4420_5000],
@@ -4618,13 +4621,14 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
             );
             // The program's are the last ones, its root first.
             let runs = [64, 80, 82, 96];
-            let mine = n == 1 && runs.contains(&i) || n > 10 || (n, i) == (10, 510);
+            let mine =
+                n == 2 && runs.contains(&i) || n > 12 || [(11, 0), (12, 510)].contains(&(n, i));
             assert!(mine || now == then, "table {n} entry {i}");
         }
     }
     // Every seeded change to a leaf, a link or Frame's block is refused.
     type Entry = fn(&mut EarlyArmTables) -> &mut u64;
-    let seeds: [(Entry, u64); 24] = [
+    let seeds: [(Entry, u64); 27] = [
         (|t| &mut t.program.l3[0].entries[0], DESC_AP_RO_EL1),
         (|t| &mut t.program.l3[0].entries[0], DESC_UXN),
         (|t| &mut t.program.l3[0].entries[1], DESC_AP_RO_EL1),
@@ -4641,6 +4645,9 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
         (|t| &mut t.program.l1.entries[510], PAGE_SIZE_4K),
         (|t| &mut t.program.l1.entries[0], DESC_VALID),
         (|t| &mut t.program.l1.entries[509], DESC_VALID),
+        (|t| &mut t.program.l0.entries[0], DESC_VALID),
+        (|t| &mut t.program.l0.entries[0], PAGE_SIZE_4K),
+        (|t| &mut t.program.l0.entries[1], DESC_VALID),
         (|t| &mut t.l1.entries[510], DESC_VALID),
         (|t| &mut t.program.l2.entries[0], DESC_VALID),
         (|t| &mut t.program.l2.entries[1], PAGE_SIZE_4K),
@@ -4672,6 +4679,7 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
         assert_eq!(held(&tables, run), block(run));
     }
     assert_eq!(tables.program.l1.entries[510], 0);
+    assert_eq!(tables.program.l0.entries, [0; 512]);
     assert!(!tables.maps_loaded(root, spare, &image));
     assert_eq!(tables.hide_loaded(root, spare, &image), refused);
     assert_eq!(tables.show_loaded(root, spare, &image), Ok(()));
@@ -4744,6 +4752,8 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
         |t| &mut t.program.l2.entries[7],
         |t| &mut t.program.l1.entries[510],
         |t| &mut t.program.l1.entries[0],
+        |t| &mut t.program.l0.entries[0],
+        |t| &mut t.program.l0.entries[511],
         |t| &mut t.l1.entries[510],
     ] {
         *entry(&mut tables) = DESC_VALID;
@@ -4791,9 +4801,9 @@ fn fos_gmu0o_3_3_a_loaded_program_has_a_root_of_its_own() {
         let mut tables = Box::new(EarlyArmTables::empty());
         tables
             .build_virt_early(
-                root + 4096,
                 root + 8192,
                 root + 12288,
+                root + 16384,
                 0x441f_f000,
                 0x4420_2000,
                 [0x4420_4000, 0x4420_5000],
@@ -4880,7 +4890,10 @@ fn fos_gmu0o_3_3_a_loaded_program_has_a_root_of_its_own() {
         );
         let other = 510 - gigabyte;
         type Seed<'a> = (&'a dyn Fn(&mut EarlyArmTables) -> &mut u64, u64);
-        let seeds: [Seed<'_>; 11] = [
+        let seeds: [Seed<'_>; 14] = [
+            (&|t| &mut t.program.l0.entries[0], DESC_TABLE_OR_PAGE),
+            (&|t| &mut t.program.l0.entries[0], PAGE_SIZE_4K),
+            (&|t| &mut t.program.l0.entries[1], DESC_VALID),
             (&|t| &mut t.program.l1.entries[gigabyte], DESC_TABLE_OR_PAGE),
             (&|t| &mut t.program.l1.entries[gigabyte], PAGE_SIZE_4K),
             (&|t| &mut t.program.l1.entries[other], DESC_VALID),
@@ -4934,6 +4947,7 @@ fn fos_gmu0o_3_3_a_loaded_program_has_a_root_of_its_own() {
             (|t| &mut t.program.l3[2].entries[9]) as Entry,
             |t| &mut t.program.l2.entries[100],
             |t| &mut t.program.l1.entries[7],
+            |t| &mut t.program.l0.entries[7],
         ] {
             *entry(&mut tables) = DESC_VALID;
             assert_eq!(tables.install_loaded(root, frames, &image), refused);
@@ -4983,7 +4997,8 @@ fn fos_gmu0o_3_3_a_fault_tells_whose_page_it_met() {
         0x0900_0000,
         LOADED.base + 2 * PAGE_SIZE_4K,
         0,
-        (1 << 39) - 1,
+        1 << 39,
+        (1 << 48) - 1,
     ] {
         for image in [&native, &linux] {
             for class in [0x20, 0x24] {
@@ -5025,6 +5040,169 @@ fn fos_gmu0o_3_3_a_fault_tells_whose_page_it_met() {
     let gateway = fault(0x24, 0b1111, LOADED.gateway + 4095);
     assert!(!met_foreign_page(&native, &gateway));
     assert!(met_foreign_page(&linux, &gateway));
+}
+
+/// What a processor lets EL0 do through three links and a leaf, with `SCTLR_EL1.WXN` set: where it
+/// leads, and whether the program can read, write and run there. By the Arm ARM, D8.3 and D8.4.
+fn el0_access(links: [u64; 3], leaf: u64) -> Option<(u64, [bool; 3])> {
+    let bit = |entry: u64, n: u32| entry >> n & 1 == 1;
+    // A link could take rights away from all that is below it (bits 59 to 63).
+    let limited = links.iter().any(|link| link >> 59 != 0);
+    let there = links
+        .iter()
+        .chain([&leaf])
+        .all(|entry| entry & 0b11 == 0b11);
+    // AP[1] opens a page for EL0, AP[2] closes it for writing. The access flag is never set by
+    // the processor.
+    if limited || !there || !bit(leaf, 6) || !bit(leaf, 10) {
+        return None;
+    }
+    let write = !bit(leaf, 7);
+    let run = !bit(leaf, 54) && !write;
+    Some((leaf & 0x0000_FFFF_FFFF_F000, [true, write, run]))
+}
+
+/// `fos-gmu0o.3.3`: an entry allows what its permission says and nothing else, the kernel never runs
+/// a program's page, and no translation of one space holds for another.
+#[test]
+fn fos_gmu0o_3_3_arm_program_entries_allow_what_they_say() {
+    use fos_frame_aarch64::mmu::{
+        FIRST_SPACE, SPACES_END, program_leaf, program_link, space_base, space_page,
+    };
+    use fos_frame_api::mmu::Perm;
+    // The secure state, guarded pages, dirty state, runs of entries, and what is for software.
+    const OTHER: u64 = 1 << 5 | 0b111 << 50 | 0x1FF << 55;
+    for page in [0x1000, 0x4020_1000, (1 << 40) - 0x1000] {
+        let links = [
+            program_link(0x2000),
+            program_link(page),
+            program_link(0x9000),
+        ];
+        assert_eq!(links, [0x2003, page | 3, 0x9003]);
+        for (perm, allowed) in [
+            (Perm::Read, [true, false, false]),
+            (Perm::ReadWrite, [true, true, false]),
+            (Perm::ReadExec, [true, false, true]),
+        ] {
+            let leaf = program_leaf(page, perm);
+            assert_eq!(el0_access(links, leaf), Some((page, allowed)), "{perm:?}");
+            let kernel = DESC_NG | DESC_PXN;
+            assert_eq!(leaf & (kernel | OTHER), kernel, "{perm:?}");
+            // Memory in all caches, shared by all processors, as the kernel has it itself.
+            assert_eq!(MAIR_VALUE >> (8 * (leaf >> 2 & 7)) & 0xFF, 0xFF);
+            assert_eq!(leaf >> 8 & 0b11, 0b11);
+        }
+        assert_eq!(program_leaf(page, Perm::None), 0);
+    }
+
+    let mut bases = (0..(SPACES_END - FIRST_SPACE) as usize)
+        .map(|place| space_base(0x4567_8000, place))
+        .collect::<Vec<_>>();
+    assert_eq!(bases.len(), 253);
+    let kernels = [KERNEL_SPACE, PROGRAM_SPACE, COMPONENT_SPACE];
+    bases.extend(kernels.map(|space| translation_base(0x4567_8000, space)));
+    // Eight bits is what a processor compares (`TCR_EL1.AS`). The rest has to be zero.
+    let mut identifiers = [false; 256];
+    for base in bases {
+        assert_eq!(base & 0x0000_FFFF_FFFF_FFFF, 0x4567_8000);
+        let own = &mut identifiers[usize::try_from(base >> 48).unwrap()];
+        assert!(!core::mem::replace(own, true), "{base:#x}");
+    }
+
+    // `TLBI VAE1` takes the identifier in the same place, no hint of a level in bits 44 to 47, and
+    // below that the number of the page. Whatever a program has used, no other space is meant.
+    for (address, number) in [
+        (0x40_1fff, 0x401),
+        ((1 << 47) - 1, (1 << 35) - 1),
+        (u64::MAX, (1 << 44) - 1),
+    ] {
+        for place in [0, 252] {
+            let space = (FIRST_SPACE + place as u64) << 48;
+            assert_eq!(space_page(place, address), space | number, "{address:#x}");
+        }
+    }
+}
+
+/// `fos-gmu0o.3.3`: whatever stops a program of an address space, it goes on with all that it had,
+/// and only a fault that it can repair counts as one.
+#[test]
+fn fos_gmu0o_3_3_arm_a_program_of_a_space_goes_on_with_all_it_had() {
+    use fos_frame_aarch64::vectors::{
+        PointerKeys, Program, REFUSED_RETURN, SVC_SYNDROME, TICK_SYNDROME, ThreadState, UserTrap,
+    };
+    use fos_frame_api::space::{Access, Stop};
+    let keys = PointerKeys::draw(&[1, 2, 3, 4], 5);
+    let mut program = Program::new(0x40_0080, [7, 8, 9], keys);
+    let plan = program.plan().unwrap();
+    assert_eq!((plan.pc, plan.sp, plan.flags), (0x40_0080, 0, 0));
+    let (regs, thread) = program.registers();
+    let mut first = [0; 31];
+    first[..3].copy_from_slice(&[7, 8, 9]);
+    assert_eq!((*regs, *thread), (first, ThreadState::fresh(keys)));
+
+    // N and C are the program's own. So is a stack pointer that is no use to it.
+    let regs = core::array::from_fn(|reg| 0x1111 * (reg as u64 + 1));
+    let trap = UserTrap {
+        pc: 0x40_0124,
+        sp: 0xFFFF_0000_0000_0003,
+        status: 0xA000_0000 | 1 << 21 | 1 << 12 | 0b11 << 10,
+        syndrome: SVC_SYNDROME,
+        far: 0xABCD_E123,
+        value: regs[0],
+        mask: regs[1],
+        regs,
+    };
+    let check = |syndrome: u64, stop: Stop| {
+        let mut program = program.clone();
+        let stopped = program.stopped(&UserTrap { syndrome, ..trap });
+        assert_eq!(stopped, stop, "{syndrome:x}");
+        let plan = program.plan().unwrap();
+        assert_eq!(
+            (plan.pc, plan.sp, plan.flags),
+            (trap.pc, trap.sp, 0xA000_0000)
+        );
+        assert_eq!((*program.registers().0, program.result()), (regs, regs[0]));
+    };
+    check(SVC_SYNDROME, Stop::Call);
+    check(TICK_SYNDROME, Stop::Turn);
+    let address = trap.far;
+    for other in [SVC_SYNDROME | 1, 0, REFUSED_RETURN] {
+        check(other, Stop::Refused(other));
+    }
+    // Every status an abort can have. What says that there is no entry for this, by the Arm ARM,
+    // is a translation fault, an access flag fault or a permission fault at one of four levels.
+    for class in 0..64 {
+        for status in 0..64 {
+            let repairable = (0b00_0100..=0b00_1111).contains(&status);
+            // Bit 6 says that it was a write, but also that it was an instruction for the caches,
+            // and bit 8 that it was one of those. Without an address (bit 10) nobody can help.
+            for (bits, data) in [
+                (0, Some(Access::Read)),
+                (1 << 6, Some(Access::Write)),
+                (1 << 8 | 1 << 6, Some(Access::Read)),
+                (1 << 10, None),
+                (1 << 10 | 1 << 6, None),
+            ] {
+                let access = match class {
+                    0x24 => data,
+                    // An instruction abort has no such bits.
+                    0x20 if bits & 1 << 10 == 0 => Some(Access::Execute),
+                    _ => None,
+                };
+                let syndrome = class << 26 | 1 << 25 | bits | status;
+                let fault = access.filter(|_| repairable);
+                let stop = fault.map(|access| Stop::Fault { address, access });
+                if syndrome != SVC_SYNDROME {
+                    check(syndrome, stop.unwrap_or(Stop::Refused(syndrome)));
+                }
+            }
+        }
+    }
+    // Between two instructions, and right behind the last address, there is no next one.
+    for pc in [0x40_0122, 1 << 47] {
+        assert_eq!(program.stopped(&UserTrap { pc, ..trap }), Stop::Call);
+        assert_eq!(program.plan(), None);
+    }
 }
 
 /// `fos-jotdz`: the loaded program enters with only the gateway in X0,
@@ -5736,9 +5914,9 @@ fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
         let mut tables = Box::new(EarlyArmTables::empty());
         tables
             .build_virt_early(
-                root + 4096,
                 root + 8192,
                 root + 12288,
+                root + 16384,
                 0x4420_1000,
                 0x4420_4000,
                 [0x4420_5000, 0x4420_a000],
@@ -5819,7 +5997,8 @@ fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
     }
 
     // Anything else in the window's tables is refused, and kept.
-    let others: [fn(&mut EarlyArmTables) -> &mut u64; 7] = [
+    let others: [fn(&mut EarlyArmTables) -> &mut u64; 8] = [
+        |t| &mut t.program.l0.entries[0],
         |t| &mut t.l1.entries[510],
         |t| &mut t.probe_l2.entries[0],
         |t| &mut t.probe_l2.entries[1],
@@ -6347,9 +6526,9 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
     let (text, info) = (0x4420_1000, 0x4420_6000);
     let build = |tables: &mut EarlyArmTables, text_end, guards, info| {
         tables.build_virt_early(
-            root + 4096,
             root + 8192,
             root + 12288,
+            root + 16384,
             text,
             text_end,
             guards,

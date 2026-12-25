@@ -16,6 +16,7 @@ dependencies = [
  "fos-nucleus-object",
  "fos-nucleus-region",
  "fos-nucleus-sched",
+ "fos-nucleus-vm",
 ]
 
 [[package]]
@@ -60,9 +61,11 @@ name = "fos-fuzz"
 version = "0.1.0"
 dependencies = [
  "fos-boot",
+ "fos-frame-aarch64",
  "fos-frame-api",
  "fos-frame-mm",
  "fos-frame-sync",
+ "fos-frame-x86_64",
  "fos-lab",
  "fos-nucleus-collections",
  "fos-nucleus-region",
@@ -120,6 +123,7 @@ dependencies = [
 name = "fos-nucleus-vm"
 version = "0.1.0"
 dependencies = [
+ "fos-frame-api",
  "fos-frame-sync",
  "fos-nucleus-collections",
  "fos-nucleus-object",

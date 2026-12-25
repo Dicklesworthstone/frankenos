@@ -217,6 +217,16 @@ pub struct FrameId {
     pub address: u64,
 }
 
+/// Where a frame may come from.
+#[derive(Clone, Copy)]
+enum Reach {
+    Any,
+    /// From this address on.
+    Above(u64),
+    /// Only the window, where every page has a number.
+    Numbered,
+}
+
 /// Outcome of [`BootFrames::free_id`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FreeOutcome {
@@ -379,6 +389,8 @@ struct BootFramesState {
     user_run: AtomicU64,
     spares: [AtomicU64; USER_SPARES],
     spares_carved: AtomicBool,
+    /// Where the records of the pages are, or 0.
+    records: AtomicU64,
     audited: AtomicBool,
     extra_extents: [ExtraExtent; MAX_EXTRA_EXTENTS],
     extra_count: AtomicUsize,
@@ -410,6 +422,7 @@ impl BootFramesState {
             user_run: AtomicU64::new(0),
             spares: [const { AtomicU64::new(0) }; USER_SPARES],
             spares_carved: AtomicBool::new(false),
+            records: AtomicU64::new(0),
             audited: AtomicBool::new(false),
             extra_extents: [const { ExtraExtent::empty() }; MAX_EXTRA_EXTENTS],
             extra_count: AtomicUsize::new(0),
@@ -457,6 +470,7 @@ impl BootFramesState {
             s.store(0, Ordering::Relaxed);
         }
         self.spares_carved.store(false, Ordering::Relaxed);
+        self.records.store(0, Ordering::Relaxed);
         self.audited.store(false, Ordering::Relaxed);
         let prev_ext = self
             .extra_count
@@ -493,40 +507,44 @@ impl BootFramesState {
         }
     }
 
-    fn run_free(&self, run: usize) -> bool {
+    /// The words of the bitmap for one run of [`USER_PAGES`].
+    fn run_words(run: usize) -> core::ops::Range<usize> {
         const RUN: usize = USER_PAGES / 64;
-        let start = run * RUN;
-        let end = start + RUN;
-        if end > WORDS {
-            return false;
-        }
-        (start..end).all(|w| self.free[w].load(Ordering::Relaxed) == u64::MAX)
+        run * RUN..(run + 1) * RUN
     }
 
-    fn take_run_locked(&self, run: usize) -> u64 {
-        const RUN: usize = USER_PAGES / 64;
+    /// Whether every page of these words is free.
+    fn words_free(&self, words: core::ops::Range<usize>) -> bool {
+        (self.free.get(words)).is_some_and(|free| {
+            free.iter()
+                .all(|word| word.load(Ordering::Relaxed) == u64::MAX)
+        })
+    }
+
+    /// Take the pages of these words out of the pool for good. All are free.
+    fn take_words_locked(&self, words: core::ops::Range<usize>) -> u64 {
         let base = self.base.load(Ordering::Relaxed);
-        let run_addr = base + run as u64 * USER_BYTES;
-        let start = run * RUN;
-        for w in start..start + RUN {
+        let address = |word: usize| base + word as u64 * 64 * PAGE;
+        let pages = words.len() * 64;
+        for w in words.clone() {
             self.free[w].store(0, Ordering::Relaxed);
             self.managed[w].store(0, Ordering::Relaxed);
             self.mapped[w].store(0, Ordering::Relaxed);
             self.quarantined[w].store(0, Ordering::Relaxed);
+            if self.is_above_512m(address(w)) {
+                let cur_t = self.above_512m_total.load(Ordering::Relaxed);
+                self.above_512m_total
+                    .store(cur_t.saturating_sub(64), Ordering::Relaxed);
+                let cur_f = self.above_512m_free.load(Ordering::Relaxed);
+                self.above_512m_free
+                    .store(cur_f.saturating_sub(64), Ordering::Relaxed);
+            }
         }
-        self.total.fetch_sub(USER_PAGES, Ordering::Relaxed);
-        self.bitmap_total.fetch_sub(USER_PAGES, Ordering::Relaxed);
-        self.available.fetch_sub(USER_PAGES, Ordering::Relaxed);
-        if self.is_above_512m(run_addr) {
-            let cur_t = self.above_512m_total.load(Ordering::Relaxed);
-            self.above_512m_total
-                .store(cur_t.saturating_sub(USER_PAGES), Ordering::Relaxed);
-            let cur_f = self.above_512m_free.load(Ordering::Relaxed);
-            self.above_512m_free
-                .store(cur_f.saturating_sub(USER_PAGES), Ordering::Relaxed);
-        }
+        self.total.fetch_sub(pages, Ordering::Relaxed);
+        self.bitmap_total.fetch_sub(pages, Ordering::Relaxed);
+        self.available.fetch_sub(pages, Ordering::Relaxed);
         self.audited.store(false, Ordering::Relaxed);
-        run_addr
+        address(words.start)
     }
 
     fn take_bitmap_locked(&self) -> Option<usize> {
@@ -1073,8 +1091,11 @@ impl BootFrames {
             .load(Ordering::Relaxed)
             .div_ceil(USER_PAGES / 64)
             .min(state.bitmap_runs());
-        let run = (first..max_runs).rev().find(|&run| state.run_free(run));
-        let run_base = state.take_run_locked(run.ok_or("no_user_run")?);
+        let run = (first..max_runs)
+            .rev()
+            .find(|&run| state.words_free(BootFramesState::run_words(run)));
+        let run = run.ok_or("no_user_run")?;
+        let run_base = state.take_words_locked(BootFramesState::run_words(run));
         state.user_run.store(run_base, Ordering::Relaxed);
         state.has_user_run.store(true, Ordering::Relaxed);
         Ok(())
@@ -1113,13 +1134,16 @@ impl BootFrames {
             if state.spares[slot].load(Ordering::Relaxed) != 0 {
                 continue;
             }
-            let Some(run) = (first..max_runs).rev().find(|&run| state.run_free(run)) else {
+            let Some(run) = (first..max_runs)
+                .rev()
+                .find(|&run| state.words_free(BootFramesState::run_words(run)))
+            else {
                 return;
             };
             if state.total.load(Ordering::Relaxed) < keep + USER_PAGES {
                 return;
             }
-            let run_base = state.take_run_locked(run);
+            let run_base = state.take_words_locked(BootFramesState::run_words(run));
             state.spares[slot].store(run_base, Ordering::Relaxed);
         }
     }
@@ -1130,6 +1154,52 @@ impl BootFrames {
         core::array::from_fn(|i| {
             let run = state.spares[i].load(Ordering::Relaxed);
             (run != 0).then_some(run)
+        })
+    }
+
+    /// Set memory aside for one record of eight bytes per page of the window, for the rest of the boot
+    /// (`fos-gmu0o.3.3`, `docs/spec/page-tables-and-seam.md`, item 6). It is the highest place that has
+    /// room, so the low run the kernel heap takes does not move.
+    pub fn carve_records(&self) -> Result<(), &'static str> {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        if state.records.load(Ordering::Relaxed) != 0 || !state.is_idle() {
+            return Err("page_records_order");
+        }
+        // The 64 pages of one word have room for the records of 512 words.
+        let words = state.active_words.load(Ordering::Relaxed).min(WORDS);
+        let need = words.div_ceil(512).max(1);
+        let first = usize::from(state.base.load(Ordering::Relaxed) == 0);
+        let start = (first..(words + 1).saturating_sub(need))
+            .rev()
+            .find(|&start| state.words_free(start..start + need))
+            .ok_or("no_page_records")?;
+        let records = state.take_words_locked(start..start + need);
+        state.records.store(records, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Where the records are that [`Self::carve_records`] made room for, and how many. Record `i` is
+    /// for the page `i` of [`FrameId::index`], and [`Self::alloc_numbered`] gives no other pages.
+    pub fn records(&self) -> Option<(u64, usize)> {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let records = state.records.load(Ordering::Relaxed);
+        let pages = state.active_words.load(Ordering::Relaxed).min(WORDS) * 64;
+        (records != 0).then_some((records, pages))
+    }
+
+    /// Whether `mapped` holds for every page that [`Self::alloc_numbered`] can ever give.
+    pub fn numbered_mapped(&self, mapped: impl Fn(u64, u64) -> bool) -> bool {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let base = state.base.load(Ordering::Relaxed);
+        let words = state.active_words.load(Ordering::Relaxed).min(WORDS);
+        (0..words).all(|word| {
+            let at = base + word as u64 * 64 * PAGE;
+            match state.managed[word].load(Ordering::Relaxed) {
+                u64::MAX => mapped(at, 64 * PAGE),
+                pages => (0..64)
+                    .filter(|page| pages >> page & 1 != 0)
+                    .all(|page| mapped(at + page * PAGE, PAGE)),
+            }
         })
     }
 
@@ -1320,7 +1390,18 @@ impl BootFrames {
         mask: &M,
         hook: &dyn YieldHook,
     ) -> Result<FrameId, FrameError> {
-        self.alloc_id_min(None, cpu_id, mask, hook)
+        self.alloc_id_from(Reach::Any, cpu_id, mask, hook)
+    }
+
+    /// As [`Self::alloc_id`], but only a page whose number is its index: one that has a record
+    /// ([`Self::records`]).
+    pub fn alloc_numbered<M: IrqMask>(
+        &self,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<FrameId, FrameError> {
+        self.alloc_id_from(Reach::Numbered, cpu_id, mask, hook)
     }
 
     /// SMP-safe allocation of a frame with physical address `>= min_addr`
@@ -1332,7 +1413,7 @@ impl BootFrames {
         mask: &M,
         hook: &dyn YieldHook,
     ) -> Result<FrameId, FrameError> {
-        self.alloc_id_min(Some(min_addr), cpu_id, mask, hook)
+        self.alloc_id_from(Reach::Above(min_addr), cpu_id, mask, hook)
     }
 
     /// Allocate under full `docs/spec/locking.md` lock-order verification.
@@ -1373,9 +1454,9 @@ impl BootFrames {
         res
     }
 
-    fn alloc_id_min<M: IrqMask>(
+    fn alloc_id_from<M: IrqMask>(
         &self,
-        min_addr: Option<u64>,
+        reach: Reach,
         cpu_id: usize,
         mask: &M,
         hook: &dyn YieldHook,
@@ -1471,32 +1552,20 @@ impl BootFrames {
             }
         }
 
-        match min_addr {
-            Some(min) => {
-                if let Some(idx) = state.take_bitmap_above_locked(min) {
-                    Ok(FrameId {
-                        index: idx,
-                        address: base + idx as u64 * PAGE,
-                    })
-                } else if let Some(extra) = state.take_extra_locked(min) {
-                    Ok(extra)
-                } else {
-                    Err(FrameError::OutOfMemory)
-                }
-            }
-            None => {
-                if let Some(idx) = state.take_bitmap_locked() {
-                    Ok(FrameId {
-                        index: idx,
-                        address: base + idx as u64 * PAGE,
-                    })
-                } else if let Some(extra) = state.take_extra_locked(0) {
-                    Ok(extra)
-                } else {
-                    Err(FrameError::OutOfMemory)
-                }
-            }
+        let numbered = match reach {
+            Reach::Above(min) => state.take_bitmap_above_locked(min),
+            Reach::Any | Reach::Numbered => state.take_bitmap_locked(),
+        };
+        if let Some(index) = numbered {
+            let address = base + index as u64 * PAGE;
+            return Ok(FrameId { index, address });
         }
+        let extra = match reach {
+            Reach::Above(min) => state.take_extra_locked(min),
+            Reach::Any => state.take_extra_locked(0),
+            Reach::Numbered => None,
+        };
+        extra.ok_or(FrameError::OutOfMemory)
     }
 
     /// Mark an allocated unmapped frame as CPU-mapped or DMA-pinned (`FOS-INV-27`).
@@ -2027,6 +2096,7 @@ mod tests {
     extern crate alloc;
     extern crate std;
     use alloc::boxed::Box;
+    use alloc::vec::Vec;
     use fos_frame_sync::{AtomicIrqMask, LockClass};
 
     use super::*;
@@ -2196,6 +2266,103 @@ mod tests {
         x86_128.carve_spares();
         let total_runs = 1 + x86_128.spare_runs().iter().flatten().count();
         assert_eq!((total_runs, x86_128.available()), (31, 5376));
+    }
+
+    /// `fos-gmu0o.3.3`: the records have room for every page with a number, lie as high as they can,
+    /// leave the pool for good and move nothing else.
+    #[test]
+    fn sets_the_page_records_aside_for_good() {
+        const MIB: u64 = 1 << 20;
+        let carved = |ranges: &[(u64, u64)], at: u64, words: usize| {
+            let pool = boxed_pool(0, ranges.iter().map(|&(start, end)| start..end)).unwrap();
+            let before = pool.verify_invariants().unwrap();
+            assert_eq!(pool.records(), None);
+            assert_eq!(pool.carve_records(), Ok(()));
+            let (records, pages) = pool.records().unwrap();
+            assert_eq!(records, at);
+            let last = ranges.iter().map(|&(_, end)| end.min(WINDOW)).max();
+            assert!(pages as u64 * PAGE >= last.unwrap());
+            let bytes = words as u64 * 64 * PAGE;
+            assert!(pages as u64 * 8 <= bytes && pages as u64 * 8 + 64 * PAGE > bytes);
+            assert!(pool.excludes_boot_span(records, bytes));
+            let after = pool.verify_invariants().unwrap();
+            assert_eq!(after.total, before.total - words * 64);
+            assert_eq!(after.free, after.total);
+            let high = ranges
+                .iter()
+                .map(|&(start, end)| (end - start.max(HIGH_RAM_THRESHOLD).min(end)) / PAGE);
+            let high = high.sum::<u64>()
+                - (at + bytes - at.max(HIGH_RAM_THRESHOLD).min(at + bytes)) / PAGE;
+            assert_eq!(after.above_512m_total as u64, high);
+            assert_eq!(pool.carve_records(), Err("page_records_order"));
+            // The question names every page that can come, once, and one of them is enough for a no.
+            let asked = core::cell::RefCell::new(Vec::new());
+            assert!(pool.numbered_mapped(|start, len| {
+                let pages = (start..start + len).step_by(PAGE as usize);
+                asked.borrow_mut().extend(pages);
+                true
+            }));
+            let asked = asked.into_inner();
+            for page in [asked[0], asked[asked.len() / 2], asked[asked.len() - 1]] {
+                assert!(!pool.numbered_mapped(|start, len| !(start..start + len).contains(&page)));
+            }
+            let mut given = Vec::new();
+            while let Ok(id) = pool.alloc_numbered(0, &AlreadyMaskedIrq, &NoopYield) {
+                assert_eq!(id.address, id.index as u64 * PAGE);
+                assert!(id.index < pages);
+                assert!(!(at..at + bytes).contains(&id.address));
+                given.push(id.address);
+            }
+            given.sort_unstable();
+            assert!(given == asked);
+            (given.len(), pool)
+        };
+        // A guest with 128 MiB, a machine with 1 GiB and more, and one whose records lie on both sides
+        // of 512 MiB.
+        let (all, small) = carved(&[(MIB, 84 * MIB)], 84 * MIB - MIB / 4, 1);
+        assert_eq!(all, 83 * 256 - 64);
+        assert_eq!(small.available(), 0);
+        carved(&[(MIB, 150 * MIB)], 150 * MIB - MIB / 2, 2);
+        let (all, large) = carved(
+            &[(MIB, WINDOW), (WINDOW, WINDOW + 2 * PAGE)],
+            WINDOW - 2 * MIB,
+            8,
+        );
+        assert_eq!(all, 1023 * 256 - 512);
+        let extra = large.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+        assert_eq!((extra.address, large.available()), (WINDOW, 1));
+        let hole = 513 * MIB;
+        carved(&[(MIB, hole), (WINDOW - PAGE, WINDOW)], hole - 2 * MIB, 8);
+
+        let idle = || boxed_pool(0, core::iter::once(MIB..hole)).unwrap();
+        let (mut whole, mut pool) = (idle(), idle());
+        pool.carve_user().unwrap();
+        pool.carve_spares();
+        let runs = pool.spare_runs();
+        pool.carve_records().unwrap();
+        assert_eq!(pool.spare_runs(), runs);
+        assert!(whole.prepare_heap(|_, _| true) && pool.prepare_heap(|_, _| true));
+        assert_eq!(
+            pool.lock.get_mut().heap_start.load(Ordering::Relaxed),
+            whole.lock.get_mut().heap_start.load(Ordering::Relaxed)
+        );
+
+        let busy = boxed_pool(0, core::iter::once(MIB..2 * MIB)).unwrap();
+        let lent = busy.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+        assert_eq!(busy.carve_records(), Err("page_records_order"));
+        busy.free_id(lent, 0, &AlreadyMaskedIrq, &NoopYield)
+            .unwrap();
+        assert_eq!(busy.carve_records(), Ok(()));
+        busy.init(0, core::iter::once(MIB..2 * MIB)).unwrap();
+        assert_eq!((busy.records(), busy.carve_records()), (None, Ok(())));
+        // No 64 pages in one word, only the word with address 0, and no page with a number.
+        let odd = MIB + PAGE;
+        for range in [odd..odd + 126 * PAGE, 0..MIB / 4, WINDOW..WINDOW + MIB] {
+            let pool = boxed_pool(0, core::iter::once(range)).unwrap();
+            let available = pool.available();
+            assert_eq!(pool.carve_records(), Err("no_page_records"));
+            assert_eq!((pool.available(), pool.records()), (available, None));
+        }
     }
 
     #[test]

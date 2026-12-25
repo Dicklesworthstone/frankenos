@@ -20,13 +20,17 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use fos_frame_api::mmu;
+use fos_frame_api::space::{self, Machine, Over, PageNumber, Space, SpaceCensus, Spaces, Words};
 use fos_frame_sync::{AllocBudget, IrqMask, NoopYield, YieldHook};
 use fos_lab::cpu::{self, ScheduleMode};
 use fos_nucleus_vm::shared::{
-    Above, At, Hardware, MAX_LOCKED_ROOTS, ObjectKey, ROOTS, RegionKey, Request, Resolved,
+    Above, At, Hardware, MAX_LOCKED_ROOTS, ObjectKey, Places, ROOTS, RegionKey, Request, Resolved,
     SpaceKey, Span, Step, VmCore,
 };
 use fos_nucleus_vm::{
@@ -92,8 +96,17 @@ pub const PARTS: u64 = 12;
 /// read it then.
 pub const FORK_PARTS: u64 = 13;
 
-/// Places for spaces, objects and regions.
-const PLACES: [usize; 3] = [5, 12, 5];
+const PLACES: Places = Places {
+    spaces: 5,
+    roots: ROOTS,
+    objects: 13,
+    regions: 5,
+};
+
+/// Pages of code in the image, and the value of the first. The object of code has some of them.
+const CODE: u64 = 640;
+const CODE_VALUE: u64 = 1 << 40;
+const OBJECT_OF_CODE: Span = (40, 600);
 
 /// A mistake of the machine or of a caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,10 +140,10 @@ pub struct Outcome {
     pub fault: Option<String>,
 }
 
-/// One page table of the pool.
-pub struct Sheet(usize);
-/// One holder of a page of the pool.
-pub struct Page(usize);
+/// One page table: its number, and what [`Spaces`] calls it.
+pub struct Sheet(usize, space::Table);
+/// One holder of a page.
+pub struct Page(usize, space::Page);
 
 /// When the reference gave up a translation that is still in a table or a TLB.
 type Revoked = Option<u64>;
@@ -210,6 +223,8 @@ struct Processor {
     waits: usize,
     /// Its call has removed a translation from the tables.
     cleared: bool,
+    /// What the others have to forget at its next flush.
+    drops: Option<Span>,
     installed: Option<usize>,
     /// Its call has copied one page to another.
     copied: Option<(usize, usize)>,
@@ -218,7 +233,7 @@ struct Processor {
     call: Option<Call>,
     /// At its last step it had its interrupts masked.
     masked: bool,
-    /// The space in which its thread runs.
+    /// The space in which its program runs.
     inside: Option<SpaceKey>,
     done: bool,
 }
@@ -246,19 +261,28 @@ struct Object {
     home: RegionId,
     /// The only space that can map it.
     owner: Option<SpaceKey>,
+    /// It is [`OBJECT_OF_CODE`].
+    is_code: bool,
     life: Life,
 }
 
 struct World {
     slip: Slip,
     short: bool,
+    /// A flush drops all of a space, as `Spaces` wants it, and its tables are compared. Otherwise a
+    /// flush drops no more than the core has asked for.
+    whole: bool,
+    /// The pages of [`Ram`] that nobody has, and the last one that somebody took.
+    pool: Vec<usize>,
+    taken: usize,
     tops: Vec<Vec<Entry>>,
+    /// By the number of the page.
     tables: Vec<Vec<Entry>>,
-    free_tables: Vec<usize>,
+    tables_left: usize,
     /// Tables that [`Slip::EarlyTable`] has given back.
     early: BTreeSet<usize>,
-    free_pages: Vec<usize>,
-    /// How many holders each page has, and its value.
+    pages_left: usize,
+    /// How many holders each page has, and its value. Those of code come last.
     pages: Vec<(u32, u64)>,
     /// The value that was stored last.
     stored: u64,
@@ -275,8 +299,6 @@ struct World {
     values: BTreeMap<(ObjectId, u64), u64>,
     /// Counts the moments in which something was revoked.
     clock: u64,
-    /// Spaces that nobody enters any more.
-    doomed: Vec<SpaceKey>,
     /// No virtual CPU runs.
     alone: bool,
     turns: Option<Turns>,
@@ -315,6 +337,15 @@ impl World {
         }
     }
 
+    /// What CPU `me` is told about the space that it is inside. No other CPU has a step between its
+    /// question and this.
+    fn told(&mut self, me: usize, key: SpaceKey, open: bool) {
+        let life = self.space(key).map(|space| space.3);
+        if open != (life == Some(Life::Live)) {
+            self.blame(|| format!("CPU {me} is told {open} about {key:x?}, which is {life:?}"));
+        }
+    }
+
     fn space(&self, key: SpaceKey) -> Option<&(SpaceKey, SpaceId, AreaId, Life)> {
         self.spaces.iter().rev().find(|space| space.0 == key)
     }
@@ -339,6 +370,20 @@ impl World {
     }
 
     /// A map of a private object in another space, or while the object is mapped already.
+    fn is_code(&self, page: usize) -> bool {
+        page + CODE as usize >= self.pages.len()
+    }
+
+    /// The page that an object page has.
+    fn backing(&self, key: (ObjectId, u64)) -> Option<usize> {
+        let mut objects = self.objects.iter();
+        if objects.any(|object| object.id == key.0 && object.is_code) {
+            let code = self.pages.len() - CODE as usize;
+            return Some(code + (OBJECT_OF_CODE.0 + key.1) as usize);
+        }
+        self.backing.get(&key).copied()
+    }
+
     fn breaks_ownership(&self, what: &What) -> (bool, bool) {
         let What::Map(space, request) = what else {
             return (false, false);
@@ -412,12 +457,12 @@ impl World {
         let space = spaces.find(|space| space.0.place() == entry.place);
         let found = space.and_then(|space| self.mapped(space.1, entry.page));
         found.is_some_and(|(mapping, number)| {
-            let backing = self.backing.get(&(mapping.object, number));
+            let backing = self.backing((mapping.object, number));
             let writes = mapping.perm.writable();
             let shared = self.pages[entry.frame].0 > 1;
             // Only a write finds out that a private page can be written again.
             let less = writes && entry.perm == Perm::R && self.is_private(mapping.object);
-            backing == Some(&entry.frame)
+            backing == Some(entry.frame)
                 && (less || mapping.perm == entry.perm && !(writes && shared))
         })
     }
@@ -428,7 +473,9 @@ impl World {
         let cached = cached.filter(|entry| entry.frame == page);
         let places: BTreeSet<_> = cached.map(|entry| entry.place).collect();
         let left = self.pages[page].0;
-        if places.len() > left as usize {
+        // The spaces share an object of code, and it is one holder.
+        let shares = self.is_code(page) && left != 0;
+        if places.len() > left as usize && !shares {
             self.blame(|| {
                 format!("page {page:x} has {left} holders left, and spaces {places:?} reach it")
             });
@@ -437,7 +484,13 @@ impl World {
 
     /// CPU `cpu` uses `entry`. The reference has it too, or the call that revoked it still runs.
     fn judge_use(&mut self, cpu: usize, entry: Cached) {
-        if self.free_pages.contains(&entry.frame) {
+        let mut spaces = self.spaces.iter().rev();
+        let now = spaces.find(|space| space.0.place() == entry.place);
+        let own = self.cpus[cpu].inside;
+        if own.is_none() || own != now.map(|space| space.0) {
+            return self.blame(|| format!("CPU {cpu} reaches {entry:x?} from {own:?}"));
+        }
+        if self.pages[entry.frame].0 == 0 {
             return self.blame(|| format!("CPU {cpu} reaches {entry:x?}, which is in the pool"));
         }
         if entry.perm.writable() && self.pages[entry.frame].0 > 1 {
@@ -476,7 +529,10 @@ impl World {
     }
 
     fn compare_value(&mut self, cpu: usize, page: u64, key: (ObjectId, u64), frame: usize) {
-        let wanted = self.values.get(&key).copied().unwrap_or(0);
+        let code = self.backing(key).filter(|page| self.is_code(*page));
+        let code = code.map(|_| CODE_VALUE + OBJECT_OF_CODE.0 + key.1);
+        let value = self.values.get(&key).copied();
+        let wanted = code.or(value).unwrap_or(0);
         let value = self.pages[frame].1;
         if value != wanted {
             self.blame(|| format!("CPU {cpu}: {page:#x} has value {value}, reference {wanted}"));
@@ -552,8 +608,9 @@ impl World {
             return;
         };
         let waits = match point {
-            // The other one answers without its turn, but not with interrupts masked.
-            "vm_shootdown" => self.cpus[1 - cpu].masked,
+            // The other one answers without its turn, but not with interrupts masked. Without an
+            // answer to wait for, this one waits until a program has left, which takes a turn.
+            "vm_shootdown" => self.cpus[1 - cpu].masked || self.cpus[cpu].waits == 0,
             "irq_spin_wait" | "vm_idle" => true,
             _ => false,
         };
@@ -690,6 +747,7 @@ impl World {
                     id,
                     home,
                     owner: Some(child),
+                    is_code: false,
                     life: Life::Live,
                 });
                 born.push((m.object, id));
@@ -872,7 +930,7 @@ impl World {
         let space = self.space(space).map(|space| space.1);
         let found = space.and_then(|space| self.mapped(space, page));
         let key = found.map(|(mapping, number)| (mapping.object, number));
-        let had = key.and_then(|key| self.backing.get(&key).copied());
+        let had = key.and_then(|key| self.backing(key));
         let is_copy = !first && had.is_some() && copied == had.zip(installed);
         if let (true, Some(key), Some(frame)) = (first && had.is_none() || is_copy, key, installed)
         {
@@ -893,7 +951,7 @@ impl World {
         let spaces = self.spaces.iter().filter(|space| space.3 != Life::Gone);
         let objects = self.objects.iter().filter(|o| o.life != Life::Gone);
         let own = self.objects.iter().filter(|o| o.owner == Some(space));
-        spaces.count() >= PLACES[0] || objects.count() + own.count() > PLACES[1]
+        spaces.count() >= PLACES.spaces || objects.count() + own.count() > PLACES.objects
     }
 
     /// The call of `cpu` has returned with `got`.
@@ -994,26 +1052,335 @@ thread_local! {
     static CPU: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The fake machine.
-pub struct Board(Mutex<World>);
+/// The simulated machine: the page tables that [`Spaces`] writes in its memory, and beside them the
+/// same tables as the judge reads them.
+pub struct Board {
+    spaces: Spaces<Port, Vec<Space>>,
+    /// The same machine.
+    port: Port,
+}
 
-impl Board {
+#[derive(Clone)]
+struct Port(Arc<Ram>);
+
+impl Deref for Port {
+    type Target = Ram;
+    fn deref(&self) -> &Ram {
+        &self.0
+    }
+}
+
+/// Memory with a pool, and the CPUs.
+struct Ram {
+    /// What is in each page, once it has been taken.
+    words: Vec<OnceLock<Box<Words>>>,
+    records: Vec<AtomicU64>,
+    world: Mutex<World>,
+}
+
+/// Entries of the simulated machine have the address where both architectures have it.
+const VALID: u64 = 1;
+const WRITES: u64 = 2;
+const RUNS: u64 = 4;
+const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
+/// Where the pool begins.
+const POOL: u64 = 1 << 20;
+/// All of a space.
+const ALL: Span = (0, u64::MAX);
+
+impl Ram {
     fn world(&self) -> MutexGuard<'_, World> {
-        self.0.lock().expect("a virtual CPU panicked")
+        self.world.lock().expect("a virtual CPU panicked")
+    }
+}
+
+impl Port {
+    fn word(&self, page: PageNumber, index: usize) -> &AtomicU64 {
+        &self.words(page)[index]
+    }
+
+    /// An entry as the judge has it. One that has been cleared is empty there.
+    fn shows(&self, table: PageNumber, index: usize) -> Option<Entry> {
+        let entry = self.word(table, index).load(SeqCst);
+        if entry & VALID == 0 {
+            return Some(Entry::Empty);
+        }
+        let page = self.page_at(entry & ADDRESS)?;
+        let is_table = self.record(page).load(SeqCst) >> 62 == 2;
+        let perm = match (entry & WRITES != 0, entry & RUNS != 0) {
+            (writes, false) => [Perm::R, Perm::RW][usize::from(writes)],
+            (false, true) => Perm::RX,
+            (true, true) => return None,
+        };
+        let page = page.0 as usize;
+        Some(match is_table {
+            true => Entry::Table(page),
+            false => Entry::Page(page, perm, None),
+        })
+    }
+}
+
+impl Machine for Port {
+    fn pages(&self) -> u32 {
+        self.records.len() as u32 - self.code()
+    }
+
+    fn code(&self) -> u32 {
+        CODE as u32
+    }
+
+    fn record(&self, page: PageNumber) -> &AtomicU64 {
+        &self.records[page.0 as usize]
+    }
+
+    fn take(&self) -> Option<PageNumber> {
+        let mut world = self.world();
+        let Some(page) = world.pool.pop() else {
+            world.blame(|| "the pool is empty before its limit".to_owned());
+            return None;
+        };
+        world.taken = page;
+        world.pages[page].1 = 0;
+        if let Some(words) = self.words[page].get() {
+            words.iter().for_each(|word| word.store(0, SeqCst));
+        }
+        Some(PageNumber(page as u32))
+    }
+
+    fn give(&self, page: PageNumber) {
+        let mut world = self.world();
+        let page = page.0 as usize;
+        let reaches = |cpu: &Processor| {
+            let table = cpu.near.iter().any(|near| near.2 == page);
+            table || cpu.tlb.iter().any(|entry| entry.frame == page)
+        };
+        let cpu = world.cpus.iter().position(reaches);
+        if let Some(cpu) = cpu.filter(|_| world.whole) {
+            world.blame(|| format!("page {page:x} goes to the pool, and CPU {cpu} reaches it"));
+        }
+        world.pool.push(page);
+    }
+
+    fn address(&self, page: PageNumber) -> u64 {
+        POOL + u64::from(page.0) * PAGE
+    }
+
+    fn page_at(&self, address: u64) -> Option<PageNumber> {
+        let number = address.checked_sub(POOL)? / PAGE;
+        (number < self.records.len() as u64).then_some(PageNumber(number as u32))
+    }
+
+    fn words(&self, page: PageNumber) -> &Words {
+        let empty = || Box::new([const { AtomicU64::new(0) }; FANOUT]);
+        self.words[page.0 as usize].get_or_init(empty)
+    }
+
+    fn publish(&self) {}
+
+    fn leaf(&self, address: u64, perm: mmu::Perm) -> u64 {
+        address
+            | VALID
+            | match perm {
+                mmu::Perm::ReadWrite => WRITES,
+                mmu::Perm::ReadExec => RUNS,
+                mmu::Perm::Read | mmu::Perm::None => 0,
+            }
+    }
+
+    fn table(&self, address: u64) -> u64 {
+        address | VALID | WRITES
+    }
+
+    fn furnish(&self, top: PageNumber) {
+        self.word(top, FANOUT - 1).store(VALID, SeqCst);
+    }
+
+    fn own_entries(&self) -> usize {
+        ROOTS
+    }
+
+    fn read(&self, page: PageNumber, _at: usize, into: &mut [u8]) {
+        into.fill(self.world().pages[page.0 as usize].1 as u8);
+    }
+
+    fn write(&self, page: PageNumber, _at: usize, from: &[u8]) {
+        let value = from.first().copied().unwrap_or(0);
+        self.world().pages[page.0 as usize].1 = value.into();
+    }
+
+    fn copy(&self, from: PageNumber, to: PageNumber) {
+        let mut world = self.world();
+        let empty = world.slip == Slip::EmptyCopy;
+        let value = world.pages[from.0 as usize].1;
+        world.pages[to.0 as usize].1 = if empty { 0 } else { value };
+    }
+
+    fn say_inside(&self, _cpu: usize, _space: Option<usize>) {
+        unreachable!("the programs of this lab have an address space of the judge");
+    }
+
+    fn await_exits(&self, space: usize, pause: &mut dyn FnMut()) {
+        let inside = |cpu: &Processor| cpu.inside.is_some_and(|key| key.place() == space);
+        loop {
+            let world = self.world();
+            if world.fault.is_some() || !world.cpus.iter().any(inside) {
+                return;
+            }
+            drop(world);
+            pause();
+        }
+    }
+
+    fn drop_translations(&self, cpu: usize, space: usize, pause: &mut dyn FnMut()) {
+        {
+            let mut world = self.world();
+            let Some(range) = world.cpus[cpu].drops.take() else {
+                return;
+            };
+            let range = if world.whole { ALL } else { range };
+            world.forget(cpu, space, range);
+            for other in (0..world.cpus.len()).filter(|&other| other != cpu) {
+                if world.alone {
+                    world.forget(other, space, range);
+                } else {
+                    world.cpus[other].asked.push((cpu, space, range));
+                    world.cpus[cpu].waits += 1;
+                }
+            }
+        }
+        loop {
+            let world = self.world();
+            if world.cpus[cpu].waits == 0 || world.fault.is_some() {
+                break;
+            }
+            drop(world);
+            pause();
+        }
+    }
+}
+
+/// A table of the judge.
+#[derive(Clone, Copy)]
+enum Place {
+    Top(usize),
+    Table(usize),
+}
+
+fn over(above: Above<'_, Sheet>) -> (Place, Over<'_>) {
+    match above {
+        Above::Top(place) => (Place::Top(place), Over::Top(place)),
+        Above::Table(sheet) => (Place::Table(sheet.0), Over::Table(&mut sheet.1)),
     }
 }
 
 impl World {
-    fn table(&mut self, above: Above<'_, Sheet>) -> &mut Vec<Entry> {
-        match above {
-            Above::Top(place) => &mut self.tops[place],
-            Above::Table(sheet) => &mut self.tables[sheet.0],
+    fn table(&mut self, place: Place) -> &mut Vec<Entry> {
+        match place {
+            Place::Top(place) => &mut self.tops[place],
+            Place::Table(table) => &mut self.tables[table],
+        }
+    }
+}
+
+/// One of a limited number.
+fn take_one(left: &mut usize) -> bool {
+    let some = *left != 0;
+    *left -= usize::from(some);
+    some
+}
+
+impl Board {
+    fn ram(&self) -> &Port {
+        &self.port
+    }
+
+    fn world(&self) -> MutexGuard<'_, World> {
+        self.ram().world()
+    }
+
+    /// Both have the same in this entry now.
+    fn same(&self, place: Place, index: usize) {
+        let table = match place {
+            Place::Top(place) => {
+                let root = self.spaces.root(place);
+                root.and_then(|root| self.ram().page_at(root))
+            }
+            Place::Table(table) => Some(PageNumber(table as u32)),
+        };
+        let shows = table.and_then(|table| self.ram().shows(table, index));
+        let mut world = self.world();
+        let wanted = match world.table(place)[index] {
+            Entry::Page(page, perm, _) => Entry::Page(page, perm, None),
+            entry => entry,
+        };
+        if world.whole && shows != Some(wanted) {
+            world.blame(|| format!("entry {index} is {shows:x?}, and the judge has {wanted:x?}"));
         }
     }
 
-    fn poison(&mut self, table: usize) {
-        self.tables[table].fill(Entry::Poison);
-        self.free_tables.push(table);
+    /// While nobody changes anything: no entry differs, and the records are right.
+    fn compare_tables(&self) {
+        let (places, wanted) = {
+            let world = self.world();
+            if !world.whole {
+                return;
+            }
+            let used = |table: &Vec<Entry>| table[0] != Entry::Poison;
+            let tops = (0..world.tops.len()).filter(|&at| used(&world.tops[at]));
+            let tables = (0..world.tables.len()).filter(|&at| used(&world.tables[at]));
+            let places = tops.map(Place::Top).chain(tables.map(Place::Table));
+            let places: Vec<_> = places.collect();
+            // Nothing has been refused, and no page is out of the pool without a holder.
+            let memory = (0..world.pages.len()).filter(|&page| !world.is_code(page));
+            let wanted = SpaceCensus {
+                tables: places.len() as u32,
+                memory: memory.filter(|&page| world.pages[page].0 != 0).count() as u32,
+                holders: world.pages.iter().map(|page| u64::from(page.0)).sum(),
+                ..SpaceCensus::default()
+            };
+            (places, wanted)
+        };
+        for place in places {
+            let entries = match place {
+                Place::Top(_) => ROOTS,
+                Place::Table(_) => FANOUT,
+            };
+            (0..entries).for_each(|index| self.same(place, index));
+        }
+        let found = self.spaces.census();
+        if (SpaceCensus {
+            entries: 0,
+            ..found
+        }) != wanted
+        {
+            let mut world = self.world();
+            world.blame(|| format!("the records say {found:?}, and the judge {wanted:?}"));
+        }
+    }
+
+    /// The CPU is about to wait for the others.
+    fn before_flush<M: IrqMask>(&self, at: At<'_, M>, range: Span) {
+        let me = at.cpu;
+        at.hook.yield_at("vm_flush");
+        let mut world = self.world();
+        if at.mask.is_masked() {
+            world.blame(|| format!("CPU {me} waits for the others with interrupts masked"));
+        }
+        let cleared = std::mem::take(&mut world.cpus[me].cleared);
+        let skipped = match world.slip {
+            Slip::NoShootdown => true,
+            Slip::IdleShootdown => !cleared,
+            _ => false,
+        };
+        if skipped {
+            return;
+        }
+        world.count(if cleared {
+            "shootdown"
+        } else {
+            "shootdown without a translation of its own"
+        });
+        world.cpus[me].drops = Some(range);
     }
 }
 
@@ -1023,51 +1390,81 @@ impl Hardware for Board {
 
     fn open(&self, space: usize) -> bool {
         self.world().tops[space].fill(Entry::Empty);
-        true
+        self.spaces.open(space)
     }
 
-    fn close(&self, space: usize) {
-        let mut world = self.world();
-        if world.tops[space].iter().any(|entry| *entry != Entry::Empty) {
-            world.blame(|| format!("the top table of place {space} is not empty"));
+    fn close<M: IrqMask>(&self, at: At<'_, M>, space: usize) {
+        self.before_flush(at, ALL);
+        {
+            let mut world = self.world();
+            if world.tops[space].iter().any(|entry| *entry != Entry::Empty) {
+                world.blame(|| format!("the top table of place {space} is not empty"));
+            }
         }
-        world.tops[space].fill(Entry::Poison);
+        self.spaces
+            .close(at.cpu, space, &mut || at.hook.yield_at("vm_shootdown"));
+        // Until here a program that was inside could walk through it. No step lies between.
+        self.world().tops[space].fill(Entry::Poison);
     }
 
     fn take_table(&self) -> Option<Sheet> {
+        if !take_one(&mut self.world().tables_left) {
+            return None;
+        }
+        let own = self.spaces.take_table()?;
         let mut world = self.world();
-        let table = world.free_tables.pop()?;
+        let table = world.taken;
         world.tables[table].fill(Entry::Empty);
-        Some(Sheet(table))
+        Some(Sheet(table, own))
     }
 
-    fn give_table(&self, Sheet(table): Sheet) {
-        let mut world = self.world();
-        if world.early.remove(&table) {
-            return;
-        }
-        if world.tables[table]
-            .iter()
-            .any(|entry| *entry != Entry::Empty)
+    fn give_table(&self, Sheet(table, own): Sheet) {
         {
-            world.blame(|| format!("table {table} goes back and is not empty"));
+            let mut world = self.world();
+            world.tables_left += 1;
+            let left = world.tables[table]
+                .iter()
+                .any(|entry| *entry != Entry::Empty);
+            if left && !world.early.remove(&table) {
+                world.blame(|| format!("table {table} goes back and is not empty"));
+            }
+            world.tables[table].fill(Entry::Poison);
         }
-        world.poison(table);
+        self.spaces.give_table(own);
     }
 
     fn take_frame(&self) -> Option<Page> {
+        {
+            let mut world = self.world();
+            world.count("page taken");
+            if !take_one(&mut world.pages_left) {
+                return None;
+            }
+        }
+        let own = self.spaces.take_page()?;
         let mut world = self.world();
-        world.count("page taken");
-        let page = world.free_pages.pop()?;
-        world.pages[page] = (1, 0);
-        Some(Page(page))
+        let page = world.taken;
+        world.pages[page].0 = 1;
+        Some(Page(page, own))
     }
 
-    fn give_frame(&self, Page(page): Page) -> bool {
+    fn code(&self, which: u64) -> Option<Page> {
+        let own = Hardware::code(&self.spaces, which)?;
         let mut world = self.world();
-        let holders = world.pages[page].0;
+        let page = world.pages.len() - (CODE - which) as usize;
+        world.pages[page].0 += 1;
+        Some(Page(page, own))
+    }
+
+    fn give_frame(&self, Page(page, own): Page) -> bool {
+        let last = self.spaces.give_page(own);
+        let mut world = self.world();
+        let (holders, is_code) = (world.pages[page].0, world.is_code(page));
         world.pages[page].0 = holders.saturating_sub(1);
-        if holders > 1 {
+        if world.whole && last != (holders == 1 && !is_code) {
+            world.blame(|| format!("page {page:x} had {holders} holders, last: {last}"));
+        }
+        if holders > 1 || holders == 1 && is_code {
             world.judge_holders(page);
             return false;
         }
@@ -1081,7 +1478,7 @@ impl Hardware for Board {
             return false;
         }
         world.judge_holders(page);
-        world.free_pages.push(page);
+        world.pages_left += 1;
         true
     }
 
@@ -1090,98 +1487,111 @@ impl Hardware for Board {
         if world.slip != Slip::LostHolder {
             world.pages[page.0].0 += 1;
         }
-        Page(page.0)
+        Page(page.0, self.spaces.share(&page.1))
     }
 
     fn is_shared(&self, page: &Page) -> bool {
-        self.world().pages[page.0].0 > 1
+        let real = self.spaces.is_shared(&page.1);
+        let mut world = self.world();
+        // Code counts as shared, so whoever wants to write to it gets a copy.
+        let shared = world.pages[page.0].0 > 1 || world.is_code(page.0);
+        if world.whole && shared != real {
+            world.blame(|| format!("page {:x} is shared: {shared}, and {real}", page.0));
+        }
+        shared
     }
 
     fn copy(&self, from: &Page, to: &mut Page) {
-        let mut world = self.world();
-        let me = CPU.get();
-        world.count("page copied");
-        let ((holders, value), new) = (world.pages[from.0], world.pages[to.0]);
-        let alone = world.cpus[me].call.as_ref().is_some_and(|c| !c.company);
-        if holders == 0 || new.0 != 1 || holders == 1 && alone {
-            world.blame(|| format!("CPU {me} copies {:x} with {holders} holders", from.0));
+        {
+            let mut world = self.world();
+            let me = CPU.get();
+            world.count("page copied");
+            let (holders, new) = (world.pages[from.0].0, world.pages[to.0].0);
+            let alone = world.cpus[me].call.as_ref().is_some_and(|c| !c.company);
+            if holders == 0 || new != 1 || holders == 1 && alone {
+                world.blame(|| format!("CPU {me} copies {:x} with {holders} holders", from.0));
+            }
+            world.cpus[me].copied = Some((from.0, to.0));
         }
-        let empty = world.slip == Slip::EmptyCopy;
-        world.pages[to.0].1 = if empty { 0 } else { value };
-        world.cpus[me].copied = Some((from.0, to.0));
+        self.spaces.copy(&from.1, &mut to.1);
     }
 
-    fn link(&self, above: Above<'_, Sheet>, index: usize, below: Option<&Sheet>) {
-        let mut world = self.world();
-        let new = below.map_or(Entry::Empty, |sheet| Entry::Table(sheet.0));
-        let old = std::mem::replace(&mut world.table(above)[index], new);
-        if (old == Entry::Empty) == (new == Entry::Empty) {
-            world.blame(|| format!("entry {index} was {old:?} and becomes {new:?}"));
+    fn link(&self, above: Above<'_, Sheet>, index: usize, below: &mut Sheet) {
+        let (place, above) = over(above);
+        {
+            let mut world = self.world();
+            let new = Entry::Table(below.0);
+            let old = std::mem::replace(&mut world.table(place)[index], new);
+            if old != Entry::Empty {
+                world.blame(|| format!("entry {index} was {old:?} and becomes {new:?}"));
+            }
         }
-        if let (Entry::Table(table), Slip::EarlyTable) = (old, world.slip) {
-            world.early.insert(table);
-            world.poison(table);
+        self.spaces.link(above, index, &mut below.1);
+        self.same(place, index);
+    }
+
+    fn unlink(&self, above: Above<'_, Sheet>, index: usize, below: &mut Sheet) {
+        let (place, above) = over(above);
+        {
+            let mut world = self.world();
+            let old = std::mem::replace(&mut world.table(place)[index], Entry::Empty);
+            if old != Entry::Table(below.0) {
+                world.blame(|| format!("entry {index} was {old:?} and not table {}", below.0));
+            }
+            if world.slip == Slip::EarlyTable {
+                world.early.insert(below.0);
+                world.tables[below.0].fill(Entry::Poison);
+            }
         }
+        self.spaces.unlink(above, index, &mut below.1);
+        self.same(place, index);
     }
 
     fn install(&self, leaf: &mut Sheet, index: usize, page: &Page, perm: Perm) {
-        let mut world = self.world();
-        let writes = world.slip == Slip::StaysWritable && perm == Perm::R;
-        let perm = if writes { Perm::RW } else { perm };
-        let entry = &mut world.tables[leaf.0][index];
-        let old = std::mem::replace(entry, Entry::Page(page.0, perm, None));
-        if !matches!(old, Entry::Empty) && !matches!(old, Entry::Page(at, ..) if at == page.0) {
-            world.blame(|| format!("page {} replaces {old:?}", page.0));
-        }
-        world.cpus[CPU.get()].installed = Some(page.0);
+        let perm = {
+            let mut world = self.world();
+            let is_code = world.is_code(page.0);
+            let writes = world.slip == Slip::StaysWritable && perm == Perm::R && !is_code;
+            let perm = if writes { Perm::RW } else { perm };
+            world.count(if is_code {
+                "page of code"
+            } else {
+                "page of memory"
+            });
+            if perm.writable() && is_code || perm.executable() && !is_code {
+                world.blame(|| format!("page {:x} gets {perm:?}, so code can change", page.0));
+            }
+            let entry = &mut world.tables[leaf.0][index];
+            let old = std::mem::replace(entry, Entry::Page(page.0, perm, None));
+            if !matches!(old, Entry::Empty) && !matches!(old, Entry::Page(at, ..) if at == page.0) {
+                world.blame(|| format!("page {} replaces {old:?}", page.0));
+            }
+            world.cpus[CPU.get()].installed = Some(page.0);
+            perm
+        };
+        Hardware::install(&self.spaces, &mut leaf.1, index, &page.1, perm);
+        self.same(Place::Table(leaf.0), index);
     }
 
     fn clear(&self, leaf: &mut Sheet, index: usize) {
-        let mut world = self.world();
-        let old = std::mem::replace(&mut world.tables[leaf.0][index], Entry::Empty);
-        world.cpus[CPU.get()].cleared |= old != Entry::Empty;
+        {
+            let mut world = self.world();
+            let old = std::mem::replace(&mut world.tables[leaf.0][index], Entry::Empty);
+            world.cpus[CPU.get()].cleared |= old != Entry::Empty;
+        }
+        self.spaces.clear(&mut leaf.1, index);
+        self.same(Place::Table(leaf.0), index);
+    }
+
+    fn settle(&self, leaf: &mut Sheet, index: usize) {
+        self.spaces.settle(&mut leaf.1, index);
+        self.same(Place::Table(leaf.0), index);
     }
 
     fn flush<M: IrqMask>(&self, at: At<'_, M>, space: usize, range: Span) {
-        let me = at.cpu;
-        at.hook.yield_at("vm_flush");
-        {
-            let mut world = self.world();
-            if at.mask.is_masked() {
-                world.blame(|| format!("CPU {me} waits for the others with interrupts masked"));
-            }
-            let cleared = std::mem::take(&mut world.cpus[me].cleared);
-            let skipped = match world.slip {
-                Slip::NoShootdown => true,
-                Slip::IdleShootdown => !cleared,
-                _ => false,
-            };
-            if skipped {
-                return;
-            }
-            world.count(if cleared {
-                "shootdown"
-            } else {
-                "shootdown without a translation of its own"
-            });
-            world.forget(me, space, range);
-            for other in (0..world.cpus.len()).filter(|&other| other != me) {
-                if world.alone {
-                    world.forget(other, space, range);
-                } else {
-                    world.cpus[other].asked.push((me, space, range));
-                    world.cpus[me].waits += 1;
-                }
-            }
-        }
-        loop {
-            let world = self.world();
-            if world.cpus[me].waits == 0 || world.fault.is_some() {
-                break;
-            }
-            drop(world);
-            at.hook.yield_at("vm_shootdown");
-        }
+        self.before_flush(at, range);
+        self.spaces
+            .flush(at.cpu, space, &mut || at.hook.yield_at("vm_shootdown"));
     }
 
     fn took_effect(&self, cpu: usize, step: Step) {
@@ -1389,42 +1799,68 @@ impl<M: IrqMask> Script<'_, M> {
         call(self.core, self.at, what, &mut alloc)
     }
 
-    /// The thread of this CPU reads or writes one word.
-    fn touch(&mut self, space: SpaceKey, addr: u64, access: Access) {
-        let (me, place, page) = (self.at.cpu, space.place(), addr & !(PAGE - 1));
-        {
-            // In the small campaigns the part says it.
-            let forget = self.campaign.cases().is_none() && self.one_in(4);
-            let mut world = self.world();
-            if world.doomed.contains(&space) {
-                return;
-            }
-            world.cpus[me].inside = Some(space);
-            if forget {
-                world.cpus[me].tlb.clear();
-            }
-        }
+    /// The program of this CPU, which is inside, reads or writes one word. `false` is a fault.
+    fn reaches(&self, place: usize, page: u64, access: Access) -> bool {
+        let me = self.at.cpu;
         let allows = |perm: Perm| match access {
+            Access::Read => perm != Perm::None,
             Access::Write => perm.writable(),
-            _ => perm != Perm::None,
+            Access::Execute => perm.executable(),
         };
-        // Others can take the page away again after each fault.
-        let mut tries = 0;
-        while tries < 8 {
-            tries += 1;
+        loop {
             self.at.hook.yield_at("vm_user");
             let mut world = self.world();
+            if world.fault.is_some() {
+                return true;
+            }
             let mut cached = world.cpus[me].tlb.iter();
             let hit = cached.find(|entry| entry.place == place && entry.page == page);
             let hit = hit.copied();
             if let Some(entry) = hit.filter(|entry| allows(entry.perm)) {
                 world.access(me, entry, access);
-                break;
+                return true;
             }
             drop(world);
             // One that allows less stays there until somebody drops it.
-            if hit.is_none() && self.walk(place, page).is_some_and(allows) {
-                continue;
+            if hit.is_some() || !self.walk(place, page).is_some_and(allows) {
+                return false;
+            }
+        }
+    }
+
+    /// The thread of this CPU has its program read or write one word.
+    fn touch(&mut self, space: SpaceKey, addr: u64, access: Access) {
+        let (me, place, page) = (self.at.cpu, space.place(), addr & !(PAGE - 1));
+        // In the small campaigns the part says it.
+        if self.campaign.cases().is_none() && self.one_in(4) {
+            self.world().cpus[me].tlb.clear();
+        }
+        // Others can take the page away again after each fault.
+        let mut tries = 0;
+        while tries < 8 {
+            tries += 1;
+            let reached = self.core.enter(space, |_, place, is_open| {
+                self.at.hook.yield_at("vm_enter");
+                self.world().cpus[me].inside = Some(space);
+                self.at.hook.yield_at("vm_inside");
+                let open = is_open();
+                self.world().told(me, space, open);
+                let reached = open.then(|| self.reaches(place, page, access));
+                self.world().cpus[me].inside = None;
+                reached
+            });
+            match reached {
+                None => {
+                    self.world().count("program without a space");
+                    break;
+                }
+                Some(true) => break,
+                Some(false) => {
+                    // It has left the program, and drops what refused it.
+                    let mut world = self.world();
+                    let tlb = &mut world.cpus[me].tlb;
+                    tlb.retain(|old| (old.place, old.page) != (place, page));
+                }
             }
             match self.call(What::Fault(space, addr, access)) {
                 Ok(4) => {
@@ -1434,11 +1870,7 @@ impl<M: IrqMask> Script<'_, M> {
                     }
                     self.at.hook.yield_at("vm_idle");
                 }
-                Ok(2..) => {
-                    let mut world = self.world();
-                    let tlb = &mut world.cpus[me].tlb;
-                    tlb.retain(|old| (old.place, old.page) != (place, page));
-                }
+                Ok(2..) => {}
                 Ok(0) => {
                     self.world().count("fault without a mapping");
                     break;
@@ -1450,7 +1882,6 @@ impl<M: IrqMask> Script<'_, M> {
                 Err(_) => break,
             }
         }
-        self.world().cpus[me].inside = None;
     }
 
     /// Read the tables from the top, or from a leaf table that this CPU remembers.
@@ -1540,13 +1971,22 @@ impl<M: IrqMask> Script<'_, M> {
         let home = slots.regions[pick % slots.regions.len()];
         // Behind these are the ones of forks. They come with a fork only.
         let mixed = matches!(self.campaign, Campaign::Mixed | Campaign::Short);
-        let ours = if mixed { 5 } else { slots.objects.len() };
+        let ours = if mixed { 6 } else { slots.objects.len() };
         for at in 0..ours {
             if world.life_of_object(slots.objects[at].0) == Life::Gone {
-                let pages = [1 << 28, 1 << 28, 600][at % 3];
-                let owner = (at >= 3).then(|| slots.spaces[at - 3]);
+                let owner = (3..5).contains(&at).then(|| slots.spaces[at - 3]);
                 if owner.is_none_or(|owner| world.life_of_space(owner) == Life::Live) {
-                    self.new_object(&mut world, &mut slots.objects[at], home, pages, owner);
+                    let made = if at == 5 {
+                        // This one asks the machine for the pages of code.
+                        drop(world);
+                        let (first, pages) = OBJECT_OF_CODE;
+                        let made = self.core.code_create(home, first, pages);
+                        world = self.world();
+                        made
+                    } else {
+                        self.core.object_create(home, pages_of(at), owner)
+                    };
+                    self.note_object(&mut world, &mut slots.objects[at], home, (at, owner), made);
                 }
             }
         }
@@ -1559,21 +1999,19 @@ impl<M: IrqMask> Script<'_, M> {
         }
     }
 
-    fn new_object(
+    fn note_object(
         &self,
         world: &mut World,
         slot: &mut (ObjectKey, Rights),
         home: RegionKey,
-        pages: u64,
-        owner: Option<SpaceKey>,
+        (at, owner): (usize, Option<SpaceKey>),
+        made: Result<(ObjectKey, Rights), VmError>,
     ) {
-        match self.core.object_create(home, pages, owner) {
+        match made {
             Ok(made) => {
                 let region = world.regions.iter().rev().find(|r| r.0 == home);
                 let region = region.expect("made here").1;
-                let alloc = &mut unlimited();
-                let model = &mut world.model;
-                let handle = model.vmo_create(region, pages, ObjectKind::Anonymous, false, alloc);
+                let handle = model_object(&mut world.model, region, pages_of(at), at == 5);
                 let handle = handle.expect("the reference has room");
                 if world.life_of_region(home) != Life::Live || handle.rights != made.1 {
                     world.blame(|| format!("{made:?} in a region that is closed"));
@@ -1583,6 +2021,7 @@ impl<M: IrqMask> Script<'_, M> {
                     id: handle.object,
                     home: region,
                     owner,
+                    is_code: at == 5,
                     life: Life::Live,
                 });
                 *slot = made;
@@ -1689,23 +2128,34 @@ impl<M: IrqMask> Script<'_, M> {
                     self.page()
                 };
                 let page = page + 8 * self.below(PAGE / 8);
-                let access = if self.one_in(2) {
-                    Access::Read
-                } else {
-                    Access::Write
+                let access = match self.below(8) {
+                    0 => Access::Execute,
+                    1..=3 => Access::Read,
+                    _ => Access::Write,
                 };
                 self.touch(space, page, access);
             }
             45..63 => {
                 let (start, end) = self.range();
                 let offset = [0, 1, 512, start / PAGE % (1 << 18)][self.below(4) as usize];
-                let perm = [Perm::R, Perm::RW, Perm::RW, Perm::RW, Perm::None, Perm::RX];
-                let less = self.one_in(6);
+                // Most requests obey the rules for the kind of the object.
+                let (usual, other) = match object.1.contains(Rights::EXECUTE) {
+                    true => (Perm::RX, Perm::RW),
+                    false => (Perm::RW, Perm::RX),
+                };
+                let perm = [Perm::R, usual, usual, usual, Perm::None, other];
+                let rights = match self.below(6) {
+                    0 => Rights::MAP_READ,
+                    1 => Rights::MAP_READ
+                        .union(Rights::MAP_WRITE)
+                        .union(Rights::EXECUTE),
+                    _ => object.1,
+                };
                 let request = Request {
                     start,
                     len: end - start,
                     object: object.0,
-                    rights: if less { Rights::MAP_READ } else { object.1 },
+                    rights,
                     offset: offset * PAGE,
                     perm: perm[self.below(6) as usize],
                     region,
@@ -1718,7 +2168,7 @@ impl<M: IrqMask> Script<'_, M> {
             }
             76..84 => {
                 let range = self.range();
-                let perm = [Perm::R, Perm::RW, Perm::None][self.below(3) as usize];
+                let perm = [Perm::R, Perm::RW, Perm::None, Perm::RX][self.below(4) as usize];
                 if let Ok(1..) = self.call(What::Protect(space, range, perm)) {
                     self.world().count("protect");
                 }
@@ -1797,7 +2247,7 @@ impl<M: IrqMask> Script<'_, M> {
             };
             let rights = slots.objects[0].1;
             for &object in objects.iter().filter(|_| kept) {
-                let mut old = slots.objects.iter_mut().skip(5);
+                let mut old = slots.objects.iter_mut().skip(6);
                 match old.find(|old| world.life_of_object(old.0) == Life::Gone) {
                     Some(old) => old.0 = object,
                     None => slots.objects.push((object, rights)),
@@ -1880,7 +2330,8 @@ impl<M: IrqMask> Script<'_, M> {
                 // The pages of this one are zero, whoever is just copying one of the other.
                 let mut made = self.slots().objects[1];
                 let mut world = self.world();
-                self.new_object(&mut world, &mut made, payer, 1 << 28, Some(space));
+                let new = self.core.object_create(payer, pages_of(0), Some(space));
+                self.note_object(&mut world, &mut made, payer, (0, Some(space)), new);
                 drop(world);
                 self.make(What::Map(space, whole(made, region)));
                 self.touch(space, ROOT + PAGE, Access::Read);
@@ -1940,33 +2391,58 @@ impl<M: IrqMask> Script<'_, M> {
         }
     }
 
-    /// First no thread may run there any more.
+    /// Programs can run there meanwhile.
     fn destroy_space(&mut self, space: SpaceKey) {
-        self.world().doomed.push(space);
-        loop {
-            let world = self.world();
-            if world.cpus.iter().all(|cpu| cpu.inside != Some(space)) {
-                break;
-            }
-            drop(world);
-            self.at.hook.yield_at("vm_idle");
+        let runs = |cpu: &Processor| cpu.inside == Some(space);
+        let mut world = self.world();
+        if world.cpus.iter().any(runs) {
+            world.count("end of a space with a program");
         }
+        drop(world);
         self.make(What::DestroySpace(space));
     }
 }
 
+/// How many pages the object in this place has. The last of the first six is code.
+fn pages_of(at: usize) -> u64 {
+    if matches!(at, 2 | 5) { 600 } else { 1 << 28 }
+}
+
+/// The same object in the reference. Two of code never exist at once, so they can be in one place.
+fn model_object(
+    model: &mut Vm,
+    home: RegionId,
+    pages: u64,
+    is_code: bool,
+) -> Result<ObjectHandle, VmError> {
+    let alloc = &mut unlimited();
+    if is_code {
+        model.vmo_pin(home, pages, ObjectKind::Sealed, PAGE, true, alloc)
+    } else {
+        model.vmo_create(home, pages, ObjectKind::Anonymous, false, alloc)
+    }
+}
+
 /// A machine whose CPUs have not done anything yet.
-fn machine(cpus: usize, short: bool, slip: Slip) -> Board {
+fn machine(cpus: usize, short: bool, whole: bool, slip: Slip) -> Board {
     let (tables, pages) = if short { (24, 7) } else { (320, 256) };
-    Board(Mutex::new(World {
+    // A page without a holder can still wait for a flush.
+    let size = PLACES.spaces + tables + 2 * pages;
+    let world = Mutex::new(World {
         slip,
         short,
-        tops: vec![vec![Entry::Poison; ROOTS]; PLACES[0]],
-        tables: vec![vec![Entry::Poison; FANOUT]; tables],
-        free_tables: (0..tables).collect(),
+        whole,
+        pool: (0..size).collect(),
+        taken: 0,
+        tops: vec![vec![Entry::Poison; ROOTS]; PLACES.spaces],
+        tables: vec![vec![Entry::Poison; FANOUT]; size],
+        tables_left: tables,
         early: BTreeSet::new(),
-        free_pages: (0..pages).collect(),
-        pages: vec![(0, 0); pages],
+        pages_left: pages,
+        pages: (0..size)
+            .map(|_| (0, 0))
+            .chain((0..CODE).map(|which| (0, CODE_VALUE + which)))
+            .collect(),
         stored: 0,
         ends: (USER_START, USER_END),
         cpus: (0..cpus).map(|_| Processor::default()).collect(),
@@ -1977,21 +2453,40 @@ fn machine(cpus: usize, short: bool, slip: Slip) -> Board {
         backing: BTreeMap::new(),
         values: BTreeMap::new(),
         clock: 0,
-        doomed: Vec::new(),
         alone: true,
         turns: None,
         tally: BTreeMap::new(),
         fault: None,
-    }))
+    });
+    let size = size + CODE as usize;
+    let port = Port(Arc::new(Ram {
+        words: (0..size).map(|_| OnceLock::new()).collect(),
+        records: (0..size).map(|_| AtomicU64::new(0)).collect(),
+        world,
+    }));
+    let places = (0..PLACES.spaces).map(|_| Space::empty()).collect();
+    let spaces = Spaces::new(port.clone(), places);
+    Board { spaces, port }
 }
 
-/// Make one region home to as many objects as it takes, and then touch a page that it pays for.
+/// Make one region home to as many objects as it takes, and then touch a page that it pays for, in a
+/// space with all the root slots that there are. A space with one more is refused and costs nothing.
 /// The answer is how many objects that were, and whether the page came.
 pub fn crowded_region() -> Result<(usize, bool), VmError> {
     let (alloc, mask) = (&mut unlimited(), Nest::default());
-    let core = VmCore::try_new(machine(1, false, Slip::None), [1, 1 << 14, 1], alloc)?;
+    let places = Places {
+        spaces: 1,
+        roots: 2,
+        objects: 1 << 14,
+        regions: 1,
+    };
+    let core = VmCore::try_new(machine(1, false, true, Slip::None), places, alloc)?;
     let region = core.region_create(u64::MAX)?;
-    let space = core.space_create(region, USER_START, USER_END)?;
+    let more = core.space_create(region, USER_START, 2 * ROOT + PAGE);
+    if more != Err(VmError::Limit) || core.charged(region) != Ok(0) {
+        return Err(VmError::Rule);
+    }
+    let space = core.space_create(region, USER_START, 2 * ROOT)?;
     let object = core.object_create(region, 1 << 28, None)?;
     let mut objects = 1;
     loop {
@@ -2006,19 +2501,93 @@ pub fn crowded_region() -> Result<(usize, bool), VmError> {
     Ok((objects, matches!(got, Resolved::Mapped { committed: true })))
 }
 
-/// Run one campaign with one seed. `Err` says that the run itself did not come to its end.
-pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String> {
+/// Ask a core that has a place for one space and one object for what it does not have: more places, code
+/// that is not in the image, and addresses beyond the last root slot. Then end all that there is. A region
+/// can only close if no refused call has left something there. `Err` names the first wrong answer.
+pub fn small_core() -> Result<(), String> {
+    let (alloc, mask) = (&mut unlimited(), Nest::default());
+    let places = Places {
+        spaces: 1,
+        roots: 2,
+        objects: 1,
+        regions: 1,
+    };
+    let failed = |error: VmError| format!("no core: {error:?}");
+    let core = VmCore::try_new(machine(1, false, true, Slip::None), places, alloc);
+    let core = core.map_err(failed)?;
+    let region = core.region_create(u64::MAX).map_err(failed)?;
+    let right = |what: String, got: Result<(), VmError>, want| match got == want {
+        true => Ok(()),
+        false => Err(format!("{what}: {got:?} and not {want:?}")),
+    };
+    let code = |(first, pages)| {
+        let got = core.code_create(region, first, pages);
+        (
+            format!("{pages} pages of code from {first:#x}"),
+            got.map(drop),
+        )
+    };
+    for part in [
+        (0, 0),
+        (0, CODE + 1),
+        (CODE, 1),
+        (u64::MAX, 1),
+        (u64::MAX, 2),
+    ] {
+        let (what, got) = code(part);
+        right(what, got, Err(VmError::Range))?;
+    }
+    let (object, _) = core.object_create(region, 1, None).map_err(failed)?;
+    let (what, got) = code((0, 1));
+    right(what, got, Err(VmError::Limit))?;
+    let more = core.object_create(region, 1, None).map(drop);
+    right("one more object".into(), more, Err(VmError::Limit))?;
+
+    let space = core.space_create(region, USER_START, 2 * ROOT);
+    let space = space.map_err(failed)?;
+    let more = core.space_create(region, USER_START, 2 * ROOT).map(drop);
+    right("one more space".into(), more, Err(VmError::Limit))?;
+    for addr in [
+        2 * ROOT - PAGE,
+        2 * ROOT,
+        3 * ROOT,
+        USER_END - PAGE,
+        u64::MAX,
+    ] {
+        let got = core.fault(rest(&mask), space, addr, Access::Read, alloc);
+        let mapping = core.mapping_at(rest(&mask), space, addr);
+        let event = matches!(got, Ok(Resolved::Event(vm::FaultEvent::NoMapping)));
+        if !event || !matches!(mapping, Ok(None)) {
+            return Err(format!("address {addr:#x}: {got:?} and {mapping:?}"));
+        }
+    }
+    let ended = core.object_destroy(rest(&mask), object);
+    right("the end of the object".into(), ended, Ok(()))?;
+    let (key, _) = core.code_create(region, CODE - 1, 1).map_err(failed)?;
+    let ended = core.object_destroy(rest(&mask), key);
+    right("the end of the code".into(), ended, Ok(()))?;
+    let ended = core.space_destroy(rest(&mask), space, alloc);
+    right("the end of the space".into(), ended, Ok(()))?;
+    let ended = core.region_close(rest(&mask), region, alloc).map(drop);
+    right("the end of the region".into(), ended, Ok(()))
+}
+
+/// Run one campaign with one seed. With `whole` a flush drops all of a space, as [`Spaces`] wants it, and
+/// the tables that it writes are compared. `Err` says that the run itself did not come to its end.
+pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Outcome, String> {
     let cpus = match campaign.cases() {
         Some(_) => 2,
         None => 2 + (seed % 3) as usize,
     };
-    let board = machine(cpus, campaign == Campaign::Short, slip);
+    let board = machine(cpus, campaign == Campaign::Short, whole, slip);
+    let mut places = PLACES;
     if campaign == Campaign::Forks {
         // A fork looks at each root slot, so there are only a few.
+        places.roots = 4;
         board.world().ends = (USER_START, 4 * ROOT);
     }
     let failed = |error: VmError| format!("no core: {error:?}");
-    let mut core = VmCore::try_new(board, PLACES, &mut unlimited()).map_err(failed)?;
+    let mut core = VmCore::try_new(board, places, &mut unlimited()).map_err(failed)?;
     let slots = Mutex::new(first_slots(&core, campaign, cpus).map_err(failed)?);
 
     let steps = match campaign {
@@ -2105,7 +2674,7 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
     };
     let explore = || cpu::explore_with_mode(cpus, mode, seed, 1 << 17, on_cpu);
     let Ok(ran) = catch_unwind(AssertUnwindSafe(explore)) else {
-        let world = core.hardware().0.lock();
+        let world = core.hardware().ram().world.lock();
         let mut world = world.unwrap_or_else(PoisonError::into_inner);
         world.blame(|| "a virtual CPU panicked".to_owned());
         return Ok(world.outcome());
@@ -2165,24 +2734,43 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
         slots.spaces.push(key);
     }
     let private = slots.spaces.iter().take(owners).map(|space| Some(*space));
+    let code = matches!(campaign, Campaign::Mixed | Campaign::Short).then_some(None);
     for (at, only) in std::iter::repeat_n(None, objects)
         .chain(private)
+        .chain(code)
         .enumerate()
     {
-        let pages = if at == 2 && regions == 3 {
-            600
-        } else {
-            1 << 28
+        // The small ones are for the scripts that also end objects.
+        let pages = if regions == 3 { pages_of(at) } else { 1 << 28 };
+        let made = match at {
+            5 => core.code_create(owner.0, OBJECT_OF_CODE.0, OBJECT_OF_CODE.1)?,
+            _ => core.object_create(owner.0, pages, only)?,
         };
-        let made = core.object_create(owner.0, pages, only)?;
         let mut world = core.hardware().world();
-        let model = &mut world.model;
-        let handle = model.vmo_create(owner.1, pages, ObjectKind::Anonymous, false, alloc)?;
+        // What the image does not have is refused, and the region has nothing of it then.
+        let strange = [
+            (41, 600),
+            (CODE, 1),
+            (0, CODE + 1),
+            (0, 0),
+            (u64::MAX, 1),
+            (1, u64::MAX),
+        ];
+        for (first, pages) in strange.into_iter().filter(|_| at == 5) {
+            drop(world);
+            let got = core.code_create(owner.0, first, pages);
+            world = core.hardware().world();
+            if got != Err(VmError::Range) {
+                world.blame(|| format!("{pages} pages of code from {first} on: {got:?}"));
+            }
+        }
+        let handle = model_object(&mut world.model, owner.1, pages, at == 5)?;
         world.objects.push(Object {
             key: Some(made.0),
             id: handle.object,
             home: owner.1,
             owner: only,
+            is_code: at == 5,
             life: Life::Live,
         });
         slots.objects.push(made);
@@ -2218,9 +2806,11 @@ fn first_fork(core: &VmCore<Board>, slots: &mut Slots) -> Result<(), VmError> {
     let write = |page| {
         go(What::Fault(parent, page, Access::Write))?;
         let mut world = core.hardware().world();
+        world.cpus[0].inside = Some(parent);
         for (.., entry) in world.installed(parent.place(), (page, page + PAGE)) {
             world.access(0, entry, Access::Write);
         }
+        world.cpus[0].inside = None;
         Ok::<(), VmError>(())
     };
     let shared = whole(slots.objects[0], slots.regions[1]);
@@ -2265,12 +2855,15 @@ fn clean_up(core: &mut VmCore<Board>) {
     take_apart(core, Life::Closing);
     compare(core);
     census(core);
+    core.hardware().compare_tables();
     take_apart(core, Life::Live);
     census(core);
+    core.hardware().compare_tables();
     let mut world = core.hardware().world();
+    let used = |table: &&Vec<Entry>| table[0] != Entry::Poison;
     let left = (
-        world.tables.len() - world.free_tables.len(),
-        world.pages.len() - world.free_pages.len(),
+        world.tables.iter().filter(used).count(),
+        world.pages.iter().filter(|page| page.0 != 0).count(),
         world.cpus.iter().map(|cpu| cpu.tlb.len()).sum::<usize>(),
     );
     if left != (0, 0, 0) {

@@ -269,6 +269,29 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     assert!(!tables.maps_boot_data(root, u64::MAX, 2));
     assert!(!tables.maps_boot_data(root, rw_vaddr, 0));
     assert!(!tables.maps_boot_data(root + 4096, rw_vaddr, 1));
+    // The first question after threads have run comes when the CPU has used these entries.
+    let used = PTE_ACCESSED | PTE_DIRTY;
+    let block = (0x2000_0000_u64 >> 21) as usize;
+    tables.pml4.entries[0] |= PTE_ACCESSED;
+    tables.pdpt.entries[0] |= PTE_ACCESSED;
+    tables.pts[0].entries[rw_idx] |= used;
+    tables.pds[0].entries[block] |= used;
+    assert!(tables.maps_boot_data(root, rw_vaddr, 4097));
+    assert!(tables.maps_boot_data(root, 0x2000_0000, 4097));
+    for bit in [
+        PTE_PRESENT,
+        PTE_NO_EXECUTE,
+        PTE_WRITABLE,
+        PTE_USER,
+        PTE_GLOBAL,
+    ] {
+        tables.pts[0].entries[rw_idx] ^= bit;
+        tables.pds[0].entries[block] ^= bit;
+        assert!(!tables.maps_boot_data(root, rw_vaddr, 1), "{bit:#x}");
+        assert!(!tables.maps_boot_data(root, 0x2000_0000, 1), "{bit:#x}");
+        tables.pts[0].entries[rw_idx] ^= bit;
+        tables.pds[0].entries[block] ^= bit;
+    }
     tables.pts[0].entries[rw_idx] ^= 4096;
     assert!(!tables.maps_boot_data(root, rw_vaddr, 1));
     tables.pdpt.entries[1] = 0;
@@ -6808,6 +6831,149 @@ fn fos_3k4gv_x86_tick_goes_on_where_it_was() {
     for (counted, passed) in [(0, 0), (0, 1_000_000), (5, 0), (u32::MAX, 1)] {
         assert_eq!(user::tick_count(counted, passed), unmeasured);
     }
+}
+
+/// What a processor lets ring 3 do through three links and a leaf: where it leads, and whether the
+/// program can read, write and run there. By the SDM, volume 3, 4.6 and 4.7.
+fn ring3_access(links: [u64; 3], leaf: u64) -> Option<(u64, [bool; 3])> {
+    use fos_frame_x86_64::paging::{
+        ADDR_MASK_4K, PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE,
+    };
+    let all = |bit: u64| links.iter().chain([&leaf]).all(|entry| entry & bit != 0);
+    let huge = links.iter().any(|link| link & PTE_HUGE != 0);
+    let run = links
+        .iter()
+        .chain([&leaf])
+        .all(|entry| entry & PTE_NO_EXECUTE == 0);
+    let there = all(PTE_PRESENT) && all(PTE_USER) && !huge;
+    there.then_some((leaf & ADDR_MASK_4K, [true, all(PTE_WRITABLE), run]))
+}
+
+/// `fos-gmu0o.3.3`: an entry allows what its permission says and nothing else, and no processor has
+/// a reason to write to it.
+#[test]
+fn fos_gmu0o_3_3_x86_program_entries_allow_what_they_say() {
+    use fos_frame_api::mmu::Perm;
+    use fos_frame_x86_64::paging::{
+        ADDR_MASK_4K, PTE_ACCESSED, PTE_DIRTY, program_leaf, program_link,
+    };
+    const OTHER: u64 = 1 << 3 | 1 << 4 | 1 << 7 | 1 << 8 | 0xE00 | 0x7FF << 52;
+    for page in [0x1000, 0x4020_1000, ADDR_MASK_4K] {
+        let links = [
+            program_link(0x2000),
+            program_link(page),
+            program_link(0x9000),
+        ];
+        assert_eq!(links[1] & ADDR_MASK_4K, page);
+        for (perm, allowed) in [
+            (Perm::Read, [true, false, false]),
+            (Perm::ReadWrite, [true, true, false]),
+            (Perm::ReadExec, [true, false, true]),
+        ] {
+            let leaf = program_leaf(page, perm);
+            assert_eq!(ring3_access(links, leaf), Some((page, allowed)), "{perm:?}");
+            assert!(leaf & PTE_ACCESSED != 0 && (leaf & PTE_DIRTY != 0) == allowed[1]);
+            assert_eq!(leaf & OTHER, 0, "caches, global, another size or a key");
+        }
+        assert_eq!(program_leaf(page, Perm::None), 0);
+        for link in links {
+            assert_eq!((link & PTE_ACCESSED, link & OTHER), (PTE_ACCESSED, 0));
+        }
+    }
+}
+
+/// `fos-gmu0o.3.3`: whatever stops a program of an address space, it goes on with all that it had,
+/// and only a fault that it can repair counts as one.
+#[test]
+fn fos_gmu0o_3_3_x86_a_program_of_a_space_goes_on_with_all_it_had() {
+    use fos_frame_api::space::{Access, Stop};
+    use fos_frame_x86_64::user::{RAX, RSP, ThreadState, USER_RFLAGS};
+    let mut program = user::Program::new(0x40_0080, [7, 8, 9]);
+    let plan = program.plan().unwrap();
+    assert_eq!(
+        (plan.transfer, plan.pc, plan.sp, plan.flags),
+        (
+            UserReturnPlan::CheckedIretqWithFixup,
+            0x40_0080,
+            0,
+            USER_RFLAGS
+        )
+    );
+    let (regs, thread) = program.registers();
+    let mut first = [0; 16];
+    (first[7], first[6], first[2]) = (7, 8, 9);
+    assert_eq!((*regs, *thread), (first, ThreadState::FRESH));
+
+    // CF, ZF and DF are the program's own. RSP is not among the saved registers.
+    let regs = core::array::from_fn(|reg| {
+        if reg == RSP {
+            0
+        } else {
+            0x1111 * (reg as u64 + 1)
+        }
+    });
+    let trap = UserTrap {
+        pc: 0x40_0123,
+        sp: 0x7000_0008,
+        status: USER_RFLAGS | 0x441 | 0x4_0000,
+        syndrome: user::SYSCALL_SYNDROME,
+        far: 0xABCD_E123,
+        value: regs[RAX],
+        mask: regs[2],
+        regs,
+    };
+    let check = |syndrome: u64, stop: Stop| {
+        let mut program = program.clone();
+        assert_eq!(
+            program.stopped(&UserTrap { syndrome, ..trap }),
+            stop,
+            "{syndrome:x}"
+        );
+        let plan = program.plan().unwrap();
+        assert_eq!(
+            (plan.pc, plan.sp, plan.value),
+            (trap.pc, trap.sp, regs[RAX])
+        );
+        assert_eq!(plan.flags, USER_RFLAGS | 0x441);
+        let mut kept = regs;
+        kept[RSP] = trap.sp;
+        assert_eq!(
+            (*program.registers().0, program.result()),
+            (kept, regs[RAX])
+        );
+        assert_eq!(plan.transfer, UserReturnPlan::CheckedIretqWithFixup);
+    };
+    check(user::SYSCALL_SYNDROME, Stop::Call);
+    check(user::TICK_SYNDROME, Stop::Turn);
+    // Bit 0 says that there was an entry, and bits 1, 2 and 4 a write, ring 3 and a fetch. Any
+    // other bit is a broken table, a key or a shadow stack.
+    for error in 0..=0xFFFF_u32 {
+        let syndrome = user::fault_syndrome(14, error);
+        let access = match error & !1 {
+            0b0_0100 => Some(Access::Read),
+            0b0_0110 => Some(Access::Write),
+            0b1_0100 => Some(Access::Execute),
+            _ => None,
+        };
+        let address = trap.far;
+        let fault = access.map(|access| Stop::Fault { address, access });
+        check(syndrome, fault.unwrap_or(Stop::Refused(syndrome)));
+    }
+    for vector in (0..=255).filter(|&vector| vector != 14) {
+        for error in [0, 0b100, 0b110, 0b1_0100] {
+            let syndrome = user::fault_syndrome(vector, error);
+            check(syndrome, Stop::Refused(syndrome));
+            let refused = user::refused_return(vector, error);
+            check(refused, Stop::Refused(refused));
+        }
+    }
+    // Right behind the last address of a program there is no next instruction.
+    let end = UserTrap {
+        pc: 0x0000_8000_0000_0000,
+        ..trap
+    };
+    assert_eq!(program.stopped(&end), Stop::Call);
+    assert_eq!(program.plan(), None);
 }
 
 #[test]

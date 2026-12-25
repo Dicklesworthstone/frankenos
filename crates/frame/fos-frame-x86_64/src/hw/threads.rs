@@ -17,11 +17,12 @@ use fos_frame_mm::{BootFrames, IrqMask, Patience};
 use super::{
     AlignedPage, BootCell, CALIBRATED_TICK, HandoffConfig, MSR_X2APIC_EOI, MSR_X2APIC_ICR,
     MSR_X2APIC_ID, MSR_X2APIC_INIT_CNT, MSR_X2APIC_LVT_TIMER, MarkerBuf, PmClock, STUCK_COUNTS,
-    USER_CPUS, com1_write_str, counter_sample, halt_once, poweroff_qemu, rdmsr, rdtsc,
+    USER_CPUS, UserTrap, com1_write_str, counter_sample, halt_once, poweroff_qemu, rdmsr, rdtsc,
     read_x86_clock_serialized, smp, take_pending_irq, user_cpu, wrmsr,
 };
-use crate::idt::{VECTOR_CALL, VECTOR_LOOK, VECTOR_TIMER};
+use crate::idt::{VECTOR_CALL, VECTOR_LOOK, VECTOR_TICK, VECTOR_TIMER};
 use crate::paging::EarlyPageTables;
+use crate::user::TICK_SYNDROME;
 
 /// How many threads there can be at a time.
 pub const STACKS: usize = 64;
@@ -66,10 +67,7 @@ static RUNS: AtomicBool = AtomicBool::new(false);
 static COUNTER: Rate = Rate::new();
 static TIMER: Rate = Rate::new();
 
-// SAFETY: The two look stubs are the timer's with another handler and its one
-// argument: they run on interrupt gates, save what a call may change, keep the stack
-// aligned and end in `fos_x86_return`, perhaps on another processor, because their frame
-// lies on the thread's own stack. `fos_x86_thread_switch` has a word that the caller may write, a mask
+// SAFETY: `fos_x86_thread_switch` has a word that the caller may write, a mask
 // of all ones or zero, and the stack pointer of a stack that `Saved::take` gave to
 // this processor and that this same code or `spawn` has saved. It pushes the
 // registers that a call keeps, and after the one store that gives the old stack
@@ -79,31 +77,10 @@ static TIMER: Rate = Rate::new();
 // with the third one, on an aligned stack.
 #[allow(unsafe_code)]
 mod stubs {
-    use super::{fos_x86_look_handler, fos_x86_thread_main, global_asm};
+    use super::{fos_x86_thread_main, global_asm};
 
     global_asm!(
         ".text",
-        ".global fos_x86_call_stub",
-        "fos_x86_call_stub:",
-        "push rdi",
-        "mov edi, 1",
-        "jmp 2f",
-        ".global fos_x86_look_stub",
-        "fos_x86_look_stub:",
-        "push rdi",
-        "xor edi, edi",
-        "2:",
-        "cld",
-        "clac",
-        ".irp r,rax,rcx,rdx,rsi,r8,r9,r10,r11",
-        "push \\r",
-        ".endr",
-        "call {look}",
-        ".irp r,r11,r10,r9,r8,rsi,rdx,rcx,rax",
-        "pop \\r",
-        ".endr",
-        "pop rdi",
-        "jmp fos_x86_return",
         ".global fos_x86_thread_switch",
         "fos_x86_thread_switch:",
         ".irp r,rbp,rbx,r12,r13,r14,r15",
@@ -234,7 +211,6 @@ mod stubs {
         "pop \\r",
         ".endr",
         "ret",
-        look = sym fos_x86_look_handler,
         main = sym fos_x86_thread_main,
     );
 }
@@ -249,22 +225,10 @@ struct Held {
 // What `fos_x86_keep` calls is Rust's again, and it only hands on the argument.
 #[allow(unsafe_code, improper_ctypes)]
 unsafe extern "sysv64" {
-    fn fos_x86_look_stub();
-    fn fos_x86_call_stub();
     fn fos_x86_thread_start();
     fn fos_x86_thread_switch(leaves: *const u64, keeps: u64, sp: u64);
     fn fos_x86_hold(pattern: u64, turns: u64) -> Held;
     fn fos_x86_keep(pattern: u64, call: extern "sysv64" fn(&&dyn Fn()), with: &&dyn Fn()) -> Held;
-}
-
-/// The address for the gate of [`VECTOR_LOOK`].
-pub(super) fn look_stub() -> u64 {
-    fos_x86_look_stub as *const () as usize as u64
-}
-
-/// The address for the gate of [`VECTOR_CALL`].
-pub(super) fn call_stub() -> u64 {
-    fos_x86_call_stub as *const () as usize as u64
 }
 
 /// The number of this processor: zero for the boot processor, and its slot plus
@@ -277,6 +241,11 @@ pub fn cpu() -> usize {
 
 fn here() -> &'static Part {
     &PARTS[cpu()]
+}
+
+/// Whether this runs on a thread. Interrupts are masked, or it stays on this processor anyway.
+pub(super) fn on_thread() -> bool {
+    here().processor.thread().is_some()
 }
 
 /// The threads, for a processor that takes part. Its interrupts are masked, or it is
@@ -322,17 +291,27 @@ impl IrqMask for Interrupts {
     }
 }
 
-/// The interrupt is finished at the controller first, because the thread may go
-/// on elsewhere before this returns.
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-extern "sysv64" fn fos_x86_look_handler(other: u32) {
+/// A look or a call, and a tick that came when no program had a turn: nobody has to do
+/// anything about that one. The interrupt is finished at the controller first, because
+/// the thread may go on elsewhere before this returns.
+pub(super) extern "sysv64" fn fos_x86_look_handler(vector: usize) {
     wrmsr(MSR_X2APIC_EOI, 0);
     // A processor on its boot stack waits for its call, or is on its way out.
-    if here().processor.thread().is_some()
+    if vector != VECTOR_TICK
+        && here().processor.thread().is_some()
         && let Some(hooks) = hooks()
     {
-        hooks.look(other != 0);
+        hooks.look(vector == VECTOR_CALL);
+    }
+}
+
+/// A program's turn is over, and interrupts are masked. If a look or a call ended it,
+/// the scheduler has not heard of it: the same vector comes here once more and is taken
+/// when the kernel lets it in.
+pub(super) fn hand_on(turn: &UserTrap) {
+    if turn.syndrome == TICK_SYNDROME && turn.far != VECTOR_TICK as u64 {
+        let own = rdmsr(MSR_X2APIC_ID) << 32;
+        wrmsr(MSR_X2APIC_ICR, own | 0x4000 | turn.far);
     }
 }
 
@@ -512,21 +491,23 @@ pub(super) fn stop_at_double_fault(rsp: u64) {
     stop_at_guard(rsp.wrapping_sub(8));
 }
 
-/// A secondary offers itself and stays for one run, if there is one.
-pub fn serve() {
+/// A secondary offers itself for one run after the other.
+pub fn serve() -> ! {
     let part = here();
     let own = rdmsr(MSR_X2APIC_ID) as u32;
     part.apic.store(own, Ordering::Release);
     let seat = &part.processor.seat;
-    seat.wait();
-    while !seat.is_called() {
-        halt_once();
+    loop {
+        seat.wait();
+        while !seat.is_called() {
+            halt_once();
+        }
+        if let Some(hooks) = hooks() {
+            hooks.take_part();
+        }
+        be_quiet();
+        seat.leave();
     }
-    if let Some(hooks) = hooks() {
-        hooks.take_part();
-    }
-    be_quiet();
-    seat.leave();
 }
 
 /// No timer runs here any more, and none is pending.

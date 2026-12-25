@@ -7,10 +7,12 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::mem;
+use core::mem::{self, ManuallyDrop};
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 
+use fos_frame_api::mmu;
+use fos_frame_api::space::{self, Machine, Over, Spaces};
 use fos_frame_sync::{AllocBudget, IrqMask, IrqSpinMutex, IrqSpinMutexGuard, YieldHook};
 use fos_nucleus_collections::FallibleVec;
 
@@ -33,9 +35,12 @@ pub const OBJECT_LOCK_BASE: u64 = 0x4E55_4330_5200_0000;
 /// The first address and the one after the last.
 pub type Span = (u64, u64);
 
-/// Where a call runs: its CPU, the interrupt mask of that CPU and the lab's hook.
+/// Where a call runs: its CPU, the interrupt mask and the lab's hook.
 pub struct At<'a, M: IrqMask> {
+    /// Where it began. The caller can be on another CPU before it ends, so nothing
+    /// may depend on this. The locks record it.
     pub cpu: usize,
+    /// That of the CPU which asks, so it is the right one there, too.
     pub mask: &'a M,
     pub hook: &'a dyn YieldHook,
 }
@@ -76,8 +81,8 @@ pub enum Step {
 
 /// The page tables, the page pool and the other CPUs, as Frame provides them.
 ///
-/// Only [`Hardware::flush`] may wait for another CPU. All others can be called
-/// while a lock is held.
+/// Only [`Hardware::flush`] and [`Hardware::close`] may wait for another CPU. All
+/// others can be called while a lock is held.
 pub trait Hardware {
     /// One page table. Whoever has the value has its page.
     type Table;
@@ -87,35 +92,126 @@ pub trait Hardware {
 
     /// Provide an empty top table for the space in this place.
     fn open(&self, space: usize) -> bool;
-    /// No CPU uses that top table any more, and nothing hangs from it.
-    fn close(&self, space: usize);
+    /// No CPU uses that top table any more, and nothing hangs from it. This may wait
+    /// for other CPUs, as [`Hardware::flush`] does.
+    fn close<M: IrqMask>(&self, at: At<'_, M>, space: usize);
     /// An empty page table from the pool.
     fn take_table(&self) -> Option<Self::Table>;
+    /// The table is out of the tree, and a flush has come since.
     fn give_table(&self, table: Self::Table);
     /// A page of zeros from the pool.
     fn take_frame(&self) -> Option<Self::Frame>;
-    /// The answer is whether that was the last holder.
+    /// One holder of a page of code that is part of the image, if there is such a page.
+    fn code(&self, which: u64) -> Option<Self::Frame>;
+    /// The answer is whether that was the last holder of a page from the pool.
     fn give_frame(&self, frame: Self::Frame) -> bool;
     /// One holder more for the same page. There are never more than objects.
     fn share(&self, frame: &Self::Frame) -> Self::Frame;
-    /// Whether the page has another holder. If not, this CPU sees all that the
-    /// others did with the page before they gave it back.
+    /// Whether the page has another holder, or is one of code. If not, this CPU sees
+    /// all that the others did with the page before they gave it back.
     fn is_shared(&self, frame: &Self::Frame) -> bool;
     /// Give one page the contents of another.
     fn copy(&self, from: &Self::Frame, to: &mut Self::Frame);
-    /// Let the walk through this entry reach `below`, or nothing.
-    fn link(&self, above: Above<'_, Self::Table>, index: usize, below: Option<&Self::Table>);
+    /// Let the walk through this empty entry reach `below`, which is new.
+    fn link(&self, above: Above<'_, Self::Table>, index: usize, below: &mut Self::Table);
+    /// Let the walk through this entry, which leads to `below`, reach nothing.
+    fn unlink(&self, above: Above<'_, Self::Table>, index: usize, below: &mut Self::Table);
     /// Let this entry of a leaf table translate to `frame`. An entry that is
     /// already there translates to the same one, maybe with another permission.
     fn install(&self, leaf: &mut Self::Table, index: usize, frame: &Self::Frame, perm: Perm);
-    /// Let this entry of a leaf table translate to nothing.
+    /// Let this entry of a leaf table translate to nothing. The page stays out of
+    /// the pool because of it until it is settled, or until the table goes back.
     fn clear(&self, leaf: &mut Self::Table, index: usize);
+    /// A flush has come since this entry was cleared, if it was.
+    fn settle(&self, leaf: &mut Self::Table, index: usize);
     /// Return when no CPU uses a translation of a page in the range that was
     /// cleared before this call, nor walks through a table that was unlinked
     /// before it and stood above such a page.
     fn flush<M: IrqMask>(&self, at: At<'_, M>, space: usize, range: Span);
     /// For a recorder of histories.
     fn took_effect(&self, _cpu: usize, _step: Step) {}
+}
+
+impl<M: Machine, S: AsRef<[space::Space]>> Hardware for Spaces<M, S> {
+    type Table = space::Table;
+    type Frame = space::Page;
+
+    fn open(&self, space: usize) -> bool {
+        self.open(space)
+    }
+
+    fn close<M2: IrqMask>(&self, at: At<'_, M2>, space: usize) {
+        self.close(at.cpu, space, &mut || at.hook.yield_at("vm_shootdown"));
+    }
+
+    fn take_table(&self) -> Option<Self::Table> {
+        self.take_table()
+    }
+
+    fn give_table(&self, table: Self::Table) {
+        self.give_table(table);
+    }
+
+    fn take_frame(&self) -> Option<Self::Frame> {
+        self.take_page()
+    }
+
+    fn code(&self, which: u64) -> Option<Self::Frame> {
+        self.code(u32::try_from(which).ok()?)
+    }
+
+    fn give_frame(&self, frame: Self::Frame) -> bool {
+        self.give_page(frame)
+    }
+
+    fn share(&self, frame: &Self::Frame) -> Self::Frame {
+        self.share(frame)
+    }
+
+    fn is_shared(&self, frame: &Self::Frame) -> bool {
+        self.is_shared(frame)
+    }
+
+    fn copy(&self, from: &Self::Frame, to: &mut Self::Frame) {
+        self.copy(from, to);
+    }
+
+    fn link(&self, above: Above<'_, Self::Table>, index: usize, below: &mut Self::Table) {
+        self.link(over(above), index, below);
+    }
+
+    fn unlink(&self, above: Above<'_, Self::Table>, index: usize, below: &mut Self::Table) {
+        self.unlink(over(above), index, below);
+    }
+
+    fn install(&self, leaf: &mut Self::Table, index: usize, frame: &Self::Frame, perm: Perm) {
+        let perm = match perm {
+            Perm::None => mmu::Perm::None,
+            Perm::R => mmu::Perm::Read,
+            Perm::RW => mmu::Perm::ReadWrite,
+            Perm::RX => mmu::Perm::ReadExec,
+        };
+        self.install(leaf, index, frame, perm);
+    }
+
+    fn clear(&self, leaf: &mut Self::Table, index: usize) {
+        self.clear(leaf, index);
+    }
+
+    fn settle(&self, leaf: &mut Self::Table, index: usize) {
+        self.settle(leaf, index);
+    }
+
+    fn flush<M2: IrqMask>(&self, at: At<'_, M2>, space: usize, _range: Span) {
+        self.flush(at.cpu, space, &mut || at.hook.yield_at("vm_shootdown"));
+    }
+}
+
+fn over(above: Above<'_, space::Table>) -> Over<'_> {
+    match above {
+        Above::Top(place) => Over::Top(place),
+        Above::Table(table) => Over::Table(table),
+    }
 }
 
 /// A place and how often it had been given back when it was given out.
@@ -397,20 +493,51 @@ fn filled<T>(
     Ok(values.into_boxed_slice())
 }
 
-/// One value in an allocation of its own.
-struct Link<T>(Box<[T]>);
+/// One value in an allocation of its own. The array makes it one word long.
+struct Link<T>(Box<[T; 1]>);
 
 impl<T> Deref for Link<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        &self.0[0]
+        let [value] = &*self.0;
+        value
     }
 }
 
 impl<T> DerefMut for Link<T> {
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.0[0]
+        let [value] = &mut *self.0;
+        value
+    }
+}
+
+/// A node in its place below a root or another node, or in a [`Chain`]. Dropping it there does
+/// nothing: who takes a tree apart has one node after the other ([`Chain::fell`]). So nothing calls
+/// itself as often as a tree is deep, and the stack of a caller has a bound that can be read off.
+struct Hung<T>(ManuallyDrop<Link<T>>);
+
+impl<T> Hung<T> {
+    fn new(node: Link<T>) -> Self {
+        Self(ManuallyDrop::new(node))
+    }
+
+    fn down(self) -> Link<T> {
+        ManuallyDrop::into_inner(self.0)
+    }
+}
+
+impl<T> Deref for Hung<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for Hung<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }
 
@@ -422,13 +549,17 @@ struct Node<S, X> {
     used: u16,
     slots: Box<[S]>,
     /// Empty at the last level.
-    below: Box<[Option<Link<Self>>]>,
-    next: Option<Link<Self>>,
+    below: Box<[Option<Hung<Self>>]>,
+    next: Option<Hung<Self>>,
 }
 
 /// A page table with its companion. Each slot says which mapping owns all that
 /// is below it, by its place in [`Root::entries`] plus one, or 0.
-type Table<T> = Node<u32, T>;
+type Table<T> = Node<Owner, T>;
+/// There are 512 of these for each table.
+type Owner = u16;
+/// The longest list of entries. A slot can name each of them.
+const MOST_ENTRIES: usize = 1 << 15;
 /// The pages of an object. Only the last level has slots.
 type Index<F> = Node<Page<F>, ()>;
 
@@ -459,21 +590,22 @@ impl<S, X> Node<S, X> {
             below,
             next: None,
         });
-        Ok(Link(cell.into_boxed_slice()))
+        let cell = cell.into_boxed_slice().try_into().ok();
+        Ok(Link(cell.expect("a link has one node")))
     }
 }
 
 impl<T> Link<Table<T>> {
     /// Only the page table is left. The companion goes back to the heap.
     fn into_own(self) -> T {
-        let mut cell = self.0.into_vec();
-        cell.pop().expect("a link has one node").own
+        let [node] = *self.0;
+        node.own
     }
 }
 
 /// Nodes that are not in a tree, without memory of its own.
 struct Chain<S, X> {
-    first: Option<Link<Node<S, X>>>,
+    first: Option<Hung<Node<S, X>>>,
     len: usize,
 }
 
@@ -489,15 +621,30 @@ impl<S, X> Default for Chain<S, X> {
 impl<S, X> Chain<S, X> {
     fn push(&mut self, mut node: Link<Node<S, X>>) {
         node.next = self.first.take();
-        self.first = Some(node);
+        self.first = Some(Hung::new(node));
         self.len += 1;
     }
 
     fn pop(&mut self) -> Option<Link<Node<S, X>>> {
-        let mut node = self.first.take()?;
+        let mut node = self.first.take()?.down();
         self.first = node.next.take();
         self.len -= 1;
         Some(node)
+    }
+
+    /// The next node, without those below it. They are the next ones.
+    fn fell(&mut self) -> Option<Link<Node<S, X>>> {
+        let mut node = self.pop()?;
+        for below in node.below.iter_mut().filter_map(Option::take) {
+            self.push(below.down());
+        }
+        Some(node)
+    }
+}
+
+impl<S, X> Drop for Chain<S, X> {
+    fn drop(&mut self) {
+        while self.fell().is_some() {}
     }
 }
 
@@ -528,11 +675,11 @@ struct Slot<'a, T> {
     above: Above<'a, T>,
     index: usize,
     used: &'a mut u16,
-    owner: &'a mut u32,
-    below: &'a mut Option<Link<Table<T>>>,
+    owner: &'a mut Owner,
+    below: &'a mut Option<Hung<Table<T>>>,
 }
 
-fn set_owner(used: &mut u16, owner: &mut u32, id: u32) {
+fn set_owner(used: &mut u16, owner: &mut Owner, id: Owner) {
     *used += u16::from(id != 0);
     *used -= u16::from(*owner != 0);
     *owner = id;
@@ -556,7 +703,7 @@ impl<'a, T> Slot<'a, T> {
     fn deepen<H: Hardware<Table = T>>(
         self,
         hardware: &H,
-        spare: &mut Chain<u32, T>,
+        spare: &mut Chain<Owner, T>,
     ) -> &'a mut Table<T> {
         let Self {
             above,
@@ -574,14 +721,14 @@ impl<'a, T> Slot<'a, T> {
                 table.used = FANOUT_4K as u16;
                 *owner = 0;
             }
-            hardware.link(above, index, Some(&table.own));
-            table
+            hardware.link(above, index, &mut table.own);
+            Hung::new(table)
         })
     }
 
     /// Let `id` own `span`, whose borders are borders of slots. `base` is the
     /// first address of this slot.
-    fn give(self, level: u8, base: u64, span: Span, id: u32) {
+    fn give(self, level: u8, base: u64, span: Span, id: Owner) {
         let Some(table) = self.below.as_deref_mut() else {
             return set_owner(self.used, self.owner, id);
         };
@@ -599,19 +746,18 @@ impl<'a, T> Slot<'a, T> {
         }
     }
 
-    /// Empty the hardware entries from `span.0` on, in the slots of one table of
-    /// each level at most. With `gone` the slots lose their owner too, and tables
-    /// with nothing left move there. The answer is the address where it stopped.
-    fn clear<H: Hardware<Table = T>>(
+    /// Empty the hardware entries from `span.0` on, or settle them, in the slots of
+    /// one table of each level at most. The answer is the address where it stopped.
+    fn sweep<H: Hardware<Table = T>>(
         self,
         level: u8,
         base: u64,
         span: Span,
         hardware: &H,
-        mut gone: Option<&mut Chain<u32, T>>,
+        how: &mut Sweep<'_, T>,
     ) -> u64 {
         let Some(table) = self.below.as_deref_mut() else {
-            if gone.is_some() {
+            if matches!(how, Sweep::TakeOut(_)) {
                 set_owner(self.used, self.owner, 0);
             }
             return base + slot_span(level);
@@ -623,32 +769,43 @@ impl<'a, T> Slot<'a, T> {
             let here = base + index as u64 * width;
             let mut deeper = false;
             if level == 1 {
-                hardware.clear(&mut table.own, index);
-                if gone.is_some() {
+                match how {
+                    Sweep::Settle => hardware.settle(&mut table.own, index),
+                    _ => hardware.clear(&mut table.own, index),
+                }
+                if matches!(how, Sweep::TakeOut(_)) {
                     set_owner(&mut table.used, &mut table.slots[index], 0);
                 }
                 at = here + width;
             } else {
                 deeper = table.below[index].is_some();
                 let rest = (at, span.1);
-                at = table
-                    .slot(index)
-                    .clear(level, here, rest, hardware, gone.as_deref_mut());
+                at = table.slot(index).sweep(level, here, rest, hardware, how);
             }
             if deeper || at >= span.1 {
                 break;
             }
         }
-        if let Some(gone) = gone
+        if let Sweep::TakeOut(gone) = how
             && table.used == 0
             && let Some(table) = self.below.take()
         {
-            hardware.link(self.above, self.index, None);
+            let mut table = table.down();
+            hardware.unlink(self.above, self.index, &mut table.own);
             *self.used -= 1;
             gone.push(table);
         }
         at
     }
+}
+
+/// What [`Slot::sweep`] does with the entries of leaf tables.
+enum Sweep<'a, T> {
+    Clear,
+    /// Clear them. The slots lose their owner too, and tables with nothing left move here.
+    TakeOut(&'a mut Chain<Owner, T>),
+    /// They have been cleared before a flush.
+    Settle,
 }
 
 /// What a root slot knows about a mapping or about an unmap.
@@ -668,8 +825,8 @@ enum Entry {
 /// a table with this one slot.
 struct Root<T> {
     used: u16,
-    owner: u32,
-    below: Option<Link<Table<T>>>,
+    owner: Owner,
+    below: Option<Hung<Table<T>>>,
     /// An entry keeps its place, because the slots name it by that.
     entries: FallibleVec<Option<Entry>>,
 }
@@ -777,7 +934,7 @@ impl<T> Root<T> {
 
     /// Add an entry where there is room. The answer is what the slots call it.
     /// Nothing may be allocated here, because the lock of the root slot is held.
-    fn put(&mut self, entry: Entry) -> u32 {
+    fn put(&mut self, entry: Entry) -> Owner {
         let entries = self.entries.as_slice();
         let place = entries.iter().position(Option::is_none);
         let place = place.unwrap_or(entries.len());
@@ -788,7 +945,7 @@ impl<T> Root<T> {
                 .try_push(Some(entry), &mut AllocBudget::fail_on(1))
                 .expect("the operation made room before"),
         }
-        place as u32 + 1
+        place as Owner + 1
     }
 
     /// Move the entries to a larger list. The old one comes back, because memory
@@ -873,8 +1030,8 @@ impl Need {
 
 /// What an operation got while it held no lock.
 struct Supply<H: Hardware> {
-    leaves: Chain<u32, H::Table>,
-    uppers: Chain<u32, H::Table>,
+    leaves: Chain<Owner, H::Table>,
+    uppers: Chain<Owner, H::Table>,
     /// Who pays for the tables, and counts this operation until its end.
     home: Option<RegionKey>,
     frame: Option<H::Frame>,
@@ -943,16 +1100,28 @@ struct ObjectCell<F> {
     home: AtomicU64,
     /// The only space that can map it, or [`ANY_SPACE`].
     owner: AtomicU64,
-    index: IrqSpinMutex<Option<Link<Index<F>>>>,
+    /// The first of its pages in the image, or [`NO_CODE`].
+    code: AtomicU64,
+    index: IrqSpinMutex<Option<Hung<Index<F>>>>,
 }
 
 /// The owner of an object that is the same one on both sides of a fork. No space
 /// has this key, because it names the last of 2^32 places.
 const ANY_SPACE: u64 = u64::MAX;
 
+/// An object of memory. There is no page of code with this number.
+const NO_CODE: u64 = u64::MAX;
+
 impl<F> ObjectCell<F> {
     fn is_private(&self) -> bool {
         self.owner.load(SeqCst) != ANY_SPACE
+    }
+
+    fn kind(&self) -> ObjectKind {
+        match self.code.load(SeqCst) {
+            NO_CODE => ObjectKind::Anonymous,
+            _ => ObjectKind::Sealed,
+        }
     }
 }
 
@@ -971,7 +1140,7 @@ const fn index_slot(page: u64, level: u32) -> usize {
 
 /// What the index says about a page. `need` learns which nodes lack.
 fn page_at<'a, F>(
-    index: &'a Option<Link<Index<F>>>,
+    index: &'a Option<Hung<Index<F>>>,
     pages: u64,
     page: u64,
     need: &mut Need,
@@ -990,33 +1159,43 @@ fn page_at<'a, F>(
 
 /// The slots of the node that has this page. The node is new if there was none.
 fn slots_at<'a, H: Hardware>(
-    mut index: &'a mut Option<Link<Index<H::Frame>>>,
+    mut index: &'a mut Option<Hung<Index<H::Frame>>>,
     pages: u64,
     page: u64,
     supply: &mut Supply<H>,
 ) -> &'a mut [Page<H::Frame>] {
     let counted = "the operation counted its nodes";
     for level in (1..=levels_above(pages)).rev() {
-        let node = index.get_or_insert_with(|| supply.highs.pop().expect(counted));
+        let node = index.get_or_insert_with(|| Hung::new(supply.highs.pop().expect(counted)));
         index = &mut node.below[index_slot(page, level)];
     }
-    let node = index.get_or_insert_with(|| supply.low.take().expect(counted));
+    let node = index.get_or_insert_with(|| Hung::new(supply.low.take().expect(counted)));
     &mut node.slots
 }
 
-/// The first page of the first node of the last level that begins at `from` or
-/// later. `base` is the first page below `node`.
-fn next_node<F>(node: Option<&Link<Index<F>>>, level: u32, base: u64, from: u64) -> Option<u64> {
-    let node = node?;
-    if level == 0 {
-        return (from <= base).then_some(base);
+/// The first node of the last level that begins at page `from` or later, with its first page.
+/// `from` is where one can begin.
+fn next_node<F>(
+    index: &Option<Hung<Index<F>>>,
+    pages: u64,
+    mut from: u64,
+) -> Option<(u64, &Index<F>)> {
+    while from < pages {
+        let (mut node, mut level) = (index.as_deref()?, levels_above(pages));
+        while level != 0
+            && let Some(below) = node.below[index_slot(from, level)].as_deref()
+        {
+            node = below;
+            level -= 1;
+        }
+        if level == 0 {
+            return Some((from, node));
+        }
+        // There is nothing below this slot.
+        let width = 1 << (INDEX_BITS * level);
+        from = (from / width + 1) * width;
     }
-    let width = 1 << (INDEX_BITS * level);
-    let first = from.saturating_sub(base) / width;
-    let below = node.below.iter().skip(first as usize);
-    (first..)
-        .zip(below)
-        .find_map(|(at, node)| next_node(node.as_ref(), level - 1, base + at * width, from))
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -1044,6 +1223,16 @@ struct Cut {
     objects: [Option<ObjectKey>; 2],
 }
 
+/// How much a [`VmCore`] has room for.
+#[derive(Clone, Copy, Debug)]
+pub struct Places {
+    pub spaces: usize,
+    /// How many root slots each space has, from the first one on: 1 to [`ROOTS`].
+    pub roots: usize,
+    pub objects: usize,
+    pub regions: usize,
+}
+
 /// Address spaces, objects and regions for several CPUs (`docs/spec/vm.md`,
 /// objects 12 and 13).
 ///
@@ -1056,7 +1245,30 @@ pub struct VmCore<H: Hardware> {
     regions: FallibleVec<RegionCell>,
 }
 
-fn places<T>(
+impl<H: Hardware> Drop for VmCore<H> {
+    fn drop(&mut self) {
+        let (mut tables, mut nodes) = (Chain::default(), Chain::default());
+        for at in 0..self.spaces.len() {
+            let Some(cell) = self.spaces.get_mut(at) else {
+                continue;
+            };
+            for slot in 0..cell.roots.len() {
+                let root = cell.roots.get_mut(slot).map(|root| root.get_mut());
+                if let Some(first) = root.and_then(|root| root.below.take()) {
+                    tables.push(first.down());
+                }
+            }
+        }
+        for at in 0..self.objects.len() {
+            let cell = self.objects.get_mut(at);
+            if let Some(first) = cell.and_then(|cell| cell.index.get_mut().take()) {
+                nodes.push(first.down());
+            }
+        }
+    }
+}
+
+fn cells<T>(
     count: usize,
     mut make: impl FnMut(u64, &mut AllocBudget) -> Result<T, VmError>,
     alloc: &mut AllocBudget,
@@ -1070,11 +1282,10 @@ fn places<T>(
 }
 
 impl<H: Hardware> VmCore<H> {
-    pub fn try_new(
-        hardware: H,
-        [spaces, objects, regions]: [usize; 3],
-        alloc: &mut AllocBudget,
-    ) -> Result<Self, VmError> {
+    pub fn try_new(hardware: H, places: Places, alloc: &mut AllocBudget) -> Result<Self, VmError> {
+        if !(1..=ROOTS).contains(&places.roots) {
+            return Err(VmError::Range);
+        }
         let word = || Word(AtomicU64::new(0));
         let root = |space: u64, slot: u64| {
             let id = ROOT_LOCK_BASE + space * ROOTS as u64 + slot;
@@ -1082,8 +1293,8 @@ impl<H: Hardware> VmCore<H> {
         };
         Ok(Self {
             hardware,
-            spaces: places(
-                spaces,
+            spaces: cells(
+                places.spaces,
                 |space, alloc| {
                     Ok(SpaceCell {
                         word: word(),
@@ -1092,26 +1303,27 @@ impl<H: Hardware> VmCore<H> {
                         home: AtomicU64::new(0),
                         tickets: AtomicU64::new(0),
                         forking: AtomicBool::new(false),
-                        roots: places(ROOTS, |slot, _| root(space, slot), alloc)?,
+                        roots: cells(places.roots, |slot, _| root(space, slot), alloc)?,
                     })
                 },
                 alloc,
             )?,
-            objects: places(
-                objects,
+            objects: cells(
+                places.objects,
                 |place, _| {
                     Ok(ObjectCell {
                         word: word(),
                         pages: AtomicU64::new(0),
                         home: AtomicU64::new(0),
                         owner: AtomicU64::new(ANY_SPACE),
+                        code: AtomicU64::new(NO_CODE),
                         index: IrqSpinMutex::new(OBJECT_LOCK_BASE + place, None),
                     })
                 },
                 alloc,
             )?,
-            regions: places(
-                regions,
+            regions: cells(
+                places.regions,
                 |_, _| {
                     Ok(RegionCell {
                         word: word(),
@@ -1192,6 +1404,13 @@ impl<H: Hardware> VmCore<H> {
         }
     }
 
+    /// The root slot that answers for an address. No mapping lies beyond the last
+    /// one, and its lock tells as well as another whether the space is open.
+    fn slot_for(&self, space: SpaceKey, addr: u64) -> Result<usize, VmError> {
+        let roots = self.space(space)?.roots.len();
+        Ok(root_slot(addr).min(roots.saturating_sub(1)))
+    }
+
     /// `Busy` while a fork needs the mappings as they are. The caller has the
     /// lock of a root slot, which the fork takes once after it has said so.
     fn no_fork(&self, space: SpaceKey) -> Result<(), VmError> {
@@ -1229,7 +1448,7 @@ impl<H: Hardware> VmCore<H> {
         Node::try_new(FANOUT_4K, below, || 0, own, alloc).inspect_err(|_| payer.refund(PAGE))
     }
 
-    fn give_tables(&self, home: RegionKey, tables: &mut Chain<u32, H::Table>) {
+    fn give_tables(&self, home: RegionKey, tables: &mut Chain<Owner, H::Table>) {
         while let Some(table) = tables.pop() {
             self.hardware.give_table(table.into_own());
             self.payer(home).refund(PAGE);
@@ -1244,13 +1463,10 @@ impl<H: Hardware> VmCore<H> {
     }
 
     /// The end of an index, with the frames that it has.
-    fn give_index(&self, index: Option<Link<Index<H::Frame>>>, home: RegionKey) {
+    fn give_index(&self, index: Option<Hung<Index<H::Frame>>>, home: RegionKey) {
         let mut nodes = Chain::default();
-        index.into_iter().for_each(|node| nodes.push(node));
-        while let Some(mut node) = nodes.pop() {
-            for below in node.below.iter_mut().filter_map(Option::take) {
-                nodes.push(below);
-            }
+        index.into_iter().for_each(|node| nodes.push(node.down()));
+        while let Some(mut node) = nodes.fell() {
             for page in &mut node.slots {
                 if let Page::Here(frame) = mem::replace(page, Page::Nothing) {
                     self.give_frame(frame, home);
@@ -1305,6 +1521,9 @@ impl<H: Hardware> VmCore<H> {
             supply.highs.push(node);
         }
         if let Some((slot, len)) = need.room {
+            if len > MOST_ENTRIES {
+                return Err(VmError::Limit);
+            }
             supply.room = Some((slot, FallibleVec::try_with_capacity(len, alloc)?));
         }
         hook.yield_at("vm_supplied");
@@ -1324,7 +1543,6 @@ impl<H: Hardware> VmCore<H> {
             }
             self.payer(payer).leave(HOLD, hook);
         }
-        while supply.highs.pop().is_some() {}
     }
 
     pub fn region_create(&self, limit: u64) -> Result<RegionKey, VmError> {
@@ -1347,10 +1565,15 @@ impl<H: Hardware> VmCore<H> {
     }
 
     /// Create an address space over `[start, end)`. Its home pays for the space
-    /// and for every page table.
+    /// and for every page table. `Limit` if there is no place for one, or not one
+    /// with that many root slots.
     pub fn space_create(&self, home: RegionKey, start: u64, end: u64) -> Result<SpaceKey, VmError> {
         let len = end.wrapping_sub(start);
         let (start, end) = span_with_page(start, len, USER_START, USER_END, PAGE)?;
+        let any = self.spaces.get(0).ok_or(VmError::Limit)?;
+        if roots_of((start, end)).1 >= any.roots.len() {
+            return Err(VmError::Limit);
+        }
         let region = self.region(home)?;
         region.word.join(home.0, HOLD, MAX_HOMES, false)?;
         let made = region.charge(AREA_BYTES + PAGE).and_then(|()| {
@@ -1389,7 +1612,24 @@ impl<H: Hardware> VmCore<H> {
     ) -> Result<(ObjectKey, Rights), VmError> {
         let region = self.region(home)?;
         region.word.join(home.0, HOLD, MAX_HOMES, false)?;
-        self.open_object(home, pages, owner)
+        self.open_object(home, pages, owner, NO_CODE)
+            .inspect_err(|_| region.word.leave(HOLD))
+    }
+
+    /// A sealed object of `pages` pages of code from the image, beginning with page
+    /// `first`. Nobody pays for them. `Range` if the image does not have them all.
+    pub fn code_create(
+        &self,
+        home: RegionKey,
+        first: u64,
+        pages: u64,
+    ) -> Result<(ObjectKey, Rights), VmError> {
+        let end = first.checked_add(pages);
+        let last = end.and_then(|end| self.hardware.code(end.checked_sub(1)?));
+        self.hardware.give_frame(last.ok_or(VmError::Range)?);
+        let region = self.region(home)?;
+        region.word.join(home.0, HOLD, MAX_HOMES, false)?;
+        self.open_object(home, pages, None, first)
             .inspect_err(|_| region.word.leave(HOLD))
     }
 
@@ -1398,6 +1638,7 @@ impl<H: Hardware> VmCore<H> {
         home: RegionKey,
         pages: u64,
         owner: Option<SpaceKey>,
+        code: u64,
     ) -> Result<(ObjectKey, Rights), VmError> {
         if pages == 0 || pages.checked_mul(PAGE).is_none() {
             return Err(VmError::Range);
@@ -1408,11 +1649,13 @@ impl<H: Hardware> VmCore<H> {
                 cell.pages.store(pages, SeqCst);
                 cell.home.store(home.0.pack(), SeqCst);
                 cell.owner.store(owner, SeqCst);
+                cell.code.store(code, SeqCst);
+                let more = match cell.kind() {
+                    ObjectKind::Sealed => Rights::EXECUTE,
+                    _ => Rights::WRITE.union(Rights::MAP_WRITE),
+                };
                 cell.word.publish();
-                let rights = Rights::READ
-                    .union(Rights::WRITE)
-                    .union(Rights::MAP_READ)
-                    .union(Rights::MAP_WRITE);
+                let rights = Rights::READ.union(Rights::MAP_READ).union(more);
                 return Ok((ObjectKey(Key { place, generation }), rights));
             }
         }
@@ -1491,7 +1734,7 @@ impl<H: Hardware> VmCore<H> {
         let facts = self.facts(space)?;
         let object = self.object(request.object)?;
         let size = object.pages.load(SeqCst) * PAGE;
-        let owner = object.owner.load(SeqCst);
+        let (owner, kind) = (object.owner.load(SeqCst), object.kind());
         let region = self.region(request.region)?;
         if !object.word.read().is(request.object.0) || !region.word.read().is(request.region.0) {
             return Err(VmError::Stale);
@@ -1499,7 +1742,7 @@ impl<H: Hardware> VmCore<H> {
         if !request.rights.contains(request.perm.needs()) {
             return Err(VmError::Rights);
         }
-        Vm::rule(ObjectKind::Anonymous, request.perm)?;
+        Vm::rule(kind, request.perm)?;
         let alone = owner != ANY_SPACE;
         if alone && owner != space.0.pack() {
             return Err(VmError::Rule);
@@ -1621,9 +1864,10 @@ impl<H: Hardware> VmCore<H> {
             return Ok(false);
         };
         let mut gone = Chain::default();
-        self.clear(at, space, span, Some(&mut gone))?;
+        self.sweep(at, space, span, Sweep::TakeOut(&mut gone))?;
         self.hardware.flush(at, space.place(), span);
         self.give_tables(home, &mut gone);
+        self.sweep(at, space, span, Sweep::Settle)?;
         self.lift(at, space, span, &cut)?;
         Ok(true)
     }
@@ -1839,12 +2083,12 @@ impl<H: Hardware> VmCore<H> {
     }
 
     /// Empty the tables of the range, one lock and one table at a time.
-    fn clear<M: IrqMask>(
+    fn sweep<M: IrqMask>(
         &self,
         at: At<'_, M>,
         space: SpaceKey,
         span: Span,
-        mut gone: Option<&mut Chain<u32, H::Table>>,
+        mut how: Sweep<'_, H::Table>,
     ) -> Result<(), VmError> {
         let mut from = span.0;
         while from < span.1 {
@@ -1853,12 +2097,12 @@ impl<H: Hardware> VmCore<H> {
             for (_, root) in roots.iter_mut() {
                 let here = root_span(slot);
                 let rest = (from, span.1.min(here.1));
-                from = root.slot(space.place(), slot).clear(
+                from = root.slot(space.place(), slot).sweep(
                     LEVELS,
                     here.0,
                     rest,
                     &self.hardware,
-                    gone.as_deref_mut(),
+                    &mut how,
                 );
             }
         }
@@ -1937,7 +2181,7 @@ impl<H: Hardware> VmCore<H> {
                     if !m.ceiling.contains(perm.needs()) {
                         return Err(VmError::Rights);
                     }
-                    Vm::rule(ObjectKind::Anonymous, perm)?;
+                    Vm::rule(self.object(m.object)?.kind(), perm)?;
                     count += usize::from(root_slot(m.start) == slot);
                 }
             }
@@ -1952,15 +2196,15 @@ impl<H: Hardware> VmCore<H> {
             }
         }
         // If the space is gone meanwhile, its teardown has done this.
-        if count != 0 && self.clear(at, space, span, None).is_ok() {
+        if count != 0 && self.sweep(at, space, span, Sweep::Clear).is_ok() {
             self.hardware.flush(at, space.place(), span);
         }
         Ok(count)
     }
 
     /// Resolve a fault. A write to a page that another object has too copies it,
-    /// and all CPUs drop their translations of it before that. After `Mapped` the
-    /// caller drops the translation that its own CPU has, which may allow less.
+    /// and all CPUs drop their translations of it before that. The CPU on which the
+    /// program stopped has dropped its own already, which may allow less.
     pub fn fault<M: IrqMask>(
         &self,
         at: At<'_, M>,
@@ -1988,10 +2232,7 @@ impl<H: Hardware> VmCore<H> {
         alloc: &mut AllocBudget,
     ) -> Result<Resolved, VmError> {
         let page = addr & !(PAGE - 1);
-        if page >= USER_END {
-            return Ok(Resolved::Event(FaultEvent::NoMapping));
-        }
-        let slot = root_slot(page);
+        let slot = self.slot_for(space, page)?;
         loop {
             let mut need = Need::default();
             let mut away = None;
@@ -2016,11 +2257,13 @@ impl<H: Hardware> VmCore<H> {
                 let number = m.page_number(page);
                 let mut index = object.index.lock(at.cpu, at.mask, at.hook);
                 at.hook.yield_at("vm_object");
-                let (committed, shared) = match page_at(&index, pages, number, &mut need) {
+                let code = object.code.load(SeqCst);
+                let (new, shared) = match page_at(&index, pages, number, &mut need) {
                     Page::Nothing => (true, false),
                     Page::Here(frame) => (false, self.hardware.is_shared(frame)),
                     Page::Away => return Ok(Resolved::Parked),
                 };
+                let committed = new && code == NO_CODE;
                 let copies = shared && access == Access::Write;
                 if committed || copies {
                     need.frame = Some(RegionKey(Key::unpack(object.home.load(SeqCst))));
@@ -2042,7 +2285,12 @@ impl<H: Hardware> VmCore<H> {
                             away = Some((m.object, number, frame));
                         }
                     } else {
-                        if committed && let Some(frame) = supply.frame.take() {
+                        let frame = match new {
+                            true if committed => supply.frame.take(),
+                            true => self.hardware.code(code + number),
+                            false => None,
+                        };
+                        if let Some(frame) = frame {
                             *here = Page::Here(frame);
                         }
                         if let (Some(leaf), Page::Here(frame)) = (leaf, here) {
@@ -2145,7 +2393,7 @@ impl<H: Hardware> VmCore<H> {
         space: SpaceKey,
         addr: u64,
     ) -> Result<Option<Mapping>, VmError> {
-        let slot = root_slot(addr);
+        let slot = self.slot_for(space, addr)?;
         let roots = self.lock(at, space, (slot, slot), false)?;
         Ok(roots.iter().find_map(|(_, root)| root.at(addr)).copied())
     }
@@ -2211,7 +2459,8 @@ impl<H: Hardware> VmCore<H> {
 
     /// Destroy an address space with all its mappings. `Busy` if another CPU is
     /// still unmapping something there. The space stays closed then, and the
-    /// caller calls again. No thread may run in the space when this returns.
+    /// caller calls again. Programs may run there meanwhile. When this returns,
+    /// none does any more.
     pub fn space_destroy<M: IrqMask>(
         &self,
         at: At<'_, M>,
@@ -2234,11 +2483,30 @@ impl<H: Hardware> VmCore<H> {
         }
         cell.word.finish(space.0)?;
         self.effect(at, Step::Answer);
-        self.hardware.close(space.place());
+        self.hardware.close(at, space.place());
         cell.word.free();
         self.payer(home).refund(AREA_BYTES + PAGE);
         self.payer(home).leave(HOLD, at.hook);
         Ok(())
+    }
+
+    /// Let a program run in a space. `enter` gets the machine, the place of the
+    /// space and a question. It has to ask that as soon as the others can see that
+    /// its CPU is inside, and may go on only if the answer is yes: `space` is still
+    /// the one in this place, and it is open. A teardown first makes the answer no
+    /// and later waits for the CPUs inside. So no program ever runs in the space
+    /// that has the place after this one. `None` also if the space has gone.
+    pub fn enter<R>(
+        &self,
+        space: SpaceKey,
+        enter: impl FnOnce(&H, usize, &dyn Fn() -> bool) -> Option<R>,
+    ) -> Option<R> {
+        let word = &self.space(space).ok()?.word;
+        let is_open = || {
+            let seen = word.read();
+            seen.is(space.0) && seen.state() == LIVE
+        };
+        enter(&self.hardware, space.place(), &is_open)
     }
 
     /// Make a space with the same mappings and the same contents. `region` is its
@@ -2311,13 +2579,29 @@ impl<H: Hardware> VmCore<H> {
         facts: &Facts,
         alloc: &mut AllocBudget,
     ) -> Result<Vec<Mapping>, VmError> {
-        let mut mappings: Vec<Mapping> = room_for(MAX_SPACE_MAPPINGS, alloc)?;
         let (first, last) = roots_of((facts.start, facts.end));
+        // A call that saw no fork has left its lock when this has had it, and later
+        // ones see the fork. So what is counted here stays as it is.
+        let mut most = 0;
         for slot in first..=last {
             let roots = self.lock(at, space, (slot, slot), false)?;
             for (_, root) in roots.iter() {
                 let here = root.live(root_span(slot));
-                mappings.extend(here.filter(|m| root_slot(m.start) == slot));
+                most += here.filter(|m| root_slot(m.start) == slot).count();
+            }
+        }
+        let mut mappings: Vec<Mapping> = room_for(most, alloc)?;
+        for slot in first..=last {
+            let roots = self.lock(at, space, (slot, slot), false)?;
+            for (_, root) in roots.iter() {
+                let here = root.live(root_span(slot));
+                for m in here.filter(|m| root_slot(m.start) == slot) {
+                    // Nothing may be allocated under the lock.
+                    if mappings.len() == most {
+                        return Err(VmError::Busy);
+                    }
+                    mappings.push(*m);
+                }
             }
         }
         // One hold is that of the fork.
@@ -2327,7 +2611,7 @@ impl<H: Hardware> VmCore<H> {
         // Also what should be read-only: a protect may still be running.
         for m in &mappings {
             if self.object(m.object)?.is_private() {
-                self.clear(at, space, m.span(), None)?;
+                self.sweep(at, space, m.span(), Sweep::Clear)?;
             }
         }
         self.hardware
@@ -2403,7 +2687,7 @@ impl<H: Hardware> VmCore<H> {
         at: At<'_, M>,
         cell: &ObjectCell<H::Frame>,
         home: RegionKey,
-        index: &mut Option<Link<Index<H::Frame>>>,
+        index: &mut Option<Hung<Index<H::Frame>>>,
         alloc: &mut AllocBudget,
     ) -> Result<(), VmError> {
         let pages = cell.pages.load(SeqCst);
@@ -2411,7 +2695,7 @@ impl<H: Hardware> VmCore<H> {
         loop {
             let first = {
                 let source = cell.index.lock(at.cpu, at.mask, at.hook);
-                next_node(source.as_ref(), levels_above(pages), 0, from)
+                next_node(&source, pages, from).map(|(first, _)| first)
             };
             let Some(first) = first else {
                 return Ok(());
@@ -2432,55 +2716,85 @@ impl<H: Hardware> VmCore<H> {
     }
 }
 
-/// Check the companions from `node` down. `visit` judges each slot without a
-/// table below it, by its entry in a leaf table, its addresses and its owner. The
-/// answer is the number of tables.
+/// What is below a root slot, whose first address is `base`: check the companions, and let `visit`
+/// judge each slot without a table below it, by its entry in a leaf table, its addresses and its
+/// owner. The answer is the number of tables.
 fn count_tables<T>(
-    node: &Table<T>,
-    level: u8,
+    first: &Table<T>,
     base: u64,
-    visit: &mut impl FnMut(Option<(&T, usize)>, Span, u32) -> bool,
+    visit: &mut impl FnMut(Option<(&T, usize)>, Span, Owner) -> bool,
 ) -> Option<u64> {
-    let width = slot_span(level);
-    let (mut used, mut tables) = (0, 1);
-    for (index, &owner) in node.slots.iter().enumerate() {
-        let here = base + index as u64 * width;
-        let below = node.below.get(index).and_then(Option::as_ref);
-        used += u16::from(owner != 0 || below.is_some());
-        if let Some(below) = below {
-            if owner != 0 {
+    let (mut tables, mut at) = (0, base);
+    while at < base + slot_span(LEVELS) {
+        // Down to the last table that has this address.
+        let (mut table, mut level) = (first, LEVELS - 1);
+        loop {
+            // Each table is looked at once, when its first address comes.
+            if at.is_multiple_of(slot_span(level + 1)) {
+                if !counts_right(table) {
+                    return None;
+                }
+                tables += 1;
+            }
+            let Some(Some(below)) = table.below.get(index_at(at, level)) else {
+                break;
+            };
+            table = below;
+            level -= 1;
+        }
+        // All slots up to the next one with a table below it.
+        let width = slot_span(level);
+        for index in index_at(at, level)..FANOUT_4K {
+            if matches!(table.below.get(index), Some(Some(_))) {
+                break;
+            }
+            let entry = (level == 1).then_some((&table.own, index));
+            if !visit(entry, (at, at + width), table.slots[index]) {
                 return None;
             }
-            tables += count_tables(below, level - 1, here, visit)?;
-        } else {
-            let entry = (level == 1).then_some((&node.own, index));
-            if !visit(entry, (here, here + width), owner) {
-                return None;
-            }
+            at += width;
         }
     }
-    (used == node.used && used != 0).then_some(tables)
+    Some(tables)
 }
 
-/// How many frames below this node `visit` accepts. `None` if a page is away.
-fn count_frames<F>(node: &Index<F>, visit: &mut impl FnMut(&F) -> bool) -> Option<u64> {
-    let mut count = 0;
-    for page in &node.slots {
-        count += match page {
-            Page::Nothing => 0,
-            Page::Here(frame) => u64::from(visit(frame)),
-            Page::Away => return None,
-        };
+/// Whether a table knows how many of its slots have something. It is not empty, and a slot has an
+/// owner or a table below it, not both.
+fn counts_right<T>(table: &Table<T>) -> bool {
+    let mut used = 0;
+    for (index, &owner) in table.slots.iter().enumerate() {
+        let is_link = matches!(table.below.get(index), Some(Some(_)));
+        if is_link && owner != 0 {
+            return false;
+        }
+        used += u16::from(is_link || owner != 0);
     }
-    for below in node.below.iter().flatten() {
-        count += count_frames(below, visit)?;
+    used == table.used && used != 0
+}
+
+/// How many frames of an object `visit` accepts. `None` if a page is away.
+fn count_frames<F>(
+    index: &Option<Hung<Index<F>>>,
+    pages: u64,
+    visit: &mut impl FnMut(&F) -> bool,
+) -> Option<u64> {
+    let (mut count, mut from) = (0, 0);
+    while let Some((first, node)) = next_node(index, pages, from) {
+        for page in &node.slots {
+            count += match page {
+                Page::Nothing => 0,
+                Page::Here(frame) => u64::from(visit(frame)),
+                Page::Away => return None,
+            };
+        }
+        from = first + FANOUT_4K as u64;
     }
     Some(count)
 }
 
 /// Every mapping of a space once, by its record in its first root slot.
 fn each_mapping<T>(cell: &mut SpaceCell<T>, mut visit: impl FnMut(&Mapping)) {
-    for slot in 0..ROOTS {
+    for slot in 0..cell.roots.len() {
         if let Some(root) = cell.roots.get_mut(slot) {
             let root = root.get_mut();
             let first = root.live(root_span(slot));
@@ -2524,11 +2838,11 @@ impl<H: Hardware> VmCore<H> {
                 if live && cell.home.load(SeqCst) == key.0.pack() {
                     holds += 1;
                     bytes += AREA_BYTES + PAGE;
-                    for slot in 0..ROOTS {
+                    for slot in 0..cell.roots.len() {
                         let root = cell.roots.get_mut(slot).ok_or("a root slot is missing")?;
                         if let Some(first) = &root.get_mut().below {
                             let base = root_span(slot).0;
-                            let tables = count_tables(first, LEVELS - 1, base, &mut |_, _, _| true);
+                            let tables = count_tables(first, base, &mut |_, _, _| true);
                             bytes += PAGE * tables.ok_or("a page table is empty or miscounted")?;
                         }
                     }
@@ -2540,9 +2854,12 @@ impl<H: Hardware> VmCore<H> {
                     && cell.home.load(SeqCst) == key.0.pack()
                 {
                     holds += 1;
-                    let index = cell.index.get_mut().as_ref();
-                    let frames = index.map_or(Some(0), |node| count_frames(node, &mut is_first));
-                    bytes += PAGE * frames.ok_or("a page is away")?;
+                    let pages = cell.pages.load(SeqCst);
+                    let frames = count_frames(cell.index.get_mut(), pages, &mut is_first);
+                    let frames = frames.ok_or("a page is away")?;
+                    if cell.code.load(SeqCst) == NO_CODE {
+                        bytes += PAGE * frames;
+                    }
                 }
             }
             let seen = self.regions.as_slice()[place].word.read();
@@ -2606,7 +2923,7 @@ impl<H: Hardware> VmCore<H> {
         if seen.state() != LIVE && (seen.state() != FREE || mappings != 0) {
             return Err("a space is half destroyed");
         }
-        for slot in 0..ROOTS {
+        for slot in 0..cell.roots.len() {
             let here = root_span(slot);
             let root = cell.roots.get_mut(slot).ok_or("a root slot is missing")?;
             let root = root.get_mut();
@@ -2620,7 +2937,7 @@ impl<H: Hardware> VmCore<H> {
             }
             let mapped: u64 = live().map(|m| part(m).1 - part(m).0).sum();
             let mut owned = 0;
-            let mut visit = |entry: Option<(&H::Table, usize)>, span: Span, owner: u32| {
+            let mut visit = |entry: Option<(&H::Table, usize)>, span: Span, owner: Owner| {
                 let named = (owner as usize).checked_sub(1);
                 let m = match named.map(|at| root.entries.get(at)) {
                     None => None,
@@ -2655,7 +2972,7 @@ impl<H: Hardware> VmCore<H> {
                 Some(first) => {
                     root.owner == 0
                         && root.used == 1
-                        && count_tables(first, LEVELS - 1, here.0, &mut visit).is_some()
+                        && count_tables(first, here.0, &mut visit).is_some()
                 }
                 None => root.used == u16::from(root.owner != 0) && visit(None, here, root.owner),
             };
@@ -2667,7 +2984,7 @@ impl<H: Hardware> VmCore<H> {
                 return Err("a page of a mapping has no owner, or two");
             }
         }
-        for slot in 0..ROOTS {
+        for slot in 0..cell.roots.len() {
             let copies = |at: usize, cell: &mut SpaceCell<H::Table>, m: &Mapping| {
                 let root = cell.roots.get_mut(at).map(|root| root.get_mut());
                 root.is_some_and(|root| root.live(m.span()).any(|other| other == m))

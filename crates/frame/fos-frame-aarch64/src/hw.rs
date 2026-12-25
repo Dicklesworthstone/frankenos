@@ -17,8 +17,7 @@ use crate::entry::EntryFrames;
 use crate::features::{ArmFeatures, BootTimer, RawArmIds};
 use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
 use crate::mmu::{
-    EarlyArmTables, LOADED, MAIR_VALUE, MmuError, PROGRAM_SPACE, TCR_VALUE_4K_39BIT,
-    translation_base,
+    EarlyArmTables, LOADED, MAIR_VALUE, MmuError, PROGRAM_SPACE, TCR_VALUE_4K, translation_base,
 };
 use crate::smp;
 use crate::vectors::{EntryPlan, ExceptionClass, UserTrap, decode_esr_el1};
@@ -422,11 +421,11 @@ fn install_el1(
 
     // SAFETY: Only the BSP owns the two aligned statics. Initialize the
     // copy under the firmware map. Only a shared borrow survives the switch.
-    let (l1_phys, entry_root, snapshot) = unsafe {
+    let (root, entry_root, snapshot) = unsafe {
         let page = &mut *HANDOFF.get();
         page.install(cfg.boot)?;
         let tables = &mut *EARLY_TABLES.get();
-        let l1_phys = &tables.l1 as *const _ as u64;
+        let root = &tables.l0 as *const _ as u64;
         let l2_phys = &tables.l2_ram as *const _ as u64;
         let l3_a_phys = &tables.l3_a as *const _ as u64;
         let l3_b_phys = &tables.l3_b as *const _ as u64;
@@ -446,9 +445,9 @@ fn install_el1(
             return Err("user_frame_overlap");
         }
         tables
-            .install_user_image(l1_phys, user)
+            .install_user_image(root, user)
             .map_err(|_| "user_mappings")?;
-        threads::guard_stacks(tables, l1_phys)?;
+        threads::guard_stacks(tables, root)?;
         // FRM.10: map each PCI window writable. The scan and quiesce touch
         // none that failed to map, and say why.
         for w in ecam.iter().flatten() {
@@ -456,10 +455,10 @@ fn install_el1(
                 clippy::let_underscore_must_use,
                 reason = "the scan asks the live tables for each window"
             )]
-            let _ = tables.map_device(l1_phys, w.base, w.span());
+            let _ = tables.map_device(root, w.base, w.span());
         }
         asm!("mov {}, sp", out(reg) stack_before, options(nomem, nostack, preserves_flags));
-        let mapped = |start, len| tables.maps_boot_data(l1_phys, start, len);
+        let mapped = |start, len| tables.maps_boot_data(root, start, len);
         let cfg_addr = core::ptr::from_ref(cfg) as u64;
         let cfg_len = core::mem::size_of_val(cfg) as u64;
         let span = (cfg_addr + cfg_len).saturating_sub(stack_before);
@@ -474,17 +473,17 @@ fn install_el1(
                 .smp
                 .as_ref()
                 .is_ok_and(|plan| !plan.memory_mapped(mapped))
-            || !tables.maps_boot_info(l1_phys, info_addr)
-            || !tables.holds_run(l1_phys, run)
+            || !tables.maps_boot_info(root, info_addr)
+            || !tables.holds_run(root, run)
         {
             return Err("handoff_mapping_invalid");
         }
-        (l1_phys, entry::link(tables, l1_phys, cfg)?, &*page)
+        (root, entry::link(tables, root, cfg)?, &*page)
     };
     threads::call_me(0);
     prepare_el0();
 
-    // Switch TTBR0_EL1 cleanly to our strict W^X 3-level 4 KiB tables and enforce SCTLR_EL1.WXN=1, SPAN=0.
+    // Switch TTBR0_EL1 cleanly to our strict W^X tables and enforce SCTLR_EL1.WXN=1, SPAN=0.
     // TTBR1_EL1 gets the entry part, and then the vectors are the ones there.
     // ARMv8 Break-Before-Make: briefly clear SCTLR_EL1.M while running at 1:1 identity PC (zero memory
     // accesses, all operands in registers, DAIF masked) so changing TCR_EL1.T0SZ + TTBR0_EL1 + MAIR_EL1
@@ -518,8 +517,8 @@ fn install_el1(
             cpacr = in(reg) 0b11u64 << 20,
             off = in(reg) sctlr_mmu_off,
             mair = in(reg) MAIR_VALUE,
-            tcr = in(reg) TCR_VALUE_4K_39BIT,
-            ttbr = in(reg) l1_phys,
+            tcr = in(reg) TCR_VALUE_4K,
+            ttbr = in(reg) root,
             entry = in(reg) entry_root,
             vbar = in(reg) crate::entry::VECTORS,
             on = in(reg) sctlr,
@@ -536,7 +535,7 @@ fn install_el1(
         let retained = core::hint::black_box(cfg);
         let page = core::hint::black_box(snapshot);
         const MMU_WXN: u64 = 1 | (1 << 19);
-        if active != l1_phys
+        if active != root
             || control & MMU_WXN != MMU_WXN
             || stack_before != stack_after
             || retained.text_start != text_start
@@ -1707,7 +1706,10 @@ fn enter_el0(
     // ABI's clobbers cover every vector register; EL1's FPCR and TPIDR_EL0
     // come back from the frame. X7 is the end of this processor's own stack in
     // the entry part, which nothing else uses, and the caller stays on this
-    // processor: it is on its boot stack.
+    // processor: it is on its boot stack, or on a thread with interrupts masked.
+    // On a thread the stack is SP_EL0's, and `fos_el0_enter` gives back both stack
+    // pointers and the choice between them. It leaves D, A, I and F masked, as they
+    // are whenever the kernel calls this.
     unsafe {
         asm!(
             "bl fos_el0_enter",
@@ -1981,6 +1983,19 @@ mod user_stubs {
         ".global fos_el0_sync",
         ".global fos_el0_irq",
         "fos_el0_enter:",
+        // A kernel thread is on SP_EL0, which the program needs. So the frame below goes on
+        // the processor's boot stack. It keeps SP_EL0 and gives it back. The thread cannot
+        // move meanwhile: interrupts are masked, and the program's turn ends on this
+        // processor.
+        "mrs x9, spsel",
+        "tbnz x9, #0, 2f",
+        "str x30, [sp, #-16]!",
+        "msr spsel, #1",
+        "bl 2f",
+        "msr spsel, #0",
+        "ldr x30, [sp], #16",
+        "ret",
+        "2:",
         "sub sp, sp, #160",
         "stp x18, x19, [sp]",
         "stp x20, x21, [sp, #16]",
@@ -4656,7 +4671,7 @@ impl LastCpu for BootCpu<'_> {
     }
 
     fn root(&mut self) -> RootId {
-        let kernel = EARLY_TABLES.get() as u64 + core::mem::offset_of!(EarlyArmTables, l1) as u64;
+        let kernel = EARLY_TABLES.get() as u64 + core::mem::offset_of!(EarlyArmTables, l0) as u64;
         if active_root() == kernel {
             KERNEL_ONLY_ROOT
         } else {
@@ -4754,4 +4769,5 @@ mod component;
 /// The way into a program and out of it.
 mod entry;
 /// Kernel threads. They are here because they use this module's registers.
+pub mod spaces;
 pub mod threads;

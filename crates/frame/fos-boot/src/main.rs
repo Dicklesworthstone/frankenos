@@ -1355,6 +1355,10 @@ mod uefi_entry {
         // Reserve user + spare runs before lending any frame (`fos-1njuo`).
         frames.carve_user().map_err(|_| "reason=user_run_missing")?;
         frames.carve_spares();
+        // Pages of address spaces have a record each (`fos-gmu0o.3.3`).
+        frames
+            .carve_records()
+            .map_err(|_| "reason=page_records_missing")?;
         Ok(frames)
     }
 
@@ -2864,9 +2868,14 @@ fn enter_nucleus(
             Ok(())
         })?;
         // `fos-gmu0o.3.2`: threads on every processor that has started, before
-        // anything else uses the heap. It is all free again after that.
+        // anything else uses the heap. It is all free again after that. Then others
+        // run programs in address spaces of their own (`fos-gmu0o.3.3`).
         let spare = || LEAST_FREE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
-        if let Err(reason) = fos_boot::threads::guest::run(cfg.attempt(), cfg.threads, spare) {
+        let ran = fos_boot::threads::guest::run(cfg.attempt(), cfg.threads, spare);
+        let ran = ran.and_then(|()| {
+            fos_boot::programs::guest::run(cfg.attempt(), cfg.programs, frames, spare)
+        });
+        if let Err(reason) = ran {
             let slab = BSP_HEAP.access(|heap| heap.finish())?;
             scrub()?;
             return Ok((Err(reason), slab, pages));

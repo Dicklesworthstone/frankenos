@@ -12,6 +12,7 @@
 
 use crate::paging::LOADED;
 use fos_frame_api::mmu::TaskLoss;
+use fos_frame_api::space::{Access, Stop};
 use fos_frame_api::trap::{
     AddrWidth, BAD_HANDLE_RESULT, CallReport, DebugRegs, HANDLE_CLOSE_OFFSET,
     HANDLE_DUPLICATE_OFFSET, HANDLE_REPLACE_OFFSET, Isa, LoadedContext, LoadedImage, LoadedStop,
@@ -245,6 +246,75 @@ impl ThreadState {
 impl Default for ThreadState {
     fn default() -> Self {
         Self::FRESH
+    }
+}
+
+/// A program of an address space between two stays (`fos-gmu0o.3.3`): all that it has in registers.
+#[derive(Clone, Debug)]
+pub struct Program {
+    regs: [u64; 16],
+    pc: u64,
+    flags: u64,
+    thread: ThreadState,
+}
+
+impl Program {
+    /// One that begins at `pc` with these arguments, where the System V ABI has them, and no stack.
+    pub fn new(pc: u64, args: [u64; 3]) -> Self {
+        let mut regs = [0; 16];
+        [regs[RDI], regs[RSI], regs[RDX]] = args;
+        Self {
+            regs,
+            pc,
+            flags: USER_RFLAGS,
+            thread: ThreadState::FRESH,
+        }
+    }
+
+    /// The way into it. `None` if its next instruction is at no address that a program can have.
+    pub fn plan(&self) -> Option<EntryPlan> {
+        iretq_plan(self.pc, self.regs[RSP], self.regs[RAX], self.flags)
+    }
+
+    pub fn registers(&mut self) -> (&[u64; 16], &mut ThreadState) {
+        (&self.regs, &mut self.thread)
+    }
+
+    /// Keep what the program left, and say why it stopped.
+    pub fn stopped(&mut self, trap: &UserTrap) -> Stop {
+        self.regs = trap.regs;
+        self.regs[RSP] = trap.sp;
+        self.pc = trap.pc;
+        self.flags = trap.status;
+        let address = trap.far;
+        match trap.syndrome {
+            SYSCALL_SYNDROME => Stop::Call,
+            TICK_SYNDROME => Stop::Turn,
+            other => page_access(other).map_or(Stop::Refused(other), |access| Stop::Fault {
+                address,
+                access,
+            }),
+        }
+    }
+
+    /// The result that a call of the page of code has.
+    pub const fn result(&self) -> u64 {
+        self.regs[RAX]
+    }
+}
+
+/// What a program did at the address of a page fault. `None` if it was no such fault, if the kernel
+/// was at the address or if an entry had a bit that has to be zero.
+const fn page_access(syndrome: u64) -> Option<Access> {
+    const PRESENT: u64 = 1 << 0;
+    const WRITE: u64 = 1 << 1;
+    const USER: u32 = 1 << 2;
+    const FETCH: u64 = 1 << 4;
+    match (syndrome ^ fault_syndrome(14, USER)) & !PRESENT {
+        0 => Some(Access::Read),
+        WRITE => Some(Access::Write),
+        FETCH => Some(Access::Execute),
+        _ => None,
     }
 }
 

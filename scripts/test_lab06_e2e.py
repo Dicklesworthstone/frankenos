@@ -434,6 +434,23 @@ def threads_good(arch: str, cpus: int, attempt: str = "one") -> str:
     return f"FOS_SCHED:threads arch={arch} attempt={attempt} {THREADS_GOOD[cpus]}"
 
 
+# The same for the programs that they run, with seed 1 and two rounds.
+PROGRAMS_GOOD = {
+    1: "cpus=1 workers=2 families=1 rounds=2 seed=1 steps=100 digest=0xf3955a63752d47d1 together=0 turns=14 "
+       "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=40 ok",
+    4: "cpus=4 workers=8 families=4 rounds=2 seed=1 steps=268 digest=0x988420c9a7209b55 together=300 turns=64 "
+       "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=30 ok",
+    8: "cpus=8 workers=12 families=4 rounds=2 seed=1 steps=364 digest=0x324a9027daf111ca together=571 turns=162 "
+       "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=20 ok",
+    12: "cpus=12 workers=16 families=4 rounds=2 seed=1 steps=460 digest=0xdccb8b8faf76e8e5 together=873 turns=230 "
+        "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=9 ok",
+}
+
+
+def programs_good(arch: str, cpus: int, attempt: str = "one") -> str:
+    return f"FOS_VM:programs arch={arch} attempt={attempt} {PROGRAMS_GOOD[cpus]}"
+
+
 class Lab06UnitTests(unittest.TestCase):
     def test_frm03_bounds_the_loader_stack_from_its_entry_point(self) -> None:
         import struct
@@ -1082,10 +1099,13 @@ class Lab06UnitTests(unittest.TestCase):
                   topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None,
                   proc: list[str] | None = None, mode: str = "pass", svc: list[str] | None = None,
                   route: list[str] | None = None, timer: list[str] | None = None,
-                  threads: list[str] | None = None) -> str | None:
+                  threads: list[str] | None = None, programs: list[str] | None = None) -> str | None:
             if threads is None:
                 threads = [threads_good("x86_64", 12 if smp is smp_numa else 1)]
+            if programs is None:
+                programs = [programs_good("x86_64", 12 if smp is smp_numa else 1)]
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines, threads_lines=threads,
+                          programs_lines=programs,
                           timer_lines=timer_good if timer is None else timer,
                           svc_lines=(svc_good if mode in x86.SUPERVISED_MODES else []) if svc is None else svc,
                           route_lines=[] if route is None else route,
@@ -1419,6 +1439,10 @@ class Lab06UnitTests(unittest.TestCase):
         self.assertEqual(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=numa_topo, smp=smp_numa,
                                threads=[threads_good("x86_64", 4)]), "threads listed=4, not 12")
         self.assertEqual(judge(good, threads=[]), "0 threads lines")
+        # fos-gmu0o.3.3: so do the programs.
+        self.assertEqual(judge(good, qemu=numa_argv, acpi=numa_acpi, topo=numa_topo, smp=smp_numa,
+                               programs=[programs_good("x86_64", 4)]), "programs cpus=4, not 12")
+        self.assertEqual(judge(good, programs=[]), "0 programs lines")
         for bad in (one_cpu, twelve_cpus.replace("listed=12", "listed=11"),
                     twelve_cpus.replace("started=11", "started=10"),
                     twelve_cpus.replace("online=12", "online=11"),
@@ -1850,7 +1874,7 @@ class Lab06UnitTests(unittest.TestCase):
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           judged=dict(verdict="passed", stages_passed=[]), argv=arm_argv, smp=arm_smp,
                           topology_lines=arm_topo, timer_lines=arm_timer if arch == "aarch64" else timer_good,
-                          threads_lines=[threads_good(arch, 1)],
+                          threads_lines=[threads_good(arch, 1)], programs_lines=[programs_good(arch, 1)],
                           proc_lines=[f"FOS_PROC:exit arch={arch} attempt=one {x86.LOADED_FACTS}"],
                           console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line(arch, "one"))
             self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory, (sector, volume, part))
@@ -1866,7 +1890,7 @@ class Lab06UnitTests(unittest.TestCase):
         # FRM.07 on virt: one start of every processor the case configured, just after the timer
         # stage, under aarch64's own name.
         stray = dict(stray, acpi_lines=[], smp=arm_smp, timer_lines=arm_timer,
-                     threads_lines=[threads_good("aarch64", 1)])
+                     threads_lines=[threads_good("aarch64", 1)], programs_lines=[programs_good("aarch64", 1)])
         self.assertIsNone(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                               (sector, volume, part)))
         for lines, problem in wrong_timers(arm_timer[0], timer_good[0]):
@@ -1884,7 +1908,8 @@ class Lab06UnitTests(unittest.TestCase):
         self.assertNotEqual(four_topo, arm_topo)
         self.assertIsNone(arm.case_divergence(dict(stray, argv=smp_argv, smp=[("FOS_BOOT:timer", four)],
                                                    topology_lines=four_topo,
-                                                   threads_lines=[threads_good("aarch64", 4)]),
+                                                   threads_lines=[threads_good("aarch64", 4)],
+                                                   programs_lines=[programs_good("aarch64", 4)]),
                                               "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                               (sector, volume, part)))
         # FRM.07 on virt: its processors and nodes, once each and in order, as the description the
@@ -1910,7 +1935,8 @@ class Lab06UnitTests(unittest.TestCase):
         ):
             cpus = {arm_one: 1, four: 4, eight: 8}[smp[0][1]]
             self.assertIsNone(arm.case_divergence(dict(stray, argv=qemu, topology_lines=topo, smp=smp,
-                                                       threads_lines=[threads_good("aarch64", cpus)]),
+                                                       threads_lines=[threads_good("aarch64", cpus)],
+                                                       programs_lines=[programs_good("aarch64", cpus)]),
                                                   "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                                   (sector, volume, part)), qemu)
         numa_arm = [*arm_argv, *x86.VIRT_NUMA_ARGS]
@@ -2046,6 +2072,58 @@ class Lab06UnitTests(unittest.TestCase):
             (gap.replace("online=0xb", "online=0x7"), "threads online=0x7, not 0xb"),
         ):
             self.assertEqual(x86.threads_divergence([line], "x86_64", "one", 4, 0b1011), problem)
+
+    def test_programs_are_judged_by_the_answers_of_the_lab(self) -> None:
+        # fos-gmu0o.3.3: each altered line is one way in which programs in address spaces can have gone wrong.
+        import test_frm02_e2e as x86
+
+        for arch in ("x86_64", "aarch64"):
+            for cpus in PROGRAMS_GOOD:
+                self.assertIsNone(x86.programs_divergence([programs_good(arch, cpus)], arch, "one", cpus), (arch, cpus))
+        good = programs_good("x86_64", 4)
+        self.assertEqual(x86.programs_lines(f"noise {good}\n {good}\r\nFOS_SCHED:smp x\n"), [good])
+        for old, new, problem in (
+            ("arch=x86_64", "arch=aarch64", "programs arch=aarch64, not x86_64"),
+            ("attempt=one", "attempt=old", "programs attempt=old, not one"),
+            ("cpus=4", "cpus=3", "programs cpus=3, not 4"),
+            ("workers=8", "workers=4", "programs workers=4, not 8"),
+            ("families=4", "families=1", "programs families=1, not 4"),
+            ("rounds=2", "rounds=1", "programs rounds=1, not 2"),
+            ("seed=1", "seed=2", "programs seed=2, not 1"),
+            ("steps=268", "steps=267", "programs steps=267, not 268"),
+            ("0x988420c9a7209b55", "0x988420c9a7209b54", "programs digest=0x988420c9a7209b54, not 0x988420c9a7209b55"),
+            ("together=300", "together=0", "programs together=0 on 4 processors with 4 families"),
+            ("turns=64", "turns=0", "programs turns=0"),
+            ("first=none", "first=3/own-again/0x1/0x2", "programs answer differs at 3/own-again/0x1/0x2"),
+            ("first=none", "first=records-a-page-too-many", "programs answer differs at records-a-page-too-many"),
+            ("tables=0", "tables=1", "programs tables=1, not 0"),
+            ("memory=0", "memory=1", "programs memory=1, not 0"),
+            ("left=0", "left=1", "programs left=1, not 0"),
+            ("refused=0", "refused=1", "programs refused=1, not 0"),
+            ("missing=0", "missing=1", "programs missing=1, not 0"),
+            ("spare=30", "spare=3", "programs spare=3, fewer than 4 pages of the boot heap"),
+            (" ok", " fail", "programs line ends in fail"),
+        ):
+            self.assertEqual(good.count(old), 1, old)
+            self.assertEqual(x86.programs_divergence([good.replace(old, new)], "x86_64", "one", 4), problem)
+        for line in ("FOS_VM:programs arch=x86_64 attempt=one reason=page_records fail", good.partition(" left=")[0],
+                     good + " ok", good.replace("turns=64", "turns=-64")):
+            self.assertEqual(x86.programs_divergence([line], "x86_64", "one", 4), f"programs stopped or malformed: {line}")
+        self.assertEqual(x86.programs_divergence([], "x86_64", "one", 4), "0 programs lines")
+        self.assertEqual(x86.programs_divergence([good, good], "x86_64", "one", 4), "2 programs lines")
+        alone = programs_good("aarch64", 1)
+        self.assertEqual(x86.programs_divergence([alone.replace("together=0", "together=1")], "aarch64", "one", 1),
+                         "programs together=1 on 1 processors with 1 families")
+        # Two of four listed processors never started: as many workers do the same work.
+        two = good.replace("cpus=4", "cpus=2")
+        self.assertIsNone(x86.programs_divergence([two], "x86_64", "one", 4, 0b11))
+        self.assertEqual(x86.programs_divergence([two], "x86_64", "one", 4), "programs cpus=2, not 4")
+        # Nobody knows the answers to another seed beforehand, only how many there are.
+        other = good.replace("seed=1", "seed=77").replace("0x988420c9a7209b55", "0x0123456789abcdef")
+        self.assertIsNone(x86.programs_divergence([other], "x86_64", "one", 4, seed=77))
+        self.assertEqual(x86.programs_divergence([other.replace("steps=268", "steps=269")], "x86_64", "one", 4, seed=77),
+                         "programs steps=269, not 268")
+        self.assertEqual(x86.programs_divergence([other], "x86_64", "one", 4), "programs seed=77, not 1")
 
     def test_fixed_stage_grammar_and_first_failure_on_both_targets(self) -> None:
         for arch in ("x86_64", "aarch64"):

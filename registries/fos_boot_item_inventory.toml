@@ -9828,6 +9828,366 @@ status = "open"
 removal_bead = "fos-gmu0o.3.7"
 
 [[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "BRIEF"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "CODE_AT"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "END"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "ENDLESS"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "FAMILY_LOCK"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "FIRST_LOCK"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "HOLE_AT"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "MEMBERS"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "MIX"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "MOST_FAMILIES"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "MOST_FAULTS"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "MOST_WORKERS"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "OWN_AT"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "PLACES"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "SHARED_AT"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "SPACES"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "START"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "TOGETHER_NS"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "VIEW_AT"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "const"
+name = "WHOSE"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "enum"
+name = "End"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "enum"
+name = "Slip"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "fn"
+name = "mixed"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "fn"
+name = "name_of"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "fn"
+name = "refused"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Actor"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Difference"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Family"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Faulty"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Gate"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Plan"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Play"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Report"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Scene"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "struct"
+name = "Worker"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "trait"
+name = "Runner"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "type"
+name = "Frame"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs"
+kind = "type"
+name = "Table"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs::guest"
+kind = "fn"
+name = "run"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/programs.rs"
+module = "crate::programs::guest"
+kind = "struct"
+name = "Frame"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
 file = "crates/frame/fos-boot/src/release.rs"
 module = "crate::release"
 kind = "const"
@@ -10226,6 +10586,15 @@ status = "permitted"
 [[item]]
 file = "crates/frame/fos-boot/src/threads.rs"
 module = "crate::threads"
+kind = "fn"
+name = "workers"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
 kind = "struct"
 name = "Bell"
 class = "boot_only_test"
@@ -10317,6 +10686,15 @@ status = "permitted"
 file = "crates/frame/fos-boot/src/threads.rs"
 module = "crate::threads"
 kind = "struct"
+name = "Shared"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads"
+kind = "struct"
 name = "Slots"
 class = "boot_only_test"
 owner = "fos-boot"
@@ -10354,6 +10732,24 @@ file = "crates/frame/fos-boot/src/threads.rs"
 module = "crate::threads::guest"
 kind = "fn"
 name = "found"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads::guest"
+kind = "fn"
+name = "go"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/threads.rs"
+module = "crate::threads::guest"
+kind = "fn"
+name = "machine"
 class = "kernel_mechanism"
 owner = "fos-boot"
 status = "permitted"

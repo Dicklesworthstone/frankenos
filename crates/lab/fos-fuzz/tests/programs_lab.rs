@@ -1,0 +1,162 @@
+//! `fos-gmu0o.3.3`, Simulated: programs in address spaces of their own on virtual CPUs, by the code that
+//! the guest runs (`docs/spec/smp.md`, "The boot's programs").
+
+use std::collections::BTreeMap;
+
+use fos_boot::programs::{Plan, Slip as Planned};
+use fos_fuzz::programs::{Arch, ENOUGH, Outcome, Slip, run};
+
+const ARCHS: [Arch; 2] = [Arch::X86, Arch::Arm];
+
+fn all(cpus: usize) -> (usize, u128) {
+    (cpus, (1 << cpus) - 1)
+}
+
+fn plan(seed: u64, rounds: u64, slip: Planned) -> Plan {
+    Plan { rounds, seed, slip }
+}
+
+/// Every schedule has the same answers, on both architectures.
+#[test]
+fn fos_gmu0o_3_3_lab_the_boots_programs_do_their_work_on_every_cpu() {
+    let mut digests = BTreeMap::new();
+    let (mut turns, mut ended, mut together) = (0, 0, 0);
+    for seed in 0..32 {
+        let (cpus, arch) = (1 + (seed % 4) as usize, ARCHS[(seed / 4 % 2) as usize]);
+        let got = run(seed, all(cpus), plan(1, 1, Planned::None), arch, Slip::None).unwrap();
+        assert!(
+            got.passed(),
+            "seed {seed}, {cpus} CPUs of {arch:?}: {got:?}"
+        );
+        let report = got.report.unwrap();
+        let known = *digests.entry(cpus).or_insert(report.digest);
+        assert_eq!(known, report.digest, "seed {seed}, {cpus} CPUs of {arch:?}");
+        turns += got.turns;
+        ended += report.turns;
+        together += report.together;
+    }
+    println!(
+        "Simulated programs: 32 seeds, {turns} turns, {ended} turns of programs, {together} together"
+    );
+    let [first, again] =
+        [(); 2].map(|()| run(5, all(3), plan(7, 1, Planned::None), Arch::X86, Slip::None).unwrap());
+    assert_eq!(first, again, "one seed gave two histories");
+}
+
+/// How many answers the default plan has on so many CPUs, and what comes of them. FRM.02 and FRM.03
+/// compare a guest's line with the same numbers (`PROGRAMS_ANSWERS` in `scripts/test_frm02_e2e.py`).
+const ANSWERS: [(usize, u64, u64); 6] = [
+    (1, 100, 0xf395_5a63_752d_47d1),
+    (2, 156, 0x6f00_c940_4482_7fd4),
+    (3, 212, 0xdcb1_da49_9cb7_ac63),
+    (4, 268, 0x9884_20c9_a720_9b55),
+    (8, 364, 0x324a_9027_daf1_11ca),
+    (12, 460, 0xdccb_8b8f_af76_e8e5),
+];
+
+#[test]
+fn fos_gmu0o_3_3_lab_answers_are_those_that_the_guests_are_compared_with() {
+    for (arch, (cpus, steps, digest)) in ARCHS.into_iter().cycle().zip(ANSWERS) {
+        let got = run(1, all(cpus), Plan::default(), arch, Slip::None).unwrap();
+        assert!(got.passed(), "{cpus} CPUs of {arch:?}: {got:?}");
+        let report = got.report.unwrap();
+        assert_eq!(
+            (report.steps, report.digest),
+            (steps, digest),
+            "{cpus} CPUs"
+        );
+    }
+}
+
+/// One listed CPU never starts. The others do its share.
+#[test]
+fn fos_gmu0o_3_3_lab_programs_do_without_a_cpu_that_never_starts() {
+    for (seed, online, arch) in [(0, 0b101, Arch::X86), (1, 0b011, Arch::Arm)] {
+        let got = run(
+            seed,
+            (3, online),
+            plan(3, 1, Planned::None),
+            arch,
+            Slip::None,
+        );
+        let got = got.unwrap();
+        assert!(got.passed(), "seed {seed}, online {online:#b}: {got:?}");
+    }
+}
+
+/// A thread that waits for a page asks for it again and again. How often says nothing about the page:
+/// the CPU that copies it may stand still. The first guests on a crowded host gave up here.
+#[test]
+fn fos_gmu0o_3_3_lab_programs_wait_for_a_cpu_that_stands_still() {
+    for arch in ARCHS {
+        let waits = |seed: &u64| {
+            let plan = plan(1, 1, Planned::None);
+            let got = run(*seed, all(2), plan, arch, Slip::StandsStill).unwrap();
+            assert!(got.passed(), "seed {seed} on {arch:?}: {got:?}");
+            got.asked >= ENOUGH
+        };
+        let seed = (0..24).step_by(2).find(waits);
+        let seed = seed.unwrap_or_else(|| panic!("nobody waited on {arch:?}"));
+        println!("Simulated: on {arch:?}, seed {seed} asked {ENOUGH} times and got its page");
+    }
+}
+
+/// Even seeds draw each turn, and odd ones give the CPUs priorities.
+const BOTH: &[u64] = &[0, 1];
+const PRIORITIES: &[u64] = &[1];
+
+/// Each of these kinds of schedule finds the mistake, and with the same seed nothing is wrong
+/// without it.
+fn find(name: &str, arch: Arch, (planned, slip): (Planned, Slip), kinds: &[u64]) {
+    for &first in kinds {
+        let fault = |seed: u64| {
+            let cpus = 2 + (seed / 2 % 3) as usize;
+            let go = |planned, slip| -> Outcome {
+                run(seed, all(cpus), plan(1, 1, planned), arch, slip).unwrap()
+            };
+            let got = go(planned, slip);
+            if got.passed() {
+                return None;
+            }
+            let clean = go(Planned::None, Slip::None);
+            assert!(clean.passed(), "seed {seed}, no mistake: {clean:?}");
+            Some(format!("{got:?}"))
+        };
+        let mut seeds = (first..24).step_by(2);
+        let found = seeds.find_map(|seed| Some((seed, fault(seed)?)));
+        let (seed, said) = found.unwrap_or_else(|| panic!("nobody found {name} on {arch:?}"));
+        println!("Simulated control {name} on {arch:?}: seed {seed}, {said:.300}");
+    }
+}
+
+/// The mistakes that a guest can plant are found by its own report, or it stops.
+#[test]
+fn fos_gmu0o_3_3_lab_programs_catch_each_planted_mistake() {
+    for arch in ARCHS {
+        for (name, planned) in [
+            ("no shootdown", Planned::Flush),
+            ("shared page written", Planned::Write),
+            ("entries stay", Planned::Clear),
+            ("page without a copy", Planned::Copy),
+            ("space of another family", Planned::Root),
+        ] {
+            find(name, arch, (planned, Slip::None), BOTH);
+        }
+    }
+}
+
+/// Mistakes of the machine below.
+#[test]
+fn fos_gmu0o_3_3_lab_programs_catch_each_mistake_of_the_machine() {
+    for (name, arch, slip, kinds) in [
+        ("flush leaves one out", Arch::X86, Slip::LeavesOutOne, BOTH),
+        ("flush leaves one out", Arch::Arm, Slip::LeavesOutOne, BOTH),
+        ("refused access stays", Arch::Arm, Slip::KeepsRefused, BOTH),
+        // On x86_64 the flush before it waits for the same CPUs, so nothing would change there.
+        // It shows when a program stands still during the whole close, and drawn turns are too
+        // even for that.
+        ("closed at once", Arch::Arm, Slip::ClosesAtOnce, PRIORITIES),
+    ] {
+        find(name, arch, (Planned::None, slip), kinds);
+    }
+}

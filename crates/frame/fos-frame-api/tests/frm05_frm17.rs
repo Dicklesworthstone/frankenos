@@ -20,8 +20,10 @@ use fos_frame_api::seam::{
     SeamRefusal, SeamVector, SeededDefect, SimulatedFrameBackend, UnsupportedVector,
     compare_backends, expected_common_outcome,
 };
+use fos_frame_api::space::{ENTRIES, Words, read_bytes, write_bytes};
 use fos_frame_api::trap::CallReport;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 /// A huge page and a small one never share an address or a frame, whichever
 /// came first and also while the first is being broken.
@@ -1260,4 +1262,31 @@ fn fos_n1sn_the_owner_is_interrupted_last_and_only_when_the_other_was_sound() {
     }
     // Nobody is there to send any.
     assert_eq!(run(1, true, None), (vec![], None));
+}
+
+/// Bytes at every place and of every length up to three words, against a plain array.
+#[test]
+fn fos_gmu0o_3_3_bytes_of_a_page_are_where_they_belong() {
+    const PAGE: usize = ENTRIES * 8;
+    let page: Words = [const { AtomicU64::new(0) }; ENTRIES];
+    let mut plain = [0u8; PAGE];
+    let mut next = 1u8;
+    for at in (0..32).chain(PAGE - 32..=PAGE) {
+        for len in (0..=24).filter(|len| at + len <= PAGE) {
+            let mut bytes = [0; 24];
+            for byte in &mut bytes[..len] {
+                *byte = next;
+                next = next % 251 + 1;
+            }
+            write_bytes(&page, at, &bytes[..len]);
+            plain[at..at + len].copy_from_slice(&bytes[..len]);
+            let mut all = [0; PAGE];
+            read_bytes(&page, 0, &mut all);
+            assert!(all == plain, "{len} bytes at {at}");
+            let mut back = [0xEE; 24];
+            read_bytes(&page, at, &mut back[..len]);
+            assert_eq!(back[..len], bytes[..len], "{len} bytes at {at}");
+            assert!(back[len..].iter().all(|&byte| byte == 0xEE));
+        }
+    }
 }

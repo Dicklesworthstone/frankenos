@@ -106,8 +106,8 @@ pub struct EntryLabels {
     pub syscall_entry: u64,
     pub syscall_swapped: u64,
     pub user_resume: u64,
-    pub tick_swapped: u64,
-    pub tick_kept: u64,
+    pub turn_swapped: u64,
+    pub turn_kept: u64,
 }
 
 /// The linked code in which the kernel is not in its usual state.
@@ -139,7 +139,7 @@ impl NmiWindows {
             ],
             swapped: [
                 code(at.syscall_swapped, at.user_resume),
-                code(at.tick_swapped, at.tick_kept),
+                code(at.turn_swapped, at.turn_kept),
             ],
             leave: code(at.leave, at.syscall),
             copy,
@@ -156,12 +156,12 @@ impl NmiWindows {
     /// Whether each window has code and no two share any.
     pub fn valid(&self) -> bool {
         let [part, linked] = self.entry;
-        let [call, tick] = self.swapped;
+        let [call, turn] = self.swapped;
         let all = [
             part,
             linked,
             call,
-            tick,
+            turn,
             self.leave,
             self.copy,
             self.copy_swapped,

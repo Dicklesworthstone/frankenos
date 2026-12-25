@@ -230,17 +230,18 @@ pub trait Hooks: Sync {
 
 /// Whether a processor takes part in a run. The run's own processor lends the
 /// [`Hooks`] to the others for as long as the run lasts, so it calls only those
-/// that wait, and it goes on only when each of them has left.
+/// that wait, and it goes on only when each of them has left. One that has left
+/// can wait for the next run at once.
 #[derive(Debug, Default)]
 pub struct Seat(AtomicU32);
 
 impl Seat {
+    const AWAY: u32 = 0;
     const WAITS: u32 = 1;
     const CALLED: u32 = 2;
-    const LEFT: u32 = 3;
 
     pub const fn new() -> Self {
-        Self(AtomicU32::new(0))
+        Self(AtomicU32::new(Self::AWAY))
     }
 
     /// The processor is here and waits for a call.
@@ -270,11 +271,13 @@ impl Seat {
 
     /// The processor uses nothing of the run any more.
     pub fn leave(&self) {
-        self.0.store(Self::LEFT, Ordering::Release);
+        self.0.store(Self::AWAY, Ordering::Release);
     }
 
+    /// For whoever has called it: whether it has left since. It may wait again
+    /// already. The caller sees all that it did in the run.
     pub fn has_left(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::LEFT
+        !self.is_called()
     }
 }
 

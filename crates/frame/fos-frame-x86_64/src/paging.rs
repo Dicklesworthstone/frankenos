@@ -20,6 +20,7 @@ pub const ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
 pub const ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
 
 use crate::user::UserImage;
+use fos_frame_api::mmu::Perm;
 use fos_frame_api::trap::{
     BLOCK_PAGES, LOADED_BLOCKS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess,
 };
@@ -270,9 +271,27 @@ const MMIO_LEAF: u64 =
 /// Identity addresses stay in the lower canonical half.
 const HIGH_END: u64 = 1 << 47;
 
+/// An entry of a leaf table for a program of an address space (`fos-gmu0o.3.3`). Accessed and dirty
+/// are set from the start, so no processor ever writes to the entry.
+pub const fn program_leaf(address: u64, perm: Perm) -> u64 {
+    let page = address & ADDR_MASK_4K | PTE_PRESENT | PTE_USER | PTE_ACCESSED;
+    match perm {
+        Perm::None => 0,
+        Perm::Read => page | PTE_NO_EXECUTE,
+        Perm::ReadWrite => page | PTE_WRITABLE | PTE_DIRTY | PTE_NO_EXECUTE,
+        Perm::ReadExec => page,
+    }
+}
+
+/// An entry that leads to a lower table of such a space. The leaf decides what is allowed.
+pub const fn program_link(address: u64) -> u64 {
+    address & ADDR_MASK_4K | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_ACCESSED
+}
+
 impl EarlyPageTables {
-    /// Check the complete byte span before loading CR3. Only follow links
-    /// into our own contiguous bundle, never dereference a PTE as a pointer.
+    /// Check the complete byte span. Only follow links into our own contiguous
+    /// bundle, never dereference a PTE as a pointer. The CPU may since have set
+    /// accessed and dirty bits, which allow nothing.
     pub fn maps_boot_data(&self, root: u64, start: u64, len: u64) -> bool {
         self.maps_data(root, start, len, true)
     }
@@ -458,8 +477,9 @@ impl EarlyPageTables {
             }
             let entry = self.pds[gb].entries[((addr >> 21) & 511) as usize];
             let flags = PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE;
+            let hw = PTE_ACCESSED | PTE_DIRTY;
             if entry & PTE_HUGE != 0 {
-                if !writable || entry != (addr & ADDR_MASK_2M) | flags | PTE_HUGE {
+                if !writable || entry & !hw != (addr & ADDR_MASK_2M) | flags | PTE_HUGE {
                     return false;
                 }
                 addr = (addr & ADDR_MASK_2M) + PAGE_SIZE_2M;
@@ -471,7 +491,7 @@ impl EarlyPageTables {
             let pt = &self.pts[split];
             let leaf =
                 addr | PTE_PRESENT | PTE_NO_EXECUTE | if writable { PTE_WRITABLE } else { 0 };
-            if pt.entries[((addr >> 12) & 511) as usize] != leaf {
+            if pt.entries[((addr >> 12) & 511) as usize] & !hw != leaf {
                 return false;
             }
             addr += PAGE_SIZE_4K;
@@ -736,7 +756,7 @@ impl EarlyPageTables {
     }
 
     /// The kernel's link to the entry part, as it was made.
-    fn entry_part(&self) -> u64 {
+    pub fn entry_part(&self) -> u64 {
         self.pml4.entries[crate::entry::SLOT] & !PTE_ACCESSED
     }
 

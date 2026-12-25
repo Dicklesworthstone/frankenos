@@ -24,6 +24,7 @@
 //!   conservative `MWAIT` fallback (`OQ-62`), and platform shutdown/reboot planning (`fos-uf3v8`).
 //! - [`seam`]: `FRM.17` unified Frame seam conformance vector runner comparing Simulated,
 //!   `x86_64`, and `aarch64` backends with distinct `Unsupported` classification.
+//! - [`space`]: page tables, pages and flushes for the address spaces of Nucleus (`fos-gmu0o.3.3`).
 //! - [`time`]: `FRM.06` provenance-tagged monotonic `Clock`, TSC-deadline / calibrated LAPIC /
 //!   paravirtual / AArch64 timer calibration (`fos-1kc`), masked one-shot `DeadlineTimer`
 //!   (`fos-dan`), O(1) generation-checked `TimerWheel`, allocation-free `IrqLine`/`IrqCx`,
@@ -55,6 +56,7 @@ pub mod mmu;
 pub mod power;
 pub mod seam;
 pub mod smp;
+pub mod space;
 pub mod threads;
 pub mod time;
 pub mod trap;

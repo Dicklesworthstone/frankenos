@@ -370,7 +370,7 @@ fn fos_gmu0o_3_2_two_processors_on_one_stack_do_not_go_unseen() {
 fn fos_gmu0o_3_2_a_seat_lends_from_the_call_until_the_leave() {
     let seat = Seat::new();
     assert!(!seat.call(), "nobody is there");
-    assert!(!seat.is_waiting() && !seat.is_called() && !seat.has_left());
+    assert!(!seat.is_waiting() && !seat.is_called());
     seat.wait();
     assert!(seat.is_waiting() && !seat.is_called());
     assert!(seat.call());
@@ -379,12 +379,16 @@ fn fos_gmu0o_3_2_a_seat_lends_from_the_call_until_the_leave() {
     seat.leave();
     assert!(seat.has_left() && !seat.is_called());
     assert!(!seat.call(), "it has left");
+    seat.wait();
+    assert!(seat.has_left() && seat.is_waiting(), "for the next run");
+    assert!(seat.call() && !seat.has_left());
 
     // What is lent and what comes back have no order of their own. Between the call
     // and the leave the others see the loan, and after the leave they do not see
-    // what the lender does with it. The lender sees all that they did.
-    const RUNS: usize = 4;
-    let seats = [const { [const { Seat::new() }; 2] }; RUNS];
+    // what the lender does with it. The lender sees all that they did, also of one
+    // that waits for the next run already.
+    const RUNS: u64 = 4;
+    let seats = [const { Seat::new() }; 2];
     let lent = AtomicU64::new(0);
     let back = [const { AtomicU64::new(0) }; 2];
     // Whoever fails lets the others stop, too.
@@ -409,7 +413,7 @@ fn fos_gmu0o_3_2_a_seat_lends_from_the_call_until_the_leave() {
             let (seats, lent, failed, until) = (&seats, &lent, &failed, &until);
             scope.spawn(move || {
                 let _alarm = Alarm(failed);
-                for (run, seats) in (1..).zip(seats) {
+                for run in 1..=RUNS {
                     seats[cpu].wait();
                     until(&|| seats[cpu].is_called());
                     for _ in 0..3 {
@@ -421,7 +425,7 @@ fn fos_gmu0o_3_2_a_seat_lends_from_the_call_until_the_leave() {
                 }
             });
         }
-        for (run, seats) in (1..).zip(&seats) {
+        for run in 1..=RUNS {
             until(&|| seats.iter().all(Seat::is_waiting));
             lent.store(run, Ordering::Relaxed);
             assert!(seats.iter().all(Seat::call));

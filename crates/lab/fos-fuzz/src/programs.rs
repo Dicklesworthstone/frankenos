@@ -1,0 +1,622 @@
+//! `fos-gmu0o.3.3`: the boot's programs on virtual CPUs (`docs/spec/smp.md`, "The boot's programs").
+//!
+//! The code of [`fos_boot::programs`] runs here as it does in the guest, on the threads of
+//! [`crate::threads`], and below it the address spaces of Frame. Only the machine is a model: the pages
+//! are words, each CPU has translations and the tables that it remembers, and a program is what the
+//! three parts of the page of code do, memory access by memory access. An interrupt can come between any
+//! two of them. The entries are those that the two architectures get. Here they are read by rules of
+//! their own.
+//!
+//! The evidence is Simulated: no register, no entry code and no controller.
+
+use std::cell::Cell;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+
+use fos_boot::programs::{Plan, Play, Report, Runner};
+use fos_boot::threads::{Kernel, Platform};
+use fos_frame_aarch64::mmu;
+use fos_frame_api::mmu::Perm;
+use fos_frame_api::space::{
+    Access, COUNT, ENTRIES, LOAD, Machine, PageNumber, STORE, Space, SpaceCensus, Spaces, Stop,
+    Visit, Words,
+};
+use fos_frame_sync::{AllocBudget, YieldHook};
+use fos_frame_x86_64::paging;
+use fos_nucleus_sched::DEFAULT_TIMESLICE_NS;
+use fos_nucleus_sched::shared::CpuSet;
+
+use crate::threads::{Kind, Lab, explore};
+
+const PAGE: u64 = 4096;
+/// Enough for four families with two spaces each.
+const PAGES: usize = 112;
+/// The number of the page of code.
+const CODE: PageNumber = PageNumber(PAGES as u32);
+/// The address of the first page.
+const BASE: u64 = 1 << 30;
+const PLACES: usize = 8;
+/// So often others ask for a page while the CPU that copies it stands still.
+pub const ENOUGH: u64 = 300;
+/// Where both architectures have the address in an entry.
+pub(crate) const ADDRESS: u64 = 0x0000_FFFF_FFFF_F000;
+
+/// Whose entries the machine has, and how its CPUs forget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    /// Whoever leaves a program forgets everything. A flush calls those who are inside.
+    X86,
+    /// Translations stay, with the number of their space. All CPUs hear of a flush.
+    Arm,
+}
+
+impl Arch {
+    /// The entry that lets a program use the page at `address` like this.
+    pub(crate) fn leaf(self, address: u64, perm: Perm) -> u64 {
+        match self {
+            Arch::X86 => paging::program_leaf(address, perm),
+            Arch::Arm => mmu::program_leaf(address, perm),
+        }
+    }
+
+    /// The entry that leads to the table at `address`.
+    pub(crate) fn link(self, address: u64) -> u64 {
+        match self {
+            Arch::X86 => paging::program_link(address),
+            Arch::Arm => mmu::program_link(address),
+        }
+    }
+
+    /// What an entry says, by the architecture's rules. `Err` is one that no program of this kernel
+    /// should ever meet.
+    pub(crate) fn read(self, entry: u64, is_leaf: bool) -> Result<Option<(u64, Rights)>, ()> {
+        let bit = |n: u32| entry >> n & 1 != 0;
+        let (rights, right) = match self {
+            // Present 0, writable 1, user 2, write-through 3, no cache 4, accessed 5, dirty 6,
+            // large or PAT 7, global 8, never executed 63.
+            Arch::X86 => {
+                let (writes, runs) = (bit(1), !bit(63));
+                let common = bit(2) && bit(5) && !bit(3) && !bit(4) && !bit(7) && !bit(8);
+                let table = writes && runs;
+                let leaf = writes == bit(6) && !(writes && runs);
+                let right = common && if is_leaf { leaf } else { table };
+                (Rights { writes, runs }, right)
+            }
+            // Valid 0, table or page 1, attributes 2 to 4, EL0 6, read-only 7, shareable 8 and 9,
+            // accessed 10, not global 11, never executed by EL1 53 and by EL0 54. The upper
+            // bits of a table entry would take rights away.
+            Arch::Arm => {
+                let (writes, runs) = (!bit(7), !bit(54));
+                let normal = entry >> 2 & 0b111 == 1 && entry >> 8 & 0b11 == 0b11;
+                let leaf = normal && bit(6) && bit(10) && bit(11) && bit(53) && !(writes && runs);
+                let table = entry >> 59 == 0;
+                let right = bit(1) && if is_leaf { leaf } else { table };
+                (Rights { writes, runs }, right)
+            }
+        };
+        match (bit(0), right) {
+            (false, _) => Ok(None),
+            (true, true) => Ok(Some((entry & ADDRESS, rights))),
+            (true, false) => Err(()),
+        }
+    }
+}
+
+/// What is wrong with the machine. A run has to notice each mistake, and to bear the last one of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slip {
+    None,
+    /// A flush does not get to the last of those that it is for.
+    LeavesOutOne,
+    /// A CPU still has the translation that has just refused its program something.
+    KeepsRefused,
+    /// Whoever closes a space does not wait for the programs there.
+    ClosesAtOnce,
+    /// No mistake: once, before a flush, a CPU stands still, as one of a guest does while its host runs
+    /// something else. A page that it copies is away until then, and others ask for it hundreds of times.
+    StandsStill,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Rights {
+    pub writes: bool,
+    pub runs: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Cached {
+    place: usize,
+    page: u64,
+    frame: PageNumber,
+    rights: Rights,
+}
+
+/// What a CPU has besides the memory.
+#[derive(Default)]
+struct Walker {
+    root: Option<PageNumber>,
+    tlb: Vec<Cached>,
+    /// Leaf tables that it remembers: the place, the part of the address and the table.
+    near: Vec<(usize, u64, PageNumber)>,
+    /// It has forgotten something, so a walk that is under way starts again.
+    again: bool,
+}
+
+struct World {
+    pool: Vec<PageNumber>,
+    cpus: Vec<Walker>,
+}
+
+pub struct Ram {
+    arch: Arch,
+    slip: Slip,
+    words: Vec<Box<Words>>,
+    records: Vec<AtomicU64>,
+    visits: Vec<Visit>,
+    /// The faults of the programs in each space.
+    faults: [AtomicU64; PLACES],
+    /// So many of them came at most while a CPU stood still.
+    asked: AtomicU64,
+    world: Mutex<World>,
+    kernel: OnceLock<Weak<Kernel<Lab>>>,
+}
+
+/// The only machine of [`Spaces`]. The lab looks at the same memory from outside.
+pub struct Port(Arc<Ram>);
+
+impl Deref for Port {
+    type Target = Ram;
+    fn deref(&self) -> &Ram {
+        &self.0
+    }
+}
+
+/// A program: one of the three parts, its registers, and what it had for the kernel.
+pub struct Program {
+    pc: u64,
+    args: [u64; 3],
+    /// `COUNT` has read its word and not written it yet.
+    has_read: bool,
+    result: u64,
+}
+
+/// What the kernel runs programs with.
+pub struct Virtual {
+    spaces: Spaces<Port, Vec<Space>>,
+    ram: Arc<Ram>,
+}
+
+impl Ram {
+    fn new(arch: Arch, slip: Slip, cpus: usize) -> Self {
+        let page = |_| Box::new([const { AtomicU64::new(0) }; ENTRIES]);
+        Self {
+            arch,
+            slip,
+            words: (0..=PAGES).map(page).collect(),
+            records: (0..=PAGES).map(|_| AtomicU64::new(0)).collect(),
+            visits: (0..cpus).map(|_| Visit::none()).collect(),
+            faults: [const { AtomicU64::new(0) }; PLACES],
+            asked: AtomicU64::new(0),
+            world: Mutex::new(World {
+                pool: (0..CODE.0).map(PageNumber).collect(),
+                cpus: (0..cpus).map(|_| Walker::default()).collect(),
+            }),
+            kernel: OnceLock::new(),
+        }
+    }
+
+    fn world(&self) -> MutexGuard<'_, World> {
+        self.world.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn kernel(&self) -> Arc<Kernel<Lab>> {
+        let kernel = self.kernel.get().and_then(Weak::upgrade);
+        kernel.expect("the run has the kernel")
+    }
+
+    /// Others go on here, if this is on a CPU at all.
+    fn step(&self, point: &'static str) {
+        let kernel = self.kernel();
+        if Lab::is_on_cpu() {
+            kernel.platform.yield_at(point);
+        }
+    }
+
+    fn fail(&self, fault: String) -> ! {
+        self.kernel().platform.fail(fault)
+    }
+
+    fn forget(&self, cpu: usize, place: usize) {
+        let own = &mut self.world().cpus[cpu];
+        own.tlb.retain(|entry| entry.place != place);
+        own.near.retain(|near| near.0 != place);
+        own.again = true;
+    }
+
+    /// The page that this address means for this program now, if it may do that. Others can go on
+    /// at each table of the walk.
+    fn translate(&self, cpu: usize, place: usize, address: u64, access: Access) -> Option<u32> {
+        let page = address & !(PAGE - 1);
+        let block = address >> 21;
+        let allows = |rights: Rights| match access {
+            Access::Read => true,
+            Access::Write => rights.writes,
+            Access::Execute => rights.runs,
+        };
+        'again: loop {
+            let (mut table, mut level) = {
+                let own = &mut self.world().cpus[cpu];
+                own.again = false;
+                let mut known = own.tlb.iter();
+                if let Some(entry) = known.find(|e| (e.place, e.page) == (place, page)) {
+                    return allows(entry.rights).then_some(entry.frame.0);
+                }
+                let near = own.near.iter().find(|n| (n.0, n.1) == (place, block));
+                let root = own.root.expect("the CPU is inside a space");
+                near.map_or((root, 4), |near| (near.2, 1))
+            };
+            loop {
+                self.step("walk");
+                let index = (address >> (3 + 9 * level)) as usize % ENTRIES;
+                let mut world = self.world();
+                if world.cpus[cpu].again {
+                    continue 'again;
+                }
+                if world.pool.contains(&table) {
+                    drop(world);
+                    self.fail(format!("CPU {cpu} walks through {table:?}, which is free"));
+                }
+                let entry = self.words[table.0 as usize][index].load(SeqCst);
+                let Ok(found) = self.arch.read(entry, level == 1) else {
+                    drop(world);
+                    self.fail(format!("entry {entry:#x} at level {level} of {address:#x}"));
+                };
+                let (below, rights) = found?;
+                let below = self.page_of(below)?;
+                let own = &mut world.cpus[cpu];
+                if level == 1 {
+                    own.tlb.push(Cached {
+                        place,
+                        page,
+                        frame: below,
+                        rights,
+                    });
+                    continue 'again;
+                }
+                level -= 1;
+                table = below;
+                if level == 1 {
+                    own.near.push((place, block, table));
+                }
+            }
+        }
+    }
+
+    /// Until no program in this space has a fault any more, or enough had one. That happens once.
+    fn stand_still(&self, space: usize) {
+        let faults = || self.faults[space].load(SeqCst);
+        let (first, mut last, mut quiet) = (faults(), faults(), 0);
+        while quiet < 128 && self.asked.load(SeqCst) < ENOUGH {
+            self.step("host");
+            quiet = if faults() == last { quiet + 1 } else { 0 };
+            last = faults();
+            self.asked.fetch_max(last - first, SeqCst);
+        }
+    }
+
+    fn page_of(&self, address: u64) -> Option<PageNumber> {
+        let number = address.checked_sub(BASE)? / PAGE;
+        (number <= PAGES as u64).then_some(PageNumber(number as u32))
+    }
+
+    /// The next access of a program to its memory, and the end if there is one.
+    fn go_on(&self, cpu: usize, place: usize, program: &mut Program) -> Option<Stop> {
+        let (pc, [address, value, times]) = (program.pc, program.args);
+        let fault = |address, access| Some(Stop::Fault { address, access });
+        let Some(page) = self.translate(cpu, place, pc, Access::Execute) else {
+            return fault(pc, Access::Execute);
+        };
+        let part = pc % PAGE;
+        if page != CODE.0 || ![STORE, LOAD, COUNT].contains(&part) {
+            self.fail(format!("a program runs {pc:#x}, which is in page {page}"));
+        }
+        let writes = part == STORE || program.has_read;
+        let access = if writes { Access::Write } else { Access::Read };
+        let Some(page) = self.translate(cpu, place, address, access) else {
+            return fault(address, access);
+        };
+        if writes && page == CODE.0 {
+            self.fail(format!("a program writes code at {address:#x}"));
+        }
+        let word = &self.words[page as usize][(address % PAGE / 8) as usize];
+        let read = word.load(SeqCst);
+        if part == LOAD || part == COUNT && !writes && read != value {
+            program.result = read;
+            return Some(Stop::Call);
+        }
+        if part == COUNT && !writes {
+            program.has_read = true;
+            return None;
+        }
+        let new = value + u64::from(part == COUNT);
+        word.store(new, SeqCst);
+        program.result = new;
+        program.has_read = false;
+        program.args = [address, new, times.wrapping_sub(1)];
+        (part == STORE || times == 1).then_some(Stop::Call)
+    }
+
+    /// Run the program on this CPU, whose interrupts are masked, until it stops or one is raised.
+    fn run(&self, cpu: usize, place: usize, root: u64, program: &mut Program) -> Stop {
+        let kernel = self.kernel();
+        let lab = &kernel.platform;
+        self.world().cpus[cpu].root = self.page_of(root);
+        let stop = loop {
+            self.step("program");
+            lab.pass(DEFAULT_TIMESLICE_NS / 16);
+            if lab.is_raised() {
+                // A program without an end would keep all others from their turn where the
+                // CPUs have priorities. So it goes behind them after each of its slices.
+                self.step("irq_spin_wait");
+                break Stop::Turn;
+            }
+            let times = [1, 2, 16, 256][lab.below(4) as usize];
+            if let Some(stop) = (0..times).find_map(|_| self.go_on(cpu, place, program)) {
+                break stop;
+            }
+        };
+        if matches!(stop, Stop::Fault { .. }) {
+            self.faults[place].fetch_add(1, SeqCst);
+        }
+        let own = &mut self.world().cpus[cpu];
+        own.root = None;
+        let keeps = self.slip == Slip::KeepsRefused;
+        match (self.arch, stop) {
+            (Arch::X86, _) => {
+                own.tlb.clear();
+                own.near.clear();
+            }
+            (Arch::Arm, Stop::Fault { address, .. }) if !keeps => {
+                let page = address & !(PAGE - 1);
+                own.tlb.retain(|e| (e.place, e.page) != (place, page));
+            }
+            _ => {}
+        }
+        stop
+    }
+}
+
+impl Machine for Port {
+    fn pages(&self) -> u32 {
+        CODE.0
+    }
+
+    fn code(&self) -> u32 {
+        1
+    }
+
+    fn record(&self, page: PageNumber) -> &AtomicU64 {
+        &self.records[page.0 as usize]
+    }
+
+    fn take(&self) -> Option<PageNumber> {
+        self.step("take");
+        let page = self.world().pool.pop()?;
+        for word in self.words(page) {
+            word.store(0, SeqCst);
+        }
+        Some(page)
+    }
+
+    fn give(&self, page: PageNumber) {
+        self.step("give");
+        let mut world = self.world();
+        let reaches = |cpu: &Walker| {
+            let known = cpu.near.iter().any(|near| near.2 == page) || cpu.root == Some(page);
+            known || cpu.tlb.iter().any(|entry| entry.frame == page)
+        };
+        let found = world.cpus.iter().position(reaches);
+        if found.is_none() && !world.pool.contains(&page) && page != CODE {
+            // The oldest comes last, so a page that somebody still reaches soon has another use.
+            return world.pool.push(page);
+        }
+        drop(world);
+        self.fail(format!("{page:?} becomes free, reached by CPU {found:?}"));
+    }
+
+    fn address(&self, page: PageNumber) -> u64 {
+        BASE + u64::from(page.0) * PAGE
+    }
+
+    fn page_at(&self, address: u64) -> Option<PageNumber> {
+        self.page_of(address)
+    }
+
+    fn words(&self, page: PageNumber) -> &Words {
+        &self.words[page.0 as usize]
+    }
+
+    fn publish(&self) {
+        self.step("publish");
+    }
+
+    fn leaf(&self, address: u64, perm: Perm) -> u64 {
+        self.arch.leaf(address, perm)
+    }
+
+    fn table(&self, address: u64) -> u64 {
+        self.arch.link(address)
+    }
+
+    fn furnish(&self, top: PageNumber) {
+        if self.arch == Arch::X86 {
+            self.words(top)[ENTRIES - 1].store(1, SeqCst);
+        }
+    }
+
+    fn own_entries(&self) -> usize {
+        ENTRIES / 2
+    }
+
+    fn say_inside(&self, _cpu: usize, space: Option<usize>) {
+        self.step("say");
+        let own = &self.visits[Lab::this_cpu()];
+        match space {
+            Some(space) => own.enter(space),
+            None => own.leave(),
+        }
+        self.step("said");
+    }
+
+    fn await_exits(&self, space: usize, pause: &mut dyn FnMut()) {
+        if self.slip != Slip::ClosesAtOnce {
+            Visit::end_all(&self.visits, space, |_| {}, pause);
+        }
+    }
+
+    fn drop_translations(&self, _cpu: usize, space: usize, pause: &mut dyn FnMut()) {
+        if self.slip == Slip::StandsStill && self.kernel().platform.below(4) == 0 {
+            self.stand_still(space);
+        }
+        let leaves_out = usize::from(self.slip == Slip::LeavesOutOne);
+        match self.arch {
+            Arch::X86 => {
+                let last = self.visits.iter().rposition(|visit| visit.is_inside(space));
+                let all = last.map_or(0, |last| last + 1 - leaves_out);
+                let kernel = self.kernel();
+                let call = |cpu| kernel.platform.interrupt(cpu);
+                Visit::end_all(&self.visits[..all], space, call, pause);
+            }
+            Arch::Arm => {
+                for cpu in 0..self.visits.len() - leaves_out {
+                    self.step("flush");
+                    self.forget(cpu, space);
+                }
+            }
+        }
+    }
+}
+
+impl Runner for Virtual {
+    type Hardware = Spaces<Port, Vec<Space>>;
+    type Program = Program;
+    /// 100 slices. Virtual time goes by with the steps, so whoever waits in vain takes many.
+    const PATIENCE_NS: u64 = 100 * DEFAULT_TIMESLICE_NS;
+
+    fn hardware(&self) -> &Self::Hardware {
+        &self.spaces
+    }
+
+    fn program(&self, pc: u64, args: [u64; 3]) -> Program {
+        Program {
+            pc,
+            args,
+            has_read: false,
+            result: 0,
+        }
+    }
+
+    fn enter(
+        &self,
+        place: usize,
+        program: &mut Program,
+        is_open: &dyn Fn() -> bool,
+    ) -> Option<Stop> {
+        self.ram.kernel().platform.masked(|cpu| {
+            let told = Cell::new(false);
+            let asks = || {
+                told.set(is_open());
+                told.get()
+            };
+            let run = |root| {
+                if !told.get() {
+                    let what =
+                        format!("CPU {cpu} runs a program in space {place}, which is not open");
+                    self.ram.fail(what);
+                }
+                self.ram.run(cpu, place, root, program)
+            };
+            self.spaces.stay(cpu, place, asks, run)
+        })
+    }
+
+    fn result(&self, program: &Program) -> u64 {
+        program.result
+    }
+
+    fn census(&self) -> SpaceCensus {
+        self.spaces.census()
+    }
+}
+
+impl Virtual {
+    fn new(arch: Arch, slip: Slip, cpus: usize) -> Self {
+        let ram = Arc::new(Ram::new(arch, slip, cpus));
+        let places = (0..PLACES).map(|_| Space::empty()).collect();
+        Self {
+            spaces: Spaces::new(Port(ram.clone()), places),
+            ram,
+        }
+    }
+
+    /// The kernel that runs these programs.
+    pub(crate) fn meet(&self, kernel: Weak<Kernel<Lab>>) -> Result<(), String> {
+        let met = self.ram.kernel.set(kernel);
+        met.map_err(|_| "the programs have a kernel".to_owned())
+    }
+}
+
+/// How a run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// What the kernel itself reports, unless it stopped.
+    pub report: Option<Report>,
+    /// So many pages did not come back.
+    pub missing: usize,
+    pub fault: Option<String>,
+    /// How often others asked for a page while a CPU stood still.
+    pub asked: u64,
+    /// How often the virtual CPUs changed over.
+    pub turns: usize,
+}
+
+impl Outcome {
+    pub fn passed(&self) -> bool {
+        let passed = self.report.is_some_and(|report| report.passed());
+        self.fault.is_none() && passed && self.missing == 0
+    }
+}
+
+/// The boot's programs on `cpus` virtual CPUs, of which those in `online` have started. `seed` is that of
+/// the schedule. The plan has its own.
+pub fn run(
+    seed: u64,
+    (cpus, online): (usize, CpuSet),
+    plan: Plan,
+    arch: Arch,
+    slip: Slip,
+) -> Result<Outcome, String> {
+    let workers = fos_boot::threads::workers(cpus);
+    let budget = &mut AllocBudget::unlimited();
+    let runner = Virtual::new(arch, slip, cpus);
+    let play = Play::try_new(runner, plan, workers, budget).map_err(|e| format!("{e:?}"))?;
+    let threads = fos_boot::threads::Plan {
+        workers,
+        rounds: 0,
+        seed: plan.seed,
+        slip: fos_boot::threads::Slip::None,
+    };
+    let (ran, play) = explore(seed, cpus, online, threads, Kind::Strict, Some(play))?;
+    let mut play = play.ok_or("the programs are gone")?;
+    let missing = PAGES - play.runner().ram.world().pool.len();
+    let asked = play.runner().ram.asked.load(SeqCst);
+    let over = ran.fault.is_none();
+    Ok(Outcome {
+        report: over.then(|| play.report(online.count_ones() as usize)),
+        missing,
+        fault: ran.fault,
+        asked,
+        turns: ran.turns,
+    })
+}
