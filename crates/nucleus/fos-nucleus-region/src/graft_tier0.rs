@@ -10,7 +10,7 @@
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
-use self::file_calls::Kind;
+use self::file_calls::{Found, Kind, Opening, Step};
 use self::linux_abi::common::access_mode::{R_OK, W_OK, X_OK};
 use self::linux_abi::common::file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG};
 use self::linux_abi::common::fs_magic::{PIPEFS_MAGIC, TMPFS_MAGIC};
@@ -18,7 +18,7 @@ use self::linux_abi::common::st_flag::ST_NOATIME;
 use self::lock_calls::{Lock, Locks, Opened, Owner};
 use self::memory_calls::{Access, Heap};
 use self::name_calls::{
-    At, Change, End, Entry, FileSystem, LONGEST_PATH, Next, OF_A_LINK, There, Through,
+    At, Change, End, Entry, FileSystem, How, LONGEST_PATH, Lacks, Next, OF_A_LINK, There, Through,
 };
 use self::stat_calls::{About, FileTimes, Holds, Moment};
 use self::wait_calls::{Event, Key, Made, READS, Sets, WRITES, Waited};
@@ -2549,8 +2549,6 @@ impl<'a> ZoneProcIo<'a> {
         }
 
         match call {
-            Tier0Call::Openat => Ok(files.openat(args)),
-
             Tier0Call::Wait4 => {
                 let waited = graft.sys_wait4(self.pid, args, mem);
                 match waited.map_err(GraftExecFault::Graft)? {
@@ -2644,102 +2642,6 @@ impl LabFiles<'_, '_> {
         recorded.map_or(-ENOMEM, |()| errno)
     }
 
-    /// `openat`: find what the path names in the zone, and do with it what
-    /// [`file_calls::Opening`] says.
-    fn openat(&mut self, [dirfd, path_va, flags, mode, ..]: [u64; 6]) -> i64 {
-        let opening = match file_calls::Opening::new(self.io.isa, flags) {
-            Ok(opening) => opening,
-            Err(file_calls::BadFlags::Refused(errno)) => return errno,
-            Err(file_calls::BadFlags::Missing { errno, .. }) => return self.missing(errno),
-        };
-        let opened = self.open_path(opening, dirfd as u32, path_va, mode);
-        opened.map_or_else(|errno| errno, i64::from)
-    }
-
-    fn open_path(
-        &mut self,
-        opening: file_calls::Opening,
-        dirfd: u32,
-        path_va: u64,
-        mode: u64,
-    ) -> Result<i32, i64> {
-        use file_calls::{Found, Step};
-        let path = self.path_at(path_va)?;
-        let opening = opening.at(path.as_slice())?;
-        let (end, slash) = name_calls::walk(self, dirfd, path.as_slice(), opening.follows())?;
-        let opening = opening.ends_in(slash)?;
-
-        // What is there, or the directory that a new file would be in.
-        let (key, name) = match end {
-            End::Dir(dir) => (dir, None),
-            End::Other(there) => match there.node {
-                LabNode::File(key) => (key, None),
-                LabNode::Pipe(_) => return Err(self.missing(-EINVAL)),
-            },
-            End::Nothing { dir, name } => {
-                let at = At {
-                    dir: &dir,
-                    name: name.as_slice(),
-                };
-                name_calls::fits(self, at)?;
-                (dir, Some(name))
-            }
-        };
-        let node = self.vfs.node(key).map_err(vfs_errno)?;
-        let (reads, writes) = (self.may(&node, 0o4), self.may(&node, 0o2));
-        let found = match node.kind {
-            _ if name.is_some() => Found::Nothing(self.may(&node, 0o3)),
-            NodeKind::Symlink => Found::Link,
-            NodeKind::Directory => Found::Dir(reads),
-            NodeKind::File => Found::File { reads, writes },
-        };
-        let step = opening.step(found)?;
-
-        // Doctrine C12: whatever was decided, no descriptor and no change here
-        // goes beyond what the zone was granted.
-        let on = |on: bool, right: Rights| if on { right } else { Rights::NONE };
-        let rights = on(opening.reads(), Rights::READ).union(on(opening.writes(), Rights::WRITE));
-        let changes = on(step != Step::Open, Rights::WRITE);
-        if !rights.union(changes).is_subset_of(self.io.zone_root_rights) {
-            return Err(-EACCES);
-        }
-        let user = PosixCred {
-            uid: self.io.uid,
-            gid: self.io.gid,
-        };
-        let (key, cred) = match step {
-            Step::Open => (key, Some(user)),
-            Step::Empty => {
-                self.cut_to(key, 0)?;
-                (key, Some(user))
-            }
-            Step::Create => {
-                let mode = mode as u16 & 0o7777 & !self.io.umask;
-                let name = name.unwrap_or_default();
-                let at = At {
-                    dir: &key,
-                    name: name.as_slice(),
-                };
-                // Its mode is for whoever opens it next.
-                (self.create(at, (NodeKind::File, None), mode)?, None)
-            }
-        };
-        let vfs_handle = self.open_node(key, rights, cred)?;
-        let kind = ZoneFdKind::VfsFile {
-            vfs_handle,
-            node_key: key,
-            offset: 0,
-            can_read: opening.reads(),
-            can_write: opening.writes(),
-        };
-        let flags = opening.kept() | opening.flags() & (O_NONBLOCK | O_CLOEXEC);
-        let opened = self.io.open_fd(kind, flags, self.graft, self.budget);
-        if opened.is_err() {
-            self.vfs.close_handle(vfs_handle).map_err(vfs_errno)?;
-        }
-        opened
-    }
-
     /// The path at `va`. One that is longer than the lab takes, or that is not text,
     /// is a gap.
     fn path_at(&mut self, va: u64) -> Result<FallibleVec<u8>, i64> {
@@ -2831,6 +2733,54 @@ impl LabFiles<'_, '_> {
         self.vfs
             .open_node(pid, zone, key, rights, 0, cred, self.budget)
             .map_err(vfs_errno)
+    }
+
+    /// Doctrine C12: whatever was decided, no descriptor and no change here goes beyond what
+    /// the zone was granted.
+    fn open_or_make(&mut self, what: LabOpens, how: How) -> Result<u32, i64> {
+        let How {
+            opening,
+            step,
+            mode,
+        } = how;
+        let on = |on: bool, right: Rights| if on { right } else { Rights::NONE };
+        let rights = on(opening.reads(), Rights::READ).union(on(opening.writes(), Rights::WRITE));
+        let changes = on(step != Step::Open, Rights::WRITE);
+        if !rights.union(changes).is_subset_of(self.io.zone_root_rights) {
+            return Err(-EACCES);
+        }
+        let user = PosixCred {
+            uid: self.io.uid,
+            gid: self.io.gid,
+        };
+        let (key, cred) = match (step, &what.name) {
+            (Step::Create, Some(name)) => {
+                let at = At {
+                    dir: &what.key,
+                    name: name.as_slice(),
+                };
+                // Its mode is for whoever opens it next.
+                (self.create(at, (NodeKind::File, None), mode)?, None)
+            }
+            (Step::Empty, _) => {
+                self.cut_to(what.key, 0)?;
+                (what.key, Some(user))
+            }
+            _ => (what.key, Some(user)),
+        };
+        let vfs_handle = self.open_node(key, rights, cred)?;
+        let kind = ZoneFdKind::VfsFile {
+            vfs_handle,
+            node_key: key,
+            offset: 0,
+            can_read: opening.reads(),
+            can_write: opening.writes(),
+        };
+        let opened = self.io.open_fd(kind, 0, self.graft, self.budget);
+        if opened.is_err() {
+            self.vfs.close_handle(vfs_handle).map_err(vfs_errno)?;
+        }
+        opened.map(|fd| fd as u32)
     }
 
     /// Give the regular file `key`, which the user may write, the size `size`.
@@ -3313,10 +3263,19 @@ enum LabNode {
     Pipe(u64),
 }
 
+/// What an `open` in the lab is for.
+struct LabOpens {
+    /// What is there, or the directory for a new file.
+    key: NodeKey,
+    /// The name of a new file.
+    name: Option<FallibleVec<u8>>,
+}
+
 /// The names of a zone in the lab, which are all in one file system.
 impl name_calls::Names for LabFiles<'_, '_> {
     type Dir = NodeKey;
     type Node = LabNode;
+    type Opens = LabOpens;
 
     fn path(&mut self, va: u64) -> Result<Result<FallibleVec<u8>, i64>, Self::Stop> {
         Ok(self.path_at(va))
@@ -3539,6 +3498,39 @@ impl name_calls::Names for LabFiles<'_, '_> {
 
     fn refuse_rename(&mut self, _flags: u64) -> i64 {
         self.missing(-EINVAL)
+    }
+
+    fn to_open(
+        &mut self,
+        end: End<NodeKey, LabNode>,
+        _opening: Opening,
+    ) -> Result<(LabOpens, Found), i64> {
+        let (key, name) = match end {
+            End::Dir(dir) => (dir, None),
+            End::Other(there) => match there.node {
+                LabNode::File(key) => (key, None),
+                // No path in the lab leads to one yet.
+                LabNode::Pipe(_) => return Err(self.missing(-EINVAL)),
+            },
+            End::Nothing { dir, name } => (dir, Some(name)),
+        };
+        let node = self.vfs.node(key).map_err(vfs_errno)?;
+        let (reads, writes) = (self.may(&node, 0o4), self.may(&node, 0o2));
+        let found = match node.kind {
+            _ if name.is_some() => Found::Nothing(self.may(&node, 0o3)),
+            NodeKind::Symlink => Found::Link,
+            NodeKind::Directory => Found::Dir(reads),
+            NodeKind::File => Found::File { reads, writes },
+        };
+        Ok((LabOpens { key, name }, found))
+    }
+
+    fn open_it(&mut self, what: LabOpens, how: How) -> Result<Result<u32, i64>, Self::Stop> {
+        Ok(self.open_or_make(what, how))
+    }
+
+    fn refuse_open(&mut self, _lacks: Lacks, errno: i64) -> i64 {
+        self.missing(errno)
     }
 }
 

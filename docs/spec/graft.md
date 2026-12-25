@@ -325,12 +325,26 @@ The lab and the boot kernel decide these groups of calls with the same code
   the access mode and the flags that count only while opening. A write to a file
   that appends goes to its end, also one that names a place. With a descriptor
   for the path alone, only copying it and asking for its flags work.
-- Opening a path (`openat`, and the older `open` and `creat` where the boot kernel
-  has them): `graft_tier0::file_calls::Opening`. It decides which flags count,
-  whether the last name in the path may be a link, and what happens with what is
-  there: open it, empty it, make it, or refuse. Each embedding resolves the path,
-  says what it found and whether the program may read, write or add it, and then
-  does what it is told. A policy of the zone or of Landlock is asked after that.
+- Opening a path (`openat`, `openat2`, and the older `open` and `creat`):
+  `graft_tier0::name_calls::answer`, with `graft_tier0::file_calls::Opening` for the
+  flags. What refuses the call comes in this order: the flags, the path in memory, an
+  empty path, no free descriptor, the directory that the path starts at, the way, and
+  what is there. So nothing is made or emptied for a program that has no descriptor
+  left. `Opening` decides which flags count, whether the last name in the path may be
+  a link, and what happens with what is there: open it, empty it, make it, or refuse.
+  Each embedding says what it found and whether the program may read, write or add
+  it, and then does what it is told. A policy of the zone or of Landlock is asked after
+  that. A new file gets the mode without what the `umask` takes away.
+  A file that a descriptor is open for can be opened once more through
+  `/proc/self/fd/N`. A policy is asked about its path as for any other `open`, also for
+  the console (`/dev/console`), so a program that may only read there gets no right to
+  write by it. A pipe has no path, and no policy is asked about it.
+  `openat2` first reads its `struct open_how`: fewer than 24 bytes are `EINVAL`, more
+  than a page is `E2BIG`, and so is anything but zero after the 24 bytes, even if the
+  memory ends behind it. It refuses a flag, a mode or a way that it does not know,
+  every flag that `O_PATH` would set aside, `RESOLVE_BENEATH` together with
+  `RESOLVE_IN_ROOT`, and with `EAGAIN` `RESOLVE_CACHED` where a file would be made or
+  emptied. All else is as in `openat`.
 - Following a path: `graft_tier0::name_calls::walk`, for every call that takes one,
   `openat` and `execve` too (`fos-4l01l`). It starts at the root of the zone, at the
   working directory or at the directory that the call's descriptor has open, and goes
@@ -587,7 +601,8 @@ Linux 6.12 takes the count of `preadv` and `pwritev` as a whole word and Linux
 an ext4 inode can hold, Linux 6.12 keeps the nanoseconds and Linux 7.0 drops them. Both
 embeddings keep them. The rows ask, so the Linux host asks a file system that has room for
 later times. `syncfs` writes back every file of the zone, whichever file system its
-descriptor is from.
+descriptor is from. If no descriptor is free, an `open` with an empty path or one in no
+memory is refused for its path, as in Linux 6.12; 7.0 says `EMFILE`.
 The boot kernel cannot open a link of `/proc` itself with `O_PATH` and `O_NOFOLLOW`,
 which is a gap with `EINVAL`.
 If the directory above a removed one was removed as well, `..` leads to
@@ -628,6 +643,11 @@ A connection to the zone's own loopback address is a pair of pipes in the boot
 kernel. `connect` opens it or refuses it at once, where Linux answers `EINPROGRESS`
 to a socket that does not wait. A `write` to another machine returns once the peer
 has acknowledged the bytes, and Linux returns once it has taken them.
+An `open` with `O_DIRECT`, `O_ASYNC` or the bit that makes `O_SYNC` out of `O_DSYNC`
+alone is a gap with `EINVAL`, and so is any bit that nobody knows, which `openat`
+ignores on Linux. `O_TMPFILE` with the right to write is one with `EOPNOTSUPP`, and each way
+to follow a path that `openat2` can ask for is one with `EINVAL`. Flags that Linux refuses
+itself, such as `O_TMPFILE` that only reads, are no gap.
 `F_SETFL` that newly asks for `O_DIRECT` or `O_ASYNC`, and any other command of
 `fcntl`, is a gap with `EINVAL` (`F_GETOWN`, `F_GETPIPE_SZ`, `F_GET_SEALS` and the
 leases among them). The boot kernel carries no control bytes in `sendmsg`

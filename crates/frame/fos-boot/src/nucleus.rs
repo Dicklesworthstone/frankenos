@@ -12007,7 +12007,7 @@ mod zone_files;
 use fos_nucleus_region::graft_tier0::calls;
 use fos_nucleus_region::graft_tier0::datagram_calls::{self, Datagrams};
 use fos_nucleus_region::graft_tier0::file_calls::{
-    self, BadFlags, Found, Kind, Open, Opening, Part, Step, Way, part_by_part,
+    self, Found, Kind, Open, Opening, Part, Step, Way, part_by_part,
 };
 use fos_nucleus_region::graft_tier0::linux_abi::{
     self, Syscall as LinuxSyscall,
@@ -12069,9 +12069,9 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         },
         open::{
             O_ACCMODE as LINUX_O_ACCMODE, O_APPEND as LINUX_O_APPEND, O_CLOEXEC as LINUX_O_CLOEXEC,
-            O_CREAT as LINUX_O_CREAT, O_DSYNC as LINUX_O_DSYNC, O_NONBLOCK as LINUX_O_NONBLOCK,
-            O_PATH as LINUX_O_PATH, O_RDONLY as LINUX_O_RDONLY, O_RDWR as LINUX_O_RDWR,
-            O_TRUNC as LINUX_O_TRUNC, O_WRONLY as LINUX_O_WRONLY,
+            O_DSYNC as LINUX_O_DSYNC, O_NONBLOCK as LINUX_O_NONBLOCK, O_PATH as LINUX_O_PATH,
+            O_RDONLY as LINUX_O_RDONLY, O_RDWR as LINUX_O_RDWR, O_TRUNC as LINUX_O_TRUNC,
+            O_WRONLY as LINUX_O_WRONLY,
         },
         poll::{
             POLLERR as LINUX_POLLERR, POLLHUP as LINUX_POLLHUP, POLLIN as LINUX_POLLIN,
@@ -12109,7 +12109,8 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
 use fos_nucleus_region::graft_tier0::lock_calls::{self, CollectionError, Lock, Locks, Opened};
 use fos_nucleus_region::graft_tier0::memory_calls::{self, Access, Heap, Memory};
 use fos_nucleus_region::graft_tier0::name_calls::{
-    self, At, Change, End, Entry, FallibleVec, FileSystem, Names, Next, There, Through, walk,
+    self, At, Change, End, Entry, FallibleVec, FileSystem, How, Lacks, Names, Next, There, Through,
+    walk,
 };
 use fos_nucleus_region::graft_tier0::process_calls;
 use fos_nucleus_region::graft_tier0::socket_pairs::{StreamEnd, Write as PairWrite};
@@ -14486,6 +14487,26 @@ impl LinuxProcState {
         Ok(number)
     }
 
+    /// Open one more end of a pipe, or the console again. Returns the descriptor.
+    fn open_end(&mut self, file: LinuxFd) -> i64 {
+        let ends = match file {
+            LinuxFd::PipeRead(pipe) => Some((pipe, 1, 0)),
+            LinuxFd::PipeWrite(pipe) => Some((pipe, 0, 1)),
+            _ => None,
+        };
+        let number = match self.alloc_fd(file) {
+            Ok(number) => number,
+            Err(errno) => return errno,
+        };
+        if let Some((pipe, readers, writers)) = ends
+            && let Some(Some(pipe)) = self.pipes.get_mut(pipe)
+        {
+            pipe.readers += readers;
+            pipe.writers += writers;
+        }
+        number as i64
+    }
+
     /// Where in `files` the file is that `rel` names, if it is open.
     fn file_named(&self, rel: &str) -> Option<usize> {
         let mut files = self.files.iter();
@@ -15796,49 +15817,31 @@ const fn memory_stat(minor: u8) -> Ext4Stat {
     Ext4Stat::off_disk(MEMORY_INO | minor as u32, 0o20666)
 }
 
-/// Open the directory `dir`, which was removed. It has nothing in it. A policy decides by the
-/// path that it had.
-#[inline(never)]
-fn linux_open_removed<I: LoadedIo>(
-    proc: &mut LinuxProcState,
-    services: Option<&mut I>,
-    dir: HeldDir,
-    opening: Opening,
-) -> Result<i64, i64> {
-    let reads = if zone_files::permits(&dir.stat, LINUX_R_OK as u16) {
-        Ok(())
-    } else {
-        Err(-LINUX_EACCES)
-    };
-    let step = opening.step(Found::Dir(reads))?;
-    if !opening.path_only() && proc.sandbox.confines_paths(proc.task.binds) {
-        linux_landlock_open(proc, services, dir.path.text()?, opening, true, step)?;
-    }
-    let opened = proc.alloc_fd(LinuxFd::Dir {
-        dir,
-        found: None,
-        records: Vec::new(),
-        pos: 0,
-    })?;
-    Ok(opened as i64)
+/// What an `open` gets through a path that says which open file is meant.
+enum OpenAgain {
+    /// It has a path of its own.
+    At(GuestPath),
+    /// It has none, and this is one more of it.
+    This(LinuxFd),
 }
 
-/// Open what the open file `file` is again, for a path that says so. A file,
-/// a directory and a memory device have a path of their own, which is for the
-/// caller to open. For the others `Err` holds what the call returns.
+/// What an `open` gets through a path that says that it means the open file `file`.
 #[inline(never)]
-fn linux_open_again<'a>(
-    proc: &mut LinuxProcState,
+fn linux_open_again(
+    proc: &LinuxProcState,
     file: usize,
     opening: Opening,
-    path: &'a mut [u8; BOOT_MAX_NORM_PATH],
-) -> Result<&'a str, i64> {
+) -> Result<OpenAgain, i64> {
     let file = proc.fds.get(file).and_then(Option::as_ref);
-    let again = match (file, opening.flags() & LINUX_O_ACCMODE) {
+    let mut own = [0; BOOT_MAX_NORM_PATH];
+    let path = match (file, opening.flags() & LINUX_O_ACCMODE) {
         (Some(LinuxFd::Memory { minor, .. }), _) => {
-            return Ok(zone_files::Found::memory(*minor).path(path));
+            let found = zone_files::Found::memory(*minor);
+            GuestPath::ROOT.join(found.path(&mut own).as_bytes())
         }
-        (Some(LinuxFd::Zone { found, .. }), _) => return Ok(found.path(path)),
+        (Some(LinuxFd::Zone { found, .. }), _) => {
+            GuestPath::ROOT.join(found.path(&mut own).as_bytes())
+        }
         (Some(LinuxFd::Ext4 { file, .. }), _) => {
             let file = proc.files.get(*file).and_then(Option::as_ref);
             if file.is_some_and(|file| is_link(&file.stat)) {
@@ -15849,43 +15852,23 @@ fn linux_open_again<'a>(
             if name.is_empty() {
                 return Err(-LINUX_ENXIO);
             }
-            let len = 5 + name.len();
-            path[..5].copy_from_slice(b"data/");
-            path[5..len].copy_from_slice(name.as_bytes());
-            return core::str::from_utf8(&path[..len]).map_err(|_| -LINUX_ENOENT);
+            GuestPath::to_volume(name)
         }
-        (Some(LinuxFd::Dir { dir, .. }), _) => {
-            *path = dir.path.bytes;
-            let name = &path[..dir.path.as_slice().len()];
-            return core::str::from_utf8(name).map_err(|_| -LINUX_ENOENT);
+        (Some(LinuxFd::Dir { dir, .. }), _) => Some(dir.path),
+        // By its path, so that the policies are asked as if it had been opened by that. Linux
+        // does so too, and does not ask them about a pipe.
+        (Some(LinuxFd::ConsoleIn | LinuxFd::Console), _) => GuestPath::ROOT.join(b"dev/console"),
+        // Linux opens the same pipe, whichever end this one is.
+        (Some(&(LinuxFd::PipeRead(pipe) | LinuxFd::PipeWrite(pipe))), 0) => {
+            return Ok(OpenAgain::This(LinuxFd::PipeRead(pipe)));
         }
-        // Linux opens the same terminal or pipe, whichever end this one is.
-        (Some(LinuxFd::ConsoleIn | LinuxFd::Console), 0) => LinuxFd::ConsoleIn,
-        (Some(LinuxFd::ConsoleIn | LinuxFd::Console), LINUX_O_WRONLY) => LinuxFd::Console,
-        (Some(&(LinuxFd::PipeRead(pipe) | LinuxFd::PipeWrite(pipe))), 0) => LinuxFd::PipeRead(pipe),
         (Some(&(LinuxFd::PipeRead(pipe) | LinuxFd::PipeWrite(pipe))), LINUX_O_WRONLY) => {
-            LinuxFd::PipeWrite(pipe)
+            return Ok(OpenAgain::This(LinuxFd::PipeWrite(pipe)));
         }
         (None, _) => return Err(-LINUX_ENOENT),
         _ => return Err(-LINUX_ENXIO),
     };
-    opening.step(Found::File {
-        reads: Ok(()),
-        writes: Ok(()),
-    })?;
-    let ends = match again {
-        LinuxFd::PipeRead(pipe) => Some((pipe, 1, 0)),
-        LinuxFd::PipeWrite(pipe) => Some((pipe, 0, 1)),
-        _ => None,
-    };
-    let number = proc.alloc_fd(again)?;
-    if let Some((pipe, readers, writers)) = ends
-        && let Some(pipe) = proc.pipes[pipe].as_mut()
-    {
-        pipe.readers += readers;
-        pipe.writers += writers;
-    }
-    Err(number as i64)
+    path.map(OpenAgain::At).ok_or(-LINUX_ENOENT)
 }
 
 /// Fill the program's buffer from the memory device `minor`.
@@ -16032,28 +16015,6 @@ fn linux_open_dir<I: LoadedIo>(
     .map_or_else(|e| e, |f| f as i64)
 }
 
-/// What an `open` with these flags does, if this kernel does what each of them
-/// asks for. If not, the audit log gets a gap record (plan §14.12).
-#[inline(never)]
-fn linux_opening<I: LoadedIo>(
-    proc: &mut LinuxProcState,
-    services: Option<&mut I>,
-    isa: TargetIsa,
-    flags: u64,
-) -> Result<Opening, i64> {
-    let (errno, other) = match Opening::new(isa, flags) {
-        Ok(opening) => return Ok(opening),
-        Err(BadFlags::Refused(errno)) => return Err(errno),
-        Err(BadFlags::Missing { errno, flags }) => (errno, flags),
-    };
-    let mut text = [0; 16];
-    let mut bs = BoundedSlice::new(&mut text);
-    bs.push_bytes(b"open:0x");
-    bs.push_hex(&(other as u32).to_be_bytes());
-    let text = core::str::from_utf8(bs.as_slice()).unwrap_or("open");
-    Err(linux_gap(proc, services, LinuxGap::OpenFlag, errno, text))
-}
-
 /// What a write to the open file `fd` returns that took `wrote` bytes, or
 /// failed. If it was opened with `O_SYNC` or `O_DSYNC`, they are on the disk
 /// by then, or the call fails (`open(2)`).
@@ -16075,109 +16036,6 @@ fn linux_wrote<I: LoadedIo>(
         }
     }
     wrote
-}
-
-/// `openat`, for every call that opens a path.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn linux_open<I: LoadedIo>(
-    enter: &mut LoadedEntry<'_>,
-    proc: &mut LinuxProcState,
-    mut services: Option<&mut I>,
-    isa: TargetIsa,
-    dirfd: u64,
-    path_va: u64,
-    (flags, mode): (u64, u64),
-    budget: &mut AllocBudget,
-) -> Result<i64, &'static str> {
-    let opening = match linux_opening(proc, services.as_deref_mut(), isa, flags) {
-        Ok(opening) => opening,
-        Err(errno) => return Ok(errno),
-    };
-    let how = (opening, mode);
-    let opened = linux_openat(enter, proc, services, dirfd, path_va, how, budget)?;
-    if let Ok(number) = u64::try_from(opened)
-        && let Some(file) = proc.file_of(number)
-    {
-        proc.kept[file] = opening.kept() as u32;
-    }
-    Ok(opened)
-}
-
-/// `openat2(2)`: `openat` with the flags and mode of a `struct open_how`, as
-/// [`file_calls::open_how`] takes them. What a later version of the struct
-/// adds has to be zero. A way to resolve the path (`RESOLVE_*`) is a gap here.
-#[inline(never)]
-fn linux_openat2<I: LoadedIo>(
-    enter: &mut LoadedEntry<'_>,
-    proc: &mut LinuxProcState,
-    services: Option<&mut I>,
-    isa: TargetIsa,
-    [dirfd, path_va, how_va, size]: [u64; 4],
-    budget: &mut AllocBudget,
-) -> Result<i64, &'static str> {
-    let known = file_calls::OPEN_HOW_BYTES;
-    if size < known {
-        return Ok(-LINUX_EINVAL);
-    }
-    // No record says how much Linux reads to see that it is zero. Past a
-    // page, this kernel stops reading and answers as for what it lacks.
-    if size > PAGE as u64 {
-        let errno = -LINUX_E2BIG;
-        let text = "open_how:size";
-        return Ok(linux_gap(proc, services, LinuxGap::OpenFlag, errno, text));
-    }
-    let mut how = [0u8; file_calls::OPEN_HOW_BYTES as usize];
-    if let Err(errno) = linux_read_user(enter, how_va, &mut how)? {
-        return Ok(errno);
-    }
-    let (mut rest, mut at) = ([0u8; 256], known);
-    while at < size {
-        let take = (size - at).min(rest.len() as u64) as usize;
-        let read = match how_va.checked_add(at) {
-            Some(va) => linux_read_user(enter, va, &mut rest[..take])?,
-            None => Err(-LINUX_EFAULT),
-        };
-        if let Err(errno) = read {
-            return Ok(errno);
-        }
-        if rest[..take].iter().any(|&byte| byte != 0) {
-            return Ok(-LINUX_E2BIG);
-        }
-        at += take as u64;
-    }
-    let mut words = [0u64; 3];
-    for (word, bytes) in words.iter_mut().zip(how.as_chunks::<8>().0) {
-        *word = u64::from_le_bytes(*bytes);
-    }
-    if let Err(errno) = file_calls::open_how(isa, words) {
-        return Ok(errno);
-    }
-    let [flags, mode, resolve] = words;
-    if resolve != 0 {
-        let mut text = [0; 16];
-        let mut bs = BoundedSlice::new(&mut text);
-        bs.push_bytes(b"resolve:0x");
-        bs.push_hex(&[resolve as u8]);
-        let text = core::str::from_utf8(bs.as_slice()).unwrap_or("resolve");
-        let errno = -LINUX_EINVAL;
-        return Ok(linux_gap(proc, services, LinuxGap::OpenFlag, errno, text));
-    }
-    let opened = linux_open(
-        enter,
-        proc,
-        services,
-        isa,
-        dirfd,
-        path_va,
-        (flags, mode),
-        budget,
-    )?;
-    // The flags that `openat` has as an argument are applied by the caller.
-    if let Ok(number) = usize::try_from(opened) {
-        proc.flag_fd(number, linux_fd_flags(flags));
-    }
-    Ok(opened)
 }
 
 /// What an `open` of `norm`, which is on the volume, finds there, and its status
@@ -16234,22 +16092,25 @@ fn linux_open_finds<I: LoadedIo>(
     }
 }
 
-/// Take `step` for an `open` of `norm` on the volume, which has the status `stat`
-/// there unless the file is new.
+/// Open `norm` on the volume, which has the status `stat` there unless the file is new.
 #[inline(never)]
 fn linux_open_data<I: LoadedIo>(
     proc: &mut LinuxProcState,
     svc: &mut I,
     (norm, stat): (&str, Option<Ext4Stat>),
-    step: Step,
-    (opening, mode, date): (Opening, u64, Moment),
+    (how, date): (How, Moment),
     budget: &mut AllocBudget,
 ) -> Result<i64, i64> {
+    let How {
+        opening,
+        step,
+        mode,
+    } = how;
     let rel = norm.strip_prefix("data/").unwrap_or("");
     let Some(stat) = stat else {
         let stat = Ext4Stat {
             ino: 0,
-            mode: 0x8000 | mode as u16 & 0o7777 & !proc.task.umask,
+            mode: 0x8000 | mode,
             nlink: 1,
             size: 0,
             blocks_512: 0,
@@ -16449,164 +16310,6 @@ fn linux_load_file<I: LoadedIo>(
     };
     let is_secret = warden.secret.covers(rel);
     Ok(OpenFile::new(rel, stat, is_secret, body))
-}
-
-#[inline(never)]
-fn linux_openat<I: LoadedIo>(
-    enter: &mut LoadedEntry<'_>,
-    proc: &mut LinuxProcState,
-    mut services: Option<&mut I>,
-    dirfd: u64,
-    path_va: u64,
-    (opening, mode): (Opening, u64),
-    budget: &mut AllocBudget,
-) -> Result<i64, &'static str> {
-    let mut files = GuestFiles {
-        enter: &mut *enter,
-        proc: &mut *proc,
-        services: services.as_deref_mut(),
-        budget: &mut *budget,
-        outside: false,
-    };
-    let given = match files.path(path_va)? {
-        Ok(given) => given,
-        Err(errno) => return Ok(errno),
-    };
-    let opening = match opening.at(given.as_slice()) {
-        Ok(opening) => opening,
-        Err(errno) => return Ok(errno),
-    };
-    let walked = walk(
-        &mut files,
-        dirfd as u32,
-        given.as_slice(),
-        opening.follows(),
-    );
-    let given = core::str::from_utf8(given.as_slice()).unwrap_or("");
-    let (end, slash) = match walked {
-        Ok(walked) => walked,
-        Err(errno) if files.outside => return Ok(linux_outside(services, errno, given)),
-        Err(errno) => return Ok(errno),
-    };
-    let opening = match opening.ends_in(slash) {
-        Ok(opening) => opening,
-        Err(errno) => return Ok(errno),
-    };
-    let (path, file) = match end {
-        End::Dir(dir) if dir.gone > 0 => {
-            let opened = linux_open_removed(proc, services, dir, opening);
-            return Ok(opened.unwrap_or_else(|errno| errno));
-        }
-        End::Dir(dir) => (Some(dir.path), None),
-        End::Other(there) => (there.node.path, there.node.file),
-        End::Nothing { dir, name } => {
-            let (dir, name) = (&dir, name.as_slice());
-            if !opening.creates() {
-                let errno = name_calls::missing(&mut files, At { dir, name });
-                return Ok(if files.outside {
-                    linux_outside(services, errno, given)
-                } else {
-                    errno
-                });
-            }
-            let fits = name_calls::fits(&mut files, At { dir, name });
-            match fits.and_then(|()| files.join(dir, name)) {
-                Ok(path) => (Some(path), None),
-                Err(errno) => return Ok(errno),
-            }
-        }
-    };
-    let [mut again, mut named, mut own] = [[0; BOOT_MAX_NORM_PATH]; 3];
-    // An `O_PATH` descriptor of a link of `/proc` itself, or of what has no path, is a gap.
-    let no_path = (LinuxGap::OpenFlag, "open:O_PATH-link");
-    let norm = match (file, &path) {
-        // It is opened as what it is, whichever path it has now.
-        (Some(file), _) if !opening.path_only() => {
-            match linux_open_again(proc, file, opening, &mut again) {
-                Ok(path) => path,
-                Err(done) => return Ok(done),
-            }
-        }
-        (_, Some(path)) => match path.text() {
-            Ok(path) => path,
-            Err(errno) => return Ok(errno),
-        },
-        (_, None) => {
-            let (gap, text) = no_path;
-            return Ok(linux_gap(proc, services, gap, -LINUX_EINVAL, text));
-        }
-    };
-    let io = services.as_deref_mut();
-    let (norm, zone) = match zone_files::locate(proc, io, norm, false, &mut named) {
-        Ok(Place::Volume(path)) => (path, None),
-        Ok(Place::Zone(found)) => (found.path(&mut own), Some(found)),
-        // Only a link that is followed leads there.
-        Ok(Place::Open(_)) => return Ok(-LINUX_ENXIO),
-        Err(mut missing) => {
-            if missing.is_last {
-                let nothing = Found::Nothing(Err(missing.when_created()));
-                missing.errno = opening.step(nothing).err().unwrap_or(missing.errno);
-            }
-            if missing.why != zone_files::Why::Outside {
-                return Ok(zone_files::missing(proc, services, missing, norm));
-            }
-            return Ok(linux_outside(services, missing.errno, given));
-        }
-    };
-    if let Some(found) = zone {
-        let kind = match found {
-            _ if found.is_link() => Found::Link,
-            _ if found.is_dir() => Found::Dir(Ok(())),
-            // What may read or write it [`zone_files::open`] decides.
-            _ => Found::File {
-                reads: Ok(()),
-                writes: Ok(()),
-            },
-        };
-        let step = match opening.step(kind) {
-            Ok(step) => step,
-            Err(errno) => return Ok(errno),
-        };
-        if matches!(kind, Found::Link) {
-            let (gap, text) = no_path;
-            return Ok(linux_gap(proc, services, gap, -LINUX_EINVAL, text));
-        }
-        if !opening.path_only() && proc.sandbox.confines_paths(proc.task.binds) {
-            let io = services.as_deref_mut();
-            if let Err(errno) = linux_landlock_open(proc, io, norm, opening, found.is_dir(), step) {
-                return Ok(errno);
-            }
-        }
-        let how = zone_files::How {
-            access: opening.flags() & LINUX_O_ACCMODE,
-            path_only: opening.path_only(),
-            creates: opening.creates(),
-            truncates: opening.flags() & LINUX_O_TRUNC != 0,
-        };
-        return zone_files::open(enter, proc, services, found, how, budget);
-    }
-    let (found, stat) = match linux_open_finds(proc, services.as_deref_mut(), norm, opening) {
-        Ok(found) => found,
-        Err(errno) => return Ok(errno),
-    };
-    let step = match opening.step(found) {
-        Ok(step) => step,
-        Err(errno) => return Ok(errno),
-    };
-    if !opening.path_only() && proc.sandbox.confines_paths(proc.task.binds) {
-        let is_dir = matches!(found, Found::Dir(_));
-        let io = services.as_deref_mut();
-        if let Err(errno) = linux_landlock_open(proc, io, norm, opening, is_dir, step) {
-            return Ok(errno);
-        }
-    }
-    // Only a path on the volume is found there.
-    let Some(svc) = services else {
-        return Ok(-LINUX_ENOENT);
-    };
-    let how = (opening, mode, loaded_date(enter));
-    let opened = linux_open_data(proc, svc, (norm, stat), step, how, budget);
-    Ok(opened.unwrap_or_else(|errno| errno))
 }
 
 #[inline(never)]
@@ -21333,11 +21036,50 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
         let is_read_only = false;
         Ok(FileSystem { id, is_read_only })
     }
+
+    /// An `O_PATH` descriptor of a link of `/proc` itself, or of what has no path, is a gap.
+    fn no_path(&mut self) -> i64 {
+        let (gap, text) = (LinuxGap::OpenFlag, "open:O_PATH-link");
+        let io = self.services.as_deref_mut();
+        linux_gap(self.proc, io, gap, -LINUX_EINVAL, text)
+    }
+
+    /// Whether the policies of the process let an `open` do this. They decide by the path, which
+    /// is the one that it had for a directory that was removed.
+    #[inline(never)]
+    fn policies_allow(&mut self, what: &LinuxOpens, how: How) -> Result<(), i64> {
+        let mut own = [0; BOOT_MAX_NORM_PATH];
+        let (norm, is_dir) = match what {
+            LinuxOpens::Removed(dir) => (dir.path.text()?, true),
+            LinuxOpens::Again(_) => return Ok(()),
+            LinuxOpens::Zone(zone) => (zone.path(&mut own), zone.is_dir()),
+            LinuxOpens::Volume { path, stat } => {
+                (path.text()?, stat.as_ref().is_some_and(is_directory))
+            }
+        };
+        let io = self.services.as_deref_mut();
+        linux_landlock_open(self.proc, io, norm, how.opening, is_dir, how.step)
+    }
+}
+
+/// What an `open` of the guest is for.
+enum LinuxOpens {
+    /// A directory that was removed and that something still holds. It has nothing in it.
+    Removed(HeldDir),
+    /// One more of what is open already and has no path.
+    Again(LinuxFd),
+    Zone(zone_files::Found),
+    /// On the volume, with its status unless the file is new.
+    Volume {
+        path: GuestPath,
+        stat: Option<Ext4Stat>,
+    },
 }
 
 impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
     type Dir = HeldDir;
     type Node = Sought;
+    type Opens = LinuxOpens;
 
     fn path(&mut self, va: u64) -> Result<Result<FallibleVec<u8>, i64>, Self::Stop> {
         let io = self.services.as_deref_mut();
@@ -21589,6 +21331,156 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
         let name = zone_files::numbered(&mut text, b"renameat2:0x", flags);
         let io = self.services.as_deref_mut();
         zone_files::unlisted(self.proc, io, name, -LINUX_EINVAL)
+    }
+
+    #[inline(never)]
+    fn to_open(
+        &mut self,
+        end: End<HeldDir, Sought>,
+        opening: Opening,
+    ) -> Result<(LinuxOpens, Found), i64> {
+        let (path, file) = match end {
+            End::Dir(dir) if dir.gone > 0 => {
+                let reads = if zone_files::permits(&dir.stat, LINUX_R_OK as u16) {
+                    Ok(())
+                } else {
+                    Err(-LINUX_EACCES)
+                };
+                return Ok((LinuxOpens::Removed(dir), Found::Dir(reads)));
+            }
+            End::Dir(dir) => (Some(dir.path), None),
+            End::Other(there) => (there.node.path, there.node.file),
+            End::Nothing { dir, name } => (Some(self.join(&dir, name.as_slice())?), None),
+        };
+        let path = match (file, path) {
+            // It is opened as what it is, whichever path it has now.
+            (Some(file), _) if !opening.path_only() => {
+                match linux_open_again(self.proc, file, opening)? {
+                    OpenAgain::At(path) => path,
+                    OpenAgain::This(file) => {
+                        let found = Found::File {
+                            reads: Ok(()),
+                            writes: Ok(()),
+                        };
+                        return Ok((LinuxOpens::Again(file), found));
+                    }
+                }
+            }
+            (_, Some(path)) => path,
+            (_, None) => return Err(self.no_path()),
+        };
+        let mut named = [0; BOOT_MAX_NORM_PATH];
+        let (norm, io) = (path.text()?, self.services.as_deref_mut());
+        match zone_files::locate(self.proc, io, norm, false, &mut named) {
+            Ok(Place::Volume(_)) => {
+                let io = self.services.as_deref_mut();
+                let (found, stat) = linux_open_finds(self.proc, io, norm, opening)?;
+                Ok((LinuxOpens::Volume { path, stat }, found))
+            }
+            Ok(Place::Zone(zone)) => {
+                // What may read or write it [`zone_files::open`] decides.
+                let found = match zone {
+                    _ if zone.is_link() => Found::Link,
+                    _ if zone.is_dir() => Found::Dir(Ok(())),
+                    _ => Found::File {
+                        reads: Ok(()),
+                        writes: Ok(()),
+                    },
+                };
+                Ok((LinuxOpens::Zone(zone), found))
+            }
+            // Only a link that is followed leads there.
+            Ok(Place::Open(_)) => Err(-LINUX_ENXIO),
+            Err(mut missing) => {
+                if missing.is_last {
+                    let nothing = Found::Nothing(Err(missing.when_created()));
+                    missing.errno = opening.step(nothing).err().unwrap_or(missing.errno);
+                }
+                self.outside = missing.why == zone_files::Why::Outside;
+                let io = self.services.as_deref_mut();
+                Err(zone_files::missing(self.proc, io, missing, norm))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn open_it(&mut self, what: LinuxOpens, how: How) -> Result<Result<u32, i64>, Self::Stop> {
+        let opening = how.opening;
+        if let LinuxOpens::Zone(zone) = &what
+            && zone.is_link()
+        {
+            return Ok(Err(self.no_path()));
+        }
+        if !opening.path_only()
+            && self.proc.sandbox.confines_paths(self.proc.task.binds)
+            && let Err(errno) = self.policies_allow(&what, how)
+        {
+            return Ok(Err(errno));
+        }
+        let io = self.services.as_deref_mut();
+        let opened = match what {
+            LinuxOpens::Removed(dir) => {
+                let opened = self.proc.alloc_fd(LinuxFd::Dir {
+                    dir,
+                    found: None,
+                    records: Vec::new(),
+                    pos: 0,
+                });
+                opened.map_or_else(|errno| errno, |number| number as i64)
+            }
+            LinuxOpens::Again(file) => self.proc.open_end(file),
+            LinuxOpens::Zone(zone) => {
+                let how = zone_files::How {
+                    access: opening.flags() & LINUX_O_ACCMODE,
+                    path_only: opening.path_only(),
+                    creates: opening.creates(),
+                    truncates: opening.flags() & LINUX_O_TRUNC != 0,
+                };
+                zone_files::open(self.enter, self.proc, io, zone, how, self.budget)?
+            }
+            LinuxOpens::Volume { path, stat } => {
+                let date = loaded_date(self.enter);
+                match (path.text(), io) {
+                    (Ok(norm), Some(svc)) => {
+                        let what = (norm, stat);
+                        let opened =
+                            linux_open_data(self.proc, svc, what, (how, date), self.budget);
+                        opened.unwrap_or_else(|errno| errno)
+                    }
+                    (Err(errno), _) => errno,
+                    // Only a path on the volume is found there.
+                    (_, None) => -LINUX_ENOENT,
+                }
+            }
+        };
+        Ok(u32::try_from(opened).map_err(|_| opened))
+    }
+
+    fn refuse_open(&mut self, lacks: Lacks, errno: i64) -> i64 {
+        let mut text = [0; 16];
+        let mut out = BoundedSlice::new(&mut text);
+        match lacks {
+            Lacks::Flags(flags) => {
+                out.push_bytes(b"open:0x");
+                out.push_hex(&(flags as u32).to_be_bytes());
+            }
+            Lacks::Ways(ways) => {
+                out.push_bytes(b"resolve:0x");
+                out.push_hex(&[ways as u8]);
+            }
+        }
+        let text = core::str::from_utf8(out.as_slice()).unwrap_or("open");
+        let io = self.services.as_deref_mut();
+        linux_gap(self.proc, io, LinuxGap::OpenFlag, errno, text)
+    }
+
+    /// The audit log gets each path that leads out of what Graft provides.
+    fn unopened(&mut self, path: &[u8], errno: i64) -> i64 {
+        if !self.outside {
+            return errno;
+        }
+        let path = core::str::from_utf8(path).unwrap_or("");
+        linux_outside(self.services.as_deref_mut(), errno, path)
     }
 }
 
@@ -22776,30 +22668,6 @@ fn linux_dispatch_syscall<I: LoadedIo>(
         return Ok(answer);
     }
     match call {
-        LinuxSyscall::Openat => linux_open(
-            enter,
-            proc,
-            services,
-            isa,
-            args[0],
-            args[1],
-            (args[2], args[3]),
-            budget,
-        ),
-        LinuxSyscall::Openat2 => {
-            let how = [args[0], args[1], args[2], args[3]];
-            linux_openat2(enter, proc, services, isa, how, budget)
-        }
-        // x86_64 alone still has these two older forms.
-        LinuxSyscall::Open | LinuxSyscall::Creat => {
-            let flags = if call == LinuxSyscall::Open {
-                (args[1], args[2])
-            } else {
-                (LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_TRUNC, args[1])
-            };
-            let cwd = LINUX_AT_FDCWD as u64;
-            linux_open(enter, proc, services, isa, cwd, args[0], flags, budget)
-        }
         LinuxSyscall::Getdents64 | LinuxSyscall::Getdents => {
             let old = matches!(call, LinuxSyscall::Getdents);
             linux_getdents64(
@@ -23041,24 +22909,12 @@ impl LinuxProcState {
     }
 }
 
-/// The flags of a call that opens a descriptor and returns it.
+/// The flags of a call that makes a socket and returns its descriptor.
 fn linux_new_fd_flags(call: LinuxSyscall, args: &[u64; 6]) -> Option<u64> {
-    let flags = match call {
-        LinuxSyscall::Openat => Some(args[2]),
-        LinuxSyscall::Open | LinuxSyscall::Socket => Some(args[1]),
+    match call {
+        LinuxSyscall::Socket => Some(args[1]),
         LinuxSyscall::Accept4 => Some(args[3]),
         _ => None,
-    };
-    flags.map(linux_fd_flags)
-}
-
-/// The flags that a new descriptor takes of those it was opened with.
-fn linux_fd_flags(flags: u64) -> u64 {
-    // `open(2)`: `O_PATH` sets the others aside.
-    if flags & LINUX_O_PATH != 0 {
-        flags & !LINUX_O_NONBLOCK
-    } else {
-        flags
     }
 }
 
@@ -25471,6 +25327,7 @@ mod tests {
         fd_flag::FD_CLOEXEC as LINUX_FD_CLOEXEC,
         layout::{counter, itimerspec, pollfd, timespec},
         map::{MAP_ANONYMOUS as LINUX_MAP_ANONYMOUS, MAP_PRIVATE as LINUX_MAP_PRIVATE},
+        open::O_CREAT as LINUX_O_CREAT,
         open::{O_EXCL as LINUX_O_EXCL, O_NOATIME as LINUX_O_NOATIME, O_NOCTTY as LINUX_O_NOCTTY},
         // More than one bit: `O_DSYNC` is in it.
         open_whole::O_SYNC as LINUX_O_SYNC,
@@ -34489,6 +34346,52 @@ mod tests {
             &arm_ram[uts_off + 4 * 65..uts_off + 4 * 65 + 8],
             b"aarch64\0"
         );
+        // (d) `fos-gmu0o.3.7`: no way into the native calls, also with the gateway's address. A
+        // Linux call from a native stub's place, a native call, and a fault there each end the
+        // program at once. None gets an answer.
+        for (elf, isa) in [
+            (&linux_elf, TargetIsa::X86_64),
+            (&arm_elf, TargetIsa::Aarch64),
+        ] {
+            let getpid = linux_calls::number(isa, LinuxSyscall::Getpid);
+            let stub = WINDOW.gateway + 16 * u64::from(CHANNEL_SEND_ID);
+            let native = |instruction| LoadedStop::Call {
+                root: 0x4300_0000,
+                id: CHANNEL_SEND_ID,
+                instruction,
+                argument: 1,
+                mask: 0,
+                args: [0; 4],
+            };
+            let from_the_stub = LoadedStop::LinuxSyscall {
+                root: 0x4300_0000,
+                instruction: stub,
+                nr: getpid,
+                args: [0; 6],
+                exit_status: None,
+                is_yield: false,
+            };
+            let fault = LoadedStop::Refused {
+                pc: stub,
+                syndrome: 14,
+            };
+            for (forged, reason) in [
+                (from_the_stub, "reason=loaded_gateway"),
+                (native(stub), "reason=loaded_refused"),
+                (native(rx_va + 0x10), "reason=loaded_refused"),
+                (fault, "reason=loaded_refused"),
+            ] {
+                // Its own call before that works, so the refusal is no fault of the test's setup.
+                let script = [lsys(getpid, [0; 6], None, false), forged];
+                let (result, seen, _) = boot_linux(elf, isa, &script, false, None, None);
+                assert_eq!(result, Err(reason), "{isa:?} {forged:?}");
+                assert_eq!(
+                    seen,
+                    [Seen::Start, Seen::Linux(4), Seen::Retire],
+                    "{isa:?} {forged:?}"
+                );
+            }
+        }
 
         // Track F (`FOS-INV-26`, Bet B3/B4/B5):
         // 1. Multi-block (12 KiB = 3 blocks) ext4 + subdirs + rename (atomic replace &
@@ -35525,6 +35428,7 @@ mod tests {
         let gp_b5 = gp(&mut g_lin_elf, 0x4F0, b"/data/b5\0");
         let digits: [u8; 64] = core::array::from_fn(|at| b'0' + at as u8);
         let gp_digits = gp(&mut g_lin_elf, 0x510, &digits);
+        let gp_shadow = gp(&mut g_lin_elf, 0x550, b"/etc/shadow\0");
         let gp_many = gp(&mut g_lin_elf, 0x560, b"/data/many\0");
         let gp_proc = gp(&mut g_lin_elf, 0x570, b"/proc/self\0");
         let gp_space = gp(&mut g_lin_elf, 0x580, b"/data/many/a b\0");
@@ -35542,6 +35446,9 @@ mod tests {
         let part = [gp_text.to_le_bytes(), 3u64.to_le_bytes()].concat();
         let gp_parts = gp(&mut g_lin_elf, 0x730, &part.repeat(2));
         let gp_warden = gp(&mut g_lin_elf, 0x760, b"/proc/self/warden\0");
+        let how = [0, 0, linux_abi::common::resolve::RESOLVE_NO_SYMLINKS];
+        let how = how.map(u64::to_le_bytes);
+        let gp_how = gp(&mut g_lin_elf, 0x780, how.as_flattened());
         let gp_mapped = gp(&mut g_lin_elf, 0x7A0, b"/data/mapped\0");
         // These two are nowhere, and the names with other characters are too.
         let gp_free = gp(&mut g_lin_elf, 0x7B0, b"/data/many/a c\0");
@@ -36660,6 +36567,9 @@ mod tests {
                 (one(74, [3, 0, 0]), denied),
                 (one(77, [3, 0, 0]), denied),
                 (one(3, [3, 0, 0]), denied),
+                // Nor does it empty the file while it opens it.
+                (one(2, [gp_copy, LINUX_O_WRONLY | LINUX_O_TRUNC, 0]), denied),
+                (one(2, [gp_copy, 0, 0]), 3),
             ],
         );
         let mut kept = std::vec![0u8; letters.len()];
@@ -36855,7 +36765,8 @@ mod tests {
 
         // Each two values of the flags of `open` together, as Linux answered
         // them (`scripts/probe_linux_open_flags.py`). It has a file system for
-        // `O_DIRECT` and `O_TMPFILE`, and this kernel refuses both.
+        // `O_DIRECT` and `O_TMPFILE`, and this kernel refuses both, unless
+        // Linux finds a fault in the flags first.
         const ON_OFF: [&str; 14] = [
             "CREAT",
             "TRUNC",
@@ -36948,7 +36859,7 @@ mod tests {
                 None => (got, ""),
             };
             let mut script = std::vec::Vec::new();
-            if !has("PATH") && (has("DIRECT") || has("TMPFILE")) {
+            if !has("PATH") && (has("DIRECT") || has("TMPFILE")) && got != "EINVAL" {
                 let errno = if has("TMPFILE") {
                     LINUX_EOPNOTSUPP
                 } else {
@@ -37289,6 +37200,35 @@ mod tests {
             gap(LINUX_ENOPROTOOPT, "sockopt:1/13"),
         ];
         assert_eq!(said(&mut io), gaps);
+        // `openat2` that asks for a way to follow the path, which is on record as one.
+        let mut io = faulty(0..0, 0);
+        let here = LINUX_AT_FDCWD as u64;
+        let by_way = [here, gp_x, gp_how, 24, 0, 0];
+        run_large(&mut io, &[(lsys(437, by_way, None, false), einval)]);
+        assert_eq!(said(&mut io), [gap(LINUX_EINVAL, "resolve:0x04")]);
+        // A link of `/proc` itself and a pipe cannot be opened for their path alone. Linux can,
+        // so that is on record, once for each program, and so is a path that leads out of what
+        // Graft provides.
+        let pipe = (one(22, [gb_in, 0, 0]), 0);
+        let itself = flag("PATH") | flag("NOFOLLOW");
+        let mut io = faulty(0..0, 0);
+        run_large(&mut io, &[pipe, (one(2, [gp_fd4, itself, 0]), einval)]);
+        let of_path = gap(LINUX_EINVAL, "open:O_PATH-link");
+        assert_eq!(said(&mut io), core::slice::from_ref(&of_path));
+        let mut io = faulty(0..0, 0);
+        run_large(
+            &mut io,
+            &[
+                pipe,
+                (one(2, [gp_fd4, flag("PATH"), 0]), einval),
+                (one(2, [gp_shadow, 0, 0]), refused(LINUX_ENOENT)),
+                (one(2, [gp_fd9, 0, 0]), refused(LINUX_ENOENT)),
+                (one(2, [gp_fd4, LINUX_O_WRONLY, 0]), 5),
+            ],
+        );
+        let outside = std::format!("kind=policy_deny dec=DENY out={LINUX_ENOENT}");
+        let outside = std::format!("{outside} target=/etc/shadow");
+        assert_eq!(said(&mut io), [of_path, outside]);
         // `fchdir` goes to a directory under the name that it has now, and
         // `getcwd` gives the length of that. One that has been removed can still be
         // gone to and has no name (Linux 6.12, `fos-66wle`).
@@ -37903,6 +37843,8 @@ mod tests {
         let ip_proc_self = put_i_cstr(b"/proc/self");
         let ip_sb_ok = put_i_cstr(b"/data/sandbox/ok.txt");
         let ip_outside = put_i_cstr(b"/data/outside.txt");
+        let ip_stdout = put_i_cstr(b"/dev/stdout");
+        let ip_fd3 = put_i_cstr(b"/dev/fd/3");
         let ip_udp_msg = put_i_cstr(b"DNS-PROBE");
         let i_align = |off: &mut usize| *off = (*off + 7) & !7;
         let mut put_i_sa = |ip: [u8; 4], port: u16| -> u64 {
@@ -38029,6 +37971,15 @@ mod tests {
                 // getrandom -> intercepted by cBPF -> -EPERM (-1); getpid -> allowed (4)!
                 lsys(318, [i_scratch, 8, 0, 0, 0, 0], None, false),
                 lsys(39, [0; 6], None, false),
+                // The console that this process holds can be opened again, as long as no policy
+                // says otherwise.
+                lsys(
+                    257,
+                    [at_fdcwd, ip_stdout, LINUX_O_WRONLY, 0, 0, 0],
+                    None,
+                    false,
+                ), // fd 3
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
                 // 6. Landlock: ABI version(3), create ruleset (fd 3), open /data/sandbox (fd 4) & /proc/self (fd 5),
                 //    add rules + port 8080, restrict_self!
                 lsys(
@@ -38119,6 +38070,19 @@ mod tests {
                 lsys(49, [3, isa_bind_9090, 16, 0, 0, 0], None, false),
                 lsys(49, [3, isa_bind_8080, 16, 0, 0, 0], None, false),
                 lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // The console is outside of the rules, also for who holds it. A pipe has no
+                // path, and nothing asks about it (Linux 6.12, go31).
+                lsys(
+                    257,
+                    [at_fdcwd, ip_stdout, LINUX_O_WRONLY, 0, 0, 0],
+                    None,
+                    false,
+                ),
+                lsys(293, [i_scratch, 0, 0, 0, 0, 0], None, false), // fds 3 and 4
+                lsys(257, [at_fdcwd, ip_fd3, 0, 0, 0, 0], None, false), // fd 5
+                lsys(3, [5, 0, 0, 0, 0, 0], None, false),
+                lsys(3, [4, 0, 0, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
                 // 7. Read live /proc/self/labels!
                 lsys(257, [at_fdcwd, ip_labels, 0, 0, 0, 0], None, false), // fd 3
                 lsys(0, [3, i_labels_buf, 512, 0, 0, 0], None, false),
@@ -38150,9 +38114,14 @@ mod tests {
                 .iter()
                 .filter(|&&s| s == Seen::Linux((-LINUX_EACCES) as u64))
                 .count(),
-            6, // protected mkdir, udp exfil, tcp exfil, seccomp w/o nnp, outside open, bind 9090
+            // protected mkdir, udp exfil, tcp exfil, seccomp w/o nnp, outside open, bind 9090,
+            // console
+            7,
             "{i_seen:?}"
         );
+        // `/proc/self`, and the pipe through its descriptor.
+        let fives = i_seen.iter().filter(|&&s| s == Seen::Linux(5)).count();
+        assert_eq!(fives, 2, "{i_seen:?}");
         let i_slice = |va: u64, len: usize| {
             let off = (va - WINDOW.base) as usize;
             &i_ram[off..off + len]
@@ -38174,7 +38143,7 @@ mod tests {
         assert!(lbl_txt.contains("seccomp_filters=1\n"), "{lbl_txt}");
         assert!(lbl_txt.contains("seccomp_denies=1\n"), "{lbl_txt}");
         assert!(lbl_txt.contains("landlock_layers=1\n"), "{lbl_txt}");
-        assert!(lbl_txt.contains("landlock_denies=2\n"), "{lbl_txt}");
+        assert!(lbl_txt.contains("landlock_denies=3\n"), "{lbl_txt}");
         assert!(
             lbl_txt.contains("native_gateway_dispatches=0\n"),
             "{lbl_txt}"
@@ -39611,6 +39580,11 @@ mod tests {
                     linux_calls::Calls::flags(isa, "/data/flags", "/data"),
                     linux_calls::Calls::zeros(),
                     linux_calls::Calls::paths(isa, "/data"),
+                    linux_calls::Calls::ways_to_open(isa, "/data"),
+                    linux_calls::Calls::opens_no_path_without_a_descriptor(
+                        isa,
+                        [-LINUX_ENOENT, -LINUX_EFAULT],
+                    ),
                     linux_calls::Calls::trees(isa, "/data"),
                     linux_calls::Calls::names(isa, "/data"),
                     // It does not know a directory that was removed after what was in it.
@@ -39619,6 +39593,7 @@ mod tests {
                     linux_calls::Calls::fixed_names(isa, "/data", "/etc", "os-release"),
                     linux_calls::Calls::no_links(isa, "/data"),
                     linux_calls::Calls::links_of_proc(isa, "/data"),
+                    linux_calls::Calls::opens_of_proc(isa, "/data"),
                     linux_calls::Calls::new_links(isa, "/data"),
                     linux_calls::Calls::ways_through_links(isa, "/data"),
                     linux_calls::Calls::open_links(isa, "/data"),

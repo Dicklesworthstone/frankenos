@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -903,6 +904,44 @@ def _(t: Table, name: str) -> None:
     t.call(call, *target, 0)
     t.call(call, *target, 99)
     handled(t, lambda: t.call(call, *target, t.SIGUSR1))
+
+
+def native_stubs(arch: str) -> list[int]:
+    """Where a native program of the guest makes two of its calls, `thread_exit` and `channel_send`: in the last
+    page of the window that this program runs in, and of the one for native programs. Frame says where these
+    are. If they move, the program is another one, and Linux has to be recorded again."""
+    frame = ROOT / "crates/frame"
+
+    def value(path: str, pattern: str) -> int:
+        found = re.findall(pattern, (frame / path).read_text(encoding="utf-8"))
+        if len(found) != 1:
+            raise ValueError(f"{path} does not say once: {pattern}")
+        return int(found[0].replace("_", ""), 0)
+
+    trap = "fos-frame-api/src/trap.rs"
+    page = 4096
+    last = (value(trap, r"const LOADED_BLOCKS: usize = (\d+);") * value(trap, r"const BLOCK_PAGES: usize = (\d+);")
+            - 1) * page
+    fixed = value(trap, r"pub const FIXED: Self = \{\n +let base = (0x[0-9a-fA-F_]+);")
+    if arch == "x86_64":
+        native = value("fos-frame-x86_64/src/paging.rs",
+                       r"pub const LOADED: LoadedWindow = \{\n +let base = (0x[0-9a-fA-F_]+);")
+    else:
+        native = value("fos-frame-aarch64/src/mmu.rs", r"pub const REMAP_GIGABYTE: u64 = (\d+);") - 1 << 30
+    calls = [value(trap, rf"pub const {name}_ID: u16 = (\d+);") for name in ("THREAD_EXIT", "CHANNEL_SEND")]
+    return [base + last + 16 * call for base in (fixed, native) for call in calls]
+
+
+@probe("rt_sigaction:native-stub")
+def _(t: Table) -> None:
+    # `fos-gmu0o.3.7`: a program has no way into the guest's native calls, also if it knows their address. Each
+    # child goes to one with a signal handler there, and dies of it as on Linux, which has nothing there.
+    for stub in native_stubs(t.arch):
+        def body(stub: int = stub) -> None:
+            t.call("rt_sigaction", t.SIGUSR1,
+                   t.data(struct.pack("<QQQQ", stub, t.SA_RESTORER, CODE_AT + ENTRY + RESTORER[t.arch], 0)), 0, 8)
+            t.call("kill", t.call("getpid"), t.SIGUSR1)
+        t.reap(t.child(body))
 
 
 @probe("rt_sigprocmask")

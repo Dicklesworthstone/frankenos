@@ -33,7 +33,7 @@ use super::linux_abi::{
         epoll::{EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD},
         epoll_flag::{EPOLLET, EPOLLEXCLUSIVE, EPOLLONESHOT, EPOLLWAKEUP},
         errno::{
-            EACCES, EAGAIN, EBADF, EBUSY, ECHILD, ECONNRESET, EEXIST, EFAULT, EINTR, EINVAL,
+            E2BIG, EACCES, EAGAIN, EBADF, EBUSY, ECHILD, ECONNRESET, EEXIST, EFAULT, EINTR, EINVAL,
             EISDIR, ELOOP, EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOMEM, ENOSYS, ENOTCONN, ENOTDIR,
             ENOTEMPTY, EOPNOTSUPP, EOVERFLOW, EPERM, EPIPE, ERANGE, EROFS, ESPIPE, ESRCH,
             ETIMEDOUT, EXDEV,
@@ -66,6 +66,10 @@ use super::linux_abi::{
         prot::{PROT_EXEC, PROT_READ, PROT_WRITE},
         record_lock::{F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW},
         rename_flag::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT},
+        resolve::{
+            RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS,
+            RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
+        },
         rlimit::{RLIMIT_CORE, RLIMIT_NOFILE},
         seek::{SEEK_CUR, SEEK_END, SEEK_SET},
         sigmask::SIG_BLOCK,
@@ -2313,16 +2317,365 @@ impl Calls {
         calls
     }
 
+    /// `openat2`, and what each `open` does with a mode and without a free descriptor. `dir` is
+    /// a directory of the user, who finds neither `how` nor `made` nor `none` in it, and leaves
+    /// none of them.
+    pub fn ways_to_open(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{Close, Creat, Fstat, Lseek, Mprotect, Open, Openat, Openat2, Unlinkat};
+        use linux_abi::{aarch64::open as arm, x86_64::open as x86};
+        const A: i64 = -EAGAIN;
+        const B: i64 = -EBADF;
+        const BIG: i64 = -E2BIG;
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const M: i64 = -EMFILE;
+        const N: i64 = -ENOENT;
+        const T: i64 = -ENOTDIR;
+        // The lowest free descriptor, next to the pipe.
+        const NEXT: i64 = 5;
+        const FILE: Arg = Arg::Is(NEXT as u64);
+        const HOW: u64 = 24;
+        const ZEROS: [u64; 3] = [0; 3];
+        let is = Arg::Is;
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, nofollow) = open_bits(isa);
+        let largefile = match isa {
+            TargetIsa::X86_64 => x86::O_LARGEFILE,
+            TargetIsa::Aarch64 => arm::O_LARGEFILE,
+        };
+        let tmpfile = nameless(isa);
+        let half = tmpfile & !directory;
+
+        let mut calls = Self::afresh();
+        let mut path = |name: &str| calls.put(format!("{dir}{name}\0").as_bytes());
+        let (file, made, beneath_none) = (path("/how"), path("/made"), path("/none/how"));
+        let (name, empty) = (calls.put(b"how\0"), calls.put(b"\0"));
+        let digits = calls.put(DIGITS);
+        calls.pipes([3, 4]);
+        let new = O_WRONLY | O_CREAT | O_EXCL;
+        calls.ask(Openat, &[here, file, is(new), is(0o600)], NEXT);
+        calls.ask(Syscall::Write, &[FILE, digits, is(10)], 10);
+        calls.ask(Close, &[FILE], 0);
+        let how = |calls: &mut Self, words: [u64; 3]| {
+            calls.put(words.map(u64::to_le_bytes).as_flattened())
+        };
+        // What was opened is closed again.
+        let opens = |calls: &mut Self, args: [Arg; 4], want: i64| {
+            calls.ask(Openat2, &args, want);
+            if want == NEXT {
+                calls.ask(Close, &[FILE], 0);
+            }
+        };
+
+        // How large the structure is. Behind two pages of zeros there is a closed one.
+        let private = is(MAP_PRIVATE | MAP_ANONYMOUS);
+        let access = is(PROT_READ | PROT_WRITE);
+        let nothing = is(u64::MAX);
+        let memory = calls.maps([NULL, is(3 * PAGE), access, private, nothing, NULL]);
+        let at = |place: u64| Arg::Got(memory, place as i64);
+        let end = 2 * PAGE;
+        calls.ask(Mprotect, &[at(end), is(PAGE), NULL], 0);
+        let sizes = |calls: &mut Self, rows: &[(Arg, u64, i64)]| {
+            for &(place, size, want) in rows {
+                opens(calls, [here, file, place, is(size)], want);
+            }
+        };
+        sizes(
+            &mut calls,
+            &[
+                (at(0), 0, I),
+                (at(0), 23, I),
+                (at(0), HOW, NEXT),
+                (at(0), 25, NEXT),
+                (at(0), 32, NEXT),
+                (at(8), PAGE - 1, NEXT),
+                (at(8), PAGE, NEXT),
+                (at(0), PAGE + 1, BIG),
+                (at(0), HIGH, BIG),
+                (at(0), HIGH | HOW, BIG),
+                (at(0), u64::MAX, BIG),
+                (at(end - HOW), HOW, NEXT),
+                (at(end - 23), HOW, F),
+                (at(end - HOW), 32, F),
+                (at(end - PAGE + 1), PAGE, F),
+                (NULL, 23, I),
+                (NULL, HOW, F),
+                (NOWHERE, PAGE, F),
+                (NULL, PAGE + 1, BIG),
+            ],
+        );
+        // What a later version of it adds has to be zero. That counts more than memory that ends
+        // after it, and this more than the flags.
+        let unknown = calls.put(&(1u64 << 40).to_le_bytes());
+        calls.takes(at(end - 28), unknown);
+        sizes(&mut calls, &[(at(end - 28), HOW, I), (at(end - 28), 32, F)]);
+        let one = calls.put(&[0, 0, 0, 0, 1, 0, 0, 0]);
+        calls.takes(at(end - 8), one);
+        sizes(
+            &mut calls,
+            &[
+                (at(end - 28), 32, BIG),
+                (at(end - 28), 25, BIG),
+                (at(end - 28), HOW, I),
+                // The byte of the unknown flag comes right after this one, or is its last.
+                (at(end - 47), HOW, NEXT),
+                (at(end - 47), 25, BIG),
+                (at(end - 54), 32, BIG),
+                (at(end - 55), 32, NEXT),
+                (at(end - PAGE), PAGE, BIG),
+            ],
+        );
+
+        for (words, want) in [
+            ([O_PATH, 0, 0], NEXT),
+            ([O_PATH | nofollow | O_CLOEXEC, 0, 0], NEXT),
+            ([O_PATH | directory, 0, 0], T),
+            ([O_PATH | O_WRONLY, 0, 0], I),
+            ([O_PATH | O_RDWR, 0, 0], I),
+            ([O_PATH | O_CREAT, 0, 0], I),
+            ([O_PATH | O_EXCL, 0, 0], I),
+            ([O_PATH | O_NOCTTY, 0, 0], I),
+            ([O_PATH | O_TRUNC, 0, 0], I),
+            ([O_PATH | O_APPEND, 0, 0], I),
+            ([O_PATH | O_NONBLOCK, 0, 0], I),
+            ([O_PATH | O_DSYNC, 0, 0], I),
+            ([O_PATH | O_NOATIME, 0, 0], I),
+            ([O_PATH | largefile, 0, 0], I),
+            ([O_PATH, 0o600, 0], I),
+            ([O_ACCMODE | O_EXCL | O_NOCTTY | O_NOATIME, 0, 0], NEXT),
+            ([O_RDWR | O_APPEND | O_SYNC | largefile, 0, 0], NEXT),
+            ([directory, 0, 0], T),
+            ([O_CREAT | directory, 0o600, 0], I),
+            ([O_RDWR | half, 0o600, 0], I),
+            ([tmpfile, 0o600, 0], I),
+            ([4, 0, 0], I),
+            ([1 << 30, 0, 0], I),
+            ([1 << 31, 0, 0], I),
+            ([HIGH, 0, 0], I),
+            ([1 << 63, 0, 0], I),
+            ([O_RDONLY, 0o600, 0], I),
+            ([O_RDWR | O_EXCL, 0o600, 0], I),
+            ([O_CREAT, 0o7777, 0], NEXT),
+            ([O_CREAT, 0o10000, 0], I),
+            ([O_CREAT, HIGH, 0], I),
+            ([O_RDONLY, 0, 64], I),
+            ([O_RDONLY, 0, HIGH], I),
+            ([O_RDONLY, 0, RESOLVE_BENEATH | RESOLVE_IN_ROOT], I),
+            ([O_CREAT, 0o600, RESOLVE_CACHED], A),
+            ([O_RDWR | O_TRUNC, 0, RESOLVE_CACHED], A),
+            ([O_RDWR | tmpfile, 0o600, RESOLVE_CACHED], A),
+            ([4, 0, 64], I),
+        ] {
+            let how = how(&mut calls, words);
+            opens(&mut calls, [here, file, how, is(HOW)], want);
+        }
+        // `openat` takes some of these, and refuses the others before it reads the path.
+        for (path, flags, want) in [
+            (file, HIGH, NEXT),
+            (file, O_PATH | O_RDWR | O_TRUNC | half, NEXT),
+            (file, O_PATH | O_CREAT | directory, T),
+            (NOWHERE, tmpfile, I),
+            (NOWHERE, O_RDWR | half, I),
+            (NOWHERE, O_RDWR | O_CREAT | tmpfile, I),
+        ] {
+            calls.ask(Openat, &[here, path, is(flags), is(0o600)], want);
+            if want == NEXT {
+                calls.ask(Close, &[FILE], 0);
+            }
+        }
+        // First the flags, then the path, and the directory that it starts at last.
+        let (bad, reads) = (how(&mut calls, [4, 0, 0]), how(&mut calls, ZEROS));
+        for (from, path, how, want) in [
+            (here, NOWHERE, bad, I),
+            (is(CLOSED), name, bad, I),
+            (is(CLOSED), NOWHERE, reads, F),
+            (is(CLOSED), empty, reads, N),
+            (is(CLOSED), name, reads, B),
+            (is(CLOSED), file, reads, NEXT),
+            (here, made, reads, N),
+        ] {
+            opens(&mut calls, [from, path, how, is(HOW)], want);
+        }
+
+        // The descriptor says the same, whichever call made it.
+        for (flags, kept, closes) in [
+            (O_RDWR, O_RDWR | largefile, false),
+            (
+                O_RDWR | O_APPEND | O_NONBLOCK | O_EXCL | O_NOCTTY,
+                O_RDWR | O_APPEND | O_NONBLOCK | largefile,
+                false,
+            ),
+            (O_CLOEXEC | O_SYNC, O_SYNC | largefile, true),
+            (O_PATH | O_CLOEXEC | nofollow, O_PATH | nofollow, true),
+        ] {
+            let how = how(&mut calls, [flags, 0, 0]);
+            for (call, args) in [
+                (Openat, [here, file, is(flags), NULL]),
+                (Openat2, [here, file, how, is(HOW)]),
+            ] {
+                calls.ask(call, &args, NEXT);
+                calls.says(NEXT as u64, kept, closes);
+                calls.ask(Close, &[FILE], 0);
+            }
+        }
+
+        // The mode that a new file gets, and no old one.
+        calls.ask_for(Syscall::Umask, &[is(0o022)], Want::Any);
+        let places = StatPlaces::of(isa);
+        let shows = |calls: &mut Self, mode: u64| {
+            let place = calls.next();
+            let len = places.len as usize;
+            let room = calls.room_for(len, Fill::Any(len));
+            calls.ask(Fstat, &[FILE, room], 0);
+            let mode = (S_IFREG as u32 | mode as u32).to_le_bytes();
+            calls.holds(place + places.mode, Fill::These(mode.to_vec()));
+            calls.ask(Close, &[FILE], 0);
+        };
+        for (asked, mode) in [(0, 0), (0o640, 0o640), (0o7777, 0o7755), (0o6666, 0o6644)] {
+            let creates = how(&mut calls, [new, asked, 0]);
+            let mut ways = vec![
+                (Openat, [here, made, is(new), is(0o170_000 | asked)]),
+                (Openat2, [here, made, creates, is(HOW)]),
+            ];
+            if isa == TargetIsa::X86_64 {
+                ways.push((Open, [made, is(new), is(HIGH | asked), NULL]));
+                ways.push((Creat, [made, is(asked), NULL, NULL]));
+            }
+            for (call, args) in ways {
+                calls.ask(call, &args, NEXT);
+                shows(&mut calls, mode);
+                calls.ask(Unlinkat, &[here, made, NULL], 0);
+            }
+        }
+        calls.ask(Openat, &[here, file, is(O_CREAT), is(0o777)], NEXT);
+        shows(&mut calls, 0o600);
+
+        // Without a free descriptor nothing is made or emptied. Only flags that are none are
+        // noticed before that.
+        let allow = |calls: &mut Self, soft| {
+            let new = calls.put(&soft_and_hard(soft, 12));
+            calls.ask(Syscall::Setrlimit, &[is(RLIMIT_NOFILE), new], 0);
+        };
+        allow(&mut calls, NEXT as u64);
+        for (from, path, flags, want) in [
+            (here, file, O_RDONLY, M),
+            (here, file, O_PATH, M),
+            (here, file, O_WRONLY | O_TRUNC, M),
+            (here, file, new, M),
+            (here, file, directory, M),
+            (here, made, O_RDONLY, M),
+            (here, made, new, M),
+            (here, beneath_none, O_RDONLY, M),
+            (is(CLOSED), name, O_RDONLY, M),
+            (here, NOWHERE, O_CREAT | directory, I),
+        ] {
+            let mode = if flags & O_CREAT != 0 { 0o600 } else { 0 };
+            calls.ask(Openat, &[from, path, is(flags), is(mode)], want);
+            let how = how(&mut calls, [flags, mode, 0]);
+            calls.ask(Openat2, &[from, path, how, is(HOW)], want);
+        }
+        calls.ask(Openat2, &[here, file, reads, is(HOW - 1)], I);
+        if isa == TargetIsa::X86_64 {
+            for (call, args, want) in [
+                (Open, [file, is(O_WRONLY | O_TRUNC)], M),
+                (Open, [NOWHERE, is(O_CREAT | directory)], I),
+                (Creat, [file, is(0o600)], M),
+                (Creat, [made, is(0o600)], M),
+            ] {
+                calls.ask(call, &args, want);
+            }
+        }
+        allow(&mut calls, NEXT as u64 + 1);
+        opens(&mut calls, [here, made, reads, is(HOW)], N);
+        calls.ask(Openat, &[here, file, is(O_RDONLY)], NEXT);
+        calls.ask(Lseek, &[FILE, is(0), is(SEEK_END)], 10);
+        calls.ask(Close, &[FILE], 0);
+
+        // A file that is there is emptied, and keeps its mode.
+        let empties = O_WRONLY | O_CREAT | O_TRUNC;
+        let emptied = how(&mut calls, [empties, 0o777, 0]);
+        let mut ways = vec![
+            (Openat, [here, file, is(empties), is(0o777)]),
+            (Openat2, [here, file, emptied, is(HOW)]),
+        ];
+        if isa == TargetIsa::X86_64 {
+            ways.push((Open, [file, is(empties), is(0o777), NULL]));
+            ways.push((Creat, [file, is(0o777), NULL, NULL]));
+        }
+        for (call, args) in ways {
+            calls.ask(call, &args, NEXT);
+            calls.ask(Lseek, &[FILE, is(0), is(SEEK_END)], 0);
+            calls.ask(Syscall::Write, &[FILE, digits, is(10)], 10);
+            shows(&mut calls, 0o600);
+        }
+        calls.ask(Unlinkat, &[here, file, NULL], 0);
+        calls.each(Close, [3, 4], &[], [0; 2]);
+        calls
+    }
+
+    /// What is opened without a free descriptor when the path is none: one that has no byte, and
+    /// one in no memory. Linux 6.12 looks at the path first and answers `ENOENT` and `EFAULT`,
+    /// which are the `refused` here, and 7.0 answers `EMFILE` to both.
+    pub fn opens_no_path_without_a_descriptor(isa: TargetIsa, refused: [i64; 2]) -> Self {
+        let is = Arg::Is;
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let mut calls = Self::afresh();
+        let (empty, how) = (calls.put(b"\0"), calls.put(&[0; 24]));
+        let none = calls.put(&soft_and_hard(3, 12));
+        calls.ask(Syscall::Setrlimit, &[is(RLIMIT_NOFILE), none], 0);
+        for ((from, path), want) in [(is(CLOSED), empty), (here, NOWHERE)]
+            .into_iter()
+            .zip(refused)
+        {
+            calls.ask(Syscall::Openat, &[from, path], want);
+            calls.ask(Syscall::Openat2, &[from, path, how, is(24)], want);
+            if isa == TargetIsa::X86_64 {
+                calls.ask(Syscall::Open, &[path], want);
+                calls.ask(Syscall::Creat, &[path, is(0o600)], want);
+            }
+        }
+        calls
+    }
+
+    /// A zone that was granted no right to read gets no descriptor that reads, not even of a file
+    /// that it may make, and a call that is refused makes none. Linux has no such grant. `dir` is
+    /// a directory of the user without a file `made`.
+    pub fn opens_without_a_right_to_read(dir: &str) -> Self {
+        use Syscall::{Close, Openat, Unlinkat};
+        const A: i64 = -EACCES;
+        let here = Arg::Is(i64::from(AT_FDCWD) as u64);
+        let mut calls = Self::afresh();
+        let made = calls.put(format!("{dir}/made\0").as_bytes());
+        for (flags, want) in [
+            (O_RDWR | O_CREAT, A),
+            (O_RDONLY | O_CREAT, A),
+            (O_WRONLY, -ENOENT),
+            (O_WRONLY | O_CREAT | O_EXCL, 3),
+            (O_RDWR, A),
+            (O_RDONLY, A),
+            (O_WRONLY | O_TRUNC, 3),
+        ] {
+            let mode = if flags & O_CREAT != 0 { 0o600 } else { 0 };
+            calls.ask(Openat, &[here, made, Arg::Is(flags), Arg::Is(mode)], want);
+            if want == 3 {
+                calls.ask(Close, &[Arg::Is(3)], 0);
+            }
+        }
+        calls.ask(Unlinkat, &[here, made, NULL], 0);
+        calls
+    }
+
     /// Flags of `open` that Linux honours and nothing here does. Such a call
     /// does not make the file `file`, which is not there. One of them cannot be
     /// set later either. Of a command that nothing here knows, nobody can say
     /// whether Linux does.
     pub fn flags_refused_here(isa: TargetIsa, file: &str) -> Self {
         use linux_abi::{aarch64, x86_64};
-        let (direct, tmpfile) = match isa {
-            TargetIsa::X86_64 => (x86_64::open::O_DIRECT, x86_64::open_whole::O_TMPFILE),
-            TargetIsa::Aarch64 => (aarch64::open::O_DIRECT, aarch64::open_whole::O_TMPFILE),
+        let direct = match isa {
+            TargetIsa::X86_64 => x86_64::open::O_DIRECT,
+            TargetIsa::Aarch64 => aarch64::open::O_DIRECT,
         };
+        let tmpfile = nameless(isa);
         let mut calls = Self::new(Left::Bytes(Vec::new()));
         let path = calls.put(format!("{file}\0").as_bytes());
         let here = Arg::Is(i64::from(AT_FDCWD) as u64);
@@ -2333,6 +2686,21 @@ impl Calls {
             (O_RDWR | tmpfile, EOPNOTSUPP),
         ] {
             calls.refuses(Syscall::Openat, &open(flags), -errno);
+        }
+        // The same by the other call, which also has ways to follow a path.
+        for (words, errno) in [
+            ([O_RDWR | O_CREAT | direct, 0o600, 0], EINVAL),
+            ([O_RDWR | tmpfile, 0o600, 0], EOPNOTSUPP),
+            ([O_RDONLY, 0, RESOLVE_NO_XDEV], EINVAL),
+            ([O_RDONLY, 0, RESOLVE_NO_MAGICLINKS], EINVAL),
+            ([O_RDONLY, 0, RESOLVE_NO_SYMLINKS], EINVAL),
+            ([O_RDWR | O_CREAT, 0o600, RESOLVE_BENEATH], EINVAL),
+            ([O_RDWR | O_CREAT, 0o600, RESOLVE_IN_ROOT], EINVAL),
+            ([O_RDONLY, 0, RESOLVE_CACHED], EINVAL),
+        ] {
+            let how = calls.put(words.map(u64::to_le_bytes).as_flattened());
+            let args = [here, path, how, Arg::Is(24)];
+            calls.refuses(Syscall::Openat2, &args, -errno);
         }
         calls.ask(Syscall::Openat, &open(O_RDWR), -ENOENT);
         for flags in [
@@ -4475,6 +4843,65 @@ impl Calls {
         for fd in [open, top] {
             calls.ask(Close, &[fd], 0);
         }
+        calls
+    }
+
+    /// What a process holds is opened once more through `/proc`: a directory that has no name
+    /// left, and a pipe. `dir` is as it was afterwards.
+    pub fn opens_of_proc(isa: TargetIsa, dir: &str) -> Self {
+        const HELD: u64 = 4;
+        const AGAIN: u64 = 5;
+        use Syscall::{Close, Fchmod, Mkdirat, Openat, Read, Unlinkat, Write};
+        let is = Arg::Is;
+        let (directory, _) = open_bits(isa);
+        let mut calls = Self::afresh();
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let (whole, gone, status) = (path(dir), path("gone"), path("/proc/self/status"));
+        let [of_held, of_again] = [HELD, AGAIN].map(|fd| path(&format!("/proc/self/fd/{fd}")));
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (top, held, again) = (is(3), is(HELD), is(AGAIN));
+        calls.ask(Openat, &[here, whole, is(directory)], 3);
+
+        // Its mode counts as if it still had a name, but not for its path alone.
+        for (mode, opens) in [(0o700, AGAIN as i64), (0o300, -EACCES)] {
+            calls.ask(Mkdirat, &[top, gone, is(0o700)], 0);
+            calls.ask(Openat, &[top, gone, is(directory)], HELD as i64);
+            calls.ask(Fchmod, &[held, is(mode)], 0);
+            calls.ask(Unlinkat, &[top, gone, is(AT_REMOVEDIR)], 0);
+            for (flags, want) in [
+                (O_RDONLY, opens),
+                (directory, opens),
+                (O_PATH, AGAIN as i64),
+                (O_RDWR, -EISDIR),
+            ] {
+                calls.ask(Openat, &[here, of_held, is(flags)], want);
+                calls.closes_from(AGAIN);
+            }
+            calls.closes_from(HELD);
+        }
+
+        // Emptying needs the right to write, whatever it is opened for.
+        calls.ask(Openat, &[here, status, is(O_RDONLY | O_TRUNC)], -EACCES);
+
+        // A pipe has one end more then, and its other side goes by that.
+        let byte = calls.put(b"p");
+        let room = calls.room(8, b"p");
+        let rest = calls.room(8, &[]);
+        calls.pipes([HELD, AGAIN]);
+        calls.ask(Openat, &[here, of_again, is(O_WRONLY | O_NONBLOCK)], 6);
+        calls.ask(Close, &[again], 0);
+        calls.ask(Read, &[held, rest, is(8)], -EAGAIN);
+        calls.ask(
+            Openat,
+            &[here, of_held, is(O_RDONLY | O_NONBLOCK)],
+            AGAIN as i64,
+        );
+        calls.ask(Close, &[held], 0);
+        calls.ask(Write, &[is(6), byte, is(1)], 1);
+        calls.ask(Close, &[is(6)], 0);
+        calls.ask(Read, &[again, room, is(8)], 1);
+        calls.ask(Read, &[again, rest, is(8)], 0);
+        calls.closes_from(3);
         calls
     }
 
@@ -8897,6 +9324,15 @@ fn open_bits(isa: TargetIsa) -> (u64, u64) {
     }
 }
 
+/// `O_TMPFILE`, which has `O_DIRECTORY` in it.
+fn nameless(isa: TargetIsa) -> u64 {
+    use linux_abi::{aarch64::open_whole as arm, x86_64::open_whole as x86};
+    match isa {
+        TargetIsa::X86_64 => x86::O_TMPFILE,
+        TargetIsa::Aarch64 => arm::O_TMPFILE,
+    }
+}
+
 fn word(data: &[u8], at: usize) -> i64 {
     let mut word = [0; 8];
     word.copy_from_slice(&data[at..at + 8]);
@@ -9205,9 +9641,19 @@ impl Calls {
     /// is a directory with the links of [`Self::links`]. In `/work` there is
     /// only a file called `kept`.
     pub(super) fn wrong_in_the_lab(&self, isa: TargetIsa) -> Vec<String> {
+        use fos_nucleus_object::Rights;
+
+        self.wrong_in_a_zone(isa, Rights::READ.union(Rights::WRITE))
+    }
+
+    /// The same in a zone that was granted `rights`.
+    pub(super) fn wrong_in_a_zone(
+        &self,
+        isa: TargetIsa,
+        rights: fos_nucleus_object::Rights,
+    ) -> Vec<String> {
         use super::{GraftZoneExec, ProcessPersona, calls::RELEASE};
         use fos_frame_sync::AllocBudget;
-        use fos_nucleus_object::Rights;
 
         // The lab runs one program at a time. So its children are there before
         // it is, and have the numbers before its own. A process that it has
@@ -9220,7 +9666,7 @@ impl Calls {
             gid: 1000,
             children: [2, 3, 4],
         };
-        let (rights, mut budget) = (Rights::READ.union(Rights::WRITE), AllocBudget::unlimited());
+        let mut budget = AllocBudget::unlimited();
         let mut zone = GraftZoneExec::try_new_confined_zone(rights, 100, 1_000_000, &mut budget)
             .expect("a zone");
         for file in ["files/one", "work/kept"] {

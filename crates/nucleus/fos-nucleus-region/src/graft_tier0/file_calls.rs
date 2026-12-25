@@ -13,7 +13,7 @@ use super::linux_abi::{
     common::{
         close_range::{CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE},
         errno::{
-            EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, EMFILE, ENOENT, ENOMEM, ENOTDIR,
+            EAGAIN, EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, EMFILE, ENOENT, ENOMEM, ENOTDIR,
             EOPNOTSUPP, EPERM, ERANGE, ESPIPE,
         },
         fcntl::{F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL},
@@ -232,10 +232,16 @@ fn copy_from<F: Files>(files: &mut F, old: u32, min: u32, on_exec: bool) -> i64 
     if files.flags(old).is_none() {
         return -EBADF;
     }
-    match (min..files.limit()).find(|&fd| files.flags(fd).is_none()) {
-        Some(new) => name(files, old, new, on_exec),
-        None => -EMFILE,
+    match free_from(files, min) {
+        Ok(new) => name(files, old, new, on_exec),
+        Err(errno) => errno,
     }
+}
+
+/// The lowest free descriptor from `min` up.
+pub(super) fn free_from<F: Files>(files: &F, min: u32) -> Result<u32, i64> {
+    let mut all = min..files.limit();
+    all.find(|&fd| files.flags(fd).is_none()).ok_or(-EMFILE)
 }
 
 /// Let `new` name what `old` does, another descriptor, whatever it named before.
@@ -648,6 +654,11 @@ impl OpenBits {
             },
         }
     }
+
+    /// The flags that count beside `O_PATH`, which sets all others aside (`open(2)`).
+    fn with_path(self) -> u64 {
+        O_PATH | O_CLOEXEC | self.directory | self.nofollow
+    }
 }
 
 /// `O_LARGEFILE`, which `F_GETFL` reports for a file that has a path or came from
@@ -662,10 +673,11 @@ pub const OPEN_HOW_BYTES: u64 = 24;
 
 /// Whether `openat2` goes on as `openat` would with the flags and mode of its
 /// `struct open_how` (`openat2(2)`). Unlike `openat` it refuses with `EINVAL`
-/// a flag that it does not know, a mode beyond `07777`, and a mode without
-/// `O_CREAT` or `O_TMPFILE`. A flag is known here if the registry has it:
-/// `O_ASYNC` has no record yet. Ways to resolve that are known are left to
-/// the caller.
+/// a flag that it does not know, one that `O_PATH` sets aside, a mode beyond
+/// `07777`, and a mode without `O_CREAT` or `O_TMPFILE`. A flag is known here if
+/// the registry has it: `O_ASYNC` has no record yet. Ways to resolve that are
+/// known are left to the caller, but for those that exclude each other or what
+/// is to be done with the file.
 pub fn open_how(isa: TargetIsa, [flags, mode, resolve]: [u64; 3]) -> Result<(), i64> {
     let bits = OpenBits::of(isa);
     let known = O_ACCMODE
@@ -693,8 +705,19 @@ pub fn open_how(isa: TargetIsa, [flags, mode, resolve]: [u64; 3]) -> Result<(), 
         | RESOLVE_CACHED;
     let creates = flags & O_CREAT != 0 || flags & bits.tmpfile == bits.tmpfile;
     let unknown = flags & !known != 0 || resolve & !ways != 0;
-    if unknown || mode & !0o7777 != 0 || (mode != 0 && !creates) {
+    let set_aside = flags & O_PATH != 0 && flags & !bits.with_path() != 0;
+    let two_roots = RESOLVE_BENEATH | RESOLVE_IN_ROOT;
+    if unknown
+        || set_aside
+        || resolve & two_roots == two_roots
+        || mode & !0o7777 != 0
+        || (mode != 0 && !creates)
+    {
         return Err(-EINVAL);
+    }
+    // What changes a file cannot be done with what is known already.
+    if resolve & RESOLVE_CACHED != 0 && (creates || flags & O_TRUNC != 0) {
+        return Err(-EAGAIN);
     }
     Ok(())
 }
@@ -754,13 +777,23 @@ impl Opening {
     pub fn new(isa: TargetIsa, flags: u64) -> Result<Self, BadFlags> {
         let (flags, bits) = (u64::from(flags as u32), OpenBits::of(isa));
         if flags & O_PATH != 0 {
-            // `open(2)`: it ignores all others.
-            let with = O_PATH | O_CLOEXEC | bits.directory | bits.nofollow;
             return Ok(Self {
-                flags: flags & with,
+                flags: flags & bits.with_path(),
                 bits,
                 slash: false,
             });
+        }
+        // Linux does not make directories here, and refuses to be asked. What it makes
+        // without a name has to be written, and is in a directory that is there.
+        let nameless = flags & bits.tmpfile & !bits.directory != 0;
+        let refused = if nameless {
+            let whole = flags & bits.tmpfile == bits.tmpfile;
+            !whole || flags & O_CREAT != 0 || flags & O_ACCMODE == O_RDONLY
+        } else {
+            flags & O_CREAT != 0 && flags & bits.directory != 0
+        };
+        if refused {
+            return Err(BadFlags::Refused(-EINVAL));
         }
         // Nothing here has a time of last access or a controlling terminal, and
         // every offset has 64 bits.
@@ -782,14 +815,9 @@ impl Opening {
             other |= flags & O_SYNC;
         }
         if other != 0 {
-            let whole = flags & bits.tmpfile == bits.tmpfile;
-            let errno = if whole { -EOPNOTSUPP } else { -EINVAL };
+            let errno = if nameless { -EOPNOTSUPP } else { -EINVAL };
             let flags = other;
             return Err(BadFlags::Missing { errno, flags });
-        }
-        // Linux does not make directories here, and refuses to be asked.
-        if flags & O_CREAT != 0 && flags & bits.directory != 0 {
-            return Err(BadFlags::Refused(-EINVAL));
         }
         let slash = false;
         Ok(Self { flags, bits, slash })
@@ -1030,7 +1058,7 @@ mod tests {
             let half = O_SYNC & !O_DSYNC;
             for (flags, errno, missing) in [
                 (O_RDWR | direct, -EINVAL, direct),
-                (O_CREAT | bits.directory | direct, -EINVAL, direct),
+                (bits.directory | direct, -EINVAL, direct),
                 (
                     O_RDWR | bits.tmpfile,
                     -EOPNOTSUPP,
@@ -1043,6 +1071,15 @@ mod tests {
                     flags: missing,
                 };
                 assert_eq!(Opening::new(isa, flags), Err(flags_missing), "{flags:#o}");
+            }
+            // What Linux refuses itself is no gap.
+            for flags in [
+                O_CREAT | bits.directory | direct,
+                O_RDWR | O_CREAT | bits.tmpfile | direct,
+                bits.tmpfile,
+            ] {
+                let refused = Err(BadFlags::Refused(-EINVAL));
+                assert_eq!(Opening::new(isa, flags), refused, "{flags:#o}");
             }
             let kept = |flags| Opening::new(isa, flags).map(|opening| opening.kept());
             assert_eq!(kept(O_PATH | direct | O_TRUNC), Ok(O_PATH));
@@ -1060,7 +1097,8 @@ mod tests {
             let mut other = calls.clone();
             other.gaps.pop();
             assert_eq!(other.wrong_in_the_lab(isa).len(), 1);
-            other.gaps = [&calls.gaps[..], &[3]].concat();
+            let plain = (0..).find(|row| !calls.gaps.contains(row)).unwrap();
+            other.gaps = [&calls.gaps[..], &[plain]].concat();
             assert_eq!(other.wrong_in_the_lab(isa).len(), 1);
         }
     }
@@ -1071,10 +1109,13 @@ mod tests {
             let bits = OpenBits::of(isa);
             let every = O_RDWR | O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_APPEND | O_NONBLOCK;
             let more = O_SYNC | O_NOATIME | O_CLOEXEC | bits.nofollow | bits.largefile;
-            let ways = RESOLVE_NO_XDEV | RESOLVE_BENEATH | RESOLVE_CACHED;
+            let ways = RESOLVE_NO_XDEV | RESOLVE_BENEATH;
+            let known = ways | RESOLVE_CACHED;
             for (how, answer) in [
                 ([O_RDONLY, 0, 0], Ok(())),
                 ([every | more | bits.direct, 0o7777, ways], Ok(())),
+                ([every | more | bits.direct, 0o7777, known], Err(-EAGAIN)),
+                ([O_RDWR | O_APPEND, 0, known], Ok(())),
                 ([O_RDWR | bits.tmpfile, 0o600, 0], Ok(())),
                 ([O_PATH | bits.directory, 0, RESOLVE_IN_ROOT], Ok(())),
                 // `O_ASYNC` has no record in the registry yet.
@@ -1093,10 +1134,19 @@ mod tests {
     #[test]
     fn fos_gmu0o_3_7_the_lab_opens_paths_as_linux_does() {
         for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
-            for calls in [Calls::paths(isa, "/files"), Calls::links(isa, "/files")] {
+            for calls in [
+                Calls::paths(isa, "/files"),
+                Calls::ways_to_open(isa, "/files"),
+                Calls::opens_no_path_without_a_descriptor(isa, [-ENOENT, -EFAULT]),
+                Calls::links(isa, "/files"),
+            ] {
                 let wrong = calls.wrong_in_the_lab(isa);
                 assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
             }
+            // Doctrine C12: a file that a zone may make is no way around what it may not read.
+            let calls = Calls::opens_without_a_right_to_read("/files");
+            let wrong = calls.wrong_in_a_zone(isa, fos_nucleus_object::Rights::WRITE);
+            assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
         }
     }
 
@@ -1106,15 +1156,27 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             extern crate std;
-            use crate::graft_tier0::linux_calls::{place_to_work, this_isa};
+            use crate::graft_tier0::linux_calls::{place_to_work, this_isa, this_version};
             use std::fs;
             use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // 6.12 and 7.0 were asked.
+            let refused = if this_version() < (7, 0) {
+                [-ENOENT, -EFAULT]
+            } else {
+                [-EMFILE; 2]
+            };
+            let calls = Calls::opens_no_path_without_a_descriptor(this_isa(), refused);
+            let wrong = calls.wrong_on_this_linux("no-path");
+            assert!(wrong.is_empty(), "{wrong:#?}");
 
             let dir = place_to_work("paths", |_| true);
             let at = dir.to_str().unwrap();
             let wrong = Calls::paths(this_isa(), at).wrong_on_this_linux("paths");
             assert!(wrong.is_empty(), "{wrong:#?}");
             assert_eq!(fs::read(dir.join("new")).unwrap(), b"");
+            let wrong = Calls::ways_to_open(this_isa(), at).wrong_on_this_linux("ways-to-open");
+            assert!(wrong.is_empty(), "{wrong:#?}");
             let wrong = Calls::trees(this_isa(), at).wrong_on_this_linux("trees");
             assert!(wrong.is_empty(), "{wrong:#?}");
 
@@ -1312,6 +1374,9 @@ mod tests {
         Calls::other_files(TargetIsa::X86_64).assert_each_mistake_shows(0);
         Calls::flags(TargetIsa::X86_64, "/calls", "/files").assert_each_mistake_shows(0);
         Calls::paths(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
+        Calls::ways_to_open(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
+        Calls::opens_no_path_without_a_descriptor(TargetIsa::X86_64, [-ENOENT, -EFAULT])
+            .assert_each_mistake_shows(0);
         Calls::links(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
         Calls::trees(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
         Calls::descriptors(TargetIsa::X86_64, "/calls").assert_each_mistake_shows(0);

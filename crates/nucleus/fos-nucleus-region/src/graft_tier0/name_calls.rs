@@ -6,7 +6,10 @@
 //! The order was asked of a running Linux. The questions and the answers are in
 //! `linux_calls.rs`.
 
-use super::file_calls::{Files, Kind};
+use super::USER_PAGE_SIZE;
+use super::file_calls::{
+    BadFlags, Files, Found, Kind, OPEN_HOW_BYTES, Opening, Step, free_from, open_how,
+};
 use super::linux_abi::{
     Syscall,
     common::{
@@ -15,9 +18,10 @@ use super::linux_abi::{
         at_access::AT_EACCESS,
         dirfd::AT_FDCWD,
         errno::{
-            EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOMEM, ENOTDIR,
-            ENOTEMPTY, EOPNOTSUPP, EPERM, EROFS, EXDEV,
+            E2BIG, EACCES, EBADF, EBUSY, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENOENT, ENOMEM,
+            ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EPERM, EROFS, EXDEV,
         },
+        open::{O_CLOEXEC, O_CREAT, O_NONBLOCK, O_TRUNC, O_WRONLY},
         rename_flag::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT},
     },
 };
@@ -282,12 +286,31 @@ pub enum Change<'a, D, N> {
     },
 }
 
+/// How something is opened once nothing is in the way.
+#[derive(Clone, Copy, Debug)]
+pub struct How {
+    pub opening: Opening,
+    pub step: Step,
+    /// The mode of a new file, which is what is left of it after the umask.
+    pub mode: u16,
+}
+
+/// What an `open` asks for that Linux may do and nothing here does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lacks {
+    Flags(u64),
+    /// Ways to follow the path (`RESOLVE_*`).
+    Ways(u64),
+}
+
 /// The directories that the process can reach.
 pub trait Names: Files {
     /// One of them, for as long as the call lasts.
     type Dir: PartialEq;
     /// Anything that a path or a descriptor leads to, for as long.
     type Node;
+    /// What an `open` has found, or the place for a new file, for as long.
+    type Opens;
 
     /// The path at `va` without its NUL, or what a program is told about one that it
     /// cannot read or that is longer than this embedding takes.
@@ -374,6 +397,28 @@ pub trait Names: Files {
     /// Write down that the program asked `renameat2` for `flags`, which Linux knows
     /// and nothing here honours. The answer is what the program is told.
     fn refuse_rename(&mut self, flags: u64) -> i64;
+
+    /// What an `opening` finds at the `end` of its path. Nothing is there only if it makes
+    /// files, and the name is one that a file can have.
+    fn to_open(
+        &mut self,
+        end: End<Self::Dir, Self::Node>,
+        opening: Opening,
+    ) -> Result<(Self::Opens, Found), i64>;
+
+    /// Open it under the lowest free descriptor, or make it. The policies of the process may
+    /// still refuse that, and nothing has changed then.
+    fn open_it(&mut self, what: Self::Opens, how: How) -> Result<Result<u32, i64>, Self::Stop>;
+
+    /// Write down that an `open` asked for something that nothing here does. The answer is
+    /// what the program is told, `errno` unless that cannot be written.
+    fn refuse_open(&mut self, lacks: Lacks, errno: i64) -> i64;
+
+    /// What a program is told that cannot open `path`. An embedding that lacks what Linux may
+    /// have there can write that down.
+    fn unopened(&mut self, _path: &[u8], errno: i64) -> i64 {
+        errno
+    }
 }
 
 /// Where the path of a call starts and where it is in the memory of the program.
@@ -388,6 +433,19 @@ pub fn answer<N: Names>(
 ) -> Result<Option<i64>, N::Stop> {
     let first = |va: u64| (AT_FDCWD as u32, va);
     let (from, to) = ((args[0] as u32, args[1]), (args[2] as u32, args[3]));
+    let opened = match call {
+        Syscall::Open => Some(open(names, first(args[0]), args[1], args[2])?),
+        Syscall::Creat => {
+            let flags = O_WRONLY | O_CREAT | O_TRUNC;
+            Some(open(names, first(args[0]), flags, args[1])?)
+        }
+        Syscall::Openat => Some(open(names, from, args[2], args[3])?),
+        Syscall::Openat2 => Some(open_as(names, from, (args[2], args[3]))?),
+        _ => None,
+    };
+    if let Some(opened) = opened {
+        return Ok(Some(opened.map_or_else(|errno| errno, i64::from)));
+    }
     let done = match call {
         Syscall::Mkdir => make_dir(names, first(args[0]), args[1])?,
         Syscall::Mkdirat => make_dir(names, from, args[2])?,
@@ -433,6 +491,131 @@ pub fn answer<N: Names>(
 
 pub(super) const fn low(argument: u64) -> u64 {
     argument as u32 as u64
+}
+
+/// `open`, and all that opens a path. Linux looks at the flags, then at the path, and then for
+/// a free descriptor. It looks for the file only with that, so nothing is made or emptied
+/// without one.
+#[inline(never)]
+fn open<N: Names>(
+    names: &mut N,
+    (fd, va): Given,
+    flags: u64,
+    mode: u64,
+) -> Result<Result<u32, i64>, N::Stop> {
+    let opening = match Opening::new(names.isa(), flags) {
+        Ok(opening) => opening,
+        Err(BadFlags::Refused(errno)) => return Ok(Err(errno)),
+        Err(BadFlags::Missing { errno, flags }) => {
+            return Ok(Err(names.refuse_open(Lacks::Flags(flags), errno)));
+        }
+    };
+    let path = match names.path(va)? {
+        Ok(path) => path,
+        Err(errno) => return Ok(Err(errno)),
+    };
+    let path = path.as_slice();
+    let (what, opening, step) = match find_to_open(names, fd, path, opening) {
+        Ok(found) => found,
+        Err(errno) => return Ok(Err(names.unopened(path, errno))),
+    };
+    let mode = mode as u16 & OF_A_FILE & !*names.umask();
+    let how = How {
+        opening,
+        step,
+        mode,
+    };
+    let opened = names.open_it(what, how)?;
+    if let Ok(new) = opened {
+        names.set_flags(new, opening.kept() | opening.flags() & O_NONBLOCK);
+        names.set_closes(new, opening.flags() & O_CLOEXEC != 0);
+    }
+    Ok(opened)
+}
+
+/// What there is for an `opening` of `path`, and what to do with it.
+#[inline(never)]
+fn find_to_open<N: Names>(
+    names: &mut N,
+    fd: u32,
+    path: &[u8],
+    opening: Opening,
+) -> Result<(N::Opens, Opening, Step), i64> {
+    let opening = opening.at(path)?;
+    free_from(names, 0)?;
+    let (end, slash) = walk(names, fd, path, opening.follows())?;
+    let opening = opening.ends_in(slash)?;
+    if let End::Nothing { dir, name } = &end {
+        let name = name.as_slice();
+        if !opening.creates() {
+            return Err(missing(names, At { dir, name }));
+        }
+        fits(names, At { dir, name })?;
+    }
+    let (what, found) = names.to_open(end, opening)?;
+    let step = opening.step(found)?;
+    Ok((what, opening, step))
+}
+
+/// `openat2`: `openat` with the flags and the mode of a `struct open_how` ([`open_how`]), which
+/// has `size` bytes at `va`.
+#[inline(never)]
+fn open_as<N: Names>(
+    names: &mut N,
+    from: Given,
+    (va, size): (u64, u64),
+) -> Result<Result<u32, i64>, N::Stop> {
+    let words = match read_how(names, va, size)? {
+        Ok(words) => words,
+        Err(errno) => return Ok(Err(errno)),
+    };
+    if let Err(errno) = open_how(names.isa(), words) {
+        return Ok(Err(errno));
+    }
+    let [flags, mode, ways] = words;
+    if ways != 0 {
+        return Ok(Err(names.refuse_open(Lacks::Ways(ways), -EINVAL)));
+    }
+    open(names, from, flags, mode)
+}
+
+/// The words of a `struct open_how`. What a later version of it adds has to be zero, and may
+/// not reach beyond a page.
+fn read_how<N: Names>(names: &mut N, va: u64, size: u64) -> Result<Result<[u64; 3], i64>, N::Stop> {
+    if size < OPEN_HOW_BYTES {
+        return Ok(Err(-EINVAL));
+    }
+    if size > USER_PAGE_SIZE {
+        return Ok(Err(-E2BIG));
+    }
+    let (mut rest, mut at) = ([0u8; 256], OPEN_HOW_BYTES);
+    while at < size {
+        // Something that is not zero counts more than memory that ends after it.
+        let Some(from) = va.checked_add(at) else {
+            return Ok(Err(-EFAULT));
+        };
+        let page = USER_PAGE_SIZE - from % USER_PAGE_SIZE;
+        let take = (size - at).min(page).min(rest.len() as u64);
+        let Some(part) = rest.get_mut(..take as usize) else {
+            return Ok(Err(-EFAULT));
+        };
+        if let Err(errno) = names.read(from, part)? {
+            return Ok(Err(errno));
+        }
+        if part.iter().any(|&byte| byte != 0) {
+            return Ok(Err(-E2BIG));
+        }
+        at += take;
+    }
+    let mut how = [0u8; OPEN_HOW_BYTES as usize];
+    if let Err(errno) = names.read(va, &mut how)? {
+        return Ok(Err(errno));
+    }
+    let mut words = [0u64; 3];
+    for (word, bytes) in words.iter_mut().zip(how.as_chunks::<8>().0) {
+        *word = u64::from_le_bytes(*bytes);
+    }
+    Ok(Ok(words))
 }
 
 /// What a path ends in.
@@ -920,6 +1103,9 @@ mod tests {
             let calls = Calls::links_of_proc(this_isa(), at);
             let wrong = calls.wrong_on_this_linux("links-of-proc");
             assert!(wrong.is_empty(), "{wrong:#?}");
+            let calls = Calls::opens_of_proc(this_isa(), at);
+            let wrong = calls.wrong_on_this_linux("opens-of-proc");
+            assert!(wrong.is_empty(), "{wrong:#?}");
             fs::write(dir.join("one"), b"1").unwrap();
             let links = [("to-one", "one"), ("to-dir", "."), ("to-none", "none")];
             for (link, target) in links {
@@ -1000,6 +1186,7 @@ mod tests {
         Calls::no_links(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
         Calls::texts_of_links(TargetIsa::Aarch64, "/files").assert_each_mistake_shows(0);
         Calls::links_of_proc(TargetIsa::Aarch64, "/files").assert_each_mistake_shows(0);
+        Calls::opens_of_proc(TargetIsa::Aarch64, "/files").assert_each_mistake_shows(0);
         Calls::fixed_names(TargetIsa::X86_64, "/files", "/etc", "file")
             .assert_each_mistake_shows(0);
     }
