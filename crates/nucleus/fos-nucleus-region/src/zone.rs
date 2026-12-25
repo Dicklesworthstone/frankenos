@@ -2958,8 +2958,8 @@ impl NativeZonePlane {
         Ok(handle)
     }
 
-    /// Release a live descriptor owned by `zone_id`, refunding its handle charge (and home object
-    /// charge if its final reference retired while home is still `Open`).
+    /// Release a live descriptor owned by `zone_id`. The object manager gives back what the
+    /// handle cost and, with the last one, what the object cost.
     pub fn release_zone_descriptor(
         &mut self,
         zone_id: ZoneId,
@@ -2985,25 +2985,9 @@ impl NativeZonePlane {
             (z.parent, z.policy_epoch)
         };
 
-        let was_retired = self
-            .objects
-            .objects()
-            .get(meta.kernel_object_id)
-            .map(|o| o.retired)
-            .unwrap_or(true);
-
         self.objects
             .release(&mut self.zones, table_id, handle, alloc)
             .map_err(map_object_error)?;
-
-        // If the final reference retired the underlying object, refund the home region's object charge.
-        if !was_retired
-            && let Some(obj) = self.objects.objects().get(meta.kernel_object_id)
-            && obj.retired
-        {
-            let home_mem = 1u64.saturating_add(obj.page_charge);
-            self.zones.refund_local(obj.home, home_mem, 1);
-        }
 
         let _removed = self
             .descriptors

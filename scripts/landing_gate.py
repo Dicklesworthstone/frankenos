@@ -452,6 +452,7 @@ ISOLATED = {
                 "fos_heu_publication_and_whole_object_fence_in_both_orders",
                 "fos_574_unfunded_entry_promotion_is_refused_without_state_change",
                 "fos_gmu0o_19_lost_object_events_are_counted",
+                "fos_1zh46_an_object_out_of_reach_costs_its_home_nothing",
                 "fos_gmu0o_3_11_a_region_is_cleaned_in_slices",
             ],
             "nuc01_e2e": [
@@ -710,6 +711,8 @@ ISOLATED = {
                 "fos_gmu0o_19_a_failed_launch_leaves_nothing_behind",
                 "fos_gmu0o_19_a_full_heap_keeps_no_zone_open",
                 "fos_gmu0o_19_a_full_heap_stops_every_service",
+                "fos_1zh46_a_small_region_makes_objects_for_ever",
+                "fos_1zh46_two_regions_settle_an_object_once_in_any_order",
                 "fos_gmu0o_3_11_slices_and_one_close_end_alike",
                 "fos_b62dp_template_allow_egress_enforcement_all_seven_templates",
             ],

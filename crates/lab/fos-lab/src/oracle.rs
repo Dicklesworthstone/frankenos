@@ -27,6 +27,11 @@ pub enum Fault {
     UnexpectedReply,
 }
 
+// Whether any entry still names the object. A home pays for no other (`fos-1zh46`).
+fn named(s: &State, object: usize) -> bool {
+    s.entries.values().any(|entry| entry.object == object)
+}
+
 // Reconstruct local units from ownership. Each child passes up only its
 // excess over its carved share. A candidate entry move changes both owners
 // before we check any limit, including the common ancestor's.
@@ -35,8 +40,9 @@ fn memory(s: &State, candidate: Option<(Region, u64, Option<Region>)>) -> Result
     for entry in s.entries.values() {
         *demand.get_mut(entry.owner).ok_or(Fault::Ownership)? += 1;
     }
-    for object in &s.objects {
-        if s.accounts.get(object.home).ok_or(Fault::Ownership)?.phase != Phase::Closed {
+    for (id, object) in s.objects.iter().enumerate() {
+        let home = s.accounts.get(object.home).ok_or(Fault::Ownership)?;
+        if home.phase != Phase::Closed && named(s, id) {
             demand[object.home] += 1;
         }
     }
@@ -496,13 +502,15 @@ fn next_phase(
     Ok((old.phase, old.first_cancel, old.cancel_sub_reason))
 }
 
-// Rebuild the protected balance from the census, including revoked objects
-// with live homes. Never take the model's reported reserve as the close cost.
+// Rebuild the protected balance from the census, including revoked objects that
+// somebody still names. Never take the model's reported reserve as the close cost.
 fn teardown_units(s: &State, id: Region) -> u128 {
     if s.accounts[id].phase == Phase::Closed {
         return 0;
     }
-    let objects = s.objects.iter().filter(|o| o.home == id).count();
+    let objects = s.objects.iter().enumerate();
+    let objects = objects.filter(|(at, o)| o.home == id && named(s, *at));
+    let objects = objects.count();
     let entries = s.entries.values().filter(|e| e.owner == id).count();
     let obligations = s
         .tickets
@@ -1016,6 +1024,14 @@ pub fn check(
             }
             _ => (0, 0),
         };
+        // A home that is ending spends the teardown unit of an object that loses its last
+        // entry in another region. Any other home gets the unit back.
+        let ending = funded
+            && old.phase == Phase::Finalizing
+            && after.accounts[i].phase == Phase::Finalizing;
+        let lost = before.objects.iter().enumerate();
+        let lost = lost.filter(|(at, o)| o.home == i && named(before, *at) && !named(after, *at));
+        let cpu = cpu + if ending { lost.count() as u128 } else { 0 };
         if old.spent.checked_add(cost) != Some(after.accounts[i].spent)
             || u128::from(old.cpu_spent) + cpu != u128::from(after.accounts[i].cpu_spent)
         {

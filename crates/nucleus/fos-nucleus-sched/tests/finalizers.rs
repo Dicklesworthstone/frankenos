@@ -692,6 +692,9 @@ struct Machine<'r> {
     ending: Vec<Home>,
     /// The reply that brought the handle, its owner, and the home of its object.
     handles: Vec<(RegionReply, usize, usize)>,
+    /// Handles that a region which ended had to another's object, or another to one of its own: who
+    /// has it, and whose object it names.
+    foreign: Vec<(usize, usize)>,
     tally: Tally,
 }
 
@@ -746,6 +749,7 @@ impl<'r> Machine<'r> {
             open: Vec::new(),
             ending: Vec::new(),
             handles: Vec::new(),
+            foreign: Vec::new(),
             tally: Tally::default(),
         }
     }
@@ -855,6 +859,10 @@ impl<'r> Machine<'r> {
         ] {
             assert_eq!(self.step(op), Ok(RegionReply::Done));
         }
+        let foreign = self.handles.iter();
+        let foreign = foreign.filter(|&&(_, owner, from)| (from == id) != (owner == id));
+        self.foreign
+            .extend(foreign.map(|&(_, owner, from)| (owner, from)));
         self.handles
             .retain(|&(_, owner, from)| owner != id && from != id);
         home.ended_ns = self.now_ns;
@@ -983,13 +991,22 @@ impl<'r> Machine<'r> {
         let regions = self.s.regions().unwrap();
         let objects = regions.objects.objects().iter();
         let mut own = objects.filter(|object| object.home == home.id);
-        // An object without a page costs its home one unit until that has closed. Its handles
-        // cost their owners one each, and a region that ends has none left.
+        // A region that ends has no handles left. An object without a page costs it one unit, and
+        // only as long as another region has the handle. One that ends too may have lost it.
         let charged = regions.accounts()[home.id].memory_local;
-        if own.any(|object| !object.revoked) || charged != home.made {
+        let held_by = |some: &[Home]| {
+            let held = self.foreign.iter().filter(|&&(owner, from)| {
+                from == home.id && some.iter().any(|region| region.id == owner)
+            });
+            held.count() as u64
+        };
+        let least = held_by(&self.open);
+        let most = least + held_by(&self.ending);
+        if own.any(|object| !object.revoked) || !(least..=most).contains(&charged) {
             let made = home.made;
             return Err(format!(
-                "region {} closes before it is clean: {made} objects, {charged} charged",
+                "region {} closes before it is clean: {made} objects, {charged} charged, \
+                 {least} to {most} still held",
                 home.id
             ));
         }

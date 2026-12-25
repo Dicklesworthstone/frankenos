@@ -193,12 +193,12 @@ fn memory_pressure_never_publishes_partial_debits_or_wraps() {
         CarveWithGrace(ROOT, budget(u64::MAX - 1, u64::MAX), 1),
         Exhausted,
     );
+    // With the last entry the object is gone too, and the guarantee can take the whole range.
     assert_eq!(m.step(Release(original)), Ok(Reply::Done));
     assert_eq!(
-        m.step(CarveWithGrace(ROOT, budget(u64::MAX - 1, u64::MAX), 1)),
+        m.step(CarveWithGrace(ROOT, budget(u64::MAX, u64::MAX), 1)),
         Ok(Reply::Child(1))
     );
-    // One home object plus the child guarantee already uses the whole range.
     rejected(&mut m, Create(ROOT, 10), Exhausted);
     rejected(&mut m, Release(original), Refusal::Stale);
     assert_eq!(m.step(CarveBudget(ROOT, budget(0, 1))), Ok(Reply::Child(2)));
@@ -209,7 +209,7 @@ fn memory_pressure_never_publishes_partial_debits_or_wraps() {
     assert_eq!(m.step(Revoke(h)), Ok(Reply::Done));
     assert_eq!(m.state().accounts[1].memory_local, 2);
     assert_eq!(m.step(Release(h)), Ok(Reply::Done));
-    assert_eq!(m.state().accounts[1].memory_local, 1);
+    assert_eq!(m.state().accounts[1].memory_local, 0);
 }
 
 #[test]
@@ -444,8 +444,9 @@ fn entry_funding_moves_atomically_without_moving_the_object() {
         assert_eq!(m.step(op), Ok(Reply::Done));
     }
     rejected(&mut m, Release(foreign), Refusal::Stale);
+    // The other region had the last entry, so the root has the object's unit back.
     let a = &m.state().accounts[ROOT];
-    assert_eq!((a.cpu_free, a.cpu_protected, a.cpu_spent), (2, Some(2), 2));
+    assert_eq!((a.cpu_free, a.cpu_protected, a.cpu_spent), (3, Some(1), 2));
 }
 
 #[test]

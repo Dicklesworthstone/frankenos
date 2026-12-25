@@ -917,6 +917,49 @@ impl Model {
         Ok(entry)
     }
 
+    /// An entry that named `object` is gone. If it was the last one, nobody can reach the
+    /// object again, and its home stops paying for it. A home that is already ending spends
+    /// the teardown unit, any other gets it back.
+    fn stop_paying(&mut self, object: usize) {
+        if self.0.entries.values().any(|e| e.object == object) {
+            return;
+        }
+        let home = self.0.objects[object].home;
+        let home = &mut self.0.accounts[home];
+        match home.phase {
+            Phase::Closed => {}
+            Phase::Finalizing => {
+                home.memory_local -= 1;
+                home.charge_teardown(1);
+            }
+            _ => {
+                home.memory_local -= 1;
+                home.refund_teardown();
+            }
+        }
+    }
+
+    /// Region `id` closes. Its entries go, and what it is the home of is revoked for everyone
+    /// who still holds an entry. The close itself settles the charges of `id`.
+    fn drop_entries_of(&mut self, id: Region) {
+        let mut foreign = Vec::new();
+        let objects = &self.0.objects;
+        self.0.entries.retain(|_, e| {
+            if e.owner == id && objects[e.object].home != id && !foreign.contains(&e.object) {
+                foreign.push(e.object);
+            }
+            e.owner != id
+        });
+        for object in &mut self.0.objects {
+            if object.home == id {
+                object.revoked = true;
+            }
+        }
+        for object in foreign {
+            self.stop_paying(object);
+        }
+    }
+
     fn settle(&mut self, id: Ticket, commit: bool) -> Result<(), Refusal> {
         let ticket = self.0.tickets.get(id).ok_or(Refusal::NoTicket)?;
         if ticket.kind != ObligationKind::SemaphorePermit {
@@ -1129,12 +1172,7 @@ impl Model {
                 retiring.memory_unassigned = 0;
                 retiring.charge_teardown(remaining);
                 let cpu_spent = retiring.cpu_spent;
-                self.0.entries.retain(|_, e| e.owner != id);
-                for object in &mut self.0.objects {
-                    if object.home == id {
-                        object.revoked = true;
-                    }
-                }
+                self.drop_entries_of(id);
                 let p = &mut self.0.accounts[parent];
                 p.traffic_free = available;
                 p.traffic_spent = spent_traffic;
@@ -1302,9 +1340,10 @@ impl Model {
                     return Err(Refusal::Closing);
                 }
                 self.at_home(id)?;
-                self.0.entries.remove(&h.slot);
+                let entry = self.0.entries.remove(&h.slot).ok_or(Refusal::Stale)?;
                 self.0.accounts[id].memory_local -= 1;
                 self.0.accounts[id].refund_teardown();
+                self.stop_paying(entry.object);
             }
             Op::Cancel(id) => {
                 if id == ROOT {
@@ -1479,12 +1518,7 @@ impl Model {
         retiring.memory_unassigned = 0;
         retiring.charge_teardown(remaining);
         let cpu_spent = retiring.cpu_spent;
-        self.0.entries.retain(|_, e| e.owner != id);
-        for object in &mut self.0.objects {
-            if object.home == id {
-                object.revoked = true;
-            }
-        }
+        self.drop_entries_of(id);
         let p = &mut self.0.accounts[parent];
         p.traffic_free = available_traffic;
         p.traffic_spent = spent_traffic;

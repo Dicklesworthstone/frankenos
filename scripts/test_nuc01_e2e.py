@@ -109,8 +109,8 @@ LIFETIME_STEPS: list[tuple[str, str]] = [
     ("object_revoked_retired", "Some((false, false))"),
     ("a_releases", "Ok(()) Some((false, false)) charges=[1, 1]"),
     ("b_reads_after_a_closed", "Ok(7)"),
-    # The last reference retires the object; its charge stays until home close.
-    ("b_releases", "Ok(()) Some((false, true)) charges=[1, 0]"),
+    # The last reference retires the object, and its home stops paying for it.
+    ("b_releases", "Ok(()) Some((false, true)) charges=[0, 0]"),
     ("b_releases_again", "Err(StaleHandle)"),
     ("event", f"ObjectCreated {{ object_id: 0, kind: ValueCell, home: {HOME}, generation: ObjectGeneration(1), handle: {A1}, rights: Rights({CREATED}), memory_charge: 1 }}"),
     ("event", f"HandlePublished {{ table_id: {TABLE_A}, handle: {A2}, object_id: 0, owner: {HOME}, rights: Rights({SENT}), revocation_depth: 0 }}"),
@@ -169,8 +169,8 @@ ATTENUATION_STEPS: list[tuple[str, str]] = [
     ("send_to_full_table", "Err(SlotsExhausted)"),
     # The receiver's 2 is B's filler object and entry; nothing of the sender's moved.
     ("after_full_refusal", "source=Ok(5) charges=[4, 2] holders=[3, 0, 0]"),
-    # The filler's entry is refunded, its object charge waits for home close.
-    ("send", f"{handle(0, 2)} rights=Ok(Rights({READ})) source={STALE} charges=[3, 2] holders=[2, 1, 0]"),
+    # The filler is gone with its entry, and the receiver pays for the sent entry alone.
+    ("send", f"{handle(0, 2)} rights=Ok(Rights({READ})) source={STALE} charges=[3, 1] holders=[2, 1, 0]"),
     ("derived_send_chain_depth", "Ok(1)"),
     ("revoke_cell", "Ok(Retired)"),
     ("derived_recipient_reads", REVOKED),

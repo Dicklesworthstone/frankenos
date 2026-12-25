@@ -25701,10 +25701,12 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
         || loaded_acct.is_some() != has_loaded
         || accounted != loaded_regions
         || parent.cpu_spent != CPU + child_spend + loaded_spend
+        // The mailbox and each loaded instance's object are out of reach. What the root kept
+        // back for their end is its own again, and it pays for no memory (`fos-1zh46`).
         || parent.cpu_free
-            != 1 + USER_ENTRIES * u64::from(has_user) + loaded_refund + loaded_regions
-        // Each loaded instance's revoked object keeps its teardown unit.
-        || parent.cpu_protected != Some(2 + loaded_regions)
+            != 2 + USER_ENTRIES * u64::from(has_user) + loaded_refund + 2 * loaded_regions
+        || parent.cpu_protected != Some(1)
+        || parent.memory_local != 0
         || parent.memory_unassigned != grant.memory_guarantee
         || root.verify_invariants().is_err()
     {

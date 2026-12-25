@@ -1445,8 +1445,8 @@ impl<P: Platform> Kernel<P> {
             && self.platform.now_ns() < regions.until_ns.load(Ordering::Acquire)
     }
 
-    /// The region closes. Only the records of its objects may be left, and it has paid for them
-    /// until now.
+    /// The region closes. Only the records of its objects may be left, and it no longer pays for
+    /// any of them.
     fn end_region(&self, region: RegionId) {
         let regions = self.regions();
         let (left, closed) = self.in_tree(|tree| {
@@ -1454,7 +1454,7 @@ impl<P: Platform> Kernel<P> {
             let alive = objects.any(|object| object.home == region && !object.revoked);
             let account = tree.accounts().get(region);
             let charged = account.map(|account| account.memory_local);
-            let left = alive || charged != Some(regions.members as u64);
+            let left = alive || charged != Some(0);
             let close = tree.step(RegionOp::Close(region), &mut AllocBudget::fail_from(1));
             (left, close)
         });

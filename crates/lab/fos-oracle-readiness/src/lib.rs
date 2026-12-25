@@ -44,11 +44,13 @@ pub fn independent_census(state: &State) -> IndependentCensus {
             live_regions += 1;
         }
     }
-    for obj in &state.objects {
+    for (id, obj) in state.objects.iter().enumerate() {
+        // A home pays only for what somebody can still reach (`fos-1zh46`).
         if state
             .accounts
             .get(obj.home)
             .is_some_and(|a| a.phase != Phase::Closed)
+            && state.entries.values().any(|entry| entry.object == id)
         {
             *home_objects_by_region.entry(obj.home).or_insert(0) += 1;
         }

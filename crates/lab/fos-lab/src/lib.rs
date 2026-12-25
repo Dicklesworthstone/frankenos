@@ -537,7 +537,8 @@ fn budget_case(case: Settlement, ticks: [u64; 4], model: Model) -> Run<String> {
     let protection = (root.cpu_protected, child.cpu_protected);
     let expected_protection = match case {
         Settlement::FundedClose => (Some(1), Some(0)),
-        Settlement::FundedExpiry => (Some(1), Some(3)),
+        // The region itself and the permit. Nobody has the object any more.
+        Settlement::FundedExpiry => (Some(1), Some(2)),
         _ => (None, None),
     };
     if observed != expected || protection != expected_protection {

@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use fos_frame_sync::AllocBudget;
-use fos_nucleus_object::{HandleValue, RegionPhase};
+use fos_nucleus_object::{HandleValue, RegionPhase, Rights};
 use fos_nucleus_region::{
     Budget, CancelKind, GuestId, ObligationDecision, ObligationHolder, ObligationKind,
     ObligationLeakRecord, Payer, ROOT_REGION, RegionAccount, RegionError, RegionOp, RegionReply,
@@ -2808,6 +2808,93 @@ fn fos_b62dp_template_allow_egress_enforcement_all_seven_templates() {
     plane.close_zone(z_race, &mut alloc).unwrap();
     plane.close_zone(z_agent, &mut alloc).unwrap();
     plane.verify_invariants().unwrap();
+}
+
+/// `fos-1zh46`: a region that can pay for one object with two handles makes objects for as long
+/// as it lives. It pays for one that nobody can reach neither with memory nor with time.
+#[test]
+fn fos_1zh46_a_small_region_makes_objects_for_ever() {
+    let b = &mut AllocBudget::unlimited();
+    let rounds = if cfg!(miri) { 30 } else { 10_000 };
+    for funded in [false, true] {
+        let mut rt = RegionRuntime::with_budget(grant(10, 10, 8), funded, 4096, b).unwrap();
+        // The object and each handle cost one unit, and one unit of time is for the region's end.
+        let mut wants = grant(1, 4, 3);
+        wants.traffic = traffic(0, 0);
+        wants.memory_limit = 3;
+        let id = child(rt.step(RegionOp::CarveBudget(ROOT_REGION, wants), b));
+        let before = rt.accounts().to_vec();
+        for round in 0..rounds {
+            let first = handle(rt.step(RegionOp::Create(id, round), b));
+            let second = handle(rt.step(RegionOp::Duplicate(first, Rights::READ), b));
+            let more = rt.step(RegionOp::Duplicate(first, Rights::READ), b);
+            assert_eq!(more, Err(RegionError::Exhausted), "round {round}");
+            for handle in [first, second] {
+                let released = rt.step(RegionOp::Release(handle), b);
+                assert_eq!(released, Ok(RegionReply::Done), "round {round}");
+            }
+            assert_eq!(rt.accounts(), before, "round {round}");
+            if round % (rounds / 10) == 0 {
+                rt.verify_invariants().unwrap();
+            }
+        }
+        rt.verify_invariants().unwrap();
+    }
+}
+
+/// `fos-1zh46`: region 1 makes an object and gives its only handle to region 2. Whoever closes
+/// first, everything is settled once: an object that ends in an open region costs no time, and
+/// one that ends with its home costs the home one unit.
+#[test]
+fn fos_1zh46_two_regions_settle_an_object_once_in_any_order() {
+    let b = &mut AllocBudget::unlimited();
+    let ending = |id| {
+        [
+            RegionOp::Cancel(id),
+            RegionOp::Drain(id),
+            RegionOp::Finalize(id),
+        ]
+    };
+    // Per case: what is done after the handle has moved, and what the root has spent in the end.
+    // Each region costs one unit for itself and region 2 one for the handle if it ends with it.
+    let mut cases = Vec::new();
+    let mut one_after_the_other = |first, second, spent| {
+        let mut ops = Vec::new();
+        for id in [first, second] {
+            ops.extend(ending(id));
+            ops.push(RegionOp::Close(id));
+        }
+        cases.push((ops, spent));
+    };
+    one_after_the_other(2, 1, 3);
+    one_after_the_other(1, 2, 4);
+    for [first, second] in [[1, 2], [2, 1]] {
+        let mut ops = [ending(1), ending(2)].concat();
+        ops.extend([RegionOp::Close(first), RegionOp::Close(second)]);
+        cases.push((ops, 4));
+    }
+    for (ops, spent) in cases {
+        let mut rt = RegionRuntime::with_budget(grant(10, 20, 8), true, 4096, b).unwrap();
+        let mut wants = grant(1, 5, 2);
+        wants.traffic = traffic(0, 0);
+        for id in [1, 2] {
+            let carved = rt.step(RegionOp::CarveBudget(ROOT_REGION, wants), b);
+            assert_eq!(child(carved), id);
+        }
+        let made = handle(rt.step(RegionOp::Create(1, 7), b));
+        handle(rt.step(RegionOp::Transfer(made, 2), b));
+        for op in &ops {
+            assert_eq!(rt.step(*op, b), Ok(RegionReply::Done), "{op:?} of {ops:?}");
+            rt.verify_invariants().unwrap();
+        }
+        let root = &rt.accounts()[ROOT_REGION];
+        assert_eq!(root.cpu_spent, spent, "{ops:?}");
+        assert_eq!(
+            (root.memory_local, root.memory_unassigned, root.cpu_free),
+            (0, 8, 20 - 1 - spent),
+            "{ops:?}"
+        );
+    }
 }
 
 /// `fos-gmu0o.3.11`: a region that ends can be cleaned in slices. Nothing is cleaned before

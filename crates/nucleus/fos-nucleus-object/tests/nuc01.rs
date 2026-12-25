@@ -930,6 +930,8 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
     assert_eq!(home_pre.memory_local, 2);
     assert_eq!(home_pre.cpu_protected, 3);
     assert_eq!(home_pre.cpu_spent, 0);
+    // A region is cleaned up in Finalizing only, and what it ends with there is spent.
+    ledger.set_phase(home, RegionPhase::Finalizing).unwrap();
     assert_eq!(
         mgr.clean_region(&mut ledger, home, &mut place, usize::MAX, &mut budget),
         Ok(Cleanup::InUse)
@@ -948,10 +950,11 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         Ok(Cleanup::Retired)
     );
     assert_eq!(mgr.census().active_consumers_on_revoked_objects, 0);
+    // With its last consumer the object itself is gone, and the home pays only for its own end.
     let home_retired = ledger.region(home).unwrap();
-    assert_eq!(home_retired.memory_local, 1);
-    assert_eq!(home_retired.cpu_protected, 2);
-    assert_eq!(home_retired.cpu_spent, 1);
+    assert_eq!(home_retired.memory_local, 0);
+    assert_eq!(home_retired.cpu_protected, 1);
+    assert_eq!(home_retired.cpu_spent, 2);
 
     // Pass-2 fresh-eyes regressions:
     // 1. Corrupt RetiredExhausted snapshot with high_water < max_generation MUST fail closed.
@@ -1602,15 +1605,16 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
             ledger.region(r_p7_peer).unwrap().cpu_protected,
             td_before_restored_rel
         );
+        // The last handle gives back its own unit and the one of the object.
         mgr.release(&mut ledger, t_p7_peer, h_snap_src, &mut budget)
             .unwrap();
         assert_eq!(
             ledger.region(r_p7_peer).unwrap().memory_local,
-            mem_before_restored_rel - 1
+            mem_before_restored_rel - 2
         );
         assert_eq!(
             ledger.region(r_p7_peer).unwrap().cpu_protected,
-            td_before_restored_rel - 1
+            td_before_restored_rel - 2
         );
 
         // OBJ-2: `clean_region` must NOT mark an object retired while foreign handles live.
@@ -1784,8 +1788,8 @@ fn fos_vet_two_holders_trace_transfer_close_and_retirement_and_bare_ids_grant_no
     assert_eq!(mgr.read_value(&ledger, table_b, b1), Ok(7));
     mgr.release(&mut ledger, table_b, b1, &mut budget).unwrap();
     assert!(mgr.objects()[object].retired);
-    // Entry charges are refunded; the object charge stays with the home until it closes.
-    assert_eq!(charges(&ledger), [1, 0]);
+    // Nobody can reach the object any more, so the home has back what it cost.
+    assert_eq!(charges(&ledger), [0, 0]);
     assert_eq!(
         mgr.release(&mut ledger, table_b, b1, &mut budget),
         Err(ObjectError::StaleHandle)
@@ -2312,18 +2316,18 @@ fn fos_574_unfunded_entry_promotion_is_refused_without_state_change() {
     assert_eq!(reserve(&ledger, child), child_before);
     assert_eq!(mgr.events().len(), events);
 
-    // Releasing the filler's slot frees one unit; the promotion then moves the
-    // slot's 1 + 1 from child to parent and nothing else.
+    // Releasing the filler frees its slot and, with the last handle, the object: two units.
+    // The promotion then moves the slot's 1 + 1 from child to parent and nothing else.
     mgr.release(&mut ledger, table, filler, &mut budget)
         .unwrap();
-    assert_eq!(reserve(&ledger, parent), (3, 1, 4));
+    assert_eq!(reserve(&ledger, parent), (2, 2, 3));
     mgr.handle_rehome(&mut ledger, table, entry, parent_h, &mut budget)
         .unwrap();
     assert_eq!(
         mgr.table(table).unwrap().lookup_raw(entry).unwrap().owner,
         parent
     );
-    assert_eq!(reserve(&ledger, parent), (4, 0, 5));
+    assert_eq!(reserve(&ledger, parent), (3, 1, 4));
     assert_eq!(reserve(&ledger, child), (1, 2, 2));
     assert_eq!(mgr.read_value(&ledger, table, entry), Ok(5));
 
@@ -2471,6 +2475,134 @@ fn fos_gmu0o_19_lost_object_events_are_counted() {
     assert!(most_lost > 1, "{most_lost}");
 }
 
+/// `fos-1zh46`: once nobody can reach an object, its home has back what the object cost, exactly
+/// once and with the pages, whichever handle or consumer was the last one. A home that is ending
+/// gets back the memory and has spent the unit of time. One that has closed is left alone.
+#[test]
+fn fos_1zh46_an_object_out_of_reach_costs_its_home_nothing() {
+    let all = usize::MAX;
+    let b = &mut AllocBudget::unlimited();
+    for (funded, pages) in [(false, 0), (true, 0), (false, 3), (true, 3)] {
+        let (home, peer) = (1, 2);
+        // An object in `home` with one handle, and the books of both regions without it.
+        let make = || {
+            let b = &mut AllocBudget::unlimited();
+            let mut ledger = SimpleRegionLedger::new_root(64, 64, 64, funded, b).unwrap();
+            for process in [1, 2] {
+                ledger.open_child(0, process, 16, 16, 16, b).unwrap();
+            }
+            let before = [home, peer].map(|r| ledger.region(r).unwrap().clone());
+            let mut mgr = ObjectManager::new(true);
+            let table = mgr.create_table(1, 8, u64::MAX, b).unwrap();
+            let options = CreateOptions::memory_object(7, pages);
+            let made = mgr.create_object(&mut ledger, table, home, options, None, b);
+            (ledger, mgr, table, made.unwrap(), before)
+        };
+        let book = |ledger: &SimpleRegionLedger, r| ledger.region(r).unwrap().clone();
+        let object = 1 + pages;
+        let to_peer = |table, handle| TransferSpec {
+            src_table: table,
+            handle,
+            dst_table: table,
+            dst_region: peer,
+            mask: None,
+        };
+        let used_by_peer = |table, handle| ConsumerSpec {
+            table_id: table,
+            handle,
+            consumer_region: peer,
+            kind: ConsumerKind::IoBuffer,
+            dma_stalled: false,
+        };
+
+        // The last of two handles is released, revoked or not.
+        for revoked in [false, true] {
+            let (mut ledger, mut mgr, table, first, before) = make();
+            let second = mgr.duplicate(&mut ledger, table, first, Rights::READ, b);
+            if revoked {
+                mgr.revoke_whole_object(&mut ledger, table, first, all, b)
+                    .unwrap();
+            }
+            mgr.release(&mut ledger, table, first, b).unwrap();
+            assert_eq!(book(&ledger, home).memory_local, object + 1);
+            mgr.release(&mut ledger, table, second.unwrap(), b).unwrap();
+            assert_eq!([home, peer].map(|r| book(&ledger, r)), before);
+        }
+
+        // The region that has the last handle ends.
+        let (mut ledger, mut mgr, table, first, before) = make();
+        mgr.transfer(&mut ledger, to_peer(table, first), b).unwrap();
+        assert_eq!(book(&ledger, home).memory_local, object);
+        ledger.set_phase(peer, RegionPhase::Finalizing).unwrap();
+        let place = &mut CleanupPlace::Start;
+        let cleaned = mgr.clean_region(&mut ledger, peer, place, all, b);
+        assert_eq!(cleaned, Ok(Cleanup::Retired));
+        assert_eq!(book(&ledger, home), before[0]);
+        let ended = book(&ledger, peer);
+        assert_eq!(
+            (ended.memory_local, ended.cpu_spent),
+            (0, u64::from(funded))
+        );
+
+        // A consumer is the last one, revoked before it goes or not.
+        for revoked in [false, true] {
+            let (mut ledger, mut mgr, table, first, before) = make();
+            mgr.register_consumer(&mut ledger, used_by_peer(table, first), b)
+                .unwrap();
+            if revoked {
+                mgr.revoke_whole_object(&mut ledger, table, first, 0, b)
+                    .unwrap();
+            }
+            mgr.release(&mut ledger, table, first, b).unwrap();
+            assert_eq!(book(&ledger, home).memory_local, object);
+            let ended = mgr.teardown_region_consumers(&mut ledger, peer, all, b);
+            assert_eq!(ended, Ok(1));
+            assert_eq!(book(&ledger, home), before[0]);
+            let ended = mgr.teardown_region_consumers(&mut ledger, peer, all, b);
+            assert_eq!(ended, Ok(0));
+            assert_eq!(book(&ledger, home), before[0]);
+        }
+
+        // The home ends first. It pays for the object while the other region has the handle.
+        for closed in [false, true] {
+            let (mut ledger, mut mgr, table, first, before) = make();
+            let moved = mgr.transfer(&mut ledger, to_peer(table, first), b).unwrap();
+            ledger.set_phase(home, RegionPhase::Finalizing).unwrap();
+            let place = &mut CleanupPlace::Start;
+            let cleaned = mgr.clean_region(&mut ledger, home, place, all, b);
+            assert_eq!(cleaned, Ok(Cleanup::Retired));
+            let held = book(&ledger, home);
+            assert_eq!((held.memory_local, held.cpu_spent), (object, 0));
+            if closed {
+                ledger.set_phase(home, RegionPhase::Closed).unwrap();
+            }
+            let last = book(&ledger, home);
+            mgr.release(&mut ledger, table, moved, b).unwrap();
+            assert_eq!(book(&ledger, peer), before[1]);
+            let after = book(&ledger, home);
+            if closed {
+                assert_eq!(after, last);
+            } else {
+                assert_eq!(after.memory_local, 0);
+                assert_eq!(after.cpu_free, last.cpu_free);
+                assert_eq!(after.cpu_spent, u64::from(funded));
+            }
+        }
+
+        // The home ends with the last handle: two units of time are spent, and its own is left.
+        let (mut ledger, mut mgr, table, first, before) = make();
+        ledger.set_phase(home, RegionPhase::Finalizing).unwrap();
+        let place = &mut CleanupPlace::Start;
+        let cleaned = mgr.clean_region(&mut ledger, home, place, all, b);
+        assert_eq!(cleaned, Ok(Cleanup::Retired));
+        let after = book(&ledger, home);
+        assert_eq!(after.memory_local, 0);
+        assert_eq!(after.cpu_spent, 2 * u64::from(funded));
+        assert_eq!(after.cpu_protected, before[0].cpu_protected);
+        assert!(mgr.table(table).unwrap().lookup_raw(first).is_err());
+    }
+}
+
 /// Three regions with handles and consumers on each other's objects, in two tables.
 fn tangle(seed: u64) -> (SimpleRegionLedger, ObjectManager, Vec<(usize, HandleValue)>) {
     let b = &mut AllocBudget::unlimited();
@@ -2577,8 +2709,16 @@ fn tangle_fault(ledger: &SimpleRegionLedger, mgr: &ObjectManager, ended: usize) 
             return Some(format!("cell {id} is {:?}", cell.state));
         }
     }
+    // A home pays for an object as long as somebody has a handle or uses it.
+    let paid = |id: usize| {
+        let mut uses = mgr.consumers().iter();
+        entries.iter().any(|entry| entry.object_id == id)
+            || uses.any(|c| c.active && c.object_id == id)
+    };
     for region in 1..=3 {
-        let objects = mgr.objects().iter().filter(|o| o.home == region).count();
+        let homes = mgr.objects().iter().enumerate();
+        let homes = homes.filter(|(id, object)| object.home == region && paid(*id));
+        let objects = homes.clone().count();
         let handles = entries.iter().filter(|e| e.owner == region).count();
         let has =
             |c: &&fos_nucleus_object::ForeignConsumer| c.active && c.consumer_region == region;
@@ -2587,10 +2727,9 @@ fn tangle_fault(ledger: &SimpleRegionLedger, mgr: &ObjectManager, ended: usize) 
             return Some("a consumer is left".into());
         }
         let account = ledger.region(region).unwrap();
-        let homes = mgr.objects().iter().filter(|o| o.home == region);
         // One more unit of time ends the region itself.
         let time = (objects + handles + consumers + 1) as u64;
-        let memory = time - 1 + homes.map(|o| o.page_charge).sum::<u64>();
+        let memory = time - 1 + homes.map(|(_, o)| o.page_charge).sum::<u64>();
         if (account.memory_local, account.cpu_protected) != (memory, time) {
             return Some(format!(
                 "region {region} pays for the wrong number: {account:?}"

@@ -1007,7 +1007,7 @@ fn memory_oracle_rejects_reassigned_charges_and_early_refunds() {
         s.accounts[2].memory_local -= 1;
     });
     assert_eq!(m.state().accounts[0].memory_unassigned, 2);
-    assert_eq!(m.state().accounts[2].memory_local, 2);
+    assert_eq!(m.state().accounts[2].memory_local, 1);
     observed(
         &mut m,
         Read(Handle {

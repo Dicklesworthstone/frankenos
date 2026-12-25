@@ -2557,13 +2557,8 @@ impl ObjectManager {
             c.active = false;
             c.ticket_claimant = Some(claimant);
         }
-        let mut retired_home = None;
         if let Some(obj) = self.objects.get_mut(object_id) {
             obj.active_consumers = obj.active_consumers.saturating_sub(1);
-            if obj.refcount == 0 && obj.active_consumers == 0 && !obj.retired {
-                obj.retired = true;
-                retired_home = Some(obj.home);
-            }
         }
         for &cell_id in chain.as_slice() {
             if let Some(cell) = self.cells.get_mut(cell_id) {
@@ -2588,13 +2583,40 @@ impl ObjectManager {
             },
             budget,
         );
-        if let Some(home) = retired_home {
-            self.emit_event(
-                LinearizationEvent::FinalReferenceRetired { object_id, home },
-                budget,
-            );
-        }
+        self.retire_if_unreachable(accounting, object_id, budget);
         Ok(true)
+    }
+
+    /// The object has lost a handle or a consumer. If that was the last one, nobody can reach
+    /// it again, and its home stops paying for it (`fos-1zh46`).
+    fn retire_if_unreachable<A: RegionAccounting>(
+        &mut self,
+        accounting: &mut A,
+        object_id: ObjectId,
+        budget: &mut AllocBudget,
+    ) {
+        let Some(obj) = self.objects.get_mut(object_id) else {
+            return;
+        };
+        if obj.refcount != 0 || obj.active_consumers != 0 || obj.retired {
+            return;
+        }
+        obj.retired = true;
+        let (home, memory, teardown) = (obj.home, obj.memory_charge(), obj.teardown_charge());
+        match accounting.region_phase(home) {
+            // The close of the home has settled this. A foreign handle may end later.
+            Ok(RegionPhase::Closed) | Err(_) => {}
+            // What a region ends with is spent and not given back (§7.5).
+            Ok(RegionPhase::Finalizing) => {
+                accounting.refund_local(home, memory, 0);
+                accounting.spend_teardown(home, teardown);
+            }
+            Ok(_) => accounting.refund_local(home, memory, teardown),
+        }
+        self.emit_event(
+            LinearizationEvent::FinalReferenceRetired { object_id, home },
+            budget,
+        );
     }
 
     /// Tier-1 whole-object revocation via an authorized handle carrying `Rights::REVOKE` (`fos-heu`).
@@ -3052,23 +3074,10 @@ impl ObjectManager {
             budget,
         );
 
-        let mut retired_home = None;
         if let Some(obj) = self.objects.get_mut(entry.object_id) {
             obj.refcount = obj.refcount.saturating_sub(1);
-            if obj.refcount == 0 && obj.active_consumers == 0 && !obj.retired {
-                obj.retired = true;
-                retired_home = Some(obj.home);
-            }
         }
-        if let Some(home) = retired_home {
-            self.emit_event(
-                LinearizationEvent::FinalReferenceRetired {
-                    object_id: entry.object_id,
-                    home,
-                },
-                budget,
-            );
-        }
+        self.retire_if_unreachable(accounting, entry.object_id, budget);
         Ok(())
     }
 
@@ -3203,18 +3212,8 @@ impl ObjectManager {
         }
         if let Some(obj) = self.objects.get_mut(entry.object_id) {
             obj.refcount = obj.refcount.saturating_sub(1);
-            if obj.refcount == 0 && obj.active_consumers == 0 && !obj.retired {
-                obj.retired = true;
-                let home = obj.home;
-                self.emit_event(
-                    LinearizationEvent::FinalReferenceRetired {
-                        object_id: entry.object_id,
-                        home,
-                    },
-                    budget,
-                );
-            }
         }
+        self.retire_if_unreachable(accounting, entry.object_id, budget);
         Ok(())
     }
 

@@ -2498,7 +2498,7 @@ impl RegionRuntime {
                 .objects
                 .objects()
                 .iter()
-                .filter(|o| o.home == id)
+                .filter(|o| o.home == id && !o.retired)
                 .map(|o| o.memory_charge())
                 .sum();
             let expected_consumers: u64 = self

@@ -549,9 +549,9 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
             if matches!(name, "GraceExhausted" | "FundedExpiry") {
                 if funded {
                     assert!(end.contains(
-                        "r1=Draining/5/2/0/1/2 cpu=6/0/3 ceiling=4 deadline=70 grace=Some(0)"
+                        "r1=Draining/5/2/0/1/2 cpu=6/1/3 ceiling=4 deadline=70 grace=Some(0)"
                     ));
-                    assert!(end.contains("expired=true protected=3 t0=Reserved"));
+                    assert!(end.contains("expired=true protected=2 t0=Reserved"));
                 } else {
                     assert!(end.contains(
                         "r1=Draining/5/2/0/1/2 cpu=4/1/3 ceiling=4 deadline=70 grace=Some(0)"
@@ -636,10 +636,10 @@ fn budget_deadlines_and_cleanup_replay_across_processes() {
     assert!(lines[9].contains("mem0=4/5/0/0 mem1=2/5/2/2 mem2=2/4/2/3"));
     assert!(lines[10].contains("Err(Exhausted) now=69"));
     assert!(lines[11].contains("Ok(Value(77)) now=69"));
-    assert!(lines[13].contains("mem1=2/5/2/1 mem2=2/4/2/3"));
-    assert!(lines[17].contains("mem0=4/5/2/0 mem1=2/5/0/0 mem2=2/4/2/3"));
+    assert!(lines[13].contains("mem1=2/5/2/1 mem2=2/4/2/2"));
+    assert!(lines[17].contains("mem0=4/5/2/0 mem1=2/5/0/0 mem2=2/4/2/2"));
     assert!(lines[18].contains("Err(Revoked) now=70"));
-    assert!(lines[23].starts_with("23 Close(2) Ok(Done) now=72 r0=Open/0/0/0/0/0 cpu=12/6/5"));
+    assert!(lines[23].starts_with("23 Close(2) Ok(Done) now=72 r0=Open/0/0/0/0/0 cpu=12/7/4"));
     assert!(lines[23].contains("mem0=4/5/4/0 mem1=2/5/0/0 mem2=2/4/0/0"));
     let traffic = cases.next().unwrap();
     let steps: Vec<_> = traffic.lines().collect();
