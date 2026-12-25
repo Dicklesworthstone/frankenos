@@ -2490,7 +2490,7 @@ fn cpu_node(
 #[test]
 fn fos_w4qs_aarch64_smp_lists_the_enabled_processors_either_description_gives() {
     use fos_frame_aarch64::discovery::MAX_CPUS;
-    use fos_frame_aarch64::smp::{affinity, mpidr, number, own_affinity, sgi_target};
+    use fos_frame_aarch64::smp::{affinity, mpidr, number, own_affinity, sgi_target, slot_of};
 
     // Affinity: Aff3 (bits 39:32) and Aff2..Aff0 (bits 23:0) pack into 32
     // bits and back; any other bit refuses a description's MPIDR, while a
@@ -2512,6 +2512,9 @@ fn fos_w4qs_aarch64_smp_lists_the_enabled_processors_either_description_gives() 
             let numbers: Vec<_> = others.map(|slot| number(slot, boot)).collect();
             assert_eq!(number(boot, boot), 0);
             assert_eq!(numbers, (1..listed).collect::<Vec<_>>(), "boot slot {boot}");
+            for slot in 0..listed {
+                assert_eq!(slot_of(number(slot, boot), boot), slot, "boot slot {boot}");
+            }
         }
     }
     assert_eq!(affinity(0xFF_00FF_FFFF), Some(u32::MAX));
@@ -3342,10 +3345,35 @@ fn lines_of(lines: [fos_frame_aarch64::markers::MarkerBuf; 2]) -> [String; 2] {
     lines.map(|l| l.as_str().to_owned())
 }
 
+/// Both `FOS_TOPO:` lines, as the loader makes them from the ACPI tables.
+fn acpi_lines(
+    attempt: &str,
+    res: &PlatformResources,
+    boot: u32,
+    tables: &fos_frame_aarch64::topology::AcpiTables<'_>,
+) -> Result<[fos_frame_aarch64::markers::MarkerBuf; 2], std::fmt::Error> {
+    use fos_frame_aarch64::topology::{Source, acpi_numa, acpi_places, topology_lines};
+    let cpus = acpi_places(res, boot, tables.pptt);
+    topology_lines(attempt, Source::Pptt, &cpus, &acpi_numa(res, tables))
+}
+
+/// And from the device tree.
+fn tree_lines(
+    attempt: &str,
+    res: &PlatformResources,
+    boot: u32,
+    tree: &[u8],
+) -> Result<[fos_frame_aarch64::markers::MarkerBuf; 2], std::fmt::Error> {
+    use fos_frame_aarch64::topology::{Source, topology_lines, tree_numa, tree_places};
+    let cpus = tree_places(res, boot, tree);
+    topology_lines(attempt, Source::CpuMap, &cpus, &tree_numa(res, tree))
+}
+
 #[test]
 fn fos_m65l_aarch64_topology_places_qemu_virt_by_pptt_and_cpu_map() {
     use fos_frame_aarch64::discovery::Named;
-    use fos_frame_aarch64::topology::{AcpiTables, Place, Topology, acpi_lines, tree_lines};
+    use fos_frame_aarch64::smp::CpuPlace;
+    use fos_frame_aarch64::topology::{AcpiTables, Place, Topology, acpi_numa, tree_numa};
 
     // One processor: its leaf sits under the socket, so the socket is its
     // cluster too. No SRAT gives one node.
@@ -3413,6 +3441,24 @@ fn fos_m65l_aarch64_topology_places_qemu_virt_by_pptt_and_cpu_map() {
         })
     );
     assert_eq!((topology.place(8), topology.boot()), (None, 5));
+    // As the kernel numbers them: 5 has started the boot and is 0, so 0 to 4 count from 1.
+    let numa = acpi_numa(&res, &AcpiTables::read(&res, read)).unwrap();
+    let near = CpuPlace {
+        cluster: 76,
+        node: 0,
+    };
+    let far = CpuPlace {
+        cluster: 236,
+        node: 1,
+    };
+    let seen: Vec<_> = (0..9)
+        .map(|number| topology.numbered(number, &res.cpus, numa.as_ref()))
+        .collect();
+    let want = [far, near, near, near, near, far, far, far].map(Some);
+    assert_eq!((&seen[..8], seen[8]), (&want[..], None));
+    // Without nodes there is one, and the clusters stay apart.
+    let alone = topology.numbered(0, &res.cpus, None);
+    assert_eq!(alone, Some(CpuPlace { node: 0, ..far }));
 
     // The device tree QEMU gives the same machines.
     let tree = virt_tree_1();
@@ -3442,6 +3488,12 @@ fn fos_m65l_aarch64_topology_places_qemu_virt_by_pptt_and_cpu_map() {
         ]
     );
     let topology = Topology::from_cpu_map(&tree, &res.cpus, &res.cpu_names, 7).unwrap();
+    let numa = tree_numa(&res, &tree).unwrap();
+    let nodes = [0, 1, 4, 5, 7].map(|number| {
+        let place = topology.numbered(number, &res.cpus, numa.as_ref());
+        place.map(|place| place.node)
+    });
+    assert_eq!(nodes, [1, 0, 0, 1, 1].map(Some));
     let [zero, one, two, four] = [0, 1, 2, 4].map(|i| topology.place(i).unwrap());
     assert_eq!(zero, one);
     assert_eq!(
@@ -3951,9 +4003,7 @@ fn fos_m65l_aarch64_topology_refuses_damaged_pptt_and_cpu_map() {
 #[test]
 fn fos_m65l_aarch64_numa_from_srat_and_slit_and_from_the_tree() {
     use fos_frame_aarch64::discovery::{CpuNames, Cpus, Named};
-    use fos_frame_aarch64::topology::{
-        AcpiTables, Numa, NumaError, Source, acpi_lines, topology_lines,
-    };
+    use fos_frame_aarch64::topology::{AcpiTables, Numa, NumaError, Source, topology_lines};
     use fos_frame_api::acpi::TableError::*;
     use fos_frame_api::acpi::{Nodes, parse_slit, parse_srat};
 

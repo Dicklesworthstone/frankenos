@@ -284,6 +284,7 @@ ISOLATED = {
             "threads_lab": [
                 "fos_gmu0o_3_2_lab_threads_do_their_work_on_every_cpu",
                 "fos_gmu0o_3_2_lab_a_cpu_that_never_starts_gets_no_work",
+                "fos_gmu0o_3_2_lab_the_scheduler_hears_where_each_cpu_sits",
                 "fos_gmu0o_3_2_lab_threads_catch_each_planted_mistake",
                 "fos_gmu0o_3_11_lab_one_cpu_cleans_all_regions_itself",
                 "fos_gmu0o_3_11_lab_each_mistake_of_a_cleanup_shows",

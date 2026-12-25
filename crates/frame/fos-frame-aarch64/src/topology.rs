@@ -17,6 +17,7 @@ use crate::discovery::{
     Named, PlatformResources, compatible_contains, cstr_at, read_u32_be, read_u64_be,
 };
 use crate::markers::{MarkerBuf, is_valid_attempt};
+use crate::smp::{CpuPlace, slot_of};
 
 /// PPTT processor nodes kept at most: a leaf, core, cluster and package for
 /// each of 128 processors, with room to spare.
@@ -90,6 +91,19 @@ impl Topology {
     /// Listed processor `i`'s place.
     pub fn place(&self, i: usize) -> Option<Place> {
         self.places[..self.cpus].get(i).copied()
+    }
+
+    /// Where the processor with Frame's `number` sits (`smp::number`). `cpus` is the
+    /// listing that this was made from. Without nodes all are in one.
+    pub fn numbered(&self, number: usize, cpus: &Cpus, numa: Option<&Numa>) -> Option<CpuPlace> {
+        let boot = cpus.ids().iter().position(|&id| id == self.boot)?;
+        let i = slot_of(number, boot);
+        let cluster = self.place(i)?.cluster;
+        let node = match numa {
+            None => 0,
+            Some(numa) => numa.node(i)?,
+        };
+        Some(CpuPlace { cluster, node })
     }
 
     /// Processors listed, each placed once.
@@ -546,6 +560,8 @@ impl From<TableError> for NumaError {
 /// with distances, a row for every domain in use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Numa {
+    /// Of each listed processor.
+    nodes: [Option<u8>; MAX_CPUS],
     cpus: [u16; MAX_DOMAINS],
     memory: [u64; MAX_DOMAINS],
     /// Bit `d`: domain `d` holds a processor or a memory range.
@@ -587,6 +603,7 @@ impl Numa {
             return Err(NumaError::OverLimit(cpus.listed()));
         }
         Ok(Self {
+            nodes: [None; MAX_CPUS],
             cpus: [0; MAX_DOMAINS],
             memory: [0; MAX_DOMAINS],
             held: 0,
@@ -594,12 +611,20 @@ impl Numa {
         })
     }
 
-    /// Hold a processor in `domain`, which must be below [`MAX_DOMAINS`].
-    fn hold_cpu(&mut self, domain: u32) {
-        if let Some(n) = self.cpus.get_mut(domain as usize) {
+    /// Hold listed processor `i` in `domain`, which must be below [`MAX_DOMAINS`].
+    fn hold_cpu(&mut self, i: usize, domain: u32) {
+        if let Some(n) = self.cpus.get_mut(domain as usize)
+            && let Some(node) = self.nodes.get_mut(i)
+        {
             *n += 1;
+            *node = Some(domain as u8);
             self.held |= 1 << domain;
         }
+    }
+
+    /// The node of listed processor `i`.
+    pub fn node(&self, i: usize) -> Option<u32> {
+        self.nodes.get(i).copied().flatten().map(u32::from)
     }
 
     /// Hold a range in `domain`; hot-pluggable memory adds no bytes.
@@ -627,7 +652,7 @@ impl Numa {
                 .name(i)
                 .and_then(|uid| srat.domain_of_uid(uid))
                 .ok_or(NumaError::Unplaced(id))?;
-            numa.hold_cpu(domain);
+            numa.hold_cpu(i, domain);
         }
         for m in srat.memory() {
             numa.hold_memory(m.domain, m.length, m.hot_pluggable);
@@ -772,7 +797,7 @@ impl Numa {
         }
         let usable = |d: Option<u32>| d.filter(|&d| (d as usize) < MAX_DOMAINS);
         for (i, &id) in cpus.ids().iter().enumerate() {
-            numa.hold_cpu(usable(names.node(i)).ok_or(NumaError::Unplaced(id))?);
+            numa.hold_cpu(i, usable(names.node(i)).ok_or(NumaError::Unplaced(id))?);
         }
         for &(base, length, id) in &ranges[..count] {
             numa.hold_memory(
@@ -860,22 +885,10 @@ impl<'a> AcpiTables<'a> {
     }
 }
 
-/// Both `FOS_TOPO:` lines from the ACPI tables discovery noted: the PPTT
-/// places the processors, the SRAT and SLIT give the nodes. Each is parsed
-/// in a frame of its own, one after the other.
-pub fn acpi_lines(
-    attempt: &str,
-    res: &PlatformResources,
-    boot: u32,
-    tables: &AcpiTables<'_>,
-) -> Result<[MarkerBuf; 2], fmt::Error> {
-    let cpus = acpi_places(res, boot, tables.pptt);
-    let numa = acpi_numa(res, tables);
-    topology_lines(attempt, Source::Pptt, &cpus, &numa)
-}
-
+/// The processors as the PPTT that discovery noted places them. This and the
+/// nodes are each parsed in a frame of their own, one after the other.
 #[inline(never)]
-fn acpi_places(
+pub fn acpi_places(
     res: &PlatformResources,
     boot: u32,
     pptt: Option<Result<&[u8], TableError>>,
@@ -884,9 +897,13 @@ fn acpi_places(
     Topology::from_pptt(t, &res.cpus, &res.cpu_names, boot)
 }
 
-/// `Ok(None)` without an SRAT. A refused SRAT or SLIT leaves NUMA unknown.
+/// The nodes as the SRAT and SLIT give them, `Ok(None)` without an SRAT. A refused
+/// SRAT or SLIT leaves NUMA unknown.
 #[inline(never)]
-fn acpi_numa(res: &PlatformResources, tables: &AcpiTables<'_>) -> Result<Option<Numa>, NumaError> {
+pub fn acpi_numa(
+    res: &PlatformResources,
+    tables: &AcpiTables<'_>,
+) -> Result<Option<Numa>, NumaError> {
     // Parsed in place: a table returned by value would stack a copy in the
     // parser's frame too (`fos-i12zh`).
     let mut srat = acpi::Srat::EMPTY;
@@ -908,26 +925,19 @@ fn acpi_numa(res: &PlatformResources, tables: &AcpiTables<'_>) -> Result<Option<
     Numa::from_srat(&srat, slit, &res.cpus, &res.cpu_names).map(Some)
 }
 
-/// Both `FOS_TOPO:` lines from the device tree, each parsed in a frame of
-/// its own.
-pub fn tree_lines(
-    attempt: &str,
+/// The processors as the device tree places them.
+#[inline(never)]
+pub fn tree_places(
     res: &PlatformResources,
     boot: u32,
     tree: &[u8],
-) -> Result<[MarkerBuf; 2], fmt::Error> {
-    let cpus = tree_places(res, boot, tree);
-    let numa = tree_numa(res, tree);
-    topology_lines(attempt, Source::CpuMap, &cpus, &numa)
-}
-
-#[inline(never)]
-fn tree_places(res: &PlatformResources, boot: u32, tree: &[u8]) -> Result<Topology, TopologyError> {
+) -> Result<Topology, TopologyError> {
     Topology::from_cpu_map(tree, &res.cpus, &res.cpu_names, boot)
 }
 
+/// The nodes as the device tree gives them.
 #[inline(never)]
-fn tree_numa(res: &PlatformResources, tree: &[u8]) -> Result<Option<Numa>, NumaError> {
+pub fn tree_numa(res: &PlatformResources, tree: &[u8]) -> Result<Option<Numa>, NumaError> {
     Numa::from_tree(tree, &res.cpus, &res.cpu_names)
 }
 

@@ -22,7 +22,9 @@ use fos_frame_x86_64::paging::{
     PageTable, PagingError, USER_DATA_PAGES, is_canonical_48, make_leaf_4k, split_vaddr,
     validate_leaf_pte,
 };
-use fos_frame_x86_64::smp::{self, ApPlan, Entries, Machine, SmpRefusal, SmpReport, layout, slot};
+use fos_frame_x86_64::smp::{
+    self, ApPlan, CpuPlace, Entries, Machine, SmpRefusal, SmpReport, layout, slot,
+};
 use fos_frame_x86_64::topology::{self, ApicLayout, LayoutError, Numa, Topology, TopologyError};
 use fos_frame_x86_64::user::{self, EntryPlan, Tss, UserImage, UserStep, UserTrap};
 
@@ -5011,6 +5013,25 @@ fn fos_m65l_x86_topology_places_qemu_processors_and_numa_nodes() {
         ),
         (Some(21), Some(10), None)
     );
+    // As the kernel numbers them, when the processor with ID 9 has started the boot: it is
+    // 0, and the others count from 1 in the order of the MADT.
+    let started = Topology::new(&madt, ApicLayout::read(qemu_cpuid(3, 2, 9)).unwrap()).unwrap();
+    let plan = ApPlan::new(&started, Some(Q35_PM)).unwrap();
+    let place = |cluster, node| Some(CpuPlace { cluster, node });
+    let seen = |numa: Option<&Numa<'_>>| -> Vec<_> {
+        (0..13)
+            .map(|number| plan.place(number, &started, numa))
+            .collect()
+    };
+    let sides = |far| {
+        let mut want = vec![place(0, 0); 13];
+        want[0] = place(1, far);
+        want[7..12].fill(place(1, far));
+        want[12] = None;
+        want
+    };
+    assert_eq!(seen(Some(&numa)), sides(1));
+    assert_eq!(seen(None), sides(0));
     assert_eq!(
         topo_lines(&mem, qemu_cpuid(3, 2, 0)),
         [

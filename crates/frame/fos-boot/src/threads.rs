@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use fos_frame_api::smp::CpuPlace;
 use fos_frame_api::threads::{Hooks, Next, SwitchError};
 use fos_frame_sync::{AllocBudget, IrqMask, IrqSpinMutex};
 use fos_nucleus_object::{
@@ -1738,11 +1739,8 @@ impl<P: Platform> Kernel<P> {
             ("cleaned", regions.map_or(&[], |regions| &regions.cleaned)),
         ];
         for (name, counts) in lists {
-            write!(out, " {name}")?;
-            for (cpu, count) in counts.iter().enumerate() {
-                let before = if cpu == 0 { '=' } else { ',' };
-                write!(out, "{before}{}", count.load(Ordering::Relaxed))?;
-            }
+            let counts = counts.iter().map(|count| count.load(Ordering::Relaxed));
+            list(out, name, counts)?;
         }
         Ok(())
     }
@@ -1813,6 +1811,41 @@ impl<P: Platform> Kernel<P> {
     }
 }
 
+/// ` name=` and the numbers.
+fn list(out: &mut dyn Write, name: &str, numbers: impl Iterator<Item = u64>) -> fmt::Result {
+    write!(out, " {name}")?;
+    for (n, number) in numbers.enumerate() {
+        let before = if n == 0 { '=' } else { ',' };
+        write!(out, "{before}{number}")?;
+    }
+    Ok(())
+}
+
+/// What the scheduler hears about `cpus` CPUs when `place` says where each one sits.
+/// CPUs in one cluster and one node are close. Both are named after the first CPU in
+/// them. If the place of one is not known, all count as close, as if nobody had said
+/// anything. The answer is `None` without memory.
+pub fn topology(
+    cpus: usize,
+    place: impl Fn(CpuId) -> Option<CpuPlace>,
+) -> Option<Vec<CpuTopology>> {
+    let known = (0..cpus).all(|cpu| place(cpu).is_some());
+    let mut all = Vec::new();
+    all.try_reserve_exact(cpus).ok()?;
+    all.extend((0..cpus).map(|cpu| {
+        let Some(here) = place(cpu).filter(|_| known) else {
+            return CpuTopology::uniform(cpu, 0, 0);
+        };
+        let first = |near: fn(CpuPlace, CpuPlace) -> bool| {
+            let mut others = 0..cpu;
+            let found = others.find(|&other| place(other).is_some_and(|there| near(here, there)));
+            found.unwrap_or(cpu)
+        };
+        CpuTopology::uniform(cpu, first(|a, b| a == b), first(|a, b| a.node == b.node))
+    }));
+    Some(all)
+}
+
 /// No more CPUs than the boot heap can carry (`docs/spec/smp.md`).
 const MOST_CPUS: usize = 12;
 
@@ -1863,6 +1896,29 @@ pub mod guest {
     pub fn found(listed: usize, started: usize) {
         LISTED.store(listed, Ordering::Release);
         STARTED.store(started, Ordering::Release);
+    }
+
+    /// Where each CPU sits: [`KNOWN`], its node and its cluster.
+    static PLACES: [AtomicU64; MOST_CPUS] = [const { AtomicU64::new(0) }; MOST_CPUS];
+    const KNOWN: u64 = 1 << 63;
+
+    /// The loader has read where the CPUs sit (`FRM.07`). `place` gets the numbers that
+    /// Frame will give them.
+    pub fn lies(place: impl Fn(CpuId) -> Option<CpuPlace>) {
+        for (cpu, known) in PLACES.iter().enumerate() {
+            let told = place(cpu).map_or(0, |CpuPlace { cluster, node }| {
+                KNOWN | u64::from(node) << 32 | u64::from(cluster)
+            });
+            known.store(told, Ordering::Release);
+        }
+    }
+
+    fn place(cpu: CpuId) -> Option<CpuPlace> {
+        let told = PLACES.get(cpu)?.load(Ordering::Acquire);
+        (told & KNOWN != 0).then_some(CpuPlace {
+            cluster: told as u32,
+            node: ((told & !KNOWN) >> 32) as u32,
+        })
     }
 
     pub(crate) struct Guest<'a> {
@@ -1939,17 +1995,16 @@ pub mod guest {
         seats(LISTED.load(Ordering::Acquire), online).ok_or("number")
     }
 
-    /// Run the plan on these CPUs, and let `told` ask the kernel what came of it. When this
-    /// returns, no other CPU uses the heap, and all that the kernel had of it is free again.
+    /// Run the plan on these CPUs, and let `told` ask the kernel what came of it. It also gets
+    /// what the scheduler heard about the CPUs. When this returns, no other CPU uses the heap,
+    /// and all that the kernel had of it is free again.
     pub(crate) fn go<T>(
         guest: Guest<'_>,
         plan: Plan,
         (cpus, online): (usize, CpuSet),
-        told: impl FnOnce(&Kernel<Guest<'_>>) -> T,
+        told: impl FnOnce(&Kernel<Guest<'_>>, &[CpuTopology]) -> T,
     ) -> Result<T, &'static str> {
-        let mut topologies = Vec::new();
-        topologies.try_reserve_exact(cpus).map_err(|_| "memory")?;
-        topologies.extend((0..cpus).map(|cpu| CpuTopology::uniform(cpu, 0, 0)));
+        let topologies = topology(cpus, place).ok_or("memory")?;
         let mut budget = AllocBudget::unlimited();
         let kernel = Kernel::try_new(guest, &topologies, online, plan, &mut budget);
         let kernel = kernel.map_err(|error| match error {
@@ -1958,7 +2013,7 @@ pub mod guest {
         })?;
         kernel.prepare();
         frame::run(&kernel, online);
-        Ok(told(&kernel))
+        Ok(told(&kernel, &topologies))
     }
 
     /// Run the plan on every CPU that is there, and print what came of it. `spare` says how
@@ -1981,9 +2036,15 @@ pub mod guest {
                 attempt,
                 programs: None,
             };
-            let (told, passed) = go(guest, plan, machine, |kernel| {
+            let (told, passed) = go(guest, plan, machine, |kernel, topologies| {
                 let report = kernel.report();
-                (kernel.tell(&report, &mut line), report.passed())
+                let told = kernel.tell(&report, &mut line).and_then(|()| {
+                    let domains = topologies.iter().map(|cpu| cpu.cache_domain as u64);
+                    list(&mut line, "domains", domains)?;
+                    let nodes = topologies.iter().map(|cpu| cpu.numa_node as u64);
+                    list(&mut line, "nodes", nodes)
+                });
+                (told, report.passed())
             })?;
             told.and_then(|()| write!(line, " spare={}", spare()))
                 .map_err(|_| "line")?;

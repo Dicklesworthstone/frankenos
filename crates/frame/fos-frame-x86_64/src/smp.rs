@@ -7,8 +7,8 @@ use core::fmt::{self, Write as _};
 
 use crate::acpi::PmTimer;
 use crate::markers::{MarkerBuf, is_valid_attempt};
-use crate::topology::Topology;
-pub use fos_frame_api::smp::{SmpReport, slot};
+use crate::topology::{Numa, Topology};
+pub use fos_frame_api::smp::{CpuPlace, SmpReport, slot};
 
 /// Other processors one boot can start.
 pub const MAX_APS: usize = 127;
@@ -135,6 +135,26 @@ impl ApPlan {
     /// Processors the MADT lists as enabled, the reader included.
     pub const fn listed(&self) -> usize {
         self.count + 1
+    }
+
+    /// Where the processor with Frame's `number` sits. The reader is 0, and the others
+    /// count from 1 in the order of their slots. Without nodes all are in one.
+    pub fn place(
+        &self,
+        number: usize,
+        topology: &Topology<'_>,
+        numa: Option<&Numa<'_>>,
+    ) -> Option<CpuPlace> {
+        let id = match number.checked_sub(1) {
+            None => topology.layout().reader(),
+            Some(slot) => *self.ids().get(slot)?,
+        };
+        let (cluster, ..) = topology.layout().place(id);
+        let node = match numa {
+            None => 0,
+            Some(numa) => numa.node(id)?,
+        };
+        Some(CpuPlace { cluster, node })
     }
 
     /// The PM timer's port and width.

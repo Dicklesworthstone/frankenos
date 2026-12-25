@@ -420,17 +420,19 @@ def run_e2e(events_path: Path | None, lane: str, guests: dict[str, list[str] | N
 THREADS_GOOD = {
     1: "listed=1 cpus=1 online=0x1 workers=2 rounds=8 seed=1 done=16/16 count=16 moved=0 timed=0 "
        "objects=3 calls=128 first=none regions=3/3 sliced=7 late=0 dirty=0 unpaid=0 helped=0 reached=0 dispatched=9 worked=18 "
-       "cleaned=24 spare=50 ok",
+       "cleaned=24 domains=0 nodes=0 spare=50 ok",
     4: "listed=4 cpus=4 online=0xf workers=8 rounds=8 seed=1 done=64/64 count=64 moved=7 timed=9 "
        "objects=6 calls=530 first=none regions=3/3 sliced=5 late=0 dirty=0 unpaid=0 helped=6 reached=5,1,30,34 "
-       "dispatched=20,18,1,15 worked=30,20,1,25 cleaned=9,3,0,8 spare=40 ok",
+       "dispatched=20,18,1,15 worked=30,20,1,25 cleaned=9,3,0,8 domains=0,0,0,0 nodes=0,0,0,0 spare=40 ok",
     8: "listed=8 cpus=8 online=0xff workers=12 rounds=8 seed=1 done=96/96 count=96 moved=11 timed=20 "
        "objects=8 calls=800 first=none regions=3/3 sliced=2 late=0 dirty=0 unpaid=0 helped=1 reached=5,1,30,34,20,20,20,20 "
-       "dispatched=20,18,1,15,9,9,9,9 worked=60,20,1,25,20,20,20,20 cleaned=5,0,0,0,0,1,0,0 spare=25 ok",
+       "dispatched=20,18,1,15,9,9,9,9 worked=60,20,1,25,20,20,20,20 cleaned=5,0,0,0,0,1,0,0 "
+       "domains=0,0,0,0,4,4,4,4 nodes=0,0,0,0,4,4,4,4 spare=25 ok",
     12: "listed=12 cpus=12 online=0xfff workers=16 rounds=8 seed=1 done=128/128 count=128 moved=15 timed=30 "
         "objects=10 calls=1000 first=none regions=3/3 sliced=2 late=0 dirty=0 unpaid=0 helped=4 "
         "reached=5,1,30,34,20,20,20,20,20,20,20,20 dispatched=20,18,1,15,9,9,9,9,9,9,9,9 "
-        "worked=60,20,1,25,20,20,20,20,20,20,20,20 cleaned=3,4,0,0,0,0,0,0,0,0,0,0 spare=9 ok",
+        "worked=60,20,1,25,20,20,20,20,20,20,20,20 cleaned=3,4,0,0,0,0,0,0,0,0,0,0 "
+        "domains=0,0,0,0,0,0,6,6,6,6,6,6 nodes=0,0,0,0,0,0,6,6,6,6,6,6 spare=9 ok",
 }
 
 
@@ -2012,7 +2014,17 @@ class Lab06UnitTests(unittest.TestCase):
 
         for arch in ("x86_64", "aarch64"):
             for cpus in THREADS_GOOD:
-                self.assertIsNone(x86.threads_divergence([threads_good(arch, cpus)], arch, "one", cpus), (arch, cpus))
+                line = threads_good(arch, cpus)
+                sockets = 2 if cpus >= 8 else 1
+                self.assertIsNone(x86.threads_divergence([line], arch, "one", cpus, sockets=sockets), (arch, cpus))
+                if sockets == 2:
+                    # A scheduler that takes both sockets for one, in either way.
+                    sides = ",".join(str(cpu - cpu % (cpus // 2)) for cpu in range(cpus))
+                    for name in ("domains", "nodes"):
+                        flat = ",".join("0" * cpus)
+                        self.assertEqual(x86.threads_divergence([line.replace(f"{name}={sides}", f"{name}={flat}")],
+                                                                arch, "one", cpus, sockets=2),
+                                         f"threads {name}={flat}, not {sides}")
         good = threads_good("x86_64", 4)
         self.assertEqual(x86.threads_lines(f"noise {good}\n {good}\r\nFOS_SCHED:smp x\n"), [good])
         for old, new, problem in (
@@ -2050,6 +2062,8 @@ class Lab06UnitTests(unittest.TestCase):
             ("unpaid=0", "unpaid=2", "threads unpaid=2"),
             ("helped=6", "helped=0", "threads helped=0 on 4 processors"),
             ("helped=6", "helped=21", "threads helped=21 on 4 processors"),
+            ("domains=0,0,0,0", "domains=0,0,2,2", "threads domains=0,0,2,2, not 0,0,0,0"),
+            ("nodes=0,0,0,0", "nodes=0,0,0,3", "threads nodes=0,0,0,3, not 0,0,0,0"),
             ("spare=40", "spare=3", "threads spare=3, fewer than 4 pages of the boot heap"),
             (" ok", " fail", "threads line ends in fail"),
         ):

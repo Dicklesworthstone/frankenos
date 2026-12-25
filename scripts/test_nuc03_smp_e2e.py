@@ -463,7 +463,8 @@ def main(argv: list[str] | None = None) -> int:
         lines = frm02.threads_lines(serial)
         online = GAP if slip == "gap" else (1 << ncpus) - 1
         programs = frm02.programs_lines(serial)
-        wrong = frm02.threads_divergence(lines, arch, attempt, ncpus, online, plan)
+        sockets = 2 if _extra_args in (xcpu.X86_NUMA_12_ARGS, xcpu.ARM_NUMA_8_ARGS) else 1
+        wrong = frm02.threads_divergence(lines, arch, attempt, ncpus, online, plan, sockets)
         workload = {"configured_cpus": ncpus, "seed": plan[0], "rounds": plan[1], "threads": lines,
                     "values": values, "programs": programs}
         ready = any("FOS_BOOT:ready" in line and line.rstrip().endswith(" ok") for line in serial.splitlines())
@@ -472,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
             # programs or that of the threads which had to stop, and the guest does not go on.
             said = PLANTED_PROGRAMS[slip.removeprefix("programs-")]
             told = lines[1:] + programs
-            sound = frm02.threads_divergence(lines[:1], arch, attempt, ncpus, online, plan)
+            sound = frm02.threads_divergence(lines[:1], arch, attempt, ncpus, online, plan, sockets)
             caught = (sound is None and len(told) == 1 and any(words in told[0] for words in said)
                       and told[0].endswith(" fail")
                       and {f"arch={arch}", f"attempt={attempt}"} <= set(told[0].split(" ")) and not ready)

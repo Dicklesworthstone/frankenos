@@ -8,7 +8,7 @@ use core::fmt::{self, Write as _};
 
 use crate::discovery::{Cpus, MAX_CPUS};
 use crate::markers::{MarkerBuf, is_valid_attempt};
-pub use fos_frame_api::smp::{SmpReport, slot};
+pub use fos_frame_api::smp::{CpuPlace, SmpReport, slot};
 
 /// Other processors one boot can start.
 pub const MAX_APS: usize = MAX_CPUS - 1;
@@ -98,6 +98,17 @@ pub const fn number(slot: usize, boot: usize) -> usize {
         slot + 1
     } else {
         slot
+    }
+}
+
+/// The slot of the processor that has this [`number`].
+pub const fn slot_of(number: usize, boot: usize) -> usize {
+    if number == 0 {
+        boot
+    } else if number <= boot {
+        number - 1
+    } else {
+        number
     }
 }
 

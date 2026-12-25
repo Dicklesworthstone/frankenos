@@ -288,6 +288,11 @@ impl<'a> Numa<'a> {
         }
         Ok(Some(numa))
     }
+
+    /// The node of the processor with this APIC ID.
+    pub fn node(&self, apic_id: u32) -> Option<u32> {
+        self.srat.domain_of(apic_id)
+    }
 }
 
 impl Nodes for Numa<'_> {

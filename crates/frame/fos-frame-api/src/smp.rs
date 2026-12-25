@@ -11,6 +11,15 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+/// Where a processor sits, as far as whoever places threads has to know. Two with
+/// the same `cluster` are in one package (x86_64) or one cluster (aarch64), and two
+/// with the same `node` in one NUMA node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuPlace {
+    pub cluster: u32,
+    pub node: u32,
+}
+
 /// A secondary's report word: the start's generation in bits 63:48, the
 /// state in bits 33:32 and, once reported, the processor's 32-bit ID in bits
 /// 31:0. Zero is idle. The boot processor opens the word before waking the

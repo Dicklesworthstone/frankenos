@@ -1144,7 +1144,7 @@ pub mod guest {
                 seed: plan.seed,
                 slip: threads::Slip::None,
             };
-            machine::go(guest, threads, (cpus, online), |_| ())?;
+            machine::go(guest, threads, (cpus, online), |_, _| ())?;
             let report = play.report(online.count_ones() as usize);
             let missing = before.saturating_sub(pool.available());
             let told = play.tell(&report, &mut line);

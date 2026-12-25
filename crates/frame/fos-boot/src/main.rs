@@ -775,6 +775,10 @@ mod uefi_entry {
             Ok(topology) => ApPlan::new(topology, timer),
             Err(_) => Err(SmpRefusal::NoTopology),
         };
+        if let (Ok(topology), Ok(plan)) = (&cpus, &plan) {
+            let nodes = numa.as_ref().ok().and_then(Option::as_ref);
+            fos_boot::threads::guest::lies(|number| plan.place(number, topology, nodes));
+        }
         (topology_lines(attempt, &cpus, &numa).ok(), plan)
     }
 
@@ -911,17 +915,29 @@ mod uefi_entry {
         topology: Option<ArmTopology>,
         attempt: &str,
     ) -> Option<[fos_frame_aarch64::markers::MarkerBuf; 2]> {
-        use fos_frame_aarch64::{hw, smp, topology};
+        use fos_frame_aarch64::topology::{self, Source};
+        use fos_frame_aarch64::{hw, smp};
         let boot = smp::own_affinity(hw::mpidr_el1());
-        match (topology?, tables) {
-            (ArmTopology::Acpi(t), [Some(res), _]) => {
-                topology::acpi_lines(attempt, res, boot, &t).ok()
-            }
-            (ArmTopology::Tree(bytes), [None, Some(res)]) => {
-                topology::tree_lines(attempt, res, boot, bytes).ok()
-            }
-            _ => None,
+        let (res, source, cpus, numa) = match (topology?, tables) {
+            (ArmTopology::Acpi(t), [Some(res), _]) => (
+                res,
+                Source::Pptt,
+                topology::acpi_places(res, boot, t.pptt),
+                topology::acpi_numa(res, &t),
+            ),
+            (ArmTopology::Tree(tree), [None, Some(res)]) => (
+                res,
+                Source::CpuMap,
+                topology::tree_places(res, boot, tree),
+                topology::tree_numa(res, tree),
+            ),
+            _ => return None,
+        };
+        if let Ok(placed) = &cpus {
+            let nodes = numa.as_ref().ok().and_then(Option::as_ref);
+            fos_boot::threads::guest::lies(|number| placed.numbered(number, &res.cpus, nodes));
         }
+        topology::topology_lines(attempt, source, &cpus, &numa).ok()
     }
 
     // EFI_INVALID_PARAMETER means the map key went stale. After the first

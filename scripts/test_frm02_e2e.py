@@ -1700,7 +1700,7 @@ THREADS_LINE = re.compile(
     r"workers=(\d+) rounds=(\d+) seed=(\d+) done=(\d+)/(\d+) count=(\d+) moved=(\d+) timed=(\d+) "
     r"objects=(\d+) calls=(\d+) first=(\S+) regions=(\d+/\d+) sliced=(\d+) late=(\d+) dirty=(\d+) unpaid=(\d+) "
     r"helped=(\d+) reached=(\d+(?:,\d+)*) dispatched=(\d+(?:,\d+)*) worked=(\d+(?:,\d+)*) cleaned=(\d+(?:,\d+)*) "
-    r"spare=(\d+) (ok|fail)")
+    r"domains=(\d+(?:,\d+)*) nodes=(\d+(?:,\d+)*) spare=(\d+) (ok|fail)")
 
 
 def threads_lines(serial: str) -> list[str]:
@@ -1709,11 +1709,12 @@ def threads_lines(serial: str) -> list[str]:
 
 
 def threads_divergence(lines: list[str], arch: str, attempt: str, listed: int, online: int | None = None,
-                       plan: tuple[int, int] = THREADS_DEFAULT) -> str | None:
+                       plan: tuple[int, int] = THREADS_DEFAULT, sockets: int = 1) -> str | None:
     """Kernel threads ran on each processor of `online`, all if that is not said, of a machine that
     lists `listed`. Calls of others reached each one, all their work was done once, registers went to
     another processor in the middle of computing, and each object answered like its model. The regions
-    that closed were cleaned in slices, and others helped (`fos-gmu0o.3.11`)."""
+    that closed were cleaned in slices, and others helped (`fos-gmu0o.3.11`). The scheduler knew which
+    of the equal `sockets`, each a node of its own, every processor is in."""
     if len(lines) != 1:
         return f"{len(lines)} threads lines"
     match = THREADS_LINE.fullmatch(lines[0])
@@ -1767,9 +1768,14 @@ def threads_divergence(lines: list[str], arch: str, attempt: str, listed: int, o
     # Each worker computes once before its rounds and once in each of them.
     if sum(int(count) for count in match[25].split(",")) < asked + workers:
         return f"threads worked={match[25]} for {workers} workers and {rounds} rounds"
-    if int(match[27]) < THREADS_SPARE:
-        return f"threads spare={match[27]}, fewer than {THREADS_SPARE} pages of the boot heap"
-    return None if match[28] == "ok" else "threads line ends in fail"
+    side = listed // sockets
+    sides = ",".join(str(cpu - cpu % side) for cpu in range(cpus))
+    for name, group in (("domains", 27), ("nodes", 28)):
+        if match[group] != sides:
+            return f"threads {name}={match[group]}, not {sides}"
+    if int(match[29]) < THREADS_SPARE:
+        return f"threads spare={match[29]}, fewer than {THREADS_SPARE} pages of the boot heap"
+    return None if match[30] == "ok" else "threads line ends in fail"
 
 
 # The programs that these threads run then, in address spaces of their own (`fos-gmu0o.3.3`). For each
@@ -1935,9 +1941,11 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         if timed != "ok":
             return f"timer deadlines: {timed} in {seen['line']}"
         # The second and the third refuse a machine whose processors they do not know.
-        listed = argv_processors(arch, argv)[0] or 0
+        count, machine = argv_processors(arch, argv)
+        listed = count or 0
         return (smp_divergence(res.get("smp", []), arch, attempt, argv)
-                or threads_divergence(res.get("threads_lines", []), arch, attempt, listed)
+                or threads_divergence(res.get("threads_lines", []), arch, attempt, listed,
+                                      sockets=2 if machine in ("numa", "virt/8") else 1)
                 or programs_divergence(res.get("programs_lines", []), arch, attempt, listed))
     if res.get("svc_lines"):
         return "supervision record in an unsupervised boot"

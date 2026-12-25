@@ -18,12 +18,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 
 use fos_boot::programs::Play;
-use fos_boot::threads::{COMPARE_NS, Kernel, Plan, Platform, Report, Stop};
+use fos_boot::threads::{COMPARE_NS, Kernel, Plan, Platform, Report, Stop, topology};
+use fos_frame_api::smp::CpuPlace;
 use fos_frame_api::threads::{Hooks, Next, Processor, Saved, SwitchError};
 use fos_frame_sync::{AllocBudget, IrqMask, YieldHook};
 use fos_lab::cpu::{self, Cpu, ScheduleMode};
+use fos_nucleus_sched::DEFAULT_TIMESLICE_NS;
 use fos_nucleus_sched::shared::{At, CpuSet};
-use fos_nucleus_sched::{CpuTopology, DEFAULT_TIMESLICE_NS};
 
 use crate::minimize::DetRng;
 use crate::programs::Virtual;
@@ -586,7 +587,8 @@ impl Outcome {
 }
 
 /// The kernel's threads on `cpus` virtual CPUs, of which those in `online` have
-/// started.
+/// started. Two each are in one cluster. With one half of the seeds each cluster is a
+/// node of its own.
 pub fn run(
     seed: u64,
     cpus: usize,
@@ -608,11 +610,15 @@ pub(crate) fn explore(
 ) -> Result<(Outcome, Option<Play<Virtual>>), String> {
     let stacks = Kernel::<Lab>::stacks(cpus, &plan);
     let lab = Lab::new(cpus, online, stacks, seed, kind, programs);
-    let topology: Vec<_> = (0..cpus)
-        .map(|cpu| CpuTopology::uniform(cpu, cpu / 2, 0))
-        .collect();
+    let apart = !(seed / 3).is_multiple_of(2);
+    let places = topology(cpus, |cpu| {
+        let cluster = cpu as u32 / 2;
+        let node = if apart { cluster } else { 0 };
+        Some(CpuPlace { cluster, node })
+    });
+    let places = places.ok_or("no memory")?;
     let mut budget = AllocBudget::unlimited();
-    let kernel = Kernel::try_new(lab, &topology, online, plan, &mut budget)
+    let kernel = Kernel::try_new(lab, &places, online, plan, &mut budget)
         .map(Arc::new)
         .map_err(|error| format!("{error:?}"))?;
     let lab = &kernel.platform;

@@ -1,7 +1,8 @@
 //! `fos-gmu0o.3.2`, Simulated: the kernel's threads on virtual CPUs, by the code
 //! that the guest runs (`docs/spec/smp.md`, "Lab scenarios").
 
-use fos_boot::threads::{Plan, Slip, seats};
+use fos_boot::threads::{Plan, Slip, seats, topology};
+use fos_frame_api::smp::CpuPlace;
 use fos_fuzz::threads::{Kind, run};
 
 fn plan(seed: u64, cpus: usize, slip: Slip) -> Plan {
@@ -66,6 +67,39 @@ fn fos_gmu0o_3_2_lab_a_cpu_that_never_starts_gets_no_work() {
     ] {
         assert_eq!(seats(listed, online), want, "{listed} listed, {online:#b}");
     }
+}
+
+/// What the loader reads reaches the scheduler: who shares a cluster, and who a node.
+#[test]
+fn fos_gmu0o_3_2_lab_the_scheduler_hears_where_each_cpu_sits() {
+    let layout = |places: &[Option<(u32, u32)>]| -> Vec<(usize, usize)> {
+        let place = |cpu: usize| {
+            let (cluster, node) = places[cpu]?;
+            Some(CpuPlace { cluster, node })
+        };
+        let all = topology(places.len(), place).unwrap();
+        assert!(all.iter().enumerate().all(|(cpu, t)| t.cpu == cpu));
+        all.iter().map(|t| (t.cache_domain, t.numa_node)).collect()
+    };
+    let at = |cluster, node| Some((cluster, node));
+    // The names that the firmware uses do not matter, only who shares one.
+    assert_eq!(
+        layout(&[at(76, 1), at(236, 0), at(76, 1), at(236, 0)]),
+        [(0, 0), (1, 1), (0, 0), (1, 1)]
+    );
+    // Two clusters in one node.
+    assert_eq!(
+        layout(&[at(0, 0), at(0, 0), at(1, 0), at(1, 0)]),
+        [(0, 0), (0, 0), (2, 0), (2, 0)]
+    );
+    // A package with two nodes: the CPUs of the other node are not close.
+    assert_eq!(
+        layout(&[at(0, 0), at(0, 1), at(0, 0)]),
+        [(0, 0), (1, 1), (0, 0)]
+    );
+    // One that nobody has placed: nothing is said about any of them.
+    assert_eq!(layout(&[at(0, 0), at(1, 1), None]), [(0, 0); 3]);
+    assert_eq!(layout(&[at(5, 3)]), [(0, 0)]);
 }
 
 #[test]
