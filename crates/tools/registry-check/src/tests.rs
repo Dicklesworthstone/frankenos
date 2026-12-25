@@ -989,10 +989,16 @@ aarch64_source = "probe:other-aarch64"
             .linux_layouts
             .find("\n  \"aarch64\": {")
             .expect("aarch64 section");
+        // Change only stat, including the two libraries' compiler witnesses.
+        // The second member of a timer can legitimately have this offset too.
+        let rest = &live.linux_layouts[aarch64_start..];
+        let end = rest.find("\n      \"epoll_event\": {").expect("after stat");
+        assert_eq!(rest[..end].matches("\"offset\": 16,").count(), 5);
         let consistent_aarch64_shift = format!(
-            "{}{}",
+            "{}{}{}",
             &live.linux_layouts[..aarch64_start],
-            live.linux_layouts[aarch64_start..].replace("\"offset\": 16,", "\"offset\": 24,")
+            rest[..end].replace("\"offset\": 16,", "\"offset\": 24,"),
+            &rest[end..],
         );
         let probe_c_at = live
             .linux_layouts
@@ -1080,6 +1086,12 @@ aarch64_source = "probe:other-aarch64"
             ),
             (mismatched_probe_c, "layout_reference", ParseError),
             (
+                live.linux_layouts
+                    .replacen("\"pselect6\": ", "\"other\": ", 1),
+                "layout_reference",
+                ParseError,
+            ),
+            (
                 live.linux_layouts.replacen(
                     "probe:sentinel-v1-aarch64",
                     "probe:sentinel-v1-x86_64",
@@ -1096,12 +1108,87 @@ aarch64_source = "probe:other-aarch64"
             let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
             assert_eq!((err.key.as_str(), err.reason), (key, reason), "layouts");
         }
+        // Each shared layout is bound twice. Alter the TOML while retaining the
+        // observation, then alter an individual compiler's raw measurement.
+        for name in [
+            "pollfd",
+            "timespec",
+            "itimerspec",
+            "timeval",
+            "itimerval",
+            "kernel_sigset",
+            "pselect6_sigarg",
+            "counter",
+            "fdset_word",
+            "rlimit64",
+            "cap_header",
+            "cap_data_legacy",
+            "cap_data",
+            "timezone",
+            "robust_list_head",
+        ] {
+            let row = format!("[[layouts]]\nname = \"{name}\"\nfield = \"");
+            let start = live.linux_abi.find(&row).expect("shared layout") + row.len();
+            let field = live.linux_abi[start..].split('"').next().expect("field");
+            for arch in ["x86_64", "aarch64"] {
+                // Shift each field separately. Then double the stride of *all*
+                // fields together so the record is aligned and self-consistent.
+                // Both changes must reach the provenance check.
+                let mut doubled = live.clone();
+                for (index, _) in live.linux_abi.rmatch_indices(&row) {
+                    let at = index + row.len();
+                    let rest = &live.linux_abi[at..];
+                    let key = rest.split('"').next().expect("field");
+                    let property = |name: &str| {
+                        let label = format!("{arch}_{name} = ");
+                        let start = rest.find(&label).expect("property") + label.len();
+                        let end = start + rest[start..].find('\n').expect("end of integer");
+                        let value: u64 = rest[start..end].parse().expect("integer");
+                        (at + start..at + end, value)
+                    };
+                    let (range, stride) = property("stride");
+                    doubled
+                        .linux_abi
+                        .replace_range(range, &(stride * 2).to_string());
+                    let (range, offset) = property("offset");
+                    let mut regs = live.clone();
+                    regs.linux_abi
+                        .replace_range(range, &(offset + 1).to_string());
+                    let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+                    assert_eq!(err.key, format!("{name}.{key}:{arch}"), "offset");
+                    assert_eq!(err.reason, UnsupportedAbiSource);
+                }
+                let err = check_registry_texts(&doubled.as_texts(), &[], &edges).unwrap_err();
+                assert_eq!(err.key, format!("{name}.{field}:{arch}"), "stride");
+                assert_eq!(err.reason, UnsupportedAbiSource);
+            }
+            let mut regs = live.clone();
+            let prefix = format!("\"{name}\": [");
+            let at = regs.linux_layouts.rfind(&prefix).expect("compiler row") + prefix.len();
+            let digit = regs.linux_layouts[at..]
+                .find(|c: char| c.is_ascii_digit())
+                .expect("compiler stride");
+            regs.linux_layouts.insert(at + digit, '1');
+            let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+            assert_eq!(
+                (err.key.as_str(), err.reason),
+                ("layout_reference", ParseError),
+                "{name}"
+            );
+        }
         let digest = live
             .linux_constants
             .find("\"observer_sha256\": \"")
             .expect("digest")
             + 20;
+        let scanner = live
+            .linux_constants
+            .split_once("\"scanner_sha256\": \"")
+            .expect("scanner digest")
+            .1;
         let constant_cases = [
+            live.linux_constants
+                .replace(&scanner[..64], &"0".repeat(64)),
             last(&live.linux_constants, "\"POLLIN\": 1,", "\"POLLIN\": 3,"),
             last(&live.linux_constants, "\"EPERM\": 1,", "\"EPERM\": 2,"),
             format!(

@@ -767,6 +767,39 @@ const SENTINEL_UTSNAME_FIELDS: [&str; 6] = [
 ];
 const SENTINEL_IOVEC_FIELDS: [&str; 2] = ["iov_base", "iov_len"];
 const SENTINEL_PIPEFD_PAIR_FIELDS: [&str; 2] = ["read_fd", "write_fd"];
+const SHARED_CALLS: [&str; 14] = [
+    "ppoll",
+    "pselect6",
+    "epoll_pwait",
+    "rt_sigprocmask",
+    "utimensat",
+    "getitimer",
+    "timerfd_settime",
+    "timerfd_gettime",
+    "read",
+    "write",
+    "capget",
+    "get_robust_list",
+    "gettimeofday",
+    "prlimit64",
+];
+const SENTINEL_SHARED: [(&str, &[&str]); 15] = [
+    ("pollfd", &["fd", "events", "revents"]),
+    ("timespec", &["tv_sec", "tv_nsec"]),
+    ("itimerspec", &["it_interval", "it_value"]),
+    ("timeval", &["tv_sec", "tv_usec"]),
+    ("itimerval", &["it_interval", "it_value"]),
+    ("kernel_sigset", &["bits"]),
+    ("pselect6_sigarg", &["ss", "ss_len"]),
+    ("counter", &["value"]),
+    ("fdset_word", &["bits"]),
+    ("rlimit64", &["rlim_cur", "rlim_max"]),
+    ("cap_header", &["version", "pid"]),
+    ("cap_data_legacy", &["bytes"]),
+    ("cap_data", &["bytes"]),
+    ("timezone", &["bytes"]),
+    ("robust_list_head", &["bytes"]),
+];
 const LAYOUT_KEYS: [&str; 10] = [
     "source",
     "isa",
@@ -863,11 +896,12 @@ const CONSTANT_GROUPS: [&str; 80] = [
     "stat",
     "grnd",
 ];
-const CONSTANT_KEYS: [&str; 84] = [
+const CONSTANT_KEYS: [&str; 85] = [
     "source",
     "isa",
     "embedding",
     "observer_sha256",
+    "scanner_sha256",
     "syscalls",
     "errno",
     "open",
@@ -1052,6 +1086,8 @@ enum LayoutMode {
     Natural,
     Packed,
     ByteArray,
+    /// Consecutive fields. A nested member supplies its own stride and alignment.
+    Shared(Option<(u64, u64)>),
 }
 
 type ValidatedLayout = (u64, u64, BTreeMap<&'static str, (u64, u64)>);
@@ -1074,6 +1110,7 @@ fn validate_layout_record(
         return None;
     }
     let mut widest = 0u64;
+    let mut end = 0;
     let mut slot_span = None;
     let mut parsed = BTreeMap::new();
     for (idx, &name) in expected_fields.iter().enumerate() {
@@ -1090,6 +1127,18 @@ fn validate_layout_record(
                 if span != expected_span || offset != expected_offset {
                     return None;
                 }
+            }
+            LayoutMode::Shared(member) => {
+                let (width, natural) = member.unwrap_or((span, span));
+                if width != span
+                    || !natural.is_power_of_two()
+                    || offset != end
+                    || !offset.is_multiple_of(natural)
+                {
+                    return None;
+                }
+                end = offset.checked_add(span)?;
+                widest = widest.max(natural);
             }
             LayoutMode::Natural | LayoutMode::Packed => {
                 let natural = span.checked_next_power_of_two()?;
@@ -1113,6 +1162,11 @@ fn validate_layout_record(
                 return None;
             }
         }
+        LayoutMode::Shared(_) => {
+            if end != stride || align != widest {
+                return None;
+            }
+        }
         LayoutMode::Natural | LayoutMode::Packed => {
             let stride_pow2 = 1u64 << stride.trailing_zeros();
             let expected_align = if mode == LayoutMode::Packed {
@@ -1130,9 +1184,10 @@ fn validate_layout_record(
 
 /// Recheck the sentinel derivation and multi-library / dual-compiler agreement:
 /// both `musl` and `glibc`, each with both `gcc` and `clang`, `byte_identical == true`,
-/// consistent traced calls per library, and identical `stat` offsets/spans/stride/align.
+/// consistent traced calls per library, and identical stat and shared layouts.
 fn sentinel_layout(
     record: &Observation,
+    doc: &Document,
 ) -> Option<BTreeMap<(&'static str, &'static str), [u64; 3]>> {
     let ints = |key: &str| -> Option<Vec<u64>> {
         record
@@ -1165,7 +1220,7 @@ fn sentinel_layout(
             LayoutMode::Natural,
         ),
     ];
-    if layouts.len() != specs.len() {
+    if layouts.len() != specs.len() + SENTINEL_SHARED.len() {
         return None;
     }
     let mut found = BTreeMap::new();
@@ -1181,6 +1236,31 @@ fn sentinel_layout(
         }
     }
     let canonical_stat = canonical_stat?;
+    let mut shared = BTreeMap::new();
+    let mut timespec = None;
+    let mut timeval = None;
+    for (name, fields) in SENTINEL_SHARED {
+        let mode = match (name, fields) {
+            ("itimerspec", _) => LayoutMode::Shared(Some(timespec?)),
+            ("itimerval", _) => LayoutMode::Shared(Some(timeval?)),
+            (_, ["bytes"]) => LayoutMode::ByteArray,
+            _ => LayoutMode::Shared(None),
+        };
+        let entry = layouts.get(name)?.as_obj()?;
+        let (stride, align, parsed) = validate_layout_record(entry, fields, mode)?;
+        if name == "timespec" {
+            timespec = Some((stride, align));
+        } else if name == "timeval" {
+            timeval = Some((stride, align));
+        }
+        let mut words = vec![stride, align];
+        for &field in fields {
+            let &(offset, span) = parsed.get(field)?;
+            words.extend([offset, span]);
+            found.insert((name, field), [offset, stride, align]);
+        }
+        shared.insert(name, words);
+    }
 
     let runs_per_variant = SENTINEL_ALIGNMENTS.len() * SENTINEL_BYTES.len();
     let expected_py_events = (SENTINEL_VARIANTS as usize) * (1 + runs_per_variant);
@@ -1189,13 +1269,27 @@ fn sentinel_layout(
     if cross_checks.len() != SENTINEL_LIBCS.len() {
         return None;
     }
+    let syscall_rows = doc.arrays.get("syscalls")?;
+    let nr_key = format!("{}_nr", record.get("isa")?.as_str()?);
     for libc_name in SENTINEL_LIBCS {
         let cc = cross_checks.get(libc_name)?.as_obj()?;
         let libc_version = cc.get("libc_version").and_then(json::Value::as_str)?;
         let call = cc.get("call").and_then(json::Value::as_str)?;
         let events = cc.get("events")?.as_arr()?;
         let compilers = cc.get("compilers")?.as_obj()?;
-        if cc.len() != 4
+        let calls = cc.get("shared_calls")?.as_obj()?;
+        if calls.len() != SHARED_CALLS.len() {
+            return None;
+        }
+        for name in SHARED_CALLS {
+            let row = syscall_rows
+                .iter()
+                .find(|row| row.get_str("name") == Some(name))?;
+            if calls.get(name)?.as_u64()? != row.get_int(&nr_key)? {
+                return None;
+            }
+        }
+        if cc.len() != 5
             || !is_dotted_version(libc_version)
             || !SENTINEL_CALLS.contains(&call)
             || compilers.len() != SENTINEL_COMPILERS.len()
@@ -1213,8 +1307,22 @@ fn sentinel_layout(
             let byte_identical =
                 matches!(comp.get("byte_identical"), Some(json::Value::Bool(true)));
             let comp_stat_obj = comp.get("stat")?.as_obj()?;
-            if comp.len() != 4 || !is_dotted_version(version) || !byte_identical {
+            if comp.len() != 5 || !is_dotted_version(version) || !byte_identical {
                 return None;
+            }
+            let measured = comp.get("shared")?.as_obj()?;
+            if measured.len() != shared.len() {
+                return None;
+            }
+            for (&name, words) in &shared {
+                let actual = measured.get(name)?.as_arr()?;
+                if actual
+                    .iter()
+                    .map(json::Value::as_u64)
+                    .ne(words.iter().copied().map(Some))
+                {
+                    return None;
+                }
             }
             let (c_call, c_nr) = sentinel_events_call(c_events, expected_c_events)?;
             if c_call != traced_call || c_nr != traced_nr {
@@ -1260,7 +1368,7 @@ fn check_linux_layouts(doc: &Document, text: &str) -> Result<(), RegistryFinding
         .map(Vec::as_slice)
         .unwrap_or_default();
     for (arch, record) in records {
-        let observed = sentinel_layout(record).ok_or_else(invalid)?;
+        let observed = sentinel_layout(record, doc).ok_or_else(invalid)?;
         let source = format!("probe:sentinel-v1-{arch}");
         let mut bound = BTreeSet::new();
         for (idx, row) in rows.iter().enumerate() {
@@ -1337,7 +1445,7 @@ fn observed_constants<'a>(
 }
 
 /// A row sourced from the constants probe equals its own ISA's retained value; each value has a row.
-fn check_linux_constants(doc: &Document, text: &str) -> Result<(), RegistryFinding> {
+fn check_linux_constants(doc: &Document, text: &str, scanner: &str) -> Result<(), RegistryFinding> {
     let invalid = || {
         finding(
             RegistryGroup::LinuxAbi,
@@ -1350,6 +1458,9 @@ fn check_linux_constants(doc: &Document, text: &str) -> Result<(), RegistryFindi
     let records =
         retained_observations(&observations, "constants-v1", &CONSTANT_KEYS).ok_or_else(invalid)?;
     for (arch, record) in records {
+        if record.get("scanner_sha256").and_then(json::Value::as_str) != Some(scanner) {
+            return Err(invalid());
+        }
         let observed = observed_constants(arch, record).ok_or_else(invalid)?;
         let source = format!("probe:constants-v1-{arch}");
         let mut bound = BTreeSet::new();
@@ -1452,7 +1563,7 @@ const REFUSAL_ERRNOS: [&str; 2] = ["EPERM", "ENOSYS"];
 
 /// Every assigned syscall observed by `probe_linux_census.py` has a row with its exact per-ISA
 /// number, and no row sourced from `probe:census-*` may disagree with or fabricate a number.
-fn check_linux_census(doc: &Document, text: &str) -> Result<(), RegistryFinding> {
+fn check_linux_census(doc: &Document, text: &str) -> Result<String, RegistryFinding> {
     let invalid = || {
         finding(
             RegistryGroup::LinuxAbi,
@@ -1464,6 +1575,12 @@ fn check_linux_census(doc: &Document, text: &str) -> Result<(), RegistryFinding>
     let observations = json::parse_object(text).map_err(|_| invalid())?;
     let records =
         retained_observations(&observations, "census-v1", &CENSUS_KEYS).ok_or_else(invalid)?;
+    // Both ISAs have the same validated observer. The constants probe runs this scanner too.
+    let scanner = records
+        .first()
+        .and_then(|(_, record)| record.get("observer_sha256"))
+        .and_then(json::Value::as_str)
+        .ok_or_else(invalid)?;
     let rows = doc
         .arrays
         .get("syscalls")
@@ -1477,7 +1594,8 @@ fn check_linux_census(doc: &Document, text: &str) -> Result<(), RegistryFinding>
             .get("syscalls")
             .and_then(json::Value::as_obj)
             .ok_or_else(invalid)?;
-        if raw_calls.len() < 250 {
+        let expected = if arch == "x86_64" { 379 } else { 322 };
+        if raw_calls.len() != expected {
             return Err(invalid());
         }
         let mut observed = BTreeMap::new();
@@ -1539,7 +1657,7 @@ fn check_linux_census(doc: &Document, text: &str) -> Result<(), RegistryFinding>
             ));
         }
     }
-    Ok(())
+    Ok(scanner.to_owned())
 }
 
 fn names_abi_probe(source: &str, arch: &str) -> bool {
@@ -2825,8 +2943,8 @@ pub fn check_registry_texts(
 
     check_linux_observations(&abi_doc, texts.linux_observations)?;
     check_linux_layouts(&abi_doc, texts.linux_layouts)?;
-    check_linux_constants(&abi_doc, texts.linux_constants)?;
-    check_linux_census(&abi_doc, texts.linux_census)?;
+    let scanner = check_linux_census(&abi_doc, texts.linux_census)?;
+    check_linux_constants(&abi_doc, texts.linux_constants, &scanner)?;
 
     // 7. Cross-check observed unsafe sites against exact admitted targets and ledger rows (fos-fn3).
     let mut matched_ledger = BTreeSet::new();
