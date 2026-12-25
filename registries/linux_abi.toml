@@ -2713,6 +2713,12 @@ x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 1650812274
 aarch64_source = "probe:constants-v1-aarch64"
 
+# Linux file fixture only (fos-wav07). Identify the directory's mount by
+# mnt_id in fdinfo, then the filesystem type following the separator in
+# mountinfo. These files are read by the test host outside the zone.
+# https://man7.org/linux/man-pages/man5/proc_pid_fdinfo.5.html#DESCRIPTION
+# https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html#DESCRIPTION
+# https://man7.org/linux/man-pages/man2/readv.2.html#DESCRIPTION
 [[flags]]
 group = "fs_magic"
 name = "TMPFS_MAGIC"
@@ -7859,4 +7865,292 @@ x86_64_source = "probe:sentinel-v1-x86_64"
 aarch64_offset = 4
 aarch64_stride = 8
 aarch64_align = 4
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "pollfd"
+field = "fd"
+x86_64_offset = 0
+x86_64_stride = 8
+x86_64_align = 4
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 8
+aarch64_align = 4
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "pollfd"
+field = "events"
+x86_64_offset = 4
+x86_64_stride = 8
+x86_64_align = 4
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 4
+aarch64_stride = 8
+aarch64_align = 4
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "pollfd"
+field = "revents"
+x86_64_offset = 6
+x86_64_stride = 8
+x86_64_align = 4
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 6
+aarch64_stride = 8
+aarch64_align = 4
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "timespec"
+field = "tv_sec"
+x86_64_offset = 0
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "timespec"
+field = "tv_nsec"
+x86_64_offset = 8
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 8
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "itimerspec"
+field = "it_interval"
+x86_64_offset = 0
+x86_64_stride = 32
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 32
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "itimerspec"
+field = "it_value"
+x86_64_offset = 16
+x86_64_stride = 32
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 16
+aarch64_stride = 32
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "timeval"
+field = "tv_sec"
+x86_64_offset = 0
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "timeval"
+field = "tv_usec"
+x86_64_offset = 8
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 8
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "itimerval"
+field = "it_interval"
+x86_64_offset = 0
+x86_64_stride = 32
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 32
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "itimerval"
+field = "it_value"
+x86_64_offset = 16
+x86_64_stride = 32
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 16
+aarch64_stride = 32
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "kernel_sigset"
+field = "bits"
+x86_64_offset = 0
+x86_64_stride = 8
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 8
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "pselect6_sigarg"
+field = "ss"
+x86_64_offset = 0
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "pselect6_sigarg"
+field = "ss_len"
+x86_64_offset = 8
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 8
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "counter"
+field = "value"
+x86_64_offset = 0
+x86_64_stride = 8
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 8
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "fdset_word"
+field = "bits"
+x86_64_offset = 0
+x86_64_stride = 8
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 8
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "rlimit64"
+field = "rlim_cur"
+x86_64_offset = 0
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "rlimit64"
+field = "rlim_max"
+x86_64_offset = 8
+x86_64_stride = 16
+x86_64_align = 8
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 8
+aarch64_stride = 16
+aarch64_align = 8
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "cap_header"
+field = "version"
+x86_64_offset = 0
+x86_64_stride = 8
+x86_64_align = 4
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 8
+aarch64_align = 4
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "cap_header"
+field = "pid"
+x86_64_offset = 4
+x86_64_stride = 8
+x86_64_align = 4
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 4
+aarch64_stride = 8
+aarch64_align = 4
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "cap_data_legacy"
+field = "bytes"
+x86_64_offset = 0
+x86_64_stride = 12
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 12
+aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "cap_data"
+field = "bytes"
+x86_64_offset = 0
+x86_64_stride = 24
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 24
+aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "timezone"
+field = "bytes"
+x86_64_offset = 0
+x86_64_stride = 8
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 8
+aarch64_align = 1
+aarch64_source = "probe:sentinel-v1-aarch64"
+
+[[layouts]]
+name = "robust_list_head"
+field = "bytes"
+x86_64_offset = 0
+x86_64_stride = 24
+x86_64_align = 1
+x86_64_source = "probe:sentinel-v1-x86_64"
+aarch64_offset = 0
+aarch64_stride = 24
+aarch64_align = 1
 aarch64_source = "probe:sentinel-v1-aarch64"

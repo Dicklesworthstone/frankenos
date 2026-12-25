@@ -3,8 +3,8 @@
     "source": "probe:sentinel-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "fb0b2f3d9e1253fa45790fce7170267db3138969cd417441f8ccab06cc60f3d2",
-    "probe_c_sha256": "9950bdc49765514ac20201861528bfcd7468ce2d0f1cc31be594ccc6ee7e0e10",
+    "observer_sha256": "373bc3ed31c592e579699302fc1bcb31f45ea8b93ca2401d760d5bfc26eb24b1",
+    "probe_c_sha256": "a7145e530439bb153f9195efb158ab31a709ac468c494a1096b9697bab03640a",
     "alignments": [
       0,
       1,
@@ -205,6 +205,116 @@
                   "span": 4
                 }
               }
+            },
+            "shared": {
+              "pollfd": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                2,
+                6,
+                2
+              ],
+              "timespec": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerspec": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "timeval": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerval": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "kernel_sigset": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "pselect6_sigarg": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "counter": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "fdset_word": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "rlimit64": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "cap_header": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                4
+              ],
+              "cap_data_legacy": [
+                12,
+                1,
+                0,
+                12
+              ],
+              "cap_data": [
+                24,
+                1,
+                0,
+                24
+              ],
+              "timezone": [
+                8,
+                1,
+                0,
+                8
+              ],
+              "robust_list_head": [
+                24,
+                1,
+                0,
+                24
+              ]
             }
           },
           "clang": {
@@ -317,8 +427,134 @@
                   "span": 4
                 }
               }
+            },
+            "shared": {
+              "pollfd": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                2,
+                6,
+                2
+              ],
+              "timespec": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerspec": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "timeval": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerval": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "kernel_sigset": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "pselect6_sigarg": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "counter": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "fdset_word": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "rlimit64": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "cap_header": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                4
+              ],
+              "cap_data_legacy": [
+                12,
+                1,
+                0,
+                12
+              ],
+              "cap_data": [
+                24,
+                1,
+                0,
+                24
+              ],
+              "timezone": [
+                8,
+                1,
+                0,
+                8
+              ],
+              "robust_list_head": [
+                24,
+                1,
+                0,
+                24
+              ]
             }
           }
+        },
+        "shared_calls": {
+          "ppoll": 271,
+          "pselect6": 270,
+          "epoll_pwait": 281,
+          "rt_sigprocmask": 14,
+          "utimensat": 280,
+          "getitimer": 36,
+          "timerfd_settime": 286,
+          "timerfd_gettime": 287,
+          "read": 0,
+          "write": 1,
+          "capget": 125,
+          "get_robust_list": 274,
+          "gettimeofday": 96,
+          "prlimit64": 302
         }
       },
       "glibc": {
@@ -509,6 +745,116 @@
                   "span": 4
                 }
               }
+            },
+            "shared": {
+              "pollfd": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                2,
+                6,
+                2
+              ],
+              "timespec": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerspec": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "timeval": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerval": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "kernel_sigset": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "pselect6_sigarg": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "counter": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "fdset_word": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "rlimit64": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "cap_header": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                4
+              ],
+              "cap_data_legacy": [
+                12,
+                1,
+                0,
+                12
+              ],
+              "cap_data": [
+                24,
+                1,
+                0,
+                24
+              ],
+              "timezone": [
+                8,
+                1,
+                0,
+                8
+              ],
+              "robust_list_head": [
+                24,
+                1,
+                0,
+                24
+              ]
             }
           },
           "clang": {
@@ -621,8 +967,134 @@
                   "span": 4
                 }
               }
+            },
+            "shared": {
+              "pollfd": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                2,
+                6,
+                2
+              ],
+              "timespec": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerspec": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "timeval": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerval": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "kernel_sigset": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "pselect6_sigarg": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "counter": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "fdset_word": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "rlimit64": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "cap_header": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                4
+              ],
+              "cap_data_legacy": [
+                12,
+                1,
+                0,
+                12
+              ],
+              "cap_data": [
+                24,
+                1,
+                0,
+                24
+              ],
+              "timezone": [
+                8,
+                1,
+                0,
+                8
+              ],
+              "robust_list_head": [
+                24,
+                1,
+                0,
+                24
+              ]
             }
           }
+        },
+        "shared_calls": {
+          "ppoll": 271,
+          "pselect6": 270,
+          "epoll_pwait": 281,
+          "rt_sigprocmask": 14,
+          "utimensat": 280,
+          "getitimer": 36,
+          "timerfd_settime": 286,
+          "timerfd_gettime": 287,
+          "read": 0,
+          "write": 1,
+          "capget": 125,
+          "get_robust_list": 274,
+          "gettimeofday": 96,
+          "prlimit64": 302
         }
       }
     },
@@ -740,6 +1212,192 @@
             "span": 4
           }
         }
+      },
+      "pollfd": {
+        "stride": 8,
+        "align": 4,
+        "fields": {
+          "fd": {
+            "offset": 0,
+            "span": 4
+          },
+          "events": {
+            "offset": 4,
+            "span": 2
+          },
+          "revents": {
+            "offset": 6,
+            "span": 2
+          }
+        }
+      },
+      "timespec": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "tv_sec": {
+            "offset": 0,
+            "span": 8
+          },
+          "tv_nsec": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "itimerspec": {
+        "stride": 32,
+        "align": 8,
+        "fields": {
+          "it_interval": {
+            "offset": 0,
+            "span": 16
+          },
+          "it_value": {
+            "offset": 16,
+            "span": 16
+          }
+        }
+      },
+      "timeval": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "tv_sec": {
+            "offset": 0,
+            "span": 8
+          },
+          "tv_usec": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "itimerval": {
+        "stride": 32,
+        "align": 8,
+        "fields": {
+          "it_interval": {
+            "offset": 0,
+            "span": 16
+          },
+          "it_value": {
+            "offset": 16,
+            "span": 16
+          }
+        }
+      },
+      "kernel_sigset": {
+        "stride": 8,
+        "align": 8,
+        "fields": {
+          "bits": {
+            "offset": 0,
+            "span": 8
+          }
+        }
+      },
+      "pselect6_sigarg": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "ss": {
+            "offset": 0,
+            "span": 8
+          },
+          "ss_len": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "counter": {
+        "stride": 8,
+        "align": 8,
+        "fields": {
+          "value": {
+            "offset": 0,
+            "span": 8
+          }
+        }
+      },
+      "fdset_word": {
+        "stride": 8,
+        "align": 8,
+        "fields": {
+          "bits": {
+            "offset": 0,
+            "span": 8
+          }
+        }
+      },
+      "rlimit64": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "rlim_cur": {
+            "offset": 0,
+            "span": 8
+          },
+          "rlim_max": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "cap_header": {
+        "stride": 8,
+        "align": 4,
+        "fields": {
+          "version": {
+            "offset": 0,
+            "span": 4
+          },
+          "pid": {
+            "offset": 4,
+            "span": 4
+          }
+        }
+      },
+      "cap_data_legacy": {
+        "stride": 12,
+        "align": 1,
+        "fields": {
+          "bytes": {
+            "offset": 0,
+            "span": 12
+          }
+        }
+      },
+      "cap_data": {
+        "stride": 24,
+        "align": 1,
+        "fields": {
+          "bytes": {
+            "offset": 0,
+            "span": 24
+          }
+        }
+      },
+      "timezone": {
+        "stride": 8,
+        "align": 1,
+        "fields": {
+          "bytes": {
+            "offset": 0,
+            "span": 8
+          }
+        }
+      },
+      "robust_list_head": {
+        "stride": 24,
+        "align": 1,
+        "fields": {
+          "bytes": {
+            "offset": 0,
+            "span": 24
+          }
+        }
       }
     }
   },
@@ -747,8 +1405,8 @@
     "source": "probe:sentinel-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "fb0b2f3d9e1253fa45790fce7170267db3138969cd417441f8ccab06cc60f3d2",
-    "probe_c_sha256": "9950bdc49765514ac20201861528bfcd7468ce2d0f1cc31be594ccc6ee7e0e10",
+    "observer_sha256": "373bc3ed31c592e579699302fc1bcb31f45ea8b93ca2401d760d5bfc26eb24b1",
+    "probe_c_sha256": "a7145e530439bb153f9195efb158ab31a709ac468c494a1096b9697bab03640a",
     "alignments": [
       0,
       1,
@@ -949,6 +1607,116 @@
                   "span": 4
                 }
               }
+            },
+            "shared": {
+              "pollfd": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                2,
+                6,
+                2
+              ],
+              "timespec": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerspec": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "timeval": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerval": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "kernel_sigset": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "pselect6_sigarg": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "counter": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "fdset_word": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "rlimit64": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "cap_header": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                4
+              ],
+              "cap_data_legacy": [
+                12,
+                1,
+                0,
+                12
+              ],
+              "cap_data": [
+                24,
+                1,
+                0,
+                24
+              ],
+              "timezone": [
+                8,
+                1,
+                0,
+                8
+              ],
+              "robust_list_head": [
+                24,
+                1,
+                0,
+                24
+              ]
             }
           },
           "clang": {
@@ -1061,8 +1829,134 @@
                   "span": 4
                 }
               }
+            },
+            "shared": {
+              "pollfd": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                2,
+                6,
+                2
+              ],
+              "timespec": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerspec": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "timeval": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerval": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "kernel_sigset": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "pselect6_sigarg": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "counter": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "fdset_word": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "rlimit64": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "cap_header": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                4
+              ],
+              "cap_data_legacy": [
+                12,
+                1,
+                0,
+                12
+              ],
+              "cap_data": [
+                24,
+                1,
+                0,
+                24
+              ],
+              "timezone": [
+                8,
+                1,
+                0,
+                8
+              ],
+              "robust_list_head": [
+                24,
+                1,
+                0,
+                24
+              ]
             }
           }
+        },
+        "shared_calls": {
+          "ppoll": 73,
+          "pselect6": 72,
+          "epoll_pwait": 22,
+          "rt_sigprocmask": 135,
+          "utimensat": 88,
+          "getitimer": 102,
+          "timerfd_settime": 86,
+          "timerfd_gettime": 87,
+          "read": 63,
+          "write": 64,
+          "capget": 90,
+          "get_robust_list": 100,
+          "gettimeofday": 169,
+          "prlimit64": 261
         }
       },
       "glibc": {
@@ -1253,6 +2147,116 @@
                   "span": 4
                 }
               }
+            },
+            "shared": {
+              "pollfd": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                2,
+                6,
+                2
+              ],
+              "timespec": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerspec": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "timeval": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerval": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "kernel_sigset": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "pselect6_sigarg": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "counter": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "fdset_word": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "rlimit64": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "cap_header": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                4
+              ],
+              "cap_data_legacy": [
+                12,
+                1,
+                0,
+                12
+              ],
+              "cap_data": [
+                24,
+                1,
+                0,
+                24
+              ],
+              "timezone": [
+                8,
+                1,
+                0,
+                8
+              ],
+              "robust_list_head": [
+                24,
+                1,
+                0,
+                24
+              ]
             }
           },
           "clang": {
@@ -1365,8 +2369,134 @@
                   "span": 4
                 }
               }
+            },
+            "shared": {
+              "pollfd": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                2,
+                6,
+                2
+              ],
+              "timespec": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerspec": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "timeval": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "itimerval": [
+                32,
+                8,
+                0,
+                16,
+                16,
+                16
+              ],
+              "kernel_sigset": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "pselect6_sigarg": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "counter": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "fdset_word": [
+                8,
+                8,
+                0,
+                8
+              ],
+              "rlimit64": [
+                16,
+                8,
+                0,
+                8,
+                8,
+                8
+              ],
+              "cap_header": [
+                8,
+                4,
+                0,
+                4,
+                4,
+                4
+              ],
+              "cap_data_legacy": [
+                12,
+                1,
+                0,
+                12
+              ],
+              "cap_data": [
+                24,
+                1,
+                0,
+                24
+              ],
+              "timezone": [
+                8,
+                1,
+                0,
+                8
+              ],
+              "robust_list_head": [
+                24,
+                1,
+                0,
+                24
+              ]
             }
           }
+        },
+        "shared_calls": {
+          "ppoll": 73,
+          "pselect6": 72,
+          "epoll_pwait": 22,
+          "rt_sigprocmask": 135,
+          "utimensat": 88,
+          "getitimer": 102,
+          "timerfd_settime": 86,
+          "timerfd_gettime": 87,
+          "read": 63,
+          "write": 64,
+          "capget": 90,
+          "get_robust_list": 100,
+          "gettimeofday": 169,
+          "prlimit64": 261
         }
       }
     },
@@ -1482,6 +2612,192 @@
           "write_fd": {
             "offset": 4,
             "span": 4
+          }
+        }
+      },
+      "pollfd": {
+        "stride": 8,
+        "align": 4,
+        "fields": {
+          "fd": {
+            "offset": 0,
+            "span": 4
+          },
+          "events": {
+            "offset": 4,
+            "span": 2
+          },
+          "revents": {
+            "offset": 6,
+            "span": 2
+          }
+        }
+      },
+      "timespec": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "tv_sec": {
+            "offset": 0,
+            "span": 8
+          },
+          "tv_nsec": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "itimerspec": {
+        "stride": 32,
+        "align": 8,
+        "fields": {
+          "it_interval": {
+            "offset": 0,
+            "span": 16
+          },
+          "it_value": {
+            "offset": 16,
+            "span": 16
+          }
+        }
+      },
+      "timeval": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "tv_sec": {
+            "offset": 0,
+            "span": 8
+          },
+          "tv_usec": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "itimerval": {
+        "stride": 32,
+        "align": 8,
+        "fields": {
+          "it_interval": {
+            "offset": 0,
+            "span": 16
+          },
+          "it_value": {
+            "offset": 16,
+            "span": 16
+          }
+        }
+      },
+      "kernel_sigset": {
+        "stride": 8,
+        "align": 8,
+        "fields": {
+          "bits": {
+            "offset": 0,
+            "span": 8
+          }
+        }
+      },
+      "pselect6_sigarg": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "ss": {
+            "offset": 0,
+            "span": 8
+          },
+          "ss_len": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "counter": {
+        "stride": 8,
+        "align": 8,
+        "fields": {
+          "value": {
+            "offset": 0,
+            "span": 8
+          }
+        }
+      },
+      "fdset_word": {
+        "stride": 8,
+        "align": 8,
+        "fields": {
+          "bits": {
+            "offset": 0,
+            "span": 8
+          }
+        }
+      },
+      "rlimit64": {
+        "stride": 16,
+        "align": 8,
+        "fields": {
+          "rlim_cur": {
+            "offset": 0,
+            "span": 8
+          },
+          "rlim_max": {
+            "offset": 8,
+            "span": 8
+          }
+        }
+      },
+      "cap_header": {
+        "stride": 8,
+        "align": 4,
+        "fields": {
+          "version": {
+            "offset": 0,
+            "span": 4
+          },
+          "pid": {
+            "offset": 4,
+            "span": 4
+          }
+        }
+      },
+      "cap_data_legacy": {
+        "stride": 12,
+        "align": 1,
+        "fields": {
+          "bytes": {
+            "offset": 0,
+            "span": 12
+          }
+        }
+      },
+      "cap_data": {
+        "stride": 24,
+        "align": 1,
+        "fields": {
+          "bytes": {
+            "offset": 0,
+            "span": 24
+          }
+        }
+      },
+      "timezone": {
+        "stride": 8,
+        "align": 1,
+        "fields": {
+          "bytes": {
+            "offset": 0,
+            "span": 8
+          }
+        }
+      },
+      "robust_list_head": {
+        "stride": 24,
+        "align": 1,
+        "fields": {
+          "bytes": {
+            "offset": 0,
+            "span": 24
           }
         }
       }

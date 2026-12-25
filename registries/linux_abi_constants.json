@@ -3,7 +3,8 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "4199b2c0ec3530e5e89cf1595540c7a08b0b1d5abc8d6d3ea9258d7cd3386cbe",
+    "observer_sha256": "5e75485cbabd5f805a1b19226277d8083d084777a4e3c6203f4f18f3f8a047d5",
+    "scanner_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "syscalls": {
       "exit": 60,
       "exit_group": 231,
@@ -656,7 +657,8 @@
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "4199b2c0ec3530e5e89cf1595540c7a08b0b1d5abc8d6d3ea9258d7cd3386cbe",
+    "observer_sha256": "5e75485cbabd5f805a1b19226277d8083d084777a4e3c6203f4f18f3f8a047d5",
+    "scanner_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "syscalls": {
       "exit": 93,
       "exit_group": 94,

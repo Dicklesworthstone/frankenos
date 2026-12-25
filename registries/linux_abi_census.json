@@ -3,7 +3,7 @@
     "source": "probe:census-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "6248708f4d701a34a3637c84181e0b677f8b0cb55e83ee4ea4c0e24ba1a980bd",
+    "observer_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "scan_limit": 512,
     "syscalls": {
       "read": 0,
@@ -391,7 +391,7 @@
     "source": "probe:census-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "6248708f4d701a34a3637c84181e0b677f8b0cb55e83ee4ea4c0e24ba1a980bd",
+    "observer_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "scan_limit": 512,
     "syscalls": {
       "io_setup": 0,
