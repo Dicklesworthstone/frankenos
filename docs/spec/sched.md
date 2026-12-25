@@ -129,8 +129,13 @@ fence. One of the two sees the other. An idle CPU also enters itself in the set
 of idle CPUs and then tries once more to steal. Whoever leaves a thread ready
 that others may take looks into that set afterwards and has the nearest idle CPU
 interrupted (`CpuPort::take_kicks`). One that has left the set in the meantime has
-found something else to do, and then the next one is called. A CPU that finds the queue of another one
-locked does not know what waits there. It does not sleep but looks again.
+found something else to do, and then the next one is called. Whoever calls a CPU takes it
+out of the set, so that nobody else counts on it. A CPU can have been woken for something
+of its own before the call reaches it. So it remembers at its next dispatch that it was
+called. If it then gets a thread or a slice of cleanup, and something still waits anywhere
+that others may do, it calls the CPU without a thread that is nearest to that. A CPU that
+finds the queue of another one locked does not know what waits there. It does not sleep but
+looks again.
 
 **No forgotten waiter for a slot, and no unfair one.** A CPU that leaves a ready
 thread aside because the group has no free slot enters itself at the group, then
@@ -154,12 +159,13 @@ version. A CPU takes them over at its next dispatch when the version is even and
 did not change while it read. Service after the noted count stays in its local
 clock, so none is lost or counted twice.
 
-**After an error** the running thread keeps running. If none ran, the caller
-dispatches again. Until then the CPU counts as idle, so that others can still call
-it for cleanup, which gives memory back. Tickets that could not be taken in for want of memory stay in
-the inbox, in their order. A CPU whose thread has just blocked or ended cannot go
-back to it. Without memory it chooses among the threads that it already has, or
-idles, and its next deadline is now.
+**After an error** the running thread keeps running. Tickets that could not be taken
+in for want of memory stay in the inbox, in their order. A CPU without a thread, or whose
+thread has just blocked or ended, has nobody to go back to. Without memory it chooses among
+the threads that it already has and those that others have for it, and its next deadline is
+now. If it finds none, it idles. A CPU that had no thread before then reports the error, and
+the caller dispatches again. Until then the CPU counts as idle, so that others can still
+call it, also for cleanup, which gives memory back.
 
 `SchedCore` covers threads, groups, slots, their budgets and finalizers. It does not
 have region timers (NUC.10) or direct switches yet. `Scheduler` has them, for one
@@ -280,14 +286,19 @@ verified independently for linearizability over the cross-CPU monotonic clock.
     taken from a lane what it does now, and leaves more that others may do, calls the
     nearest CPU without a thread. So does a CPU at each dispatch whose own lane has such
     work that it may not do yet. Leased CPUs are not called. A CPU that is called in the
-    middle of a slice cannot see to it. It calls the nearest CPU without a thread, which
-    looks for itself.
+    middle of a slice cannot see to it. It takes in the threads that were woken for it, and if
+    something waits anywhere that others may do, it calls the nearest CPU without a thread. A
+    thread that has to run on the CPU of the slice waits for the end of the slice.
   - *Moves.* The place for an open region can move to another CPU. That one accepts it
     first, and only then the old one gives it up. Pinned work stays.
   - *One end.* A region that has a place closes only through its lane (`fos-gmu0o.3.11`).
     A slice cleans a bounded number of places (`clean_region`, see "Funded close" in
-    [nucleus-objects.md](nucleus-objects.md)). `Close` answers `Busy` from the time the
-    place is taken until the lane has heard that the region is clean.
+    [nucleus-objects.md](nucleus-objects.md)). `Close` in the tree does at once what the
+    slices have left, so it must not come before the last of them. `Scheduler` holds the
+    lanes and the tree. There `Close` answers `Busy` from the time the place is taken until
+    the lane has heard that the region is clean. `SchedCore` does not know the tree and
+    cannot refuse. There only the CPU whose slice has found the region clean closes it, and
+    then it tells the lane.
   - *More than reserved.* A cleanup that is not done when its work is used up has no claim
     any more. It runs when no accepted work waits.
   - *Tickets.* A ticket names CPU, place and generation. It is spent when the region is
@@ -589,7 +600,10 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   saved. It fails if that word is stored without `Release` ordering. Another test
   lets two CPUs cross: one falls asleep while the other wakes a thread, or one waits
   for a slot while the other leaves it. Whoever comes second must see the first, and
-  that fails without any one of the full fences. In another a thread leaves the only slot
+  that fails without any one of the full fences between them. In another a CPU falls asleep
+  while a second one saves the registers of a thread that the first may take. Either the
+  first takes it or the second calls it. That fails without the fence before either look, the
+  one at the queues and the one at the set of idle CPUs. In another a thread leaves the only slot
   of its group, and the interrupts that follow come in every order: in none may the slot
   stay free beside an idle CPU. In others two CPUs want the last slot
   of a group and only one may get it, a CPU passes on a slot that it does not use, and

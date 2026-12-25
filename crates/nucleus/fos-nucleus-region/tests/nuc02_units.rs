@@ -6,11 +6,11 @@
 #![forbid(unsafe_code)]
 
 use fos_frame_sync::AllocBudget;
-use fos_nucleus_object::{HandleValue, RegionPhase, Rights};
+use fos_nucleus_object::{CreateOptions, HandleValue, RegionPhase, Rights};
 use fos_nucleus_region::{
-    Budget, CancelKind, GuestId, ObligationDecision, ObligationHolder, ObligationKind,
-    ObligationLeakRecord, Payer, ROOT_REGION, RegionAccount, RegionError, RegionOp, RegionReply,
-    RegionRuntime, Traffic,
+    Budget, CancelKind, GuestId, InvariantViolation, ObligationDecision, ObligationHolder,
+    ObligationKind, ObligationLeakRecord, Payer, ROOT_REGION, RegionAccount, RegionError, RegionOp,
+    RegionReply, RegionRuntime, Traffic,
 };
 
 fn traffic(io_bytes: u64, io_ops: u64) -> Traffic {
@@ -3048,6 +3048,33 @@ fn fos_gmu0o_3_11_slices_and_one_close_end_alike() {
             assert_eq!(sliced.census(), at_once.census());
         }
     }
+
+    // What a clean region gets behind its back is found. The tree that allows it knows the
+    // region as an open one.
+    let b = &mut AllocBudget::unlimited();
+    let (mut rt, id) = region_with_a_device();
+    for op in [
+        RegionOp::Cancel(id),
+        RegionOp::Drain(id),
+        RegionOp::Finalize(id),
+    ] {
+        assert_eq!(rt.step(op, b), Ok(RegionReply::Done));
+    }
+    rt.objects.quiesce_consumer_dma(0).unwrap();
+    assert_eq!(rt.clean(id, usize::MAX, b), Ok(true));
+    rt.verify_invariants().unwrap();
+    let mut all = grant(400, 400, 128);
+    all.memory_limit = 128;
+    let mut open = RegionRuntime::with_budget(all, true, 4096, b).unwrap();
+    let wants = RegionOp::CarveBudget(ROOT_REGION, grant(40, 40, 0));
+    assert_eq!(child(open.step(wants, b)), id);
+    let object = CreateOptions::memory_object(1, 0);
+    let left = rt
+        .objects
+        .create_object(&mut open.core, rt.table_id, id, object, None, b);
+    left.unwrap();
+    let missed = InvariantViolation::CleanupMissed(id);
+    assert_eq!(rt.verify_invariants(), Err(missed));
 }
 
 /// A region with three objects. Another region has a handle to the second one, and a device

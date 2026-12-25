@@ -393,7 +393,7 @@ pub enum RevokeOutcome {
 /// Where the cleanup of a region goes on (`docs/spec/nucleus-objects.md`, "Funded close").
 ///
 /// The region gets no new handle, home object, cell or consumer while it ends. So nothing is
-/// missed behind this place, and none is after the `end` that a list had when its turn came.
+/// missed behind this place, and none is after the end that a list had when its turn came.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CleanupPlace {
     #[default]
@@ -401,6 +401,8 @@ pub enum CleanupPlace {
     Handle {
         table: TableId,
         slot: usize,
+        /// The slots that this table had when its turn came.
+        slots: usize,
         end: TableId,
     },
     Object {
@@ -414,7 +416,8 @@ pub enum CleanupPlace {
     Consumer {
         next: ConsumerId,
         end: ConsumerId,
-        in_use: bool,
+        /// The first one that a device still used when its turn came. Go back to it at the end.
+        busy: Option<ConsumerId>,
     },
     Clean,
 }
@@ -1551,14 +1554,19 @@ impl ObjectManager {
         self.table(table_id)?.snapshot(budget)
     }
 
-    pub fn restore_table(
+    pub fn restore_table<A: RegionAccounting>(
         &mut self,
+        accounting: &A,
         snapshot: &HandleTableSnapshot,
         budget: &mut AllocBudget,
     ) -> Result<TableId, ObjectError> {
         let restored = HandleTable::restore(snapshot, budget)?;
         for slot in restored.slots.as_slice() {
             if let SlotState::Occupied(entry) = slot.state {
+                // A region that ends gets no new handle, because its cleanup may be past it.
+                if accounting.region_phase(entry.owner)? != RegionPhase::Open {
+                    return Err(ObjectError::RegionClosing);
+                }
                 let obj = self
                     .objects
                     .get(entry.object_id)
@@ -3094,22 +3102,31 @@ impl ObjectManager {
     ) -> Result<Cleanup, ObjectError> {
         for _ in 0..steps {
             *place = match *place {
-                CleanupPlace::Start => CleanupPlace::Handle {
-                    table: 0,
-                    slot: 0,
-                    end: self.tables.len(),
-                },
-                CleanupPlace::Handle { table, slot, end } if table < end => {
-                    let slots = &self.tables.as_slice()[table].slots;
-                    let (table, slot) = match slots.get(slot).map(|slot| slot.state) {
-                        None => (table + 1, 0),
-                        Some(SlotState::Occupied(entry)) if entry.owner == region => {
-                            self.drop_handle(accounting, table, slot, &entry, budget)?;
-                            (table, slot + 1)
-                        }
-                        Some(_) => (table, slot + 1),
-                    };
-                    CleanupPlace::Handle { table, slot, end }
+                CleanupPlace::Start => self.first_slot(0, self.tables.len()),
+                CleanupPlace::Handle {
+                    table,
+                    slot,
+                    slots,
+                    end,
+                } if table < end && slot >= slots => self.first_slot(table + 1, end),
+                CleanupPlace::Handle {
+                    table,
+                    slot,
+                    slots,
+                    end,
+                } if table < end => {
+                    let state = self.tables.as_slice()[table].slots.get(slot);
+                    if let Some(SlotState::Occupied(entry)) = state.map(|slot| slot.state)
+                        && entry.owner == region
+                    {
+                        self.drop_handle(accounting, table, slot, &entry, budget)?;
+                    }
+                    CleanupPlace::Handle {
+                        table,
+                        slot: slot + 1,
+                        slots,
+                        end,
+                    }
                 }
                 CleanupPlace::Handle { .. } => CleanupPlace::Object {
                     next: 0,
@@ -3140,9 +3157,9 @@ impl ObjectManager {
                 CleanupPlace::Cell { .. } => CleanupPlace::Consumer {
                     next: 0,
                     end: self.consumers.len(),
-                    in_use: false,
+                    busy: None,
                 },
-                CleanupPlace::Consumer { next, end, in_use } if next < end => {
+                CleanupPlace::Consumer { next, end, busy } if next < end => {
                     let consumer = &self.consumers.as_slice()[next];
                     let own = consumer.consumer_region == region;
                     let ends = consumer.active && (own || self.is_home(region, consumer.object_id));
@@ -3158,18 +3175,25 @@ impl ObjectManager {
                     CleanupPlace::Consumer {
                         next: next + 1,
                         end,
-                        in_use: in_use || stalled,
+                        busy: busy.or(stalled.then_some(next)),
                     }
                 }
                 CleanupPlace::Consumer {
-                    end, in_use: true, ..
+                    end,
+                    busy: Some(first),
+                    ..
                 } => {
                     *place = CleanupPlace::Consumer {
-                        next: 0,
+                        next: first,
                         end,
-                        in_use: false,
+                        busy: None,
                     };
-                    return Ok(Cleanup::InUse);
+                    let consumer = &self.consumers.as_slice()[first];
+                    if consumer.active && consumer.dma_stalled {
+                        return Ok(Cleanup::InUse);
+                    }
+                    // The device has finished since then.
+                    *place
                 }
                 CleanupPlace::Consumer { .. } => CleanupPlace::Clean,
                 CleanupPlace::Clean => break,
@@ -3180,6 +3204,16 @@ impl ObjectManager {
         } else {
             Cleanup::More
         })
+    }
+
+    /// The cleanup comes to this handle table.
+    fn first_slot(&self, table: TableId, end: TableId) -> CleanupPlace {
+        CleanupPlace::Handle {
+            table,
+            slot: 0,
+            slots: self.tables.get(table).map_or(0, |table| table.slots.len()),
+            end,
+        }
     }
 
     fn is_home(&self, region: RegionId, object_id: ObjectId) -> bool {
@@ -3228,7 +3262,11 @@ impl ObjectManager {
             CleanupPlace::Consumer { next, .. } => (ALL, 0, ALL, ALL, next),
             CleanupPlace::Clean => (ALL, 0, ALL, ALL, ALL),
         };
-        let stalls = matches!(place, CleanupPlace::Consumer { in_use: true, .. });
+        // From the first one that was busy on, all of them have their turn again.
+        let again = match place {
+            CleanupPlace::Consumer { busy, .. } => busy.unwrap_or(ALL),
+            _ => ALL,
+        };
         let tables = self
             .tables
             .as_slice()
@@ -3248,6 +3286,7 @@ impl ObjectManager {
         });
         let mut objects = self.objects.as_slice().iter().take(objects);
         let mut cells = self.cells.as_slice().iter().take(cells);
+        let consumers = consumers.min(again);
         let mut consumers = self.consumers.as_slice().iter().take(consumers);
         handles.all(|owner| owner != region)
             && objects.all(|o| o.home != region || o.revoked)
@@ -3255,7 +3294,7 @@ impl ObjectManager {
                 .all(|c| c.state != CellDrainState::Active || !self.is_home(region, c.object_id))
             && consumers.all(|c| {
                 let ends = c.consumer_region == region || self.is_home(region, c.object_id);
-                !(c.active && ends) || (stalls && c.dma_stalled)
+                !(c.active && ends)
             })
     }
 

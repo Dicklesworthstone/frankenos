@@ -239,7 +239,7 @@ impl KernelThreads {
     pub fn look<M: Machine>(&self, machine: &M) -> Result<Turn, SchedError> {
         self.act(machine, |own, now, budget, at| {
             if own.slice.is_some() {
-                self.core.pass_call_on(&mut own.port, at)?;
+                self.core.pass_call_on(&mut own.port, budget, at)?;
                 return Ok(None);
             }
             self.core.tick(&mut own.port, now, budget, at).map(Some)

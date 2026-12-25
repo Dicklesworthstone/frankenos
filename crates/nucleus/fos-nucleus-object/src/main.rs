@@ -411,7 +411,7 @@ fn cmd_gen_exhaust() -> Result<(), String> {
         .snapshot_table(table, &mut budget)
         .map_err(|e| format!("snapshot failed: {e:?}"))?;
     let restored = mgr
-        .restore_table(&snap, &mut budget)
+        .restore_table(&ledger, &snap, &mut budget)
         .map_err(|e| format!("restore failed: {e:?}"))?;
     mgr.release(&mut ledger, restored, h1_g1, &mut budget)
         .map_err(|e| format!("rel restored h1_g1 failed: {e:?}"))?;
@@ -937,7 +937,7 @@ fn slot_reuse(steps: &mut Steps) -> Result<(), String> {
         .snapshot_table(table, &mut scratch)
         .map_err(|e| fail("snapshot", e))?;
     let restored = mgr
-        .restore_table(&snap, &mut scratch)
+        .restore_table(&ledger, &snap, &mut scratch)
         .map_err(|e| fail("restore", e))?;
     steps.note("restored_slots", slot_states(&mgr, restored));
     for (step, high_water) in [
@@ -965,7 +965,7 @@ fn slot_reuse(steps: &mut Steps) -> Result<(), String> {
             max_generation: 2,
             slots,
         };
-        let result = mgr.restore_table(&forged, &mut scratch);
+        let result = mgr.restore_table(&ledger, &forged, &mut scratch);
         steps.text(
             step,
             match result {

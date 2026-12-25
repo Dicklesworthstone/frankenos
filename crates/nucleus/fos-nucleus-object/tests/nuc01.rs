@@ -112,7 +112,7 @@ fn fos_vet_s4e_object_kinds_slot_generation_exhaustion_and_restore() {
 
     // Snapshot & restore preserves retired slot 0 and rejects corrupted/wrapping snapshots.
     let mut snap = mgr.snapshot_table(table, &mut budget).unwrap();
-    let restored = mgr.restore_table(&snap, &mut budget).unwrap();
+    let restored = mgr.restore_table(&ledger, &snap, &mut budget).unwrap();
     assert_eq!(mgr.table(restored).unwrap().retired_exhausted_count(), 1);
 
     let mut bad_slots = fos_nucleus_collections::FallibleVec::new();
@@ -999,7 +999,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         .object_id;
     assert_eq!(mgr.objects()[ref_oid].refcount, 1);
     let good_snap = mgr.snapshot_table(t_ref, &mut budget).unwrap();
-    let restored_t = mgr.restore_table(&good_snap, &mut budget).unwrap();
+    let restored_t = mgr.restore_table(&ledger, &good_snap, &mut budget).unwrap();
     assert_eq!(mgr.objects()[ref_oid].refcount, 2);
     mgr.release(&mut ledger, restored_t, h_ref, &mut budget)
         .unwrap();
@@ -1012,7 +1012,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         entry.object_id = 9999;
     }
     assert_eq!(
-        mgr.restore_table(&dangling_snap, &mut budget),
+        mgr.restore_table(&ledger, &dangling_snap, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
 
@@ -1096,7 +1096,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
     // 2. Restoring a snapshot referencing an already-retired (even unrevoked) object MUST fail
     //    closed with `InvalidSnapshot` instead of resurrecting a live handle to retired memory.
     assert_eq!(
-        mgr.restore_table(&retired_snap_before_release, &mut budget),
+        mgr.restore_table(&ledger, &retired_snap_before_release, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
 
@@ -1146,7 +1146,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         entry.revocation_chain = entry.revocation_chain.try_push(a_cell_id).unwrap();
     }
     assert_eq!(
-        mgr.restore_table(&cross_cell_snap, &mut budget),
+        mgr.restore_table(&ledger, &cross_cell_snap, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
 
@@ -1167,7 +1167,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         entry.rights = entry.rights.union(Rights::EXECUTE);
     }
     assert_eq!(
-        mgr.restore_table(&exec_smuggle, &mut budget),
+        mgr.restore_table(&ledger, &exec_smuggle, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
     let mut rehome_smuggle = mgr.snapshot_table(t_p3, &mut budget).unwrap();
@@ -1177,7 +1177,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         entry.rights = entry.rights.union(Rights::REHOME);
     }
     assert_eq!(
-        mgr.restore_table(&rehome_smuggle, &mut budget),
+        mgr.restore_table(&ledger, &rehome_smuggle, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
 
@@ -1228,7 +1228,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         entry.rights = entry.rights.union(Rights::MAP_WRITE);
     }
     assert_eq!(
-        mgr.restore_table(&wx_snap, &mut budget),
+        mgr.restore_table(&ledger, &wx_snap, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
 
@@ -1286,7 +1286,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
             .unwrap();
     }
     assert_eq!(
-        mgr.restore_table(&stripped_chain, &mut budget),
+        mgr.restore_table(&ledger, &stripped_chain, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
 
@@ -1384,7 +1384,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         entry.flags.custody_bound = false;
     }
     assert_eq!(
-        mgr.restore_table(&stripped_flag, &mut budget),
+        mgr.restore_table(&ledger, &stripped_flag, &mut budget),
         Err(ObjectError::InvalidSnapshot)
     );
 
@@ -1592,7 +1592,7 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
             )
             .unwrap();
         let snap_p7 = mgr.snapshot_table(t_p7_peer, &mut budget).unwrap();
-        let t_p7_restored = mgr.restore_table(&snap_p7, &mut budget).unwrap();
+        let t_p7_restored = mgr.restore_table(&ledger, &snap_p7, &mut budget).unwrap();
         let mem_before_restored_rel = ledger.region(r_p7_peer).unwrap().memory_local;
         let td_before_restored_rel = ledger.region(r_p7_peer).unwrap().cpu_protected;
         mgr.release(&mut ledger, t_p7_restored, h_snap_src, &mut budget)
@@ -2789,6 +2789,79 @@ fn tangle_differs(before: &ObjectManager, after: &ObjectManager, ended: usize) -
         }
     }
     None
+}
+
+/// The cleanup of a region goes one place at a time. Others go on meanwhile, and what they do
+/// neither keeps it from its end nor brings the region anything back.
+#[test]
+fn fos_gmu0o_3_11_others_do_not_hold_up_a_cleanup() {
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(512, 512, 512, true, &mut budget).unwrap();
+    let ends = ledger.open_child(0, 1, 64, 64, 64, &mut budget).unwrap();
+    let other = ledger.open_child(0, 1, 256, 256, 256, &mut budget).unwrap();
+    let mut mgr = ObjectManager::new(true);
+    let table = mgr
+        .create_table(1, usize::MAX, u64::MAX, &mut budget)
+        .unwrap();
+    let new = |mgr: &mut ObjectManager, ledger: &mut SimpleRegionLedger, home| {
+        let object = CreateOptions::memory_object(1, 0);
+        let mut budget = AllocBudget::unlimited();
+        mgr.create_object(ledger, table, home, object, None, &mut budget)
+            .unwrap()
+    };
+    let handle = new(&mut mgr, &mut ledger, ends);
+    let spec = ConsumerSpec {
+        table_id: table,
+        handle,
+        consumer_region: other,
+        kind: ConsumerKind::DeviceDma,
+        dma_stalled: true,
+    };
+    let device = mgr
+        .register_consumer(&mut ledger, spec, &mut budget)
+        .unwrap();
+    let mapping = ConsumerSpec {
+        kind: ConsumerKind::Mapping,
+        dma_stalled: false,
+        ..spec
+    };
+    mgr.register_consumer(&mut ledger, mapping, &mut budget)
+        .unwrap();
+    let slow = mgr
+        .register_consumer(&mut ledger, spec, &mut budget)
+        .unwrap();
+    let before = mgr.snapshot_table(table, &mut budget).unwrap();
+    ledger.set_phase(ends, RegionPhase::Finalizing).unwrap();
+    assert!(!mgr.is_clean_behind(ends, CleanupPlace::Clean));
+
+    // Another region gets a new handle in the same table for each place.
+    let mut place = CleanupPlace::Start;
+    let mut slices = 0;
+    while !matches!(place, CleanupPlace::Consumer { next: 1, .. }) {
+        let got = mgr.clean_region(&mut ledger, ends, &mut place, 1, &mut budget);
+        assert_eq!(got, Ok(Cleanup::More), "{place:?}");
+        new(&mut mgr, &mut ledger, other);
+        assert!(mgr.is_clean_behind(ends, place), "{place:?}");
+        slices += 1;
+        assert!(slices < 100, "the table grows as fast as the cleanup goes");
+    }
+    // The first device finishes when the cleanup is past it, and the second one after that.
+    for (finishes, then, left) in [(device, Cleanup::InUse, 1), (slow, Cleanup::Retired, 0)] {
+        mgr.quiesce_consumer_dma(finishes).unwrap();
+        assert!(mgr.is_clean_behind(ends, place), "{place:?}");
+        let got = mgr.clean_region(&mut ledger, ends, &mut place, usize::MAX, &mut budget);
+        assert_eq!(got, Ok(then));
+        let active = mgr.consumers().iter().filter(|consumer| consumer.active);
+        assert_eq!(active.count(), left);
+    }
+    assert!(mgr.is_clean_behind(ends, place));
+
+    // A table from before that would bring the handle back.
+    assert_eq!(
+        mgr.restore_table(&ledger, &before, &mut budget),
+        Err(ObjectError::RegionClosing)
+    );
+    assert!(mgr.table(1).is_err(), "there is still one table");
 }
 
 /// `fos-gmu0o.3.11`: a region cleaned in slices ends like one that is cleaned at once. A slice

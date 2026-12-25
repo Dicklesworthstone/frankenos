@@ -454,6 +454,7 @@ ISOLATED = {
                 "fos_gmu0o_19_lost_object_events_are_counted",
                 "fos_1zh46_an_object_out_of_reach_costs_its_home_nothing",
                 "fos_gmu0o_3_11_a_region_is_cleaned_in_slices",
+                "fos_gmu0o_3_11_others_do_not_hold_up_a_cleanup",
             ],
             "nuc01_e2e": [
                 "nuc01_e2e_harness_passes_controls",
@@ -828,6 +829,7 @@ ISOLATED = {
                 "fos_8jmrg_two_cpus_that_want_the_last_slot_get_it_once",
                 "fos_8jmrg_a_thread_that_goes_hides_no_other",
                 "fos_8jmrg_a_cpu_leaves_a_blocked_thread_without_any_memory",
+                "fos_gmu0o_3_11_an_idle_cpu_and_a_free_thread_find_each_other",
             ],
         },
     ),

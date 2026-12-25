@@ -30931,6 +30931,10 @@ mod tests {
         (call(HANDLE_CLOSE_ID, handle), Seen::Call(0, 0))
     }
 
+    fn revokes(handle: u64) -> (LoadedStop, Seen) {
+        (call(HANDLE_REVOKE_ID, handle), Seen::Call(0, 0))
+    }
+
     fn sends(via: u64, carried: u64) -> (LoadedStop, Seen) {
         let rights = Rights::READ.bits();
         let args = [WINDOW.base + 2 * PAGE as u64, 8, rights, 0];
@@ -31022,6 +31026,12 @@ mod tests {
         let mut calls = start.to_vec();
         calls.extend([waits, closes(b), ended, closes(a)]);
         calls.extend(later);
+        makes(&calls, None);
+        // The end that waits for it can also be revoked.
+        let mut calls = std::vec![opens(a, b), opens(c, d), sends(b, c)];
+        calls.extend([waits, revokes(a), ended, closes(a), closes(b)]);
+        calls.push(opens(later_a, later_b));
+        calls.extend([sends(later_b, 0), hears(later_a, Ok((8, 0)))]);
         makes(&calls, None);
         // The sender may close first. What it has sent still arrives, and `c` with it.
         let mut calls = start.to_vec();
