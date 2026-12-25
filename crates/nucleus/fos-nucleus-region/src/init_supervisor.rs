@@ -406,6 +406,11 @@ impl InitSupervisor {
         let n = self.services.len();
         self.graph_validated = false;
         self.topo_order.clear();
+        // The whole ring, before anything starts. With a full heap a running service can then
+        // still fault, stop, close and be replaced on record (`fos-gmu0o.19`, plan §7.5).
+        self.audit_ring
+            .try_reserve(SERIAL_AUDIT_RING_CAP - self.audit_ring.len(), budget)
+            .map_err(|_| InitError::OutOfMemory)?;
 
         let mut indegree: FallibleVec<usize> =
             FallibleVec::try_with_capacity(n, budget).map_err(|_| InitError::OutOfMemory)?;
@@ -540,27 +545,19 @@ impl InitSupervisor {
                 .count();
         if ord_free.saturating_add(res_free) < needed || ring_free < needed {
             if allow_init_reserve {
-                self.mode = SupervisorMode::AuditDegradedRecovery;
-                return Err(InitError::AuditReserveExhausted);
+                return Err(self.audit_reserve_used_up());
             }
             return Err(InitError::OrdinaryAuditFull);
         }
         Ok(())
     }
 
-    fn try_reserve_audit(
-        &mut self,
-        needed: usize,
-        budget: &mut AllocBudget,
-    ) -> Result<(), InitError> {
-        let cap_gap = SERIAL_AUDIT_RING_CAP.saturating_sub(self.audit_ring.len());
-        let to_reserve = needed.min(cap_gap);
-        if to_reserve > 0 {
-            self.audit_ring
-                .try_reserve(to_reserve, budget)
-                .map_err(|_| InitError::OutOfMemory)?;
+    /// A lack of audit room must not hide that a critical service gave up or that all are stopping.
+    fn audit_reserve_used_up(&mut self) -> InitError {
+        if self.mode == SupervisorMode::Normal {
+            self.mode = SupervisorMode::AuditDegradedRecovery;
         }
-        Ok(())
+        InitError::AuditReserveExhausted
     }
 
     fn emit_audit(
@@ -578,8 +575,7 @@ impl InitSupervisor {
             if self.init_reserve_used < self.init_reserve_capacity {
                 AuditPool::InitReserve
             } else {
-                self.mode = SupervisorMode::AuditDegradedRecovery;
-                return Err(InitError::AuditReserveExhausted);
+                return Err(self.audit_reserve_used_up());
             }
         } else {
             return Err(InitError::OrdinaryAuditFull);
@@ -607,8 +603,7 @@ impl InitSupervisor {
                 .position(|l| l.drained_to_serial)
             else {
                 if allow_init_reserve {
-                    self.mode = SupervisorMode::AuditDegradedRecovery;
-                    return Err(InitError::AuditReserveExhausted);
+                    return Err(self.audit_reserve_used_up());
                 }
                 return Err(InitError::OrdinaryAuditFull);
             };
@@ -984,8 +979,7 @@ impl InitSupervisor {
         };
         if ord_free.saturating_add(res_free) < 2 {
             if slot.manifest.pinned_boot_chain {
-                self.mode = SupervisorMode::AuditDegradedRecovery;
-                return Err(InitError::AuditReserveExhausted);
+                return Err(self.audit_reserve_used_up());
             }
             return Err(InitError::OrdinaryAuditFull);
         }
@@ -998,14 +992,10 @@ impl InitSupervisor {
                 .count();
         if ring_free < 2 {
             if slot.manifest.pinned_boot_chain {
-                self.mode = SupervisorMode::AuditDegradedRecovery;
-                return Err(InitError::AuditReserveExhausted);
+                return Err(self.audit_reserve_used_up());
             }
             return Err(InitError::OrdinaryAuditFull);
         }
-        // Pre-reserve audit ring backing storage for BOTH restart records so an OOM on the
-        // second record cannot leave a leaked partial grant-rederivation audit record.
-        self.try_reserve_audit(2, budget)?;
         let _ = self.emit_audit(
             now_tick,
             service_id,
@@ -1651,13 +1641,12 @@ impl KernelServiceSupervisor {
             }
         }
 
-        // Pre-reserve supervisor audit and live-binding slots BEFORE touching
+        // Pre-reserve the live-binding slot BEFORE touching
         // bootfs/RegionRuntime/ProcessManager so Step 5 and binding publication can never OOM
         // and leave InitSupervisor desynchronized from KernelServiceSupervisor!
         let needed_audit = if is_restart { 2 } else { 1 };
         self.supervisor
             .ensure_audit_headroom(slot.manifest.pinned_boot_chain, needed_audit)?;
-        self.supervisor.try_reserve_audit(needed_audit, budget)?;
         self.bindings
             .try_reserve(1, budget)
             .map_err(|_| InitError::OutOfMemory)?;
@@ -2054,11 +2043,10 @@ impl KernelServiceSupervisor {
         let inst = self
             .active_instance(service_id)
             .ok_or(KernelServiceError::ServiceNotLaunched)?;
-        // Validate & pre-reserve audit capacity BEFORE mutating RegionRuntime so OOM or audit
+        // Validate audit capacity BEFORE mutating RegionRuntime so audit
         // exhaustion can never leave RegionRuntime and InitSupervisor desynchronized!
         self.supervisor
             .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
-        self.supervisor.try_reserve_audit(1, budget)?;
 
         let phase = regions.core.account(inst.kernel_region)?.phase;
         if phase == RegionPhase::Open {
@@ -2105,7 +2093,6 @@ impl KernelServiceSupervisor {
         // Fail closed BEFORE mutating RegionRuntime/ProcessManager if audit cannot record closure!
         self.supervisor
             .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
-        self.supervisor.try_reserve_audit(1, budget)?;
 
         let prev_closed_len = regions.closed_events().len();
         if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Draining {
@@ -2182,7 +2169,6 @@ impl KernelServiceSupervisor {
         // Fail closed BEFORE mutating RegionRuntime/ProcessManager if audit cannot record shutdown!
         self.supervisor
             .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
-        self.supervisor.try_reserve_audit(1, budget)?;
 
         let prev_closed_len = regions.closed_events().len();
         if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Open {

@@ -1393,276 +1393,276 @@ fn pass1_fresh_eyes_regressions_replace_io_buffer_drain_and_stalled_region_retir
         let t_p7_home = mgr.create_table(7, 16, u64::MAX, &mut budget).unwrap();
         let t_p7_peer = mgr.create_table(7, 16, u64::MAX, &mut budget).unwrap();
 
-    // OBJ-1: DMA-stalled consumer ahead of unstalled mapping must not starve max_teardown_steps=1.
-    let h_dma_obj = mgr
-        .create_object(
-            &mut ledger,
-            t_p7_home,
-            r_p7_home,
-            CreateOptions::memory_object(701, 0),
-            None,
-            &mut budget,
-        )
-        .unwrap();
-    let (h_dma_der, rev_dma_cell) = mgr
-        .derive_revocable(
-            &mut ledger,
-            t_p7_home,
-            h_dma_obj,
-            Rights::READ.union(Rights::MAP_READ).union(Rights::DMA_READ),
-            DeriveOptions { unmaps: true },
-            &mut budget,
-        )
-        .unwrap();
-    let c_stalled = mgr
-        .register_consumer(
-            &mut ledger,
-            ConsumerSpec {
-                table_id: t_p7_home,
-                handle: h_dma_der,
-                consumer_region: r_p7_peer,
-                kind: ConsumerKind::DeviceDma,
-                dma_stalled: true,
-            },
-            &mut budget,
-        )
-        .unwrap();
-    let _c_unstalled = mgr
-        .register_consumer(
-            &mut ledger,
-            ConsumerSpec {
-                table_id: t_p7_home,
-                handle: h_dma_der,
-                consumer_region: r_p7_peer,
-                kind: ConsumerKind::Mapping,
-                dma_stalled: false,
-            },
-            &mut budget,
-        )
-        .unwrap();
-    assert_eq!(
-        mgr.revoke_cell(&mut ledger, t_p7_home, rev_dma_cell, 1, &mut budget),
-        Ok(RevokeOutcome::Draining)
-    );
-    // Unstalled mapping behind c_stalled MUST have been torn down in 1 step!
-    assert_eq!(mgr.census().active_consumers_on_revoked_cells, 1);
-    let _c_unstalled_whole = mgr
-        .register_consumer(
-            &mut ledger,
-            ConsumerSpec {
-                table_id: t_p7_home,
-                handle: h_dma_obj,
-                consumer_region: r_p7_peer,
-                kind: ConsumerKind::Mapping,
-                dma_stalled: false,
-            },
-            &mut budget,
-        )
-        .unwrap();
-    assert_eq!(
-        mgr.teardown_region_consumers(&mut ledger, r_p7_peer, 1, &mut budget),
-        Ok(1)
-    );
-    let _c_unstalled_whole2 = mgr
-        .register_consumer(
-            &mut ledger,
-            ConsumerSpec {
-                table_id: t_p7_home,
-                handle: h_dma_obj,
-                consumer_region: r_p7_peer,
-                kind: ConsumerKind::Mapping,
-                dma_stalled: false,
-            },
-            &mut budget,
-        )
-        .unwrap();
-    assert_eq!(
-        mgr.revoke_whole_object(&mut ledger, t_p7_home, h_dma_obj, 1, &mut budget),
-        Ok(RevokeOutcome::Draining)
-    );
-    assert_eq!(mgr.census().active_consumers_on_revoked_objects, 1);
-    mgr.quiesce_consumer_dma(c_stalled).unwrap();
-    assert_eq!(
-        mgr.revoke_cell(&mut ledger, t_p7_home, rev_dma_cell, 1, &mut budget),
-        Ok(RevokeOutcome::Retired)
-    );
-    assert_eq!(mgr.census().active_consumers_on_revoked_objects, 0);
+        // OBJ-1: DMA-stalled consumer ahead of unstalled mapping must not starve max_teardown_steps=1.
+        let h_dma_obj = mgr
+            .create_object(
+                &mut ledger,
+                t_p7_home,
+                r_p7_home,
+                CreateOptions::memory_object(701, 0),
+                None,
+                &mut budget,
+            )
+            .unwrap();
+        let (h_dma_der, rev_dma_cell) = mgr
+            .derive_revocable(
+                &mut ledger,
+                t_p7_home,
+                h_dma_obj,
+                Rights::READ.union(Rights::MAP_READ).union(Rights::DMA_READ),
+                DeriveOptions { unmaps: true },
+                &mut budget,
+            )
+            .unwrap();
+        let c_stalled = mgr
+            .register_consumer(
+                &mut ledger,
+                ConsumerSpec {
+                    table_id: t_p7_home,
+                    handle: h_dma_der,
+                    consumer_region: r_p7_peer,
+                    kind: ConsumerKind::DeviceDma,
+                    dma_stalled: true,
+                },
+                &mut budget,
+            )
+            .unwrap();
+        let _c_unstalled = mgr
+            .register_consumer(
+                &mut ledger,
+                ConsumerSpec {
+                    table_id: t_p7_home,
+                    handle: h_dma_der,
+                    consumer_region: r_p7_peer,
+                    kind: ConsumerKind::Mapping,
+                    dma_stalled: false,
+                },
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.revoke_cell(&mut ledger, t_p7_home, rev_dma_cell, 1, &mut budget),
+            Ok(RevokeOutcome::Draining)
+        );
+        // Unstalled mapping behind c_stalled MUST have been torn down in 1 step!
+        assert_eq!(mgr.census().active_consumers_on_revoked_cells, 1);
+        let _c_unstalled_whole = mgr
+            .register_consumer(
+                &mut ledger,
+                ConsumerSpec {
+                    table_id: t_p7_home,
+                    handle: h_dma_obj,
+                    consumer_region: r_p7_peer,
+                    kind: ConsumerKind::Mapping,
+                    dma_stalled: false,
+                },
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.teardown_region_consumers(&mut ledger, r_p7_peer, 1, &mut budget),
+            Ok(1)
+        );
+        let _c_unstalled_whole2 = mgr
+            .register_consumer(
+                &mut ledger,
+                ConsumerSpec {
+                    table_id: t_p7_home,
+                    handle: h_dma_obj,
+                    consumer_region: r_p7_peer,
+                    kind: ConsumerKind::Mapping,
+                    dma_stalled: false,
+                },
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.revoke_whole_object(&mut ledger, t_p7_home, h_dma_obj, 1, &mut budget),
+            Ok(RevokeOutcome::Draining)
+        );
+        assert_eq!(mgr.census().active_consumers_on_revoked_objects, 1);
+        mgr.quiesce_consumer_dma(c_stalled).unwrap();
+        assert_eq!(
+            mgr.revoke_cell(&mut ledger, t_p7_home, rev_dma_cell, 1, &mut budget),
+            Ok(RevokeOutcome::Retired)
+        );
+        assert_eq!(mgr.census().active_consumers_on_revoked_objects, 0);
 
-    // OBJ-3: `object_rehome` must refuse EntryFlags-confined handles (borrowed/nondelegable).
-    let mut b_rehome_opts = CreateOptions::memory_object(702, 0);
-    b_rehome_opts.entry_flags.borrowed = true;
-    let h_b_rehome = mgr
-        .create_object(
-            &mut ledger,
-            t_p7_home,
-            r_p7_home,
-            b_rehome_opts,
-            None,
-            &mut budget,
-        )
-        .unwrap();
-    assert_eq!(
-        mgr.object_rehome(&mut ledger, t_p7_home, h_b_rehome, r_p7_peer, &mut budget),
-        Err(ObjectError::NotRehomeable)
-    );
-    let mut nd_rehome_opts = CreateOptions::memory_object(703, 0);
-    nd_rehome_opts.entry_flags.nondelegable = true;
-    let h_nd_rehome = mgr
-        .create_object(
-            &mut ledger,
-            t_p7_home,
-            r_p7_home,
-            nd_rehome_opts,
-            None,
-            &mut budget,
-        )
-        .unwrap();
-    assert_eq!(
-        mgr.object_rehome(&mut ledger, t_p7_home, h_nd_rehome, r_p7_peer, &mut budget),
-        Err(ObjectError::NotRehomeable)
-    );
+        // OBJ-3: `object_rehome` must refuse EntryFlags-confined handles (borrowed/nondelegable).
+        let mut b_rehome_opts = CreateOptions::memory_object(702, 0);
+        b_rehome_opts.entry_flags.borrowed = true;
+        let h_b_rehome = mgr
+            .create_object(
+                &mut ledger,
+                t_p7_home,
+                r_p7_home,
+                b_rehome_opts,
+                None,
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.object_rehome(&mut ledger, t_p7_home, h_b_rehome, r_p7_peer, &mut budget),
+            Err(ObjectError::NotRehomeable)
+        );
+        let mut nd_rehome_opts = CreateOptions::memory_object(703, 0);
+        nd_rehome_opts.entry_flags.nondelegable = true;
+        let h_nd_rehome = mgr
+            .create_object(
+                &mut ledger,
+                t_p7_home,
+                r_p7_home,
+                nd_rehome_opts,
+                None,
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.object_rehome(&mut ledger, t_p7_home, h_nd_rehome, r_p7_peer, &mut budget),
+            Err(ObjectError::NotRehomeable)
+        );
 
-    // OBJ-4: `revoke_cell` on an ancestor cell must also fence and retire descendant cells.
-    let h_tree = mgr
-        .create_object(
-            &mut ledger,
-            t_p7_home,
-            r_p7_home,
-            CreateOptions::memory_object(704, 0),
-            None,
-            &mut budget,
-        )
-        .unwrap();
-    let (h_c1, rev_c1) = mgr
-        .derive_revocable(
-            &mut ledger,
-            t_p7_home,
-            h_tree,
-            Rights::READ
-                .union(Rights::MAP_READ)
-                .union(Rights::DUPLICATE)
-                .union(Rights::DERIVE_REVOCABLE),
-            DeriveOptions { unmaps: true },
-            &mut budget,
-        )
-        .unwrap();
-    let (h_c2, rev_c2) = mgr
-        .derive_revocable(
-            &mut ledger,
-            t_p7_home,
-            h_c1,
-            Rights::READ.union(Rights::MAP_READ),
-            DeriveOptions { unmaps: true },
-            &mut budget,
-        )
-        .unwrap();
-    let _c_desc = mgr
-        .register_consumer(
-            &mut ledger,
-            ConsumerSpec {
-                table_id: t_p7_home,
-                handle: h_c2,
-                consumer_region: r_p7_peer,
-                kind: ConsumerKind::Mapping,
-                dma_stalled: false,
-            },
-            &mut budget,
-        )
-        .unwrap();
-    assert_eq!(
-        mgr.revoke_cell(&mut ledger, t_p7_home, rev_c1, 8, &mut budget),
-        Ok(RevokeOutcome::Retired)
-    );
-    assert_eq!(mgr.revoker_is_retired(&ledger, t_p7_home, rev_c1), Ok(true));
-    assert_eq!(mgr.revoker_is_retired(&ledger, t_p7_home, rev_c2), Ok(true));
+        // OBJ-4: `revoke_cell` on an ancestor cell must also fence and retire descendant cells.
+        let h_tree = mgr
+            .create_object(
+                &mut ledger,
+                t_p7_home,
+                r_p7_home,
+                CreateOptions::memory_object(704, 0),
+                None,
+                &mut budget,
+            )
+            .unwrap();
+        let (h_c1, rev_c1) = mgr
+            .derive_revocable(
+                &mut ledger,
+                t_p7_home,
+                h_tree,
+                Rights::READ
+                    .union(Rights::MAP_READ)
+                    .union(Rights::DUPLICATE)
+                    .union(Rights::DERIVE_REVOCABLE),
+                DeriveOptions { unmaps: true },
+                &mut budget,
+            )
+            .unwrap();
+        let (h_c2, rev_c2) = mgr
+            .derive_revocable(
+                &mut ledger,
+                t_p7_home,
+                h_c1,
+                Rights::READ.union(Rights::MAP_READ),
+                DeriveOptions { unmaps: true },
+                &mut budget,
+            )
+            .unwrap();
+        let _c_desc = mgr
+            .register_consumer(
+                &mut ledger,
+                ConsumerSpec {
+                    table_id: t_p7_home,
+                    handle: h_c2,
+                    consumer_region: r_p7_peer,
+                    kind: ConsumerKind::Mapping,
+                    dma_stalled: false,
+                },
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.revoke_cell(&mut ledger, t_p7_home, rev_c1, 8, &mut budget),
+            Ok(RevokeOutcome::Retired)
+        );
+        assert_eq!(mgr.revoker_is_retired(&ledger, t_p7_home, rev_c1), Ok(true));
+        assert_eq!(mgr.revoker_is_retired(&ledger, t_p7_home, rev_c2), Ok(true));
 
-    // OBJ-5: releasing a `restore_table` handle must NOT refund uncharged region accounting.
-    let h_snap_src = mgr
-        .create_object(
-            &mut ledger,
-            t_p7_peer,
-            r_p7_peer,
-            CreateOptions::value_cell(705),
-            None,
-            &mut budget,
-        )
-        .unwrap();
-    let snap_p7 = mgr.snapshot_table(t_p7_peer, &mut budget).unwrap();
-    let t_p7_restored = mgr.restore_table(&snap_p7, &mut budget).unwrap();
-    let mem_before_restored_rel = ledger.region(r_p7_peer).unwrap().memory_local;
-    let td_before_restored_rel = ledger.region(r_p7_peer).unwrap().cpu_protected;
-    mgr.release(&mut ledger, t_p7_restored, h_snap_src, &mut budget)
-        .unwrap();
-    assert_eq!(
-        ledger.region(r_p7_peer).unwrap().memory_local,
-        mem_before_restored_rel
-    );
-    assert_eq!(
-        ledger.region(r_p7_peer).unwrap().cpu_protected,
-        td_before_restored_rel
-    );
-    mgr.release(&mut ledger, t_p7_peer, h_snap_src, &mut budget)
-        .unwrap();
-    assert_eq!(
-        ledger.region(r_p7_peer).unwrap().memory_local,
-        mem_before_restored_rel - 1
-    );
-    assert_eq!(
-        ledger.region(r_p7_peer).unwrap().cpu_protected,
-        td_before_restored_rel - 1
-    );
+        // OBJ-5: releasing a `restore_table` handle must NOT refund uncharged region accounting.
+        let h_snap_src = mgr
+            .create_object(
+                &mut ledger,
+                t_p7_peer,
+                r_p7_peer,
+                CreateOptions::value_cell(705),
+                None,
+                &mut budget,
+            )
+            .unwrap();
+        let snap_p7 = mgr.snapshot_table(t_p7_peer, &mut budget).unwrap();
+        let t_p7_restored = mgr.restore_table(&snap_p7, &mut budget).unwrap();
+        let mem_before_restored_rel = ledger.region(r_p7_peer).unwrap().memory_local;
+        let td_before_restored_rel = ledger.region(r_p7_peer).unwrap().cpu_protected;
+        mgr.release(&mut ledger, t_p7_restored, h_snap_src, &mut budget)
+            .unwrap();
+        assert_eq!(
+            ledger.region(r_p7_peer).unwrap().memory_local,
+            mem_before_restored_rel
+        );
+        assert_eq!(
+            ledger.region(r_p7_peer).unwrap().cpu_protected,
+            td_before_restored_rel
+        );
+        mgr.release(&mut ledger, t_p7_peer, h_snap_src, &mut budget)
+            .unwrap();
+        assert_eq!(
+            ledger.region(r_p7_peer).unwrap().memory_local,
+            mem_before_restored_rel - 1
+        );
+        assert_eq!(
+            ledger.region(r_p7_peer).unwrap().cpu_protected,
+            td_before_restored_rel - 1
+        );
 
-    // OBJ-2: `retire_region_objects` must NOT mark an object retired while foreign handles live.
-    let h_foreign_src = mgr
-        .create_object(
-            &mut ledger,
-            t_p7_home,
-            r_p7_home,
-            CreateOptions::value_cell(706),
-            None,
-            &mut budget,
-        )
-        .unwrap();
-    let oid_foreign = mgr
-        .table(t_p7_home)
-        .unwrap()
-        .lookup_raw(h_foreign_src)
-        .unwrap()
-        .object_id;
-    let h_foreign_peer = mgr
-        .duplicate_to(
-            &mut ledger,
-            TransferSpec {
-                src_table: t_p7_home,
-                handle: h_foreign_src,
-                dst_table: t_p7_peer,
-                dst_region: r_p7_peer,
-                mask: Some(Rights::READ),
-            },
-            &mut budget,
-        )
-        .unwrap();
-    ledger
-        .set_phase(r_p7_home, RegionPhase::Finalizing)
-        .unwrap();
-    assert_eq!(
-        mgr.retire_region_objects(&mut ledger, r_p7_home, 16, &mut budget),
-        Ok(RevokeOutcome::Retired)
-    );
-    assert_eq!(mgr.objects()[oid_foreign].refcount, 1);
-    assert!(!mgr.objects()[oid_foreign].retired);
-    assert!(
+        // OBJ-2: `retire_region_objects` must NOT mark an object retired while foreign handles live.
+        let h_foreign_src = mgr
+            .create_object(
+                &mut ledger,
+                t_p7_home,
+                r_p7_home,
+                CreateOptions::value_cell(706),
+                None,
+                &mut budget,
+            )
+            .unwrap();
+        let oid_foreign = mgr
+            .table(t_p7_home)
+            .unwrap()
+            .lookup_raw(h_foreign_src)
+            .unwrap()
+            .object_id;
+        let h_foreign_peer = mgr
+            .duplicate_to(
+                &mut ledger,
+                TransferSpec {
+                    src_table: t_p7_home,
+                    handle: h_foreign_src,
+                    dst_table: t_p7_peer,
+                    dst_region: r_p7_peer,
+                    mask: Some(Rights::READ),
+                },
+                &mut budget,
+            )
+            .unwrap();
+        ledger
+            .set_phase(r_p7_home, RegionPhase::Finalizing)
+            .unwrap();
+        assert_eq!(
+            mgr.retire_region_objects(&mut ledger, r_p7_home, 16, &mut budget),
+            Ok(RevokeOutcome::Retired)
+        );
+        assert_eq!(mgr.objects()[oid_foreign].refcount, 1);
+        assert!(!mgr.objects()[oid_foreign].retired);
+        assert!(
         !mgr.events().iter().any(|e| matches!(
             e,
             LinearizationEvent::FinalReferenceRetired { object_id, .. } if *object_id == oid_foreign
         )),
         "FinalReferenceRetired must not fire while foreign handle is still held"
     );
-    mgr.release(&mut ledger, t_p7_peer, h_foreign_peer, &mut budget)
-        .unwrap();
-    assert_eq!(mgr.objects()[oid_foreign].refcount, 0);
-    assert!(mgr.objects()[oid_foreign].retired);
-    assert_eq!(
+        mgr.release(&mut ledger, t_p7_peer, h_foreign_peer, &mut budget)
+            .unwrap();
+        assert_eq!(mgr.objects()[oid_foreign].refcount, 0);
+        assert!(mgr.objects()[oid_foreign].retired);
+        assert_eq!(
         mgr.events()
             .iter()
             .filter(|e| matches!(
@@ -2330,6 +2330,144 @@ fn fos_574_unfunded_entry_promotion_is_refused_without_state_change() {
     verify_fos_37ycc_descriptor_aliases_unit_suite();
 }
 
+/// One step in the life of an object. `held` keeps the handles it makes.
+fn object_step(
+    step: usize,
+    mgr: &mut ObjectManager,
+    ledger: &mut SimpleRegionLedger,
+    [parent, home, other]: [usize; 3],
+    held: &mut Vec<HandleValue>,
+    out: &mut AllocBudget,
+) -> Result<(), ObjectError> {
+    const TABLE: usize = 0;
+    let send = |handle| TransferSpec {
+        src_table: TABLE,
+        handle,
+        dst_table: TABLE,
+        dst_region: other,
+        mask: None,
+    };
+    match step {
+        0 => {
+            let accept = CreateOptions {
+                kind: ObjectKind::Region,
+                initial_rights: Rights::ACCEPT_ENTRY,
+                ..CreateOptions::value_cell(0)
+            };
+            held.push(mgr.create_object(ledger, TABLE, parent, accept, Some(parent), out)?);
+        }
+        1 => {
+            let memory = CreateOptions::memory_object(7, 1);
+            held.push(mgr.create_object(ledger, TABLE, home, memory, None, out)?);
+        }
+        2 => {
+            let mask = Rights::DEFAULT_REHOMEABLE;
+            held.push(mgr.duplicate(ledger, TABLE, held[1], mask, out)?);
+        }
+        3 => held[2] = mgr.replace(ledger, TABLE, held[2], Rights::DEFAULT_REHOMEABLE, out)?,
+        4 => held[2] = mgr.transfer(ledger, send(held[2]), out)?,
+        5 => held.push(mgr.duplicate_to(ledger, send(held[1]), out)?),
+        6 => {
+            let (mask, options) = (Rights::DEFAULT_REHOMEABLE, DeriveOptions { unmaps: true });
+            let made = mgr.derive_revocable(ledger, TABLE, held[1], mask, options, out)?;
+            held.extend([made.0, made.1]);
+        }
+        7 => {
+            let mapping = ConsumerSpec {
+                table_id: TABLE,
+                handle: held[4],
+                consumer_region: other,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            };
+            mgr.register_consumer(ledger, mapping, out)?;
+        }
+        8 => {
+            let done = mgr.revoke_cell(ledger, TABLE, held[5], 8, out)?;
+            assert_eq!(done, RevokeOutcome::Retired);
+        }
+        9 => mgr.object_rehome(ledger, TABLE, held[1], other, out)?,
+        10 => mgr.handle_rehome(ledger, TABLE, held[1], held[0], out)?,
+        11 => mgr.release(ledger, TABLE, held[2], out)?,
+        12 => {
+            let cell = CreateOptions::value_cell(5);
+            held.push(mgr.create_object(ledger, TABLE, home, cell, None, out)?);
+        }
+        13 => {
+            let done = mgr.revoke_whole_object(ledger, TABLE, held[6], 8, out)?;
+            assert_eq!(done, RevokeOutcome::Retired);
+        }
+        14 => mgr.release(ledger, TABLE, held[6], out)?,
+        _ => {
+            let done = mgr.retire_region_objects(ledger, other, 8, out)?;
+            assert_eq!(done, RevokeOutcome::Retired);
+        }
+    }
+    Ok(())
+}
+
+/// `fos-gmu0o.19`: an event that finds no memory is counted, and the step that it tells of still
+/// counts. A step refused for lack of memory changes nothing and leaves no event.
+#[test]
+fn fos_gmu0o_19_lost_object_events_are_counted() {
+    const STEPS: usize = 16;
+    let b = &mut AllocBudget::unlimited();
+    // The events so far after each step, all of them in order, the lost ones and the objects.
+    let mut live = |out: &mut AllocBudget| {
+        let mut ledger = SimpleRegionLedger::new_root(64, 64, 64, true, b).unwrap();
+        let parent = ledger.open_child(0, 1, 40, 40, 40, b).unwrap();
+        let home = ledger.open_child(parent, 1, 16, 16, 16, b).unwrap();
+        let other = ledger.open_child(parent, 1, 8, 8, 8, b).unwrap();
+        let regions = [parent, home, other];
+        let mut mgr = ObjectManager::new(true);
+        assert_eq!(mgr.create_table(1, 32, u64::MAX, b), Ok(0));
+        let (mut held, mut so_far) = (Vec::new(), Vec::new());
+        for step in 0..STEPS {
+            let told = |mgr: &ObjectManager| mgr.events().len() as u64 + mgr.events_dropped();
+            let before = told(&mgr);
+            match object_step(step, &mut mgr, &mut ledger, regions, &mut held, out) {
+                Err(ObjectError::OutOfMemory) => {
+                    assert_eq!(told(&mgr), before, "step {step}");
+                    object_step(step, &mut mgr, &mut ledger, regions, &mut held, b).unwrap();
+                }
+                done => done.unwrap(),
+            }
+            so_far.push(told(&mgr));
+        }
+        let kinds = mgr.events().iter().map(std::mem::discriminant);
+        let objects = mgr.objects().to_vec();
+        (
+            so_far,
+            kinds.collect::<Vec<_>>(),
+            mgr.events_dropped(),
+            objects,
+        )
+    };
+    let (counts, all, 0, objects) = live(&mut AllocBudget::unlimited()) else {
+        panic!("lost an event with memory left");
+    };
+    let kinds: std::collections::HashSet<_> = all.iter().collect();
+    assert_eq!(kinds.len(), 11, "every kind of event");
+    let mut most_lost = 0;
+    for nth in 1.. {
+        let mut reached = false;
+        for mut out in [AllocBudget::fail_on(nth), AllocBudget::fail_from(nth)] {
+            let (counted, kept, lost, after) = live(&mut out);
+            assert_eq!(counted, counts, "allocation {nth}");
+            // What is left is in order.
+            let mut rest = all.iter();
+            assert!(kept.iter().all(|kind| rest.any(|other| other == kind)));
+            assert_eq!(after, objects, "allocation {nth}");
+            most_lost = most_lost.max(lost);
+            reached |= out.allocations >= nth;
+        }
+        if !reached {
+            break;
+        }
+    }
+    assert!(most_lost > 1, "{most_lost}");
+}
+
 fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
     // 1. OOM rollback sweep on `fork_process`: failing at every allocation site leaves child
     //    region memory_local == 0, child handle table empty, and parent untouched.
@@ -2612,7 +2750,15 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
         Err(DescriptorError::Object(ObjectError::RightsDenied))
     );
     assert_eq!(
-        dm.dup2(&mut mgr, &mut ledger, p_a, f_nondeleg, 4, false, &mut budget),
+        dm.dup2(
+            &mut mgr,
+            &mut ledger,
+            p_a,
+            f_nondeleg,
+            4,
+            false,
+            &mut budget
+        ),
         Err(DescriptorError::Object(ObjectError::RightsDenied))
     );
 
@@ -2672,8 +2818,16 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
         .create_scm_channel(&mgr, t_fl, r_fl, 2, &mut budget)
         .unwrap();
     let fl_mem_before = ledger.region(r_fl).unwrap().memory_local;
-    dm.scm_send_fd(&mut mgr, &mut ledger, chan_p7, p_a, f_scm_p7, None, &mut budget)
-        .unwrap();
+    dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan_p7,
+        p_a,
+        f_scm_p7,
+        None,
+        &mut budget,
+    )
+    .unwrap();
     assert_eq!(ledger.region(r_fl).unwrap().memory_local, fl_mem_before + 1);
     mgr.revoke_whole_object(&mut ledger, t_a, h_scm_p7, 8, &mut budget)
         .unwrap();
@@ -2824,10 +2978,26 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
     let chan_p9 = dm
         .create_scm_channel(&mgr, t_fl_p9, r_fl, 2, &mut budget)
         .unwrap();
-    dm.scm_send_fd(&mut mgr, &mut ledger, chan_p9, p_a, f_scm_a, None, &mut budget)
-        .unwrap();
-    dm.scm_send_fd(&mut mgr, &mut ledger, chan_p9, p_a, f_scm_b, None, &mut budget)
-        .unwrap();
+    dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan_p9,
+        p_a,
+        f_scm_a,
+        None,
+        &mut budget,
+    )
+    .unwrap();
+    dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan_p9,
+        p_a,
+        f_scm_b,
+        None,
+        &mut budget,
+    )
+    .unwrap();
     // Release the second in-flight handle out-of-band so slot 0 stays live while slot 1 is stale.
     mgr.release(&mut ledger, t_fl_p9, HandleValue::new(1, 1), &mut budget)
         .unwrap();
@@ -2837,7 +3007,10 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
     );
     // Both queue slots remain intact and the first in-flight handle is still live and readable!
     assert_eq!(dm.scm_in_flight(chan_p9), Ok(2));
-    assert_eq!(mgr.read_value(&ledger, t_fl_p9, HandleValue::new(0, 1)), Ok(901));
+    assert_eq!(
+        mgr.read_value(&ledger, t_fl_p9, HandleValue::new(0, 1)),
+        Ok(901)
+    );
     // Receiving the healthy head succeeds, then the stale tail is retired cleanly, and close finishes.
     let f_recv_a = dm
         .scm_recv_fd(&mut mgr, &mut ledger, chan_p9, p_b, false, &mut budget)

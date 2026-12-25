@@ -1483,6 +1483,66 @@ fn verify_nuc17_unit_suite() {
     verify_fresh_eyes_hardening_regressions();
 }
 
+/// A call that is made counts even if its trace entry finds no memory, and the lost entry is
+/// counted (`fos-gmu0o.19`). A call refused for lack of memory leaves neither.
+#[test]
+fn fos_gmu0o_19_lost_call_traces_are_counted() {
+    use fos_nucleus_region::channel::{CallId, ChannelError, IpcRuntime, ThreadConfig};
+    use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
+    const CALLS: usize = 9;
+    let budget = &mut AllocBudget::unlimited();
+    let mut lost = 0;
+    for nth in 1.. {
+        let mut reached = false;
+        for mut out in [AllocBudget::fail_on(nth), AllocBudget::fail_from(nth)] {
+            let mut ipc = IpcRuntime::new(1);
+            let config = |home_region| ThreadConfig {
+                principal: PrincipalRef::default(),
+                home_region,
+                cpu_id: 0,
+                affinity_mask: 1,
+                security_tag: 1,
+                smt_sibling_tag: None,
+                team_id: 0,
+                lease_epoch: 1,
+                priority: 4,
+                budget_cost: 0,
+                budget_cpu: 0,
+                label: LabelSet::new(0, 0, 0, 1),
+                dispatcher: None,
+            };
+            let from = ipc.spawn_thread(config(1), budget).unwrap();
+            let to = ipc.spawn_thread(config(2), budget).unwrap();
+            let (from, to) = ipc.create_channel(from, to, CALLS, 16, 1, budget).unwrap();
+            let told =
+                |ipc: &IpcRuntime| ipc.dispatch_trace().len() as u64 + ipc.dispatch_trace_dropped();
+            for call in 0..CALLS {
+                let made = match ipc.channel_call(from, b"?", &[], 1000, &mut out) {
+                    Err(ChannelError::OutOfMemory) => {
+                        assert_eq!(told(&ipc), call as u64, "allocation {nth}");
+                        ipc.channel_call(from, b"?", &[], 1000, budget)
+                    }
+                    made => made,
+                };
+                assert_eq!(made.unwrap().0, CallId(call));
+                assert_eq!(told(&ipc), call as u64 + 1, "allocation {nth}");
+            }
+            for call in 0..CALLS {
+                let heard = ipc.channel_receive(to, budget).unwrap().unwrap();
+                assert_eq!(heard.call_id, Some(CallId(call)), "allocation {nth}");
+            }
+            assert!(ipc.channel_receive(to, budget).unwrap().is_none());
+            ipc.verify_invariants().unwrap();
+            lost += ipc.dispatch_trace_dropped();
+            reached |= out.allocations >= nth;
+        }
+        if !reached {
+            break;
+        }
+    }
+    assert!(lost > 0);
+}
+
 /// A send permit keeps a place in the peer's queue and the memory for it. Its record serves again
 /// after that, but an old permit does not (`fos-gmu0o.19`).
 #[test]

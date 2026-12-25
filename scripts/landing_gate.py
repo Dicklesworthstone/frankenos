@@ -431,6 +431,7 @@ ISOLATED = {
                 "fos_58i_574_one_fence_sibling_survives_and_rehomes_are_atomic_and_order_free",
                 "fos_heu_publication_and_whole_object_fence_in_both_orders",
                 "fos_574_unfunded_entry_promotion_is_refused_without_state_change",
+                "fos_gmu0o_19_lost_object_events_are_counted",
             ],
             "nuc01_e2e": [
                 "nuc01_e2e_harness_passes_controls",
@@ -620,6 +621,7 @@ ISOLATED = {
                 "fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
                 "fos_vn5h_two_granule_hand_worked_12_unit_cost_trace",
                 "fos_75pq_tcp_stream_survives_loss_windows_and_calls",
+                "fos_gmu0o_19_lost_call_traces_are_counted",
                 "fos_gmu0o_19_a_send_permit_keeps_its_place_and_its_memory",
                 "fos_zqnn7_a_call_goes_on_where_its_last_turn_ended",
                 "fos_zqnn7_no_peer_keeps_a_call_for_ever",
@@ -662,6 +664,8 @@ ISOLATED = {
                 "fos_gmu0o_19_oom_audit_and_evidence_gap_accounting",
                 "fos_gmu0o_19_a_full_heap_keeps_no_region_open",
                 "fos_gmu0o_19_a_failed_launch_leaves_nothing_behind",
+                "fos_gmu0o_19_a_full_heap_keeps_no_zone_open",
+                "fos_gmu0o_19_a_full_heap_stops_every_service",
                 "fos_b62dp_template_allow_egress_enforcement_all_seven_templates",
             ],
             "nuc14": [

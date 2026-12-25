@@ -1482,6 +1482,15 @@ impl ObjectManager {
             .count()
     }
 
+    /// Room for `more` tables, so that a caller can make several or none.
+    pub fn reserve_tables(
+        &mut self,
+        more: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), ObjectError> {
+        Ok(self.tables.try_reserve(more, budget)?)
+    }
+
     pub fn create_table(
         &mut self,
         process_id: u64,

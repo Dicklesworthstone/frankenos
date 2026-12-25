@@ -1336,8 +1336,10 @@ fn fos_gmu0o_19_oom_audit_and_evidence_gap_accounting() {
     assert_eq!(vg.refusals().len(), 1);
     assert_eq!(vg.refusals()[0].seq, 2);
 
-    // 4. InitSupervisor: RecoveryModeEntered audit loss under OOM advances seq & lost_audit_records!
-    let mut sup = InitSupervisor::new(Rights::READ.bits(), 1, None, 8, 8);
+    // 4. InitSupervisor: a RecoveryModeEntered record without audit room advances seq &
+    // lost_audit_records, and the lack of room does not hide the mode! Memory cannot run short
+    // here, the plan reserves the ring. Room is for the four records before it.
+    let mut sup = InitSupervisor::new(Rights::READ.bits(), 1, None, 4, 0);
     let m = ServiceManifest::new(
         1,
         b"svc-1",
@@ -1377,62 +1379,14 @@ fn fos_gmu0o_19_oom_audit_and_evidence_gap_accounting() {
 /// parent the whole grant back. An opening that finds no room changes nothing.
 #[test]
 fn fos_gmu0o_19_a_full_heap_keeps_no_region_open() {
-    const REGIONS: usize = 12;
-    const COST: u64 = 6;
     let mut b = AllocBudget::unlimited();
-    let mut all = grant(400, 400, 128);
-    all.memory_limit = 128;
-    let mut rt = RegionRuntime::with_budget(all, true, 4096, &mut b).unwrap();
-    let start = balances(&rt.accounts()[ROOT_REGION]);
-
-    let mut open = Vec::new();
-    for at in 0..REGIONS {
-        let mut wants = grant(COST, 8, 0);
-        wants.traffic = traffic(0, 0);
-        let id = child(rt.step(RegionOp::CarveBudget(ROOT_REGION, wants), &mut b));
-        // Two permits and a queued turn that nobody settles, and an object.
-        permit(rt.step(RegionOp::Reserve(id, 1), &mut b));
-        permit(rt.step(RegionOp::Reserve(id, 2), &mut b));
-        let Ok(RegionReply::Queued(turn)) =
-            rt.step(RegionOp::QueueService(Payer::Member(id)), &mut b)
-        else {
-            panic!("queue");
-        };
-        handle(rt.step(RegionOp::Create(id, at as u64), &mut b));
-        rt.verify_invariants().unwrap();
-        open.push((id, turn));
-    }
-
-    let mut none = AllocBudget::fail_from(1);
-    for (done, &(id, turn)) in open.iter().enumerate() {
-        assert_eq!(
-            rt.step(RegionOp::Cancel(id), &mut none),
-            Ok(RegionReply::Done)
-        );
-        assert_eq!(
-            rt.step(RegionOp::DrainUntil(id, 10), &mut none),
-            Ok(RegionReply::Done)
-        );
-        assert_eq!(
-            rt.step(RegionOp::ExitMember(id), &mut none),
-            Ok(RegionReply::Exited { leaked: 2 }),
-            "region {id}"
-        );
-        assert_eq!(
-            rt.step(RegionOp::AbandonService(turn), &mut none),
-            Ok(RegionReply::Done)
-        );
-        for op in [RegionOp::Finalize(id), RegionOp::Close(id)] {
-            assert_eq!(rt.step(op, &mut none), Ok(RegionReply::Done), "{op:?}");
+    // Memory grows in steps, so only some numbers of regions show that room was not reserved.
+    // What reserves last also covers what forgot to, so permit and turn each get to be the last.
+    for regions in [1, 2, 3, 4, 5, 6, 12] {
+        for turn_first in [false, true] {
+            close_with_a_full_heap(regions, turn_first, &mut b);
         }
-        assert_eq!(rt.closed_events().len(), done + 1);
-        assert_eq!(rt.cancel_evidence().len(), done + 1);
-        assert_eq!(rt.leak_faults().len(), 3 * (done + 1));
-        rt.verify_invariants().unwrap();
     }
-    assert_eq!(none.allocations, 0, "closing asked for memory");
-    let end = &rt.accounts()[ROOT_REGION];
-    assert_eq!((end.free, end.memory_unassigned), (start.1, start.4));
 
     // Opening is where the room is paid for, so that is where it is refused.
     let mut refused = 0;
@@ -1466,6 +1420,287 @@ fn fos_gmu0o_19_a_full_heap_keeps_no_region_open() {
     }
     // At least the two records of the close, each refused in both ways.
     assert!(refused >= 4, "{refused}");
+}
+
+fn close_with_a_full_heap(regions: usize, turn_first: bool, b: &mut AllocBudget) {
+    const COST: u64 = 6;
+    let mut all = grant(400, 400, 128);
+    all.memory_limit = 128;
+    let mut rt = RegionRuntime::with_budget(all, true, 4096, b).unwrap();
+    let start = balances(&rt.accounts()[ROOT_REGION]);
+
+    let mut open = Vec::new();
+    for at in 0..regions {
+        let mut wants = grant(COST, 8, 0);
+        wants.traffic = traffic(0, 0);
+        let id = child(rt.step(RegionOp::CarveBudget(ROOT_REGION, wants), b));
+        handle(rt.step(RegionOp::Create(id, at as u64), b));
+        // Two permits and a queued turn that nobody settles.
+        let mut turn = None;
+        for step in 0..3 {
+            if step == if turn_first { 0 } else { 2 } {
+                let Ok(RegionReply::Queued(queued)) =
+                    rt.step(RegionOp::QueueService(Payer::Member(id)), b)
+                else {
+                    panic!("queue");
+                };
+                turn = Some(queued);
+            } else {
+                permit(rt.step(RegionOp::Reserve(id, 1), b));
+            }
+        }
+        rt.verify_invariants().unwrap();
+        open.push((id, turn.unwrap()));
+    }
+
+    let mut none = AllocBudget::fail_from(1);
+    for (done, &(id, turn)) in open.iter().enumerate() {
+        assert_eq!(
+            rt.step(RegionOp::Cancel(id), &mut none),
+            Ok(RegionReply::Done)
+        );
+        assert_eq!(
+            rt.step(RegionOp::DrainUntil(id, 10), &mut none),
+            Ok(RegionReply::Done)
+        );
+        assert_eq!(
+            rt.step(RegionOp::ExitMember(id), &mut none),
+            Ok(RegionReply::Exited { leaked: 2 }),
+            "region {id} of {regions}, turn first: {turn_first}"
+        );
+        assert_eq!(
+            rt.step(RegionOp::AbandonService(turn), &mut none),
+            Ok(RegionReply::Done)
+        );
+        for op in [RegionOp::Finalize(id), RegionOp::Close(id)] {
+            assert_eq!(rt.step(op, &mut none), Ok(RegionReply::Done), "{op:?}");
+        }
+        assert_eq!(rt.closed_events().len(), done + 1);
+        assert_eq!(rt.cancel_evidence().len(), done + 1);
+        assert_eq!(rt.leak_faults().len(), 3 * (done + 1));
+        rt.verify_invariants().unwrap();
+    }
+    assert_eq!(none.allocations, 0, "closing asked for memory");
+    let end = &rt.accounts()[ROOT_REGION];
+    assert_eq!((end.free, end.memory_unassigned), (start.1, start.4));
+}
+
+/// `fos-gmu0o.19`, plan §7.5: making a zone or a descriptor also reserves the room of the
+/// record of its end. So once memory has run out, each descriptor is released and each zone
+/// closes and gives its parent the grant back, however many refusals were recorded before.
+/// An opening that finds no room changes nothing.
+#[test]
+fn fos_gmu0o_19_a_full_heap_keeps_no_zone_open() {
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::gateway::Personality;
+    use fos_nucleus_region::zone::{
+        ChildZoneSpec, DescriptorTransferRequest, NativeZonePlane, NetworkCapKind, ZoneCapGrant,
+        ZoneError, ZoneEventKind, ZoneId, ZoneLimits, ZoneRole, ZoneTemplate, ZoneTemplateKind,
+    };
+    const ROOT: ZoneId = ZoneId(0);
+    let rights = Rights::READ.union(Rights::TRANSFER);
+    let caps = [ZoneCapGrant {
+        object_id: 10,
+        rights,
+        path_hash: 0x1111,
+        standing_grant: false,
+        network: NetworkCapKind::None,
+    }];
+    let clearance = LabelSet::new(0x0F, 0xFF, 0x0F, 0x0F);
+    let label = LabelSet::new(0x01, 0xFF, 0x01, 0x01);
+    let share = |cost: u64, memory_guarantee: u64| Budget {
+        cost,
+        cpu: 10 * cost,
+        traffic: Traffic::ZERO,
+        memory_guarantee,
+        memory_limit: 64,
+        priority_ceiling: 2,
+        deadline: 10_000,
+    };
+    let root = |out: &mut AllocBudget| {
+        let limits = ZoneLimits::default_root();
+        let all = share(1000, 64);
+        NativeZonePlane::try_new_root(0, 1, &caps, all, clearance, label, limits, out).unwrap()
+    };
+    let open = |plane: &mut NativeZonePlane, out: &mut AllocBudget| {
+        let spec = ChildZoneSpec {
+            name_hash: 0x2222,
+            template_hash: 0x3333,
+            owner_principal: 2,
+            personality: Personality::Native,
+            role: ZoneRole::Helper,
+            depot_image_digest: 0x4444,
+            capabilities: &caps,
+            budget: share(20, 4),
+            clearance,
+            initial_label: label,
+            allow_zone_create: false,
+            allow_egress: false,
+            mediation_level: 1,
+        };
+        plane.create_child_zone(ROOT, &spec, ZoneLimits::default_root(), out)
+    };
+    let hold = |plane: &mut NativeZonePlane, zone: ZoneId, out: &mut AllocBudget| {
+        plane.create_zone_descriptor(zone, 10, 0x1111, rights, label, false, 7, out)
+    };
+    let pair = |plane: &mut NativeZonePlane, out: &mut AllocBudget| {
+        let harness = ZoneTemplate::standard(ZoneTemplateKind::AgentDefault, 1);
+        let exec = ZoneTemplate::standard(ZoneTemplateKind::AgentExec, 1);
+        let each = share(20, 4);
+        plane.create_session_pair(
+            ROOT, &harness, &exec, 5, 6, 70, 71, &caps, &caps, each, each, out,
+        )
+    };
+    // A refusal leaves one record, or a count when there is no room for one.
+    let refuse = |plane: &mut NativeZonePlane, zone: ZoneId, out: &mut AllocBudget| {
+        let egress = NetworkCapKind::Connect;
+        assert_eq!(
+            plane.create_zone_descriptor_with_network(
+                zone, 10, 0x1111, rights, label, false, egress, 0, out,
+            ),
+            Err(ZoneError::EgressForbidden)
+        );
+        plane.verify_invariants().unwrap();
+    };
+    let send = |src: ZoneId, dst: ZoneId, src_handle: HandleValue| DescriptorTransferRequest {
+        src,
+        dst,
+        src_handle,
+        requested_rights: Rights::READ,
+        standing_grant: false,
+        transfer_cost: 1,
+        transfer_cpu: 1,
+    };
+    // Everything ends without memory, the root zone last.
+    let end = |plane: &mut NativeZonePlane, zones: &[(ZoneId, Vec<HandleValue>)]| {
+        let mut none = AllocBudget::fail_from(1);
+        for (zone, held) in zones {
+            for &handle in held {
+                assert_eq!(
+                    plane.release_zone_descriptor(*zone, handle, &mut none),
+                    Ok(()),
+                    "{zone:?} {handle:?}"
+                );
+                plane.verify_invariants().unwrap();
+            }
+            assert_eq!(plane.close_zone(*zone, &mut none), Ok(()), "{zone:?}");
+            plane.verify_invariants().unwrap();
+        }
+        let all = plane.zones().zone(ROOT).unwrap();
+        assert_eq!(all.free_cost + all.spent_cost, 1000);
+        assert_eq!(all.free_mem_guarantee, 64);
+        assert_eq!(plane.close_zone(ROOT, &mut none), Ok(()));
+        plane.verify_invariants().unwrap();
+        let log = plane.zones().witness_log();
+        let count = |kind| log.iter().filter(|event| event.event_kind == kind).count();
+        assert_eq!(count(ZoneEventKind::Closed), zones.len() + 1);
+        assert_eq!(
+            count(ZoneEventKind::DescriptorReleased),
+            zones.iter().map(|(_, held)| held.len()).sum::<usize>()
+        );
+    };
+
+    let mut b = AllocBudget::unlimited();
+    let mut plane = root(&mut b);
+    let mut zones = Vec::new();
+    for _ in 0..6 {
+        let zone = open(&mut plane, &mut b).unwrap();
+        let held = vec![
+            hold(&mut plane, zone, &mut b).unwrap(),
+            hold(&mut plane, zone, &mut b).unwrap(),
+        ];
+        zones.push((zone, held));
+    }
+    // A descriptor that moved is released where it is now.
+    let gone = zones[0].1.remove(0);
+    let moving = plane
+        .begin_descriptor_transfer(&send(zones[0].0, zones[1].0, gone), &mut b)
+        .unwrap();
+    let moved = plane.commit_descriptor_transfer(moving, &mut b).unwrap();
+    zones[1].1.push(moved);
+    let ids = pair(&mut plane, &mut b).unwrap();
+    zones.extend([(ids.harness, vec![]), (ids.exec, vec![])]);
+    // Memory runs out. Refusals fill the log and then count, without the room of the ends.
+    let mut none = AllocBudget::fail_from(1);
+    for _ in 0..100 {
+        refuse(&mut plane, zones[0].0, &mut none);
+    }
+    assert!(plane.zones().lost_witness_counts().egress_refused > 0);
+    end(&mut plane, &zones);
+
+    // Opening is where the room is paid for, so that is where it is refused.
+    let state = |plane: &NativeZonePlane| {
+        let all = plane.zones().zone(ROOT).unwrap();
+        (
+            plane.zones().zone_count(),
+            (0..).position(|table| plane.objects().table(table).is_err()),
+            plane.zones().witness_log().len(),
+            (all.free_cost, all.free_cpu, all.free_mem_guarantee),
+        )
+    };
+    // A zone or a descriptor takes two places in the log, its record and the one it owes, so
+    // their number alone never leaves the log one place short. Refusals take one place each.
+    let mut refused = [0; 4];
+    let fills = (2..8)
+        .map(|made| (made, 0))
+        .chain((1..8).map(|said| (2, said)));
+    for (made, said) in fills {
+        for (what, refused) in refused.iter_mut().enumerate() {
+            for nth in 1.. {
+                let before_nth = *refused;
+                for mut out in [AllocBudget::fail_on(nth), AllocBudget::fail_from(nth)] {
+                    let mut plane = root(&mut b);
+                    let mut zones = Vec::new();
+                    for _ in 0..made {
+                        let zone = open(&mut plane, &mut b).unwrap();
+                        zones.push((zone, vec![hold(&mut plane, zone, &mut b).unwrap()]));
+                    }
+                    let (from, to, handle) = (zones[0].0, zones[1].0, zones[0].1[0]);
+                    for _ in 0..said {
+                        refuse(&mut plane, from, &mut b);
+                    }
+                    let moving = (what == 3).then(|| {
+                        plane
+                            .begin_descriptor_transfer(&send(from, to, handle), &mut b)
+                            .unwrap()
+                    });
+                    let before = state(&plane);
+                    let result = match moving {
+                        None if what == 0 => {
+                            open(&mut plane, &mut out).map(|zone| zones.push((zone, vec![])))
+                        }
+                        None if what == 1 => {
+                            hold(&mut plane, from, &mut out).map(|more| zones[0].1.push(more))
+                        }
+                        None => pair(&mut plane, &mut out).map(|ids| {
+                            zones.extend([(ids.harness, vec![]), (ids.exec, vec![])]);
+                        }),
+                        Some(moving) => {
+                            plane
+                                .commit_descriptor_transfer(moving, &mut out)
+                                .map(|moved| {
+                                    zones[0].1.clear();
+                                    zones[1].1.push(moved);
+                                })
+                        }
+                    };
+                    if let Err(error) = result {
+                        assert_eq!(error, ZoneError::OutOfMemory);
+                        let place = format!("{what} {made} {said} allocation {nth}");
+                        assert_eq!(state(&plane), before, "{place}");
+                        *refused += 1;
+                    }
+                    plane.verify_invariants().unwrap();
+                    end(&mut plane, &zones);
+                }
+                if *refused == before_nth {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(refused.iter().all(|&times| times > 0), "{refused:?}");
 }
 
 /// `fos-gmu0o.19`: a service launch that runs out of memory leaves nothing
@@ -1638,9 +1873,109 @@ fn fos_gmu0o_19_a_failed_launch_leaves_nothing_behind() {
             );
             assert_eq!(owes(&regions), launched, "{at}");
             ksup.verify_all_invariants(&regions, &processes).unwrap();
+
+            // Without memory the service still ends on record and its grant comes back.
+            let mut none = AllocBudget::fail_from(1);
+            ksup.fault_service(77, &mut regions, 3, &mut none).unwrap();
+            ksup.complete_service_retirement(77, &mut regions, &mut processes, 4, &mut none)
+                .unwrap();
+            assert_eq!(
+                owes(&regions),
+                (root.free, root.memory_unassigned, 2),
+                "{at}"
+            );
+            ksup.verify_all_invariants(&regions, &processes).unwrap();
         }
     }
     assert!(refused >= 20, "{refused} refusals");
+}
+
+/// `fos-gmu0o.19`, plan §7.5: planning the boot order reserves the whole audit ring. After that
+/// services start, fault, close, restart and stop on record without asking for memory. A plan
+/// that finds no room for the ring starts nothing.
+#[test]
+fn fos_gmu0o_19_a_full_heap_stops_every_service() {
+    use fos_nucleus_region::init_supervisor::{
+        AuditEventKind, InitError, InitSupervisor, RestartPolicy, SERIAL_AUDIT_RING_CAP,
+        ServiceLifecycle, ServiceManifest,
+    };
+    let mut b = AllocBudget::unlimited();
+    let mut plan = |out: &mut AllocBudget| {
+        let mut sup = InitSupervisor::new(1, 1, None, SERIAL_AUDIT_RING_CAP, 0);
+        for (id, requires) in [(1, &[][..]), (2, &[1][..])] {
+            let policy = RestartPolicy::Permanent;
+            let manifest = ServiceManifest::new(
+                id,
+                b"svc",
+                1,
+                requires,
+                &[],
+                policy,
+                1000,
+                1,
+                1,
+                1,
+                true,
+                true,
+            )
+            .unwrap();
+            sup.register_manifest(manifest, &mut b).unwrap();
+        }
+        let planned = sup.validate_and_plan_boot_order(out);
+        (sup, planned)
+    };
+    let mut refused = 0;
+    for nth in 1.. {
+        for mut out in [AllocBudget::fail_on(nth), AllocBudget::fail_from(nth)] {
+            let (mut sup, planned) = plan(&mut out);
+            if let Err(error) = planned {
+                assert_eq!(error, InitError::OutOfMemory);
+                assert!(sup.start_service(1, 0, &mut out).is_err());
+                refused += 1;
+            }
+        }
+        if refused < 2 * nth {
+            break;
+        }
+    }
+    // The two tables of the plan, the ring and the order, each refused in both ways.
+    assert_eq!(refused, 8);
+
+    let (mut sup, planned) = plan(&mut AllocBudget::unlimited());
+    assert_eq!(planned, Ok(2));
+    let mut none = AllocBudget::fail_from(1);
+    for id in [1, 2] {
+        sup.start_service(id, 0, &mut none).unwrap();
+        sup.signal_ready(id, 0, &mut none).unwrap();
+    }
+    // Once around the ring and on. The lines go out in time, so nothing but memory is short.
+    let mut now = 0;
+    for _ in 0..SERIAL_AUDIT_RING_CAP / 2 {
+        let old = sup.fault_service(2, now, &mut none).unwrap();
+        now = sup.complete_region_closure(2, old, now, &mut none).unwrap() + 2;
+        sup.spawn_replacement(2, now, &mut none).unwrap();
+        sup.signal_ready(2, now, &mut none).unwrap();
+        sup.drain_to_serial_sink();
+    }
+    assert_eq!(sup.shutdown_in_reverse_order(now, &mut none), Ok(2));
+    assert_eq!(none.allocations, 0, "a running service asked for memory");
+    for id in [1, 2] {
+        assert_eq!(
+            sup.service_slot(id).unwrap().state,
+            ServiceLifecycle::Stopped
+        );
+    }
+    let lines = sup.audit_ring();
+    assert_eq!(lines.len(), SERIAL_AUDIT_RING_CAP);
+    assert!(lines.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
+    let last: Vec<_> = lines[lines.len() - 2..]
+        .iter()
+        .map(|line| (line.service_id, line.event_kind))
+        .collect();
+    let stop = AuditEventKind::ServiceShutdown;
+    assert_eq!(last, [(2, stop), (1, stop)]);
+    assert_eq!(sup.lost_audit_records(), 0);
+    sup.verify_invariants().unwrap();
 }
 
 #[test]

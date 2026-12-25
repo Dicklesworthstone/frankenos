@@ -965,7 +965,48 @@ impl ZoneManager {
             .map_err(map_object_error)
     }
 
+    /// Records still to come that nothing may refuse: `Closed` for each open zone and
+    /// `DescriptorReleased` for each live descriptor.
+    fn owed_records(&self) -> usize {
+        self.zones
+            .as_slice()
+            .iter()
+            .filter(|z| z.phase != RegionPhase::Closed)
+            .map(|z| 1 + z.active_descriptors as usize)
+            .sum()
+    }
+
+    /// Room for `more` records beside the owed ones. Making a zone or a descriptor pays for the
+    /// record of its end too, so with a full heap both can still end (`fos-gmu0o.19`, plan §7.5).
+    fn reserve_records(&mut self, more: usize, alloc: &mut AllocBudget) -> Result<(), ZoneError> {
+        self.witness_log
+            .try_reserve(self.owed_records() + more, alloc)
+            .map_err(|_| ZoneError::OutOfMemory)
+    }
+
+    /// Write a record that leaves the room of the owed ones alone.
     fn record_witness(
+        &mut self,
+        zone_id: ZoneId,
+        parent_zone: Option<ZoneId>,
+        policy_epoch: u64,
+        event_kind: ZoneEventKind,
+        detail_hash: u64,
+        alloc: &mut AllocBudget,
+    ) -> Result<(), ZoneError> {
+        self.reserve_records(1, alloc)?;
+        self.record_owed_witness(
+            zone_id,
+            parent_zone,
+            policy_epoch,
+            event_kind,
+            detail_hash,
+            alloc,
+        )
+    }
+
+    /// Write an owed record into the room that `reserve_records` left for it.
+    fn record_owed_witness(
         &mut self,
         zone_id: ZoneId,
         parent_zone: Option<ZoneId>,
@@ -1676,7 +1717,7 @@ impl ZoneManager {
             None
         };
 
-        self.record_witness(id, parent_id, epoch, ZoneEventKind::Closed, 0, alloc)?;
+        self.record_owed_witness(id, parent_id, epoch, ZoneEventKind::Closed, 0, alloc)?;
         if let Some(z) = self.zones.get_mut(id.0) {
             z.phase = RegionPhase::Closed;
             z.spent_cpu = spent_cpu;
@@ -1758,6 +1799,11 @@ impl ZoneManager {
         }
         if expected_prev != self.witness_head_hash {
             return Err(ZoneError::InvariantViolation("witness head hash mismatch"));
+        }
+        if self.witness_log.capacity() - self.witness_log.len() < self.owed_records() {
+            return Err(ZoneError::InvariantViolation(
+                "no room for the records of zones and descriptors that still have to end",
+            ));
         }
 
         // 2. Verify monotonicity, session split, limits, quiescence, and exact tree-wide conservation!
@@ -2309,10 +2355,8 @@ impl NativeZonePlane {
             .zones
             .try_reserve(1, alloc)
             .map_err(|_| ZoneError::OutOfMemory)?;
-        self.zones
-            .witness_log
-            .try_reserve(1, alloc)
-            .map_err(|_| ZoneError::OutOfMemory)?;
+        // `Created` now and `Closed` later.
+        self.zones.reserve_records(2, alloc)?;
         self.tables
             .try_reserve(1, alloc)
             .map_err(|_| ZoneError::OutOfMemory)?;
@@ -2579,13 +2623,14 @@ impl NativeZonePlane {
             .zones
             .try_reserve(2, alloc)
             .map_err(|_| ZoneError::OutOfMemory)?;
-        self.zones
-            .witness_log
-            .try_reserve(2, alloc)
-            .map_err(|_| ZoneError::OutOfMemory)?;
+        // `Created` now and `Closed` later, for each of the two.
+        self.zones.reserve_records(4, alloc)?;
         self.tables
             .try_reserve(2, alloc)
             .map_err(|_| ZoneError::OutOfMemory)?;
+        self.objects
+            .reserve_tables(2, alloc)
+            .map_err(map_object_error)?;
         let mut h_caps = FallibleVec::try_with_capacity(harness_caps.len(), alloc)
             .map_err(|_| ZoneError::OutOfMemory)?;
         for c in harness_caps {
@@ -2851,10 +2896,8 @@ impl NativeZonePlane {
         self.descriptors
             .try_reserve(1, alloc)
             .map_err(|_| ZoneError::OutOfMemory)?;
-        self.zones
-            .witness_log
-            .try_reserve(1, alloc)
-            .map_err(|_| ZoneError::OutOfMemory)?;
+        // `DescriptorCreated` now and `DescriptorReleased` later.
+        self.zones.reserve_records(2, alloc)?;
 
         let handle = self
             .objects
@@ -2942,11 +2985,6 @@ impl NativeZonePlane {
             (z.parent, z.policy_epoch)
         };
 
-        self.zones
-            .witness_log
-            .try_reserve(1, alloc)
-            .map_err(|_| ZoneError::OutOfMemory)?;
-
         let was_retired = self
             .objects
             .objects()
@@ -2974,7 +3012,7 @@ impl NativeZonePlane {
         if let Some(z) = self.zones.zones.get_mut(zone_id.0) {
             z.active_descriptors = z.active_descriptors.saturating_sub(1);
         }
-        self.zones.record_witness(
+        self.zones.record_owed_witness(
             zone_id,
             parent,
             epoch,
@@ -3428,7 +3466,7 @@ impl NativeZonePlane {
         // Pre-reserve metadata & Witness slots BEFORE calling ObjectManager::transfer so a late
         // OOM can NEVER leave ObjectManager mutated without Witness or metadata!
         if self.descriptors.try_reserve(1, alloc).is_err()
-            || self.zones.witness_log.try_reserve(1, alloc).is_err()
+            || self.zones.reserve_records(1, alloc).is_err()
         {
             let _released = self
                 .release_pending_reservation(id)
@@ -3641,11 +3679,6 @@ impl NativeZonePlane {
             }
             z.root_region
         };
-        // Pre-reserve Witness capacity BEFORE retiring region objects so OOM cannot leave partial state!
-        self.zones
-            .witness_log
-            .try_reserve(1, alloc)
-            .map_err(|_| ZoneError::OutOfMemory)?;
         let retire = self
             .objects
             .retire_region_objects(&mut self.zones, root_region, usize::MAX, alloc)
