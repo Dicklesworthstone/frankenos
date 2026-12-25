@@ -7819,6 +7819,326 @@ impl Calls {
         w.calls
     }
 
+    /// Pathname streams in an otherwise unused directory. Ask a running Linux
+    /// first, including what a fault after dequeue leaves for the next call.
+    /// Use relative names so the host's scratch path need not fit in sun_path.
+    pub fn local_streams(isa: TargetIsa, dir: &str) -> Self {
+        use super::linux_abi::common::{
+            errno::{
+                EADDRINUSE, EAFNOSUPPORT, ECONNREFUSED, EISCONN, ENXIO, EPROTONOSUPPORT,
+                ESOCKTNOSUPPORT,
+            },
+            sock::{SOCK_PACKET, SOCK_RAW, SOCK_TYPE_MASK},
+            sockopt::SO_TYPE,
+            sockopt_level::SOL_SOCKET,
+        };
+        use Syscall::{
+            Accept4, Bind, Chdir, Connect, Fchmodat, Fcntl, Getpeername, Getsockname, Linkat,
+            Listen, Openat, Read, Recvfrom, Renameat, Socket, Unlinkat, Write,
+        };
+
+        const READS: u32 = POLLIN | POLLRDNORM;
+        const WRITES: u32 = POLLOUT | POLLWRNORM | POLLWRBAND;
+        const OVER: u32 = READS | WRITES | POLLHUP | POLLRDHUP;
+        let is = Arg::Is;
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let family = is(u64::from(AF_UNIX));
+        let kind = is(SOCK_STREAM | O_NONBLOCK | O_CLOEXEC);
+        let mut w = Watching::new(isa);
+        let make = |w: &mut Watching, fd: u64| w.ask(Socket, &[family, kind, NULL], fd as i64);
+        // The expected bytes are independent of the decoder under test.
+        let address = |name: &[u8]| [AF_UNIX.to_le_bytes().as_slice(), name].concat();
+        let point = |w: &mut Watching, call, fd, path: &[u8], want| {
+            let bytes = address(path);
+            let arg = w.calls.put(&bytes);
+            w.ask(call, &[is(fd), arg, is(bytes.len() as u64)], want);
+        };
+        let answer = |w: &mut Watching, name: &[u8], limit: usize| {
+            let bytes = address(name);
+            let mut left = vec![UNTOUCHED; bytes.len() + 1];
+            let copy = limit.min(bytes.len());
+            left[..copy].copy_from_slice(&bytes[..copy]);
+            let room = w.calls.room(left.len(), &left);
+            let len = w.calls.changes(
+                &(limit as u32).to_le_bytes(),
+                &(bytes.len() as u32).to_le_bytes(),
+            );
+            (room, len)
+        };
+        let reports = |w: &mut Watching, call, fd, name: &[u8]| {
+            for cap in [0, 1, 3, name.len() + 3] {
+                let (room, len) = answer(w, name, cap);
+                w.ask(call, &[is(fd), room, len], 0);
+            }
+        };
+        let file = w.calls.put(b"s\0");
+        let moved = w.calls.put(b"moved\0");
+        let alias = w.calls.put(b"alias\0");
+        let client = w.calls.put(b"client\0");
+        let dir = w.calls.put(format!("{dir}\0").as_bytes());
+        let byte = w.calls.put(b"x");
+        let read = |w: &mut Watching, fd, want| w.ask(Read, &[is(fd), byte, is(1)], want);
+        let accept = |w: &mut Watching, fd, want| {
+            w.ask(Accept4, &[is(fd), NULL, NULL, is(O_NONBLOCK)], want);
+        };
+        let close_names = |w: &mut Watching, paths: &[Arg]| {
+            w.calls.closes_from(3);
+            for &path in paths {
+                w.ask(Unlinkat, &[here, path, NULL], 0);
+            }
+        };
+        w.ask(Chdir, &[dir], 0);
+        w.calls.ask_for(Syscall::Umask, &[is(0o022)], Want::Any);
+        w.ask(Socket, &[is(99), kind, NULL], -EAFNOSUPPORT);
+        w.ask(Socket, &[family, kind, is(u64::MAX)], -EPROTONOSUPPORT);
+        // Linux has already written two numbers by the time it checks
+        // the type or protocol. A stray flag fails even before that.
+        let pair = Syscall::Socketpair;
+        let wire = [3u32, 4].map(u32::to_le_bytes);
+        for (bits, protocol, errno) in [
+            (0, NULL, ESOCKTNOSUPPORT),
+            (SOCK_PACKET, family, ESOCKTNOSUPPORT),
+            (SOCK_PACKET, is(u64::MAX), EPROTONOSUPPORT),
+            (SOCK_PACKET + 1, is(u64::MAX), EINVAL),
+            (SOCK_TYPE_MASK, NULL, EINVAL),
+        ] {
+            let request = is(bits | O_NONBLOCK);
+            let numbers = w.calls.room(8, wire.as_flattened());
+            w.ask(Socket, &[family, request, protocol], -errno);
+            w.ask(pair, &[family, request, protocol, numbers], -errno);
+            w.ask(pair, &[family, request, protocol, NOWHERE], -EFAULT);
+        }
+        let stray = is(SOCK_TYPE_MASK + 1);
+        let untouched = w.calls.room(8, &[UNTOUCHED; 8]);
+        w.ask(Socket, &[family, stray, NULL], -EINVAL);
+        w.ask(pair, &[family, stray, NULL, untouched], -EINVAL);
+        w.ask(pair, &[family, stray, NULL, NOWHERE], -EINVAL);
+        let unknown = w.calls.room(8, wire.as_flattened());
+        w.ask(pair, &[is(999), kind, NULL, unknown], -EAFNOSUPPORT);
+        // The first number fits. Copy it back through a pipe to check
+        // the bytes after the fault and both free numbers at once.
+        let how = is(MAP_PRIVATE | MAP_ANONYMOUS);
+        let rw = is(PROT_READ | PROT_WRITE);
+        let map = [NULL, is(2 * PAGE), rw, how, is(u64::MAX), NULL];
+        let pages = w.calls.maps(map);
+        let second = Arg::Got(pages, PAGE as i64);
+        w.ask(Syscall::Munmap, &[second, is(PAGE)], 0);
+        let first = Arg::Got(pages, PAGE as i64 - 4);
+        w.ask(pair, &[family, kind, NULL, first], -EFAULT);
+        w.calls.pipes([3, 4]);
+        let seen = w.calls.room(4, &3u32.to_le_bytes());
+        w.ask(Write, &[is(4), first, is(4)], 4);
+        w.ask(Read, &[is(3), seen, is(4)], 4);
+        w.close(4);
+        w.close(3);
+        w.ask(Syscall::Munmap, &[Arg::Got(pages, 0), is(PAGE)], 0);
+        for fd in [3, 4] {
+            w.ask(Fcntl, &[is(fd), is(F_GETFD)], -EBADF);
+        }
+        let raw = is(SOCK_RAW | O_CLOEXEC | O_NONBLOCK);
+        let numbers = w.calls.room(8, wire.as_flattened());
+        w.ask(pair, &[family, raw, family, numbers], 0);
+        for fd in [3, 4] {
+            w.calls.says(fd, O_RDWR | O_NONBLOCK, true);
+            let ty = w.calls.room(4, &(SOCK_DGRAM as u32).to_le_bytes());
+            let size = w.calls.changes(&4u32.to_le_bytes(), &4u32.to_le_bytes());
+            let args = [is(fd), is(SOL_SOCKET), is(SO_TYPE), ty, size];
+            w.ask(Syscall::Getsockopt, &args, 0);
+        }
+        w.ask(Write, &[is(3), byte, is(1)], 1);
+        let recv = w.calls.room(2, &[b'x', UNTOUCHED]);
+        w.ask(Read, &[is(4), recv, is(2)], 1);
+        w.close(4);
+        w.close(3);
+        w.ask(Socket, &[family, kind, family], 3);
+        w.close(3);
+        w.set(3);
+        make(&mut w, 4);
+        make(&mut w, 5);
+        make(&mut w, 6);
+        w.calls.says(4, O_RDWR | O_NONBLOCK, true);
+        w.calls.polls_each(&[(4, POLLHUP | WRITES)]);
+        reports(&mut w, Getsockname, 4, b"");
+        w.ask(Getpeername, &[is(4), NOWHERE, NOWHERE], -ENOTCONN);
+        w.ask(Listen, &[is(4), NULL], -EINVAL);
+        accept(&mut w, 4, -EINVAL);
+        w.ask(Read, &[is(4), byte, NULL], 0);
+        read(&mut w, 4, -EINVAL);
+        w.ask(Write, &[is(4), byte, is(1)], -ENOTCONN);
+        w.ask(Write, &[is(4), byte, NULL], -ENOTCONN);
+        point(&mut w, Connect, 5, b"s", -ENOENT);
+        point(&mut w, Bind, 4, b"./s\0unused", 0);
+        point(&mut w, Bind, 4, b"s", -EADDRINUSE);
+        point(&mut w, Bind, 4, b"other", -EINVAL);
+        point(&mut w, Bind, 5, b"s", -EADDRINUSE);
+        point(&mut w, Connect, 5, b"s", -ECONNREFUSED);
+        w.ask(Openat, &[here, file, is(O_RDONLY)], -ENXIO);
+        reports(&mut w, Getsockname, 4, b"./s\0");
+        w.ask(Listen, &[is(4), NULL], 0);
+        w.calls.polls_each(&[(4, 0)]);
+        accept(&mut w, 4, -EAGAIN);
+        w.adds(3, 4, (POLLIN | EPOLLET, 8));
+        w.gives(3, &[]);
+        w.ask(Fchmodat, &[here, file, NULL], 0);
+        point(&mut w, Connect, 5, b"s", -EACCES);
+        w.ask(Fchmodat, &[here, file, is(0o600)], 0);
+        w.ask(Renameat, &[here, file, here, moved], 0);
+        w.ask(Linkat, &[here, moved, here, alias, NULL], 0);
+        point(&mut w, Connect, 5, b"s", -ENOENT);
+        point(&mut w, Connect, 5, b"alias", 0);
+        w.gives(3, &[(POLLIN, 8)]);
+        w.gives(3, &[]);
+        w.calls.polls_each(&[(4, READS), (5, WRITES)]);
+        reports(&mut w, Getpeername, 5, b"./s\0");
+        reports(&mut w, Getsockname, 5, b"");
+        point(&mut w, Connect, 6, b"moved", -EAGAIN);
+        point(&mut w, Connect, 5, b"moved", -EAGAIN);
+        point(&mut w, Bind, 5, b"client", 0);
+        w.write(5, 3);
+        let (name, size) = answer(&mut w, b"client\0", 4);
+        w.ask(Accept4, &[is(4), name, size, is(O_NONBLOCK)], 7);
+        w.calls.says(7, O_RDWR | O_NONBLOCK, false);
+        w.calls.polls_each(&[(4, 0), (7, READS | WRITES)]);
+        reports(&mut w, Getsockname, 7, b"./s\0");
+        reports(&mut w, Getpeername, 7, b"client\0");
+        point(&mut w, Connect, 5, b"moved", -EISCONN);
+        let (name, size) = answer(&mut w, b"client\0", 8);
+        let buf = w.calls.room(3, &DIGITS[..3]);
+        w.ask(Recvfrom, &[is(7), buf, is(3), NULL, name, size], 3);
+        w.ask(Fcntl, &[is(4), is(F_DUPFD), NULL], 8);
+        w.close(4);
+        point(&mut w, Connect, 6, b"moved", 0);
+        w.gives(3, &[(POLLIN, 8)]);
+        w.close(8);
+        w.calls.polls_each(&[(6, OVER | POLLERR)]);
+        read(&mut w, 6, -ECONNRESET);
+        read(&mut w, 6, 0);
+        w.write(7, 1);
+        let recv = w.calls.room(1, &DIGITS[..1]);
+        w.ask(Read, &[is(5), recv, is(1)], 1);
+        reports(&mut w, Getpeername, 5, b"./s\0");
+        make(&mut w, 4);
+        point(&mut w, Connect, 4, b"alias", -ECONNREFUSED);
+        point(&mut w, Bind, 4, b"moved", -EADDRINUSE);
+        close_names(&mut w, &[moved, alias, client]);
+
+        // A fault after dequeue closes the accepted end. Only unread bytes
+        // cause a reset in this case. Last close before accept always did.
+        for (unread, first) in [(false, 0), (true, -ECONNRESET)] {
+            make(&mut w, 3);
+            make(&mut w, 4);
+            point(&mut w, Bind, 3, b"s", 0);
+            w.ask(Listen, &[is(3), NULL], 0);
+            let bad = [is(3), NOWHERE, NOWHERE, is(O_NONBLOCK)];
+            w.ask(Accept4, &bad, -EAGAIN);
+            point(&mut w, Connect, 4, b"s", 0);
+            if unread {
+                w.write(4, 1);
+            }
+            w.ask(Accept4, &bad, -EFAULT);
+            accept(&mut w, 3, -EAGAIN);
+            read(&mut w, 4, first);
+            read(&mut w, 4, 0);
+            close_names(&mut w, &[file]);
+        }
+
+        // Reuse the spelling while the original caller is queued. It
+        // closes before accept, leaving its data and address behind.
+        make(&mut w, 3);
+        make(&mut w, 4);
+        point(&mut w, Bind, 3, b"s", 0);
+        w.ask(Listen, &[is(3), NULL], 0);
+        point(&mut w, Bind, 4, b"client", 0);
+        point(&mut w, Connect, 4, b"s", 0);
+        w.write(4, 2);
+        w.close(4);
+        w.ask(Unlinkat, &[here, file, NULL], 0);
+        make(&mut w, 4);
+        make(&mut w, 5);
+        point(&mut w, Bind, 4, b"s", 0);
+        point(&mut w, Connect, 5, b"s", -ECONNREFUSED);
+        w.ask(Listen, &[is(4), NULL], 0);
+        point(&mut w, Connect, 5, b"s", 0);
+        w.calls.polls_each(&[(3, READS), (4, READS)]);
+        accept(&mut w, 3, 6);
+        reports(&mut w, Getpeername, 6, b"client\0");
+        let left = w.calls.room(2, &DIGITS[..2]);
+        w.ask(Read, &[is(6), left, is(2)], 2);
+        read(&mut w, 6, 0);
+        accept(&mut w, 3, -EAGAIN);
+        w.calls.polls_each(&[(3, 0), (4, READS)]);
+        accept(&mut w, 4, 7);
+        reports(&mut w, Getpeername, 7, b"");
+        w.ask(Unlinkat, &[here, client, NULL], 0);
+        point(&mut w, Bind, 5, b"client", 0);
+        reports(&mut w, Getpeername, 7, b"client\0");
+        reports(&mut w, Getpeername, 6, b"client\0");
+        close_names(&mut w, &[file, client]);
+
+        // Reuse the number first, then the open file slot (fos-8sgz).
+        // The only surviving descriptor of the first listener is 6.
+        w.set(3);
+        make(&mut w, 4);
+        make(&mut w, 5);
+        point(&mut w, Bind, 4, b"s", 0);
+        w.ask(Listen, &[is(4), NULL], 0);
+        w.adds(3, 4, (POLLIN | EPOLLET, 41));
+        w.ask(Fcntl, &[is(4), is(F_DUPFD), NULL], 6);
+        w.close(4);
+        make(&mut w, 4);
+        point(&mut w, Bind, 4, b"moved", 0);
+        w.ask(Listen, &[is(4), NULL], 0);
+        w.control((3, EPOLL_CTL_MOD, 4), (POLLIN, 42), -ENOENT);
+        point(&mut w, Connect, 5, b"moved", 0);
+        w.gives(3, &[]);
+        w.adds(3, 4, (POLLIN | EPOLLET, 42));
+        w.gives(3, &[(POLLIN, 42)]);
+        make(&mut w, 7);
+        point(&mut w, Connect, 7, b"s", 0);
+        w.gives(3, &[(POLLIN, 41)]);
+        w.close(6);
+        read(&mut w, 7, -ECONNRESET);
+        make(&mut w, 6);
+        point(&mut w, Bind, 6, b"client", 0);
+        w.ask(Listen, &[is(6), NULL], 0);
+        make(&mut w, 8);
+        point(&mut w, Connect, 8, b"client", 0);
+        w.calls.polls_each(&[(4, READS), (6, READS)]);
+        w.gives(3, &[]);
+        w.adds(3, 6, (POLLIN | EPOLLET, 43));
+        w.gives(3, &[(POLLIN, 43)]);
+        w.gives(3, &[]);
+        close_names(&mut w, &[file, moved, client]);
+
+        // Exhaust numbers, then make one available. Unlike a bad name
+        // buffer the shortage has not consumed the request.
+        make(&mut w, 3);
+        make(&mut w, 4);
+        make(&mut w, 5);
+        point(&mut w, Bind, 3, b"s", 0);
+        w.ask(Listen, &[is(3), NULL], 0);
+        point(&mut w, Connect, 4, b"s", 0);
+        let limit = w.calls.put(&soft_and_hard(6, 6));
+        w.ask(
+            Syscall::Prlimit64,
+            &[NULL, is(RLIMIT_NOFILE), limit, NULL],
+            0,
+        );
+        accept(&mut w, 3, -EMFILE);
+        w.calls.polls_each(&[(3, READS)]);
+        w.close(5);
+        let last = w.calls.room(8, &[UNTOUCHED; 8]);
+        w.ask(pair, &[family, kind, NULL, last], -EMFILE);
+        w.ask(pair, &[family, NULL, NULL, NOWHERE], -EMFILE);
+        w.ask(pair, &[family, stray, NULL, NOWHERE], -EINVAL);
+        accept(&mut w, 3, 5);
+        // Six poll entries per descriptor, and the soft limit is still six.
+        w.calls.polls_each(&[(3, 0)]);
+        w.calls.polls_each(&[(5, WRITES)]);
+        close_names(&mut w, &[file]);
+        w.calls
+    }
+
     /// Ask for memory, and get it.
     fn maps(&mut self, args: [Arg; 6]) -> usize {
         self.ask_for(Syscall::Mmap, &args, Want::Page);

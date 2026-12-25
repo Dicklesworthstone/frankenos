@@ -43,6 +43,7 @@ use fos_nucleus_object::Rights;
 pub mod linux_abi;
 
 pub mod calls;
+pub mod console;
 pub mod datagram_calls;
 pub mod file_calls;
 pub mod lock_calls;
@@ -132,7 +133,7 @@ pub enum OfdKind {
     PipeRead { pipe_id: u64 },
     PipeWrite { pipe_id: u64 },
     RegularFile { file_id: u64 },
-    ConsoleTty { rows: u16, cols: u16, c_lflag: u32 },
+    ConsoleTty(console::Console),
     EpollInstance,
 }
 
@@ -737,11 +738,11 @@ impl GraftTier0Runtime {
                 GraftOfd {
                     ofd_id,
                     ofd_gen: 1,
-                    kind: OfdKind::ConsoleTty {
+                    kind: OfdKind::ConsoleTty(console::Console {
                         rows,
                         cols,
                         c_lflag,
-                    },
+                    }),
                     ref_count: 1,
                 },
                 budget,
@@ -1089,7 +1090,7 @@ impl GraftTier0Runtime {
                 Some(on(has_room, WRITES) | on(pipe.readers_open == 0, POLLERR))
             }
             // Nobody types at it.
-            OfdKind::ConsoleTty { .. } => Some(WRITES),
+            OfdKind::ConsoleTty(_) => Some(WRITES),
             OfdKind::RegularFile { .. } | OfdKind::EpollInstance => None,
         }
     }
@@ -1442,24 +1443,10 @@ impl GraftTier0Runtime {
     ) -> Result<ConsoleIoctlReply, GraftError> {
         let slot = self.find_open_fd(pid, fd)?;
         let ofd = self.find_ofd(slot.ofd_id)?;
-        let OfdKind::ConsoleTty {
-            rows,
-            cols,
-            c_lflag,
-        } = ofd.kind
-        else {
+        let OfdKind::ConsoleTty(console) = ofd.kind else {
             return Err(GraftError::Errno(ENOTTY));
         };
-        match req {
-            IOCTL_TCGETS => Ok(ConsoleIoctlReply::Termios(ConsoleTermios { c_lflag })),
-            IOCTL_TIOCGWINSZ => Ok(ConsoleIoctlReply::Winsize(ConsoleWinsize {
-                ws_row: rows,
-                ws_col: cols,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            })),
-            _ => Err(GraftError::Errno(ENOTTY)),
-        }
+        console.read(req).ok_or(GraftError::Errno(ENOTTY))
     }
 
     /// `fos-pi9y`: Attempt native gateway entry at `gateway_addr`!

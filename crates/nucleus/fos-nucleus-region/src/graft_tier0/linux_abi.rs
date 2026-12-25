@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: a0187acd279171b28158f6bc32510d0e9cc4eb575bd4f3b69db65836d6c077ea
+//! Registry SHA-256: 4a281e0d30352f6314093d08f2788ab797f39a68c73dd8efb08a7fd2698bf382
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -1340,6 +1340,7 @@ pub mod x86_64 {
     pub mod stat {
         pub const STAT_RDEV: usize = 40;
     }
+    pub const CONSOLE_TERMIOS: [u8; 36] = [0, 5, 0, 0, 5, 0, 0, 0, 189, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0];
 
     pub mod layout {
         pub mod stat {
@@ -1485,6 +1486,32 @@ pub mod x86_64 {
             pub const STRIDE: usize = 24;
             pub const ALIGN: usize = 1;
             pub const BYTES_OFFSET: usize = 0;
+        }
+
+        pub mod sockaddr_un {
+            pub const STRIDE: usize = 110;
+            pub const ALIGN: usize = 2;
+            pub const SUN_FAMILY_OFFSET: usize = 0;
+            pub const SUN_PATH_OFFSET: usize = 2;
+        }
+
+        pub mod kernel_termios {
+            pub const STRIDE: usize = 36;
+            pub const ALIGN: usize = 4;
+            pub const C_IFLAG_OFFSET: usize = 0;
+            pub const C_OFLAG_OFFSET: usize = 4;
+            pub const C_CFLAG_OFFSET: usize = 8;
+            pub const C_LFLAG_OFFSET: usize = 12;
+            pub const CONTROL_BYTES_OFFSET: usize = 16;
+        }
+
+        pub mod winsize {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 2;
+            pub const WS_ROW_OFFSET: usize = 0;
+            pub const WS_COL_OFFSET: usize = 2;
+            pub const WS_XPIXEL_OFFSET: usize = 4;
+            pub const WS_YPIXEL_OFFSET: usize = 6;
         }
     }
 }
@@ -1877,6 +1904,7 @@ pub mod aarch64 {
     pub mod stat {
         pub const STAT_RDEV: usize = 32;
     }
+    pub const CONSOLE_TERMIOS: [u8; 36] = [0, 5, 0, 0, 5, 0, 0, 0, 191, 12, 0, 0, 59, 138, 0, 0, 0, 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0];
 
     pub mod layout {
         pub mod stat {
@@ -2023,6 +2051,32 @@ pub mod aarch64 {
             pub const ALIGN: usize = 1;
             pub const BYTES_OFFSET: usize = 0;
         }
+
+        pub mod sockaddr_un {
+            pub const STRIDE: usize = 110;
+            pub const ALIGN: usize = 2;
+            pub const SUN_FAMILY_OFFSET: usize = 0;
+            pub const SUN_PATH_OFFSET: usize = 2;
+        }
+
+        pub mod kernel_termios {
+            pub const STRIDE: usize = 36;
+            pub const ALIGN: usize = 4;
+            pub const C_IFLAG_OFFSET: usize = 0;
+            pub const C_OFLAG_OFFSET: usize = 4;
+            pub const C_CFLAG_OFFSET: usize = 8;
+            pub const C_LFLAG_OFFSET: usize = 12;
+            pub const CONTROL_BYTES_OFFSET: usize = 16;
+        }
+
+        pub mod winsize {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 2;
+            pub const WS_ROW_OFFSET: usize = 0;
+            pub const WS_COL_OFFSET: usize = 2;
+            pub const WS_XPIXEL_OFFSET: usize = 4;
+            pub const WS_YPIXEL_OFFSET: usize = 6;
+        }
     }
 }
 
@@ -2078,6 +2132,7 @@ pub mod common {
         pub const EDESTADDRREQ: i64 = 89;
         pub const EMSGSIZE: i64 = 90;
         pub const EPROTONOSUPPORT: i64 = 93;
+        pub const ESOCKTNOSUPPORT: i64 = 94;
         pub const EOPNOTSUPP: i64 = 95;
         pub const EAFNOSUPPORT: i64 = 97;
         pub const EADDRINUSE: i64 = 98;
@@ -2157,6 +2212,9 @@ pub mod common {
         pub const SOCK_STREAM: u64 = 1;
         pub const SOCK_DGRAM: u64 = 2;
         pub const SOCK_SEQPACKET: u64 = 5;
+        pub const SOCK_RAW: u64 = 3;
+        pub const SOCK_PACKET: u64 = 10;
+        pub const SOCK_TYPE_MASK: u64 = 15;
     }
 
     pub mod sockopt_level {
@@ -2245,6 +2303,7 @@ pub mod common {
         pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 32;
         pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 128;
         pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 256;
+        pub const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 512;
         pub const LANDLOCK_ACCESS_FS_REFER: u64 = 8192;
         pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 4096;
         pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 16384;
@@ -2255,6 +2314,7 @@ pub mod common {
         pub const DT_DIR: u8 = 4;
         pub const DT_REG: u8 = 8;
         pub const DT_LNK: u8 = 10;
+        pub const DT_SOCK: u8 = 12;
     }
 
     pub mod fcntl {
@@ -2745,6 +2805,29 @@ pub mod common {
         pub mod robust_list_head {
             pub use super::super::super::x86_64::layout::robust_list_head::*;
             pub const BYTES: super::Field<STRIDE, BYTES_OFFSET, 24> = super::Field;
+        }
+
+        pub mod sockaddr_un {
+            pub use super::super::super::x86_64::layout::sockaddr_un::*;
+            pub const SUN_FAMILY: super::Field<STRIDE, SUN_FAMILY_OFFSET, 2> = super::Field;
+            pub const SUN_PATH: super::Field<STRIDE, SUN_PATH_OFFSET, 108> = super::Field;
+        }
+
+        pub mod kernel_termios {
+            pub use super::super::super::x86_64::layout::kernel_termios::*;
+            pub const C_IFLAG: super::Field<STRIDE, C_IFLAG_OFFSET, 4> = super::Field;
+            pub const C_OFLAG: super::Field<STRIDE, C_OFLAG_OFFSET, 4> = super::Field;
+            pub const C_CFLAG: super::Field<STRIDE, C_CFLAG_OFFSET, 4> = super::Field;
+            pub const C_LFLAG: super::Field<STRIDE, C_LFLAG_OFFSET, 4> = super::Field;
+            pub const CONTROL_BYTES: super::Field<STRIDE, CONTROL_BYTES_OFFSET, 20> = super::Field;
+        }
+
+        pub mod winsize {
+            pub use super::super::super::x86_64::layout::winsize::*;
+            pub const WS_ROW: super::Field<STRIDE, WS_ROW_OFFSET, 2> = super::Field;
+            pub const WS_COL: super::Field<STRIDE, WS_COL_OFFSET, 2> = super::Field;
+            pub const WS_XPIXEL: super::Field<STRIDE, WS_XPIXEL_OFFSET, 2> = super::Field;
+            pub const WS_YPIXEL: super::Field<STRIDE, WS_YPIXEL_OFFSET, 2> = super::Field;
         }
     }
 }

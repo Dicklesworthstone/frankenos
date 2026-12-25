@@ -1,5 +1,7 @@
-//! What a socket for connections over IPv4 (`tcp(7)`) answers to a Linux
-//! program, decided once for every embedding (`fos-zqnn7`, plan §14.2). A
+//! Stream sockets, shared across embeddings (plan §14.2).
+//! See [`local`] for connections within one zone (`unix(7)`).
+//!
+//! Over IPv4 (`tcp(7)`, `fos-zqnn7`) a
 //! [`Connection`] remembers what the socket has been through. The embedding
 //! has the connection itself, tells this when it is there or has come to
 //! nothing, and waits where a call has no answer yet.
@@ -7,6 +9,7 @@
 //! A running Linux was asked about each rule and about their order. The
 //! questions and answers are in `tests/linux_connections.txt`.
 
+pub mod local;
 pub mod messages;
 
 use super::linux_abi::common::{

@@ -1332,6 +1332,7 @@ mod tests {
             let more = [
                 ("no-set", Calls::waits_on_no_set_without_room(refused)),
                 ("sockets", Calls::sets_of_sockets(this_isa())),
+                ("local-streams", Calls::local_streams(this_isa(), dir)),
             ];
             for (name, calls) in families(this_isa(), file, dir).into_iter().chain(more) {
                 let wrong = calls.wrong_on_this_linux(name);
