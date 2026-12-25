@@ -1433,6 +1433,9 @@ impl SchedCore {
     }
 
     /// Choose what runs next and hand over to it.
+    ///
+    /// An interrupt does this on the stack of the thread that it stopped. So the steps
+    /// with much on the stack are calls of their own, and only one of them is there at a time.
     fn switch<M: IrqMask>(
         &self,
         port: &mut CpuPort,
@@ -1554,6 +1557,7 @@ impl SchedCore {
 
     /// Take in the woken threads and the requests that have arrived. Without
     /// memory the ticket stays the first one.
+    #[inline(never)]
     fn drain<M: IrqMask>(
         &self,
         port: &mut CpuPort,
@@ -1692,6 +1696,7 @@ impl SchedCore {
     }
 
     /// Look at the queue of this CPU once, and switch if another thread wins.
+    #[inline(never)]
     fn look<M: IrqMask>(
         &self,
         port: &mut CpuPort,
@@ -1720,17 +1725,18 @@ impl SchedCore {
             .current
             .as_ref()
             .filter(|t| over && t.budget.active_ns() != 0);
-        let facts = |id: GroupId| {
-            let (place, group) = self.group(id)?;
+        let facts = |t: &ThreadRecord| {
+            let level = t.effective_priority();
+            let (place, group) = self.group(t.group)?;
             let history = queue.history.get(place)?;
             Some(GroupTurn {
-                id,
+                id: t.group,
                 one_slot: group.cap == Some(1),
                 open: open(group),
                 vruntime_ns: self.clock(port, me, place)?,
                 total_service_ns: me.parts.get(place)?.service_ns.load(Ordering::Relaxed),
-                cancel_streaks: history.own,
-                last_turn_ns: history.last_ns,
+                cancel_streak: history.streak(false, level),
+                last_turn_ns: history.last_turn_ns(level),
             })
         };
         let floor = over.then_some(Floor {
@@ -1970,6 +1976,7 @@ impl SchedCore {
     /// queue is free again before this one touches anything of its own (DEC-19).
     /// A CPU that has said that it is idle must not miss anything: it dispatches
     /// again if someone else had the queue or was faster at a slot.
+    #[inline(never)]
     fn steal<M: IrqMask>(&self, port: &mut CpuPort, me: &CpuShared, at: At<'_, M>) -> bool {
         if me.topology.leased_to.is_some() {
             return false;
@@ -2012,16 +2019,17 @@ impl SchedCore {
         let loaded = other.loaded.load(Ordering::Acquire);
         let movable = |t: &ThreadRecord| t.is_stealable() && t.id + 1 != loaded;
         let (cpu, idle) = (port.cpu, port.idle);
-        let facts = |id: GroupId| {
-            let (place, group) = self.group(id)?;
+        let facts = |t: &ThreadRecord| {
+            let (place, group) = self.group(t.group)?;
+            let history = queue.history.get(place)?;
             Some(GroupTurn {
-                id,
+                id: t.group,
                 one_slot: group.cap == Some(1),
                 open: group.has_slot_for(cpu) || idle && group.gets_helper(cpu),
                 vruntime_ns: 0,
                 total_service_ns: 0,
-                cancel_streaks: queue.history.get(place)?.streaks(group.cap != Some(1)),
-                last_turn_ns: [0; PRIORITY_LEVELS],
+                cancel_streak: history.streak(group.cap != Some(1), t.effective_priority()),
+                last_turn_ns: 0,
             })
         };
         let Some(choice) = pick(
@@ -2069,6 +2077,7 @@ impl SchedCore {
     ///   several that are here goes to a CPU that has none of them.
     ///
     /// One look for each interval, and one group for each look.
+    #[inline(never)]
     fn send_on<M: IrqMask>(&self, port: &mut CpuPort, me: &CpuShared, at: At<'_, M>) {
         let now_ns = port.now_ns;
         let Some(level) = port.current.as_ref().map(ThreadRecord::effective_priority) else {
@@ -2094,8 +2103,8 @@ impl SchedCore {
 
         let queue = locked(&me.queue, at);
         let neglected = |place: &usize| {
-            let last = queue.history.get(*place).map(|history| history.last_ns);
-            let last = last.and_then(|turns| turns.get(usize::from(level)).copied());
+            let history = queue.history.get(*place);
+            let last = history.map(|history| history.last_turn_ns(level));
             let members = me.parts.get(*place).map(|part| &part.members);
             members.is_some_and(|members| members.load(Ordering::Relaxed) != 0)
                 && last.is_some_and(|since| too_long(*place, since))

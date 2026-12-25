@@ -817,8 +817,15 @@ impl TurnHistory {
         last_ns: [0; PRIORITY_LEVELS],
     };
 
-    fn streaks(&self, theft: bool) -> Streaks {
-        if theft { self.stolen } else { self.own }
+    /// `Cancel` dispatches in a row at this priority level.
+    fn streak(&self, theft: bool, level: u8) -> u32 {
+        let streaks = if theft { &self.stolen } else { &self.own };
+        streaks.get(usize::from(level)).copied().unwrap_or(0)
+    }
+
+    /// When the owner last gave it a turn at this priority level.
+    fn last_turn_ns(&self, level: u8) -> u64 {
+        self.last_ns.get(usize::from(level)).copied().unwrap_or(0)
     }
 
     /// Count a dispatch. The answer is whether it ended a long run of cancellations.
@@ -1050,14 +1057,16 @@ struct Floor {
 impl Floor {
     /// Since when the group of `t` has waited for a turn at the level of `t`, if that is too long.
     fn overdue_since(&self, t: &ThreadRecord, group: &GroupTurn) -> Option<u64> {
-        let level = usize::from(t.effective_priority());
-        let since = t.ready_since_ns.max(*group.last_turn_ns.get(level)?);
-        let due = *self.clock_turns.get(level)? >= CLOCK_TURN_LIMIT;
+        let since = t.ready_since_ns.max(group.last_turn_ns);
+        let turns = self.clock_turns.get(usize::from(t.effective_priority()))?;
+        let due = *turns >= CLOCK_TURN_LIMIT;
         (due && self.now_ns.saturating_sub(since) >= GROUP_WAIT_NS).then_some(since)
     }
 }
 
-/// What the rules of a dispatch know about a group on one CPU (§§8.2, 8.3).
+/// What the rules of a dispatch know about the group of a thread on one CPU (§§8.2, 8.3). It
+/// lies on the stack several times while a dispatch chooses, so it has only what the priority
+/// level of this thread needs.
 #[derive(Clone, Copy)]
 struct GroupTurn {
     id: GroupId,
@@ -1067,8 +1076,8 @@ struct GroupTurn {
     open: bool,
     vruntime_ns: u128,
     total_service_ns: u64,
-    cancel_streaks: Streaks,
-    last_turn_ns: [u64; PRIORITY_LEVELS],
+    cancel_streak: u32,
+    last_turn_ns: u64,
 }
 
 /// Choose among the ready threads of one run queue without touching a slot, a
@@ -1079,7 +1088,7 @@ struct GroupTurn {
 fn pick<'a>(
     ready: impl Iterator<Item = &'a ThreadRecord> + Clone,
     groups: impl Iterator<Item = GroupId>,
-    facts: impl Fn(GroupId) -> Option<GroupTurn>,
+    facts: impl Fn(&ThreadRecord) -> Option<GroupTurn>,
     returning: Option<(ThreadId, u64)>,
     movable: Option<&dyn Fn(&ThreadRecord) -> bool>,
     floor: Option<Floor>,
@@ -1090,7 +1099,7 @@ fn pick<'a>(
         |t: &ThreadRecord, g: &GroupTurn| g.one_slot || movable.is_none_or(|moves| moves(t));
     let candidates = ready
         .clone()
-        .filter_map(|t| Some((t, facts(t.group)?)))
+        .filter_map(|t| Some((t, facts(t)?)))
         .filter(|(t, g)| g.open && competes(t, g));
     let choose = |leader: &ThreadRecord, group: &GroupTurn| {
         let peers = ready.clone().filter(|t| {
@@ -1099,8 +1108,7 @@ fn pick<'a>(
         // Members of the last sweep can be left that a thief may not take.
         let sweeping = peers.clone().any(|t| t.in_cancel_cohort);
         let eligible = peers.filter(|t| competes(t, group));
-        let level = usize::from(leader.effective_priority());
-        let streak = group.cancel_streaks.get(level).copied().unwrap_or(0);
+        let streak = group.cancel_streak;
         pick_lane(eligible, group.one_slot, streak, sweeping, returning)
     };
     let Some(moves) = movable else {
@@ -2647,17 +2655,18 @@ impl<'r> Scheduler<'r> {
             .filter(|t| t.state == ThreadState::Ready || Some(t.id) == returning)
             .filter(|t| t.budget.active_ns() != 0 && rq.topology.admits(t.group));
         let steals = matches!(turn, QueueTurn::Steal { .. });
-        let facts = |id: GroupId| {
+        let facts = |t: &ThreadRecord| {
+            let (id, level) = (t.group, t.effective_priority());
             let g = self.groups.get(&id)?;
-            let history = g.queues.get(cpu)?.history;
+            let history = &g.queues.get(cpu)?.history;
             Some(GroupTurn {
                 id,
                 one_slot: g.slots.cap == Some(1),
                 open: !g.throttled && (Some(id) == local_slot || g.slots.has_free_slot()),
                 vruntime_ns: g.vruntime_on(cpu),
                 total_service_ns: g.total_service_ns,
-                cancel_streaks: history.streaks(steals && g.slots.cap != Some(1)),
-                last_turn_ns: history.last_ns,
+                cancel_streak: history.streak(steals && g.slots.cap != Some(1), level),
+                last_turn_ns: history.last_turn_ns(level),
             })
         };
         let groups = self.groups.as_slice().iter().map(|(id, _)| *id);

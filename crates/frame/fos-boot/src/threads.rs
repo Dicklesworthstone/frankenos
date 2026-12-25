@@ -1030,6 +1030,7 @@ impl<P: Platform> Kernel<P> {
         }
     }
 
+    #[inline(never)]
     fn wait_for_work(&self) {
         self.masked(|| {
             // The CPU has come in, and nobody has called it yet.
@@ -1382,6 +1383,7 @@ impl<P: Platform> Kernel<P> {
     /// counts less. So its CPU gives the cleanup only the floor, and one with nothing to do comes
     /// for it. Before that it sleeps until all workers have spread: some of them wait for a CPU
     /// with nothing to do as well, and this one would keep it from them.
+    #[inline(never)]
     fn use_regions(&self, pattern: u64) {
         self.sleep_until(0, || self.is_spread());
         let regions = self.regions();
@@ -1463,7 +1465,8 @@ impl<P: Platform> Kernel<P> {
         regions.closed.fetch_add(1, Ordering::Release);
     }
 
-    /// The body of a worker.
+    /// The body of a worker. Each phase is a call of its own, so that the stack of one is free
+    /// again for the next (`docs/spec/smp.md`, "Stack").
     fn run(&self, me: usize) {
         let plan = &self.work.plan;
         self.spread(self.pattern(me, u64::MAX));
@@ -1490,6 +1493,7 @@ impl<P: Platform> Kernel<P> {
     }
 
     /// A worker's letters go to the next one.
+    #[inline(never)]
     fn rounds(&self, shared: &Shared, me: usize) {
         let work = &self.work;
         let (workers, plan) = (work.plan.workers, work.plan);
@@ -1590,6 +1594,7 @@ impl<P: Platform> Kernel<P> {
     ///
     /// Who has begun is interrupted nowhere else, because that move is the test. With two
     /// CPUs there may be only one, and between two times of computing it would not count.
+    #[inline(never)]
     fn spread(&self, pattern: u64) {
         self.is_open();
         let work = &self.work;
@@ -1624,6 +1629,7 @@ impl<P: Platform> Kernel<P> {
 
     /// For [`Slip::Twice`]: keep this CPU, and have the others go to its thread. They
     /// are called for each worker, so that they do go to one.
+    #[inline(never)]
     fn be_wanted(&self, me: usize) {
         self.masked(|| {
             self.wanted.store(self.cpus + me, Ordering::Release);
