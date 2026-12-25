@@ -25469,6 +25469,7 @@ mod tests {
             F_SETFD as LINUX_F_SETFD, F_SETFL as LINUX_F_SETFL,
         },
         fd_flag::FD_CLOEXEC as LINUX_FD_CLOEXEC,
+        layout::{counter, itimerspec, pollfd, timespec},
         map::{MAP_ANONYMOUS as LINUX_MAP_ANONYMOUS, MAP_PRIVATE as LINUX_MAP_PRIVATE},
         open::{O_EXCL as LINUX_O_EXCL, O_NOATIME as LINUX_O_NOATIME, O_NOCTTY as LINUX_O_NOCTTY},
         // More than one bit: `O_DSYNC` is in it.
@@ -25481,6 +25482,20 @@ mod tests {
         timerfd_flag::TFD_TIMER_ABSTIME as LINUX_TFD_TIMER_ABSTIME,
         wait::WNOHANG as LINUX_WNOHANG,
     };
+
+    fn timer_bytes(every: u64, first: u64) -> [u8; itimerspec::STRIDE] {
+        let mut bytes = [0; itimerspec::STRIDE];
+        itimerspec::IT_INTERVAL.write(&mut bytes, calls::to_timespec(every));
+        itimerspec::IT_VALUE.write(&mut bytes, calls::to_timespec(first));
+        bytes
+    }
+
+    fn poll_for_read(fd: i32) -> [u8; pollfd::STRIDE] {
+        let mut bytes = [0; pollfd::STRIDE];
+        pollfd::FD.write(&mut bytes, fd.to_le_bytes());
+        pollfd::EVENTS.write(&mut bytes, (LINUX_POLLIN as u16).to_le_bytes());
+        bytes
+    }
 
     struct BootDisk {
         disk: SimDisk<SECTOR>,
@@ -31529,7 +31544,7 @@ mod tests {
                             let args = [LINUX_CLOCK_MONOTONIC, LINUX_O_NONBLOCK, 0, 0, 0, 0];
                             let fd = pair.call(LinuxSyscall::TimerfdCreate, args);
                             let fd = u64::try_from(fd).unwrap();
-                            pair.memory[16..32].copy_from_slice(&calls::to_timespec(1));
+                            pair.memory[..itimerspec::STRIDE].copy_from_slice(&timer_bytes(0, 1));
                             let args = [fd, LINUX_TFD_TIMER_ABSTIME, WINDOW.base, 0, 0, 0];
                             assert_eq!(pair.call(LinuxSyscall::TimerfdSettime, args), 0);
                             (fd, [1, 0])
@@ -37404,7 +37419,7 @@ mod tests {
         let gp_poll = gp(
             &mut g_lin_elf,
             0x350,
-            &[3, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0],
+            [poll_for_read(3), poll_for_read(4)].as_flattened(),
         );
         // A handler of one, which is to ignore, and no flags, restorer or mask.
         let gp_ignore = gp(&mut g_lin_elf, 0x390, &1u128.to_le_bytes());
@@ -38447,10 +38462,8 @@ mod tests {
         let j_unix_msg = put_j(b"unix-ping");
         let j_u64_two = put_j(&2u64.to_le_bytes());
         let j_u64_max = put_j(&u64::MAX.to_le_bytes());
-        // itimerspec: interval=0, value=0s + 5ms -> 5 ticks
-        let mut tspec = [0u8; 32];
-        tspec[24..32].copy_from_slice(&5_000_000i64.to_le_bytes());
-        let j_tspec = put_j(&tspec);
+        // A one-shot timer for five ticks.
+        let j_tspec = put_j(&timer_bytes(0, 5_000_000));
         // x86_64 packed 12B epoll_event: events=POLLIN, data=0xCAFE_0001
         let mut ep_ev_x86 = [0u8; 12];
         ep_ev_x86[0..4].copy_from_slice(&LINUX_POLLIN.to_le_bytes());
@@ -38461,13 +38474,8 @@ mod tests {
         ep_ev_arm[0..4].copy_from_slice(&LINUX_POLLIN.to_le_bytes());
         ep_ev_arm[8..16].copy_from_slice(&0xCAFE_0002u64.to_le_bytes());
         let j_ep_ev_arm = put_j(&ep_ev_arm);
-        // pollfd array for fd 4 (timerfd) + fd 5 (eventfd): 2 * 8B = 16B
-        let mut pfd = [0u8; 16];
-        pfd[0..4].copy_from_slice(&4i32.to_le_bytes());
-        pfd[4..6].copy_from_slice(&(LINUX_POLLIN as u16).to_le_bytes());
-        pfd[8..12].copy_from_slice(&5i32.to_le_bytes());
-        pfd[12..14].copy_from_slice(&(LINUX_POLLIN as u16).to_le_bytes());
-        let j_pollfds = put_j(&pfd);
+        // Wait for the timer and the event counter.
+        let j_pollfds = put_j([poll_for_read(4), poll_for_read(5)].as_flattened());
         let j_out_base = j_data_va + 0x400;
         let j_r_disc = j_out_base;
         let j_r_srch1 = j_out_base + 0x40;
@@ -39384,30 +39392,25 @@ mod tests {
             assert_eq!(seen, want);
 
             // Time passes while a program sleeps, and no more than it asked for.
-            let spec = |every: u64, first: u64| {
-                let mut wire = calls::to_timespec(every).to_vec();
-                wire.extend_from_slice(&calls::to_timespec(first));
-                wire
-            };
             let (ms, sec) = (1_000_000, 1_000_000_000);
-            let t_tick = put_str(&mut p_elf, 0x3B0, &spec(10 * ms, 10 * ms));
-            let t_sec = put_str(&mut p_elf, 0x3D0, &spec(0, sec)) + 16;
-            let t_part = put_str(&mut p_elf, 0x3F0, &spec(0, 100 * ms)) + 16;
-            let t_30 = put_str(&mut p_elf, 0x410, &spec(0, 30 * ms)) + 16;
-            let t_bad = put_str(&mut p_elf, 0x430, &spec(0, 0)) + 16;
-            let bad = (t_bad + 8 - rw_va) as usize + 0x2000;
-            p_elf[bad..bad + 8].copy_from_slice(&sec.to_le_bytes());
-            let p_poll = put_str(
-                &mut p_elf,
-                0x450,
-                &[3, 0, 0, 0, LINUX_POLLIN as u8, 0, 0, 0],
-            );
+            let stride = timespec::STRIDE as u64;
+            let value_at = itimerspec::IT_VALUE_OFFSET as u64;
+            let t_tick = put_str(&mut p_elf, 0x3B0, &timer_bytes(10 * ms, 10 * ms));
+            let absolute = put_str(&mut p_elf, 0x3D0, &timer_bytes(0, sec));
+            let t_sec = absolute + value_at;
+            let t_part = put_str(&mut p_elf, 0x3F0, &timer_bytes(0, 100 * ms)) + value_at;
+            let t_30 = put_str(&mut p_elf, 0x410, &timer_bytes(0, 30 * ms)) + value_at;
+            let mut bad = calls::to_timespec(0);
+            timespec::TV_NSEC.write(&mut bad, sec.to_le_bytes());
+            let t_bad = put_str(&mut p_elf, 0x430 + itimerspec::IT_VALUE_OFFSET, &bad);
+            let p_poll = put_str(&mut p_elf, 0x450, &poll_for_read(3));
             let mono = |va: u64| sys(228, [LINUX_CLOCK_MONOTONIC, va, 0, 0, 0, 0]);
-            let time = |ram: &[u8], va: u64| calls::from_timespec(&ram[at(va)..at(va) + 16]);
+            let time =
+                |ram: &[u8], va: u64| calls::from_timespec(&ram[at(va)..at(va) + timespec::STRIDE]);
             let after = |ram: &[u8], from: u64, to: u64| {
                 (time(ram, to).unwrap() - time(ram, from).unwrap()) / ms
             };
-            let (b_t0, b_t1, b_t2) = (b_own, b_own + 16, b_own + 32);
+            let (b_t0, b_t1, b_t2) = (b_own, b_own + stride, b_own + 2 * stride);
             let mut p_ram = Vec::new();
             let (res, seen, _) = boot_linux(
                 &p_elf,
@@ -39546,6 +39549,8 @@ mod tests {
 
             // A timer counts the expiries that nobody read, and a read of one that
             // has not expired waits. Its first time may be a time of its clock.
+            let old_timer = b_in - value_at;
+            let take_counter = |va: u64| sys(0, [3, va, counter::STRIDE as u64, 0, 0, 0]);
             let (res, seen, _) = boot_linux(
                 &p_elf,
                 TargetIsa::X86_64,
@@ -39554,15 +39559,12 @@ mod tests {
                     sys(283, [LINUX_CLOCK_MONOTONIC, 0, 0, 0, 0, 0]),
                     sys(286, [3, 4, t_tick, 0, 0, 0]),
                     sys(286, [3, 0, t_tick, 0, 0, 0]),
-                    sys(0, [3, b_t0, 8, 0, 0, 0]),
+                    take_counter(b_t0),
                     sys(35, [t_30, 0, 0, 0, 0, 0]),
-                    sys(0, [3, b_t1, 8, 0, 0, 0]),
-                    sys(
-                        286,
-                        [3, LINUX_TFD_TIMER_ABSTIME, t_sec - 16, b_in - 16, 0, 0],
-                    ),
-                    sys(0, [3, b_t2, 8, 0, 0, 0]),
-                    mono(b_in + 16),
+                    take_counter(b_t1),
+                    sys(286, [3, LINUX_TFD_TIMER_ABSTIME, absolute, old_timer, 0, 0]),
+                    take_counter(b_t2),
+                    mono(b_in + stride),
                     exit(60, 0),
                 ],
                 false,
@@ -39575,14 +39577,18 @@ mod tests {
             want.extend([0, 8, 0, 8, 0, 8, 0].map(Seen::Linux));
             want.push(Seen::Retire);
             assert_eq!(seen, want);
-            let count = |va: u64| p_ram[at(va)..at(va) + 8].to_vec();
+            let count = |va: u64| p_ram[at(va)..at(va) + counter::STRIDE].to_vec();
             assert_eq!(
                 [b_t0, b_t1, b_t2].map(count),
                 [1u64, 3, 1].map(|n| n.to_le_bytes().to_vec())
             );
-            assert_eq!(time(&p_ram, b_in - 16), Some(10 * ms));
+            let between = old_timer + itimerspec::IT_INTERVAL_OFFSET as u64;
+            assert_eq!(time(&p_ram, between), Some(10 * ms));
             assert!((1..=10 * ms).contains(&time(&p_ram, b_in).unwrap()));
-            assert_eq!(time(&p_ram, b_in + 16).map(|at| at / (10 * ms)), Some(100));
+            assert_eq!(
+                time(&p_ram, b_in + stride).map(|at| at / (10 * ms)),
+                Some(100)
+            );
 
             // The calls that the lab and the guest answer with the same code, at
             // their edges and as a running Linux answers them (`fos-gmu0o.3.7`).
@@ -40183,7 +40189,7 @@ mod tests {
             let mut event = LINUX_POLLIN.to_le_bytes().to_vec();
             event.extend_from_slice(&0x77u64.to_le_bytes());
             let w_event = put_str(&mut p_elf, 0x750, &event);
-            let w_zero = put_str(&mut p_elf, 0x760, &[0; 16]);
+            let w_zero = put_str(&mut p_elf, 0x760, &calls::to_timespec(0));
             let (high, nowhere, most) = (1 << 32, 8, i32::MAX as u64 / 12);
             let wait = |fd: u64, max: u64, time: u64, mask: (u64, u64)| {
                 sys(441, [fd, b_rem, max, time, mask.0, mask.1])

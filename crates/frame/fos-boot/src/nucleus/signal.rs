@@ -13,6 +13,7 @@ use linux_abi::common::{
     altstack::{STACK_FLAGS, STACK_SIZE, STACK_SP},
     errno::{EINTR, ESRCH},
     itimer::ITIMER_REAL,
+    layout::{itimerval, kernel_sigset, timeval},
     msg::MSG_NOSIGNAL,
     sa_flag::{
         SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO,
@@ -48,7 +49,7 @@ pub(super) fn arm_sigreturn_trampoline() -> Option<[u8; 12]> {
 }
 
 /// The signals there are, from 1 up.
-const SIGNALS: u64 = 64;
+const SIGNALS: u64 = (kernel_sigset::STRIDE * u8::BITS as usize) as u64;
 
 const fn bit(signal: u64) -> u64 {
     1 << (signal - 1)
@@ -70,12 +71,10 @@ struct Action {
     mask: u64,
 }
 
-const ACTION_BYTES: usize = SIGACTION_MASK + 8;
+const ACTION_BYTES: usize = SIGACTION_MASK + kernel_sigset::STRIDE;
 
 fn word(bytes: &[u8], at: usize) -> u64 {
-    let mut word = [0; 8];
-    word.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(word)
+    u64::from_le_bytes(core::array::from_fn(|i| bytes[at + i]))
 }
 
 fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
@@ -84,11 +83,13 @@ fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
 
 impl Action {
     fn from_wire(wire: &[u8; ACTION_BYTES]) -> Self {
+        let mut mask = [0; kernel_sigset::STRIDE];
+        mask.copy_from_slice(&wire[SIGACTION_MASK..]);
         Self {
             handler: word(wire, SIGACTION_HANDLER),
             flags: word(wire, SIGACTION_FLAGS),
             restorer: word(wire, SIGACTION_RESTORER),
-            mask: word(wire, SIGACTION_MASK) & !ALWAYS,
+            mask: calls::from_sigset(&mask) & !ALWAYS,
         }
     }
 
@@ -97,7 +98,7 @@ impl Action {
         put(&mut wire, SIGACTION_HANDLER, &self.handler.to_le_bytes());
         put(&mut wire, SIGACTION_FLAGS, &self.flags.to_le_bytes());
         put(&mut wire, SIGACTION_RESTORER, &self.restorer.to_le_bytes());
-        put(&mut wire, SIGACTION_MASK, &self.mask.to_le_bytes());
+        put(&mut wire, SIGACTION_MASK, &calls::to_sigset(self.mask));
         wire
     }
 }
@@ -507,12 +508,12 @@ pub(super) fn linux_signal_call(
             rt_sigprocmask(enter, proc, args[0], (args[1], args[2], args[3]))?
         }
         LinuxSyscall::RtSigpending => {
-            if args[1] != 8 {
+            if args[1] != kernel_sigset::STRIDE as u64 {
                 -LINUX_EINVAL
             } else {
                 let signals = proc.task.signals;
-                let waiting = (signals.pending & signals.mask).to_le_bytes();
-                let wrote = linux_write_user(enter, args[0], &waiting[..args[1] as usize])?;
+                let waiting = calls::to_sigset(signals.pending & signals.mask);
+                let wrote = linux_write_user(enter, args[0], &waiting)?;
                 wrote.err().unwrap_or(0)
             }
         }
@@ -538,7 +539,10 @@ fn rt_sigaction(
     (new_va, old_va, size): (u64, u64, u64),
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
-    if size != 8 || !(1..=SIGNALS).contains(&signal) || new_va != 0 && ALWAYS & bit(signal) != 0 {
+    if size != kernel_sigset::STRIDE as u64
+        || !(1..=SIGNALS).contains(&signal)
+        || new_va != 0 && ALWAYS & bit(signal) != 0
+    {
         return Ok(-LINUX_EINVAL);
     }
     let pid = proc.task.pid;
@@ -576,16 +580,16 @@ fn rt_sigprocmask(
     how: u64,
     (new_va, old_va, size): (u64, u64, u64),
 ) -> Result<i64, &'static str> {
-    if size != 8 {
+    if size != kernel_sigset::STRIDE as u64 {
         return Ok(-LINUX_EINVAL);
     }
     let old = proc.task.signals.mask;
     let next_mask = if new_va != 0 {
-        let mut wire = [0; 8];
+        let mut wire = [0; kernel_sigset::STRIDE];
         if let Err(errno) = linux_read_user(enter, new_va, &mut wire)? {
             return Ok(errno);
         }
-        let set = u64::from_le_bytes(wire);
+        let set = calls::from_sigset(&wire);
         let mask = match how {
             SIG_BLOCK => old | set,
             SIG_UNBLOCK => old & !set,
@@ -597,7 +601,7 @@ fn rt_sigprocmask(
         None
     };
     if old_va != 0
-        && let Err(errno) = linux_write_user(enter, old_va, &old.to_le_bytes())?
+        && let Err(errno) = linux_write_user(enter, old_va, &calls::to_sigset(old))?
     {
         return Ok(errno);
     }
@@ -692,27 +696,28 @@ fn itimer(
     }
     // Each is a time between and then a time until, in seconds and
     // microseconds. No new one turns it off.
-    let mut wire = [0; 32];
+    let mut wire = [0; itimerval::STRIDE];
     if let Some(va) = new_va.filter(|&va| va != 0)
         && let Err(errno) = linux_read_user(enter, va, &mut wire)?
     {
         return Ok(errno);
     }
-    let time = |at: usize| {
-        let (seconds, micros) = (word(&wire, at), word(&wire, at + 8));
+    let time = |value: [u8; timeval::STRIDE]| {
+        let seconds = u64::from_le_bytes(timeval::TV_SEC.read(&value));
+        let micros = u64::from_le_bytes(timeval::TV_USEC.read(&value));
         let whole = seconds.checked_mul(NS).filter(|_| micros < NS / US);
         whole.and_then(|whole| whole.checked_add(micros * US))
     };
-    let (Some(every), Some(after)) = (time(0), time(16)) else {
+    let every = time(itimerval::IT_INTERVAL.read(&wire));
+    let after = time(itimerval::IT_VALUE.read(&wire));
+    let (Some(every), Some(after)) = (every, after) else {
         return Ok(-LINUX_EINVAL);
     };
     let (left, between) = alarm(enter, proc, None)?;
     if old_va != 0 {
-        let mut wire = [0; 32];
-        for (at, time) in [(0, between), (16, left)] {
-            put(&mut wire, at, &(time / NS).to_le_bytes());
-            put(&mut wire, at + 8, &(time % NS / US).to_le_bytes());
-        }
+        let mut wire = [0; itimerval::STRIDE];
+        itimerval::IT_INTERVAL.write(&mut wire, calls::to_timeval(between));
+        itimerval::IT_VALUE.write(&mut wire, calls::to_timeval(left));
         if let Err(errno) = linux_write_user(enter, old_va, &wire)? {
             return Ok(errno);
         }
@@ -741,14 +746,14 @@ fn block_meanwhile(
     va: u64,
     size: u64,
 ) -> Result<Result<(), i64>, &'static str> {
-    if size != 8 {
+    if size != kernel_sigset::STRIDE as u64 {
         return Ok(Err(-LINUX_EINVAL));
     }
-    let mut wire = [0; 8];
+    let mut wire = [0; kernel_sigset::STRIDE];
     if let Err(errno) = linux_read_user(enter, va, &mut wire)? {
         return Ok(Err(errno));
     }
-    proc.task.signals.block(u64::from_le_bytes(wire));
+    proc.task.signals.block(calls::from_sigset(&wire));
     Ok(Ok(()))
 }
 
@@ -1132,7 +1137,7 @@ impl Frame {
             );
         }
         put(&mut bytes, places.stack, &stack.to_wire(context.sp));
-        put(&mut bytes, places.mask, &mask.to_le_bytes());
+        put(&mut bytes, places.mask, &calls::to_sigset(mask));
         for (number, value) in context
             .regs
             .iter()
@@ -1235,7 +1240,9 @@ impl Frame {
         }
         let mut stack = [0; STACK_BYTES];
         stack.copy_from_slice(&bytes[places.stack..places.stack + STACK_BYTES]);
-        Ok(Some((word(&bytes, places.mask), stack)))
+        let mut mask = [0; kernel_sigset::STRIDE];
+        mask.copy_from_slice(&bytes[places.mask..places.mask + kernel_sigset::STRIDE]);
+        Ok(Some((calls::from_sigset(&mask), stack)))
     }
 }
 
