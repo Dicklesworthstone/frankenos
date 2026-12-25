@@ -109,10 +109,39 @@ and `iov_len`, stride 16, align 8) and the `pipe2` descriptor pair (`read_fd`
 and `write_fd`, stride 8, align 4) across both C libraries and both ISAs, with
 Tier 0 handlers consuming only generated layout and `O_ACCMODE` constants
 (`fos-zfp6a`). These remain Hosted Linux observations and grant no Graft
-implementation credit. No record exists yet for `struct pollfd`, `struct timespec`,
-`struct itimerspec`, `struct timeval`, the signal set of the waiting calls and the
-number that `eventfd` and `timerfd` move. `wait_calls.rs` has their sizes by hand
-(`fos-hk5ih`).
+implementation credit.
+
+The G1 waiting calls also need a measured record for each buffer they
+exchange with Linux (`fos-hk5ih`). Include `pollfd`, `timespec`, the two
+`timespec` members of `itimerspec`, `timeval`, the kernel signal set, the
+address and length passed to `pselect6`, and the counter shared by `eventfd`
+and `timerfd`. Measure the kernel signal set independently of the C library's
+signal set. Probe both ISAs even where only one uses a particular call.
+
+Discover the waiting calls by tracing library operations. For the four
+process queries, take the candidate numbers from the same ISA's retained
+syscall census and confirm their names in a new trace before measuring.
+Bind each library's call numbers to the registry. Vary the starting
+address and fill byte, compare input and guard bytes after each call, and
+reject missing, ambiguous or overlapping fields. Use pipes with different
+readiness, two controlled file timestamps, a timer with a distinct interval
+and first expiration, and a signal mask with both low and high bits. Check
+the sizes with invalid lengths. A controlled counter must survive a short
+read and use the same byte order on input and output. Check a real timer
+expiration too. Compare Python with both compiled callers under each C
+library. Retain each compiler's field positions and sizes. Require the
+generator and the independent Rust check to agree with every retained
+measurement. The guest and shared calls must use the generated constants.
+
+Measure the word that `pselect6` writes and both members of the alarm's
+`itimerval`. Use the same buffers for the other structure sizes consumed
+by the shared clock and process calls. Check the two resource limits
+against the C library and the capability header against successful and
+rejected queries. For the old and current capability data and the time
+zone, observe only the length of the bytes written. For the robust list,
+use the length returned by `get_robust_list` without following the pointer.
+These four records describe byte arrays. They make no claim about the
+contents or alignment of the structures inside them.
 
 Tier 0 consumes 27 more flag values and two more call numbers. These are 15
 errno values, the create, truncate and close-on-exec open flags, three whence
@@ -189,8 +218,24 @@ and the module Tier 0 and `fos-boot` consume,
 `crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`, from one
 registry (`registries/linux_abi.toml`). The full per-ISA Linux `6.12.121`
 syscall census is observed from the outside by `scripts/probe_linux_census.py`
-via `strace -n` fault-injected scanning across `0..512` (zero kernel handlers
-executed, plus direct unassigned-tail `ENOSYS` confirmation) and retained in
+via `strace -n` fault injection across `0..512`. First require the tracer to
+recognize `removexattrat` and, on x86_64, `uretprobe`, without executing
+either call. Knowing a name provides no evidence of a working handler.
+Both discovery probes must
+confine the scanning child before it accepts a start byte. A
+[seccomp filter](https://man7.org/linux/man-pages/man2/seccomp.2.html)
+allows only the three calls observed separately for synchronization and
+exit. The scan skips those numbers. Before the tracer attaches, a harmless
+query must fail with the filter's `EPERM`. Every other number needs a trace
+row in order and a matching result in the child. Named calls must show an
+injected `ENOSYS`. An unnamed hole must show the filter denial. Loss of the
+tracer, a smaller census or a gap in either record invalidates the scan.
+The constants probe also confines the child that traces the x86_64
+`arch_prctl` options after the dynamic linker has set the thread pointer.
+Run these probes in a disposable Linux guest. Only the census probe checks
+the three unassigned tail numbers directly, outside the filtered scan.
+The constants observation binds its own source and the census source
+(`scanner_sha256`). The census is retained in
 `registries/linux_abi_census.json` (`379` `x86_64` calls, `322` `aarch64` calls,
 `57` `x86_64`-only calls citing `syscalls(2)` on `aarch64`). Every row carries
 its Appendix B functional group (`30` groups), planned delivery tier (`target_tier`),
@@ -523,6 +568,19 @@ buffer, Linux moves those and returns their number, and both embeddings return
 where Linux may stop a few bytes earlier. How large a file may get, and so where
 `EFBIG` starts and which offsets `lseek` accepts, depends on the filesystem on
 Linux too; the rows leave it out.
+
+The `pwritev` probe in `Calls::open_files` writes two pairs of bytes and then
+asks for one byte at an inaccessible address. At offset 3, the four bytes
+change `017895678901` to `017458978901` and the file position stays zero.
+Require this result in the lab, in the boot kernel and on Linux tmpfs on
+each architecture (`fos-wav07`). The Linux test also runs the full program
+on its original working filesystem. On Btrfs the same call on Linux
+7.0.0-56-generic x86_64 returned `EFAULT` before writing anything. Require
+that result and the original bytes there, with the same check on position.
+Other filesystems still have to give the four bytes. Determine the mount
+from the open directory before any call under test. Neither answer admits
+the other, and a missing tmpfs leaves the reference check unsatisfied.
+
 Linux 6.12 takes the count of `preadv` and `pwritev` as a whole word and Linux
 7.0 as an `int`. The count of `readv` is an `int` in Linux 6.12 and a whole word in
 7.3. Both embeddings do as 6.12, and no row asks. In the first and the last second that

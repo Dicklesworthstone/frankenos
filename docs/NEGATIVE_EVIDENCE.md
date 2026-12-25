@@ -30,6 +30,19 @@
   test. Keep the original verdict stream, the deadline after entry and
   every production admission rule unchanged.
 
+## Graft reference probes
+
+- C5 / C8, `fos-4mcko`. On a disposable x86_64 Linux 6.12.121 guest,
+  strace 6.1 labeled call 335 `syscall_0x14f` without injecting an error.
+  The child died on SIGILL. The old census parser also accepted a missing
+  injection in a complete synthetic trace. No observation from either
+  failed control counts. A first filter trial reported EPERM at 335 and
+  still saw SIGILL. Require the tracer to recognize the reference names
+  before the scan, a default-deny filter independent of the tracer, and
+  agreement between the child's results and every trace row. The census
+  records the names the tracer recognized. Only separate behavior probes
+  can establish what the running kernel implements.
+
 ## Frame bring-up
 
 - C5 / `fos-n2tl3` found that x86 assumed a spin delay implied timer
