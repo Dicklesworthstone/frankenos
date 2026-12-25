@@ -654,6 +654,8 @@ ISOLATED = {
                 "fos_m5jx_wire_profile_validation_and_cross_scope_cache_hint_isolation",
             ],
             "nuc02": [
+                "fos_9tcu_names_and_openings_keep_one_charge",
+                "fos_9tcu_refused_growth_and_publication_are_atomic",
                 "fos_7t7q_u2qg_funded_tree_carving_memory_guarantees_and_rollback",
                 "fos_we21_r8g6_guests_obligations_and_injected_leaks",
                 "fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
@@ -991,7 +993,7 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "fos_frame_x86_64", None),
             "tests/frm02.rs": ("test", "frm02", "frm02"),
-            "tests/two_roots.rs": ("test", "two_roots", "two_roots"),
+            "tests/two_roots.rs": ("test", "two_roots", "two_roots_x86_64"),
         },
         cases={
             "frm02": [
@@ -1057,7 +1059,7 @@ ISOLATED = {
                 "fos_n1sn_pauses_reach_both_a_window_and_a_whole_round",
                 "fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map",
             ],
-            "two_roots": [
+            "two_roots_x86_64": [
                 "fos_gmu0o_3_3_an_nmi_at_any_instruction_of_the_entry_part_leaves_no_trace",
                 "fos_gmu0o_3_3_the_check_of_an_nmi_misses_none_of_its_ranges",
                 "fos_gmu0o_3_3_the_model_finds_each_planted_mistake_of_the_entry_part",
@@ -1071,7 +1073,7 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "fos_frame_aarch64", None),
             "tests/frm03.rs": ("test", "frm03", "frm03"),
-            "tests/two_roots.rs": ("test", "two_roots", "two_roots"),
+            "tests/two_roots.rs": ("test", "two_roots", "two_roots_aarch64"),
         },
         cases={
             "frm03": [
@@ -1113,7 +1115,7 @@ ISOLATED = {
                 "fos_91zi_arm_call_from_a_program_page_needs_the_gateway_there",
                 "fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map",
             ],
-            "two_roots": [
+            "two_roots_aarch64": [
                 "fos_gmu0o_3_3_a_program_and_the_kernel_get_back_all_that_was_theirs",
                 "fos_gmu0o_3_3_the_model_misses_each_instruction_that_is_left_out",
                 "fos_gmu0o_3_3_the_model_finds_each_planted_mistake_of_the_entry_part",
@@ -1167,6 +1169,10 @@ ISOLATED = {
                 "nucleus::tests::fos_8sgz_a_woken_connect_rechecks_the_path_even_after_refill",
                 "nucleus::tests::fos_8sgz_a_lost_last_name_keeps_the_queue_but_detaches_the_inode",
                 "nucleus::tests::fos_8sgz_bind_needs_the_directory_the_policy_and_the_audit_log",
+                "nucleus::tests::fos_9tcu_the_memory_mount_keeps_one_budget_per_zone",
+                "nucleus::tests::fos_9tcu_reserve_the_opening_before_changing_a_memory_file",
+                "nucleus::tests::fos_9tcu_landlock_follows_the_memory_mount_through_proc",
+                "nucleus::tests::fos_9tcu_memory_directory_keeps_every_byte_of_its_names",
                 "nucleus::tests::fos_8sgz_fifo_open_releases_both_reservations_on_interrupt",
                 "nucleus::tests::fos_8sgz_fifo_alias_needs_a_record_before_the_first_byte",
                 "nucleus::tests::fos_8sgz_fifo_names_need_their_own_right",
@@ -4499,6 +4505,8 @@ def rel_diagnostic(line):
     if not isinstance(row, dict):
         return ""
     found = []
+    if row.get("status") == "did-not-run":
+        found.append("status=did-not-run")
     if row.get("stop") in ("deadline", "host", "exit"):
         found.append(f"stop={row['stop']}")
     if "first_stage" in row and row["first_stage"] in (None, "loader", "handoff", "mmu", "trap", "timer", "ready"):
@@ -4521,10 +4529,17 @@ def rel_verdict(log, rc, manifest, arch, efi, builder, frame_result, program=Non
     rows = []
     lines = log.splitlines()
     if interrupted:
-        lines = [line for line in lines if line.startswith("row=rel01 ")]
-    for line in lines:
+        lines = [line for line in lines if line.startswith("row=")]
+    for step, line in enumerate(lines, 1):
+        # The runner emits a row even for an unrun disk. Only its own slot may be
+        # skipped, and only on interruption. Keep checking later disks in place.
+        missing = f"row=invalid-rel01 step={step} mismatch=status status=did-not-run"
+        if interrupted and (line == missing or line.startswith(missing + " ")):
+            if step > len(frame.rel_cases(ROOT)):
+                return FAIL
+            continue
         try:
-            rows.append(rel_row(line, manifest, arch, len(rows) + 1))
+            rows.append(rel_row(line, manifest, arch, step))
         except ValueError:
             return FAIL
     if any((efi and row["efi_sha256"] != efi)
@@ -5022,7 +5037,12 @@ def program_product(arch):
 
 def build_environment(name, manifest):
     """The environment of an offloaded lane. A build whose product this run uses gets its own fresh directory."""
-    env = dict(os.environ)
+    # RCH binds inherited Cargo profile settings to the command in its
+    # source receipt. Only the profiles in the exported tree and the
+    # manifest's explicit arguments may choose how the gate builds.
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL")
+           and not key.startswith("CARGO_PROFILE_")}
     if name in frame.BUILDS:
         what, directory = "Frame", ROOT / ("target-frame-" + frame.BUILDS[name])
     elif name in frame.PROGRAMS:

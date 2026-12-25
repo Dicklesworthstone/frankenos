@@ -2317,6 +2317,20 @@ class Landing(unittest.TestCase):
                 self.evaluate(gate.record(self.expected, "cargo-test", 0, log))
 
     def test_worker_bytes_must_match_and_command_cannot_be_reused(self):
+        # RCH includes inherited profile settings in the receipt's command.
+        # The dispatcher does not get a vote on the build of this tree.
+        ambient = {"CARGO_INCREMENTAL": "0", "CARGO_BUILD_INCREMENTAL": "true",
+                   "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL": "2"}
+        with mock.patch.dict(os.environ, {**ambient, "RCH_REQUIRE_REMOTE": "1", "CARGO_HOME": "/kept"}):
+            for lane in ("cargo-test", gate.G2_BUILD):
+                with self.subTest(lane=lane):
+                    env = gate.build_environment(lane, self.expected)
+                    self.assertFalse(ambient.keys() & env.keys())
+                    self.assertEqual(env["RCH_REQUIRE_REMOTE"], "1")
+                    self.assertEqual(env["CARGO_HOME"], "/kept")
+                    if lane == gate.G2_BUILD:
+                        self.assertEqual(env["RCH_WORKER"], gate.G2_WORKERS)
+            self.assertEqual({key: os.environ[key] for key in ambient}, ambient)
         with self.assertRaisesRegex(ValueError, "worker mismatch"):
             log = self.log.replace("remote worker", "remote other")
             self.evaluate(gate.record(self.expected, "cargo-test", 0, log))
@@ -2343,7 +2357,8 @@ class Landing(unittest.TestCase):
         # The program build's receipt verifies. The old reconstruction, which quoted only words
         # holding `=` and left their embedded quotes bare, is a foreign command.
         quoted_eq = " ".join(f"'{arg}'" if "=" in arg else arg for arg in program[1:])
-        for cargo, accepted in ((line, True), (quoted_eq, False)):
+        for cargo, accepted in ((line, True), (quoted_eq, False),
+                                ("CARGO_INCREMENTAL=0 " + line, False)):
             source = dict(schema="rch.source_content_receipt.v1", root_count=1, worker_id="worker",
                           command_exit_code=0, command_sha256=hashlib.sha256(cargo.encode()).hexdigest(),
                           roots=[dict(is_primary=True, file_count=1, files=[
@@ -5198,6 +5213,32 @@ class Landing(unittest.TestCase):
             noted = gate.record(manifest, name, 1, log_of([hostile]))["log"]
             self.assertNotIn("secret", noted)
             self.assertTrue(noted.startswith("row=invalid-rel01 step=1 mismatch=status"))
+
+            # The runner emits every planned step even when a deadline preceded firmware handoff.
+            # A later refusal still has to prove its own case, in its original slot.
+            partial = [row if i in (4, 9) else row | dict(status="did-not-run", stop="deadline",
+                       first_stage=None, returncode=None, marker_lines=[], slot_lines=[])
+                       for i, row in enumerate(rows, 1)]
+            saved = gate.record(manifest, name, 2, log_of(partial))["log"]
+            with self.subTest(sparse=arch):
+                self.assertEqual(gate.rel_verdict(saved, 2, manifest, arch, efi_sha, builder, gate.PASS),
+                                 gate.MISSING)
+            for rc in (0, 1):
+                self.assertEqual(gate.rel_verdict(saved, rc, manifest, arch, efi_sha, builder, gate.PASS),
+                                 gate.FAIL)
+            for damaged in (saved.replace("step=2 ", "step=1 "), saved.replace("step=2 ", "step=3 "),
+                            "\n".join(saved.splitlines()[1:]), saved + "\n" + saved.splitlines()[0]):
+                self.assertEqual(gate.rel_verdict(damaged, 2, manifest, arch, efi_sha, builder, gate.PASS),
+                                 gate.FAIL)
+            for step, damaged in ((1, stalled), (1, hostile), (1, partial[0] | dict(tree="b" * 40)),
+                                  (4, rows[8]), (9, rows[3]), (9, rows[8] | dict(attempt=rows[3]["attempt"]))):
+                bad = partial.copy()
+                bad[step - 1] = damaged
+                log = gate.record(manifest, name, 2, log_of(bad))["log"]
+                self.assertEqual(gate.rel_verdict(log, 2, manifest, arch, efi_sha, builder, gate.PASS),
+                                 gate.FAIL)
+            for efi_d, built in (("9" * 64, builder), (efi_sha, "9" * 64)):
+                self.assertEqual(gate.rel_verdict(saved, 2, manifest, arch, efi_d, built, gate.PASS), gate.FAIL)
 
         # fos-n2tl3: the root reader takes exactly one recognizable constant. While the loader embeds
         # no root the dev cases are not due; once it does, all are, and every lane needs them.
