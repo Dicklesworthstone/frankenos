@@ -40,7 +40,7 @@ use super::linux_abi::{
         },
         eventfd::EFD_SEMAPHORE,
         fcntl::{F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL},
-        file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG},
+        file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK},
         file_type_mask::S_IFMT,
         flock::{LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN},
         fs_magic::{
@@ -3094,6 +3094,183 @@ impl Calls {
         calls.ask(Chdir, &[root], 0);
         is_at(&mut calls, "/");
         calls
+    }
+
+    /// What mknod(2) can make as an ordinary user. Ask through a directory
+    /// descriptor as well as by absolute name. A hard link keeps the inode
+    /// and its kind even if the old name disappears.
+    pub fn nodes(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{
+            Close, Faccessat, Linkat, Mknod, Mknodat, Openat, Renameat, Truncate, Umask, Unlinkat,
+        };
+        let is = Arg::Is;
+        let mut steps = Steps::new(isa);
+        let mut path = |name: &str| steps.calls.put(format!("{name}\0").as_bytes());
+        let (all, node, alias, other) = (path(dir), path("node"), path("alias"), path("next"));
+        let full = path(&format!("{dir}/node"));
+        let (missing, slash) = (path("gone/node"), path("node/"));
+        let (here, top, bad) = (is(i64::from(AT_FDCWD) as u64), is(3), is(CLOSED));
+        let (directory, _) = open_bits(isa);
+        steps.calls.ask_for(Umask, &[is(0o027)], Want::Any);
+        steps.ask(Openat, &[here, all, is(directory)], 3);
+
+        // A type the call does not make is refused before reading the path.
+        for (kind, why) in [(S_IFDIR, -EPERM), (S_IFLNK, -EINVAL), (S_IFMT, -EINVAL)] {
+            for name in [is(0), missing, node] {
+                steps.ask(Mknodat, &[bad, name, is(kind)], why);
+            }
+        }
+        let pipe = is(S_IFIFO | 0o666);
+        steps.ask(Mknodat, &[bad, is(0), pipe], -EFAULT);
+        steps.ask(Mknodat, &[bad, node, pipe], -EBADF);
+        steps.ask(Mknodat, &[top, missing, pipe], -ENOENT);
+        steps.ask(Mknodat, &[top, slash, pipe], -ENOENT);
+        steps.ask(Faccessat, &[top, node, is(0)], -ENOENT);
+        if isa == TargetIsa::X86_64 {
+            steps.ask(Mknod, &[full, pipe, is(3)], 0);
+            steps.ask(Mknod, &[full, pipe], -EEXIST);
+            steps.ask(Unlinkat, &[top, node, is(0)], 0);
+        }
+
+        for (kind, made) in [
+            (S_IFIFO, S_IFIFO),
+            (S_IFSOCK, S_IFSOCK),
+            (S_IFREG, S_IFREG),
+            (0, S_IFREG),
+        ] {
+            let mut file = Watched {
+                mode: made as u16 | 0o750,
+                ..Watched::file((top, Some(node)), 0)
+            };
+            // The device number makes no difference. The high bits above
+            // the mode are ignored. An absolute name needs no descriptor.
+            let args = [bad, full, is(HIGH | kind | 0o777), is(u64::MAX)];
+            steps.step((Mknodat, &args, 0), &mut [(&mut file, "n==")]);
+            steps.step(
+                (Mknodat, &[top, node, pipe], -EEXIST),
+                &mut [(&mut file, "---")],
+            );
+            steps.ask(Mknodat, &[top, slash, pipe], -EEXIST);
+            steps.ask(Faccessat, &[top, node, is(R_OK | W_OK | X_OK)], 0);
+            steps.ask(Openat, &[top, node, is(O_PATH)], 4);
+            file.at = (is(4), None);
+            file.links = Some(2);
+            let add = [top, node, top, alias, is(0)];
+            steps.step((Linkat, &add, 0), &mut [(&mut file, "--n")]);
+            steps.ask(Close, &[is(4)], 0);
+            steps.ask(Renameat, &[top, alias, top, other], 0);
+            file.links = Some(1);
+            file.at = (top, Some(other));
+            let remove = [top, node, is(0)];
+            steps.step((Unlinkat, &remove, 0), &mut [(&mut file, "--n")]);
+            if made != S_IFREG {
+                let path = steps.calls.put(format!("{dir}/next\0").as_bytes());
+                steps.ask(Truncate, &[path, is(1)], -EINVAL);
+            }
+            steps.ask(Unlinkat, &[top, other, is(0)], 0);
+            steps.ask(Faccessat, &[top, other, is(0)], -ENOENT);
+        }
+        steps.ask(Close, &[top], 0);
+        steps.calls
+    }
+
+    /// A FIFO is one queue through all its names. Only actual readers and
+    /// writers keep it alive. Each reader hears hangup after its own first
+    /// writer, even if it opened when an earlier writer had already left.
+    pub fn fifos(isa: TargetIsa, dir: &str) -> Self {
+        use super::linux_abi::common::errno::ENXIO;
+        use Syscall::{
+            Close, Dup, Fcntl, Fsync, Ftruncate, Linkat, Lseek, Mknodat, Openat, Pread64, Pwrite64,
+            Read, Renameat, Umask, Unlinkat, Write,
+        };
+        const IN: u32 = POLLIN | POLLRDNORM;
+        const OUT: u32 = POLLOUT | POLLWRNORM;
+        let is = Arg::Is;
+        let mut c = Self::afresh();
+        let mut name = |leaf: &str| c.put(format!("{dir}/{leaf}\0").as_bytes());
+        let (p, q, r) = (name("pipe"), name("other"), name("moved"));
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let node = [here, p, is(S_IFIFO | 0o600), is(0)];
+        let open = |path, mode| [here, path, is(mode | O_NONBLOCK)];
+        let bytes = c.put(b"abcdef");
+        let untouched = c.room(4, &[]);
+        let take = |fd, buf| [is(fd), buf, is(4)];
+        c.ask_for(Umask, &[is(0)], Want::Any);
+        c.ask(Mknodat, &node, 0);
+        c.ask(Openat, &open(p, O_WRONLY), -ENXIO);
+        c.ask(Openat, &open(p, O_RDONLY), 3);
+        c.polls_each(&[(3, 0)]);
+        c.ask(Read, &take(3, untouched), 0);
+        c.ask(Openat, &open(p, O_WRONLY), 4);
+        c.ask(Read, &take(3, untouched), -EAGAIN);
+        c.ask(Read, &take(4, untouched), -EBADF);
+        c.ask(Write, &[is(3), bytes, is(1)], -EBADF);
+        c.polls_each(&[(3, 0), (4, OUT)]);
+        c.ask(Write, &[is(4), bytes, is(6)], 6);
+        c.polls_each(&[(3, IN), (4, OUT)]);
+        let four = c.room(4, b"abcd");
+        c.ask(Read, &take(3, four), 4);
+        c.ask(Dup, &[is(4)], 5);
+        c.ask(Close, &[is(4)], 0);
+        c.polls_each(&[(3, IN)]);
+        c.ask(Close, &[is(5)], 0);
+        c.polls_each(&[(3, IN | POLLHUP)]);
+        let two = c.room(4, b"ef");
+        c.ask(Read, &take(3, two), 2);
+        c.ask(Read, &take(3, untouched), 0);
+        c.ask(Openat, &open(p, O_RDONLY), 4);
+        c.polls_each(&[(3, POLLHUP), (4, 0)]);
+        c.ask(Openat, &open(p, O_WRONLY), 5);
+        c.polls_each(&[(3, 0), (4, 0), (5, OUT)]);
+        c.ask(Close, &[is(5)], 0);
+        c.polls_each(&[(3, POLLHUP), (4, POLLHUP)]);
+        c.ask(Close, &[is(4)], 0);
+        c.ask(Close, &[is(3)], 0);
+
+        // Neither a path descriptor nor the directory entry holds any data.
+        c.ask(Openat, &open(p, O_PATH), 3);
+        c.ask(Openat, &open(p, O_WRONLY), -ENXIO);
+        c.ask(Openat, &[here, p, is(O_RDWR)], 4);
+        let flags = super::file_calls::largefile(isa) | O_RDWR;
+        c.ask(Fcntl, &[is(4), is(F_GETFL)], flags as i64);
+        c.ask(Write, &[is(4), bytes, is(6)], 6);
+        c.ask(Pread64, &take(4, untouched), -ESPIPE);
+        c.ask(Pwrite64, &[is(4), bytes, is(1)], -ESPIPE);
+        c.ask(Lseek, &[is(4), is(0), is(SEEK_SET)], -ESPIPE);
+        c.ask(Fsync, &[is(4)], -EINVAL);
+        c.ask(Ftruncate, &[is(4), is(0)], -EINVAL);
+        c.polls_each(&[(4, IN | OUT)]);
+        let four = c.room(4, b"abcd");
+        c.ask(Read, &take(4, four), 4);
+        c.ask(Close, &[is(4)], 0);
+        c.ask(Openat, &open(p, O_RDONLY), 4);
+        c.ask(Read, &take(4, untouched), 0);
+        c.polls_each(&[(4, 0)]);
+        c.ask(Close, &[is(3)], 0);
+
+        // The last unlink releases the name. Its old pipe still works.
+        c.ask(Linkat, &[here, p, here, q, is(0)], 0);
+        c.ask(Openat, &open(q, O_WRONLY), 3);
+        c.ask(Renameat, &[here, p, here, r], 0);
+        c.ask(Unlinkat, &[here, q, is(0)], 0);
+        c.ask(Openat, &open(r, O_RDONLY), 5);
+        c.ask(Write, &[is(3), bytes, is(6)], 6);
+        let four = c.room(4, b"abcd");
+        c.ask(Read, &take(5, four), 4);
+        c.ask(Unlinkat, &[here, r, is(0)], 0);
+        c.ask(Mknodat, &node, 0);
+        c.ask(Openat, &open(p, O_RDONLY), 6);
+        c.polls_each(&[(3, OUT), (4, IN), (5, IN), (6, 0)]);
+        c.ask(Read, &take(6, untouched), 0);
+        let two = c.room(4, b"ef");
+        c.ask(Read, &take(4, two), 2);
+        c.ask(Close, &[is(4)], 0);
+        c.ask(Close, &[is(5)], 0);
+        c.polls_each(&[(3, OUT | POLLERR), (6, 0)]);
+        c.ask(Close, &[is(3)], 0);
+        c.ask(Close, &[is(6)], 0);
+        c.ask(Unlinkat, &[here, p, is(0)], 0);
+        c
     }
 
     /// The calls on names in directories, by an ordinary user, in a directory that

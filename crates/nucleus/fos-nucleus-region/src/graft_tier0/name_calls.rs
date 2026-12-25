@@ -21,6 +21,8 @@ use super::linux_abi::{
             E2BIG, EACCES, EBADF, EBUSY, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENOENT, ENOMEM,
             ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EPERM, EROFS, EXDEV,
         },
+        file_type::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG, S_IFSOCK},
+        file_type_mask::S_IFMT,
         open::{O_CLOEXEC, O_CREAT, O_NONBLOCK, O_TRUNC, O_WRONLY},
         rename_flag::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT},
     },
@@ -42,11 +44,16 @@ pub const OF_A_LINK: u16 = PERMISSIONS;
 pub struct Entry {
     /// Two names in one file system that have the same number are of one file.
     pub file: u64,
-    pub is_dir: bool,
-    /// Whether it is a symbolic link.
-    pub is_link: bool,
+    /// The type bits of the mode, from the lookup that gave us `file`.
+    pub file_type: u16,
     /// Whether the mode of a directory lets the user change what is in it.
     pub writes: bool,
+}
+
+impl Entry {
+    fn is_dir(self) -> bool {
+        self.file_type == S_IFDIR as u16
+    }
 }
 
 /// The file system that a directory is in.
@@ -252,9 +259,33 @@ fn entry<N: Names>(names: &mut N, at: At<'_, N::Dir>) -> Result<Option<Entry>, i
     names.find(at)
 }
 
+/// What `mknod` can make in a zone. No variant can convey a device number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NewNode {
+    File,
+    Fifo,
+    Socket,
+}
+
+impl NewNode {
+    /// Type bits of the new inode, also for the policy on its name.
+    pub const fn file_type(self) -> u16 {
+        match self {
+            Self::File => S_IFREG as u16,
+            Self::Fifo => S_IFIFO as u16,
+            Self::Socket => S_IFSOCK as u16,
+        }
+    }
+}
+
 /// What a call does once nothing is in its way.
 #[derive(Debug)]
 pub enum Change<'a, D, N> {
+    MakeNode {
+        at: At<'a, D>,
+        kind: NewNode,
+        mode: u16,
+    },
     MakeDir {
         at: At<'a, D>,
         /// What is left of it after the umask.
@@ -278,9 +309,8 @@ pub enum Change<'a, D, N> {
     Rename {
         from: At<'a, D>,
         to: At<'a, D>,
-        is_dir: bool,
-        /// Whether a symbolic link moves, for which the policies have a right of its own.
-        is_link: bool,
+        /// The original inode type decides which right the destination needs.
+        file_type: u16,
         /// Whether what `to` names so far is a directory, if it names anything.
         over: Option<bool>,
     },
@@ -368,6 +398,9 @@ pub trait Names: Files {
     /// Whether the policies of the process allow `change`, whatever the modes say.
     fn allows(&mut self, change: &Change<'_, Self::Dir, Self::Node>) -> Result<(), i64>;
 
+    /// Record a refused block or character device. No change can follow (§18.8).
+    fn deny_device(&mut self, at: At<'_, Self::Dir>) -> i64;
+
     /// Do it. Nothing has changed if this fails. Two reasons are left for the embedding
     /// to find: a directory that is to go still has something in it (`ENOTEMPTY`), and a
     /// file that is to get a name lost its last one, and does not come back (`ENOENT`).
@@ -447,6 +480,8 @@ pub fn answer<N: Names>(
         return Ok(Some(opened.map_or_else(|errno| errno, i64::from)));
     }
     let done = match call {
+        Syscall::Mknod => make_node(names, first(args[0]), args[1])?,
+        Syscall::Mknodat => make_node(names, from, args[2])?,
         Syscall::Mkdir => make_dir(names, first(args[0]), args[1])?,
         Syscall::Mkdirat => make_dir(names, from, args[2])?,
         Syscall::Rmdir => remove(names, first(args[0]), true)?,
@@ -704,6 +739,36 @@ impl<N: Names> Place<N> {
 /// What a call did, or a negative errno.
 pub(super) type Done = Result<(), i64>;
 
+/// The type comes first, even before a fault on the path. A device request
+/// still has to name a free place in a directory the program may change.
+/// The device argument is ignored for every type we can make (mknod(2)).
+#[inline(never)]
+fn make_node<N: Names>(names: &mut N, given: Given, mode: u64) -> Result<Done, N::Stop> {
+    let kind = match mode & S_IFMT {
+        0 | S_IFREG => Some(NewNode::File),
+        S_IFIFO => Some(NewNode::Fifo),
+        S_IFSOCK => Some(NewNode::Socket),
+        S_IFCHR | S_IFBLK => None,
+        S_IFDIR => return Ok(Err(-EPERM)),
+        _ => return Ok(Err(-EINVAL)),
+    };
+    let place = match Place::of(names, given)? {
+        Ok(place) => place,
+        Err(errno) => return Ok(Err(errno)),
+    };
+    Ok(place.free(names).and_then(|(at, _)| {
+        let Some(kind) = kind else {
+            names.may_change(at.dir)?;
+            return Err(names.deny_device(at));
+        };
+        let mode = mode as u16 & OF_A_FILE & !*names.umask();
+        let change = Change::MakeNode { at, kind, mode };
+        names.allows(&change)?;
+        names.may_change(at.dir)?;
+        names.apply(&change)
+    }))
+}
+
 #[inline(never)]
 fn make_dir<N: Names>(names: &mut N, given: Given, mode: u64) -> Result<Done, N::Stop> {
     Ok(match Place::of(names, given)? {
@@ -812,7 +877,7 @@ fn remove_at<N: Names>(names: &mut N, place: &Place<N>, is_dir: bool) -> Done {
         return Err(-EROFS);
     }
     let there = entry(names, at)?.ok_or(-ENOENT)?;
-    let other_kind = if there.is_dir { -EISDIR } else { -ENOTDIR };
+    let other_kind = if there.is_dir() { -EISDIR } else { -ENOTDIR };
     // Not even a link to a directory is one here.
     if slash && !is_dir {
         return Err(other_kind);
@@ -820,7 +885,7 @@ fn remove_at<N: Names>(names: &mut N, place: &Place<N>, is_dir: bool) -> Done {
     let change = Change::Remove { at, is_dir };
     names.allows(&change)?;
     names.may_change(at.dir)?;
-    if there.is_dir != is_dir {
+    if there.is_dir() != is_dir {
         return Err(other_kind);
     }
     names.apply(&change)
@@ -876,21 +941,20 @@ fn rename_at<N: Names>(names: &mut N, from: &Place<N>, to: &Place<N>, keeps: boo
     if keeps && over.is_some() {
         return Err(-EEXIST);
     }
-    if !there.is_dir && (old_slash || new_slash) {
+    if !there.is_dir() && (old_slash || new_slash) {
         return Err(-ENOTDIR);
     }
-    if there.is_dir && names.is_beneath(new.dir, old) {
+    if there.is_dir() && names.is_beneath(new.dir, old) {
         return Err(-EINVAL);
     }
-    if over.is_some_and(|over| over.is_dir) && names.is_beneath(old.dir, new) {
+    if over.is_some_and(Entry::is_dir) && names.is_beneath(old.dir, new) {
         return Err(-ENOTEMPTY);
     }
     let change = Change::Rename {
         from: old,
         to: new,
-        is_dir: there.is_dir,
-        is_link: there.is_link,
-        over: over.map(|over| over.is_dir),
+        file_type: there.file_type,
+        over: over.map(Entry::is_dir),
     };
     names.allows(&change)?;
     // Two names of one file stay both, and no mode is asked for that.
@@ -900,12 +964,12 @@ fn rename_at<N: Names>(names: &mut N, from: &Place<N>, to: &Place<N>, keeps: boo
     names.may_change(old.dir)?;
     names.may_change(new.dir)?;
     match over {
-        Some(over) if there.is_dir && !over.is_dir => return Err(-ENOTDIR),
-        Some(over) if over.is_dir && !there.is_dir => return Err(-EISDIR),
+        Some(over) if there.is_dir() && !over.is_dir() => return Err(-ENOTDIR),
+        Some(over) if over.is_dir() && !there.is_dir() => return Err(-EISDIR),
         _ => {}
     }
     // The name of the directory above is in the directory itself.
-    if there.is_dir && !there.writes && old.dir != new.dir {
+    if there.is_dir() && !there.writes && old.dir != new.dir {
         return Err(-EACCES);
     }
     names.apply(&change)
@@ -1069,6 +1133,7 @@ mod tests {
         for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
             for calls in [
                 Calls::names(isa, "/files"),
+                Calls::nodes(isa, "/files"),
                 Calls::names_of_links("/files"),
                 Calls::trees(isa, "/files"),
                 Calls::working_directory(isa, "/work", true),
@@ -1094,6 +1159,8 @@ mod tests {
             let dir = place_to_work("names", |_| true);
             let at = dir.to_str().unwrap();
             let wrong = Calls::names(this_isa(), at).wrong_on_this_linux("names");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            let wrong = Calls::nodes(this_isa(), at).wrong_on_this_linux("nodes");
             assert!(wrong.is_empty(), "{wrong:#?}");
             let calls = Calls::working_directory(this_isa(), at, true);
             let wrong = calls.wrong_on_this_linux("working-directory");
@@ -1179,6 +1246,9 @@ mod tests {
     /// Every answer, and every byte the calls leave in memory, can fail the check.
     #[test]
     fn fos_gmu0o_3_7_the_check_notices_each_wrong_answer_on_names() {
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            Calls::nodes(isa, "/files").assert_each_mistake_shows(0);
+        }
         Calls::names(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
         Calls::working_directory(TargetIsa::Aarch64, "/work", true).assert_each_mistake_shows(0);
         Calls::names_of_links("/files").assert_each_mistake_shows(0);

@@ -72,6 +72,10 @@ pub enum NodeKind {
     Directory,
     File,
     Symlink,
+    /// A named pipe. An open instance holds its bytes outside the inode.
+    Fifo,
+    /// A name for a local socket. An inode alone has no listener.
+    Socket,
 }
 
 /// Three-state probe outcome (`§18.4` FrankenFS rule): ONLY `ProvenAbsent` may be negative-cached!
@@ -1338,7 +1342,7 @@ impl VfsRuntime {
                         depth = self.depth_under(cap_root, cur)?;
                     }
                 }
-                NodeKind::File | NodeKind::Symlink => {
+                NodeKind::File | NodeKind::Symlink | NodeKind::Fifo | NodeKind::Socket => {
                     // The directory that it was found in counts. Another name of the file
                     // can be outside.
                     let _ = self.depth_under(cap_root, cur)?;
@@ -1372,6 +1376,19 @@ impl VfsRuntime {
             }
         }
         Ok(d)
+    }
+
+    /// Validate the authority for a transfer on an open FIFO. The queue
+    /// belongs to the zone. File reads and mappings cannot see its bytes.
+    pub(crate) fn fifo_key(&self, hid: u64, needed: Rights) -> Result<NodeKey, VfsError> {
+        let (handle, node) = self.validate_live_handle(hid)?;
+        if !handle.rights.contains(needed) {
+            return Err(VfsError::PermissionDenied);
+        }
+        if node.kind != NodeKind::Fifo {
+            return Err(VfsError::InvalidNode);
+        }
+        Ok(node.key)
     }
 
     /// Read bytes through a live VFS handle, validating handle liveness, mount generation,
@@ -1521,9 +1538,7 @@ impl VfsRuntime {
             .copied()
             .ok_or(VfsError::InvalidHandle)?;
         let (_, n) = self.validate_live_handle(m.handle_id)?;
-        if m.mapped_trunc_epoch < n.trunc_epoch
-            || m.offset.saturating_add(m.len) > n.size_bytes
-        {
+        if m.mapped_trunc_epoch < n.trunc_epoch || m.offset.saturating_add(m.len) > n.size_bytes {
             return Err(VfsError::TruncatedTailInvalidated);
         }
         let nbytes = out.len().min(m.len);

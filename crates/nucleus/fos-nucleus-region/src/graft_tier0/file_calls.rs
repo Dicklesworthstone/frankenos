@@ -14,7 +14,7 @@ use super::linux_abi::{
         close_range::{CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE},
         errno::{
             EAGAIN, EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, EMFILE, ENOENT, ENOMEM, ENOTDIR,
-            EOPNOTSUPP, EPERM, ERANGE, ESPIPE,
+            ENXIO, EOPNOTSUPP, EPERM, ERANGE, ESPIPE,
         },
         fcntl::{F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL},
         fd_flag::FD_CLOEXEC,
@@ -23,6 +23,7 @@ use super::linux_abi::{
             O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
         },
         open_whole::O_SYNC,
+        poll::{POLLERR, POLLHUP},
         resolve::{
             RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS,
             RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
@@ -34,6 +35,7 @@ use super::linux_abi::{
     },
     x86_64,
 };
+use super::wait_calls::{READS, WRITES};
 use crate::elf_loader::TargetIsa;
 use core::ops::RangeInclusive;
 use fos_frame_sync::AllocBudget;
@@ -743,6 +745,12 @@ pub enum Found {
     Link,
     /// A directory, and whether it can be read.
     Dir(Result<(), i64>),
+    /// A named pipe. Truncation needs permission to write but leaves
+    /// the queue alone.
+    Fifo {
+        reads: Result<(), i64>,
+        writes: Result<(), i64>,
+    },
     /// Anything else, and whether it can be read and written. A file system that
     /// cannot change says so with its own errno.
     File {
@@ -918,7 +926,7 @@ impl Opening {
             Found::Link => return Err(-ELOOP),
             Found::Dir(_) if needs_write || self.creates() => return Err(-EISDIR),
             Found::Dir(reads) => (reads, Ok(())),
-            Found::File { reads, writes } => (reads, writes),
+            Found::Fifo { reads, writes } | Found::File { reads, writes } => (reads, writes),
         };
         // First, as a file system that cannot change is what Linux names.
         if needs_write {
@@ -927,7 +935,82 @@ impl Opening {
         if access != O_WRONLY {
             reads?;
         }
-        Ok(if empties { Step::Empty } else { Step::Open })
+        Ok(if empties && !matches!(found, Found::Fifo { .. }) {
+            Step::Empty
+        } else {
+            Step::Open
+        })
+    }
+}
+
+/// The guests and the lab promise the same atomic writes to a FIFO.
+/// There is room for two such writes before a reader has to make space.
+pub const PIPE_ATOMIC: usize = 4096;
+pub const PIPE_CAPACITY: usize = 2 * PIPE_ATOMIC;
+
+/// One open file description on a named pipe. Copies share it. Readiness
+/// depends on whether *this opening* has ever met the other side, even
+/// when the other side closes before the caller next gets to run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FifoEnd {
+    reads: bool,
+    writes: bool,
+    met: bool,
+}
+
+impl FifoEnd {
+    /// What an open would add to a queue that has these ends. Only publish
+    /// the meeting to the other openings once this one can no longer fail.
+    pub fn new(opening: Opening, readers: bool, writers: bool) -> Result<Self, i64> {
+        let (reads, writes) = (opening.reads(), opening.writes());
+        if !reads && !writes {
+            return Err(-EINVAL);
+        }
+        if !reads && !readers && opening.has(O_NONBLOCK) {
+            return Err(-ENXIO);
+        }
+        let met = (reads || readers) && (writes || writers);
+        Ok(Self { reads, writes, met })
+    }
+
+    pub fn reads(self) -> bool {
+        self.reads
+    }
+
+    pub fn writes(self) -> bool {
+        self.writes
+    }
+
+    /// Whether a blocking open can return now.
+    pub fn met(self) -> bool {
+        self.met
+    }
+
+    pub fn meet(&mut self, new: Self) {
+        self.met |= self.reads && new.writes || self.writes && new.reads;
+    }
+
+    /// `poll` on this opening. A reader without writers can read to EOF
+    /// even before its first hangup. A broken writer still shows room.
+    pub fn shows(self, readers: bool, writers: bool, data: bool, room: bool) -> u32 {
+        let mut bits = 0;
+        if self.reads {
+            if data {
+                bits |= READS;
+            }
+            if self.met && !writers {
+                bits |= POLLHUP;
+            }
+        }
+        if self.writes {
+            if room {
+                bits |= WRITES;
+            }
+            if !readers {
+                bits |= POLLERR;
+            }
+        }
+        bits
     }
 }
 
@@ -946,6 +1029,7 @@ mod tests {
         for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
             for calls in [
                 Calls::open_files(isa, "/calls", "/files"),
+                Calls::fifos(isa, "/files"),
                 Calls::flags(isa, "/calls", "/files"),
                 Calls::descriptors(isa, "/calls"),
             ] {
@@ -1018,6 +1102,8 @@ mod tests {
                 let wrong = Calls::flags(this_isa(), at, dir).wrong_on_this_linux("file-flags");
                 assert!(wrong.is_empty(), "{fs_kind}: {wrong:#?}");
                 fs::remove_file(&file).unwrap();
+                let wrong = Calls::fifos(this_isa(), dir).wrong_on_this_linux("fifos");
+                assert!(wrong.is_empty(), "{fs_kind}: {wrong:#?}");
                 assert_eq!(kind(&place), fs_kind);
                 fs::remove_dir(&place).unwrap();
                 fs_kind
@@ -1371,6 +1457,9 @@ mod tests {
         Calls::open_files_on_btrfs(TargetIsa::X86_64, "/calls", "/files")
             .assert_each_mistake_shows(0);
         Calls::open_files(TargetIsa::X86_64, "/calls", "/files").assert_each_mistake_shows(0);
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            Calls::fifos(isa, "/files").assert_each_mistake_shows(0);
+        }
         Calls::other_files(TargetIsa::X86_64).assert_each_mistake_shows(0);
         Calls::flags(TargetIsa::X86_64, "/calls", "/files").assert_each_mistake_shows(0);
         Calls::paths(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);

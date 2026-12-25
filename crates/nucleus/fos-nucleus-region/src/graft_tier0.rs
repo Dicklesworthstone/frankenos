@@ -10,15 +10,17 @@
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
-use self::file_calls::{Found, Kind, Opening, Step};
+use self::file_calls::{FifoEnd, Found, Kind, Opening, Step};
 use self::linux_abi::common::access_mode::{R_OK, W_OK, X_OK};
-use self::linux_abi::common::file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG};
+use self::linux_abi::common::errno::ENXIO;
+use self::linux_abi::common::file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK};
 use self::linux_abi::common::fs_magic::{PIPEFS_MAGIC, TMPFS_MAGIC};
 use self::linux_abi::common::st_flag::ST_NOATIME;
 use self::lock_calls::{Lock, Locks, Opened, Owner};
 use self::memory_calls::{Access, Heap};
 use self::name_calls::{
-    At, Change, End, Entry, FileSystem, How, LONGEST_PATH, Lacks, Next, OF_A_LINK, There, Through,
+    At, Change, End, Entry, FileSystem, How, LONGEST_PATH, Lacks, NewNode, Next, OF_A_LINK, There,
+    Through,
 };
 use self::stat_calls::{About, FileTimes, Holds, Moment};
 use self::wait_calls::{Event, Key, Made, READS, Sets, WRITES, Waited};
@@ -1899,6 +1901,7 @@ enum ZoneFdKind {
     VfsFile {
         vfs_handle: u64,
         node_key: NodeKey,
+        fifo: Option<FifoEnd>,
         offset: usize,
         can_read: bool,
         can_write: bool,
@@ -1978,6 +1981,25 @@ struct ZoneOpening {
     kind: ZoneFdKind,
 }
 
+impl ZoneOpening {
+    fn fifo(&self) -> Option<(NodeKey, FifoEnd)> {
+        match self.kind {
+            ZoneFdKind::VfsFile {
+                node_key,
+                fifo: Some(end),
+                ..
+            } if self.names != 0 => Some((node_key, end)),
+            _ => None,
+        }
+    }
+}
+
+/// Only real ends of this generation of the inode keep the queue alive.
+struct LabFifo {
+    key: NodeKey,
+    bytes: FallibleVec<u8>,
+}
+
 struct ZoneProcIo<'a> {
     pid: u64,
     isa: TargetIsa,
@@ -1998,6 +2020,7 @@ struct ZoneProcIo<'a> {
     /// The highest descriptor that it ever had.
     highest: i32,
     openings: FallibleVec<ZoneOpening>,
+    fifos: FallibleVec<LabFifo>,
     next_inode_id: u64,
     exited: Option<i32>,
     steps: u64,
@@ -2054,6 +2077,7 @@ impl<'a> ZoneProcIo<'a> {
             fds,
             highest: 2,
             openings,
+            fifos: FallibleVec::new(),
             next_inode_id,
             exited: None,
             steps: 0,
@@ -2130,13 +2154,79 @@ impl<'a> ZoneProcIo<'a> {
         (file == own_opening(self.pid, at)).then_some(at)
     }
 
+    /// Which sides have at least one opening, counting a shared opening
+    /// just once. The lab runs one program at a time in this zone.
+    fn fifo_sides(&self, key: NodeKey) -> (bool, bool) {
+        let (mut readers, mut writers) = (false, false);
+        for opening in self.openings.as_slice() {
+            if let Some((node, end)) = opening.fifo()
+                && node == key
+            {
+                readers |= end.reads();
+                writers |= end.writes();
+            }
+        }
+        (readers, writers)
+    }
+
+    fn fifo_news(&self, key: NodeKey, bits: u32, graft: &mut GraftTier0Runtime) {
+        for (at, opening) in self.openings.as_slice().iter().enumerate() {
+            if let Some((node, end)) = opening.fifo()
+                && node == key
+            {
+                let read = if end.reads() { READS | POLLHUP } else { 0 };
+                let write = if end.writes() { WRITES | POLLERR } else { 0 };
+                let news = bits & (read | write);
+                if news != 0 {
+                    graft.sets.news(own_opening(self.pid, at), news);
+                }
+            }
+        }
+    }
+
+    /// Publish a meeting only after the descriptor and handle are funded.
+    fn join_fifo(&mut self, key: NodeKey, end: FifoEnd) {
+        for at in 0..self.openings.len() {
+            if let Some(opening) = self.openings.get_mut(at)
+                && opening.names != 0
+                && let ZoneFdKind::VfsFile {
+                    node_key,
+                    fifo: Some(peer),
+                    ..
+                } = &mut opening.kind
+                && *node_key == key
+            {
+                peer.meet(end);
+            }
+        }
+    }
+
+    fn leave_fifo(&mut self, key: NodeKey, end: FifoEnd, graft: &mut GraftTier0Runtime) {
+        let (readers, writers) = self.fifo_sides(key);
+        if !readers && !writers {
+            self.fifos.retain(|queue| queue.key != key);
+        } else if end.writes() && !writers {
+            self.fifo_news(key, POLLHUP, graft);
+        } else if end.reads() && !readers {
+            self.fifo_news(key, WRITES | POLLERR, graft);
+        }
+    }
+
     /// What the file with this number shows to who waits for it, or `None` if nobody can.
     /// Nothing is said of what is in a set.
     fn shows(&self, file: u64, graft: &GraftTier0Runtime) -> Option<u32> {
         let Some(at) = self.numbered(file) else {
             return graft.shows(file);
         };
-        match &self.openings.get(at)?.kind {
+        let opening = self.openings.get(at)?;
+        if let Some((key, end)) = opening.fifo() {
+            let (readers, writers) = self.fifo_sides(key);
+            let queue = self.fifos.as_slice().iter().find(|q| q.key == key)?;
+            let size = queue.bytes.len();
+            let room = file_calls::PIPE_CAPACITY - size >= file_calls::PIPE_ATOMIC;
+            return Some(end.shows(readers, writers, size != 0, room));
+        }
+        match &opening.kind {
             // It is like a pipe that all of it was written to, and that was closed then.
             ZoneFdKind::Stdin { offset } if *offset < self.stdin.len() => Some(READS | POLLHUP),
             ZoneFdKind::Stdin { .. } => Some(POLLHUP),
@@ -2452,7 +2542,15 @@ impl<'a> ZoneProcIo<'a> {
         }
         graft.locks.ended(number);
         match opening.kind {
-            ZoneFdKind::VfsFile { vfs_handle, .. } => {
+            ZoneFdKind::VfsFile {
+                vfs_handle,
+                node_key,
+                fifo,
+                ..
+            } => {
+                if let Some(end) = fifo {
+                    self.leave_fifo(node_key, end, graft);
+                }
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "close(2) retires the FD slot; VfsRuntime::close_handle only fails with InvalidHandle if already closed"
@@ -2673,6 +2771,16 @@ impl LabFiles<'_, '_> {
         }
     }
 
+    fn file_type(kind: NodeKind) -> u16 {
+        match kind {
+            NodeKind::Directory => S_IFDIR as u16,
+            NodeKind::Symlink => S_IFLNK as u16,
+            NodeKind::File => S_IFREG as u16,
+            NodeKind::Fifo => S_IFIFO as u16,
+            NodeKind::Socket => S_IFSOCK as u16,
+        }
+    }
+
     /// What the user may do with the file `key`.
     fn there(&self, key: NodeKey) -> Result<There<LabNode>, i64> {
         let node = self.vfs.node(key).map_err(vfs_errno)?;
@@ -2682,7 +2790,7 @@ impl LabFiles<'_, '_> {
             kind: match node.kind {
                 NodeKind::File => Kind::File,
                 NodeKind::Directory => Kind::Dir,
-                NodeKind::Symlink => Kind::Stream,
+                NodeKind::Symlink | NodeKind::Fifo | NodeKind::Socket => Kind::Stream,
             },
             may: each
                 .filter(|&bit| self.may(&node, bit as u16).is_ok())
@@ -2724,7 +2832,12 @@ impl LabFiles<'_, '_> {
 
     /// Doctrine C12: whatever was decided, no descriptor and no change here goes beyond what
     /// the zone was granted.
-    fn open_or_make(&mut self, what: LabOpens, how: How) -> Result<u32, i64> {
+    fn open_or_make(
+        &mut self,
+        what: LabOpens,
+        how: How,
+        fifo: Option<FifoEnd>,
+    ) -> Result<u32, i64> {
         let How {
             opening,
             step,
@@ -2756,18 +2869,135 @@ impl LabFiles<'_, '_> {
             _ => (what.key, Some(user)),
         };
         let vfs_handle = self.open_node(key, rights, cred)?;
+        let first = fifo.is_some() && !self.io.fifos.as_slice().iter().any(|q| q.key == key);
+        if first {
+            let queue = LabFifo {
+                key,
+                bytes: FallibleVec::new(),
+            };
+            if self.io.fifos.try_push(queue, self.budget).is_err() {
+                self.vfs.close_handle(vfs_handle).map_err(vfs_errno)?;
+                return Err(-ENOMEM);
+            }
+        }
         let kind = ZoneFdKind::VfsFile {
             vfs_handle,
             node_key: key,
+            fifo,
             offset: 0,
             can_read: opening.reads(),
             can_write: opening.writes(),
         };
         let opened = self.io.open_fd(kind, 0, self.graft, self.budget);
         if opened.is_err() {
+            if first {
+                let _ = self.io.fifos.pop();
+            }
             self.vfs.close_handle(vfs_handle).map_err(vfs_errno)?;
+        } else if let Some(end) = fifo {
+            self.io.join_fifo(key, end);
         }
         opened.map(|fd| fd as u32)
+    }
+
+    /// The lab has no second process to make progress on a blocking
+    /// transfer. Move the bytes that fit or stop at the wait. An invalid
+    /// source can never publish part of a short, atomic write.
+    fn move_fifo(
+        &mut self,
+        handle: u64,
+        way: file_calls::Way,
+        parts: &[file_calls::Part],
+        nonblock: bool,
+    ) -> Result<i64, GraftExecFault> {
+        use file_calls::{PIPE_ATOMIC, PIPE_CAPACITY, Way};
+        let writing = way == Way::Write;
+        let right = if writing { Rights::WRITE } else { Rights::READ };
+        let key = match self.vfs.fifo_key(handle, right) {
+            Ok(key) => key,
+            Err(error) => return Ok(vfs_errno(error)),
+        };
+        let (readers, writers) = self.io.fifo_sides(key);
+        let queues = &mut self.io.fifos;
+        let at = queues.as_slice().iter().position(|q| q.key == key);
+        let Some(queue) = at.and_then(|at| queues.get_mut(at)) else {
+            return Ok(-EBADF);
+        };
+        let want = parts
+            .iter()
+            .map(|p| p.1 as usize)
+            .fold(0, usize::saturating_add);
+        if want == 0 {
+            return Ok(0);
+        }
+        let len = queue.bytes.len();
+        let room = PIPE_CAPACITY - len;
+        let take = if writing {
+            if !readers {
+                return Ok(-EPIPE);
+            }
+            if want <= PIPE_ATOMIC && want > room {
+                0
+            } else {
+                want.min(room)
+            }
+        } else {
+            if len == 0 && !writers {
+                return Ok(0);
+            }
+            want.min(len)
+        };
+        if take == 0 {
+            return if nonblock {
+                Ok(-EAGAIN)
+            } else {
+                Err(GraftExecFault::WaitsForFile)
+            };
+        }
+        let mut scratch = [0; PIPE_CAPACITY];
+        let mut done = 0;
+        for &(va, n) in parts {
+            let next = done + (n as usize).min(take - done);
+            if next == done {
+                continue;
+            }
+            if writing {
+                if self.mem.read_bytes(va, &mut scratch[done..next]).is_err() {
+                    return Ok(-EFAULT);
+                }
+            } else if self.mem.check_writable(va, next - done).is_err()
+                || self
+                    .mem
+                    .write_bytes(va, &queue.bytes.as_slice()[done..next])
+                    .is_err()
+            {
+                if done == 0 {
+                    return Ok(-EFAULT);
+                }
+                break;
+            }
+            done = next;
+            if done == take {
+                break;
+            }
+        }
+        if writing {
+            let added = queue
+                .bytes
+                .try_extend_from_slice(&scratch[..done], self.budget);
+            if added.is_err() {
+                return Ok(-ENOMEM);
+            }
+            self.io.fifo_news(key, READS, self.graft);
+        } else {
+            if queue.bytes.try_remove_range(0..done).is_err() {
+                return Ok(-EINVAL);
+            }
+            if room < PIPE_ATOMIC && room + done >= PIPE_ATOMIC {
+                self.io.fifo_news(key, WRITES, self.graft);
+            }
+        }
+        Ok(done as i64)
     }
 
     /// Give the regular file `key`, which the user may write, the size `size`.
@@ -2913,6 +3143,9 @@ impl file_calls::Files for LabFiles<'_, '_> {
                 Open::new(Kind::Stream, false, true)
             }
             ZoneFdKind::VfsFile {
+                fifo: Some(end), ..
+            } => Open::new(Kind::Stream, end.reads(), end.writes()),
+            ZoneFdKind::VfsFile {
                 node_key,
                 can_read,
                 can_write,
@@ -2963,6 +3196,15 @@ impl file_calls::Files for LabFiles<'_, '_> {
     ) -> Result<i64, Self::Stop> {
         if let Some(ZoneFdKind::Made(_)) = self.kind(fd) {
             return wait_calls::transfer(self, fd, way, parts);
+        }
+        if let Some(opening) = self.opening(fd)
+            && let ZoneFdKind::VfsFile {
+                vfs_handle,
+                fifo: Some(_),
+                ..
+            } = opening.kind
+        {
+            return self.move_fifo(vfs_handle, way, parts, opening.flags & O_NONBLOCK != 0);
         }
         file_calls::part_by_part(at, parts, |at, part| Ok(self.move_part(fd, way, at, part)))
     }
@@ -3281,7 +3523,7 @@ impl name_calls::Names for LabFiles<'_, '_> {
         };
         match self.vfs.node(node_key).map_err(vfs_errno)?.kind {
             NodeKind::Directory => Ok(node_key),
-            NodeKind::File | NodeKind::Symlink => Err(-ENOTDIR),
+            NodeKind::File | NodeKind::Symlink | NodeKind::Fifo | NodeKind::Socket => Err(-ENOTDIR),
         }
     }
 
@@ -3319,7 +3561,7 @@ impl name_calls::Names for LabFiles<'_, '_> {
         Ok(match self.vfs.node(key).map_err(vfs_errno)?.kind {
             NodeKind::Directory => Next::Dir(key),
             NodeKind::Symlink => Next::Link(self.there(key)?),
-            NodeKind::File => Next::Other(self.there(key)?),
+            NodeKind::File | NodeKind::Fifo | NodeKind::Socket => Next::Other(self.there(key)?),
         })
     }
 
@@ -3355,8 +3597,7 @@ impl name_calls::Names for LabFiles<'_, '_> {
         let node = self.node_at(at)?;
         Ok(node.map(|node| Entry {
             file: node.key.inode_id,
-            is_dir: node.kind == NodeKind::Directory,
-            is_link: node.kind == NodeKind::Symlink,
+            file_type: Self::file_type(node.kind),
             writes: self.may(&node, 0o2).is_ok(),
         }))
     }
@@ -3380,6 +3621,10 @@ impl name_calls::Names for LabFiles<'_, '_> {
         }
     }
 
+    fn deny_device(&mut self, _at: At<'_, NodeKey>) -> i64 {
+        self.missing(-EPERM)
+    }
+
     fn apply(&mut self, change: &Change<'_, NodeKey, LabNode>) -> Result<(), i64> {
         let gone = match *change {
             Change::Remove { at, is_dir: true }
@@ -3394,6 +3639,14 @@ impl name_calls::Names for LabFiles<'_, '_> {
             return Err(-ENOTEMPTY);
         }
         let done = match *change {
+            Change::MakeNode { at, kind, mode } => {
+                let kind = match kind {
+                    NewNode::File => NodeKind::File,
+                    NewNode::Fifo => NodeKind::Fifo,
+                    NewNode::Socket => NodeKind::Socket,
+                };
+                return self.create(at, (kind, None), mode).map(|_| ());
+            }
             Change::MakeDir { at, mode } => {
                 let made = self.create(at, (NodeKind::Directory, None), mode);
                 return made.map(|_| ());
@@ -3508,12 +3761,36 @@ impl name_calls::Names for LabFiles<'_, '_> {
             NodeKind::Symlink => Found::Link,
             NodeKind::Directory => Found::Dir(reads),
             NodeKind::File => Found::File { reads, writes },
+            NodeKind::Fifo => Found::Fifo { reads, writes },
+            NodeKind::Socket => Found::File {
+                reads: reads.and(Err(-ENXIO)),
+                writes: writes.and(Err(-ENXIO)),
+            },
         };
         Ok((LabOpens { key, name }, found))
     }
 
     fn open_it(&mut self, what: LabOpens, how: How) -> Result<Result<u32, i64>, Self::Stop> {
-        Ok(self.open_or_make(what, how))
+        let fifo = if !how.opening.path_only()
+            && what.name.is_none()
+            && self
+                .vfs
+                .node(what.key)
+                .is_ok_and(|n| n.kind == NodeKind::Fifo)
+        {
+            let (readers, writers) = self.io.fifo_sides(what.key);
+            let end = match FifoEnd::new(how.opening, readers, writers) {
+                Ok(end) => end,
+                Err(errno) => return Ok(Err(errno)),
+            };
+            if !end.met() && how.opening.flags() & O_NONBLOCK == 0 {
+                return Err(GraftExecFault::WaitsForFile);
+            }
+            Some(end)
+        } else {
+            None
+        };
+        Ok(self.open_or_make(what, how, fifo))
     }
 
     fn refuse_open(&mut self, _lacks: Lacks, errno: i64) -> i64 {
@@ -3544,16 +3821,11 @@ impl stat_calls::Stats for LabFiles<'_, '_> {
             }
         };
         let node = self.vfs.node(key).map_err(vfs_errno)?;
-        let kind = match node.kind {
-            NodeKind::File => S_IFREG,
-            NodeKind::Directory => S_IFDIR,
-            NodeKind::Symlink => S_IFLNK,
-        };
         let size = node.size_bytes as u64;
         Ok(About {
             device: 1,
             file: key.inode_id,
-            mode: kind as u16 | node.mode,
+            mode: Self::file_type(node.kind) | node.mode,
             links: self.vfs.links(key),
             uid: node.uid,
             gid: node.gid,
