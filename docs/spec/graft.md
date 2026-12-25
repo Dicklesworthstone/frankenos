@@ -582,6 +582,45 @@ The lab and the boot kernel decide these groups of calls with the same code
   who does that, so an embedding looks which timers have expired whenever it reads the
   clock for one of these calls. A process that waits for a set is woken when the set has
   something to give, not when a file in it shows something.
+- Signals and the timers of a process (`rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
+  `rt_sigsuspend`, `rt_sigreturn`, `sigaltstack`, `kill`, `tkill`, `tgkill`, `getitimer`,
+  `setitimer` and `alarm`, `fos-guanf`): `graft_tier0::signal_calls`. `ZoneSignals` holds
+  what each process does with each signal and which ones wait, with their origins.
+  `Signals` holds the rest of one process: what it blocks, its other stack and its timers.
+  An embedding supplies through the `Signalled` trait who runs, whom a number names, the
+  stack pointer and the clocks. It hands over the registers when a program goes on, and
+  the module writes the frame of a handler into the program's memory or takes one back.
+
+  A signal acts when its process goes on after a call or after its turn, and before its next
+  call. A timer may have run out since, so an embedding looks at the timers then: the handler
+  runs first and returns to the call, which is made after that. The first call after a handler
+  returned is made at once, or a timer that is always due would keep a program from its calls.
+  A wait looks at the timers by the program's own time once, when it begins, as that stands
+  meanwhile. Of
+  several that wait, `SIGKILL` is taken first, then what a faulty instruction sends (4, 5,
+  7, 8, 11 and 31), and then the lowest. The handler of each is put on top of the one
+  before, so the last one taken runs first unless a mask keeps it back. A signal below 32
+  waits once. One from 32 up waits as often as it was sent. What `tkill` and `tgkill` send,
+  and the signal of a broken pipe, waits for the thread. All else waits for the process,
+  beside that, and is taken after all that waits for the thread. One that stops a process and
+  `SIGCONT` push each other out of what waits, whatever the new one does. A signal that is
+  ignored is gone at once if it is not blocked, and otherwise when it could act. A child
+  whose parent ignores `SIGCHLD` never sends one.
+
+  The signals with which a terminal stops a process (`SIGTSTP`, `SIGTTIN` and `SIGTTOU`) do
+  nothing by default. They stop nobody in an orphaned process group (POSIX.1-2017, XSH
+  2.4.3), and the one group of an instance is that: nobody else is in its session. They wait
+  while they are blocked, and a handler gets them, as probes on Linux 6.12 showed.
+
+  Which calls are made again after a handler with `SA_RESTART` is as signal(7) lists it. A
+  wait for a futex is made again only if it has no time, which that page does not say. An
+  x86_64 frame whose address of the floating-point registers was set to 0 gives a program
+  the ones it started with, and one that is not a multiple of 16 ends it with `SIGSEGV`.
+
+  A zone makes the room for signals that wait before a process starts, so that `kill` never
+  fails for want of memory. Once `RLIMIT_SIGPENDING` of the receiver is reached, `tkill` of
+  a signal from 32 up is `EAGAIN`. `tkill` of a lower one and `kill` of one from 32 up leave
+  it waiting once and without its origin. `kill` of a lower one keeps the origin.
 
 `graft_tier0/linux_calls.rs` holds the calls at their edges with the answers of
 a running Linux. The lab, the boot kernel's host tests and the Linux host that
@@ -752,6 +791,22 @@ lab has no `stat` for counters, timers and sets, which is a gap.
 Linux 6.12 does; 7.0 looks at the set first. After `shutdown(SHUT_WR)` of a connection a
 set on Linux says once more that it can be written when the other machine has acknowledged
 the end, and here it does not.
+
+About signals these remain. No process can be stopped: to send `SIGSTOP` is a gap with
+`ENOSYS`, and nobody gets it. A fault of a program ends it with that signal,
+whatever handler it has. `rt_sigtimedwait`, `rt_sigqueueinfo` and the timers of
+`timer_create` are missing. A timer that has run out when a program makes the call that
+ends it is not noticed by the boot kernel, and the program ends with its own code. When
+nothing in an instance can end a `pause` or `rt_sigsuspend` any more, the boot kernel
+answers `EINTR` though no handler ran, and the lab stops the program with a fault. Linux
+waits for ever. The times of a child in the `siginfo` of `SIGCHLD` are 0. A frame on x86_64
+has 0 for the segment selectors, the error code, the trap number and the old mask, and no
+room for registers beyond the first
+512 bytes, so `uc_flags` is 0 there and Linux says 7. Linux leaves whatever was there in
+the four unused bytes of `uc_stack`, and here they are 0. A timer of 2^62 seconds shows as
+the most that fits, where Linux shows a negative time for `ITIMER_VIRTUAL` and
+`ITIMER_PROF`. The lab's clock stands while a program computes, so its alarm rings only
+in a call that waits, and its frames hold no floating-point registers.
 
 About file locks these remain. Linux tells a process of a deadlock only if it asks
 for a record lock. Both embeddings do the same and look at every ring that its wait

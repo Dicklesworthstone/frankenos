@@ -16,6 +16,7 @@ use super::linux_abi::{
             MADV_DONTNEED, MADV_FREE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED,
         },
         af::{AF_INET, AF_UNIX},
+        altstack::{STACK_FLAGS, STACK_SIZE, STACK_SP},
         at::{
             AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW,
         },
@@ -50,6 +51,7 @@ use super::linux_abi::{
         futex::{FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET},
         futex_flag::{FUTEX_CLOCK_REALTIME, FUTEX_PRIVATE_FLAG},
         grnd::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
+        itimer::{ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL},
         lock_place::{FLOCK_BYTES, L_LEN, L_PID, L_START, L_TYPE, L_WHENCE},
         lock_type::{F_RDLCK, F_UNLCK, F_WRLCK},
         map::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE},
@@ -70,11 +72,22 @@ use super::linux_abi::{
             RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS,
             RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
         },
-        rlimit::{RLIMIT_CORE, RLIMIT_NOFILE},
+        rlimit::{RLIMIT_CORE, RLIMIT_NOFILE, RLIMIT_SIGPENDING},
+        sa_flag::{
+            SA_EXPOSE_TAGBITS, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND,
+            SA_RESTART, SA_RESTORER, SA_SIGINFO,
+        },
         seek::{SEEK_CUR, SEEK_END, SEEK_SET},
-        sigmask::SIG_BLOCK,
-        signal::SIGCHLD,
+        si_code::{SI_KERNEL, SI_TKILL, SI_USER},
+        sig_handler::{SIG_DFL, SIG_IGN},
+        sigaction::{SIGACTION_FLAGS, SIGACTION_HANDLER, SIGACTION_MASK, SIGACTION_RESTORER},
+        sigmask::{SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK},
+        signal::{
+            SIGALRM, SIGCHLD, SIGCONT, SIGKILL, SIGPIPE, SIGPROF, SIGRTMIN, SIGSEGV, SIGSTOP,
+            SIGSYS, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGVTALRM, SIGWINCH,
+        },
         sock::{SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM},
+        ss_flag::{SS_AUTODISARM, SS_DISABLE, SS_ONSTACK},
         st_flag::ST_VALID,
         statfs::{
             STATFS_BAVAIL, STATFS_BFREE, STATFS_BLOCKS, STATFS_BSIZE, STATFS_BYTES, STATFS_FFREE,
@@ -250,6 +263,9 @@ enum Fill {
     Any(usize),
     /// The same, but none of each eight of them as they were.
     New(usize),
+    /// What is left of so many seconds, of which some have passed but less than half: whole
+    /// ones, and then parts, so many of which are a second.
+    Rest(i64, i64),
 }
 
 impl Fill {
@@ -294,6 +310,12 @@ impl Fill {
                 }
                 bytes
             }
+            Self::Rest(whole, parts) => match moment(place) {
+                Some((seconds, part)) if (whole / 2..whole).contains(&seconds) && part < parts => {
+                    at(place, 16)
+                }
+                _ => [whole / 2, 0].map(i64::to_le_bytes).as_flattened().to_vec(),
+            },
         }
     }
 
@@ -302,7 +324,7 @@ impl Fill {
     const fn is_sure(&self, at: usize) -> bool {
         match *self {
             Self::Bits(which, _, _) => which >> (8 * at) & 1 != 0,
-            Self::Date | Self::Any(_) | Self::New(_) => false,
+            Self::Date | Self::Any(_) | Self::New(_) | Self::Rest(..) => false,
             _ => true,
         }
     }
@@ -825,9 +847,20 @@ pub struct Calls {
     data: Vec<u8>,
     /// Where the data holds the address of another place in it.
     addresses: Vec<usize>,
+    /// Where it holds an action that needs the way back from a handler, and whether it is to run
+    /// the program's own.
+    actions: Vec<(usize, bool)>,
+    /// The program's handler and what that returns to.
+    handling: Handling,
+    /// How often the handler has run by now.
+    caught: u64,
     left: Left,
     /// The last call, its argument, and what the parent is told.
     end: Ending,
+    /// If the program computes instead of making that call, the signal that ends it.
+    ended_by: Option<u64>,
+    /// The row before which the program computes, and how many rounds.
+    computes: Option<(usize, u64)>,
 }
 
 /// A call that ends a process, its argument, and the code its parent gets.
@@ -911,6 +944,60 @@ const DIGITS: &[u8] = b"0123456789";
 
 const PAGE: u64 = super::USER_PAGE_SIZE;
 
+/// Where the code of a program has its handler for signals, and the call that leaves it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Handling {
+    pub handler: u64,
+    pub restorer: u64,
+}
+
+/// In place of the address of a handler: the program's own.
+const CATCH: u64 = u64::MAX;
+/// The notes of that handler are the first thing in the data. They start with their own length,
+/// and have this many bytes for each signal: its number, its code, who sent it, and what the
+/// handler finds: the other stack and the mask.
+pub const NOTE: u64 = 56;
+/// There is room for this many.
+const MOST_CAUGHT: u64 = 40;
+/// The two that a program may use as it likes (`signal(7)`).
+const USR1: u64 = 10;
+const USR2: u64 = 12;
+/// One that waits as often as it is sent. The C libraries use the first few themselves.
+const RT: u64 = SIGRTMIN + 8;
+
+/// The program itself, once its first call was `getpid`.
+const MYSELF: Arg = Arg::Got(0, 0);
+
+/// The set of these signals.
+fn set_of(signals: &[u64]) -> u64 {
+    signals
+        .iter()
+        .fold(0, |set, signal| set | 1 << (signal - 1))
+}
+
+/// A `struct sigaction` as the calls take it.
+fn action(handler: u64, flags: u64, restorer: u64, mask: u64) -> [u8; 32] {
+    let mut wire = [0; 32];
+    for (place, word) in [
+        (SIGACTION_HANDLER, handler),
+        (SIGACTION_FLAGS, flags),
+        (SIGACTION_RESTORER, restorer),
+        (SIGACTION_MASK, mask),
+    ] {
+        wire[place..][..8].copy_from_slice(&word.to_le_bytes());
+    }
+    wire
+}
+
+/// The flag without which no handler finds back on x86_64. The other architecture has a way of
+/// its own (`sigreturn(2)`).
+fn way_back(isa: TargetIsa) -> u64 {
+    match isa {
+        TargetIsa::X86_64 => SA_RESTORER,
+        TargetIsa::Aarch64 => 0,
+    }
+}
+
 /// A soft limit and a hard one, as a program keeps them.
 fn soft_and_hard(soft: u64, hard: u64) -> [u8; 16] {
     (u128::from(hard) << 64 | u128::from(soft)).to_le_bytes()
@@ -924,8 +1011,13 @@ impl Calls {
             gaps: Vec::new(),
             data: Vec::new(),
             addresses: Vec::new(),
+            actions: Vec::new(),
+            handling: Handling::default(),
+            caught: 0,
             left,
             end: (Syscall::ExitGroup, 0, 0),
+            ended_by: None,
+            computes: None,
         }
     }
 
@@ -8316,6 +8408,988 @@ impl Calls {
         w.calls
     }
 
+    /// A program with a handler that keeps a note of each signal it gets. No signal is blocked
+    /// yet. [`MYSELF`] is the number of the program from now on.
+    fn catching(isa: TargetIsa) -> Self {
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let handler = CODE_VA + CODE_AT + Code::OVER;
+        calls.handling = Handling {
+            handler,
+            restorer: handler + Code::handler(isa, DATA_VA).1,
+        };
+        let mut notes = 8u64.to_le_bytes().to_vec();
+        let same = notes.clone();
+        notes.resize((8 + NOTE * MOST_CAUGHT) as usize, UNTOUCHED);
+        assert!(matches!(calls.changes(&notes, &same), Arg::At(0)));
+        calls.ask_for(Syscall::Getpid, &[], Want::Pid);
+        calls.masks(SIG_SETMASK, 0);
+        calls
+    }
+
+    /// The handler has run once more by now: for this `signal`, with this `si_code` and from the
+    /// program itself or from no process, and it found this `stack` and these signals blocked.
+    /// The stack is where the data has the one that was set, and what flags it shows. The place
+    /// of the program's own is not said.
+    fn caught(
+        &mut self,
+        signal: u64,
+        (code, is_own): (i32, bool),
+        stack: Option<(u64, u32)>,
+        mask: u64,
+    ) {
+        assert!(self.caught < MOST_CAUGHT);
+        let note = 8 + NOTE * self.caught;
+        self.caught += 1;
+        self.holds(0, Fill::These((note + NOTE).to_le_bytes().to_vec()));
+        let these = |word: u64| Fill::These(word.to_le_bytes().to_vec());
+        self.holds(note, these(signal));
+        self.holds(note + 8, these(u64::from(code as u32)));
+        self.holds(
+            note + 16,
+            if is_own {
+                Fill::Pid
+            } else {
+                Fill::These(vec![0; 4])
+            },
+        );
+        self.holds(
+            note + 20,
+            if is_own {
+                Fill::Uid
+            } else {
+                Fill::These(vec![0; 4])
+            },
+        );
+        self.shows_stack(note + 24, stack);
+        self.holds(note + 48, these(mask));
+    }
+
+    /// `sigaltstack` said at `place` that this is the other stack, or that there is none.
+    fn shows_stack(&mut self, place: u64, stack: Option<(u64, u32)>) {
+        let flags = stack.map_or(SS_DISABLE, |(_, flags)| flags);
+        self.holds(place, Fill::These(vec![0; 24]));
+        if let Some((set, _)) = stack {
+            self.holds(place, Fill::As(set, 24));
+        }
+        let flags = u64::from(flags).to_le_bytes().to_vec();
+        self.holds(place + STACK_FLAGS as u64, Fill::These(flags));
+    }
+
+    /// Set which signals are blocked.
+    fn masks(&mut self, how: u64, set: u64) {
+        let set = self.put(&set.to_le_bytes());
+        self.ask(
+            Syscall::RtSigprocmask,
+            &[Arg::Is(how), set, NULL, Arg::Is(8)],
+            0,
+        );
+    }
+
+    /// These are blocked.
+    fn blocks(&mut self, set: u64) {
+        let room = self.room(16, &set.to_le_bytes());
+        self.ask(Syscall::RtSigprocmask, &[NULL, NULL, room, Arg::Is(8)], 0);
+    }
+
+    /// These wait.
+    fn waits(&mut self, set: u64) {
+        let room = self.room(16, &set.to_le_bytes());
+        self.ask(Syscall::RtSigpending, &[room, Arg::Is(8)], 0);
+    }
+
+    /// An action for a signal, with the handler [`CATCH`] or one that is never run.
+    fn action(&mut self, handler: u64, flags: u64, mask: u64) -> Arg {
+        let action = self.put(&action(handler, flags, 0, mask));
+        if let (Arg::At(place), CATCH) = (action, handler) {
+            self.actions.push((place as usize, true));
+        }
+        action
+    }
+
+    /// From now on this is done with `signal`.
+    fn does(&mut self, signal: u64, handler: u64) {
+        let action = self.action(handler, 0, 0);
+        self.ask(
+            Syscall::RtSigaction,
+            &[Arg::Is(signal), action, NULL, Arg::Is(8)],
+            0,
+        );
+    }
+
+    /// From now on the handler gets `signal`.
+    fn catches(&mut self, isa: TargetIsa, signal: u64, flags: u64, mask: u64) {
+        let action = self.action(CATCH, way_back(isa) | SA_SIGINFO | flags, mask);
+        self.ask(
+            Syscall::RtSigaction,
+            &[Arg::Is(signal), action, NULL, Arg::Is(8)],
+            0,
+        );
+    }
+
+    /// The program sends itself these signals, one after another.
+    fn kills(&mut self, signals: &[u64]) {
+        for &signal in signals {
+            self.ask(Syscall::Kill, &[MYSELF, Arg::Is(signal)], 0);
+        }
+    }
+
+    /// What `rt_sigaction` takes and refuses, in which order, and what it keeps. Nothing is sent.
+    pub fn signal_actions(isa: TargetIsa) -> Self {
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const ALL: u64 = u64::MAX;
+        /// The flags that Linux keeps of those that a program sets.
+        const KEPT: u64 = SA_NOCLDSTOP
+            | SA_NOCLDWAIT
+            | SA_SIGINFO
+            | SA_EXPOSE_TAGBITS
+            | SA_RESTORER
+            | SA_ONSTACK
+            | SA_RESTART
+            | SA_NODEFER
+            | SA_RESETHAND;
+        let act = Syscall::RtSigaction;
+        let is = Arg::Is;
+        let mut calls = Self::catching(isa);
+        let always = set_of(&[SIGKILL, SIGSTOP]);
+        // The action that `signal` has now.
+        let has = |calls: &mut Self, signal: u64, bytes: [u8; 32]| {
+            let room = calls.room(40, &bytes);
+            calls.ask(act, &[is(signal), NULL, room, is(8)], 0);
+        };
+
+        // First the size of the set counts, then the new action, and then the signal.
+        let ignores = calls.action(SIG_IGN, 0, 0);
+        for size in [0, 4, 7, 9, 16, HIGH | 8] {
+            calls.ask(act, &[is(USR1), ignores, NULL, is(size)], I);
+            calls.ask(act, &[NULL, NOWHERE, NOWHERE, is(size)], I);
+        }
+        for none in [0, 65, u64::from(u32::MAX)] {
+            for (new, old, want) in [
+                (NOWHERE, NULL, F),
+                (ignores, NULL, I),
+                (NULL, NULL, I),
+                (NULL, NOWHERE, I),
+            ] {
+                calls.ask(act, &[is(none), new, old, is(8)], want);
+            }
+        }
+        for signal in [USR1, HIGH | USR1, 32, 33, 64] {
+            calls.ask(act, &[is(signal), NOWHERE, NULL, is(8)], F);
+            calls.ask(act, &[is(signal), NULL, NOWHERE, is(8)], F);
+            calls.ask(act, &[is(signal), NULL, NULL, is(8)], 0);
+            calls.ask(act, &[is(signal), ignores, NULL, is(8)], 0);
+            has(&mut calls, signal, action(SIG_IGN, 0, 0, 0));
+        }
+        // These two can only be looked at.
+        for signal in [SIGKILL, SIGSTOP] {
+            calls.ask(act, &[is(signal), NOWHERE, NULL, is(8)], F);
+            calls.ask(act, &[is(signal), ignores, NULL, is(8)], I);
+            calls.ask(act, &[is(signal), ignores, NOWHERE, is(8)], I);
+            has(&mut calls, signal, action(SIG_DFL, 0, 0, 0));
+        }
+
+        // What is not known is dropped without a word.
+        for (handler, flags, kept) in [
+            (SIG_IGN, u64::from(u32::MAX), KEPT),
+            (SIG_IGN, ALL, KEPT),
+            (SIG_IGN, 0x500, 0),
+            (SIG_IGN, 0x808, SA_EXPOSE_TAGBITS),
+            (SIG_DFL, SA_RESTART, SA_RESTART),
+            (2, SA_NODEFER, SA_NODEFER),
+            (3, 0, 0),
+            (16, SA_RESTORER, SA_RESTORER),
+        ] {
+            let new = calls.put(&action(handler, flags, 0x12_3456, ALL));
+            calls.ask(act, &[is(USR2), new, NULL, is(8)], 0);
+            let kept = action(handler, kept, 0x12_3456, ALL & !always);
+            has(&mut calls, USR2, kept);
+        }
+
+        // The new one is read before the last one is written, and counts even if that has no
+        // place to go.
+        let (first, second) = (action(SIG_IGN, 0, 0, 1), action(2, SA_RESTART, 0, 2));
+        let new = calls.put(&first);
+        calls.ask(act, &[is(USR1), new, NOWHERE, is(8)], F);
+        has(&mut calls, USR1, first);
+        let both = calls.changes(&second, &first);
+        calls.ask(act, &[is(USR1), both, both, is(8)], 0);
+        has(&mut calls, USR1, second);
+        calls
+    }
+
+    /// What `rt_sigprocmask` and `rt_sigpending` take and refuse, and in which order.
+    pub fn signal_masks(isa: TargetIsa) -> Self {
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const ALL: u64 = u64::MAX;
+        let (mask, waiting) = (Syscall::RtSigprocmask, Syscall::RtSigpending);
+        let is = Arg::Is;
+        let mut calls = Self::catching(isa);
+        let (one, two) = (set_of(&[USR1]), set_of(&[USR2]));
+        let always = set_of(&[SIGKILL, SIGSTOP]);
+        let first = calls.put(&one.to_le_bytes());
+        for size in [0, 4, 7, 9, 16, HIGH | 8] {
+            calls.ask(mask, &[is(SIG_BLOCK), first, NULL, is(size)], I);
+            calls.ask(mask, &[is(9), NOWHERE, NOWHERE, is(size)], I);
+        }
+        // Only if there is a new set does it matter what to do with it.
+        for none in [3, 9, HIGH | 9, ALL] {
+            calls.ask(mask, &[is(none), NOWHERE, NULL, is(8)], F);
+            calls.ask(mask, &[is(none), first, NULL, is(8)], I);
+            calls.ask(mask, &[is(none), first, NOWHERE, is(8)], I);
+            calls.ask(mask, &[is(none), NULL, NULL, is(8)], 0);
+            calls.ask(mask, &[is(none), NULL, NOWHERE, is(8)], F);
+        }
+        calls.blocks(0);
+        // A new one counts even if the last one has no place to go.
+        calls.ask(mask, &[is(HIGH | SIG_BLOCK), first, NOWHERE, is(8)], F);
+        calls.blocks(one);
+        calls.masks(SIG_BLOCK, two);
+        calls.blocks(one | two);
+        calls.masks(SIG_UNBLOCK, one | always);
+        calls.blocks(two);
+        let both = calls.changes(&ALL.to_le_bytes(), &two.to_le_bytes());
+        calls.ask(mask, &[is(SIG_SETMASK), both, both, is(8)], 0);
+        calls.blocks(ALL & !always);
+
+        // As many bytes as asked for, from the first on.
+        calls.kills(&[USR1]);
+        for size in 0..=8 {
+            let room = calls.room(16, &one.to_le_bytes()[..size as usize]);
+            calls.ask(waiting, &[room, is(size)], 0);
+            calls.ask(waiting, &[NOWHERE, is(size)], if size == 0 { 0 } else { F });
+        }
+        for size in [9, 16, HIGH | 8] {
+            calls.ask(waiting, &[first, is(size)], I);
+            calls.ask(waiting, &[NOWHERE, is(size)], I);
+        }
+        calls
+    }
+
+    /// Whom a signal reaches, and which ones wait, and until when. All that wait are blocked, so
+    /// nothing is caught before the end.
+    pub fn signals_that_wait(isa: TargetIsa) -> Self {
+        const I: i64 = -EINVAL;
+        const N: i64 = -ESRCH;
+        const ALL: u64 = u64::MAX;
+        // No process has a number as high as this one (`proc(5)`, `pid_max`).
+        const NOBODY: u64 = (1 << 22) + 5;
+        let is = Arg::Is;
+        let mut calls = Self::catching(isa);
+
+        // First there has to be a process, and then such a signal.
+        for signal in [0, USR1, 65, ALL] {
+            for nobody in [NOBODY, NOBODY.wrapping_neg()] {
+                calls.ask(Syscall::Kill, &[is(nobody), is(signal)], N);
+            }
+            calls.ask(Syscall::Tkill, &[is(NOBODY), is(signal)], N);
+            calls.ask(Syscall::Tgkill, &[MYSELF, is(NOBODY), is(signal)], N);
+            calls.ask(Syscall::Tgkill, &[is(NOBODY), MYSELF, is(signal)], N);
+            for none in [0, ALL] {
+                calls.ask(Syscall::Tkill, &[is(none), is(signal)], I);
+                calls.ask(Syscall::Tgkill, &[is(none), MYSELF, is(signal)], I);
+                calls.ask(Syscall::Tgkill, &[MYSELF, is(none), is(signal)], I);
+            }
+        }
+        for (signal, want) in [(0, 0), (HIGH, 0), (65, I), (ALL, I)] {
+            calls.ask(Syscall::Kill, &[MYSELF, is(signal)], want);
+            calls.ask(Syscall::Kill, &[NULL, is(signal)], want);
+            calls.ask(Syscall::Tkill, &[MYSELF, is(signal)], want);
+            calls.ask(Syscall::Tgkill, &[MYSELF, MYSELF, is(signal)], want);
+        }
+
+        calls.masks(SIG_SETMASK, ALL);
+        let stops = [SIGTSTP, SIGTTIN, SIGTTOU];
+        let quiet = [SIGCHLD, SIGCONT, SIGURG, SIGWINCH];
+        for signal in stops.into_iter().chain(quiet).chain([USR1, RT]) {
+            calls.catches(isa, signal, 0, 0);
+        }
+        calls.waits(0);
+        // One that stops a process and the one that lets it go on push each other out.
+        for (sent, left) in [
+            (&[SIGTSTP, SIGCONT][..], &[SIGCONT][..]),
+            (&[SIGCONT, SIGTSTP], &[SIGTSTP]),
+            (&stops, &stops),
+            (&[SIGTTIN, SIGTTOU, SIGCONT], &[SIGCONT]),
+            (&[SIGCONT, SIGTTIN], &[SIGTTIN]),
+        ] {
+            calls.kills(sent);
+            calls.waits(set_of(left));
+            // To ignore one drops it.
+            for &signal in left {
+                calls.does(signal, SIG_IGN);
+                calls.waits(set_of(left) & !set_of(&[signal]) & ALL << (signal - 1));
+                calls.catches(isa, signal, 0, 0);
+            }
+            calls.waits(0);
+        }
+        // So they do if the new one is ignored, or is not blocked and does nothing.
+        for handler in [SIG_IGN, SIG_DFL] {
+            calls.does(SIGCONT, handler);
+            calls.kills(&[SIGTSTP]);
+            calls.waits(set_of(&[SIGTSTP]));
+            calls.kills(&[SIGCONT]);
+            calls.waits(set_of(&[SIGCONT]));
+            calls.does(SIGCONT, handler);
+            calls.waits(0);
+            calls.masks(SIG_UNBLOCK, set_of(&[SIGCONT]));
+            calls.kills(&[SIGTTIN]);
+            calls.waits(set_of(&[SIGTTIN]));
+            calls.kills(&[SIGCONT]);
+            calls.waits(0);
+            calls.masks(SIG_BLOCK, set_of(&[SIGCONT]));
+        }
+
+        // The default drops one that waits only if it is to ignore it.
+        calls.catches(isa, SIGCONT, 0, 0);
+        for signal in quiet {
+            calls.kills(&[signal]);
+            calls.waits(set_of(&[signal]));
+            calls.does(signal, SIG_DFL);
+            calls.waits(0);
+        }
+        calls.kills(&[USR1]);
+        calls.does(USR1, SIG_DFL);
+        calls.waits(set_of(&[USR1]));
+        calls.does(USR1, SIG_IGN);
+        calls.waits(0);
+        // One that comes while it is ignored and blocked waits, and is caught if it can be then.
+        calls.kills(&[USR1]);
+        calls.waits(set_of(&[USR1]));
+        calls.catches(isa, USR1, 0, 0);
+        calls.waits(set_of(&[USR1]));
+        // All of the same signal go.
+        calls.kills(&[RT, RT, RT]);
+        calls.does(RT, SIG_IGN);
+        calls.catches(isa, RT, 0, 0);
+        calls.waits(set_of(&[USR1]));
+        calls.masks(SIG_SETMASK, 0);
+        calls.caught(USR1, (SI_USER, true), None, set_of(&[USR1]));
+
+        // What waits when it is ignored by then is gone once it could act, also in a wait.
+        for in_a_wait in [false, true] {
+            calls.does(USR1, SIG_IGN);
+            calls.masks(SIG_BLOCK, set_of(&[USR1]));
+            calls.kills(&[USR1]);
+            calls.waits(set_of(&[USR1]));
+            if in_a_wait {
+                let nothing = calls.put(&[0; 8]);
+                let moment = calls.changes(
+                    &[0i64.to_le_bytes(), 1_000_000i64.to_le_bytes()].concat(),
+                    &[0; 16],
+                );
+                let args = [NULL, NULL, moment, nothing, is(8)];
+                calls.ask(Syscall::Ppoll, &args, 0);
+            } else {
+                calls.masks(SIG_UNBLOCK, set_of(&[USR1]));
+            }
+            calls.waits(0);
+        }
+        calls
+    }
+
+    /// What a handler gets, what it finds blocked, and in which order several run.
+    pub fn signals_caught(isa: TargetIsa) -> Self {
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const ALL: u64 = u64::MAX;
+        const SENT: (i32, bool) = (SI_USER, true);
+        let is = Arg::Is;
+        let mut calls = Self::catching(isa);
+
+        // The signal itself is blocked while its handler runs, and what the action says.
+        let [one, two] = [USR1, USR2].map(|signal| set_of(&[signal]));
+        for (flags, mask, found) in [
+            (0, 0, one),
+            (0, two, one | two),
+            (SA_NODEFER, two, two),
+            (SA_NODEFER, 0, 0),
+            (SA_RESTART, one | set_of(&[SIGKILL, SIGSTOP]), one),
+        ] {
+            calls.catches(isa, USR1, flags, mask);
+            calls.kills(&[USR1]);
+            calls.caught(USR1, SENT, None, found);
+            calls.blocks(0);
+        }
+        // It keeps its flags and its mask when it goes back to the default.
+        for flags in [SA_RESETHAND, SA_RESETHAND | SA_NODEFER] {
+            calls.catches(isa, USR1, flags, two);
+            calls.kills(&[USR1]);
+            let found = if flags & SA_NODEFER == 0 { one } else { 0 };
+            calls.caught(USR1, SENT, None, found | two);
+            let room = calls.next();
+            let old = calls.room(40, &action(0, way_back(isa) | SA_SIGINFO | flags, 0, two));
+            let restorer = Fill::Any(8);
+            calls.holds(room + SIGACTION_RESTORER as u64, restorer);
+            calls.ask(Syscall::RtSigaction, &[is(USR1), NULL, old, is(8)], 0);
+        }
+        // How it was sent.
+        calls.catches(isa, USR1, 0, 0);
+        for (call, args, code) in [
+            (Syscall::Kill, [NULL, is(USR1), NULL], SI_USER),
+            (Syscall::Tkill, [MYSELF, is(USR1), NULL], SI_TKILL),
+            (Syscall::Tgkill, [MYSELF, MYSELF, is(USR1)], SI_TKILL),
+        ] {
+            calls.ask(call, &args, 0);
+            calls.caught(USR1, (code, true), None, one);
+        }
+
+        // Those below 32 wait once, all others as often as they are sent. The handler of the
+        // last one that is taken runs first.
+        calls.catches(isa, USR2, 0, 0);
+        for signal in [RT, 64, SIGRTMIN + 2, SIGSEGV, SIGSYS, SIGALRM] {
+            calls.catches(isa, signal, 0, 0);
+        }
+        calls.masks(SIG_SETMASK, ALL);
+        calls.kills(&[USR1, USR1, RT, USR1, RT, RT]);
+        calls.waits(set_of(&[USR1, RT]));
+        calls.masks(SIG_SETMASK, 0);
+        calls.caught(RT, SENT, None, set_of(&[USR1, RT]));
+        calls.caught(RT, SENT, None, set_of(&[USR1, RT]));
+        calls.caught(RT, SENT, None, set_of(&[USR1, RT]));
+        calls.caught(USR1, SENT, None, one);
+        calls.waits(0);
+        // First what a fault would send, and then the lowest.
+        let taken = [SIGSEGV, SIGSYS, USR1, USR2, SIGALRM, SIGRTMIN + 2, 64];
+        calls.masks(SIG_SETMASK, ALL);
+        calls.kills(&[64, USR2, SIGSYS, SIGRTMIN + 2, USR1, SIGALRM, SIGSEGV]);
+        calls.masks(SIG_SETMASK, 0);
+        for count in (1..=taken.len()).rev() {
+            let blocked = &taken[..count];
+            calls.caught(blocked[count - 1], SENT, None, set_of(blocked));
+        }
+        // What was sent to the thread is taken before all that was sent to the process, and
+        // waits beside it.
+        const TO_THREAD: (i32, bool) = (SI_TKILL, true);
+        calls.masks(SIG_SETMASK, ALL);
+        calls.kills(&[SIGSEGV, USR1]);
+        for signal in [RT, USR1, USR1] {
+            calls.ask(Syscall::Tkill, &[MYSELF, is(signal)], 0);
+        }
+        calls.waits(set_of(&[SIGSEGV, USR1, RT]));
+        calls.masks(SIG_SETMASK, 0);
+        calls.caught(SIGSEGV, SENT, None, set_of(&[USR1, RT, SIGSEGV]));
+        calls.caught(RT, TO_THREAD, None, set_of(&[USR1, RT]));
+        calls.caught(USR1, TO_THREAD, None, one);
+        calls.caught(USR1, SENT, None, one);
+        // To ignore it drops both.
+        calls.masks(SIG_SETMASK, one);
+        calls.kills(&[USR1]);
+        calls.ask(Syscall::Tkill, &[MYSELF, is(USR1)], 0);
+        calls.does(USR1, SIG_IGN);
+        calls.waits(0);
+        calls.catches(isa, USR1, 0, 0);
+        calls.masks(SIG_SETMASK, 0);
+
+        // A write that nobody can read. The thread is told of it.
+        calls.catches(isa, SIGPIPE, 0, 0);
+        calls.pipes([3, 4]);
+        calls.ask(Syscall::Close, &[is(3)], 0);
+        let digits = calls.put(DIGITS);
+        calls.ask(Syscall::Write, &[is(4), digits, is(10)], -EPIPE);
+        calls.caught(SIGPIPE, SENT, None, set_of(&[SIGPIPE]));
+        calls.masks(SIG_SETMASK, set_of(&[SIGPIPE]));
+        calls.kills(&[SIGPIPE]);
+        calls.ask(Syscall::Write, &[is(4), digits, is(10)], -EPIPE);
+        calls.masks(SIG_SETMASK, 0);
+        calls.caught(SIGPIPE, SENT, None, set_of(&[SIGPIPE]));
+        calls.caught(SIGPIPE, SENT, None, set_of(&[SIGPIPE]));
+        calls.does(SIGPIPE, SIG_IGN);
+        calls.ask(Syscall::Write, &[is(4), digits, is(10)], -EPIPE);
+        calls.ask(Syscall::Close, &[is(4)], 0);
+
+        // A wait lets it in, and what was blocked before is blocked again afterwards.
+        let suspend = Syscall::RtSigsuspend;
+        let other = calls.put(&two.to_le_bytes());
+        for size in [0, 4, 9, HIGH | 8] {
+            calls.ask(suspend, &[other, is(size)], I);
+            calls.ask(suspend, &[NOWHERE, is(size)], I);
+        }
+        calls.ask(suspend, &[NOWHERE, is(8)], F);
+        calls.masks(SIG_SETMASK, one);
+        calls.kills(&[USR1]);
+        calls.ask(suspend, &[other, is(8)], -EINTR);
+        calls.caught(USR1, SENT, None, one | two);
+        calls.blocks(one);
+        calls.kills(&[USR1]);
+        // Almost all of the time is left, and it says how much. A wait of minutes would show only
+        // in the lowest byte of these seconds.
+        let start = [0x1_0000_00FFi64.to_le_bytes(), 0i64.to_le_bytes()].concat();
+        let place = calls.next();
+        let time = calls.changes(&start, &start);
+        calls.holds(place, Fill::Any(1));
+        calls.holds(place + 8, Fill::Any(8));
+        calls.ask(Syscall::Ppoll, &[NULL, NULL, time, other, is(8)], -EINTR);
+        calls.caught(USR1, SENT, None, one | two);
+        calls.blocks(one);
+        // So it is after a wait that no signal ends.
+        let at_once = calls.time(0, 0);
+        calls.ask(Syscall::Ppoll, &[NULL, NULL, at_once, other, is(8)], 0);
+        calls.blocks(one);
+
+        // Over the limit one of each signal waits. A program that asks for a single thread is
+        // told so, unless one of them always waits only once.
+        let none = calls.put(&soft_and_hard(0, 0));
+        calls.ask(Syscall::Setrlimit, &[is(RLIMIT_SIGPENDING), none], 0);
+        calls.masks(SIG_SETMASK, ALL);
+        calls.ask(Syscall::Tkill, &[MYSELF, is(RT)], -EAGAIN);
+        calls.waits(0);
+        calls.kills(&[RT, RT, USR1]);
+        calls.ask(Syscall::Tkill, &[MYSELF, is(USR1)], 0);
+        calls.ask(Syscall::Tkill, &[MYSELF, is(USR2)], 0);
+        calls.masks(SIG_SETMASK, 0);
+        calls.caught(RT, (SI_USER, false), None, set_of(&[USR1, USR2, RT]));
+        calls.caught(USR2, (SI_USER, false), None, one | two);
+        calls.caught(USR1, (SI_USER, false), None, one);
+        calls.caught(USR1, SENT, None, one);
+        calls
+    }
+
+    /// `sigaltstack`, and what a handler finds that runs on the other stack or beside it.
+    pub fn other_stacks(isa: TargetIsa) -> Self {
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const SENT: (i32, bool) = (SI_USER, true);
+        // Two frames have to fit, and one takes almost 5 KiB on aarch64.
+        const SIZE: u64 = 16_384;
+        // The least that Linux takes (`sigaltstack(2)`, `sysconf(3)`).
+        let least: u64 = match isa {
+            TargetIsa::X86_64 => 2_048,
+            TargetIsa::Aarch64 => 5_120,
+        };
+        let call = Syscall::Sigaltstack;
+        let mut calls = Self::catching(isa);
+        let Arg::At(memory) = calls.room_for(SIZE as usize, Fill::Any(SIZE as usize)) else {
+            unreachable!("a place in the data");
+        };
+        // This is the other stack now, with these flags.
+        let has = |calls: &mut Self, stack: Option<(u64, u32)>| {
+            let place = calls.next();
+            let room = calls.room(32, &[]);
+            calls.shows_stack(place, stack);
+            calls.ask(call, &[NULL, room], 0);
+        };
+        let place_of = |stack: Arg| match stack {
+            Arg::At(place) => place,
+            other => panic!("{other:?} is no place in the data"),
+        };
+
+        has(&mut calls, None);
+        calls.ask(call, &[NULL, NULL], 0);
+        calls.ask(call, &[NULL, NOWHERE], F);
+        calls.ask(call, &[NOWHERE, NULL], F);
+        // Both bits say of a stack that is to be set what counts only of one that is.
+        for (flags, shown) in [
+            (0, 0),
+            (SS_ONSTACK, 0),
+            (SS_AUTODISARM, SS_AUTODISARM),
+            (SS_AUTODISARM | SS_ONSTACK, SS_AUTODISARM),
+        ] {
+            let new = calls.stack(memory, flags, SIZE);
+            calls.ask(call, &[new, NULL], 0);
+            has(&mut calls, Some((place_of(new), shown)));
+        }
+        let set = calls.stack(memory, 0, SIZE);
+        calls.ask(call, &[set, NOWHERE], F);
+        let set = place_of(set);
+        has(&mut calls, Some((set, 0)));
+        // A flag counts before the size. None of these changes anything.
+        for (flags, size, want) in [
+            (SS_ONSTACK | SS_DISABLE, SIZE, I),
+            (4, SIZE, I),
+            (4, 0, I),
+            (1 << 30, SIZE, I),
+            (0, 0, -ENOMEM),
+            (SS_AUTODISARM, 1, -ENOMEM),
+            (0, least - 1, -ENOMEM),
+        ] {
+            let new = calls.stack(memory, flags, size);
+            calls.ask(call, &[new, NULL], want);
+            calls.ask(call, &[new, NOWHERE], want);
+        }
+        has(&mut calls, Some((set, 0)));
+        let new = calls.stack(memory, 0, least);
+        calls.ask(call, &[new, NULL], 0);
+        has(&mut calls, Some((place_of(new), 0)));
+        // To have none needs neither a place nor a size.
+        for (flags, shown) in [
+            (SS_DISABLE | SS_AUTODISARM, SS_DISABLE | SS_AUTODISARM),
+            (SS_DISABLE, SS_DISABLE),
+        ] {
+            let new = calls.stack(memory, flags, 1);
+            let none = calls.put(&[0; 24]);
+            calls.ask(call, &[new, NULL], 0);
+            has(&mut calls, Some((place_of(none), shown)));
+        }
+
+        // The handler is on it only if its action says so. Of one that is to go away the handler
+        // sees nothing, wherever it runs, and it is back afterwards.
+        let one = set_of(&[USR1]);
+        for flags in [0, SS_AUTODISARM] {
+            let new = calls.stack(memory, flags, SIZE);
+            calls.ask(call, &[new, NULL], 0);
+            let new = place_of(new);
+            for (on, found) in [(0, 0), (SA_ONSTACK, SS_ONSTACK)] {
+                calls.catches(isa, USR1, on, 0);
+                calls.kills(&[USR1]);
+                let found = (flags == 0).then_some((new, found));
+                calls.caught(USR1, SENT, found, one);
+                has(&mut calls, Some((new, flags)));
+            }
+            // One that comes on top of it is there too.
+            calls.catches(isa, USR2, SA_ONSTACK, 0);
+            calls.masks(SIG_SETMASK, u64::MAX);
+            calls.kills(&[USR1, USR2]);
+            calls.masks(SIG_SETMASK, 0);
+            let found = (flags == 0).then_some((new, SS_ONSTACK));
+            calls.caught(USR2, SENT, found, set_of(&[USR1, USR2]));
+            calls.caught(USR1, SENT, found, one);
+            has(&mut calls, Some((new, flags)));
+        }
+        calls
+    }
+
+    /// A `stack_t` with the memory at this place in the data.
+    fn stack(&mut self, memory: u64, flags: u32, size: u64) -> Arg {
+        let mut wire = [0; 24];
+        wire[STACK_SP..][..8].copy_from_slice(&memory.to_le_bytes());
+        wire[STACK_FLAGS..][..4].copy_from_slice(&flags.to_le_bytes());
+        wire[STACK_SIZE..][..8].copy_from_slice(&size.to_le_bytes());
+        let stack = self.put(&wire);
+        if let Arg::At(place) = stack {
+            self.addresses.push(place as usize + STACK_SP);
+        }
+        stack
+    }
+
+    /// The timers of a process, which send it a signal.
+    pub fn alarms(isa: TargetIsa) -> Self {
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const MILLION: i64 = 1_000_000;
+        /// The most seconds and what is left of them in 64 bits of nanoseconds.
+        const MOST: (i64, i64) = (9_223_372_036, 854_775);
+        let (set, get) = (Syscall::Setitimer, Syscall::Getitimer);
+        let is = Arg::Is;
+        let all = [ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF];
+        let mut calls = Self::catching(isa);
+        // The interval in seconds and microseconds, and then the time until it rings.
+        let timer = |calls: &mut Self, words: [i64; 4]| {
+            calls.put(words.map(i64::to_le_bytes).as_flattened())
+        };
+        // How `which` stands: the interval, and whether it runs.
+        let stands = |calls: &mut Self, which: u64, every: (i64, i64), runs: bool| {
+            let every = [every.0, every.1, 0, 0].map(i64::to_le_bytes);
+            let place = calls.next();
+            let room = calls.room(40, every.as_flattened());
+            if runs {
+                calls.holds(place + 16, Fill::New(16));
+            }
+            calls.ask(get, &[is(which), room], 0);
+        };
+
+        let off = timer(&mut calls, [0; 4]);
+        for none in [3, HIGH | 3, u64::MAX] {
+            for (new, old, want) in [
+                (NOWHERE, NULL, F),
+                (off, NULL, I),
+                (off, NOWHERE, I),
+                (NULL, NULL, I),
+            ] {
+                calls.ask(set, &[is(none), new, old], want);
+            }
+            for old in [NULL, NOWHERE] {
+                calls.ask(get, &[is(none), old], I);
+            }
+        }
+        for which in all.into_iter().chain([HIGH | ITIMER_REAL]) {
+            calls.ask(set, &[is(which), off, NULL], 0);
+            stands(&mut calls, which, (0, 0), false);
+            for old in [NULL, NOWHERE] {
+                calls.ask(get, &[is(which), old], F);
+            }
+            for bad in [
+                [0, MILLION, 100, 0],
+                [0, 0, 100, MILLION],
+                [0, -1, 100, 0],
+                [-1, 0, 100, 0],
+                [0, 0, -1, 0],
+                [0, 0, 100, -1],
+            ] {
+                let new = timer(&mut calls, bad);
+                calls.ask(set, &[is(which), new, NULL], I);
+            }
+            stands(&mut calls, which, (0, 0), false);
+            // A new one counts even if the last one has no place to go.
+            let new = timer(&mut calls, [3, 999_999, 100, 0]);
+            calls.ask(set, &[is(which), new, NOWHERE], F);
+            stands(&mut calls, which, (3, 999_999), true);
+            // No new one turns it off, and says what it was.
+            let place = calls.next();
+            let old = [3, 999_999, 0, 0].map(i64::to_le_bytes);
+            let room = calls.room(40, old.as_flattened());
+            calls.holds(place + 16, Fill::New(16));
+            calls.ask(set, &[is(which), NULL, room], 0);
+            stands(&mut calls, which, (0, 0), false);
+            // One that does not run keeps its interval, but for that of real time.
+            let new = timer(&mut calls, [5, 7, 0, 0]);
+            calls.ask(set, &[is(which), new, NULL], 0);
+            let is_real = which as u32 == ITIMER_REAL as u32;
+            stands(
+                &mut calls,
+                which,
+                if is_real { (0, 0) } else { (5, 7) },
+                false,
+            );
+            calls.ask(set, &[is(which), off, NULL], 0);
+        }
+        // More than Linux can count is as much as it can.
+        let new = timer(&mut calls, [1 << 62, 0, 100, 0]);
+        calls.ask(set, &[is(ITIMER_REAL), new, NULL], 0);
+        stands(&mut calls, ITIMER_REAL, MOST, true);
+
+        if isa == TargetIsa::X86_64 {
+            // It says how much was left, to the next second, but at least one.
+            for (left, want) in [
+                ([0, 0, 0, 300_000], 1),
+                ([0, 0, 1, 700_000], 2),
+                ([7, 0, 2, 400_000], 2),
+            ] {
+                let new = timer(&mut calls, left);
+                calls.ask(set, &[is(ITIMER_REAL), new, NULL], 0);
+                calls.ask(Syscall::Alarm, &[is(HIGH | 50)], want);
+                stands(&mut calls, ITIMER_REAL, (0, 0), true);
+                calls.ask(Syscall::Alarm, &[NULL], 50);
+                calls.ask(Syscall::Alarm, &[NULL], 0);
+            }
+        }
+
+        // It rings while the program sleeps, as often as it is to, and that waits once.
+        let ring = set_of(&[SIGALRM]);
+        calls.catches(isa, SIGALRM, 0, 0);
+        calls.masks(SIG_SETMASK, ring);
+        let new = timer(&mut calls, [0, 1_000, 0, 1_000]);
+        calls.ask(set, &[is(ITIMER_REAL), new, NULL], 0);
+        calls.naps();
+        calls.ask(set, &[is(ITIMER_REAL), off, NULL], 0);
+        calls.waits(ring);
+        calls.masks(SIG_SETMASK, 0);
+        calls.caught(SIGALRM, (SI_KERNEL, false), None, ring);
+        calls.masks(SIG_SETMASK, ring);
+        let once = timer(&mut calls, [0, 0, 0, 1_000]);
+        let nothing = calls.put(&[0; 8]);
+        calls.ask(set, &[is(ITIMER_REAL), once, NULL], 0);
+        calls.ask(Syscall::RtSigsuspend, &[nothing, is(8)], -EINTR);
+        calls.caught(SIGALRM, (SI_KERNEL, false), None, ring);
+        stands(&mut calls, ITIMER_REAL, (0, 0), false);
+        calls.waits(0);
+
+        // It breaks off the wait for a futex. The word is what the handler counts with, so a
+        // wait that was made again would find another one.
+        for (flags, takes) in [(0, 0), (0, 100), (SA_RESTART, 100)] {
+            calls.waits_on_what_the_handler_counts(isa, flags, takes, -EINTR);
+        }
+        calls.tells_what_is_left(isa);
+        calls
+    }
+
+    /// An alarm breaks off each wait that writes how much of its time is left. It rings after
+    /// a second, so that the wait has surely begun.
+    fn tells_what_is_left(&mut self, isa: TargetIsa) {
+        const WHOLE: i64 = 100;
+        const NANOS: i64 = 1_000_000_000;
+        const MICROS: i64 = 1_000_000;
+        let ring = self.put([0, 0, 1, 0].map(i64::to_le_bytes).as_flattened());
+        let mut waits = vec![
+            Syscall::Nanosleep,
+            Syscall::ClockNanosleep,
+            Syscall::Ppoll,
+            Syscall::Pselect6,
+        ];
+        if isa == TargetIsa::X86_64 {
+            waits.push(Syscall::Select);
+        }
+        for call in waits {
+            let is_select = call == Syscall::Select;
+            let rest = Fill::Rest(WHOLE, if is_select { MICROS } else { NANOS });
+            let place = self.next();
+            let time = self.time(WHOLE, 0);
+            // A sleep has a place of its own for what is left.
+            let left = if matches!(call, Syscall::Nanosleep | Syscall::ClockNanosleep) {
+                self.room_for(16, rest)
+            } else {
+                self.holds(place, rest);
+                time
+            };
+            let args: &[Arg] = match call {
+                Syscall::Nanosleep => &[time, left],
+                Syscall::ClockNanosleep => &[Arg::Is(CLOCK_MONOTONIC), NULL, time, left],
+                Syscall::Ppoll => &[NULL, NULL, left, NULL, Arg::Is(8)],
+                _ => &[NULL, NULL, NULL, NULL, left, NULL],
+            };
+            self.ask(Syscall::Setitimer, &[Arg::Is(ITIMER_REAL), ring, NULL], 0);
+            self.ask(call, args, -EINTR);
+            self.caught(SIGALRM, (SI_KERNEL, false), None, set_of(&[SIGALRM]));
+        }
+    }
+
+    /// Wait for a futex, for at most so many seconds if not 0, until an alarm rings. That comes
+    /// so late that the wait has surely begun.
+    fn waits_on_what_the_handler_counts(
+        &mut self,
+        isa: TargetIsa,
+        flags: u64,
+        secs: i64,
+        want: i64,
+    ) {
+        self.catches(isa, SIGALRM, flags, 0);
+        self.masks(SIG_SETMASK, 0);
+        let ring = self.put([0, 0, 1, 0].map(i64::to_le_bytes).as_flattened());
+        let time = self.put([secs, 0].map(i64::to_le_bytes).as_flattened());
+        self.ask(Syscall::Setitimer, &[Arg::Is(ITIMER_REAL), ring, NULL], 0);
+        let counted = Arg::Is(8 + NOTE * self.caught);
+        let time = if secs == 0 { NULL } else { time };
+        let args = [Arg::At(0), Arg::Is(FUTEX_WAIT), counted, time];
+        self.ask(Syscall::Futex, &args, want);
+        self.caught(SIGALRM, (SI_KERNEL, false), None, set_of(&[SIGALRM]));
+    }
+
+    /// A wait for a futex without a time is made again if the handler's action says so, and
+    /// then finds that the word has changed.
+    pub fn waits_again(isa: TargetIsa) -> (&'static str, Self) {
+        let mut calls = Self::catching(isa);
+        calls.waits_on_what_the_handler_counts(isa, SA_RESTART, 0, -EAGAIN);
+        ("again", calls)
+    }
+
+    /// All that is asked about signals.
+    pub fn of_signals(isa: TargetIsa) -> [(&'static str, Self); 6] {
+        [
+            ("actions", Self::signal_actions(isa)),
+            ("masks", Self::signal_masks(isa)),
+            ("waiting", Self::signals_that_wait(isa)),
+            ("caught", Self::signals_caught(isa)),
+            ("stacks", Self::other_stacks(isa)),
+            ("alarms", Self::alarms(isa)),
+        ]
+    }
+
+    /// Programs that compute, until one of the timers by their own time ends them after so
+    /// many microseconds.
+    pub fn computing(micros: i64) -> [(&'static str, Self); 2] {
+        [
+            ("computing", ITIMER_VIRTUAL, SIGVTALRM),
+            ("computing-prof", ITIMER_PROF, SIGPROF),
+        ]
+        .map(|(name, which, signal)| {
+            let mut calls = Self::new(Left::Bytes(Vec::new()));
+            let new = calls.put([0, 0, 0, micros].map(i64::to_le_bytes).as_flattened());
+            calls.ask(Syscall::Setitimer, &[Arg::Is(which), new, NULL], 0);
+            calls.ended_by = Some(signal);
+            (name, calls)
+        })
+    }
+
+    /// A program that computes for so many `rounds` with a timer of its own time that runs out
+    /// long before, and then is done with the signal. Its handler has run by then.
+    pub fn computing_before_a_call(
+        isa: TargetIsa,
+        micros: i64,
+        rounds: u64,
+    ) -> [(&'static str, Self); 2] {
+        [
+            ("late", ITIMER_VIRTUAL, SIGVTALRM),
+            ("late-prof", ITIMER_PROF, SIGPROF),
+        ]
+        .map(|(name, which, signal)| {
+            let mut calls = Self::catching(isa);
+            calls.catches(isa, signal, 0, 0);
+            let new = calls.put([0, 0, 0, micros].map(i64::to_le_bytes).as_flattened());
+            calls.ask(Syscall::Setitimer, &[Arg::Is(which), new, NULL], 0);
+            calls.computes = Some((calls.rows.len(), rounds));
+            calls.does(signal, SIG_DFL);
+            calls.caught(signal, (SI_KERNEL, false), None, set_of(&[signal]));
+            calls.waits(0);
+            (name, calls)
+        })
+    }
+
+    /// What stops a process on Linux, and nothing here can. It leaves a record, whomever it is
+    /// sent to.
+    pub fn stopping() -> (&'static str, Self) {
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        calls.put(DIGITS);
+        calls.ask_for(Syscall::Getpid, &[], Want::Pid);
+        for whom in [MYSELF, NULL] {
+            calls.refuses(Syscall::Kill, &[whom, Arg::Is(SIGSTOP)], -ENOSYS);
+        }
+        ("stopping", calls)
+    }
+
+    /// The signals of a terminal do nothing in an orphaned group, unless they are caught. The
+    /// group of the program is one, or it `leaves` its session for one of its own.
+    pub fn signals_of_a_terminal(isa: TargetIsa, leaves: bool) -> (&'static str, Self) {
+        const SENT: (i32, bool) = (SI_USER, true);
+        let all = [SIGTSTP, SIGTTIN, SIGTTOU];
+        let mut calls = Self::catching(isa);
+        if leaves {
+            calls.ask_for(Syscall::Setsid, &[], Want::Pid);
+        }
+        let mask = calls.put(&[0; 8]);
+        for signal in all {
+            let one = set_of(&[signal]);
+            calls.kills(&[signal]);
+            calls.masks(SIG_BLOCK, one);
+            calls.waits(0);
+            // One that is blocked waits, also when it is said once more to do what it does.
+            calls.kills(&[signal]);
+            calls.waits(one);
+            calls.does(signal, SIG_DFL);
+            calls.waits(one);
+            calls.masks(SIG_SETMASK, 0);
+            calls.masks(SIG_SETMASK, one);
+            calls.waits(0);
+            // One that was caught when it was sent does what counts when it is let in.
+            calls.catches(isa, signal, 0, 0);
+            calls.kills(&[signal]);
+            calls.does(signal, SIG_DFL);
+            calls.waits(one);
+            calls.masks(SIG_SETMASK, 0);
+            calls.masks(SIG_SETMASK, one);
+            calls.waits(0);
+            calls.catches(isa, signal, 0, 0);
+            calls.masks(SIG_SETMASK, 0);
+            calls.kills(&[signal]);
+            calls.caught(signal, SENT, None, one);
+            calls.does(signal, SIG_DFL);
+        }
+        // It and the one that lets a process go on push each other out, though neither does
+        // anything.
+        let goes_on = set_of(&[SIGCONT]);
+        for signal in all {
+            calls.masks(SIG_SETMASK, goes_on);
+            calls.kills(&[SIGCONT]);
+            calls.waits(goes_on);
+            calls.kills(&[signal]);
+            calls.waits(0);
+            calls.masks(SIG_SETMASK, set_of(&[signal]));
+            calls.kills(&[signal, SIGCONT]);
+            calls.waits(0);
+        }
+        // It does not end a wait that lets it in, which goes on until something else does.
+        calls.masks(SIG_SETMASK, set_of(&all));
+        calls.catches(isa, SIGALRM, 0, 0);
+        calls.kills(&all);
+        let ring = [0, 0, 0, NAP_NS / 1_000].map(i64::to_le_bytes);
+        let ring = calls.put(ring.as_flattened());
+        calls.ask(Syscall::Setitimer, &[Arg::Is(ITIMER_REAL), ring, NULL], 0);
+        calls.ask(Syscall::RtSigsuspend, &[mask, Arg::Is(8)], -EINTR);
+        calls.caught(SIGALRM, (SI_KERNEL, false), None, set_of(&[SIGALRM]));
+        calls.waits(0);
+        ("terminal", calls)
+    }
+
     /// Ask for memory, and get it.
     fn maps(&mut self, args: [Arg; 6]) -> usize {
         self.ask_for(Syscall::Mmap, &args, Want::Page);
@@ -9459,7 +10533,27 @@ impl Calls {
             let place = word(&data, at) as u64;
             data[at..at + 8].copy_from_slice(&(data_va + place).to_le_bytes());
         }
+        let Handling { handler, restorer } = self.handling;
+        for &(at, catches) in &self.actions {
+            if catches {
+                data[at + SIGACTION_HANDLER..][..8].copy_from_slice(&handler.to_le_bytes());
+            }
+            data[at + SIGACTION_RESTORER..][..8].copy_from_slice(&restorer.to_le_bytes());
+        }
         data
+    }
+
+    /// The same for a program whose handler is elsewhere.
+    #[must_use]
+    pub fn handled_at(mut self, handling: Handling) -> Self {
+        self.handling = handling;
+        self
+    }
+
+    /// Whether the program has a handler for signals.
+    #[must_use]
+    pub const fn catches_signals(&self) -> bool {
+        self.handling.handler != 0
     }
 
     /// The same data after the last call, but for a name and the times in it. It is `got`
@@ -9561,7 +10655,11 @@ impl Calls {
     pub fn program(&self, isa: TargetIsa, who: Who, forks: bool) -> Vec<u8> {
         let data = self.data(DATA_VA);
         let answers = data.len().next_multiple_of(8) as u64;
-        let mut code = Code::new(isa, DATA_VA + answers);
+        let mut code = if self.catches_signals() {
+            Code::after(Code::handler(isa, DATA_VA).0, DATA_VA + answers)
+        } else {
+            Code::new(isa, DATA_VA + answers)
+        };
         // Last come a set of signals and the ends of a pipe.
         let room = self.learned() + self.learned_len();
         if forks && !self.kids.is_empty() {
@@ -9584,6 +10682,9 @@ impl Calls {
                     *to = Value::Kept(self.learned() + place, 0);
                 }
             }
+            if let Some((_, rounds)) = self.computes.filter(|&(row, _)| row == i) {
+                code.computes_for(rounds);
+            }
             code.call(row.call, args);
             code.keep(8 * i);
         }
@@ -9592,8 +10693,12 @@ impl Calls {
         };
         write(&mut code, DATA_VA + answers, room);
         write(&mut code, DATA_VA, data.len());
-        let (end, argument, _) = self.end;
-        code.ask(end, [argument, 0, 0, 0]);
+        if self.ended_by.is_some() {
+            code.computes();
+        } else {
+            let (end, argument, _) = self.end;
+            code.ask(end, [argument, 0, 0, 0]);
+        }
         static_elf(isa, &code.bytes, &data, answers + room as u64 + 16)
     }
 
@@ -9672,14 +10777,131 @@ struct Code {
 impl Code {
     /// Code that keeps things from `base` on.
     fn new(isa: TargetIsa, base: u64) -> Self {
-        let bytes = Vec::new();
-        let mut code = Self { isa, bytes };
-        match isa {
-            // mov rbx, base
-            TargetIsa::X86_64 => code.wide([0x48, 0xBB], base),
-            TargetIsa::Aarch64 => code.load(19, Value::Is(base)),
-        }
+        let mut code = Self::empty(isa);
+        code.keeps_from(base);
         code
+    }
+
+    const fn empty(isa: TargetIsa) -> Self {
+        let bytes = Vec::new();
+        Self { isa, bytes }
+    }
+
+    fn keeps_from(&mut self, base: u64) {
+        match self.isa {
+            // mov rbx, base
+            TargetIsa::X86_64 => self.wide([0x48, 0xBB], base),
+            TargetIsa::Aarch64 => self.load(19, Value::Is(base)),
+        }
+    }
+
+    /// The same behind some `other` code, which starts [`Self::OVER`] bytes from the first.
+    fn after(other: Self, base: u64) -> Self {
+        let mut code = Self::empty(other.isa);
+        let len = other.bytes.len() as u32;
+        match other.isa {
+            // jmp, and three times nop
+            TargetIsa::X86_64 => {
+                code.bytes.push(0xE9);
+                code.bytes.extend_from_slice(&(len + 3).to_le_bytes());
+                code.bytes.extend_from_slice(&[0x90; 3]);
+            }
+            // b, counted from itself, and nop
+            TargetIsa::Aarch64 => {
+                code.put(0x1400_0000 | (len / 4 + 2));
+                code.put(0xD503_201F);
+            }
+        }
+        code.bytes.extend_from_slice(&other.bytes);
+        code.keeps_from(base);
+        code
+    }
+
+    const OVER: u64 = 8;
+
+    /// A handler for signals that writes a [`NOTE`] behind those at the address `notes`, and what
+    /// it returns to, which starts at the second answer. The first word there is how far the notes
+    /// reach. The handler wants an action with `SA_SIGINFO`.
+    fn handler(isa: TargetIsa, notes: u64) -> (Self, u64) {
+        let mut code = Self::empty(isa);
+        code.keeps_from(notes);
+        let [stack, mask, back] = [
+            Syscall::Sigaltstack,
+            Syscall::RtSigprocmask,
+            Syscall::RtSigreturn,
+        ]
+        .map(|call| number(isa, call));
+        match isa {
+            TargetIsa::X86_64 => {
+                let syscall = [0x0F, 0x05];
+                for instruction in [
+                    &[0x48, 0x8B, 0x0B][..],   // mov rcx, [rbx]
+                    &[0x48, 0x01, 0xD9],       // add rcx, rbx
+                    &[0x48, 0x89, 0x39],       // mov [rcx], rdi
+                    &[0x8B, 0x46, 0x08],       // mov eax, [rsi + 8]
+                    &[0x48, 0x89, 0x41, 0x08], // mov [rcx + 8], rax
+                    &[0x48, 0x8B, 0x46, 0x10], // mov rax, [rsi + 16]
+                    &[0x48, 0x89, 0x41, 0x10], // mov [rcx + 16], rax
+                    &[0x48, 0x8D, 0x71, 0x18], // lea rsi, [rcx + 24]
+                ] {
+                    code.bytes.extend_from_slice(instruction);
+                }
+                code.wide([0x48, 0xBF], 0); // mov rdi, 0
+                code.set(stack);
+                code.bytes.extend_from_slice(&syscall);
+                for instruction in [
+                    &[0x48, 0x8B, 0x13][..],   // mov rdx, [rbx]
+                    &[0x48, 0x01, 0xDA],       // add rdx, rbx
+                    &[0x48, 0x83, 0xC2, 0x30], // add rdx, 48
+                ] {
+                    code.bytes.extend_from_slice(instruction);
+                }
+                code.wide([0x48, 0xBF], SIG_BLOCK); // mov rdi, SIG_BLOCK
+                code.wide([0x48, 0xBE], 0); // mov rsi, 0
+                code.wide([0x49, 0xBA], 8); // mov r10, 8
+                code.set(mask);
+                code.bytes.extend_from_slice(&syscall);
+                code.bytes
+                    .extend_from_slice(&[0x48, 0x83, 0x03, NOTE as u8]); // add qword [rbx], 56
+                code.bytes.push(0xC3); // ret
+                let restorer = code.bytes.len() as u64;
+                code.set(back);
+                code.bytes.extend_from_slice(&syscall);
+                (code, restorer)
+            }
+            TargetIsa::Aarch64 => {
+                let svc = 0xD400_0001;
+                for instruction in [
+                    0xF940_0269, // ldr x9, [x19]
+                    0x8B13_0129, // add x9, x9, x19
+                    0xF900_0120, // str x0, [x9]
+                    0xB940_082A, // ldr w10, [x1, 8]
+                    0xF900_052A, // str x10, [x9, 8]
+                    0xF940_082A, // ldr x10, [x1, 16]
+                    0xF900_092A, // str x10, [x9, 16]
+                    0x9100_6121, // add x1, x9, 24
+                ] {
+                    code.put(instruction);
+                }
+                code.load(0, Value::Is(0));
+                code.load(8, Value::Is(stack));
+                code.put(svc);
+                code.load(0, Value::Is(SIG_BLOCK));
+                code.load(1, Value::Is(0));
+                code.put(0x9100_C122); // add x2, x9, 48
+                code.load(3, Value::Is(8));
+                code.load(8, Value::Is(mask));
+                code.put(svc);
+                code.put(0xF940_0269); // ldr x9, [x19]
+                code.put(0x9100_E129); // add x9, x9, 56
+                code.put(0xF900_0269); // str x9, [x19]
+                code.put(0xD65F_03C0); // ret
+                let restorer = code.bytes.len() as u64;
+                code.load(8, Value::Is(back));
+                code.put(svc);
+                (code, restorer)
+            }
+        }
     }
 
     /// An x86_64 instruction with eight bytes of its own.
@@ -9792,6 +11014,30 @@ impl Code {
             TargetIsa::X86_64 => self.bytes.extend_from_slice(&[0x48, 0xF7, 0xD8]),
             // neg x0, x0
             TargetIsa::Aarch64 => self.put(0xCB00_03E0),
+        }
+    }
+
+    /// Go on for ever without a call: a jump to itself.
+    fn computes(&mut self) {
+        match self.isa {
+            TargetIsa::X86_64 => self.bytes.extend_from_slice(&[0xEB, 0xFE]),
+            TargetIsa::Aarch64 => self.put(0x1400_0000),
+        }
+    }
+
+    /// Count down from `rounds` without a call.
+    fn computes_for(&mut self, rounds: u64) {
+        self.set(rounds);
+        match self.isa {
+            // sub rax, 1; jnz back to it
+            TargetIsa::X86_64 => self
+                .bytes
+                .extend_from_slice(&[0x48, 0x83, 0xE8, 0x01, 0x75, 0xFA]),
+            // sub x0, x0, 1; cbnz x0, back to it
+            TargetIsa::Aarch64 => {
+                self.put(0xD100_0400);
+                self.put(0xB5FF_FFE0);
+            }
         }
     }
 
@@ -10033,6 +11279,15 @@ impl Calls {
                             other[at..end].copy_from_slice(&left[at..end]);
                         }
                     }
+                    if let Fill::Rest(whole, _) = *fill {
+                        let there = *place as usize..*place as usize + len;
+                        for wrong in [0, whole] {
+                            let time = [wrong, 0].map(i64::to_le_bytes);
+                            other[there.clone()].copy_from_slice(time.as_flattened());
+                            assert!(count(&right, &other) > base, "{wrong} s are left");
+                        }
+                        other[there.clone()].copy_from_slice(&left[there]);
+                    }
                     for at in 0..len {
                         is_sure[*place as usize + at] = fill.is_sure(at);
                     }
@@ -10110,6 +11365,25 @@ impl Calls {
             calls.fault_in_the_lab(isa)
         })
         .to_vec()
+    }
+
+    /// Why the lab stops a program that waits for a signal, though an alarm rings that it
+    /// ignores or blocks.
+    pub(super) fn stopped_by_a_wait_for_a_signal(
+        isa: TargetIsa,
+    ) -> [Option<super::GraftExecFault>; 3] {
+        let ring = set_of(&[SIGALRM]);
+        [(0, 0), (1_000, 0), (1_000, ring)].map(|(every, blocked)| {
+            let mut calls = Self::new(Left::Bytes(Vec::new()));
+            calls.does(SIGALRM, if blocked == 0 { SIG_IGN } else { SIG_DFL });
+            let new = [0, every, 0, 1_000].map(i64::to_le_bytes);
+            let new = calls.put(new.as_flattened());
+            let set = &[Arg::Is(ITIMER_REAL), new, NULL];
+            calls.ask(Syscall::Setitimer, set, 0);
+            let mask = calls.put(&blocked.to_le_bytes());
+            calls.ask(Syscall::RtSigsuspend, &[mask, Arg::Is(8)], -EINTR);
+            calls.fault_in_the_lab(isa)
+        })
     }
 
     /// Why the lab stops the program, if it does.
@@ -10199,7 +11473,7 @@ impl Calls {
             .output(report.stdout.as_slice(), None)
             .expect("all of its output");
         let mut wrong = self.wrong(&answers, (DATA_VA, data), who, isa, Some(RELEASE));
-        wrong.extend(self.wrong_code(report.exit_code));
+        wrong.extend(self.wrong_end(report.exit_code, report.signal));
         // The lab's clock moves only while a call waits, by whole milliseconds: 20 for the nap and
         // one for each of eight waits for a nanosecond, six naps and two on a futex. A wait until a
         // time long past takes none, nor does a wait of no time.
@@ -10229,7 +11503,7 @@ impl Calls {
         use std::fs::{OpenOptions, Permissions};
         use std::io::{ErrorKind, Read, Write};
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        use std::os::unix::process::CommandExt;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
         use std::process::{Command, Stdio};
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::{Mutex, PoisonError};
@@ -10271,8 +11545,13 @@ impl Calls {
             let path = place.join(format!("fos-linux-{name}-{}-{nth}", who.ppid));
             let mut command = Command::new(&path);
             command.stdout(Stdio::piped()).current_dir("/");
-            // It leads a group of its own, as it does here.
-            command.process_group(0);
+            // It leads a group of its own, as it does here. One that is to get a session of its
+            // own must not: Linux refuses that to the leader of a group.
+            let own_session =
+                |row: &Row| matches!((row.call, row.want), (Syscall::Setsid, Want::Pid));
+            if !self.rows.iter().any(own_session) {
+                command.process_group(0);
+            }
             if root {
                 command.uid(uid).gid(gid);
             }
@@ -10337,7 +11616,8 @@ impl Calls {
         let output = self.output(&said, Some(&mut who));
         let (answers, data) = output.expect("all of its output");
         let mut wrong = self.wrong(&answers, (DATA_VA, data), who, isa, None);
-        wrong.extend(self.wrong_code(ended.code()));
+        let signal = ended.signal().map(|signal| signal as u64);
+        wrong.extend(self.wrong_end(ended.code(), signal));
         wrong
     }
 
@@ -10360,10 +11640,16 @@ impl Calls {
         calls
     }
 
-    /// `got` is what the parent was told, if the program ended by itself.
-    fn wrong_code(&self, got: Option<i32>) -> Option<String> {
+    /// `code` is what the parent was told if the program ended by itself, and `signal` what
+    /// ended it otherwise.
+    fn wrong_end(&self, code: Option<i32>, signal: Option<u64>) -> Option<String> {
+        let got = (code, signal);
+        if let Some(by) = self.ended_by {
+            return (got != (None, Some(by)))
+                .then(|| format!("a program that computes ends with {got:?}, not by {by}"));
+        }
         let (call, argument, want) = self.end;
-        (got != Some(i32::from(want)))
+        (got != (Some(i32::from(want)), None))
             .then(|| format!("{call:?}({argument:#x}) ends with {got:?}, not {want}"))
     }
 }

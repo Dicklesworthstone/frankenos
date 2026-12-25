@@ -1669,6 +1669,70 @@ aarch64_value = 22
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "signal"
+name = "SIGVTALRM"
+x86_64_value = 26
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 26
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGPROF"
+x86_64_value = 27
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 27
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGILL"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGTRAP"
+x86_64_value = 5
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 5
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGBUS"
+x86_64_value = 7
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 7
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGFPE"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGSYS"
+x86_64_value = 31
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 31
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "signal"
+name = "SIGRTMIN"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "sigmask"
 name = "SIG_BLOCK"
 x86_64_value = 0
@@ -1773,6 +1837,14 @@ aarch64_value = 2147483648
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "sa_flag"
+name = "SA_EXPOSE_TAGBITS"
+x86_64_value = 2048
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2048
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "si_code"
 name = "SI_USER"
 x86_64_value = 0
@@ -1826,6 +1898,14 @@ name = "SS_DISABLE"
 x86_64_value = 2
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "ss_flag"
+name = "SS_AUTODISARM"
+x86_64_value = 2147483648
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2147483648
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -2237,6 +2317,22 @@ name = "ITIMER_REAL"
 x86_64_value = 0
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "itimer"
+name = "ITIMER_VIRTUAL"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "itimer"
+name = "ITIMER_PROF"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]

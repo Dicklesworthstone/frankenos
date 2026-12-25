@@ -12627,8 +12627,11 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
 fn cmd_gft03(case_id: &str) -> Result<(), String> {
     use fos_nucleus_region::graft_tier0::{
         ANON_PAGE_BYTES, ConsoleIoctlReply, ECHILD, EINTR, ENOSYS, ENOTTY, EPERM, GraftError,
-        GraftTier0Runtime, IOCTL_TCGETS, IOCTL_TIOCGWINSZ, POLLHUP, POLLIN, PagePerm,
-        ProcessPersona, SEALED_GATEWAY_ADDR, UserAddressSpace, process_calls::Outcome,
+        GraftTier0Runtime, GraftZoneExec, IOCTL_TCGETS, IOCTL_TIOCGWINSZ, POLLHUP, POLLIN,
+        PagePerm, ProcessPersona, SEALED_GATEWAY_ADDR, Tier0Call, UserAddressSpace,
+        decode_probed_syscall,
+        linux_abi::common::{itimer::ITIMER_REAL, signal::SIGALRM},
+        process_calls::Outcome,
     };
     let mut alloc = AllocBudget::unlimited();
     match case_id {
@@ -12854,32 +12857,133 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-m9w0-signal-interrupts-timed-wait-eintr-and-sigreturn" => {
-            let mut rt = GraftTier0Runtime::new();
-            let pid = rt
-                .spawn_process(
-                    0,
-                    TargetIsa::Aarch64,
-                    ProcessPersona::PureLinux,
-                    1,
+            // An aarch64 program sleeps for 500 ms, and its alarm rings after 120. The
+            // handler leaves the signal's number for it, and spoils a register that the
+            // program keeps something in. The program then writes the time that was left,
+            // what the sleep returned, that register and the number.
+            const KEPT: u32 = 7_777;
+            const CODE: u64 = 0x40_0000;
+            const SVC: u32 = 0xD400_0001;
+            const ZERO: u32 = 31;
+            const X20: u32 = 20;
+            const STACK: u32 = 31;
+            let isa = TargetIsa::Aarch64;
+            // mov to, value, and then its next 16 bits.
+            let mov = |to: u32, value: u32| 0xD280_0000 | value << 5 | to;
+            let more = |to: u32, value: u32| 0xF2A0_0000 | value << 5 | to;
+            // The number of the call goes to x8.
+            let call = |call: Tier0Call| {
+                let mut numbers = 0..512;
+                let number = numbers.find(|&nr| decode_probed_syscall(isa, nr) == Some(call));
+                mov(8, number.unwrap_or(511) as u32)
+            };
+            // str from, [base, at], and add to, sp, at.
+            let keep =
+                |from: u32, base: u32, at: u32| 0xF900_0000 | (at / 8) << 10 | base << 5 | from;
+            let place = |to: u32, at: u32| 0x9100_0000 | at << 10 | STACK << 5 | to;
+            let handler = [keep(0, X20, 112), mov(19, 1), 0xD65F_03C0];
+            let program = [
+                // sub sp, sp, 256
+                0xD104_03FF,
+                place(X20, 0),
+                // The handler is on the page behind the headers. No flags, no mask.
+                mov(9, PAGE_SIZE_4K as u32),
+                more(9, (CODE >> 16) as u32),
+                keep(9, STACK, 0),
+                keep(ZERO, STACK, 8),
+                keep(ZERO, STACK, 16),
+                keep(ZERO, STACK, 24),
+                mov(0, SIGALRM as u32),
+                place(1, 0),
+                mov(2, 0),
+                mov(3, 8),
+                call(Tier0Call::RtSigaction),
+                SVC,
+                // Once, after 120,000 µs.
+                mov(9, 120_000 & 0xFFFF),
+                more(9, 120_000 >> 16),
+                keep(ZERO, STACK, 32),
+                keep(ZERO, STACK, 40),
+                keep(ZERO, STACK, 48),
+                keep(9, STACK, 56),
+                mov(0, ITIMER_REAL as u32),
+                place(1, 32),
+                mov(2, 0),
+                call(Tier0Call::Setitimer),
+                SVC,
+                // 500,000,000 ns
+                mov(9, 500_000_000 & 0xFFFF),
+                more(9, 500_000_000 >> 16),
+                keep(ZERO, STACK, 64),
+                keep(9, STACK, 72),
+                mov(19, KEPT),
+                place(0, 64),
+                place(1, 80),
+                call(Tier0Call::Nanosleep),
+                SVC,
+                keep(0, STACK, 96),
+                keep(19, STACK, 104),
+                mov(0, 1),
+                place(1, 80),
+                mov(2, 40),
+                call(Tier0Call::Write),
+                SVC,
+                mov(0, 0),
+                call(Tier0Call::ExitGroup),
+                SVC,
+            ];
+            let entry = size_of_val(&handler) as u64;
+            let code: Vec<u8> = handler
+                .into_iter()
+                .chain(program)
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let rx = PF_R | PF_X;
+            let image = build_minimal_elf64_image(
+                isa,
+                ET_EXEC,
+                CODE,
+                PAGE_SIZE_4K + entry,
+                &code,
+                rx,
+                false,
+                false,
+                None,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let rights = Rights::READ.union(Rights::WRITE);
+            let mut zone = GraftZoneExec::try_new_confined_zone(rights, 100, 1_000_000, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let report = zone
+                .exec_static_elf64(
+                    image.as_slice(),
+                    isa,
+                    &["sleeps"],
+                    &[],
+                    b"",
+                    10_000,
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
-            let orig = rt.process(pid).map_err(|e| format!("{e:?}"))?;
-            let out = rt
-                .interrupt_timed_wait_with_signal(pid, 500, 120, 10, 0x40_8000)
-                .map_err(|e| format!("{e:?}"))?;
-            let _ = rt.sys_rt_sigreturn(pid).map_err(|e| format!("{e:?}"))?;
-            let restored = rt.process(pid).map_err(|e| format!("{e:?}"))?;
-            if !(out.return_code == -EINTR
-                && out.remaining_ms == 380
-                && restored.pc == orig.pc
-                && restored.sp == orig.sp
-                && restored.sigmask == orig.sigmask)
-            {
-                return Err("fos-m9w0 interrupted wait or sigreturn failed".into());
+            let said = report.stdout.as_slice().as_chunks::<8>().0;
+            let said: Vec<u64> = said.iter().map(|&word| u64::from_le_bytes(word)).collect();
+            let ended = (report.exit_code, report.signal, report.fault);
+            let &[seconds, nanos, result, kept, signal] = said.as_slice() else {
+                return Err(format!(
+                    "fos-m9w0 the program did not get to its end: {said:?} {ended:?}"
+                ));
+            };
+            let interrupted = result as i64 == -EINTR;
+            let remaining_ms = seconds * 1_000 + nanos / 1_000_000;
+            let restored = (kept, signal, report.exit_code) == (u64::from(KEPT), SIGALRM, Some(0));
+            if !(interrupted && remaining_ms == 380 && restored) {
+                return Err(format!(
+                    "fos-m9w0 interrupted wait or sigreturn failed: {said:?} {ended:?}"
+                ));
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-m9w0\",\"case\":\"{case_id}\",\"eintr_returned\":true,\"remaining_ms\":380,\"frame_restored\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-m9w0\",\"case\":\"{case_id}\",\"eintr_returned\":{interrupted},\"remaining_ms\":{remaining_ms},\"frame_restored\":{restored}}}"
             );
             Ok(())
         }

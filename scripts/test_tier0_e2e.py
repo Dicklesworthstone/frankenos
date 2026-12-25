@@ -40,8 +40,10 @@ REFERENCE = "registries/linux_tier0.json"
 NEVER_WORK = {"exit", "exit_group", "execve", "ioctl", "restart_syscall", "rt_sigreturn", "getppid"}
 
 CODE_AT, DATA_AT, TABLE_AT = 0x400000, 0x40F000, 0x410000
-# The signal handler counts here. The page before the table holds nothing else.
+# The signal handler counts here. Another one sets the first `stack_t` as the other stack, and leaves
+# behind the one before and the answer. The page before the table holds nothing else.
 COUNT_AT = TABLE_AT - 8
+SETS_AT, SEEN_AT = TABLE_AT - 256, TABLE_AT - 224
 RECORD = 80  # the call's number, six arguments, the result, which arguments to load, where a 0 goes on
 RESULT, LOADS, ON_ZERO = 56, 64, 72
 
@@ -64,9 +66,12 @@ CODE = {
         "48894338" "4883c350" "eb8e"     # keep: [rbx+56] = rax ; rbx += 80 ; jmp next
         "bf07000000" "b8e7000000" "0f05"  # execed: exit_group(7)
         "830425f8ff400001" "c3"          # handler: add dword [0x40fff8], 1 ; ret
-        "b80f000000" "0f05"),            # restorer: rt_sigreturn
+        "b80f000000" "0f05"              # restorer: rt_sigreturn
+        "bf00ff4000" "be20ff4000"        # stacks: edi = 0x40ff00 ; esi = 0x40ff20
+        "b883000000" "0f05"              # sigaltstack
+        "4889042538ff4000" "c3"),        # mov [0x40ff38], rax ; ret
     "aarch64": struct.pack(
-        "<40I",
+        "<49I",
         0xF94003E0, 0xF100041F, 0x54000388, 0xD2A00833,  # ldr x0, [sp] ; cmp x0, #1 ; b.hi execed ; x19 = table
         0xF9402274, 0xA9408660, 0xA9418E62, 0xA9429664,  # next: ldr x20, [x19, #64] ; ldp x0..x5
         0x36000054, 0xF9400000, 0x36080054, 0xF9400021,  # tbz x20, #0, +8 ; ldr x0, [x0] ; and so on
@@ -77,11 +82,15 @@ CODE = {
         0xF9001E60, 0x91014273, 0x17FFFFE7,              # keep: str x0, [x19, #56] ; add x19, x19, #80 ; b next
         0xD28000E0, 0xD2800BC8, 0xD4000001,              # execed: exit_group(7)
         0xD2A00829, 0xB85F812A, 0x1100054A, 0xB81F812A, 0xD65F03C0,  # handler: count one ; ret
-        0xD2801168, 0xD4000001),                         # restorer: rt_sigreturn
+        0xD2801168, 0xD4000001,                          # restorer: rt_sigreturn
+        0xD2A00801, 0xF29FE401, 0xD1008020,              # stacks: x1 = 0x40ff20 ; x0 = x1 - 32
+        0xD2801088, 0xD4000001,                          # sigaltstack
+        0xD2A00801, 0xF29FE701, 0xF9000020, 0xD65F03C0),  # x1 = 0x40ff38 ; str x0, [x1] ; ret
 }
 ENTRY = 0xF0
 HANDLER = {"x86_64": 0x8A, "aarch64": 0x84}
 RESTORER = {"x86_64": 0x93, "aarch64": 0x98}
+STACKS = {"x86_64": 0x9A, "aarch64": 0xA0}
 
 # What the registry has no row for. The recorder checks each on stock Linux: against the module that
 # Python has for it, or against the name that strace prints for the value.
@@ -878,13 +887,13 @@ def _(t: Table) -> None:
 
 
 # Signals.
-def handled(t: Table, how: Callable[[], Any], extra: int = 0) -> None:
-    """A handler for SIGUSR1 around `how`, and what it counted."""
+def handled(t: Table, how: Callable[[], Any], extra: int = 0, signal: int = EXTRA["SIGUSR1"][0]) -> None:
+    """A handler for `signal` around `how`, and what it counted."""
     base = CODE_AT + ENTRY
     action = t.data(struct.pack("<QQQQ", base + HANDLER[t.arch], t.SA_RESTORER | extra, base + RESTORER[t.arch], 0))
-    t.call("rt_sigaction", t.SIGUSR1, action, t.out(32), 8)
+    t.call("rt_sigaction", signal, action, t.out(32), 8)
     how()
-    t.call("rt_sigaction", t.SIGUSR1, t.data(bytes(32)), t.out(32), 8)
+    t.call("rt_sigaction", signal, t.data(bytes(32)), t.out(32), 8)
     pipe = t.pipe()
     t.show(pipe, COUNT_AT, 4)
     t.close(*pipe)
@@ -904,6 +913,23 @@ def _(t: Table, name: str) -> None:
     t.call(call, *target, 0)
     t.call(call, *target, 99)
     handled(t, lambda: t.call(call, *target, t.SIGUSR1))
+
+
+@probe("kill:queued")
+def _(t: Table) -> None:
+    # `fos-guanf`: SIGUSR1 waits once however often it is sent, and a signal from SIGRTMIN up each time. The C
+    # libraries keep the first few of those for themselves.
+    pid, signal = t.call("getpid", rule="set"), t.SIGRTMIN + 8
+    mask = t.data(struct.pack("<Q", 1 << t.SIGUSR1 - 1 | 1 << signal - 1))
+
+    def how(sent: int) -> None:
+        t.call("rt_sigprocmask", t.SIG_BLOCK, mask, t.out(8), 8)
+        for _ in range(3):
+            t.call("kill", pid, sent)
+        t.call("rt_sigpending", t.out(8), 8)
+        t.call("rt_sigprocmask", t.SIG_UNBLOCK, mask, t.out(8), 8)
+    handled(t, lambda: how(t.SIGUSR1))
+    handled(t, lambda: how(signal), signal=signal)
 
 
 def native_stubs(arch: str) -> list[int]:
@@ -968,6 +994,26 @@ def _(t: Table) -> None:
     handled(t, lambda: t.call("kill", pid, t.SIGUSR1), t.SA_ONSTACK)
     t.call("sigaltstack", t.data(stack, struct.pack("<QQ", 0, 16)), 0)
     t.call("sigaltstack", t.data(struct.pack("<QQQ", 0, t.SS_DISABLE, 0)), 0)
+
+
+@probe("sigaltstack:inside")
+def _(t: Table) -> None:
+    # `fos-guanf`: a handler that runs on the other stack cannot set another one, unless the one it runs on was
+    # to go away for it. Then it finds none, and after its return the first one is back.
+    pid, first, second = t.call("getpid", rule="set"), t.spare(16384), t.spare(16384)
+    base, pipe = CODE_AT + ENTRY, t.pipe()
+    t.call("write", pipe[1], t.data(second, struct.pack("<QQ", 0, 16384)), 24)
+    t.call("read", pipe[0], SETS_AT, 24)
+    t.call("rt_sigaction", t.SIGUSR1, t.data(struct.pack(
+        "<QQQQ", base + STACKS[t.arch], t.SA_RESTORER | t.SA_ONSTACK, base + RESTORER[t.arch], 0)), 0, 8)
+    for flags in (0, t.SS_AUTODISARM):
+        t.call("sigaltstack", t.data(first, struct.pack("<QQ", flags, 16384)), 0)
+        t.call("kill", pid, t.SIGUSR1)
+        t.show(pipe, SEEN_AT, 32, (12, 4, "any"))
+        t.call("sigaltstack", 0, t.out(24, (12, 4, "any")))
+    t.call("sigaltstack", t.data(struct.pack("<QQQ", 0, t.SS_DISABLE, 0)), 0)
+    t.call("rt_sigaction", t.SIGUSR1, t.data(bytes(32)), 0, 8)
+    t.close(*pipe)
 
 
 # Sockets.

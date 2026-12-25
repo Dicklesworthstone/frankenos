@@ -1392,8 +1392,9 @@ struct About<'a> {
     state: State,
     comm: &'a [u8],
     started: u64,
-    /// Those that wait, are blocked, ignored and caught.
-    signals: [u64; 4],
+    /// Those that wait for its thread, are blocked, ignored and caught, and those that wait
+    /// for itself.
+    signals: [u64; 5],
     exit: u32,
     /// How many processors it may run on.
     cpus: u16,
@@ -1416,8 +1417,8 @@ impl<'a> About<'a> {
         let shown = proc.shown.of(pid).ok_or(-LINUX_ESRCH)?;
         let task = proc.task_of(pid);
         let ended = proc.ended.iter().flatten().find(|ended| ended.pid == pid);
-        let [ignored, caught] = proc.actions.shown(pid);
-        let [waiting, blocked] = task.map_or([0; 2], |task| task.signals.shown());
+        let [ignored, caught] = proc.signals.shown(pid);
+        let [thread, process, blocked] = task.map_or([0; 3], |task| task.signals.shown());
         Ok(Self {
             pid,
             ppid: task.map_or_else(|| ended.map_or(0, |ended| ended.ppid), |task| task.ppid),
@@ -1425,7 +1426,7 @@ impl<'a> About<'a> {
             state,
             comm: shown.comm.as_slice(),
             started: shown.started,
-            signals: [waiting, blocked, ignored, caught],
+            signals: [thread, blocked, ignored, caught, process],
             exit: ended.map_or(0, |ended| ended.status),
             cpus: proc.cpus,
             live: task.map(|task| {
@@ -1460,7 +1461,8 @@ fn write_stat(out: &mut Lines<'_>, of: &About<'_>) {
     let program = live.map_or(&none, |live| live.program);
     out.each(&[program.code.0, program.code.1, program.stack, 0, 0]);
     // The sets hold the signals up to 31 only (`proc_pid_stat(5)`).
-    out.each(&of.signals.map(|set| set & 0x7FFF_FFFF));
+    let [shown @ .., _] = of.signals;
+    out.each(&shown.map(|set| set & 0x7FFF_FFFF));
     out.each(&[0; 3]).put(b" 17").each(&[0; 6]);
     out.each(&[program.data.0, program.data.1]);
     out.each(&[live.map_or(0, |live| live.brk)]);
@@ -1537,8 +1539,8 @@ fn write_status(out: &mut Lines<'_>, of: &About<'_>, isa: TargetIsa) {
         out.field(b"CoreDumping", 0);
     }
     out.field(b"Threads", 1);
-    let [waiting, blocked, ignored, caught] = of.signals;
-    out.set(b"SigPnd", 0).set(b"ShdPnd", waiting);
+    let [thread, blocked, ignored, caught, process] = of.signals;
+    out.set(b"SigPnd", thread).set(b"ShdPnd", process);
     out.set(b"SigBlk", blocked).set(b"SigIgn", ignored);
     out.set(b"SigCgt", caught);
     // No capability of Linux means anything here, so nobody has one.
@@ -2646,7 +2648,7 @@ pub(super) mod tests {
             state: State::Running,
             comm: b"busybox",
             started: 90_746 * TICK + TICK - 1,
-            signals: [0; 4],
+            signals: [0; 5],
             exit: 0,
             cpus: 1,
             live: Some(Live {
@@ -2674,7 +2676,7 @@ pub(super) mod tests {
         about.state = State::Zombie;
         about.exit = 3 << 8;
         about.comm = b"a) b\n";
-        about.signals = [1 << 8, 1 << 40 | 1, 1 << 12, 1 << 16];
+        about.signals = [1 << 8, 1 << 40 | 1, 1 << 12, 1 << 16, 1 << 3];
         let line = written(|out| write_stat(out, &about));
         let rest = line.strip_prefix("1137 (a) b\n) Z 458 ").unwrap();
         let fields: Vec<_> = rest.trim_end().split(' ').collect();
@@ -2699,7 +2701,7 @@ pub(super) mod tests {
             state: State::Running,
             comm: b"busybox",
             started: 0,
-            signals: [0; 4],
+            signals: [0; 5],
             exit: 0,
             cpus: 1,
             live: Some(Live {
@@ -2747,10 +2749,11 @@ pub(super) mod tests {
         if let Some(live) = &mut about.live {
             (live.no_new_privs, live.filters) = (true, 3);
         }
-        (about.signals, about.cpus) = ([1, 2, 4, 8], 2);
+        (about.signals, about.cpus) = ([1, 2, 4, 8, 16], 2);
         let got = written(|out| write_status(out, &about, TargetIsa::X86_64));
         for line in [
-            "ShdPnd:\t0000000000000001",
+            "SigPnd:\t0000000000000001",
+            "ShdPnd:\t0000000000000010",
             "SigBlk:\t0000000000000002",
             "SigIgn:\t0000000000000004",
             "SigCgt:\t0000000000000008",

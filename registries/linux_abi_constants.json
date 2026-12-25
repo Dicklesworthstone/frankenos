@@ -3,7 +3,7 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "3fc60ea6d2b250c1dbfbdca1ba4c744a487d4b2d8f3005a80e271ef17a6765d7",
+    "observer_sha256": "5f5f54290bc930e2a7264f232a1577f95f844979ae2b3ce2278217d91c21d629",
     "scanner_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "syscalls": {
       "exit": 60,
@@ -313,6 +313,13 @@
       "SIGSEGV": 11,
       "SIGPIPE": 13,
       "SIGALRM": 14,
+      "SIGVTALRM": 26,
+      "SIGPROF": 27,
+      "SIGILL": 4,
+      "SIGTRAP": 5,
+      "SIGBUS": 7,
+      "SIGFPE": 8,
+      "SIGSYS": 31,
       "SIGCHLD": 17,
       "SIGCONT": 18,
       "SIGURG": 23,
@@ -320,7 +327,8 @@
       "SIGSTOP": 19,
       "SIGTSTP": 20,
       "SIGTTIN": 21,
-      "SIGTTOU": 22
+      "SIGTTOU": 22,
+      "SIGRTMIN": 32
     },
     "sigmask": {
       "SIG_BLOCK": 0,
@@ -339,7 +347,8 @@
       "SA_ONSTACK": 134217728,
       "SA_RESTART": 268435456,
       "SA_NODEFER": 1073741824,
-      "SA_RESETHAND": 2147483648
+      "SA_RESETHAND": 2147483648,
+      "SA_EXPOSE_TAGBITS": 2048
     },
     "si_code": {
       "SI_USER": 0,
@@ -350,7 +359,8 @@
     },
     "ss_flag": {
       "SS_ONSTACK": 1,
-      "SS_DISABLE": 2
+      "SS_DISABLE": 2,
+      "SS_AUTODISARM": 2147483648
     },
     "sigaction": {
       "SIGACTION_HANDLER": 0,
@@ -410,7 +420,9 @@
       "MSG_MORE": 32768
     },
     "itimer": {
-      "ITIMER_REAL": 0
+      "ITIMER_REAL": 0,
+      "ITIMER_VIRTUAL": 1,
+      "ITIMER_PROF": 2
     },
     "arch_prctl": {
       "ARCH_SET_GS": 4097,
@@ -665,7 +677,7 @@
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "3fc60ea6d2b250c1dbfbdca1ba4c744a487d4b2d8f3005a80e271ef17a6765d7",
+    "observer_sha256": "5f5f54290bc930e2a7264f232a1577f95f844979ae2b3ce2278217d91c21d629",
     "scanner_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "syscalls": {
       "exit": 93,
@@ -963,6 +975,13 @@
       "SIGSEGV": 11,
       "SIGPIPE": 13,
       "SIGALRM": 14,
+      "SIGVTALRM": 26,
+      "SIGPROF": 27,
+      "SIGILL": 4,
+      "SIGTRAP": 5,
+      "SIGBUS": 7,
+      "SIGFPE": 8,
+      "SIGSYS": 31,
       "SIGCHLD": 17,
       "SIGCONT": 18,
       "SIGURG": 23,
@@ -970,7 +989,8 @@
       "SIGSTOP": 19,
       "SIGTSTP": 20,
       "SIGTTIN": 21,
-      "SIGTTOU": 22
+      "SIGTTOU": 22,
+      "SIGRTMIN": 32
     },
     "sigmask": {
       "SIG_BLOCK": 0,
@@ -989,7 +1009,8 @@
       "SA_ONSTACK": 134217728,
       "SA_RESTART": 268435456,
       "SA_NODEFER": 1073741824,
-      "SA_RESETHAND": 2147483648
+      "SA_RESETHAND": 2147483648,
+      "SA_EXPOSE_TAGBITS": 2048
     },
     "si_code": {
       "SI_USER": 0,
@@ -1000,7 +1021,8 @@
     },
     "ss_flag": {
       "SS_ONSTACK": 1,
-      "SS_DISABLE": 2
+      "SS_DISABLE": 2,
+      "SS_AUTODISARM": 2147483648
     },
     "sigaction": {
       "SIGACTION_HANDLER": 0,
@@ -1066,7 +1088,9 @@
       "MSG_MORE": 32768
     },
     "itimer": {
-      "ITIMER_REAL": 0
+      "ITIMER_REAL": 0,
+      "ITIMER_VIRTUAL": 1,
+      "ITIMER_PROF": 2
     },
     "arch_prctl": {},
     "prot": {

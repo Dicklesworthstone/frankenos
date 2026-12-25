@@ -22,6 +22,9 @@ use self::name_calls::{
     At, Change, End, Entry, FileSystem, How, LONGEST_PATH, Lacks, NewNode, Next, OF_A_LINK, There,
     Through,
 };
+use self::signal_calls::{
+    Addressee, Peer, Registers, Signalled, Signals, ZoneSignals, signals_broken_pipe,
+};
 use self::stat_calls::{About, FileTimes, Holds, Moment};
 use self::wait_calls::{Event, Key, Made, READS, Sets, WRITES, Waited};
 use crate::Budget;
@@ -35,6 +38,7 @@ use crate::vfs::{NodeKey, NodeKind, PosixCred, VFS_FILE_MAX_BYTES, VfsError, Vfs
 use crate::zone::{
     ChildZoneSpec, NetworkCapKind, ZoneCapGrant, ZoneError, ZoneId, ZoneManager, ZoneRole,
 };
+use core::convert::Infallible;
 use core::ops::Range;
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::{CollectionError, FallibleVec};
@@ -52,6 +56,7 @@ pub mod lock_calls;
 pub mod memory_calls;
 pub mod name_calls;
 pub mod process_calls;
+pub mod signal_calls;
 pub mod socket_pairs;
 pub mod stat_calls;
 pub mod stream_calls;
@@ -175,14 +180,6 @@ struct AnonPage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SignalFrame {
-    pub signum: u32,
-    pub saved_pc: u64,
-    pub saved_sp: u64,
-    pub saved_sigmask: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsoleTermios {
     pub c_lflag: u32,
 }
@@ -199,13 +196,6 @@ pub struct ConsoleWinsize {
 pub enum ConsoleIoctlReply {
     Termios(ConsoleTermios),
     Winsize(ConsoleWinsize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InterruptedWaitOutcome {
-    pub return_code: i64,
-    pub remaining_ms: u64,
-    pub frame: SignalFrame,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,8 +217,7 @@ pub struct GraftProcess {
     pub state: ProcState,
     pub pc: u64,
     pub sp: u64,
-    pub sigmask: u64,
-    pub active_signal_frame: Option<SignalFrame>,
+    pub signals: Signals,
     pub settings: calls::Settings,
     pub usage: process_calls::Usage,
 }
@@ -242,9 +231,7 @@ const PROGRAM_ID: u32 = 1000;
 /// memory where the caller has it.
 struct LabCaller<'a> {
     process: GraftProcess,
-    procs: &'a mut FallibleVec<GraftProcess>,
-    now_ms: &'a mut u64,
-    dice: &'a mut u64,
+    graft: &'a mut GraftTier0Runtime,
     mem: Option<&'a mut UserAddressSpace>,
 }
 
@@ -286,12 +273,13 @@ impl calls::Caller for LabCaller<'_> {
 
     fn settings(&mut self, pid: u32) -> Option<&mut calls::Settings> {
         let runs = |of: &GraftProcess| of.pid == u64::from(pid) && of.state == ProcState::Running;
-        let at = self.procs.as_slice().iter().position(runs)?;
-        self.procs.get_mut(at).map(|of| &mut of.settings)
+        let procs = &mut self.graft.procs;
+        let at = procs.as_slice().iter().position(runs)?;
+        procs.get_mut(at).map(|of| &mut of.settings)
     }
 
     fn now(&mut self) -> Result<u64, Self::Stop> {
-        Ok(self.now_ms.saturating_mul(1_000_000))
+        Ok(self.graft.now_ns())
     }
 
     fn usage(&mut self) -> Result<process_calls::Usage, Self::Stop> {
@@ -302,12 +290,11 @@ impl calls::Caller for LabCaller<'_> {
         None
     }
 
-    /// The lab runs a program to its end before anything else in its zone, so
-    /// nothing happens during a wait but that the time passes, and nothing
-    /// ends one that names no time.
+    /// Nothing happens during a wait but that the time passes, unless the alarm of the
+    /// program rings.
     fn wait(&mut self, until: Option<u64>) -> Option<i64> {
-        *self.now_ms = until?.div_ceil(1_000_000).max(*self.now_ms);
-        None
+        let broken_off = self.graft.passes(self.process.pid, until)?;
+        broken_off.then_some(-EINTR)
     }
 
     /// The next bytes of a sequence that is the same in every run of the lab, so
@@ -315,11 +302,11 @@ impl calls::Caller for LabCaller<'_> {
     fn random(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
         for byte in bytes {
             // One step of a xorshift generator (Marsaglia, 2003), never at zero.
-            let mut next = *self.dice;
+            let mut next = self.graft.dice;
             next ^= next << 13;
             next ^= next >> 7;
             next ^= next << 17;
-            *self.dice = next;
+            self.graft.dice = next;
             *byte = (next >> 32) as u8;
         }
         Ok(())
@@ -332,6 +319,7 @@ impl process_calls::Parent for LabCaller<'_> {
     fn group(&self) -> u64 {
         let mut leader = self.process;
         while let Some(parent) = self
+            .graft
             .procs
             .as_slice()
             .iter()
@@ -344,7 +332,7 @@ impl process_calls::Parent for LabCaller<'_> {
 
     fn children(&self) -> impl Iterator<Item = process_calls::Child> {
         let group = process_calls::Parent::group(self);
-        let children = self.procs.as_slice().iter();
+        let children = self.graft.procs.as_slice().iter();
         children
             .filter(|child| child.ppid == self.process.pid && child.state != ProcState::Reaped)
             .map(move |child| process_calls::Child {
@@ -359,20 +347,65 @@ impl process_calls::Parent for LabCaller<'_> {
 
     fn reap(&mut self, pid: u64) -> Option<process_calls::CpuTime> {
         let parent = self.process.pid;
-        let procs = self.procs.as_slice();
+        let procs = &mut self.graft.procs;
         let caller = procs
+            .as_slice()
             .iter()
             .position(|p| p.pid == parent && p.state == ProcState::Running)?;
-        let at = procs.iter().position(|p| {
+        let at = procs.as_slice().iter().position(|p| {
             p.pid == pid && p.ppid == parent && matches!(p.state, ProcState::Zombie(_))
         })?;
-        let child = self.procs.get_mut(at)?;
+        let child = procs.get_mut(at)?;
         let used = child.usage.total();
         child.state = ProcState::Reaped;
-        let usage = &mut self.procs.get_mut(caller)?.usage;
+        let usage = &mut procs.get_mut(caller)?.usage;
         usage.waited = usage.waited.plus(used);
         self.process.usage = *usage;
         Some(used)
+    }
+}
+
+impl Signalled for LabCaller<'_> {
+    fn own(&mut self) -> Addressee<'_> {
+        let own = self.graft.signals_of(self.process.pid);
+        own.expect("only a running process makes calls")
+    }
+
+    fn addressee(&mut self, pid: u64) -> Option<Addressee<'_>> {
+        self.graft.signals_of(pid)
+    }
+
+    fn uid(&self) -> u32 {
+        self.process.uid
+    }
+
+    fn group(&self) -> u64 {
+        process_calls::Parent::group(self)
+    }
+
+    fn peers(&self) -> impl Iterator<Item = Peer> {
+        let group = process_calls::Parent::group(self);
+        let all = self.graft.procs.as_slice().iter();
+        all.filter(|of| of.state != ProcState::Reaped)
+            .map(move |of| Peer { pid: of.pid, group })
+    }
+
+    fn now(&mut self) -> Result<u64, Self::Stop> {
+        let now = self.graft.now_ns();
+        self.own().at_time(now);
+        Ok(now)
+    }
+
+    fn used(&mut self) -> Result<process_calls::CpuTime, Self::Stop> {
+        Ok(self.process.usage.own)
+    }
+
+    fn stack_pointer(&mut self) -> Result<u64, Self::Stop> {
+        Ok(self.process.sp)
+    }
+
+    fn restorer(&mut self) -> Option<u64> {
+        (self.process.isa == TargetIsa::Aarch64).then_some(LAB_RESTORER)
     }
 }
 
@@ -393,6 +426,10 @@ pub struct GraftTier0Runtime {
     /// lab runs.
     sets: Sets,
     locks: Locks,
+    /// What each process does about which signal, and those that wait.
+    signals: ZoneSignals,
+    /// The nanoseconds that were left of a wait that a signal has just broken off.
+    broken_off: Option<u64>,
     anon_pages: FallibleVec<AnonPage>,
     gap_records: FallibleVec<UnsupportedCallGapRecord>,
 }
@@ -412,6 +449,8 @@ impl GraftTier0Runtime {
             fds: FallibleVec::new(),
             sets: Sets::new(),
             locks: Locks::new(),
+            signals: ZoneSignals::new(),
+            broken_off: None,
             anon_pages: FallibleVec::new(),
             gap_records: FallibleVec::new(),
         }
@@ -457,6 +496,11 @@ impl GraftTier0Runtime {
         budget: &mut AllocBudget,
     ) -> Result<u64, GraftError> {
         let pid = self.next_pid;
+        let live = self.procs.as_slice().iter();
+        let live = live.filter(|of| of.state == ProcState::Running).count();
+        self.signals
+            .make_room(live + 1, budget)
+            .map_err(|_| GraftError::OutOfMemory)?;
         self.procs
             .try_push(
                 GraftProcess {
@@ -470,8 +514,7 @@ impl GraftTier0Runtime {
                     state: ProcState::Running,
                     pc: 0x40_1000,
                     sp: 0x7FFF_0000,
-                    sigmask: 0,
-                    active_signal_frame: None,
+                    signals: Signals::default(),
                     settings: calls::Settings::new(LAB_DESCRIPTORS),
                     usage: process_calls::Usage::default(),
                 },
@@ -527,11 +570,70 @@ impl GraftTier0Runtime {
         }
         Ok(LabCaller {
             process,
-            procs: &mut self.procs,
-            now_ms: &mut self.now_ms,
-            dice: &mut self.dice,
+            graft: self,
             mem,
         })
+    }
+
+    /// The process `pid`, whom a signal can be sent to, if it has not ended.
+    fn signals_of(&mut self, pid: u64) -> Option<Addressee<'_>> {
+        let runs = |of: &GraftProcess| of.pid == pid && of.state == ProcState::Running;
+        let at = self.procs.as_slice().iter().position(runs)?;
+        let process = self.procs.get_mut(at)?;
+        Some(Addressee {
+            pid,
+            most: process.settings.signals.soft,
+            signals: &mut process.signals,
+            zone: &mut self.signals,
+        })
+    }
+
+    /// Whether a signal that does something waits for the process `pid`.
+    fn is_signalled(&self, pid: u64) -> bool {
+        let process = self.process(pid);
+        process.is_ok_and(|of| self.signals.acts(pid, &of.signals))
+    }
+
+    /// The process `pid` made a call with these registers.
+    fn stands(&mut self, pid: u64, at: LabRegisters) {
+        let all = self.procs.as_slice().iter();
+        let own = all.enumerate().find(|(_, of)| of.pid == pid);
+        let own = own.map(|(own, _)| own);
+        if let Some(process) = own.and_then(|own| self.procs.get_mut(own)) {
+            (process.pc, process.sp) = (at.pc, at.sp);
+        }
+    }
+
+    /// The program `pid` waits for what only another process could do, and the lab runs
+    /// nothing else until it has ended. That is `fault`, unless its alarm rings.
+    fn stays(&mut self, pid: u64, fault: GraftExecFault) -> Result<i64, GraftExecFault> {
+        self.passes(pid, None).map(|_| -EINTR).ok_or(fault)
+    }
+
+    /// Let the time pass for the process `pid` up to `until`. The lab runs a program to
+    /// its end before anything else in its zone, so only its own alarm can break that
+    /// off, by a signal that does something. Returns whether one did, or `None` if the
+    /// wait never ends.
+    fn passes(&mut self, pid: u64, until: Option<u64>) -> Option<bool> {
+        // An alarm that did nothing once does nothing later, as nobody else runs.
+        let mut rang = false;
+        loop {
+            let now = self.now_ns();
+            if self.is_signalled(pid) {
+                self.broken_off = Some(until.map_or(0, |until| until.saturating_sub(now)));
+                return Some(true);
+            }
+            if until.is_some_and(|until| until <= now) {
+                return Some(false);
+            }
+            let alarm = self.process(pid).ok()?.signals.next_alarm();
+            let alarm = alarm.filter(|_| !rang);
+            let next = alarm.into_iter().chain(until).min()?;
+            self.now_ms = next.div_ceil(1_000_000).max(self.now_ms);
+            let now = self.now_ns();
+            rang = alarm.is_some_and(|at| at <= now);
+            self.signals_of(pid)?.at_time(now);
+        }
     }
 
     /// `fos-kbxa`: Answer a call that comes without arguments and without the
@@ -1253,6 +1355,15 @@ impl GraftTier0Runtime {
         let last = self.procs.len().saturating_sub(1);
         if let Some(child) = self.procs.get_mut(last) {
             child.settings = parent.settings.anew();
+            child.signals = parent.signals.fork();
+        }
+        let live = self.procs.as_slice().iter();
+        let live = live.filter(|of| of.state == ProcState::Running).count();
+        let signals = self.signals.fork(parent_pid, child_pid, live, budget);
+        if signals.is_err() {
+            let _child = self.procs.pop();
+            self.next_pid = prev_next_pid;
+            return Err(GraftError::OutOfMemory);
         }
         for &pf in parent_fds.as_slice() {
             if self
@@ -1301,6 +1412,7 @@ impl GraftTier0Runtime {
                         .try_swap_remove(ppos)
                         .expect("procs index returned by position() is in bounds");
                 }
+                self.signals.end(child_pid);
                 self.next_pid = prev_next_pid;
                 return Err(GraftError::OutOfMemory);
             }
@@ -1320,7 +1432,9 @@ impl GraftTier0Runtime {
         if let Some(pm) = self.procs.get_mut(ppos) {
             pm.image_id = new_image_id;
             pm.settings = pm.settings.anew();
+            pm.signals.exec();
         }
+        self.signals.exec(pid);
         while let Some(fd) = self
             .fds
             .as_slice()
@@ -1351,8 +1465,18 @@ impl GraftTier0Runtime {
         {
             self.sys_close(pid, fd)?;
         }
+        self.signals.end(pid);
+        let GraftProcess { ppid, uid, .. } = self.procs.as_slice()[ppos];
+        let status = process_calls::ended_with(exit_code as u8);
+        let parent = self.signals_of(ppid);
+        let is_waited_for = parent.is_none_or(|mut of| of.child_ended((pid, uid), status));
         if let Some(pm) = self.procs.get_mut(ppos) {
-            pm.state = ProcState::Zombie(exit_code);
+            pm.signals = Signals::default();
+            pm.state = if is_waited_for {
+                ProcState::Zombie(exit_code)
+            } else {
+                ProcState::Reaped
+            };
         }
         let surviving_children = self
             .procs
@@ -1373,67 +1497,6 @@ impl GraftTier0Runtime {
     ) -> Result<process_calls::Outcome, GraftError> {
         let Ok(outcome) = process_calls::wait4(&mut self.caller(pid, Some(mem))?, args);
         Ok(outcome)
-    }
-
-    /// `fos-m9w0`: Interrupt a timed wait (`duration_ms`) at `elapsed_ms` with signal `signum`:
-    /// saves exact `(pc, sp, sigmask)` into `SignalFrame`, advances virtual clock, and returns
-    /// `-EINTR` + exact remaining duration!
-    pub fn interrupt_timed_wait_with_signal(
-        &mut self,
-        pid: u64,
-        duration_ms: u64,
-        elapsed_ms: u64,
-        signum: u32,
-        handler_pc: u64,
-    ) -> Result<InterruptedWaitOutcome, GraftError> {
-        let ppos = self
-            .procs
-            .as_slice()
-            .iter()
-            .position(|p| p.pid == pid && p.state == ProcState::Running)
-            .ok_or(GraftError::InvalidProcess)?;
-        if elapsed_ms >= duration_ms || signum == 0 || signum >= 64 {
-            return Err(GraftError::Errno(EINVAL));
-        }
-        let p = self.procs.as_slice()[ppos];
-        let frame = SignalFrame {
-            signum,
-            saved_pc: p.pc,
-            saved_sp: p.sp,
-            saved_sigmask: p.sigmask,
-        };
-        self.advance_clock(elapsed_ms);
-        if let Some(pm) = self.procs.get_mut(ppos) {
-            pm.active_signal_frame = Some(frame);
-            pm.sigmask |= 1u64 << signum;
-            pm.pc = handler_pc;
-            pm.sp = pm.sp.saturating_sub(128);
-        }
-        Ok(InterruptedWaitOutcome {
-            return_code: -EINTR,
-            remaining_ms: duration_ms - elapsed_ms,
-            frame,
-        })
-    }
-
-    /// `fos-m9w0`: `rt_sigreturn` — restores exact saved `(pc, sp, sigmask)` from `SignalFrame`!
-    pub fn sys_rt_sigreturn(&mut self, pid: u64) -> Result<SignalFrame, GraftError> {
-        let ppos = self
-            .procs
-            .as_slice()
-            .iter()
-            .position(|p| p.pid == pid && p.state == ProcState::Running)
-            .ok_or(GraftError::InvalidProcess)?;
-        let frame = self.procs.as_slice()[ppos]
-            .active_signal_frame
-            .ok_or(GraftError::Errno(EINVAL))?;
-        if let Some(pm) = self.procs.get_mut(ppos) {
-            pm.pc = frame.saved_pc;
-            pm.sp = frame.saved_sp;
-            pm.sigmask = frame.saved_sigmask;
-            pm.active_signal_frame = None;
-        }
-        Ok(frame)
     }
 
     /// `fos-pi9y`: Handle `TCGETS` and `TIOCGWINSZ` on a console TTY FD (refuses non-TTY with `-ENOTTY`)!
@@ -1527,6 +1590,14 @@ pub const DEFAULT_ZONE_STACK_PAGES: u64 = 4;
 /// Default virtual vDSO page address exposed via `AT_SYSINFO_EHDR`.
 pub const DEFAULT_ZONE_VDSO_BASE: u64 = 0x0000_7FFF_E800_0000;
 
+/// Where a handler of an aarch64 program returns to whose action does not say it: in
+/// the page above that one.
+const LAB_RESTORER: u64 = DEFAULT_ZONE_VDSO_BASE + USER_PAGE_SIZE;
+
+/// After so many steps without a call a program gets the signals of the timers that go
+/// by its own time.
+const STEPS_OF_A_TURN: u64 = 1024;
+
 /// Default TLS arena base for `PT_TLS` thread blocks (`FS_BASE` / `TPIDR_EL0`).
 pub const DEFAULT_ZONE_TLS_BASE: u64 = 0x0000_7FFF_D000_0000;
 
@@ -1564,6 +1635,8 @@ pub enum GraftExecFault {
     WaitsForChild,
     /// Another process holds the lock that it wants.
     WaitsForLock,
+    /// It waits for a signal that nothing sends.
+    WaitsForSignal,
     /// It waits for a file, and no time ends that.
     WaitsForFile,
     Elf(ElfError),
@@ -2023,6 +2096,8 @@ struct ZoneProcIo<'a> {
     fifos: FallibleVec<LabFifo>,
     next_inode_id: u64,
     exited: Option<i32>,
+    /// The signal that ended it.
+    signal: Option<u64>,
     steps: u64,
     syscalls_executed: u64,
     fsync_calls: u64,
@@ -2080,6 +2155,7 @@ impl<'a> ZoneProcIo<'a> {
             fifos: FallibleVec::new(),
             next_inode_id,
             exited: None,
+            signal: None,
             steps: 0,
             syscalls_executed: 0,
             fsync_calls: 0,
@@ -2102,6 +2178,129 @@ impl<'a> ZoneProcIo<'a> {
             user_ns: self.steps.saturating_sub(self.syscalls_executed),
             system_ns: self.syscalls_executed,
         };
+        Ok(())
+    }
+
+    /// Run the program on `cpu` until it ends, or until it has made `most` steps.
+    fn runs(
+        &mut self,
+        cpu: &mut impl Processor,
+        most: u64,
+        mem: &mut UserAddressSpace,
+        vfs: &mut VfsRuntime,
+        graft: &mut GraftTier0Runtime,
+        budget: &mut AllocBudget,
+    ) -> Result<(), GraftExecFault> {
+        while self.exited.is_none() && self.signal.is_none() {
+            if self.steps >= most {
+                return Err(GraftExecFault::StepBudgetExhausted { steps: self.steps });
+            }
+            self.steps += 1;
+            if let Some(made) = cpu.step(mem)? {
+                self.calls(cpu, made, mem, vfs, graft, budget)?;
+            } else if self.steps.is_multiple_of(STEPS_OF_A_TURN) {
+                self.sample_cpu(graft)?;
+                self.rings(graft)?;
+                if graft.is_signalled(self.pid) {
+                    self.goes_on(cpu, mem, graft, |process, registers| {
+                        signal_calls::handle(process, registers, None)
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The program made the call `nr`. It goes on with the answer, or with a handler, or
+    /// it has ended.
+    fn calls(
+        &mut self,
+        cpu: &mut impl Processor,
+        (nr, args): (u64, [u64; 6]),
+        mem: &mut UserAddressSpace,
+        vfs: &mut VfsRuntime,
+        graft: &mut GraftTier0Runtime,
+        budget: &mut AllocBudget,
+    ) -> Result<(), GraftExecFault> {
+        graft.stands(self.pid, cpu.registers());
+        let call = decode_probed_syscall(self.isa, nr);
+        if call == Some(Tier0Call::RtSigreturn) {
+            self.syscalls_executed += 1;
+            self.sample_cpu(graft)?;
+            return self.goes_on(cpu, mem, graft, |process, registers| {
+                signal_calls::sigreturn(process, registers)
+            });
+        }
+        // The signal of a timer that ran out while the program computed acts before its
+        // call does.
+        self.sample_cpu(graft)?;
+        self.rings(graft)?;
+        if graft.is_signalled(self.pid) {
+            return self.goes_on(cpu, mem, graft, |process, registers| {
+                signal_calls::before_call(process, registers)
+            });
+        }
+        graft.broken_off = None;
+        let mut value = self.dispatch_syscall(nr, args, mem, vfs, graft, budget)?;
+        if self.exited.is_some() {
+            return Ok(());
+        }
+        let mut restarts = false;
+        let left = graft.broken_off.take();
+        let mut caller = graft
+            .caller(self.pid, Some(mem))
+            .map_err(GraftExecFault::Graft)?;
+        if let (Some(left), Some(call)) = (left, call) {
+            Ok((value, restarts)) = signal_calls::broken_off(&mut caller, (call, args), left, 0);
+        } else {
+            caller.own().waited();
+            if value == -EPIPE && call.is_some_and(|call| signals_broken_pipe(call, args)) {
+                caller.own().broken_pipe(self.uid);
+            }
+        }
+        self.rings(graft)?;
+        if !graft.is_signalled(self.pid) {
+            cpu.returns(value as u64);
+            return Ok(());
+        }
+        self.goes_on(cpu, mem, graft, |process, registers| {
+            signal_calls::deliver(process, registers, value as u64, restarts)
+        })
+    }
+
+    /// Send the program the signals of its timers that are due.
+    fn rings(&self, graft: &mut GraftTier0Runtime) -> Result<(), GraftExecFault> {
+        let used = graft.process(self.pid).map_err(GraftExecFault::Graft)?;
+        let (now, used) = (graft.now_ns(), used.usage.own);
+        if let Some(mut own) = graft.signals_of(self.pid) {
+            own.at_time(now);
+            own.has_used(used);
+        }
+        Ok(())
+    }
+
+    /// Let the program go on with its registers as `change` leaves them, or end by the
+    /// signal that it returns.
+    fn goes_on(
+        &mut self,
+        cpu: &mut impl Processor,
+        mem: &mut UserAddressSpace,
+        graft: &mut GraftTier0Runtime,
+        change: impl FnOnce(&mut LabCaller<'_>, &mut Registers<'_>) -> Result<Option<u64>, Infallible>,
+    ) -> Result<(), GraftExecFault> {
+        let mut at = cpu.registers();
+        let mut caller = graft
+            .caller(self.pid, Some(mem))
+            .map_err(GraftExecFault::Graft)?;
+        let mut registers = Registers {
+            pc: &mut at.pc,
+            sp: &mut at.sp,
+            flags: &mut at.flags,
+            regs: &mut at.regs,
+            fp: &mut [0; signal_calls::FP_BYTES],
+        };
+        Ok(self.signal) = change(&mut caller, &mut registers);
+        cpu.resumes(&at);
         Ok(())
     }
 
@@ -2602,6 +2801,17 @@ impl<'a> ZoneProcIo<'a> {
         if let Some(answer) = shared {
             return Ok(answer);
         }
+        let Ok(signals) = signal_calls::answer(&mut caller, call, args, budget);
+        if let Some(signal_calls::Outcome::Return(answer)) = signals {
+            return Ok(answer);
+        }
+        if matches!(call, Tier0Call::RtSigsuspend | Tier0Call::Pause) {
+            let Ok(refused) = signal_calls::suspend(&mut caller, call, args);
+            return match refused {
+                Some(errno) => Ok(errno),
+                None => graft.stays(self.pid, GraftExecFault::WaitsForSignal),
+            };
+        }
         let mut files = LabFiles {
             nr,
             io: self,
@@ -2614,8 +2824,13 @@ impl<'a> ZoneProcIo<'a> {
         match lock_calls::answer(&mut files, call, args)? {
             Some(lock_calls::Outcome::Return(answer)) => return Ok(answer),
             // The lab runs nothing else until this program has ended.
-            Some(lock_calls::Outcome::Wait(_)) => return Err(GraftExecFault::WaitsForLock),
+            Some(lock_calls::Outcome::Wait(_)) => {
+                return graft.stays(self.pid, GraftExecFault::WaitsForLock);
+            }
             None => {}
+        }
+        if signals == Some(signal_calls::Outcome::Stops) {
+            return Ok(files.missing(-ENOSYS));
         }
         if let Some(answer) = file_calls::answer(&mut files, call, args)? {
             return Ok(answer);
@@ -2639,7 +2854,9 @@ impl<'a> ZoneProcIo<'a> {
                 match waited.map_err(GraftExecFault::Graft)? {
                     process_calls::Outcome::Return(answer) => Ok(answer),
                     // The lab runs nothing else until this program has ended.
-                    process_calls::Outcome::Wait(_) => Err(GraftExecFault::WaitsForChild),
+                    process_calls::Outcome::Wait(_) => {
+                        graft.stays(self.pid, GraftExecFault::WaitsForChild)
+                    }
                 }
             }
 
@@ -3426,8 +3643,11 @@ impl wait_calls::Waiting for LabFiles<'_, '_> {
         None
     }
 
-    /// The lab sends no signals.
-    fn block(&mut self, _: u64) {}
+    fn block(&mut self, signals: u64) {
+        if let Some(mut own) = self.graft.signals_of(self.io.pid) {
+            own.block(signals);
+        }
+    }
 
     fn want(&mut self, _: u64, _: u32) {}
 
@@ -3438,14 +3658,19 @@ impl wait_calls::Waiting for LabFiles<'_, '_> {
     fn listen(&mut self, _: bool) {}
 
     /// The lab runs nothing else until this program has ended. While it waits, only its
-    /// own timers expire.
+    /// own timers expire and its alarm rings.
     fn wait(&mut self, until: Option<u64>) -> Result<Waited, Self::Stop> {
         let now = self.graft.now_ns();
         let timers = self.io.made().filter_map(|(_, made)| made.next(now));
         let next = timers.chain(until).min();
-        let next = next.ok_or(GraftExecFault::WaitsForFile)?;
-        self.graft.now_ms = next.div_ceil(1_000_000).max(self.graft.now_ms);
-        Ok(Waited::Again)
+        let passed = self.graft.passes(self.io.pid, next);
+        if !passed.ok_or(GraftExecFault::WaitsForFile)? {
+            return Ok(Waited::Again);
+        }
+        // What is left is of its own time, and not of a timer's.
+        let now = self.graft.now_ns();
+        self.graft.broken_off = Some(until.map_or(0, |until| until.saturating_sub(now)));
+        Ok(Waited::Later(-EINTR))
     }
 }
 
@@ -3972,6 +4197,45 @@ impl memory_calls::Memory for LabFiles<'_, '_> {
 // Clean-Room Safe x86_64 Static ELF64 Stepper (`#![no_std]`, `#![forbid(unsafe_code)]`)
 // ============================================================================
 
+/// The registers of a program in the lab, as a signal's frame has them. The lab has
+/// none for floating point.
+#[derive(Clone, Copy, Default)]
+struct LabRegisters {
+    pc: u64,
+    sp: u64,
+    flags: u64,
+    regs: [u64; 31],
+}
+
+/// What runs the instructions of a program.
+trait Processor {
+    /// Run one. Returns the number and the arguments of the call that it makes, if it
+    /// makes one. The program counter is behind it then.
+    fn step(
+        &mut self,
+        mem: &mut UserAddressSpace,
+    ) -> Result<Option<(u64, [u64; 6])>, GraftExecFault>;
+
+    /// The call returns `value`.
+    fn returns(&mut self, value: u64);
+
+    fn registers(&self) -> LabRegisters;
+
+    fn resumes(&mut self, at: &LabRegisters);
+}
+
+/// Where the flags are that the lab has, in the flags register of its ISA: carry, zero,
+/// sign and overflow of RFLAGS (Intel SDM volume 1, 3.4.3), and N, Z, C and V of NZCV
+/// (Arm ARM C5.2.10).
+const RFLAGS: [u32; 4] = [0, 6, 7, 11];
+const NZCV: [u32; 4] = [31, 30, 29, 28];
+
+/// The flags register with `flags` in these places.
+fn flags_at(places: [u32; 4], flags: [bool; 4]) -> u64 {
+    let of = places.into_iter().zip(flags);
+    of.fold(0, |all, (at, flag)| all | u64::from(flag) << at)
+}
+
 struct X86Cpu {
     regs: [u64; 16], // 0=rax,1=rcx,2=rdx,3=rbx,4=rsp,5=rbp,6=rsi,7=rdi,8..15=r8..r15
     rip: u64,
@@ -3979,6 +4243,39 @@ struct X86Cpu {
     sf: bool,
     cf: bool,
     of: bool,
+    /// The call that the instruction made.
+    call: Option<(u64, [u64; 6])>,
+}
+
+impl Processor for X86Cpu {
+    fn step(
+        &mut self,
+        mem: &mut UserAddressSpace,
+    ) -> Result<Option<(u64, [u64; 6])>, GraftExecFault> {
+        self.run_one(mem)?;
+        Ok(self.call.take())
+    }
+
+    fn returns(&mut self, value: u64) {
+        self.regs[0] = value;
+    }
+
+    fn registers(&self) -> LabRegisters {
+        let mut regs = [0; 31];
+        regs[..16].copy_from_slice(&self.regs);
+        LabRegisters {
+            pc: self.rip,
+            sp: self.regs[4],
+            flags: flags_at(RFLAGS, [self.cf, self.zf, self.sf, self.of]),
+            regs,
+        }
+    }
+
+    fn resumes(&mut self, at: &LabRegisters) {
+        self.regs.copy_from_slice(&at.regs[..16]);
+        (self.rip, self.regs[4]) = (at.pc, at.sp);
+        [self.cf, self.zf, self.sf, self.of] = RFLAGS.map(|flag| at.flags >> flag & 1 != 0);
+    }
 }
 
 enum X86Operand {
@@ -3997,6 +4294,7 @@ impl X86Cpu {
             sf: false,
             cf: false,
             of: false,
+            call: None,
         }
     }
 
@@ -4229,14 +4527,7 @@ impl X86Cpu {
         }
     }
 
-    fn step(
-        &mut self,
-        mem: &mut UserAddressSpace,
-        io: &mut ZoneProcIo<'_>,
-        vfs: &mut VfsRuntime,
-        graft: &mut GraftTier0Runtime,
-        budget: &mut AllocBudget,
-    ) -> Result<(), GraftExecFault> {
+    fn run_one(&mut self, mem: &mut UserAddressSpace) -> Result<(), GraftExecFault> {
         let pc_start = self.rip;
         let mut b = self.fetch_u8(mem)?;
         let (mut rex_w, mut rex_r, mut rex_x, mut rex_b) = (false, false, false, false);
@@ -4453,8 +4744,7 @@ impl X86Cpu {
                             self.regs[8],
                             self.regs[9],
                         ];
-                        let ret = io.dispatch_syscall(nr, args, mem, vfs, graft, budget)?;
-                        self.regs[0] = ret as u64;
+                        self.call = Some((nr, args));
                         Ok(())
                     }
                     0xB6 => {
@@ -4500,6 +4790,36 @@ struct Aarch64Cpu {
     z: bool,
     c: bool,
     v: bool,
+    /// The call that the instruction made.
+    call: Option<(u64, [u64; 6])>,
+}
+
+impl Processor for Aarch64Cpu {
+    fn step(
+        &mut self,
+        mem: &mut UserAddressSpace,
+    ) -> Result<Option<(u64, [u64; 6])>, GraftExecFault> {
+        self.run_one(mem)?;
+        Ok(self.call.take())
+    }
+
+    fn returns(&mut self, value: u64) {
+        self.x[0] = value;
+    }
+
+    fn registers(&self) -> LabRegisters {
+        LabRegisters {
+            pc: self.pc,
+            sp: self.sp,
+            flags: flags_at(NZCV, [self.n, self.z, self.c, self.v]),
+            regs: self.x,
+        }
+    }
+
+    fn resumes(&mut self, at: &LabRegisters) {
+        (self.pc, self.sp, self.x) = (at.pc, at.sp, at.regs);
+        [self.n, self.z, self.c, self.v] = NZCV.map(|flag| at.flags >> flag & 1 != 0);
+    }
 }
 
 impl Aarch64Cpu {
@@ -4512,6 +4832,7 @@ impl Aarch64Cpu {
             z: false,
             c: false,
             v: false,
+            call: None,
         }
     }
 
@@ -4560,14 +4881,7 @@ impl Aarch64Cpu {
         ((val << shift) as i64) >> shift
     }
 
-    fn step(
-        &mut self,
-        mem: &mut UserAddressSpace,
-        io: &mut ZoneProcIo<'_>,
-        vfs: &mut VfsRuntime,
-        graft: &mut GraftTier0Runtime,
-        budget: &mut AllocBudget,
-    ) -> Result<(), GraftExecFault> {
+    fn run_one(&mut self, mem: &mut UserAddressSpace) -> Result<(), GraftExecFault> {
         if !self.pc.is_multiple_of(4) {
             return Err(GraftExecFault::UnalignedInstructionFetch { pc: self.pc });
         }
@@ -4586,8 +4900,7 @@ impl Aarch64Cpu {
             let args = [
                 self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5],
             ];
-            let ret = io.dispatch_syscall(nr, args, mem, vfs, graft, budget)?;
-            self.x[0] = ret as u64;
+            self.call = Some((nr, args));
             self.pc = next_pc;
             return Ok(());
         }
@@ -4876,6 +5189,8 @@ pub struct GraftExecReport {
     pub initial_sp: u64,
     pub tls_tp_base: Option<u64>,
     pub exit_code: Option<i32>,
+    /// The signal that ended it.
+    pub signal: Option<u64>,
     pub fault: Option<GraftExecFault>,
     pub steps_executed: u64,
     pub syscalls_executed: u64,
@@ -5261,6 +5576,12 @@ impl GraftZoneExec {
                 }
                 mem.map_page(stack_va, stack_perm, budget)?;
             }
+            if isa == TargetIsa::Aarch64 {
+                let unknown = GraftError::InvariantViolation("rt_sigreturn has no number");
+                let code = signal_calls::arm_restorer().ok_or(GraftExecFault::Graft(unknown))?;
+                mem.map_page(LAB_RESTORER, page_perm(Access::ReadExecute), budget)?;
+                mem.stage_write(LAB_RESTORER, &code)?;
+            }
             // Write AT_RANDOM bytes, argv/envp NUL-terminated strings, and initial stack words!
             mem.stage_write(DEFAULT_ZONE_STACK_TOP - 16, &[0xA5; 16])?;
             for (s, &va) in argv.iter().zip(init_stack.argv_ptrs.as_slice().iter()) {
@@ -5379,41 +5700,18 @@ impl GraftZoneExec {
 
         // 5. Execute real dual-ISA ELF64 instructions bounded by BOTH `max_steps` AND `zone.free_cpu`!
         let effective_max_steps = max_steps.min(zone_free_cpu);
-        let mut fault: Option<GraftExecFault> = None;
-        match isa {
+        let (vfs, graft) = (&mut self.vfs, &mut self.graft);
+        let ran = match isa {
             TargetIsa::X86_64 => {
                 let mut cpu = X86Cpu::new(entry_va, init_stack.initial_sp);
-                while io.exited.is_none() {
-                    if io.steps >= effective_max_steps {
-                        fault = Some(GraftExecFault::StepBudgetExhausted { steps: io.steps });
-                        break;
-                    }
-                    io.steps += 1;
-                    if let Err(f) =
-                        cpu.step(&mut mem, &mut io, &mut self.vfs, &mut self.graft, budget)
-                    {
-                        fault = Some(f);
-                        break;
-                    }
-                }
+                io.runs(&mut cpu, effective_max_steps, &mut mem, vfs, graft, budget)
             }
             TargetIsa::Aarch64 => {
                 let mut cpu = Aarch64Cpu::new(entry_va, init_stack.initial_sp);
-                while io.exited.is_none() {
-                    if io.steps >= effective_max_steps {
-                        fault = Some(GraftExecFault::StepBudgetExhausted { steps: io.steps });
-                        break;
-                    }
-                    io.steps += 1;
-                    if let Err(f) =
-                        cpu.step(&mut mem, &mut io, &mut self.vfs, &mut self.graft, budget)
-                    {
-                        fault = Some(f);
-                        break;
-                    }
-                }
+                io.runs(&mut cpu, effective_max_steps, &mut mem, vfs, graft, budget)
             }
-        }
+        };
+        let mut fault = ran.err();
 
         // 6. Mandatory zero-leak retirement on BOTH exit AND fault!
         let steps = io.steps;
@@ -5450,6 +5748,7 @@ impl GraftZoneExec {
             initial_sp: init_stack.initial_sp,
             tls_tp_base,
             exit_code: io.exited,
+            signal: io.signal,
             fault,
             steps_executed: steps,
             syscalls_executed: io.syscalls_executed,

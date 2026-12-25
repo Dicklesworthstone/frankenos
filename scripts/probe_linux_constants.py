@@ -231,7 +231,7 @@ WAIT_KINDS = ("__WNOTHREAD", "__WALL", "__WCLONE")
 WAIT = ("WNOHANG", "WUNTRACED", "WCONTINUED", *WAIT_KINDS)
 MSG_RECEIVE = ("MSG_OOB", "MSG_PEEK", "MSG_TRUNC", "MSG_WAITALL", "MSG_CMSG_CLOEXEC", "MSG_ERRQUEUE", "MSG_MORE")
 MSG = ("MSG_DONTWAIT", "MSG_NOSIGNAL", *MSG_RECEIVE)
-ITIMER = ("ITIMER_REAL",)
+ITIMER = ("ITIMER_REAL", "ITIMER_VIRTUAL", "ITIMER_PROF")
 CLONE = ("CLONE_VM", "CLONE_VFORK")
 # Each limit and its line in /proc/<pid>/limits (getrlimit(2), proc(5)).
 RLIMIT_LINES = {
@@ -284,13 +284,15 @@ MSGHDR = ("MSGHDR_NAME", "MSGHDR_NAMELEN", "MSGHDR_IOV", "MSGHDR_IOVLEN", "MSGHD
 SENTINELS = (0xA5, 0x5A)
 SIGNAL_IGNORED = ("SIGCHLD", "SIGCONT", "SIGURG", "SIGWINCH")
 SIGNAL_STOPS = ("SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU")
-SIGNAL = ("SIGKILL", "SIGSEGV", "SIGPIPE", "SIGALRM", *SIGNAL_IGNORED, *SIGNAL_STOPS)
+SIGNAL_FAULTS = ("SIGILL", "SIGTRAP", "SIGBUS", "SIGFPE", "SIGSYS")
+SIGNAL_TIMERS = ("SIGALRM", "SIGVTALRM", "SIGPROF")
+SIGNAL = ("SIGKILL", "SIGSEGV", "SIGPIPE", *SIGNAL_TIMERS, *SIGNAL_FAULTS, *SIGNAL_IGNORED, *SIGNAL_STOPS, "SIGRTMIN")
 SIGMASK = ("SIG_BLOCK", "SIG_UNBLOCK", "SIG_SETMASK")
 SIG_HANDLER = ("SIG_DFL", "SIG_IGN")
 SA_FLAG = ("SA_NOCLDSTOP", "SA_NOCLDWAIT", "SA_SIGINFO", "SA_RESTORER", "SA_ONSTACK", "SA_RESTART",
-           "SA_NODEFER", "SA_RESETHAND")
+           "SA_NODEFER", "SA_RESETHAND", "SA_EXPOSE_TAGBITS")
 SI_CODE = ("SI_USER", "SI_TKILL", "SI_KERNEL", "CLD_EXITED", "CLD_KILLED")
-SS_FLAG = ("SS_ONSTACK", "SS_DISABLE")
+SS_FLAG = ("SS_ONSTACK", "SS_DISABLE", "SS_AUTODISARM")
 # Where each word is in the structures the raw calls take, in bytes.
 SIGACTION = ("SIGACTION_HANDLER", "SIGACTION_FLAGS", "SIGACTION_RESTORER", "SIGACTION_MASK")
 SIGINFO = ("SIGINFO_SIGNO", "SIGINFO_CODE", "SIGINFO_PID", "SIGINFO_UID", "SIGINFO_STATUS", "SIGINFO_SIZE")
@@ -2393,7 +2395,9 @@ def observe_process(lib, table, fcntl_vals, signals):
     _, status = os.waitpid(pid, 0)
     require(os.WIFSIGNALED(status), "fault_signal")
     for name, value in signals.items():
-        require(getattr(signal, name) == value, f"signal_witness_{name}")
+        # The C library keeps the first of the signals that queue, so its SIGRTMIN is a later one. The second
+        # witness for that of Linux is `confirm_signal_queue`.
+        require(name == "SIGRTMIN" or getattr(signal, name) == value, f"signal_witness_{name}")
     require(signals["SIGCHLD"] == info.si_signo and signals["SIGSEGV"] == os.WTERMSIG(status), "signal_live")
 
     spawn = ("import os\npid = os.posix_spawn('/bin/busybox', ['busybox', 'true'], {})\n"
@@ -2460,6 +2464,9 @@ def in_child(body):
     return status
 
 
+STACK_FLAGS = (0, *(1 << bit for bit in range(32)))
+
+
 def trace_signal_calls(table):
     """The raw signal calls of one child, each as (name, its arguments decoded, its arguments raw)."""
     code = (
@@ -2470,12 +2477,12 @@ def trace_signal_calls(table):
         "def words(*values):\n"
         "    return (ctypes.c_ulong * len(values))(*values)\n"
         "os.write(1, b'SIGNALS')\n"
-        f"for n in range(1, 32): raw({table['kill']}, 0x7fffffff, n)\n"
+        f"for n in range(1, 33): raw({table['kill']}, 0x7fffffff, n)\n"
         f"for how in range(4): raw({table['rt_sigprocmask']}, how, words(0), 0, 8)\n"
         f"for act in range(3): raw({table['rt_sigaction']}, 10, words(act, 0, 0, 0), 0, 8)\n"
         f"for bit in range(32): raw({table['rt_sigaction']}, 10, words(*[1 << bit] * 2, 0, 0), 0, 8)\n"
         f"raw({table['rt_sigaction']}, 10, words(*[0x7c000000 + 0x100 * (i + 1) for i in range(4)]), 0, 8)\n"
-        f"for flag in range(4): raw({table['sigaltstack']}, words(0x111000, flag, 0x222000), 0)\n"
+        f"for flag in {STACK_FLAGS}: raw({table['sigaltstack']}, words(0x111000, flag, 0x222000), 0)\n"
         f"raw({table['sigaltstack']}, words(0x111000, 0, 0x222000), 0)\n"
         "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1, signal.SIGCHLD, signal.SIGALRM})\n"
         "def waited():\n"
@@ -2522,7 +2529,7 @@ def observe_signal_calls(lib, table):
         require(set(found) == set(names) and len(rows) == len({name for name, _ in rows}), what)
         return {name: found[name] for name in names}
 
-    signals = named([(args.split(", ")[1], integer(number.split(",")[1])) for args, number in of("kill")[:31]],
+    signals = named([(args.split(", ")[1], integer(number.split(",")[1])) for args, number in of("kill")[:32]],
                     SIGNAL, "signal_names")
     sigmask = named([(args.split(",")[0], integer(number.split(",")[0])) for args, number in of("rt_sigprocmask")[:3]],
                     SIGMASK, "sigmask_names")
@@ -2531,7 +2538,8 @@ def observe_signal_calls(lib, table):
     handlers = named([(re.search(r"sa_handler=(\w+)", args)[1], value) for value, args in enumerate(acts[:2])],
                      SIG_HANDLER, "handler_names")
     flags = [(re.search(r"sa_flags=([^,}]+)", args)[1], 1 << bit) for bit, args in enumerate(acts[3:35])]
-    flags = named([(name, bit) for name, bit in flags if name.startswith("SA_")], SA_FLAG, "sa_flag_names")
+    flags = named([(name, bit) for name, bit in flags if name.startswith("SA_")],
+                  [name for name in SA_FLAG if name != "SA_EXPOSE_TAGBITS"], "sa_flag_names")
     # Four words that differ in bits 8 to 10 alone. strace says which is the handler, the restorer and the
     # flags, and the mask is the fourth.
     told = acts[35]
@@ -2544,11 +2552,21 @@ def observe_signal_calls(lib, table):
     require(flag in masks, "sigaction_flags_word")
     masks.remove(flag)
     sigaction = dict(zip(SIGACTION, (8 * handler, 8 * flag, 8 * restorer, 8 * masks[0])))
+    # Linux leaves out each flag that it does not know, so that a program can find out (sigaction(2)). That page
+    # tells of one more than strace has a name for.
+    old, all_flags, known = ((ctypes.c_ulong * 4)() for _ in range(3))
+    all_flags[handler], all_flags[flag] = handlers["SIG_IGN"], 0xFFFFFFFF
+    for new, before in ((all_flags, old), (None, known), (old, None)):
+        require(lib.syscall(ctypes.c_long(table["rt_sigaction"]), ctypes.c_long(signal.SIGUSR1), new, before,
+                            ctypes.c_long(8)) == 0, "sa_known")
+    flags["SA_EXPOSE_TAGBITS"] = known[flag] ^ sum(flags.values())
+    require(flags["SA_EXPOSE_TAGBITS"].bit_count() == 1 and known[flag] & flags["SA_EXPOSE_TAGBITS"], "sa_unnamed")
 
     stacks = [args for args, _ in of("sigaltstack")]
-    ss_flags = named([(m[1], value) for value, args in enumerate(stacks[:4])
+    require(len(stacks) == len(STACK_FLAGS) + 1, "altstack_count")
+    ss_flags = named([(m[1], value) for value, args in zip(STACK_FLAGS, stacks)
                       if (m := re.search(r"ss_flags=(SS_\w+),", args))], SS_FLAG, "altstack_names")
-    require(re.search(r"ss_sp=0x111000, ss_flags=0, ss_size=2236416", stacks[4]), "altstack_words")
+    require(re.search(r"ss_sp=0x111000, ss_flags=0, ss_size=2236416", stacks[-1]), "altstack_words")
 
     def enough(size):
         stack = (ctypes.c_ulong * 3)(0x111000, 0, size)
@@ -2602,6 +2620,38 @@ def confirm_signal_defaults(signals):
         require(ends[number] != "nothing" or status == 0, "default_survives")
     for kind, names in (("nothing", SIGNAL_IGNORED), ("stops", SIGNAL_STOPS)):
         require({n for n, end in ends.items() if end == kind} == {signals[name] for name in names}, f"default_{kind}")
+
+
+def confirm_signal_queue(lib, table, facts):
+    """A signal below SIGRTMIN waits once however often it is sent, and one from there on each time."""
+    def taken(number):
+        waits = (ctypes.c_ulong * 1)(1 << number - 1)
+        lib.syscall(ctypes.c_long(table["rt_sigprocmask"]), ctypes.c_long(facts["SIG_BLOCK"]), waits, None, ctypes.c_long(8))
+        for _ in range(2):
+            os.kill(os.getpid(), number)
+        count = 0
+        while lib.syscall(ctypes.c_long(table["rt_sigtimedwait"]), waits, None, (ctypes.c_long * 2)(), ctypes.c_long(8)) == number:
+            count += 1
+        os._exit(count)
+
+    for number in sorted(set(range(1, 65)) - {signal.SIGKILL, signal.SIGSTOP}):
+        count = os.waitstatus_to_exitcode(in_child(lambda: taken(number)))
+        require(count == (2 if number >= facts["SIGRTMIN"] else 1), "signal_queue")
+
+
+def confirm_stack_flags(lib, table, facts):
+    """The flags of another stack that Linux takes one by one, and what it then says of the stack."""
+    def shown(flag):
+        stack = (ctypes.c_ulong * 3)(0x111000, flag, 0x222000)
+        if lib.syscall(ctypes.c_long(table["sigaltstack"]), stack, None) != 0:
+            os._exit(ctypes.get_errno())
+        lib.syscall(ctypes.c_long(table["sigaltstack"]), None, stack)
+        os._exit(100 if stack[1] & 0xFFFFFFFF == flag else 101)
+
+    ends = {flag: os.waitstatus_to_exitcode(in_child(lambda: shown(flag))) for flag in STACK_FLAGS[1:]}
+    require({flag for flag, end in ends.items() if end == 100} == {facts["SS_DISABLE"], facts["SS_AUTODISARM"]}
+            and [flag for flag, end in ends.items() if end == 101] == [facts["SS_ONSTACK"]]
+            and set(ends.values()) == {100, 101, errno.EINVAL}, "altstack_flags")
 
 
 class Shot:
@@ -2792,7 +2842,7 @@ def observe_signal_frame(lib, table, isa, facts):
     return found, fp
 
 
-def confirm_signal_flags(lib, table, facts):
+def confirm_signal_flags(lib, table, isa, facts):
     """The flags of an action that a fault cannot show."""
     def action(number, handler, flags):
         words = (ctypes.c_ulong * 4)()
@@ -2844,9 +2894,25 @@ def confirm_signal_flags(lib, table, facts):
 
     require(in_child(library_sets) == 0, "sa_restart")
 
+    def tag_is_told(flags):
+        # The machine does not look at the highest byte of an address. The handler learns of it only if it asks.
+        plain, tagged = 0x1000, 0x5A00_0000_0000_1000
+
+        @ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        def handler(_number, info, _context):
+            words = (ctypes.c_ulong * (facts["SIGINFO_SIZE"] // 8)).from_address(info)
+            os._exit(7 if tagged in words else 0 if plain in words else 1)
+
+        action(signal.SIGSEGV, ctypes.cast(handler, ctypes.c_void_p).value, facts["SA_SIGINFO"] | flags)
+        lib.strlen(ctypes.c_void_p(tagged))
+
+    if isa == "aarch64":  # x86_64 has no such addresses, and takes the flag all the same.
+        require(in_child(lambda: tag_is_told(0)) == 0
+                and os.waitstatus_to_exitcode(in_child(lambda: tag_is_told(facts["SA_EXPOSE_TAGBITS"]))) == 7, "sa_expose_tagbits")
+
 
 def observe_send_and_timer(lib, table, signals):
-    """The flags with which a send neither waits nor signals, and the timer whose end is SIGALRM."""
+    """The flags with which a send neither waits nor signals, and the timers by the signal at their end."""
     quiet, at_once = socket.MSG_NOSIGNAL, socket.MSG_DONTWAIT
 
     def send_to_nobody(flag):
@@ -2873,25 +2939,35 @@ def observe_send_and_timer(lib, table, signals):
     near.close()
     far.close()
 
-    def rings(which):
+    def rings(which, busy):
         soon = (ctypes.c_long * 4)(0, 0, 0, 1000)
         lib.syscall(ctypes.c_long(table["setitimer"]), ctypes.c_long(which), soon, None)
-        time.sleep(1)  # Uses no processor time, so the other timers do not move.
+        if not busy:
+            time.sleep(1)  # Uses no processor time, so the other timers do not move.
+            return
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            pass
 
-    named = []
-    for which in range(3):
-        status = in_child(lambda: rings(which))
-        if os.WIFSIGNALED(status) and os.WTERMSIG(status) == signals["SIGALRM"]:
-            named.append(which)
-    require(named == [signal.ITIMER_REAL], "timer_real")
-    return dict(MSG_DONTWAIT=int(at_once), MSG_NOSIGNAL=int(quiet)), dict(ITIMER_REAL=named[0])
+    def ends(which, busy):
+        status = in_child(lambda: rings(which, busy))
+        return os.WTERMSIG(status) if os.WIFSIGNALED(status) else None
+
+    require([which for which in range(3) if ends(which, False) == signals["SIGALRM"]] == [signal.ITIMER_REAL], "timer_real")
+    by_signal = {ends(which, True): which for which in range(3)}
+    require(set(by_signal) == {signals[name] for name in SIGNAL_TIMERS}, "timer_signals")
+    timers = {name: by_signal[signals[at_end]] for name, at_end in zip(ITIMER, SIGNAL_TIMERS)}
+    require(list(timers.values()) == [signal.ITIMER_REAL, signal.ITIMER_VIRTUAL, signal.ITIMER_PROF], "timer_names")
+    return dict(MSG_DONTWAIT=int(at_once), MSG_NOSIGNAL=int(quiet)), timers
 
 
 def observe_signal(lib, table, isa):
     groups = observe_signal_calls(lib, table)
     confirm_signal_defaults(groups[0])
     facts = {name: value for group in groups for name, value in group.items()}
-    confirm_signal_flags(lib, table, facts)
+    confirm_signal_flags(lib, table, isa, facts)
+    confirm_signal_queue(lib, table, facts)
+    confirm_stack_flags(lib, table, facts)
     return (*groups, *observe_signal_frame(lib, table, isa, facts))
 
 

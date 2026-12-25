@@ -39,6 +39,7 @@ use super::linux_abi::{
     x86_64,
 };
 use super::process_calls::Usage;
+use super::signal_calls::MOST_WAITING;
 use crate::elf_loader::TargetIsa;
 
 /// The release that `uname` reports (plan §14.11, OQ-26).
@@ -84,6 +85,9 @@ pub struct Settings {
     pub files: Limit,
     /// The size of a core file. Nothing here ever writes one.
     pub core: Limit,
+    /// How many signals may wait for the processes of its user before one more is
+    /// too many for this one.
+    pub signals: Limit,
     /// Where the program says it lists the locks it holds. No process shares
     /// memory with another, so none waits for a lock of one that ended.
     pub locks_held: u64,
@@ -98,6 +102,7 @@ impl Settings {
                 soft: 0,
                 hard: UNLIMITED,
             },
+            signals: Limit::fixed(MOST_WAITING),
             locks_held: 0,
         }
     }
@@ -358,14 +363,13 @@ fn limit_on(settings: &Settings, built: Built, resource: u64) -> Option<Limit> {
     Some(match u64::from(resource as u32) {
         RLIMIT_NOFILE => settings.files,
         RLIMIT_CORE => settings.core,
+        RLIMIT_SIGPENDING => settings.signals,
         RLIMIT_STACK => Limit::fixed(built.stack),
         RLIMIT_NPROC => Limit::fixed(built.processes),
         RLIMIT_CPU | RLIMIT_FSIZE | RLIMIT_DATA | RLIMIT_RSS | RLIMIT_AS | RLIMIT_LOCKS
         | RLIMIT_RTTIME => Limit::fixed(UNLIMITED),
-        // Nobody can lock memory, queue signals or messages, or go before others.
-        RLIMIT_MEMLOCK | RLIMIT_SIGPENDING | RLIMIT_MSGQUEUE | RLIMIT_NICE | RLIMIT_RTPRIO => {
-            Limit::fixed(0)
-        }
+        // Nobody can lock memory, queue messages, or go before others.
+        RLIMIT_MEMLOCK | RLIMIT_MSGQUEUE | RLIMIT_NICE | RLIMIT_RTPRIO => Limit::fixed(0),
         _ => return None,
     })
 }
@@ -394,6 +398,7 @@ fn limit<C: Caller>(
     match u64::from(resource as u32) {
         RLIMIT_NOFILE => settings.files = new,
         RLIMIT_CORE => settings.core = new,
+        RLIMIT_SIGPENDING => settings.signals = new,
         _ if new == old => {}
         _ => return Err(-EPERM),
     }
@@ -1061,7 +1066,8 @@ mod tests {
             all, all, all, stack, 0, all, 6, 0, 0, all, all, 0, 0, 0, 0, all,
         ];
         for (resource, most) in (0u64..).zip(fixed) {
-            if [RLIMIT_CORE, RLIMIT_NOFILE].contains(&resource) {
+            // The three that are kept to, and so can be lowered.
+            if [RLIMIT_CORE, RLIMIT_NOFILE, RLIMIT_SIGPENDING].contains(&resource) {
                 continue;
             }
             let before = Vec::from([most; 2]);
@@ -1081,6 +1087,10 @@ mod tests {
         assert_eq!(set(&mut bare, CHILD, files, (3, 5)), (0, [16, 16].to_vec()));
         assert_eq!(set(&mut bare, CHILD, files, (4, 4)), (0, [3, 5].to_vec()));
         assert_eq!(set(&mut bare, 7, files, (9, 16)), (0, [16, 16].to_vec()));
+        let (waiting, most) = (RLIMIT_SIGPENDING, [MOST_WAITING; 2].to_vec());
+        assert_eq!(set(&mut bare, CHILD, waiting, (1, 5)), (0, most.clone()));
+        assert_eq!(set(&mut bare, CHILD, waiting, (2, 5)), (0, [1, 5].to_vec()));
+        assert_eq!(set(&mut bare, 7, waiting, (3, 64)), (0, most));
         let Ok(told) = answer(&mut bare, Syscall::SetRobustList, [40, 24, 0, 0, 0, 0]);
         assert_eq!(told, Some(0));
         for (pid, head) in [(0, 40), (7, 40), (CHILD, 0)] {

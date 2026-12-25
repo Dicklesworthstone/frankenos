@@ -9262,7 +9262,7 @@ impl ComposedProgram<'_> {
             }
         }
         if let Some(at) = self.restorer {
-            let trampoline = signal::arm_sigreturn_trampoline().ok_or(STAGE)?;
+            let trampoline = arm_restorer().ok_or(STAGE)?;
             stage_piece(enter, at, &trampoline)?;
         }
         stage_piece(enter, self.image.sp, &self.stack)
@@ -12166,7 +12166,6 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         sockopt_level::{IPPROTO_TCP as LINUX_IPPROTO_TCP, SOL_SOCKET as LINUX_SOL_SOCKET},
         st_flag::{ST_NOATIME as LINUX_ST_NOATIME, ST_RDONLY as LINUX_ST_RDONLY},
         tcpopt::TCP_NODELAY as LINUX_TCP_NODELAY,
-        timer_flag::TIMER_ABSTIME as LINUX_TIMER_ABSTIME,
     },
 };
 use fos_nucleus_region::graft_tier0::lock_calls::{self, CollectionError, Lock, Locks, Opened};
@@ -12176,6 +12175,9 @@ use fos_nucleus_region::graft_tier0::name_calls::{
     Through, walk,
 };
 use fos_nucleus_region::graft_tier0::process_calls;
+use fos_nucleus_region::graft_tier0::signal_calls::{
+    self, ZoneSignals, arm_restorer, signals_broken_pipe,
+};
 use fos_nucleus_region::graft_tier0::socket_pairs::{StreamEnd, Write as PairWrite};
 use fos_nucleus_region::graft_tier0::stat_calls::{self, About, FileTimes, Holds, Moment, date_at};
 use fos_nucleus_region::graft_tier0::stream_calls::{Attempt, Connection, Wire, local, messages};
@@ -14181,7 +14183,7 @@ struct LinuxTask {
     cwd: HeldDir,
     /// Bitmask of 2 MiB window blocks (`0..LOADED_BLOCKS`) currently backed by a Frame run.
     backed_blocks: u8,
-    signals: signal::Signals,
+    signals: signal_calls::Signals,
     /// Bytes already transferred by the suspended operation, including a
     /// receive that wrote a prefix into user memory before waiting for more.
     moved: usize,
@@ -14428,8 +14430,8 @@ struct LinuxProcState {
     until: Option<u64>,
     /// The last reading of Frame's clock, in nanoseconds.
     now: u64,
-    /// What each process does about which signal.
-    actions: signal::Actions,
+    /// What each process does about which signal, and those that wait.
+    signals: ZoneSignals,
     /// What `/proc` shows of each process.
     shown: zone_files::ShownAll,
     /// How many processors the zone was granted.
@@ -14441,7 +14443,7 @@ struct LinuxProcState {
     csprng: Option<fos_kernel_crypto::csprng::ProcessCsprng>,
     ext4_ready: Option<Ext4Access>,
     /// Which kinds of [`LinuxGap`] are on record, one bit each.
-    gaps: u16,
+    gaps: u32,
     /// The paths and controls on record that this kernel does not have.
     unlisted: zone_files::Unlisted,
     audit_degraded: bool,
@@ -15136,11 +15138,6 @@ impl LinuxProcState {
         (0..LOADED_SPARES).find(|slot| self.parked.iter().all(|parked| parked.slot != *slot))
     }
 
-    /// Whether `number` means the process `pid`. All are in the first one's group.
-    fn wanted(&self, number: i32, pid: u64) -> bool {
-        process_calls::names(number, self.first, (pid, self.first))
-    }
-
     /// The children of the process `parent` that it has not waited for.
     fn children_of(&self, parent: u64) -> impl Iterator<Item = process_calls::Child> {
         let parked = self.parked.iter().map(|parked| &parked.task);
@@ -15379,6 +15376,10 @@ fn alloc_linux_proc_state(
     let mut slot = Vec::new();
     slot.try_reserve_exact(1)
         .map_err(|_| "reason=loaded_memory")?;
+    let mut signals = ZoneSignals::new();
+    signals
+        .make_room(1, budget)
+        .map_err(|_| "reason=loaded_memory")?;
     let fds: [Option<LinuxFd>; BOOT_MAX_FDS] = [
         Some(LinuxFd::ConsoleIn),
         Some(LinuxFd::Console),
@@ -15412,7 +15413,7 @@ fn alloc_linux_proc_state(
         mmap_files: [0; LOADED_WINDOW.div_ceil(64)],
         cwd: HeldDir::ROOT,
         backed_blocks: 0,
-        signals: signal::Signals::default(),
+        signals: signal_calls::Signals::default(),
         moved: 0,
         fs_base: 0,
         gs_base: 0,
@@ -15443,7 +15444,7 @@ fn alloc_linux_proc_state(
         wait: None,
         until: None,
         now: 0,
-        actions: signal::Actions::default(),
+        signals,
         shown,
         // Every zone gets one processor until it can be granted more.
         cpus: 1,
@@ -15876,6 +15877,8 @@ enum LinuxGap {
     DatagramCork = 8192,
     Abstract = 16384,
     LocalMessage = 32768,
+    /// A signal that would stop a process.
+    StopSignal = 65536,
 }
 
 impl LinuxProcState {
@@ -15901,13 +15904,13 @@ fn linux_gap<I: LoadedIo>(
     errno: i64,
     path: &str,
 ) -> i64 {
-    if proc.gaps & gap as u16 != 0 {
+    if proc.gaps & gap as u32 != 0 {
         return errno;
     }
     let (kind, refused) = (WITNESS_KIND_LINUX_GAP, WITNESS_DECISION_DENY);
     match linux_witness_record(services, kind, refused, errno.unsigned_abs() as u8, path) {
         Ok(()) => {
-            proc.gaps |= gap as u16;
+            proc.gaps |= gap as u32;
             errno
         }
         Err(unrecorded) => unrecorded,
@@ -17609,7 +17612,7 @@ fn linux_pipe_write(
                 Some(LinuxFd::PipeWrite(_) | LinuxFd::Fifo { .. })
             )
         {
-            proc.broken_pipe();
+            proc.own_signals().broken_pipe(GUEST_ID);
         }
         return Ok(or(wrote, -LINUX_EPIPE));
     }
@@ -21091,7 +21094,7 @@ impl<I: LoadedIo> wait_calls::Waiting for GuestFiles<'_, '_, I> {
     }
 
     fn block(&mut self, signals: u64) {
-        self.proc.task.signals.block(signals);
+        self.proc.own_signals().block(signals);
     }
 
     fn want(&mut self, file: u64, bits: u32) {
@@ -23319,10 +23322,11 @@ fn linux_call<I: LoadedIo>(
     budget: &mut AllocBudget,
 ) -> Result<LinuxTurn, &'static str> {
     let call = decode_linux_syscall(isa, nr);
-    if let Some(call) = call
-        && let Some(ret) = signal::linux_signal_call(enter, proc, call, &args, budget)?
-    {
-        return Ok(LinuxTurn::Return(ret));
+    if let Some(call) = call {
+        let io = services.as_deref_mut();
+        if let Some(ret) = signal::linux_signal_call(enter, proc, io, (call, args), budget)? {
+            return Ok(LinuxTurn::Return(ret));
+        }
     }
     let flags = match call {
         Some(LinuxSyscall::Sendto | LinuxSyscall::Recvfrom) => args[3],
@@ -23372,13 +23376,13 @@ fn linux_call<I: LoadedIo>(
             return Ok(LinuxTurn::Wait(LinuxWake::Files(stop, wait)));
         }
     }
-    proc.task.signals.waited();
+    proc.own_signals().waited();
     proc.task.moved = 0;
     // Linux sends the signal for a pipe or a connection, and for no datagram.
     let is_datagram =
         (proc.file_of(args[0])).is_some_and(|file| proc.datagram_socket(file as u64).is_some());
-    if ret == -LINUX_EPIPE && !is_datagram && signal::linux_write_signals(call, &args) {
-        proc.broken_pipe();
+    if ret == -LINUX_EPIPE && !is_datagram && signals_broken_pipe(call, args) {
+        proc.own_signals().broken_pipe(GUEST_ID);
     }
     Ok(LinuxTurn::Return(ret))
 }
@@ -23487,7 +23491,7 @@ fn linux_go_on(
                     }
                     -LINUX_EAGAIN as u64
                 };
-                proc.task.signals.waited();
+                proc.own_signals().waited();
                 return Ok((signal::linux_deliver(enter, proc, value, false)?, None));
             }
             proc.until = wait.until;
@@ -23536,6 +23540,7 @@ fn linux_turn<I: LoadedIo>(
             if proc.next_alarm().is_some() {
                 proc.read_clock(enter, 0)?;
             }
+            proc.ring_by_own_time(enter)?;
             if proc.turn >= TURN_CALLS {
                 proc.turn = 0;
                 if proc.next_time(None).is_some() {
@@ -23546,6 +23551,8 @@ fn linux_turn<I: LoadedIo>(
             (wake, next, false)
         }
         LinuxTurn::Wait(wake) => {
+            // Its own time stands while it waits, so this is the last look at that.
+            proc.ring_by_own_time(enter)?;
             if proc.is_signalled(&proc.task) {
                 if let LinuxWake::Files(_, wait) = &wake {
                     proc.cancel_fifo_open(wait);
@@ -23641,22 +23648,24 @@ fn linux_fork(
         return Ok(LinuxTurn::Return(-LINUX_EAGAIN));
     };
     let (pids, count) = proc.processes();
+    let (pid, live) = (proc.next_pid, proc.parked.len() + 2);
     if budget.charge().is_err()
         || proc.parked.try_reserve(1).is_err()
-        || !proc.actions.reserve(proc.task.pid, budget)
         || !proc.shown.reserve(proc.task.pid, &pids[..count], budget)
+        || (proc.signals.fork(proc.task.pid, pid, live, budget)).is_err()
     {
         return Ok(LinuxTurn::Return(-LINUX_ENOMEM));
     }
     proc.read_clock(enter, 0)?;
     match enter(LoadedStep::Fork { slot, stack })? {
         LoadedStop::MemoryOk(_) => {}
-        LoadedStop::MemoryDenied => return Ok(LinuxTurn::Return(-LINUX_ENOMEM)),
+        LoadedStop::MemoryDenied => {
+            proc.signals.end(pid);
+            return Ok(LinuxTurn::Return(-LINUX_ENOMEM));
+        }
         _ => return Err("reason=loaded_process"),
     }
-    let pid = proc.next_pid;
     proc.next_pid += 1;
-    proc.actions.fork(proc.task.pid, pid);
     proc.shown.fork(pid, proc.now);
     proc.parked.push(LinuxParked {
         task: LinuxTask {
@@ -23775,8 +23784,8 @@ fn linux_end_child<I: LoadedIo>(
     }
     // It is no one's child now, and no signal reaches it.
     proc.task.ppid = INIT_PID;
-    proc.task.signals = signal::Signals::default();
-    proc.actions.end(pid);
+    proc.task.signals = signal_calls::Signals::default();
+    proc.signals.end(pid);
     proc.pause_cpu(enter)?;
     if ppid != INIT_PID && proc.child_ended(ppid, pid, status) {
         // `fork` kept this room.
@@ -24049,7 +24058,7 @@ fn linux_execve<I: LoadedIo>(
     drop(composed);
     proc.task.runs(image, window, mmap, restorer);
     proc.task.signals.exec();
-    proc.actions.exec(proc.task.pid);
+    proc.signals.exec(proc.task.pid);
     // Its name is the last part of the path as it was given, also if that is a link.
     let given = core::str::from_utf8(given.as_slice()).unwrap_or("");
     let comm = zone_files::Name::of_path(given);
@@ -24204,6 +24213,8 @@ fn run_linux_instance<I: LoadedIo>(
     let mut calls = 0u64;
     // A call to make again, and whether it must then give up its wait.
     let mut again = None;
+    // Whether the last stop was the return of a handler.
+    let mut handler_returned = false;
     let outcome = loop {
         let again_now: Option<bool> = again.take();
         // A quantum, a syscall retry and a new call can all advance the
@@ -24246,6 +24257,7 @@ fn run_linux_instance<I: LoadedIo>(
                 break Err("reason=loaded_accounting");
             }
             calls += 1;
+            handler_returned = false;
             match linux_turn(
                 enter,
                 proc,
@@ -24329,6 +24341,22 @@ fn run_linux_instance<I: LoadedIo>(
             break Err("reason=loaded_gateway");
         }
         proc.turn += 1;
+        // The signal of a timer that ran out while the program computed acts before its
+        // call does. The first call after a handler is made in any case, or a timer that is
+        // due all the time would keep the program from ever making it. Frame has ended a
+        // program that makes its last call.
+        let returns = decode_linux_syscall(isa, nr) == Some(LinuxSyscall::RtSigreturn);
+        let returned = core::mem::replace(&mut handler_returned, returns);
+        if again_now.is_none() && code.is_none() && !returns && !returned {
+            match signal::linux_before_call(enter, proc) {
+                Ok(Some(next)) => {
+                    stop = next;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(reason) => break Err(reason),
+            }
+        }
         // `GFT.17 G2`: evaluate stacked classic BPF (`cBPF`) seccomp filters BEFORE
         // syscall decoding or dispatch! One made again has passed them already.
         if again_now.is_none() && proc.task.binds.filters != 0 {
@@ -24502,12 +24530,8 @@ fn run_linux_instance<I: LoadedIo>(
             Some(LinuxSyscall::RtSigreturn) => {
                 signal::linux_sigreturn(enter, proc).map(LinuxTurn::Stopped)
             }
-            Some(LinuxSyscall::RtSigsuspend) => {
-                let mask = Some((args[0], args[1]));
-                signal::linux_sigsuspend(enter, proc, mask, (stop, again_now))
-            }
-            Some(LinuxSyscall::Pause) => {
-                signal::linux_sigsuspend(enter, proc, None, (stop, again_now))
+            Some(call @ (LinuxSyscall::RtSigsuspend | LinuxSyscall::Pause)) => {
+                signal::linux_sigsuspend(enter, proc, (call, args), (stop, again_now))
             }
             Some(LinuxSyscall::Execve) => {
                 let io = services.as_deref_mut();
@@ -25718,6 +25742,7 @@ mod tests {
             SEEK_CUR as LINUX_SEEK_CUR, SEEK_END as LINUX_SEEK_END, SEEK_SET as LINUX_SEEK_SET,
         },
         signal::SIGPIPE,
+        timer_flag::TIMER_ABSTIME as LINUX_TIMER_ABSTIME,
         timerfd_flag::TFD_TIMER_ABSTIME as LINUX_TFD_TIMER_ABSTIME,
         wait::WNOHANG as LINUX_WNOHANG,
     };
@@ -28456,7 +28481,7 @@ mod tests {
         );
         assert_eq!(arm_linux.page_count(), 4 + 1 + LOADED_STACK_PAGES);
         let tramp_off = (arm_tramp - base) as usize;
-        let tramp = signal::arm_sigreturn_trampoline().unwrap();
+        let tramp = arm_restorer().unwrap();
         assert_eq!(&arm_bytes[tramp_off..tramp_off + tramp.len()], &tramp);
         assert!(
             arm_bytes[tramp_off + tramp.len()..tramp_off + PAGE]
@@ -32018,7 +32043,7 @@ mod tests {
             assert!(calls.proc.task.descriptors.closes(3));
             assert!(!calls.proc.is_ready(&calls.proc.task, &wake));
             if at != "alone" {
-                calls.proc.broken_pipe();
+                calls.proc.own_signals().broken_pipe(GUEST_ID);
                 assert!(calls.proc.is_ready(&calls.proc.task, &wake));
             }
             let mut enter = |step: LoadedStep<'_>| match step {
@@ -34869,6 +34894,55 @@ mod tests {
         //    `fsync` durability cut under `supervise=restart`, confined TCP (`10.0.2.2` OK,
         //    `1.1.1.1` -> `-EACCES`), `/dev/kvm` -> `-ENOENT`, unknown syscall -> `-ENOSYS`,
         //    and bad VA -> `-EFAULT` without crashing the kernel.
+        // Where the notes are of a program whose handler this machine runs by itself, and not by
+        // the script.
+        let notes = core::cell::Cell::new(None::<u64>);
+        // What that handler does next, as `linux_calls::Calls::catching` has it: it writes down
+        // what it got, asks for the other stack and for what is blocked, and returns.
+        let next_of_handler = |notes: u64,
+                               image: &LoadedImage,
+                               ram: &mut [u8],
+                               regs: &LoadedContext,
+                               isa: TargetIsa| {
+            let mut words = |va: u64, new: Option<u64>| {
+                let at = image.user_slice_offset(WINDOW, va, 8, new.is_some());
+                let word = &mut ram[at.expect("the handler's memory")..][..8];
+                if let Some(new) = new {
+                    word.copy_from_slice(&new.to_le_bytes());
+                }
+                u64::from_le_bytes((&*word).try_into().unwrap())
+            };
+            let (signal, info) = match isa {
+                TargetIsa::X86_64 => (regs.regs[7], regs.regs[6]),
+                TargetIsa::Aarch64 => (regs.regs[0], regs.regs[1]),
+            };
+            let used = words(notes, None);
+            let note = notes + used;
+            let step = (regs.pc - (rx_va + HANDLER)).div_ceil(0x10);
+            let (call, args) = match step {
+                0 => {
+                    words(note, Some(signal));
+                    let code = words(info + 8, None) & 0xFFFF_FFFF;
+                    words(note + 8, Some(code));
+                    let sender = words(info + 16, None);
+                    words(note + 16, Some(sender));
+                    (LinuxSyscall::Sigaltstack, [0, note + 24, 0, 0, 0, 0])
+                }
+                1 => (LinuxSyscall::RtSigprocmask, [0, 0, note + 48, 8, 0, 0]),
+                _ => {
+                    words(notes, Some(used + linux_calls::NOTE));
+                    (LinuxSyscall::RtSigreturn, [0; 6])
+                }
+            };
+            LoadedStop::LinuxSyscall {
+                root: 0x4300_0000,
+                instruction: rx_va + HANDLER + 0x10 * step,
+                nr: linux_calls::number(isa, call),
+                args,
+                exit_status: None,
+                is_yield: false,
+            }
+        };
         let boot_linux = |elf_bytes: &[u8],
                           isa: TargetIsa,
                           script: &[LoadedStop],
@@ -35110,7 +35184,13 @@ mod tests {
                     }
                     _ => return Err("reason=loaded_order"),
                 }
-                let stop = next.next().copied().ok_or("reason=script_ended")?;
+                let handler = rx_va + HANDLER..rx_va + HANDLER + 0x20;
+                let stop = match (notes.get(), live_image) {
+                    (Some(notes), Some(image)) if handler.contains(&regs.pc) => {
+                        next_of_handler(notes, &image, ram, &regs, isa)
+                    }
+                    _ => next.next().copied().ok_or("reason=script_ended")?,
+                };
                 if stop == LoadedStop::Tick {
                     let (pc, first, flags) = TICKED;
                     (regs.pc, regs.regs[0], regs.flags) = (rx_va + pc, first, flags);
@@ -38381,7 +38461,8 @@ mod tests {
         let pipe = (one(22, [gb_in, 0, 0]), 0);
         let itself = flag("PATH") | flag("NOFOLLOW");
         let mut io = faulty(0..0, 0);
-        run_large(&mut io, &[pipe, (one(2, [gp_fd4, itself, 0]), einval)]);
+        let again = (one(2, [gp_fd4, itself, 0]), einval);
+        run_large(&mut io, &[pipe, again, again]);
         let of_path = gap(LINUX_EINVAL, "open:O_PATH-link");
         assert_eq!(said(&mut io), core::slice::from_ref(&of_path));
         let mut io = faulty(0..0, 0);
@@ -38391,13 +38472,17 @@ mod tests {
                 pipe,
                 (one(2, [gp_fd4, flag("PATH"), 0]), einval),
                 (one(2, [gp_shadow, 0, 0]), refused(LINUX_ENOENT)),
+                (
+                    one(2, [gp_shadow, flag("WRONLY") | flag("CREAT"), 0]),
+                    refused(LINUX_EROFS),
+                ),
                 (one(2, [gp_fd9, 0, 0]), refused(LINUX_ENOENT)),
                 (one(2, [gp_fd4, LINUX_O_WRONLY, 0]), 5),
             ],
         );
-        let outside = std::format!("kind=policy_deny dec=DENY out={LINUX_ENOENT}");
-        let outside = std::format!("{outside} target=/etc/shadow");
-        assert_eq!(said(&mut io), [of_path, outside]);
+        let [read, made] = [LINUX_ENOENT, LINUX_EROFS]
+            .map(|errno| std::format!("kind=policy_deny dec=DENY out={errno} target=/etc/shadow"));
+        assert_eq!(said(&mut io), [of_path, read, made]);
         // `fchdir` goes to a directory under the name that it has now, and
         // `getcwd` gives the length of that. One that has been removed can still be
         // gone to and has no name (Linux 6.12, `fos-66wle`).
@@ -40794,6 +40879,11 @@ mod tests {
                     linux_calls::Calls::local_streams(isa, "/data"),
                 ];
                 let calls = calls.into_iter().chain(linux_calls::Calls::families());
+                let of_signals = linux_calls::Calls::of_signals(isa);
+                let calls = calls.chain(of_signals.map(|(_, asked)| asked));
+                // Its own group is one that no terminal can stop.
+                let (_, of_terminal) = linux_calls::Calls::signals_of_a_terminal(isa, false);
+                let calls = calls.chain([of_terminal]);
                 // These are about links that are there before the program starts.
                 let of_links = [
                     linux_calls::Calls::links(isa, "/data"),
@@ -40801,7 +40891,15 @@ mod tests {
                     linux_calls::Calls::texts_of_links(isa, "/data"),
                 ];
                 let calls = calls.map(|asked| (asked, false));
-                for (asked, has_links) in calls.chain(of_links.map(|asked| (asked, true))) {
+                for (mut asked, has_links) in calls.chain(of_links.map(|asked| (asked, true))) {
+                    let catches = asked.catches_signals();
+                    if catches {
+                        asked = asked.handled_at(linux_calls::Handling {
+                            handler: rx_va + HANDLER,
+                            restorer: rx_va + HANDLER + 0x20,
+                        });
+                    }
+                    notes.set(catches.then_some(rw_va));
                     let mut elf = linux_elf.clone();
                     elf[18..20].copy_from_slice(&isa.elf_machine().to_le_bytes());
                     // The segment for data, in the file and in memory. None is empty.
@@ -40868,8 +40966,23 @@ mod tests {
                         let ios = (Some(&mut io), Some(&mut ram));
                         let (res, seen, _) = boot_linux(&elf, isa, &script, false, ios.0, ios.1);
                         assert_eq!(res, Ok(()), "{isa:?} {kids:?}");
+                        // Before a handler starts, no answer is seen yet, and then it makes two
+                        // calls of its own. When the last one of several returns, the program
+                        // gets its answer.
+                        let mut of_handler = 0;
                         let answers = seen.iter().filter_map(|step| match step {
+                            Seen::Handles(_) if catches => {
+                                of_handler = 2;
+                                None
+                            }
+                            Seen::Linux(_) if of_handler > 0 => {
+                                of_handler -= 1;
+                                None
+                            }
                             Seen::Linux(answer) => Some(*answer as i64),
+                            Seen::Back(pc, answer) if catches && *pc < rx_va + HANDLER => {
+                                Some(*answer as i64)
+                            }
                             _ => None,
                         });
                         let mut answers = answers.collect::<Vec<_>>();
@@ -40906,6 +41019,7 @@ mod tests {
                         assert!(log.contains(&gap), "{isa:?}: {what} is not in {log}");
                     }
                 }
+                notes.set(None);
                 // What `statfs` counts is what the volume counts, each in its place.
                 // A file system that nobody can change says so.
                 for read_only in [false, true] {
@@ -41633,8 +41747,10 @@ mod tests {
             want.extend(rings);
             want.extend([Seen::Linux(0), Seen::Linux(0), Seen::Retire]);
             assert_eq!(seen, want);
+            // It rang ten milliseconds after it was set. The sleep began one reading of the clock
+            // later than it was set, and one more for the look at the timer before the call.
             let left = time(&p_ram, b_rem).unwrap() / ms;
-            assert!((970..=990).contains(&left), "{left}");
+            assert!((970..=991).contains(&left), "{left}");
             assert_eq!(
                 p_ram[at(b_old) + 8..at(b_old) + 16],
                 10_000u64.to_le_bytes()
@@ -43588,15 +43704,16 @@ mod tests {
                 ]
             );
             assert_eq!(p_ram[at(b_st)..at(b_st) + 4], [11, 0, 0, 0]);
-            // Fail-closed old_va EFAULT: rt_sigaction and rt_sigprocmask must not mutate state on EFAULT.
+            // The old action and the old mask are written last (`fos-guanf`). If that fails, the
+            // new ones count all the same, as they do on Linux.
             let (res, seen, _) = boot_linux(
                 &p_elf,
                 TargetIsa::X86_64,
                 &[
-                    sys(13, [usr1, a_plain, rx_va, 8, 0, 0]), // bad RO old_va -> EFAULT
-                    sys(13, [usr1, 0, b_old, 8, 0, 0]),       // still SIG_DFL
-                    sys(14, [SIG_BLOCK, m_both, rx_va, 8, 0, 0]), // bad RO old_va -> EFAULT
-                    sys(14, [SIG_BLOCK, 0, b_rem, 8, 0, 0]),  // mask still 0
+                    sys(13, [usr1, a_plain, rx_va, 8, 0, 0]),
+                    sys(13, [usr1, 0, b_old, 8, 0, 0]),
+                    sys(14, [SIG_BLOCK, m_both, rx_va, 8, 0, 0]),
+                    sys(14, [SIG_BLOCK, 0, b_rem, 8, 0, 0]),
                     exit(60, 0),
                 ],
                 false,
@@ -43615,8 +43732,300 @@ mod tests {
                     Seen::Retire,
                 ]
             );
-            assert_eq!(p_ram[at(b_old)..at(b_old) + 32], [0u8; 32]);
-            assert_eq!(p_ram[at(b_rem)..at(b_rem) + 8], [0u8; 8]);
+            assert_eq!(p_ram[at(b_old)..at(b_old) + 32], act(rx_va + HANDLER, 0));
+            assert_eq!(p_ram[at(b_rem)..at(b_rem) + 8], set(&[usr1, usr2]));
+
+            // What the guest supplies to the shared signals. A timer rings for a process that
+            // waits while another is in the window, and nothing waits longer than for that. A
+            // child has neither the timer nor what waits for its parent.
+            use linux_abi::common::{
+                itimer::{ITIMER_PROF, ITIMER_VIRTUAL},
+                rlimit::RLIMIT_SIGPENDING,
+                signal::{SIGPROF, SIGRTMIN, SIGVTALRM},
+            };
+            let bytes = |words: &[u64]| -> std::vec::Vec<u8> {
+                words.iter().flat_map(|word| word.to_le_bytes()).collect()
+            };
+            let t_once = put_str(&mut p_elf, 0x700, &bytes(&[0, 0, 0, 20_000]));
+            let timer = |which: u64, new: u64| sys(38, [which, new, 0, 0, 0, 0]);
+            let sleep = |time: u64| sys(35, [time, 0, 0, 0, 0, 0]);
+            let (fork, wait) = (sys(57, [0; 6]), sys(61, [5, b_st, 0, 0, 0, 0]));
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    action(SIGALRM, a_plain),
+                    mask(SIG_BLOCK, m_both),
+                    kill(4, usr1),
+                    timer(0, t_once),
+                    mono(b_t0),
+                    fork,
+                    one(34, 0),                // pause
+                    mask(SIG_UNBLOCK, m_both), // child
+                    sleep(t_sec),
+                    back, // the parent, in its handler
+                    mono(b_t1),
+                    wait,
+                    exit(60, 3), // child
+                    exit(60, 0),
+                ],
+                false,
+                None,
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            let mut want = std::vec![Seen::Start];
+            want.extend([Seen::Linux(0); 5]);
+            want.extend([Seen::Fork(0, 0), Seen::Linux(5), Seen::Swap(0)]);
+            want.extend([Seen::Linux(0), Seen::Linux(0), Seen::Swap(0)]);
+            want.extend([Seen::Handles(SIGALRM), failed(EINTR), Seen::Linux(0)]);
+            want.extend([Seen::Swap(0), Seen::Linux(0), Seen::Reap, Seen::Swap(0)]);
+            want.extend([Seen::Linux(5), Seen::Retire]);
+            assert_eq!(seen, want);
+            let waited = time(&p_ram, b_t1).unwrap() - time(&p_ram, b_t0).unwrap();
+            assert!((15 * ms..100 * ms).contains(&waited), "{waited}");
+
+            // A child that ended can be sent signals until its parent has waited for it. What
+            // waited for it no longer counts against the limit that all processes share. Of
+            // the two ways to send one, only `tkill` is told that there is no room.
+            let queued = SIGRTMIN + 2;
+            let tkill = |to: u64, signal: u64| sys(200, [to, signal, 0, 0, 0, 0]);
+            let m_queued = put_str(&mut p_elf, 0x720, &set(&[queued]));
+            let l_one = put_str(&mut p_elf, 0x728, &bytes(&[1, 1]));
+            let calls = [
+                (
+                    sys(302, [0, RLIMIT_SIGPENDING, l_one, 0, 0, 0]),
+                    Seen::Linux(0),
+                ),
+                (mask(SIG_BLOCK, m_queued), Seen::Linux(0)),
+                (fork, Seen::Linux(5)),
+                (sleep(t_30), Seen::Linux(0)),
+                (tkill(5, queued), Seen::Linux(0)), // child
+                (tkill(5, queued), errno(LINUX_EAGAIN)),
+                (exit(60, 0), Seen::Linux(0)), // The answer of the parent's sleep.
+                (kill(5, 0), Seen::Linux(0)),
+                (kill(5, term), Seen::Linux(0)),
+                (wait, Seen::Linux(5)),
+                (kill(5, 0), errno(ESRCH)),
+                (tkill(4, queued), Seen::Linux(0)),
+                (tkill(4, queued), errno(LINUX_EAGAIN)),
+            ];
+            let mut script = std::vec::Vec::from(calls.map(|(call, _)| call));
+            script.push(exit(60, 0));
+            let (res, seen, _) = boot_linux(&p_elf, TargetIsa::X86_64, &script, false, None, None);
+            assert_eq!(res, Ok(()));
+            let told = seen.iter().filter(|step| matches!(step, Seen::Linux(_)));
+            let want = calls.map(|(_, answer)| answer);
+            assert_eq!(told.copied().collect::<std::vec::Vec<_>>(), want);
+
+            // With nobody left to send one, `rt_sigsuspend` gives up and puts the mask back. That
+            // a process would have to stop is on record as a gap.
+            let mut io = SimLoadedIo::new(os_rel);
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    mask(SIG_BLOCK, m_both),
+                    sys(130, [m_none, 8, 0, 0, 0, 0]),
+                    mask(SIG_BLOCK, 0),
+                    kill(4, SIGSTOP),
+                    exit(60, 0),
+                ],
+                false,
+                Some(&mut io),
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    Seen::Linux(0),
+                    errno(EINTR),
+                    Seen::Linux(0),
+                    errno(LINUX_ENOSYS),
+                    Seen::Retire,
+                ]
+            );
+            assert_eq!(p_ram[at(b_old)..at(b_old) + 8], set(&[usr1, usr2]));
+            let stops = |line: &&std::string::String| {
+                line.starts_with(&std::format!(
+                    "kind=linux_gap dec=DENY out={LINUX_ENOSYS} target=stop"
+                ))
+            };
+            assert_eq!(said(&mut io).iter().filter(stops).count(), 1);
+
+            // A timer by the program's own time rings at the tick that has used it up.
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    action(SIGVTALRM, a_plain),
+                    timer(ITIMER_VIRTUAL, t_every),
+                    tick,
+                    back,
+                    tick,
+                    back,
+                    timer(ITIMER_VIRTUAL, 0),
+                    tick,
+                    exit(60, 0),
+                ],
+                false,
+                None,
+                None,
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    Seen::Linux(0),
+                    Seen::Linux(0),
+                    Seen::Handles(SIGVTALRM),
+                    was,
+                    Seen::Handles(SIGVTALRM),
+                    was,
+                    Seen::Linux(0),
+                    Seen::GoesOn,
+                    Seen::Retire,
+                ]
+            );
+
+            // A timer that has run out by the time the program makes a call rings before the
+            // call, and the handler returns to it. Then the call is made, although the timer
+            // has run out once more: else the program might never get to its calls.
+            // The first register has the number of the call on x86_64, and else its argument.
+            let first = 0x57;
+            for (elf, isa, nrs, shows, next) in [
+                (
+                    &mut p_elf,
+                    TargetIsa::X86_64,
+                    [13, 38, 39, 15, 60],
+                    39,
+                    after,
+                ),
+                (
+                    &mut p_arm_elf,
+                    TargetIsa::Aarch64,
+                    [134, 103, 172, 139, 93],
+                    first,
+                    call + 4,
+                ),
+            ] {
+                let [action, set, getpid, back, end] = nrs;
+                let t_often = put_str(elf, 0x700, &bytes(&[0, 1_500, 0, 1_500]));
+                let getpid = sys(getpid, [first, 0, 0, 0, 0, 0]);
+                let (res, seen, _) = boot_linux(
+                    elf,
+                    isa,
+                    &[
+                        sys(action, [SIGALRM, a_plain, 0, 8, 0, 0]),
+                        sys(set, [0, t_often, 0, 0, 0, 0]),
+                        getpid, // not yet
+                        one(back, 0),
+                        getpid,
+                        one(back, 0),
+                        exit(end, 0),
+                    ],
+                    false,
+                    None,
+                    None,
+                );
+                assert_eq!(res, Ok(()));
+                assert_eq!(
+                    seen,
+                    [
+                        Seen::Start,
+                        Seen::Linux(0),
+                        Seen::Linux(0),
+                        Seen::Handles(SIGALRM),
+                        Seen::Back(call, shows),
+                        Seen::Handles(SIGALRM),
+                        Seen::Back(next, 4),
+                        Seen::Retire,
+                    ],
+                    "{isa:?}"
+                );
+            }
+
+            // So does one by the program's own time. The clock here goes on by a millisecond
+            // each time it is read, and only an alarm, however late, has it read.
+            let t_late = put_str(&mut p_elf, 0x700, &bytes(&[0, 0, 3_600, 0]));
+            let t_own = put_str(&mut p_elf, 0x720, &bytes(&[0, 0, 0, 1_500]));
+            let script = [
+                action(SIGPROF, a_plain),
+                timer(0, t_late),
+                timer(ITIMER_PROF, t_own),
+                one(39, 0), // getpid, not yet
+                back,
+                one(39, 0),
+                exit(60, 0),
+            ];
+            let (res, seen, _) = boot_linux(&p_elf, TargetIsa::X86_64, &script, false, None, None);
+            assert_eq!(res, Ok(()));
+            let mut want = std::vec![Seen::Start];
+            want.extend([Seen::Linux(0); 3]);
+            want.extend([Seen::Handles(SIGPROF), Seen::Back(call, 39)]);
+            want.extend([Seen::Linux(4), Seen::Retire]);
+            assert_eq!(seen, want);
+
+            // A wait looks once more at those timers, as their time stands while it lasts.
+            let t_own = put_str(&mut p_elf, 0x720, &bytes(&[0, 0, 0, 1_000]));
+            let script = [
+                action(SIGPROF, a_plain),
+                timer(ITIMER_PROF, t_own),
+                sleep(t_sec),
+                back,
+                exit(60, 0),
+            ];
+            let (res, seen, _) = boot_linux(&p_elf, TargetIsa::X86_64, &script, false, None, None);
+            assert_eq!(res, Ok(()));
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    Seen::Linux(0),
+                    Seen::Linux(0),
+                    Seen::Handles(SIGPROF),
+                    failed(EINTR),
+                    Seen::Retire,
+                ]
+            );
+
+            // A new program has no handlers and no other stack, and ignores what the old one did.
+            let s_other = put_str(&mut p_elf, 0x748, &bytes(&[b_own, 0, 4096]));
+            let mut io = SimLoadedIo::new(os_rel);
+            io.ext4_write_sync_file("prog", &p_elf).unwrap();
+            io.ext4_set_mode("prog", 0o755).unwrap();
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    action(usr1, a_plain),
+                    action(usr2, a_ignore),
+                    one(131, s_other), // sigaltstack
+                    exec(p_prog),
+                    sys(13, [usr1, 0, b_old, 8, 0, 0]),
+                    sys(13, [usr2, 0, b_rem, 8, 0, 0]),
+                    sys(131, [0, b_own, 0, 0, 0, 0]),
+                    exit(60, 0),
+                ],
+                false,
+                Some(&mut io),
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            let told = seen
+                .iter()
+                .filter(|step| matches!(step, Seen::Start | Seen::Linux(_)));
+            let mut want = std::vec![Seen::Start];
+            want.extend([Seen::Linux(0); 3]);
+            want.push(Seen::Start);
+            want.extend([Seen::Linux(0); 3]);
+            assert_eq!(told.copied().collect::<std::vec::Vec<_>>(), want);
+            assert_eq!(p_ram[at(b_old)..at(b_old) + 32], [0; 32]);
+            assert_eq!(p_ram[at(b_rem)..at(b_rem) + 8], SIG_IGN.to_le_bytes());
+            assert_eq!(p_ram[at(b_own)..at(b_own) + 24], bytes(&[0, 2, 0]));
 
             // Writes to a pipe (`fos-v9b8e`), which holds 8192 bytes. They come
             // from the program's own four pages and are read into fresh ones.

@@ -32,6 +32,7 @@ CALLS = TIER0.with_suffix("") / "calls.rs"
 CONSOLE = TIER0.with_suffix("") / "console.rs"
 STAT_CALLS = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/stat_calls.rs"
 WAIT_CALLS = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/wait_calls.rs"
+SIGNAL_CALLS = TIER0.with_suffix("") / "signal_calls.rs"
 CONSUMER = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs"
 BOOT_SRC = ROOT / "crates/frame/fos-boot/src"
 BOOT_NUCLEUS = BOOT_SRC / "nucleus.rs"
@@ -485,7 +486,8 @@ def boot_file_bypasses(label, text):
         for i, line in enumerate(text.splitlines(), 1)
         if re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+LinuxSyscall\b", line)
     ]
-    if label in ("calls.rs", "console.rs", "wait_calls.rs", "nucleus/signal.rs", "nucleus.rs"):
+    if label in ("calls.rs", "console.rs", "wait_calls.rs", "signal_calls.rs", "nucleus/signal.rs",
+                 "nucleus.rs"):
         # A cfg(test) item can be followed by production code. Keep all
         # lines, including continuations of a type or a slice expression.
         code = re.sub(r"//[^\n]*", "", text)
@@ -1523,8 +1525,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 438)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 437)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 450)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 449)
                 # An invalid type field cannot become valid by changing
                 # the transcript and the registry together.
                 for isa in ARCHES:
@@ -1620,7 +1622,8 @@ class GraftSpec(unittest.TestCase):
             check_consumer(wrong, self.rows)
 
     def test_tier0_consumes_only_generated_tables(self):
-        for path in (CALLS, CONSOLE, WAIT_CALLS, BOOT_NUCLEUS, BOOT_SRC / "nucleus/signal.rs"):
+        for path in (CALLS, CONSOLE, WAIT_CALLS, SIGNAL_CALLS, BOOT_NUCLEUS,
+                     BOOT_SRC / "nucleus/signal.rs"):
             source = path.read_text()
             label = path.relative_to(BOOT_SRC).as_posix() if path.is_relative_to(BOOT_SRC) else path.name
             self.assertEqual(boot_file_bypasses(label, source), [])
@@ -1639,7 +1642,7 @@ class GraftSpec(unittest.TestCase):
             (CONSOLE, "bytes = [0; winsize::STRIDE]", "bytes = [0; 8]"),
             (WAIT_CALLS, "bytes = [0; counter::STRIDE]", "bytes = [0; 8]"),
             (WAIT_CALLS, "wire = [0; itimerspec::STRIDE]", "wire = [0;\n                     32usize]"),
-            (BOOT_SRC / "nucleus/signal.rs", "wire = [0; itimerval::STRIDE]", "wire = [0; 32]"),
+            (SIGNAL_CALLS, "wire = [0; itimerval::STRIDE]", "wire = [0; 32]"),
             (BOOT_NUCLEUS, "from_timespec(&ram[at(va)..at(va) + timespec::STRIDE])",
              "from_timespec(\n        &ram[at(va)..at(va) + 16])"),
         ):

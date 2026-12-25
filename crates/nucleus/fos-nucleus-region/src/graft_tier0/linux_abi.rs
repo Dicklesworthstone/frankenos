@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: 48d74ade19f196ae1b77662c5fd3bd322b21a10cccc11ab7c619248bff7902ab
+//! Registry SHA-256: 323c8be2348bd0b75da36b8c46e53573575cff9496002bde41dde5affbb2eeca
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -2373,6 +2373,14 @@ pub mod common {
         pub const SIGTSTP: u64 = 20;
         pub const SIGTTIN: u64 = 21;
         pub const SIGTTOU: u64 = 22;
+        pub const SIGVTALRM: u64 = 26;
+        pub const SIGPROF: u64 = 27;
+        pub const SIGILL: u64 = 4;
+        pub const SIGTRAP: u64 = 5;
+        pub const SIGBUS: u64 = 7;
+        pub const SIGFPE: u64 = 8;
+        pub const SIGSYS: u64 = 31;
+        pub const SIGRTMIN: u64 = 32;
     }
 
     pub mod sigmask {
@@ -2395,6 +2403,7 @@ pub mod common {
         pub const SA_RESTART: u64 = 268435456;
         pub const SA_NODEFER: u64 = 1073741824;
         pub const SA_RESETHAND: u64 = 2147483648;
+        pub const SA_EXPOSE_TAGBITS: u64 = 2048;
     }
 
     pub mod si_code {
@@ -2408,6 +2417,7 @@ pub mod common {
     pub mod ss_flag {
         pub const SS_ONSTACK: u32 = 1;
         pub const SS_DISABLE: u32 = 2;
+        pub const SS_AUTODISARM: u32 = 2147483648;
     }
 
     pub mod sigaction {
@@ -2446,6 +2456,8 @@ pub mod common {
 
     pub mod itimer {
         pub const ITIMER_REAL: u64 = 0;
+        pub const ITIMER_VIRTUAL: u64 = 1;
+        pub const ITIMER_PROF: u64 = 2;
     }
 
     pub mod at_statx {
