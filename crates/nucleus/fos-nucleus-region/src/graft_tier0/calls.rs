@@ -24,6 +24,10 @@ use super::linux_abi::{
         },
         futex_flag::{FUTEX_CLOCK_REALTIME, FUTEX_PRIVATE_FLAG},
         grnd::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
+        layout::{
+            cap_data, cap_data_legacy, cap_header, kernel_sigset, rlimit64, robust_list_head,
+            timespec, timeval, timezone,
+        },
         rlim::RLIM_INFINITY,
         rlimit::{
             RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS,
@@ -200,7 +204,7 @@ pub fn answer<C: Caller>(
             Err(errno) => errno,
         },
         Syscall::Prlimit64 => prlimit64(caller, args)?,
-        Syscall::SetRobustList if args[1] != LOCKS_HEAD => -EINVAL,
+        Syscall::SetRobustList if args[1] != robust_list_head::STRIDE as u64 => -EINVAL,
         Syscall::SetRobustList => match caller.settings(ids.pid as u32) {
             Some(own) => {
                 own.locks_held = args[0];
@@ -310,18 +314,20 @@ fn named<C: Caller>(caller: &C, pid: u64) -> u32 {
 /// here is told the newest. One that has no room for the sets asked for no more
 /// than that.
 fn capget<C: Caller>(caller: &mut C, head_va: u64, sets_va: u64) -> Result<i64, C::Stop> {
-    let mut head = [0u8; 8];
+    let mut head = [0u8; cap_header::STRIDE];
     if let Err(errno) = caller.read(head_va, &mut head)? {
         return Ok(errno);
     }
-    let head = u64::from_le_bytes(head);
-    // Three sets of 32 bits, or two times that.
-    let size = match u64::from(head as u32) {
-        _LINUX_CAPABILITY_VERSION_1 => 12,
-        _LINUX_CAPABILITY_VERSION_2 | _LINUX_CAPABILITY_VERSION_3 => 24,
+    let version = u32::from_le_bytes(cap_header::VERSION.read(&head));
+    let size = match u64::from(version) {
+        _LINUX_CAPABILITY_VERSION_1 => cap_data_legacy::STRIDE,
+        _LINUX_CAPABILITY_VERSION_2 | _LINUX_CAPABILITY_VERSION_3 => cap_data::STRIDE,
         _ => {
             let newest = (_LINUX_CAPABILITY_VERSION_3 as u32).to_le_bytes();
-            return Ok(match caller.write(head_va, &newest)? {
+            let Some(at) = head_va.checked_add(cap_header::VERSION_OFFSET as u64) else {
+                return Ok(-EFAULT);
+            };
+            return Ok(match caller.write(at, &newest)? {
                 Err(errno) => errno,
                 Ok(()) if sets_va == 0 => 0,
                 Ok(()) => -EINVAL,
@@ -331,15 +337,17 @@ fn capget<C: Caller>(caller: &mut C, head_va: u64, sets_va: u64) -> Result<i64, 
     if sets_va == 0 {
         return Ok(0);
     }
-    let pid = head >> 32;
-    if (pid as i32) < 0 {
+    let pid = i32::from_le_bytes(cap_header::PID.read(&head));
+    if pid < 0 {
         return Ok(-EINVAL);
     }
-    let pid = named(caller, pid);
+    let pid = named(caller, pid as u64);
     if caller.settings(pid).is_none() {
         return Ok(-ESRCH);
     }
-    Ok(match caller.write(sets_va, &[0; 24][..size])? {
+    const _: () = assert!(cap_data_legacy::STRIDE <= cap_data::STRIDE);
+    let empty = [0; cap_data::STRIDE];
+    Ok(match caller.write(sets_va, &empty[..size])? {
         Ok(()) => 0,
         Err(errno) => errno,
     })
@@ -393,19 +401,18 @@ fn limit<C: Caller>(
 }
 
 fn read_limit<C: Caller>(caller: &mut C, va: u64) -> Result<Result<Limit, i64>, C::Stop> {
-    let mut wire = [0u8; 16];
-    Ok(caller.read(va, &mut wire)?.map(|()| {
-        let wire = u128::from_le_bytes(wire);
-        Limit {
-            soft: wire as u64,
-            hard: (wire >> 64) as u64,
-        }
+    let mut wire = [0u8; rlimit64::STRIDE];
+    Ok(caller.read(va, &mut wire)?.map(|()| Limit {
+        soft: u64::from_le_bytes(rlimit64::RLIM_CUR.read(&wire)),
+        hard: u64::from_le_bytes(rlimit64::RLIM_MAX.read(&wire)),
     }))
 }
 
 fn write_limit<C: Caller>(caller: &mut C, va: u64, limit: Limit) -> Result<i64, C::Stop> {
-    let wire = u128::from(limit.hard) << 64 | u128::from(limit.soft);
-    Ok(match caller.write(va, &wire.to_le_bytes())? {
+    let mut wire = [0u8; rlimit64::STRIDE];
+    rlimit64::RLIM_CUR.write(&mut wire, limit.soft.to_le_bytes());
+    rlimit64::RLIM_MAX.write(&mut wire, limit.hard.to_le_bytes());
+    Ok(match caller.write(va, &wire)? {
         Ok(()) => 0,
         Err(errno) => errno,
     })
@@ -430,9 +437,6 @@ fn prlimit64<C: Caller>(caller: &mut C, args: [u64; 6]) -> Result<i64, C::Stop> 
     }
 }
 
-/// The bytes in the head of a list of locks, which every program has to name.
-const LOCKS_HEAD: u64 = 24;
-
 /// Where a process lists the locks it holds, once the size of the head is
 /// written.
 fn get_robust_list<C: Caller>(caller: &mut C, args: [u64; 6]) -> Result<i64, C::Stop> {
@@ -441,7 +445,7 @@ fn get_robust_list<C: Caller>(caller: &mut C, args: [u64; 6]) -> Result<i64, C::
     let Some(head) = caller.settings(pid).map(|of| of.locks_held) else {
         return Ok(-ESRCH);
     };
-    for (va, value) in [(size_va, LOCKS_HEAD), (head_va, head)] {
+    for (va, value) in [(size_va, robust_list_head::STRIDE as u64), (head_va, head)] {
         if let Err(errno) = caller.write(va, &value.to_le_bytes())? {
             return Ok(errno);
         }
@@ -520,19 +524,40 @@ pub fn waiting_clock(id: u64) -> Option<u64> {
     }
 }
 
+/// Decode the kernel's signal set shared by the wait and signal calls.
+pub fn from_sigset(wire: &[u8; kernel_sigset::STRIDE]) -> u64 {
+    u64::from_le_bytes(kernel_sigset::BITS.read(wire))
+}
+
+/// The kernel set can be shorter than the one a C library keeps.
+pub fn to_sigset(mask: u64) -> [u8; kernel_sigset::STRIDE] {
+    let mut wire = [0; kernel_sigset::STRIDE];
+    kernel_sigset::BITS.write(&mut wire, mask.to_le_bytes());
+    wire
+}
+
 /// The nanoseconds in a `timespec`, or the most that fit.
 pub fn from_timespec(wire: &[u8]) -> Option<u64> {
-    let (sec, nsec) = wire.split_first_chunk::<8>()?;
-    let sec = u64::try_from(i64::from_le_bytes(*sec)).ok()?;
-    let nsec = u64::from_le_bytes(nsec.try_into().ok()?);
+    let wire = wire.try_into().ok()?;
+    let sec = i64::from_le_bytes(timespec::TV_SEC.read(wire));
+    let nsec = u64::from_le_bytes(timespec::TV_NSEC.read(wire));
+    let sec = u64::try_from(sec).ok()?;
     let ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
     (nsec < 1_000_000_000).then_some(ns)
 }
 
-pub fn to_timespec(ns: u64) -> [u8; 16] {
-    let mut wire = [0u8; 16];
-    wire[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-    wire[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+pub fn to_timespec(ns: u64) -> [u8; timespec::STRIDE] {
+    let mut wire = [0u8; timespec::STRIDE];
+    timespec::TV_SEC.write(&mut wire, (ns / 1_000_000_000).to_le_bytes());
+    timespec::TV_NSEC.write(&mut wire, (ns % 1_000_000_000).to_le_bytes());
+    wire
+}
+
+/// A time in whole seconds and the microseconds left after them.
+pub fn to_timeval(ns: u64) -> [u8; timeval::STRIDE] {
+    let mut wire = [0u8; timeval::STRIDE];
+    timeval::TV_SEC.write(&mut wire, (ns / 1_000_000_000).to_le_bytes());
+    timeval::TV_USEC.write(&mut wire, (ns % 1_000_000_000 / 1_000).to_le_bytes());
     wire
 }
 
@@ -573,11 +598,8 @@ fn clock_getres<C: Caller>(caller: &mut C, id: u64, step_va: u64) -> Result<i64,
 /// of Greenwich. A program may leave out either. The date stays written if the
 /// zone cannot be.
 fn gettimeofday<C: Caller>(caller: &mut C, date_va: u64, zone_va: u64) -> Result<i64, C::Stop> {
-    let mut date = to_timespec(WALL_CLOCK_START.saturating_add(caller.now()?));
-    let (_, below) = date.split_at_mut(8);
-    let ns = u64::from_le_bytes(below.try_into().unwrap_or([0; 8]));
-    below.copy_from_slice(&(ns / 1_000).to_le_bytes());
-    for (va, wire) in [(date_va, &date[..]), (zone_va, &[0; 8])] {
+    let date = to_timeval(WALL_CLOCK_START.saturating_add(caller.now()?));
+    for (va, wire) in [(date_va, &date[..]), (zone_va, &[0; timezone::STRIDE])] {
         if va != 0
             && let Err(errno) = caller.write(va, wire)?
         {
@@ -605,7 +627,7 @@ fn sleep<C: Caller>(
     (base, absolute): (u64, bool),
     time_va: u64,
 ) -> Result<i64, C::Stop> {
-    let mut wire = [0u8; 16];
+    let mut wire = [0u8; timespec::STRIDE];
     if let Err(errno) = caller.read(time_va, &mut wire)? {
         return Ok(errno);
     }
@@ -683,7 +705,7 @@ fn futex_wait<C: Caller>(
     }
     let mut time = None;
     if args[3] != 0 {
-        let mut wire = [0u8; 16];
+        let mut wire = [0u8; timespec::STRIDE];
         if let Err(errno) = caller.read(args[3], &mut wire)? {
             return Ok(errno);
         }

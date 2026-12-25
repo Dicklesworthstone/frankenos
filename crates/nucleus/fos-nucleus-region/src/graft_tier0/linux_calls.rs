@@ -1465,6 +1465,22 @@ impl Calls {
     /// the file `file` new and leave it closed, with 14 bytes. `dir` is a
     /// directory that the program can read.
     pub fn open_files(isa: TargetIsa, file: &str, dir: &str) -> Self {
+        Self::file_program(isa, file, dir, (4, b"017458978901"))
+    }
+
+    /// On Btrfs the third part faults before either of the first two is
+    /// written (Linux 7.0.0-56-generic, x86_64). Ask it every other question too.
+    #[cfg(test)]
+    pub(super) fn open_files_on_btrfs(isa: TargetIsa, file: &str, dir: &str) -> Self {
+        Self::file_program(isa, file, dir, (-EFAULT, b"017895678901"))
+    }
+
+    fn file_program(
+        isa: TargetIsa,
+        file: &str,
+        dir: &str,
+        (written, after_fault): (i64, &[u8; 12]),
+    ) -> Self {
         const B: i64 = -EBADF;
         const F: i64 = -EFAULT;
         const I: i64 = -EINVAL;
@@ -1677,12 +1693,25 @@ impl Calls {
         let whole = calls.room(16, b"0178956789012345");
         calls.ask(pread, &[is(READ_ONLY), whole, is(16), is(0)], 16);
         let list = calls.list(&[(from(4), 2), (from(8), 2), (NOWHERE, 1)]);
-        calls.ask(pwritev, &[is(WRITE_ONLY), list, is(3), is(3)], 4);
+        calls.ask(pwritev, &[is(WRITE_ONLY), list, is(3), is(3)], written);
         calls.ask(seek, &[is(WRITE_ONLY), is(0), is(SEEK_CUR)], 0);
-        let whole = calls.room(16, b"017458978901");
+        let whole = calls.room(16, after_fault);
         calls.ask(pread, &[is(READ_ONLY), whole, is(12), is(0)], 12);
-        calls.ask(pwrite, &[is(WRITE_ONLY), from(8), is(2), is(3)], 2);
-        calls.ask(pwrite, &[is(WRITE_ONLY), from(5), is(3), is(5)], 3);
+        // Start from the same bytes and change only the third address.
+        // Neither write may advance the file position.
+        let restore = |calls: &mut Self| {
+            calls.ask(pwrite, &[is(WRITE_ONLY), from(8), is(2), is(3)], 2);
+            calls.ask(pwrite, &[is(WRITE_ONLY), from(5), is(3), is(5)], 3);
+        };
+        restore(&mut calls);
+        let whole = calls.room(16, b"017895678901");
+        calls.ask(pread, &[is(READ_ONLY), whole, is(12), is(0)], 12);
+        let list = calls.list(&[(from(4), 2), (from(8), 2), (from(0), 1)]);
+        calls.ask(pwritev, &[is(WRITE_ONLY), list, is(3), is(3)], 5);
+        calls.ask(seek, &[is(WRITE_ONLY), is(0), is(SEEK_CUR)], 0);
+        let whole = calls.room(16, b"017458908901");
+        calls.ask(pread, &[is(READ_ONLY), whole, is(12), is(0)], 12);
+        restore(&mut calls);
         let size = Syscall::Ftruncate;
         calls.each(size, FILES, &[ALL], [I; 7]);
         let no = [UNASKED, I, UNASKED, I, I, I, B];

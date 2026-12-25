@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: f395f137d90fe76e1d953d0d23671544537c01e5d144696eea0bae79a91398d8
+//! Registry SHA-256: a0187acd279171b28158f6bc32510d0e9cc4eb575bd4f3b69db65836d6c077ea
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -1387,6 +1387,105 @@ pub mod x86_64 {
             pub const READ_FD_OFFSET: usize = 0;
             pub const WRITE_FD_OFFSET: usize = 4;
         }
+
+        pub mod pollfd {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 4;
+            pub const FD_OFFSET: usize = 0;
+            pub const EVENTS_OFFSET: usize = 4;
+            pub const REVENTS_OFFSET: usize = 6;
+        }
+
+        pub mod timespec {
+            pub const STRIDE: usize = 16;
+            pub const ALIGN: usize = 8;
+            pub const TV_SEC_OFFSET: usize = 0;
+            pub const TV_NSEC_OFFSET: usize = 8;
+        }
+
+        pub mod itimerspec {
+            pub const STRIDE: usize = 32;
+            pub const ALIGN: usize = 8;
+            pub const IT_INTERVAL_OFFSET: usize = 0;
+            pub const IT_VALUE_OFFSET: usize = 16;
+        }
+
+        pub mod timeval {
+            pub const STRIDE: usize = 16;
+            pub const ALIGN: usize = 8;
+            pub const TV_SEC_OFFSET: usize = 0;
+            pub const TV_USEC_OFFSET: usize = 8;
+        }
+
+        pub mod itimerval {
+            pub const STRIDE: usize = 32;
+            pub const ALIGN: usize = 8;
+            pub const IT_INTERVAL_OFFSET: usize = 0;
+            pub const IT_VALUE_OFFSET: usize = 16;
+        }
+
+        pub mod kernel_sigset {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 8;
+            pub const BITS_OFFSET: usize = 0;
+        }
+
+        pub mod pselect6_sigarg {
+            pub const STRIDE: usize = 16;
+            pub const ALIGN: usize = 8;
+            pub const SS_OFFSET: usize = 0;
+            pub const SS_LEN_OFFSET: usize = 8;
+        }
+
+        pub mod counter {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 8;
+            pub const VALUE_OFFSET: usize = 0;
+        }
+
+        pub mod fdset_word {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 8;
+            pub const BITS_OFFSET: usize = 0;
+        }
+
+        pub mod rlimit64 {
+            pub const STRIDE: usize = 16;
+            pub const ALIGN: usize = 8;
+            pub const RLIM_CUR_OFFSET: usize = 0;
+            pub const RLIM_MAX_OFFSET: usize = 8;
+        }
+
+        pub mod cap_header {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 4;
+            pub const VERSION_OFFSET: usize = 0;
+            pub const PID_OFFSET: usize = 4;
+        }
+
+        pub mod cap_data_legacy {
+            pub const STRIDE: usize = 12;
+            pub const ALIGN: usize = 1;
+            pub const BYTES_OFFSET: usize = 0;
+        }
+
+        pub mod cap_data {
+            pub const STRIDE: usize = 24;
+            pub const ALIGN: usize = 1;
+            pub const BYTES_OFFSET: usize = 0;
+        }
+
+        pub mod timezone {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 1;
+            pub const BYTES_OFFSET: usize = 0;
+        }
+
+        pub mod robust_list_head {
+            pub const STRIDE: usize = 24;
+            pub const ALIGN: usize = 1;
+            pub const BYTES_OFFSET: usize = 0;
+        }
     }
 }
 
@@ -1825,10 +1924,109 @@ pub mod aarch64 {
             pub const READ_FD_OFFSET: usize = 0;
             pub const WRITE_FD_OFFSET: usize = 4;
         }
+
+        pub mod pollfd {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 4;
+            pub const FD_OFFSET: usize = 0;
+            pub const EVENTS_OFFSET: usize = 4;
+            pub const REVENTS_OFFSET: usize = 6;
+        }
+
+        pub mod timespec {
+            pub const STRIDE: usize = 16;
+            pub const ALIGN: usize = 8;
+            pub const TV_SEC_OFFSET: usize = 0;
+            pub const TV_NSEC_OFFSET: usize = 8;
+        }
+
+        pub mod itimerspec {
+            pub const STRIDE: usize = 32;
+            pub const ALIGN: usize = 8;
+            pub const IT_INTERVAL_OFFSET: usize = 0;
+            pub const IT_VALUE_OFFSET: usize = 16;
+        }
+
+        pub mod timeval {
+            pub const STRIDE: usize = 16;
+            pub const ALIGN: usize = 8;
+            pub const TV_SEC_OFFSET: usize = 0;
+            pub const TV_USEC_OFFSET: usize = 8;
+        }
+
+        pub mod itimerval {
+            pub const STRIDE: usize = 32;
+            pub const ALIGN: usize = 8;
+            pub const IT_INTERVAL_OFFSET: usize = 0;
+            pub const IT_VALUE_OFFSET: usize = 16;
+        }
+
+        pub mod kernel_sigset {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 8;
+            pub const BITS_OFFSET: usize = 0;
+        }
+
+        pub mod pselect6_sigarg {
+            pub const STRIDE: usize = 16;
+            pub const ALIGN: usize = 8;
+            pub const SS_OFFSET: usize = 0;
+            pub const SS_LEN_OFFSET: usize = 8;
+        }
+
+        pub mod counter {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 8;
+            pub const VALUE_OFFSET: usize = 0;
+        }
+
+        pub mod fdset_word {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 8;
+            pub const BITS_OFFSET: usize = 0;
+        }
+
+        pub mod rlimit64 {
+            pub const STRIDE: usize = 16;
+            pub const ALIGN: usize = 8;
+            pub const RLIM_CUR_OFFSET: usize = 0;
+            pub const RLIM_MAX_OFFSET: usize = 8;
+        }
+
+        pub mod cap_header {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 4;
+            pub const VERSION_OFFSET: usize = 0;
+            pub const PID_OFFSET: usize = 4;
+        }
+
+        pub mod cap_data_legacy {
+            pub const STRIDE: usize = 12;
+            pub const ALIGN: usize = 1;
+            pub const BYTES_OFFSET: usize = 0;
+        }
+
+        pub mod cap_data {
+            pub const STRIDE: usize = 24;
+            pub const ALIGN: usize = 1;
+            pub const BYTES_OFFSET: usize = 0;
+        }
+
+        pub mod timezone {
+            pub const STRIDE: usize = 8;
+            pub const ALIGN: usize = 1;
+            pub const BYTES_OFFSET: usize = 0;
+        }
+
+        pub mod robust_list_head {
+            pub const STRIDE: usize = 24;
+            pub const ALIGN: usize = 1;
+            pub const BYTES_OFFSET: usize = 0;
+        }
     }
 }
 
-/// Flags every ISA observes with the same value.
+/// Flags and layouts shared by all ISAs.
 pub mod common {
     pub mod open {
         pub const O_RDONLY: u64 = 0;
@@ -2447,5 +2645,106 @@ pub mod common {
         pub const GRND_NONBLOCK: u64 = 1;
         pub const GRND_RANDOM: u64 = 2;
         pub const GRND_INSECURE: u64 = 4;
+    }
+
+    pub mod layout {
+        /// A field at a fixed byte offset in one measured record.
+        pub struct Field<const SIZE: usize, const AT: usize, const WIDTH: usize>;
+
+        impl<const SIZE: usize, const AT: usize, const WIDTH: usize> Field<SIZE, AT, WIDTH> {
+            pub fn read(self, record: &[u8; SIZE]) -> [u8; WIDTH] {
+                const { assert!(AT + WIDTH <= SIZE) };
+                core::array::from_fn(|i| record[AT + i])
+            }
+
+            pub fn write(self, record: &mut [u8; SIZE], value: [u8; WIDTH]) {
+                const { assert!(AT + WIDTH <= SIZE) };
+                record[AT..AT + WIDTH].copy_from_slice(&value);
+            }
+        }
+
+        pub mod pollfd {
+            pub use super::super::super::x86_64::layout::pollfd::*;
+            pub const FD: super::Field<STRIDE, FD_OFFSET, 4> = super::Field;
+            pub const EVENTS: super::Field<STRIDE, EVENTS_OFFSET, 2> = super::Field;
+            pub const REVENTS: super::Field<STRIDE, REVENTS_OFFSET, 2> = super::Field;
+        }
+
+        pub mod timespec {
+            pub use super::super::super::x86_64::layout::timespec::*;
+            pub const TV_SEC: super::Field<STRIDE, TV_SEC_OFFSET, 8> = super::Field;
+            pub const TV_NSEC: super::Field<STRIDE, TV_NSEC_OFFSET, 8> = super::Field;
+        }
+
+        pub mod itimerspec {
+            pub use super::super::super::x86_64::layout::itimerspec::*;
+            pub const IT_INTERVAL: super::Field<STRIDE, IT_INTERVAL_OFFSET, 16> = super::Field;
+            pub const IT_VALUE: super::Field<STRIDE, IT_VALUE_OFFSET, 16> = super::Field;
+        }
+
+        pub mod timeval {
+            pub use super::super::super::x86_64::layout::timeval::*;
+            pub const TV_SEC: super::Field<STRIDE, TV_SEC_OFFSET, 8> = super::Field;
+            pub const TV_USEC: super::Field<STRIDE, TV_USEC_OFFSET, 8> = super::Field;
+        }
+
+        pub mod itimerval {
+            pub use super::super::super::x86_64::layout::itimerval::*;
+            pub const IT_INTERVAL: super::Field<STRIDE, IT_INTERVAL_OFFSET, 16> = super::Field;
+            pub const IT_VALUE: super::Field<STRIDE, IT_VALUE_OFFSET, 16> = super::Field;
+        }
+
+        pub mod kernel_sigset {
+            pub use super::super::super::x86_64::layout::kernel_sigset::*;
+            pub const BITS: super::Field<STRIDE, BITS_OFFSET, 8> = super::Field;
+        }
+
+        pub mod pselect6_sigarg {
+            pub use super::super::super::x86_64::layout::pselect6_sigarg::*;
+            pub const SS: super::Field<STRIDE, SS_OFFSET, 8> = super::Field;
+            pub const SS_LEN: super::Field<STRIDE, SS_LEN_OFFSET, 8> = super::Field;
+        }
+
+        pub mod counter {
+            pub use super::super::super::x86_64::layout::counter::*;
+            pub const VALUE: super::Field<STRIDE, VALUE_OFFSET, 8> = super::Field;
+        }
+
+        pub mod fdset_word {
+            pub use super::super::super::x86_64::layout::fdset_word::*;
+            pub const BITS: super::Field<STRIDE, BITS_OFFSET, 8> = super::Field;
+        }
+
+        pub mod rlimit64 {
+            pub use super::super::super::x86_64::layout::rlimit64::*;
+            pub const RLIM_CUR: super::Field<STRIDE, RLIM_CUR_OFFSET, 8> = super::Field;
+            pub const RLIM_MAX: super::Field<STRIDE, RLIM_MAX_OFFSET, 8> = super::Field;
+        }
+
+        pub mod cap_header {
+            pub use super::super::super::x86_64::layout::cap_header::*;
+            pub const VERSION: super::Field<STRIDE, VERSION_OFFSET, 4> = super::Field;
+            pub const PID: super::Field<STRIDE, PID_OFFSET, 4> = super::Field;
+        }
+
+        pub mod cap_data_legacy {
+            pub use super::super::super::x86_64::layout::cap_data_legacy::*;
+            pub const BYTES: super::Field<STRIDE, BYTES_OFFSET, 12> = super::Field;
+        }
+
+        pub mod cap_data {
+            pub use super::super::super::x86_64::layout::cap_data::*;
+            pub const BYTES: super::Field<STRIDE, BYTES_OFFSET, 24> = super::Field;
+        }
+
+        pub mod timezone {
+            pub use super::super::super::x86_64::layout::timezone::*;
+            pub const BYTES: super::Field<STRIDE, BYTES_OFFSET, 8> = super::Field;
+        }
+
+        pub mod robust_list_head {
+            pub use super::super::super::x86_64::layout::robust_list_head::*;
+            pub const BYTES: super::Field<STRIDE, BYTES_OFFSET, 24> = super::Field;
+        }
     }
 }

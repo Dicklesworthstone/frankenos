@@ -927,6 +927,22 @@ mod tests {
         }
     }
 
+    // The first field is the mount ID. A bind mount and any optional fields
+    // come before the separator. A device number or path prefix is ambiguous.
+    fn mount_kind(mounts: &str, id: u64) -> Option<&str> {
+        let mut rows = mounts.lines().filter(|row| {
+            row.split_ascii_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                == Some(id)
+        });
+        let row = rows.next()?;
+        if rows.next().is_some() {
+            return None;
+        }
+        row.split_once(" - ")?.1.split_ascii_whitespace().next()
+    }
+
     #[test]
     #[cfg_attr(not(target_os = "linux"), ignore = "asks a Linux kernel")]
     fn fos_gmu0o_3_7_this_linux_answers_on_files_as_recorded() {
@@ -934,19 +950,56 @@ mod tests {
         {
             extern crate std;
             use crate::graft_tier0::linux_calls::{place_to_work, this_isa};
+            use std::fs;
+            use std::os::fd::AsRawFd;
+            use std::path::{Path, PathBuf};
+            use std::string::String;
 
-            let place = place_to_work("files", |_| true);
-            let file = place.join("file");
-            let (at, dir) = (file.to_str().unwrap(), place.to_str().unwrap());
-            let calls = Calls::open_files(this_isa(), at, dir);
-            let wrong = calls.wrong_on_this_linux("file-calls");
-            assert!(wrong.is_empty(), "{wrong:#?}");
-            assert_eq!(std::fs::read(&file).unwrap(), b"01789567\0\0\0\0\0\0");
-            std::fs::remove_file(&file).unwrap();
-            let wrong = Calls::flags(this_isa(), at, dir).wrong_on_this_linux("file-flags");
-            assert!(wrong.is_empty(), "{wrong:#?}");
-            std::fs::remove_file(&file).unwrap();
-            std::fs::remove_dir(&place).unwrap();
+            // Identify the open directory before asking about the write.
+            // See proc_pid_fdinfo(5) and proc_pid_mountinfo(5).
+            fn kind(place: &Path) -> String {
+                let dir = fs::File::open(place).unwrap();
+                let info = std::format!("/proc/self/fdinfo/{}", dir.as_raw_fd());
+                let id = fs::read_to_string(info)
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("mnt_id:"))
+                    .expect("the directory's mount")
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let mounts = fs::read("/proc/self/mountinfo").unwrap();
+                let table = String::from_utf8_lossy(&mounts);
+                String::from(mount_kind(&table, id).expect("one mount by this ID"))
+            }
+
+            fn check(place: PathBuf) -> String {
+                let fs_kind = kind(&place);
+                std::eprintln!("checking file calls on {fs_kind}");
+                let file = place.join("file");
+                let (at, dir) = (file.to_str().unwrap(), place.to_str().unwrap());
+                let calls = if fs_kind == "btrfs" {
+                    Calls::open_files_on_btrfs(this_isa(), at, dir)
+                } else {
+                    Calls::open_files(this_isa(), at, dir)
+                };
+                let wrong = calls.wrong_on_this_linux("file-calls");
+                assert!(wrong.is_empty(), "{fs_kind}: {wrong:#?}");
+                assert_eq!(fs::read(&file).unwrap(), b"01789567\0\0\0\0\0\0");
+                fs::remove_file(&file).unwrap();
+                let wrong = Calls::flags(this_isa(), at, dir).wrong_on_this_linux("file-flags");
+                assert!(wrong.is_empty(), "{fs_kind}: {wrong:#?}");
+                fs::remove_file(&file).unwrap();
+                assert_eq!(kind(&place), fs_kind);
+                fs::remove_dir(&place).unwrap();
+                fs_kind
+            }
+
+            // Keep the original filesystem as well as the Linux reference.
+            if check(place_to_work("files", |_| true)) != "tmpfs" {
+                let reference = place_to_work("files-ref", |p| kind(p) == "tmpfs");
+                assert_eq!(check(reference), "tmpfs");
+            }
         }
     }
 
@@ -1246,6 +1299,15 @@ mod tests {
     /// Every answer, and every byte the calls leave in memory, can fail the check.
     #[test]
     fn fos_gmu0o_3_7_the_check_notices_each_wrong_answer_on_files() {
+        let mounts = "12 1 0:5 / /tmp rw shared:9 - tmpfs tmpfs rw\n\
+                      123 1 0:5 /dir /tmp/other rw - btrfs /dev/sda rw\n";
+        assert_eq!(mount_kind(mounts, 12), Some("tmpfs"));
+        assert_eq!(mount_kind(mounts, 123), Some("btrfs"));
+        assert_eq!(mount_kind(mounts, 1), None);
+        assert_eq!(mount_kind("12 1 0:5 / /tmp rw tmpfs", 12), None);
+        assert_eq!(mount_kind("12 rw - tmpfs\n12 rw - btrfs", 12), None);
+        Calls::open_files_on_btrfs(TargetIsa::X86_64, "/calls", "/files")
+            .assert_each_mistake_shows(0);
         Calls::open_files(TargetIsa::X86_64, "/calls", "/files").assert_each_mistake_shows(0);
         Calls::other_files(TargetIsa::X86_64).assert_each_mistake_shows(0);
         Calls::flags(TargetIsa::X86_64, "/calls", "/files").assert_each_mistake_shows(0);

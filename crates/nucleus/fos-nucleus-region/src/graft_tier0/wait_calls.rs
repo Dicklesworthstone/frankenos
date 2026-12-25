@@ -12,7 +12,7 @@
 //! All of this was asked of a running Linux. The questions and the answers are in
 //! `linux_calls.rs`.
 
-use super::calls::{from_timespec, to_timespec, waiting_clock};
+use super::calls::{from_sigset, from_timespec, to_timespec, to_timeval, waiting_clock};
 use super::file_calls::{Files, Part, Way, part_by_part};
 use super::linux_abi::{
     Syscall, aarch64,
@@ -21,6 +21,10 @@ use super::linux_abi::{
         epoll_flag::{EPOLLET, EPOLLEXCLUSIVE, EPOLLONESHOT, EPOLLWAKEUP},
         errno::{EAGAIN, EBADF, EEXIST, EFAULT, EINVAL, ELOOP, ENOENT, ENOMEM, ENOSPC, EPERM},
         eventfd::EFD_SEMAPHORE,
+        layout::{
+            counter, fdset_word, itimerspec, kernel_sigset, pollfd, pselect6_sigarg, timespec,
+            timeval,
+        },
         open::{O_CLOEXEC, O_NONBLOCK},
         poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM},
         timerfd_flag::{TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET},
@@ -175,7 +179,7 @@ impl Timer {
     }
 
     /// Its `itimerspec`: how often it expires, and how long until it does next.
-    fn spec(&self, now: u64) -> [u8; TIMES_BYTES] {
+    fn spec(&self, now: u64) -> [u8; itimerspec::STRIDE] {
         let now = now.saturating_add(self.base);
         let left = self.next.map_or(0, |next| match now.checked_sub(next) {
             None => next - now,
@@ -183,18 +187,12 @@ impl Timer {
                 .checked_rem(self.every)
                 .map_or(0, |over| self.every - over),
         });
-        let mut wire = [0; TIMES_BYTES];
-        let (every, first) = wire.split_at_mut(TIME_BYTES);
-        every.copy_from_slice(&to_timespec(self.every));
-        first.copy_from_slice(&to_timespec(left));
+        let mut wire = [0; itimerspec::STRIDE];
+        itimerspec::IT_INTERVAL.write(&mut wire, to_timespec(self.every));
+        itimerspec::IT_VALUE.write(&mut wire, to_timespec(left));
         wire
     }
 }
-
-/// The bytes of a `timespec`, and of a `timeval`.
-const TIME_BYTES: usize = 16;
-/// The bytes of an `itimerspec`.
-const TIMES_BYTES: usize = 2 * TIME_BYTES;
 
 /// The one of the timers in `files` that expired first, of those that have by `now` and
 /// whose sets do not know it yet. [`Made::rang`] says that they do.
@@ -690,7 +688,7 @@ fn timer_of<W: Waiting>(caller: &mut W, fd: u32) -> Result<&mut Timer, i64> {
 
 fn set_timer<W: Waiting>(caller: &mut W, args: [u64; 6]) -> Result<i64, W::Stop> {
     let [fd, flags, new_va, old_va, ..] = args;
-    let mut wire = [0; TIMES_BYTES];
+    let mut wire = [0; itimerspec::STRIDE];
     if let Err(errno) = caller.read(new_va, &mut wire)? {
         return Ok(errno);
     }
@@ -698,8 +696,9 @@ fn set_timer<W: Waiting>(caller: &mut W, args: [u64; 6]) -> Result<i64, W::Stop>
     if low(flags) & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
         return Ok(-EINVAL);
     }
-    let (every, first) = wire.split_at(TIME_BYTES);
-    let Some(times) = from_timespec(every).zip(from_timespec(first)) else {
+    let every = itimerspec::IT_INTERVAL.read(&wire);
+    let first = itimerspec::IT_VALUE.read(&wire);
+    let Some(times) = from_timespec(&every).zip(from_timespec(&first)) else {
         return Ok(-EINVAL);
     };
     let now = caller.now()?;
@@ -744,9 +743,6 @@ pub fn transfer<W: Waiting>(
     }
 }
 
-/// The bytes that a read of a counter or a timer gives, and that a write takes.
-const NUMBER_BYTES: usize = 8;
-
 fn take<W: Waiting>(
     caller: &mut W,
     (fd, file): (u32, u64),
@@ -755,7 +751,7 @@ fn take<W: Waiting>(
     let room = parts
         .iter()
         .fold(0u64, |sum, part| sum.saturating_add(part.1));
-    if room < NUMBER_BYTES as u64 {
+    if room < counter::STRIDE as u64 {
         return Ok(-EINVAL);
     }
     let (number, is_timer) = loop {
@@ -784,19 +780,20 @@ fn take<W: Waiting>(
     };
     // What the program has no place for is lost. A timer says how much it could
     // give before that, and a counter does not.
-    let bytes = number.to_le_bytes();
+    let mut bytes = [0; counter::STRIDE];
+    counter::VALUE.write(&mut bytes, number.to_le_bytes());
     let mut rest = bytes.as_slice();
     for &(va, len) in parts {
         let (piece, more) = rest.split_at(rest.len().min(len as usize));
         if !piece.is_empty()
             && let Err(errno) = caller.write(va, piece)?
         {
-            let given = (NUMBER_BYTES - rest.len()) as i64;
+            let given = (counter::STRIDE - rest.len()) as i64;
             return Ok(if is_timer && given > 0 { given } else { errno });
         }
         rest = more;
     }
-    Ok(NUMBER_BYTES as i64)
+    Ok(counter::STRIDE as i64)
 }
 
 /// Add the number in `part` to a counter.
@@ -805,14 +802,14 @@ fn grow<W: Waiting>(
     (fd, file): (u32, u64),
     (va, len): Part,
 ) -> Result<i64, W::Stop> {
-    if len != NUMBER_BYTES as u64 {
+    if len != counter::STRIDE as u64 {
         return Ok(-EINVAL);
     }
-    let mut wire = [0; NUMBER_BYTES];
+    let mut wire = [0; counter::STRIDE];
     if let Err(errno) = caller.read(va, &mut wire)? {
         return Ok(errno);
     }
-    let more = u64::from_le_bytes(wire);
+    let more = u64::from_le_bytes(counter::VALUE.read(&wire));
     if more == u64::MAX {
         return Ok(-EINVAL);
     }
@@ -822,7 +819,7 @@ fn grow<W: Waiting>(
         {
             counter.value += more;
             caller.sets().0.news(file, POLLIN);
-            return Ok(NUMBER_BYTES as i64);
+            return Ok(counter::STRIDE as i64);
         }
         if waits(caller, fd) {
             caller.want_room(file, more);
@@ -852,26 +849,25 @@ pub enum Clock {
 }
 
 impl Clock {
-    fn read(self, wire: &[u8; TIME_BYTES]) -> Option<u64> {
+    fn read(self, wire: &[u8; timespec::STRIDE]) -> Option<u64> {
         if self == Self::Nanoseconds {
             return from_timespec(wire);
         }
-        let (sec, micros) = wire.split_first_chunk::<8>()?;
-        let micros = i64::from_le_bytes(micros.try_into().ok()?);
+        let sec = i64::from_le_bytes(timeval::TV_SEC.read(wire));
+        let micros = i64::from_le_bytes(timeval::TV_USEC.read(wire));
         // The microseconds may be whole seconds too.
-        let sec = i64::from_le_bytes(*sec).checked_add(micros / 1_000_000)?;
+        let sec = sec.checked_add(micros / 1_000_000)?;
         let micros = u64::try_from(micros % 1_000_000).ok()?;
         let ns = u64::try_from(sec).ok()?.saturating_mul(1_000_000_000);
         Some(ns.saturating_add(micros * 1_000))
     }
 
     /// What stands in the program's memory for so many nanoseconds.
-    pub fn write(self, ns: u64) -> [u8; TIME_BYTES] {
-        let mut wire = to_timespec(ns);
-        if self == Self::Microseconds {
-            wire[8..].copy_from_slice(&(ns % 1_000_000_000 / 1_000).to_le_bytes());
+    pub fn write(self, ns: u64) -> [u8; timespec::STRIDE] {
+        match self {
+            Self::Nanoseconds => to_timespec(ns),
+            Self::Microseconds => to_timeval(ns),
         }
-        wire
     }
 }
 
@@ -884,7 +880,7 @@ fn time<W: Waiting>(
     if va == 0 {
         return Ok(Ok(None));
     }
-    let mut wire = [0; TIME_BYTES];
+    let mut wire = [0; timespec::STRIDE];
     Ok(match caller.read(va, &mut wire)? {
         Ok(()) => clock.read(&wire).map(Some).ok_or(-EINVAL),
         Err(errno) => Err(errno),
@@ -893,17 +889,16 @@ fn time<W: Waiting>(
 
 /// Block the signals at `va` until the call returns, if there are any.
 fn block<W: Waiting>(caller: &mut W, (va, size): (u64, u64)) -> Result<Result<(), i64>, W::Stop> {
-    const SIGNALS_BYTES: usize = 8;
     if va == 0 {
         return Ok(Ok(()));
     }
-    if size != SIGNALS_BYTES as u64 {
+    if size != kernel_sigset::STRIDE as u64 {
         return Ok(Err(-EINVAL));
     }
-    let mut wire = [0; SIGNALS_BYTES];
+    let mut wire = [0; kernel_sigset::STRIDE];
     let read = caller.read(va, &mut wire)?;
     if read.is_ok() {
-        caller.block(u64::from_le_bytes(wire));
+        caller.block(from_sigset(&wire));
     }
     Ok(read)
 }
@@ -914,12 +909,12 @@ fn mask_of_select<W: Waiting>(caller: &mut W, va: u64) -> Result<Result<(u64, u6
     if va == 0 {
         return Ok(Ok((0, 0)));
     }
-    let mut wire = [0; 16];
+    let mut wire = [0; pselect6_sigarg::STRIDE];
     if let Err(errno) = caller.read(va, &mut wire)? {
         return Ok(Err(errno));
     }
-    let [at, size] = [&wire[..8], &wire[8..]]
-        .map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default()));
+    let at = u64::from_le_bytes(pselect6_sigarg::SS.read(&wire));
+    let size = u64::from_le_bytes(pselect6_sigarg::SS_LEN.read(&wire));
     Ok(Ok((at, size)))
 }
 
@@ -976,17 +971,14 @@ fn until_found<W: Waiting>(
 /// What a poll finds of a file that nothing can wait for.
 const READY: u32 = READS | WRITES;
 
-/// `struct pollfd` as `poll(2)` declares it.
+/// A pending request and its answer, kept across a wait.
 #[derive(Clone, Copy)]
-#[repr(C)]
 struct Polled {
     fd: i32,
     bits: u16,
     found: u16,
 }
 
-/// What one of them takes in the memory of the program.
-const EACH: usize = size_of::<Polled>();
 /// How many are copied at a time.
 const BATCH: usize = 32;
 
@@ -995,24 +987,26 @@ fn poll<W: Waiting>(
     (list_va, count): (u64, u64),
     most: Option<u64>,
 ) -> Result<End, W::Stop> {
+    use pollfd::STRIDE;
+
     let count = count as u32;
     if count > caller.limit() {
         return Ok((-EINVAL, None));
     }
     let mut list = FallibleVec::new();
     for first in (0..count as usize).step_by(BATCH) {
-        let mut wire = [0; EACH * BATCH];
-        let wire = &mut wire[..EACH * (count as usize - first).min(BATCH)];
-        let Some(va) = list_va.checked_add((first * EACH) as u64) else {
+        let mut wire = [0; STRIDE * BATCH];
+        let wire = &mut wire[..STRIDE * (count as usize - first).min(BATCH)];
+        let Some(va) = list_va.checked_add((first * STRIDE) as u64) else {
             return Ok((-EFAULT, None));
         };
         if let Err(errno) = caller.read(va, wire)? {
             return Ok((errno, None));
         }
-        for &[a, b, c, d, low, high, ..] in wire.as_chunks::<EACH>().0 {
+        for entry in wire.as_chunks::<STRIDE>().0 {
             let one = Polled {
-                fd: i32::from_le_bytes([a, b, c, d]),
-                bits: u16::from_le_bytes([low, high]),
+                fd: i32::from_le_bytes(pollfd::FD.read(entry)),
+                bits: u16::from_le_bytes(pollfd::EVENTS.read(entry)),
                 found: 0,
             };
             if list.try_push(one, Files::budget(caller)).is_err() {
@@ -1048,14 +1042,14 @@ fn poll<W: Waiting>(
         return Ok(end);
     }
     for (at, list) in list.as_slice().chunks(BATCH).enumerate() {
-        let mut wire = [0; EACH * BATCH];
-        for (wire, one) in wire.as_chunks_mut::<EACH>().0.iter_mut().zip(list) {
-            wire[..4].copy_from_slice(&one.fd.to_le_bytes());
-            wire[4..6].copy_from_slice(&one.bits.to_le_bytes());
-            wire[6..].copy_from_slice(&one.found.to_le_bytes());
+        let mut wire = [0; STRIDE * BATCH];
+        for (wire, one) in wire.as_chunks_mut::<STRIDE>().0.iter_mut().zip(list) {
+            pollfd::FD.write(wire, one.fd.to_le_bytes());
+            pollfd::EVENTS.write(wire, one.bits.to_le_bytes());
+            pollfd::REVENTS.write(wire, one.found.to_le_bytes());
         }
-        let va = list_va + (at * BATCH * EACH) as u64;
-        if let Err(errno) = caller.write(va, &wire[..EACH * list.len()])? {
+        let va = list_va + (at * BATCH * STRIDE) as u64;
+        if let Err(errno) = caller.write(va, &wire[..STRIDE * list.len()])? {
             return Ok((errno, end.1));
         }
     }
@@ -1075,27 +1069,28 @@ fn select<W: Waiting>(caller: &mut W, args: [u64; 6], most: Option<u64>) -> Resu
         return Ok((-EINVAL, None));
     };
     let count = count.min(caller.table()) as usize;
-    let words = count.div_ceil(64).min(SELECT_WORDS);
+    const BITS: usize = fdset_word::STRIDE * u8::BITS as usize;
+    let words = count.div_ceil(BITS).min(SELECT_WORDS);
     let mut asked = [[0u64; SELECT_WORDS]; 3];
     for (asked, &va) in asked.iter_mut().zip(&args[1..4]) {
         if va == 0 {
             continue;
         }
-        let mut wire = [0; SELECT_WORDS * 8];
-        if let Err(errno) = caller.read(va, &mut wire[..words * 8])? {
+        let mut wire = [0; SELECT_WORDS * fdset_word::STRIDE];
+        if let Err(errno) = caller.read(va, &mut wire[..words * fdset_word::STRIDE])? {
             return Ok((errno, None));
         }
         for (at, (asked, wire)) in asked.iter_mut().zip(wire.as_chunks().0).enumerate() {
             // The last word may have bits from the count up, which ask nothing.
-            let counts = count.saturating_sub(at * 64).min(64);
-            let counted = u64::MAX.checked_shr(64 - counts as u32).unwrap_or(0);
-            *asked = u64::from_le_bytes(*wire) & counted;
+            let counts = count.saturating_sub(at * BITS).min(BITS);
+            let counted = u64::MAX.checked_shr((BITS - counts) as u32).unwrap_or(0);
+            *asked = u64::from_le_bytes(fdset_word::BITS.read(wire)) & counted;
         }
     }
-    let has = |bits: &Bits, fd: usize| bits[fd / 64] >> (fd % 64) & 1 != 0;
+    let has = |bits: &Bits, fd: usize| bits[fd / BITS] >> (fd % BITS) & 1 != 0;
     // What shows that a descriptor is to be in each set.
     let ways = [READS | ALWAYS, WRITES | POLLWRBAND | POLLERR, 0];
-    let numbers = 0..words * 64;
+    let numbers = 0..words * BITS;
     for fd in numbers.clone() {
         let mut each = asked.iter().zip(ways).filter(|(asked, _)| has(asked, fd));
         let Some((_, first)) = each.next() else {
@@ -1122,7 +1117,7 @@ fn select<W: Waiting>(caller: &mut W, args: [u64; 6], most: Option<u64>) -> Resu
                 .map(|file| caller.shows(file).unwrap_or(READY));
             for ((asked, found), way) in asked.iter().zip(&mut found).zip(ways) {
                 if has(asked, fd) && shows.is_none_or(|shows| shows & way != 0) {
-                    found[fd / 64] |= 1 << (fd % 64);
+                    found[fd / BITS] |= 1 << (fd % BITS);
                     ready += 1;
                 }
             }
@@ -1136,11 +1131,11 @@ fn select<W: Waiting>(caller: &mut W, args: [u64; 6], most: Option<u64>) -> Resu
         if va == 0 {
             continue;
         }
-        let mut wire = [0; SELECT_WORDS * 8];
+        let mut wire = [0; SELECT_WORDS * fdset_word::STRIDE];
         for (wire, found) in wire.as_chunks_mut().0.iter_mut().zip(found) {
-            *wire = found.to_le_bytes();
+            fdset_word::BITS.write(wire, found.to_le_bytes());
         }
-        if let Err(errno) = caller.write(va, &wire[..words * 8])? {
+        if let Err(errno) = caller.write(va, &wire[..words * fdset_word::STRIDE])? {
             return Ok((errno, end.1));
         }
     }
