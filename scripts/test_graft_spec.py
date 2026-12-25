@@ -29,6 +29,7 @@ CONSTANTS = ROOT / "registries/linux_abi_constants.json"
 CENSUS = ROOT / "registries/linux_abi_census.json"
 TIER0 = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0.rs"
 CALLS = TIER0.with_suffix("") / "calls.rs"
+CONSOLE = TIER0.with_suffix("") / "console.rs"
 STAT_CALLS = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/stat_calls.rs"
 WAIT_CALLS = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/wait_calls.rs"
 CONSUMER = ROOT / "crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs"
@@ -337,12 +338,25 @@ def check_constant_rows(rows, observed, section, groups):
     wanted = [(group, name) for group, names in groups.items() for name in names]
     if len(rows) != len(wanted):
         raise ValueError(f"wrong constant {section} inventory")
+    if "sock" in groups:
+        for isa in ARCHES:
+            kinds = observed[isa]["sock"]
+            packet, mask = kinds.get("SOCK_PACKET"), kinds.get("SOCK_TYPE_MASK")
+            if (set(kinds) != set(constant_probe.SOCK)
+                    or any(type(v) is not int for v in kinds.values())
+                    or len(set(kinds.values())) != len(kinds)
+                    or not 0 < packet < mask < 32 or mask & (mask + 1)
+                    or any(not 0 < v < packet for k, v in kinds.items()
+                           if k not in ("SOCK_PACKET", "SOCK_TYPE_MASK"))):
+                raise ValueError("wrong socket type field")
     key = "nr" if section == "syscalls" else "value"
     for group, name in wanted:
         expected = {"name": name, **({"status": "absent"} if section == "syscalls" else {"group": group})}
         for isa in ARCHES:
             isa_group = observed[isa][group]
             if name in isa_group:
+                if group == "dirent" and (type(isa_group[name]) is not int or not 0 < isa_group[name] < 256):
+                    raise ValueError(f"wrong constant {group}.{name}")
                 expected.update({f"{isa}_{key}": isa_group[name],
                                  f"{isa}_source": f"probe:constants-v1-{isa}"})
             elif isa == "aarch64" and section == "syscalls" and name in constant_probe.SYSCALLS_X86_ONLY:
@@ -393,8 +407,11 @@ def check_consumer(module, rows):
                 f"{measured[0]['fields'][key]['span']}> = super::Field;" for key in fields]
         if [line.strip() for line in sub.splitlines()] != [uses, *want]:
             raise ValueError(f"common layout {name} differs from the observation")
+    if "CONSOLE_TERMIOS" in common:
+        raise ValueError("console settings in common")
     for isa in ARCHES:
         block = module.split(f"\npub mod {isa} {{\n", 1)[-1].split("\n}\n", 1)[0]
+        check_console(block, isa, observed[isa])
         arms = re.findall(r"^            (\d+) => Some\(Syscall::(\w+)\),$", block, re.M)
         expected = sorted(
             (str(r[f"{isa}_nr"]), camel(r["name"]))
@@ -468,7 +485,7 @@ def boot_file_bypasses(label, text):
         for i, line in enumerate(text.splitlines(), 1)
         if re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+LinuxSyscall\b", line)
     ]
-    if label in ("calls.rs", "wait_calls.rs", "nucleus/signal.rs", "nucleus.rs"):
+    if label in ("calls.rs", "console.rs", "wait_calls.rs", "nucleus/signal.rs", "nucleus.rs"):
         # A cfg(test) item can be followed by production code. Keep all
         # lines, including continuations of a type or a slice expression.
         code = re.sub(r"//[^\n]*", "", text)
@@ -477,7 +494,7 @@ def boot_file_bypasses(label, text):
                 (r"\bfrom_timespec\s*\([^;{}]*?\+\s*16(?:_?usize)?\b", "handwritten timespec size"),
             )
         else:
-            width = r"(?:8|12|16|24|32)(?:_?usize)?\s*\]"
+            width = r"(?:8|12|16|24|32|36)(?:_?usize)?\s*\]"
             rules = (
                 (r"\bsize_of\s*::\s*<\s*Polled\s*>", "host pollfd size"),
                 (r"=\s*\[\s*0(?:_?u8)?\s*;\s*" + width, "handwritten structure size"),
@@ -569,8 +586,21 @@ def check_layout_rows(rows, observed):
                 record = observed[isa]["layouts"][lname]
                 expected.update({f"{isa}_offset": record["fields"][name]["offset"], f"{isa}_stride": record["stride"],
                                  f"{isa}_align": record["align"], f"{isa}_source": f"probe:sentinel-v1-{isa}"})
+                if lname == "kernel_termios":
+                    offset = record["fields"][name]["offset"]
+                    end = offset + record["fields"][name]["span"]
+                    expected[f"{isa}_console"] = bytes.fromhex(observed[isa]["console"])[offset:end].hex()
             if sum(row == expected for row in rows) != 1:
                 raise ValueError(f"wrong layout {lname}.{name}")
+
+
+def check_console(module, isa, observed):
+    prefix = "pub const CONSOLE_TERMIOS:"
+    size = observed["layouts"]["kernel_termios"]["stride"]
+    values = list(bytes.fromhex(observed["console"]))
+    actual = [line.strip() for line in module.splitlines() if line.strip().startswith(prefix)]
+    if len(values) != size or actual != [f"{prefix} [u8; {size}] = {values};"]:
+        raise ValueError(f"{isa}: wrong console settings")
 
 
 def generated_layouts(module, isa, layouts):
@@ -729,6 +759,50 @@ def compiled_probe_violations(source_text):
     return found
 
 
+def check_console_faults(observation):
+    """Measure the writable prefix before a fault on the reference serial controls."""
+    import ctypes
+    import fcntl
+    import mmap
+    import termios
+
+    lib = ctypes.CDLL(None, use_errno=True)
+    lib.syscall.restype = ctypes.c_long
+    number = observation["shared_calls"]["ioctl"]
+    page = mmap.PAGESIZE
+    word = ctypes.sizeof(ctypes.c_ulong)
+    master, line = os.openpty()
+    try:
+        with mmap.mmap(-1, page * 2, flags=mmap.MAP_PRIVATE) as area:
+            # All addresses belong to this anonymous mapping. The second
+            # page remains readable so that a store past the edge is visible.
+            edge = ctypes.addressof(ctypes.c_ubyte.from_buffer(area)) + page
+            area[page:] = b"!" * page
+            if lib.mprotect(ctypes.c_void_p(edge), ctypes.c_size_t(page), mmap.PROT_READ):
+                raise OSError(ctypes.get_errno(), "mprotect")
+            for key, request in (("kernel_termios", termios.TCGETS), ("winsize", termios.TIOCGWINSZ)):
+                size = observation["layouts"][key]["stride"]
+                full = fcntl.ioctl(line, request, bytes(size))
+                for room in range(size + 2):
+                    for sentinel in layout_probe.SENTINELS:
+                        fill = bytes([sentinel])
+                        area[:page] = fill * page
+                        result = lib.syscall(ctypes.c_long(number), line, request, ctypes.c_void_p(edge - room))
+                        if result == -1:
+                            result = -ctypes.get_errno()
+                        fault = room < size
+                        written = min(room, size)
+                        if fault and observation["isa"] == "aarch64" and room:
+                            written = max(1, room // word * word)
+                        expected = fill * (page - room) + full[:written] + fill * (room - written)
+                        if (result != (-errno.EFAULT if fault else 0)
+                                or area[:page] != expected or area[page:] != b"!" * page):
+                            raise ValueError(f"console_copy_{key}_{room}")
+    finally:
+        os.close(line)
+        os.close(master)
+
+
 def probe_layouts():
     """Compare the local Linux observations with the retained measurements and generated tables."""
     total_fields = sum(len(fields) for fields in LAYOUT_SPECS.values())
@@ -739,10 +813,12 @@ def probe_layouts():
         check_registry(rows)
         module = gen.render_rust_module(gen.validate_and_extract(rows, isa), digest)
         verified = generated_layouts(module, isa, observation["layouts"])
+        check_console(module, isa, observation)
+        check_console_faults(observation)
         retained = json.loads(LAYOUTS.read_text())[isa]
         first = None
         for key in ("source", "isa", "embedding", "observer_sha256", "probe_c_sha256",
-                    "alignments", "sentinels", "variants", "layouts"):
+                    "alignments", "sentinels", "variants", "layouts", "console"):
             if retained[key] != observation[key]:
                 first = key
                 break
@@ -968,6 +1044,38 @@ class GraftSpec(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "wrong layout utsname.sysname"):
                 check_registry(bad_uts)
 
+    def test_console_settings_are_bound_to_each_isa_and_compiler(self):
+        observed = json.loads(LAYOUTS.read_text())
+        extracted = {isa: gen.validate_and_extract(self.rows, isa) for isa in ARCHES}
+        for isa, other in (("x86_64", "aarch64"), ("aarch64", "x86_64")):
+            module = gen.render_rust_module(extracted[isa], self.digest)
+            check_console(module, isa, observed[isa])
+            with self.assertRaisesRegex(ValueError, "wrong console settings"):
+                check_console(module, isa, observed[other])
+            for replacement in ("missing", "short", "swapped"):
+                rows = copy.deepcopy(self.rows)
+                row = next(r for r in rows["layouts"] if r["field"] == "c_cflag")
+                key = f"{isa}_console"
+                if replacement == "missing":
+                    del row[key]
+                elif replacement == "short":
+                    row[key] = row[key][2:]
+                else:
+                    row[key] = row[f"{other}_console"]
+                with self.assertRaisesRegex(gen.ValidationError, "kernel_termios.c_cflag .*UntraceableLayout"):
+                    gen.validate_and_extract(rows, isa)
+                with self.assertRaisesRegex(ValueError, "wrong layout kernel_termios.c_cflag"):
+                    check_registry(rows)
+                self.assertEqual(gen.validate_and_extract(rows, other), extracted[other])
+            swapped = copy.deepcopy(extracted)
+            swapped[isa]["console"] = extracted[other]["console"]
+            with self.assertRaisesRegex(ValueError, f"{isa}: wrong console settings"):
+                check_consumer(gen.render_consumer_module(swapped, self.digest), self.rows)
+            extra = copy.deepcopy(self.rows)
+            extra["layouts"][0][f"{isa}_console"] = "00"
+            with self.assertRaisesRegex(gen.ValidationError, "UnknownField"):
+                gen.validate_and_extract(extra, isa)
+
     def test_layouts_diverge_and_generated_offsets_match_each_observation(self):
         observed = json.loads(LAYOUTS.read_text())
         total_layouts = sum(len(fields) for fields in LAYOUT_SPECS.values())
@@ -1020,6 +1128,12 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d["aarch64"].update(probe_c_sha256="0" * 64)),
             corrupt(lambda d: d["aarch64"].update(source="probe:sentinel-v1-x86_64")),
             corrupt(lambda d: d["aarch64"].update(alignments=[0])),
+            corrupt(lambda d: d["aarch64"].pop("console")),
+            corrupt(lambda d: d["aarch64"].update(console=d["x86_64"]["console"])),
+            corrupt(lambda d: d["aarch64"].update(console=d["aarch64"]["console"][:-2])),
+            corrupt(lambda d: d["aarch64"].update(console=d["aarch64"]["console"].upper())),
+            corrupt(lambda d: d["aarch64"].update(console=False)),
+            corrupt(lambda d: d["aarch64"]["cross_checks"]["glibc"]["shared_calls"].pop("ioctl")),
             # fos-rmv01 negative controls: single library, single compiler, non-identical bytes,
             # cross-library or cross-compiler offset/stride divergence, or mismatched trace calls.
             corrupt(lambda d: d["aarch64"]["cross_checks"].pop("glibc")),
@@ -1047,6 +1161,12 @@ class GraftSpec(unittest.TestCase):
                     witness = changed["aarch64"]["cross_checks"][libc]["compilers"][compiler]["shared"]
                     witness[name][0] *= 2
                     cases += (json.dumps(changed),)
+        for libc in layout_probe.REQUIRED_LIBCS:
+            for compiler in layout_probe.REQUIRED_COMPILERS:
+                changed = copy.deepcopy(original)
+                console = changed["aarch64"]["cross_checks"][libc]["compilers"][compiler]["shared"]["console"]
+                console[-1] ^= 1
+                cases += (json.dumps(changed),)
         # A boolean can compare equal to the first offset but is not a byte count.
         changed = copy.deepcopy(original)
         changed["aarch64"]["cross_checks"]["musl"]["compilers"]["clang"]["shared"]["pollfd"][2] = False
@@ -1171,6 +1291,7 @@ class GraftSpec(unittest.TestCase):
                 alignments=observed["alignments"], sentinels=observed["sentinels"], variants=observed["variants"],
                 libc=libc_name, libc_version=cc["libc_version"], call=cc["call"], events=cc["events"],
                 shared_calls=copy.deepcopy(cc["shared_calls"]),
+                console=observed["console"],
                 compilers=copy.deepcopy(cc["compilers"]), layouts=copy.deepcopy(observed["layouts"]),
             )
 
@@ -1181,6 +1302,11 @@ class GraftSpec(unittest.TestCase):
         bad_glibc = copy.deepcopy(glibc_obs)
         bad_glibc["layouts"]["stat"]["fields"]["st_mode"]["offset"] = 16
         with self.assertRaisesRegex(ValueError, "^cross_libc_mismatch_layouts$"):
+            layout_probe.combine_isa_observations([musl_obs, bad_glibc])
+        settings = bytearray.fromhex(glibc_obs["console"])
+        settings[-1] ^= 1
+        bad_glibc = dict(glibc_obs, console=settings.hex())
+        with self.assertRaisesRegex(ValueError, "^cross_libc_mismatch_console$"):
             layout_probe.combine_isa_observations([musl_obs, bad_glibc])
 
     def test_access_mode_sources_and_values_are_per_isa(self):
@@ -1358,6 +1484,15 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d["aarch64"]["landlock_access_fs"].update(LANDLOCK_ACCESS_FS_WRITE_FILE=d["aarch64"]["landlock_access_fs"]["LANDLOCK_ACCESS_FS_EXECUTE"])),
             corrupt(lambda d: d["aarch64"]["landlock_access_fs"].update(LANDLOCK_ACCESS_FS_TRUNCATE=1 << 64)),
             corrupt(lambda d: d["aarch64"]["landlock_access_fs"].pop("LANDLOCK_ACCESS_FS_REFER")),
+            corrupt(lambda d: d["aarch64"]["landlock_access_fs"].pop("LANDLOCK_ACCESS_FS_MAKE_SOCK")),
+            corrupt(lambda d: d["aarch64"]["errno"].pop("ESOCKTNOSUPPORT")),
+            corrupt(lambda d: d["aarch64"]["sock"].pop("SOCK_RAW")),
+            corrupt(lambda d: d["aarch64"]["sock"].update(SOCK_RAW=d["aarch64"]["sock"]["SOCK_DGRAM"])),
+            corrupt(lambda d: d["aarch64"]["sock"].update(SOCK_TYPE_MASK=0)),
+            corrupt(lambda d: d["aarch64"]["sock"].update(SOCK_PACKET=1 << 31)),
+            corrupt(lambda d: d["aarch64"]["dirent"].update(DT_SOCK=d["aarch64"]["dirent"]["DT_LNK"])),
+            corrupt(lambda d: d["aarch64"]["dirent"].update(DT_SOCK=0)),
+            corrupt(lambda d: d["aarch64"]["dirent"].update(DT_SOCK=256)),
             corrupt(lambda d: d["aarch64"]["open"].update(O_TRUNC=d["aarch64"]["open"]["O_CREAT"])),
             corrupt(lambda d: d["aarch64"]["open"].update(O_DIRECT=d["aarch64"]["open"]["O_DIRECTORY"])),
             corrupt(lambda d: d["aarch64"]["open"].update(O_PATH=3)),
@@ -1386,8 +1521,38 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 430)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 429)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 436)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 435)
+                # An invalid type field cannot become valid by changing
+                # the transcript and the registry together.
+                for isa in ARCHES:
+                    for name, invalid in (("SOCK_TYPE_MASK", 14), ("SOCK_PACKET", 1 << 31),
+                                          ("SOCK_RAW", 0)):
+                        data = copy.deepcopy(original)
+                        rows = copy.deepcopy(self.rows)
+                        data[isa]["sock"][name] = invalid
+                        path.write_text(json.dumps(data))
+                        socks = [r for r in rows["flags"] if r["group"] == "sock"]
+                        changed = next(r for r in socks if r["name"] == name)
+                        changed[f"{isa}_value"] = invalid
+                        with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
+                            gen.validate_and_extract(rows, isa)
+                        with self.assertRaisesRegex(ValueError, "wrong socket type field"):
+                            check_constant_rows(socks, data, "flags", {"sock": constant_probe.SOCK})
+                # Even matching changes to both records cannot turn an
+                # unidentified directory entry into a socket.
+                for isa in ARCHES:
+                    for invalid in (0, 256):
+                        data = copy.deepcopy(original)
+                        rows = copy.deepcopy(self.rows)
+                        data[isa]["dirent"]["DT_SOCK"] = invalid
+                        path.write_text(json.dumps(data))
+                        sock = next(r for r in rows["flags"] if r["name"] == "DT_SOCK")
+                        sock[f"{isa}_value"] = invalid
+                        with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
+                            gen.validate_and_extract(rows, isa)
+                        with self.assertRaisesRegex(ValueError, "wrong constant dirent.DT_SOCK"):
+                            check_constant_rows([sock], data, "flags", {"dirent": ("DT_SOCK",)})
             finally:
                 gen.CONSTANT_OBSERVATIONS = saved
 
@@ -1453,7 +1618,7 @@ class GraftSpec(unittest.TestCase):
             check_consumer(wrong, self.rows)
 
     def test_tier0_consumes_only_generated_tables(self):
-        for path in (CALLS, WAIT_CALLS, BOOT_NUCLEUS, BOOT_SRC / "nucleus/signal.rs"):
+        for path in (CALLS, CONSOLE, WAIT_CALLS, BOOT_NUCLEUS, BOOT_SRC / "nucleus/signal.rs"):
             source = path.read_text()
             label = path.relative_to(BOOT_SRC).as_posix() if path.is_relative_to(BOOT_SRC) else path.name
             self.assertEqual(boot_file_bypasses(label, source), [])
@@ -1468,6 +1633,8 @@ class GraftSpec(unittest.TestCase):
         # and answer correctly. The missing source of the size must fail on its own.
         for path, original, literal in (
             (CALLS, "wire: &[u8; kernel_sigset::STRIDE]", "wire: &[u8; 8]"),
+            (CONSOLE, "-> [u8; kernel_termios::STRIDE]", "-> [u8; 36]"),
+            (CONSOLE, "bytes = [0; winsize::STRIDE]", "bytes = [0; 8]"),
             (WAIT_CALLS, "bytes = [0; counter::STRIDE]", "bytes = [0; 8]"),
             (WAIT_CALLS, "wire = [0; itimerspec::STRIDE]", "wire = [0;\n                     32usize]"),
             (BOOT_SRC / "nucleus/signal.rs", "wire = [0; itimerval::STRIDE]", "wire = [0; 32]"),

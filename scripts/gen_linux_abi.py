@@ -31,7 +31,7 @@ ARCHES = ("x86_64", "aarch64")
 OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_observations.json"
 LAYOUT_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_layouts.json"
 LAYOUT_KEYS = {"source", "isa", "embedding", "observer_sha256", "probe_c_sha256", "alignments",
-               "sentinels", "variants", "cross_checks", "layouts"}
+               "sentinels", "variants", "cross_checks", "layouts", "console"}
 CONSTANT_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_constants.json"
 CENSUS_OBSERVATIONS = Path(__file__).resolve().parents[1] / "registries/linux_abi_census.json"
 CENSUS_KEYS = {"source", "isa", "embedding", "observer_sha256", "scan_limit", "syscalls"}
@@ -491,9 +491,11 @@ def _validate_layout_record(
             if width != slot_span or offset != idx * slot_span:
                 raise ValueError("wrong byte_array slot")
         elif mode == "shared":
-            # Shared records have consecutive scalar fields, except that
-            # each timer member is itself a complete time.
+            # Consecutive fields. A timer member is a complete time. Paths
+            # and terminal controls are byte arrays with measured extents.
             span, natural = member or (width, width)
+            if name in ("sun_path", "control_bytes"):
+                natural = 1
             if width != span or natural & (natural - 1) or offset != end or offset % natural:
                 raise ValueError("wrong shared field")
             widths.append(natural)
@@ -517,7 +519,7 @@ def _validate_layout_record(
     return parsed
 
 
-def reference_layouts(target: str) -> dict[tuple[str, str], tuple[int, int, int]]:
+def reference_layouts(target: str) -> tuple[dict[tuple[str, str], tuple[int, int, int]], dict[str, str]]:
     """Resolve the retained sentinel observation for this ISA, rechecking multi-libc/compiler agreement."""
     try:
         observations = json.loads(LAYOUT_OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
@@ -556,7 +558,16 @@ def reference_layouts(target: str) -> dict[tuple[str, str], tuple[int, int, int]
             for name, (offset, _span, stride, align) in parsed.items():
                 result[(layout_name, name)] = (offset, stride, align)
 
-        shared = layout_probe.shared_record(row["layouts"])
+        console = row["console"]
+        terminal = row["layouts"]["kernel_termios"]
+        if (not isinstance(console, str) or len(console) != 2 * terminal["stride"]
+                or not re.fullmatch("[0-9a-f]+", console)):
+            raise ValueError("wrong console record")
+        initial = {}
+        for name, field in terminal["fields"].items():
+            start = 2 * field["offset"]
+            initial[name] = console[start:start + 2 * field["span"]]
+        shared = layout_probe.shared_record(row["layouts"], console)
         census = reference_census(target)
         call_numbers = {name: census[name] for name in (*layout_probe.LIBRARY_CALLS, *layout_probe.PROCESS_CALLS)}
         cross_checks = row["cross_checks"]
@@ -599,7 +610,7 @@ def reference_layouts(target: str) -> dict[tuple[str, str], tuple[int, int, int]
                 if (comp["shared"] != shared
                         or any(type(n) is not int for values in comp["shared"].values() for n in values)):
                     raise ValueError(f"mismatched compiler layouts {libc_name}.{cname}")
-        return result
+        return result, initial
     except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError) as error:
         raise ValidationError(target, "layout_reference", "InvalidObservation") from error
 
@@ -626,6 +637,14 @@ def reference_constants(target: str) -> dict[tuple[str, str], int]:
             else:
                 if any(type(v) is not int or not 0 <= v < 2**64 for v in values.values()):
                     raise ValueError(f"wrong group {group}")
+            if group == "dirent" and any(not 0 < v < 256 for v in values.values()):
+                raise ValueError("missing or out-of-range directory type")
+            if group == "sock":
+                packet, mask = values["SOCK_PACKET"], values["SOCK_TYPE_MASK"]
+                kinds = ("SOCK_STREAM", "SOCK_DGRAM", "SOCK_RAW", "SOCK_SEQPACKET")
+                if (not 0 < packet < mask < 32 or mask & (mask + 1)
+                        or any(not 0 < values[kind] < packet for kind in kinds)):
+                    raise ValueError("socket type outside the observed field")
             if group in SINGLE_BIT_GROUPS and any(v & (v - 1) or not v for v in values.values()):
                 raise ValueError(f"not one bit in {group}")
             found.update({(group, name): value for name, value in values.items()})
@@ -889,11 +908,14 @@ def validate_and_extract(data: dict, target: str) -> dict:
     layout_rows: list[tuple[str, str, int, int, int, str]] = []
     seen_layouts: set[tuple[str, str]] = set()
     records: dict[str, tuple[int, int]] = {}
-    observed_layouts = reference_layouts(target) if "reference" in data else None
+    observed_layouts, initial = reference_layouts(target) if "reference" in data else (None, {})
+    console: dict[int, str] = {}
     for idx, row in enumerate(data.get("layouts", []), 1):
         if not isinstance(row, dict):
             raise ValidationError(target, f"layouts[{idx}]", "InvalidRow")
         unknown_layout_fields = set(row) - ALLOWED_LAYOUT_FIELDS
+        if row.get("name") == "kernel_termios" and observed_layouts is not None:
+            unknown_layout_fields -= {f"{arch}_console" for arch in ARCHES}
         if unknown_layout_fields:
             raise ValidationError(target, f"layouts[{idx}]", "UnknownField")
         name = row.get("name")
@@ -931,6 +953,11 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if observed_layouts is not None:
             if src != f"probe:sentinel-v1-{target}" or observed_layouts.get(key) != (offset, stride, align):
                 raise ValidationError(target, f"layouts.{name}.{field}", "UntraceableLayout")
+            if name == "kernel_termios":
+                value = row.get(f"{target}_console")
+                if value != initial[field]:
+                    raise ValidationError(target, f"layouts.{name}.{field}", "UntraceableLayout")
+                console[offset] = value
         elif src.startswith("probe:sentinel-v1-"):
             raise ValidationError(target, f"layouts.{name}.{field}", "UntraceableLayout")
         layout_rows.append((name, field, offset, stride, align, src.strip()))
@@ -962,7 +989,14 @@ def validate_and_extract(data: dict, target: str) -> dict:
         syscalls=syscall_rows,
         flags=flag_rows,
         layouts=layout_rows,
+        console=bytes.fromhex("".join(console[offset] for offset in sorted(console))),
     )
+
+
+def console_constant(extracted: dict, indent: str = "") -> list[str]:
+    """Keep the reference line's initial bytes ISA-specific even when the layouts agree."""
+    values = extracted["console"]
+    return [f"{indent}pub const CONSOLE_TERMIOS: [u8; {len(values)}] = {list(values)};"] if values else []
 
 
 def render_rust_module(extracted: dict, registry_sha256: str) -> str:
@@ -1332,6 +1366,7 @@ def render_rust_module(extracted: dict, registry_sha256: str) -> str:
         lines.append(f"pub const {prefix}_OFFSET: usize = {offset};")
         lines.append(f"pub const {prefix}_STRIDE: usize = {stride};")
         lines.append(f"pub const {prefix}_ALIGN: usize = {align};")
+    lines.extend(console_constant(extracted))
 
     lines.append("")
     return "\n".join(lines)
@@ -1540,6 +1575,7 @@ def render_consumer_module(extracted: dict[str, dict], registry_sha256: str) -> 
             "        }",
             "    }",
             *groups({k: v for k, v in flags[target].items() if k not in shared}, "    "),
+            *console_constant(extracted[target], "    "),
             *layout_mods(extracted[target]["layouts"], "    "),
             "}",
         ]

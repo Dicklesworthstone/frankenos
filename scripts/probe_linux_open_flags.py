@@ -57,8 +57,8 @@ ARRAYS = (
 # The Landlock rights for paths, and what is tried under a policy that handles one of them, or only a right for
 # ports, and has no rule. A `link-file` or `link-dir` is `/proc/self/fd/<n>`, `sym` is a symbolic link to `file`, and
 # `a>b` gives `a` the name `b`, for `link` as one more. `symlink` makes a symbolic link to `file`.
-RIGHTS = ("READ_FILE", "READ_DIR", "WRITE_FILE", "TRUNCATE", "MAKE_REG", "MAKE_DIR", "MAKE_SYM", "REMOVE_FILE",
-          "REMOVE_DIR", "REFER")
+RIGHTS = ("READ_FILE", "READ_DIR", "WRITE_FILE", "TRUNCATE", "MAKE_REG", "MAKE_DIR", "MAKE_SYM", "MAKE_SOCK",
+          "REMOVE_FILE", "REMOVE_DIR", "REFER")
 PORTS = "BIND_TCP"
 CONFINED = (
     ("RDONLY", "file dir none link-file link-dir sym"),

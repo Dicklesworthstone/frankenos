@@ -1561,9 +1561,13 @@ class Landing(unittest.TestCase):
         # printed on two lines) stays MISSING under both record() and python_controls().
         graft_fixture = gate.freeze_python()["graft-spec"]
         current = graft_fixture["cases"]
-        self.assertEqual(len(current), 28)
-        self.assertTrue(set(CENSUS_GUARD_CASES) <= set(current))
-        graft_cases = [m for m in current if m not in CENSUS_GUARD_CASES]
+        self.assertEqual(len(current), 29)
+        console = "test_console_settings_are_bound_to_each_isa_and_compiler"
+        self.assertIn(console, current)
+        before_console = [m for m in current if m != console]
+        self.assertEqual(len(before_console), 28)
+        self.assertTrue(set(CENSUS_GUARD_CASES) <= set(before_console))
+        graft_cases = [m for m in before_console if m not in CENSUS_GUARD_CASES]
         self.assertEqual(len(graft_cases), 26)
         six_doc_methods = {
             "test_census_observation_rechecks_its_own_derivation",
@@ -1592,6 +1596,15 @@ class Landing(unittest.TestCase):
         ) + "Ran 26 tests in 0.123s\n\nOK\n"
         self.assertEqual(gate.python_controls(historical, old_complete), gate.PASS)
         self.assertEqual(gate.python_controls(graft_fixture, old_complete), gate.MISSING)
+
+        # Even a complete census run cannot attest to the later serial profiles.
+        guarded = "".join(
+            f"{m} (__main__.GraftSpec.{m}) ... ok\n" for m in before_console
+        ) + "Ran 28 tests in 0.123s\n\nOK\n"
+        self.assertEqual(gate.python_controls(dict(graft_fixture, cases=before_console), guarded), gate.PASS)
+        self.assertEqual(gate.python_controls(graft_fixture, guarded), gate.MISSING)
+        failed = f"{console} (__main__.GraftSpec.{console}) ... FAIL\n"
+        self.assertEqual(gate.python_controls(graft_fixture, failed), gate.FAIL)
 
         # fos-vqa0s: live --run-python-suite subprocess controls for docstrings, canary/spoof
         # isolation, skips, zero-count suites, and assertion failure surviving a later timeout.
@@ -1710,8 +1723,8 @@ class Landing(unittest.TestCase):
         frozen = gate.freeze_python()["graft-spec"]
         self.assertEqual(frozen["cases"], derived)
         self.assertEqual(frozen["fixture"], gate.sha(graft_path))
-        self.assertGreaterEqual(gate.PYTHON_SUITES["graft-spec"][2], 28)
-        self.assertGreaterEqual(len(derived), 28)
+        self.assertGreaterEqual(gate.PYTHON_SUITES["graft-spec"][2], 29)
+        self.assertGreaterEqual(len(derived), 29)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -4067,6 +4080,8 @@ class Landing(unittest.TestCase):
                 (row | dict(calls_as_linux=row["calls_as_linux"] + 1), arch, manifest),
                 (row | dict(rows_as_linux=row["rows_as_linux"] - 1), arch, manifest),
                 (row | dict(program_sha256="e" * 64), arch, manifest), (row | dict(linux="7.0"), arch, manifest),
+                (row | dict(console_sha256=passing(other)["console_sha256"]), arch, manifest),
+                ({k: v for k, v in row.items() if k != "console_sha256"}, arch, manifest),
                 (row | dict(child_sha256="e" * 64), arch, manifest),
                 (row | dict(child_clock="shift=auto"), arch, manifest),
                 (row | dict(child_hz=row["child_hz"] + 1), arch, manifest),
@@ -4184,6 +4199,39 @@ class Landing(unittest.TestCase):
             ):
                 self.assertIsNotNone(tier0.record_defect(arch, damaged, record, rows))
             self.assertIsNotNone(tier0.record_defect(arch, program, entry, {"syscalls": []}))
+            # fos-pi9y. The Linux recorder can use a different terminal. Its mask
+            # must not hide a wrong byte on the guest's known serial line.
+            measured = json.loads((gate.ROOT / "registries/linux_abi_layouts.json").read_bytes())[arch]
+            settings = bytes.fromhex(measured["console"])
+            memory = bytearray(program.end - tier0.TABLE_AT)
+            positions = {}
+            for name in ("ioctl:TCGETS", "ioctl:TIOCGWINSZ"):
+                calls, outputs = program.table.rows[name]
+                for call, value in zip(calls, entry["rows"][name][0], strict=True):
+                    struct.pack_into("<q", memory, call.at + tier0.RESULT - tier0.TABLE_AT, value)
+                positions[name] = outputs[1].at - tier0.TABLE_AT
+            start = positions["ioctl:TCGETS"]
+            memory[start:start + len(settings)] = settings
+            found, hashes = tier0.compare_guest(program, memory, entry)
+            self.assertEqual(hashes, tier0.planned(arch)["console_sha256"])
+            for name, start in positions.items():
+                self.assertIsNone(found[name])
+                for offset in (0, 2, 12, 63):
+                    changed = memory.copy()
+                    changed[start + offset] ^= 1
+                    wrong, observed = tier0.compare_guest(program, changed, entry)
+                    self.assertIn(f"serial byte {offset} ", wrong[name])
+                    self.assertNotEqual(observed[name], hashes[name])
+                    self.assertEqual({row for row in found if found[row] != wrong[row]}, {name})
+                    self.assertTrue(tier0.verdict({name: wrong[name]}, []))
+                # Return status and the failed read on the regular file still count.
+                calls, outputs = program.table.rows[name]
+                for at in (calls[-1].at + tier0.RESULT, outputs[0].at):
+                    changed = memory.copy()
+                    changed[at - tier0.TABLE_AT] ^= 1
+                    wrong, observed = tier0.compare_guest(program, changed, entry)
+                    self.assertIsNotNone(wrong[name])
+                    self.assertEqual(observed, hashes)
             # What a program says that made no call at all is not taken for Linux.
             silent = tier0.answers(program, bytes(program.end - tier0.TABLE_AT))
             quiet = [name for name, row in program.table.rows.items()

@@ -1614,6 +1614,35 @@ def counts(arch: str, found: dict[str, str | None], rows: dict[str, Any]) -> dic
             "rows_as_linux": sum(why is None for why in found.values())}
 
 
+def serial_buffers(arch: str, root: Path = ROOT) -> dict[str, bytes]:
+    """The measured serial settings and unknown screen size. Both probes start with 64 zero bytes."""
+    line = json.loads((root / "registries/linux_abi_layouts.json").read_bytes())[arch]
+    settings = bytes.fromhex(line["console"])
+    if not 0 < len(settings) == line["layouts"]["kernel_termios"]["stride"] <= 64:
+        raise ValueError("bad serial settings")
+    return {"ioctl:TCGETS": settings.ljust(64, b"\0"), "ioctl:TIOCGWINSZ": bytes(64)}
+
+
+def compare_guest(program: Program, data: bytes, entry: dict[str, Any]) -> tuple[dict[str, str | None], dict[str, str]]:
+    """Linux may have recorded another terminal. Keep its masks and check the guest's serial line separately."""
+    told = answers(program, data)
+    found = {name: difference(row, entry["rows"][name], told[name]) for name, row in program.table.rows.items()}
+    hashes = {}
+    for name, expected in serial_buffers(program.table.arch).items():
+        calls, outputs = program.table.rows[name]
+        request = getattr(program.table, name.partition(":")[2])
+        if (not calls or len(outputs) != 2 or calls[-1].name != "ioctl" or
+                calls[-1].args != (1, request, At(outputs[1])) or outputs[1].size != len(expected)):
+            raise ValueError(f"{name} missing serial read")
+        start = outputs[1].at - TABLE_AT
+        actual = data[start:start + len(expected)]
+        hashes[name] = hashlib.sha256(actual).hexdigest()
+        if found[name] is None and actual != expected:
+            offset = next(i for i, (got, want) in enumerate(zip(actual, expected, strict=True)) if got != want)
+            found[name] = f"serial byte {offset} differs from the measured profile"
+    return found, hashes
+
+
 def planned(arch: str, root: Path = ROOT) -> dict[str, Any]:
     """What a passing run of this tree has to report: the Linux record with its open rows, against the frozen list."""
     entry = reference(root)[arch]
@@ -1621,6 +1650,8 @@ def planned(arch: str, root: Path = ROOT) -> dict[str, Any]:
     rows = registry(root)
     child = child_program(arch, rows)
     return {"linux": entry["kernel"], "program_sha256": entry["program_sha256"],
+            "console_sha256": {name: hashlib.sha256(buffer).hexdigest()
+                               for name, buffer in serial_buffers(arch, root).items()},
             "child_sha256": hashlib.sha256(child.elf).hexdigest(), "child_hz": child.table.CLK_TCK,
             "child_clock": CHILD_CLOCK, **counts(arch, found, rows)}
 
@@ -1628,7 +1659,7 @@ def planned(arch: str, root: Path = ROOT) -> dict[str, Any]:
 def gate_row(event: dict[str, Any], tree: str) -> str:
     """The closing row for the landing gate (frame_evidence.tier0_observation)."""
     keys = ("run", "arch", "status", "linux", "efi_sha256", "builder_sha256", "program_sha256", "changed",
-            "child_sha256", "child_clock", "child_hz", "child_usages")
+            "console_sha256", "child_sha256", "child_clock", "child_hz", "child_usages")
     row = {key: event.get(key) for key in keys} | {"tree": tree, "embedding": "Native"} | event.get("counts", {})
     return "row=tier0 " + json.dumps(row, sort_keys=True)
 
@@ -1701,11 +1732,10 @@ def run(tool: Path, images: dict[str, Path], timeout_s: float) -> dict[str, Any]
             event["status"] = "did-not-run"
             continue
         try:
-            told = answers(program, data)
-        except ValueError as exc:
+            found, event["console_sha256"] = compare_guest(program, data, entry)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
             event["detail"] = str(exc)
             continue
-        found = {name: difference(row, entry["rows"][name], told[name]) for name, row in program.table.rows.items()}
         problems = verdict(found, entry["open"])
         event.update(status="failed" if problems else "passed", problems=problems, counts=counts(arch, found, rows),
                      changed=[name for name, why in found.items() if (name in entry["open"]) != bool(why)],

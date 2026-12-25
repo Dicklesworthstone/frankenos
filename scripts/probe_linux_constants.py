@@ -138,6 +138,7 @@ ERRNO = (
     ("ENOTSOCK", "listen.2#ERRORS"),
     ("EDESTADDRREQ", "send.2#ERRORS"),
     ("EPROTONOSUPPORT", "socket.2#ERRORS"),
+    ("ESOCKTNOSUPPORT", "errno.3#DESCRIPTION"),
     ("EOPNOTSUPP", "listen.2#ERRORS"),
     ("EAFNOSUPPORT", "socket.2#ERRORS"),
     ("EADDRINUSE", "bind.2#ERRORS"),
@@ -190,7 +191,7 @@ IOCTL_TTY = ("TCGETS", "TIOCGWINSZ")
 IOCTL_ANY = ("FIONREAD", "FIONBIO", "FIONCLEX", "FIOCLEX")
 IOCTL = (*IOCTL_TTY, *IOCTL_ANY)
 AF = ("AF_UNSPEC", "AF_UNIX", "AF_INET")
-SOCK = ("SOCK_STREAM", "SOCK_DGRAM", "SOCK_SEQPACKET")
+SOCK = ("SOCK_STREAM", "SOCK_DGRAM", "SOCK_SEQPACKET", "SOCK_RAW", "SOCK_PACKET", "SOCK_TYPE_MASK")
 SOCKOPT_LEVEL = ("SOL_SOCKET", "IPPROTO_TCP")
 SOCKOPT = ("SO_REUSEADDR", "SO_TYPE", "SO_ERROR")
 TCPOPT = ("TCP_NODELAY",)
@@ -217,11 +218,12 @@ LANDLOCK_ACCESS_FS = (
     "LANDLOCK_ACCESS_FS_REMOVE_FILE",
     "LANDLOCK_ACCESS_FS_MAKE_DIR",
     "LANDLOCK_ACCESS_FS_MAKE_REG",
+    "LANDLOCK_ACCESS_FS_MAKE_SOCK",
     "LANDLOCK_ACCESS_FS_MAKE_SYM",
     "LANDLOCK_ACCESS_FS_REFER",
     "LANDLOCK_ACCESS_FS_TRUNCATE",
 )
-DIRENT = ("DT_CHR", "DT_DIR", "DT_REG", "DT_LNK")
+DIRENT = ("DT_CHR", "DT_DIR", "DT_REG", "DT_LNK", "DT_SOCK")
 FCNTL = ("F_DUPFD", "F_GETFD", "F_SETFD", "F_GETFL", "F_SETFL", "F_DUPFD_CLOEXEC")
 FD_FLAG = ("FD_CLOEXEC",)
 WAIT_KINDS = ("__WNOTHREAD", "__WALL", "__WCLONE")
@@ -575,6 +577,8 @@ def provoke(name, tmp, lib):
         return failure(lambda: sock.send(b"x"))
     if name == "EPROTONOSUPPORT":
         return failure(lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM, 255))
+    if name == "ESOCKTNOSUPPORT":
+        return failure(lambda: socket.socket(socket.AF_UNIX, socket.SOCK_RDM))
     if name == "EOPNOTSUPP":
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         return failure(lambda: sock.listen(1))
@@ -1441,6 +1445,27 @@ def observe_socket_constants(lib, table, errnos):
         os.close(pair[0])
         require([os.read(pair[1], 2) for _ in reads] == reads, "sock_messages")
         os.close(pair[1])
+    # Derive both boundaries independently. The recorder names the last
+    # socket type. socketpair checks stray flag bits before touching the
+    # output array, but checks the type after trying to write the numbers.
+    kinds = named("socket", r"AF_UNIX, ([^,]+), 0\)",
+                  f"for k in range(32): call({table['socket']}, {af_unix}, k, 0)\n")
+    require(len(kinds) == 32 and kinds.count("SOCK_RAW") == kinds.count("SOCK_PACKET") == 1,
+            "socket_type_trace")
+    raw, packet = kinds.index("SOCK_RAW"), kinds.index("SOCK_PACKET")
+    require(raw == socket.SOCK_RAW, "raw_witness")
+    with socket.socket(af_unix, raw) as local:
+        require(local.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == sock_dgram, "unix_raw_datagram")
+    supported = {sock_stream, sock_dgram, raw, sock_seqpacket}
+    require(len(supported) == 4 and max(supported) < packet, "socket_types")
+    for k in set(range(len(kinds))) - supported:
+        wanted = "ESOCKTNOSUPPORT" if k <= packet else "EINVAL"
+        require(raw_failure(lib.socket(af_unix, k, 0)) == errnos[wanted], "socket_type_limit")
+    faults = [raw_failure(lib.socketpair(af_unix, k, 0, None)) for k in range(len(kinds))]
+    width = faults.count(errnos["EFAULT"])
+    require(packet < width < len(kinds) and width & (width - 1) == 0
+            and faults == [errnos["EFAULT"]] * width + [errnos["EINVAL"]] * (len(kinds) - width),
+            "socket_type_mask")
     # The family that takes a datagram socket's peer away.
     told = named("connect", r"-1, \{sa_family=(\w+)",
                  f"for family in range(3): call({table['connect']}, -1, bytes([family]) + bytes(15), 16)\n")
@@ -1451,7 +1476,8 @@ def observe_socket_constants(lib, table, errnos):
         require(lib.syscall(ctypes.c_long(table["connect"]), ctypes.c_long(sock.fileno()), bytes(16), ctypes.c_long(16)) == 0
                 and failure(sock.getpeername) == errnos["ENOTCONN"], "af_unspec")
     return ({"AF_UNSPEC": told.index("AF_UNSPEC"), "AF_UNIX": af_unix, "AF_INET": af_inet},
-            {"SOCK_STREAM": sock_stream, "SOCK_DGRAM": sock_dgram, "SOCK_SEQPACKET": sock_seqpacket})
+            {"SOCK_STREAM": sock_stream, "SOCK_DGRAM": sock_dgram, "SOCK_SEQPACKET": sock_seqpacket,
+             "SOCK_RAW": raw, "SOCK_PACKET": packet, "SOCK_TYPE_MASK": width - 1})
 
 
 def observe_socket_options(lib, table, errnos, sock_vals):
@@ -1962,7 +1988,7 @@ def observe_prctl_seccomp_audit(lib, table, errnos):
 
 
 def observe_landlock(lib, table, pr_map, errnos):
-    # Discover LANDLOCK_CREATE_RULESET_VERSION, rule types, and all eleven LANDLOCK_ACCESS_FS_* bits
+    # Discover LANDLOCK_CREATE_RULESET_VERSION, rule types, and the selected LANDLOCK_ACCESS_FS_* bits
     # via strace fault-injection decode, then verify every bit via live Landlock kernel enforcement!
     code = (
         f"import ctypes, struct\n"
@@ -2002,8 +2028,8 @@ def observe_landlock(lib, table, pr_map, errnos):
         "landlock_fs_bits",
     )
     # Second witness: live landlock_create_ruleset(NULL, 0, ver_flag) returns ABI version >= 3,
-    # creating a ruleset + adding path & net rules succeeds, and each of the eleven filesystem rights
-    # denies the matching operation when unhandled/ungranted and permits it once granted via PATH_BENEATH.
+    # creating a ruleset + adding path & net rules succeeds, and each handled filesystem right
+    # denies the matching operation until granted via PATH_BENEATH.
     abi = lib.syscall(ctypes.c_long(table["landlock_create_ruleset"]), ctypes.c_void_p(0), ctypes.c_long(0), ctypes.c_long(ver_flag))
     require(abi >= 3, "landlock_version_live")
     read_file_bit = access_fs["LANDLOCK_ACCESS_FS_READ_FILE"]
@@ -2170,6 +2196,21 @@ def observe_landlock(lib, table, pr_map, errnos):
         require(run_ll(bit_tr, None, 0, lambda: os.truncate(tf, 0)) == errnos["EACCES"], "ll_deny_TRUNCATE")
         require(run_ll(bit_tr, td, bit_tr, lambda: os.truncate(tf, 0)) == 0, "ll_allow_TRUNCATE")
 
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        pathname = os.path.join(td, "socket")
+
+        def bind_socket():
+            with socket.socket(socket.AF_UNIX) as local:
+                local.bind(pathname)
+
+        bit_sock = access_fs["LANDLOCK_ACCESS_FS_MAKE_SOCK"]
+        both = bit_sock | bit_mkr
+        require(run_ll(bit_sock, None, 0, bind_socket) == errnos["EACCES"], "ll_deny_MAKE_SOCK")
+        require(run_ll(both, td, bit_mkr, bind_socket) == errnos["EACCES"], "ll_sock_is_not_reg")
+        require(not os.path.lexists(pathname), "ll_refused_socket_created")
+        require(run_ll(both, td, bit_sock, bind_socket) == 0, "ll_allow_MAKE_SOCK")
+        require(stat.S_ISSOCK(os.lstat(pathname).st_mode), "ll_socket_type")
+
     return (
         {"LANDLOCK_CREATE_RULESET_VERSION": ver_flag},
         {"LANDLOCK_RULE_PATH_BENEATH": path_rule, "LANDLOCK_RULE_NET_PORT": net_rule},
@@ -2202,19 +2243,24 @@ def observe_dirent(lib, table):
             os.close(fd)
         return out
 
-    with tempfile.TemporaryDirectory() as td:
+    # Keep the private prefix short enough for a pathname socket, even on
+    # a worker whose default scratch path alone fills the address.
+    with tempfile.TemporaryDirectory(dir="/tmp") as td, socket.socket(socket.AF_UNIX) as local:
         os.mkdir(os.path.join(td, "sub"))
         Path(os.path.join(td, "reg")).write_bytes(b"hi")
         os.symlink("reg", os.path.join(td, "lnk"))
+        local.bind(os.path.join(td, "sock"))
         seen = read_d_types(td)
         require(stat.S_ISDIR(os.lstat(os.path.join(td, "sub")).st_mode), "dirent_dir_stat")
         require(stat.S_ISREG(os.lstat(os.path.join(td, "reg")).st_mode), "dirent_reg_stat")
         require(stat.S_ISLNK(os.lstat(os.path.join(td, "lnk")).st_mode), "dirent_lnk_stat")
+        require(stat.S_ISSOCK(os.lstat(os.path.join(td, "sock")).st_mode), "dirent_sock_stat")
         dt_dir, dt_reg, dt_lnk = seen["sub"], seen["reg"], seen["lnk"]
     dev_seen = read_d_types("/dev")
     require("null" in dev_seen and stat.S_ISCHR(os.lstat("/dev/null").st_mode), "dirent_chr_stat")
     dt_chr = dev_seen["null"]
-    found = {"DT_CHR": dt_chr, "DT_DIR": dt_dir, "DT_REG": dt_reg, "DT_LNK": dt_lnk}
+    found = {"DT_CHR": dt_chr, "DT_DIR": dt_dir, "DT_REG": dt_reg, "DT_LNK": dt_lnk,
+             "DT_SOCK": seen["sock"]}
     require(len(set(found.values())) == len(found) and all(0 < v < 256 for v in found.values()), "dirent_distinct")
     return found
 

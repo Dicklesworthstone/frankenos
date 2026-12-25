@@ -13,13 +13,15 @@ private file, the probe runs:
 Every compiler's raw buffers must be byte-for-byte identical to the Python raw call and
 derive identical offsets, spans, stride and alignment. The output keeps offsets, spans,
 stride, alignment, library/compiler identity, source digests and traced call names/numbers.
-It never keeps inode, device or clock values, raw bytes, paths, addresses or descriptors.
+It never keeps inode, device or clock values, file data, paths, addresses or descriptors.
 
-For waiting and process calls, vary pipe readiness, timestamps, signal bits and counter values.
+For waiting, process, terminal and local socket calls, vary pipe readiness, timestamps,
+signal bits, counter values, console settings and address lengths.
 The two compilers each supply their own aligned buffer and raw call. Check guards and
 controlled results for every alignment and fill, then compare field positions and sizes.
-Live timers must fall between the two clock samples bracketing the operation. Only the
-derived layout goes into each compiler's measurement. Bind the numbers of the calls
+Live timers must fall between the two clock samples bracketing the operation. Retain
+the derived layout and the initial settings of the private test line. Never sample
+the caller's terminal. Bind the numbers of the calls
 to the existing syscall census and a fresh trace. No number is a source of layout data.
 
 Run as root on Linux (the controls change file ownership): `python3 -IB
@@ -38,6 +40,7 @@ import runpy
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -84,11 +87,14 @@ SHARED_FIELDS = {
     "cap_data": ("bytes",),
     "timezone": ("bytes",),
     "robust_list_head": ("bytes",),
+    "sockaddr_un": ("sun_family", "sun_path"),
+    "kernel_termios": ("c_iflag", "c_oflag", "c_cflag", "c_lflag", "control_bytes"),
+    "winsize": ("ws_row", "ws_col", "ws_xpixel", "ws_ypixel"),
 }
 FIELD_COUNT = sum(map(len, (FIELDS, EPOLL_FIELDS, UTSNAME_FIELDS, IOVEC_FIELDS, PIPEFD_PAIR_FIELDS,
                             *SHARED_FIELDS.values())))
 LIBRARY_CALLS = ("ppoll", "pselect6", "epoll_pwait", "rt_sigprocmask", "utimensat", "getitimer",
-                 "timerfd_settime", "timerfd_gettime", "read", "write")
+                 "timerfd_settime", "timerfd_gettime", "read", "write", "bind", "getsockname", "ioctl")
 PROCESS_CALLS = ("capget", "get_robust_list", "gettimeofday", "prlimit64")
 UTS_BUFFER = 1024
 EPOLL_VARIANTS = (
@@ -888,7 +894,17 @@ def compare_compiler_buffers(py_buffers, comp_buffers, compiler_name):
 def wait_numbers():
     """Verify every number against a trace and the independent per-ISA census."""
     calls = _discover_simple_syscalls(",".join(LIBRARY_CALLS), """
-import ctypes, os, select, signal, time
+import ctypes, os, select, signal, socket, termios, time
+master, slave = os.openpty()
+try:
+    termios.tcgetattr(slave)
+    termios.tcgetwinsize(slave)
+finally:
+    os.close(slave)
+    os.close(master)
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    sock.bind(bytes(1) + os.urandom(16))
+    sock.getsockname()
 lib = ctypes.CDLL(None)
 zero = ctypes.create_string_buffer(512)
 lib.ppoll(None, 0, zero, None)
@@ -1296,6 +1312,127 @@ def counter_layout(buf, timer, variant, times):
     return wait_layout(size, value=(0, size))
 
 
+def unix_address_layout(buf, variant):
+    """unix(7). An unnamed address ends just before the name. Ask bind for its upper bound."""
+    room = (BUFFER - GUARD - buf.at) // 2
+
+    def read_name(sock):
+        size = ctypes.c_uint(room)
+        _, data = buf.call("getsockname", sock.fileno(), None, ctypes.addressof(size), room=room)
+        if not 0 < size.value < room or data[size.value:] != buf.fill * (room - size.value):
+            raise ValueError("unix_name_extent")
+        return data[:size.value]
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        family = read_name(sock)
+        if int.from_bytes(family, sys.byteorder) != socket.AF_UNIX or sock.getsockname() != "":
+            raise ValueError("unix_family")
+        with tempfile.TemporaryDirectory(dir="/tmp") as root:
+            path = os.fsencode(root) + (b"/left" if variant == 0 else b"/right")
+            sock.bind(path)
+            if read_name(sock) != family + path + b"\0":
+                raise ValueError("unix_path")
+
+    # An abstract address carries every byte, even embedded zeroes. No
+    # pathname is created here. Its private name dies with its descriptor.
+    def fits(length):
+        name = b"\0" + os.urandom(length - 1)
+        address = family + name
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            result, _ = buf.call("bind", sock.fileno(), None, len(address),
+                                 start=address, expect=None)
+            if result == -errno.EINVAL:
+                if read_name(sock) != family:
+                    raise ValueError("unix_failed_bind")
+                return False
+            if result or read_name(sock) != address or sock.getsockname() != name:
+                raise ValueError("unix_bound_name")
+            return True
+
+    small = len(path) + 1
+    large = room - len(family) - 1
+    if small >= large or not fits(small) or fits(large):
+        raise ValueError("unix_address_limits")
+    while large - small > 1:
+        middle = (large + small) // 2
+        if fits(middle):
+            small = middle
+        else:
+            large = middle
+    width = len(family)
+    return wait_layout(width + small, sun_family=(0, width), sun_path=(width, small, 1))
+
+
+def console_layouts(buf, variant):
+    """TCGETS(2const) and TIOCGWINSZ(2const). Use a new private PTY for every run.
+
+    Configure the serial profile seen on the QEMU test console. Compare four
+    independent flag words to tcgetattr and locate the control characters by
+    changing them. The libc's struct termios can be a different size.
+    """
+    import fcntl
+    import termios as tty
+
+    master, slave = os.openpty()
+    try:
+        def read(request):
+            size = buf.extent("ioctl", slave, request, None)
+            return buf.call("ioctl", slave, request, None, room=size)[1]
+
+        # The two serial lines run at different speeds on the reference
+        # guests. No setting of an inherited terminal enters the result.
+        start = tty.tcgetattr(slave)
+        start[2] |= tty.HUPCL | tty.CLOCAL
+        start[4] = start[5] = tty.B9600 if os.uname().machine == "x86_64" else tty.B38400
+        tty.tcsetattr(slave, tty.TCSANOW, start)
+        flags = tty.tcgetattr(slave)[:4]
+        original = read(tty.TCGETS)
+        edited = tty.tcgetattr(slave)
+        for i, bit in enumerate((tty.IXON, tty.OPOST, tty.CLOCAL, tty.ECHO)):
+            edited[i] ^= bit
+        changes = bytes(33 + i + variant * 32 for i in range(len(edited[6])))
+        edited[6] = [bytes([b]) for b in changes]
+        tty.tcsetattr(slave, tty.TCSANOW, edited)
+        changed = read(tty.TCGETS)
+        if len(changed) != len(original) or tty.tcgetattr(slave)[:4] != edited[:4]:
+            raise ValueError("console_variant")
+        names = ("c_iflag", "c_oflag", "c_cflag", "c_lflag")
+        width = ctypes.sizeof(ctypes.c_uint)
+        boundary = width * len(names)
+        fields = {}
+        for i, name in enumerate(names):
+            offset = i * width
+            field = slice(offset, offset + width)
+            if (original[field] != flags[i].to_bytes(width, sys.byteorder)
+                    or changed[field] != edited[i].to_bytes(width, sys.byteorder)
+                    or original[field] == changed[field]):
+                raise ValueError(f"console_{name}")
+            fields[name] = (offset, width)
+        # Keep the complete tail as one byte array. The control characters
+        # follow one unchanged byte and fill the rest of the measured extent.
+        tail = len(original) - boundary
+        if (not 1 < tail <= len(changes) + 1 or original[boundary] != changed[boundary]
+                or changed[boundary + 1:] != changes[:tail - 1]):
+            raise ValueError("console_control_characters")
+        terms = wait_layout(len(original), **fields, control_bytes=(boundary, tail, 1))
+
+        dimensions = ("ws_row", "ws_col", "ws_xpixel", "ws_ypixel")
+        unit = ctypes.sizeof(ctypes.c_ushort)
+        size = len(dimensions) * unit
+        if read(tty.TIOCGWINSZ) != bytes(size):
+            raise ValueError("console_initial_size")
+        values = [0x1213 + i * 0x1415 + variant * 0x0101 for i in range(len(dimensions))]
+        record = b"".join(n.to_bytes(unit, sys.byteorder) for n in values)
+        fcntl.ioctl(slave, tty.TIOCSWINSZ, record)
+        if read(tty.TIOCGWINSZ) != record or tty.tcgetwinsize(slave) != tuple(values[:2]):
+            raise ValueError("console_size")
+        window = wait_layout(size, **{k: (i * unit, unit) for i, k in enumerate(dimensions)})
+        return terms, window, original.hex()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 def observe_shared(inputs, compiled=None):
     """The same controlled cases through libc from Python, GCC and Clang."""
     numbers, versions = inputs
@@ -1309,19 +1446,22 @@ def observe_shared(inputs, compiled=None):
                     raise OSError("timerfd_unavailable")
                 try:
                     times = time_layouts(buf, timer, variant)
+                    terms, window, console = console_layouts(buf, variant)
                     measured = dict(pollfd=poll_layout(buf), **times, **mask_layouts(buf, variant),
                                     counter=counter_layout(buf, timer, variant, times),
+                                    sockaddr_un=unix_address_layout(buf, variant),
+                                    kernel_termios=terms, winsize=window,
                                     fdset_word=select_word(buf), **process_layouts(buf, versions, variant))
                 finally:
                     os.close(timer)
                 if first is None:
-                    first = measured
-                if measured != first:
+                    first = measured, console
+                if (measured, console) != first:
                     raise ValueError("wait_layout_changed")
     return first
 
 
-def shared_record(layouts):
+def shared_record(layouts, console):
     """Keep each compiler's independent measurements in the declared field order."""
     def record(layout, fields):
         row = [layout["stride"], layout["align"]]
@@ -1329,7 +1469,9 @@ def shared_record(layouts):
             row.extend((layout["fields"][field]["offset"], layout["fields"][field]["span"]))
         return row
 
-    return {name: record(layouts[name], fields) for name, fields in SHARED_FIELDS.items()}
+    measured = {name: record(layouts[name], fields) for name, fields in SHARED_FIELDS.items()}
+    measured["console"] = list(bytes.fromhex(console))
+    return measured
 
 
 def observe():
@@ -1353,7 +1495,7 @@ def observe():
     comp_events = {name: [] for name in REQUIRED_COMPILERS}
     comp_runs = {name: [] for name in REQUIRED_COMPILERS}
     wait_calls = wait_numbers()
-    shared_layouts = observe_shared(wait_calls)
+    shared_layouts, console = observe_shared(wait_calls)
     compiler_layouts = {}
 
     with tempfile.TemporaryDirectory() as work:
@@ -1365,9 +1507,9 @@ def observe():
             shared = os.path.join(work, f"wait_{cname}.so")
             compile_probe(exe, shared, shared=True)
             observed = observe_shared(wait_calls, shared)
-            if observed != shared_layouts:
+            if observed != (shared_layouts, console):
                 raise ValueError(f"compiler_wait_mismatch_{cname}")
-            compiler_layouts[cname] = shared_record(observed)
+            compiler_layouts[cname] = shared_record(*observed)
 
         target = os.path.join(work, "f")
         fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1443,6 +1585,7 @@ def observe():
         events=py_events,
         shared_calls=wait_calls[0],
         compilers=compiler_records,
+        console=console,
         layouts=dict(
             stat=stat_layout,
             epoll_event=epoll_layout,
@@ -1466,7 +1609,7 @@ def combine_isa_observations(observations):
         raise ValueError("missing_required_libc")
     ref = by_libc[REQUIRED_LIBCS[0]]
     shared_keys = ("source", "isa", "embedding", "observer_sha256", "probe_c_sha256",
-                   "alignments", "sentinels", "variants", "layouts")
+                   "alignments", "sentinels", "variants", "layouts", "console")
     for lib in REQUIRED_LIBCS[1:]:
         other = by_libc[lib]
         for key in shared_keys:
@@ -1492,6 +1635,7 @@ def combine_isa_observations(observations):
         sentinels=ref["sentinels"],
         variants=ref["variants"],
         cross_checks=cross_checks,
+        console=ref["console"],
         layouts=ref["layouts"],
     )
 
