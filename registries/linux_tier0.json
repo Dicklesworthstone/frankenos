@@ -3,8 +3,6 @@
   "kernel": "6.12.121-0-virt (Alpine 3.22)",
   "program_sha256": "4a76269c3c2adf21fae285504a9aed815fac19634adbae87a028f96fc6cae35b",
   "open": [
-   "mknod",
-   "mknodat",
    "clone",
    "path:/dev/shm"
   ],
@@ -204,7 +202,6 @@
   "kernel": "6.12.121-0-virt (Alpine 3.22)",
   "program_sha256": "cc5c973d28577f54ca34e6e5f1a5f03a275f5002e104682a8ad37ae712a0b510",
   "open": [
-   "mknodat",
    "clone",
    "path:/dev/shm"
   ],

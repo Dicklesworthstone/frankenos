@@ -1282,6 +1282,14 @@ aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
 group = "landlock_access_fs"
+name = "LANDLOCK_ACCESS_FS_MAKE_FIFO"
+x86_64_value = 1024
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1024
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "landlock_access_fs"
 name = "LANDLOCK_ACCESS_FS_REFER"
 x86_64_value = 8192
 x86_64_source = "probe:constants-v1-x86_64"
@@ -1342,6 +1350,14 @@ name = "DT_SOCK"
 x86_64_value = 12
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 12
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "dirent"
+name = "DT_FIFO"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
