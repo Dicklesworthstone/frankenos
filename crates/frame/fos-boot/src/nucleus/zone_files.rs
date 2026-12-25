@@ -913,7 +913,7 @@ fn open_name(proc: &LinuxProcState, file: usize, out: &mut BoundedSlice<'_>) -> 
                 out.push_bytes(b" (deleted)");
             }
         }
-        LinuxFd::Ext4 { file, .. } => {
+        LinuxFd::Ext4 { file, .. } | LinuxFd::Fifo { file, .. } => {
             let file = proc.files.get(*file).and_then(Option::as_ref);
             let name = file.map_or("", OpenFile::name);
             out.push_bytes(b"/data/");
@@ -2310,6 +2310,7 @@ fn waiting(proc: &LinuxProcState, file: usize) -> Result<usize, i64> {
     let entry = proc.fds.get(file).and_then(Option::as_ref);
     Ok(match entry.ok_or(-LINUX_EBADF)? {
         LinuxFd::PipeRead(at) | LinuxFd::PipeWrite(at) => pipe(*at),
+        LinuxFd::Fifo { pipe: at, .. } => pipe(*at),
         LinuxFd::Local(open) if open.listens() => return Err(-LINUX_EINVAL),
         LinuxFd::Local(_) => 0,
         LinuxFd::UnixSocket { rx_pipe, .. } => pipe(*rx_pipe),

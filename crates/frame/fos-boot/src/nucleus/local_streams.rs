@@ -195,12 +195,16 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
             LINUX_LANDLOCK_ACCESS_FS_MAKE_SOCK,
         )?;
         let mode = 0o777 & !self.proc.task.umask;
-        let change = VolumeChange::MakeSocket { name: rel, mode };
+        let change = VolumeChange::MakeNode {
+            name: rel,
+            kind: NewNode::Socket,
+            mode,
+        };
         let change = change.at(FileTimes::new(loaded_date(self.enter)));
         let degraded = self.proc.audit_degraded;
         let result = change_volume(&mut self.proc.warden, svc, change, degraded, self.budget)?;
         let inode = match result {
-            Ok(VolumeResult::Socket(inode)) => inode,
+            Ok(VolumeResult::Node(inode)) => inode,
             Ok(_) => return Err(-LINUX_EIO),
             Err("eexist") => return Err(-LINUX_EADDRINUSE),
             Err(error) => return Err(linux_path_error(self.proc, Some(svc), error, rel)),

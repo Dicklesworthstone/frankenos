@@ -3145,7 +3145,8 @@ const EXT4_ROOT_INO: u32 = 2;
 const EXT4_FT_REG_FILE: u8 = 1;
 const EXT4_FT_DIR: u8 = 2;
 const EXT4_FT_CHRDEV: u8 = 3;
-// On-disk directory tag, The Second Extended File System, Table 4.2.
+// On-disk directory tags, The Second Extended File System, Table 4.2.
+const EXT4_FT_FIFO: u8 = 5;
 const EXT4_FT_SOCK: u8 = 6;
 const EXT4_FT_SYMLINK: u8 = 7;
 
@@ -3195,6 +3196,8 @@ pub const WITNESS_KIND_EXT4_SYMLINK: u16 = 20;
 pub const WITNESS_KIND_EXT4_LINK: u16 = 21;
 /// A program bound a local stream to a pathname.
 pub const WITNESS_KIND_EXT4_SOCKET: u16 = 22;
+/// A program made an inode without opening it. The outcome is its directory tag.
+pub const WITNESS_KIND_EXT4_MKNOD: u16 = 23;
 pub const WITNESS_DECISION_ALLOW: u8 = 1;
 pub const WITNESS_DECISION_DENY: u8 = 2;
 
@@ -4091,9 +4094,10 @@ pub enum VolumeChange<'a> {
         name: &'a str,
         text: &'a [u8],
     },
-    /// Make a socket node. Only the live zone knows who listens on it.
-    MakeSocket {
+    /// Publish one new, empty inode. Never replace an existing name.
+    MakeNode {
         name: &'a str,
+        kind: NewNode,
         mode: u16,
     },
     /// Give the file `old`, which is no directory, the name `new` as well.
@@ -4117,7 +4121,7 @@ pub enum VolumeChange<'a> {
 pub enum VolumeResult {
     Done,
     File(Ext4File),
-    Socket(u32),
+    Node(u32),
 }
 
 /// A change with the times that go to the disk with it (`fos-k2d41`). Those of
@@ -4175,7 +4179,7 @@ impl<'a> VolumeChange<'a> {
             | Self::SetTimes { name }
             | Self::MakeDir { name, .. }
             | Self::MakeLink { name, .. }
-            | Self::MakeSocket { name, .. }
+            | Self::MakeNode { name, .. }
             | Self::Remove { name, .. }
             | Self::AddName { old: name, .. }
             | Self::Rename { old: name, .. } => name,
@@ -4201,7 +4205,14 @@ impl<'a> VolumeChange<'a> {
             Self::SetTimes { .. } => (8, [0, 0], "", none),
             Self::MakeLink { text, .. } => (9, [0, 0], "", text),
             Self::AddName { new, .. } => (10, [0, 0], new, none),
-            Self::MakeSocket { mode, .. } => (11, [u64::from(mode), 0], "", none),
+            Self::MakeNode { kind, mode, .. } => {
+                let tag = match kind {
+                    NewNode::Socket => 11,
+                    NewNode::Fifo => 12,
+                    NewNode::File => 13,
+                };
+                (tag, [u64::from(mode), 0], "", none)
+            }
         };
         let numbers = [tag, numbers[0], numbers[1]];
         Frozen::new(numbers, self.name(), new, [times, data])
@@ -5615,13 +5626,23 @@ enum Ext4New<'a> {
     Link {
         text: &'a [u8],
     },
-    /// A local socket has no data on the volume.
-    Socket {
+    /// A file, local socket or FIFO, all without blocks at creation.
+    Node {
+        kind: NewNode,
         mode: u16,
     },
 }
 
-/// Make a directory, link or socket. Its name comes last, so a power cut
+/// The directory record must describe the inode that it names.
+const fn ext4_node_type(kind: NewNode) -> u8 {
+    match kind {
+        NewNode::File => EXT4_FT_REG_FILE,
+        NewNode::Fifo => EXT4_FT_FIFO,
+        NewNode::Socket => EXT4_FT_SOCK,
+    }
+}
+
+/// Make a directory, link or empty inode. Its name comes last, so a power cut
 /// before that costs at most an inode and a block. Return its inode number.
 #[inline(never)]
 fn ext4_make_backend<B: BlockBackend<SECTOR>>(
@@ -5634,7 +5655,7 @@ fn ext4_make_backend<B: BlockBackend<SECTOR>>(
 ) -> Result<u32, &'static str> {
     // `kept` is the text of a link that is short enough for the inode.
     let (file_type, kept) = match new {
-        Ext4New::Socket { .. } => (EXT4_FT_SOCK, None),
+        Ext4New::Node { kind, .. } => (ext4_node_type(kind), None),
         Ext4New::Dir { .. } => (EXT4_FT_DIR, None),
         // The text and the zero after it have to be in one block.
         Ext4New::Link { text } if text.is_empty() || text.len() >= EXT4_BLOCK_BYTES => {
@@ -5684,7 +5705,7 @@ fn ext4_make_backend<B: BlockBackend<SECTOR>>(
         budget,
     )?;
     let start_search = sb.gd_inode_table + sb.inode_table_blocks();
-    let uses_block = kept.is_none() && file_type != EXT4_FT_SOCK;
+    let uses_block = kept.is_none() && !matches!(new, Ext4New::Node { .. });
     let new_blk = if uses_block {
         ext4_alloc_bit(&mut bbmp, start_search, sb.blocks_count).ok_or("ext4_nospc")?
     } else {
@@ -5715,7 +5736,7 @@ fn ext4_make_backend<B: BlockBackend<SECTOR>>(
                 fresh[21] = b'.';
             }
             Ext4New::Link { text } => fresh[..text.len()].copy_from_slice(text),
-            Ext4New::Socket { .. } => return Err("bad_arg"),
+            Ext4New::Node { .. } => return Err("bad_arg"),
         }
         ext4_write_block_fua(backend, first, sectors, new_blk, fresh, budget)?;
     }
@@ -5733,7 +5754,7 @@ fn ext4_make_backend<B: BlockBackend<SECTOR>>(
         // Its own "." is the second name of a directory.
         Ext4New::Dir { mode } => (0x4000 | mode & 0o7777, EXT4_BLOCK_BYTES, 2),
         Ext4New::Link { text } => (0xA000 | name_calls::OF_A_LINK, text.len(), 1),
-        Ext4New::Socket { mode } => (LINUX_S_IFSOCK as u16 | mode & 0o777, 0, 1),
+        Ext4New::Node { kind, mode } => (kind.file_type() | mode & 0o7777, 0, 1),
     };
     ext4_put_u16(inode, 0, mode);
     ext4_put_u32(inode, 4, size as u32);
@@ -6138,6 +6159,7 @@ fn witness_kind_name(kind: u16) -> &'static [u8] {
         WITNESS_KIND_EXT4_UTIMES => b"ext4_utimes",
         WITNESS_KIND_EXT4_SYMLINK => b"ext4_symlink",
         WITNESS_KIND_EXT4_SOCKET => b"ext4_socket",
+        WITNESS_KIND_EXT4_MKNOD => b"ext4_mknod",
         WITNESS_KIND_EXT4_LINK => b"ext4_link",
         _ => b"unknown",
     }
@@ -7780,7 +7802,7 @@ pub trait LoadedIo {
     /// Make one change to the volume. There is no other call for that, and
     /// [`change_volume`] is the one place that has a ticket for it. Only
     /// [`VolumeChange::File`] gives a map, that of the file as it is now,
-    /// and [`VolumeChange::MakeSocket`] gives the new socket inode.
+    /// and [`VolumeChange::MakeNode`] gives the new inode number.
     fn volume_change(
         &mut self,
         leave: &DispatchTicket,
@@ -8052,10 +8074,10 @@ impl<'n, 'd> NativeLoadedIo<'_, '_, 'n, 'd> {
             VolumeChange::MakeLink { name, text } => {
                 self.ext4_make(name, Ext4New::Link { text }, date)?;
             }
-            VolumeChange::MakeSocket { name, mode } => {
+            VolumeChange::MakeNode { name, kind, mode } => {
                 return self
-                    .ext4_make(name, Ext4New::Socket { mode }, date)
-                    .map(VolumeResult::Socket);
+                    .ext4_make(name, Ext4New::Node { kind, mode }, date)
+                    .map(VolumeResult::Node);
             }
             VolumeChange::AddName { old, new } => self.ext4_add_name(old, new, date)?,
             VolumeChange::Remove { name, dir } => self.ext4_unlink(name, dir, date)?,
@@ -12035,7 +12057,7 @@ mod zone_files;
 use fos_nucleus_region::graft_tier0::calls;
 use fos_nucleus_region::graft_tier0::datagram_calls::{self, Datagrams};
 use fos_nucleus_region::graft_tier0::file_calls::{
-    self, Found, Kind, Open, Opening, Part, Step, Way, part_by_part,
+    self, FifoEnd, Found, Kind, Open, Opening, Part, Step, Way, part_by_part,
 };
 use fos_nucleus_region::graft_tier0::linux_abi::{
     self, Syscall as LinuxSyscall,
@@ -12044,8 +12066,8 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         af::{AF_INET as LINUX_AF_INET, AF_UNIX as LINUX_AF_UNIX},
         clone::{CLONE_VFORK as LINUX_CLONE_VFORK, CLONE_VM as LINUX_CLONE_VM},
         dirent::{
-            DT_CHR as LINUX_DT_CHR, DT_DIR as LINUX_DT_DIR, DT_LNK as LINUX_DT_LNK,
-            DT_REG as LINUX_DT_REG, DT_SOCK as LINUX_DT_SOCK,
+            DT_CHR as LINUX_DT_CHR, DT_DIR as LINUX_DT_DIR, DT_FIFO as LINUX_DT_FIFO,
+            DT_LNK as LINUX_DT_LNK, DT_REG as LINUX_DT_REG, DT_SOCK as LINUX_DT_SOCK,
         },
         dirfd::AT_FDCWD as LINUX_AT_FDCWD,
         errno::{
@@ -12066,7 +12088,8 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
             EPROTONOSUPPORT as LINUX_EPROTONOSUPPORT, EROFS as LINUX_EROFS, ESPIPE as LINUX_ESPIPE,
             ESRCH as LINUX_ESRCH, ETIMEDOUT as LINUX_ETIMEDOUT, EXDEV as LINUX_EXDEV,
         },
-        file_type::S_IFSOCK as LINUX_S_IFSOCK,
+        file_type::{S_IFIFO as LINUX_S_IFIFO, S_IFSOCK as LINUX_S_IFSOCK},
+        file_type_mask::S_IFMT as LINUX_S_IFMT,
         fs_magic::{
             ANON_INODE_FS_MAGIC, PIPEFS_MAGIC, PROC_SUPER_MAGIC, SOCKFS_MAGIC, SYSFS_MAGIC,
             TMPFS_MAGIC,
@@ -12074,6 +12097,7 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         landlock_access_fs::{
             LANDLOCK_ACCESS_FS_EXECUTE as LINUX_LANDLOCK_ACCESS_FS_EXECUTE,
             LANDLOCK_ACCESS_FS_MAKE_DIR as LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR,
+            LANDLOCK_ACCESS_FS_MAKE_FIFO as LINUX_LANDLOCK_ACCESS_FS_MAKE_FIFO,
             LANDLOCK_ACCESS_FS_MAKE_REG as LINUX_LANDLOCK_ACCESS_FS_MAKE_REG,
             LANDLOCK_ACCESS_FS_MAKE_SOCK as LINUX_LANDLOCK_ACCESS_FS_MAKE_SOCK,
             LANDLOCK_ACCESS_FS_MAKE_SYM as LINUX_LANDLOCK_ACCESS_FS_MAKE_SYM,
@@ -12139,8 +12163,8 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
 use fos_nucleus_region::graft_tier0::lock_calls::{self, CollectionError, Lock, Locks, Opened};
 use fos_nucleus_region::graft_tier0::memory_calls::{self, Access, Heap, Memory};
 use fos_nucleus_region::graft_tier0::name_calls::{
-    self, At, Change, End, Entry, FallibleVec, FileSystem, How, Lacks, Names, Next, There, Through,
-    walk,
+    self, At, Change, End, Entry, FallibleVec, FileSystem, How, Lacks, Names, NewNode, Next, There,
+    Through, walk,
 };
 use fos_nucleus_region::graft_tier0::process_calls;
 use fos_nucleus_region::graft_tier0::socket_pairs::{StreamEnd, Write as PairWrite};
@@ -12158,9 +12182,9 @@ const _: () = assert!(BOOT_MAX_DESCRIPTORS <= 256);
 const BOOT_MAX_PIPES: usize = 8;
 /// The most bytes that a write puts in a pipe in one piece, as `pipe(7)`
 /// promises.
-const BOOT_PIPE_ATOMIC: usize = 4096;
-/// What a pipe holds. A poll reports room once that much fits.
-const BOOT_PIPE_CAP: usize = 2 * BOOT_PIPE_ATOMIC;
+const BOOT_PIPE_ATOMIC: usize = file_calls::PIPE_ATOMIC;
+/// What a pipe holds. A poll reports room for one atomic write.
+const BOOT_PIPE_CAP: usize = file_calls::PIPE_CAPACITY;
 
 const WARDEN_BROKER_NET: u64 = 1;
 const WARDEN_BROKER_FS: u64 = 2;
@@ -13033,6 +13057,7 @@ fn supported_landlock_fs_mask() -> u64 {
         | LINUX_LANDLOCK_ACCESS_FS_REMOVE_DIR
         | LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE
         | LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LINUX_LANDLOCK_ACCESS_FS_MAKE_FIFO
         | LINUX_LANDLOCK_ACCESS_FS_MAKE_REG
         | LINUX_LANDLOCK_ACCESS_FS_MAKE_SOCK
         | LINUX_LANDLOCK_ACCESS_FS_MAKE_SYM
@@ -13045,6 +13070,7 @@ fn landlock_name_rights() -> u64 {
     LINUX_LANDLOCK_ACCESS_FS_REMOVE_DIR
         | LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE
         | LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LINUX_LANDLOCK_ACCESS_FS_MAKE_FIFO
         | LINUX_LANDLOCK_ACCESS_FS_MAKE_REG
         | LINUX_LANDLOCK_ACCESS_FS_MAKE_SOCK
         | LINUX_LANDLOCK_ACCESS_FS_MAKE_SYM
@@ -13534,6 +13560,7 @@ fn parse_witness_kind_code(name: &[u8]) -> u16 {
         b"ext4_utimes" => WITNESS_KIND_EXT4_UTIMES,
         b"ext4_symlink" => WITNESS_KIND_EXT4_SYMLINK,
         b"ext4_socket" => WITNESS_KIND_EXT4_SOCKET,
+        b"ext4_mknod" => WITNESS_KIND_EXT4_MKNOD,
         b"ext4_link" => WITNESS_KIND_EXT4_LINK,
         _ => 0,
     }
@@ -13911,6 +13938,13 @@ enum LinuxFd {
     },
     PipeRead(usize),
     PipeWrite(usize),
+    /// An opening on the volume whose data exists only in this pipe.
+    /// A descriptor for the path alone has no end and uses `Ext4`.
+    Fifo {
+        file: usize,
+        pipe: usize,
+        end: FifoEnd,
+    },
     /// A free local stream or its listener, shared by all its descriptors.
     Local(local::Socket),
     /// A connected local socket or a TCP connection of the loopback.
@@ -14275,6 +14309,9 @@ struct LinuxWait {
     more: Option<u64>,
     /// A blocked local connect rechecks the name after a notification.
     connects: Option<local::ConnectWait>,
+    /// The descriptor and opening held by a blocked FIFO open. There
+    /// must be no second path lookup after a rename or last unlink.
+    joining: Option<(usize, usize)>,
     /// The set of files that has something to give then. That takes news about one of those in
     /// it, which can come while the file shows what it did before.
     set: Option<u64>,
@@ -14514,6 +14551,11 @@ impl LinuxProcState {
 
     /// Open `file` under the lowest unused descriptor, and return that.
     fn alloc_fd(&mut self, file: LinuxFd) -> Result<usize, i64> {
+        self.alloc_open(file).map(|(number, _)| number)
+    }
+
+    /// Reserve both the process's descriptor and the shared opening.
+    fn alloc_open(&mut self, file: LinuxFd) -> Result<(usize, usize), i64> {
         let number = self.free_number(0)?;
         // All processes together can have fewer files open than one has numbers.
         let slot = self.fds.iter().position(Option::is_none);
@@ -14523,7 +14565,7 @@ impl LinuxProcState {
         self.fds[slot] = Some(file);
         self.options[slot] = 0;
         self.task.descriptors.name(number, slot);
-        Ok(number)
+        Ok((number, slot))
     }
 
     /// Open one more end of a pipe, or the console again. Returns the descriptor.
@@ -14562,9 +14604,80 @@ impl LinuxProcState {
         Some(stat)
     }
 
+    /// The key is the live entry in `files`, not a path or an on-disk
+    /// inode number. The allocator can reuse both while a reader is open.
+    fn open_fifo(&mut self, file: usize, opening: Opening) -> Result<usize, i64> {
+        let live = self.fds.iter().flatten().find_map(|fd| match *fd {
+            LinuxFd::Fifo { file: at, pipe, .. } if at == file => Some(pipe),
+            _ => None,
+        });
+        let (readers, writers) = if let Some(at) = live {
+            let pipe = self
+                .pipes
+                .get(at)
+                .and_then(Option::as_ref)
+                .ok_or(-LINUX_EIO)?;
+            (pipe.readers, pipe.writers)
+        } else {
+            (0, 0)
+        };
+        let end = FifoEnd::new(opening, readers != 0, writers != 0)?;
+        let wait = !end.met() && opening.flags() & LINUX_O_NONBLOCK == 0;
+        if wait && !self.may_wait {
+            return Err(-LINUX_EAGAIN);
+        }
+        let pipe = live
+            .or_else(|| self.pipes.iter().position(Option::is_none))
+            .ok_or(-LINUX_ENFILE)?;
+        let (number, slot) = self.alloc_open(LinuxFd::Fifo { file, pipe, end })?;
+        // No fallible step after this point. The two counts are bounded by
+        // the number of openings, not descriptors or processes.
+        let queue = self.pipes[pipe].get_or_insert_with(|| LinuxPipe::new(false));
+        queue.readers = readers + u16::from(end.reads());
+        queue.writers = writers + u16::from(end.writes());
+        for fd in self.fds.iter_mut().flatten() {
+            if let LinuxFd::Fifo {
+                pipe: at,
+                end: peer,
+                ..
+            } = fd
+                && *at == pipe
+            {
+                peer.meet(end);
+            }
+        }
+        if wait {
+            self.wait = Some(LinuxWait {
+                joining: Some((number, slot)),
+                ..LinuxWait::default()
+            });
+        }
+        Ok(number)
+    }
+
+    /// A waiting open is already one end of the pipe, but its caller has
+    /// never seen the descriptor. Undo it before an interrupt or a refusal.
+    fn cancel_fifo_open(&mut self, wait: &LinuxWait) {
+        if let Some((number, slot)) = wait.joining
+            && self.task.descriptors.file(number) == Some(slot)
+        {
+            self.task.descriptors.forget(number);
+            self.close_fd_index(slot);
+        }
+    }
+
     /// Open `files[file]` for `opening` at `date`, and return the new descriptor.
     fn open_file(&mut self, file: usize, opening: Opening, date: Moment) -> i64 {
         let known = self.files.get(file).and_then(Option::as_ref);
+        if !opening.path_only() && known.is_some_and(|file| is_fifo(&file.stat)) {
+            return match self.open_fifo(file, opening) {
+                Ok(number) => number as i64,
+                Err(errno) => {
+                    self.forget_unused(file);
+                    errno
+                }
+            };
+        }
         let path = known.and_then(|file| GuestPath::to_volume(file.name()));
         let resizes = path.is_some_and(|path| {
             let right = LINUX_LANDLOCK_ACCESS_FS_TRUNCATE;
@@ -14614,7 +14727,10 @@ impl LinuxProcState {
     /// Whether anybody has `files[file]` open.
     fn is_open(&self, file: usize) -> bool {
         let mut fds = self.fds.iter().flatten();
-        fds.any(|fd| matches!(fd, LinuxFd::Ext4 { file: of, .. } if *of == file))
+        fds.any(|fd| match fd {
+            LinuxFd::Ext4 { file: of, .. } | LinuxFd::Fifo { file: of, .. } => *of == file,
+            _ => false,
+        })
     }
 
     /// Let go of `files[file]` once nobody has it open. One that still owes
@@ -14737,9 +14853,14 @@ impl LinuxProcState {
     /// of a socket ([`Sets::news`]).
     fn tell_readers(&mut self, pipe: usize, bits: u32) {
         for (file, open) in self.fds.iter().enumerate() {
-            if let Some(LinuxFd::PipeRead(from) | LinuxFd::UnixSocket { rx_pipe: from, .. }) = open
-                && *from == pipe
-            {
+            let hears = match open {
+                Some(LinuxFd::PipeRead(from) | LinuxFd::UnixSocket { rx_pipe: from, .. }) => {
+                    *from == pipe
+                }
+                Some(LinuxFd::Fifo { pipe: at, end, .. }) => *at == pipe && end.reads(),
+                _ => false,
+            };
+            if hears {
                 self.sets.news(file as u64, bits);
             }
         }
@@ -14748,9 +14869,12 @@ impl LinuxProcState {
     /// The same for whoever writes to it, if it is no way of a socket.
     fn tell_writers(&mut self, pipe: usize, bits: u32) {
         for (file, open) in self.fds.iter().enumerate() {
-            if let Some(LinuxFd::PipeWrite(to)) = open
-                && *to == pipe
-            {
+            let hears = match open {
+                Some(LinuxFd::PipeWrite(to)) => *to == pipe,
+                Some(LinuxFd::Fifo { pipe: at, end, .. }) => *at == pipe && end.writes(),
+                _ => false,
+            };
+            if hears {
                 self.sets.news(file as u64, bits);
             }
         }
@@ -14852,7 +14976,7 @@ impl LinuxProcState {
     /// its locks with no other opening.
     fn opened(&self, index: usize) -> Opened {
         let (kind, number) = match self.fds.get(index).and_then(Option::as_ref) {
-            Some(LinuxFd::Ext4 { file, .. }) => (0, *file as u64),
+            Some(LinuxFd::Ext4 { file, .. } | LinuxFd::Fifo { file, .. }) => (0, *file as u64),
             Some(LinuxFd::Dir {
                 found: None, dir, ..
             }) => (1, u64::from(dir.stat.ino)),
@@ -14863,6 +14987,22 @@ impl LinuxProcState {
         Opened {
             file: kind << 32 | number,
             opening: index as u64,
+        }
+    }
+
+    /// Drop one opening, not one descriptor. An O_RDWR FIFO loses both
+    /// ends in one step, so neither its bytes nor a wake can escape reuse.
+    fn close_pipe(&mut self, at: usize, reads: bool, writes: bool) {
+        let Some(Some(pipe)) = self.pipes.get_mut(at) else {
+            return;
+        };
+        pipe.readers = pipe.readers.saturating_sub(u16::from(reads));
+        pipe.writers = pipe.writers.saturating_sub(u16::from(writes));
+        match (pipe.readers, pipe.writers) {
+            (0, 0) => self.pipes[at] = None,
+            (0, _) if reads => self.tell_writers(at, WRITES | LINUX_POLLERR),
+            (_, 0) if writes => self.tell_readers(at, LINUX_POLLHUP),
+            _ => {}
         }
     }
 
@@ -14877,27 +15017,11 @@ impl LinuxProcState {
         // Whatever opens in this slot next is not what was being watched.
         self.sets.closed(idx as u64);
         match old {
-            LinuxFd::PipeRead(p) => {
-                if let Some(pipe) = self.pipes.get_mut(p).and_then(Option::as_mut) {
-                    pipe.readers = pipe.readers.saturating_sub(1);
-                    let is_last = pipe.readers == 0;
-                    if is_last && pipe.writers == 0 {
-                        self.pipes[p] = None;
-                    } else if is_last {
-                        self.tell_writers(p, WRITES | LINUX_POLLERR);
-                    }
-                }
-            }
-            LinuxFd::PipeWrite(p) => {
-                if let Some(pipe) = self.pipes.get_mut(p).and_then(Option::as_mut) {
-                    pipe.writers = pipe.writers.saturating_sub(1);
-                    let is_last = pipe.writers == 0;
-                    if is_last && pipe.readers == 0 {
-                        self.pipes[p] = None;
-                    } else if is_last {
-                        self.tell_readers(p, LINUX_POLLHUP);
-                    }
-                }
+            LinuxFd::PipeRead(p) => self.close_pipe(p, true, false),
+            LinuxFd::PipeWrite(p) => self.close_pipe(p, false, true),
+            LinuxFd::Fifo { file, pipe, end } => {
+                self.close_pipe(pipe, end.reads(), end.writes());
+                self.forget_unused(file);
             }
             LinuxFd::Local(mut listener) => {
                 self.wake_connects(idx, local::Wake::All);
@@ -15069,6 +15193,9 @@ impl LinuxProcState {
     /// Whether one of the open files has what `wait` is for. The call that waits has `moved` so
     /// many bytes already.
     fn has_found(&self, wait: &LinuxWait, moved: usize) -> bool {
+        if let Some((_, slot)) = wait.joining {
+            return matches!(self.fds.get(slot), Some(Some(LinuxFd::Fifo { end, .. })) if end.met());
+        }
         if let Some(connect) = wait.connects {
             return connect == local::ConnectWait::Retry;
         }
@@ -15576,7 +15703,11 @@ fn is_link(stat: &Ext4Stat) -> bool {
 }
 
 fn is_socket(stat: &Ext4Stat) -> bool {
-    stat.mode & 0xF000 == LINUX_S_IFSOCK as u16
+    stat.mode & LINUX_S_IFMT as u16 == LINUX_S_IFSOCK as u16
+}
+
+fn is_fifo(stat: &Ext4Stat) -> bool {
+    stat.mode & LINUX_S_IFMT as u16 == LINUX_S_IFIFO as u16
 }
 
 /// Whether the policies of the process let an `open` of `norm` take `step`, which nothing else
@@ -15614,31 +15745,28 @@ fn linux_landlock_names<I: LoadedIo>(
     mut services: Option<&mut I>,
     change: &Change<'_, HeldDir, Sought>,
     (old, new): (Option<&str>, &str),
-    moves_socket: bool,
 ) -> Result<(), i64> {
     const DIR: u16 = 0x4000;
     const LINK: u16 = 0xA000;
     // Which name goes and which other one is replaced, each time whether that is a directory,
     // and which kind of file gets a name.
     let (gone, over, made) = match change {
+        Change::MakeNode { kind, .. } => (None, None, Some(kind.file_type())),
         Change::MakeDir { .. } => (None, None, Some(DIR)),
         Change::MakeLink { .. } => (None, None, Some(LINK)),
-        Change::AddName { file, .. } => (None, None, Some(file.node.stat.mode & 0xF000)),
+        Change::AddName { file, .. } => {
+            (None, None, Some(file.node.stat.mode & LINUX_S_IFMT as u16))
+        }
         &Change::Remove { is_dir, .. } => (Some((new, is_dir)), None, None),
         &Change::Rename {
-            is_dir,
-            is_link,
-            over,
-            ..
+            file_type, over, ..
         } => {
-            let kind = match (is_dir, is_link) {
-                (true, _) => DIR,
-                (_, true) => LINK,
-                _ if moves_socket => LINUX_S_IFSOCK as u16,
-                _ => 0x8000,
-            };
             let over = over.map(|over| (new, over));
-            (old.map(|old| (old, is_dir)), over, Some(kind))
+            (
+                old.map(|old| (old, file_type == DIR)),
+                over,
+                Some(file_type),
+            )
         }
     };
     for (norm, remove_dir) in gone.into_iter().chain(over) {
@@ -15657,6 +15785,9 @@ fn linux_landlock_names<I: LoadedIo>(
     match made {
         Some(DIR) => linux_landlock_check_path(proc, io, new, LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR)?,
         Some(LINK) => linux_landlock_check_path(proc, io, new, LINUX_LANDLOCK_ACCESS_FS_MAKE_SYM)?,
+        Some(kind) if kind == LINUX_S_IFIFO as u16 => {
+            linux_landlock_check_path(proc, io, new, LINUX_LANDLOCK_ACCESS_FS_MAKE_FIFO)?;
+        }
         Some(kind) if kind == LINUX_S_IFSOCK as u16 => {
             linux_landlock_check_path(proc, io, new, LINUX_LANDLOCK_ACCESS_FS_MAKE_SOCK)?;
         }
@@ -15900,7 +16031,7 @@ fn linux_open_again(
         (Some(LinuxFd::Zone { found, .. }), _) => {
             GuestPath::ROOT.join(found.path(&mut own).as_bytes())
         }
-        (Some(LinuxFd::Ext4 { file, .. }), _) => {
+        (Some(LinuxFd::Ext4 { file, .. } | LinuxFd::Fifo { file, .. }), _) => {
             let file = proc.files.get(*file).and_then(Option::as_ref);
             if file.is_some_and(|file| is_link(&file.stat)) {
                 // Linux does not follow it from there, whether it still has a name or not.
@@ -15989,7 +16120,9 @@ fn linux_stat_of_fd(proc: &LinuxProcState, fd: u64) -> Result<Ext4Stat, i64> {
             found: Some(found), ..
         } => zone_files::stat(proc, *found, 0)?,
         LinuxFd::Dir { dir, .. } => dir.stat,
-        LinuxFd::Ext4 { file, .. } => proc.stat_of(*file).ok_or(-LINUX_EBADF)?,
+        LinuxFd::Ext4 { file, .. } | LinuxFd::Fifo { file, .. } => {
+            proc.stat_of(*file).ok_or(-LINUX_EBADF)?
+        }
         LinuxFd::PipeRead(p) | LinuxFd::PipeWrite(p) => Ext4Stat::off_disk(100 + *p as u32, 0x1180),
         LinuxFd::LandlockRuleset(s) => Ext4Stat::off_disk(300 + *s as u32, 0x8180),
         LinuxFd::Made(_) => Ext4Stat::off_disk(310, 0x8180),
@@ -16137,6 +16270,10 @@ fn linux_open_finds<I: LoadedIo>(
                     writes: changes.and(may(stat.mode, 0o200)),
                 },
                 0xA000 => Found::Link,
+                _ if is_fifo(&stat) => Found::Fifo {
+                    reads,
+                    writes: may(stat.mode, 0o200),
+                },
                 _ if is_socket(&stat) => Found::File {
                     reads: reads.and(Err(-LINUX_ENXIO)),
                     writes: may(stat.mode, 0o200).and(Err(-LINUX_ENXIO)),
@@ -16194,7 +16331,12 @@ fn linux_open_data<I: LoadedIo>(
         0x4000 => return Ok(linux_open_dir(proc, svc, norm, stat, budget)),
         // A link gets here only with `O_PATH`, for itself.
         0x8000 | 0xA000 => {}
-        _ if opening.path_only() && is_socket(&stat) => {}
+        _ if is_fifo(&stat) || opening.path_only() && is_socket(&stat) => {
+            // No file bytes to load or truncate for either kind.
+            if stat.size != 0 || stat.blocks_512 != 0 || step != Step::Open {
+                return Err(-LINUX_EIO);
+            }
+        }
         _ => return Err(-LINUX_EIO),
     }
     let empties = step == Step::Empty;
@@ -16214,6 +16356,9 @@ fn linux_open_data<I: LoadedIo>(
         return Err(-LINUX_EACCES);
     }
     if let Some(at) = linux_file_at(proc, Some(&mut *svc), rel) {
+        if let Some(file) = proc.files[at].as_mut() {
+            file.is_secret |= proc.warden.secret.covers(rel);
+        }
         return Ok(proc.open_file(at, opening, date));
     }
     let file = linux_load_file(&proc.warden, svc, (rel, stat), empties, budget)?;
@@ -17220,7 +17365,17 @@ fn linux_read_fd<I: LoadedIo>(
         Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
-    if let Some(LinuxFd::PipeRead(p_idx)) = proc.fds[idx] {
+    let from = match proc.fds[idx] {
+        Some(LinuxFd::PipeRead(pipe)) => Some((pipe, false)),
+        Some(LinuxFd::Fifo { pipe, file, end }) if end.reads() => {
+            let Some(Some(file)) = proc.files.get(file) else {
+                return Ok(-LINUX_EBADF);
+            };
+            Some((pipe, file.is_secret))
+        }
+        _ => None,
+    };
+    if let Some((p_idx, secret)) = from {
         if want == 0 {
             return Ok(0);
         }
@@ -17237,6 +17392,12 @@ fn linux_read_fd<I: LoadedIo>(
             let Some(bytes) = pipe.buf.get(next.start..next.start + take) else {
                 return Ok(-LINUX_EIO);
             };
+            if secret
+                && let Err(errno) =
+                    label_before_read(&mut proc.warden, services, LabelSource::Secret, budget)
+            {
+                return Ok(errno);
+            }
             if let Err(errno) = linux_write_user(enter, buf_va, bytes)? {
                 return Ok(errno);
             }
@@ -17294,6 +17455,7 @@ fn linux_read_fd<I: LoadedIo>(
             }
         }
         LinuxFd::Dir { .. }
+        | LinuxFd::Fifo { .. }
         | LinuxFd::PipeWrite(_)
         | LinuxFd::PipeRead(_)
         | LinuxFd::Made(_)
@@ -17370,6 +17532,7 @@ fn linux_sink(proc: &LinuxProcState, file: u64) -> Option<Result<usize, i64>> {
     let file = usize::try_from(file).ok()?;
     match proc.fds.get(file)?.as_ref()? {
         LinuxFd::PipeWrite(pipe) => Some(Ok(*pipe)),
+        LinuxFd::Fifo { pipe, end, .. } if end.writes() => Some(Ok(*pipe)),
         LinuxFd::UnixSocket {
             shutdown_wr: true, ..
         } => Some(Err(-LINUX_EPIPE)),
@@ -17426,9 +17589,17 @@ fn linux_pipe_write(
     let Some(pipe) = pipe else {
         return Ok(-LINUX_EBADF);
     };
+    if all == 0 && !pipe.messages {
+        return Ok(0);
+    }
     if pipe.readers == 0 {
         // A pipe signals after a part too, and a socket only without one.
-        if wrote > 0 && matches!(proc.fds[file], Some(LinuxFd::PipeWrite(_))) {
+        if wrote > 0
+            && matches!(
+                proc.fds[file],
+                Some(LinuxFd::PipeWrite(_) | LinuxFd::Fifo { .. })
+            )
+        {
             proc.broken_pipe();
         }
         return Ok(or(wrote, -LINUX_EPIPE));
@@ -17624,6 +17795,7 @@ fn linux_write_fd<I: LoadedIo>(
         LinuxFd::ConsoleIn
         | LinuxFd::Zone { .. }
         | LinuxFd::Dir { .. }
+        | LinuxFd::Fifo { .. }
         | LinuxFd::PipeRead(_)
         | LinuxFd::PipeWrite(_)
         | LinuxFd::Local(_)
@@ -19645,6 +19817,7 @@ fn linux_getdents64<I: LoadedIo>(
                 EXT4_FT_DIR => LINUX_DT_DIR,
                 EXT4_FT_REG_FILE => LINUX_DT_REG,
                 EXT4_FT_CHRDEV => LINUX_DT_CHR,
+                EXT4_FT_FIFO => LINUX_DT_FIFO,
                 EXT4_FT_SOCK => LINUX_DT_SOCK,
                 EXT4_FT_SYMLINK => LINUX_DT_LNK,
                 _ => 0,
@@ -19873,7 +20046,7 @@ fn linux_path_of_open(proc: &LinuxProcState, file: usize) -> Option<GuestPath> {
         LinuxFd::McpDevice { .. } => of_zone(zone_files::Found::MCP),
         LinuxFd::Zone { found, .. } => of_zone(*found),
         LinuxFd::Dir { dir, .. } => (dir.gone == 0).then_some(dir.path),
-        LinuxFd::Ext4 { file, .. } => {
+        LinuxFd::Ext4 { file, .. } | LinuxFd::Fifo { file, .. } => {
             let name = proc.files.get(*file)?.as_ref()?.name();
             let data = GuestPath::ROOT.join(b"data")?;
             (!name.is_empty()).then(|| data.join(name.as_bytes()))?
@@ -19894,6 +20067,14 @@ fn linux_change_names<I: LoadedIo>(
 ) -> Result<(), i64> {
     let was = old.unwrap_or(rel);
     let (asked, kind, outcome) = match *change {
+        Change::MakeNode { kind, mode, .. } => {
+            let asked = VolumeChange::MakeNode {
+                name: rel,
+                kind,
+                mode,
+            };
+            (asked, WITNESS_KIND_EXT4_MKNOD, ext4_node_type(kind))
+        }
         Change::MakeDir { mode, .. } => {
             let asked = VolumeChange::MakeDir { name: rel, mode };
             (asked, WITNESS_KIND_EXT4_MKDIR, 0)
@@ -19968,18 +20149,27 @@ fn linux_change_names<I: LoadedIo>(
     {
         proc.detach_local(inode);
     }
-    if let Err(error) = done {
-        return Err(linux_path_error(proc, Some(svc), error, was));
+    match (change, done) {
+        (_, Err(error)) => return Err(linux_path_error(proc, Some(svc), error, was)),
+        // A socket made by mknod has no listener, even on a recycled inode.
+        (Change::MakeNode { .. }, Ok(VolumeResult::Node(ino))) => proc.detach_local(ino),
+        (Change::MakeNode { .. }, _) => return Err(-LINUX_EIO),
+        (_, Ok(VolumeResult::Done)) => {}
+        _ => return Err(-LINUX_EIO),
     }
     if let Some(Some(file)) = about.map(|at| proc.files[at].as_mut()) {
         file.stat.times.changed = date;
+        file.is_secret |= proc.warden.secret.covers(rel);
         file.stat.nlink += u16::from(matches!(change, Change::AddName { .. }));
     }
     if let Some(Some(file)) = loses.map(|at| proc.files[at].as_mut()) {
         file.loses_name(rel, other.as_ref(), date);
     }
     let lost = match *change {
-        Change::MakeDir { .. } | Change::MakeLink { .. } | Change::AddName { .. } => None,
+        Change::MakeNode { .. }
+        | Change::MakeDir { .. }
+        | Change::MakeLink { .. }
+        | Change::AddName { .. } => None,
         Change::Remove { .. } => Some((rel, None)),
         Change::Rename { .. } => old.map(|old| (old, Some(rel))),
     };
@@ -20005,12 +20195,12 @@ fn linux_fchmod<I: LoadedIo>(
 ) -> Result<(), i64> {
     match proc.fd_mut(fd)? {
         LinuxFd::Dir { .. } => {}
-        &mut LinuxFd::Ext4 { file, .. } => {
+        &mut LinuxFd::Ext4 { file, .. } | &mut LinuxFd::Fifo { file, .. } => {
             let file = proc.files.get_mut(file).and_then(Option::as_mut);
             let file = file.ok_or(-LINUX_EBADF)?;
             // Not on the disk yet, or no longer.
             if file.stat.ino == 0 || file.name_len == 0 {
-                file.stat.mode = 0x8000 | mode;
+                file.stat.mode = file.stat.mode & LINUX_S_IFMT as u16 | mode;
                 file.stat.times.changed = date;
                 return Ok(());
             }
@@ -20572,6 +20762,7 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
             LinuxFd::Dir { .. } => (Kind::Dir, true, false),
             LinuxFd::ConsoleIn | LinuxFd::PipeRead(_) => (Kind::Stream, true, false),
             LinuxFd::PipeWrite(_) => (Kind::Stream, false, true),
+            LinuxFd::Fifo { end, .. } => (Kind::Stream, end.reads(), end.writes()),
             LinuxFd::Console
             | LinuxFd::Local(_)
             | LinuxFd::UnixSocket { .. }
@@ -21083,7 +21274,8 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
         change: &Change<'_, HeldDir, Sought>,
     ) -> Result<(Option<GuestPath>, GuestPath), i64> {
         let (old, new) = match *change {
-            Change::MakeDir { at, .. }
+            Change::MakeNode { at, .. }
+            | Change::MakeDir { at, .. }
             | Change::MakeLink { at, .. }
             | Change::Remove { at, .. } => (None, at),
             // Without a name it was removed, and gets none again.
@@ -21100,9 +21292,9 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
         let may = each
             .filter(|&bit| zone_files::permits(stat, bit as u16))
             .sum();
-        // Only a socket on the volume has a pathname of its own.
+        // An anonymous pipe or socket has no name on the volume.
         let is_kept = matches!(stat.mode & 0xF000, 0x8000 | 0x4000 | 0xA000)
-            || is_socket(stat) && sought.path.is_some();
+            || (is_socket(stat) || is_fifo(stat)) && sought.path.is_some();
         let is_own = zone_files::is_own(stat);
         let is_read_only = match &sought.path {
             Some(path) if is_kept => self.file_system_of(path)?.is_read_only,
@@ -21153,7 +21345,7 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
         let id = match open {
             // One that was removed is still on the volume.
             _ if node.removed.is_some() => 1,
-            Some(LinuxFd::Ext4 { .. }) => 1,
+            Some(LinuxFd::Ext4 { .. } | LinuxFd::Fifo { .. }) => 1,
             Some(LinuxFd::PipeRead(_) | LinuxFd::PipeWrite(_)) => 7,
             Some(
                 LinuxFd::Local(_)
@@ -21333,8 +21525,7 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
     fn find(&mut self, at: At<'_, HeldDir>) -> Result<Option<Entry>, i64> {
         Ok(self.named(at)?.map(|there| Entry {
             file: there.stat.ino.into(),
-            is_dir: is_directory(&there.stat),
-            is_link: is_link(&there.stat),
+            file_type: there.stat.mode & LINUX_S_IFMT as u16,
             writes: zone_files::permits(&there.stat, LINUX_W_OK as u16),
         }))
     }
@@ -21361,13 +21552,26 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
             return Ok(());
         }
         let (old, new) = self.names_of(change)?;
-        let moves_socket = match *change {
-            Change::Rename { from, .. } => is_socket(&self.named(from)?.ok_or(-LINUX_ENOENT)?.stat),
-            _ => false,
-        };
         let old = old.as_ref().map(GuestPath::text).transpose()?;
         let (io, names) = (self.services.as_deref_mut(), (old, new.text()?));
-        linux_landlock_names(self.proc, io, change, names, moves_socket)
+        linux_landlock_names(self.proc, io, change, names)
+    }
+
+    fn deny_device(&mut self, at: At<'_, HeldDir>) -> i64 {
+        let path = self.join(at.dir, at.name);
+        let name = path
+            .as_ref()
+            .ok()
+            .and_then(|p| p.text().ok())
+            .unwrap_or("mknod");
+        let log = linux_witness_record(
+            self.services.as_deref_mut(),
+            WITNESS_KIND_POLICY_DENY,
+            WITNESS_DECISION_DENY,
+            LINUX_EPERM as u8,
+            name,
+        );
+        log.map_or_else(|errno| errno, |()| -LINUX_EPERM)
     }
 
     fn kept_in(&mut self, node: &Sought) -> Result<FileSystem, i64> {
@@ -21721,7 +21925,7 @@ impl<I: LoadedIo> stat_calls::Stats for GuestFiles<'_, '_, I> {
             None => None,
         };
         match open {
-            Some(&mut LinuxFd::Ext4 { file, .. }) => {
+            Some(&mut LinuxFd::Ext4 { file, .. } | &mut LinuxFd::Fifo { file, .. }) => {
                 let file = self.proc.files.get_mut(file).and_then(Option::as_mut);
                 file.ok_or(-LINUX_EBADF)?.stat.times = times;
             }
@@ -22494,6 +22698,17 @@ fn linux_shows_alone(proc: &LinuxProcState, idx: usize) -> Option<u32> {
         LinuxFd::ConsoleIn => READS,
         LinuxFd::Console => WRITES,
         LinuxFd::Made(made) => made.shows(proc.now),
+        LinuxFd::Fifo { pipe, end, .. } => {
+            let Some(pipe) = proc.pipes.get(*pipe).and_then(Option::as_ref) else {
+                return Some(LINUX_POLLNVAL);
+            };
+            end.shows(
+                pipe.readers != 0,
+                pipe.writers != 0,
+                pipe.waiting() != 0,
+                pipe.has_room(),
+            )
+        }
         LinuxFd::PipeRead(p) => {
             let Some(pipe) = proc.pipes.get(*p).and_then(Option::as_ref) else {
                 return Some(LINUX_POLLNVAL);
@@ -23071,6 +23286,7 @@ fn linux_file_wait(
         proc.fds[file],
         Some(
             LinuxFd::PipeRead(_)
+                | LinuxFd::Fifo { .. }
                 | LinuxFd::UnixSocket { .. }
                 | LinuxFd::TcpSocket { .. }
                 | LinuxFd::UdpSocket { .. }
@@ -23135,6 +23351,11 @@ fn linux_call<I: LoadedIo>(
     }
     if let (Some(flags), Ok(number)) = (linux_new_fd_flags(call, &args), usize::try_from(ret)) {
         proc.flag_fd(number, flags);
+    }
+    // The open has its flags and descriptor already. The waiting process
+    // cannot use the descriptor until another opening meets this one.
+    if let Some(wait) = proc.wait.take_if(|w| w.joining.is_some()) {
+        return Ok(LinuxTurn::Wait(LinuxWake::Files(stop, wait)));
     }
     if ret == -LINUX_EAGAIN && proc.may_wait {
         let wait = proc.wait.take();
@@ -23243,6 +23464,23 @@ fn linux_go_on(
         LinuxWake::Return(ret) => Ok((signal::linux_deliver(enter, proc, ret, false)?, None)),
         LinuxWake::Tick => Ok((signal::linux_after_tick(enter, proc)?, None)),
         LinuxWake::Files(call, wait) => {
+            if let Some((number, _)) = wait.joining {
+                let value = if proc.has_found(&wait, 0) {
+                    number as u64
+                } else {
+                    proc.cancel_fifo_open(&wait);
+                    if proc.is_signalled(&proc.task) {
+                        let wake = LinuxWake::Files(call, wait);
+                        return Ok((signal::linux_interrupt(enter, proc, &wake)?, None));
+                    }
+                    if !gives_up {
+                        return Err("reason=loaded_process");
+                    }
+                    -LINUX_EAGAIN as u64
+                };
+                proc.task.signals.waited();
+                return Ok((signal::linux_deliver(enter, proc, value, false)?, None));
+            }
             proc.until = wait.until;
             Ok((call, Some(gives_up)))
         }
@@ -23300,6 +23538,9 @@ fn linux_turn<I: LoadedIo>(
         }
         LinuxTurn::Wait(wake) => {
             if proc.is_signalled(&proc.task) {
+                if let LinuxWake::Files(_, wait) = &wake {
+                    proc.cancel_fifo_open(wait);
+                }
                 return Ok((signal::linux_interrupt(enter, proc, &wake)?, None));
             }
             let (next, gives_up) = linux_await(enter, proc, Some(&wake), services, budget)?;
@@ -27153,21 +27394,23 @@ mod tests {
                         // cut can leave it with the kind of what had the name before.
                         let stat = io.ext4_stat(&path)?;
                         let is_link = is_link(&stat);
-                        let socket = stat.mode & 0xf000 == LINUX_S_IFSOCK as u16;
-                        if socket && (stat.size != 0 || stat.blocks_512 != 0) {
-                            return Err("a socket has data");
+                        let special = is_fifo(&stat) || is_socket(&stat);
+                        if special && (stat.size != 0 || stat.blocks_512 != 0) {
+                            return Err("a FIFO or socket has data");
                         }
                         let kind = if is_link {
                             EXT4_FT_SYMLINK
-                        } else if socket {
+                        } else if is_socket(&stat) {
                             EXT4_FT_SOCK
+                        } else if is_fifo(&stat) {
+                            EXT4_FT_FIFO
                         } else {
                             EXT4_FT_REG_FILE
                         };
                         kinds.insert(record.ino, kind);
                         let mapped = if is_link {
                             link_blocks(io, &path)?
-                        } else if socket {
+                        } else if special {
                             std::vec::Vec::new()
                         } else {
                             io.ext4_open_file(&path)?.mapped().to_vec()
@@ -27180,7 +27423,7 @@ mod tests {
                         if is_link {
                             let len = io.ext4_read_link(&path, &mut bytes)?;
                             bytes.truncate(len);
-                        } else if socket {
+                        } else if special {
                             bytes.clear();
                         } else {
                             bytes.resize(io.ext4_open_file(&path)?.size as usize, 0);
@@ -27220,7 +27463,7 @@ mod tests {
     enum NameOp {
         Create(&'static str),
         Mkdir(&'static str),
-        Socket(&'static str),
+        Node(&'static str, NewNode),
         /// Make a symbolic link that says the second.
         Link(&'static str, &'static str),
         /// Give the first the name of the second as well.
@@ -27255,8 +27498,12 @@ mod tests {
         let done = match op {
             NameOp::Create(name) => io.ext4_write_sync_file(name, &[7; 5000]),
             NameOp::Mkdir(name) => io.ext4_mkdir(name),
-            NameOp::Socket(name) => io
-                .change(VolumeChange::MakeSocket { name, mode: 0o755 })
+            NameOp::Node(name, kind) => io
+                .change(VolumeChange::MakeNode {
+                    name,
+                    kind,
+                    mode: 0o755,
+                })
                 .map(|_| ()),
             NameOp::Link(name, text) => io.ext4_make_link(name, text.as_bytes()),
             NameOp::AddName(old, new) => io.ext4_add_name(old, new),
@@ -27297,13 +27544,20 @@ mod tests {
                 let known = [before.get(path), after.get(path)].contains(&now.get(path));
                 assert!(known, "{at}: {path}");
             }
-            if let NameOp::Socket(name) = op
+            if let NameOp::Node(name, kind) = op
                 && now.contains_key(name)
             {
                 let stat = io.ext4_stat(name).expect(&at);
-                assert_eq!(stat.mode, LINUX_S_IFSOCK as u16 | 0o755, "{at}");
+                let expected = match kind {
+                    NewNode::Socket => LINUX_S_IFSOCK as u16,
+                    NewNode::Fifo => LINUX_S_IFIFO as u16,
+                    NewNode::File => 0x8000,
+                };
+                assert_eq!(stat.mode, expected | 0o755, "{at}");
                 assert_eq!((stat.size, stat.blocks_512, stat.nlink), (0, 0, 1), "{at}");
-                assert_eq!(io.ext4_open_file(name), Err("ext4_type"), "{at}");
+                if kind != NewNode::File {
+                    assert_eq!(io.ext4_open_file(name), Err("ext4_type"), "{at}");
+                }
             }
             if let NameOp::Rename(old, new) | NameOp::AddName(old, new) = op {
                 let moved = &before[old];
@@ -27475,23 +27729,34 @@ mod tests {
 
     #[test]
     fn fos_8sgz_a_socket_owns_one_inode_and_no_file_blocks_even_after_a_cut() {
+        for kind in [NewNode::Socket, NewNode::Fifo] {
+            special_inode_cuts(kind);
+        }
+    }
+
+    fn special_inode_cuts(kind: NewNode) {
         for skip in skips(12) {
             let io = &mut volume_with_old(skip, OldIs::File, false, false);
-            let make = NameOp::Socket(LONG_NAME);
+            let make = NameOp::Node(LONG_NAME, kind);
             assert!(cut_everywhere(io, make).unwrap() > 0);
             let name = "sub/sock";
             let mode = 0o703;
-            let bind = VolumeChange::MakeSocket { name, mode };
+            let bind = VolumeChange::MakeNode { name, kind, mode };
             let before = io.ext4_usage().unwrap();
-            let VolumeResult::Socket(ino) = io.change(bind).unwrap() else {
-                panic!("bind returned no inode");
+            let VolumeResult::Node(ino) = io.change(bind).unwrap() else {
+                panic!("creation returned no inode");
             };
             let used = io.ext4_usage().unwrap();
             assert_eq!(used.free, before.free);
             assert_eq!(used.free_inodes + 1, before.free_inodes);
             let stat = io.ext4_stat(name).unwrap();
             assert_eq!(stat.ino, ino);
-            assert_eq!(stat.mode, LINUX_S_IFSOCK as u16 | mode);
+            let ty = match kind {
+                NewNode::Socket => LINUX_S_IFSOCK,
+                NewNode::Fifo => LINUX_S_IFIFO,
+                NewNode::File => unreachable!(),
+            };
+            assert_eq!(stat.mode, ty as u16 | mode);
             assert_eq!((stat.nlink, stat.size, stat.blocks_512), (1, 0, 0));
             let disk = volume(io);
             assert_eq!(io.change(bind), Err("eexist"));
@@ -27755,7 +28020,9 @@ mod tests {
                 for op in [
                     NameOp::Create(LONG_NAME),
                     NameOp::Mkdir(LONG_NAME),
-                    NameOp::Socket(LONG_NAME),
+                    NameOp::Node(LONG_NAME, NewNode::Socket),
+                    NameOp::Node(LONG_NAME, NewNode::Fifo),
+                    NameOp::Node(LONG_NAME, NewNode::File),
                     NameOp::Link(LONG_NAME, "short"),
                     NameOp::Link(LONG_NAME, LINK_TEXTS[1]),
                     NameOp::AddName("sub/spare", LONG_NAME),
@@ -29633,10 +29900,10 @@ mod tests {
                     let what = (Ext4New::Link { text }, date);
                     ext4_make_backend(disk, first, blocks, name, what, alloc)?;
                 }
-                VolumeChange::MakeSocket { name, mode } => {
-                    let what = (Ext4New::Socket { mode }, date);
+                VolumeChange::MakeNode { name, kind, mode } => {
+                    let what = (Ext4New::Node { kind, mode }, date);
                     return ext4_make_backend(disk, first, blocks, name, what, alloc)
-                        .map(VolumeResult::Socket);
+                        .map(VolumeResult::Node);
                 }
                 VolumeChange::AddName { old, new } => {
                     ext4_add_name_backend(disk, first, blocks, (old, new), date, alloc)?;
@@ -29994,6 +30261,7 @@ mod tests {
             change: Ext4Change::Resize(size),
         };
         let whole = |name, mode, data| VolumeChange::Whole { name, mode, data };
+        let node = |name, kind, mode| VolumeChange::MakeNode { name, kind, mode };
         let changes = [
             VolumeChange::Sector {
                 number: 1,
@@ -30083,9 +30351,11 @@ mod tests {
                 name: "ab",
                 text: b"c",
             },
-            VolumeChange::MakeSocket { name: "a", mode: 1 },
-            VolumeChange::MakeSocket { name: "a", mode: 2 },
-            VolumeChange::MakeSocket { name: "b", mode: 1 },
+            node("a", NewNode::Socket, 1),
+            node("a", NewNode::Socket, 2),
+            node("b", NewNode::Socket, 1),
+            node("a", NewNode::Fifo, 1),
+            node("a", NewNode::File, 1),
             VolumeChange::SetTimes { name: "a" },
             VolumeChange::SetTimes { name: "b" },
         ]
@@ -31695,6 +31965,229 @@ mod tests {
                 "kind=ext4_socket dec=ALLOW out=0 target=below/s",
             ]
         );
+    }
+
+    /// A sleeping open counts as an end. If interrupted, it must leave
+    /// neither a reader that tricks a writer nor a descriptor behind.
+    #[test]
+    fn fos_8sgz_fifo_open_releases_both_reservations_on_interrupt() {
+        use LinuxSyscall::{Mknodat, Openat};
+        use linux_abi::common::signal::SIGPIPE;
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let make = [here, WINDOW.base, LINUX_S_IFIFO | 0o600, 0, 0, 0];
+        let open = |flags| [here, WINDOW.base, flags, 0, 0, 0];
+        for at in ["now", "parked", "alone"] {
+            let io = &mut SimLoadedIo::new(b"");
+            let budget = &mut AllocBudget::unlimited();
+            let proc = &mut lone_linux_proc(io, budget)[0];
+            let mut calls = PairCalls {
+                proc,
+                memory: [0; 128],
+            };
+            calls.memory[..8].copy_from_slice(b"/data/p\0");
+            assert_eq!(calls.returns(io, Mknodat, make), 0);
+            let reader = open(LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+            let turn = calls.turn(io, Openat, reader, None);
+            let LinuxTurn::Wait(wake @ LinuxWake::Files(..)) = turn else {
+                panic!("open with no writer must wait");
+            };
+            assert!(calls.proc.task.descriptors.closes(3));
+            assert!(!calls.proc.is_ready(&calls.proc.task, &wake));
+            if at != "alone" {
+                calls.proc.broken_pipe();
+                assert!(calls.proc.is_ready(&calls.proc.task, &wake));
+            }
+            let mut enter = |step: LoadedStep<'_>| match step {
+                LoadedStep::CpuClock => Ok(LoadedStop::CpuClock { now: 1, user: 0 }),
+                LoadedStep::Context(_) => Ok(LoadedStop::MemoryOk(0)),
+                LoadedStep::AfterLinuxSyscall(ret) if ret as i64 == -LINUX_EAGAIN => {
+                    Ok(LoadedStop::Tick)
+                }
+                _ => panic!("unexpected resumption of open"),
+            };
+            let turn = if at == "parked" {
+                LinuxTurn::Woke(wake)
+            } else {
+                LinuxTurn::Wait(wake)
+            };
+            let result = linux_turn(&mut enter, calls.proc, turn, Some(io), budget).unwrap();
+            if at == "alone" {
+                assert!(matches!(result, (LoadedStop::Tick, None)));
+            } else {
+                assert!(matches!(result, (LoadedStop::Refused { .. }, None)));
+                assert_eq!(calls.proc.fatal, Some(SIGPIPE));
+            }
+            assert_eq!(calls.proc.file_of(3), None);
+            assert!(!calls.proc.task.descriptors.closes(3));
+            assert!(calls.proc.pipes.iter().all(Option::is_none));
+            assert!(calls.proc.files.iter().all(Option::is_none));
+            let writer = open(LINUX_O_WRONLY | LINUX_O_NONBLOCK);
+            assert_eq!(calls.returns(io, Openat, writer), -LINUX_ENXIO);
+            assert_eq!(calls.returns(io, Openat, open(LINUX_O_RDWR)), 3);
+            calls.close(3);
+            assert!(calls.proc.pipes.iter().all(Option::is_none));
+        }
+    }
+
+    /// A second name under a secret prefix covers a FIFO that was
+    /// already open. A failed label record must not consume the bytes.
+    #[test]
+    fn fos_8sgz_fifo_alias_needs_a_record_before_the_first_byte() {
+        use LinuxSyscall::{Linkat, Mknodat, Openat, Read, Write};
+        let io = &mut SimLoadedIo::new(b"FOS_LABEL_SECRET_PREFIX=/data/s\n");
+        let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let mut calls = PairCalls {
+            proc,
+            memory: [0; PAGE],
+        };
+        calls.memory[..8].copy_from_slice(b"/data/p\0");
+        // Only the last byte of the mapped page can terminate this name.
+        calls.memory[PAGE - 8..].copy_from_slice(b"/data/s!");
+        calls.memory[16..20].copy_from_slice(b"note");
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let p = WINDOW.base;
+        let make = [here, p, LINUX_S_IFIFO | 0o600, 0, 0, 0];
+        assert_eq!(calls.returns(io, Mknodat, make), 0);
+        let open = [here, p, LINUX_O_RDWR | LINUX_O_NONBLOCK, 0, 0, 0];
+        assert_eq!(calls.returns(io, Openat, open), 3);
+        assert_eq!(calls.returns(io, Write, [3, p + 16, 4, 0, 0, 0]), 4);
+        let link = [here, p, here, p + PAGE as u64 - 8, 0, 0];
+        assert_eq!(calls.returns(io, Linkat, link), -LINUX_EFAULT);
+        assert_eq!(io.ext4_stat("p").unwrap().nlink, 1);
+        assert_eq!(io.ext4_stat("s"), Err("enoent"));
+        calls.memory[PAGE - 1] = 0;
+        assert_eq!(calls.returns(io, Linkat, link), 0);
+        assert_eq!(io.ext4_stat("s").unwrap().nlink, 2);
+        let before = said(io);
+        let read = [3, p + 32, 2, 0, 0, 0];
+        break_log(io);
+        assert_eq!(calls.returns(io, Read, read), -LINUX_EIO);
+        assert_eq!(&calls.memory[32..34], &[0; 2]);
+        assert!(calls.proc.warden.unrecorded[LabelSource::Secret as usize]);
+        io.ext4_disk.raw.bad.1 = 0;
+        assert_eq!(said(io), before);
+        for bytes in [b"no", b"te"] {
+            assert_eq!(calls.returns(io, Read, read), 2);
+            assert_eq!(&calls.memory[32..34], bytes);
+        }
+        assert_eq!(
+            said(io)[before.len()..],
+            ["kind=label_raise dec=ALLOW out=0 target=conf=secret"]
+        );
+        assert_eq!(calls.returns(io, Read, read), -LINUX_EAGAIN);
+        calls.close(3);
+        assert!(calls.proc.pipes.iter().all(Option::is_none));
+        assert_eq!(io.ext4_stat("p").unwrap().size, 0);
+    }
+
+    /// A permission to make a file or socket does not allow a FIFO, even
+    /// one already there that would get a second name or move to this directory.
+    #[test]
+    fn fos_8sgz_fifo_names_need_their_own_right() {
+        use LinuxSyscall::{Linkat, Mknodat, Renameat};
+        use linux_abi::common::file_type::S_IFREG;
+        let io = &mut SimLoadedIo::new(b"");
+        io.ext4_mkdir("below").unwrap();
+        let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let other = LINUX_LANDLOCK_ACCESS_FS_MAKE_REG
+            | LINUX_LANDLOCK_ACCESS_FS_MAKE_SOCK
+            | LINUX_LANDLOCK_ACCESS_FS_REFER;
+        let fifo = LINUX_LANDLOCK_ACCESS_FS_MAKE_FIFO;
+        let mut layer = KernelLandlockLayer::empty(other | fifo, false, false);
+        layer.add_path(b"data", other).unwrap();
+        layer.add_path(b"data/below", fifo).unwrap();
+        proc.sandbox.landlock_layers.push(layer);
+        proc.task.binds.layers = SandboxBinds::next(0).unwrap();
+        proc.task.umask = 0o027;
+        let mut calls = PairCalls {
+            proc,
+            memory: [0; 160],
+        };
+        calls.memory[..14].copy_from_slice(b"/data/below/p\0");
+        calls.memory[16..24].copy_from_slice(b"/data/q\0");
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let (p, q) = (WINDOW.base, WINDOW.base + 16);
+        let make = |at, kind| [here, at, kind | 0o777, u64::MAX, 0, 0];
+        let new_name = [here, p, here, q, 0, 0];
+        assert_eq!(calls.returns(io, Mknodat, make(p, LINUX_S_IFIFO)), 0);
+        let before = io.ext4_stat("below/p").unwrap();
+        assert_eq!(before.mode, LINUX_S_IFIFO as u16 | 0o750);
+        let free = io.ext4_usage().unwrap().free_inodes;
+        for (call, args) in [
+            (Mknodat, make(q, LINUX_S_IFIFO)),
+            (Linkat, new_name),
+            (Renameat, new_name),
+        ] {
+            assert_eq!(calls.returns(io, call, args), -LINUX_EACCES, "{call:?}");
+            assert_eq!(io.ext4_stat("q"), Err("enoent"));
+            assert_eq!(io.ext4_stat("below/p").unwrap(), before);
+            assert_eq!(io.ext4_usage().unwrap().free_inodes, free);
+        }
+        assert_eq!(calls.proc.sandbox.landlock_denies, 3);
+        assert_eq!(calls.returns(io, Mknodat, make(q, LINUX_S_IFSOCK)), 0);
+        assert!(is_socket(&io.ext4_stat("q").unwrap()));
+        calls.memory[22] = b'r';
+        assert_eq!(calls.returns(io, Mknodat, make(q, 0)), 0);
+        assert_eq!(io.ext4_stat("r").unwrap().mode, S_IFREG as u16 | 0o750);
+        assert_eq!(
+            said(io),
+            [
+                "kind=ext4_mknod dec=ALLOW out=5 target=below/p",
+                "kind=policy_deny dec=DENY out=13 target=landlock:/data/q",
+                "kind=policy_deny dec=DENY out=13 target=landlock:/data/q",
+                "kind=policy_deny dec=DENY out=13 target=landlock:/data/q",
+                "kind=ext4_mknod dec=ALLOW out=6 target=q",
+                "kind=ext4_mknod dec=ALLOW out=1 target=r",
+            ]
+        );
+    }
+
+    /// Even a zero device number cannot create a device on this volume.
+    /// Losing a receipt for a FIFO is different: the name may be visible.
+    #[test]
+    fn fos_8sgz_mknod_warden_device_and_lost_receipt() {
+        use LinuxSyscall::Mknodat;
+        use linux_abi::common::file_type::{S_IFBLK, S_IFCHR, S_IFIFO};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let make = |kind, dev| [here, WINDOW.base, kind | 0o600, dev, 0, 0];
+        for deny in [false, true] {
+            let policy: &[u8] = if deny { b"FOS_WARDEN_FS_USES=1\n" } else { b"" };
+            let io = &mut SimLoadedIo::new(policy);
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let mut calls = PairCalls {
+                proc,
+                memory: [0; 128],
+            };
+            calls.memory[..8].copy_from_slice(b"/data/p\0");
+            let free = io.ext4_usage().unwrap().free_inodes;
+            for args in [make(S_IFCHR, 0), make(S_IFBLK, u64::MAX)] {
+                assert_eq!(calls.returns(io, Mknodat, args), -LINUX_EPERM);
+                assert_eq!(io.ext4_stat("p"), Err("enoent"));
+            }
+            assert_eq!(io.ext4_usage().unwrap().free_inodes, free);
+            let refused = "kind=policy_deny dec=DENY out=1 target=data/p";
+            assert_eq!(said(io), [refused, refused]);
+            let fifo = make(S_IFIFO, 0);
+            if deny {
+                assert_eq!(calls.returns(io, Mknodat, fifo), -LINUX_EACCES);
+                assert_eq!(io.ext4_stat("p"), Err("enoent"));
+                assert_eq!(io.ext4_usage().unwrap().free_inodes, free);
+                assert_eq!(said(io)[2], "kind=policy_deny dec=DENY out=13 target=p");
+            } else {
+                break_log(io);
+                assert_eq!(calls.returns(io, Mknodat, fifo), -LINUX_EIO);
+                assert!(is_fifo(&io.ext4_stat("p").unwrap()));
+                assert!(io.audit_refused);
+                calls.memory[6] = b'q';
+                assert_eq!(calls.returns(io, Mknodat, fifo), -LINUX_EIO);
+                assert_eq!(io.ext4_stat("q"), Err("enoent"));
+                io.ext4_disk.raw.bad.1 = 0;
+                assert_eq!(calls.returns(io, Mknodat, fifo), 0);
+                assert!(!io.audit_refused);
+                assert!(is_fifo(&io.ext4_stat("q").unwrap()));
+                assert_eq!(said(io)[2], "kind=ext4_mknod dec=ALLOW out=5 target=q");
+            }
+        }
     }
 
     #[test]
@@ -37444,6 +37937,7 @@ mod tests {
             "ELOOP" => refused(LINUX_ELOOP),
             "ENOENT" => refused(LINUX_ENOENT),
             "ENOTDIR" => refused(LINUX_ENOTDIR),
+            "ENXIO" => refused(LINUX_ENXIO),
             "EPERM" => refused(LINUX_EPERM),
             "EXDEV" => refused(LINUX_EXDEV),
             other => panic!("answer {other}"),
@@ -37589,6 +38083,10 @@ mod tests {
                 let mut held = [0; 16];
                 let text = if is_directory(&stat) {
                     "dir"
+                } else if is_fifo(&stat) {
+                    "fifo"
+                } else if is_socket(&stat) {
+                    "socket"
                 } else {
                     let len = io.ext4_read_file(&path, &mut held).unwrap();
                     core::str::from_utf8(&held[..len]).unwrap()
@@ -37612,6 +38110,7 @@ mod tests {
             "TRUNCATE" => LINUX_LANDLOCK_ACCESS_FS_TRUNCATE,
             "MAKE_REG" => LINUX_LANDLOCK_ACCESS_FS_MAKE_REG,
             "MAKE_DIR" => LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR,
+            "MAKE_FIFO" => LINUX_LANDLOCK_ACCESS_FS_MAKE_FIFO,
             "MAKE_SOCK" => LINUX_LANDLOCK_ACCESS_FS_MAKE_SOCK,
             "MAKE_SYM" => LINUX_LANDLOCK_ACCESS_FS_MAKE_SYM,
             "REMOVE_FILE" => LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE,
@@ -37671,6 +38170,15 @@ mod tests {
                     "chdir" => call(80, [path, 0, 0, 0]),
                     "chmod" => call(268, [here, path, 0o600, 0]),
                     "mkdir" => call(258, [here, path, 0o755, 0]),
+                    "mkfile" | "mkfifo" | "mksock" => {
+                        let kind = match words {
+                            "mkfifo" => LINUX_S_IFIFO,
+                            "mksock" => LINUX_S_IFSOCK,
+                            _ => linux_abi::common::file_type::S_IFREG,
+                        };
+                        let nr = linux_calls::number(TargetIsa::X86_64, LinuxSyscall::Mknodat);
+                        call(nr, [here, path, kind | 0o644, 0])
+                    }
                     "unlink" => call(263, [here, path, 0, 0]),
                     "rmdir" => call(263, [here, path, LINUX_AT_REMOVEDIR, 0]),
                     "rename" => call(264, [here, path, here, new]),
@@ -37757,10 +38265,19 @@ mod tests {
                 others |= rights(names);
             }
             confined((0, 0), "", free);
+            // The Linux probe also tried every right in isolation,
+            // including those that did not change the answer.
+            let mut unchanged = all & !others;
+            while unchanged != 0 {
+                let single = unchanged.isolate_lowest_one();
+                confined((single, 0), "", free);
+                unchanged &= !single;
+            }
+            confined((0, 1), "", free);
             confined((all & !others, 1), "", free);
             bare += 1;
         }
-        assert_eq!((bare, ruled), (75, 61));
+        assert_eq!((bare, ruled), (87, 74));
         // With `O_SYNC` and `O_DSYNC` each write is on the disk when it
         // returns, or fails.
         for sync in ["DSYNC", "SYNC"] {
@@ -40215,6 +40732,8 @@ mod tests {
                     ),
                     linux_calls::Calls::trees(isa, "/data"),
                     linux_calls::Calls::names(isa, "/data"),
+                    linux_calls::Calls::nodes(isa, "/data"),
+                    linux_calls::Calls::fifos(isa, "/data"),
                     // It does not know a directory that was removed after what was in it.
                     linux_calls::Calls::working_directory(isa, "/data", false),
                     linux_calls::Calls::names_elsewhere("/data", false),
