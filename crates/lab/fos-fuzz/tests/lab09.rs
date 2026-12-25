@@ -551,8 +551,9 @@ fn user_grant_and_retirement_must_succeed_before_ready() {
             (Err("reason=nucleus_region"), [2, 2], 0, String::new())
         );
     }
-    // Sweep admissions through the final event allocation. A thread_exit
-    // observation alone must never turn failed retirement into readiness.
+    // Fail each allocation of a boot in turn. None may leave a marker, also if it fails when the
+    // thread's exit has been observed. The program's region is retired without memory (plan §7.5,
+    // `fos-gmu0o.19`), so after the last entry only the scheduler can be refused some.
     let mut late_failure = false;
     let mut timer_admission_failed = false;
     for nth in 1..=128 {
@@ -560,7 +561,7 @@ fn user_grant_and_retirement_must_succeed_before_ready() {
         if result.is_ok() {
             assert_eq!((visits, entries), ([2, 2], 9));
             assert!(marker.ends_with(" exited=1 retired=1"));
-            assert!(late_failure);
+            assert!(late_failure, "no allocation after the last entry");
             assert!(timer_admission_failed, "no fallible boot timer admission");
             return;
         }
@@ -569,7 +570,10 @@ fn user_grant_and_retirement_must_succeed_before_ready() {
             assert_eq!((visits, entries), ([0, 0], 0), "allocation {nth}");
             timer_admission_failed = true;
         }
-        late_failure |= entries == 9 && result == Err("reason=nucleus_retire");
+        if entries == 9 {
+            assert_eq!(result, Err("reason=nucleus_schedule"), "allocation {nth}");
+            late_failure = true;
+        }
     }
     panic!("never reached a fully funded boot");
 }
