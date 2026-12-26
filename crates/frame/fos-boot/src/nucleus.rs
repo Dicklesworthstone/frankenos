@@ -18267,7 +18267,13 @@ fn linux_stream_step<I: LoadedIo>(
     budget: &mut AllocBudget,
 ) -> Result<usize, i64> {
     let (before, received) = (stream.wire(), stream.tcp.received());
+    let acknowledged = stream.tcp.finish_acknowledged();
     let done = stream.step(warden, svc, call, budget);
+    // Once the peer has acknowledged our FIN even a set watching only for reads can
+    // hear of it. The socket can show exactly the same bits on both sides of the ACK.
+    if !acknowledged && stream.tcp.finish_acknowledged() {
+        stream.news |= ANY_NEWS;
+    }
     let wire = stream.wire();
     let (mut ends, mut opens) = (wire.ended && !before.ended, false);
     match done {
@@ -34643,6 +34649,34 @@ mod tests {
         assert_eq!(calls.returns(io, LinuxSyscall::Shutdown, shuts), 0);
         assert_eq!(calls.told(io, set), Some(READS | WRITES));
         assert_eq!(calls.told(io, set), None);
+
+        // The "hi" is still unread. A set interested only in that also hears when the peer
+        // acknowledges our FIN, even though neither set shows any different bits.
+        let reads = calls.call(LinuxSyscall::EpollCreate1, [0; 6]) as u64;
+        calls.adds(reads, fd, READS | EPOLLET);
+        assert_eq!(calls.told(io, reads), Some(READS));
+        assert_eq!(calls.told(io, reads), None);
+        let (_, fin) = io
+            .tcp_sent
+            .iter()
+            .find(|(_, h)| h.flags & TCP_FIN != 0)
+            .unwrap();
+        let link = sim_link(LAB_GATEWAY, fin.src_port, fin.dst_port, 0);
+        let answer = TcpHeader {
+            src_port: fin.dst_port,
+            dst_port: fin.src_port,
+            seq: io.peers[0].ep.snd_nxt,
+            ack: fin.seq,
+            flags: TCP_ACK,
+            window: 4096,
+        };
+        io.peers[0].silent = 0;
+        for (advance, edge) in [(0, false), (2, false), (1, true), (1, false)] {
+            let ack = answer.ack.wrapping_add(advance);
+            io.peers[0].put(&link, TcpHeader { ack, ..answer }, &[]);
+            assert_eq!(calls.told(io, set), edge.then_some(READS | WRITES));
+            assert_eq!(calls.told(io, reads), edge.then_some(READS));
+        }
 
         // The peer says that it has no more, and does not answer what is sent after that. The
         // bytes are still on their way, so there can be news.
