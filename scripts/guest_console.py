@@ -99,14 +99,14 @@ def argv_for(guest, event, serial, variables):
     ]
 
 
-def receive(proc, transcript, *, initial=False, final=False):
+def receive(proc, transcript, limit, *, initial=False, final=False):
     """Exactly one command in flight. A quiet guest is never a completed command."""
-    until = time.monotonic() + (90 if initial else 45)
+    until = time.monotonic() + (limit if initial else limit / 2)
     buf = bytearray()
     while final or not buf.endswith(b"\n" + PROMPT):
         wait = until - time.monotonic()
-        require(wait > 0 and select.select([proc.stdout], [], [], wait)[0],
-                "guest did not exit" if final else "no guest prompt before deadline")
+        if wait <= 0 or not select.select([proc.stdout], [], [], wait)[0]:
+            raise TimeoutError("guest did not exit in time" if final else "no guest prompt before deadline")
         block = os.read(proc.stdout.fileno(), 4096)
         if not block:
             require(final, "guest stopped before prompt")
@@ -134,8 +134,8 @@ def tour(challenge):
             "witness", "atlas", "atlas 2", "witness atlas_query", "quit"]
 
 
-def interact(proc, transcript, commands, trace):
-    receive(proc, transcript, initial=True)
+def interact(proc, transcript, commands, trace, limit):
+    receive(proc, transcript, limit, initial=True)
     steps = iter(commands) if commands is not None else None
     if steps is None and sys.stdin.isatty():
         try:
@@ -165,7 +165,7 @@ def interact(proc, transcript, commands, trace):
         proc.stdin.write(command.encode("ascii") + b"\n")
         proc.stdin.flush()
         final = command in ("quit", "reboot")
-        text = receive(proc, transcript, final=final)
+        text = receive(proc, transcript, limit, final=final)
         if steps is not None:
             trace.append((command, text))
         if final:
@@ -377,7 +377,7 @@ def boot(guest, variables, event, commands):
     with (root / record["console"]).open("xb") as output, (root / f"qemu{suffix}.log").open("xb") as errors:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
         try:
-            reboot = interact(proc, output, commands, trace)
+            reboot = interact(proc, output, commands, trace, event["timeout"])
             require(proc.wait(timeout=15) == 0, "QEMU failed")
         finally:
             if proc.poll() is None:
@@ -731,6 +731,8 @@ def main():
     parser.add_argument("--bin", type=Path, help="host fos-image")
     parser.add_argument("--efi", type=Path, help="matching fos-boot.efi")
     parser.add_argument("--program", type=Path, help="trusted fos-sh guest example")
+    parser.add_argument("--timeout", type=float, default=90, metavar="SECONDS",
+                        help="longest wait for a boot; an answer may take half of it (default: 90)")
     tours = parser.add_mutually_exclusive_group()
     tours.add_argument("--tour", action="store_true", help="drive and verify all six actions")
     tours.add_argument("--storage-tour", action="store_true", help="verify saved data over two boots")
@@ -752,12 +754,15 @@ def main():
     mode = "tour" if args.tour else "storage" if args.storage_tour else "interactive"
     if args.history_tour is not None:
         mode = f"history-{args.history_tour}"
-    event = {"embedding": "Native", "arch": args.arch, "mode": mode}
+    event = {"embedding": "Native", "arch": args.arch, "mode": mode, "timeout": args.timeout}
     try:
         launch(args, event)
         code = 0
     except FileNotFoundError as exc:
         code, event["reason"] = (1 if event.get("boots") else 2), str(exc)
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        # The guest may only have been slow, so this says nothing about it.
+        code, event["reason"] = 2, str(exc)
     except KeyboardInterrupt:
         code, event["reason"] = 1, "interrupted before verified guest shutdown"
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
