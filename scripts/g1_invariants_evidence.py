@@ -398,6 +398,13 @@ FINALIZER_PROBES = (
     Probe("fos-nucleus-sched-test", "finalizers",
           "fos_lwt2_only_the_group_that_asks_for_too_much_is_refused", {
         "cleanup-admission": (4, 0, "FinalizerOvercommitted,FinalizerOvercommitted,true,FinalizerOvercommitted"),
+        "cleanup-wide": (9, 0, "3"),
+    }),
+    Probe("fos-nucleus-sched-test", "finalizers",
+          "fos_lwt2_work_done_early_still_costs_the_part_of_its_group", {
+        "cleanup-credit": (
+            3, 0, "FinalizerOvercommitted,FinalizerOvercommitted,true,FinalizerOvercommitted,FinalizerOvercommitted,true"
+        ),
     }),
     Probe("fos-nucleus-sched-test", "finalizers", "fos_lwt2_the_order_and_the_rests_of_one_lane", {
         "cleanup-priority": (4, 0, "false,InvalidPriority,false,true,90000"),

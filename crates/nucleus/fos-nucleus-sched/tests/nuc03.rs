@@ -313,6 +313,7 @@ fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
     check_full_inbox();
     check_wake_placement();
     check_shared_placement();
+    check_cache_before_node();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -468,6 +469,45 @@ fn check_wake_placement() {
         s.dispatch_cpu(target, &mut b, &NoopYield).unwrap();
         assert_eq!(s.cpu(target).unwrap().current == Some(1), signal);
         SchedulerOracle::verify(&s).unwrap();
+    }
+}
+
+/// A node can have several caches. CPUs 0 and 2 share one, and all three are on the sleeper's home
+/// node. The idle CPU with the same cache comes first, and then any on the node.
+fn check_cache_before_node() {
+    let cpus = [(0, 0), (1, 1), (2, 0)].map(|(cpu, cache)| CpuTopology::uniform(cpu, cache, 0));
+    let sleeper = || spec(1, 1, 4, LaneKind::Ready, 0, None);
+    let other = |cpu| ThreadSpec {
+        pinned: true,
+        ..spec(10 + cpu as u64, 1, 4, LaneKind::Ready, cpu, None)
+    };
+    for (busy, target) in [(&[0][..], 2), (&[0, 2], 1)] {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+        s.add_group(1, 100, None, &mut b).unwrap();
+        s.spawn_thread(sleeper(), &mut b, &NoopYield).unwrap();
+        s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+        s.block_current(0, false, &mut b, &NoopYield).unwrap();
+        for &cpu in busy {
+            s.spawn_thread(other(cpu), &mut b, &NoopYield).unwrap();
+            s.dispatch_cpu(cpu, &mut b, &NoopYield).unwrap();
+        }
+        let (to, signal, _) = s.wake_remote(1, &NoopYield).unwrap();
+        assert_eq!((to, signal), (target, true), "Scheduler, busy {busy:?}");
+
+        let mut s = shared_by(&cpus, &[100], None);
+        s.spawn(0, &sleeper());
+        let at = quiet(0, &s.mask);
+        let seen = s.core.wakes_of(1, at).unwrap();
+        s.core
+            .block(&mut s.ports[0], s.now, seen, false, at)
+            .unwrap();
+        s.tick(0);
+        for &cpu in busy {
+            s.spawn(cpu, &other(cpu));
+        }
+        let called = s.core.wake(1, quiet(1, &s.mask));
+        assert_eq!(called, Ok(Some(target)), "SchedCore, busy {busy:?}");
     }
 }
 
@@ -1126,6 +1166,8 @@ trait Load {
     fn turn(&mut self, cpu: usize, now_ns: u64) -> u64 {
         self.runs(cpu, now_ns).unwrap()
     }
+    /// Somebody of this level waits for a lock of the thread.
+    fn lends(&mut self, id: u64, level: u8);
     /// The thread that the last look of `cpu` sent away, and where it went.
     fn sent(&mut self, _cpu: usize) -> Option<(u64, usize)> {
         None
@@ -1146,6 +1188,10 @@ impl Load for Scheduler<'_> {
         self.cpu(cpu).unwrap().current
     }
 
+    fn lends(&mut self, id: u64, level: u8) {
+        self.set_pi_boost(id, Some(level)).unwrap();
+    }
+
     fn parts(&self, group: u64) -> Vec<u64> {
         self.group(group).unwrap().per_cpu_share.as_slice().to_vec()
     }
@@ -1159,6 +1205,11 @@ impl Load for SharedTurns {
     fn runs(&mut self, cpu: usize, now_ns: u64) -> Option<u64> {
         self.look(cpu, now_ns);
         self.ports[cpu].current().map(|t| t.id)
+    }
+
+    fn lends(&mut self, id: u64, level: u8) {
+        let at = quiet(0, &self.mask);
+        self.core.set_pi_boost(id, Some(level), at).unwrap();
     }
 
     fn sent(&mut self, cpu: usize) -> Option<(u64, usize)> {
@@ -1239,9 +1290,12 @@ fn shared_turns(cpus: usize, weights: &[u64], slots: Option<usize>) -> SharedTur
 }
 
 fn shared_on(capacities: &[u32], weights: &[u64], slots: Option<usize>) -> SharedTurns {
+    shared_by(&machine(capacities), weights, slots)
+}
+
+fn shared_by(cpus: &[CpuTopology], weights: &[u64], slots: Option<usize>) -> SharedTurns {
     let mut b = AllocBudget::unlimited();
-    let cpus = machine(capacities);
-    let mut core = SchedCore::try_new(&cpus, 128, 128, &mut b).unwrap();
+    let mut core = SchedCore::try_new(cpus, 128, 128, &mut b).unwrap();
     for (group, &weight) in (1..).zip(weights) {
         core.add_group(group, weight, slots, &mut b).unwrap();
     }
@@ -1879,6 +1933,7 @@ fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff()
     check_leased_handoff();
     check_slot_oracle();
     check_slot_generations();
+    check_used_tokens();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -2037,6 +2092,31 @@ fn check_slot_generations() {
         }
         assert_eq!(s.core.slots_of(1).next(), Some(held));
     }
+}
+
+/// A token is good once. After the slot has had another thread, it does not confirm that this one
+/// has left.
+fn check_used_tokens() {
+    let mut s = shared_turns(1, &[100], Some(1));
+    for id in [1, 2] {
+        s.add(spec(id, 1, 4, LaneKind::Ready, 0, None));
+    }
+    let leaves = |s: &mut SharedTurns, id| {
+        s.tick(0);
+        let at = quiet(0, &s.mask);
+        let seen = s.core.wakes_of(id, at).unwrap();
+        let left = s.core.block(&mut s.ports[0], s.now, seen, true, at);
+        let (who, token) = left.unwrap();
+        assert_eq!(who, id);
+        token.unwrap()
+    };
+    let first = leaves(&mut s, 1);
+    s.core.ack_slot_relinquish(first, 0).unwrap();
+    let second = leaves(&mut s, 2);
+    let stale = Err(SchedError::StaleSlotHandoff);
+    assert_eq!(s.core.ack_slot_relinquish(first, 0), stale);
+    s.core.ack_slot_relinquish(second, 0).unwrap();
+    assert_eq!(s.core.ack_slot_relinquish(second, 0), stale);
 }
 
 fn check_leased_handoff() {
@@ -3201,6 +3281,20 @@ fn check_displacement() {
             assert_eq!(got, expected, "{comes:?} comes while {runs:?} runs");
         }
     }
+    // The holder of a lock takes it as well, whatever runs there, once somebody of this level
+    // waits for the lock.
+    for (runs, slots) in LANES.map(|lane| [(lane, None), (lane, Some(1))]).concat() {
+        for mut s in loads_with(1, &[100], slots) {
+            let looks = [0, 1, 2].map(|part| part * DEFAULT_TIMESLICE_NS / 4);
+            s.add(spec(1, 1, 4, runs, 0, Some(9_000_000)));
+            assert_eq!(s.runs(0, looks[0]), Some(1));
+            s.add(spec(2, 1, 3, LaneKind::Ready, 0, None));
+            assert_eq!(s.runs(0, looks[1]), Some(1));
+            s.lends(2, 4);
+            let got = s.runs(0, looks[2]);
+            assert_eq!(got, Some(2), "a holder beside {runs:?}, slots {slots:?}");
+        }
+    }
 }
 
 /// One slot, 100 ready threads on CPU 0 and a cancellation on CPU 0 or 1. It gets the slot within
@@ -3412,8 +3506,93 @@ fn check_remote_streak() {
     SchedulerOracle::verify(&s).unwrap();
 }
 
+/// CPU 0 runs a thread of group 2 and takes in those of group 1, which has one slot. CPU 1 has
+/// nothing to do and may take what the owner of the queue would run next, and nothing else.
+fn check_one_slot_thief() {
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let new = || {
+        let mut b = AllocBudget::unlimited();
+        let mut core = SchedCore::try_new(&cpus, 8, 64, &mut b).unwrap();
+        core.add_group(1, 100, Some(1), &mut b).unwrap();
+        core.add_group(2, 100, None, &mut b).unwrap();
+        let ports = [0, 1].map(|cpu| core.open_port(cpu, 0, &mut b).unwrap());
+        SharedTurns {
+            core,
+            ports: ports.into(),
+            filler: 0,
+            now: 0,
+            due: None,
+            mask: AtomicIrqMask::new(false),
+        }
+    };
+    let stays = |id, group, level| ThreadSpec {
+        pinned: true,
+        ..spec(id, group, level, LaneKind::Ready, 0, None)
+    };
+    let takes = |s: &mut SharedTurns| {
+        s.tick(1);
+        s.ports[1].current().map(|t| t.id)
+    };
+
+    // The holder of a lock goes before the cancellation that waits for it. If it has to stay, the
+    // slot is left to it.
+    for pinned in [false, true] {
+        let mut s = new();
+        s.spawn(0, &stays(100, 2, 6));
+        s.spawn(
+            0,
+            &ThreadSpec {
+                pinned,
+                ..stays(1, 1, 2)
+            },
+        );
+        s.boosts(1, Some(5));
+        s.spawn(0, &spec(2, 1, 5, LaneKind::Cancel, 0, None));
+        assert_eq!(takes(&mut s), (!pinned).then_some(1));
+        if pinned {
+            // Another group has work that may go there.
+            s.spawn(0, &spec(3, 2, 2, LaneKind::Ready, 0, None));
+            assert_eq!(takes(&mut s), Some(3));
+            assert_eq!((s.ends(1), s.ends(0)), (3, 100));
+            s.tick(0);
+            assert_eq!(s.ends(0), 1);
+        } else {
+            assert_eq!(s.ends(1), 1);
+        }
+        assert_eq!(takes(&mut s), Some(2));
+    }
+
+    // What a thief takes counts as a turn of the owner, so both together end a long run of
+    // cancellations. Then thread 1 has its turn, and it cannot have that on CPU 1.
+    let mut s = new();
+    let cancels = 10..=10 + u64::from(CANCEL_STREAK_LIMIT);
+    s.spawn(0, &stays(100, 2, 6));
+    for id in cancels.clone() {
+        s.spawn(0, &spec(id, 1, 4, LaneKind::Cancel, 0, None));
+    }
+    s.spawn(0, &stays(1, 1, 4));
+    assert_eq!(s.ends(0), 100);
+    let mut served = Vec::new();
+    for _ in 0..CANCEL_STREAK_LIMIT / 2 {
+        s.tick(0);
+        served.push(s.ends(0));
+    }
+    s.spawn(0, &stays(101, 2, 6));
+    while let Some(id) = takes(&mut s) {
+        served.push(id);
+        assert_eq!(s.ends(1), id);
+    }
+    let before = cancels.clone().take(CANCEL_STREAK_LIMIT as usize);
+    assert_eq!(served, before.collect::<Vec<_>>());
+    assert_eq!(s.ends(0), 101);
+    s.tick(0);
+    assert_eq!(s.ends(0), 1);
+    assert_eq!(takes(&mut s), cancels.last());
+}
+
 fn check_remote_holder() {
     check_pinned_winner();
+    check_one_slot_thief();
     let mut b = AllocBudget::unlimited();
     let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
     let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();

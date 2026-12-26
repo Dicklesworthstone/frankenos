@@ -527,6 +527,30 @@ fn fos_lwt2_only_the_group_that_asks_for_too_much_is_refused() {
             extra.unwrap_err()
         );
     }
+    // Each of the nine windows has 3/40 of what the delay leaves of it, for itself and together
+    // with those before it.
+    let most = [
+        371_250,
+        1_121_250,
+        2_621_250,
+        5_621_250,
+        11_621_250,
+        23_621_250,
+        47_621_250,
+        95_621_250,
+        191_621_250,
+    ];
+    let (mut every, mut before) = (lane(&[100]), 0);
+    for (window, most) in most.into_iter().enumerate() {
+        let mut only = lane(&[100]);
+        let asks = |ns| work(Some(1), window, ns);
+        assert_eq!(only.reserve(asks(most + 1), 0), over, "window {window}");
+        only.reserve(asks(most), 0).unwrap();
+        assert_eq!(only.reserve(asks(1), 0), over, "window {window}");
+        every.reserve(asks(most - before), 0).unwrap();
+        assert_eq!(every.reserve(asks(1), 0), over, "window {window}");
+        before = most;
+    }
     // What is given back is free again.
     one.release(all).unwrap();
     one.reserve(work(Some(1), 0, 371_250), 0).unwrap();
