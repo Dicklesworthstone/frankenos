@@ -635,6 +635,7 @@ ISOLATED = {
                 "fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn",
                 "fos_jsup_fos_1onx_job_control_foreground_switch_and_pty_hangup",
                 "fos_h73n_sa_restart_vs_eintr_never_duplicates_partial_io_progress",
+                "fos_gmu0o_7_a_caught_signal_runs_the_handler_next_and_sigkill_is_recorded",
             ],
             "gft06": [
                 "fos_8on5_pid_recycling_rejects_old_synthetic_node_reference",
@@ -700,6 +701,11 @@ ISOLATED = {
                 "memory_behind_a_display_resource_stays",
                 "a_chain_of_callers_ends_at_its_limit",
                 "fos_gmu0o_7_each_frame_of_a_stream_has_its_own_ip_identification",
+                "fos_gmu0o_7_a_memfs_pipe_keeps_byte_order_across_its_wrap_and_a_closed_region_takes_nothing",
+                "fos_gmu0o_7_a_region_settles_what_it_sends_and_once_closed_receives_nothing",
+                "fos_gmu0o_7_each_netd_listener_has_its_own_number",
+                "fos_gmu0o_7_a_replay_shows_a_prompt_to_a_caller_cleared_for_its_label",
+                "fos_gmu0o_7_recv_on_an_empty_open_stream_says_eagain_until_the_peer_ends_it",
             ],
             "nuc02_e2e": [
                 "nuc02_e2e_harness_passes_controls",

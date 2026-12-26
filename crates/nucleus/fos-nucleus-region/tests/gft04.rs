@@ -259,3 +259,28 @@ fn fos_h73n_sa_restart_vs_eintr_never_duplicates_partial_io_progress() {
         IoInterruptOutcome::ShortReturn(17)
     );
 }
+
+/// A caught signal moves the process to its handler, and `sigreturn` brings it back;
+/// SIGKILL ends it and is recorded as delivered (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_a_caught_signal_runs_the_handler_next_and_sigkill_is_recorded() {
+    let mut p = SignalProcess::new(40, 40, 40, 0x4000);
+    assert!(p.install_action(
+        SIGUSR1,
+        SigAction {
+            handler_addr: 0x9000,
+            sa_mask: 0,
+            sa_flags: 0,
+        }
+    ));
+    p.queue_signal(SIGUSR1);
+    let frame = p.deliver_next().expect("SIGUSR1 must deliver");
+    assert_eq!(frame.ucontext.pc, 0x4000);
+    assert_eq!(p.pc, 0x9000, "the handler runs next");
+    p.sigreturn(frame.ucontext);
+    assert_eq!(p.pc, 0x4000);
+    p.queue_signal(SIGKILL);
+    assert!(p.deliver_next().is_none());
+    assert_eq!(p.state, ProcRunState::Terminated(SIGKILL));
+    assert_eq!(p.delivered_log, vec![SIGUSR1, SIGKILL]);
+}

@@ -11635,3 +11635,157 @@ fn fos_gmu0o_7_each_frame_of_a_stream_has_its_own_ip_identification() {
     let distinct: std::collections::BTreeSet<_> = idents.iter().collect();
     assert_eq!(distinct.len(), idents.len(), "{idents:?}");
 }
+
+/// A pipe gives its bytes back in the order they went in, also once its ring wraps,
+/// and a closed region takes no new pipe or file (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_a_memfs_pipe_keeps_byte_order_across_its_wrap_and_a_closed_region_takes_nothing() {
+    use fos_nucleus_region::memfs_pipe::{MemfsError, MemfsRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = MemfsRuntime::new();
+    rt.create_region(1, 64, &mut alloc).unwrap();
+    let pipe = rt.create_pipe(1, 4, &mut alloc).unwrap();
+    assert_eq!(rt.pipe_write(pipe, b"abc"), Ok(3));
+    let mut two = [0u8; 2];
+    assert_eq!(rt.pipe_read(pipe, &mut two), Ok(2));
+    assert_eq!(&two, b"ab");
+    // Three more bytes go past the end of the ring and on at its start.
+    assert_eq!(rt.pipe_write(pipe, b"def"), Ok(3));
+    assert_eq!(rt.pipe_write(pipe, b"g"), Err(MemfsError::PipeFull));
+    let mut rest = [0u8; 8];
+    assert_eq!(rt.pipe_read(pipe, &mut rest), Ok(4));
+    assert_eq!(&rest[..4], b"cdef");
+    assert_eq!(rt.pipe_read(pipe, &mut rest), Ok(0));
+    rt.close_pipe_writer(pipe).unwrap();
+    rt.close_pipe_reader(pipe).unwrap();
+    rt.close_region(1).unwrap();
+    assert_eq!(
+        rt.create_anon_file(1, &mut alloc),
+        Err(MemfsError::RegionClosed)
+    );
+    assert_eq!(
+        rt.create_pipe(1, 4, &mut alloc),
+        Err(MemfsError::RegionClosed)
+    );
+    rt.verify_invariants().unwrap();
+}
+
+/// A datagram's bytes are settled to its region, and once the region is closed no bytes
+/// from the network reach its sockets (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_a_region_settles_what_it_sends_and_once_closed_receives_nothing() {
+    use fos_nucleus_region::socket_obj::{
+        PeerObserver, RegionNetLifecycle, SOCK_RIGHT_RECV, SOCK_RIGHT_SEND, SocketAddr,
+        SocketError, SocketKind, SocketRuntime,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut srt = SocketRuntime::new();
+    srt.register_region(1, &mut alloc).unwrap();
+    let peer = SocketAddr {
+        ip: [10, 0, 0, 9],
+        port: 53,
+    };
+    let sid = srt
+        .create_socket(
+            1,
+            SocketKind::Datagram,
+            SOCK_RIGHT_SEND | SOCK_RIGHT_RECV,
+            &[peer],
+            &mut alloc,
+        )
+        .unwrap();
+    let mut observer = PeerObserver::new();
+    assert_eq!(
+        srt.send_datagram_to(sid, peer, b"query", &mut observer, &mut alloc),
+        Ok(5)
+    );
+    assert_eq!(observer.packets().len(), 1);
+    assert_eq!(srt.region(1).unwrap().settled_tx_bytes, 5);
+    assert_eq!(srt.close_region(1), Ok(RegionNetLifecycle::Closed));
+    assert_eq!(
+        srt.deliver_native_rx(sid, b"answer"),
+        Err(SocketError::InvalidSocket)
+    );
+    srt.verify_invariants().unwrap();
+}
+
+/// Two listeners of one shard have two numbers, and each number finds its own port
+/// (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_each_netd_listener_has_its_own_number() {
+    use fos_nucleus_region::netd_shards::NetdCluster;
+    let mut alloc = AllocBudget::unlimited();
+    let mut netd = NetdCluster::try_new([7; 16], 2, 16, &mut alloc).unwrap();
+    let generation = netd.shard(0).unwrap().control_gen;
+    let tcp = netd
+        .register_listener(0, generation, false, 80, &mut alloc)
+        .unwrap();
+    let udp = netd
+        .register_listener(0, generation, true, 53, &mut alloc)
+        .unwrap();
+    assert_ne!(tcp, udp);
+    let (tcp, udp) = (netd.listener(tcp).unwrap(), netd.listener(udp).unwrap());
+    assert_eq!((tcp.port, tcp.is_udp), (80, false));
+    assert_eq!((udp.port, udp.is_udp), (53, true));
+    netd.verify_invariants().unwrap();
+}
+
+/// A caller cleared exactly to a prompt's label sees it in the replay, one cleared
+/// higher too, and one below does not (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_a_replay_shows_a_prompt_to_a_caller_cleared_for_its_label() {
+    use fos_nucleus_region::sessiond::{JournalEventKind, SessionRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = SessionRuntime::new();
+    let s = rt.register_session(1, 0x3333, 1, 1, 10, &mut alloc).unwrap();
+    let prompt = rt
+        .store_labelled_prompt(2, b"LABELLED_PROMPT", &mut alloc)
+        .unwrap();
+    rt.append_journal_event(
+        s.session_id,
+        10,
+        JournalEventKind::PromptRef,
+        0,
+        Some(prompt),
+        true,
+        &mut alloc,
+    )
+    .unwrap();
+    for clearance in [2, 3] {
+        let replay = rt
+            .replay_session(s.session_id, clearance, &mut alloc)
+            .unwrap();
+        let view = replay.as_slice()[0];
+        assert!(!view.prompt_withheld, "clearance {clearance}");
+        assert_eq!(view.prompt_bytes_exposed, 15, "clearance {clearance}");
+        assert!(view.prompt_digest.is_some(), "clearance {clearance}");
+    }
+    let replay = rt.replay_session(s.session_id, 1, &mut alloc).unwrap();
+    let view = replay.as_slice()[0];
+    assert!(view.prompt_withheld);
+    assert_eq!(view.prompt_bytes_exposed, 0);
+    assert_eq!(view.prompt_digest, None);
+    rt.verify_invariants().unwrap();
+}
+
+/// `recv` on an open stream with nothing queued says EAGAIN; only the peer's FIN makes
+/// it the end of the stream (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_recv_on_an_empty_open_stream_says_eagain_until_the_peer_ends_it() {
+    use fos_nucleus_region::graft_sockets::{
+        EAGAIN, GraftSockError, GraftStreamSocket, SockAddrIn,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut s = GraftStreamSocket::new(7);
+    s.connect(SockAddrIn::from_host([10, 0, 0, 1], 443))
+        .unwrap();
+    let mut out = [0u8; 8];
+    assert_eq!(s.sys_recv(&mut out), Err(GraftSockError::Errno(EAGAIN)));
+    s.peer_deliver_chunk(b"hi", &mut alloc).unwrap();
+    assert_eq!(s.sys_recv(&mut out), Ok(2));
+    assert_eq!(&out[..2], b"hi");
+    assert_eq!(s.sys_recv(&mut out), Err(GraftSockError::Errno(EAGAIN)));
+    s.peer_send_fin().unwrap();
+    assert_eq!(s.sys_recv(&mut out), Ok(0));
+    s.verify_invariants().unwrap();
+}
