@@ -1693,7 +1693,8 @@ def smp_divergence(reports: list[tuple[str, str]], arch: str, attempt: str, argv
 # know beforehand is computed here from QEMU's processors and BOOT.CFG, not taken from the line.
 THREADS_DEFAULT = (1, 8)
 THREADS_MOST = 12
-# Of the 64 pages of the boot heap. A run queue that grows takes one or two at once.
+# Pages that the kernel's heap could still have given at the least (`fos-7pojb`), 0 once it has refused
+# somebody. A run queue that grows takes one or two at once.
 THREADS_SPARE = 4
 # How many regions the first worker opens and closes.
 THREADS_REGIONS = 3
@@ -1796,7 +1797,10 @@ PROGRAMS_ANSWERS = {
 PROGRAMS_LINE = re.compile(
     r"FOS_VM:programs arch=(\S+) attempt=(\S+) cpus=(\d+) workers=(\d+) families=(\d+) rounds=(\d+) seed=(\d+) "
     r"steps=(\d+) digest=(0x[0-9a-f]{16}) together=(\d+) turns=(\d+) first=(\S+) tables=(\d+) memory=(\d+) "
-    r"left=(\d+) refused=(\d+) missing=(\d+) spare=(\d+) (ok|fail)")
+    r"left=(\d+) refused=(\d+) missing=(\d+) spare=(\d+) runs=(\d+) (ok|fail)")
+# After the programs the boot fills the kernel's heap with runs of 64 pages until it is refused one. The
+# heap has at most 16 blocks of 64 pages, and nothing else lives there then.
+PROGRAMS_RUNS = 16
 
 
 def programs_lines(serial: str) -> list[str]:
@@ -1825,8 +1829,8 @@ def programs_divergence(lines: list[str], arch: str, attempt: str, listed: int, 
     want = dict(arch=arch, attempt=attempt, cpus=here, workers=workers, families=families,
                 rounds=PROGRAMS_DEFAULT[1], seed=seed, steps=steps)
     said = dict(zip(want, match.groups()))
-    want |= dict(tables=0, memory=0, left=0, refused=0, missing=0)
-    said |= dict(zip(("tables", "memory", "left", "refused", "missing"), match.group(13, 14, 15, 16, 17)))
+    want |= dict(tables=0, memory=0, left=0, refused=0, missing=0, runs=PROGRAMS_RUNS)
+    said |= dict(zip(("tables", "memory", "left", "refused", "missing", "runs"), match.group(13, 14, 15, 16, 17, 19)))
     if seed == PROGRAMS_DEFAULT[0]:
         want["digest"], said["digest"] = digest, match[9]
     wrong = next((key for key in want if said[key] != str(want[key])), None)
@@ -1840,7 +1844,7 @@ def programs_divergence(lines: list[str], arch: str, attempt: str, listed: int, 
         return "programs turns=0"
     if spare < THREADS_SPARE:
         return f"programs spare={spare}, fewer than {THREADS_SPARE} pages of the boot heap"
-    return None if match[19] == "ok" else "programs line ends in fail"
+    return None if match[20] == "ok" else "programs line ends in fail"
 
 
 # What Frame arms at boot (`BOOT_DELAYS_NS`), and how early in ppm an interrupt may come

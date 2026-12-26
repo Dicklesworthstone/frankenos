@@ -650,11 +650,12 @@ impl SlabPage {
 /// Fallible size-class slab kernel heap (`FRM.04`, `fos-8yod`, §9.11).
 /// Per-CPU magazines serve hot frees/allocs without touching `FrameSource`; every slab
 /// refill is fallible and atomic with zero published allocations or lost capacity on error.
-pub struct KernelSlabHeap {
+/// It has room for the magazines of `CPUS` processors.
+pub struct KernelSlabHeap<const CPUS: usize = MAX_MAGAZINE_CPUS> {
     cpu_count: usize,
     slabs: [Option<SlabPage>; MAX_SLAB_PAGES],
-    magazines: [[[Option<SlabHandle>; MAGAZINE_DEPTH]; SLAB_CLASS_COUNT]; MAX_MAGAZINE_CPUS],
-    magazine_lens: [[usize; SLAB_CLASS_COUNT]; MAX_MAGAZINE_CPUS],
+    magazines: [[[Option<SlabHandle>; MAGAZINE_DEPTH]; SLAB_CLASS_COUNT]; CPUS],
+    magazine_lens: [[usize; SLAB_CLASS_COUNT]; CPUS],
     next_generation: u32,
     live_objects: usize,
     pub probe: AllocProbe,
@@ -670,14 +671,17 @@ impl KernelSlabHeap {
             ..Self::single_cpu()
         })
     }
+}
 
+impl<const CPUS: usize> KernelSlabHeap<CPUS> {
     /// Statically allocated boot metadata needs no heap to create the heap.
     pub const fn single_cpu() -> Self {
+        const { assert!(CPUS != 0) };
         Self {
             cpu_count: 1,
             slabs: [None; MAX_SLAB_PAGES],
-            magazines: [[[None; MAGAZINE_DEPTH]; SLAB_CLASS_COUNT]; MAX_MAGAZINE_CPUS],
-            magazine_lens: [[0; SLAB_CLASS_COUNT]; MAX_MAGAZINE_CPUS],
+            magazines: [[[None; MAGAZINE_DEPTH]; SLAB_CLASS_COUNT]; CPUS],
+            magazine_lens: [[0; SLAB_CLASS_COUNT]; CPUS],
             next_generation: 1,
             live_objects: 0,
             probe: AllocProbe::new(),
@@ -950,6 +954,496 @@ impl KernelSlabHeap {
     }
 }
 
+/// The pages that one block of the kernel's heap covers: as many as a word has bits.
+pub const HEAP_BLOCK_PAGES: usize = u64::BITS as usize;
+/// The most blocks of the kernel's heap, with the one that it starts with.
+pub const HEAP_BLOCKS: usize = 16;
+const HEAP_PAGE: usize = GRANULE_4K as usize;
+const HEAP_BLOCK_BYTES: usize = HEAP_BLOCK_PAGES * HEAP_PAGE;
+/// Each page of a block can be a slab.
+const _: () = assert!(HEAP_BLOCK_PAGES == MAX_SLAB_PAGES);
+
+/// Pages for the kernel's heap. Bit `i` of `pages` stands for the one at `base + i * 4096`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapBlock {
+    pub base: usize,
+    pub pages: u64,
+}
+
+impl HeapBlock {
+    /// The address of each of its pages.
+    pub fn addresses(self) -> impl Iterator<Item = usize> {
+        (0..HEAP_BLOCK_PAGES)
+            .filter(move |page| self.pages >> page & 1 != 0)
+            .map(move |page| self.base + page * HEAP_PAGE)
+    }
+}
+
+/// Why the kernel's heap has no memory for a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapRefusal {
+    /// Its blocks are too full. One more with `run` free pages in a row can help.
+    Full { run: usize },
+    /// One more cannot help: the table is full, or the heap has ended, or it never serves such a
+    /// request.
+    Denied,
+}
+
+/// The pages of one block. Slabs and whole runs both come from here.
+struct HeapPages {
+    block: HeapBlock,
+    /// Those of its pages that are in use.
+    busy: u64,
+    /// For a page that is a slab, the generation of its token.
+    tags: [u32; HEAP_BLOCK_PAGES],
+    generation: u32,
+}
+
+impl HeapPages {
+    /// `run` pages in a row from the first one on.
+    fn mask(run: usize) -> Option<u64> {
+        let unused = HEAP_BLOCK_PAGES.checked_sub(run)?;
+        (run != 0).then(|| u64::MAX >> unused)
+    }
+
+    fn take(&mut self, run: usize) -> Option<usize> {
+        let mask = Self::mask(run)?;
+        let taken = self.busy | !self.block.pages;
+        let first = (0..=mask.leading_zeros()).find(|first| taken & (mask << first) == 0)?;
+        self.busy |= mask << first;
+        Some(first as usize)
+    }
+
+    fn free(&self) -> usize {
+        (self.block.pages & !self.busy).count_ones() as usize
+    }
+
+    fn address(&self, page: usize) -> usize {
+        self.block.base + page * HEAP_PAGE
+    }
+}
+
+impl FrameSource for HeapPages {
+    fn granule(&self) -> u64 {
+        GRANULE_4K
+    }
+
+    fn alloc_frame(&mut self, kind: FrameKind) -> Result<FrameToken, MmError> {
+        if kind != FrameKind::Anon {
+            return Err(MmError::InvalidHandle);
+        }
+        let generation = self.generation.checked_add(1).ok_or(MmError::OutOfMemory)?;
+        let index = self.take(1).ok_or(MmError::OutOfMemory)?;
+        self.generation = generation;
+        self.tags[index] = generation;
+        Ok(FrameToken {
+            index,
+            phys_addr: self.address(index) as u64,
+            granule: self.granule(),
+            kind,
+            generation,
+        })
+    }
+
+    fn release_frame(&mut self, token: FrameToken) -> Result<(), MmError> {
+        if token.generation == 0
+            || self.tags.get(token.index) != Some(&token.generation)
+            || token.kind != FrameKind::Anon
+            || token.granule != self.granule()
+            || token.phys_addr != self.address(token.index) as u64
+        {
+            return Err(MmError::StaleToken);
+        }
+        self.tags[token.index] = 0;
+        self.busy &= !(1 << token.index);
+        Ok(())
+    }
+
+    fn available_frames(&self) -> usize {
+        self.free()
+    }
+
+    fn total_frames(&self) -> usize {
+        self.block.pages.count_ones() as usize
+    }
+}
+
+/// A place in the heap's table, with the books of its block.
+struct HeapPart {
+    pages: HeapPages,
+    /// For the first page of a whole run, how many pages the run has.
+    whole: [u8; HEAP_BLOCK_PAGES],
+    slabs: KernelSlabHeap<1>,
+}
+
+impl HeapPart {
+    const fn empty() -> Self {
+        Self {
+            pages: HeapPages {
+                block: HeapBlock { base: 0, pages: 0 },
+                busy: 0,
+                tags: [0; HEAP_BLOCK_PAGES],
+                generation: 0,
+            },
+            whole: [0; HEAP_BLOCK_PAGES],
+            slabs: KernelSlabHeap::single_cpu(),
+        }
+    }
+
+    fn has_block(&self) -> bool {
+        self.pages.block.pages != 0
+    }
+
+    /// Whether it has a block in which nothing lives. The magazines may still hold slots of it.
+    fn is_idle(&self) -> bool {
+        self.has_block() && self.slabs.live_objects() == 0 && self.whole.iter().all(|&run| run == 0)
+    }
+
+    /// Which page of its block lies at `address`.
+    fn page_at(&self, address: usize) -> Option<usize> {
+        let page = address.checked_sub(self.pages.block.base)? / HEAP_PAGE;
+        (page < HEAP_BLOCK_PAGES && self.pages.block.pages >> page & 1 != 0).then_some(page)
+    }
+
+    fn allocate(
+        &mut self,
+        layout: core::alloc::Layout,
+        budget: &mut HeapBudget,
+    ) -> Result<usize, MmError> {
+        let size = layout.size().max(layout.align());
+        if size > SLAB_CLASSES[SLAB_CLASS_COUNT - 1] {
+            let run = layout.size().div_ceil(HEAP_PAGE);
+            let first = match self.pages.take(run) {
+                Some(first) => first,
+                None => {
+                    // Slabs of which only the magazines hold slots can lie in the way.
+                    self.slabs.drain_magazines(&mut self.pages)?;
+                    self.pages.take(run).ok_or(MmError::OutOfMemory)?
+                }
+            };
+            self.whole[first] = run as u8;
+            return Ok(self.pages.address(first));
+        }
+        // Keep a matching cached slot even under pressure. Reclaiming its
+        // backing could require a refill after the last funded refill.
+        if self.pages.free() == 0
+            && self.slabs.cached_in_magazines() != 0
+            && !self.slabs.has_cached_slot(0, size)
+        {
+            self.slabs.drain_magazines(&mut self.pages)?;
+        }
+        let handle = self.slabs.alloc(0, size, &mut self.pages, budget)?;
+        let slab = self.slabs.slabs()[handle.slab_idx as usize]
+            .as_ref()
+            .ok_or(MmError::InvalidHandle)?;
+        let slot = handle.slot_idx as usize * SLAB_CLASSES[handle.class_idx as usize];
+        Ok(slab.backing.phys_addr as usize + slot)
+    }
+
+    fn release(&mut self, address: usize, layout: core::alloc::Layout) -> Result<(), MmError> {
+        let page = self.page_at(address).ok_or(MmError::InvalidHandle)?;
+        if layout.size() == 0 {
+            return Err(MmError::InvalidHandle);
+        }
+        let inside = (address - self.pages.block.base) % HEAP_PAGE;
+        let size = layout.size().max(layout.align());
+        if size > SLAB_CLASSES[SLAB_CLASS_COUNT - 1] {
+            let run = layout.size().div_ceil(HEAP_PAGE);
+            if inside != 0 || usize::from(self.whole[page]) != run {
+                return Err(MmError::InvalidHandle);
+            }
+            let mask = HeapPages::mask(run).ok_or(MmError::InvalidHandle)?;
+            self.whole[page] = 0;
+            self.pages.busy &= !(mask << page);
+            return Ok(());
+        }
+        let class = KernelSlabHeap::<1>::size_class_for(size)?;
+        let stride = SLAB_CLASSES[class];
+        if !inside.is_multiple_of(stride) {
+            return Err(MmError::InvalidHandle);
+        }
+        let (index, slab) = self
+            .slabs
+            .slabs()
+            .iter()
+            .enumerate()
+            .find_map(|(index, slab)| {
+                let slab = slab.as_ref().filter(|slab| slab.backing.index == page)?;
+                Some((index, slab))
+            })
+            .ok_or(MmError::InvalidHandle)?;
+        let handle = SlabHandle {
+            class_idx: class as u8,
+            slab_idx: index as u16,
+            slot_idx: (inside / stride) as u16,
+            generation: slab.generation,
+            byte_len: size as u16,
+        };
+        self.slabs.free(0, handle, &mut self.pages)
+    }
+
+    /// Take the block out of the table. Nothing may live in it.
+    fn leave(&mut self) -> Result<HeapBlock, MmError> {
+        if !self.is_idle() {
+            return Err(MmError::InvalidHandle);
+        }
+        self.slabs.drain_magazines(&mut self.pages)?;
+        if self.pages.busy != 0 {
+            return Err(MmError::InvalidHandle);
+        }
+        let block = self.pages.block;
+        self.pages.block.pages = 0;
+        Ok(block)
+    }
+}
+
+/// The kernel's heap: up to [`HEAP_BLOCKS`] blocks of pages (`fos-7pojb`, `docs/spec/memory.md`).
+///
+/// It keeps the books and never touches the memory that it gives out. [`HeapHome`] adds what
+/// lies around it: the lock, the pool and the memory.
+pub struct KernelHeap {
+    parts: [HeapPart; HEAP_BLOCKS],
+    budget: HeapBudget,
+    /// The smallest [`Self::room`] so far.
+    least: usize,
+    /// It gives nothing any more: it has ended, or its books are wrong.
+    closed: bool,
+}
+
+impl KernelHeap {
+    pub const fn disabled() -> Self {
+        Self {
+            parts: [const { HeapPart::empty() }; HEAP_BLOCKS],
+            budget: HeapBudget::unlimited(),
+            least: HEAP_BLOCKS * HEAP_BLOCK_PAGES,
+            closed: false,
+        }
+    }
+
+    /// Begin with the block at `base`, all pages of which belong to the heap until the end.
+    pub fn start(&mut self, base: usize, budget: HeapBudget) -> Result<(), &'static str> {
+        if self.parts[0].has_block() || self.closed {
+            return Err("reason=heap_reentry");
+        }
+        let block = HeapBlock {
+            base,
+            pages: u64::MAX,
+        };
+        if !self.is_new(block) {
+            return Err("reason=heap_range");
+        }
+        self.parts[0].pages.block = block;
+        self.budget = budget;
+        Ok(())
+    }
+
+    /// Whether these are pages, and none of them is in the table already.
+    fn is_new(&self, block: HeapBlock) -> bool {
+        block.base != 0
+            && block.pages != 0
+            && block.base.is_multiple_of(HEAP_PAGE)
+            && block.base.checked_add(HEAP_BLOCK_BYTES).is_some()
+            && (block.addresses())
+                .all(|page| self.parts.iter().all(|part| part.page_at(page).is_none()))
+    }
+
+    /// Serve a request from the blocks that are there.
+    pub fn allocate(&mut self, layout: core::alloc::Layout) -> Result<usize, HeapRefusal> {
+        let run = layout.size().div_ceil(HEAP_PAGE);
+        if self.closed
+            || !self.parts[0].has_block()
+            || !(1..=HEAP_BLOCK_PAGES).contains(&run)
+            || layout.align() > HEAP_PAGE
+        {
+            return Err(HeapRefusal::Denied);
+        }
+        let mut refusal = HeapRefusal::Denied;
+        for part in &mut self.parts {
+            if !part.has_block() {
+                refusal = HeapRefusal::Full { run };
+                continue;
+            }
+            match part.allocate(layout, &mut self.budget) {
+                Ok(address) => {
+                    self.least = self.least.min(self.room());
+                    return Ok(address);
+                }
+                Err(MmError::OutOfMemory | MmError::SlabTableFull) => {}
+                Err(_) => return Err(HeapRefusal::Denied),
+            }
+        }
+        Err(refusal)
+    }
+
+    /// As [`Self::allocate`]. If the blocks that are there are still too full, `block` joins them
+    /// first. The second result is `block` if it did not.
+    pub fn allocate_with(
+        &mut self,
+        block: HeapBlock,
+        layout: core::alloc::Layout,
+    ) -> (Result<usize, HeapRefusal>, Option<HeapBlock>) {
+        let served = self.allocate(layout);
+        let Err(HeapRefusal::Full { .. }) = served else {
+            return (served, Some(block));
+        };
+        let Some(place) = self.parts.iter().position(|part| !part.has_block()) else {
+            return (served, Some(block));
+        };
+        if !self.is_new(block) {
+            // Somebody else has pages of the heap. Nothing here can be trusted any more.
+            self.closed = true;
+            return (Err(HeapRefusal::Denied), None);
+        }
+        self.parts[place].pages.block = block;
+        let served = self.allocate(layout);
+        let left = served.is_err().then(|| self.leave(place)).flatten();
+        (served, left)
+    }
+
+    /// Take back what [`Self::allocate`] has given for this layout. A block that the heap can do
+    /// without after that is the result. It belongs to the pool, once it is zeroed.
+    pub fn release(&mut self, address: usize, layout: core::alloc::Layout) -> Option<HeapBlock> {
+        let place = (self.parts.iter()).position(|part| part.page_at(address).is_some());
+        let Some(place) = place.filter(|&at| self.parts[at].release(address, layout).is_ok())
+        else {
+            self.closed = true;
+            return None;
+        };
+        if place == 0 || !self.parts[place].is_idle() {
+            return None;
+        }
+        // One empty block stays. Otherwise a caller at the border would move one at every call.
+        let other = (1..HEAP_BLOCKS).find(|&at| at != place && self.parts[at].is_idle())?;
+        self.leave(place.max(other))
+    }
+
+    /// The block after the first in which nothing lives, if there is one. There is never a second.
+    pub fn leave_empty(&mut self) -> Option<HeapBlock> {
+        let place = (1..HEAP_BLOCKS).find(|&at| self.parts[at].is_idle())?;
+        self.leave(place)
+    }
+
+    /// A heap with wrong books keeps its pages.
+    fn leave(&mut self, place: usize) -> Option<HeapBlock> {
+        if self.closed {
+            return None;
+        }
+        let block = self.parts[place].leave().ok();
+        self.closed = block.is_none();
+        block
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = HeapBlock> {
+        let there = self.parts.iter().filter(|part| part.has_block());
+        there.map(|part| part.pages.block)
+    }
+
+    /// The free pages of its blocks.
+    pub fn free_pages(&self) -> usize {
+        self.parts.iter().map(|part| part.pages.free()).sum()
+    }
+
+    /// How many pages it could still give: the free ones of its blocks, and all of those that it
+    /// may still take.
+    pub fn room(&self) -> usize {
+        let places = self.parts.iter().filter(|part| !part.has_block()).count();
+        self.free_pages() + places * HEAP_BLOCK_PAGES
+    }
+
+    /// The smallest [`Self::room`] so far, and 0 after a refusal.
+    pub fn least_room(&self) -> usize {
+        self.least
+    }
+
+    fn refused(&mut self) {
+        self.least = 0;
+    }
+
+    /// Nothing is given any more, whatever the result is. It says whether the first block has
+    /// served small objects. Memory that somebody still has is an error, and so is a second block.
+    pub fn finish(&mut self) -> Result<bool, &'static str> {
+        let probe = &self.parts[0].slabs.probe;
+        let used = probe.total_allocs() > 0 && probe.total_refills() > 0;
+        let alone = !self.parts.iter().skip(1).any(HeapPart::has_block);
+        let done = alone && self.leave(0).is_some();
+        self.closed = true;
+        done.then_some(used).ok_or("reason=heap_leak")
+    }
+}
+
+/// What lies around the kernel's heap, and the steps that involve it (`fos-7pojb`).
+///
+/// No step holds the heap's lock while it asks the pool. So both locks stay leaves, and memory
+/// can be allocated beneath any other lock.
+pub trait HeapHome {
+    /// Run `op` while nobody else is at the heap. `op` takes no other lock.
+    fn with<T>(&self, op: impl FnOnce(&mut KernelHeap) -> T) -> T;
+
+    /// Take a block with `run` free pages in a row out of the pool.
+    fn take_block(&self, run: usize) -> Option<HeapBlock>;
+
+    /// Give a block that is all zeros back to the pool.
+    fn give_block(&self, block: HeapBlock);
+
+    /// Overwrite these pages with zeros. False if they read otherwise after that: then nobody
+    /// may use them again.
+    fn zero(&self, block: HeapBlock) -> bool;
+
+    fn allocate(&self, layout: core::alloc::Layout) -> Option<usize> {
+        let served = match self.with(|heap| heap.allocate(layout)) {
+            Err(HeapRefusal::Full { run }) => self.allocate_further(run, layout),
+            served => served,
+        };
+        if served.is_err() {
+            self.with(KernelHeap::refused);
+        }
+        served.ok()
+    }
+
+    /// As [`Self::allocate`], after the blocks of the heap were too full.
+    fn allocate_further(
+        &self,
+        run: usize,
+        layout: core::alloc::Layout,
+    ) -> Result<usize, HeapRefusal> {
+        let block = self.take_block(run).filter(|&block| self.zero(block));
+        let Some(block) = block else {
+            // Another processor may have brought one or released something meanwhile.
+            return self.with(|heap| heap.allocate(layout));
+        };
+        let (served, left) = self.with(|heap| heap.allocate_with(block, layout));
+        if let Some(left) = left {
+            self.give_block(left);
+        }
+        served
+    }
+
+    fn release(&self, address: usize, layout: core::alloc::Layout) {
+        if let Some(block) = self.with(|heap| heap.release(address, layout)) {
+            self.give_back(block);
+        }
+    }
+
+    fn give_back(&self, block: HeapBlock) {
+        if self.zero(block) {
+            self.give_block(block);
+        }
+    }
+
+    /// Give the empty block back that the heap keeps, if there is one after the first.
+    fn trim(&self) {
+        if let Some(block) = self.with(KernelHeap::leave_empty) {
+            self.give_back(block);
+        }
+    }
+
+    /// See [`KernelHeap::finish`].
+    fn finish(&self) -> Result<bool, &'static str> {
+        self.trim();
+        self.with(KernelHeap::finish)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmOracleFault {
     FrameCountConservationMismatch {
@@ -976,7 +1470,10 @@ pub enum MmOracleFault {
 pub struct FrameCensusOracle;
 
 impl FrameCensusOracle {
-    pub fn verify(pool: &TypedFramePool, heap: &KernelSlabHeap) -> Result<(), MmOracleFault> {
+    pub fn verify<const CPUS: usize>(
+        pool: &TypedFramePool,
+        heap: &KernelSlabHeap<CPUS>,
+    ) -> Result<(), MmOracleFault> {
         let mut counted_free = 0usize;
         let mut counted_alloc = 0usize;
         let mut counted_quarantined = 0usize;

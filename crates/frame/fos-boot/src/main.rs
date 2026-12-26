@@ -1447,30 +1447,69 @@ use fos_frame_x86_64::hw::threads;
 #[cfg(target_os = "uefi")]
 const BOOT_HEAP_LOCK_ID: u64 = 0x4652_4D30_3400_0002;
 
-// Only the allocation metadata lives in the image. Frame lends the BSP
-// a checked window of conventional RAM after the live census.
+// Only the allocation metadata lives in the image. Frame lends the first
+// block of conventional RAM after the live census. The others come from the
+// frame pool (`fos-7pojb`).
 #[cfg(target_os = "uefi")]
 #[repr(C, align(4096))]
-struct BspHeap(fos_frame_sync::IrqSpinMutex<fos_boot::nucleus::BootHeap>);
+struct BspHeap(fos_frame_sync::IrqSpinMutex<fos_frame_api::mm::KernelHeap>);
 
 #[cfg(target_os = "uefi")]
 #[global_allocator]
 static BSP_HEAP: BspHeap = BspHeap(fos_frame_sync::IrqSpinMutex::new(
     BOOT_HEAP_LOCK_ID,
-    fos_boot::nucleus::BootHeap::disabled(),
+    fos_frame_api::mm::KernelHeap::disabled(),
 ));
 
-/// The fewest pages of the boot heap that have been free, and 0 after a refusal.
 #[cfg(target_os = "uefi")]
-static LEAST_FREE_PAGES: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(fos_boot::nucleus::HEAP_PAGES);
-
-#[cfg(target_os = "uefi")]
-impl BspHeap {
+impl fos_frame_api::mm::HeapHome for BspHeap {
     /// One CPU at a time, and no interrupt on it meanwhile.
-    fn access<T>(&self, op: impl FnOnce(&mut fos_boot::nucleus::BootHeap) -> T) -> T {
+    fn with<T>(&self, op: impl FnOnce(&mut fos_frame_api::mm::KernelHeap) -> T) -> T {
         let hook = &fos_frame_sync::NoopYield;
         op(&mut self.0.lock(threads::cpu(), &threads::Interrupts, hook))
+    }
+
+    fn take_block(&self, run: usize) -> Option<fos_frame_api::mm::HeapBlock> {
+        let (pool, hook) = (&fos_frame_mm::SMP_BOOT_FRAMES, &fos_frame_sync::NoopYield);
+        let (base, pages) = pool.take_block(run, threads::cpu(), &threads::Interrupts, hook)?;
+        let base = usize::try_from(base).ok()?;
+        Some(fos_frame_api::mm::HeapBlock { base, pages })
+    }
+
+    fn give_block(&self, block: fos_frame_api::mm::HeapBlock) {
+        let (cpu, hook) = (threads::cpu(), &fos_frame_sync::NoopYield);
+        // Pages that the pool refuses stay out of it. The count at the end misses them.
+        fos_frame_mm::SMP_BOOT_FRAMES
+            .give_block(
+                block.base as u64,
+                block.pages,
+                cpu,
+                &threads::Interrupts,
+                hook,
+            )
+            .ok();
+    }
+
+    fn zero(&self, block: fos_frame_api::mm::HeapBlock) -> bool {
+        const WORDS: usize = fos_frame_mm::PAGE as usize / 8;
+        let words = |page| core::ptr::with_exposed_provenance_mut::<u64>(page);
+        // SAFETY: Both BSP entries use the final firmware map and Frame's root,
+        // which maps every page of the pool supervisor RW+NX at its own address:
+        // `prepare_heap` has checked all of them. The first block is Frame's
+        // loan, and `start` has checked its arithmetic. The pool has given any
+        // other to this heap alone. No allocation lives in a block that the
+        // heap's table does not hold, nor in the first before its publication
+        // and after a successful drain.
+        #[allow(unsafe_code)]
+        unsafe {
+            for page in block.addresses() {
+                for word in 0..WORDS {
+                    words(page).add(word).write_volatile(0);
+                }
+            }
+            (block.addresses())
+                .all(|page| (0..WORDS).all(|word| words(page).add(word).read_volatile() == 0))
+        }
     }
 }
 
@@ -1482,13 +1521,7 @@ unsafe impl core::alloc::GlobalAlloc for BspHeap {
     // SAFETY: The claimed address is aligned for the layout in identity-mapped
     // physical RAM, outside Rust objects, and remains live until deallocation.
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        self.access(|heap| {
-            let address = heap.allocate(layout);
-            let free = address.map_or(0, |_| heap.available_pages());
-            LEAST_FREE_PAGES.fetch_min(free, core::sync::atomic::Ordering::Relaxed);
-            address
-        })
-        .map_or(
+        fos_frame_api::mm::HeapHome::allocate(self, layout).map_or(
             core::ptr::null_mut(),
             core::ptr::with_exposed_provenance_mut,
         )
@@ -1497,7 +1530,7 @@ unsafe impl core::alloc::GlobalAlloc for BspHeap {
     // SAFETY: GlobalAlloc supplies the original layout and live pointer.
     // A refused release retains the allocation and prevents successful drain.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-        self.access(|heap| heap.deallocate(ptr.addr(), layout));
+        fos_frame_api::mm::HeapHome::release(self, ptr.addr(), layout);
     }
 }
 
@@ -2947,30 +2980,21 @@ fn enter_nucleus(
     selection: Option<&fos_boot::cold::QemuSelection>,
     boot_seed: &mut Option<[u8; 32]>,
 ) -> Result<(), &'static str> {
-    use fos_boot::nucleus::{
-        CONSOLE_POLLS, DISK_POLLS, HEAP_PAGES, HEAP_SIZE, HeapBudget, NET_POLLS,
-    };
+    use fos_boot::nucleus::{CONSOLE_POLLS, DISK_POLLS, HEAP_PAGES, NET_POLLS};
+    use fos_frame_api::mm::{HeapBlock, HeapBudget, HeapHome};
     let (result, slab, remaining) = frames.with_heap(|base, pages| {
         let base = usize::try_from(base).map_err(|_| "reason=heap_range")?;
         let scrub = || {
-            let words = core::ptr::with_exposed_provenance_mut::<u64>(base);
-            // SAFETY: Both BSP entries use the final firmware map and Frame's
-            // checked supervisor RW+NX identity mapping. The loan covers this
-            // entire page-aligned range outside the image and all reservations.
-            // start checks arithmetic before the first scrub. No allocation is
-            // live here, either before publication or after successful drain.
-            #[allow(unsafe_code)]
-            unsafe {
-                for i in 0..HEAP_SIZE / 8 {
-                    words.add(i).write_volatile(0);
-                }
-                if !(0..HEAP_SIZE / 8).all(|i| words.add(i).read_volatile() == 0) {
-                    return Err("reason=heap_scrub");
-                }
-            }
-            Ok(())
+            let first = HeapBlock {
+                base,
+                pages: u64::MAX,
+            };
+            BSP_HEAP
+                .zero(first)
+                .then_some(())
+                .ok_or("reason=heap_scrub")
         };
-        BSP_HEAP.access(|heap| {
+        BSP_HEAP.with(|heap| {
             heap.start(base, HeapBudget::unlimited())?;
             if let Err(reason) = scrub() {
                 heap.finish()?;
@@ -2981,13 +3005,17 @@ fn enter_nucleus(
         // `fos-gmu0o.3.2`: threads on every processor that has started, before
         // anything else uses the heap. It is all free again after that. Then others
         // run programs in address spaces of their own (`fos-gmu0o.3.3`).
-        let spare = || LEAST_FREE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
+        let spare = || BSP_HEAP.with(|heap| heap.least_room());
         let ran = fos_boot::threads::guest::run(cfg.attempt(), cfg.threads, spare);
         let ran = ran.and_then(|()| {
-            fos_boot::programs::guest::run(cfg.attempt(), cfg.programs, frames, spare)
+            let heap = fos_boot::programs::guest::Heap {
+                spare,
+                trim: || BSP_HEAP.trim(),
+            };
+            fos_boot::programs::guest::run(cfg.attempt(), cfg.programs, frames, heap)
         });
         if let Err(reason) = ran {
-            let slab = BSP_HEAP.access(|heap| heap.finish())?;
+            let slab = BSP_HEAP.finish()?;
             scrub()?;
             return Ok((Err(reason), slab, pages));
         }
@@ -3050,7 +3078,7 @@ fn enter_nucleus(
         let (sealed, slot_os_release, slot_summary, data_partition, trial_commit) = match check {
             Ok(parts) => parts,
             Err(reason) => {
-                let slab = BSP_HEAP.access(|heap| heap.finish())?;
+                let slab = BSP_HEAP.finish()?;
                 scrub()?;
                 return Ok((Err(reason), slab, pages));
             }
@@ -3247,7 +3275,7 @@ fn enter_nucleus(
         drop(defective);
         drop(slot_os_release);
         drop(sealed);
-        let slab = BSP_HEAP.access(|heap| heap.finish())?;
+        let slab = BSP_HEAP.finish()?;
         scrub()?;
         Ok((result, slab, pages))
     })?;

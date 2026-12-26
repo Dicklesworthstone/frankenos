@@ -94,12 +94,17 @@ Use stable object keys for identity, never host pointer order.
   fault: the CPU has come in twice. It is free again before the CPU switches
   stacks, sends an interrupt or goes to sleep. The boot heap has an
   `IrqSpinMutex` (`BOOT_HEAP_LOCK_ID`), so a CPU waits for another one's
-  allocation instead of failing its own. It is the innermost lock of all: its
-  holder takes no other one, so it may be taken beneath another. Apart from the
-  address spaces, no other `IrqSpinLock` may. The scheduler allocates only while it holds no lock but its
-  port. The objects that the boot's threads share (`docs/spec/smp.md`), their tree of
-  regions included, lie behind one `IrqSpinMutex` each and allocate while it is held. No two of them
-  are ever held together.
+  allocation instead of failing its own. Its holder takes no other lock, so it
+  may be taken beneath another. An allocation that needs further pages
+  ([memory.md](memory.md), `fos-7pojb`) gives the heap's lock back before it
+  takes the frame allocator's, and gives that one back before it takes the
+  heap's again. So the frame allocator's lock may also be taken beneath any
+  lock beneath which memory is allocated, and its holder allocates nothing.
+  Apart from these two and the address spaces, no `IrqSpinLock` may be taken
+  beneath another. The scheduler allocates only while it holds no lock but its
+  port. The objects that the boot's threads share (`docs/spec/smp.md`), their
+  tree of regions included, lie behind one `IrqSpinMutex` each and allocate
+  while it is held. No two of them are ever held together.
   To transfer a ready thread, the destination CPU may try the source
   queue, reserve its own next hold and detach the entry. It releases the
   source before taking the local queue. An unavailable source or a failed

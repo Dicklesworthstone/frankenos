@@ -5,18 +5,15 @@
 #![forbid(unsafe_code)]
 
 use fos_fuzz::frm04::{
-    CrowdedHost, DEFAULT_EXHAUSTIVE_DEPTH, DEFAULT_OPS_PER_SEED, DEFAULT_SEEDS,
-    run_crowded_host_campaign, run_exhaustive_small_case, run_lab_multicpu_campaign,
-    run_seeded_fault_controls,
+    CrowdedHost, DEFAULT_EXHAUSTIVE_DEPTH, DEFAULT_OPS_PER_SEED, DEFAULT_SEEDS, HeapCampaign,
+    HeapSlip, run_crowded_host_campaign, run_exhaustive_small_case, run_heap_campaign,
+    run_lab_multicpu_campaign, run_seeded_fault_controls,
 };
 
 #[test]
 fn fos_gmu0o_8_exhaustive_small_case_4_frames_2_cpus_symmetry_reduced() {
     let report = run_exhaustive_small_case(DEFAULT_EXHAUSTIVE_DEPTH);
-    assert!(
-        report.passed(),
-        "exhaustive small case failed: {report:?}"
-    );
+    assert!(report.passed(), "exhaustive small case failed: {report:?}");
     // C(4 + 6 - 1, 4) = C(9, 4) = 126 distinct canonical states under frame S_4 symmetry.
     assert_eq!(report.distinct_states, 126);
     assert!(report.complete_closure);
@@ -32,10 +29,7 @@ fn fos_gmu0o_8_exhaustive_small_case_4_frames_2_cpus_symmetry_reduced() {
 #[test]
 fn fos_gmu0o_8_lab_multicpu_seeded_campaign_with_ram_above_512m() {
     let report_2 = run_lab_multicpu_campaign(DEFAULT_SEEDS, DEFAULT_OPS_PER_SEED, 2);
-    assert!(
-        report_2.passed(),
-        "2-CPU lab campaign failed: {report_2:?}"
-    );
+    assert!(report_2.passed(), "2-CPU lab campaign failed: {report_2:?}");
     assert!(report_2.total_ops >= 8192);
     assert!(report_2.high_ram_ops > 0);
     assert!(report_2.overflow_extent_ops > 0);
@@ -48,10 +42,7 @@ fn fos_gmu0o_8_lab_multicpu_seeded_campaign_with_ram_above_512m() {
     assert_eq!(report_2.lock_stats.irq_violations, 0);
 
     let report_4 = run_lab_multicpu_campaign(16, DEFAULT_OPS_PER_SEED, 4);
-    assert!(
-        report_4.passed(),
-        "4-CPU lab campaign failed: {report_4:?}"
-    );
+    assert!(report_4.passed(), "4-CPU lab campaign failed: {report_4:?}");
     assert!(report_4.high_ram_ops > 0);
     assert_eq!(report_4.leaks, 0);
 }
@@ -74,7 +65,11 @@ fn fos_gmu0o_8_all_four_seeded_allocator_faults_are_caught() {
         ]
     );
     for ctrl in &report.controls {
-        assert!(ctrl.caught, "control {} missed: {}", ctrl.name, ctrl.diagnostic);
+        assert!(
+            ctrl.caught,
+            "control {} missed: {}",
+            ctrl.name, ctrl.diagnostic
+        );
     }
 }
 
@@ -118,5 +113,73 @@ fn fos_ay93u_nobody_waits_long_for_a_free_lock_on_a_crowded_host() {
         println!("lock_turns={lock_turns}: {report:?}");
         let found = report.first_divergence.unwrap_or_default();
         assert!(found.contains(what), "{lock_turns}: `{found}`");
+    }
+}
+
+/// The heap grows and shrinks while several processors use it. Nobody gets memory that somebody
+/// else has, no page is lost, and with enough of them nobody is refused.
+#[test]
+fn fos_7pojb_the_heap_takes_and_returns_blocks_while_others_use_it() {
+    let mut reports = Vec::new();
+    for cpus in 2..=4 {
+        for plenty in [true, false] {
+            let how = HeapCampaign {
+                cpus,
+                plenty,
+                slip: HeapSlip::None,
+            };
+            let report = run_heap_campaign(0..48, how);
+            println!("{how:?}: {report:?}");
+            reports.push((how, report));
+        }
+    }
+    for (how, report) in reports {
+        assert_eq!(report.first_divergence, None);
+        assert_eq!(report.seeds, 48);
+        assert_eq!(report.refusals == 0, how.plenty, "{how:?}");
+        // Whatever the number of processors, the heap grew in vain at times, and somebody waited for
+        // each lock. With plenty of memory a processor has up to two runs that never share a block,
+        // so more blocks than processors are needed as soon as most of them have both.
+        assert!(report.taken > 0 && report.unused > 0, "{how:?}");
+        assert!(report.contended.iter().all(|&waits| waits > 0), "{how:?}");
+        if how.plenty {
+            assert!(report.most_blocks > how.cpus, "{how:?}");
+        }
+    }
+}
+
+/// Each mistake is found with a seed that passes without it.
+#[test]
+fn fos_7pojb_mistakes_around_the_heap_are_noticed() {
+    for (slip, what) in [
+        (HeapSlip::InUse, ["zeroes"].as_slice()),
+        (HeapSlip::Dirty, &["comes back to the pool"]),
+        // The pool gets the block back that it has, or somebody else gets it as well.
+        (
+            HeapSlip::Twice,
+            &["DoubleFree", "leaves the pool", "single"],
+        ),
+        (HeapSlip::Lost, &["is missing"]),
+    ] {
+        let found: Vec<String> = (0..24)
+            .filter_map(|seed| {
+                let how = HeapCampaign {
+                    cpus: 3,
+                    plenty: true,
+                    slip,
+                };
+                let right = HeapCampaign {
+                    slip: HeapSlip::None,
+                    ..how
+                };
+                let sound = run_heap_campaign(seed..seed + 1, right).first_divergence;
+                assert_eq!(sound, None);
+                run_heap_campaign(seed..seed + 1, how).first_divergence
+            })
+            .collect();
+        println!("{slip:?}: {} of 24, first {:?}", found.len(), found.first());
+        assert!(!found.is_empty(), "{slip:?}");
+        let expected = |found: &String| what.iter().any(|what| found.contains(what));
+        assert!(found.iter().all(expected), "{found:?}");
     }
 }

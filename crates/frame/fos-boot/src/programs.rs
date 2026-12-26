@@ -1071,6 +1071,7 @@ pub mod guest {
         markers::MarkerBuf,
         vectors::Program,
     };
+    use fos_frame_api::mm::{HEAP_BLOCK_PAGES, HEAP_BLOCKS};
     use fos_frame_mm::BootFrames;
     #[cfg(target_arch = "x86_64")]
     use fos_frame_x86_64::{
@@ -1111,15 +1112,43 @@ pub mod guest {
         }
     }
 
-    /// Run the programs of `plan` on every CPU that is there, and print what came of it. That is a
-    /// run of threads of its own. When this returns, all pages of `pool` and all memory of the heap
-    /// are free again. `spare` says how many pages of the heap have been free at the least.
+    /// What the kernel's heap offers besides memory (`fos-7pojb`).
+    #[derive(Clone, Copy)]
+    pub struct Heap {
+        /// How many pages it could still have given at the least.
+        pub spare: fn() -> usize,
+        /// Give the blocks that it does not need back to the pool.
+        pub trim: fn(),
+    }
+
+    /// Take runs as large as a block until the heap refuses, and compare what was written into all
+    /// of them. The result is how many there were. All are free again after that.
+    #[inline(never)]
+    fn fill_heap() -> Result<usize, &'static str> {
+        const WORDS: usize = HEAP_BLOCK_PAGES * PAGE as usize / size_of::<usize>();
+        let words = |at: usize| (at + 1) * WORDS..(at + 2) * WORDS;
+        let mut runs = [const { Vec::<usize>::new() }; HEAP_BLOCKS + 1];
+        for (at, run) in runs.iter_mut().enumerate() {
+            if run.try_reserve_exact(WORDS).is_err() {
+                break;
+            }
+            run.extend(words(at));
+        }
+        let taken = runs.iter().filter(|run| !run.is_empty()).count();
+        let kept = (runs.iter().take(taken).enumerate())
+            .all(|(at, run)| run.iter().copied().eq(words(at)));
+        (kept && taken < runs.len()).then_some(taken).ok_or("heap")
+    }
+
+    /// Run the programs of `plan` on every CPU that is there, fill the heap once, and print what
+    /// came of it. The programs are a run of threads of their own. When this returns, all pages of
+    /// `pool` and all memory of the heap are free again.
     #[inline(never)]
     pub fn run(
         attempt: &str,
         plan: Plan,
         pool: &BootFrames,
-        spare: fn() -> usize,
+        heap: Heap,
     ) -> Result<(), &'static str> {
         let mut line = MarkerBuf::<1024>::sized();
         let begun = write!(
@@ -1129,6 +1158,7 @@ pub mod guest {
         );
         let ran = begun.map_err(|_| "line").and_then(|()| {
             let (cpus, online) = machine::machine()?;
+            (heap.trim)();
             let before = pool.available();
             let workers = threads::workers(cpus);
             let budget = &mut AllocBudget::unlimited();
@@ -1146,9 +1176,14 @@ pub mod guest {
             };
             machine::go(guest, threads, (cpus, online), |_, _| ())?;
             let report = play.report(online.count_ones() as usize);
-            let missing = before.saturating_sub(pool.available());
             let told = play.tell(&report, &mut line);
-            told.and_then(|()| write!(line, " missing={missing} spare={}", spare()))
+            // What it still has on the heap would keep whole blocks out of the pool.
+            drop(play);
+            let spare = (heap.spare)();
+            let runs = fill_heap()?;
+            (heap.trim)();
+            let missing = before.saturating_sub(pool.available());
+            told.and_then(|()| write!(line, " missing={missing} spare={spare} runs={runs}"))
                 .map_err(|_| "line")?;
             Ok(report.passed() && missing == 0)
         });

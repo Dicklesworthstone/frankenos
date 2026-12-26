@@ -188,8 +188,10 @@ def cases_of(arch: str | None) -> list[str]:
     return [case for case in ALL_CASES if arch is None or ISA_OF.get(case, arch) == arch]
 
 
-# What a guest has to say to 32 rounds on 12 processors, and what the largest guests can carry.
+# The largest guest has to refuse TOO_MANY_ROUNDS with MEMORY: the records of one object then need
+# more than a block of its heap. The others get at most MOST_ROUNDS.
 MEMORY = "reason=memory"
+TOO_MANY_ROUNDS = 256
 MOST_ROUNDS = 8
 # The address in the device tree that no processor has, and those that take part without it.
 ABSENT, GAP = 0x102, 0b1011
@@ -439,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
                        extra_args, f"programs-{slip}") for slip in PLANTED_PROGRAMS]
     plans = [(draw.randrange(1, 1 << 24), draw.randint(4, MOST_ROUNDS)) for _ in boots]
     # The largest guests need the most of the boot heap: a draw must not spare them.
-    plans = [(seed, 32 if boot[-1] == "memory" else MOST_ROUNDS if boot[6] >= 8 else rounds)
+    plans = [(seed, TOO_MANY_ROUNDS if boot[-1] == "memory" else MOST_ROUNDS if boot[6] >= 8 else rounds)
              for boot, (seed, rounds) in zip(boots, plans)]
     # The default seed has its answers in FRM.02 and FRM.03. Here each boot has another one.
     seeds = [draw.randrange(frm02.PROGRAMS_DEFAULT[0] + 1, 1 << 24) for _ in boots]

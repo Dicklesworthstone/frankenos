@@ -7,12 +7,8 @@ use crate::cold::{
 use crate::esp::{EspError, Fat16};
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 pub use fos_frame_aarch64::vectors::{UserImage, UserTrap};
-pub use fos_frame_api::mm::HeapBudget;
-use fos_frame_api::mm::{
-    FrameKind, FrameSource, FrameToken, KernelSlabHeap, MmError, SLAB_CLASSES, SlabHandle,
-};
 use fos_frame_api::trap::{
     ABI_QUERY_ID, ABI_QUERY_OFFSET, BAD_HANDLE_RESULT, BLOCK_PAGES, CHANNEL_CREATE_ID,
     CHANNEL_CREATE_OFFSET, CHANNEL_RECEIVE_ID, CHANNEL_RECEIVE_OFFSET, CHANNEL_SEND_ID,
@@ -26,7 +22,7 @@ pub use fos_frame_api::trap::{
     LOADED_SPANS, LOADED_SPARES, LOADED_WINDOW, LoadedEntry, LoadedImage, LoadedSpan, LoadedStep,
     LoadedStop, LoadedWindow, PageAccess, UserEntry, UserStep, UserStop,
 };
-pub use fos_frame_mm::{BootPages, HEAP_BYTES as HEAP_SIZE, HEAP_PAGES};
+pub use fos_frame_mm::{BootPages, HEAP_PAGES};
 use fos_frame_pci::{Arp, Console, Device, Disk, Nic, SECTOR};
 use fos_frame_sync::{AllocBudget, NoopYield};
 use fos_nucleus_object::{
@@ -102,7 +98,6 @@ use fos_nucleus_sched::{
 };
 
 const PAGE: usize = fos_frame_mm::PAGE as usize;
-const _: () = assert!(HEAP_PAGES == u64::BITS as usize);
 
 /// Polls of the used ring per request before the boot read of the claimed
 /// disk is abandoned, where the disk was lent without a clock.
@@ -7207,276 +7202,6 @@ fn dispatch_user(
             ..
         } => Ok(AbiOutcome::Err(AbiErr::AuditDegraded)),
         _ => Err(GATEWAY),
-    }
-}
-
-/// Whole-page allocations in the borrowed RAM window. A single CAS
-/// publishes the entire run, including for a grow that crosses a page.
-#[derive(Default)]
-pub struct PageRuns(AtomicU64);
-
-impl PageRuns {
-    pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
-    }
-
-    fn mask(bytes: usize) -> Option<u64> {
-        if !(1..=HEAP_SIZE).contains(&bytes) {
-            return None;
-        }
-        Some(u64::MAX >> (64 - bytes.div_ceil(PAGE)))
-    }
-
-    pub fn take(&self, bytes: usize, align: usize) -> Option<usize> {
-        if align > PAGE || !align.is_power_of_two() {
-            return None;
-        }
-        let mask = Self::mask(bytes)?;
-        let mut busy = self.0.load(Ordering::Acquire);
-        loop {
-            let first = (0..=mask.leading_zeros()).find(|i| busy & (mask << i) == 0)?;
-            match self.0.compare_exchange(
-                busy,
-                busy | (mask << first),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(first as usize * PAGE),
-                Err(actual) => busy = actual,
-            }
-        }
-    }
-
-    /// The allocator supplies the original offset and layout on deallocation.
-    pub fn release(&self, offset: usize, bytes: usize) {
-        if offset.is_multiple_of(PAGE)
-            && offset < HEAP_SIZE
-            && bytes <= HEAP_SIZE - offset
-            && let Some(mask) = Self::mask(bytes)
-        {
-            self.0
-                .fetch_and(!(mask << (offset / PAGE)), Ordering::Release);
-        }
-    }
-
-    pub fn empty(&self) -> bool {
-        self.0.load(Ordering::Acquire) == 0
-    }
-}
-
-/// Both slab refills and large layouts draw on the same leased frames.
-/// A nonzero tag identifies the current slab owner of a page.
-struct HeapFrames {
-    base: usize,
-    runs: PageRuns,
-    tags: [u32; HEAP_PAGES],
-    generation: u32,
-}
-
-impl FrameSource for HeapFrames {
-    fn granule(&self) -> u64 {
-        PAGE as u64
-    }
-
-    fn alloc_frame(&mut self, kind: FrameKind) -> Result<FrameToken, MmError> {
-        if kind != FrameKind::Anon {
-            return Err(MmError::InvalidHandle);
-        }
-        let generation = self.generation.checked_add(1).ok_or(MmError::OutOfMemory)?;
-        let offset = self.runs.take(PAGE, PAGE).ok_or(MmError::OutOfMemory)?;
-        let index = offset / PAGE;
-        self.generation = generation;
-        self.tags[index] = generation;
-        Ok(FrameToken {
-            index,
-            phys_addr: (self.base + offset) as u64,
-            granule: self.granule(),
-            kind,
-            generation,
-        })
-    }
-
-    fn release_frame(&mut self, token: FrameToken) -> Result<(), MmError> {
-        if token.generation == 0
-            || self.tags.get(token.index) != Some(&token.generation)
-            || token.kind != FrameKind::Anon
-            || token.granule != self.granule()
-            || token.phys_addr != (self.base + token.index * PAGE) as u64
-        {
-            return Err(MmError::StaleToken);
-        }
-        self.tags[token.index] = 0;
-        self.runs.release(token.index * PAGE, PAGE);
-        Ok(())
-    }
-
-    fn available_frames(&self) -> usize {
-        self.runs.0.load(Ordering::Acquire).count_zeros() as usize
-    }
-
-    fn total_frames(&self) -> usize {
-        HEAP_PAGES
-    }
-}
-
-/// CPU-local allocation metadata. Only the loader can turn a checked address
-/// into storage. Neither the slab allocator nor Nucleus dereferences it.
-pub struct BootHeap {
-    frames: HeapFrames,
-    whole: [u8; HEAP_PAGES],
-    slabs: KernelSlabHeap,
-    budget: HeapBudget,
-    closed: bool,
-}
-
-impl BootHeap {
-    pub const fn disabled() -> Self {
-        Self {
-            frames: HeapFrames {
-                base: 0,
-                runs: PageRuns::new(),
-                tags: [0; HEAP_PAGES],
-                generation: 0,
-            },
-            whole: [0; HEAP_PAGES],
-            slabs: KernelSlabHeap::single_cpu(),
-            budget: HeapBudget::unlimited(),
-            closed: false,
-        }
-    }
-
-    pub fn start(&mut self, base: usize, budget: HeapBudget) -> Result<(), &'static str> {
-        if self.frames.base != 0 || self.closed {
-            return Err("reason=heap_reentry");
-        }
-        if base == 0 || !base.is_multiple_of(PAGE) || base.checked_add(HEAP_SIZE).is_none() {
-            return Err("reason=heap_range");
-        }
-        self.frames.base = base;
-        self.budget = budget;
-        Ok(())
-    }
-
-    pub fn allocate(&mut self, layout: core::alloc::Layout) -> Option<usize> {
-        if self.frames.base == 0
-            || self.closed
-            || layout.size() == 0
-            || layout.size() > HEAP_SIZE
-            || layout.align() > PAGE
-        {
-            return None;
-        }
-        let size = layout.size().max(layout.align());
-        if size > SLAB_CLASSES[SLAB_CLASSES.len() - 1] {
-            let offset = self
-                .frames
-                .runs
-                .take(layout.size(), layout.align())
-                .or_else(|| {
-                    // Empty slabs cached by CPU 0 can obstruct a contiguous run.
-                    self.slabs.drain_magazines(&mut self.frames).ok()?;
-                    self.frames.runs.take(layout.size(), layout.align())
-                })?;
-            self.whole[offset / PAGE] = layout.size().div_ceil(PAGE) as u8;
-            return Some(self.frames.base + offset);
-        }
-        // Keep a matching cached slot even under pressure. Reclaiming its
-        // backing could require a refill after the last funded refill.
-        if self.frames.available_frames() == 0
-            && self.slabs.cached_in_magazines() != 0
-            && !self.slabs.has_cached_slot(0, size)
-        {
-            self.slabs.drain_magazines(&mut self.frames).ok()?;
-        }
-        let handle = self
-            .slabs
-            .alloc(0, size, &mut self.frames, &mut self.budget)
-            .ok()?;
-        let slab = self.slabs.slabs()[handle.slab_idx as usize].as_ref()?;
-        Some(
-            slab.backing.phys_addr as usize
-                + handle.slot_idx as usize * SLAB_CLASSES[handle.class_idx as usize],
-        )
-    }
-
-    /// GlobalAlloc supplies the original layout and a still-live address.
-    /// Retain no per-allocation header in memory owned by the caller.
-    fn release(&mut self, addr: usize, layout: core::alloc::Layout) -> Result<(), MmError> {
-        let offset = addr
-            .checked_sub(self.frames.base)
-            .ok_or(MmError::InvalidHandle)?;
-        if self.frames.base == 0 || offset >= HEAP_SIZE || layout.size() == 0 {
-            return Err(MmError::InvalidHandle);
-        }
-        let size = layout.size().max(layout.align());
-        let page = offset / PAGE;
-        if size > SLAB_CLASSES[SLAB_CLASSES.len() - 1] {
-            let end = page + layout.size().div_ceil(PAGE);
-            if !offset.is_multiple_of(PAGE)
-                || end > HEAP_PAGES
-                || usize::from(self.whole[page]) != end - page
-                || self.frames.tags[page..end].iter().any(|&tag| tag != 0)
-            {
-                return Err(MmError::InvalidHandle);
-            }
-            self.whole[page] = 0;
-            self.frames.runs.release(offset, layout.size());
-            return Ok(());
-        }
-        let class = KernelSlabHeap::size_class_for(size)?;
-        let stride = SLAB_CLASSES[class];
-        if !offset.is_multiple_of(stride) {
-            return Err(MmError::InvalidHandle);
-        }
-        let (index, slab) = self
-            .slabs
-            .slabs()
-            .iter()
-            .enumerate()
-            .find_map(|(i, s)| {
-                s.as_ref()
-                    .filter(|s| s.backing.index == page)
-                    .map(|s| (i, s))
-            })
-            .ok_or(MmError::InvalidHandle)?;
-        let handle = SlabHandle {
-            class_idx: class as u8,
-            slab_idx: index as u16,
-            slot_idx: ((offset % PAGE) / stride) as u16,
-            generation: slab.generation,
-            byte_len: size as u16,
-        };
-        self.slabs.free(0, handle, &mut self.frames)
-    }
-
-    pub fn deallocate(&mut self, addr: usize, layout: core::alloc::Layout) {
-        if self.release(addr, layout).is_err() {
-            self.closed = true;
-        }
-    }
-
-    pub fn available_pages(&self) -> usize {
-        self.frames.available_frames()
-    }
-
-    /// Disable allocation even on failure. Never recycle a leaked window.
-    pub fn finish(&mut self) -> Result<bool, &'static str> {
-        if self.frames.base == 0
-            || self.closed
-            || self.slabs.live_objects() != 0
-            || self.slabs.drain_magazines(&mut self.frames).is_err()
-            || self.slabs.active_slab_count() != 0
-            || self.slabs.cached_in_magazines() != 0
-            || !self.frames.runs.empty()
-            || self.whole.iter().any(|&n| n != 0)
-            || self.frames.tags.iter().any(|&tag| tag != 0)
-        {
-            self.closed = true;
-            return Err("reason=heap_leak");
-        }
-        self.closed = true;
-        self.frames.base = 0;
-        Ok(self.slabs.probe.total_allocs() > 0 && self.slabs.probe.total_refills() > 0)
     }
 }
 

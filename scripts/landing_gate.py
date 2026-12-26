@@ -254,6 +254,8 @@ ISOLATED = {
                 "fos_gmu0o_8_lab_multicpu_seeded_campaign_with_ram_above_512m",
                 "fos_gmu0o_8_all_four_seeded_allocator_faults_are_caught",
                 "fos_ay93u_nobody_waits_long_for_a_free_lock_on_a_crowded_host",
+                "fos_7pojb_the_heap_takes_and_returns_blocks_while_others_use_it",
+                "fos_7pojb_mistakes_around_the_heap_are_noticed",
             ],
             "frm05_smp_lab": [
                 "fos_gmu0o_3_3_lab_no_caller_of_the_tables_gets_a_used_page_into_the_pool",
@@ -1008,6 +1010,7 @@ ISOLATED = {
             "tests::fos_ay93u_a_missing_processor_is_named_and_the_pool_left_alone",
             "tests::fos_ay93u_the_check_waits_while_processors_arrive",
             "tests::holes_exhaustion_and_reuse",
+            "tests::lends_heap_blocks_from_the_top_and_takes_only_those_back",
             "tests::refuses_bad_ranges_and_detects_lost_page",
             "tests::seeded_fault_modes_trigger_detectable_violations",
             "tests::sets_the_page_records_aside_for_good",
@@ -1382,6 +1385,11 @@ ISOLATED = {
             "frm04_frm08": [
                 "fos_a1jl_reserved_boot_overlap_refusal_and_single_frame_accounting",
                 "fos_8yod_fallible_slab_refill_failure_exhaustion_and_no_alloc_probe",
+                "fos_7pojb_one_block_serves_slots_and_whole_pages",
+                "fos_7pojb_the_heap_grows_to_its_limit_and_gives_every_block_back",
+                "fos_7pojb_objects_lie_only_in_pages_that_the_heap_has",
+                "fos_7pojb_what_others_do_meanwhile_decides_who_needs_the_block",
+                "fos_7pojb_dirty_pages_and_wrong_books_stay_out_of_circulation",
                 "fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps",
                 "fos_10ij_one_wrong_value_is_enough_to_refuse_a_return",
                 "fos_10ij_return_line_names_the_first_miss",

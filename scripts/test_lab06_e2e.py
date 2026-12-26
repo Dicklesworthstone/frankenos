@@ -443,13 +443,13 @@ def threads_good(arch: str, cpus: int, attempt: str = "one") -> str:
 # The same for the programs that they run, with seed 1 and two rounds.
 PROGRAMS_GOOD = {
     1: "cpus=1 workers=2 families=1 rounds=2 seed=1 steps=100 digest=0xf3955a63752d47d1 together=0 turns=14 "
-       "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=40 ok",
+       "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=40 runs=16 ok",
     4: "cpus=4 workers=8 families=4 rounds=2 seed=1 steps=268 digest=0x988420c9a7209b55 together=300 turns=64 "
-       "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=30 ok",
+       "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=30 runs=16 ok",
     8: "cpus=8 workers=12 families=4 rounds=2 seed=1 steps=364 digest=0x324a9027daf111ca together=571 turns=162 "
-       "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=20 ok",
+       "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=20 runs=16 ok",
     12: "cpus=12 workers=16 families=4 rounds=2 seed=1 steps=460 digest=0xdccb8b8faf76e8e5 together=873 turns=230 "
-        "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=9 ok",
+        "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=9 runs=16 ok",
 }
 
 
@@ -2422,6 +2422,9 @@ class Lab06UnitTests(unittest.TestCase):
             ("refused=0", "refused=1", "programs refused=1, not 0"),
             ("missing=0", "missing=1", "programs missing=1, not 0"),
             ("spare=30", "spare=3", "programs spare=3, fewer than 4 pages of the boot heap"),
+            # fos-7pojb: the heap never grows, or beyond its limit.
+            ("runs=16", "runs=1", "programs runs=1, not 16"),
+            ("runs=16", "runs=17", "programs runs=17, not 16"),
             (" ok", " fail", "programs line ends in fail"),
         ):
             self.assertEqual(good.count(old), 1, old)

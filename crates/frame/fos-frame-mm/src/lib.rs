@@ -36,6 +36,9 @@ pub const HIGH_RAM_THRESHOLD: u64 = 512 << 20;
 pub const FRAME_ALLOC_LOCK_ID: u64 = 0x4652_4D30_3400_0001;
 
 const WORDS: usize = (WINDOW / PAGE / 64) as usize;
+/// The bytes behind one word of the bitmap, and behind one block of the kernel's heap.
+const BLOCK: u64 = 64 * PAGE;
+const _: () = assert!(HEAP_BYTES as u64 == BLOCK);
 const MAX_EXTRA_EXTENTS: usize = 16;
 const MAX_EXTRA_TRACKED: usize = 64;
 const EXTRA_FRAME_INDEX: usize = usize::MAX;
@@ -225,6 +228,14 @@ enum Reach {
     Above(u64),
     /// Only the window, where every page has a number.
     Numbered,
+}
+
+/// Whether `run` of these pages lie in a row.
+fn has_run(mut pages: u64, run: usize) -> bool {
+    for _ in 1..run {
+        pages &= pages >> 1;
+    }
+    pages != 0
 }
 
 /// Outcome of [`BootFrames::free_id`].
@@ -1187,15 +1198,16 @@ impl BootFrames {
         (records != 0).then_some((records, pages))
     }
 
-    /// Whether `mapped` holds for every page that [`Self::alloc_numbered`] can ever give.
+    /// Whether `mapped` holds for every page that [`Self::alloc_numbered`] or
+    /// [`Self::take_block`] can ever give.
     pub fn numbered_mapped(&self, mapped: impl Fn(u64, u64) -> bool) -> bool {
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
         let base = state.base.load(Ordering::Relaxed);
         let words = state.active_words.load(Ordering::Relaxed).min(WORDS);
         (0..words).all(|word| {
-            let at = base + word as u64 * 64 * PAGE;
+            let at = base + word as u64 * BLOCK;
             match state.managed[word].load(Ordering::Relaxed) {
-                u64::MAX => mapped(at, 64 * PAGE),
+                u64::MAX => mapped(at, BLOCK),
                 pages => (0..64)
                     .filter(|page| pages >> page & 1 != 0)
                     .all(|page| mapped(at + page * PAGE, PAGE)),
@@ -1250,10 +1262,11 @@ impl BootFrames {
     }
 
     /// Walk the proposed identity map before the CPU sets accessed/dirty bits.
-    /// Only remember the location. The full free set still participates in
-    /// both exhaustive passes under the new root.
+    /// The heap begins with one window and can get any numbered page later, so
+    /// all of them have to be there. Only remember the location. The full free
+    /// set still participates in both exhaustive passes under the new root.
     pub fn prepare_heap(&self, mapped: impl Fn(u64, u64) -> bool) -> bool {
-        if !self.storage_mapped(&mapped) {
+        if !self.storage_mapped(&mapped) || !self.numbered_mapped(&mapped) {
             return false;
         }
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
@@ -1274,9 +1287,6 @@ impl BootFrames {
             run += 1;
             if run == HEAP_PAGES {
                 let start = i + 1 - HEAP_PAGES;
-                if !mapped(base + start as u64 * PAGE, HEAP_BYTES as u64) {
-                    return false;
-                }
                 state.heap_start.store(start, Ordering::Relaxed);
                 return true;
             }
@@ -1414,6 +1424,96 @@ impl BootFrames {
         hook: &dyn YieldHook,
     ) -> Result<FrameId, FrameError> {
         self.alloc_id_from(Reach::Above(min_addr), cpu_id, mask, hook)
+    }
+
+    /// Take the pages of one block of the kernel's heap (`fos-7pojb`): free ones of one word of
+    /// the bitmap, with `run` of them in a row. Bit `i` of the second number stands for the page
+    /// at the first number plus `i * PAGE`.
+    ///
+    /// The highest word of 64 free pages is the best, because single pages come from the lowest
+    /// one. If no word is entirely free, it is the one with the most free pages among those with
+    /// such a run.
+    pub fn take_block<M: IrqMask>(
+        &self,
+        run: usize,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Option<(u64, u64)> {
+        if !(1..=HEAP_PAGES).contains(&run) {
+            return None;
+        }
+        let state = self.lock.lock_strict(cpu_id, mask, hook).ok()?;
+        hook.yield_at("mm_take_block_under_lock");
+        let base = state.base.load(Ordering::Relaxed);
+        let limit = state.active_words.load(Ordering::Relaxed).min(WORDS);
+        // No block begins at address 0.
+        let first = usize::from(base == 0);
+        let mut best = (0, 0u64);
+        for word in (first..limit).rev() {
+            let pages = state.free[word].load(Ordering::Relaxed);
+            if pages.count_ones() > best.1.count_ones() && has_run(pages, run) {
+                best = (word, pages);
+            }
+            if pages == u64::MAX {
+                break;
+            }
+        }
+        let (word, pages) = best;
+        if pages == 0 {
+            return None;
+        }
+        let address = base + word as u64 * BLOCK;
+        let count = pages.count_ones() as usize;
+        state.free[word].store(0, Ordering::Relaxed);
+        state.available.fetch_sub(count, Ordering::Relaxed);
+        if state.is_above_512m(address) {
+            state.above_512m_free.fetch_sub(count, Ordering::Relaxed);
+        }
+        Some((address, pages))
+    }
+
+    /// Give pages back that [`Self::take_block`] has given. All of them are free after that, or
+    /// none is changed if they cannot have come from there.
+    pub fn give_block<M: IrqMask>(
+        &self,
+        address: u64,
+        pages: u64,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<(), FrameError> {
+        let state = self
+            .lock
+            .lock_strict(cpu_id, mask, hook)
+            .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
+        hook.yield_at("mm_give_block_under_lock");
+        let base = state.base.load(Ordering::Relaxed);
+        let limit = state.active_words.load(Ordering::Relaxed).min(WORDS);
+        let word = address
+            .checked_sub(base)
+            .filter(|offset| offset.is_multiple_of(BLOCK))
+            .and_then(|offset| usize::try_from(offset / BLOCK).ok())
+            .filter(|&word| word < limit)
+            .ok_or(FrameError::InvalidFrame)?;
+        let among = |words: &[AtomicU64; WORDS]| words[word].load(Ordering::Relaxed) & pages;
+        if pages == 0 || among(&state.managed) != pages {
+            return Err(FrameError::InvalidFrame);
+        }
+        if among(&state.free) | among(&state.quarantined) != 0 {
+            return Err(FrameError::DoubleFree);
+        }
+        if among(&state.mapped) != 0 {
+            return Err(FrameError::FrameStillMapped);
+        }
+        let count = pages.count_ones() as usize;
+        state.free[word].fetch_or(pages, Ordering::Relaxed);
+        state.first.fetch_min(word, Ordering::Relaxed);
+        state.available.fetch_add(count, Ordering::Relaxed);
+        if state.is_above_512m(address) {
+            state.above_512m_free.fetch_add(count, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Allocate under full `docs/spec/locking.md` lock-order verification.
@@ -2363,6 +2463,114 @@ mod tests {
             assert_eq!(pool.carve_records(), Err("no_page_records"));
             assert_eq!((pool.available(), pool.records()), (available, None));
         }
+    }
+
+    /// `fos-7pojb`: Blocks of the kernel's heap come from the top of the window. Exactly their
+    /// pages leave the pool, and only such pages come back.
+    #[test]
+    fn lends_heap_blocks_from_the_top_and_takes_only_those_back() {
+        const HIGH: u64 = HIGH_RAM_THRESHOLD;
+        let take = |pool: &BootFrames, run| pool.take_block(run, 0, &AlreadyMaskedIrq, &NoopYield);
+        let give = |pool: &BootFrames, (address, pages)| {
+            pool.give_block(address, pages, 0, &AlreadyMaskedIrq, &NoopYield)
+        };
+        // Words 1 and 2 are whole. Word 3 has 10 pages, a hole, and 44 pages. Word 5 has 50. Above
+        // 512 MiB there is one whole word, and one with 8 pages.
+        let pool = boxed_pool(
+            0,
+            [
+                PAGE..3 * BLOCK + 10 * PAGE,
+                3 * BLOCK + 20 * PAGE..4 * BLOCK,
+                5 * BLOCK..5 * BLOCK + 50 * PAGE,
+                HIGH..HIGH + BLOCK + 8 * PAGE,
+            ],
+        )
+        .unwrap();
+        let before = pool.verify_invariants().unwrap();
+        // One page that is not mapped is enough, and be it the last one.
+        let last = HIGH + BLOCK + 7 * PAGE;
+        assert!(!pool.prepare_heap(|start, len| !(start..start + len).contains(&last)));
+        assert!(pool.prepare_heap(|_, _| true));
+        let holed = !0 << 20 | 0x3ff;
+        let given = [
+            (0, None),
+            (65, None),
+            (1, Some((HIGH, u64::MAX))),
+            (1, Some((2 * BLOCK, u64::MAX))),
+            (64, Some((BLOCK, u64::MAX))),
+            (64, None),
+            (51, None),
+            (45, Some((5 * BLOCK, (1 << 50) - 1))),
+            (45, None),
+            (1, Some((3 * BLOCK, holed))),
+            (9, None),
+            (8, Some((HIGH + BLOCK, 0xff))),
+            // Word 0 still has 63 pages, but a block there would begin at address 0.
+            (1, None),
+        ];
+        let mut free = before.free;
+        for (run, block) in given {
+            assert_eq!(take(&pool, run), block, "{run}");
+            free -= block.map_or(0, |(_, pages)| pages.count_ones() as usize);
+            assert_eq!(pool.available(), free, "{run}");
+        }
+        assert_eq!(free, 63);
+        let mut single = Vec::new();
+        while let Ok(id) = pool.alloc_id(0, &AlreadyMaskedIrq, &NoopYield) {
+            assert!(id.address < BLOCK);
+            single.push(id);
+        }
+        assert_eq!(single.len(), 63);
+
+        for wrong in [
+            (3 * BLOCK, u64::MAX),
+            (4 * BLOCK, 1),
+            (BLOCK, 0),
+            (BLOCK + PAGE, 1),
+            (BLOCK + 8, 1),
+            (0, 1),
+            (HIGH + 2 * BLOCK, 1),
+            (WINDOW, 1),
+            (u64::MAX - BLOCK + 1, 1),
+        ] {
+            assert_eq!(give(&pool, wrong), Err(FrameError::InvalidFrame));
+        }
+        assert_eq!(pool.available(), 0);
+        for (_, block) in given.into_iter().rev() {
+            let Some(block) = block else { continue };
+            assert_eq!(give(&pool, block), Ok(()));
+            assert_eq!(give(&pool, block), Err(FrameError::DoubleFree));
+            free += block.1.count_ones() as usize;
+            assert_eq!(pool.available(), free - 63);
+            // The next single page comes from the lowest word again.
+            let id = pool.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+            assert!(id.address <= block.0);
+            pool.free_id(id, 0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+        }
+        for id in single {
+            pool.free_id(id, 0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+        }
+        let after = pool.verify_invariants().unwrap();
+        assert_eq!(
+            (after.free, after.above_512m_free),
+            (before.free, before.above_512m_free)
+        );
+        assert_eq!(pool.census_twice(), Ok(before.free));
+
+        // A page that is mapped, or was a moment ago, does not come from here.
+        let id = pool.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+        pool.map_id(id, 0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+        let page = (0, 1 << (id.address / PAGE));
+        assert_eq!(give(&pool, page), Err(FrameError::FrameStillMapped));
+        pool.free_id(id, 0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+        assert!(give(&pool, page).is_err());
+        assert_eq!(pool.available(), before.free - 1);
+
+        // On aarch64 the window begins at 1 GiB, and its first word is as good as any other.
+        let pool = boxed_pool(WINDOW, core::iter::once(WINDOW..WINDOW + BLOCK)).unwrap();
+        assert_eq!(take(&pool, 64), Some((WINDOW, u64::MAX)));
+        assert_eq!(give(&pool, (WINDOW, u64::MAX)), Ok(()));
+        assert_eq!(pool.available(), 64);
     }
 
     #[test]

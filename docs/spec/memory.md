@@ -8,25 +8,68 @@ This specification fixes the `FRM.04` physical frame allocator and fallible kern
 * **Supported increment:** Typed `FrameKind` ownership (`Untyped`, `Anon`, `PageTable`, `Dma`, `Sealed`, `Guest`), reserved/boot/free range accounting without double admission (`fos-a1jl`), per-CPU order-zero frame caches, size-class slab allocator with per-CPU magazines and per-node pools over any `FrameSource`, fallible allocation with zero panics under refill exhaustion (`fos-8yod`), counting-allocator allocation-free probe for hot paths (§9.11), and an independent frame-census oracle verifying zero leaks, zero double-frees, and zero published allocations on failed refills.
 * **Exclusions:** Multi-order buddy compaction, automatic NUMA page migration, swap/compression (`STO.13`, `G4`), and hardware MTE tag assignment (`FRM.13`). Direct physical-address-to-reference casts never cross above Frame (§6.2).
 
-### Boot CPU heap (FRM.01 and FRM.04)
+### The kernel's heap (FRM.01 and FRM.04)
 
-The single boot CPU borrows one contiguous 64-page window from the live
+The kernel borrows one contiguous 64-page window from the live
 4 KiB frame pool after the root switch. The reserved image holds allocator
 metadata. All data pages come from ordinary write-back RAM. Check the
 entire proposed window against the new page tables while they are pristine.
 Check ownership again at checkout. Zero the window before enabling allocation.
-Use CPU 0 of `KernelSlabHeap` for the smallest size class covering both size
-and alignment. Serve larger requests from the same page bitmap. Reject
+Use one magazine of `KernelSlabHeap` for the smallest size class covering both
+size and alignment. Serve larger requests from the same page bitmap. Reject
 reentry, non-page-compatible alignment and failed refills without publishing
-storage. The boot CPU owns the allocator exclusively. IRQ handlers cannot
-allocate.
+storage. One lock (`BOOT_HEAP_LOCK_ID`, [locking.md](locking.md)) admits one
+CPU at a time. IRQ handlers cannot allocate.
 
 At shutdown disable new allocation, drain magazines and check all slab and
 whole-page ownership. Keep the window out of circulation on any failed drain.
 Clear and check all bytes before returning the pages. Confirm the original
 free count and bitmap. The identity mapping and memory kind remain fixed
-throughout. SMP, remapping, DMA retirement and general heap growth are outside
-this boot profile.
+throughout.
+
+**Growth (`fos-7pojb`).** The window is the first *block* of the heap
+(`KernelHeap`). There are at most `HEAP_BLOCKS` = 16. A block covers 64 page
+addresses in a row, and one word says which of these pages belong to it: all
+of them in the first block, perhaps fewer in a later one. Each block has its
+own page bitmap, page tags and slabs. So a block in which nothing lives can go
+without any effect on another.
+
+* **Taking a block.** An allocation tries the blocks in the order of the table.
+  If none can serve it, the CPU gives the heap's lock back and asks the pool
+  for a block. This must have as many free pages in a row as the request needs.
+  The pool offers the highest group of 64 free pages, because single pages
+  come from the lowest ones. If no group is entirely free, it offers the one
+  with the most free pages among those with a long enough run. The CPU zeroes
+  the pages, takes the heap's lock again, adds the block and serves the request
+  from it before it gives the lock back, so no other CPU can use the
+  pages up in between. If another CPU has made room meanwhile, the request is
+  served there and the new block goes back unused. One allocation takes
+  at most one block.
+* **Giving a block back.** A release can leave a block without anything alive.
+  If that is not the first block and another later block is already empty, the
+  heap lets the one that is later in the table go. The CPU gives the heap's lock
+  back, zeroes the pages and returns them to the pool. One empty block stays, so
+  that a caller at the border does not move a block at every call.
+  `trim` returns that one too. Whoever counts the pages of the pool calls it
+  first.
+* **Refusal.** An allocation fails when no block can serve it and the table is
+  full or the pool has no suitable group, or when it asks for more than 64
+  pages. A failed allocation changes nothing. It can also fail while another
+  CPU is still bringing the last block that the pool had. Every caller has
+  to cope with a refusal, so this needs no waiting.
+* **Locks.** No CPU ever holds the heap's lock and the pool's lock at once. Both
+  remain leaves. An allocation is therefore allowed wherever it was before,
+  also below another lock and with interrupts masked.
+* **Mapping.** The heap can get any page of the pool's window. So the kernel
+  checks at the root switch that the new tables map all of them, writable
+  and never executable, and does not start otherwise.
+* **Shutdown.** First every empty later block goes back. If one is
+  left, something in it is alive and the boot fails with `reason=heap_leak`.
+  Pages that could not be zeroed stay out of the pool, and the final count then
+  fails with `reason=heap_frame_leak`.
+
+Later work adds a magazine for each CPU, pools for each NUMA node, remapping and
+the charge of slab bytes to regions.
 
 ## Objects and transitions
 
@@ -88,6 +131,8 @@ this boot profile.
 2. **Slab refill failure & exhaustion (`fos-8yod`):** Configure a bounded `FrameSource` and inject failure at every single slab refill site (`1..=N`) across all size classes (`16..=2048` B) plus per-CPU magazine flush/drain; verify zero published allocations on failure, zero lost frames after full free, exact byte-pattern integrity across reuse, and Miri clean (zero UB, zero leaks).
 3. **Hot-path zero-allocation probe (§9.11):** Enter `AllocProbeGuard` and verify hot-path operations allocate zero times while a seeded allocation attempt inside the guard is refused and reported.
 4. **Native QEMU census (`fos-uuj3`):** Exhaust and restore all live free frames twice on both `x86_64` and `aarch64` guests, then exercise the slab allocator over live `BootFrames` with exact before/after frame restoration. Keep Simulated (lab/Miri) and Native (QEMU) observations strictly separated.
+5. **Growth of the heap (`fos-7pojb`):** The real `KernelHeap` and the real `BootFrames`, each behind its real lock, on two to four virtual CPUs. They allocate and release runs and small objects in a seeded order. A model knows every page and every allocation. It accepts no overlap of two live allocations, no allocation in a page that the heap does not hold, no page that heap and pool both have, no page that goes back unzeroed or with something alive in it, and at the end no missing page. With enough memory it also accepts no refusal. Small pools and fragmented ones produce refusals, and after each run every page is back. Four planted defects must be found: a block returned while it is in use, one returned without zeroing, one that the pool hands out twice, and one that a refusal loses. Unit tests cover the full table, blocks with gaps, blocks returned in any order, and a wrong release.
+6. **Growth in the guest (`fos-7pojb`):** After its run of programs the kernel takes runs of 64 pages until the heap refuses, compares what it has written into each, and releases them. The `FOS_VM:programs` line names the number of runs (`runs=`). It has to be 16, because nothing else lives on the heap then, and no page of the pool may be missing afterwards.
 
 ## Open questions
 

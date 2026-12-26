@@ -168,7 +168,9 @@ impl Plan {
             let word = words.next()?.parse::<u64>().ok();
             word.filter(|word| (1..=most).contains(word))
         };
-        let (seed, rounds) = (number((1 << 24) - 1)?, number(32)?);
+        // With 12 CPUs and 256 rounds the records of one object need more than a block of the
+        // heap, so such a run is refused. NUC.03 asks for that.
+        let (seed, rounds) = (number((1 << 24) - 1)?, number(256)?);
         let slip = match words.next() {
             None => Slip::None,
             Some("call") => Slip::Interrupt,

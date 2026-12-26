@@ -12,18 +12,22 @@
 //!    `ReuseQuarantined`, `UnmaskedIrqWhileHeld`) proved caught by the oracle.
 //! 4. The lock on a crowded host, which leaves virtual processors standing in
 //!    the middle of their wait or while they hold it (`fos-ay93u`).
+//! 5. The kernel's heap, which takes blocks of pages from the pool and gives
+//!    them back while several processors use it (`fos-7pojb`).
 #![forbid(unsafe_code)]
 
+use std::alloc::Layout;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
+use fos_frame_api::mm::{HEAP_BLOCK_PAGES, HeapBlock, HeapBudget, HeapHome, KernelHeap};
 use fos_frame_mm::{
     AllocFault, BootFrames, FrameError, FrameId, FreeOutcome, HIGH_RAM_THRESHOLD, PAGE,
 };
 use fos_frame_sync::{
-    AllocBudget, AtomicIrqMask, CpuLockState, IrqMask, IrqSpinLock, IrqSpinStats, LockClass,
-    NoopYield, SyncError, UnmaskedFaultIrq, YieldHook,
+    AllocBudget, AtomicIrqMask, CpuLockState, IrqMask, IrqSpinLock, IrqSpinMutex, IrqSpinStats,
+    LockClass, NoopYield, SyncError, UnmaskedFaultIrq, YieldHook,
 };
 use fos_lab::cpu::{self, Cpu, ScheduleMode, Stop};
 
@@ -1373,6 +1377,511 @@ pub fn run_crowded_host_campaign(seeds: u64, host: CrowdedHost) -> CrowdedHostRe
         total.passings += one.passings;
         if let Some(what) = one.first_divergence {
             total.first_divergence = Some(format!("seed={seed} {host:?}: {what}"));
+            break;
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// 5. The Kernel's Heap and the Pool Below It (`fos-7pojb`)
+// ---------------------------------------------------------------------------
+
+/// A planted mistake around the heap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeapSlip {
+    None,
+    /// A block goes back while something in it is in use.
+    InUse,
+    /// A block goes back with what was in it.
+    Dirty,
+    /// The pool gives a block away and keeps it as well.
+    Twice,
+    /// A block that nobody needs any more when it arrives is forgotten.
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HeapCampaign {
+    pub cpus: usize,
+    /// There is memory for everything that they ask for. Otherwise the pool is small and full of
+    /// holes.
+    pub plenty: bool,
+    pub slip: HeapSlip,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HeapReport {
+    pub seeds: u64,
+    pub allocations: usize,
+    pub refusals: usize,
+    /// Blocks that the pool gave.
+    pub taken: usize,
+    /// Those of them that were not needed any more when they arrived.
+    pub unused: usize,
+    /// The most blocks that the heap had at once.
+    pub most_blocks: usize,
+    /// How often somebody had to wait for the heap's lock, and for the pool's.
+    pub contended: [u64; 2],
+    pub first_divergence: Option<String>,
+}
+
+/// Who has a page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Holder {
+    Pool,
+    /// It is on its way between the pool and the heap.
+    Moving {
+        cpu: usize,
+        clean: bool,
+        used: bool,
+    },
+    Heap,
+    /// A processor has taken it by itself.
+    Single(usize),
+}
+
+/// What has to be true of the pages and of the heap's memory, whoever does what.
+#[derive(Default)]
+struct HeapWorld {
+    pages: BTreeMap<usize, Holder>,
+    blocks: Vec<HeapBlock>,
+    /// The size of what lives at an address.
+    live: BTreeMap<usize, usize>,
+    report: HeapReport,
+}
+
+impl HeapWorld {
+    fn insist(&mut self, right: bool, what: impl FnOnce() -> String) {
+        if !right {
+            self.report.first_divergence.get_or_insert_with(what);
+        }
+    }
+
+    fn turn(&mut self, page: usize, right: impl FnOnce(Holder) -> bool, to: Holder, what: &str) {
+        let was = self.pages.insert(page, to);
+        self.insist(was.is_some_and(right), || {
+            format!("{what} {page:#x}: {was:?}, now {to:?}")
+        });
+    }
+
+    fn is_in_use(&self, page: usize) -> bool {
+        let last = self.live.range(..page + PAGE as usize).next_back();
+        last.is_some_and(|(&at, &size)| at + size > page)
+    }
+
+    /// `cpu` has the heap's lock and leaves it with these blocks.
+    fn see_blocks(&mut self, cpu: usize, blocks: Vec<HeapBlock>) {
+        if blocks == self.blocks {
+            return;
+        }
+        let pages = |blocks: &[HeapBlock]| -> BTreeSet<usize> {
+            blocks.iter().flat_map(|block| block.addresses()).collect()
+        };
+        let (before, after) = (pages(&self.blocks), pages(&blocks));
+        for &page in after.difference(&before) {
+            let right =
+                |was| matches!(was, Holder::Moving { cpu: who, clean: true, .. } if who == cpu);
+            self.turn(page, right, Holder::Heap, "joins the heap");
+        }
+        for &page in before.difference(&after) {
+            let in_use = self.is_in_use(page);
+            self.insist(!in_use, || format!("{page:#x} leaves the heap in use"));
+            let moving = Holder::Moving {
+                cpu,
+                clean: false,
+                used: true,
+            };
+            self.turn(page, |was| was == Holder::Heap, moving, "leaves the heap");
+        }
+        self.report.most_blocks = self.report.most_blocks.max(blocks.len());
+        self.blocks = blocks;
+    }
+
+    /// The heap has given this memory to somebody.
+    fn see_allocation(&mut self, at: usize, layout: Layout) {
+        let page = PAGE as usize;
+        let end = at + layout.size();
+        let mut pages = (at / page * page..end).step_by(page);
+        let inside = pages.all(|page| self.pages.get(&page) == Some(&Holder::Heap));
+        let alone =
+            (self.live.range(..end).next_back()).is_none_or(|(&at_, &size)| at_ + size <= at);
+        self.insist(inside && alone && at.is_multiple_of(layout.align()), || {
+            format!("{at:#x} {layout:?}: inside the heap {inside}, alone {alone}")
+        });
+        self.live.insert(at, layout.size());
+        self.report.allocations += 1;
+    }
+}
+
+/// The real heap and the real pool, each behind its real lock.
+struct HeapPlace<'a> {
+    heap: IrqSpinMutex<Box<KernelHeap>>,
+    pool: &'a BootFrames,
+    world: Mutex<HeapWorld>,
+    slip: HeapSlip,
+}
+
+/// One processor there.
+struct LabHeap<'a> {
+    place: &'a HeapPlace<'a>,
+    cpu: usize,
+    mask: &'a AtomicIrqMask,
+    hook: &'a dyn YieldHook,
+    /// It has the heap's lock.
+    holds: Cell<bool>,
+}
+
+impl LabHeap<'_> {
+    fn world<T>(&self, op: impl FnOnce(&mut HeapWorld) -> T) -> T {
+        op(&mut self.place.world.lock().expect("world"))
+    }
+
+    fn away_from_the_heap(&self, what: &str) {
+        let holds = self.holds.get();
+        self.world(|world| world.insist(!holds, || format!("{what} beneath the heap's lock")));
+    }
+}
+
+impl HeapHome for LabHeap<'_> {
+    fn with<T>(&self, op: impl FnOnce(&mut KernelHeap) -> T) -> T {
+        self.hook.yield_at("heap_before_lock");
+        self.away_from_the_heap("the heap's lock");
+        let mut heap = self.place.heap.lock(self.cpu, self.mask, self.hook);
+        self.holds.set(true);
+        self.hook.yield_at("heap_under_lock");
+        let done = op(&mut heap);
+        let blocks = heap.blocks().collect();
+        self.world(|world| world.see_blocks(self.cpu, blocks));
+        self.holds.set(false);
+        done
+    }
+
+    fn take_block(&self, run: usize) -> Option<HeapBlock> {
+        self.hook.yield_at("heap_before_pool");
+        self.away_from_the_heap("a block");
+        let pool = self.place.pool;
+        let (base, pages) = pool.take_block(run, self.cpu, self.mask, self.hook)?;
+        let block = HeapBlock {
+            base: base as usize,
+            pages,
+        };
+        let moving = Holder::Moving {
+            cpu: self.cpu,
+            clean: false,
+            used: false,
+        };
+        self.world(|world| {
+            for page in block.addresses() {
+                world.turn(page, |was| was == Holder::Pool, moving, "leaves the pool");
+            }
+            world.report.taken += 1;
+        });
+        if self.place.slip == HeapSlip::Twice {
+            let kept = pool.give_block(base, pages, self.cpu, self.mask, self.hook);
+            self.world(|world| world.insist(kept.is_ok(), || format!("{kept:?}")));
+        }
+        Some(block)
+    }
+
+    fn give_block(&self, block: HeapBlock) {
+        self.hook.yield_at("heap_before_pool");
+        self.away_from_the_heap("the way back");
+        let unused = self.world(|world| {
+            let first = block.addresses().next();
+            let holder = first.and_then(|page| world.pages.get(&page));
+            let unused = matches!(holder, Some(Holder::Moving { used: false, .. }));
+            world.report.unused += usize::from(unused);
+            unused
+        });
+        if unused && self.place.slip == HeapSlip::Lost {
+            return;
+        }
+        self.world(|world| {
+            for page in block.addresses() {
+                let right =
+                    |was| matches!(was, Holder::Moving { cpu, clean: true, .. } if cpu == self.cpu);
+                world.turn(page, right, Holder::Pool, "comes back to the pool");
+            }
+        });
+        let (pool, base) = (self.place.pool, block.base as u64);
+        let given = pool.give_block(base, block.pages, self.cpu, self.mask, self.hook);
+        self.world(|world| world.insist(given.is_ok(), || format!("{block:x?}: {given:?}")));
+    }
+
+    fn zero(&self, block: HeapBlock) -> bool {
+        self.away_from_the_heap("zeroing");
+        self.hook.yield_at("heap_zero");
+        self.world(|world| {
+            for page in block.addresses() {
+                let was = world.pages.get(&page).copied();
+                let Some(Holder::Moving { cpu, used, .. }) = was else {
+                    world.insist(false, || format!("zeroes {page:#x}: {was:?}"));
+                    continue;
+                };
+                world.insist(cpu == self.cpu, || format!("zeroes {page:#x}: {was:?}"));
+                let clean = !(used && self.place.slip == HeapSlip::Dirty);
+                world
+                    .pages
+                    .insert(page, Holder::Moving { cpu, clean, used });
+            }
+        });
+        self.hook.yield_at("heap_zero");
+        true
+    }
+
+    fn release(&self, address: usize, layout: Layout) {
+        let left = self.with(|heap| heap.release(address, layout));
+        if let Some(block) = left {
+            self.give_back(block);
+        }
+        if self.place.slip == HeapSlip::InUse {
+            let busy = self.world(|world| {
+                let mut later = world.blocks.iter().skip(1).copied();
+                later.find(|block| block.addresses().any(|page| world.is_in_use(page)))
+            });
+            if let Some(block) = busy {
+                self.give_back(block);
+            }
+        }
+    }
+}
+
+/// What one processor does: it allocates, releases, takes single pages and gives blocks back.
+fn use_heap(home: &LabHeap<'_>, how: HeapCampaign, outer: &IrqSpinMutex<u64>, mut rng: u64) {
+    let page = PAGE as usize;
+    // With plenty of memory nobody can be refused: each of the few objects can keep one block from
+    // serving a request, and there are more places in the table.
+    let (most_runs, most_slots) = if how.plenty { (2, 1) } else { (3, 6) };
+    let (mut runs, mut slots, mut single) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..HEAP_STEPS {
+        let word = splitmix64(&mut rng);
+        let (what, size) = (word % 8, (word >> 8) as usize);
+        // Memory can also be allocated beneath another lock.
+        let held = (word >> 60 == 0).then(|| outer.lock(home.cpu, home.mask, home.hook));
+        let layout = match what {
+            0..=2 if slots.len() < most_slots => {
+                let align = 1 << (size % 12);
+                Some(Layout::from_size_align(1 + (size >> 4) % 2048, align))
+            }
+            3 | 4 if runs.len() < most_runs => {
+                // Two runs of more than half a block never share one. A small pool has no such
+                // block most of the time, so shorter ones have to do there.
+                let least = if how.plenty { HEAP_BLOCK_PAGES / 2 } else { 0 };
+                let (less, most) = if what == 3 {
+                    (0, 8)
+                } else {
+                    (least, HEAP_BLOCK_PAGES)
+                };
+                let run = less + 1 + (size >> 4) % (most - less);
+                Some(Layout::from_size_align(run * page - size % 8, page))
+            }
+            _ => None,
+        };
+        if let Some(layout) = layout.and_then(Result::ok) {
+            let Some(at) = home.allocate(layout) else {
+                home.world(|world| {
+                    world.report.refusals += 1;
+                    world.insist(!how.plenty, || format!("{layout:?} is refused"));
+                });
+                continue;
+            };
+            home.world(|world| world.see_allocation(at, layout));
+            let own = if what < 3 { &mut slots } else { &mut runs };
+            own.push((at, layout));
+        } else if what == 7 {
+            home.trim();
+        } else if what == 6 && single.is_empty() {
+            if let Ok(id) = home.place.pool.alloc_id(home.cpu, home.mask, home.hook) {
+                let holder = Holder::Single(home.cpu);
+                home.world(|world| {
+                    let at = id.address as usize;
+                    world.turn(at, |was| was == Holder::Pool, holder, "single");
+                });
+                single.push(id);
+            }
+        } else {
+            let own = if size.is_multiple_of(2) {
+                &mut slots
+            } else {
+                &mut runs
+            };
+            if own.is_empty() {
+                give_page(home, single.pop());
+            } else {
+                give_memory(home, own.swap_remove((size >> 1) % own.len()));
+            }
+        }
+        drop(held);
+    }
+    for own in runs.into_iter().chain(slots) {
+        give_memory(home, own);
+    }
+    give_page(home, single.pop());
+}
+
+fn give_memory(home: &LabHeap<'_>, (at, layout): (usize, Layout)) {
+    // Somebody else can have it as soon as the heap has it again.
+    let was = home.world(|world| world.live.remove(&at));
+    home.world(|world| world.insist(was.is_some(), || format!("{at:#x} was not alive")));
+    home.release(at, layout);
+}
+
+fn give_page(home: &LabHeap<'_>, id: Option<FrameId>) {
+    let Some(id) = id else { return };
+    let own = Holder::Single(home.cpu);
+    home.world(|world| {
+        let at = id.address as usize;
+        world.turn(at, |was| was == own, Holder::Pool, "single");
+    });
+    let freed = home.place.pool.free_id(id, home.cpu, home.mask, home.hook);
+    home.world(|world| {
+        world.insist(freed == Ok(FreeOutcome::Freed), || {
+            format!("{id:?}: {freed:?}")
+        });
+    });
+}
+
+const HEAP_STEPS: usize = 40;
+
+/// The memory of a machine: enough for every request, or little with holes in it.
+fn heap_ranges(plenty: bool, seed: u64) -> Vec<core::ops::Range<u64>> {
+    const BLOCK: u64 = HEAP_BLOCK_PAGES as u64 * PAGE;
+    if plenty {
+        // On both sides of 512 MiB.
+        let high = HIGH_RAM_THRESHOLD - 8 * BLOCK;
+        return vec![BLOCK..13 * BLOCK, high..high + 16 * BLOCK];
+    }
+    let mut rng = seed ^ 0x7E47;
+    // The first block does not have to begin where a word of the bitmap does.
+    let first = BLOCK + splitmix64(&mut rng) % 40 * PAGE;
+    let others = (4..7).flat_map(|word| {
+        let word = word * BLOCK;
+        let cuts = splitmix64(&mut rng);
+        let (one, two, three) = (cuts % 20, 21 + (cuts >> 8) % 20, 42 + (cuts >> 16) % 23);
+        [
+            word + one * PAGE..word + two * PAGE,
+            word + three * PAGE..word + BLOCK,
+        ]
+    });
+    let ranges = core::iter::once(first..first + BLOCK).chain(others);
+    ranges.filter(|range| !range.is_empty()).collect()
+}
+
+fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
+    let pool = Box::new(BootFrames::empty());
+    let ranges = heap_ranges(how.plenty, seed);
+    let mut world = HeapWorld::default();
+    for page in ranges
+        .iter()
+        .cloned()
+        .flat_map(|range| range.step_by(PAGE as usize))
+    {
+        world.pages.insert(page as usize, Holder::Pool);
+    }
+    let mut report = HeapReport::default();
+    let all = world.pages.len();
+    let ready = pool.init(0, ranges).is_ok()
+        && pool.prepare_heap(|_, _| true)
+        && pool.census_twice() == Ok(all);
+    let masks: Vec<_> = (0..how.cpus).map(|_| AtomicIrqMask::new(false)).collect();
+    let ended = pool.with_heap(|base, _| {
+        let first = HeapBlock {
+            base: base as usize,
+            pages: u64::MAX,
+        };
+        let mut heap = Box::new(KernelHeap::disabled());
+        heap.start(first.base, HeapBudget::unlimited())?;
+        for page in first.addresses() {
+            world.turn(
+                page,
+                |was| was == Holder::Pool,
+                Holder::Heap,
+                "the first block",
+            );
+        }
+        world.blocks = vec![first];
+        let place = HeapPlace {
+            heap: IrqSpinMutex::new(0x7E47, heap),
+            pool: &pool,
+            world: Mutex::new(world),
+            slip: how.slip,
+        };
+        let outer = IrqSpinMutex::new(0x7E48, 0);
+        let mode = if seed.is_multiple_of(2) {
+            ScheduleMode::Uniform
+        } else {
+            ScheduleMode::pct(2, 1 << 11).expect("valid PCT mode")
+        };
+        let run = cpu::explore_with_mode(how.cpus, mode, seed ^ 0x7E47_0000, 1 << 19, |vcpu| {
+            let hook = LabYield::new(vcpu);
+            let cpu = hook.id();
+            let home = LabHeap {
+                place: &place,
+                cpu,
+                mask: &masks[cpu],
+                hook: &hook,
+                holds: Cell::new(false),
+            };
+            use_heap(&home, how, &outer, seed ^ ((cpu as u64 + 1) << 40));
+            hook.finish()
+        });
+        let last = LabHeap {
+            place: &place,
+            cpu: 0,
+            mask: &masks[0],
+            hook: &NoopYield,
+            holds: Cell::new(false),
+        };
+        let finished = last.finish();
+        report = last.world(|world| {
+            if let Err(stop) = &run {
+                world.insist(false, || format!("the lab stopped: {stop:?}"));
+            }
+            world.insist(finished.is_ok(), || format!("{finished:?}"));
+            let away = (world.pages.iter())
+                .find(|&(page, &holder)| {
+                    holder != Holder::Pool && !first.addresses().any(|own| own == *page)
+                })
+                .map(|(page, holder)| format!("{page:#x} is missing: {holder:?}"));
+            world.insist(away.is_none(), || away.clone().unwrap_or_default());
+            std::mem::take(&mut world.report)
+        });
+        report.contended = [
+            place.heap.raw().stats().contended,
+            pool.lock_stats().contended,
+        ];
+        finished.map(|_| ())
+    });
+    let whole = pool.available() == all && pool.verify_invariants().is_ok();
+    if !(ready && ended.is_ok() && whole && !masks.iter().any(IrqMask::is_masked)) {
+        report.first_divergence.get_or_insert_with(|| {
+            format!(
+                "at the end: ready {ready}, {ended:?}, {} pages of {all}",
+                pool.available()
+            )
+        });
+    }
+    report
+}
+
+/// Processors allocate and release memory of the kernel's heap, which grows and shrinks over the
+/// pool meanwhile. It ends at the first divergence.
+pub fn run_heap_campaign(seeds: core::ops::Range<u64>, how: HeapCampaign) -> HeapReport {
+    let mut total = HeapReport::default();
+    for seed in seeds {
+        let one = heap_seed(seed, how);
+        total.seeds += 1;
+        total.allocations += one.allocations;
+        total.refusals += one.refusals;
+        total.taken += one.taken;
+        total.unused += one.unused;
+        total.most_blocks = total.most_blocks.max(one.most_blocks);
+        for (sum, more) in total.contended.iter_mut().zip(one.contended) {
+            *sum += more;
+        }
+        if let Some(what) = one.first_divergence {
+            total.first_divergence = Some(format!("seed={seed} {how:?}: {what}"));
             break;
         }
     }

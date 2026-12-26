@@ -3,9 +3,13 @@
 //! seeded negative fault controls, and §36.7 boot-to-userspace simulation across both ISAs.
 #![forbid(unsafe_code)]
 
+use std::alloc::Layout;
+use std::cell::{Cell, RefCell};
+
 use fos_frame_api::Provenance;
 use fos_frame_api::mm::{
-    FrameCensusOracle, FrameKind, FrameSource, GRANULE_4K, GRANULE_16K, HeapBudget, KernelSlabHeap,
+    FrameCensusOracle, FrameKind, FrameSource, GRANULE_4K, GRANULE_16K, HEAP_BLOCK_PAGES,
+    HEAP_BLOCKS, HeapBlock, HeapBudget, HeapHome, HeapRefusal, KernelHeap, KernelSlabHeap,
     MemoryRangeKind, MmError, MmOracleFault, PhysicalRange, SLAB_CLASSES, TypedFramePool,
 };
 use fos_frame_api::time::{
@@ -233,6 +237,468 @@ fn fos_8yod_fallible_slab_refill_failure_exhaustion_and_no_alloc_probe() {
         Err(MmOracleFault::QuarantinedFrameReferencedBySlab(
             slab_frame_idx
         ))
+    );
+}
+
+const HEAP_AT: usize = 0x0040_0000;
+const PAGE: usize = GRANULE_4K as usize;
+const BLOCK: usize = HEAP_BLOCK_PAGES * PAGE;
+
+fn layout(size: usize, align: usize) -> Layout {
+    Layout::from_size_align(size, align).unwrap()
+}
+
+fn block(at: usize) -> HeapBlock {
+    HeapBlock {
+        base: HEAP_AT + at * BLOCK,
+        pages: u64::MAX,
+    }
+}
+
+/// `fos-7pojb`: The first block alone, and what the heap never serves.
+#[test]
+fn fos_7pojb_one_block_serves_slots_and_whole_pages() {
+    let base = HEAP_AT;
+    let (small, full) = (layout(7, 32), layout(BLOCK, PAGE));
+    let mut heap = Box::new(KernelHeap::disabled());
+    assert_eq!(heap.allocate(small), Err(HeapRefusal::Denied));
+    for bad in [0, base + 1, usize::MAX - 4095] {
+        assert_eq!(
+            heap.start(bad, HeapBudget::unlimited()),
+            Err("reason=heap_range")
+        );
+    }
+    heap.start(base, HeapBudget::unlimited()).unwrap();
+    assert_eq!(
+        heap.start(base, HeapBudget::unlimited()),
+        Err("reason=heap_reentry")
+    );
+    for never in [layout(0, 1), layout(1, 2 * PAGE), layout(BLOCK + 1, 1)] {
+        assert_eq!(heap.allocate(never), Err(HeapRefusal::Denied));
+    }
+    let a = heap.allocate(small).unwrap();
+    let b = heap.allocate(small).unwrap();
+    assert_eq!((a, b, heap.free_pages()), (base, base + 32, 63));
+    assert_eq!(heap.release(a, small), None);
+    assert_eq!(heap.allocate(small), Ok(a));
+    let large = layout(BLOCK - PAGE, PAGE);
+    let rest = heap.allocate(large).unwrap();
+    assert_eq!((rest, heap.free_pages()), (base + PAGE, 0));
+    let page = HeapRefusal::Full { run: 1 };
+    assert_eq!(heap.allocate(layout(2048, 1)), Err(page));
+    assert_eq!(heap.release(rest, large), None);
+    // Runs take the first gap that is long enough, and a longer one passes it.
+    let runs = [1, PAGE + 1, 60 * PAGE].map(|size| layout(size, PAGE));
+    let [one, two, long] = runs.map(|run| heap.allocate(run).unwrap());
+    assert_eq!(
+        (one, two, long),
+        (base + PAGE, base + 2 * PAGE, base + 4 * PAGE)
+    );
+    assert_eq!(heap.allocate(runs[0]), Err(page));
+    assert_eq!(heap.release(two, runs[1]), None);
+    assert_eq!(
+        heap.allocate(layout(3 * PAGE, 8)),
+        Err(HeapRefusal::Full { run: 3 })
+    );
+    assert_eq!(heap.allocate(runs[1]), Ok(two));
+    for (at, run) in [one, two, long].into_iter().zip(runs) {
+        assert_eq!(heap.release(at, run), None);
+    }
+    assert_eq!(
+        (heap.release(a, small), heap.release(b, small)),
+        (None, None)
+    );
+    // A cached slab must yield to an allocation of the whole window.
+    assert_eq!(heap.allocate(full), Ok(base));
+    assert_eq!(heap.allocate(small), Err(page));
+    assert_eq!(heap.release(base, full), None);
+    assert_eq!(heap.free_pages(), HEAP_BLOCK_PAGES);
+    assert_eq!(heap.finish(), Ok(true));
+    assert_eq!(heap.allocate(small), Err(HeapRefusal::Denied));
+    assert_eq!(heap.finish(), Err("reason=heap_leak"));
+
+    let new = |budget| {
+        let mut heap = Box::new(KernelHeap::disabled());
+        heap.start(base, budget).unwrap();
+        heap
+    };
+    // Whatever still lives in the block keeps it.
+    for alive in [small, full] {
+        let mut heap = new(HeapBudget::unlimited());
+        assert_eq!(heap.allocate(alive), Ok(base));
+        assert_eq!(heap.finish(), Err("reason=heap_leak"));
+    }
+    // The only page belongs to a slab that nobody but the magazine uses. Another class gets it.
+    let mut heap = new(HeapBudget::unlimited());
+    assert_eq!(heap.allocate(small), Ok(base));
+    assert_eq!(heap.allocate(large), Ok(base + PAGE));
+    assert_eq!((heap.release(base, small), heap.free_pages()), (None, 0));
+    assert_eq!(heap.allocate(layout(2048, 1)), Ok(base));
+    // A new block does not help if the budget refuses the slab, so it does not stay.
+    let mut heap = new(HeapBudget::with_refill_limit(0));
+    assert_eq!(heap.allocate(full), Ok(base));
+    assert_eq!(
+        heap.allocate_with(block(1), small),
+        (Err(page), Some(block(1)))
+    );
+    assert_eq!(heap.blocks().collect::<Vec<_>>(), [block(0)]);
+
+    // With no spare page or refill credit the matching cached slot is
+    // still usable. An eager drain here would destroy usable capacity.
+    let mut cached = Box::new(KernelHeap::disabled());
+    cached
+        .start(base, HeapBudget::with_refill_limit(1))
+        .unwrap();
+    let one = cached.allocate(small).unwrap();
+    let others = cached.allocate(large).unwrap();
+    assert_eq!(cached.release(one, small), None);
+    assert_eq!(cached.free_pages(), 0);
+    assert_eq!(cached.allocate(small), Ok(one));
+    assert_eq!(cached.release(one, small), None);
+    assert_eq!(cached.release(others, large), None);
+    assert_eq!(cached.finish(), Ok(true));
+
+    let mut unused = Box::new(KernelHeap::disabled());
+    unused.start(base, HeapBudget::unlimited()).unwrap();
+    assert_eq!(unused.finish(), Ok(false));
+    assert_eq!(
+        unused.start(base, HeapBudget::unlimited()),
+        Err("reason=heap_reentry")
+    );
+
+    for fail_at in 1..=SLAB_CLASSES.len() {
+        let mut heap = Box::new(KernelHeap::disabled());
+        heap.start(base, HeapBudget::fail_on_refill(fail_at))
+            .unwrap();
+        let mut live = Vec::new();
+        for (i, size) in SLAB_CLASSES.into_iter().enumerate() {
+            let before = heap.free_pages();
+            if i + 1 == fail_at {
+                assert_eq!(heap.allocate(layout(size, size)), Err(HeapRefusal::Denied));
+                assert_eq!(heap.free_pages(), before);
+                continue;
+            }
+            let at = heap.allocate(layout(size, size)).unwrap();
+            assert_eq!(at, base + PAGE * live.len());
+            live.push((at, layout(size, size)));
+        }
+        for (at, layout) in live {
+            assert_eq!(heap.release(at, layout), None);
+        }
+        assert_eq!(heap.finish(), Ok(true));
+    }
+}
+
+/// The heap with a pool of whole blocks around it, on one thread. The memory is not there.
+struct Home {
+    heap: RefCell<Box<KernelHeap>>,
+    /// The last of them that is good enough is the next one.
+    pool: RefCell<Vec<HeapBlock>>,
+    /// How often the heap has asked for one.
+    asked: Cell<usize>,
+    /// Whether pages can be zeroed.
+    clean: Cell<bool>,
+    /// What another processor does while this one is at the pool.
+    meanwhile: Cell<Option<fn(&Home)>>,
+}
+
+impl Home {
+    fn new(pool: Vec<HeapBlock>) -> Self {
+        let mut heap = Box::new(KernelHeap::disabled());
+        heap.start(HEAP_AT, HeapBudget::unlimited()).unwrap();
+        Self {
+            heap: RefCell::new(heap),
+            pool: RefCell::new(pool),
+            asked: Cell::new(0),
+            clean: Cell::new(true),
+            meanwhile: Cell::new(None),
+        }
+    }
+
+    /// With these blocks after the first one in the pool.
+    fn with_blocks(count: usize) -> Self {
+        Self::new((1..=count).rev().map(block).collect())
+    }
+
+    fn pool(&self) -> Vec<HeapBlock> {
+        let mut pool = self.pool.borrow().clone();
+        pool.sort_by_key(|block| (block.base, block.pages));
+        pool
+    }
+
+    fn least(&self) -> usize {
+        self.with(|heap| heap.least_room())
+    }
+}
+
+/// The cell of the heap is its lock: a step that asks the pool while it has it panics.
+impl HeapHome for Home {
+    fn with<T>(&self, op: impl FnOnce(&mut KernelHeap) -> T) -> T {
+        op(&mut self.heap.borrow_mut())
+    }
+
+    fn take_block(&self, run: usize) -> Option<HeapBlock> {
+        assert!(self.heap.try_borrow_mut().is_ok());
+        self.asked.set(self.asked.get() + 1);
+        if let Some(other) = self.meanwhile.take() {
+            other(self);
+        }
+        let mask = u64::MAX >> (HEAP_BLOCK_PAGES - run);
+        let mut pool = self.pool.borrow_mut();
+        let good = |block: &HeapBlock| {
+            (0..=HEAP_BLOCK_PAGES - run).any(|at| block.pages >> at & mask == mask)
+        };
+        let at = pool.iter().rposition(good)?;
+        Some(pool.remove(at))
+    }
+
+    fn give_block(&self, block: HeapBlock) {
+        assert!(self.heap.try_borrow_mut().is_ok());
+        self.pool.borrow_mut().push(block);
+    }
+
+    fn zero(&self, _: HeapBlock) -> bool {
+        assert!(self.heap.try_borrow_mut().is_ok());
+        self.clean.get()
+    }
+}
+
+/// `fos-7pojb`: One block after the other up to the limit, and back in several orders.
+#[test]
+fn fos_7pojb_the_heap_grows_to_its_limit_and_gives_every_block_back() {
+    let full = layout(BLOCK, 8);
+    for order in 0..8 {
+        let home = Home::with_blocks(HEAP_BLOCKS);
+        let mut runs: Vec<usize> = (0..HEAP_BLOCKS)
+            .map(|n| {
+                assert_eq!(home.least(), (HEAP_BLOCKS - n) * HEAP_BLOCK_PAGES);
+                home.allocate(full).unwrap()
+            })
+            .collect();
+        let all: Vec<usize> = (0..HEAP_BLOCKS).map(|at| block(at).base).collect();
+        assert_eq!(runs, all);
+        assert_eq!((home.least(), home.asked.get()), (0, HEAP_BLOCKS - 1));
+        // The pool has one more, but the table is full. Nobody asks for it.
+        assert_eq!(home.allocate(full), None);
+        assert_eq!(home.allocate(layout(1, 1)), None);
+        assert_eq!(home.asked.get(), HEAP_BLOCKS - 1);
+        assert_eq!(home.pool(), [block(HEAP_BLOCKS)]);
+
+        runs.rotate_left(order * 2);
+        if order % 2 == 1 {
+            runs.reverse();
+        }
+        let mut later = 0;
+        for run in runs {
+            later += usize::from(run != HEAP_AT);
+            home.release(run, full);
+            // One empty block stays at the heap.
+            assert_eq!(home.pool().len(), 1 + later.saturating_sub(1));
+        }
+        home.trim();
+        let back: Vec<HeapBlock> = (1..=HEAP_BLOCKS).map(block).collect();
+        assert_eq!(home.pool(), back);
+        assert_eq!(home.finish(), Ok(false));
+        assert_eq!(home.pool(), back);
+    }
+}
+
+/// `fos-7pojb`: Small objects in several blocks, blocks with gaps, and requests for which only
+/// the rest of a block is too small.
+#[test]
+fn fos_7pojb_objects_lie_only_in_pages_that_the_heap_has() {
+    let home = Home::with_blocks(3);
+    let half = layout(2048, 2048);
+    let mut slots: Vec<usize> = (0..4 * 128).map(|_| home.allocate(half).unwrap()).collect();
+    assert_eq!(home.allocate(half), None);
+    assert_eq!(home.asked.get(), 4);
+    let mut sorted = slots.clone();
+    sorted.sort_unstable();
+    let all: Vec<usize> = (0..4 * 128).map(|at| HEAP_AT + at * 2048).collect();
+    assert_eq!(sorted, all);
+    // Every seventh, until all are back: each block empties only near the end.
+    for start in 0..7 {
+        for at in (start..slots.len()).step_by(7) {
+            home.release(std::mem::take(&mut slots[at]), half);
+        }
+    }
+    home.trim();
+    assert_eq!(home.pool().len(), 3);
+    assert_eq!(home.finish(), Ok(true));
+
+    // Two blocks with the same addresses and different pages of them.
+    let (few, more) = (0xf0u64, 0xff00_0000_0000_f000);
+    let gaps = [few, more].map(|pages| HeapBlock {
+        base: HEAP_AT + BLOCK,
+        pages,
+    });
+    let home = Home::new(gaps.to_vec());
+    let first = home.allocate(layout(BLOCK, PAGE)).unwrap();
+    let page = |at: usize| HEAP_AT + BLOCK + at * PAGE;
+    let run = |pages: usize| layout(pages * PAGE, PAGE);
+    assert_eq!(home.allocate(run(9)), None);
+    assert_eq!(home.allocate(run(8)), Some(page(56)));
+    assert_eq!(home.allocate(run(3)), Some(page(12)));
+    assert_eq!(home.allocate(run(2)), Some(page(4)));
+    assert_eq!(home.allocate(run(1)), Some(page(15)));
+    assert_eq!(home.allocate(run(1)), Some(page(6)));
+    assert_eq!(home.allocate(run(1)), Some(page(7)));
+    assert_eq!(home.allocate(run(1)), None);
+    assert_eq!(home.with(|heap| heap.free_pages()), 0);
+    for (at, pages) in [(56, 8), (6, 1), (12, 3), (4, 2), (7, 1), (15, 1)] {
+        home.release(page(at), run(pages));
+    }
+    home.release(first, layout(BLOCK, PAGE));
+    home.trim();
+    assert_eq!(home.pool(), gaps);
+    assert_eq!(home.finish(), Ok(false));
+
+    // Four pages are left in the first block, and ten are asked for.
+    let home = Home::with_blocks(1);
+    let first = home.allocate(run(60)).unwrap();
+    let second = home.allocate(run(10)).unwrap();
+    assert_eq!((first, second), (HEAP_AT, HEAP_AT + BLOCK));
+    assert_eq!(home.allocate(run(4)), Some(HEAP_AT + 60 * PAGE));
+    // Whoever stays at the border does not move a block at every call.
+    for _ in 0..8 {
+        home.release(second, run(10));
+        assert_eq!(home.allocate(run(10)), Some(second));
+    }
+    assert_eq!(home.asked.get(), 1);
+
+    // Of two empty blocks the one that is later in the table goes, whichever was empty first.
+    for first in [1, 2] {
+        let home = Home::with_blocks(2);
+        for at in 0..3 {
+            assert_eq!(home.allocate(run(64)), Some(block(at).base));
+        }
+        home.release(block(first).base, run(64));
+        assert_eq!(home.pool(), []);
+        home.release(block(3 - first).base, run(64));
+        assert_eq!(home.pool(), [block(2)]);
+        assert_eq!(home.allocate(run(64)), Some(block(1).base));
+    }
+}
+
+/// `fos-7pojb`: The other processors do not wait while one is at the pool.
+#[test]
+fn fos_7pojb_what_others_do_meanwhile_decides_who_needs_the_block() {
+    let full = layout(BLOCK, PAGE);
+    let filled = |blocks| {
+        let home = Home::with_blocks(blocks);
+        assert_eq!(home.allocate(full), Some(HEAP_AT));
+        home
+    };
+    // Somebody releases the first block. The new one is not needed, or was not there at all.
+    for blocks in [1, 0] {
+        let home = filled(blocks);
+        home.meanwhile
+            .set(Some(|home| home.release(HEAP_AT, layout(BLOCK, PAGE))));
+        assert_eq!(home.allocate(full), Some(HEAP_AT));
+        assert_eq!((home.pool().len(), home.asked.get()), (blocks, 1));
+        assert_eq!(home.least(), (HEAP_BLOCKS - 1) * HEAP_BLOCK_PAGES);
+    }
+    // Somebody else brings a block and leaves room in it.
+    let home = filled(2);
+    home.meanwhile
+        .set(Some(|home| assert!(home.allocate(layout(1, 1)).is_some())));
+    assert_eq!(
+        home.allocate(layout(PAGE, PAGE)),
+        Some(block(1).base + PAGE)
+    );
+    assert_eq!(home.pool(), [block(2)]);
+    // Somebody else brings one and fills it. Then both are needed.
+    let home = filled(2);
+    home.meanwhile.set(Some(|home| {
+        assert!(home.allocate(layout(BLOCK, 1)).is_some())
+    }));
+    assert_eq!(home.allocate(full), Some(block(2).base));
+    assert_eq!(home.pool(), []);
+    // Somebody else takes the last place in the table. That is a refusal, and the block goes back.
+    let home = filled(HEAP_BLOCKS);
+    for _ in 2..HEAP_BLOCKS {
+        assert!(home.allocate(full).is_some());
+    }
+    home.meanwhile.set(Some(|home| {
+        assert!(home.allocate(layout(BLOCK, 1)).is_some())
+    }));
+    assert_eq!(home.allocate(full), None);
+    assert_eq!((home.pool(), home.least()), (vec![block(HEAP_BLOCKS)], 0));
+}
+
+/// `fos-7pojb`: Pages that cannot be zeroed are used by nobody any more, wrong books close the
+/// heap, and what lives in a later block is a leak, too.
+#[test]
+fn fos_7pojb_dirty_pages_and_wrong_books_stay_out_of_circulation() {
+    let (small, full) = (layout(24, 8), layout(BLOCK, PAGE));
+    let home = Home::with_blocks(2);
+    let first = home.allocate(full).unwrap();
+    home.clean.set(false);
+    assert_eq!((home.allocate(small), home.least()), (None, 0));
+    assert_eq!(home.pool(), [block(2)]);
+    home.clean.set(true);
+    let second = home.allocate(full).unwrap();
+    assert_eq!(second, block(2).base);
+    home.release(second, full);
+    home.clean.set(false);
+    home.trim();
+    assert_eq!(home.pool(), []);
+    home.release(first, full);
+    assert_eq!(home.finish(), Ok(false));
+
+    // Another layout, another address, a second time, or a page that the heap does not have.
+    type Wrong = fn(usize, usize) -> (usize, Layout);
+    let wrong: [(&str, Wrong); 9] = [
+        ("inside a slot", |slot, _| (slot + 8, layout(24, 8))),
+        ("other class", |slot, _| (slot, layout(4000, 8))),
+        ("free slot", |slot, _| (slot + 32, layout(24, 8))),
+        ("empty", |slot, _| (slot, layout(0, 32))),
+        ("shorter run", |_, run| (run, layout(PAGE, PAGE))),
+        ("inside a run", |_, run| {
+            (run + PAGE, layout(2 * PAGE, PAGE))
+        }),
+        ("inside a page", |_, run| (run + 8, layout(3 * PAGE, 8))),
+        ("run as a slot", |_, run| (run, layout(24, 8))),
+        ("nowhere", |_, _| (block(1).base, layout(24, 8))),
+    ];
+    for (name, wrong) in wrong {
+        let home = Home::with_blocks(1);
+        let slot = home.allocate(small).unwrap();
+        let run = home.allocate(layout(3 * PAGE, PAGE)).unwrap();
+        let (address, layout) = wrong(slot, run);
+        home.release(address, layout);
+        assert_eq!(home.allocate(small), None, "{name}");
+        home.release(slot, small);
+        home.release(run, self::layout(3 * PAGE, PAGE));
+        assert_eq!(home.finish(), Err("reason=heap_leak"), "{name}");
+    }
+
+    // A block from outside must consist of pages, and none may be there already.
+    for (base, pages) in [
+        (0, 1),
+        (HEAP_AT + BLOCK + 8, 1),
+        (HEAP_AT + BLOCK, 0),
+        (usize::MAX - BLOCK + 1, 1),
+        (HEAP_AT, 1 << 63),
+        (HEAP_AT - PAGE, 0b10),
+    ] {
+        let home = Home::with_blocks(0);
+        assert!(home.allocate(full).is_some());
+        let block = HeapBlock { base, pages };
+        let taken = home.with(|heap| heap.allocate_with(block, small));
+        assert_eq!(taken, (Err(HeapRefusal::Denied), None));
+        assert_eq!(home.allocate(small), None);
+    }
+
+    let home = Home::with_blocks(1);
+    let first = home.allocate(full).unwrap();
+    assert!(home.allocate(small).is_some());
+    home.release(first, full);
+    assert_eq!(home.finish(), Err("reason=heap_leak"));
+    assert_eq!(home.pool(), []);
+    assert_eq!(
+        home.with(|heap| heap.allocate(full)),
+        Err(HeapRefusal::Denied)
     );
 }
 

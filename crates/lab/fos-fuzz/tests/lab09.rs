@@ -624,112 +624,9 @@ fn each_boot_worker_needs_its_own_unmapped_lower_guard() {
     }
 }
 
-fn exercise_boot_heap(base: usize) {
-    use core::alloc::Layout;
-    use fos_boot::nucleus::{BootHeap, HEAP_PAGES, HEAP_SIZE, HeapBudget};
-
-    let small = Layout::from_size_align(7, 32).unwrap();
-    let full = Layout::from_size_align(HEAP_SIZE, 4096).unwrap();
-    let mut heap = BootHeap::disabled();
-    assert_eq!(heap.allocate(small), None);
-    for bad in [0, base + 1, usize::MAX - 4095] {
-        assert_eq!(
-            heap.start(bad, HeapBudget::unlimited()),
-            Err("reason=heap_range")
-        );
-    }
-    heap.start(base, HeapBudget::unlimited()).unwrap();
-    assert_eq!(
-        heap.start(base, HeapBudget::unlimited()),
-        Err("reason=heap_reentry")
-    );
-    for layout in [
-        Layout::from_size_align(0, 1).unwrap(),
-        Layout::from_size_align(1, 8192).unwrap(),
-        Layout::from_size_align(HEAP_SIZE + 1, 1).unwrap(),
-    ] {
-        assert_eq!(heap.allocate(layout), None);
-    }
-    let a = heap.allocate(small).unwrap();
-    let b = heap.allocate(small).unwrap();
-    assert_eq!(
-        (a, b, heap.available_pages()),
-        (base, base + 32, HEAP_PAGES - 1)
-    );
-    heap.deallocate(a, small);
-    assert_eq!(heap.allocate(small), Some(a));
-    let large = Layout::from_size_align(HEAP_SIZE - 4096, 4096).unwrap();
-    let rest = heap.allocate(large).unwrap();
-    assert_eq!((rest, heap.available_pages()), (base + 4096, 0));
-    assert_eq!(
-        heap.allocate(Layout::from_size_align(2048, 1).unwrap()),
-        None
-    );
-    heap.deallocate(rest, large);
-    heap.deallocate(a, small);
-    heap.deallocate(b, small);
-    // A cached slab must yield to an allocation of the whole window.
-    assert_eq!(heap.allocate(full), Some(base));
-    assert_eq!(heap.allocate(small), None);
-    heap.deallocate(base, full);
-    assert_eq!(heap.finish(), Ok(true));
-    assert_eq!(heap.available_pages(), HEAP_PAGES);
-    assert_eq!(heap.allocate(small), None);
-
-    // With no spare page or refill credit the matching cached slot is
-    // still usable. An eager drain here would destroy usable capacity.
-    let mut cached = BootHeap::disabled();
-    cached
-        .start(base, HeapBudget::with_refill_limit(1))
-        .unwrap();
-    let one = cached.allocate(small).unwrap();
-    let others = cached.allocate(large).unwrap();
-    cached.deallocate(one, small);
-    assert_eq!(cached.available_pages(), 0);
-    assert_eq!(cached.allocate(small), Some(one));
-    cached.deallocate(one, small);
-    cached.deallocate(others, large);
-    assert_eq!(cached.finish(), Ok(true));
-
-    let mut unused = BootHeap::disabled();
-    unused.start(base, HeapBudget::unlimited()).unwrap();
-    assert_eq!(unused.finish(), Ok(false));
-    assert_eq!(
-        unused.start(base, HeapBudget::unlimited()),
-        Err("reason=heap_reentry")
-    );
-
-    for fail_at in 1..=8 {
-        let mut heap = BootHeap::disabled();
-        heap.start(base, HeapBudget::fail_on_refill(fail_at))
-            .unwrap();
-        let mut live = Vec::new();
-        for (i, size) in [16, 32, 64, 128, 256, 512, 1024, 2048]
-            .into_iter()
-            .enumerate()
-        {
-            let layout = Layout::from_size_align(size, size).unwrap();
-            let before = heap.available_pages();
-            if i + 1 == fail_at {
-                assert_eq!(heap.allocate(layout), None);
-                assert_eq!(heap.available_pages(), before);
-                continue;
-            }
-            let addr = heap.allocate(layout).unwrap();
-            assert_eq!(addr, base + 4096 * live.len());
-            live.push((addr, layout));
-        }
-        for (addr, layout) in live {
-            heap.deallocate(addr, layout);
-        }
-        assert_eq!(heap.finish(), Ok(true));
-        assert_eq!(heap.available_pages(), HEAP_PAGES);
-    }
-}
-
 #[test]
 fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
-    use fos_boot::nucleus::{PageRuns, run};
+    use fos_boot::nucleus::run;
     check_idle_timer_wakeups();
     check_timer_storage_reuse();
     check_boot_timer_coalescing();
@@ -738,25 +635,6 @@ fn nucleus_boot_requires_live_resumes_and_balanced_accounting() {
     check_region_timer_retirement();
     check_cutoff_funding();
     check_remote_wake_transfer();
-    let pages = PageRuns::new();
-    assert_eq!(pages.take(0, 1), None);
-    assert_eq!(pages.take(4096, 8192), None);
-    assert_eq!(pages.take(usize::MAX, 8), None);
-    assert_eq!(pages.take(1, 1), Some(0));
-    assert_eq!(pages.take(4097, 8), Some(4096));
-    assert_eq!(pages.take(61 * 4096, 4096), Some(12288));
-    assert_eq!(pages.take(1, 1), None);
-    pages.release(4096, 4097);
-    assert_eq!(pages.take(3 * 4096, 8), None);
-    assert_eq!(pages.take(8192, 8), Some(4096));
-    pages.release(0, 1);
-    pages.release(4096, 8192);
-    pages.release(12288, 61 * 4096);
-    assert!(pages.empty());
-    assert_eq!(pages.take(64 * 4096, 4096), Some(0));
-    pages.release(0, 64 * 4096);
-    assert!(pages.empty());
-
     let trace = fos_lab::cpu::run(1, &[0, 0, 0, 0, 0], |cpu| {
         let mut order = Vec::new();
         let mut visits = [0; 2];
@@ -1687,7 +1565,9 @@ fn boot_info_store_requires_a_permission_fault() {
 #[test]
 fn final_efi_map_owns_each_bootstrap_frame_once() {
     use fos_boot::memory_map::{BootRam, Exit, exit_with_map, free_frames_into};
+    use fos_frame_api::mm::{HeapBudget, KernelHeap};
     use fos_frame_mm::BootFrames;
+    use fos_frame_sync::NoopYield;
     use std::collections::BTreeSet;
 
     // One boot CPU. The first key goes stale when firmware reserves two pages.
@@ -1799,14 +1679,16 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
 
         // Reserve [5, 69) across two bitmap words and leave the final three
         // pages available. Neither an unmapped span nor an unaudited pool
-        // can reach the allocator.
+        // can reach the allocator. The last page can only come with a later
+        // block (`fos-7pojb`), and has to be mapped as well.
         let len = encode(&mut bytes, 48, &[(2, 0, 5, 8), (7, 5, 67, 8)]);
         let start = base + 5 * page;
-        for leak in [false, true] {
+        for leak in ["", "reason=heap_leak", "reason=heap_frame_leak"] {
             free_frames_into(&scratch, &bytes[..len], 48, BootRam::ArmVirt, &[]).unwrap();
             let pool = &scratch;
             assert!(!pool.prepare_heap(|addr, _| addr != start));
-            assert!(pool.prepare_heap(|addr, n| addr != start || n == 64 * page));
+            assert!(!pool.prepare_heap(|addr, _| addr != base + 71 * page));
+            assert!(pool.prepare_heap(|_, _| true));
             assert_eq!(
                 pool.with_heap::<()>(|_, _| panic!()),
                 Err("reason=heap_busy")
@@ -1821,20 +1703,26 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
             let result = pool.with_heap(|addr, free| {
                 assert_eq!((addr, free, pool.available()), (start, 3, 3));
                 assert_eq!(pool.allocate().unwrap().address(), base + 69 * page);
-                if leak {
-                    use fos_boot::nucleus::{BootHeap, HeapBudget};
-                    let mut heap = BootHeap::disabled();
-                    heap.start(addr as usize, HeapBudget::unlimited())?;
-                    assert!(heap.allocate(core::alloc::Layout::new::<usize>()).is_some());
-                    heap.finish()?;
-                } else {
-                    exercise_boot_heap(addr as usize);
+                let mut heap = Box::new(KernelHeap::disabled());
+                heap.start(addr as usize, HeapBudget::unlimited())?;
+                let word = core::alloc::Layout::new::<usize>();
+                assert_eq!(heap.allocate(word), Ok(addr as usize));
+                if leak != "reason=heap_leak" {
+                    assert_eq!(heap.release(addr as usize, word), None);
                 }
+                let (cpu, mask, hook) = (0, &fos_frame_sync::AlreadyMaskedIrq, &NoopYield);
+                let (block, pages) = pool.take_block(3, cpu, mask, hook).unwrap();
+                assert_eq!((block, pages), (base + 64 * page, 0b111 << 5));
+                if leak != "reason=heap_frame_leak" {
+                    pool.give_block(block, pages, cpu, mask, hook).unwrap();
+                }
+                assert!(heap.finish()?);
                 Ok(())
             });
-            if leak {
-                assert_eq!(result, Err("reason=heap_leak"));
-                assert_eq!(pool.available(), 3);
+            if !leak.is_empty() {
+                assert_eq!(result, Err(leak));
+                let left = if leak == "reason=heap_leak" { 3 } else { 0 };
+                assert_eq!(pool.available(), left);
                 assert_eq!(pool.census_twice(), Err("outstanding_boot_frame"));
             } else {
                 assert_eq!(result, Ok(()));
