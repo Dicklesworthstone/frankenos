@@ -921,6 +921,30 @@ aarch64_value = 15
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "shutdown"
+name = "SHUT_RD"
+x86_64_value = 0
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 0
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "shutdown"
+name = "SHUT_WR"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "shutdown"
+name = "SHUT_RDWR"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "sockopt_level"
 name = "SOL_SOCKET"
 x86_64_value = 1
@@ -1530,6 +1554,142 @@ name = "CLONE_VFORK"
 x86_64_value = 16384
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 16384
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_FS"
+x86_64_value = 512
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 512
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_FILES"
+x86_64_value = 1024
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1024
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_SIGHAND"
+x86_64_value = 2048
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2048
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_THREAD"
+x86_64_value = 65536
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 65536
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_SYSVSEM"
+x86_64_value = 262144
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 262144
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_SETTLS"
+x86_64_value = 524288
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 524288
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_PARENT_SETTID"
+x86_64_value = 1048576
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1048576
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_CHILD_CLEARTID"
+x86_64_value = 2097152
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2097152
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_CHILD_SETTID"
+x86_64_value = 16777216
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16777216
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_LIBC_EXTRA"
+x86_64_value = 4194304
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4194304
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_NEWNS"
+x86_64_value = 131072
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 131072
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_NEWCGROUP"
+x86_64_value = 33554432
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 33554432
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_NEWUTS"
+x86_64_value = 67108864
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 67108864
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_NEWIPC"
+x86_64_value = 134217728
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 134217728
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_NEWUSER"
+x86_64_value = 268435456
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 268435456
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_NEWPID"
+x86_64_value = 536870912
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 536870912
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "clone"
+name = "CLONE_NEWNET"
+x86_64_value = 1073741824
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1073741824
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]

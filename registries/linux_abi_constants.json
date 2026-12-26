@@ -3,7 +3,7 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "90984dd2aa9faa907f445fa80299e2232f201ea479364c747a82529848c7db13",
+    "observer_sha256": "39b9f506ad251ef862430bd8a974287225a84c1dcd4c19095692daf71d91a408",
     "scanner_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "syscalls": {
       "exit": 60,
@@ -196,6 +196,11 @@
       "SOCK_PACKET": 10,
       "SOCK_TYPE_MASK": 15
     },
+    "shutdown": {
+      "SHUT_RD": 0,
+      "SHUT_WR": 1,
+      "SHUT_RDWR": 2
+    },
     "sockopt_level": {
       "SOL_SOCKET": 1,
       "IPPROTO_TCP": 6
@@ -306,7 +311,24 @@
     },
     "clone": {
       "CLONE_VM": 256,
-      "CLONE_VFORK": 16384
+      "CLONE_VFORK": 16384,
+      "CLONE_FS": 512,
+      "CLONE_FILES": 1024,
+      "CLONE_SIGHAND": 2048,
+      "CLONE_THREAD": 65536,
+      "CLONE_SYSVSEM": 262144,
+      "CLONE_SETTLS": 524288,
+      "CLONE_PARENT_SETTID": 1048576,
+      "CLONE_CHILD_CLEARTID": 2097152,
+      "CLONE_CHILD_SETTID": 16777216,
+      "CLONE_LIBC_EXTRA": 4194304,
+      "CLONE_NEWNS": 131072,
+      "CLONE_NEWCGROUP": 33554432,
+      "CLONE_NEWUTS": 67108864,
+      "CLONE_NEWIPC": 134217728,
+      "CLONE_NEWUSER": 268435456,
+      "CLONE_NEWPID": 536870912,
+      "CLONE_NEWNET": 1073741824
     },
     "signal": {
       "SIGKILL": 9,
@@ -696,7 +718,7 @@
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "90984dd2aa9faa907f445fa80299e2232f201ea479364c747a82529848c7db13",
+    "observer_sha256": "39b9f506ad251ef862430bd8a974287225a84c1dcd4c19095692daf71d91a408",
     "scanner_sha256": "fe448446da70dd5d95e695082b627ca223276b94ca35b5b3c8749ad633edbc10",
     "syscalls": {
       "exit": 93,
@@ -877,6 +899,11 @@
       "SOCK_PACKET": 10,
       "SOCK_TYPE_MASK": 15
     },
+    "shutdown": {
+      "SHUT_RD": 0,
+      "SHUT_WR": 1,
+      "SHUT_RDWR": 2
+    },
     "sockopt_level": {
       "SOL_SOCKET": 1,
       "IPPROTO_TCP": 6
@@ -987,7 +1014,24 @@
     },
     "clone": {
       "CLONE_VM": 256,
-      "CLONE_VFORK": 16384
+      "CLONE_VFORK": 16384,
+      "CLONE_FS": 512,
+      "CLONE_FILES": 1024,
+      "CLONE_SIGHAND": 2048,
+      "CLONE_THREAD": 65536,
+      "CLONE_SYSVSEM": 262144,
+      "CLONE_SETTLS": 524288,
+      "CLONE_PARENT_SETTID": 1048576,
+      "CLONE_CHILD_CLEARTID": 2097152,
+      "CLONE_CHILD_SETTID": 16777216,
+      "CLONE_LIBC_EXTRA": 4194304,
+      "CLONE_NEWNS": 131072,
+      "CLONE_NEWCGROUP": 33554432,
+      "CLONE_NEWUTS": 67108864,
+      "CLONE_NEWIPC": 134217728,
+      "CLONE_NEWUSER": 268435456,
+      "CLONE_NEWPID": 536870912,
+      "CLONE_NEWNET": 1073741824
     },
     "signal": {
       "SIGKILL": 9,
