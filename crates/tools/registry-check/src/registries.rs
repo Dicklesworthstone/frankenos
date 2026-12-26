@@ -824,7 +824,7 @@ const LAYOUT_KEYS: [&str; 11] = [
 ];
 /// `scripts/probe_linux_constants.py` (`probe:constants-v1`): single-bit groups enforce powers of two,
 /// `dirfd`, `si_code`, `rlim` and `rusage_who` carry signed values including `RUSAGE_CHILDREN`.
-const CONSTANT_GROUPS: [&str; 80] = [
+const CONSTANT_GROUPS: [&str; 83] = [
     "syscalls",
     "errno",
     "open",
@@ -905,8 +905,11 @@ const CONSTANT_GROUPS: [&str; 80] = [
     "rename_flag",
     "stat",
     "grnd",
+    "memfd_flag",
+    "seals",
+    "seal",
 ];
-const CONSTANT_KEYS: [&str; 85] = [
+const CONSTANT_KEYS: [&str; 88] = [
     "source",
     "isa",
     "embedding",
@@ -992,8 +995,11 @@ const CONSTANT_KEYS: [&str; 85] = [
     "rename_flag",
     "stat",
     "grnd",
+    "memfd_flag",
+    "seals",
+    "seal",
 ];
-const SINGLE_BIT_GROUPS: [&str; 28] = [
+const SINGLE_BIT_GROUPS: [&str; 30] = [
     "open",
     "at",
     "poll",
@@ -1015,6 +1021,8 @@ const SINGLE_BIT_GROUPS: [&str; 28] = [
     "at_statx",
     "sync_range",
     "close_range",
+    "memfd_flag",
+    "seal",
     "resolve",
     "futex_flag",
     "st_flag",

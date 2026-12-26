@@ -12121,7 +12121,7 @@ mod zone_files;
 use fos_nucleus_region::graft_tier0::calls;
 use fos_nucleus_region::graft_tier0::datagram_calls::{self, Datagrams};
 use fos_nucleus_region::graft_tier0::file_calls::{
-    self, FifoEnd, Found, Kind, Open, Opening, Part, Step, Way, part_by_part,
+    self, FifoEnd, Found, Kind, Open, Opening, Part, Sealed, Step, Way, part_by_part,
 };
 use fos_nucleus_region::graft_tier0::linux_abi::{
     self, Syscall as LinuxSyscall,
@@ -13984,7 +13984,8 @@ enum LinuxFd {
     /// A removed name remains only as the text of /proc/<pid>/fd.
     Shm {
         id: u64,
-        path: GuestPath,
+        /// None for a file of `memfd_create`.
+        path: Option<GuestPath>,
         removed: bool,
         pos: usize,
         readable: bool,
@@ -20184,7 +20185,7 @@ fn linux_path_of_open(proc: &LinuxProcState, file: usize) -> Option<GuestPath> {
         LinuxFd::ConsoleIn | LinuxFd::Console => of_zone(zone_files::Found::CONSOLE),
         LinuxFd::McpDevice { .. } => of_zone(zone_files::Found::MCP),
         LinuxFd::Zone { found, .. } => of_zone(*found),
-        LinuxFd::Shm { path, removed, .. } => (!removed).then_some(*path),
+        LinuxFd::Shm { path, removed, .. } => path.filter(|_| !removed),
         LinuxFd::Dir { dir, .. } => (dir.gone == 0).then_some(dir.path),
         LinuxFd::Ext4 { file, .. } | LinuxFd::Fifo { file, .. } => {
             let name = proc.files.get(*file)?.as_ref()?.name();
@@ -20620,9 +20621,11 @@ fn linux_cut<I: LoadedIo>(
     to: (u64, Moment),
     budget: &mut AllocBudget,
 ) -> Result<(), i64> {
-    let norm = node.path.as_ref().map_or(Ok(""), GuestPath::text)?;
-    let io = services.as_deref_mut();
-    linux_landlock_check_path(proc, io, norm, LINUX_LANDLOCK_ACCESS_FS_TRUNCATE)?;
+    if !Shm::is_unnamed(proc, node) {
+        let norm = node.path.as_ref().map_or(Ok(""), GuestPath::text)?;
+        let io = services.as_deref_mut();
+        linux_landlock_check_path(proc, io, norm, LINUX_LANDLOCK_ACCESS_FS_TRUNCATE)?;
+    }
     if let Some(id) = Shm::id(proc, node) {
         return proc.shm.resize(id, to, budget);
     }
@@ -21098,7 +21101,8 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
                 id, path, resizes, ..
             })) => {
                 if !resizes {
-                    let name = path.text().unwrap_or("");
+                    let name = path.as_ref().and_then(|path| path.text().ok());
+                    let name = name.unwrap_or("");
                     return Ok(linux_landlock_deny(proc, io, name, LINUX_EACCES));
                 }
                 let done = proc.shm.resize(id, to, self.budget);
@@ -21189,6 +21193,34 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
         let services = self.services.as_deref_mut();
         let errno = -LINUX_EINVAL;
         Ok(zone_files::unlisted(self.proc, services, name, errno))
+    }
+
+    fn sealed(&self, fd: u32) -> Option<Sealed> {
+        match self.proc.fds.get(self.file(fd)?)?.as_ref()? {
+            LinuxFd::Shm { id, .. } => self.proc.shm.sealed(*id),
+            _ => None,
+        }
+    }
+
+    fn seal(&mut self, fd: u32, seals: u64) -> Result<(), i64> {
+        let file = self.file(fd).ok_or(-LINUX_EBADF)?;
+        let Some(&Some(LinuxFd::Shm { id, .. })) = self.proc.fds.get(file) else {
+            return Err(-LINUX_EINVAL);
+        };
+        self.proc.shm.seal(id, seals)
+    }
+
+    fn open_nameless(&mut self, name: &[u8], how: (u16, u64), flags: u64) -> Result<u32, i64> {
+        let date = loaded_date(self.enter);
+        let fd = Shm::open_unnamed(self.proc, name, how, date, self.budget)? as u32;
+        self.set_flags(fd, flags & !LINUX_O_CLOEXEC);
+        self.set_closes(fd, flags & LINUX_O_CLOEXEC != 0);
+        Ok(fd)
+    }
+
+    fn refuse_huge(&mut self) -> Result<i64, Self::Stop> {
+        let (io, errno) = (self.services.as_deref_mut(), -LINUX_EINVAL);
+        Ok(zone_files::unlisted(self.proc, io, "memfd:hugetlb", errno))
     }
 
     fn directory(&self, into: &mut [u8; file_calls::MAX_DIRECTORY]) -> Option<usize> {
@@ -21379,12 +21411,24 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
                 return Err(name_calls::missing(self, At { dir, name }));
             }
         };
-        let path = node.path.ok_or(-LINUX_EACCES)?;
-        let (io, text) = (self.services.as_deref_mut(), path.text()?);
-        linux_landlock_check_path(self.proc, io, text, LINUX_LANDLOCK_ACCESS_FS_EXECUTE)?;
+        if let Some(path) = &node.path {
+            let (io, text) = (self.services.as_deref_mut(), path.text()?);
+            linux_landlock_check_path(self.proc, io, text, LINUX_LANDLOCK_ACCESS_FS_EXECUTE)?;
+        }
         // A regular file that its owner, who runs every program, may execute.
-        let runs = node.stat.mode & 0xF000 == 0x8000 && node.stat.mode & 0o100 != 0;
-        let rel = path.on_volume()?.filter(|_| runs).ok_or(-LINUX_EACCES)?;
+        if node.stat.mode & 0xF000 != 0x8000 || node.stat.mode & 0o100 == 0 {
+            return Err(-LINUX_EACCES);
+        }
+        let on_volume = match &node.path {
+            Some(path) => path.on_volume()?.map(|rel| (*path, rel)),
+            None => None,
+        };
+        let Some((path, rel)) = on_volume else {
+            // It is in memory, so it is not the file that the instance was started from.
+            let named = node.path.as_ref().map_or(Ok("memfd"), GuestPath::text)?;
+            let io = self.services.as_deref_mut();
+            return Err(linux_other_program(io, named));
+        };
         let svc = self.services.as_deref_mut().ok_or(-LINUX_ENOENT)?;
         let file = svc.ext4_open_file(rel).map_err(linux_map_ext4_err)?;
         Ok((path, file))
@@ -21448,10 +21492,13 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
         }
         let path = self.join(at.dir, at.name)?;
         let mut named = [0; BOOT_MAX_NORM_PATH];
-        let io = self.services.as_deref_mut();
-        match zone_files::locate(self.proc, io, path.text()?, false, &mut named) {
+        let (norm, io) = (path.text()?, self.services.as_deref_mut());
+        match zone_files::locate(self.proc, io, norm, false, &mut named) {
             Err(missing) if missing.errno == -LINUX_ENOENT => return Ok(None),
-            Err(missing) => return Err(missing.errno),
+            Err(missing) => {
+                let io = self.services.as_deref_mut();
+                return Err(zone_files::missing(self.proc, io, missing, norm));
+            }
             Ok(_) => {}
         }
         match self.sought(&path, false) {
@@ -21497,12 +21544,14 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
             0x8000 => Kind::File,
             _ => Kind::Stream,
         };
+        let sealed = Shm::id(self.proc, &sought).and_then(|id| self.proc.shm.sealed(id));
         Ok(There {
             node: sought,
             kind,
             may,
             is_read_only,
             is_own,
+            sealed,
         })
     }
 
@@ -21537,7 +21586,8 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
             // One that was removed is still on the volume.
             _ if node.removed.is_some() => 1,
             Some(LinuxFd::Ext4 { .. } | LinuxFd::Fifo { .. }) => 1,
-            Some(LinuxFd::Shm { .. }) => 2,
+            Some(LinuxFd::Shm { path: Some(_), .. }) => 2,
+            Some(LinuxFd::Shm { path: None, .. }) => 10,
             Some(LinuxFd::PipeRead(_) | LinuxFd::PipeWrite(_)) => 7,
             Some(
                 LinuxFd::Local(_)
@@ -21568,7 +21618,10 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
             LinuxOpens::Removed(dir) => (dir.path.text()?, true),
             LinuxOpens::Again(_) => return Ok(()),
             LinuxOpens::Zone(zone) => (zone.path(&mut own), zone.is_dir()),
-            LinuxOpens::Shm { path, .. } => (path.text()?, false),
+            LinuxOpens::Shm { path: None, .. } => return Ok(()),
+            LinuxOpens::Shm {
+                path: Some(path), ..
+            } => (path.text()?, false),
             LinuxOpens::Volume { path, stat } => {
                 (path.text()?, stat.as_ref().is_some_and(is_directory))
             }
@@ -21585,9 +21638,10 @@ enum LinuxOpens {
     /// One more of what is open already and has no path.
     Again(LinuxFd),
     Zone(zone_files::Found),
-    /// Opening by descriptor can name an inode even after unlink.
+    /// Opening by descriptor can name an inode even after unlink, and one that
+    /// never had a path.
     Shm {
-        path: GuestPath,
+        path: Option<GuestPath>,
         file: Option<u64>,
         removed: bool,
     },
@@ -21680,8 +21734,13 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
     fn through(&mut self, node: &Sought) -> Result<Through<HeldDir, Sought>, i64> {
         let path = node.path.as_ref().ok_or(-LINUX_EINVAL)?;
         let mut named = [0; BOOT_MAX_NORM_PATH];
-        let io = self.services.as_deref_mut();
-        let sought = match zone_files::leads(self.proc, io, path.text()?, &mut named)? {
+        let (norm, io) = (path.text()?, self.services.as_deref_mut());
+        let led = zone_files::leads(self.proc, io, norm, &mut named);
+        let led = led.map_err(|missing| {
+            let io = self.services.as_deref_mut();
+            zone_files::missing(self.proc, io, missing, norm)
+        })?;
+        let sought = match led {
             // What is open is reached without its path, which may be somebody else's by now.
             Some(Place::Open(file)) => self.sought_open(file)?,
             Some(Place::Volume(runs)) => {
@@ -21866,8 +21925,7 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
             let text = &block[..len.map_err(linux_map_ext4_err)?];
             link.try_extend_from_slice(text, self.budget)
         } else {
-            // The longest is the path of a directory that was removed.
-            let mut text = [0; BOOT_MAX_NORM_PATH + 16];
+            let mut text = [0; zone_files::LONGEST_LINK];
             let mut out = BoundedSlice::new(&mut text);
             let io = self.services.as_deref_mut();
             zone_files::link_text(self.proc, io, path.text()?, &mut out)?;
@@ -21933,7 +21991,7 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
         let mut named = [0; BOOT_MAX_NORM_PATH];
         let (norm, io) = (path.text()?, self.services.as_deref_mut());
         match zone_files::locate(self.proc, io, norm, false, &mut named) {
-            Ok(Place::Shm(id)) => self.proc.shm.find(path, Some(id), false),
+            Ok(Place::Shm(id)) => self.proc.shm.find(Some(path), Some(id), false),
             Ok(Place::Volume(_)) => {
                 let io = self.services.as_deref_mut();
                 let (found, stat) = linux_open_finds(self.proc, io, norm, opening)?;
@@ -21954,7 +22012,7 @@ impl<I: LoadedIo> name_calls::Names for GuestFiles<'_, '_, I> {
             // Only a link that is followed leads there.
             Ok(Place::Open(_)) => Err(-LINUX_ENXIO),
             Err(missing) if missing.errno == -LINUX_ENOENT && Shm::name(&path).is_ok() => {
-                self.proc.shm.find(path, None, false)
+                self.proc.shm.find(Some(path), None, false)
             }
             Err(mut missing) => {
                 if missing.is_last {
@@ -22093,7 +22151,7 @@ impl<I: LoadedIo> stat_calls::Stats for GuestFiles<'_, '_, I> {
         let FileSystem { id, is_read_only } = self.file_system_with(node)?;
         let kind = match id {
             1 => u64::from(EXT4_SUPER_MAGIC),
-            2 | 3 => TMPFS_MAGIC,
+            2 | 3 | 10 => TMPFS_MAGIC,
             4 => PROC_SUPER_MAGIC,
             5 => SYSFS_MAGIC,
             // Linux has none like it, so it gives the number that it begins with.
@@ -22795,6 +22853,12 @@ impl<I: LoadedIo> Memory for GuestFiles<'_, '_, I> {
         let (gap, errno) = (LinuxGap::Discard, -LINUX_EINVAL);
         let services = self.services.as_deref_mut();
         let told = linux_gap(self.proc, services, gap, errno, "madvise");
+        Ok(if told == errno { Ok(()) } else { Err(told) })
+    }
+
+    fn refuse_shared(&mut self) -> Result<Result<(), i64>, Self::Stop> {
+        let (services, errno) = (self.services.as_deref_mut(), -LINUX_EINVAL);
+        let told = zone_files::unlisted(self.proc, services, "mmap:shared", errno);
         Ok(if told == errno { Ok(()) } else { Err(told) })
     }
 }
@@ -24177,6 +24241,14 @@ fn linux_exec_file<I: LoadedIo>(
     Ok(found.map(|(path, file)| Named { given, path, file }))
 }
 
+/// Record that the program at `path` is refused, as it is not the one that the
+/// instance was started from. What `execve` returns.
+fn linux_other_program<I: LoadedIo>(services: Option<&mut I>, path: &str) -> i64 {
+    let (kind, refused) = (WITNESS_KIND_POLICY_DENY, WITNESS_DECISION_DENY);
+    let record = linux_witness_record(services, kind, refused, LINUX_EACCES as u8, path);
+    record.err().unwrap_or(-LINUX_EACCES)
+}
+
 /// `execve`. The file must be the one the instance was started from, under
 /// any name: a program that is many commands in one starts each of them.
 /// The caller waits in a spare until the whole new program is in the window
@@ -24278,14 +24350,7 @@ fn linux_execve<I: LoadedIo>(
         Ok(()) => None,
         Err("reason=loaded_digest") => {
             let path = path.text().unwrap_or("exec");
-            let record = linux_witness_record(
-                services.as_deref_mut(),
-                WITNESS_KIND_POLICY_DENY,
-                WITNESS_DECISION_DENY,
-                LINUX_EACCES as u8,
-                path,
-            );
-            Some(record.err().unwrap_or(-LINUX_EACCES))
+            Some(linux_other_program(services.as_deref_mut(), path))
         }
         Err("reason=loaded_file") => Some(-LINUX_EIO),
         Err("reason=loaded_memory") | Err("reason=loaded_spare") => Some(-LINUX_ENOMEM),
@@ -25981,7 +26046,10 @@ mod tests {
         },
         fd_flag::FD_CLOEXEC as LINUX_FD_CLOEXEC,
         layout::{counter, itimerspec, pollfd, timespec},
-        map::{MAP_ANONYMOUS as LINUX_MAP_ANONYMOUS, MAP_PRIVATE as LINUX_MAP_PRIVATE},
+        map::{
+            MAP_ANONYMOUS as LINUX_MAP_ANONYMOUS, MAP_PRIVATE as LINUX_MAP_PRIVATE,
+            MAP_SHARED as LINUX_MAP_SHARED,
+        },
         open::O_CREAT as LINUX_O_CREAT,
         open::{O_EXCL as LINUX_O_EXCL, O_NOATIME as LINUX_O_NOATIME, O_NOCTTY as LINUX_O_NOCTTY},
         // More than one bit: `O_DSYNC` is in it.
@@ -40099,6 +40167,11 @@ mod tests {
         let ll_p_sandbox = put_ll(b"/data/sandbox\0");
         let ll_p_ok = put_ll(b"/data/sandbox/ok.txt\0");
         let ll_p_outside = put_ll(b"/data/secret/api.key\0");
+        let ll_p_held = put_ll(b"/proc/self/fd/3\0");
+        let ll_p_again = put_ll(b"/proc/self/fd/5\0");
+        let ll_p_parent = ["fd/3", "fd/9", "exe", "maps", "auxv", "status"]
+            .map(|name| put_ll(std::format!("/proc/4/{name}\0").as_bytes()));
+        let ll_room = put_ll(&[0; 256]);
         let mut ll_bad_attr = [0u8; 16];
         ll_bad_attr[0..8].copy_from_slice(&(1u64 << 60).to_le_bytes());
         let ll_va_bad_attr = put_ll(&ll_bad_attr);
@@ -40112,8 +40185,9 @@ mod tests {
         let ll_va_ro_rule = put_ll(&ll_ro_rule);
         // To cut a file needs a right of its own.
         let ll_cut = LINUX_LANDLOCK_ACCESS_FS_TRUNCATE;
-        let [ll_va_cut_attr, ll_va_no_cut, ll_va_may_cut] = [
+        let [ll_va_cut_attr, ll_va_cut_only, ll_va_no_cut, ll_va_may_cut] = [
             (handled_rw | ll_cut, 0),
+            (ll_cut, 0),
             (handled_rw, 5), // fd 5 = /data/sandbox
             (handled_rw | ll_cut, 5),
         ]
@@ -40279,6 +40353,116 @@ mod tests {
                     ],
                     "{ll_isa:?}"
                 );
+            }
+
+            // A file of `memfd_create` never had a path, so no right is asked for, whether
+            // it was made before the rules or after them.
+            let call = |call, args: [u64; 3]| {
+                let [a, b, c] = args;
+                let nr = linux_calls::number(ll_isa, call);
+                lsys(nr, [a, b, c, 0, 0, 0], None, false)
+            };
+            let open = |path, flags| call(LinuxSyscall::Openat, [at_fdcwd, path, flags]);
+            let make = || call(LinuxSyscall::MemfdCreate, [ll_p_ok, 0, 0]);
+            let calls = [
+                call(LinuxSyscall::Prctl, [LINUX_PR_SET_NO_NEW_PRIVS, 1, 0]),
+                make(),
+                call(LinuxSyscall::LandlockCreateRuleset, [ll_va_cut_attr, 16, 0]),
+                call(LinuxSyscall::LandlockRestrictSelf, [4, 0, 0]),
+                open(ll_p_ok, 0),
+                make(),
+                open(ll_p_held, LINUX_O_RDWR | LINUX_O_TRUNC),
+                call(LinuxSyscall::Truncate, [ll_p_held, 2, 0]),
+                call(LinuxSyscall::Ftruncate, [6, 3, 0]),
+                call(LinuxSyscall::Ftruncate, [5, 1, 0]),
+                lsys(nr_exit_grp, [0; 6], Some(0), false),
+            ];
+            let io = Some(&mut i_io);
+            let (result, seen, _) = boot_linux(&elf_isa, ll_isa, &calls, false, io, None);
+            assert_eq!(result, Ok(()), "{ll_isa:?}");
+            let refused = -LINUX_EACCES;
+            let answers =
+                [0, 3, 4, 0, refused, 5, 6, 0, 0, 0].map(|answer| Seen::Linux(answer as u64));
+            assert_eq!(seen[0], Seen::Start, "{ll_isa:?}");
+            assert_eq!(seen[1..=answers.len()], answers, "{ll_isa:?}");
+
+            // Rules that a child sets for itself bind it alone. What its parent has open is
+            // no way around them, nor are what that one runs and where its memory is (asked
+            // of Linux 6.12 and 7.0). Rules from before the fork bind both. They only handle
+            // cutting here, so that no path is refused for its own sake.
+            let at = |call, path, [a, b]: [u64; 2]| {
+                let nr = linux_calls::number(ll_isa, call);
+                lsys(nr, [at_fdcwd, path, a, b, 0, 0], None, false)
+            };
+            let [file, free, runs, maps, auxv, status] = ll_p_parent;
+            let stat = |path| at(LinuxSyscall::Newfstatat, path, [ll_room, 0]);
+            let text = |path| at(LinuxSyscall::Readlinkat, path, [ll_room, 64]);
+            let shown = "/memfd:/data/sandbox/ok.txt (deleted)".len() as i64;
+            let looks = [
+                (open(file, LINUX_O_RDWR), refused, 5),
+                (open(file, LINUX_O_RDWR | LINUX_O_TRUNC), refused, 6),
+                (call(LinuxSyscall::Truncate, [file, 0, 0]), refused, 0),
+                (stat(file), refused, 0),
+                (text(file), refused, shown),
+                (call(LinuxSyscall::Execve, [file, 0, 0]), refused, refused),
+                (text(runs), refused, -LINUX_ENOENT),
+                (open(maps, 0), refused, 7),
+                (open(auxv, 0), refused, 8),
+                (stat(maps), 0, 0),
+                (open(maps, LINUX_O_PATH), 5, 9),
+                (open(ll_p_again, 0), refused, 10),
+                (open(status, 0), 6, 11),
+                (stat(free), -LINUX_ENOENT, -LINUX_ENOENT),
+                (open(ll_p_held, LINUX_O_RDWR), 7, 12),
+            ];
+            let binds = [
+                call(LinuxSyscall::Prctl, [LINUX_PR_SET_NO_NEW_PRIVS, 1, 0]),
+                call(LinuxSyscall::LandlockCreateRuleset, [ll_va_cut_only, 16, 0]),
+                call(LinuxSyscall::LandlockRestrictSelf, [4, 0, 0]),
+            ];
+            let fork = call(LinuxSyscall::Clone, [LINUX_SIGCHLD, 0, 0]);
+            let waits = call(LinuxSyscall::Wait4, [u64::MAX, 0, 0]);
+            let ends = lsys(nr_exit_grp, [0; 6], Some(0), false);
+            for shares in [false, true] {
+                let mut calls = std::vec![make()];
+                let mut answers = std::vec![3];
+                if shares {
+                    calls.extend(binds);
+                    answers.extend([0, 4, 0]);
+                }
+                calls.extend([fork, waits]);
+                answers.extend([5, 0]);
+                if !shares {
+                    calls.extend(binds);
+                    answers.extend([0, 4, 0]);
+                }
+                for (call, alone, both) in looks {
+                    calls.push(call);
+                    answers.push(if shares { both } else { alone });
+                }
+                calls.extend([ends, ends]);
+                answers.push(5);
+                let mut io = SimLoadedIo::new(b"");
+                let (result, seen, _) =
+                    boot_linux(&elf_isa, ll_isa, &calls, false, Some(&mut io), None);
+                assert_eq!(result, Ok(()), "{ll_isa:?}, {shares}");
+                let seen = seen.iter().filter_map(|seen| match *seen {
+                    Seen::Linux(answer) => Some(answer as i64),
+                    _ => None,
+                });
+                let seen: std::vec::Vec<_> = seen.collect();
+                assert_eq!(seen, answers, "{ll_isa:?}, {shares}");
+                let refused: &[&str] = if shares {
+                    &["memfd"]
+                } else {
+                    // One for each refusal above. A record keeps 16 bytes of its target.
+                    &["landlock:/proc/4"; 10]
+                };
+                let mut said = said(&mut io);
+                said.retain(|line| line.starts_with("kind=policy_deny"));
+                let line = |name| std::format!("kind=policy_deny dec=DENY out=13 target={name}");
+                let lines: std::vec::Vec<_> = refused.iter().map(line).collect();
+                assert_eq!(said, lines, "{ll_isa:?}, {shares}");
             }
         }
 
@@ -41577,8 +41761,12 @@ mod tests {
                     linux_calls::Calls::stats(isa, "/data"),
                     linux_calls::Calls::stats_without_path(isa, "/data"),
                     linux_calls::Calls::file_systems(isa, "/data"),
-                    // It has no `memfd_create`.
-                    linux_calls::Calls::file_systems_of_no_disk(false),
+                    linux_calls::Calls::file_systems_of_no_disk(),
+                    linux_calls::Calls::files_in_memory(isa),
+                    linux_calls::Calls::uses_a_file_in_memory(),
+                    linux_calls::Calls::sealed_against_no_memory(-LINUX_EFAULT),
+                    linux_calls::Calls::files_in_memory_of_proc(isa, "/data"),
+                    linux_calls::Calls::named_in_memory("/dev/shm/fos-named"),
                     linux_calls::Calls::times_to_set(isa, "/data"),
                     linux_calls::Calls::random(),
                     linux_calls::Calls::random_at_the_end(),
@@ -41731,6 +41919,10 @@ mod tests {
                             }
                             LinuxSyscall::Fchmod => "fchmod".into(),
                             LinuxSyscall::Utimensat => "utimensat".into(),
+                            LinuxSyscall::MemfdCreate => "memfd:hugetlb".into(),
+                            LinuxSyscall::Mmap if args[row][3] & LINUX_MAP_SHARED != 0 => {
+                                "mmap:shared".into()
+                            }
                             _ => continue,
                         };
                         let gap = std::format!(" kind=linux_gap dec=DENY out=22 target={what} ");

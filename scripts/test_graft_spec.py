@@ -97,6 +97,9 @@ def constant_flags(isa):
         "lock_type": constant_probe.LOCK_TYPE,
         "lock_place": constant_probe.LOCK_PLACE,
         "close_range": constant_probe.CLOSE_RANGE,
+        "memfd_flag": constant_probe.MEMFD_FLAG,
+        "seals": constant_probe.SEALS,
+        "seal": constant_probe.SEAL,
         "resolve": constant_probe.RESOLVE,
         "capability": constant_probe.CAPABILITY,
         "file_type": constant_probe.FILE_TYPE,
@@ -180,6 +183,9 @@ CONSTANT_TYPES = {
     "lock_type": "u64",
     "lock_place": "usize",
     "close_range": "u64",
+    "memfd_flag": "u64",
+    "seals": "u64",
+    "seal": "u64",
     "resolve": "u64",
     "capability": "u64",
     "file_type": "u64",
@@ -220,7 +226,7 @@ ABI_NAME = re.compile(
     r"(?:TFD_)?TIMER_ABSTIME|FD_CLOEXEC|WNOHANG|WUNTRACED|WCONTINUED|CLONE_\w+|"
     r"SIG(?:KILL|SEGV|PIPE|ALRM|CHLD|CONT|URG|WINCH|STOP|TSTP|TTIN|TTOU|_\w+|ACTION_\w+|INFO_\w+)|"
     r"SA_\w+|SI_(?:USER|TKILL)|CLD_\w+|SS_\w+|MINSIGSTKSZ|FPSIMD_\w+|MSG_\w+|ITIMER_\w+|"
-    r"RLIMIT_\w+|RLIM_INFINITY|UTIME_(?:NOW|OMIT)|SYNC_FILE_RANGE_\w+|LOCK_(?:SH|EX|NB|UN)|F_(?:OFD_)?(?:GETLK|SETLKW?)|F_(?:RD|WR|UN)LCK|L_(?:TYPE|WHENCE|START|LEN|PID)|FLOCK_BYTES|CLOSE_RANGE_\w+|[RWX]_OK|RENAME_(?:NOREPLACE|EXCHANGE|WHITEOUT)|"
+    r"RLIMIT_\w+|RLIM_INFINITY|UTIME_(?:NOW|OMIT)|SYNC_FILE_RANGE_\w+|LOCK_(?:SH|EX|NB|UN)|F_(?:OFD_)?(?:GETLK|SETLKW?)|F_(?:RD|WR|UN)LCK|L_(?:TYPE|WHENCE|START|LEN|PID)|FLOCK_BYTES|CLOSE_RANGE_\w+|MFD_\w+|F_(?:ADD|GET)_SEALS|F_SEAL_\w+|[RWX]_OK|RENAME_(?:NOREPLACE|EXCHANGE|WHITEOUT)|"
     r"RESOLVE_\w+|STATX_\w+|_LINUX_CAPABILITY_\w+|S_IF\w+|(?:PROC_SUPER|SYSFS|TMPFS|PIPEFS|SOCKFS|ANON_INODE_FS)_MAGIC|"
     r"__W(?:NOTHREAD|ALL|CLONE)|ST_\w+|STAT_\w+|GRND_\w+|MADV_\w+|FUTEX_\w+|STX_\w+|STATFS_\w+|RU_\w+|MSGHDR_\w+|"
     r"MAP_(?:SHARED\w*|PRIVATE|FIXED\w*|ANONYMOUS|ANON|NORESERVE|POPULATE|STACK|LOCKED|"
@@ -1525,8 +1531,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 450)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 449)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 463)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 462)
                 # An invalid type field cannot become valid by changing
                 # the transcript and the registry together.
                 for isa in ARCHES:

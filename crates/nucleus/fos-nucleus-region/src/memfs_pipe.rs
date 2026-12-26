@@ -77,6 +77,8 @@ pub struct MemoryFile {
     pub size: usize,
     pub times: FileTimes,
     pub born: Moment,
+    /// What must not change about it. Only a file that never had a name has seals.
+    pub seals: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +96,9 @@ struct MemFile {
     mode: u16,
     times: FileTimes,
     born: Moment,
+    seals: Option<u64>,
+    /// What to show in place of a name. It leads nowhere.
+    label: FallibleVec<u8>,
     data: FallibleVec<u8>,
 }
 
@@ -386,7 +391,23 @@ impl MemfsRuntime {
             size: f.data.len(),
             times: f.times,
             born: f.born,
+            seals: f.seals,
         })
+    }
+
+    /// What [`Self::create_unnamed`] was told to show for the file. Nothing for any other.
+    pub fn file_label(&self, file: u64) -> Result<&[u8], MemfsError> {
+        Ok(self.files.as_slice()[self.file_pos(file)?].label.as_slice())
+    }
+
+    /// Whoever asks decides whether `seals` may take the place of the ones it has.
+    pub fn set_file_seals(&mut self, file: u64, seals: u64) -> Result<(), MemfsError> {
+        let f = self.file_mut(file)?;
+        if f.seals.is_none() {
+            return Err(MemfsError::InvalidConfig);
+        }
+        f.seals = Some(seals);
+        Ok(())
     }
 
     pub fn set_file_mode(&mut self, file: u64, mode: u16, date: Moment) -> Result<(), MemfsError> {
@@ -569,12 +590,38 @@ impl MemfsRuntime {
                     mode: 0,
                     times: FileTimes::default(),
                     born: Moment::default(),
+                    seals: None,
+                    label: FallibleVec::new(),
                     data: FallibleVec::new(),
                 },
                 budget,
             )
             .map_err(|_| MemfsError::OutOfMemory)?;
         Ok(file_id)
+    }
+
+    /// Create a file that no directory ever has, so that it goes with its last opening, of
+    /// which the caller has the first. `label` is only there to be shown.
+    pub fn create_unnamed(
+        &mut self,
+        owner_region: u64,
+        label: &[u8],
+        (mode, seals): (u16, u64),
+        date: Moment,
+        budget: &mut AllocBudget,
+    ) -> Result<u64, MemfsError> {
+        let mut shown = FallibleVec::new();
+        shown
+            .try_extend_from_slice(label, budget)
+            .map_err(|_| MemfsError::OutOfMemory)?;
+        let file = self.create_anon_file(owner_region, budget)?;
+        let f = self.file_mut(file)?;
+        f.mode = mode;
+        f.times = FileTimes::new(date);
+        f.born = date;
+        f.seals = Some(seals);
+        f.label = shown;
+        Ok(file)
     }
 
     /// Grow by the difference. A quota refusal precedes allocation and an

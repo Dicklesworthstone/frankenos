@@ -581,7 +581,7 @@ mod tests {
                 ("stats", Calls::stats(isa, at)),
                 ("links", Calls::stats_of_links(isa, at)),
                 ("file-systems", Calls::file_systems(isa, at)),
-                ("no-disk", Calls::file_systems_of_no_disk(true)),
+                ("no-disk", Calls::file_systems_of_no_disk()),
                 ("times", Calls::times(isa, at)),
                 (
                     "times-of-a-large-file",
@@ -613,7 +613,7 @@ mod tests {
             Calls::stats_with_no_path_as_empty(TargetIsa::Aarch64, "/files"),
             Calls::file_systems(TargetIsa::X86_64, "/files"),
             Calls::file_systems(TargetIsa::Aarch64, "/files"),
-            Calls::file_systems_of_no_disk(true),
+            Calls::file_systems_of_no_disk(),
             Calls::times(TargetIsa::Aarch64, "/files"),
             Calls::times_of_a_large_file(TargetIsa::X86_64, "/files"),
             Calls::times_to_set(TargetIsa::X86_64, "/files"),
@@ -655,6 +655,7 @@ mod tests {
                 may,
                 is_read_only,
                 is_own,
+                sealed: None,
             };
             assert_eq!(allowed(&there, wishes, date), want, "{there:?} {wishes:?}");
         }

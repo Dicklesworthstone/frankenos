@@ -54,7 +54,9 @@ use super::linux_abi::{
         itimer::{ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL},
         lock_place::{FLOCK_BYTES, L_LEN, L_PID, L_START, L_TYPE, L_WHENCE},
         lock_type::{F_RDLCK, F_UNLCK, F_WRLCK},
-        map::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE},
+        map::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED},
+        map_whole::MAP_SHARED_VALIDATE,
+        memfd_flag::{MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_EXEC, MFD_HUGETLB, MFD_NOEXEC_SEAL},
         msg::{MSG_NOSIGNAL, MSG_PEEK},
         open::{
             O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NOATIME, O_NOCTTY,
@@ -77,6 +79,10 @@ use super::linux_abi::{
             SA_EXPOSE_TAGBITS, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND,
             SA_RESTART, SA_RESTORER, SA_SIGINFO,
         },
+        seal::{
+            F_SEAL_EXEC, F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE,
+        },
+        seals::{F_ADD_SEALS, F_GET_SEALS},
         seek::{SEEK_CUR, SEEK_END, SEEK_SET},
         si_code::{SI_KERNEL, SI_TKILL, SI_USER},
         sig_handler::{SIG_DFL, SIG_IGN},
@@ -2813,6 +2819,26 @@ impl Calls {
         calls
     }
 
+    /// What a program may do with a file in memory, which it does whatever its zone may do
+    /// with files.
+    pub fn uses_a_file_in_memory() -> Self {
+        let one = Arg::Is(3);
+        let mut calls = Self::afresh();
+        calls.in_memory(0, 3);
+        let nothing = calls.put(b"\0");
+        let itself = Arg::Is(AT_EMPTY_PATH);
+        for mode in [R_OK, W_OK, X_OK, R_OK | W_OK | X_OK] {
+            let args = [one, nothing, Arg::Is(mode), itself];
+            calls.ask(Syscall::Faccessat2, &args, 0);
+        }
+        calls.ask(Syscall::Ftruncate, &[one, Arg::Is(4)], 0);
+        let room = calls.room(10, b"0123");
+        let reads = [one, room, Arg::Is(10), NULL];
+        calls.ask(Syscall::Pread64, &reads, 4);
+        calls.closes_from(3);
+        calls
+    }
+
     /// Flags of `open` that Linux honours and nothing here does. Such a call
     /// does not make the file `file`, which is not there. One of them cannot be
     /// set later either. Of a command that nothing here knows, nobody can say
@@ -2851,6 +2877,15 @@ impl Calls {
             calls.refuses(Syscall::Openat2, &args, -errno);
         }
         calls.ask(Syscall::Openat, &open(O_RDWR), -ENOENT);
+        // A file in memory that is to have huge pages. More bits say how large they are. Nobody
+        // can say here which of those Linux knows, so any of them is a gap, whatever the name.
+        for (name, flags) in [
+            (path, MFD_HUGETLB),
+            (path, MFD_HUGETLB | 1 << 31),
+            (NOWHERE, MFD_HUGETLB | 1 << 25),
+        ] {
+            calls.refuses(Syscall::MemfdCreate, &[name, Arg::Is(flags)], -EINVAL);
+        }
         for flags in [
             RENAME_EXCHANGE,
             RENAME_WHITEOUT,
@@ -6097,9 +6132,8 @@ impl Calls {
     }
 
     /// What `statfs` and `fstatfs` say of what is not on a disk. How it is mounted is up to
-    /// the machine, and so is how much `/dev` may hold. `in_memory` says whether there is a
-    /// `memfd_create`.
-    pub fn file_systems_of_no_disk(in_memory: bool) -> Self {
+    /// the machine, and so is how much `/dev` may hold.
+    pub fn file_systems_of_no_disk() -> Self {
         use Syscall::{Close, Eventfd2, Fstatfs, MemfdCreate, Openat, Socketpair, Statfs};
         let is = Arg::Is;
         let mut calls = Self::new(Left::Bytes(Vec::new()));
@@ -6116,10 +6150,7 @@ impl Calls {
         let ends = calls.room(8, &[6, 0, 0, 0, 7, 0, 0, 0]);
         let (unix, stream) = (is(u64::from(AF_UNIX)), is(SOCK_STREAM));
         calls.ask(Socketpair, &[unix, stream, is(0), ends], 0);
-        let in_memory = in_memory.then(|| {
-            calls.ask(MemfdCreate, &[name, is(0)], 8);
-            (Fstatfs, is(8), TMPFS_MAGIC)
-        });
+        calls.ask(MemfdCreate, &[name, is(0)], 8);
 
         for (call, of, kind) in [
             (Statfs, proc, PROC_SUPER_MAGIC),
@@ -6128,10 +6159,8 @@ impl Calls {
             (Statfs, sys, SYSFS_MAGIC),
             (Fstatfs, is(5), ANON_INODE_FS_MAGIC),
             (Fstatfs, is(6), SOCKFS_MAGIC),
-        ]
-        .into_iter()
-        .chain(in_memory)
-        {
+            (Fstatfs, is(8), TMPFS_MAGIC),
+        ] {
             let (room, _) = calls.room_of_nothing(kind);
             calls.ask(call, &[of, room], 0);
         }
@@ -6142,7 +6171,7 @@ impl Calls {
             }
             calls.ask(call, &[of, room], 0);
         }
-        for fd in 3..8 + u64::from(in_memory.is_some()) {
+        for fd in 3..=8 {
             calls.ask(Close, &[is(fd)], 0);
         }
         calls
@@ -6429,6 +6458,457 @@ impl Calls {
         for fd in [PATH, READER, FILE, IN, 3] {
             calls.ask(Close, &[is(fd)], 0);
         }
+        calls
+    }
+
+    /// Open a new file of `memfd_create` on the descriptor `fd`, with [`DIGITS`] in it.
+    fn in_memory(&mut self, flags: u64, fd: u64) {
+        let (name, digits) = (self.put(b"m\0"), self.put(DIGITS));
+        let args = [name, Arg::Is(flags)];
+        self.ask(Syscall::MemfdCreate, &args, fd as i64);
+        self.ask(Syscall::Write, &[Arg::Is(fd), digits, Arg::Is(10)], 10);
+    }
+
+    /// Ask for `more` seals on what `fd` has open, which has `then` after that.
+    fn seals(&mut self, fd: u64, more: u64, want: i64, then: u64) {
+        let (fd, add, get) = (Arg::Is(fd), Arg::Is(F_ADD_SEALS), Arg::Is(F_GET_SEALS));
+        self.ask(Syscall::Fcntl, &[fd, add, Arg::Is(more)], want);
+        self.ask(Syscall::Fcntl, &[fd, get], then as i64);
+    }
+
+    /// The mode of what `fd` has open, with the type of the file.
+    fn has_mode(&mut self, isa: TargetIsa, fd: u64, mode: u16) {
+        let places = StatPlaces::of(isa);
+        let (place, len) = (self.next(), places.len as usize);
+        let room = self.room_for(len, Fill::Any(len));
+        let mode = (S_IFREG as u32 | u32::from(mode)).to_le_bytes();
+        self.holds(place + places.mode, Fill::These(mode.into()));
+        self.ask(Syscall::Fstat, &[Arg::Is(fd), room], 0);
+    }
+
+    /// Files that are in memory and in no directory: what `memfd_create` refuses, what such a
+    /// file is, and what each of its seals keeps.
+    pub fn files_in_memory(isa: TargetIsa) -> Self {
+        use Syscall::{
+            Close, Dup, Fchdir, Fchmod, Fcntl, Fsync, Ftruncate, Lseek, MemfdCreate, Mmap, Munmap,
+            Pread64, Pwrite64, Pwritev, Setrlimit, Umask, Write,
+        };
+        const B: i64 = -EBADF;
+        const F: i64 = -EFAULT;
+        const I: i64 = -EINVAL;
+        const P: i64 = -EPERM;
+        const MODES: u64 = MFD_EXEC | MFD_NOEXEC_SEAL;
+        const FLAGS: u64 = MODES | MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB;
+        const CHANGES: u64 = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+        const WHOLE: u64 = CHANGES | F_SEAL_EXEC;
+        let is = Arg::Is;
+        let one = is(3);
+        let mut calls = Self::afresh();
+        let [empty, name, longest, too_long] = [0, 5, 249, 250].map(|len| {
+            let name = [vec![b'n'; len], vec![0]].concat();
+            calls.put(&name)
+        });
+        let letters = calls.put(b"abcdefghij");
+
+        // The flags come before the name, and they are 32 bits.
+        for bit in (0..32).map(|bit| 1 << bit).filter(|bit| bit & FLAGS == 0) {
+            for name in [name, NOWHERE] {
+                calls.ask(MemfdCreate, &[name, is(bit)], I);
+            }
+        }
+        calls.ask(MemfdCreate, &[NOWHERE, is(MODES)], I);
+        for (name, want) in [(NOWHERE, F), (NULL, F), (too_long, I)] {
+            calls.ask(MemfdCreate, &[name, is(0)], want);
+        }
+        for (name, fd) in [(empty, 3), (longest, 4)] {
+            calls.ask(MemfdCreate, &[name, is(HIGH)], fd);
+        }
+        // It ends where the program's memory does, but it has to end.
+        let (rights, how) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+        let pages = calls.maps([NULL, is(2 * PAGE), is(rights), is(how), is(u64::MAX), NULL]);
+        calls.ask(Munmap, &[Arg::Got(pages, PAGE as i64), is(PAGE)], 0);
+        calls.ask(Write, &[one, name, is(6)], 6);
+        for (len, want) in [(6, 5), (5, F)] {
+            let end = Arg::Got(pages, PAGE as i64 - len);
+            calls.ask(Pread64, &[one, end, is(len as u64), is(0)], len);
+            calls.ask(MemfdCreate, &[end, is(0)], want);
+        }
+        calls.closes_from(3);
+
+        // What it is. The umask takes nothing away.
+        let was = calls.rows.len();
+        calls.ask_for(Umask, &[is(0o077)], Want::Any);
+        let nap = calls.time(0, NAP_NS);
+        let before = calls.moment(nap);
+        calls.ask(MemfdCreate, &[name, is(0)], 3);
+        let made = calls.moment(nap);
+        calls.says(3, O_RDWR | super::file_calls::largefile(isa), false);
+        let mut seen = Seen {
+            file: None,
+            mode: S_IFREG as u16 | 0o777,
+            links: Some(0),
+            size: Some(0),
+            times: [Time::Within(before, made); 3],
+        };
+        let sectors = StatPlaces::of(isa).sectors;
+        let place = calls.sees(isa, (one, None), seen);
+        calls.holds(place + sectors, Fill::These(vec![0; 8]));
+        calls.ask(Write, &[one, letters, is(10)], 10);
+        let written = calls.moment(nap);
+        seen.size = Some(10);
+        seen.times[1..].fill(Time::Within(made, written));
+        let place = calls.sees(isa, (one, None), seen);
+        let page = (PAGE / 512).to_le_bytes();
+        calls.holds(place + sectors, Fill::These(page.into()));
+        calls.ask(Fsync, &[one], 0);
+        calls.ask(Fchdir, &[one], -ENOTDIR);
+        calls.ask(Umask, &[Arg::Got(was, 0)], 0o077);
+        calls.closes_from(3);
+
+        // The flags say who may run it and which seals it starts with.
+        for (flags, seals, mode) in [
+            (0, F_SEAL_SEAL, 0o777),
+            (MFD_CLOEXEC, F_SEAL_SEAL, 0o777),
+            (MFD_EXEC, F_SEAL_SEAL, 0o777),
+            (MFD_ALLOW_SEALING, 0, 0o777),
+            (MFD_ALLOW_SEALING | MFD_EXEC, 0, 0o777),
+            (MFD_NOEXEC_SEAL, F_SEAL_EXEC, 0o666),
+            (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL, F_SEAL_EXEC, 0o666),
+        ] {
+            calls.in_memory(flags, 3);
+            calls.ask(
+                Fcntl,
+                &[one, is(F_GETFD)],
+                (flags & MFD_CLOEXEC != 0).into(),
+            );
+            calls.ask(Fcntl, &[one, is(F_GET_SEALS)], seals as i64);
+            calls.has_mode(isa, 3, mode);
+            calls.ask(Close, &[one], 0);
+        }
+
+        // Another size, smaller and larger, and four bytes inside and across the end. After
+        // that it has as many bytes as the last number says.
+        for (seal, seals, [less, more, inside, across], size) in [
+            (0, 0, [0, 0, 4, 4], 22),
+            (F_SEAL_SHRINK, F_SEAL_SHRINK, [P, 0, 4, 4], 22),
+            (F_SEAL_GROW, F_SEAL_GROW, [0, P, 4, P], 5),
+            (F_SEAL_WRITE, F_SEAL_WRITE, [0, 0, P, P], 20),
+            (F_SEAL_FUTURE_WRITE, F_SEAL_FUTURE_WRITE, [0, 0, P, P], 20),
+            (F_SEAL_EXEC, WHOLE, [P; 4], 10),
+        ] {
+            let last = if across == P { size - 2 } else { size - 4 };
+            calls.in_memory(MFD_ALLOW_SEALING, 3);
+            calls.seals(3, seal, 0, seals);
+            for (size, want) in [(10, 0), (5, less), (20, more), (u64::MAX, I)] {
+                calls.ask(Ftruncate, &[one, is(size)], want);
+            }
+            for (from, len, at, want) in [
+                (letters, 4, 0, inside),
+                (letters, 4, last, across),
+                (NOWHERE, 0, 0, 0),
+                (letters, 0, 100, 0),
+                (letters, 4, u64::MAX, I),
+            ] {
+                calls.ask(Pwrite64, &[one, from, is(len), is(at)], want);
+            }
+            calls.ask(Lseek, &[one, is(0), is(SEEK_END)], size as i64);
+            calls.ask(Close, &[one], 0);
+        }
+
+        // Nothing is written of a write that goes across the end, wherever its parts are.
+        calls.in_memory(MFD_ALLOW_SEALING, 3);
+        calls.seals(3, F_SEAL_GROW, 0, F_SEAL_GROW);
+        for (parts, at, want) in [
+            ([(letters, 4), (NOWHERE, 4)], 0, 4),
+            ([(letters, 4), (NOWHERE, 4)], 8, P),
+            ([(NOWHERE, 0), (letters, 4)], 4, 4),
+            ([(NOWHERE, 0), (letters, 4)], 8, P),
+        ] {
+            let list = calls.list(&parts);
+            calls.ask(Pwritev, &[one, list, is(2), is(at)], want);
+        }
+        calls.ask(Pwritev, &[one, NOWHERE, is(2), is(8)], F);
+        // One that is refused leaves the place of the descriptor where it is.
+        calls.ask(Lseek, &[one, is(8), is(SEEK_SET)], 8);
+        for (len, want) in [(3, P), (2, 2), (1, P)] {
+            calls.ask(Write, &[one, letters, is(len)], want);
+        }
+        calls.ask(Lseek, &[one, is(0), is(SEEK_CUR)], 10);
+        // What is appended is beyond the end, whatever place the call names.
+        calls.ask(Fcntl, &[one, is(F_SETFL), is(O_APPEND)], 0);
+        calls.ask(Write, &[one, letters, is(1)], P);
+        calls.ask(Pwrite64, &[one, letters, is(1), is(0)], P);
+        let room = calls.room(16, b"abcdabcdab");
+        calls.ask(Pread64, &[one, room, is(16), is(0)], 10);
+        calls.closes_from(3);
+
+        // Who adds one and which there are. Every descriptor of the file has the same.
+        calls.in_memory(MFD_ALLOW_SEALING, 3);
+        calls.ask(Dup, &[one], 4);
+        for bit in (0..32).map(|bit| 1 << bit) {
+            if bit & (F_SEAL_SEAL | WHOLE) == 0 {
+                calls.seals(3, bit | F_SEAL_GROW, I, 0);
+            }
+        }
+        let both = F_SEAL_SHRINK | F_SEAL_GROW;
+        for (fd, more, want, then) in [
+            (3, HIGH, 0, 0),
+            (4, F_SEAL_SHRINK, 0, F_SEAL_SHRINK),
+            (3, F_SEAL_GROW, 0, both),
+            (3, F_SEAL_GROW, 0, both),
+            (4, F_SEAL_SEAL, 0, both | F_SEAL_SEAL),
+            (3, F_SEAL_WRITE, P, both | F_SEAL_SEAL),
+            (3, 0, P, both | F_SEAL_SEAL),
+            (3, F_SEAL_EXEC << 1, I, both | F_SEAL_SEAL),
+        ] {
+            calls.seals(fd, more, want, then);
+        }
+        calls.closes_from(3);
+
+        // Who may run it stays as it is. If somebody may, all of it does.
+        let modes = [
+            (
+                0o700,
+                WHOLE,
+                [(0o600, P), (0o711, P), (0o4700, 0), (0o744, 0)],
+            ),
+            (
+                0o600,
+                F_SEAL_EXEC,
+                [(0o700, P), (0o610, P), (0o644, 0), (0o640, 0)],
+            ),
+        ];
+        for (mode, seals, changes) in modes {
+            calls.in_memory(MFD_ALLOW_SEALING, 3);
+            calls.ask(Fchmod, &[one, is(mode)], 0);
+            calls.seals(3, F_SEAL_EXEC, 0, seals);
+            for (mode, want) in changes {
+                calls.ask(Fchmod, &[one, is(mode)], want);
+            }
+            calls.has_mode(isa, 3, changes[3].0 as u16);
+            calls.ask(Close, &[one], 0);
+        }
+
+        // Mapped for the program alone it is a copy, which no seal keeps from changing.
+        calls.in_memory(MFD_ALLOW_SEALING, 3);
+        calls.seals(3, WHOLE, 0, WHOLE);
+        calls.in_memory(0, 4);
+        let copy = calls.maps([NULL, is(PAGE), is(rights), is(MAP_PRIVATE), one, is(0)]);
+        let (copy, part) = (Arg::Got(copy, 0), Arg::Got(copy, 6));
+        calls.ask(Pwrite64, &[is(4), letters, is(10), is(0)], 10);
+        calls.ask(Pread64, &[is(4), part, is(2), is(0)], 2);
+        calls.ask(Pwrite64, &[is(4), copy, is(10), is(0)], 10);
+        for (fd, bytes) in [(4, &b"012345ab89"[..]), (3, DIGITS)] {
+            let room = calls.room(10, bytes);
+            calls.ask(Pread64, &[is(fd), room, is(10), is(0)], 10);
+        }
+        calls.closes_from(3);
+        // Memory that writes to the file is a write.
+        for seal in [F_SEAL_WRITE, F_SEAL_FUTURE_WRITE] {
+            calls.in_memory(MFD_ALLOW_SEALING, 3);
+            calls.seals(3, seal, 0, seal);
+            for kind in [MAP_SHARED, MAP_SHARED_VALIDATE] {
+                for prot in [PROT_WRITE, rights, rights | PROT_EXEC] {
+                    let args = [NULL, is(PAGE), is(prot), is(kind), one, is(0)];
+                    calls.ask(Mmap, &args, P);
+                }
+            }
+            calls.ask(Close, &[one], 0);
+        }
+
+        // A pipe has none, and only who writes is told so.
+        calls.pipes([3, 4]);
+        for (fd, add, get) in [(3, P, I), (4, I, I), (CLOSED, B, B)] {
+            calls.ask(Fcntl, &[is(fd), is(F_ADD_SEALS), is(F_SEAL_GROW)], add);
+            calls.ask(Fcntl, &[is(fd), is(F_GET_SEALS)], get);
+        }
+        // That no descriptor is free comes last.
+        let none = calls.put(&soft_and_hard(5, 12));
+        calls.ask(Setrlimit, &[is(RLIMIT_NOFILE), none], 0);
+        for (name, flags, want) in [
+            (name, 0, -EMFILE),
+            (name, MFD_HUGETLB, -EMFILE),
+            (NOWHERE, 0, F),
+            (NOWHERE, MFD_HUGETLB, F),
+            (too_long, 0, I),
+            (NOWHERE, MODES, I),
+            (NOWHERE, MODES | MFD_HUGETLB, I),
+        ] {
+            calls.ask(MemfdCreate, &[name, is(flags)], want);
+        }
+        calls
+    }
+
+    /// What is written from no memory to a file whose seal is in the way. Linux 6.12 looks at
+    /// the first byte before the seal and answers `EFAULT`, which is `refused` here, and 7.0
+    /// answers `EPERM`.
+    pub fn sealed_against_no_memory(refused: i64) -> Self {
+        use Syscall::{Close, Pwrite64, Pwritev};
+        let is = Arg::Is;
+        let one = is(3);
+        let mut calls = Self::afresh();
+        let digits = calls.put(DIGITS);
+        let list = calls.list(&[(NOWHERE, 4), (digits, 4)]);
+        for (seal, inside) in [
+            (F_SEAL_WRITE, refused),
+            (F_SEAL_FUTURE_WRITE, refused),
+            (F_SEAL_GROW, -EFAULT),
+        ] {
+            calls.in_memory(MFD_ALLOW_SEALING, 3);
+            calls.seals(3, seal, 0, seal);
+            for (at, want) in [(0, inside), (8, refused)] {
+                calls.ask(Pwrite64, &[one, NOWHERE, is(4), is(at)], want);
+                calls.ask(Pwritev, &[one, list, is(2), is(at)], want);
+            }
+            calls.ask(Close, &[one], 0);
+        }
+        calls
+    }
+
+    /// A file that is in memory and has the name `file`: its one seal is the one that lets no
+    /// other come, and nothing holds its bytes. The name is gone afterwards.
+    pub fn named_in_memory(file: &str) -> Self {
+        use Syscall::{Fcntl, Ftruncate, Openat, Unlinkat, Write};
+        let is = Arg::Is;
+        let mut calls = Self::afresh();
+        let path = calls.put(format!("{file}\0").as_bytes());
+        let digits = calls.put(DIGITS);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let make = [here, path, is(O_RDWR | O_CREAT | O_TRUNC), is(0o600)];
+        calls.ask(Openat, &make, 3);
+        calls.ask(Write, &[is(3), digits, is(10)], 10);
+        calls.ask(Fcntl, &[is(3), is(F_GET_SEALS)], F_SEAL_SEAL as i64);
+        for (more, want) in [
+            (0, -EPERM),
+            (F_SEAL_SHRINK, -EPERM),
+            (F_SEAL_EXEC << 1, -EINVAL),
+        ] {
+            calls.seals(3, more, want, F_SEAL_SEAL);
+        }
+        calls.ask(Ftruncate, &[is(3), is(4)], 0);
+        calls.ask(Openat, &[here, path, is(O_RDONLY)], 4);
+        calls.seals(4, F_SEAL_SHRINK, -EPERM, F_SEAL_SEAL);
+        calls.ask(Unlinkat, &[here, path, is(0)], 0);
+        calls.seals(3, F_SEAL_SHRINK, -EPERM, F_SEAL_SEAL);
+        calls.closes_from(3);
+        calls
+    }
+
+    /// What `/proc` says of a file that `memfd_create` made, and what the path there leads to:
+    /// the file, opened once more or changed. `dir` is as it was afterwards.
+    pub fn files_in_memory_of_proc(isa: TargetIsa, dir: &str) -> Self {
+        use Syscall::{
+            Close, Execve, Fchmodat, Fcntl, Ftruncate, Linkat, Lseek, MemfdCreate, Openat, Read,
+            Readlinkat, Truncate, Write,
+        };
+        const B: i64 = -EBADF;
+        const I: i64 = -EINVAL;
+        const P: i64 = -EPERM;
+        let is = Arg::Is;
+        let mut calls = Self::afresh();
+        let mut path = |name: &str| calls.put(format!("{name}\0").as_bytes());
+        let (held, dir, new) = (path("/proc/self/fd/3"), path(dir), path("new"));
+        let (null, shared) = (path("/dev/null"), path("/dev/shm/fos-named"));
+        let digits = calls.put(DIGITS);
+        let here = is(i64::from(AT_FDCWD) as u64);
+        let (directory, _) = open_bits(isa);
+        let (one, again) = (is(3), is(4));
+
+        // Its name is only there to be read. It can have a slash, and need not have a byte.
+        for name in ["", "a/b\n", &"n".repeat(249)] {
+            let text = format!("/memfd:{name} (deleted)");
+            let name = calls.put(format!("{name}\0").as_bytes());
+            calls.ask(MemfdCreate, &[name, is(0)], 3);
+            for limit in [5, 300] {
+                let bytes = &text.as_bytes()[..text.len().min(limit)];
+                let room = calls.room(limit, bytes);
+                let args = [here, held, room, is(limit as u64)];
+                calls.ask(Readlinkat, &args, bytes.len() as i64);
+            }
+            calls.ask(Close, &[one], 0);
+        }
+
+        // It is one file with a place for each opening, which has its own access.
+        calls.in_memory(MFD_ALLOW_SEALING, 3);
+        calls.ask(Openat, &[here, held, is(O_RDONLY)], 4);
+        calls.says(4, O_RDONLY | super::file_calls::largefile(isa), false);
+        let room = calls.room(8, &DIGITS[..4]);
+        calls.ask(Read, &[again, room, is(4)], 4);
+        calls.ask(Lseek, &[one, is(0), is(SEEK_CUR)], 10);
+        calls.ask(Write, &[again, digits, is(1)], B);
+        calls.ask(Ftruncate, &[again, is(1)], I);
+        for (fd, more, want, then) in [
+            (4, F_SEAL_GROW, P, 0),
+            (4, F_SEAL_EXEC << 1, P, 0),
+            (3, F_SEAL_GROW, 0, F_SEAL_GROW),
+            (4, 0, P, F_SEAL_GROW),
+        ] {
+            calls.seals(fd, more, want, then);
+        }
+        calls.ask(Close, &[again], 0);
+        calls.ask(Openat, &[here, held, is(O_PATH)], 4);
+        for command in [F_ADD_SEALS, F_GET_SEALS] {
+            calls.ask(Fcntl, &[again, is(command), is(0)], B);
+        }
+        calls.closes_from(3);
+
+        // The path is no way around a seal.
+        let empties = O_RDONLY | O_TRUNC;
+        for (seal, [less, more], opens) in [
+            (0, [0, 0], 4),
+            (F_SEAL_SHRINK, [P, 0], P),
+            (F_SEAL_GROW, [0, P], 4),
+            (F_SEAL_WRITE, [0, 0], 4),
+            (F_SEAL_FUTURE_WRITE, [0, 0], 4),
+            (F_SEAL_EXEC, [P, P], P),
+        ] {
+            calls.in_memory(MFD_ALLOW_SEALING, 3);
+            if seal != 0 {
+                calls.ask(Fcntl, &[one, is(F_ADD_SEALS), is(seal)], 0);
+            }
+            for (size, want) in [(10, 0), (5, less), (20, more)] {
+                calls.ask(Truncate, &[held, is(size)], want);
+            }
+            let size = match (less, more) {
+                (_, 0) => 20,
+                (0, _) => 5,
+                _ => 10,
+            };
+            calls.ask(Lseek, &[one, is(0), is(SEEK_END)], size);
+            // Only one that empties it is refused, not one that may write.
+            calls.ask(Openat, &[here, held, is(O_RDWR)], 4);
+            calls.ask(Close, &[again], 0);
+            calls.ask(Openat, &[here, held, is(empties)], opens);
+            let left = if opens == 4 { 0 } else { size };
+            calls.ask(Lseek, &[one, is(0), is(SEEK_END)], left);
+            let run = if seal == F_SEAL_EXEC { P } else { 0 };
+            calls.ask(Fchmodat, &[here, held, is(0o600)], run);
+            calls.closes_from(3);
+        }
+        // A program is started from it only if somebody may run it.
+        let nothing = calls.put(&[0; 8]);
+        calls.in_memory(MFD_NOEXEC_SEAL, 3);
+        calls.ask(Execve, &[held, nothing, nothing], -EACCES);
+        calls.closes_from(3);
+        // One without a byte has none to keep.
+        calls.ask(MemfdCreate, &[new, is(MFD_ALLOW_SEALING)], 3);
+        calls.seals(3, F_SEAL_SHRINK, 0, F_SEAL_SHRINK);
+        calls.ask(Openat, &[here, held, is(empties)], 4);
+        calls.ask(Close, &[again], 0);
+
+        // It gets no name on another file system, also where files are in memory too.
+        calls.ask(Openat, &[here, dir, is(directory)], 4);
+        let follow = is(AT_SYMLINK_FOLLOW);
+        for (dir, name) in [(again, new), (here, shared)] {
+            calls.ask(Linkat, &[here, held, dir, name, follow], -EXDEV);
+        }
+        // A directory and a device have no seals.
+        calls.ask(Openat, &[here, null, is(O_RDWR)], 5);
+        for (fd, add) in [(4, P), (5, I)] {
+            calls.ask(Fcntl, &[is(fd), is(F_ADD_SEALS), is(F_SEAL_GROW)], add);
+            calls.ask(Fcntl, &[is(fd), is(F_GET_SEALS)], I);
+        }
+        calls.closes_from(3);
         calls
     }
 
@@ -9608,6 +10088,8 @@ impl Calls {
             (ZERO, PAGE, 0, 0, EINVAL),
             (WRITES, PAGE, MAP_PRIVATE, 0, EACCES),
             (NULL_DEVICE, PAGE, MAP_PRIVATE, 0, ENODEV),
+            (NULL_DEVICE, PAGE, MAP_SHARED, 0, ENODEV),
+            (WRITES, PAGE, MAP_SHARED, 0, EACCES),
         ] {
             let args = map(fd, length, flags, offset);
             calls.ask(Syscall::Mmap, &args, -errno);
@@ -9763,6 +10245,22 @@ impl Calls {
         for prot in [0, PROT_WRITE, RW] {
             let args = [0, PAGE, prot, COPY, WRITES, 0].map(Arg::Is);
             calls.ask(Syscall::Mmap, &args, -EACCES);
+        }
+        // What others see too is written to the file, so it has to be open for both.
+        for (prot, flags, fd, errno) in [
+            (RW, MAP_SHARED, READS, EACCES),
+            (RW, MAP_SHARED_VALIDATE, READS, EACCES),
+            (RW, MAP_SHARED, WRITES, EACCES),
+            (PROT_READ, MAP_SHARED, WRITES, EACCES),
+            (RW, MAP_SHARED, A_DIR, EACCES),
+            (PROT_READ, MAP_SHARED, A_DIR, ENODEV),
+            (RW, MAP_SHARED, 3, EACCES),
+            (PROT_READ, MAP_SHARED, 3, ENODEV),
+            (PROT_READ, MAP_SHARED, 4, EACCES),
+            (RW, MAP_SHARED, CLOSED, EBADF),
+        ] {
+            let args = [0, PAGE, prot, flags, fd, 0].map(Arg::Is);
+            calls.ask(Syscall::Mmap, &args, -errno);
         }
 
         // Memory of no file. The file and the bits that `prot` does not have do
@@ -10133,11 +10631,13 @@ impl Calls {
     }
 
     /// What Linux gives and nothing here does: memory that the program can
-    /// execute and that did not come with it (`FOS-INV-11`), 16 MiB at once, and
-    /// the bytes of a file back that a page had. It runs code of its own in the
-    /// page at `code_va`. The file `file` is made new and stays.
+    /// execute and that did not come with it (`FOS-INV-11`), memory that others
+    /// see too, 16 MiB at once, and the bytes of a file back that a page had. It
+    /// runs code of its own in the page at `code_va`. The file `file` is made new
+    /// and stays.
     pub fn refused_here(code_va: u64, file: &str) -> Self {
         const FILE: u64 = 5;
+        const SEALED: u64 = 6;
         const RW: u64 = PROT_READ | PROT_WRITE;
         const ANON: u64 = MAP_PRIVATE | MAP_ANONYMOUS;
         let is = Arg::Is;
@@ -10173,6 +10673,22 @@ impl Calls {
         let make = [here, path, is(O_RDWR | O_CREAT | O_TRUNC), is(0o600)];
         calls.ask(Syscall::Openat, &make, FILE as i64);
         calls.ask(Syscall::Pwrite64, &[is(FILE), head, is(8), NULL], 8);
+        // A seal against writes is in the way of none that is only read, or is not of the file.
+        calls.in_memory(MFD_ALLOW_SEALING, SEALED);
+        calls.seals(SEALED, F_SEAL_WRITE, 0, F_SEAL_WRITE);
+        for (flags, fd, prot) in [
+            (MAP_SHARED, FILE, PROT_READ),
+            (MAP_SHARED, FILE, RW),
+            (MAP_SHARED_VALIDATE, FILE, PROT_READ),
+            (MAP_SHARED_VALIDATE, FILE, RW),
+            (MAP_SHARED | MAP_ANONYMOUS, u64::MAX, PROT_READ),
+            (MAP_SHARED | MAP_ANONYMOUS, u64::MAX, RW),
+            (MAP_SHARED, SEALED, PROT_READ),
+            (MAP_SHARED | MAP_ANONYMOUS, SEALED, RW),
+        ] {
+            let args = [0, PAGE, prot, flags, fd, 0].map(Arg::Is);
+            calls.refuses(Syscall::Mmap, &args, -EINVAL);
+        }
         let three = calls.maps([0, 3 * PAGE, RW, ANON, u64::MAX, 0].map(Arg::Is));
         let at = |page: i64| Arg::Got(three, page * PAGE as i64);
         for page in [0, 2] {

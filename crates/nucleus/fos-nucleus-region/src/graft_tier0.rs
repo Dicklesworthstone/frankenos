@@ -10,11 +10,12 @@
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
-use self::file_calls::{FifoEnd, Found, Kind, Opening, Step};
+use self::file_calls::{FifoEnd, Found, Kind, Opening, Sealed, Step};
 use self::linux_abi::common::access_mode::{R_OK, W_OK, X_OK};
 use self::linux_abi::common::errno::ENXIO;
 use self::linux_abi::common::file_type::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK};
 use self::linux_abi::common::fs_magic::{PIPEFS_MAGIC, TMPFS_MAGIC};
+use self::linux_abi::common::seal::F_SEAL_SEAL;
 use self::linux_abi::common::st_flag::ST_NOATIME;
 use self::lock_calls::{Lock, Locks, Opened, Owner};
 use self::memory_calls::{Access, Heap};
@@ -1590,9 +1591,6 @@ impl Default for GraftTier0Runtime {
 /// Architectural user page granularity for W^X enforcement in `UserAddressSpace` (Plan §6.9).
 pub const USER_PAGE_SIZE: u64 = fos_frame_sync::PAGE_SIZE;
 
-/// Maximum in-memory `memfd` buffer size in the confined Tier 0 zone executor.
-const MEMFD_MAX_BYTES: usize = 4096;
-
 /// Default user stack top (16-byte aligned, strictly below `USER_VA_LIMIT`).
 pub const DEFAULT_ZONE_STACK_TOP: u64 = 0x0000_7FFF_E000_0000;
 
@@ -1999,10 +1997,6 @@ enum ZoneFdKind {
     GraftPipeWrite {
         graft_fd: i32,
         pipe: u64,
-    },
-    Memfd {
-        data: FallibleVec<u8>,
-        offset: usize,
     },
     Made(Made),
 }
@@ -2484,7 +2478,6 @@ impl<'a> ZoneProcIo<'a> {
             Stderr,
             Vfs { vfs_handle: u64, offset: usize },
             Pipe { graft_fd: i32 },
-            Memfd,
         }
         let action = match &self.openings.as_slice()[at].kind {
             ZoneFdKind::Stdin { .. } | ZoneFdKind::GraftPipeRead { .. } => return -EBADF,
@@ -2499,7 +2492,6 @@ impl<'a> ZoneProcIo<'a> {
             ZoneFdKind::GraftPipeWrite { graft_fd, .. } => Action::Pipe {
                 graft_fd: *graft_fd,
             },
-            ZoneFdKind::Memfd { .. } => Action::Memfd,
             // `wait_calls` writes to it.
             ZoneFdKind::Made(_) => return -EINVAL,
         };
@@ -2538,33 +2530,6 @@ impl<'a> ZoneProcIo<'a> {
                 Err(GraftError::Errno(e)) => -e,
                 Err(_) => -EINVAL,
             },
-            Action::Memfd => {
-                if let Some(opening) = self.openings.get_mut(at)
-                    && let ZoneFdKind::Memfd { data, offset } = &mut opening.kind
-                {
-                    let start = pos_override.unwrap_or(*offset);
-                    let end = start.saturating_add(src.len());
-                    if end > MEMFD_MAX_BYTES {
-                        return -EFBIG;
-                    }
-                    while data.len() < end {
-                        if data.try_push(0, budget).is_err() {
-                            return -ENOMEM;
-                        }
-                    }
-                    for (j, &b) in src.iter().enumerate() {
-                        if let Some(dst) = data.get_mut(start + j) {
-                            *dst = b;
-                        }
-                    }
-                    if pos_override.is_none() {
-                        *offset = end;
-                    }
-                    src.len() as i64
-                } else {
-                    -EBADF
-                }
-            }
         }
     }
 
@@ -2584,7 +2549,6 @@ impl<'a> ZoneProcIo<'a> {
             Stdin { offset: usize },
             Vfs { vfs_handle: u64, offset: usize },
             Pipe { graft_fd: i32 },
-            Memfd,
         }
         let action = match &self.openings.as_slice()[at].kind {
             ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
@@ -2600,7 +2564,6 @@ impl<'a> ZoneProcIo<'a> {
             ZoneFdKind::GraftPipeRead { graft_fd, .. } => Action::Pipe {
                 graft_fd: *graft_fd,
             },
-            ZoneFdKind::Memfd { .. } => Action::Memfd,
             // `wait_calls` reads from it.
             ZoneFdKind::Made(_) => return -EINVAL,
         };
@@ -2636,24 +2599,6 @@ impl<'a> ZoneProcIo<'a> {
                 Err(GraftError::Errno(e)) => -e,
                 Err(_) => -EINVAL,
             },
-            Action::Memfd => {
-                if let Some(opening) = self.openings.get_mut(at)
-                    && let ZoneFdKind::Memfd { data, offset } = &mut opening.kind
-                {
-                    let start = pos_override.unwrap_or(*offset);
-                    let avail = data.len().saturating_sub(start);
-                    let n = dst.len().min(avail);
-                    if let Some(from) = data.as_slice().get(start..start.saturating_add(n)) {
-                        dst[..n].copy_from_slice(from);
-                    }
-                    if pos_override.is_none() {
-                        *offset = start.saturating_add(n);
-                    }
-                    n as i64
-                } else {
-                    -EBADF
-                }
-            }
         }
     }
 
@@ -2683,7 +2628,6 @@ impl<'a> ZoneProcIo<'a> {
             ZoneFdKind::VfsFile {
                 node_key, offset, ..
             } => (vfs.node(*node_key).map_or(0, |n| n.size_bytes), *offset),
-            ZoneFdKind::Memfd { data, offset } => (data.len(), *offset),
             ZoneFdKind::Made(_) => return Err(-EINVAL),
         };
         Ok(size.saturating_sub(pos_override.unwrap_or(place)))
@@ -2872,20 +2816,6 @@ impl<'a> ZoneProcIo<'a> {
                 }
             }
 
-            Tier0Call::MemfdCreate => {
-                let name_ptr = args[0];
-                if mem.read_cstr(name_ptr, 128, budget).is_err() {
-                    return Ok(-EFAULT);
-                }
-                let kind = ZoneFdKind::Memfd {
-                    data: FallibleVec::new(),
-                    offset: 0,
-                };
-                let flags = O_RDWR | file_calls::largefile(self.isa);
-                let opened = self.open_fd(kind, flags, graft, budget);
-                Ok(opened.map_or_else(|e| e, i64::from))
-            }
-
             _ => graft
                 .dispatch_raw_trap(self.pid, nr, budget)
                 .map_err(GraftExecFault::Graft),
@@ -2990,10 +2920,16 @@ impl LabFiles<'_, '_> {
         }
     }
 
+    /// Whether the file came from `memfd_create`. It is none of the zone's files then.
+    fn is_nameless(&self, key: NodeKey) -> bool {
+        self.vfs.node(key).is_ok_and(|node| node.seals.is_some())
+    }
+
     /// The file whose mode or times a call changes. Doctrine C12: that is as much a
     /// change of the zone's files as any other. The lab keeps neither for a pipe.
     fn changing(&mut self, node: &LabNode) -> Result<NodeKey, i64> {
         match *node {
+            LabNode::File(key) if self.is_nameless(key) => Ok(key),
             _ if !self.io.zone_root_rights.contains(Rights::WRITE) => Err(-EACCES),
             LabNode::File(key) => Ok(key),
             LabNode::Pipe(_) => Err(self.missing(-EINVAL)),
@@ -3026,6 +2962,7 @@ impl LabFiles<'_, '_> {
                 .sum(),
             is_read_only: false,
             is_own: node.uid == self.io.uid,
+            sealed: sealed(&node),
         })
     }
 
@@ -3243,9 +3180,13 @@ impl LabFiles<'_, '_> {
 
     /// Whether the program can use `node` in all the ways of `need`, which are the
     /// bits of a mode: its zone was granted them, no label is in the way, and its
-    /// user is allowed them.
+    /// user is allowed them. A file from `memfd_create` is none of the zone's, so no
+    /// right of the zone is asked for.
     fn may(&self, node: &VfsNode, need: u16) -> Result<(), i64> {
-        let granted = self.io.zone_root_rights;
+        let granted = match node.seals {
+            Some(_) => Rights::READ.union(Rights::WRITE),
+            None => self.io.zone_root_rights,
+        };
         let user = PosixCred {
             uid: self.io.uid,
             gid: self.io.gid,
@@ -3316,7 +3257,6 @@ impl LabFiles<'_, '_> {
         let start = end.or(at).unwrap_or(place);
         let room = match self.kind(fd) {
             Some(ZoneFdKind::VfsFile { .. }) => VFS_FILE_MAX_BYTES.saturating_sub(start as usize),
-            Some(ZoneFdKind::Memfd { .. }) => MEMFD_MAX_BYTES.saturating_sub(start as usize),
             _ => VFS_FILE_MAX_BYTES,
         };
         if room == 0 {
@@ -3388,7 +3328,6 @@ impl file_calls::Files for LabFiles<'_, '_> {
                 };
                 Open::new(kind, *can_read, *can_write)
             }
-            ZoneFdKind::Memfd { .. } => Open::new(Kind::File, true, true),
             ZoneFdKind::Made(_) => Open::new(Kind::Counter, true, true),
         })
     }
@@ -3401,7 +3340,6 @@ impl file_calls::Files for LabFiles<'_, '_> {
                 let node = self.vfs.node(*node_key);
                 (*offset, node.map_or(0, |n| n.size_bytes))
             }
-            Some(ZoneFdKind::Memfd { data, offset }) => (*offset, data.len()),
             _ => (0, 0),
         };
         (place as u64, Some(size as u64))
@@ -3409,8 +3347,7 @@ impl file_calls::Files for LabFiles<'_, '_> {
 
     fn set_place(&mut self, fd: u32, place: u64) {
         if let Some(opening) = self.opening_mut(fd)
-            && let ZoneFdKind::VfsFile { offset, .. } | ZoneFdKind::Memfd { offset, .. } =
-                &mut opening.kind
+            && let ZoneFdKind::VfsFile { offset, .. } = &mut opening.kind
         {
             *offset = place as usize;
         }
@@ -3452,18 +3389,6 @@ impl file_calls::Files for LabFiles<'_, '_> {
                     Err(VfsError::PermissionDenied) => -EACCES,
                     Err(_) => -EINVAL,
                 }
-            }
-            ZoneFdKind::Memfd { .. } if size > MEMFD_MAX_BYTES => -EFBIG,
-            ZoneFdKind::Memfd { data, .. } => {
-                while data.len() > size {
-                    let _ = data.pop();
-                }
-                while data.len() < size {
-                    if data.try_push(0, self.budget).is_err() {
-                        return Ok(-ENOMEM);
-                    }
-                }
-                0
             }
             _ => -EINVAL,
         })
@@ -3538,6 +3463,53 @@ impl file_calls::Files for LabFiles<'_, '_> {
     }
 
     fn refuse_control(&mut self, _: u64) -> Result<i64, Self::Stop> {
+        Ok(self.missing(-EINVAL))
+    }
+
+    fn sealed(&self, fd: u32) -> Option<Sealed> {
+        match *self.kind(fd)? {
+            ZoneFdKind::VfsFile { node_key, .. } => sealed(&self.vfs.node(node_key).ok()?),
+            _ => None,
+        }
+    }
+
+    fn seal(&mut self, fd: u32, seals: u64) -> Result<(), i64> {
+        let Some(&ZoneFdKind::VfsFile { node_key, .. }) = self.kind(fd) else {
+            return Err(-EBADF);
+        };
+        self.vfs.set_seals(node_key, seals).map_err(vfs_errno)
+    }
+
+    /// It is memory of the program and none of the zone's files, so it takes no right of
+    /// the zone. Nothing in the lab shows its name.
+    fn open_nameless(&mut self, _: &[u8], how: (u16, u64), flags: u64) -> Result<u32, i64> {
+        let ino = self.io.next_inode_id;
+        self.io.next_inode_id += 1;
+        let user = PosixCred {
+            uid: self.io.uid,
+            gid: self.io.gid,
+        };
+        let root = self.io.zone_root_key;
+        let made = self.vfs.create_nameless(root, ino, user, how, self.budget);
+        let key = made.map_err(vfs_errno)?;
+        let opened = self.open_node(key, Rights::READ.union(Rights::WRITE), None);
+        let vfs_handle = opened.inspect_err(|_| self.vfs.forget_nameless(key))?;
+        let kind = ZoneFdKind::VfsFile {
+            vfs_handle,
+            node_key: key,
+            fifo: None,
+            offset: 0,
+            can_read: true,
+            can_write: true,
+        };
+        let opened = self.io.open_fd(kind, flags, self.graft, self.budget);
+        if opened.is_err() {
+            self.vfs.close_handle(vfs_handle).map_err(vfs_errno)?;
+        }
+        opened.map(|fd| fd as u32)
+    }
+
+    fn refuse_huge(&mut self) -> Result<i64, Self::Stop> {
         Ok(self.missing(-EINVAL))
     }
 
@@ -3912,10 +3884,15 @@ impl name_calls::Names for LabFiles<'_, '_> {
         done.map(|_| ()).map_err(|error| self.unresolved(error))
     }
 
-    /// A pipe is in a file system of its own.
+    /// Pipes are in a file system of their own, and so are the files without a name.
     fn kept_in(&mut self, node: &LabNode) -> Result<FileSystem, i64> {
+        let id = match *node {
+            LabNode::File(key) if self.is_nameless(key) => 2,
+            LabNode::File(_) => 0,
+            LabNode::Pipe(_) => 1,
+        };
         Ok(FileSystem {
-            id: matches!(node, LabNode::Pipe(_)).into(),
+            id,
             is_read_only: false,
         })
     }
@@ -3934,6 +3911,7 @@ impl name_calls::Names for LabFiles<'_, '_> {
                         may: R_OK | W_OK,
                         is_read_only: false,
                         is_own: true,
+                        sealed: None,
                     });
                 }
                 // The lab knows no mode for the others.
@@ -4059,8 +4037,9 @@ impl stat_calls::Stats for LabFiles<'_, '_> {
         };
         let node = self.vfs.node(key).map_err(vfs_errno)?;
         let size = node.size_bytes as u64;
+        let device = if node.seals.is_some() { 3 } else { 1 };
         Ok(About {
-            device: 1,
+            device,
             file: key.inode_id,
             mode: Self::file_type(node.kind) | node.mode,
             links: self.vfs.links(key),
@@ -4072,7 +4051,7 @@ impl stat_calls::Stats for LabFiles<'_, '_> {
             block: LAB_BLOCK,
             times: node.times,
             born: Some(node.born),
-            mount: 1,
+            mount: device.into(),
         })
     }
 
@@ -4112,6 +4091,15 @@ impl stat_calls::Stats for LabFiles<'_, '_> {
 const SECTOR: u32 = 512;
 /// The bytes that a file of the lab takes up at least, unless it is empty.
 const LAB_BLOCK: u32 = 8 * SECTOR;
+
+/// All files of the lab are in memory, and those that have a name are sealed against seals.
+fn sealed(node: &VfsNode) -> Option<Sealed> {
+    (node.kind == NodeKind::File).then(|| Sealed {
+        seals: node.seals.unwrap_or(F_SEAL_SEAL),
+        mode: node.mode,
+        size: node.size_bytes as u64,
+    })
+}
 
 /// A name that [`LabFiles::path_at`] let through is text.
 fn name_of<'a>(at: At<'a, NodeKey>) -> Result<&'a str, i64> {
@@ -4200,6 +4188,11 @@ impl memory_calls::Memory for LabFiles<'_, '_> {
     }
 
     fn refuse_discard(&mut self) -> Result<Result<(), i64>, Self::Stop> {
+        let told = self.missing(-EINVAL);
+        Ok(if told == -EINVAL { Ok(()) } else { Err(told) })
+    }
+
+    fn refuse_shared(&mut self) -> Result<Result<(), i64>, Self::Stop> {
         let told = self.missing(-EINVAL);
         Ok(if told == -EINVAL { Ok(()) } else { Err(told) })
     }
@@ -6135,6 +6128,7 @@ pub fn verify_generated_abi_dispatch_both_isas() -> Result<(), (TargetIsa, Tier0
 
         // Rewind to 0 and test Writev with iov0.len = 300 + iov1 = "FOS". Linux moves all 303
         // bytes; the lab used to stop at 256, the size of the pieces it moves (`fos-gmu0o.3.7`).
+        // A file of the lab holds no more than that, so only the output takes them all.
         assert_eq!(
             io.dispatch_syscall(
                 syscall_nr(Tier0Call::Lseek)?,
@@ -6158,29 +6152,31 @@ pub fn verify_generated_abi_dispatch_both_isas() -> Result<(), (TargetIsa, Tier0
             .expect("cw1 base");
         mem.write_u64_le(iov_cap_w + iov_stride as u64 + iov_len_off as u64, 3)
             .expect("cw1 len");
-        let cw_n = io
-            .dispatch_syscall(
-                syscall_nr(Tier0Call::Writev)?,
-                [mfd as u64, iov_cap_w, 2, 0, 0, 0],
-                &mut mem,
-                &mut exec.vfs,
-                &mut exec.graft,
-                &mut budget,
-            )
-            .expect("long writev");
-        assert_eq!(cw_n, 303);
-        // Cut the memfd to 260 bytes, rewind to 0, then Readv with iov0.len=300 + iov1=4B
+        for (fd, want) in [(1, 303), (mfd as u64, VFS_FILE_MAX_BYTES as i64)] {
+            let cw_n = io
+                .dispatch_syscall(
+                    syscall_nr(Tier0Call::Writev)?,
+                    [fd, iov_cap_w, 2, 0, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("long writev");
+            assert_eq!(cw_n, want, "to {fd}");
+        }
+        // Cut the memfd to 200 bytes, rewind to 0, then Readv with iov0.len=300 + iov1=4B
         // sentinel: iov0 comes up short, which MUST end the call and leave iov1 untouched!
         let cut = io
             .dispatch_syscall(
                 syscall_nr(Tier0Call::Ftruncate)?,
-                [mfd as u64, 260, 0, 0, 0, 0],
+                [mfd as u64, 200, 0, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
                 &mut exec.graft,
                 &mut budget,
             )
-            .expect("cut to 260");
+            .expect("cut to 200");
         assert_eq!(cut, 0);
         assert_eq!(
             io.dispatch_syscall(
@@ -6219,10 +6215,10 @@ pub fn verify_generated_abi_dispatch_both_isas() -> Result<(), (TargetIsa, Tier0
                 &mut budget,
             )
             .expect("short readv");
-        assert_eq!(cr_n, 260);
-        let mut got = [0u8; 260];
+        assert_eq!(cr_n, 200);
+        let mut got = [0u8; 200];
         mem.read_bytes(big_dst_va, &mut got).expect("read iov0");
-        assert_eq!(got, [b'X'; 260]);
+        assert_eq!(got, [b'X'; 200]);
         let mut sent_after = [0u8; 4];
         mem.read_bytes(sent_dst_va, &mut sent_after)
             .expect("read sentinel");
@@ -6230,8 +6226,8 @@ pub fn verify_generated_abi_dispatch_both_isas() -> Result<(), (TargetIsa, Tier0
 
         // Regression: far past the end of a memfd there is nothing to read, by place or by
         // offset, and Linux does not look at the buffer. The lab used to panic here.
-        // Where the bytes would pass the last place that any file has, Linux says -EINVAL. A
-        // memfd of the lab may get no larger than `MEMFD_MAX_BYTES`, and then -EFBIG is right.
+        // Where the bytes would pass the last place that any file has, Linux says -EINVAL. A file
+        // of the lab may get no larger than `VFS_FILE_MAX_BYTES`, and then -EFBIG is right.
         let last = i64::MAX as u64;
         let mfd = mfd as u64;
         for (call, args, want) in [

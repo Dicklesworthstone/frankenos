@@ -6972,6 +6972,70 @@ fn fos_9tcu_names_and_openings_keep_one_charge() {
     fs.verify_invariants().unwrap();
 }
 
+/// The home pays for it as for any other file, no directory has it, and only it has seals.
+#[test]
+fn fos_gmu0o_3_7_a_file_without_a_name_goes_with_its_last_opening() {
+    use fos_nucleus_region::memfs_pipe::{MemfsError as Error, MemfsRuntime, MountBacking};
+    use fos_nucleus_region::vfs::Moment;
+    let date = Moment::default();
+    let mut a = AllocBudget::unlimited();
+    let mut fs = MemfsRuntime::new();
+    let files = MountBacking::MemoryFiles {
+        region: 7,
+        slots: 1,
+    };
+    fs.create_region(7, 8, &mut a).unwrap();
+    fs.create_mount(5, files, &mut a).unwrap();
+    // Neither a label nor an inode is left of one that could not be made.
+    for nth in [1, 2] {
+        let mut fail = AllocBudget::fail_from(nth);
+        let made = fs.create_unnamed(7, b"m", (0o777, 0), date, &mut fail);
+        assert_eq!(made, Err(Error::OutOfMemory), "{nth}");
+        fs.verify_invariants().unwrap();
+    }
+
+    let made = fs.create_unnamed(7, b"a/\xff", (0o666, 32), date, &mut a);
+    let file = made.unwrap();
+    let info = fs.file_info(file).unwrap();
+    assert_eq!(
+        (info.links, info.mode, info.size, info.seals),
+        (0, 0o666, 0, Some(32))
+    );
+    assert_eq!(fs.file_label(file).unwrap(), b"a/\xff");
+    assert_eq!(fs.names(5).count(), 0);
+    assert_eq!(fs.free_inodes(5).unwrap(), 1);
+    let named = fs.link_mem_file(5, file, "n", date, &mut a);
+    assert_eq!(named, Err(Error::InvalidConfig));
+    fs.set_file_seals(file, 33).unwrap();
+    assert_eq!(fs.file_info(file).unwrap().seals, Some(33));
+
+    let other = fs.create_named(5, "n", 0o600, date, &mut a).unwrap();
+    assert_eq!(fs.file_info(other).unwrap().seals, None);
+    assert_eq!(fs.file_label(other).unwrap(), b"");
+    assert_eq!(fs.set_file_seals(other, 1), Err(Error::InvalidConfig));
+    assert_eq!(fs.file_info(other).unwrap().seals, None);
+
+    // Both have the bytes of one home.
+    fs.write_mem_file(file, b"01234", &mut a).unwrap();
+    let too_many = fs.write_mem_file(other, b"0123", &mut a);
+    assert_eq!(too_many, Err(Error::BudgetExhausted));
+    fs.write_mem_file(other, b"012", &mut a).unwrap();
+    fs.close_mem_file(other).unwrap();
+    fs.retire_files(5).unwrap();
+    assert_eq!(fs.region_budget(7).unwrap().used_bytes, 5);
+    fs.open_mem_file(file).unwrap();
+    fs.close_mem_file(file).unwrap();
+    assert_eq!(fs.read_mem_file(file).unwrap(), b"01234");
+    assert!(fs.close_region(7).is_err());
+    fs.close_mem_file(file).unwrap();
+    assert_eq!(fs.file_info(file), Err(Error::HandleInvalid));
+    assert_eq!(fs.region_budget(7).unwrap().used_bytes, 0);
+    fs.close_region(7).unwrap();
+    let late = fs.create_unnamed(7, b"m", (0o777, 0), date, &mut a);
+    assert_eq!(late, Err(Error::RegionClosed));
+    fs.verify_invariants().unwrap();
+}
+
 /// Refuse separately at the directory entry, inode and file body allocations.
 #[test]
 fn fos_9tcu_refused_growth_and_publication_are_atomic() {

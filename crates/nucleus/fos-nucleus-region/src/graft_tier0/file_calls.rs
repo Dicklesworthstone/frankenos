@@ -7,6 +7,7 @@
 //! The order was asked of a running Linux. The questions and the answers are in
 //! `linux_calls.rs`.
 
+use super::USER_PAGE_SIZE;
 use super::calls::Program;
 use super::linux_abi::{
     Syscall, aarch64,
@@ -18,6 +19,7 @@ use super::linux_abi::{
         },
         fcntl::{F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL},
         fd_flag::FD_CLOEXEC,
+        memfd_flag::{MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_EXEC, MFD_HUGETLB, MFD_NOEXEC_SEAL},
         open::{
             O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NOATIME, O_NOCTTY,
             O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
@@ -28,6 +30,10 @@ use super::linux_abi::{
             RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS,
             RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
         },
+        seal::{
+            F_SEAL_EXEC, F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE,
+        },
+        seals::{F_ADD_SEALS, F_GET_SEALS},
         seek::{SEEK_CUR, SEEK_END, SEEK_SET},
         sync_range::{
             SYNC_FILE_RANGE_WAIT_AFTER, SYNC_FILE_RANGE_WAIT_BEFORE, SYNC_FILE_RANGE_WRITE,
@@ -37,6 +43,7 @@ use super::linux_abi::{
 };
 use super::wait_calls::{READS, WRITES};
 use crate::elf_loader::TargetIsa;
+use core::cmp::Ordering;
 use core::ops::RangeInclusive;
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
@@ -95,6 +102,32 @@ pub enum Way {
 /// A piece of the program's memory: where it starts, and its bytes.
 pub type Part = (u64, u64);
 
+/// A file in memory, as far as its seals go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sealed {
+    /// Which changes it refuses for good, from [`F_SEAL_SEAL`] to [`F_SEAL_EXEC`].
+    pub seals: u64,
+    /// Who may do what with it, without the type of file.
+    pub mode: u16,
+    /// How many bytes it has.
+    pub size: u64,
+}
+
+impl Sealed {
+    /// Whether it may have `size` bytes from now on.
+    pub fn may_have(self, size: u64) -> bool {
+        let barred = match size.cmp(&self.size) {
+            Ordering::Less => F_SEAL_SHRINK,
+            Ordering::Equal => 0,
+            Ordering::Greater => F_SEAL_GROW,
+        };
+        self.seals & barred == 0
+    }
+}
+
+/// The name that `memfd_create` gives a file is shorter than this.
+pub const MAX_NAMELESS: usize = 250;
+
 /// The files of the process that made the call.
 pub trait Files: Program {
     /// The open file that `fd` names, if a program can use it: one that was
@@ -152,6 +185,23 @@ pub trait Files: Program {
     /// Write down that the program asked `fcntl` for `command`, and that Linux may
     /// do it and nothing here does. The answer is what the program is told.
     fn refuse_control(&mut self, command: u64) -> Result<i64, Self::Stop>;
+
+    /// The seals of the file that `fd` names, or `None` if it is none that has any. One
+    /// in memory that got its name from a directory has [`F_SEAL_SEAL`] and no other.
+    fn sealed(&self, fd: u32) -> Option<Sealed>;
+    /// Let that file have `seals`, whichever descriptor names it. The caller has seen that
+    /// it may have more.
+    fn seal(&mut self, fd: u32, seals: u64) -> Result<(), i64>;
+
+    /// Open a new file in memory, empty and in no directory, on the lowest free
+    /// descriptor, or say with which negative errno that failed. It goes with the last
+    /// descriptor. `/proc` shows it as `name`, which can have any bytes but NUL. It starts
+    /// with this mode and these seals.
+    fn open_nameless(&mut self, name: &[u8], file: (u16, u64), flags: u64) -> Result<u32, i64>;
+
+    /// Write down that the program asked for a file in huge pages, which nothing here
+    /// has. The answer is what the program is told.
+    fn refuse_huge(&mut self) -> Result<i64, Self::Stop>;
 
     /// Put the path of the working directory at the start of `into`, without a
     /// NUL, and say how long it is, also if it does not fit. One that was removed has
@@ -220,6 +270,7 @@ pub fn answer<F: Files>(
         Syscall::Dup3 if low(args[2]) & !O_CLOEXEC != 0 || args[1] as u32 == fd => -EINVAL,
         Syscall::Dup3 => copy_to(files, fd, args[1] as u32, low(args[2]) != 0),
         Syscall::Fcntl => fcntl(files, fd, low(args[1]), args[2])?,
+        Syscall::MemfdCreate => memfd_create(files, args[0], low(args[1]))?,
         _ => return Ok(None),
     };
     Ok(Some(value))
@@ -282,8 +333,133 @@ fn fcntl<F: Files>(files: &mut F, fd: u32, command: u64, value: u64) -> Result<i
         // A path alone takes no other command (`open(2)`).
         _ if flags & O_PATH != 0 => -EBADF,
         F_SETFL => return set_flags(files, fd, flags, value),
+        F_GET_SEALS => files.sealed(fd).map_or(-EINVAL, |file| file.seals as i64),
+        F_ADD_SEALS => add_seals(files, fd, flags, low(value)),
         _ => return files.refuse_control(command),
     })
+}
+
+/// `F_ADD_SEALS`. Nothing here maps a file so that others see what is written, so there
+/// is never a mapping that stands in the way of a seal.
+fn add_seals<F: Files>(files: &mut F, fd: u32, flags: u64, more: u64) -> i64 {
+    const CHANGES: u64 = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+    if ![O_WRONLY, O_RDWR].contains(&(flags & O_ACCMODE)) {
+        return -EPERM;
+    }
+    let known = more & !(F_SEAL_SEAL | F_SEAL_EXEC | CHANGES) == 0;
+    let Some(Sealed { seals, mode, .. }) = files.sealed(fd).filter(|_| known) else {
+        return -EINVAL;
+    };
+    if seals & F_SEAL_SEAL != 0 {
+        return -EPERM;
+    }
+    // A program that is to stay one is to stay the same one too.
+    let whole = if more & F_SEAL_EXEC != 0 && mode & MAY_RUN != 0 {
+        CHANGES
+    } else {
+        0
+    };
+    let sealed = files.seal(fd, seals | more | whole);
+    sealed.map_or_else(|errno| errno, |()| 0)
+}
+
+/// The bits of a mode that let somebody run the file.
+pub(super) const MAY_RUN: u16 = 0o111;
+
+/// `memfd_create`: a file in memory that has a name only for `/proc` to show.
+#[inline(never)]
+fn memfd_create<F: Files>(files: &mut F, name_va: u64, flags: u64) -> Result<i64, F::Stop> {
+    const MODES: u64 = MFD_EXEC | MFD_NOEXEC_SEAL;
+    let is_huge = flags & MFD_HUGETLB != 0;
+    let more = flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MODES | MFD_HUGETLB) != 0;
+    if flags & MODES == MODES || more && !is_huge {
+        return Ok(-EINVAL);
+    }
+    if more {
+        // They may say how large the pages are to be, and Linux knows some of those.
+        return files.refuse_huge();
+    }
+    let mut name = [0u8; MAX_NAMELESS];
+    let len = match read_nameless(files, name_va, &mut name)? {
+        Ok(len) => len,
+        Err(errno) => return Ok(errno),
+    };
+    if is_huge {
+        return match free_from(files, 0) {
+            Ok(_) => files.refuse_huge(),
+            Err(errno) => Ok(errno),
+        };
+    }
+    // To seal it as nothing to run is a seal, so more may follow.
+    let (seals, mode) = match flags & (MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING) {
+        0 => (F_SEAL_SEAL, 0o777),
+        MFD_ALLOW_SEALING => (0, 0o777),
+        _ => (F_SEAL_EXEC, 0o666),
+    };
+    let on_exec = if flags & MFD_CLOEXEC != 0 {
+        O_CLOEXEC
+    } else {
+        0
+    };
+    let opening = O_RDWR | largefile(files.isa()) | on_exec;
+    let opened = files.open_nameless(&name[..len], (mode, seals), opening);
+    Ok(opened.map_or_else(|errno| errno, i64::from))
+}
+
+/// How long the name at `va` is, which is then in `name`. Its bytes are looked at one
+/// page after the other, as the memory may end after them.
+fn read_nameless<F: Files>(
+    files: &mut F,
+    va: u64,
+    name: &mut [u8; MAX_NAMELESS],
+) -> Result<Result<usize, i64>, F::Stop> {
+    let mut done = 0;
+    while done < MAX_NAMELESS {
+        let Some(from) = va.checked_add(done as u64) else {
+            return Ok(Err(-EFAULT));
+        };
+        let page = (USER_PAGE_SIZE - from % USER_PAGE_SIZE) as usize;
+        let end = MAX_NAMELESS.min(done + page);
+        let piece = &mut name[done..end];
+        if let Err(errno) = files.read(from, piece)? {
+            return Ok(Err(errno));
+        }
+        if let Some(len) = piece.iter().position(|&byte| byte == 0) {
+            return Ok(Ok(done + len));
+        }
+        done = end;
+    }
+    Ok(Err(-EINVAL))
+}
+
+/// What a program is told that writes `parts` to a file whose seals forbid it. Then none
+/// of the bytes is written, also of those that stand before the end of the file.
+fn refused_by_seals<F: Files>(
+    files: &mut F,
+    fd: u32,
+    at: Option<u64>,
+    parts: &[Part],
+) -> Result<Option<i64>, F::Stop> {
+    let total = parts
+        .iter()
+        .fold(0u64, |sum, part| sum.saturating_add(part.1));
+    let first = parts.iter().find(|part| part.1 != 0);
+    let (Some(file), Some(&(va, _))) = (files.sealed(fd), first) else {
+        return Ok(None);
+    };
+    let appends = files.flags(fd).is_some_and(|flags| flags & O_APPEND != 0);
+    let start = if appends {
+        file.size
+    } else {
+        at.unwrap_or(files.place(fd).0)
+    };
+    let end = start.saturating_add(total).max(file.size);
+    if file.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) == 0 && file.may_have(end) {
+        return Ok(None);
+    }
+    // Memory that is not there counts more.
+    let there = files.read(va, &mut [0])?;
+    Ok(Some(there.err().unwrap_or(-EPERM)))
 }
 
 /// `F_SETFL`. The access mode stays, and so do all flags that say how a file was
@@ -386,7 +562,22 @@ fn one_part<F: Files>(
     if open.kind == Kind::Dir {
         return Ok(-EISDIR);
     }
-    files.transfer(fd, way, at, &[part])
+    move_parts(files, fd, (way, open.kind), at, &[part])
+}
+
+fn move_parts<F: Files>(
+    files: &mut F,
+    fd: u32,
+    (way, kind): (Way, Kind),
+    at: Option<u64>,
+    parts: &[Part],
+) -> Result<i64, F::Stop> {
+    if (way, kind) == (Way::Write, Kind::File)
+        && let Some(errno) = refused_by_seals(files, fd, at, parts)?
+    {
+        return Ok(errno);
+    }
+    files.transfer(fd, way, at, parts)
 }
 
 /// The whole list is read and checked before any byte moves.
@@ -421,7 +612,7 @@ fn many_parts<F: Files>(
     if open.kind == Kind::Dir {
         return Ok(-EISDIR);
     }
-    files.transfer(fd, way, at, parts.as_slice())
+    move_parts(files, fd, (way, open.kind), at, parts.as_slice())
 }
 
 /// The parts of a call and how many bytes they cover, or a negative errno.
@@ -567,6 +758,9 @@ fn ftruncate<F: Files>(files: &mut F, fd: u32, size: i64) -> Result<i64, F::Stop
     };
     if open.kind != Kind::File || open.writes.is_err() {
         return Ok(-EINVAL);
+    }
+    if files.sealed(fd).is_some_and(|file| !file.may_have(size)) {
+        return Ok(-EPERM);
     }
     files.resize(fd, size)
 }
@@ -1023,6 +1217,7 @@ mod tests {
 
     use super::*;
     use crate::graft_tier0::linux_calls::Calls;
+    use fos_nucleus_object::Rights;
 
     #[test]
     fn fos_gmu0o_3_7_the_lab_answers_on_files_as_linux_does() {
@@ -1032,6 +1227,9 @@ mod tests {
                 Calls::fifos(isa, "/files"),
                 Calls::flags(isa, "/calls", "/files"),
                 Calls::descriptors(isa, "/calls"),
+                Calls::files_in_memory(isa),
+                Calls::sealed_against_no_memory(-EFAULT),
+                Calls::named_in_memory("/named"),
             ] {
                 let wrong = calls.wrong_in_the_lab(isa);
                 assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
@@ -1129,6 +1327,45 @@ mod tests {
             assert!(wrong.is_empty(), "{wrong:#?}");
             let calls = Calls::descriptors(isa, "/dev/null");
             let wrong = calls.wrong_on_this_linux("descriptors");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "asks a Linux kernel")]
+    fn fos_gmu0o_3_7_this_linux_answers_on_files_in_memory_as_recorded() {
+        #[cfg(target_os = "linux")]
+        {
+            extern crate std;
+            use crate::graft_tier0::linux_calls::{place_to_work, this_isa, this_version};
+            use std::fs;
+
+            let isa = this_isa();
+            // The bits of a mode that let nobody run a file came with 6.3.
+            if this_version() < (6, 3) {
+                return;
+            }
+            let wrong = Calls::files_in_memory(isa).wrong_on_this_linux("in-memory");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            let wrong = Calls::uses_a_file_in_memory().wrong_on_this_linux("uses-in-memory");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            // 6.12 and 7.0 were asked.
+            let refused = if this_version() < (7, 0) {
+                -EFAULT
+            } else {
+                -EPERM
+            };
+            let calls = Calls::sealed_against_no_memory(refused);
+            let wrong = calls.wrong_on_this_linux("sealed-no-memory");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            let dir = place_to_work("in-memory", |_| true);
+            let calls = Calls::files_in_memory_of_proc(isa, dir.to_str().unwrap());
+            let wrong = calls.wrong_on_this_linux("in-memory-of-proc");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            // Nothing is left there.
+            fs::remove_dir(&dir).unwrap();
+            let named = std::format!("/dev/shm/fos-{}", std::process::id());
+            let wrong = Calls::named_in_memory(&named).wrong_on_this_linux("named-in-memory");
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
     }
@@ -1231,8 +1468,13 @@ mod tests {
             }
             // Doctrine C12: a file that a zone may make is no way around what it may not read.
             let calls = Calls::opens_without_a_right_to_read("/files");
-            let wrong = calls.wrong_in_a_zone(isa, fos_nucleus_object::Rights::WRITE);
+            let wrong = calls.wrong_in_a_zone(isa, Rights::WRITE);
             assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
+            // One in memory is none of the zone's files.
+            for rights in [Rights::READ, Rights::WRITE] {
+                let wrong = Calls::uses_a_file_in_memory().wrong_in_a_zone(isa, rights);
+                assert!(wrong.is_empty(), "{isa:?}, {rights:?}: {wrong:#?}");
+            }
         }
     }
 
@@ -1460,6 +1702,11 @@ mod tests {
         for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
             Calls::fifos(isa, "/files").assert_each_mistake_shows(0);
         }
+        Calls::files_in_memory(TargetIsa::Aarch64).assert_each_mistake_shows(0);
+        Calls::uses_a_file_in_memory().assert_each_mistake_shows(0);
+        Calls::files_in_memory_of_proc(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
+        Calls::sealed_against_no_memory(-EPERM).assert_each_mistake_shows(0);
+        Calls::named_in_memory("/named").assert_each_mistake_shows(0);
         Calls::other_files(TargetIsa::X86_64).assert_each_mistake_shows(0);
         Calls::flags(TargetIsa::X86_64, "/calls", "/files").assert_each_mistake_shows(0);
         Calls::paths(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);

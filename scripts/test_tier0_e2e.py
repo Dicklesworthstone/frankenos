@@ -634,6 +634,38 @@ def _(t: Table) -> None:
     t.close(copy, fd)
 
 
+@probe("fcntl:seals")
+def _(t: Table) -> None:
+    pipe = t.pipe()
+    fd = t.call("memfd_create", t.text("t0"), t.MFD_CLOEXEC | t.MFD_ALLOW_SEALING)
+    t.call("write", fd, t.data(b"sealed"), 6)
+    t.call("fcntl", fd, t.F_GET_SEALS, 0)
+    t.call("fcntl", fd, t.F_ADD_SEALS, t.F_SEAL_SHRINK | t.F_SEAL_GROW)
+    for size in (3, 6, 9):
+        t.call("ftruncate", fd, size)
+    t.call("pwrite64", fd, t.data(b"S"), 1, 0)
+    t.call("pwrite64", fd, t.data(b"D!"), 2, 5)
+    t.call("fcntl", fd, t.F_ADD_SEALS, t.F_SEAL_WRITE | t.F_SEAL_SEAL)
+    t.call("pwrite64", fd, t.data(b"s"), 1, 0)
+    t.call("fcntl", fd, t.F_ADD_SEALS, t.F_SEAL_EXEC)
+    t.call("fcntl", fd, t.F_GET_SEALS, 0)
+    t.call("fstat", fd, t.stat())
+    # A copy of its own can still change, and the file does not.
+    there = t.call("mmap", 0, 4096, t.PROT_READ | t.PROT_WRITE, t.MAP_PRIVATE, fd, 0, rule="set")
+    t.call("write", pipe[1], t.data(b"copy"), 4)
+    t.call("read", pipe[0], there, 4)
+    t.show(pipe, there, 8)
+    t.call("munmap", there, 4096)
+    t.call("pread64", fd, t.out(8), 8, 0)
+    t.close(fd)
+    # One that is not made for seals has the seal that ends all sealing.
+    fd = t.call("memfd_create", t.text("t0"), 0)
+    t.call("fcntl", fd, t.F_GET_SEALS, 0)
+    t.call("fcntl", fd, t.F_ADD_SEALS, t.F_SEAL_WRITE)
+    t.close(fd, *pipe)
+    t.call("memfd_create", t.text("t0"), 0x20)
+
+
 @probe("close_range")
 def _(t: Table) -> None:
     fd = t.file("close_range.f")

@@ -591,6 +591,7 @@ ISOLATED = {
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_the_lab_answers_on_files_as_linux_does",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_the_lab_opens_paths_as_linux_does",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_answers_on_files_as_recorded",
+                "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_answers_on_files_in_memory_as_recorded",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_answers_on_other_files_as_recorded",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_decides_each_open_the_same",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_this_linux_opens_paths_as_recorded",
@@ -616,6 +617,7 @@ ISOLATED = {
                 "net_proto::receive_tests::fos_rhdgw_a_waiting_connection_keeps_a_caller_and_a_datagram",
                 "net_proto::receive_tests::fos_rhdgw_a_full_socket_cannot_displace_another_or_survive_close",
                 "net_proto::receive_tests::fos_rhdgw_closed_and_listening_ports_answer_only_valid_requests",
+                "vfs::tests::fos_gmu0o_3_7_a_file_without_a_name_is_gone_with_its_last_handle",
             ],
             "rtm07_route": [
                 "a_request_reaches_only_the_instance_that_is_ready",
@@ -662,6 +664,7 @@ ISOLATED = {
             "nuc02": [
                 "fos_9tcu_names_and_openings_keep_one_charge",
                 "fos_9tcu_refused_growth_and_publication_are_atomic",
+                "fos_gmu0o_3_7_a_file_without_a_name_goes_with_its_last_opening",
                 "fos_7t7q_u2qg_funded_tree_carving_memory_guarantees_and_rollback",
                 "fos_we21_r8g6_guests_obligations_and_injected_leaks",
                 "fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
@@ -1256,6 +1259,7 @@ ISOLATED = {
                 "nucleus::zone_files::tests::fos_9xdjs_2_processor_sets_and_lists",
                 "nucleus::zone_files::tests::fos_9xdjs_2_every_tier_0_path_is_there",
                 "nucleus::zone_files::tests::fos_9xdjs_2_what_is_not_the_zones_is_not_there",
+                "nucleus::zone_files::tests::fos_gmu0o_3_7_what_a_process_has_is_for_those_with_no_rules_of_their_own",
                 "nucleus::zone_files::tests::fos_9xdjs_2_a_program_has_its_strings_in_one_piece",
                 "nucleus::zone_files::tests::fos_6e1q9_a_pinned_program_learns_where_it_finds_itself",
                 "nucleus::zone_files::tests::fos_9xdjs_2_affinity_is_the_grant",

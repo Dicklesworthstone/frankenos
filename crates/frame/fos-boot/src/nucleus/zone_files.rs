@@ -13,6 +13,7 @@ use fos_frame_api::trap::{ArmProcessor, Machine, Processor, X86Processor};
 use fos_nucleus_region::graft_tier0::console::Console;
 use fos_nucleus_region::memfs_pipe::{MemfsError, MemfsRuntime, MountBacking};
 use linux_abi::common::ioctl::{FIOCLEX, FIONBIO, FIONCLEX, FIONREAD};
+use linux_abi::common::seal::F_SEAL_SEAL;
 
 use super::*;
 
@@ -145,9 +146,12 @@ pub(super) struct Found {
     thread: bool,
 }
 
-/// Why a path names nothing here.
+/// Why a path leads nowhere here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Why {
+    /// Rules of Landlock keep this process from what another one has there
+    /// ([`Found::is_open_to`]).
+    Forbidden,
     /// It would not on Linux either: the process, the descriptor or the
     /// directory on the way is not there.
     Absent,
@@ -174,6 +178,11 @@ impl Missing {
         why: Why::Absent,
         dir: Dir::Process,
         is_last: false,
+    };
+    const FORBIDDEN: Self = Self {
+        errno: -LINUX_EACCES,
+        why: Why::Forbidden,
+        ..Self::ABSENT
     };
 
     /// Why no file is made there, if [`Self::is_last`].
@@ -325,6 +334,21 @@ impl Found {
             Node::Link(Link::Std(fd)) => own(Node::Link(Link::Fd(fd))),
             _ => self,
         }
+    }
+
+    /// Whether the running process may learn what its process has open, what it
+    /// runs and where its memory is. No rule of Landlock may bind the one that
+    /// asks and not the other: a program does not get out of its rules through
+    /// one that has fewer (`landlock(7)`).
+    fn is_open_to(self, proc: &LinuxProcState) -> bool {
+        let of = proc.task_of(self.pid);
+        of.is_none_or(|of| proc.task.binds.layers & !of.binds.layers == 0)
+    }
+
+    /// Whether a path of the running process may go on here. That a link is
+    /// there is for everybody to see, but not where it leads.
+    fn lets_through(self, proc: &LinuxProcState) -> bool {
+        !self.is_link() || self.is_open_to(proc)
     }
 
     pub(super) const fn is_link(self) -> bool {
@@ -538,6 +562,9 @@ pub(super) fn find(proc: &LinuxProcState, norm: &str) -> Result<Found, Missing> 
             ..Missing::ABSENT
         };
         at = at.follow(proc);
+        if !at.lets_through(proc) {
+            return Err(Missing::FORBIDDEN);
+        }
         let Node::Dir(dir) = at.node else {
             // A directory behind a descriptor needs more than its name (G2).
             let file = at.open_file(proc).and_then(|file| proc.fds[file].as_ref());
@@ -843,6 +870,9 @@ pub(super) fn locate<'a, I: LoadedIo>(
     let mut found = find(proc, norm)?;
     if follows {
         found = found.follow(proc);
+        if !found.lets_through(proc) {
+            return Err(Missing::FORBIDDEN);
+        }
     }
     match found.node {
         Node::Volume => Ok(Place::Volume(norm)),
@@ -871,13 +901,12 @@ pub(super) fn leads<'a, I: LoadedIo>(
     services: Option<&mut I>,
     norm: &'a str,
     named: &'a mut [u8; BOOT_MAX_NORM_PATH],
-) -> Result<Option<Place<'a>>, i64> {
-    let found = find(proc, norm).map_err(|missing| missing.errno)?;
+) -> Result<Option<Place<'a>>, Missing> {
+    let found = find(proc, norm)?;
     if !matches!(found.node, Node::Link(Link::Fd(_) | Link::Exe)) {
         return Ok(None);
     }
-    let place = locate(proc, services, norm, true, named);
-    place.map(Some).map_err(|missing| missing.errno)
+    locate(proc, services, norm, true, named).map(Some)
 }
 
 /// What `readlink` says of `found`.
@@ -917,6 +946,14 @@ fn link<I: LoadedIo>(
     Ok(())
 }
 
+/// What `/proc/<pid>/fd` says before and after the name that `memfd_create` was given.
+const LABEL: &[u8] = b"/memfd:";
+const DELETED: &[u8] = b" (deleted)";
+
+/// The longest text of a link that is not on the volume. A path has less room.
+pub(super) const LONGEST_LINK: usize = LABEL.len() + file_calls::MAX_NAMELESS + DELETED.len();
+const _: () = assert!(LONGEST_LINK >= 1 + BOOT_MAX_NORM_PATH + DELETED.len());
+
 /// What an open file is called in `/proc/<pid>/fd`.
 fn open_name(proc: &LinuxProcState, file: usize, out: &mut BoundedSlice<'_>) -> Result<(), i64> {
     let entry = proc.fds.get(file).and_then(Option::as_ref);
@@ -946,7 +983,16 @@ fn open_name(proc: &LinuxProcState, file: usize, out: &mut BoundedSlice<'_>) -> 
                 out.push_bytes(b" (deleted)");
             }
         }
-        LinuxFd::Shm { path, removed, .. } => {
+        LinuxFd::Shm { id, path: None, .. } => {
+            out.push_bytes(LABEL);
+            out.push_bytes(proc.shm.files.file_label(*id).map_err(Shm::error)?);
+            out.push_bytes(DELETED);
+        }
+        LinuxFd::Shm {
+            path: Some(path),
+            removed,
+            ..
+        } => {
             out.push_bytes(b"/");
             out.push_bytes(path.as_slice());
             if *removed {
@@ -2079,8 +2125,10 @@ pub(super) fn missing<I: LoadedIo>(
     missing: Missing,
     norm: &str,
 ) -> i64 {
-    if missing.why != Why::Unlisted {
-        return missing.errno;
+    match missing.why {
+        Why::Unlisted => {}
+        Why::Forbidden => return linux_landlock_deny(proc, services, norm, LINUX_EACCES),
+        Why::Absent | Why::Outside => return missing.errno,
     }
     let mut parts = norm
         .split('/')
@@ -2104,6 +2152,9 @@ pub(super) fn missing<I: LoadedIo>(
 /// One flat memory mount for this zone. A process holds its own descriptor
 /// numbers, all processes in the zone share the openings, and the mount
 /// outlives both. No number here names a file on the volume.
+///
+/// The files of `memfd_create` have the same home, which pays for their bytes,
+/// and are never in the mount: only an opening leads to one.
 pub(super) struct Shm {
     files: MemfsRuntime,
     home: u64,
@@ -2204,11 +2255,63 @@ impl Shm {
         })
     }
 
+    /// What must not change about the file, as Linux has it: one with a name has
+    /// nothing but the seal against more of them.
+    pub(super) fn sealed(&self, id: u64) -> Option<Sealed> {
+        let file = self.files.file_info(id).ok()?;
+        Some(Sealed {
+            seals: file.seals.unwrap_or(F_SEAL_SEAL),
+            mode: file.mode,
+            size: file.size as u64,
+        })
+    }
+
+    pub(super) fn seal(&mut self, id: u64, seals: u64) -> Result<(), i64> {
+        self.files.set_file_seals(id, seals).map_err(Self::error)
+    }
+
+    /// Whether `node` is open and never had a name. Landlock's rights are about
+    /// paths, and Linux asks for none of them here, also if it is opened again.
+    pub(super) fn is_unnamed(proc: &LinuxProcState, node: &Sought) -> bool {
+        let open = node.file.and_then(|file| proc.fds.get(file)?.as_ref());
+        matches!(open, Some(LinuxFd::Shm { path: None, .. }))
+    }
+
+    /// Make the file of `memfd_create`, which nothing but the new descriptor holds.
+    #[inline(never)]
+    pub(super) fn open_unnamed(
+        proc: &mut LinuxProcState,
+        label: &[u8],
+        how: (u16, u64),
+        date: Moment,
+        budget: &mut AllocBudget,
+    ) -> Result<usize, i64> {
+        let slots = proc.free_open()?;
+        let fs = &mut proc.shm;
+        let made = fs.files.create_unnamed(fs.home, label, how, date, budget);
+        let id = made.map_err(Self::error)?;
+        if let Err(errno) = Self::ino(id) {
+            fs.close(id)?;
+            return Err(errno);
+        }
+        let new = LinuxFd::Shm {
+            id,
+            path: None,
+            removed: false,
+            pos: 0,
+            readable: true,
+            writable: true,
+            resizes: true,
+        };
+        proc.publish_open(slots, new);
+        Ok(slots.0)
+    }
+
     /// Test the mode of that inode even if the path which led to it
     /// has since acquired another file.
     pub(super) fn find(
         &self,
-        path: GuestPath,
+        path: Option<GuestPath>,
         file: Option<u64>,
         removed: bool,
     ) -> Result<(LinuxOpens, super::Found), i64> {
@@ -2262,7 +2365,7 @@ impl Shm {
 
     pub(super) fn open(
         proc: &mut LinuxProcState,
-        (path, file, removed): (GuestPath, Option<u64>, bool),
+        (path, file, removed): (Option<GuestPath>, Option<u64>, bool),
         how: super::How,
         date: Moment,
         budget: &mut AllocBudget,
@@ -2270,14 +2373,17 @@ impl Shm {
         // Both slots are known before a file can be created or emptied.
         // Neither operation can schedule another call before publication.
         let slots = proc.free_open()?;
-        let resizes = proc.sandbox.allows_path(
-            proc.task.binds,
-            path.as_slice(),
-            LINUX_LANDLOCK_ACCESS_FS_TRUNCATE,
-        );
+        let resizes = path.as_ref().is_none_or(|path| {
+            let right = LINUX_LANDLOCK_ACCESS_FS_TRUNCATE;
+            proc.sandbox
+                .allows_path(proc.task.binds, path.as_slice(), right)
+        });
         let fs = &mut proc.shm;
         let id = match (file, how.step) {
-            (None, Step::Create) => fs.create(Self::name(&path)?, how.mode, date, budget)?,
+            (None, Step::Create) => {
+                let name = Self::name(path.as_ref().ok_or(-LINUX_EIO)?)?;
+                fs.create(name, how.mode, date, budget)?
+            }
             (Some(id), Step::Empty | Step::Open) => {
                 fs.files.open_mem_file(id).map_err(Self::error)?;
                 if how.step == Step::Empty
@@ -2396,7 +2502,11 @@ impl Shm {
         // other names still lead to that inode. A detached opening can
         // never reattach to a new file at the same path.
         for fd in proc.fds.iter_mut().flatten() {
-            if let LinuxFd::Shm { path, removed, .. } = fd
+            if let LinuxFd::Shm {
+                path: Some(path),
+                removed,
+                ..
+            } = fd
                 && !*removed
             {
                 if Some(*path) == from {
@@ -2500,6 +2610,11 @@ pub(super) fn open<I: LoadedIo>(
             readable,
             writable,
         },
+        Node::Text(Text::Maps | Text::Auxv) if !how.path_only && !found.is_open_to(proc) => {
+            let mut path = [0; BOOT_MAX_NORM_PATH];
+            let norm = found.path(&mut path);
+            return Ok(missing(proc, services, Missing::FORBIDDEN, norm));
+        }
         Node::Text(_) => {
             if let Err(errno) = open_text(enter, proc, services, &mut zone, how, budget)? {
                 return Ok(errno);
@@ -2651,8 +2766,11 @@ pub(super) fn link_text<I: LoadedIo>(
     out: &mut BoundedSlice<'_>,
 ) -> Result<(), i64> {
     match find(proc, norm) {
-        Err(what) => Err(missing(proc, services, what, norm)),
-        Ok(found) => link(proc, services, found, out),
+        Ok(found) if found.lets_through(proc) => link(proc, services, found, out),
+        found => {
+            let what = found.err().unwrap_or(Missing::FORBIDDEN);
+            Err(missing(proc, services, what, norm))
+        }
     }
 }
 
@@ -3438,6 +3556,58 @@ pub(super) mod tests {
 
     fn instance_of(isa: TargetIsa) -> Vec<LinuxProcState> {
         instance(&elf(isa), isa, 4)
+    }
+
+    /// Each bit of `layers` is a rule set of Landlock that binds the process. A
+    /// program learns what another one has open only if none binds it alone.
+    #[test]
+    fn fos_gmu0o_3_7_what_a_process_has_is_for_those_with_no_rules_of_their_own() {
+        let isa = TargetIsa::X86_64;
+        let mut instance = instance(&elf(isa), isa, 4);
+        let proc = &mut instance[0];
+        let mut task = proc.task.clone();
+        task.pid = 5;
+        let wake = LinuxWake::Tick;
+        proc.parked.push(LinuxParked {
+            task,
+            slot: 0,
+            wake,
+        });
+        for (own, other, is_open) in [
+            (0b00, 0b00, true),
+            (0b00, 0b01, true),
+            (0b01, 0b01, true),
+            (0b01, 0b11, true),
+            (0b01, 0b00, false),
+            (0b01, 0b10, false),
+            (0b11, 0b01, false),
+        ] {
+            proc.task.binds.layers = own;
+            proc.parked[0].task.binds.layers = other;
+            let lets_through = |path: &str| find(proc, path).unwrap().lets_through(proc);
+            for path in ["fd/1", "exe", "task/5/fd/1"] {
+                let path = std::format!("proc/5/{path}");
+                assert_eq!(lets_through(&path), is_open, "{path}: {own} {other}");
+            }
+            for path in [
+                "proc/4/fd/1",
+                "proc/4/exe",
+                "proc/self",
+                "dev/stdin",
+                "proc/5/fd",
+                "proc/5/maps",
+                "proc/5/status",
+            ] {
+                assert!(lets_through(path), "{path}: {own} {other}");
+            }
+            let below = find(proc, "proc/5/fd/1/x").unwrap_err();
+            let (errno, why) = if is_open {
+                (-LINUX_ENOTDIR, Why::Absent)
+            } else {
+                (-LINUX_EACCES, Why::Forbidden)
+            };
+            assert_eq!((below.errno, below.why), (errno, why), "{own} {other}");
+        }
     }
 
     /// Strings lie in memory in the order of their numbers and touch, so the

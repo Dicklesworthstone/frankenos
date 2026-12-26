@@ -333,6 +333,31 @@ The lab and the boot kernel decide these groups of calls with the same code
   the access mode and the flags that count only while opening. A write to a file
   that appends goes to its end, also one that names a place. With a descriptor
   for the path alone, only copying it and asking for its flags work.
+- Files in memory (`memfd_create`, and `fcntl` with `F_ADD_SEALS` and `F_GET_SEALS`):
+  the same function. Such a file never has a name in a directory, so no rule of
+  Landlock is asked about it, also when it is opened once more through
+  `/proc/self/fd/N`. The link there reads `/memfd:NAME (deleted)`, and a `linkat` of it
+  is `EXDEV`. What refuses the call comes in this order: a flag that is none, or
+  `MFD_EXEC` together with `MFD_NOEXEC_SEAL`; the name in memory; a name of more than
+  249 bytes; no free descriptor. In the boot kernel its bytes come out of the zone's
+  home, which `/dev/shm` shares ([memory filesystem](memfs.md)), and go back with the
+  last descriptor. The lab gives one 256 bytes, and no right of the zone is asked for
+  there either. Neither has huge pages, so `MFD_HUGETLB` is `EINVAL` with a record
+  where Linux may have them. With more bits, which may say how large the pages are to
+  be, that comes before the name. A file in memory is not the program that the
+  instance was started from, so `execve` of one is `EACCES` with a record.
+- Seals only grow, and `F_SEAL_SEAL` ends that. A file that was not made for sealing
+  begins with it, and so does each named file in `/dev/shm`. Every descriptor and every
+  opening of a file has the same seals. A write of no bytes passes any seal. A write
+  that would cross the end of a file sealed against growing writes nothing, and the
+  bytes in memory are looked at before the seal. Both are as in Linux 6.12. Linux 7.0
+  writes the whole pages before the one with the end, and has the seal come first.
+  `F_SEAL_EXEC` keeps the bits that let somebody run the file, and if one of them is
+  there the content is sealed too. Opening with `O_TRUNC` empties a file that is sealed
+  only against writing or growing, and is `EPERM` where the seals keep it from
+  shrinking, unless it is empty. As no memory is shared, `F_SEAL_FUTURE_WRITE` does the
+  same as `F_SEAL_WRITE`, and no mapping keeps a seal from being set. A shared mapping
+  that could write to a file sealed against writing is `EPERM`, as on Linux.
 - Opening a path (`openat`, `openat2`, and the older `open` and `creat`):
   `graft_tier0::name_calls::answer`, with `graft_tier0::file_calls::Opening` for the
   flags. What refuses the call comes in this order: the flags, the path in memory, an
@@ -378,7 +403,10 @@ The lab and the boot kernel decide these groups of calls with the same code
   that the answer is `ENAMETOOLONG`, but `ENOENT` under `/proc` and `/sys` and in a
   directory that was removed. Each embedding takes the single steps through the `Names`
   trait. A link under `/proc/<pid>/fd` leads to what is open and not to the path that
-  the link shows.
+  the link shows. If a rule of Landlock binds a program and not the process `<pid>`,
+  then these links, `exe`, and an `open` of `maps` or `auxv` there are `EACCES` with a
+  record, whatever the rule is about (`landlock(7)`). `lstat` of a link and the other
+  texts are not. A rule from before a `fork` binds both processes.
 - `symlink` and `symlinkat` read what the link is to say before the path that it gets,
   and nobody looks for what it leads to. `link` and `linkat` find the file before they
   look at its new name. A symbolic link gets the second name for itself unless
@@ -860,7 +888,8 @@ group. An address of either kind cannot be bound (`EADDRNOTAVAIL`), a datagram t
 goes to its old peer; Linux 6.12 then loses it and says nothing.
 
 About memory these remain. A shared mapping is refused with `EINVAL`, for a file
-and without one. Linux
+and without one, and both embeddings record a gap. One that Linux refuses for the
+file, how it is open or its seals gets Linux's error and no record. Linux
 gives executable memory; here only the program's own code is executable, and code
 that `mprotect` made otherwise does not become so again. A whole page past the end
 of a mapped file raises `SIGSEGV`, where Linux raises `SIGBUS`; through a system

@@ -17,8 +17,10 @@ use super::linux_abi::{
             MADV_DONTNEED, MADV_FREE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED,
         },
         errno::{EACCES, EBADF, EEXIST, EINVAL, ENODEV, ENOMEM, EOVERFLOW, EPERM},
-        map::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE},
+        map::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED},
+        map_whole::MAP_SHARED_VALIDATE,
         prot::{PROT_EXEC, PROT_READ, PROT_WRITE},
+        seal::{F_SEAL_FUTURE_WRITE, F_SEAL_WRITE},
     },
 };
 use crate::elf_loader::TargetIsa;
@@ -104,6 +106,10 @@ pub trait Memory: Files {
     /// their file again. Record that this was refused. The error is for when
     /// that cannot be done.
     fn refuse_discard(&mut self) -> Result<Result<(), i64>, Self::Stop>;
+
+    /// The program asked for memory that others see too. Record that this was
+    /// refused. The error is for when that cannot be done.
+    fn refuse_shared(&mut self) -> Result<Result<(), i64>, Self::Stop>;
 }
 
 /// What `call` returns to the program, or `None` if it is not of this group.
@@ -176,16 +182,32 @@ fn mmap<M: Memory>(memory: &mut M, args: [u64; 6]) -> Answer<M> {
         return Ok(Err(-EOVERFLOW));
     }
     // The bits below `MAP_FIXED` say what kind of mapping it is. Private is the
-    // only kind here.
-    if flags & (MAP_FIXED - 1) != MAP_PRIVATE {
-        return Ok(Err(-EINVAL));
-    }
+    // only kind here. `MAP_SHARED_VALIDATE` is one of a file alone.
+    let shared = match flags & (MAP_FIXED - 1) {
+        MAP_PRIVATE => false,
+        MAP_SHARED => true,
+        MAP_SHARED_VALIDATE if file.is_some() => true,
+        _ => return Ok(Err(-EINVAL)),
+    };
+    // What is written to shared memory goes to the file.
+    let writes = shared && prot & PROT_WRITE != 0;
     let file = match file {
+        Some(file) if writes && file.writes == Err(-EBADF) => return Ok(Err(-EACCES)),
         Some(file) if file.reads == Err(-EBADF) => return Ok(Err(-EACCES)),
         Some(file) if file.kind == Kind::Zeros => None,
         Some(file) if file.kind != Kind::File => return Ok(Err(-ENODEV)),
         file => file,
     };
+    if shared {
+        // Memory that writes to the file is refused by the seals that keep it from writes.
+        const KEEPS: u64 = F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+        let sealed = memory.sealed(fd).filter(|_| writes && file.is_some());
+        if sealed.is_some_and(|file| file.seals & KEEPS != 0) {
+            return Ok(Err(-EPERM));
+        }
+        let refused = memory.refuse_shared()?;
+        return Ok(Err(refused.err().unwrap_or(-EINVAL)));
+    }
     let access = wanted(prot);
     if prot & PROT_EXEC != 0 {
         let refused = memory.refuse_code(Syscall::Mmap, prot)?;

@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: 323c8be2348bd0b75da36b8c46e53573575cff9496002bde41dde5affbb2eeca
+//! Registry SHA-256: a2575bb389c63005e0eb1f951e679ba65437efb90d1d51d4367c96051f747351
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -2540,6 +2540,28 @@ pub mod common {
     pub mod close_range {
         pub const CLOSE_RANGE_UNSHARE: u64 = 2;
         pub const CLOSE_RANGE_CLOEXEC: u64 = 4;
+    }
+
+    pub mod memfd_flag {
+        pub const MFD_CLOEXEC: u64 = 1;
+        pub const MFD_ALLOW_SEALING: u64 = 2;
+        pub const MFD_HUGETLB: u64 = 4;
+        pub const MFD_NOEXEC_SEAL: u64 = 8;
+        pub const MFD_EXEC: u64 = 16;
+    }
+
+    pub mod seals {
+        pub const F_ADD_SEALS: u64 = 1033;
+        pub const F_GET_SEALS: u64 = 1034;
+    }
+
+    pub mod seal {
+        pub const F_SEAL_SEAL: u64 = 1;
+        pub const F_SEAL_SHRINK: u64 = 2;
+        pub const F_SEAL_GROW: u64 = 4;
+        pub const F_SEAL_WRITE: u64 = 8;
+        pub const F_SEAL_FUTURE_WRITE: u64 = 16;
+        pub const F_SEAL_EXEC: u64 = 32;
     }
 
     pub mod resolve {

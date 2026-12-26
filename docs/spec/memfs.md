@@ -27,6 +27,10 @@ This specification covers work item `STO.06`, design decision `DEC-12`, and firs
     and an allocation failure each leave the namespace intact.
   * Refuse retirement while any file on the mount is open. Otherwise
     release exactly that mount's names and charges without allocating.
+  * A file of `memfd_create` is on no mount and takes none of its inodes. It
+    has the same home and pays there for its bytes. It carries the label that
+    it was made with, which finds nothing, and its seals, which no other file
+    here has. No name can be added. It goes with its last open description.
 * **`PipeObject` (homed under §14.3):** Bounded kernel ring buffer with separate reader and writer open-file-description reference counts (`readers`, `writers`) and region byte charge for its ring capacity.
   * Producer exit closes the write end (`writers == 0`) without dropping buffered bytes; readers continue draining buffered data and observe EOF once empty.
   * Closing the final reference (`readers == 0 && writers == 0`) frees the ring buffer and reconciles the owning `RegionBudget` charge to zero.

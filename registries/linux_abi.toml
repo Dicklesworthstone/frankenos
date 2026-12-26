@@ -2728,6 +2728,110 @@ aarch64_value = 4
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "memfd_flag"
+name = "MFD_CLOEXEC"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "memfd_flag"
+name = "MFD_ALLOW_SEALING"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "memfd_flag"
+name = "MFD_HUGETLB"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "memfd_flag"
+name = "MFD_NOEXEC_SEAL"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "memfd_flag"
+name = "MFD_EXEC"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seals"
+name = "F_ADD_SEALS"
+x86_64_value = 1033
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1033
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seals"
+name = "F_GET_SEALS"
+x86_64_value = 1034
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1034
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seal"
+name = "F_SEAL_SEAL"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seal"
+name = "F_SEAL_SHRINK"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seal"
+name = "F_SEAL_GROW"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seal"
+name = "F_SEAL_WRITE"
+x86_64_value = 8
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 8
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seal"
+name = "F_SEAL_FUTURE_WRITE"
+x86_64_value = 16
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 16
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "seal"
+name = "F_SEAL_EXEC"
+x86_64_value = 32
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "resolve"
 name = "RESOLVE_NO_XDEV"
 x86_64_value = 1

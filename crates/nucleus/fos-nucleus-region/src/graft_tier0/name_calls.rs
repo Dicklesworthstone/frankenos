@@ -8,7 +8,8 @@
 
 use super::USER_PAGE_SIZE;
 use super::file_calls::{
-    BadFlags, Files, Found, Kind, OPEN_HOW_BYTES, Opening, Step, free_from, open_how,
+    BadFlags, Files, Found, Kind, MAY_RUN, OPEN_HOW_BYTES, Opening, Sealed, Step, free_from,
+    open_how,
 };
 use super::linux_abi::{
     Syscall,
@@ -25,6 +26,7 @@ use super::linux_abi::{
         file_type_mask::S_IFMT,
         open::{O_CLOEXEC, O_CREAT, O_NONBLOCK, O_TRUNC, O_WRONLY},
         rename_flag::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT},
+        seal::F_SEAL_EXEC,
     },
 };
 pub use fos_nucleus_collections::FallibleVec;
@@ -77,6 +79,8 @@ pub struct There<N> {
     pub is_read_only: bool,
     /// Whether the file belongs to the user, who may change its mode then.
     pub is_own: bool,
+    /// Its seals, as [`Files::sealed`] says them.
+    pub sealed: Option<Sealed>,
 }
 
 /// A name and the directory that it is in.
@@ -595,8 +599,15 @@ fn find_to_open<N: Names>(
         }
         fits(names, At { dir, name })?;
     }
+    let keeps_its_bytes = matches!(
+        &end,
+        End::Other(there) if there.sealed.is_some_and(|file| !file.may_have(0))
+    );
     let (what, found) = names.to_open(end, opening)?;
     let step = opening.step(found)?;
+    if keeps_its_bytes && step == Step::Empty {
+        return Err(-EPERM);
+    }
     Ok((what, opening, step))
 }
 
@@ -1107,7 +1118,13 @@ fn change_mode_at<N: Names>(names: &mut N, fd: u32, path: &[u8], mode: u64) -> D
     if names.link(&there.node)?.is_some() {
         return Err(-EOPNOTSUPP);
     }
-    names.set_mode(&there.node, mode as u16 & OF_A_FILE)
+    let mode = mode as u16 & OF_A_FILE;
+    // Who may run it is all that a seal keeps of a mode.
+    let stays = |file: Sealed| file.seals & F_SEAL_EXEC == 0 || (mode ^ file.mode) & MAY_RUN == 0;
+    if !there.sealed.is_none_or(stays) {
+        return Err(-EPERM);
+    }
+    names.set_mode(&there.node, mode)
 }
 
 #[inline(never)]
@@ -1135,6 +1152,7 @@ fn truncate<N: Names>(names: &mut N, va: u64, size: i64) -> Result<Done, N::Stop
             Kind::Dir => Err(-EISDIR),
             Kind::File if there.is_read_only => Err(-EROFS),
             Kind::File if there.may & W_OK == 0 => Err(-EACCES),
+            Kind::File if there.sealed.is_some_and(|file| !file.may_have(size)) => Err(-EPERM),
             Kind::File => names.cut(&there.node, size),
             _ => Err(-EINVAL),
         },

@@ -193,8 +193,11 @@ pub struct VfsNode {
     pub label_conf: u64,
     pub size_bytes: usize,
     pub trunc_epoch: u64,
-    /// Whether its last name is gone.
+    /// Whether its last name is gone, or it never had one.
     pub unlinked: bool,
+    /// Only in a file that was made without a name: which changes it refuses for good, one
+    /// bit for each.
+    pub seals: Option<u64>,
     pub times: FileTimes,
     /// When it was made.
     pub born: Moment,
@@ -640,6 +643,7 @@ impl VfsRuntime {
                     size_bytes: 0,
                     trunc_epoch: 0,
                     unlinked: false,
+                    seals: None,
                     times: FileTimes::new(self.date),
                     born: self.date,
                     data: [0u8; VFS_FILE_MAX_BYTES],
@@ -689,6 +693,15 @@ impl VfsRuntime {
         Ok(())
     }
 
+    /// Let a file that was made without a name refuse what `seals` says from now on. No other
+    /// node can. Its times stay as they are.
+    pub fn set_seals(&mut self, key: NodeKey, seals: u64) -> Result<(), VfsError> {
+        let at = self.node_pos(key)?;
+        let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
+        *node.seals.as_mut().ok_or(VfsError::InvalidNode)? = seals;
+        Ok(())
+    }
+
     /// Open a handle / capability on a live `NodeKey` (creating a fresh OFD).
     #[allow(clippy::too_many_arguments)]
     pub fn open_node(
@@ -706,8 +719,10 @@ impl VfsRuntime {
             return Err(VfsError::StaleMountGeneration);
         }
         let n = self.node(node_key)?;
-        // Only a directory leads to itself without a name (`.`), also after it was removed.
-        if n.unlinked && (n.kind != NodeKind::Directory || self.is_recycled(node_key)) {
+        // Only a directory leads to itself without a name (`.`), also after it was removed. A
+        // file that never had one is opened by its key.
+        let is_found = n.kind == NodeKind::Directory || n.seals.is_some();
+        if n.unlinked && (!is_found || self.is_recycled(node_key)) {
             return Err(VfsError::StaleHandle);
         }
         // Check label clearance (`FOS-INV-12`)!
@@ -821,6 +836,65 @@ impl VfsRuntime {
         }
     }
 
+    /// The key of a new node on `mount`. A live node there keeps the number `inode_id` for
+    /// itself. After one that is gone, `inode_gen` counts on, so that no old handle leads to
+    /// the new one (`fos-9koh`).
+    fn new_key(&self, mount: &VfsMount, inode_id: u64) -> Result<NodeKey, VfsError> {
+        let mut key = NodeKey {
+            mount_id: mount.mount_id,
+            mount_gen: mount.mount_gen,
+            inode_id,
+            inode_gen: 1,
+        };
+        for node in self.nodes.as_slice() {
+            let at = node.key;
+            if (at.mount_id, at.mount_gen, at.inode_id) == (key.mount_id, key.mount_gen, inode_id) {
+                if !node.unlinked {
+                    return Err(VfsError::AlreadyExists);
+                }
+                key.inode_gen = key.inode_gen.max(at.inode_gen + 1);
+            }
+        }
+        Ok(key)
+    }
+
+    /// Make an empty file that has no name, on the mount of `on`. It is there as long as it
+    /// is open, and it refuses what `seals` says.
+    pub fn create_nameless(
+        &mut self,
+        on: NodeKey,
+        inode_id: u64,
+        owner: PosixCred,
+        (mode, seals): (u16, u64),
+        budget: &mut AllocBudget,
+    ) -> Result<NodeKey, VfsError> {
+        let mount = self.mount(on.mount_id)?;
+        if !mount.server_alive || mount.mount_gen != on.mount_gen {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let key = self.new_key(&mount, inode_id)?;
+        let node = VfsNode {
+            key,
+            zone_id: mount.zone_id,
+            kind: NodeKind::File,
+            parent: None,
+            uid: owner.uid,
+            gid: owner.gid,
+            mode,
+            label_conf: 0,
+            size_bytes: 0,
+            trunc_epoch: 0,
+            unlinked: true,
+            seals: Some(seals),
+            times: FileTimes::new(self.date),
+            born: self.date,
+            data: [0; VFS_FILE_MAX_BYTES],
+        };
+        let made = self.nodes.try_push(node, budget);
+        made.map_err(|_| VfsError::OutOfMemory)?;
+        Ok(key)
+    }
+
     /// Create a file, directory, or symlink inside `parent_key` with explicit `inode_id` (picking
     /// next strictly higher `inode_gen` if `inode_id` was previously recycled on that mount!).
     #[allow(clippy::too_many_arguments)]
@@ -865,28 +939,7 @@ impl VfsRuntime {
         let mut data = [0u8; VFS_FILE_MAX_BYTES];
         let room = data.get_mut(..text.len()).ok_or(VfsError::InvalidName)?;
         room.copy_from_slice(text);
-        // Reject live duplicate inode_id on the SAME `(mount_id, mount_gen)`; if previously
-        // unlinked, bump `inode_gen = max_prev + 1` so old handles NEVER rebind (`fos-9koh`)!
-        let mut max_gen = 0u64;
-        for n in self.nodes.as_slice() {
-            if n.key.mount_id == parent_key.mount_id
-                && n.key.mount_gen == parent_key.mount_gen
-                && n.key.inode_id == inode_id
-            {
-                if !n.unlinked {
-                    return Err(VfsError::AlreadyExists);
-                }
-                if n.key.inode_gen > max_gen {
-                    max_gen = n.key.inode_gen;
-                }
-            }
-        }
-        let child_key = NodeKey {
-            mount_id: parent_key.mount_id,
-            mount_gen: parent_key.mount_gen,
-            inode_id,
-            inode_gen: max_gen + 1,
-        };
+        let child_key = self.new_key(&m, inode_id)?;
         self.nodes
             .try_push(
                 VfsNode {
@@ -901,6 +954,7 @@ impl VfsRuntime {
                     size_bytes: text.len(),
                     trunc_epoch: 0,
                     unlinked: false,
+                    seals: None,
                     times: FileTimes::new(self.date),
                     born: self.date,
                     data,
@@ -1661,7 +1715,20 @@ impl VfsRuntime {
                 }
             }
         }
+        self.forget_nameless(h.node_key);
         Ok(())
+    }
+
+    /// Give up the file `key` if it never had a name and no handle leads to it any more.
+    pub(crate) fn forget_nameless(&mut self, key: NodeKey) {
+        let mut handles = self.handles.as_slice().iter();
+        if handles.any(|handle| !handle.closed && handle.node_key == key) {
+            return;
+        }
+        if self.node(key).is_ok_and(|node| node.seals.is_some()) {
+            self.invalidate_leases_for_node(key);
+            self.nodes.retain(|node| node.key != key);
+        }
     }
 
     /// `fos-fr1d`: Grant an attribute lease for `node_key` bound to its exact `mount_gen`!
@@ -1771,6 +1838,7 @@ impl VfsRuntime {
                     size_bytes: 0,
                     trunc_epoch: 0,
                     unlinked: false,
+                    seals: None,
                     times: FileTimes::new(self.date),
                     born: self.date,
                     data: [0u8; VFS_FILE_MAX_BYTES],
@@ -1873,5 +1941,48 @@ impl VfsRuntime {
 impl Default for VfsRuntime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program may make such files without end, one after the other.
+    #[test]
+    fn fos_gmu0o_3_7_a_file_without_a_name_is_gone_with_its_last_handle() {
+        const PID: u64 = 7;
+        const ZONE: u64 = 1;
+        let budget = &mut AllocBudget::unlimited();
+        let mut vfs = VfsRuntime::new();
+        let root = vfs.mount_zone_root(1, ZONE, budget).unwrap();
+        let user = PosixCred { uid: 5, gid: 5 };
+        let rights = Rights::READ.union(Rights::WRITE);
+        let before = vfs.nodes.len();
+        for number in 10..13 {
+            let made = vfs.create_nameless(root, number, user, (0o600, 0), budget);
+            let file = made.unwrap();
+            let mut open = || {
+                let opened = vfs.open_node(PID, ZONE, file, rights, 0, None, budget);
+                opened.unwrap()
+            };
+            let handles = [open(), open()];
+            vfs.close_handle(handles[0]).unwrap();
+            vfs.set_seals(file, 4).unwrap();
+            assert_eq!(vfs.node(file).unwrap().seals, Some(4));
+            vfs.forget_nameless(file);
+            assert_eq!(vfs.nodes.len(), before + 1);
+            vfs.close_handle(handles[1]).unwrap();
+            assert_eq!(vfs.nodes.len(), before);
+            assert_eq!(vfs.node(file), Err(VfsError::InvalidNode));
+        }
+        // One that could not be opened leaves nothing either.
+        let made = vfs.create_nameless(root, 13, user, (0o600, 0), budget);
+        vfs.forget_nameless(made.unwrap());
+        assert_eq!(vfs.nodes.len(), before);
+        // What has a name stays when it is closed.
+        let opened = vfs.open_node(PID, ZONE, root, Rights::READ, 0, None, budget);
+        vfs.close_handle(opened.unwrap()).unwrap();
+        assert!(vfs.node(root).is_ok());
     }
 }

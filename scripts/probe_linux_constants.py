@@ -55,6 +55,8 @@ independent witness agrees:
   takes two. What one open file locks decides what another gets. A second thread closes its own copy of a descriptor
   with one flag of close_range(), and openat2() refuses four paths differently for each of its flags. The versions of
   capget() read like dates, and it takes three of all dates. The trace recorder names every one of these numbers.
+- files in memory and their seals: the trace recorder names the flags of memfd_create(), the two commands of fcntl() and
+  the seals. Each flag then shows in the file it makes, and each seal stops exactly one of six things done to a file.
 - record locks: two processes and two openings of one file tell the commands and the kinds of lock apart. The trace recorder
   shows which word of the structure is which, and the process that holds a lock reads where the answer names it. No test
   can fill the lock table, so the recorder puts that one error in place of an answer.
@@ -251,7 +253,10 @@ RECORD_LOCK = ("F_GETLK", "F_SETLK", "F_SETLKW", "F_OFD_GETLK", "F_OFD_SETLK", "
 LOCK_TYPE = ("F_RDLCK", "F_WRLCK", "F_UNLCK")
 LOCK_PLACE = ("L_TYPE", "L_WHENCE", "L_START", "L_LEN", "L_PID", "FLOCK_BYTES")
 CLOSE_RANGE = ("CLOSE_RANGE_UNSHARE", "CLOSE_RANGE_CLOEXEC")
-RESOLVE = ("RESOLVE_NO_XDEV", "RESOLVE_NO_MAGICLINKS", "RESOLVE_NO_SYMLINKS", "RESOLVE_BENEATH", "RESOLVE_IN_ROOT",
+MEMFD_FLAG = ("MFD_CLOEXEC", "MFD_ALLOW_SEALING", "MFD_HUGETLB", "MFD_NOEXEC_SEAL", "MFD_EXEC")
+SEALS = ("F_ADD_SEALS", "F_GET_SEALS")
+SEAL = ("F_SEAL_SEAL", "F_SEAL_SHRINK", "F_SEAL_GROW", "F_SEAL_WRITE", "F_SEAL_FUTURE_WRITE", "F_SEAL_EXEC")
+RESOLVE =("RESOLVE_NO_XDEV", "RESOLVE_NO_MAGICLINKS", "RESOLVE_NO_SYMLINKS", "RESOLVE_BENEATH", "RESOLVE_IN_ROOT",
            "RESOLVE_CACHED")
 CAPABILITY = ("_LINUX_CAPABILITY_VERSION_1", "_LINUX_CAPABILITY_VERSION_2", "_LINUX_CAPABILITY_VERSION_3")
 FILE_TYPE = ("S_IFSOCK", "S_IFLNK", "S_IFREG", "S_IFBLK", "S_IFDIR", "S_IFCHR", "S_IFIFO")
@@ -4037,6 +4042,88 @@ def observe_getrandom(lib, table):
     return {name: found[name] for name in GRND}
 
 
+def observe_memfd(lib, table):
+    """memfd_create(2)'s flags, and the seals that fcntl(2) puts on such a file: by name, and by what each one does."""
+    def ask(call, *args):
+        done = lib.syscall(ctypes.c_long(table[call]),
+                           *(arg if isinstance(arg, bytes) else ctypes.c_long(arg) for arg in args))
+        return done if done >= 0 else -ctypes.get_errno()
+
+    def refused(step, *args):
+        try:
+            step(*args)
+        except OSError as error:
+            return error.errno
+        return 0
+
+    bits = [1 << b for b in range(32)]
+    told = named("memfd_create", r'"probe", (.+?)\)\s+=', f"for bit in {bits}: call({table['memfd_create']}, b'probe', bit)\n")
+    flags = {name: bit for bit, name in zip(bits, told, strict=True) if name in MEMFD_FLAG}
+    scan = range(1024, 1056)
+    told = named("fcntl", r"-1, (\w+)", f"for command in {list(scan)}: call({table['fcntl']}, -1, command, 0)\n")
+    commands = {name: number for number, name in zip(scan, told, strict=True) if name in SEALS}
+    require(set(flags) == set(MEMFD_FLAG) and set(commands) == set(SEALS), "memfd_names")
+    told = named("fcntl", r"-1, F_ADD_SEALS, (.+?)\)\s+=",
+                 f"for bit in {bits}: call({table['fcntl']}, -1, {commands['F_ADD_SEALS']}, bit)\n")
+    seals = {name: bit for bit, name in zip(bits, told, strict=True) if name in SEAL}
+    require(set(seals) == set(SEAL), "seal_names")
+    for library, values in ((os, flags), (fcntl, commands), (fcntl, seals)):
+        for name, value in values.items():
+            require(getattr(library, name, value) == value, f"memfd_witness_{name}")
+
+    # One bit says each: gone in a new program, open to seals, of large pages, not to be run. The last one says what holds
+    # without it, and shows by the only pair that is refused.
+    def made(flag):
+        fd = ask("memfd_create", b"probe", flag)
+        require(fd >= 0, "memfd_made")
+        seen = (inherits(fd), ask("fcntl", fd, commands["F_GET_SEALS"], 0), os.fstatvfs(fd).f_bsize > mmap.PAGESIZE,
+                bool(os.fstat(fd).st_mode & 0o111))
+        os.close(fd)
+        return seen
+
+    closed, runs = seals["F_SEAL_SEAL"], seals["F_SEAL_EXEC"]
+    require({name: made(bit) for name, bit in flags.items()} == {
+        "MFD_CLOEXEC": (False, closed, False, True), "MFD_ALLOW_SEALING": (True, 0, False, True),
+        "MFD_HUGETLB": (True, closed, True, True), "MFD_NOEXEC_SEAL": (True, runs, False, False),
+        "MFD_EXEC": (True, closed, False, True)}, "memfd_flags")
+    require(all(ask("memfd_create", b"probe", bit) == -errno.EINVAL for bit in bits if bit not in flags.values()),
+            "memfd_unknown_flag")
+    pairs = {}
+    for one, other in ((a, b) for a in MEMFD_FLAG for b in MEMFD_FLAG if a < b):
+        pairs[one, other] = ask("memfd_create", b"probe", flags[one] | flags[other])
+        if pairs[one, other] >= 0:
+            os.close(pairs[one, other])
+    require([pair for pair, answer in pairs.items() if answer == -errno.EINVAL] == [("MFD_EXEC", "MFD_NOEXEC_SEAL")],
+            "memfd_pair")
+
+    # A seal stops one thing alone, and the two that stop writes differ in what they say to a map that can write.
+    def sealed(seal):
+        fd = ask("memfd_create", b"probe", flags["MFD_ALLOW_SEALING"])
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, mmap.PAGESIZE)
+        with mmap.mmap(fd, mmap.PAGESIZE):
+            mapped = ask("fcntl", fd, commands["F_ADD_SEALS"], seal)
+        first = ask("fcntl", fd, commands["F_ADD_SEALS"], seal)
+        told = ask("fcntl", fd, commands["F_GET_SEALS"], 0)
+        seen = (-mapped, -ask("fcntl", fd, commands["F_ADD_SEALS"], seal), refused(os.ftruncate, fd, 1),
+                refused(os.ftruncate, fd, 2 * mmap.PAGESIZE), refused(os.pwrite, fd, b"x", 0), refused(os.fchmod, fd, 0o700))
+        os.close(fd)
+        require(told == seal and first in (0, -errno.EPERM), "seal_told")
+        return seen
+
+    no, busy = errno.EPERM, errno.EBUSY
+    require({name: sealed(bit) for name, bit in seals.items()} == {
+        "F_SEAL_SEAL": (0, no, 0, 0, 0, 0), "F_SEAL_SHRINK": (0, 0, no, 0, 0, 0), "F_SEAL_GROW": (0, 0, 0, no, 0, 0),
+        "F_SEAL_WRITE": (busy, 0, 0, 0, no, 0), "F_SEAL_FUTURE_WRITE": (0, 0, 0, 0, no, 0),
+        "F_SEAL_EXEC": (0, 0, 0, 0, 0, no)}, "seal_effects")
+    fd = ask("memfd_create", b"probe", flags["MFD_ALLOW_SEALING"])
+    require(all(ask("fcntl", fd, commands["F_ADD_SEALS"], bit) == -errno.EINVAL for bit in bits if bit not in seals.values()),
+            "seal_unknown")
+    os.close(fd)
+    return ({name: flags[name] for name in MEMFD_FLAG}, {name: commands[name] for name in SEALS},
+            {name: seals[name] for name in SEAL})
+
+
 def observe_capability(lib, table):
     """The versions of capget(2) read like dates, and the call takes three of all dates. An unknown one gets the newest."""
     found, data = [], (ctypes.c_uint32 * 6)()
@@ -4155,6 +4242,7 @@ def observe():
     record_lock_vals, lock_type_vals, lock_place_vals = observe_record_lock(lib, table)
     access_mode_vals, at_access_vals = observe_access(lib, table, dirfd_vals["AT_FDCWD"])
     rusage_vals, who_vals, tms_vals = observe_rusage(lib, table)
+    memfd_flag_vals, seals_vals, seal_vals = observe_memfd(lib, table)
     return dict(
         source=f"probe:constants-v1-{isa}",
         isa=isa,
@@ -4220,6 +4308,9 @@ def observe():
         lock_type=lock_type_vals,
         lock_place=lock_place_vals,
         close_range=observe_close_range(lib, table),
+        memfd_flag=memfd_flag_vals,
+        seals=seals_vals,
+        seal=seal_vals,
         resolve=observe_resolve(lib, table, dirfd_vals["AT_FDCWD"]),
         capability=observe_capability(lib, table),
         file_type=file_type_vals,

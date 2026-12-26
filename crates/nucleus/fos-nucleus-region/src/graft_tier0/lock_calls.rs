@@ -489,7 +489,7 @@ mod tests {
     use crate::elf_loader::TargetIsa;
     use crate::graft_tier0::GraftExecFault;
     use crate::graft_tier0::calls::Program;
-    use crate::graft_tier0::file_calls::{MAX_DIRECTORY, Open, Part, Way};
+    use crate::graft_tier0::file_calls::{MAX_DIRECTORY, Open, Part, Sealed, Way};
     use crate::graft_tier0::linux_abi::common::errno::{EFAULT, EINTR};
     use crate::graft_tier0::linux_calls::Calls;
     use alloc::{
@@ -780,6 +780,22 @@ mod tests {
         }
 
         fn refuse_control(&mut self, _: u64) -> Result<i64, Infallible> {
+            unreachable!()
+        }
+
+        fn sealed(&self, _: u32) -> Option<Sealed> {
+            unreachable!()
+        }
+
+        fn seal(&mut self, _: u32, _: u64) -> Result<(), i64> {
+            unreachable!()
+        }
+
+        fn open_nameless(&mut self, _: &[u8], _: (u16, u64), _: u64) -> Result<u32, i64> {
+            unreachable!()
+        }
+
+        fn refuse_huge(&mut self) -> Result<i64, Infallible> {
             unreachable!()
         }
 
