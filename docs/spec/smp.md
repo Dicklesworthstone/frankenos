@@ -58,7 +58,7 @@ This specification fixes the first `FRM.07` increment (`fos-w4qs`) under [the pl
   5. If word *i* is not `open` for its generation, the Rust entry returns at once. Otherwise it turns x2APIC mode on (disabled, then xAPIC, then x2APIC, as the architecture requires), reads the ID register and swaps `reported` into word *i*. One that did not join returns and parks (`cli; hlt`).
   6. One that joined loads what the BSP has: a GDT and TSS of its own, with its fault stacks, the common IDT, its SYSCALL registers and its local APIC's timer divider. So it can run ring 3 (`fos-zpsb`). It takes its part in Frame's checks and then offers itself for one run of kernel threads after the other.
 * **Sequence (`smp::start`):**
-  * For each listed processor in turn: open its word; INIT; wait 10 ms; a startup IPI; wait 200 µs; a second startup IPI if it has not reported; then wait up to 500 ms for its report. Without a report, close the word; if the close finds a report of this generation, that report counts.
+  * For each listed processor in turn: open its word; INIT; wait 10 ms; a startup IPI; wait 200 µs; a second startup IPI if it has not reported; then wait for its report, 500 ms at most and beyond that out of the start's reserve. Without a report, close the word; if the close finds a report of this generation, that report counts.
   * Waits read the PM timer (3.579545 MHz, 24 or 32 bits), extended across its wrap.
   * The BSP fences its stores before each INIT.
   * A processor that comes late finds its word closed, or another generation's, and parks. It touches only its own word and its own stack, so it cannot disturb the next one started.
@@ -90,7 +90,7 @@ This specification fixes the first `FRM.07` increment (`fos-w4qs`) under [the pl
   6. One that joined points VBAR at the kernel's vectors, clears its breakpoints and watchpoints and has its own part of the interrupt controller deliver its timer. So it can run EL0 (`fos-zpsb`). On a GICv3 that part is the redistributor whose `GICR_TYPER` names its affinity. It takes its part in Frame's checks and then offers itself for one run of kernel threads after the other. If the controller cannot deliver its timer or its calls, it parks instead.
 * **Sequence (`smp::start`):**
   * The BSP reads its own MPIDR. If its affinity is not listed, nothing is started (`reader_unlisted`).
-  * For each other listed processor in turn: open its word; `CPU_ON` over HVC with that processor's MPIDR, the entry and the context. If PSCI refuses, the processor is missing at once. Otherwise wait up to 500 ms for its report. Then close the word as on x86_64.
+  * For each other listed processor in turn: open its word; `CPU_ON` over HVC with that processor's MPIDR, the entry and the context. If PSCI refuses, the processor is missing at once. Otherwise wait for its report, 500 ms at most and beyond that out of the start's reserve. Then close the word as on x86_64.
   * Waits read the generic counter (`CNTPCT_EL0`) at `CNTFRQ_EL0`.
   * The BSP waits for its stores to complete (`dsb ish`) before each `CPU_ON`.
 
@@ -191,6 +191,7 @@ When the thread work is over and its memory is free again, the kernel makes a se
 * **Fail closed:** a refusal or a missing processor leaves the BSP running alone, and the line ends `fail`. Nothing is started on a guess: without a clock, a page, addresses below 4 GiB, stacks or a listed BSP, no processor starts.
 * **One processor for each stack:** a processor is on a thread's stack only between its `take` and the matching `publish` or `give_back`. Registers saved on one processor are seen by the next, because the word is stored with release and taken with acquire ordering.
 * **`FOS-INV-01`, kernel threads:** the switch, the first frame, the interrupt entry and the timer and controller writes are ledgered sites in each architecture's `threads.rs`. The word is safe code in `fos-frame-api`.
+* **The reserve:** a virtual processor can stand still for seconds after its wake-up while its host is busy. One start therefore has 10 s in reserve. A report that takes longer than its 500 ms uses up what it took beyond them, and a processor that never reports uses up all that is left. So `N` silent processors end the start after `N` times 500 ms and 10 s, and not each after a long window.
 * **Membership is decided once:** a processor is online only if its `reported` swap landed in its own window, for the current generation. Nothing later, such as a late report, a report from another start, or a word left over from one, changes that.
 
 ## Failures
@@ -220,6 +221,7 @@ None at this increment: the result is a boot marker. Online state reaches Nucleu
 
 * **`fos-w4qs` (`fos_w4qs_x86_smp_*` in `frm02`, Simulated):** a modeled machine answers INIT and startup IPIs after set delays, each answer one swap of its word.
   * It covers: all answer; one never answers; one answers only the second startup IPI; one answers after its window has closed; one answers just as its wait ends; a mismatched ID; a PM timer wrapping mid-wait at 24 and 32 bits.
+  * `fos_gmu0o_3_2_x86_smp_*`: processors that answer after their 500 ms join as long as the reserve lasts. One that needs more than is left does not, and after it each has only its 500 ms.
   * The late processor's swap fails, so it is missing and stays out, and the next processor still starts. The one that answers as the wait ends wins the race with the close and counts.
   * Generation 2 runs with one processor still stamped generation 1, answering inside its window. It is refused, while the same answer stamped generation 2 joins. Reports left in the words from either generation count for nothing. A close that finds a report counts it only if the report is of this generation.
   * Also covered: the plan, the reservation, the page layout and every refusal.
@@ -227,6 +229,7 @@ None at this increment: the result is a boot marker. Online state reaches Nucleu
   * Descriptions: GICC entries enabled, disabled and online-capable; a short GICC; `cpu` nodes with one- and two-cell `reg`, a disabled `status` and a `spin-table` method; affinity bits out of place; a processor listed twice; more than 128.
   * The plan and `acpi_dtb_mismatch`, the reservation, the boot record and the context word.
   * A modeled machine answers `CPU_ON` after set delays, each answer one swap of its word: all answer; PSCI refuses one; one never answers; one answers after its window has closed; one answers just as its wait ends; a mismatched affinity; a report stamped with another generation; and `reader_unlisted`.
+  * `fos_gmu0o_3_2_aarch64_smp_*`: late answers and the reserve, as on x86_64.
 * **`fos-gmu0o.3.2` (`fos-frame-api`, Simulated and under Miri):** host threads act as processors on real words. The registers have no order of their own, so what one processor saves reaches the next only through the stack's word. Every thread goes on with the registers that it had. That must fail if the store of the word or the take is relaxed. Two planted mistakes, a word that is stored before the registers are saved and a processor that takes nothing, let two processors on one stack, and the checks have to see it. Each refusal keeps the word as it was, `Unmasked` and `Outside` too. An address in a guard page names its stack, and one in any other page none.
 * **`fos-gmu0o.3.2` (`fos-fuzz`, Simulated):** the per-processor loop that the kernel runs drives `SchedCore` and these words on virtual processors, which change over at every point that the code names. A call and the timer have an interrupt each, either can come first, and one that the timer raised can still come after another time is set. The lab has two machines. On one, only a call or its own time wakes a processor, so a lost call leaves it standing. On the other, each looks once a second at least, as in a guest: a lost call is only slow there, and `reached` has to tell in every run. Each planted mistake has to be found on schedules that draw every turn and on those that give the processors priorities.
 * **`fos-gmu0o.3.11` (`fos-fuzz`, Simulated):** the same runs clean the regions of the first worker in the idle threads, with any processor in the middle of a slice when another one changes the tree, a lane or a queue. A lost close leaves the machine standing, because the run waits for each region.
@@ -240,6 +243,6 @@ None at this increment: the result is a boot marker. Online state reaches Nucleu
 
 ## Open questions
 
-* **Waits:** 10 ms, 200 µs and 500 ms follow the processor manuals' startup sequence. Reference hardware may need them retuned at G3 (`LAB.12`).
+* **Waits:** 10 ms, 200 µs and 500 ms follow the processor manuals' startup sequence. The 10 s in reserve come from guests on a crowded host (`fos-gmu0o.3.2`), and they leave a start with twelve processors below the 20 s after which the guests' harness takes a silent guest for stuck. Reference hardware may need them retuned at G3 (`LAB.12`).
 * **Limit:** `MAX_APS` bounds the reserved stacks. Raise it with the reference machine's count (OQ-07).
 * **Clock:** a hardware-reduced x86_64 platform without the PM timer needs another trusted wait clock (the HPET), as `time-and-irq.md`'s calibration does.

@@ -8,7 +8,7 @@ use core::fmt::{self, Write as _};
 use crate::acpi::PmTimer;
 use crate::markers::{MarkerBuf, is_valid_attempt};
 use crate::topology::{Numa, Topology};
-pub use fos_frame_api::smp::{CpuPlace, SmpReport, slot};
+pub use fos_frame_api::smp::{CpuPlace, SmpReport, Wait, slot};
 
 /// Other processors one boot can start.
 pub const MAX_APS: usize = 127;
@@ -18,10 +18,11 @@ pub const STACK_SHIFT: u32 = 13;
 pub const STACK_BYTES: u64 = 1 << STACK_SHIFT;
 /// The ACPI PM timer's rate, in ticks per second.
 pub const PM_HZ: u64 = 3_579_545;
-/// INIT, then 10 ms; a startup IPI, then 200 µs; then up to 500 ms.
+/// INIT, then 10 ms; a startup IPI, then 200 µs; then up to 500 ms, and more
+/// out of the start's reserve.
 pub const INIT_WAIT: u64 = PM_HZ / 100;
 pub const SIPI_WAIT: u64 = PM_HZ / 5_000;
-pub const ANSWER_WAIT: u64 = PM_HZ / 2;
+pub const ANSWER_WAIT: Wait = Wait::reports(PM_HZ);
 /// The startup page lies wholly below the legacy video hole.
 pub const PAGE_LIMIT: u64 = 0xA_0000;
 /// The early tables map RAM writable below 3 GiB.
@@ -309,16 +310,18 @@ pub fn start(plan: &ApPlan, vector: u8, generation: u16, m: &mut impl Machine) -
         last: m.count() & mask,
         ticks: 0,
     };
-    let open = slot::open(generation);
+    let (open, mut reports) = (slot::open(generation), ANSWER_WAIT);
+    let just = |window| Wait { window, reserve: 0 };
     for (at, &apic) in plan.ids().iter().enumerate() {
         m.open(at, open);
         m.init(apic);
-        wait(m, &mut clock, INIT_WAIT, None);
+        wait(m, &mut clock, &mut just(INIT_WAIT), None);
         m.startup(apic, vector);
-        let mut answer = wait(m, &mut clock, SIPI_WAIT, Some((at, generation)));
+        let slot = Some((at, generation));
+        let mut answer = wait(m, &mut clock, &mut just(SIPI_WAIT), slot);
         if answer.is_none() {
             m.startup(apic, vector);
-            answer = wait(m, &mut clock, ANSWER_WAIT, Some((at, generation)));
+            answer = wait(m, &mut clock, &mut reports, slot);
         }
         // Close the window. If the report won the race, it counts.
         let close = || m.close(at, open, slot::closed(generation));
@@ -327,20 +330,26 @@ pub fn start(plan: &ApPlan, vector: u8, generation: u16, m: &mut impl Machine) -
     report
 }
 
-/// Wait `ticks`, returning early once the slot reports for the generation.
+/// Wait, returning early once the slot reports for the generation.
 fn wait(
     m: &mut impl Machine,
     clock: &mut Clock,
-    ticks: u64,
+    wait: &mut Wait,
     slot: Option<(usize, u16)>,
 ) -> Option<u32> {
-    let start = clock.now(m.count());
-    loop {
+    let (start, mut ticks) = (clock.now(m.count()), 0);
+    let report = loop {
         let report = slot.and_then(|(at, generation)| slot::id(m.read(at), generation));
-        if report.is_some() || clock.now(m.count()) - start >= ticks {
-            return report;
+        if report.is_some() {
+            break report;
         }
-    }
+        ticks = clock.now(m.count()) - start;
+        if wait.is_over(ticks) {
+            break None;
+        }
+    };
+    wait.took(ticks);
+    report
 }
 
 /// The `FOS_SMP:start` line.

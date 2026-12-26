@@ -23,7 +23,7 @@ use fos_frame_x86_64::paging::{
     validate_leaf_pte,
 };
 use fos_frame_x86_64::smp::{
-    self, ApPlan, CpuPlace, Entries, Machine, SmpRefusal, SmpReport, layout, slot,
+    self, ApPlan, CpuPlace, Entries, Machine, SmpRefusal, SmpReport, Wait, layout, slot,
 };
 use fos_frame_x86_64::topology::{self, ApicLayout, LayoutError, Numa, Topology, TopologyError};
 use fos_frame_x86_64::user::{self, EntryPlan, Tss, UserImage, UserStep, UserTrap};
@@ -5575,6 +5575,9 @@ impl Model {
     /// Make every swap whose time has come.
     fn arrive(&mut self) {
         for at in 0..self.ids.len() {
+            if self.swaps[at].is_some() {
+                continue;
+            }
             let apic = self.ids[at];
             let (n, delay, generation, id) = match self.answers[at] {
                 Answer::After(d) => (0, d, self.generation, apic),
@@ -5587,7 +5590,7 @@ impl Model {
                 .sipis(apic)
                 .get(n)
                 .is_some_and(|&t| self.now >= t + delay);
-            if due && self.swaps[at].is_none() {
+            if due {
                 let took = self.words[at] == slot::open(generation);
                 if took {
                     self.words[at] = slot::reported(generation, id);
@@ -5680,11 +5683,14 @@ fn fos_w4qs_x86_smp_starts_each_processor_in_turn_and_waits_on_the_pm_timer() {
         assert!((answered..answered + 2 * m.step).contains(&m.init_at(pair[1])));
     }
 
-    // Slot 2 answers only the second startup IPI, slot 4 never, slot 6
-    // after its window has closed (late), slots 8 and 9 with other IDs, and
-    // slot 10 just as its wait ends: its swap lands before the close.
-    let late = smp::SIPI_WAIT + smp::ANSWER_WAIT + 1_000;
-    let edge = STEP * (smp::ANSWER_WAIT.div_ceil(STEP) + 1);
+    // Slot 2 answers only the second startup IPI, slot 4 never, which takes
+    // the whole reserve, slot 6 after its window has closed (late), slots 8
+    // and 9 with other IDs, and slot 10 just as its wait ends: its swap lands
+    // before the close.
+    let Wait { window, reserve } = smp::ANSWER_WAIT;
+    assert_eq!((window, reserve), (smp::PM_HZ / 2, 10 * smp::PM_HZ));
+    let late = smp::SIPI_WAIT + window + 1_000;
+    let edge = STEP * (window.div_ceil(STEP) + 1);
     let mut answers = vec![Answer::After(50); 11];
     answers[2] = Answer::Second(10);
     answers[4] = Answer::Never;
@@ -5714,13 +5720,11 @@ fn fos_w4qs_x86_smp_starts_each_processor_in_turn_and_waits_on_the_pm_timer() {
         (m.swaps[10], m.words[10]),
         (Some(true), slot::reported(GEN, ids[10]))
     );
-    for at in [4, 6] {
+    for (at, wait) in [(4, window + reserve), (6, window)] {
         let sipis = m.sipis(ids[at]);
         let next = m.init_at(ids[at + 1]);
         assert_eq!(sipis.len(), 2);
-        assert!(
-            next - sipis[1] >= smp::ANSWER_WAIT && next - sipis[1] < smp::ANSWER_WAIT + 2 * m.step
-        );
+        assert!((wait..wait + 2 * m.step).contains(&(next - sipis[1])));
     }
     // The late one did answer, during a later slot's wait, and was refused:
     // its window stays closed and it never joins. The others keep theirs.
@@ -5762,6 +5766,47 @@ fn fos_w4qs_x86_smp_starts_each_processor_in_turn_and_waits_on_the_pm_timer() {
             (1, 0, 0, 0)
         );
     }
+}
+
+/// On a crowded host a processor can report long after its startup IPI. It
+/// joins as long as the reserve of the start lasts, and silent ones do not
+/// add up.
+#[test]
+fn fos_gmu0o_3_2_x86_smp_waits_for_late_processors_out_of_one_reserve() {
+    let plan = reserved(smp_plan(&two_socket_madt(&[]), 0, Some(Q35_PM)).unwrap());
+    let ids = plan.ids().to_vec();
+    let Wait { window, reserve } = smp::ANSWER_WAIT;
+    let mut answers = vec![Answer::After(50); 11];
+    answers[1] = Answer::Second(window + reserve / 2);
+    // This one costs nothing of the half that is left.
+    answers[2] = Answer::Second(window - 100);
+    answers[3] = Answer::Second(window + reserve / 4);
+    // A quarter is left, and it needs more.
+    answers[5] = Answer::Second(window + reserve / 4 + 1_000);
+    answers[7] = Answer::Second(window + 1_000);
+    let mut m = Model::new(&plan, GEN, answers);
+    let report = smp::start(&plan, 0x9F, GEN, &mut m);
+    assert_eq!(
+        report,
+        SmpReport {
+            listed: 12,
+            started: 9,
+            missing: 2,
+            first_missing: Some(ids[5]),
+            ..SmpReport::default()
+        }
+    );
+    assert_eq!(m.closes(), [5, 7]);
+
+    // Nobody answers: a window for each, and one reserve for all.
+    let mut m = Model::new(&plan, GEN, vec![Answer::Never; 11]);
+    let report = smp::start(&plan, 0x9F, GEN, &mut m);
+    assert_eq!((report.started, report.missing), (0, 11));
+    let each = smp::INIT_WAIT + smp::SIPI_WAIT + window;
+    let all = 11 * each + reserve;
+    // Each of the three waits reads the clock once before it begins, and its
+    // last read can be a step too late.
+    assert!((all..all + 11 * 3 * 2 * STEP).contains(&m.now), "{}", m.now);
 }
 
 #[test]

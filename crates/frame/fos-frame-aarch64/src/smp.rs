@@ -8,7 +8,7 @@ use core::fmt::{self, Write as _};
 
 use crate::discovery::{Cpus, MAX_CPUS};
 use crate::markers::{MarkerBuf, is_valid_attempt};
-pub use fos_frame_api::smp::{CpuPlace, SmpReport, slot};
+pub use fos_frame_api::smp::{CpuPlace, SmpReport, Wait, slot};
 
 /// Other processors one boot can start.
 pub const MAX_APS: usize = MAX_CPUS - 1;
@@ -115,11 +115,6 @@ pub const fn slot_of(number: usize, boot: usize) -> usize {
 /// What `CPU_ON` hands the entry in x0: `generation << 32 | slot`.
 pub const fn context(slot: usize, generation: u16) -> u64 {
     ((generation as u64) << 32) | (slot as u64 & 0xFFFF_FFFF)
-}
-
-/// Half a second of the generic counter at `frequency` ticks per second.
-pub const fn answer_wait(frequency: u64) -> u64 {
-    frequency / 2
 }
 
 /// Why no processor was started.
@@ -289,13 +284,13 @@ pub trait Machine {
 }
 
 /// Start each listed processor other than the `reader` in turn, as
-/// `generation`, giving each `wait` counter ticks to report. A processor
-/// joins only by reporting inside its own window.
+/// `generation`, and `wait` for its report. A processor joins only by
+/// reporting inside its own window.
 pub fn start(
     plan: &ApPlan,
     reader: u32,
     generation: u16,
-    wait: u64,
+    mut wait: Wait,
     m: &mut impl Machine,
 ) -> Result<SmpReport, SmpRefusal> {
     if !plan.ids().contains(&reader) {
@@ -309,13 +304,19 @@ pub fn start(
         }
         m.open(at, open);
         let answer = if m.cpu_on(mpidr(id), context(at, generation)) == PSCI_SUCCESS {
-            let begun = m.count();
-            loop {
+            let (begun, mut ticks) = (m.count(), 0);
+            let found = loop {
                 let found = slot::id(m.read(at), generation);
-                if found.is_some() || m.count().wrapping_sub(begun) >= wait {
+                if found.is_some() {
                     break found;
                 }
-            }
+                ticks = m.count().wrapping_sub(begun);
+                if wait.is_over(ticks) {
+                    break None;
+                }
+            };
+            wait.took(ticks);
+            found
         } else {
             None
         };

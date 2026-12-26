@@ -2621,8 +2621,8 @@ fn fos_w4qs_aarch64_smp_lists_the_enabled_processors_either_description_gives() 
 fn fos_w4qs_aarch64_smp_plans_reserves_and_records_what_a_secondary_reads() {
     use fos_frame_aarch64::discovery::{Cpus, MAX_CPUS};
     use fos_frame_aarch64::smp::{
-        ApPlan, Boot, MAX_APS, STACK_BASE, STACK_BYTES, STACK_LIMIT, SmpRefusal, answer_wait,
-        context, layout,
+        ApPlan, Boot, MAX_APS, STACK_BASE, STACK_BYTES, STACK_LIMIT, SmpRefusal, Wait, context,
+        layout,
     };
     use std::cell::RefCell;
 
@@ -2744,8 +2744,8 @@ fn fos_w4qs_aarch64_smp_plans_reserves_and_records_what_a_secondary_reads() {
     }
     assert_eq!(context(5, 0xBEEF), 0xBEEF_0000_0005);
     assert_eq!(context(MAX_APS, 0), MAX_APS as u64);
-    assert_eq!(answer_wait(62_500_000), 31_250_000);
-    assert_eq!(answer_wait(1_000_000_000), 500_000_000);
+    let wait = Wait::reports(62_500_000);
+    assert_eq!((wait.window, wait.reserve), (31_250_000, 625_000_000));
 }
 
 /// How a modeled processor answers `CPU_ON`.
@@ -2859,10 +2859,16 @@ impl fos_frame_aarch64::smp::Machine for ArmModel {
 #[test]
 fn fos_w4qs_aarch64_smp_starts_each_processor_through_cpu_on_inside_its_window() {
     use fos_frame_aarch64::discovery::Cpus;
-    use fos_frame_aarch64::smp::{ApPlan, SmpRefusal, SmpReport, context, mpidr, slot, start};
+    use fos_frame_aarch64::smp::{
+        ApPlan, SmpRefusal, SmpReport, Wait, context, mpidr, slot, start,
+    };
 
     const STEP: u64 = 5;
     const WAIT: u64 = 50;
+    const ALONE: Wait = Wait {
+        window: WAIT,
+        reserve: 0,
+    };
     const GEN: u16 = 0x0203;
     let plan_of = |ids: &[u32]| {
         let mut cpus = Cpus::default();
@@ -2885,7 +2891,7 @@ fn fos_w4qs_aarch64_smp_starts_each_processor_through_cpu_on_inside_its_window()
         STEP,
     );
     m.words[2] = 0xDEAD;
-    let report = start(&plan, ids[2], GEN, WAIT, &mut m).unwrap();
+    let report = start(&plan, ids[2], GEN, ALONE, &mut m).unwrap();
     assert_eq!(
         report,
         SmpReport {
@@ -2931,7 +2937,7 @@ fn fos_w4qs_aarch64_smp_starts_each_processor_through_cpu_on_inside_its_window()
     for (at, &id) in ids.iter().enumerate().skip(1) {
         m.words[at] = slot::reported(GEN, id);
     }
-    let report = start(&plan, 0, GEN, WAIT, &mut m).unwrap();
+    let report = start(&plan, 0, GEN, ALONE, &mut m).unwrap();
     assert_eq!(
         report,
         SmpReport {
@@ -2969,13 +2975,60 @@ fn fos_w4qs_aarch64_smp_starts_each_processor_through_cpu_on_inside_its_window()
     let mut m = ArmModel::new(&[], STEP);
     let plan = plan_of(&[1, 2]);
     assert_eq!(
-        start(&plan, 0, GEN, WAIT, &mut m),
+        start(&plan, 0, GEN, ALONE, &mut m),
         Err(SmpRefusal::ReaderUnlisted)
     );
     let alone = plan_of(&[9]);
-    assert_eq!(start(&alone, 9, GEN, WAIT, &mut m), Ok(SmpReport::new(1)));
+    assert_eq!(start(&alone, 9, GEN, ALONE, &mut m), Ok(SmpReport::new(1)));
     assert!(m.calls.is_empty());
     assert_eq!((m.now, m.words), (0, vec![0; 8]));
+}
+
+/// On a crowded host a processor can report long after its `CPU_ON`. It joins
+/// as long as the reserve of the start lasts, and silent ones do not add up.
+#[test]
+fn fos_gmu0o_3_2_aarch64_smp_waits_for_late_processors_out_of_one_reserve() {
+    use fos_frame_aarch64::discovery::Cpus;
+    use fos_frame_aarch64::smp::{ApPlan, SmpReport, Wait, slot, start};
+
+    let mut cpus = Cpus::default();
+    for id in 0..7 {
+        cpus.push(id).unwrap();
+    }
+    let plan = ApPlan::new(Some(&cpus), None).unwrap();
+    let wait = Wait {
+        window: 50,
+        reserve: 100,
+    };
+    let answers = [
+        (1, Arrival::After(110, 1)),
+        // This one costs nothing of what is left.
+        (2, Arrival::After(45, 2)),
+        (3, Arrival::After(80, 3)),
+        // 20 are left, and it needs more.
+        (4, Arrival::After(85, 4)),
+        (5, Arrival::After(45, 5)),
+        (6, Arrival::Never),
+    ];
+    let mut m = ArmModel::new(&answers, 5);
+    let report = start(&plan, 0, 1, wait, &mut m).unwrap();
+    assert_eq!(
+        report,
+        SmpReport {
+            started: 4,
+            missing: 2,
+            first_missing: Some(4),
+            ..SmpReport::new(7)
+        }
+    );
+    assert_eq!(m.words[4], slot::closed(1));
+
+    // Nobody answers: a window for each, and one reserve for all. The clock is
+    // read once before each wait begins.
+    let mut m = ArmModel::new(&[], 5);
+    let report = start(&plan, 0, 1, wait, &mut m).unwrap();
+    assert_eq!((report.started, report.missing), (0, 6));
+    assert_eq!(m.now, 6 * (5 + 50) + 100);
 }
 
 #[test]

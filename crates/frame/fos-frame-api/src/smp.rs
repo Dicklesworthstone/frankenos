@@ -71,6 +71,37 @@ pub mod slot {
     }
 }
 
+/// How long the boot processor waits, in ticks of its clock. A wait that takes
+/// longer than `window` uses up the `reserve`, which all waits share: a crowded
+/// host can leave a virtual processor standing for seconds after its wake-up,
+/// and a start in which nobody answers has to end too (`fos-gmu0o.3.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wait {
+    pub window: u64,
+    pub reserve: u64,
+}
+
+impl Wait {
+    /// For the reports of one start, on a clock with `second` ticks a second.
+    pub const fn reports(second: u64) -> Self {
+        Self {
+            window: second / 2,
+            reserve: second.saturating_mul(10),
+        }
+    }
+
+    /// Whether a wait ends after `ticks`.
+    pub const fn is_over(&self, ticks: u64) -> bool {
+        ticks >= self.window.saturating_add(self.reserve)
+    }
+
+    /// A wait has taken `ticks`.
+    pub const fn took(&mut self, ticks: u64) {
+        let beyond = ticks.saturating_sub(self.window);
+        self.reserve = self.reserve.saturating_sub(beyond);
+    }
+}
+
 /// How the start went.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SmpReport {

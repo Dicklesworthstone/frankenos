@@ -1160,7 +1160,7 @@ fn start_secondaries(
     let entry = &raw const fos_aarch64_ap_entry as u64;
     let mut machine = Secondaries { entry };
     if plan.listed() <= 1 {
-        return smp::start(&plan, reader, 0, 0, &mut machine);
+        return smp::start(&plan, reader, 0, smp::Wait::reports(0), &mut machine);
     }
     if let Some(own) = plan.ids().iter().position(|&id| id == reader) {
         BOOT_SLOT.store(own, Ordering::Release);
@@ -1207,7 +1207,7 @@ fn start_secondaries(
         }
         asm!("dsb sy", options(nostack, preserves_flags));
     }
-    let wait = smp::answer_wait(frequency);
+    let wait = smp::Wait::reports(frequency);
     smp::start(&plan, reader, generation, wait, &mut machine)
 }
 
