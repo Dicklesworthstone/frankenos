@@ -48,9 +48,9 @@ export const linux: Chapter = {
       body:
         figure({
           name: "calls",
-          todo: "Filled cells have code in the kernel today. The bright ones were used by the programs you ran above",
+          todo: "Each filled call gave the answers of a real Linux in every case tried on both. The bright ones were used by the programs you ran above",
           kind: "registry",
-          source: "registries/linux_abi.toml",
+          source: "registries/linux_tier0.json",
           body: map,
           foot: "Outlined calls, such as the ones that load kernel modules, are refused on purpose.",
         }) +

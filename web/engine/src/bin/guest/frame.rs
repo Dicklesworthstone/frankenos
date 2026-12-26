@@ -7,7 +7,7 @@ use crate::cpu::{BLOCK, Cpu, EXEC, Memory, PAGE, READ, Trap, WRITE};
 use crate::trace;
 use fos_frame_api::trap::{
     Isa, LOADED_BLOCKS, LOADED_SPARES, LoadedContext, LoadedImage, LoadedStep, LoadedStop,
-    LoadedWindow, PageAccess, linux_exit_status, linux_is_yield,
+    LoadedWindow, Machine, PageAccess, linux_exit_status, linux_is_yield,
 };
 use std::time::Instant;
 
@@ -34,12 +34,21 @@ struct Program {
     call: Option<(u64, [u64; 6])>,
 }
 
+/// A thread that waits: registers of its own on the memory of the program `of`.
+struct Thread {
+    of: u32,
+    cpu: Cpu,
+    call: Option<(u64, [u64; 6])>,
+}
+
 pub struct Frame {
     live: Option<Program>,
     staged: Option<Memory>,
     /// The next program to start takes over from a waiting one.
     replaces: Option<(u32, bool)>,
     spares: [Option<Program>; LOADED_SPARES],
+    /// The kernel numbers waiting threads and waiting programs together, so a slot holds one of them.
+    threads: [Option<Thread>; LOADED_SPARES],
     programs: u32,
     began: Instant,
     /// How far sleeps have moved the clock on.
@@ -55,6 +64,7 @@ impl Frame {
             staged: None,
             replaces: None,
             spares: Default::default(),
+            threads: Default::default(),
             programs: 0,
             began: Instant::now(),
             skipped: 0,
@@ -66,6 +76,18 @@ impl Frame {
         self.live.as_mut().ok_or(ORDER)
     }
 
+    fn is_free(&self, slot: usize) -> Result<(), &'static str> {
+        let program = self.spares.get(slot).ok_or(ORDER)?;
+        let free = program.is_none() && self.threads[slot].is_none();
+        free.then_some(()).ok_or(ORDER)
+    }
+
+    fn end_threads(&mut self, of: u32) {
+        for thread in &mut self.threads {
+            thread.take_if(|thread| thread.of == of);
+        }
+    }
+
     pub fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
         let done = Ok(LoadedStop::MemoryOk(0));
         match step {
@@ -73,6 +95,16 @@ impl Frame {
                 now: self.began.elapsed().as_nanos() as u64 + self.skipped,
                 user: self.user_ns,
             }),
+            // One processor, and memory for the window of each program.
+            LoadedStep::Machine(to) => {
+                *to = Machine {
+                    listed: 1,
+                    online: 1,
+                    runs: (LOADED_BLOCKS * (LOADED_SPARES + 1)) as u16,
+                    ..Machine::default()
+                };
+                done
+            }
             LoadedStep::Clock { until } => {
                 let now = self.began.elapsed().as_nanos() as u64 + self.skipped;
                 // Nothing runs while a program sleeps, so its sleep takes no time here.
@@ -163,7 +195,7 @@ impl Frame {
             }
             LoadedStep::Remap(image) => {
                 let p = self.live()?;
-                if !p.image.becomes(image) || !WINDOW.takes(image) {
+                if !p.image.becomes(image) || !WINDOW.holds(image) {
                     return Ok(LoadedStop::MemoryDenied);
                 }
                 p.image = *image;
@@ -183,20 +215,16 @@ impl Frame {
                 done
             }
             LoadedStep::Fork { slot, stack } => {
+                self.is_free(slot)?;
                 self.programs += 1;
                 let id = self.programs;
                 let p = self.live.as_ref().ok_or(ORDER)?;
-                let spare = self
-                    .spares
-                    .get_mut(slot)
-                    .filter(|s| s.is_none())
-                    .ok_or(ORDER)?;
                 let mut cpu = p.cpu.clone();
                 if stack != 0 {
                     cpu.sp = stack;
                 }
                 trace::fork(p.id, id);
-                *spare = Some(Program {
+                self.spares[slot] = Some(Program {
                     id,
                     image: p.image,
                     memory: p.memory.clone(),
@@ -204,6 +232,45 @@ impl Frame {
                     child: true,
                     call: p.call,
                 });
+                done
+            }
+            LoadedStep::Thread { slot, stack, tls } => {
+                self.is_free(slot)?;
+                let p = self.live.as_ref().ok_or(ORDER)?;
+                let room = stack
+                    .checked_sub(16)
+                    .and_then(|at| p.image.user_slice_offset(WINDOW, at, 16, true));
+                if stack % 16 != 0 || room.is_none() {
+                    return Ok(LoadedStop::MemoryDenied);
+                }
+                let mut cpu = p.cpu.clone();
+                cpu.sp = stack;
+                if let Some(address) = tls {
+                    cpu.thread = address;
+                }
+                self.threads[slot] = Some(Thread {
+                    of: p.id,
+                    cpu,
+                    call: p.call,
+                });
+                done
+            }
+            LoadedStep::SwitchThread { slot, ending } => {
+                let p = self.live.as_mut().ok_or(ORDER)?;
+                let waiting = self.threads.get_mut(slot).ok_or(ORDER)?;
+                let mut other = waiting.take_if(|other| other.of == p.id).ok_or(ORDER)?;
+                std::mem::swap(&mut p.cpu, &mut other.cpu);
+                std::mem::swap(&mut p.call, &mut other.call);
+                // The other thread may have changed the word and changed it back.
+                p.cpu.exclusive = None;
+                if !ending {
+                    *waiting = Some(other);
+                }
+                done
+            }
+            LoadedStep::EndThreads => {
+                let of = self.live()?.id;
+                self.end_threads(of);
                 done
             }
             LoadedStep::Share { slot } => {
@@ -221,8 +288,11 @@ impl Frame {
                 done
             }
             LoadedStep::Swap { slot } => {
-                self.staged = None;
                 let spare = self.spares.get_mut(slot).ok_or(ORDER)?;
+                if self.threads[slot].is_some() {
+                    return Err(ORDER);
+                }
+                self.staged = None;
                 std::mem::swap(&mut self.live, spare);
                 if let Some(p) = &self.live {
                     trace::switch(p.id);
@@ -238,6 +308,7 @@ impl Frame {
                     .get_mut(slot)
                     .and_then(Option::take)
                     .ok_or(ORDER)?;
+                self.end_threads(old.id);
                 self.replaces = Some((old.id, old.child));
                 done
             }
@@ -247,16 +318,20 @@ impl Frame {
                     .get_mut(slot)
                     .and_then(Option::take)
                     .ok_or(ORDER)?;
+                self.end_threads(old.id);
                 trace::gone(old.id);
                 done
             }
             LoadedStep::Reap => {
                 let old = self.live.take().filter(|p| p.child).ok_or(ORDER)?;
+                self.end_threads(old.id);
                 trace::gone(old.id);
                 Ok(LoadedStop::Retired)
             }
             LoadedStep::Retire | LoadedStep::Kill => {
-                if self.spares.iter().any(Option::is_some) {
+                if self.spares.iter().any(Option::is_some)
+                    || self.threads.iter().any(Option::is_some)
+                {
                     return Err(ORDER);
                 }
                 if let Some(old) = self.live.take() {
@@ -269,7 +344,8 @@ impl Frame {
             // Those of native programs, and of x86.
             LoadedStep::AfterYield
             | LoadedStep::AfterCall(..)
-            | LoadedStep::SetThreadPointer(_) => Err(ORDER),
+            | LoadedStep::SetThreadPointer(_)
+            | LoadedStep::SetGsBase(_) => Err(ORDER),
         }
     }
 
@@ -355,8 +431,8 @@ fn context(cpu: &Cpu) -> LoadedContext {
         regs: cpu.x,
         ..LoadedContext::ZERO
     };
-    for (to, v) in to.fp.chunks_exact_mut(16).zip(cpu.v) {
-        to.copy_from_slice(&v.to_le_bytes());
+    for (to, v) in to.fp.as_chunks_mut().0.iter_mut().zip(cpu.v) {
+        *to = v.to_le_bytes();
     }
     to.fp[512..516].copy_from_slice(&cpu.fpsr.to_le_bytes());
     to.fp[516..].copy_from_slice(&cpu.fpcr.to_le_bytes());

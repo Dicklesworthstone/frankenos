@@ -136,8 +136,7 @@ describe("the attacks on the page", () => {
 
 /** Ways that lead nowhere even without the rule: the kernel has no such call, no such file, or no leave for the place. */
 const CLOSED = [
-  "with preadv", "through a hard link", "through a symbolic link", "with mmap", "with sendfile",
-  "with sendfile to a copy", "with splice", "with copy_file_range", "with sendmsg", "from the raw disk",
+  "with sendfile", "with sendfile to a copy", "with splice", "with copy_file_range", "from the raw disk",
   "hidden in the port numbers", "in the TCP port",
 ];
 /** Without the rule this sends what doesn't spell out the key: a request to connect. */

@@ -24,7 +24,7 @@ export default function calls(root: HTMLElement) {
   }
   const describe = (c: Call) => {
     const numbers = [c.x86 !== null && `x86-64 ${c.x86}`, c.arm !== null && `Arm64 ${c.arm}`].filter(Boolean).join(", ");
-    return `<b>${esc(c.name)}</b> ${c.answered ? "is answered" : c.family === "Refused by design" ? "is refused by design" : "has no code yet"}${numbers ? ` <small>${numbers}</small>` : ""}`;
+    return `<b>${esc(c.name)}</b> ${c.answered ? "is answered" : c.family === "Refused by design" ? "is refused by design" : "isn’t answered yet"}${numbers ? ` <small>${numbers}</small>` : ""}`;
   };
   const search = () => {
     const term = input.value.trim().toLowerCase();

@@ -180,6 +180,9 @@ fn last_step(ops: &[Op]) -> Result<Observed, String> {
     last.ok_or_else(|| "no operations".to_owned())
 }
 
+/// A kind of damage: its name, the steps before it, and what it does to the state after them.
+type Defect<'a> = (&'a str, &'a [Op], fn(&mut State));
+
 /// Damages the state after a correct step, one way at a time, and asks the checker about each.
 pub fn defects() -> Reply {
     let first = Handle {
@@ -202,7 +205,7 @@ pub fn defects() -> Reply {
         Op::Duplicate(first, Rights::READ),
     ];
     let over = [Op::Carve(0, 12), Op::Spend(1, 99)];
-    let cases: [(&str, &[Op], fn(&mut State)); 5] = [
+    let cases: [Defect; 5] = [
         ("refund", &stop, |st| st.accounts[0].free += 1),
         ("orphan", &stop, |st| {
             let left = Entry {

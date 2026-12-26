@@ -24,7 +24,7 @@ export interface Call {
   family: string;
   x86: number | null;
   arm: number | null;
-  /** The kernel that boots today has code for it. */
+  /** In the guest, each case of it that a real Linux was asked too got the same answer. */
   answered: boolean;
 }
 const FAMILIES: [name: string, groups: string[]][] = [
@@ -39,18 +39,14 @@ const FAMILIES: [name: string, groups: string[]][] = [
   ["Refused by design", ["refused_by_design"]],
   ["Everything else", ["unclassified_absent"]],
 ];
-const camel = (name: string) => name.replace(/(?:^|_+)(\w)/g, (_, c: string) => c.toUpperCase());
-/** The kernel's own source, without its test modules. */
-function kernelSource(dir: string): string {
-  return readdirSync(join(repo, dir), { withFileTypes: true })
-    .map((f) => {
-      const path = `${dir}/${f.name}`;
-      if (f.isDirectory()) return kernelSource(path);
-      return f.name.endsWith(".rs") ? read(path).split("#[cfg(test)]\nmod ")[0]! : "";
-    })
-    .join("\n");
+/** What a guest was asked, by `call` or `call:case`. The cases in `open` still differ from Linux. */
+interface Answers {
+  open: string[];
+  rows: { [row: string]: unknown };
 }
-const handled = new Set([...kernelSource("crates/frame/fos-boot/src").matchAll(/LinuxSyscall::(\w+)/g)].map((m) => m[1]));
+const { x86_64, aarch64 } = JSON.parse(read("registries/linux_tier0.json")) as { x86_64: Answers; aarch64: Answers };
+const called = (rows: string[]) => new Set(rows.map((row) => row.split(":")[0]!));
+const same = called(Object.keys({ ...x86_64.rows, ...aarch64.rows })).difference(called([...x86_64.open, ...aarch64.open]));
 export const calls: Call[] = toml("registries/linux_abi.toml").syscalls!.map((s) => {
   const family = FAMILIES.find(([, groups]) => groups.includes(s.group as string));
   if (!family) throw Error(`No family for the system call group ${s.group}`);
@@ -59,12 +55,12 @@ export const calls: Call[] = toml("registries/linux_abi.toml").syscalls!.map((s)
     family: family[0],
     x86: (s.x86_64_nr as number) ?? null,
     arm: (s.aarch64_nr as number) ?? null,
-    answered: handled.has(camel(s.name as string)),
+    answered: same.has(s.name as string),
   };
 });
 export const families = FAMILIES.map(([name]) => name);
 export const answered = calls.filter((c) => c.answered).length;
-if (answered < 80) throw Error(`Only ${answered} system calls found in the kernel. Has its source moved?`);
+if (answered < 80) throw Error(`Only ${answered} system calls found in the Tier 0 record. Has its form changed?`);
 
 /* ---------- The differential campaign ---------- */
 const refine = read("crates/lab/fos-refine/src/lib.rs");

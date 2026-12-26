@@ -138,7 +138,7 @@ fn split(off: usize, len: usize) -> impl Iterator<Item = (usize, (usize, usize, 
     })
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Cpu {
     /// X0..X30. Register 31 is the zero register or the stack pointer, as the instruction says.
     pub x: [u64; 31],
@@ -154,23 +154,6 @@ pub struct Cpu {
     pub exclusive: Option<(u64, u128)>,
     /// Instructions completed.
     pub count: u64,
-}
-
-impl Default for Cpu {
-    fn default() -> Self {
-        Self {
-            x: [0; 31],
-            sp: 0,
-            pc: 0,
-            flags: 0,
-            v: [0; 32],
-            fpcr: 0,
-            fpsr: 0,
-            thread: 0,
-            exclusive: None,
-            count: 0,
-        }
-    }
 }
 
 #[inline(always)]

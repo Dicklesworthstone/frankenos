@@ -18,11 +18,12 @@ mod trace;
 
 use devices::{Kind, Virtio};
 use fos_boot::nucleus::{
-    EXT4_MAX_FILE_BYTES, Ext4Change, LoadedIo, LoadedProgram, NET_POLLS, NativeLoadedIo,
-    ProgramPin, ProgramSource, TargetIsa, UserProgram, VolumeChange, read_boot_disk_context,
-    resolve_boot_gateway, run_programs,
+    DatagramSockets, DatedChange, EXT4_MAX_FILE_BYTES, Ext4Change, LoadedIo, LoadedProgram,
+    NET_POLLS, NativeLoadedIo, ProgramPin, ProgramSource, TargetIsa, UserProgram, VolumeChange,
+    read_boot_disk_context, resolve_boot_gateway, run_programs,
 };
 use fos_frame_api::trap::{UserStep, UserStop};
+use fos_nucleus_region::vfs::FileTimes;
 use std::hash::{BuildHasher, RandomState};
 use std::io::BufRead;
 
@@ -30,6 +31,8 @@ type Reason = &'static str;
 
 /// Puts files on the volume through the kernel's own ext4 driver.
 fn install(io: &mut NativeLoadedIo<'_, '_, '_, '_>, mut files: &[u8]) -> Result<(), Reason> {
+    // The machine is not on yet, so its clock is at zero.
+    let times = FileTimes::default();
     while !files.is_empty() {
         let mut line = String::new();
         files.read_line(&mut line).map_err(|_| "bad file name")?;
@@ -40,15 +43,17 @@ fn install(io: &mut NativeLoadedIo<'_, '_, '_, '_>, mut files: &[u8]) -> Result<
             && io.ext4_stat(dir).is_err()
         {
             let (name, mode) = (dir, 0o755);
-            io.change_without_leave(VolumeChange::MakeDir { name, mode })?;
+            let change = VolumeChange::MakeDir { name, mode };
+            io.change_without_leave(DatedChange { change, times })?;
         }
         // A file is written whole up to a limit, and grown in place from there.
         let (head, more) = data.split_at(data.len().min(EXT4_MAX_FILE_BYTES));
-        io.change_without_leave(VolumeChange::Whole {
+        let change = VolumeChange::Whole {
             name: path,
             mode: 0o644,
             data: head,
-        })?;
+        };
+        io.change_without_leave(DatedChange { change, times })?;
         let ino = io.ext4_open_file(path)?.ino;
         let mut offset = head.len();
         for data in more.chunks(EXT4_MAX_FILE_BYTES) {
@@ -57,7 +62,8 @@ fn install(io: &mut NativeLoadedIo<'_, '_, '_, '_>, mut files: &[u8]) -> Result<
                 data,
             };
             let name = path;
-            io.change_without_leave(VolumeChange::File { name, ino, change })?;
+            let change = VolumeChange::File { name, ino, change };
+            io.change_without_leave(DatedChange { change, times })?;
             offset += data.len();
         }
         files = rest;
@@ -118,6 +124,7 @@ fn boot(disk: &mut Virtio, console: &mut Virtio, setup: &Setup) -> Result<(), Re
         data_partition: context.data_partition,
         trial_commit: None,
         next_ephemeral_port: 49_200,
+        datagrams: DatagramSockets::default(),
     };
     install(&mut io, &setup.files)?;
     let mut frame = frame::Frame::new();

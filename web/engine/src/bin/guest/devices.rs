@@ -379,12 +379,12 @@ impl Virtio {
                 trace::disk_write(sector);
                 // The last record of a block of the audit log is the one this write added.
                 let block = image.get(sector * SECTOR..(sector + 1) * SECTOR)?;
-                let records = block
+                let mut records = block
                     .chunks(64)
                     .skip(1)
                     .filter(|r| r.starts_with(b"FOSWIT01"));
                 if block.starts_with(b"FOSWITS1")
-                    && let Some(record) = records.last()
+                    && let Some(record) = records.next_back()
                 {
                     trace::audit(record);
                 }
@@ -511,8 +511,10 @@ fn back(frame: &[u8], protocol: u8, body: &[u8]) -> Option<Vec<u8>> {
 /// The Internet checksum of an even number of bytes.
 fn checksum(bytes: &[u8]) -> [u8; 2] {
     let sum = bytes
-        .chunks_exact(2)
-        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&word| u32::from(u16::from_be_bytes(word)))
         .sum::<u32>();
     let sum = (sum & 0xFFFF) + (sum >> 16);
     (!((sum & 0xFFFF) + (sum >> 16)) as u16).to_be_bytes()
