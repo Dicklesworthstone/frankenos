@@ -141,6 +141,18 @@ the pipe, the return from `wait4` and the program break. A successful
 comparison is recorded as 1. A value of 1 is valid only if the earlier
 result was also 1. Reject a reference with missing or extra words,
 noninteger returns, malformed buffers or a failed equality check.
+Require a positive return or a nonzero buffer field wherever the
+probe says `set`. The reference stores 1 in those positions and 0
+in ignored buffer fields. Check the full field, including high bytes,
+before comparing a guest with this record.
+
+The static and timed programs write their call records to `t0.out`.
+In each 80-byte record only the eight-byte result at offset 56 can
+change. Before judging any answer or child usage, compare the number,
+six arguments, load mask and branch target with the launched ELF.
+Include child tables and the calls that write the output itself.
+Reject the first changed record even if the decoded answers agree.
+Apply the same check when recording a Linux table.
 
 Alongside the static table and the child CPU test, each Tier 0 lane
 boots a fresh signed REL.01 disk with the verified EFI and `fos-image`.
@@ -172,6 +184,9 @@ A later duplicate cannot replace an earlier observation. An absent
 reference leaves every requested target unmeasured. A malformed
 reference fails the run before boot. Preserve the full call and probe
 denominators in either case.
+Require nonblank kernel and tracer identities and the recorded
+BusyBox output as text. The launch uid and gid must be JSON integers
+in both the Linux input and the closing row, including on offline replay.
 
 Bind the source tree, image builder and each selected EFI before the
 first disk. The primary table, child and BusyBox disks must agree

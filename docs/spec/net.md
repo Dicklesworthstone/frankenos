@@ -17,6 +17,16 @@ reply updates the neighbor table and releases queued payloads for that IP.
 `TcpEndpoint` processes segments and timer events in caller order and
 returns segments for the caller to transmit.
 
+An out-of-order FIN marks the end of the stream immediately after its
+payload. A retransmission can fill the gap and repeat some or all of that
+payload without repeating the FIN. Deliver each byte once and acknowledge
+the FIN as soon as the last missing byte arrives. Stop there even if a
+segment extends past the end or later bytes were queued first. The same
+rule applies across sequence wrap and after local write shutdown.
+Reject a decoded segment whose length exceeds its payload array before
+acting on either the acknowledgement or the data. Larger wire payloads
+still go through the normal segmentation path.
+
 `TcpStream` (`fos-75pq`, `fos-zqnn7`, `fos-82bch`) can complete the handshake,
 have bytes acknowledged, receive, wait for room, or finish.
 
@@ -40,6 +50,9 @@ have bytes acknowledged, receive, wait for room, or finish.
   not process a reply, including a final
   retransmission, must leave both the card's receive queue and the socket's
   inbox intact. Preserve the number of bytes sent even on a subsequent error.
+  A receive allocation refusal during the final drain is still an error.
+  With no bytes sent, report it to the caller. Leave unaccepted bytes
+  unacknowledged so the peer can send them again.
 * A turn can open and close the receive window without advancing the
   acknowledgement. When the advertised window changes, the ACK is a
   window update. Count only duplicate ACKs with the same window toward
