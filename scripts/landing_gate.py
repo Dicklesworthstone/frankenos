@@ -2156,6 +2156,7 @@ CASES = {
     "cpu": [
         "seeded_four_cpu_execution_replays_each_boundary_and_deadline",
         "virtual_time_never_reuses_the_last_tick",
+        "a_cpu_that_fails_or_panics_lets_the_others_go",
         "discover_and_replay_lost_wakeup_then_verify_the_recheck",
         "actual_same_stack_reentrancy_masking_and_priority",
         "jump_to_timer_deadlines_and_fail_closed_on_invalid_replay",

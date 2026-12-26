@@ -1,6 +1,6 @@
 //! Only the CPU selected by the script can run a model callback. Workers park
 //! inside their current call stack. There is no host-time scheduling decision.
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 pub mod abandon;
@@ -22,6 +22,17 @@ pub enum Boundary {
     SpinYield,
     SleepUntil(u64),
     Exit,
+}
+
+impl Boundary {
+    /// From when on the CPU can run again after a turn at `tick`. `None`: it has left.
+    fn due(self, tick: u64) -> Option<u64> {
+        match self {
+            Self::Yield | Self::SpinYield => Some(tick),
+            Self::SleepUntil(deadline) => Some(deadline),
+            Self::Exit => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +75,7 @@ pub struct IrqFrameRecord {
 pub struct Cpu {
     id: usize,
     tick: u64,
-    resume: Receiver<u64>,
-    park: SyncSender<Result<Boundary, Stop>>,
+    table: Arc<Table>,
     masked: bool,
     active: Option<Interrupt>,
     depth: u8,
@@ -83,8 +93,12 @@ impl Cpu {
     }
 
     fn suspend(&mut self, why: Boundary) -> Result<(), Stop> {
-        self.park.send(Ok(why)).map_err(|_| Stop::Disconnected)?;
-        self.tick = self.resume.recv().map_err(|_| Stop::Disconnected)?;
+        let mut run = self.table.lock();
+        if run.end.is_none() {
+            run.end_turn(why);
+            self.table.pass_on(&mut run);
+        }
+        self.tick = self.table.wait(run, self.id)?;
         Ok(())
     }
 
@@ -216,8 +230,7 @@ impl Cpu {
     }
 }
 
-/// Replay a finite cooperative schedule. The completion channel is private to
-/// each worker so losing one worker cannot leave another sender keeping it alive.
+/// Replay a finite cooperative schedule.
 pub fn run(
     count: usize,
     schedule: &[usize],
@@ -226,11 +239,8 @@ pub fn run(
     if schedule.iter().any(|&id| id >= count) {
         return Err(Stop::InvalidCpu);
     }
-    let turns = drive(
-        count,
-        |i, _, _| schedule.get(i).copied().ok_or(Stop::Incomplete),
-        work,
-    )?;
+    let (turns, _, end) = drive(count, Order::Script(schedule.to_vec()), work);
+    end?;
     if turns.len() != schedule.len() {
         return Err(Stop::AlreadyExited);
     }
@@ -268,27 +278,16 @@ pub fn explore_with_mode(
     }
     let mut chooser = Chooser::<usize>::new(mode, seed).map_err(|_| Stop::InvalidScheduleMode)?;
     chooser.register_all(0..count);
-    let mut eligible = Vec::with_capacity(count);
-    let turns = drive_with_state(
-        count,
-        &mut chooser,
-        |ch, i, tick, ready| {
-            if i >= max_turns {
-                return Err(Stop::TurnLimit);
-            }
-            eligible.clear();
-            for (id, due) in ready.iter().enumerate() {
-                if due.is_some_and(|when| when <= tick) {
-                    eligible.push(id);
-                }
-            }
-            ch.choose(&eligible).ok_or(Stop::Sleeping)
-        },
-        |ch, id, boundary| {
-            ch.finish_step(id, boundary == Boundary::SpinYield);
-        },
-        work,
-    )?;
+    let order = Order::Chosen {
+        chooser,
+        eligible: Vec::with_capacity(count),
+        max_turns,
+    };
+    let (turns, order, end) = drive(count, order, work);
+    end?;
+    let Order::Chosen { chooser, .. } = order else {
+        return Err(Stop::InvalidScheduleMode);
+    };
     Ok(ExploreRun {
         mode,
         seed,
@@ -309,93 +308,211 @@ pub fn explore(
     explore_with_mode(count, ScheduleMode::Uniform, seed, max_turns, work).map(|run| run.turns)
 }
 
-fn drive(
-    count: usize,
-    mut choose: impl FnMut(usize, u64, &[Option<u64>]) -> Result<usize, Stop>,
-    work: impl Fn(&mut Cpu) -> Result<(), Stop> + Sync,
-) -> Result<Vec<Turn>, Stop> {
-    let mut unit = ();
-    drive_with_state(
-        count,
-        &mut unit,
-        |(), step, tick, ready| choose(step, tick, ready),
-        |(), _, _| {},
-        work,
-    )
+/// Who runs next.
+enum Order {
+    /// The CPUs of a recorded schedule.
+    Script(Vec<usize>),
+    /// The choice of a [`Chooser`] at each step.
+    Chosen {
+        chooser: Chooser<usize>,
+        eligible: Vec<usize>,
+        max_turns: usize,
+    },
 }
 
-fn drive_with_state<S>(
-    count: usize,
-    state: &mut S,
-    mut choose: impl FnMut(&mut S, usize, u64, &[Option<u64>]) -> Result<usize, Stop>,
-    mut on_turn: impl FnMut(&mut S, usize, Boundary),
-    work: impl Fn(&mut Cpu) -> Result<(), Stop> + Sync,
-) -> Result<Vec<Turn>, Stop> {
-    if !(1..=256).contains(&count) {
-        return Err(Stop::InvalidCpu);
-    }
-    thread::scope(|scope| {
-        let mut workers = Vec::with_capacity(count);
-        for id in 0..count {
-            let (start, resume) = sync_channel(0);
-            let (park, event) = sync_channel(0);
-            let work = &work;
-            thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    let Ok(tick) = resume.recv() else { return };
-                    let mut cpu = Cpu {
-                        id,
-                        tick,
-                        resume,
-                        park,
-                        masked: false,
-                        active: None,
-                        depth: 0,
-                        holds: Vec::new(),
-                        deferred: Vec::new(),
-                        irq_trace: Vec::new(),
-                    };
-                    let result = work(&mut cpu)
-                        .and_then(|()| cpu.check_return())
-                        .map(|()| Boundary::Exit);
-                    // An invalid schedule drops the receiving end and releases every waiter.
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "invalid schedule already dropped the coordinator receiver; worker thread exits cleanly"
-                    )]
-                    let _ = cpu.park.send(result);
-                })
-                .map_err(|_| Stop::SpawnFailed)?;
-            workers.push((start, event));
-        }
-        let mut ready = vec![Some(0); count];
-        let mut trace = Vec::new();
-        let mut next_tick = Some(0);
-        while let Some(&earliest) = ready.iter().flatten().min() {
-            let tick = u64::max(next_tick.ok_or(Stop::ClockExhausted)?, earliest);
-            let id = choose(state, trace.len(), tick, &ready)?;
-            let due = ready[id].ok_or(Stop::AlreadyExited)?;
-            if due > tick {
-                return Err(Stop::Sleeping);
+impl Order {
+    fn choose(&mut self, step: usize, tick: u64, ready: &[Option<u64>]) -> Result<usize, Stop> {
+        match self {
+            Self::Script(schedule) => schedule.get(step).copied().ok_or(Stop::Incomplete),
+            Self::Chosen { max_turns, .. } if step >= *max_turns => Err(Stop::TurnLimit),
+            Self::Chosen {
+                chooser, eligible, ..
+            } => {
+                eligible.clear();
+                for (id, due) in ready.iter().enumerate() {
+                    if due.is_some_and(|when| when <= tick) {
+                        eligible.push(id);
+                    }
+                }
+                chooser.choose(eligible).ok_or(Stop::Sleeping)
             }
-            let (start, event) = &workers[id];
-            start.send(tick).map_err(|_| Stop::Disconnected)?;
-            let boundary = event.recv().map_err(|_| Stop::Disconnected)??;
-            trace.push(Turn {
-                cpu: id,
-                tick,
-                boundary,
-            });
-            on_turn(state, id, boundary);
-            ready[id] = match boundary {
-                Boundary::Yield | Boundary::SpinYield => Some(tick),
-                Boundary::SleepUntil(deadline) => Some(deadline),
-                Boundary::Exit => None,
-            };
-            next_tick = tick.checked_add(1);
         }
-        Ok(trace)
-    })
+    }
+}
+
+/// One run of the virtual CPUs so far.
+struct Run {
+    order: Order,
+    /// From when on each CPU can run. `None`: it has left.
+    ready: Vec<Option<u64>>,
+    turns: Vec<Turn>,
+    next_tick: Option<u64>,
+    /// The CPU whose turn it is, and the turn's tick.
+    now: (usize, u64),
+    end: Option<Result<(), Stop>>,
+}
+
+impl Run {
+    /// The next CPU and its tick, or `None` after all have left.
+    fn pick(&mut self) -> Result<Option<(usize, u64)>, Stop> {
+        let Some(&earliest) = self.ready.iter().flatten().min() else {
+            return Ok(None);
+        };
+        let tick = u64::max(self.next_tick.ok_or(Stop::ClockExhausted)?, earliest);
+        let id = self.order.choose(self.turns.len(), tick, &self.ready)?;
+        let due = self.ready[id].ok_or(Stop::AlreadyExited)?;
+        if due > tick {
+            return Err(Stop::Sleeping);
+        }
+        Ok(Some((id, tick)))
+    }
+
+    fn end_turn(&mut self, boundary: Boundary) {
+        let (cpu, tick) = self.now;
+        self.turns.push(Turn {
+            cpu,
+            tick,
+            boundary,
+        });
+        if let Order::Chosen { chooser, .. } = &mut self.order {
+            chooser.finish_step(cpu, boundary == Boundary::SpinYield);
+        }
+        self.ready[cpu] = boundary.due(tick);
+        self.next_tick = tick.checked_add(1);
+    }
+}
+
+/// The CPUs of a run take turns here, each on a thread of its own. Whoever ends a turn picks the
+/// next CPU. A CPU that goes on costs no switch between threads, and any other costs one.
+struct Table {
+    run: Mutex<Run>,
+    /// Where each CPU waits for its turn, and last the caller for the end.
+    seats: Vec<Condvar>,
+}
+
+impl Table {
+    fn lock(&self) -> MutexGuard<'_, Run> {
+        self.run.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Give the turn to the next CPU, or end the run.
+    fn pass_on(&self, run: &mut Run) {
+        match run.pick() {
+            Ok(Some(next)) => {
+                run.now = next;
+                self.seats[next.0].notify_one();
+            }
+            Ok(None) => self.finish(run, Ok(())),
+            Err(stop) => self.finish(run, Err(stop)),
+        }
+    }
+
+    /// End the run and release all who wait. The first reason stays.
+    fn finish(&self, run: &mut Run, end: Result<(), Stop>) {
+        run.end.get_or_insert(end);
+        for seat in &self.seats {
+            seat.notify_one();
+        }
+    }
+
+    /// Wait for the turn of CPU `id`. The answer is its tick.
+    fn wait(&self, mut run: MutexGuard<'_, Run>, id: usize) -> Result<u64, Stop> {
+        while run.end.is_none() {
+            if run.now.0 == id {
+                return Ok(run.now.1);
+            }
+            run = self.seats[id]
+                .wait(run)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        Err(Stop::Disconnected)
+    }
+}
+
+/// Ends the last turn of a CPU, also when its work panics.
+struct Leaving {
+    table: Arc<Table>,
+    result: Result<(), Stop>,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let mut run = self.table.lock();
+        if run.end.is_some() {
+            return;
+        }
+        match self.result {
+            Ok(()) => {
+                run.end_turn(Boundary::Exit);
+                self.table.pass_on(&mut run);
+            }
+            Err(stop) => self.table.finish(&mut run, Err(stop)),
+        }
+    }
+}
+
+/// Run `work` on each of `count` CPUs in the order of `order`. The answer has all finished turns,
+/// also of a run that was stopped.
+fn drive(
+    count: usize,
+    order: Order,
+    work: impl Fn(&mut Cpu) -> Result<(), Stop> + Sync,
+) -> (Vec<Turn>, Order, Result<(), Stop>) {
+    if !(1..=256).contains(&count) {
+        return (Vec::new(), order, Err(Stop::InvalidCpu));
+    }
+    let table = Arc::new(Table {
+        run: Mutex::new(Run {
+            order,
+            ready: vec![Some(0); count],
+            turns: Vec::new(),
+            next_tick: Some(0),
+            now: (count, 0),
+            end: None,
+        }),
+        seats: (0..=count).map(|_| Condvar::new()).collect(),
+    });
+    thread::scope(|scope| {
+        for id in 0..count {
+            let (seat, work) = (Arc::clone(&table), &work);
+            let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                let Ok(tick) = seat.wait(seat.lock(), id) else {
+                    return;
+                };
+                let mut leaving = Leaving {
+                    table: Arc::clone(&seat),
+                    result: Err(Stop::Disconnected),
+                };
+                let mut cpu = Cpu {
+                    id,
+                    tick,
+                    table: seat,
+                    masked: false,
+                    active: None,
+                    depth: 0,
+                    holds: Vec::new(),
+                    deferred: Vec::new(),
+                    irq_trace: Vec::new(),
+                };
+                leaving.result = work(&mut cpu).and_then(|()| cpu.check_return());
+            });
+            if worker.is_err() {
+                table.finish(&mut table.lock(), Err(Stop::SpawnFailed));
+                return;
+            }
+        }
+        let mut run = table.lock();
+        table.pass_on(&mut run);
+        while run.end.is_none() {
+            run = table.seats[count]
+                .wait(run)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    });
+    let mut run = table.lock();
+    let order = std::mem::replace(&mut run.order, Order::Script(Vec::new()));
+    let end = run.end.unwrap_or(Err(Stop::Disconnected));
+    (std::mem::take(&mut run.turns), order, end)
 }
 
 // SplitMix64 for schedules only. Wrapping arithmetic is part of the generator.
@@ -481,36 +598,31 @@ impl CpuTrace<'_> {
             self.emit(prefix + &digits)?;
             order.to_vec()
         };
-        let mut masks = Vec::new();
-        let turns = drive(
-            count,
-            |step, tick, ready| {
-                let mut mask = 0_u8;
-                for (id, due) in ready.iter().enumerate() {
-                    if due.is_some_and(|t| t <= tick) {
-                        mask |= 1 << id;
-                    }
-                }
-                masks.push(mask);
-                schedule.get(step).copied().ok_or(Stop::Incomplete)
-            },
-            work,
-        )
-        .map_err(|err| format!("{case} turn {}: {err:?}", masks.len().saturating_sub(1)))?;
-        if turns.len() != schedule.len() {
+        let steps = schedule.len();
+        let (turns, _, end) = drive(count, Order::Script(schedule), work);
+        end.map_err(|err| format!("{case} turn {}: {err:?}", turns.len()))?;
+        if turns.len() != steps {
             return Err(format!("{case} exited after {} turns", turns.len()));
         }
         self.cases += 1;
         self.turns += turns.len();
-        for (step, (turn, ready)) in turns.iter().zip(masks).enumerate() {
+        let mut ready = vec![Some(0); count];
+        for (step, turn) in turns.iter().enumerate() {
             let Turn {
                 cpu,
                 tick,
                 boundary,
-            } = turn;
+            } = *turn;
+            let mut mask = 0_u8;
+            for (id, due) in ready.iter().enumerate() {
+                if due.is_some_and(|when| when <= tick) {
+                    mask |= 1 << id;
+                }
+            }
             self.emit(format!(
-                "step={step} tick={tick} ready={ready:x} cpu={cpu} {boundary:?}"
+                "step={step} tick={tick} ready={mask:x} cpu={cpu} {boundary:?}"
             ))?;
+            ready[cpu] = boundary.due(tick);
         }
         Ok(turns)
     }

@@ -36,6 +36,59 @@ fn virtual_time_never_reuses_the_last_tick() {
     assert_eq!(result, Err(Stop::ClockExhausted));
 }
 
+/// CPUs that wait for their turn, or for the first one, leave when another CPU fails or panics.
+#[test]
+fn a_cpu_that_fails_or_panics_lets_the_others_go() {
+    use fos_lab::cpu::explore;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, mpsc::channel};
+    use std::{panic, thread, time::Duration};
+
+    for (at, panics) in [(0, false), (0, true), (9, false), (9, true)] {
+        let inside = Arc::new(AtomicUsize::new(0));
+        let (tell, told) = channel();
+        let count = Arc::clone(&inside);
+        let late = Arc::new(AtomicUsize::new(0));
+        let turns = Arc::clone(&late);
+        thread::spawn(move || {
+            let over = AtomicBool::new(false);
+            let ran = panic::catch_unwind(|| {
+                explore(3, 5, 100, |cpu| {
+                    struct Inside<'a>(&'a AtomicUsize);
+                    impl Drop for Inside<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, SeqCst);
+                        }
+                    }
+                    count.fetch_add(1, SeqCst);
+                    let _inside = Inside(&count);
+                    loop {
+                        // Nobody gets a turn after the one that ends the run.
+                        turns.fetch_add(usize::from(over.load(SeqCst)), SeqCst);
+                        if cpu.id() == 0 && cpu.tick() >= at {
+                            over.store(true, SeqCst);
+                            assert!(!panics, "planned");
+                            return Err(Stop::NestingLimit);
+                        }
+                        cpu.yield_now()?;
+                    }
+                })
+            });
+            tell.send(ran.map_err(|_| "panicked")).unwrap();
+        });
+        // Only a run that hangs takes this long.
+        let ran = told.recv_timeout(Duration::from_secs(60));
+        let ran = ran.expect("a CPU waits for ever");
+        assert_eq!(ran.is_err(), panics, "tick {at}");
+        assert!(panics || ran == Ok(Err(Stop::NestingLimit)));
+        assert_eq!(
+            (inside.load(SeqCst), late.load(SeqCst)),
+            (0, 0),
+            "tick {at}"
+        );
+    }
+}
+
 #[derive(Default)]
 struct WaitQueue {
     ready: bool,

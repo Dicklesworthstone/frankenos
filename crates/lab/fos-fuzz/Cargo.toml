@@ -26,3 +26,9 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = "deny"
+
+# The campaigns on virtual processors take too long for the landing gate without it.
+[profile.dev]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
