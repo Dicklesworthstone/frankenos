@@ -203,6 +203,16 @@ enum Entry {
     Poison,
 }
 
+/// What a table has here. One that is in the pool takes no memory, or a run would spend most of its time
+/// on filling hundreds of tables that nobody uses.
+fn entry(table: &[Entry], index: usize) -> Entry {
+    table.get(index).copied().unwrap_or(Entry::Poison)
+}
+
+fn is_used(table: &[Entry]) -> bool {
+    entry(table, 0) != Entry::Poison
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Cached {
     place: usize,
@@ -379,7 +389,7 @@ struct World {
     pool: Vec<usize>,
     taken: usize,
     tops: Vec<Vec<Entry>>,
-    /// By the number of the page.
+    /// By the number of the page. Those in the pool are empty.
     tables: Vec<Vec<Entry>>,
     tables_left: usize,
     /// Tables that [`Slip::EarlyTable`] has given back.
@@ -1681,12 +1691,9 @@ impl Port {
         }
         let page = self.page_at(entry & ADDRESS)?;
         // A page of code is not in the pool, so it is no table.
-        let table = self
-            .world()
-            .tables
-            .get(page.0 as usize)
-            .map(|table| table[0]);
-        let is_table = table.is_some_and(|first| first != Entry::Poison);
+        let world = self.world();
+        let is_table = (world.tables.get(page.0 as usize)).is_some_and(|table| is_used(table));
+        drop(world);
         let perm = match (entry & WRITES != 0, entry & RUNS != 0) {
             (writes, false) => [Perm::R, Perm::RW][usize::from(writes)],
             (false, true) => Perm::RX,
@@ -1929,7 +1936,13 @@ impl World {
     fn table(&mut self, place: Place) -> &mut Vec<Entry> {
         match place {
             Place::Top(place) => &mut self.tops[place],
-            Place::Table(table) => &mut self.tables[table],
+            Place::Table(table) => {
+                let table = &mut self.tables[table];
+                if table.is_empty() {
+                    table.resize(FANOUT, Entry::Poison);
+                }
+                table
+            }
         }
     }
 }
@@ -1977,9 +1990,8 @@ impl Board {
             if !world.whole {
                 return;
             }
-            let used = |table: &Vec<Entry>| table[0] != Entry::Poison;
-            let tops = (0..world.tops.len()).filter(|&at| used(&world.tops[at]));
-            let tables = (0..world.tables.len()).filter(|&at| used(&world.tables[at]));
+            let tops = (0..world.tops.len()).filter(|&at| is_used(&world.tops[at]));
+            let tables = (0..world.tables.len()).filter(|&at| is_used(&world.tables[at]));
             let places = tops.map(Place::Top).chain(tables.map(Place::Table));
             let places: Vec<_> = places.collect();
             // Nothing has been refused, and no page is out of the pool without a holder.
@@ -2076,7 +2088,7 @@ impl Hardware for Board {
         let own = self.spaces.take_table()?;
         let mut world = self.world();
         let table = world.taken;
-        world.tables[table].fill(Entry::Empty);
+        world.tables[table] = vec![Entry::Empty; FANOUT];
         Some(Sheet(table, own))
     }
 
@@ -2090,7 +2102,7 @@ impl Hardware for Board {
             if left && !world.early.remove(&table) {
                 world.blame(|| format!("table {table} goes back and is not empty"));
             }
-            world.tables[table].fill(Entry::Poison);
+            world.tables[table] = Vec::new();
         }
         self.spaces.give_table(own);
     }
@@ -2286,7 +2298,7 @@ impl Hardware for Board {
             if perm.executable() && !is_code {
                 world.judge_code(page.0);
             }
-            let entry = &mut world.tables[leaf.0][index];
+            let entry = &mut world.table(Place::Table(leaf.0))[index];
             let old = std::mem::replace(entry, Entry::Page(page.0, perm, None));
             if !matches!(old, Entry::Empty) && !matches!(old, Entry::Page(at, ..) if at == page.0) {
                 world.blame(|| format!("page {} replaces {old:?}", page.0));
@@ -2301,7 +2313,8 @@ impl Hardware for Board {
     fn clear(&self, leaf: &mut Sheet, index: usize) {
         {
             let mut world = self.world();
-            let old = std::mem::replace(&mut world.tables[leaf.0][index], Entry::Empty);
+            let entry = &mut world.table(Place::Table(leaf.0))[index];
+            let old = std::mem::replace(entry, Entry::Empty);
             world.cpus[CPU.get()].cleared |= old != Entry::Empty;
         }
         self.spaces.clear(&mut leaf.1, index);
@@ -2709,7 +2722,7 @@ impl<M: IrqMask> Script<'_, M> {
             loop {
                 let index = (page / (PAGE << (9 * (level - 1)))) as usize % FANOUT;
                 let entry = match table {
-                    Some(table) => world.tables[table][index],
+                    Some(table) => entry(&world.tables[table], index),
                     None => world.tops[place][index],
                 };
                 match entry {
@@ -3507,7 +3520,7 @@ fn machine(cpus: usize, short: bool, whole: bool, slip: Slip) -> Board {
         pool: (0..size).collect(),
         taken: 0,
         tops: vec![vec![Entry::Poison; ROOTS]; PLACES.spaces],
-        tables: vec![vec![Entry::Poison; FANOUT]; size],
+        tables: vec![Vec::new(); size],
         tables_left: tables,
         early: BTreeSet::new(),
         pages_left: pages,
@@ -4325,9 +4338,8 @@ fn clean_up(core: &mut VmCore<Board>) {
     census(core);
     core.hardware().compare_tables();
     let mut world = core.hardware().world();
-    let used = |table: &&Vec<Entry>| table[0] != Entry::Poison;
     let left = (
-        world.tables.iter().filter(used).count(),
+        world.tables.iter().filter(|table| is_used(table)).count(),
         world.pages.iter().filter(|page| page.0 != 0).count(),
         world.cpus.iter().map(|cpu| cpu.tlb.len()).sum::<usize>(),
     );
@@ -4360,7 +4372,7 @@ fn take_apart(core: &VmCore<Board>, state: Life) {
 fn census(core: &mut VmCore<Board>) {
     let tables = core.hardware().world().tables.clone();
     let shows = |table: &Sheet, index: usize, expected: Option<(&Page, Perm)>| {
-        tables[table.0][index]
+        entry(&tables[table.0], index)
             == expected.map_or(Entry::Empty, |(page, perm)| Entry::Page(page.0, perm, None))
     };
     let mut seen = vec![0; core.hardware().world().pages.len()];
