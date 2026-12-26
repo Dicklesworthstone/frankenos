@@ -71,6 +71,9 @@ have bytes acknowledged, receive, wait for room, or finish.
   returning, whatever else comes meanwhile. Only `Close` keeps the window
   at zero on the FIN and its retries and omits any extra window update
   after the FIN. Acknowledge the peer's FIN in either case.
+  `finish_acknowledged` requires our own FIN to have gone out and the
+  cumulative ACK to cover its sequence number. It stays false on a
+  reset. The peer can still have data to send after it acknowledges us.
 * A write-side shutdown leaves the other direction open. Even after
   `SHUT_RDWR`, the file still exists. Let a peer that waits for our FIN send
   its reply. After `hear_no_more` and the end of this side, or on last close,

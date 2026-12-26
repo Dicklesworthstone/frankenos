@@ -35,6 +35,14 @@ has these transitions. `POLLHUP` needs no explicit interest.
 | Peer sees EOF and sends FIN | IN, OUT, RDHUP, HUP | Reads return `UNR`, `EAD_PAYLOAD`, then EOF |
 | Queue drained after both FINs | IN, OUT, RDHUP, HUP | EOF remains readable |
 
+For an external TCP connection an edge-triggered set can hear twice
+while the same bits stay set. The first event is the local shutdown.
+The second comes when the peer acknowledges the FIN. Even a set that
+asks only for reads can then report unread bytes again. An ACK short
+of the FIN, one beyond what was sent and a duplicate of the final ACK
+give no such event. If both changes precede the wait they can share
+one entry in the ready queue.
+
 On a Unix pair `SHUT_RD` preserves queued bytes and adds RDHUP. Reads
 return EOF after draining them. The reverse direction can still send.
 `SHUT_RDWR` adds HUP as well and closes the write side. These stream

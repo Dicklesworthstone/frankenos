@@ -673,7 +673,7 @@ The lab and the boot kernel decide these groups of calls with the same code
   | end of a pipe to write to | a read that gave room to a full pipe: `POLLOUT`; the last reader closed: `POLLERR`, `POLLOUT` |
   | counter | an add, also of 0: `POLLIN`; a read that took something: `POLLOUT` |
   | timer | the first expiry since it was read or set: `POLLIN` |
-  | socket of a stream | bytes arrived: `POLLIN`, for TCP also after `shutdown(SHUT_RD)`; the peer has read all that waited for it: `POLLOUT`, but not for TCP; each `shutdown`, one's own or the peer's, and the peer's close: every bit. For TCP the peer's `shutdown(SHUT_RD)` is none, nor is its second `shutdown(SHUT_WR)`, and a send that the closed peer answers with a reset is news with every bit |
+  | socket of a stream | bytes arrived: `POLLIN`, for TCP also after `shutdown(SHUT_RD)`; the peer has read all that waited for it: `POLLOUT`, but not for TCP; each `shutdown`, one's own or the peer's, and the peer's close: every bit. For TCP the peer's `shutdown(SHUT_RD)` is none, nor is its second `shutdown(SHUT_WR)`. The first acknowledgement of one's own FIN and a reset in answer to a send are news with every bit |
   | socket of datagrams | one arrived: `POLLIN`; the peer of a pair read one: `POLLOUT`; one's own send over UDP, or one's own `shutdown(SHUT_WR)`: `POLLOUT`; any other `shutdown` of one's own: every bit |
   | socket that listens | a connection came: `POLLIN` |
   | set | news for one of its entries, or a new or changed entry whose file shows something: `POLLIN` |
@@ -896,9 +896,9 @@ message has at most 8,190 bytes, and it can be written for as long as one of tha
 would fit beside those not read yet, 16 KiB in all; Linux takes longer ones and more. The
 lab has no `stat` for counters, timers and sets, which is a gap.
 `epoll_pwait` and `epoll_pwait2` refuse room for no event before they look at the set, as
-Linux 6.12 does; 7.0 looks at the set first. After `shutdown(SHUT_WR)` of a connection a
-set on Linux says once more that it can be written when the other machine has acknowledged
-the end, and here it does not.
+Linux 6.12 does; 7.0 looks at the set first. The two pipes of a loopback connection
+here have no separate acknowledgement of the end after `shutdown(SHUT_WR)`. On Linux
+a set can hear of that acknowledgement on loopback too.
 
 About signals these remain. No process can be stopped: to send `SIGSTOP` is a gap with
 `ENOSYS`, and nobody gets it. A fault of a program ends it with that signal,
