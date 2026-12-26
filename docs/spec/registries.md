@@ -277,7 +277,8 @@ Run `rch exec --require-remote --source-content-receipt -- cargo test --locked -
 with Python 3.11 or later. The integration target runs
 `scripts/test_gov02_e2e.py` against Cargo's binary. It scans the exported source,
 copies the registries into a fresh scratch directory for each mutation, and
-retains the fixtures and redacted events there. No service teardown is needed.
+retains the fixtures and redacted events there. Before that it checks the list of
+unsafe sites against the ledger. No service teardown is needed.
 Replay from the same revision with the same command. The landing report
 retains the event rows and a separate summary for offline review.
 
@@ -285,14 +286,39 @@ retains the event rows and a separate summary for offline review.
 | --- | --- |
 | Clean workspace scans, repeated clean control, missing input | `real_workspace_registries_and_sources_pass_gov02`, `toml_parser_rejects_duplicate_keys_and_tables` |
 | `wct-*` | `wct_rejects_duplicate_id_missing_invariant_ref_and_bad_abi_source`, `g0_registry_rejects_changed_bindings_and_undeclared_facts` |
-| `fn3-*` | `fn3_enforces_exact_target_allowlist_and_per_site_ledger` |
+| `fn3-*` | `fn3_enforces_exact_target_allowlist_and_per_site_ledger`, `an_unsafe_site_has_the_item_that_encloses_or_follows_it`, `an_unsafe_site_takes_the_id_of_the_comment_right_before_it` |
 | `7nn-*` | `layer_edges_and_proof_subjects_reject_violations_and_preserve_graft_cap_edge` |
 
 The static G0 proof manifest records pending subjects only. Unknown models,
 omitted required links and a claimed proof verdict without receipts fail.
-The ledger uses file and line coordinates. Multiple unsafe sites on one line
-cannot share a ledger entry. Source scanning cannot prove module reachability
-or detect all macro expansions.
+
+The ledger names a site by its id, its file and its item: the function,
+constant, implementation, module or `extern` block that the site is or that
+holds it. The source gives the id in the comment right before the site:
+`// SAFETY: SITE-X86-001: why it is sound`. No brace, end of a statement or line
+that ends with a comma may stand between them, except for a `;` or `,` inside
+round or square brackets that open after the comment. A ledger row stores no
+line, so inserted lines change nothing. A site in a target that may not have
+unsafe code fails, and the finding names the target. These cases fail too, and
+the finding names the id or, without one, the file and line:
+
+- a site without an id
+- an id that a second site uses
+- an id without a ledger row
+- a ledger row without a site
+- a site in another target, file or item than its row says
+- a row that still stores a line
+
+Two sites in one item can swap their ids and still pass. So can sites in two
+items of one file that have the same path, such as two `extern` blocks, two
+modules of one name for two architectures or two `impl From<…>` for one type.
+
+`registry-check --root DIR --scan-targets-tsv FILE --list-unsafe-sites` prints
+each site with its line, id, item and fault, and exits 1 if there is a fault. It
+also reports rows that repeat an id, store a line or have no site. It does not
+check a row's invariants, evidence, fallback and no-claim text, or whether the
+target may have unsafe code.
+Source scanning cannot prove module reachability or detect all macro expansions.
 
 ## Open questions
 

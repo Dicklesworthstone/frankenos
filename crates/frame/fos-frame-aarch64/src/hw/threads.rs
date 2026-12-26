@@ -65,7 +65,7 @@ struct Stage(UnsafeCell<Option<&'static dyn Hooks>>);
 /// Whether there is a run. A second one would take the first one's place.
 static RUNS: AtomicBool = AtomicBool::new(false);
 
-// SAFETY: `run` alone writes, one at a time, while no processor is called. Only a
+// SAFETY: SITE-ARM-073: `run` alone writes, one at a time, while no processor is called. Only a
 // called one reads, before its own `Seat::leave`, and `run` waits for that before it
 // writes again.
 #[allow(unsafe_code)]
@@ -93,6 +93,7 @@ static COUNTER: Rate = Rate::new();
 mod stubs {
     use super::{fos_aarch64_thread_main, global_asm};
 
+    // SAFETY: SITE-ARM-074: See the comment on this module.
     global_asm!(
         ".text",
         ".macro FOS_KEEP",
@@ -220,7 +221,8 @@ struct Held {
     pattern: u64,
 }
 
-// What `fos_aarch64_keep` calls is Rust's again, and it only hands on the argument.
+// SAFETY: SITE-ARM-075: The `global_asm` block above defines these symbols with these
+// arguments. What `fos_aarch64_keep` calls is Rust's again, and it only hands on the argument.
 #[allow(unsafe_code, improper_ctypes)]
 unsafe extern "C" {
     fn fos_aarch64_thread_start();
@@ -234,7 +236,7 @@ unsafe extern "C" {
 /// not take its own along.
 #[allow(unsafe_code)]
 pub(super) fn call_me(cpu: usize) {
-    // SAFETY: TPIDR_EL1 has no effect of its own, and only `cpu` reads it. Zero in
+    // SAFETY: SITE-ARM-076: TPIDR_EL1 has no effect of its own, and only `cpu` reads it. Zero in
     // the other two is the default that compiled code expects.
     unsafe {
         asm!("msr tpidr_el1, {}", "msr fpcr, xzr", "msr fpsr, xzr", in(reg) cpu as u64,
@@ -245,7 +247,7 @@ pub(super) fn call_me(cpu: usize) {
 #[allow(unsafe_code)]
 pub fn cpu() -> usize {
     let cpu: u64;
-    // SAFETY: Reading TPIDR_EL1 at EL1 changes nothing. Without `nomem` the read
+    // SAFETY: SITE-ARM-077: Reading TPIDR_EL1 at EL1 changes nothing. Without `nomem` the read
     // stays behind a switch, after which it can be another processor's.
     unsafe { asm!("mrs {}, tpidr_el1", out(reg) cpu, options(nostack, preserves_flags)) };
     cpu as usize
@@ -267,7 +269,7 @@ fn hooks() -> Option<&'static dyn Hooks> {
     if !here().processor.seat.is_called() {
         return None;
     }
-    // SAFETY: `run` has written this before it called this processor, and writes
+    // SAFETY: SITE-ARM-078: `run` has written this before it called this processor, and writes
     // again only after it has left.
     unsafe { *STAGE.0.get() }
 }
@@ -279,7 +281,7 @@ impl IrqMask for Interrupts {
     #[allow(unsafe_code)]
     fn save_and_mask(&self) -> bool {
         let was = self.is_masked();
-        // SAFETY: Masking interrupts at EL1 has no other effect. No ISB: the write
+        // SAFETY: SITE-ARM-079: Masking interrupts at EL1 has no other effect. No ISB: the write
         // of DAIFSet takes effect in order.
         unsafe { asm!("msr daifset, #2", options(nostack, preserves_flags)) };
         was
@@ -288,7 +290,7 @@ impl IrqMask for Interrupts {
     #[allow(unsafe_code)]
     fn restore(&self, prev_masked: bool) {
         if !prev_masked {
-            // SAFETY: All vectors are live, and an interrupt keeps what it needs for
+            // SAFETY: SITE-ARM-080: All vectors are live, and an interrupt keeps what it needs for
             // its return in its own frame, so another one may come inside it. What the
             // section wrote is written, because this is not `nomem`.
             unsafe { asm!("msr daifclr, #2", options(nostack, preserves_flags)) };
@@ -298,7 +300,7 @@ impl IrqMask for Interrupts {
     #[allow(unsafe_code)]
     fn is_masked(&self) -> bool {
         let daif: u64;
-        // SAFETY: Reading DAIF changes nothing.
+        // SAFETY: SITE-ARM-081: Reading DAIF changes nothing.
         unsafe { asm!("mrs {}, daif", out(reg) daif, options(nostack, preserves_flags)) };
         daif & (1 << 7) != 0
     }
@@ -315,6 +317,8 @@ pub(super) fn look(intid: u32) -> bool {
     on_thread
 }
 
+// SAFETY: SITE-ARM-082: The name occurs once. Only the first frame of a thread calls it,
+// with the number of the thread's own stack.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn fos_aarch64_thread_main(stack: usize) -> ! {
@@ -345,7 +349,7 @@ pub fn spawn(stack: usize) -> Result<(), SwitchError> {
     words[11] = fos_aarch64_thread_start as *const () as usize as u64;
     let sp = top.wrapping_sub(words.len());
     for (at, word) in words.into_iter().enumerate() {
-        // SAFETY: The claim made this stack ours, nobody is on it, and the words
+        // SAFETY: SITE-ARM-083: The claim made this stack ours, nobody is on it, and the words
         // lie in its uppermost page, which is mapped writable and is not borrowed.
         unsafe { sp.add(at).write(word) };
     }
@@ -370,7 +374,7 @@ fn go(next: Next, ends: bool) -> Result<(), SwitchError> {
     let masked = Interrupts.is_masked();
     let switch = here().processor.leave(&SAVED, next, ends, masked)?;
     let (word, boot) = (switch.leaves.word().as_ptr(), u64::from(next == Next::Home));
-    // SAFETY: Interrupts are masked, or `leave` had refused. It took the stack at
+    // SAFETY: SITE-ARM-084: Interrupts are masked, or `leave` had refused. It took the stack at
     // `switch.sp` for this processor, and `spawn` or this same call left its
     // registers there. The word of the present stack is written after the processor
     // has left it, and from then on that stack belongs to whoever takes it.
@@ -440,12 +444,12 @@ pub fn interrupt(cpu: usize) {
         return;
     }
     let sgi = if cpu == self::cpu() { LOOK } else { CALL };
-    // SAFETY: What the other one has to see is written, for every observer, before
+    // SAFETY: SITE-ARM-085: What the other one has to see is written, for every observer, before
     // the interrupt is asked for.
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
     if GIC_ACTIVE_VER.load(Ordering::Acquire) == 3 {
         let word = target | u64::from(sgi) << 24;
-        // SAFETY: ICC_SGI1R_EL1 is there, because this controller's system registers
+        // SAFETY: SITE-ARM-086: ICC_SGI1R_EL1 is there, because this controller's system registers
         // are on. It names one processor, whose own setup is done.
         unsafe { asm!("msr s3_0_c12_c11_5, {}", "isb", in(reg) word, options(nostack)) };
     } else {
@@ -466,7 +470,7 @@ pub fn look_in(delay_ns: Option<u64>) {
         let ticks = COUNTER.ticks(delay);
         read_arm_clock_serialized().saturating_add(ticks)
     });
-    // SAFETY: The EL1 physical timer belongs to the threads while they run. It goes
+    // SAFETY: SITE-ARM-087: The EL1 physical timer belongs to the threads while they run. It goes
     // off before the time is written, so that an old time raises nothing.
     unsafe {
         asm!("msr cntp_ctl_el0, xzr", "msr cntp_cval_el0, {}", "msr cntp_ctl_el0, {}", "isb",
@@ -486,7 +490,7 @@ pub fn wait() {
 #[allow(unsafe_code)]
 pub fn hold(pattern: u64) -> bool {
     const TURNS: u64 = 10_000;
-    // SAFETY: It has no memory but its own frame, and it saves the registers that a
+    // SAFETY: SITE-ARM-088: It has no memory but its own frame, and it saves the registers that a
     // call keeps. An interrupt keeps all of them.
     let held = unsafe { fos_aarch64_hold(pattern, TURNS) };
     held.differs == 0 && held.pattern == pattern
@@ -500,7 +504,7 @@ pub fn keep(pattern: u64, between: &dyn Fn()) -> bool {
     extern "C" fn call(between: &&dyn Fn()) {
         between();
     }
-    // SAFETY: It has no memory but its own frame, it saves the registers that a call
+    // SAFETY: SITE-ARM-089: It has no memory but its own frame, it saves the registers that a call
     // keeps, and it calls `call` with the reference that it needs.
     let held = unsafe { fos_aarch64_keep(pattern, call, &between) };
     held.differs == 0 && held.pattern == pattern
@@ -610,7 +614,7 @@ pub fn run(threads: &dyn Hooks, online: u128) {
     if let Err(reason) = route_look_here() {
         stop(format_args!("reason={reason}"));
     }
-    // SAFETY: This is the only run and no processor is called yet, so nobody reads
+    // SAFETY: SITE-ARM-090: This is the only run and no processor is called yet, so nobody reads
     // this. The lifetime is longer than the borrow in name only: everybody who is
     // called leaves before this function returns, no thread is left that could go
     // on later, and then the borrow is gone from here.
@@ -648,7 +652,7 @@ pub fn run(threads: &dyn Hooks, online: u128) {
     }
     own.processor.seat.leave();
     end_look_here();
-    // SAFETY: Everybody has left, so nobody reads this.
+    // SAFETY: SITE-ARM-091: Everybody has left, so nobody reads this.
     unsafe {
         *STAGE.0.get() = None;
     }

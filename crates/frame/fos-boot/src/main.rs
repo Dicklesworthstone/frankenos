@@ -306,7 +306,7 @@ mod uefi_entry {
         if st != EFI_SUCCESS || li_ptr.is_null() {
             return None;
         }
-        // SAFETY: `HandleProtocol` succeeded for `EFI_LOADED_IMAGE_PROTOCOL_GUID`.
+        // SAFETY: SITE-BOOT-001: `HandleProtocol` succeeded for `EFI_LOADED_IMAGE_PROTOCOL_GUID`.
         let li = unsafe { &*(li_ptr as *const EfiLoadedImageProtocol) };
         let image_base = li.image_base as u64;
         let image_size = li.image_size;
@@ -318,7 +318,8 @@ mod uefi_entry {
             return None;
         }
         let hdr_len = crate::cfg::PE_HEADER_BYTES;
-        // SAFETY: UEFI guarantees `[image_base, image_base + image_size)` is mapped and readable.
+        // SAFETY: SITE-BOOT-002: UEFI guarantees `[image_base, image_base + image_size)` is mapped
+        // and readable.
         let hdr_slice = unsafe { core::slice::from_raw_parts(li.image_base as *const u8, hdr_len) };
         let range = parse_pe_exec_range(hdr_slice)?;
         if range.end_rva > image_size {
@@ -349,18 +350,20 @@ mod uefi_entry {
         if st != EFI_SUCCESS || fs_ptr.is_null() {
             return Err(());
         }
-        // SAFETY: `HandleProtocol` succeeded for `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID`.
+        // SAFETY: SITE-BOOT-003: `HandleProtocol` succeeded for
+        // `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID`.
         let fs = unsafe { &mut *(fs_ptr as *mut EfiSimpleFileSystemProtocol) };
         let mut root_ptr: *mut EfiFileProtocol = core::ptr::null_mut();
         if (fs.open_volume)(fs, &mut root_ptr) != EFI_SUCCESS || root_ptr.is_null() {
             return Err(());
         }
-        // SAFETY: `open_volume` returned a valid `EFI_FILE_PROTOCOL` root directory handle.
+        // SAFETY: SITE-BOOT-004: `open_volume` returned a valid `EFI_FILE_PROTOCOL` root directory
+        // handle.
         let root = unsafe { &mut *root_ptr };
         let mut file_ptr: *mut EfiFileProtocol = core::ptr::null_mut();
         let open_st = (root.open)(root, &mut file_ptr, path.as_ptr(), EFI_FILE_MODE_READ, 0);
         let result = if open_st == EFI_SUCCESS && !file_ptr.is_null() {
-            // SAFETY: `open` returned a valid readable file handle.
+            // SAFETY: SITE-BOOT-005: `open` returned a valid readable file handle.
             let file = unsafe { &mut *file_ptr };
             let size = read_bounded(out_buf, |dst| {
                 let mut count = dst.len();
@@ -391,7 +394,7 @@ mod uefi_entry {
         read: impl FnOnce(&mut [u8; fos_frame_mm::PAGE as usize]) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
         let result = read(&mut scratch.0);
-        // SAFETY: Firmware has completed synchronous reads. The page belongs
+        // SAFETY: SITE-BOOT-014: Firmware has completed synchronous reads. The page belongs
         // exclusively to the BSP and the callback retained no references.
         unsafe {
             for byte in &mut scratch.0 {
@@ -449,7 +452,7 @@ mod uefi_entry {
         if st != EFI_SUCCESS || rng_ptr.is_null() {
             return None;
         }
-        // SAFETY: `LocateProtocol` returned a valid `EFI_RNG_PROTOCOL` interface.
+        // SAFETY: SITE-BOOT-006: `LocateProtocol` returned a valid `EFI_RNG_PROTOCOL` interface.
         let rng = unsafe { &mut *(rng_ptr as *mut EfiRngProtocol) };
         let mut seed = [0u8; 32];
         let gs = (rng.get_rng)(rng, core::ptr::null(), seed.len(), seed.as_mut_ptr());
@@ -464,7 +467,8 @@ mod uefi_entry {
         if st.configuration_table.is_null() || st.number_of_table_entries == 0 {
             return (0, 0);
         }
-        // SAFETY: UEFI guarantees `configuration_table` points to `number_of_table_entries` records.
+        // SAFETY: SITE-BOOT-007: UEFI guarantees `configuration_table` points to
+        // `number_of_table_entries` records.
         let entries = unsafe {
             core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries)
         };
@@ -556,7 +560,8 @@ mod uefi_entry {
         if st.con_out.is_null() {
             return;
         }
-        // SAFETY: Valid UEFI `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` before `ExitBootServices`.
+        // SAFETY: SITE-BOOT-008: Valid UEFI `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` before
+        // `ExitBootServices`.
         let out = unsafe { &mut *st.con_out };
         let mut buf = [0u16; 128];
         let mut n = 0usize;
@@ -603,7 +608,7 @@ mod uefi_entry {
         busy: core::sync::atomic::AtomicBool::new(false),
     };
 
-    // SAFETY: The bytes are reached only through the claim in
+    // SAFETY: SITE-BOOT-026: The bytes are reached only through the claim in
     // `with_map_buffer`, which lends them to one borrower at a time.
     #[allow(unsafe_code)]
     unsafe impl Sync for MapScratch {}
@@ -614,7 +619,7 @@ mod uefi_entry {
             .busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()?;
-        // SAFETY: Only the successful claimant borrows the bytes. `op` cannot
+        // SAFETY: SITE-BOOT-027: Only the successful claimant borrows the bytes. `op` cannot
         // keep the borrow, which ends before the release below.
         #[allow(unsafe_code)]
         let bytes = unsafe { &mut *MAP_SCRATCH.bytes.get() };
@@ -660,7 +665,7 @@ mod uefi_entry {
         if !fos_frame_aarch64::discovery::table_range_allowed(map, stride, addr, len, source) {
             return None;
         }
-        // SAFETY: The live UEFI mapping must expose initialized, immutable
+        // SAFETY: SITE-BOOT-009: The live UEFI mapping must expose initialized, immutable
         // configuration tables. Require one readable table descriptor for
         // the entire nonzero span, including headers. No firmware call or
         // allocation intervenes and only decoded scalars escape this scope.
@@ -974,6 +979,7 @@ mod uefi_entry {
         }
     }
 
+    // SAFETY: SITE-BOOT-010: The image has one symbol of this name, its UEFI entry point.
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     extern "efiapi" fn efi_main(
@@ -984,14 +990,17 @@ mod uefi_entry {
         if system_table.is_null() {
             return 1;
         }
-        // SAFETY: UEFI firmware passes valid `system_table` and `boot_services` pointers at entry.
+        // SAFETY: SITE-BOOT-011: UEFI firmware passes valid `system_table` and `boot_services`
+        // pointers at entry.
         let st = unsafe { &*system_table };
         if st.boot_services.is_null() || st.runtime_services.is_null() {
             return 1;
         }
-        // SAFETY: Non-null boot/runtime service tables owned by firmware until `ExitBootServices`.
+        // SAFETY: SITE-BOOT-012: Non-null boot/runtime service tables owned by firmware until
+        // `ExitBootServices`.
         let bs = unsafe { &*st.boot_services };
-        // SAFETY: Non-null runtime services table for early refusal shutdown before `ExitBootServices`.
+        // SAFETY: SITE-BOOT-013: Non-null runtime services table for early refusal shutdown before
+        // `ExitBootServices`.
         let rs = unsafe { &*st.runtime_services };
 
         let Some((device_handle, text_start, text_end, loaded_image)) =
@@ -1315,7 +1324,7 @@ mod uefi_entry {
         taken: core::sync::atomic::AtomicBool::new(false),
     };
 
-    // SAFETY: The pool is reached only through the one claim in `frames_slot`.
+    // SAFETY: SITE-BOOT-028: The pool is reached only through the one claim in `frames_slot`.
     #[allow(unsafe_code)]
     unsafe impl Sync for FramesSlot {}
 
@@ -1325,7 +1334,7 @@ mod uefi_entry {
             .taken
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()?;
-        // SAFETY: The claim is never released, so this is the only reference
+        // SAFETY: SITE-BOOT-029: The claim is never released, so this is the only reference
         // to the slot for the rest of the boot.
         #[allow(unsafe_code)]
         Some(unsafe { &mut *FRAMES.frames.get() })
@@ -1493,7 +1502,7 @@ impl fos_frame_api::mm::HeapHome for BspHeap {
     fn zero(&self, block: fos_frame_api::mm::HeapBlock) -> bool {
         const WORDS: usize = fos_frame_mm::PAGE as usize / 8;
         let words = |page| core::ptr::with_exposed_provenance_mut::<u64>(page);
-        // SAFETY: Both BSP entries use the final firmware map and Frame's root,
+        // SAFETY: SITE-BOOT-020: Both BSP entries use the final firmware map and Frame's root,
         // which maps every page of the pool supervisor RW+NX at its own address:
         // `prepare_heap` has checked all of them. The first block is Frame's
         // loan, and `start` has checked its arithmetic. The pool has given any
@@ -1514,11 +1523,11 @@ impl fos_frame_api::mm::HeapHome for BspHeap {
 }
 
 #[cfg(target_os = "uefi")]
-// SAFETY: The only activation is within Frame's exclusive RAM loan. Slab
+// SAFETY: SITE-BOOT-016: The only activation is within Frame's exclusive RAM loan. Slab
 // slots and whole runs are disjoint and all must drain before its return.
 #[allow(unsafe_code)]
 unsafe impl core::alloc::GlobalAlloc for BspHeap {
-    // SAFETY: The claimed address is aligned for the layout in identity-mapped
+    // SAFETY: SITE-BOOT-017: The claimed address is aligned for the layout in identity-mapped
     // physical RAM, outside Rust objects, and remains live until deallocation.
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
         fos_frame_api::mm::HeapHome::allocate(self, layout).map_or(
@@ -1527,7 +1536,7 @@ unsafe impl core::alloc::GlobalAlloc for BspHeap {
         )
     }
 
-    // SAFETY: GlobalAlloc supplies the original layout and live pointer.
+    // SAFETY: SITE-BOOT-018: GlobalAlloc supplies the original layout and live pointer.
     // A refused release retains the allocation and prevents successful drain.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
         fos_frame_api::mm::HeapHome::release(self, ptr.addr(), layout);
@@ -1560,12 +1569,12 @@ fn heap_range() -> (u64, u64) {
 /// the thread pointer. A Linux program gets no gateway, so there it makes the
 /// same calls as `sched_yield` and `exit`, and on x86_64 it also has the
 /// kernel set FS base, which must survive as well.
-// SAFETY: Only data and user-mode code, in read-only data the loader never
-// executes. Nucleus copies it into the loaded window and Frame maps it for
-// ring 3 alone; no symbol here is called from the kernel.
 #[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 mod init_program {
+    // SAFETY: SITE-BOOT-021: Only data and user-mode code, in read-only data the loader never
+    // executes. Nucleus copies it into the loaded window and Frame maps it for
+    // ring 3 alone; no symbol here is called from the kernel.
     core::arch::global_asm!(
         ".section .rdata,\"dr\"",
         ".balign 4096",
@@ -2220,12 +2229,12 @@ mod init_program {
     );
 }
 
-// SAFETY: Only data and user-mode code, in read-only data the loader never
-// executes. Nucleus copies it into the loaded window and Frame maps it for
-// EL0 alone; no symbol here is called from the kernel.
 #[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
 #[allow(unsafe_code)]
 mod init_program {
+    // SAFETY: SITE-BOOT-022: Only data and user-mode code, in read-only data the loader never
+    // executes. Nucleus copies it into the loaded window and Frame maps it for
+    // EL0 alone; no symbol here is called from the kernel.
     core::arch::global_asm!(
         ".section .rdata,\"dr\"",
         ".balign 4096",
@@ -2916,6 +2925,8 @@ mod init_program {
 #[cfg(target_os = "uefi")]
 #[allow(unsafe_code)]
 fn programs() -> [&'static [u8]; 3] {
+    // SAFETY: SITE-BOOT-023: This file's `global_asm` blocks define these labels, two for each
+    // program, and only their addresses are used.
     #[cfg(target_arch = "x86_64")]
     unsafe extern "C" {
         static fos_x86_init_elf: u8;
@@ -2934,6 +2945,8 @@ fn programs() -> [&'static [u8]; 3] {
             &raw const fos_x86_service_end,
         ),
     ];
+    // SAFETY: SITE-BOOT-024: This file's `global_asm` blocks define these labels, two for each
+    // program, and only their addresses are used.
     #[cfg(target_arch = "aarch64")]
     unsafe extern "C" {
         static fos_arm_init_elf: u8;
@@ -2953,7 +2966,7 @@ fn programs() -> [&'static [u8]; 3] {
         ),
     ];
     bounds.map(|(start, end)| {
-        // SAFETY: Each pair of labels bounds one assembled blob in the
+        // SAFETY: SITE-BOOT-025: Each pair of labels bounds one assembled blob in the
         // loader's read-only data, start before end; nothing writes them.
         unsafe { core::slice::from_raw_parts(start, end.addr() - start.addr()) }
     })
@@ -3560,10 +3573,10 @@ mod gop_uefi {
         {
             return None;
         }
-        // SAFETY: `LocateProtocol` returned `EFI_SUCCESS` with a non-null `EFI_GRAPHICS_OUTPUT_PROTOCOL`
-        // pointer before `ExitBootServices`. `mode` and `mode.info` are checked non-null and
-        // `size_of_info >= size_of::<EfiGopModeInfo>()` before dereferencing, and no firmware pointer
-        // escapes this function.
+        // SAFETY: SITE-BOOT-030: `LocateProtocol` returned `EFI_SUCCESS` with a non-null
+        // `EFI_GRAPHICS_OUTPUT_PROTOCOL` pointer before `ExitBootServices`. `mode` and `mode.info`
+        // are checked non-null and `size_of_info >= size_of::<EfiGopModeInfo>()` before
+        // dereferencing, and no firmware pointer escapes this function.
         let (base, size, width, height, stride, raw_fmt, r_mask, g_mask, b_mask) = unsafe {
             let gop = &*(gop_ptr as *const EfiGop);
             if gop.mode.is_null() {

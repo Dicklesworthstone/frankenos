@@ -52,10 +52,10 @@ pub(super) fn split_blocks(
     pool: &BootFrames,
 ) -> Result<(), &'static str> {
     let (at, entries) = pool.leaves().ok_or("page_records")?;
-    // SAFETY: The firmware still maps all RAM writable at its own address. The pool has set these
-    // bytes aside for good and names them to this function only, which runs once. They are aligned,
-    // and any bytes are an `AtomicU64`. Later the processors read them too, and set the accessed and dirty
-    // bits there themselves.
+    // SAFETY: SITE-X86-109: The firmware still maps all RAM writable at its own address. The pool
+    // has set these bytes aside for good and names them to this function only, which runs once.
+    // They are aligned, and any bytes are an `AtomicU64`. Later the processors read them too, and
+    // set the accessed and dirty bits there themselves.
     let leaves = unsafe {
         let first = core::ptr::with_exposed_provenance::<AtomicU64>(at as usize);
         core::slice::from_raw_parts(first, entries)
@@ -75,8 +75,9 @@ pub fn prepare() -> Result<Programs, &'static str> {
     if threads::cpu() != 0 || threads::on_thread() || DONE.swap(true, Ordering::Relaxed) {
         return Err("page_records_order");
     }
-    // SAFETY: Only the boot processor changes these tables, and never inside this function, which
-    // runs there and on no thread. So this shared reference is the only one while it lives.
+    // SAFETY: SITE-X86-104: Only the boot processor changes these tables, and never inside this
+    // function, which runs there and on no thread. So this shared reference is the only one while
+    // it lives.
     let tables = unsafe { &*EARLY_TABLES.get() };
     let root = EARLY_TABLES.get() as u64;
     let mapped = |start, len| tables.maps_boot_data(root, start, len);
@@ -84,9 +85,9 @@ pub fn prepare() -> Result<Programs, &'static str> {
         return Err("page_records_mapping");
     }
     let leaves = tables.leaves_of(root, &pool.numbered_blocks());
-    // SAFETY: The kernel's root maps these bytes writable at their own address, as just checked, and
-    // nothing takes them out of it later. The pool has set them aside for good and names them here
-    // only, once. They are aligned, and any bytes are an `AtomicU64`.
+    // SAFETY: SITE-X86-105: The kernel's root maps these bytes writable at their own address,
+    // as just checked, and nothing takes them out of it later. The pool has set them aside for good
+    // and names them here only, once. They are aligned, and any bytes are an `AtomicU64`.
     let records = unsafe {
         let first = core::ptr::with_exposed_provenance::<AtomicU64>(at as usize);
         core::slice::from_raw_parts(first, pages)
@@ -123,9 +124,9 @@ fn here<R>(run: impl FnOnce(usize) -> R) -> R {
 /// begins to take part, and while it waits for others.
 #[allow(unsafe_code)]
 pub(super) fn forget_kernel() {
-    // SAFETY: It loads the root that is loaded already. Without PCIDs and global entries that drops
-    // every translation, and only what is looked up again changes. Interrupts are masked, so nothing
-    // loads another root between the two.
+    // SAFETY: SITE-X86-110: It loads the root that is loaded already. Without PCIDs and global
+    // entries that drops every translation, and only what is looked up again changes. Interrupts
+    // are masked, so nothing loads another root between the two.
     let reload = || unsafe {
         asm!("mov {root}, cr3", "mov cr3, {root}", root = out(reg) _, options(nostack, preserves_flags));
     };
@@ -212,12 +213,13 @@ impl Machine for Memory {
     #[allow(unsafe_code)]
     fn words(&self, page: PageNumber) -> &Words {
         let at = core::ptr::with_exposed_provenance::<Words>(self.address(page) as usize);
-        // SAFETY: `Spaces` alone has this value, and it names a page that `take` has given it and
-        // that it has not given back, or the page of code, to which it never writes. So the pool
-        // lends the page to nobody else. The kernel's root maps all pages with a number at their own
-        // address (`prepare`), and the page of code. It writes only where that is allowed: `Spaces`
-        // writes to no page that it has sealed, until a flush has followed `unseal`. Every access of
-        // the kernel is atomic, and what programs and processors do there meanwhile is none of Rust's.
+        // SAFETY: SITE-X86-106: `Spaces` alone has this value, and it names a page that `take` has
+        // given it and that it has not given back, or the page of code, to which it never
+        // writes. So the pool lends the page to nobody else. The kernel's root maps all pages with
+        // a number at their own address (`prepare`), and the page of code. It writes only where
+        // that is allowed: `Spaces` writes to no page that it has sealed, until a flush has
+        // followed `unseal`. Every access of the kernel is atomic, and what programs and processors
+        // do there meanwhile is none of Rust's.
         unsafe { &*at }
     }
 
@@ -349,6 +351,7 @@ fn enter_masked(
 mod program {
     use super::{global_asm, space};
 
+    // SAFETY: SITE-X86-107: See the comment on this module.
     global_asm!(
         ".text",
         ".balign 4096, 0xcc",
@@ -382,6 +385,7 @@ mod program {
     );
 }
 
+// SAFETY: SITE-X86-108: The module above defines the label, and only its address is used.
 #[allow(unsafe_code)]
 unsafe extern "sysv64" {
     static fos_x86_space_program: u8;

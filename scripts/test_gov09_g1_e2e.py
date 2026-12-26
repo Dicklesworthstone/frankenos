@@ -190,7 +190,9 @@ pub fn publish_and_read(flag: &AtomicU64, cell: &UnsafeCell<u64>) -> u64 {{
     let _old = flag.fetch_add(1, Ordering::AcqRel);
     {fence_line}
     let p = cell.get();
+    // SAFETY: SITE-SYNC-001: `p` points into `cell`.
     unsafe {{ core::ptr::write_volatile(p, v) }};
+    // SAFETY: SITE-SYNC-002: as above.
     let res = unsafe {{ core::ptr::read_volatile(p) }};
     {extra_line}
     res
@@ -208,17 +210,20 @@ publish_and_read\tVolatileRead\tNone\tRead\t*
 """
 
 FFI_SUBJECT = """// canary: {canary}
+// SAFETY: SITE-FFI-1: declared for this case.
 unsafe extern "C" {{
     fn mmio_kick();
 }}
 
 pub fn kick_device() {{
+    // SAFETY: SITE-FFI-2: never called.
     unsafe {{ mmio_kick() }};
 }}
 """
 
 ASM_SUBJECT = """// canary: {canary}
 pub fn barrier_nop() {{
+    // SAFETY: SITE-SYNC-001: does nothing.
     unsafe {{ core::arch::asm!("nop") }};
 }}
 """
@@ -289,12 +294,12 @@ def extract_receipt(output: str) -> str:
     return ""
 
 
-def write_sync_ledger(path: Path, lines: tuple[int, ...]) -> None:
+def write_sync_ledger(path: Path, sites: int) -> None:
     blocks = ["schema = 1"]
-    for idx, line_no in enumerate(lines, 1):
+    for idx in range(1, sites + 1):
         blocks.append(
             f'\n[[sites]]\nid = "SITE-SYNC-{idx:03d}"\npackage = "fos-frame-sync"\n'
-            f'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = {line_no}'
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"'
         )
     path.write_text("\n".join(blocks) + "\n", encoding="utf-8")
 
@@ -327,7 +332,7 @@ def prepare_case(
             ),
             encoding="utf-8",
         )
-        write_sync_ledger(ledger, (11, 12))
+        write_sync_ledger(ledger, 2)
         ann.write_text(SYNC_ANNOTATIONS, encoding="utf-8")
         args = [
             "--source", str(src),
@@ -350,9 +355,9 @@ def prepare_case(
         src.write_text(FFI_SUBJECT.format(canary=canary), encoding="utf-8")
         ledger.write_text(
             'schema = 1\n\n[[sites]]\nid = "SITE-FFI-1"\npackage = "fos-seam-hosted-ffi"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 2\n\n'
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n\n'
             '[[sites]]\nid = "SITE-FFI-2"\npackage = "fos-seam-hosted-ffi"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 7\n',
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n',
             encoding="utf-8",
         )
         sums = case_dir / "summaries.tsv"
@@ -377,7 +382,7 @@ def prepare_case(
 
     if case == "g1-summarized-opaque-asm-wildcard-range":
         src.write_text(ASM_SUBJECT.format(canary=canary), encoding="utf-8")
-        write_sync_ledger(ledger, (3,))
+        write_sync_ledger(ledger, 1)
         sums = case_dir / "summaries.tsv"
         sums.write_text("InlineAsm\tinline_asm\tnone\n", encoding="utf-8")
         ann.write_text("barrier_nop\tOpaqueAsm\tOpaque\tReadWrite\t*\n", encoding="utf-8")
@@ -402,9 +407,9 @@ def prepare_case(
         src.write_text(FFI_SUBJECT.format(canary=canary), encoding="utf-8")
         ledger.write_text(
             'schema = 1\n\n[[sites]]\nid = "SITE-FFI-1"\npackage = "fos-seam-hosted-ffi"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 2\n\n'
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n\n'
             '[[sites]]\nid = "SITE-FFI-2"\npackage = "fos-seam-hosted-ffi"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 7\n',
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n',
             encoding="utf-8",
         )
         return (
@@ -433,7 +438,7 @@ def prepare_case(
             ),
             encoding="utf-8",
         )
-        write_sync_ledger(ledger, (11, 12))
+        write_sync_ledger(ledger, 2)
         ann.write_text(SYNC_ANNOTATIONS, encoding="utf-8")
         return (
             [
@@ -462,7 +467,7 @@ def prepare_case(
             ),
             encoding="utf-8",
         )
-        write_sync_ledger(ledger, (11, 12))
+        write_sync_ledger(ledger, 2)
         ann.write_text(SYNC_ANNOTATIONS, encoding="utf-8")
         return (
             [
@@ -491,7 +496,7 @@ def prepare_case(
             ),
             encoding="utf-8",
         )
-        write_sync_ledger(ledger, (11, 12))
+        write_sync_ledger(ledger, 2)
         ann.write_text(SYNC_ANNOTATIONS, encoding="utf-8")
         return (
             [
@@ -516,11 +521,12 @@ def prepare_case(
                 load_ord="Acquire",
                 store_ord="Release",
                 fence_line="fence(Ordering::SeqCst);",
-                extra_line="unsafe { core::ptr::write_volatile(p, v.wrapping_add(2)) };",
+                extra_line="// SAFETY: SITE-SYNC-003: as above.\n"
+                "    unsafe { core::ptr::write_volatile(p, v.wrapping_add(2)) };",
             ),
             encoding="utf-8",
         )
-        write_sync_ledger(ledger, (11, 12, 13))
+        write_sync_ledger(ledger, 3)
         ann.write_text(SYNC_ANNOTATIONS, encoding="utf-8")
         return (
             [
@@ -542,9 +548,9 @@ def prepare_case(
         src.write_text(FFI_SUBJECT.format(canary=canary), encoding="utf-8")
         ledger.write_text(
             'schema = 1\n\n[[sites]]\nid = "SITE-FFI-1"\npackage = "fos-seam-hosted-ffi"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 2\n\n'
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n\n'
             '[[sites]]\nid = "SITE-FFI-2"\npackage = "fos-seam-hosted-ffi"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 7\n',
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n',
             encoding="utf-8",
         )
         sums = case_dir / "summaries.tsv"
@@ -578,7 +584,7 @@ def prepare_case(
             ),
             encoding="utf-8",
         )
-        write_sync_ledger(ledger, (11, 12))
+        write_sync_ledger(ledger, 2)
         return (
             [
                 "--source", str(src),
@@ -606,7 +612,7 @@ def prepare_case(
             ),
             encoding="utf-8",
         )
-        write_sync_ledger(ledger, (11, 12))
+        write_sync_ledger(ledger, 2)
         ann.write_text("# empty annotations\n", encoding="utf-8")
         return (
             [
@@ -633,7 +639,7 @@ def prepare_case(
             ),
             encoding="utf-8",
         )
-        write_sync_ledger(ledger, (11, 12))
+        write_sync_ledger(ledger, 2)
         return (
             [
                 "--source", str(src),

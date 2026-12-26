@@ -110,7 +110,10 @@ export const crates = Object.fromEntries(
           lines: lines(dir),
           unsafe: ledger
             .filter((s) => (s.path as string).startsWith(`${dir}/`))
-            .map((s) => ({ at: `${(s.path as string).slice(dir.length + 1)}:${s.line as number}`, why: s.safety_invariant as string })),
+            .map((s) => {
+              if (typeof s.item !== "string") throw Error(`The unsafe ledger does not name the item of ${s.id as string}.`);
+              return { at: `${(s.path as string).slice(dir.length + 1)} ${s.item}`, why: s.safety_invariant as string };
+            }),
         };
       })
       .sort((a, b) => b.lines - a.lines),

@@ -2392,6 +2392,8 @@ CASES = {
         "tests::gov02_tests::graft_rejects_wrong_isa_missing_dispatch_facts_and_promoted_refusals",
         "tests::gov02_tests::layouts_and_constants_trace_to_their_own_isa_observation",
         "tests::gov02_tests::fn3_enforces_exact_target_allowlist_and_per_site_ledger",
+        "tests::gov02_tests::an_unsafe_site_has_the_item_that_encloses_or_follows_it",
+        "tests::gov02_tests::an_unsafe_site_takes_the_id_of_the_comment_right_before_it",
         "tests::gov02_tests::layer_edges_and_proof_subjects_reject_violations_and_preserve_graft_cap_edge",
         "tests::gov02_tests::toml_parser_rejects_duplicate_keys_and_tables",
         "tests::gov02_tests::rel02_claims_rejects_missing_gate_embedding_promotion_and_stale_commit",
@@ -3469,7 +3471,7 @@ def subjects(staged, *, missing=None, verifiers=None, mode=None):
              fixture=sha(ROOT / "scripts/test_gov09_g2_e2e.py"), cases=g2_cases),
     )
     gov02_cases = [case for case, _, _ in gov02.CASES]
-    require(len(set(gov02_cases)) == len(gov02_cases) == 54
+    require(len(set(gov02_cases)) == len(gov02_cases) == 58
             and gov02_cases == list(gov02_fixtures.CASES),
             "GOV.02 case inventory mismatch")
     rows[gov02.LANE] = _attach_obligation(

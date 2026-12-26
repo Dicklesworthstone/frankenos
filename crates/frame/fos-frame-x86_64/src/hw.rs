@@ -70,7 +70,8 @@ const PIIX4_PM1A_CNT_PORT: u16 = 0xB004;
 #[repr(C, align(4096))]
 struct BootCell<T>(UnsafeCell<T>);
 
-// SAFETY: `FRM.02` early bring-up executes strictly single-core on the BSP before SMP start.
+// SAFETY: SITE-X86-001: `FRM.02` early bring-up executes strictly single-core on the BSP
+// before SMP start.
 // `threads` gives each stack of a kernel thread to one processor at a time.
 #[allow(unsafe_code)]
 unsafe impl<T> Sync for BootCell<T> {}
@@ -127,7 +128,7 @@ struct UserCpu {
     ticking: AtomicBool,
     trap: UnsafeCell<UserTrap>,
 }
-// SAFETY: Each processor touches its own block only, with interrupts masked,
+// SAFETY: SITE-X86-062: Each processor touches its own block only, with interrupts masked,
 // and holds no reference to a cell while ring 3 or an entry stub runs.
 #[allow(unsafe_code)]
 unsafe impl Sync for UserCpu {}
@@ -176,6 +177,7 @@ struct PfFrame {
     ss: u64,
 }
 
+// SAFETY: SITE-X86-002: The name occurs once. Only `fos_x86_bp_stub` calls it.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "sysv64" fn fos_x86_bp_handler(rip: u64) {
@@ -183,10 +185,12 @@ extern "sysv64" fn fos_x86_bp_handler(rip: u64) {
     BP_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
+// SAFETY: SITE-X86-003: The name occurs once. Only `fos_x86_pf_stub` calls it.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "sysv64" fn fos_x86_pf_handler(frame: *mut PfFrame, cr2: u64) {
-    // SAFETY: `fos_x86_pf_stub` passes its saved GPRs, then the live hardware frame, on the kernel stack.
+    // SAFETY: SITE-X86-004: `fos_x86_pf_stub` passes its saved GPRs, then the live hardware frame,
+    // on the kernel stack.
     let f = unsafe { &mut *frame };
     if retire_user(f, 14, cr2) {
         return;
@@ -219,7 +223,8 @@ fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
         return false;
     }
     // Handle Ring-3 faults and the POPFQ(TF); SYSCALL #DB race on IST1.
-    // SAFETY: Only this processor touches its block's trap, and no reference to it is live.
+    // SAFETY: SITE-X86-030: Only this processor touches its block's trap, and no reference to it
+    // is live.
     unsafe {
         *cpu.trap.get() = UserTrap {
             pc: if syscall_db { f.rcx } else { f.rip },
@@ -251,10 +256,11 @@ fn end_entry(f: &mut PfFrame, resume: u64, kernel: u64) {
 /// `#UD`, `#GP` and the other faults ring 3 can raise end the program with a
 /// typed trap that no step accepts. In the kernel they are fatal: emit a fail
 /// marker and power off.
+// SAFETY: SITE-X86-031: The name occurs once. Only the fault stubs of this file call it.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "sysv64" fn fos_x86_fault_handler(frame: *mut PfFrame, vector: u64) {
-    // SAFETY: Every fault stub passes the live exception frame on the kernel stack.
+    // SAFETY: SITE-X86-032: Every fault stub passes the live exception frame on the kernel stack.
     let f = unsafe { &mut *frame };
     if !retire_user(f, vector as u8, 0) && !refuse_return(f, vector as u8) {
         // A thread's full stack has no room for the frame of its page fault either.
@@ -271,6 +277,7 @@ extern "sysv64" fn fos_x86_fault_handler(frame: *mut PfFrame, vector: u64) {
     }
 }
 
+// SAFETY: SITE-X86-005: The name occurs once. Only `fos_x86_timer_stub` calls it.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "sysv64" fn fos_x86_timer_handler() {
@@ -279,10 +286,12 @@ extern "sysv64" fn fos_x86_timer_handler() {
     wrmsr(MSR_X2APIC_EOI, 0);
 }
 
+// SAFETY: SITE-X86-041: The name occurs once. Only `fos_x86_msix_stub` calls it, through the
+// interrupt gate of its vector.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "sysv64" fn fos_x86_msix_handler() {
-    // SAFETY: Only `fos_x86_msix_stub` calls this, through an interrupt gate
+    // SAFETY: SITE-X86-042: Only `fos_x86_msix_stub` calls this, through an interrupt gate
     // on the BSP, so IF stays clear until IRETQ. Everywhere else Frame
     // touches `IRQS` only with IF clear and holds no reference across the
     // one `sti` window, so this is the only reference while it lives.
@@ -314,6 +323,7 @@ mod asm_stubs {
     };
     use core::arch::global_asm;
 
+    // SAFETY: SITE-X86-006: See the comment on this module.
     global_asm!(
         ".text",
         ".global fos_x86_bp_stub",
@@ -516,6 +526,7 @@ mod user_stubs {
         THREAD_EXIT_OFFSET, THREAD_YIELD_OFFSET,
     };
 
+    // SAFETY: SITE-X86-033: See the comment on this module.
     global_asm!(
         ".text",
         ".balign 4096, 0xcc",
@@ -756,6 +767,9 @@ mod ap_start {
     /// PE, MP, ET, NE, WP and PG; caching back on (CD and NW clear).
     const CR0: u32 = 1 | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16) | (1 << 31);
 
+    // SAFETY: SITE-X86-048: Only a processor that is starting enters this code, through the copy
+    // on the startup page. It ends in the Rust entry or parked, as the comment
+    // on this module says.
     global_asm!(
         ".text",
         ".code16",
@@ -846,6 +860,8 @@ mod ap_start {
     );
 }
 
+// SAFETY: SITE-X86-007: The `global_asm` blocks of this file define these symbols. Only their
+// addresses are used, and the bytes of the startup stub, which are copied.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_x86_ap_stub_start: u8;
@@ -882,7 +898,7 @@ unsafe extern "C" {
 #[allow(unsafe_code)]
 #[inline(always)]
 fn outb(port: u16, val: u8) {
-    // SAFETY: Privileged ring-0 early serial/chipset port write.
+    // SAFETY: SITE-X86-008: Privileged ring-0 early serial/chipset port write.
     unsafe {
         asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
     }
@@ -891,7 +907,7 @@ fn outb(port: u16, val: u8) {
 #[allow(unsafe_code)]
 #[inline(always)]
 fn outw(port: u16, val: u16) {
-    // SAFETY: Privileged ring-0 ACPI PM1a shutdown port write.
+    // SAFETY: SITE-X86-009: Privileged ring-0 ACPI PM1a shutdown port write.
     unsafe {
         asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags));
     }
@@ -901,7 +917,7 @@ fn outw(port: u16, val: u16) {
 #[inline(always)]
 fn inb(port: u16) -> u8 {
     let val: u8;
-    // SAFETY: Privileged ring-0 early serial LSR status poll.
+    // SAFETY: SITE-X86-010: Privileged ring-0 early serial LSR status poll.
     unsafe {
         asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags));
     }
@@ -912,7 +928,7 @@ fn inb(port: u16) -> u8 {
 #[inline(always)]
 fn inl(port: u16) -> u32 {
     let val: u32;
-    // SAFETY: Privileged ring-0 read of the ACPI PM timer count port the FADT
+    // SAFETY: SITE-X86-049: Privileged ring-0 read of the ACPI PM timer count port the FADT
     // names. Reading the count changes nothing.
     unsafe {
         asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags));
@@ -925,7 +941,7 @@ fn inl(port: u16) -> u32 {
 fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: Ring-0 MSR read. IRR is read only after x2APIC enablement.
+    // SAFETY: SITE-X86-011: Ring-0 MSR read. IRR is read only after x2APIC enablement.
     unsafe {
         asm!(
             "rdmsr",
@@ -943,7 +959,8 @@ fn rdmsr(msr: u32) -> u64 {
 fn wrmsr(msr: u32, val: u64) {
     let lo = val as u32;
     let hi = (val >> 32) as u32;
-    // SAFETY: ring-0 MSR write: EFER, x2APIC and, where CPUID has them, the TSC deadline and KVM's page (a static).
+    // SAFETY: SITE-X86-012: ring-0 MSR write: EFER, x2APIC and, where CPUID has them, the TSC
+    // deadline and KVM's page (a static).
     unsafe {
         asm!(
             "wrmsr",
@@ -962,7 +979,8 @@ fn cpuid_query(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let ebx_wide: u64;
     let ecx: u32;
     let edx: u32;
-    // SAFETY: `cpuid` is always available in 64-bit long mode; `rbx` is preserved around LLVM's reserved reg.
+    // SAFETY: SITE-X86-013: `cpuid` is always available in 64-bit long mode; `rbx` is preserved
+    // around LLVM's reserved reg.
     unsafe {
         asm!(
             "mov {tmp}, rbx",
@@ -1022,7 +1040,8 @@ fn sample_rdrand_words() -> Option<[u64; 4]> {
         for _ in 0..16 {
             let mut val: u64 = 0;
             let cf: u8;
-            // SAFETY: Called only after `CPUID.01H:ECX[30]` confirms `RDRAND` support.
+            // SAFETY: SITE-X86-014: Called only after `CPUID.01H:ECX[30]` confirms `RDRAND`
+            // support.
             unsafe {
                 asm!(
                     "rdrand {v}",
@@ -1053,7 +1072,8 @@ fn sample_rdseed_words() -> Option<[u64; 4]> {
         for _ in 0..16 {
             let mut val: u64 = 0;
             let cf: u8;
-            // SAFETY: Called only after `CPUID.07H.0:EBX[18]` confirms `RDSEED` support.
+            // SAFETY: SITE-X86-015: Called only after `CPUID.07H.0:EBX[18]` confirms `RDSEED`
+            // support.
             unsafe {
                 asm!(
                     "rdseed {v}",
@@ -1117,7 +1137,7 @@ pub fn poweroff_qemu() -> ! {
     outw(Q35_PM1A_CNT_PORT, Q35_ACPI_S5_SHUTDOWN);
     outw(PIIX4_PM1A_CNT_PORT, Q35_ACPI_S5_SHUTDOWN);
     loop {
-        // SAFETY: Halted terminal loop after poweroff ports were signaled.
+        // SAFETY: SITE-X86-016: Halted terminal loop after poweroff ports were signaled.
         unsafe {
             asm!("cli", "hlt", options(nomem, nostack));
         }
@@ -1128,7 +1148,8 @@ pub fn poweroff_qemu() -> ! {
 fn rdtsc() -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: reads the counter only. `lfence` and no `nomem` keep it after every earlier load, such as a lock's.
+    // SAFETY: SITE-X86-018: reads the counter only. `lfence` and no `nomem` keep it after every
+    // earlier load, such as a lock's.
     unsafe {
         asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nostack, preserves_flags));
     }
@@ -1166,7 +1187,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     }
 
     // 1. Mask IRQs and install our IDT before switching CR3 so any fault terminates fail-closed.
-    // SAFETY: Ring-0 interrupt mask during early CR3 switch.
+    // SAFETY: SITE-X86-019: Ring-0 interrupt mask during early CR3 switch.
     unsafe {
         asm!("cli", options(nomem, nostack));
     }
@@ -1181,7 +1202,8 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     // user/RO bits cannot fault mid-handoff. Keep x87/SSE enabled for FXSAVE
     // while keeping AVX (OSXSAVE), PKE and FSGSBASE disabled.
     //
-    // SAFETY: `X86Features::check_required` has already verified NX, SMEP, and SMAP via CPUID.
+    // SAFETY: SITE-X86-020: `X86Features::check_required` has already verified NX, SMEP, and SMAP
+    // via CPUID.
     unsafe {
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
@@ -1205,7 +1227,7 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     }
     let run = cfg.frames.user_run().ok_or("user_run_missing")?;
     let stack_before: u64;
-    // SAFETY: The BSP exclusively owns both aligned statics. Initialize the
+    // SAFETY: SITE-X86-021: The BSP exclusively owns both aligned statics. Initialize the
     // copy under the firmware map. Only a shared borrow survives the switch.
     let (pml4_phys, snapshot) = unsafe {
         let page = &mut *HANDOFF.get();
@@ -1268,10 +1290,11 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
     };
 
     // 5. Load our fresh PML4 into CR3 (flushes TLB and activates strict W^X + guard page!).
-    // SAFETY: The checked root maps text RO+X, the copy RO+NX and the live stack RW+NX.
     let active: u64;
     let stack_after: u64;
     let (cr0_after, cr4_after): (u64, u64);
+    // SAFETY: SITE-X86-022: The checked root maps text RO+X, the copy RO+NX and the live stack
+    // RW+NX.
     unsafe {
         asm!("mov cr3, {root}", root = in(reg) pml4_phys, options(nostack));
         let (mut cr0, mut cr4): (u64, u64);
@@ -1306,7 +1329,8 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
 
 #[allow(unsafe_code)]
 fn trigger_breakpoint() {
-    // SAFETY: Vector 3 (`#BP`) handler is installed in our IDT and returns cleanly via `iretq`.
+    // SAFETY: SITE-X86-024: Vector 3 (`#BP`) handler is installed in our IDT and returns cleanly
+    // via `iretq`.
     unsafe {
         asm!("int3", options(preserves_flags));
     }
@@ -1341,7 +1365,7 @@ fn probe_page<const STORE: bool>(at: Probed<'_>) -> bool {
             ptr.cast::<u8>().with_addr(guard as usize)
         }
     };
-    // SAFETY: Only the BSP touches these BootCells. No borrow survives the
+    // SAFETY: SITE-X86-025: Only the BSP touches these BootCells. No borrow survives the
     // mapping check. The store targets a live byte even if WP is broken. One
     // of a pool page is atomic, and nobody else uses it meanwhile.
     // Vector 14 resumes only the instruction at 2: via iretq to 3:.
@@ -1380,7 +1404,7 @@ fn probe_page<const STORE: bool>(at: Probed<'_>) -> bool {
 
 #[allow(unsafe_code)]
 fn run_x2apic_oneshot_timer_check(cfg: &HandoffConfig<'_>) -> Result<(usize, bool), &'static str> {
-    // SAFETY: Ring-0 interrupt mask during timer initialization.
+    // SAFETY: SITE-X86-026: Ring-0 interrupt mask during timer initialization.
     unsafe {
         asm!("cli", options(nostack));
     }
@@ -1413,7 +1437,7 @@ fn run_x2apic_oneshot_timer_check(cfg: &HandoffConfig<'_>) -> Result<(usize, boo
     }
 
     // Unmask IRQs and wait for the one-shot x2APIC interrupt to fire!
-    // SAFETY: Vector 32 and vector 255 handlers are live in our IDT.
+    // SAFETY: SITE-X86-027: Vector 32 and vector 255 handlers are live in our IDT.
     unsafe {
         asm!("sti", options(nostack));
     }
@@ -1423,7 +1447,7 @@ fn run_x2apic_oneshot_timer_check(cfg: &HandoffConfig<'_>) -> Result<(usize, boo
         }
         core::hint::spin_loop();
     }
-    // SAFETY: Mask IRQs after timer verification completes.
+    // SAFETY: SITE-X86-028: Mask IRQs after timer verification completes.
     unsafe {
         asm!("cli", options(nostack));
     }
@@ -1719,7 +1743,7 @@ fn start_secondaries(cfg: &HandoffConfig<'_>) -> Result<smp::SmpReport, smp::Smp
     for report in &AP_REPORTS {
         report.store(0, Ordering::Relaxed);
     }
-    // SAFETY: The stub is the bytes between two labels of one `global_asm`
+    // SAFETY: SITE-X86-050: The stub is the bytes between two labels of one `global_asm`
     // block in `.text`, which stays mapped and readable. The startup page is
     // the one the loader reserved below 640 KiB as loader data, never in the
     // frame pool, and `install_checked_cr3` checked it mapped writable before
@@ -1803,7 +1827,7 @@ fn route_disk_msix(
         return Err("msix_pending");
     }
     let active: u64;
-    // SAFETY: The BSP owns the early root with IF clear and nothing else
+    // SAFETY: SITE-X86-043: The BSP owns the early root with IF clear and nothing else
     // changes it. `map_uncached_page` writes only this bundle: the unused
     // device table, then the one directory entry of a block still mapped
     // cached RW + NX to itself, with the same address and access for every
@@ -1828,7 +1852,7 @@ fn route_disk_msix(
     if !mapped {
         return Err("msix_unmapped");
     }
-    // SAFETY: IF is clear, so the handler cannot run while this lives.
+    // SAFETY: SITE-X86-044: IF is clear, so the handler cannot run while this lives.
     let irqs = unsafe { &mut *IRQS.get() };
     let line = irqs
         .allocate_vector(VECTOR_MSIX as u16, 0, msix_line)
@@ -1854,7 +1878,7 @@ fn route_disk_msix(
 /// After the disk's loan ended: mask its line and read what it delivered.
 #[allow(unsafe_code)]
 fn msix_delivered(line: IrqLine) -> Result<fos_frame_pci::Delivered, &'static str> {
-    // SAFETY: IF is clear, so the handler cannot run while this lives.
+    // SAFETY: SITE-X86-045: IF is clear, so the handler cannot run while this lives.
     let irqs = unsafe { &mut *IRQS.get() };
     irqs.mask(line).map_err(|_| "msix_vector")?;
     let deliveries = irqs.irq_seq(line.vector).map_err(|_| "msix_vector")?;
@@ -1949,7 +1973,7 @@ fn run_workers(
             wrmsr(MSR_X2APIC_INIT_CNT, 200_000);
             let sp: *mut u8;
             let ordinal: u64;
-            // SAFETY: The sole BSP owns these disjoint, aligned, RW+NX stacks.
+            // SAFETY: SITE-X86-029: The sole BSP owns these disjoint, aligned, RW+NX stacks.
             // Only the fixed integer worker runs on them. The timer stub preserves
             // its GPRs. Its interrupt frame grows below the two local words. No
             // Rust references or return addresses cross the suspension point.
@@ -2000,7 +2024,7 @@ fn run_workers(
         &mut |step| enter_user(step, cfg.boot.is_some()),
         &mut |step| loaded.step(step),
         LOADED,
-        // SAFETY: The BSP finished every store probe. The reserved pages
+        // SAFETY: SITE-X86-037: The BSP finished every store probe. The reserved pages
         // remain supervisor RO+NX under this root for the entire call.
         unsafe { &*HANDOFF.get() },
         lent.as_mut().map(|d| d as &mut dyn fos_frame_pci::Disk),
@@ -2111,7 +2135,7 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
     let plan = image.plan(step).ok_or("reason=user_plan")?;
     let cpu = user_cpu().ok_or("reason=user_cpu")?;
     let active: u64;
-    // SAFETY: Reading CR3 has no side effects. The BSP owns the root and
+    // SAFETY: SITE-X86-035: Reading CR3 has no side effects. The BSP owns the root and
     // USER_DATA; after the final bootstrap exit step, scrub USER_DATA[0].
     let trap = unsafe {
         asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags));
@@ -2178,7 +2202,7 @@ fn enter_ring3_with_gs(
     if watched {
         set_watches(thread.watch());
     }
-    // SAFETY: `cpu` is this processor's block (`user_cpu`), and no reference
+    // SAFETY: SITE-X86-036: `cpu` is this processor's block (`user_cpu`), and no reference
     // into it survives the entry. Only
     // a plan `X86UserContext::validate` checked (a linked or loaded entry, a
     // sealed gateway resume, or a tick's) reaches `fos_x86_user_enter`, which
@@ -2226,7 +2250,7 @@ fn enter_ring3_with_gs(
 /// reach any run: callers hide or retire it first, with the TLB flushed.
 #[allow(unsafe_code)]
 fn with_run<R>(run: u64, op: impl FnOnce(&mut [u8]) -> R) -> Result<R, &'static str> {
-    // SAFETY: The shared read of the BSP-owned tables ends at the check. It
+    // SAFETY: SITE-X86-051: The shared read of the BSP-owned tables ends at the check. It
     // found the run's one identity block writable and nothing in a program's
     // root, so the whole slice is mapped and ring 3 cannot reach it. The pool took
     // the loaded runs out for good and only this function names them, on the
@@ -2250,7 +2274,7 @@ fn with_live_tables(
     op: impl FnOnce(&mut EarlyPageTables, u64) -> Result<(), PagingError>,
 ) -> Result<(), &'static str> {
     let root = EARLY_TABLES.get() as u64;
-    // SAFETY: The BSP exclusively owns the early tables; no reference to
+    // SAFETY: SITE-X86-052: The BSP exclusively owns the early tables; no reference to
     // them is live across this call. The CR3 reload names the same root.
     unsafe {
         let active: u64;
@@ -2366,7 +2390,7 @@ impl LoadedRun {
     ) -> Result<LoadedStop, &'static str> {
         let root = EARLY_TABLES.get() as u64;
         let frames = self.frames()?;
-        // SAFETY: A shared read of the BSP-owned tables; it ends before the
+        // SAFETY: SITE-X86-053: A shared read of the BSP-owned tables; it ends before the
         // privilege transfer.
         let mapped = unsafe { (*EARLY_TABLES.get()).maps_loaded(root, frames, image) };
         let cpu = user_cpu().ok_or("reason=user_cpu")?;
@@ -2434,7 +2458,7 @@ impl fos_frame_pci::Port for LoanPort {
 
     #[allow(unsafe_code)]
     fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32 {
-        // SAFETY: A loan passes `len` bytes (1, 2 or 4) aligned to their
+        // SAFETY: SITE-X86-039: A loan passes `len` bytes (1, 2 or 4) aligned to their
         // size, inside a memory BAR `ecam::claim` mapped uncached in this
         // root for the loan's function, at a configuration dword of it inside
         // its ECAM window, which `scan` checked is mapped uncached, or, from
@@ -2473,7 +2497,7 @@ impl fos_frame_pci::Port for LoanPort {
         if !(0..MSIX_POLLS).any(|_| rdmsr(MSR_X2APIC_MSIX_IRR) & MSIX_IRR_BIT != 0) {
             return None;
         }
-        // SAFETY: The MSI-X, timer and spurious gates are live in this IDT
+        // SAFETY: SITE-X86-046: The MSI-X, timer and spurious gates are live in this IDT
         // and the vector is pending. IF is set only inside this block, which
         // holds no Rust reference, names every caller-saved register
         // clobbered for the handlers that may run in it, and leaves with IF
@@ -2496,7 +2520,7 @@ impl fos_frame_pci::Port for LoanPort {
             );
         }
         let delivered = MSIX_DELIVERED.load(Ordering::Acquire);
-        // SAFETY: IF is clear again, so the handler cannot run while this
+        // SAFETY: SITE-X86-047: IF is clear again, so the handler cannot run while this
         // shared borrow lives.
         let seq = unsafe { (*IRQS.get()).irq_seq(VECTOR_MSIX as u16) };
         let taken = rdmsr(MSR_X2APIC_MSIX_IRR) & MSIX_IRR_BIT == 0;
@@ -2507,7 +2531,7 @@ impl fos_frame_pci::Port for LoanPort {
     fn page(&mut self, va: u64, access: fos_frame_pci::PageAccess<'_>) {
         use fos_frame_pci::PageAccess;
         let at = core::ptr::with_exposed_provenance_mut::<u8>(va as usize);
-        // SAFETY: A loan passes an access inside one of its own pages,
+        // SAFETY: SITE-X86-040: A loan passes an access inside one of its own pages,
         // `DISK_PAGES` for the disk, `NIC_PAGES` for the network function or
         // `CONSOLE_PAGES` for the console,
         // which only that loan names: identity-mapped RW+NX write-back RAM in
@@ -2567,7 +2591,7 @@ fn scan_pci(cfg: &HandoffConfig<'_>) -> (Claimed, Claimed, Claimed) {
         }
     };
     let active: u64;
-    // SAFETY: Reading CR3 has no side effects. The BSP owns the early root
+    // SAFETY: SITE-X86-038: Reading CR3 has no side effects. The BSP owns the early root
     // and nothing changes it during the scan. Before their first access,
     // `ecam::scan` and `ecam::quiesce` require the root CR3 names to be this
     // bundle and to map every byte of each window to itself uncached,
@@ -2801,7 +2825,8 @@ fn with_fb_console<R>(op: impl FnOnce(&mut Option<crate::fb::FbConsole>) -> R) -
     FB_BUSY
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .ok()?;
-    // SAFETY: `FB_BUSY` guarantees sole exclusive BSP access to `FB_CONSOLE` until released below.
+    // SAFETY: SITE-X86-054: `FB_BUSY` guarantees sole exclusive BSP access to `FB_CONSOLE` until
+    // released below.
     let res = unsafe { op(&mut *FB_CONSOLE.get()) };
     FB_BUSY.store(false, Ordering::Release);
     Some(res)
@@ -2828,8 +2853,8 @@ impl MmioSink {
         let Some(start) = self.base.checked_add(byte_offset as u64) else {
             return;
         };
-        // SAFETY: `MmioSink` is only constructed from a `ValidatedFb` whose aperture is
-        // identity-mapped writable+NX (under UEFI before CR3 switch, and verified via
+        // SAFETY: SITE-X86-055: `MmioSink` is only constructed from a `ValidatedFb` whose aperture
+        // is identity-mapped writable+NX (under UEFI before CR3 switch, and verified via
         // `EarlyPageTables::maps_framebuffer` + `BootFrames::excludes_boot_span` before CR3 load).
         // `byte_offset` is 4-byte aligned and `byte_offset + count * 4 <= size`.
         unsafe {
@@ -4004,7 +4029,7 @@ impl OneShot for BootOneShot {
 /// Let a pending interrupt in, with IF clear before and after.
 #[allow(unsafe_code)]
 fn take_pending_irq() {
-    // SAFETY: The gates of the timer, the look and the spurious vector are live in
+    // SAFETY: SITE-X86-056: The gates of the timer, the look and the spurious vector are live in
     // our IDT and nothing else is armed. STI holds interrupts back for one more
     // instruction, so a pending one comes after NOP and before CLI.
     unsafe {
@@ -4700,7 +4725,7 @@ impl ProbeSide {
     /// Drop this processor's translation of the probe address.
     #[allow(unsafe_code)]
     fn drop_translation() {
-        // SAFETY: INVLPG at CPL 0 only discards cached translations.
+        // SAFETY: SITE-X86-057: INVLPG at CPL 0 only discards cached translations.
         unsafe { asm!("invlpg [{at}]", at = in(reg) PROBE_AT, options(nostack, preserves_flags)) };
     }
 }
@@ -4709,7 +4734,7 @@ impl ProbeCpu for ProbeSide {
     #[allow(unsafe_code)]
     fn load(&mut self) -> u32 {
         let word: u32;
-        // SAFETY: The gate asks for a load only while the address leads to a
+        // SAFETY: SITE-X86-058: The gate asks for a load only while the address leads to a
         // readable probe frame, before and after which it leads to another
         // one: a stale translation reads that. No Rust reference covers it.
         unsafe {
@@ -4722,7 +4747,7 @@ impl ProbeCpu for ProbeSide {
     #[allow(unsafe_code)]
     fn call(&mut self) -> u32 {
         let word: u32;
-        // SAFETY: The gate asks for a call only when every processor has seen
+        // SAFETY: SITE-X86-059: The gate asks for a call only when every processor has seen
         // the last remap and acknowledged this one, to the code frame, RO+X.
         // It holds `mov eax, value; ret`, which changes only EAX.
         unsafe { asm!("call {at}", at = in(reg) PROBE_AT, lateout("eax") word) };
@@ -4792,7 +4817,7 @@ impl ProbeOwner for ProbeSide {
             ProbePage::Tasks => Some((&raw const fos_x86_tasks as u64, false, true, true)),
         };
         let root = EARLY_TABLES.get() as u64;
-        // SAFETY: Only the BSP changes the tables, here with IF clear and no
+        // SAFETY: SITE-X86-060: Only the BSP changes the tables, here with IF clear and no
         // other borrow of them. The secondaries' page walks may set accessed
         // bits in them, never in the entries this writes while they answer
         // no step. The frames are this image's own.
@@ -4805,7 +4830,7 @@ impl ProbeOwner for ProbeSide {
     fn write_code(&mut self, value: u32) {
         // `mov eax, value; ret`.
         let code = 0xB8 | u64::from(value) << 8 | 0xC3 << 40;
-        // SAFETY: The address leads to the code frame, writable and not
+        // SAFETY: SITE-X86-061: The address leads to the code frame, writable and not
         // executable, and every processor has acknowledged that.
         unsafe {
             asm!("mov qword ptr [{at}], {code}", at = in(reg) PROBE_AT, code = in(reg) code,
@@ -4883,7 +4908,7 @@ struct ProbeTask {
     state: UnsafeCell<TaskState>,
 }
 
-// SAFETY: Only `ProbeTask::with` reaches the state, and `taken` admits one
+// SAFETY: SITE-X86-063: Only `ProbeTask::with` reaches the state, and `taken` admits one
 // processor at a time.
 #[allow(unsafe_code)]
 unsafe impl Sync for ProbeTask {}
@@ -4902,7 +4927,7 @@ impl ProbeTask {
         if self.taken.swap(true, Ordering::Acquire) {
             return None;
         }
-        // SAFETY: The swap found nobody at the state, and nobody else gets
+        // SAFETY: SITE-X86-064: The swap found nobody at the state, and nobody else gets
         // there before the store below, which comes after the last use.
         let result = op(unsafe { &mut *self.state.get() });
         self.taken.store(false, Ordering::Release);
@@ -4994,7 +5019,7 @@ fn enter_until_tick(
 #[allow(unsafe_code)]
 fn set_watches(watch: &DebugRegs) {
     let [a, b, c, d] = watch.watch_addrs;
-    // SAFETY: At CPL 0, and DR7 never has its GD bit, which would trap this.
+    // SAFETY: SITE-X86-065: At CPL 0, and DR7 never has its GD bit, which would trap this.
     // `ThreadState::set_watch` takes only addresses the kernel does not use
     // while a program runs. In between, DR7 turns every watchpoint off.
     unsafe {
@@ -5020,7 +5045,7 @@ fn set_watches(watch: &DebugRegs) {
 #[allow(unsafe_code)]
 fn take_debug_status() -> u64 {
     let status: u64;
-    // SAFETY: At CPL 0, with DR7's GD bit clear. DR6 only reports.
+    // SAFETY: SITE-X86-067: At CPL 0, with DR7's GD bit clear. DR6 only reports.
     unsafe {
         asm!("mov {status}, dr6", "mov dr6, {clear}", status = out(reg) status,
             clear = in(reg) 0xFFFF_0FF0_u64, options(nomem, nostack));
@@ -5073,7 +5098,7 @@ struct NmiArea {
     last: AtomicU64,
 }
 
-// SAFETY: Only the processor that the area belongs to uses its stack, through
+// SAFETY: SITE-X86-068: Only the processor that the area belongs to uses its stack, through
 // the CPU's pushes and the stub. No Rust reference ever covers the stack.
 #[allow(unsafe_code)]
 unsafe impl Sync for NmiArea {}
@@ -5096,6 +5121,7 @@ static NMI_AREAS: [NmiArea; 1 + smp::MAX_APS] = [const {
 mod nmi_stubs {
     use core::arch::global_asm;
 
+    // SAFETY: SITE-X86-069: See the comment on this module.
     global_asm!(
         ".text",
         // Add up the RSI words at RDI twice, into RAX and RDX, with AC set.
@@ -5159,6 +5185,9 @@ mod nmi_stubs {
     );
 }
 
+// SAFETY: SITE-X86-070: The module above defines these labels. The two functions are called from
+// `asm!` alone, at SITE-X86-074 and SITE-X86-075, which say why that is sound. Of the
+// statics only the addresses are used.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_x86_nmi_copy: u8;
@@ -5244,17 +5273,19 @@ static PROBE_ROOTS: [BootCell<PageTable>; 2] = [const { BootCell::new(PageTable:
 /// What every NMI runs, on this processor's [`NmiArea`], with the root that it found. Nobody but the probe
 /// sends any, so another one ends the boot. The screen may be what it
 /// interrupted, so that goes to the serial port alone.
+// SAFETY: SITE-X86-071: The name occurs once. Only the entry part's NMI code calls it, with
+// the address of the moved frame, on this processor's aligned NMI stack, and the root.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "sysv64" fn fos_x86_nmi_handler(frame: *mut NmiFrame, root: u64) {
     let flags: u64;
-    // SAFETY: Reads the flags over one word of this stack.
+    // SAFETY: SITE-X86-072: Reads the flags over one word of this stack.
     unsafe { asm!("pushfq", "pop {}", out(reg) flags) };
     let at = crate::entry::processor_at(frame as u64).unwrap_or(usize::MAX);
     let probe = (NMI_PROBES.iter())
         .find(|probe| probe.block.load(Ordering::Acquire) as usize == at.wrapping_add(1));
     if let (Some(probe), Some(area), Some(cpu)) = (probe, NMI_AREAS.get(at), USER_CPUS.get(at)) {
-        // SAFETY: The stub passes the moved frame, which it reads again only
+        // SAFETY: SITE-X86-073: The stub passes the moved frame, which it reads again only
         // after this returns. An NMI that comes meanwhile leaves it alone.
         let frame = unsafe { &mut *frame };
         let program = entry::program_root(at).load(Ordering::Relaxed);
@@ -5363,7 +5394,7 @@ impl NmiProbe {
         if undisturbed.0 != undisturbed.1 || undisturbed.0 == 0 {
             self.fail(NmiFault::Copy);
         }
-        // SAFETY: Only this processor uses this page, and no root is in it yet. The
+        // SAFETY: SITE-X86-103: Only this processor uses this page, and no root is in it yet. The
         // kernel's top-level table stays as it is for the whole step.
         unsafe { root.get().write((*EARLY_TABLES.get()).pml4) };
         let program_root = entry::program_root(block as usize - 1);
@@ -5480,7 +5511,7 @@ fn wait_until(done: impl Fn() -> bool) -> bool {
 #[allow(unsafe_code)]
 fn sum_twice(words: u64) -> (u64, u64) {
     let (first, second): (u64, u64);
-    // SAFETY: The page of the tasks is mapped for ring 3 for the whole probe
+    // SAFETY: SITE-X86-074: The page of the tasks is mapped for ring 3 for the whole probe
     // step, and AC is set only for these reads. GS is swapped twice, so both
     // bases are back, and no Rust code runs in between.
     unsafe {
@@ -5495,7 +5526,7 @@ fn sum_twice(words: u64) -> (u64, u64) {
 #[allow(unsafe_code)]
 fn run_component(caller: &AtomicU64, beats: &AtomicU64) -> bool {
     let stack = COMPONENT_STACK.get();
-    // SAFETY: The component gets this static stack, which nobody else has: the
+    // SAFETY: SITE-X86-075: The component gets this static stack, which nobody else has: the
     // probe runs one at a time. It writes only its count and `caller`. The
     // abandoned entry comes back through `fos_x86_component_end` on this
     // stack, with the callee-saved registers as they were.
@@ -5562,8 +5593,8 @@ fn refuse_return(f: &mut PfFrame, vector: u8) -> bool {
     if f.cs & 3 != 0 || kernel == 0 || f.rsp.wrapping_add(40) != EntryFrames::top(threads::cpu()) {
         return false;
     }
-    // SAFETY: The five words are at the end of the stack of this processor's entry part,
-    // and the CPU pushed this exception's frame below them. Only this processor touches
+    // SAFETY: SITE-X86-076: The five words are at the end of the stack of this processor's entry
+    // part, and the CPU pushed this exception's frame below them. Only this processor touches
     // that stack and its block's trap, and no reference to it is live.
     unsafe {
         let [pc, _, status, sp, _] = *(f.rsp as *const [u64; 5]);
@@ -5591,6 +5622,7 @@ mod return_stub {
     use core::arch::global_asm;
     use core::mem::offset_of;
 
+    // SAFETY: SITE-X86-077: See the comment on this module.
     global_asm!(
         ".text",
         ".global fos_x86_return_broken",
@@ -5621,6 +5653,8 @@ mod return_stub {
     );
 }
 
+// SAFETY: SITE-X86-078: The module above defines the stub. It is called from `asm!` alone, at
+// SITE-X86-079, which says why that is sound.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     fn fos_x86_return_broken();
@@ -5632,7 +5666,7 @@ unsafe extern "C" {
 fn refuses(cpu: &'static UserCpu, (pc, cs, ss, error): (u64, u16, u16, u32)) -> bool {
     const SP: u64 = 0x40_0000;
     let frame = [pc, u64::from(cs), 0x2, SP, u64::from(ss)];
-    // SAFETY: `cpu` is this processor's block, and no reference into it
+    // SAFETY: SITE-X86-079: `cpu` is this processor's block, and no reference into it
     // survives the call. The stub comes back with the callee-saved registers
     // and the stack as they were. No frame of the table gives an instruction
     // to run: the page at 0x400000 is not ring 3's, and the last RIP is no
@@ -5767,7 +5801,7 @@ const CHIPSET_RESET_PORT: u16 = 0xCF9;
 #[allow(unsafe_code)]
 fn active_root() -> u64 {
     let root: u64;
-    // SAFETY: Reading CR3 at ring 0 changes nothing.
+    // SAFETY: SITE-X86-080: Reading CR3 at ring 0 changes nothing.
     unsafe {
         asm!("mov {}, cr3", out(reg) root, options(nomem, nostack, preserves_flags));
     }
@@ -5777,7 +5811,7 @@ fn active_root() -> u64 {
 /// Halt until one interrupt came, with IF clear before and after.
 #[allow(unsafe_code)]
 fn halt_once() {
-    // SAFETY: The gates of the timer, the look and the spurious vector are live in
+    // SAFETY: SITE-X86-081: The gates of the timer, the look and the spurious vector are live in
     // our IDT and every device was given back. The timer is armed, or it is another
     // processor that ends the halt with a call. STI holds interrupts back for one
     // more instruction, so none comes before HLT and leaves this halted without a

@@ -81,7 +81,7 @@ CASES = {
             "status=failed",
             "group=UnsafeLedger",
             "row=2",
-            "key=fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:99",
+            "key=SITE-MM-099:crates/frame/fos-frame-mm/src/lib.rs",
             "reason=UnledgeredUnsafeSite",
         ),
     ),
@@ -103,8 +103,28 @@ CASES = {
             "status=failed",
             "group=UnsafeLedger",
             "row=2",
-            "key=fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:14",
+            "key=SITE-MM-002:crates/frame/fos-frame-mm/src/lib.rs",
             "reason=UnledgeredUnsafeSite",
+        ),
+    ),
+    "fn3-site-without-id": (
+        1,
+        (
+            "status=failed",
+            "group=UnsafeLedger",
+            "row=2",
+            "key=crates/frame/fos-frame-mm/src/lib.rs:14",
+            "reason=MissingSiteId",
+        ),
+    ),
+    "fn3-site-with-copied-id": (
+        1,
+        (
+            "status=failed",
+            "group=UnsafeLedger",
+            "row=2",
+            "key=SITE-MM-001:crates/frame/fos-frame-mm/src/lib.rs:14",
+            "reason=DuplicateId",
         ),
     ),
     "fn3-freestanding-dropped-site": (
@@ -113,7 +133,7 @@ CASES = {
             "status=failed",
             "group=UnsafeLedger",
             "row=215",
-            "key=fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1427",
+            "key=SITE-X86-028:crates/frame/fos-frame-x86_64/src/hw.rs",
             "reason=UnledgeredUnsafeSite",
         ),
     ),
@@ -125,6 +145,17 @@ CASES = {
             "row=259",
             "key=SITE-ARM-ORPHAN",
             "reason=StaleLedgerRow",
+        ),
+    ),
+    "fn3-freestanding-inserted-line": (0, ("status=passed", "ledger_sites=258", "unsafe_sites=258")),
+    "fn3-freestanding-moved-site": (
+        1,
+        (
+            "status=failed",
+            "group=UnsafeLedger",
+            "row=258",
+            "key=SITE-X86-028:moved_here",
+            "reason=MovedUnsafeSite",
         ),
     ),
     "fn3-forbidden-allowlist-facade": (
@@ -160,7 +191,15 @@ CASES = {
         2,
         ("status=unavailable", "group=UnsafeCrates", "reason=MissingFile"),
     ),
-    "fn3-duplicate-site": (1, ("group=UnsafeLedger", "row=2", "reason=DuplicateId")),
+    "fn3-duplicate-site": (
+        1,
+        (
+            "group=UnsafeLedger",
+            "row=2",
+            "key=SITE-MM-001:crates/frame/fos-frame-mm/src/lib.rs:42",
+            "reason=DuplicateId",
+        ),
+    ),
     "fn3-no-targets": (2, ("group=Targets", "reason=MissingInventory")),
     "fn3-missing-source": (2, ("group=Targets", "reason=ScanError")),
     "7nn-no-edges": (2, ("group=Edges", "reason=MissingInventory")),
@@ -344,13 +383,13 @@ COMPILED_MM_SOURCE = """// canary {canary}
 #![deny(unsafe_code)]
 
 pub fn read_mm_slot(ptr: *const u64) -> u64 {{
-    // SAFETY: Caller guarantees ptr is aligned and valid for reads.
+    // SAFETY: SITE-MM-001: Caller guarantees ptr is aligned and valid for reads.
     #[allow(unsafe_code)]
     unsafe {{ core::ptr::read_volatile(ptr) }}
 }}
 
 pub fn write_mm_slot(ptr: *mut u64, val: u64) {{
-    // SAFETY: Caller guarantees ptr is aligned and exclusively owned for writes.
+    // SAFETY: SITE-MM-002: Caller guarantees ptr is aligned and exclusively owned for writes.
     #[allow(unsafe_code)]
     unsafe {{ core::ptr::write_volatile(ptr, val) }}
 }}
@@ -363,7 +402,7 @@ package = "fos-frame-mm"
 target_kind = "lib"
 target_name = "fos_frame_mm"
 path = "crates/frame/fos-frame-mm/src/lib.rs"
-line = 8
+item = "read_mm_slot"
 invariant = "FOS-INV-01"
 safety_invariant = "Caller guarantees ptr is aligned and valid for reads"
 evidence = "unit:frame_mm_read_slot"
@@ -378,7 +417,7 @@ package = "fos-frame-mm"
 target_kind = "lib"
 target_name = "fos_frame_mm"
 path = "crates/frame/fos-frame-mm/src/lib.rs"
-line = 14
+item = "write_mm_slot"
 invariant = "FOS-INV-01"
 safety_invariant = "Caller guarantees ptr is aligned and exclusively owned for writes"
 evidence = "unit:frame_mm_write_slot"
@@ -439,13 +478,29 @@ package = "fos-frame-mm"
 target_kind = "lib"
 target_name = "fos_frame_mm"
 path = "crates/frame/fos-frame-mm/src/lib.rs"
-line = 42
+item = "map_page"
 invariant = "FOS-INV-01"
 safety_invariant = "Caller holds exclusive FrameTable lock and verified physical range"
 evidence = "unit:frame_mm_bounds"
 fallback = "none (MMU root write)"
 no_claim = "Does not verify hardware TLB shootdown timing"
 """
+
+ADMITTED_SITE = "fos-frame-mm\tlib\tfos_frame_mm\tcrates/frame/fos-frame-mm/src/lib.rs\t42\tSITE-MM-001\tmap_page\n"
+
+# A site as it stands in its function. One case moves it into another one.
+SITE_X86_028 = """    // SAFETY: SITE-X86-028: Mask IRQs after timer verification completes.
+    unsafe {
+        asm!("cli", options(nostack));
+    }
+"""
+
+
+def replace_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    if text.count(old) != 1:
+        raise RuntimeError(f"mutation did not apply: {path.name}")
+    path.write_text(text.replace(old, new), encoding="utf-8")
 
 
 def prepare_case(
@@ -466,7 +521,7 @@ def prepare_case(
         ]
 
     omit = {"unsafe-crates.toml"} if case == "missing-required-registry" else None
-    use_live_ledger = case in ("fn3-freestanding-dropped-site", "fn3-freestanding-orphan-ledger-row")
+    use_live_ledger = case.startswith("fn3-freestanding-")
     edges_file, sites_file = copy_clean_fixture(
         case_dir, base_edges, omit=omit, live_ledger=use_live_ledger
     )
@@ -564,29 +619,28 @@ def prepare_case(
         ledger = reg / "unsafe_ledger.toml"
         ledger.write_text(ledger.read_text(encoding="utf-8") + ADMITTED_LEDGER_ROW, encoding="utf-8")
         sites_file.write_text(
-            "fos-frame-mm\tlib\tfos_frame_mm\tcrates/frame/fos-frame-mm/src/lib.rs\t42\n"
-            * (2 if case == "fn3-duplicate-site" else 1),
+            ADMITTED_SITE * (2 if case == "fn3-duplicate-site" else 1),
             encoding="utf-8",
         )
     elif case == "fn3-disallowed-target":
         sites_file.write_text(
-            "fos-frame-api\tlib\tfos_frame_api\tcrates/frame/fos-frame-api/src/lib.rs\t17\n",
+            "fos-frame-api\tlib\tfos_frame_api\tcrates/frame/fos-frame-api/src/lib.rs\t17\tSITE-API-001\tmap_page\n",
             encoding="utf-8",
         )
     elif case == "fn3-missing-ledger-site":
         ledger = reg / "unsafe_ledger.toml"
         ledger.write_text(ledger.read_text(encoding="utf-8") + ADMITTED_LEDGER_ROW, encoding="utf-8")
         sites_file.write_text(
-            "fos-frame-mm\tlib\tfos_frame_mm\tcrates/frame/fos-frame-mm/src/lib.rs\t42\n"
-            "fos-frame-mm\tlib\tfos_frame_mm\tcrates/frame/fos-frame-mm/src/lib.rs\t99\n",
+            ADMITTED_SITE
+            + "fos-frame-mm\tlib\tfos_frame_mm\tcrates/frame/fos-frame-mm/src/lib.rs\t99\tSITE-MM-099\tunmap_page\n",
             encoding="utf-8",
         )
     elif case == "fn3-second-target-unlisted-unsafe":
         ledger = reg / "unsafe_ledger.toml"
         ledger.write_text(ledger.read_text(encoding="utf-8") + ADMITTED_LEDGER_ROW, encoding="utf-8")
         sites_file.write_text(
-            "fos-frame-mm\tlib\tfos_frame_mm\tcrates/frame/fos-frame-mm/src/lib.rs\t42\n"
-            "fos-frame-mm\tbin\thelper\tcrates/frame/fos-frame-mm/src/bin/helper.rs\t12\n",
+            ADMITTED_SITE
+            + "fos-frame-mm\tbin\thelper\tcrates/frame/fos-frame-mm/src/bin/helper.rs\t12\tSITE-MM-012\tmain\n",
             encoding="utf-8",
         )
     elif case == "fn3-second-target-source-scan":
@@ -602,13 +656,17 @@ def prepare_case(
             encoding="utf-8",
         )
         extra_args.extend(["--scan-targets-tsv", str(targets_file)])
-    elif case in ("fn3-compiled-unsafe-control", "fn3-omitted-compiled-unsafe-site"):
+    elif case in COMPILED_CASES or case in ("fn3-site-without-id", "fn3-site-with-copied-id"):
         mm_src = case_dir / "crates/frame/fos-frame-mm/src/lib.rs"
         mm_src.parent.mkdir(parents=True)
         mm_src.write_text(COMPILED_MM_SOURCE.format(canary=canary), encoding="utf-8")
+        if case == "fn3-site-without-id":
+            replace_once(mm_src, "SITE-MM-002: ", "")
+        elif case == "fn3-site-with-copied-id":
+            replace_once(mm_src, "SITE-MM-002: ", "SITE-MM-001: ")
         ledger = reg / "unsafe_ledger.toml"
         rows = COMPILED_LEDGER_ROW_1
-        if case == "fn3-compiled-unsafe-control":
+        if case != "fn3-omitted-compiled-unsafe-site":
             rows += COMPILED_LEDGER_ROW_2
         ledger.write_text(ledger.read_text(encoding="utf-8") + rows, encoding="utf-8")
         targets_file = case_dir / "targets.tsv"
@@ -624,7 +682,7 @@ def prepare_case(
             "--scan-targets-tsv",
             str(targets_file),
         ]
-    elif case in ("fn3-freestanding-dropped-site", "fn3-freestanding-orphan-ledger-row"):
+    elif use_live_ledger:
         for rel_dir in (
             "crates/frame/fos-boot/src",
             "crates/frame/fos-frame-aarch64/src",
@@ -634,7 +692,14 @@ def prepare_case(
             shutil.copytree(ROOT / rel_dir, case_dir / rel_dir)
         ledger = reg / "unsafe_ledger.toml"
         text = ledger.read_text(encoding="utf-8")
-        if case == "fn3-freestanding-dropped-site":
+        hw = case_dir / "crates/frame/fos-frame-x86_64/src/hw.rs"
+        if case == "fn3-freestanding-inserted-line":
+            hw.write_text(f"// {canary}\n" + hw.read_text(encoding="utf-8"), encoding="utf-8")
+        elif case == "fn3-freestanding-moved-site":
+            replace_once(hw, SITE_X86_028, "")
+            moved = f"\n// {canary}\nfn moved_here() {{\n{SITE_X86_028}}}\n"
+            hw.write_text(hw.read_text(encoding="utf-8") + moved, encoding="utf-8")
+        elif case == "fn3-freestanding-dropped-site":
             marker = '\n[[sites]]\nid = "SITE-X86-028"\n'
             idx = text.index(marker)
             next_idx = text.find("\n[[sites]]", idx + len(marker))
@@ -648,7 +713,7 @@ def prepare_case(
                 'target_kind = "lib"\n'
                 'target_name = "fos_frame_aarch64"\n'
                 'path = "crates/frame/fos-frame-aarch64/src/hw.rs"\n'
-                "line = 9999\n"
+                'item = "nowhere"\n'
                 'invariant = "FOS-INV-01"\n'
                 f'safety_invariant = "orphan row control {canary}"\n'
                 'evidence = "negative-control:orphan"\n'

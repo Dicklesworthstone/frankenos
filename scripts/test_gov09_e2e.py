@@ -208,6 +208,7 @@ pub fn irq_preallocated(slot: &mut [u8; 4], v: u8) {{
 MACRO_UNSAFE_SUBJECT = """// canary: {canary}
 macro_rules! stealth_read {{
     ($p:expr) => {{
+        // SAFETY: SITE-MM-001: `$p` comes from a reference.
         unsafe {{ core::ptr::read_volatile($p){body_suffix} }}
     }};
 }}
@@ -289,17 +290,20 @@ pub fn indirect_entry(cb: fn()) {{
 """
 
 FFI_SUBJECT = """// canary: {canary}
+// SAFETY: SITE-FFI-001: declared for this case.
 unsafe extern "C" {{
     fn foreign_symbol();
 }}
 
 pub fn irq_ffi_entry() {{
+    // SAFETY: SITE-FFI-002: never called.
     unsafe {{ foreign_symbol() }};
 }}
 """
 
 ASM_SUBJECT = """// canary: {canary}
 pub fn asm_entry() {{
+    // SAFETY: SITE-ASM-001: does nothing.
     unsafe {{ core::arch::asm!("nop") }};
 }}
 """
@@ -488,7 +492,7 @@ def prepare_case(
         ledger = case_dir / "unsafe_ledger.toml"
         ledger.write_text(
             'schema = 1\n\n[[sites]]\nid = "SITE-MM-001"\npackage = "fos-frame-mm"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 4\n',
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n',
             encoding="utf-8",
         )
         return [
@@ -508,7 +512,7 @@ def prepare_case(
         ledger = case_dir / "unsafe_ledger.toml"
         ledger.write_text(
             'schema = 1\n\n[[sites]]\nid = "SITE-MM-001"\npackage = "fos-frame-mm"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 4\n',
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n',
             encoding="utf-8",
         )
         return [
@@ -599,9 +603,9 @@ def prepare_case(
         ledger = case_dir / "unsafe_ledger.toml"
         ledger.write_text(
             'schema = 1\n\n[[sites]]\nid = "SITE-FFI-001"\npackage = "fos-seam-hosted-ffi"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 2\n\n'
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n\n'
             '[[sites]]\nid = "SITE-FFI-002"\npackage = "fos-seam-hosted-ffi"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 7\n',
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n',
             encoding="utf-8",
         )
         args = [
@@ -627,7 +631,7 @@ def prepare_case(
         ledger = case_dir / "unsafe_ledger.toml"
         ledger.write_text(
             'schema = 1\n\n[[sites]]\nid = "SITE-ASM-001"\npackage = "fos-frame-mm"\n'
-            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\nline = 3\n',
+            'target_kind = "lib"\ntarget_name = "subject"\npath = "subject.rs"\n',
             encoding="utf-8",
         )
         return [

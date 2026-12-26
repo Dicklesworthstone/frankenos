@@ -44,6 +44,7 @@ static PHASE: BootCell<AtomicU64> = BootCell::new(AtomicU64::new(0));
 #[allow(unsafe_code)]
 mod stub {
     use super::{IdtPointer, Registers};
+    // SAFETY: SITE-FRM16-X86-001: See the comment on this module.
     core::arch::global_asm!(
         r#"
         .text
@@ -237,7 +238,7 @@ mod stub {
         options(raw)
     );
 
-    // SAFETY: Only the two callable entries have arguments. The remaining
+    // SAFETY: SITE-FRM16-X86-002: Only the two callable entries have arguments. The remaining
     // symbols are addresses in the same assembly page, never Rust callees.
     unsafe extern "sysv64" {
         pub(super) fn fos_component_on_core(
@@ -335,7 +336,7 @@ impl Machine for X86 {
     #[allow(unsafe_code)]
     fn cross(&mut self, stack: StackHandle, transfer: Transfer) -> Result<Crossing, Fault> {
         let view = layout(stack)?;
-        // SAFETY: BSP only, interrupts masked. The inactive tables have no
+        // SAFETY: SITE-FRM16-X86-003: BSP only, interrupts masked. The inactive tables have no
         // live translations (PGE and PCIDE are off). No Rust reference into
         // them or a bank crosses the call. The aligned state word is published
         // with ordered x86 stores. The private sentinel stays in the core map.
@@ -392,7 +393,7 @@ fn scrub(storage: Storage) -> bool {
             (top.wrapping_sub(bytes).cast::<u64>(), bytes)
         }
     };
-    // SAFETY: All callers are in this BSP-only module. Only the detached
+    // SAFETY: SITE-FRM16-X86-004: All callers are in this BSP-only module. Only the detached
     // bank, retired IST or four usable pages of an inactive BootStacks stack
     // reach here. Each is aligned and writable in full through the core map.
     unsafe {
@@ -405,7 +406,7 @@ fn scrub(storage: Storage) -> bool {
 
 #[allow(unsafe_code)]
 fn install() -> Result<IdtPointer, &'static str> {
-    // SAFETY: Exclusive early BSP ownership before any secondary starts.
+    // SAFETY: SITE-FRM16-X86-005: Exclusive early BSP ownership before any secondary starts.
     // Dedicated pages contain only descriptors. Preserve the original kernel
     // selectors and ISTs. IST4 and IST5 use disjoint halves of one page.
     // Neither stub uses more than 80 bytes. LTR sets busy in core memory.
@@ -471,7 +472,7 @@ struct Trial<'a> {
 
 #[allow(unsafe_code)]
 extern "sysv64" fn drive(context: *mut ()) {
-    // SAFETY: The outer stub passes through the unique pointer from run,
+    // SAFETY: SITE-FRM16-X86-006: The outer stub passes through the unique pointer from run,
     // synchronously, on the checked kernel stack with the original CR3.
     let trial = unsafe { &mut *context.cast::<Trial<'_>>() };
     let mut outputs = trial.observations.iter_mut();
@@ -496,7 +497,7 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
         (TABLES.get() as u64, core::mem::size_of::<Tables>() as u64),
         (BANKS[0].get() as u64, core::mem::size_of_val(&BANKS) as u64),
     ];
-    // SAFETY: The active BSP identity map has already checked BootStacks.
+    // SAFETY: SITE-FRM16-X86-007: The active BSP identity map has already checked BootStacks.
     // Check the additional reserved image pages before lending any to the
     // processor. The controller returns normally and restores the original
     // stack before its temporary stack is wiped and used by a kernel worker.

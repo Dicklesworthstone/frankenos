@@ -1897,7 +1897,7 @@ pub struct IrqSpinMutex<T> {
     value: UnsafeCell<T>,
 }
 
-// SAFETY: a shared reference reaches `value` only through a guard, and `held`
+// SAFETY: SITE-SYNC-001: a shared reference reaches `value` only through a guard, and `held`
 // admits one guard at a time. Its Acquire and Release hand the value from one
 // CPU to the next, which is a move between them, so `T: Send` is enough.
 #[allow(unsafe_code)]
@@ -1976,7 +1976,7 @@ impl<T, M: IrqMask> Deref for IrqSpinMutexGuard<'_, T, M> {
     #[inline]
     #[allow(unsafe_code)]
     fn deref(&self) -> &T {
-        // SAFETY: `_held` keeps every other guard out until this one is gone,
+        // SAFETY: SITE-SYNC-002: `_held` keeps every other guard out until this one is gone,
         // and `&self` keeps `deref_mut` of this one out for as long as the
         // result lives.
         unsafe { &*self.value.get() }
@@ -1987,7 +1987,7 @@ impl<T, M: IrqMask> DerefMut for IrqSpinMutexGuard<'_, T, M> {
     #[inline]
     #[allow(unsafe_code)]
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: `_held` keeps every other guard out until this one is gone,
+        // SAFETY: SITE-SYNC-003: `_held` keeps every other guard out until this one is gone,
         // and `&mut self` makes this the only reference out of this one.
         unsafe { &mut *self.value.get() }
     }

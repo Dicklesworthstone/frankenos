@@ -421,8 +421,9 @@ mod gov02_tests {
 
     use crate::registries::{
         CargoEdgeObservation, GateLaneObservation, RegistryGroup, RegistryReason, RegistryTexts,
-        UnsafeSiteObservation, check_cargo_edges, check_claims_text, check_registry_texts,
-        is_allowed_cargo_edge, is_permitted_abi_source, scan_rust_unsafe_lines,
+        UnsafeSite, UnsafeSiteObservation, check_cargo_edges, check_claims_text,
+        check_registry_texts, is_allowed_cargo_edge, is_permitted_abi_source, list_unsafe_sites,
+        parse_unsafe_sites_tsv, scan_rust_unsafe_sites,
     };
     use crate::toml;
 
@@ -655,13 +656,13 @@ mod gov02_tests {
             ),
         ] {
             let src = fs::read_to_string(root.join(rel)).expect("read freestanding source");
-            for line in scan_rust_unsafe_lines(&src) {
+            for site in scan_rust_unsafe_sites(&src) {
                 freestanding_sites.push(UnsafeSiteObservation {
                     package: pkg.into(),
                     target_kind: kind.into(),
                     target_name: name.into(),
                     path: rel.into(),
-                    line,
+                    site,
                 });
             }
         }
@@ -718,8 +719,8 @@ mod gov02_tests {
         ] {
             let src = fs::read_to_string(root.join(rel)).expect("read crate source");
             assert_eq!(
-                scan_rust_unsafe_lines(&src),
-                Vec::<u64>::new(),
+                scan_rust_unsafe_sites(&src),
+                [],
                 "unexpected unsafe token in {rel}"
             );
         }
@@ -1488,7 +1489,7 @@ package = "fos-frame-mm"
 target_kind = "lib"
 target_name = "fos_frame_mm"
 path = "crates/frame/fos-frame-mm/src/lib.rs"
-line = 42
+item = "FrameTable::set"
 invariant = "FOS-INV-01"
 safety_invariant = "Caller holds exclusive FrameTable lock"
 evidence = "unit:frame_mm_bounds"
@@ -1502,7 +1503,11 @@ no_claim = "No hardware TLB timing claim"
             target_kind: "lib".into(),
             target_name: "fos_frame_mm".into(),
             path: "crates/frame/fos-frame-mm/src/lib.rs".into(),
-            line: 42,
+            site: UnsafeSite {
+                line: 42,
+                id: Some("SITE-MM-001".into()),
+                item: "FrameTable::set".into(),
+            },
         };
         // Positive control: declared admitted boundary passes.
         let report = check_registry_texts(
@@ -1526,7 +1531,7 @@ no_claim = "No hardware TLB timing claim"
             target_kind: "lib".into(),
             target_name: "fos_frame_api".into(),
             path: "crates/frame/fos-frame-api/src/lib.rs".into(),
-            line: 10,
+            site: good_site.site.clone(),
         };
         let err = check_registry_texts(&regs.as_texts(), &[facade_site], &live_scaffold_edges())
             .unwrap_err();
@@ -1534,28 +1539,127 @@ no_claim = "No hardware TLB timing claim"
         assert_eq!(err.key, "fos-frame-api/lib/fos_frame_api");
         assert_eq!(err.reason, RegistryReason::DisallowedUnsafeTarget);
 
-        // Missing site record in admitted crate fails separately.
-        let missing_site = UnsafeSiteObservation {
-            line: 99,
-            ..good_site.clone()
+        // The line is only for messages, so a moved line changes nothing.
+        let mut lower = good_site.clone();
+        lower.site.line += 100;
+        assert_eq!(
+            check_registry_texts(&regs.as_texts(), &[lower], &live_scaffold_edges()),
+            Ok(report)
+        );
+
+        // A second site in the admitted crate fails, each time with its own reason.
+        let path = "crates/frame/fos-frame-mm/src/lib.rs";
+        let second = |id: Option<&str>| {
+            let mut site = good_site.clone();
+            site.site.line = 99;
+            site.site.id = id.map(str::to_owned);
+            [good_site.clone(), site]
         };
-        let err = check_registry_texts(
-            &regs.as_texts(),
-            &[good_site.clone(), missing_site],
-            &live_scaffold_edges(),
-        )
-        .unwrap_err();
-        assert_eq!(err.group, RegistryGroup::UnsafeLedger);
-        assert_eq!(err.row, 2);
+        let refusal = |sites: &[UnsafeSiteObservation]| {
+            check_registry_texts(&regs.as_texts(), sites, &live_scaffold_edges())
+                .unwrap_err()
+                .to_string()
+        };
         assert_eq!(
-            err.key,
-            "fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:99"
+            refusal(&second(None)),
+            format!("group=UnsafeLedger row=2 key={path}:99 reason=MissingSiteId")
         );
         assert_eq!(
-            err.to_string(),
-            "group=UnsafeLedger row=2 key=fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:99 reason=UnledgeredUnsafeSite"
+            refusal(&second(Some("SITE-MM-001"))),
+            format!("group=UnsafeLedger row=2 key=SITE-MM-001:{path}:99 reason=DuplicateId")
         );
-        assert_eq!(err.reason, RegistryReason::UnledgeredUnsafeSite);
+        assert_eq!(
+            refusal(&second(Some("SITE-MM-002"))),
+            format!("group=UnsafeLedger row=2 key=SITE-MM-002:{path} reason=UnledgeredUnsafeSite")
+        );
+
+        // A site that moved to another function or file keeps its id, not its argument.
+        let mut other_function = good_site.clone();
+        other_function.site.item = "FrameTable::clear".into();
+        assert_eq!(
+            refusal(&[other_function]),
+            "group=UnsafeLedger row=1 key=SITE-MM-001:FrameTable::clear reason=MovedUnsafeSite"
+        );
+        let mut other_file = good_site.clone();
+        other_file.path = "crates/frame/fos-frame-mm/src/table.rs".into();
+        assert_eq!(
+            refusal(&[other_file]),
+            "group=UnsafeLedger row=1 key=SITE-MM-001:crates/frame/fos-frame-mm/src/table.rs reason=MovedUnsafeSite"
+        );
+        // Another target may have unsafe code too, and may build the same file.
+        let mut other_target = good_site.clone();
+        other_target.package = "fos-frame-sync".into();
+        other_target.target_name = "fos_frame_sync".into();
+        assert_eq!(
+            refusal(&[other_target]),
+            format!("group=UnsafeLedger row=1 key=SITE-MM-001:{path} reason=MovedUnsafeSite")
+        );
+
+        // A row from before the ids is refused, even with everything new in it.
+        let mut with_line = regs.clone();
+        with_line.unsafe_ledger.push_str("line = 42\n");
+        assert_eq!(
+            check_registry_texts(
+                &with_line.as_texts(),
+                std::slice::from_ref(&good_site),
+                &live_scaffold_edges()
+            )
+            .unwrap_err()
+            .to_string(),
+            "group=UnsafeLedger row=1 key=SITE-MM-001:line reason=UnsupportedSchema"
+        );
+
+        // The list names every fault at once, where the check stops at the first.
+        let [good, unnamed] = second(None);
+        let [_, copy] = second(Some("SITE-MM-001"));
+        assert_eq!(
+            list_unsafe_sites(&regs.unsafe_ledger, &[good, unnamed, copy]),
+            Ok((
+                vec![
+                    format!("{path}:42 SITE-MM-001 FrameTable::set ok"),
+                    format!("{path}:99 - FrameTable::set MissingSiteId"),
+                    format!("{path}:99 SITE-MM-001 FrameTable::set DuplicateId"),
+                ],
+                2
+            ))
+        );
+        assert_eq!(
+            list_unsafe_sites(&regs.unsafe_ledger, &[]),
+            Ok((
+                vec![format!("{path} SITE-MM-001 FrameTable::set StaleLedgerRow")],
+                1
+            ))
+        );
+        // The first row with an id counts, and the second is the wrong one.
+        let row = regs.unsafe_ledger.split("[[sites]]").nth(1).unwrap();
+        let second_row = row.replace("FrameTable::set", "FrameTable::get") + "line = 42\n";
+        assert_eq!(
+            list_unsafe_sites(
+                &format!("schema = 1\n[[sites]]{row}[[sites]]{second_row}"),
+                std::slice::from_ref(&good_site)
+            ),
+            Ok((
+                vec![
+                    format!("{path} SITE-MM-001 FrameTable::get UnsupportedSchema"),
+                    format!("{path} SITE-MM-001 FrameTable::get DuplicateId"),
+                    format!("{path}:42 SITE-MM-001 FrameTable::set ok"),
+                ],
+                2
+            ))
+        );
+
+        // The file of sites has `-` for a site without an id.
+        let row = format!("fos-frame-mm\tlib\tfos_frame_mm\t{path}");
+        let text =
+            format!("{row}\t42\tSITE-MM-001\tFrameTable::set\n\n{row}\t99\t-\tFrameTable::set\n");
+        assert_eq!(parse_unsafe_sites_tsv(&text), Ok(second(None).to_vec()));
+        for wrong in [
+            format!("{row}\t42"),
+            format!("{row}\t42\t-\ta\tb"),
+            format!("{row}\tx\t-\ta"),
+        ] {
+            assert!(parse_unsafe_sites_tsv(&wrong).is_err(), "{wrong}");
+        }
 
         // Second target (bin) in an admitted crate expanding to an unlisted unsafe site fails.
         let second_target = UnsafeSiteObservation {
@@ -1563,7 +1667,7 @@ no_claim = "No hardware TLB timing claim"
             target_kind: "bin".into(),
             target_name: "helper".into(),
             path: "crates/frame/fos-frame-mm/src/bin/helper.rs".into(),
-            line: 7,
+            site: good_site.site.clone(),
         };
         let err = check_registry_texts(
             &regs.as_texts(),
@@ -1599,24 +1703,182 @@ fn real() {
     unsafe { core::hint::unreachable_unchecked() }
 }
 "##;
-        assert_eq!(scan_rust_unsafe_lines(sample), vec![10]);
+        let lines = |source: &str| -> Vec<u64> {
+            let sites = scan_rust_unsafe_sites(source);
+            sites.iter().map(|site| site.line).collect()
+        };
+        assert_eq!(lines(sample), [10]);
+        assert_eq!(lines("unsafe fn f() { unsafe {} }"), [1, 1]);
         assert_eq!(
-            scan_rust_unsafe_lines("unsafe fn f() { unsafe {} }"),
-            vec![1, 1]
+            lines("const global_asm: u8 = 0;\ncore::arch::global_asm!(\"nop\");\n"),
+            [2]
         );
         assert_eq!(
-            scan_rust_unsafe_lines(
-                "const global_asm: u8 = 0;\ncore::arch::global_asm!(\"nop\");\n"
-            ),
-            vec![2]
-        );
-        assert_eq!(
-            scan_rust_unsafe_lines(
+            lines(
                 "core::arch::global_asm\n    !(\"nop\");\ncore::arch::global_asm /* hide */ !(\"nop\");\ncore::arch::naked_asm!(\"ret\");\n"
             ),
-            vec![1, 3, 4]
+            [1, 3, 4]
         );
         assert!(check_cargo_edges(&[]).is_err());
+    }
+
+    #[test]
+    fn an_unsafe_site_has_the_item_that_encloses_or_follows_it() {
+        let items = |source: &str| -> Vec<String> {
+            let sites = scan_rust_unsafe_sites(source);
+            sites.into_iter().map(|site| site.item).collect()
+        };
+        for (source, item) in [
+            ("fn a() {} fn b() { unsafe {} }", "b"),
+            ("fn a() { if x { y() } unsafe {} }", "a"),
+            ("fn a() { fn b() {} unsafe {} }", "a"),
+            ("fn a() { struct S { b: u8 } unsafe {} }", "a"),
+            ("fn a(b: fn(u8), c: [u8; 4]) { unsafe {} }", "a"),
+            ("mod m { fn a() { unsafe {} } }", "m::a"),
+            ("mod other; fn a() { unsafe {} }", "a"),
+            ("impl Cell { fn get(&self) { unsafe {} } }", "Cell::get"),
+            (
+                "impl<const N: usize> Drop for Cell<'_, N> { fn drop(&mut self) { unsafe {} } }",
+                "Cell.Drop::drop",
+            ),
+            (
+                "impl<F: Fn() -> u8> a::Run for F where F: Send { fn run() { unsafe {} } }",
+                "F.Run::run",
+            ),
+            (
+                "impl Run<fn() -> u8> for F { fn run() { unsafe {} } }",
+                "F.Run::run",
+            ),
+            ("fn a() where &'static B: C { unsafe {} }", "a"),
+            (
+                "trait T { fn a(); type B: C; fn d() { unsafe {} } }",
+                "T::d",
+            ),
+            ("fn a() -> impl Iterator<Item = u8> { unsafe {} }", "a"),
+            ("unsafe impl<T> Sync for Cell<T> {}", "Cell.Sync"),
+            ("pub const unsafe fn a() {}", "a"),
+            ("impl Cell { pub unsafe extern \"C\" fn a() {} }", "Cell::a"),
+            ("unsafe extern \"C\" { fn a(); }", "extern"),
+            ("extern \"C\" { fn a(); } fn b() { unsafe {} }", "b"),
+            (
+                "#[unsafe(no_mangle)] pub static mut A: [u8; 4] = [0; 4];",
+                "A",
+            ),
+            (
+                "#[unsafe(link_section = \".a\")] #[used] static A: u8 = 0;",
+                "A",
+            ),
+            ("#[unsafe(naked)] extern \"C\" fn a() {}", "a"),
+            ("fn a() { let f: unsafe extern \"C\" fn(u8) = b; }", "a"),
+            ("type F = unsafe fn(u8); fn a() {}", "F"),
+            ("const A: u8 = { b(); unsafe { c() } };", "A"),
+            ("static A: *const u8 = b; fn c() { unsafe {} }", "c"),
+            ("fn a<T, const N: usize>() { unsafe {} }", "a"),
+            (
+                "asm!(a = const b::C, d = const E); fn f() { unsafe {} }",
+                "f",
+            ),
+            ("fn f() { asm!(a = const b::C, d = in(e) unsafe {}) }", "f"),
+            ("a(&raw const b::C); fn f() { unsafe {} }", "f"),
+            (
+                "fn a() { let b = 'x'; let c: &'static str = \"\"; unsafe {} }",
+                "a",
+            ),
+            // A block among the arguments in the head is no body.
+            ("fn a() -> Buf<{ N }> { unsafe {} }", "a"),
+            ("impl Buf<{ N }> { fn a() { unsafe {} } }", "Buf::a"),
+            (
+                "fn a<const N: usize = { 1 }>(b: fn() -> u8) -> C<D<N>> { unsafe {} }",
+                "a",
+            ),
+            (
+                "trait T<F = fn() -> u8, const N: u8 = { 1 }> { fn a() { unsafe {} } }",
+                "T::a",
+            ),
+            (
+                "fn a() where B: C<{ N }>, { b(); } fn c() { unsafe {} }",
+                "c",
+            ),
+            ("const A: u8 = { 1 } + unsafe { b() };", "A"),
+            // What a macro call names ends with the call.
+            ("m!(static A: u8); fn f() { unsafe {} }", "f"),
+            ("m! { static A: u8 = 0 } fn f() { unsafe {} }", "f"),
+            ("m![fn a]; fn f() { unsafe {} }", "f"),
+            ("fn f() { m!(static A: u8); unsafe {} }", "f"),
+            // The `;` ends the constant, also inside the call.
+            ("m!(static F: unsafe fn(u8) = b; fn c() {})", "F"),
+            // A function inside the block does not name it.
+            ("fn a() { unsafe { fn b() {} } }", "a"),
+            ("fn r#type() { unsafe {} }", "r#type"),
+            ("macro_rules! m { ($a:ident) => { unsafe { $a() } }; }", "m"),
+            ("global_asm!(\"nop\");", "global_asm"),
+            ("fn a() {} core::arch::global_asm!(\"nop\");", "global_asm"),
+        ] {
+            assert_eq!(items(source), [item], "{source}");
+        }
+        assert_eq!(
+            items("unsafe fn a() { unsafe {} } unsafe impl Send for B {}"),
+            ["a", "a", "B.Send"]
+        );
+    }
+
+    #[test]
+    fn an_unsafe_site_takes_the_id_of_the_comment_right_before_it() {
+        let ids = |source: &str| -> Vec<Option<String>> {
+            let sites = scan_rust_unsafe_sites(source);
+            sites.into_iter().map(|site| site.id).collect()
+        };
+        for source in [
+            "// SAFETY: SITE-A-1: why\nunsafe {}",
+            "// SAFETY: SITE-A-1\nunsafe {}",
+            "// SAFETY: SITE-A-1: why,\n// and more; {of} it.\nlet x = unsafe {};",
+            "// SAFETY: SITE-A-1: why\nlet x: [u8; 4] = unsafe {};",
+            "// SAFETY: SITE-A-1: why\n#[unsafe(no_mangle)]\nfn a() {}",
+            "// SAFETY: SITE-A-1: why\ncore::arch::global_asm!(\"nop\");",
+            "// SAFETY: SITE-B-1: replaced\n// SAFETY: SITE-A-1: why\nunsafe {}",
+            "a(// SAFETY: SITE-A-1: why\nunsafe {});",
+            "// SAFETY: SITE-A-1: why\nlet (a, b): C<D, E> = a(b, unsafe {});",
+            "/// SAFETY: SITE-A-1: why\nunsafe fn a() {}",
+            // A wrapped list between the comment and the site.
+            "// SAFETY: SITE-A-1: why\nlet (\na,\nb,\n) = unsafe {};",
+            "// SAFETY: SITE-A-1: why\n#[expect(\na,\nreason = \"b\"\n)]\nunsafe {}",
+            "// SAFETY: SITE-A-1: why\na(b, // why\nunsafe {});",
+        ] {
+            assert_eq!(ids(source), [Some("SITE-A-1".to_owned())], "{source}");
+        }
+        for source in [
+            "unsafe {}",
+            "// SAFETY: why\nunsafe {}",
+            // An id elsewhere in the text names some other site.
+            "// SAFETY: as for SITE-A-1: why\nunsafe {}",
+            "// SAFETY: SITE-A-1 why\nunsafe {}",
+            "// SAFETY: SITE-A-1x: why\nunsafe {}",
+            "// SAFETY: SITE-: why\nunsafe {}",
+            "// SITE-A-1: why\nunsafe {}",
+            "let a = \"SAFETY: SITE-A-1: why\"; unsafe {}",
+            // Code that is commented out has no site any more.
+            "// // SAFETY: SITE-A-1: why\n// unsafe {}\nunsafe {}",
+            "//// SAFETY: SITE-A-1: why\n// unsafe {}\nunsafe {}",
+            "// a(); // SAFETY: SITE-A-1: why\nunsafe {}",
+            // The next match arm or argument has another site.
+            "// SAFETY: SITE-A-1: why\n0 => a(),\n_ => unsafe {}",
+            "// SAFETY: SITE-A-1: why\na(b), // why\nunsafe {}",
+            "a(\n// SAFETY: SITE-A-1: why\nb,\nunsafe {})",
+            // The comment belongs to what stands around the block.
+            "// SAFETY: SITE-A-1: why\nfn a() {\nunsafe {}\n}",
+            "// SAFETY: SITE-A-1: why\nmod m { core::arch::global_asm!(\"nop\"); }",
+            // The comment belongs to the statement or block that has ended.
+            "// SAFETY: SITE-A-1: why\nlet a = 1;\nunsafe {}",
+            "// SAFETY: SITE-A-1: why\na(b, [0; 4]);\nunsafe {}",
+            "{ a() // SAFETY: SITE-A-1: why\n}\nunsafe {}",
+            "// SAFETY: SITE-A-1: why\n// SAFETY: without\nunsafe {}",
+            "// SAFETY: SITE-A-1: why\nlet a = // SAFETY: without\nunsafe {}",
+        ] {
+            assert_eq!(ids(source), [None], "{source}");
+        }
+        // Each site needs an id of its own.
+        let source = "// SAFETY: SITE-A-1: why\n#[unsafe(naked)]\nunsafe extern \"C\" fn a() {}";
+        assert_eq!(ids(source), [Some("SITE-A-1".to_owned()), None]);
     }
 
     #[test]

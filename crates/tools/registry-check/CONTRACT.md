@@ -22,6 +22,9 @@ the paired Linux traces in `registries/linux_abi_observations.json`,
 a nonempty `--edges-tsv`, and at least one of `--unsafe-sites-tsv` or
 `--scan-targets-tsv`. The latter supplies explicit Cargo target tuples from
 `cargo metadata`. The source scan is lexical and cannot qualify expanded code.
+It takes a site's id from the `// SAFETY: SITE-…:` comment right before it.
+`--list-unsafe-sites` prints every site with its line, id, item and fault and
+needs no edges.
 The CLI exits `0` on pass, `1` on a failed rule and
 `2` on missing or unreadable inputs.
 The number check binds every observed event to its architecture, source

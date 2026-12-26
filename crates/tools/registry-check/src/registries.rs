@@ -61,6 +61,8 @@ pub enum RegistryReason {
     StaleLedgerRow,
     DisallowedUnsafeTarget,
     UnledgeredUnsafeSite,
+    MissingSiteId,
+    MovedUnsafeSite,
     MissingModelSubject,
     MissingModelOwner,
     WrongModelOwner,
@@ -113,6 +115,8 @@ impl fmt::Display for RegistryReason {
             Self::StaleLedgerRow => "StaleLedgerRow",
             Self::DisallowedUnsafeTarget => "DisallowedUnsafeTarget",
             Self::UnledgeredUnsafeSite => "UnledgeredUnsafeSite",
+            Self::MissingSiteId => "MissingSiteId",
+            Self::MovedUnsafeSite => "MovedUnsafeSite",
             Self::MissingModelSubject => "MissingModelSubject",
             Self::MissingModelOwner => "MissingModelOwner",
             Self::WrongModelOwner => "WrongModelOwner",
@@ -194,7 +198,7 @@ pub struct UnsafeSiteObservation {
     pub target_kind: String,
     pub target_name: String,
     pub path: String,
-    pub line: u64,
+    pub site: UnsafeSite,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2014,44 +2018,430 @@ pub fn check_cargo_edges(edges: &[CargoEdgeObservation]) -> Result<(), RegistryF
     Ok(())
 }
 
-/// Scan a Rust source string for code-level `unsafe` tokens outside comments and literals.
-/// Returns 1-based line numbers where `unsafe` appears as an identifier token.
-pub fn scan_rust_unsafe_lines(source: &str) -> Vec<u64> {
+/// One `unsafe` token in a source file, and what identifies it (plan §6.3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnsafeSite {
+    /// 1-based, for messages. The ledger does not store it, because it drifts.
+    pub line: u64,
+    /// The id at the front of the `SAFETY:` comment that belongs to the site.
+    pub id: Option<String>,
+    /// The function, type or block that has the site, such as `Cell::get`,
+    /// `Cell.Sync` for a trait implementation, `extern` or `global_asm`.
+    pub item: String,
+}
+
+/// Finds each `unsafe` token of a source file outside comments and literals,
+/// and each `global_asm!` and `naked_asm!`.
+///
+/// A site has the id of the last `SAFETY:` comment before it, unless another
+/// site has taken it or a block has begun or ended since. The end of a
+/// statement and a line that ends with a comma also end its reach, but not
+/// inside brackets that opened after the comment.
+#[must_use]
+pub fn scan_rust_unsafe_sites(source: &str) -> Vec<UnsafeSite> {
+    let tokens = rust_tokens(source);
+    let word = |at: usize| tokens.get(at).map_or("", |token| token.text);
+    let mut sites: Vec<UnsafeSite> = Vec::new();
+    // Sites that belong to an item that starts before the next `;`, `{` or `}`,
+    // such as `unsafe fn` and attributes. For `unsafe {` that is none.
+    let mut unnamed: Vec<usize> = Vec::new();
+    let mut items = ItemPath::default();
+    let mut id = None;
+    let mut id_parens = 0;
+    for (at, token) in tokens.iter().enumerate() {
+        if let Some(text) = token.safety {
+            id = safety_id(text);
+            id_parens = items.parens;
+        }
+        let before = if at == 0 { "" } else { word(at - 1) };
+        // Between two items or statements, or behind an attribute.
+        let starts_item = matches!(before, "" | ";" | "{" | "}" | "]" | "unsafe");
+        let named = is_rust_name(word(at + 1));
+        let opened = match token.text {
+            "unsafe" => {
+                unnamed.push(sites.len());
+                sites.push(UnsafeSite {
+                    line: token.line,
+                    id: id.take(),
+                    item: items.name("unsafe"),
+                });
+                None
+            }
+            "global_asm" | "naked_asm" if word(at + 1) == "!" => {
+                sites.push(UnsafeSite {
+                    line: token.line,
+                    id: id.take(),
+                    item: items.name(token.text),
+                });
+                None
+            }
+            "fn" | "mod" | "trait" | "type" if named => Some(word(at + 1).to_owned()),
+            "const" | "static" if !matches!(before, "<" | "," | "*") => {
+                let name = at + if word(at + 1) == "mut" { 2 } else { 1 };
+                // Not the operand `const layout::SIZE` of an assembly block.
+                let has_type = word(name + 1) == ":" && word(name + 2) != ":";
+                (is_rust_name(word(name)) && has_type).then(|| word(name).to_owned())
+            }
+            "macro_rules" if word(at + 1) == "!" => Some(word(at + 2).to_owned()),
+            "extern" if word(at + 1) == "{" => Some("extern".to_owned()),
+            "impl" if starts_item => Some(impl_name(&tokens, at + 1)),
+            text => {
+                // After `,` at the end of a line comes another match arm, field or argument.
+                let ends_line = tokens.get(at + 1).is_none_or(|next| next.line > token.line);
+                let ends = text == ";" || (text == "," && ends_line);
+                // Not inside brackets that opened after the comment, as in `[u8; 4]`.
+                if matches!(text, "{" | "}") || (ends && items.parens <= id_parens) {
+                    id = None;
+                }
+                if matches!(text, ";" | "{" | "}") {
+                    unnamed.clear();
+                }
+                items.step(before, text);
+                None
+            }
+        };
+        if let Some(name) = opened {
+            let until_semicolon = matches!(token.text, "const" | "static" | "type");
+            items.open(name, until_semicolon);
+            for site in unnamed.drain(..) {
+                sites[site].item = items.name("");
+            }
+        }
+    }
+    sites
+}
+
+/// Reads one site from each line: package, target kind, target name, path, line,
+/// id and item, with `-` for a site without an id.
+pub fn parse_unsafe_sites_tsv(text: &str) -> Result<Vec<UnsafeSiteObservation>, String> {
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split('\t').collect();
+        let [package, target_kind, target_name, path, line, id, item] = fields[..] else {
+            return Err(format!("malformed unsafe-sites-tsv row {}", idx + 1));
+        };
+        let line = line
+            .parse()
+            .map_err(|_| format!("invalid line number in unsafe-sites-tsv row {}", idx + 1))?;
+        out.push(UnsafeSiteObservation {
+            package: package.to_owned(),
+            target_kind: target_kind.to_owned(),
+            target_name: target_name.to_owned(),
+            path: path.to_owned(),
+            site: UnsafeSite {
+                line,
+                id: (id != "-").then(|| id.to_owned()),
+                item: item.to_owned(),
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// Where the ledger says that each site is, by its id.
+type LedgerSites<'a> = BTreeMap<&'a str, LedgerPlace<'a>>;
+
+struct LedgerPlace<'a> {
+    row: usize,
+    /// Package, target kind and target name.
+    target: [&'a str; 3],
+    path: &'a str,
+    item: &'a str,
+}
+
+fn ledger_place(table: &Table, row: usize) -> LedgerPlace<'_> {
+    let field = |name| table.get_str(name).unwrap_or_default();
+    LedgerPlace {
+        row,
+        target: ["package", "target_kind", "target_name"].map(field),
+        path: field("path"),
+        item: field("item"),
+    }
+}
+
+/// What is wrong with a site, and where. A site with an id of its own is named
+/// by that alone, so the message stays right when lines move.
+fn site_fault<'a>(
+    observed: &'a UnsafeSiteObservation,
+    ledger: &LedgerSites<'_>,
+    used_ids: &mut BTreeSet<&'a str>,
+) -> Option<(String, RegistryReason)> {
+    let UnsafeSiteObservation { path, site, .. } = observed;
+    let Some(id) = site.id.as_deref() else {
+        let key = format!("{path}:{}", site.line);
+        return Some((key, RegistryReason::MissingSiteId));
+    };
+    if !used_ids.insert(id) {
+        let key = format!("{id}:{path}:{}", site.line);
+        return Some((key, RegistryReason::DuplicateId));
+    }
+    let Some(place) = ledger.get(id) else {
+        return Some((format!("{id}:{path}"), RegistryReason::UnledgeredUnsafeSite));
+    };
+    let target = [
+        observed.package.as_str(),
+        observed.target_kind.as_str(),
+        observed.target_name.as_str(),
+    ];
+    let moved_to = if place.target != target || place.path != path {
+        path
+    } else if place.item != site.item {
+        &site.item
+    } else {
+        return None;
+    };
+    Some((format!("{id}:{moved_to}"), RegistryReason::MovedUnsafeSite))
+}
+
+/// One line for each site with its place, id, item and what is wrong with it,
+/// one for each ledger row that repeats an id, stores a line or has no site,
+/// and how many of them are wrong. [`check_registry_texts`] stops at the first
+/// fault. It also checks the other fields of each row and whether the target
+/// may have unsafe code.
+pub fn list_unsafe_sites(
+    unsafe_ledger: &str,
+    sites: &[UnsafeSiteObservation],
+) -> Result<(Vec<String>, usize), RegistryFinding> {
+    let doc = parse_registry(
+        unsafe_ledger,
+        "unsafe_ledger.toml",
+        RegistryGroup::UnsafeLedger,
+    )?;
+    let rows = doc.arrays.get("sites").map_or(&[][..], Vec::as_slice);
+    let mut ledger = LedgerSites::new();
+    let mut used_ids = BTreeSet::new();
+    let mut faults = 0;
+    let mut lines = Vec::new();
+    for (idx, table) in rows.iter().enumerate() {
+        let id = table.get_str("id").unwrap_or_default();
+        let place = ledger_place(table, idx + 1);
+        let stores_line = table.fields.contains_key("line");
+        for (wrong, reason) in [
+            (stores_line, RegistryReason::UnsupportedSchema),
+            (ledger.contains_key(id), RegistryReason::DuplicateId),
+        ] {
+            if wrong {
+                faults += 1;
+                lines.push(format!("{} {id} {} {reason}", place.path, place.item));
+            }
+        }
+        ledger.entry(id).or_insert(place);
+    }
+    for observed in sites {
+        let verdict = match site_fault(observed, &ledger, &mut used_ids) {
+            Some((_, reason)) => {
+                faults += 1;
+                reason.to_string()
+            }
+            None => "ok".to_owned(),
+        };
+        let UnsafeSiteObservation { path, site, .. } = observed;
+        let id = site.id.as_deref().unwrap_or("-");
+        lines.push(format!("{path}:{} {id} {} {verdict}", site.line, site.item));
+    }
+    for (id, place) in ledger.iter().filter(|(id, _)| !used_ids.contains(*id)) {
+        faults += 1;
+        let reason = RegistryReason::StaleLedgerRow;
+        lines.push(format!("{} {id} {} {reason}", place.path, place.item));
+    }
+    Ok((lines, faults))
+}
+
+/// The id in `SAFETY: SITE-X86-028: why it is sound`, or in the id alone.
+fn safety_id(comment: &str) -> Option<String> {
+    let text = comment.trim_start();
+    let end = text
+        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'))
+        .unwrap_or(text.len());
+    let (id, rest) = text.split_at(end);
+    let is_id = id.len() > "SITE-".len() && id.starts_with("SITE-");
+    (is_id && (rest.starts_with(':') || rest.trim().is_empty())).then(|| id.to_owned())
+}
+
+/// The items around a place in a source file, from the outermost.
+#[derive(Default)]
+struct ItemPath {
+    open: Vec<OpenItem>,
+    braces: usize,
+    parens: usize,
+}
+
+struct OpenItem {
+    name: String,
+    /// How deep the item itself stands.
+    braces: usize,
+    parens: usize,
+    /// A `const`, `static` or `type` does not end with its first block.
+    until_semicolon: bool,
+    /// Angle brackets that are open in the head of the item.
+    angles: usize,
+    in_body: bool,
+}
+
+impl ItemPath {
+    fn open(&mut self, name: String, until_semicolon: bool) {
+        self.open.push(OpenItem {
+            name,
+            braces: self.braces,
+            parens: self.parens,
+            until_semicolon,
+            angles: 0,
+            in_body: false,
+        });
+    }
+
+    /// The path of the innermost item, or `otherwise` outside of them.
+    fn name(&self, otherwise: &str) -> String {
+        if self.open.is_empty() {
+            return otherwise.to_owned();
+        }
+        let names: Vec<&str> = self.open.iter().map(|item| item.name.as_str()).collect();
+        names.join("::")
+    }
+
+    /// Goes on by the token `text`, which stands behind the token `before`.
+    fn step(&mut self, before: &str, text: &str) {
+        match text {
+            "<" => {
+                if let Some(item) = self.innermost_here() {
+                    item.angles += 1;
+                }
+            }
+            // The `>` of an arrow closes nothing.
+            ">" if before != "-" => {
+                if let Some(item) = self.innermost_here() {
+                    item.angles = item.angles.saturating_sub(1);
+                }
+            }
+            "{" => {
+                // The block in `Buf<{ N }>` is an argument and no body.
+                if let Some(item) = self.innermost_here() {
+                    item.in_body = item.angles == 0;
+                }
+                self.braces += 1;
+            }
+            "(" | "[" => self.parens += 1,
+            ")" | "]" => {
+                self.parens = self.parens.saturating_sub(1);
+                self.close_deeper();
+            }
+            "}" => {
+                self.braces = self.braces.saturating_sub(1);
+                self.close_deeper();
+                if self
+                    .innermost_here()
+                    .is_some_and(|item| item.in_body && !item.until_semicolon)
+                {
+                    self.open.pop();
+                }
+            }
+            ";" => {
+                while self.innermost_here().is_some() {
+                    self.open.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Ends the items of brackets that have closed, such as the `static` in
+    /// `m!(static A: u8)`.
+    fn close_deeper(&mut self) {
+        while self
+            .open
+            .last()
+            .is_some_and(|item| item.braces > self.braces || item.parens > self.parens)
+        {
+            self.open.pop();
+        }
+    }
+
+    /// The innermost item, unless this place is in its body or in its brackets.
+    fn innermost_here(&mut self) -> Option<&mut OpenItem> {
+        self.open
+            .last_mut()
+            .filter(|item| item.braces == self.braces && item.parens == self.parens)
+    }
+}
+
+fn is_rust_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// `Type` or `Type.Trait` for the implementation whose head starts here.
+fn impl_name(tokens: &[RustToken<'_>], from: usize) -> String {
+    let mut angles = 0usize;
+    let mut last = "";
+    let mut of_trait = None;
+    for at in from..tokens.len() {
+        match tokens[at].text {
+            "<" => angles += 1,
+            // The `>` of an arrow closes nothing.
+            ">" if tokens[at - 1].text != "-" => angles = angles.saturating_sub(1),
+            _ if angles > 0 => {}
+            "{" | ";" | "where" => break,
+            "for" => of_trait = Some(std::mem::take(&mut last)),
+            "dyn" | "mut" | "const" | "unsafe" | "extern" | "fn" => {}
+            text if is_rust_name(text) => last = text,
+            _ => {}
+        }
+    }
+    of_trait.map_or_else(|| last.to_owned(), |name| format!("{last}.{name}"))
+}
+
+/// A name, keyword or punctuation mark of a source file.
+struct RustToken<'a> {
+    line: u64,
+    text: &'a str,
+    /// What follows `SAFETY:` in the last such comment right before the token.
+    safety: Option<&'a str>,
+}
+
+/// The code of a source file without its comments and literals.
+fn rust_tokens(source: &str) -> Vec<RustToken<'_>> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut line: u64 = 1;
-    let mut block_comment_depth: usize = 0;
-    let mut hits = Vec::new();
+    let mut safety = None;
+    let mut tokens = Vec::new();
 
     while i < len {
         let b = bytes[i];
-        if block_comment_depth > 0 {
-            if b == b'\n' {
-                line += 1;
-                i += 1;
-            } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                block_comment_depth += 1;
-                i += 2;
-            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                block_comment_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
         // Line comment
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let start = i;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
+            // `// // SAFETY:` and `//// SAFETY:` are code that is commented out.
+            let text = &source[start + 2..i];
+            let text = text.strip_prefix(['/', '!']).unwrap_or(text);
+            if let Some(text) = text.trim_start().strip_prefix("SAFETY:") {
+                safety = Some(text);
+            }
             continue;
         }
-        // Block comment start
+        // Block comment
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            block_comment_depth = 1;
+            let mut depth = 1usize;
             i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    line += u64::from(bytes[i] == b'\n');
+                    i += 1;
+                }
+            }
             continue;
         }
         // Raw string literal r#"..."#, br#"..."#, or cr#"..."#
@@ -2106,56 +2496,31 @@ pub fn scan_rust_unsafe_lines(source: &str) -> Vec<u64> {
             i += 1;
             continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &bytes[start..i];
-            if ident == b"unsafe"
-                || ((ident == b"global_asm" || ident == b"naked_asm") && followed_by_bang(bytes, i))
-            {
-                hits.push(line);
-            }
-            continue;
+        let start = i;
+        // `r#type` is a name and no keyword, so it keeps its prefix, and so
+        // does the lifetime in `&'static str`.
+        if b == b'r' && i + 1 < len && bytes[i + 1] == b'#' {
+            i += 2;
+        } else if b == b'\'' {
+            i += 1;
         }
-        i += 1;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            if !b.is_ascii_punctuation() {
+                continue;
+            }
+        }
+        tokens.push(RustToken {
+            line,
+            text: &source[start..i],
+            safety: safety.take(),
+        });
     }
 
-    hits
-}
-
-fn followed_by_bang(bytes: &[u8], mut k: usize) -> bool {
-    let len = bytes.len();
-    while k < len {
-        match bytes[k] {
-            b' ' | b'\t' | b'\r' | b'\n' => k += 1,
-            b'/' if k + 1 < len && bytes[k + 1] == b'/' => {
-                k += 2;
-                while k < len && bytes[k] != b'\n' {
-                    k += 1;
-                }
-            }
-            b'/' if k + 1 < len && bytes[k + 1] == b'*' => {
-                let mut depth = 1usize;
-                k += 2;
-                while k < len && depth > 0 {
-                    if bytes[k] == b'/' && k + 1 < len && bytes[k + 1] == b'*' {
-                        depth += 1;
-                        k += 2;
-                    } else if bytes[k] == b'*' && k + 1 < len && bytes[k + 1] == b'/' {
-                        depth -= 1;
-                        k += 2;
-                    } else {
-                        k += 1;
-                    }
-                }
-            }
-            b'!' => return true,
-            _ => return false,
-        }
-    }
-    false
+    tokens
 }
 
 fn skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, u64)> {
@@ -2486,13 +2851,11 @@ pub fn check_registry_texts(
     }
 
     // 3. Validate unsafe_ledger.toml site rows and cross-references.
-    type SiteCoord = (String, String, String, String, u64);
     let ledger_rows = ledger_doc
         .arrays
         .get("sites")
         .map_or(&[][..], Vec::as_slice);
-    let mut site_ids = BTreeSet::new();
-    let mut ledger_sites: BTreeMap<SiteCoord, (usize, String)> = BTreeMap::new();
+    let mut ledger_sites: LedgerSites<'_> = BTreeMap::new();
     for (idx, table) in ledger_rows.iter().enumerate() {
         let row = idx + 1;
         let id = req_non_empty(
@@ -2523,21 +2886,20 @@ pub fn check_registry_texts(
             row,
             RegistryReason::IncompleteLedgerRow,
         )?;
-        let path = req_non_empty(
+        req_non_empty(
             table,
             "path",
             RegistryGroup::UnsafeLedger,
             row,
             RegistryReason::IncompleteLedgerRow,
         )?;
-        let line = table.get_int("line").filter(|&n| n >= 1).ok_or_else(|| {
-            finding(
-                RegistryGroup::UnsafeLedger,
-                row,
-                id,
-                RegistryReason::IncompleteLedgerRow,
-            )
-        })?;
+        req_non_empty(
+            table,
+            "item",
+            RegistryGroup::UnsafeLedger,
+            row,
+            RegistryReason::IncompleteLedgerRow,
+        )?;
         let inv = req_non_empty(
             table,
             "invariant",
@@ -2573,7 +2935,16 @@ pub fn check_registry_texts(
             row,
             RegistryReason::IncompleteLedgerRow,
         )?;
-        if !site_ids.insert(id.to_owned()) {
+        // A row from before the ids. Nothing would keep its line right.
+        if table.fields.contains_key("line") {
+            return Err(finding(
+                RegistryGroup::UnsafeLedger,
+                row,
+                format!("{id}:line"),
+                RegistryReason::UnsupportedSchema,
+            ));
+        }
+        if ledger_sites.insert(id, ledger_place(table, row)).is_some() {
             return Err(finding(
                 RegistryGroup::UnsafeLedger,
                 row,
@@ -2596,21 +2967,6 @@ pub fn check_registry_texts(
                 row,
                 format!("{id}:{inv}"),
                 RegistryReason::MissingInvariantRef,
-            ));
-        }
-        let coord = (
-            pkg.to_owned(),
-            kind.to_owned(),
-            name.to_owned(),
-            path.to_owned(),
-            line,
-        );
-        if ledger_sites.insert(coord, (row, id.to_owned())).is_some() {
-            return Err(finding(
-                RegistryGroup::UnsafeLedger,
-                row,
-                id,
-                RegistryReason::DuplicateId,
             ));
         }
     }
@@ -3059,7 +3415,7 @@ pub fn check_registry_texts(
     }
 
     // 7. Cross-check observed unsafe sites against exact admitted targets and ledger rows (fos-fn3).
-    let mut matched_ledger = BTreeSet::new();
+    let mut used_ids = BTreeSet::new();
     for (idx, site) in unsafe_sites.iter().enumerate() {
         let row = idx + 1;
         let target_label = format!("{}/{}/{}", site.package, site.target_kind, site.target_name);
@@ -3076,40 +3432,22 @@ pub fn check_registry_texts(
                 RegistryReason::DisallowedUnsafeTarget,
             ));
         }
-        let coord = (
-            site.package.clone(),
-            site.target_kind.clone(),
-            site.target_name.clone(),
-            site.path.clone(),
-            site.line,
-        );
-        if !ledger_sites.contains_key(&coord) {
-            return Err(finding(
-                RegistryGroup::UnsafeLedger,
-                row,
-                format!("{target_label}:{}:{}", site.path, site.line),
-                RegistryReason::UnledgeredUnsafeSite,
-            ));
-        }
-        if !matched_ledger.insert(coord) {
-            return Err(finding(
-                RegistryGroup::UnsafeLedger,
-                row,
-                target_label,
-                RegistryReason::DuplicateId,
-            ));
+        if let Some((key, reason)) = site_fault(site, &ledger_sites, &mut used_ids) {
+            return Err(finding(RegistryGroup::UnsafeLedger, row, key, reason));
         }
     }
     // Reject stale ledger rows whose site was not observed (1:1 correspondence).
-    for (coord, (row, id)) in &ledger_sites {
-        if !matched_ledger.contains(coord) {
-            return Err(finding(
-                RegistryGroup::UnsafeLedger,
-                *row,
-                id.as_str(),
-                RegistryReason::StaleLedgerRow,
-            ));
-        }
+    if let Some((id, place)) = ledger_sites
+        .iter()
+        .filter(|(id, _)| !used_ids.contains(*id))
+        .min_by_key(|(_, place)| place.row)
+    {
+        return Err(finding(
+            RegistryGroup::UnsafeLedger,
+            place.row,
+            *id,
+            RegistryReason::StaleLedgerRow,
+        ));
     }
 
     // 8. Enforce plan §32.1 dependency-edge policy (fos-7nn).

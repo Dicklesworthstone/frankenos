@@ -88,6 +88,7 @@ pub fn clean_caller(a: u32, b: u32) -> u32 {
         "subject.rs",
         r#"macro_rules! stealth_read {
     ($p:expr) => {
+        // SAFETY: SITE-MM-MACRO-001: `$p` comes from a reference.
         unsafe { core::ptr::read_volatile($p) }
     };
 }
@@ -113,8 +114,8 @@ pub fn clean_looking_caller(x: &u8) -> u8 {
         hidden_report.findings.iter().any(|f| {
             f.rule == Rule::HiddenUnsafe
                 && f.owner == "clean_looking_caller"
-                && f.span.starts_with("subject.rs:9:")
-                && f.detail.contains("expanded=subject.rs:3:")
+                && f.span.starts_with("subject.rs:10:")
+                && f.detail.contains("expanded=subject.rs:4:")
                 && f.detail.contains("macro=stealth_read!")
                 && f.detail.contains("ledger=disallowed_target")
         }),
@@ -151,7 +152,6 @@ package = "fos-frame-mm"
 target_kind = "lib"
 target_name = "subject"
 path = "subject.rs"
-line = 3
 "#,
     );
     let ledgered_cfg = GateConfig {
@@ -173,6 +173,7 @@ line = 3
         "subject.rs",
         r#"macro_rules! stealth_read {
     ($p:expr) => {
+        // SAFETY: SITE-MM-MACRO-001: `$p` comes from a reference.
         unsafe { core::ptr::read_volatile($p).wrapping_add(1) }
     };
 }
@@ -200,8 +201,8 @@ pub fn clean_looking_caller(x: &u8) -> u8 {
     );
 
     // 6. Multi-module crate with identical basenames (`a/mod.rs` vs `b/mod.rs`):
-    //    a ledger row for `a/mod.rs:1` must never admit an unledgered site in `b/mod.rs:1`
-    //    or deduplicate them as the same span.
+    //    a ledger row for `a/mod.rs` must never admit an unledgered site in `b/mod.rs`,
+    //    also not one with a copied id, or deduplicate them as the same span.
     let mod_dir = dir.join("multi_mod");
     fs::create_dir_all(mod_dir.join("a")).expect("create mod a");
     fs::create_dir_all(mod_dir.join("b")).expect("create mod b");
@@ -209,12 +210,12 @@ pub fn clean_looking_caller(x: &u8) -> u8 {
     write_file(
         &mod_dir,
         "a/mod.rs",
-        "pub fn ok(p: *const u8) -> u8 { unsafe { core::ptr::read_volatile(p) } }\n",
+        "// SAFETY: SITE-MOD-A-001: read by the test alone.\npub fn ok(p: *const u8) -> u8 { unsafe { core::ptr::read_volatile(p) } }\n",
     );
     write_file(
         &mod_dir,
         "b/mod.rs",
-        "pub fn unledgered(p: *const u8) -> u8 { unsafe { core::ptr::read_volatile(p) } }\n",
+        "// SAFETY: SITE-MOD-A-001: copied.\npub fn unledgered(p: *const u8) -> u8 { unsafe { core::ptr::read_volatile(p) } }\n",
     );
     let mod_ledger = write_file(
         &mod_dir,
@@ -228,7 +229,6 @@ package = "fos-frame-mm"
 target_kind = "lib"
 target_name = "subject"
 path = "a/mod.rs"
-line = 1
 "#,
     );
     let mod_report = verify_source(&GateConfig {
@@ -246,12 +246,46 @@ line = 1
     assert!(
         mod_report.findings.iter().any(|f| {
             f.rule == Rule::HiddenUnsafe
-                && f.span.starts_with("b/mod.rs:1:")
+                && f.span.starts_with("b/mod.rs:2:")
                 && f.detail.contains("ledger=missing_row")
         }),
-        "expected HiddenUnsafe on b/mod.rs:1, got: {:?}",
+        "expected HiddenUnsafe on b/mod.rs:2, got: {:?}",
         mod_report.findings
     );
+
+    // 7. One row admits one site of its file: a site without an id and one with
+    //    a copied id both stay hidden, and moved lines change nothing.
+    let twice_dir = dir.join("twice");
+    fs::create_dir_all(&twice_dir).expect("create dir for the copied id");
+    let site = "    // SAFETY: SITE-MM-MACRO-001: read by the test alone.\n    unsafe { core::ptr::read_volatile(p) }\n";
+    let bare = "    unsafe { core::ptr::read_volatile(p) }\n";
+    for (first, second, missing) in [
+        (site, "    0\n", None),
+        (site, bare, Some("subject.rs:9:")),
+        (site, site, Some("subject.rs:10:")),
+    ] {
+        let source = format!(
+            "\n\npub fn first(p: *const u8) -> u8 {{\n{first}}}\n\npub fn second(p: *const u8) -> u8 {{\n{second}}}\n"
+        );
+        let report = verify_source(&GateConfig {
+            source_path: write_file(&twice_dir, "subject.rs", &source),
+            package: "fos-frame-mm".into(),
+            unsafe_ledger_path: Some(ledger.clone()),
+            ..hidden_cfg.clone()
+        })
+        .expect("the check of two sites must run");
+        let hidden: Vec<&str> = report
+            .findings
+            .iter()
+            .map(|finding| finding.span.as_str())
+            .collect();
+        assert_eq!(hidden.len(), usize::from(missing.is_some()), "{hidden:?}");
+        assert!(
+            missing.is_none_or(|place| hidden[0].starts_with(place)),
+            "{hidden:?}"
+        );
+        assert_eq!(report.unsafe_sites, 1);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -439,7 +473,6 @@ package = "fos-seam-hosted-ffi"
 target_kind = "lib"
 target_name = "subject"
 path = "opaque_ffi.rs"
-line = 1
 
 [[sites]]
 id = "SITE-FFI-002"
@@ -447,7 +480,6 @@ package = "fos-seam-hosted-ffi"
 target_kind = "lib"
 target_name = "subject"
 path = "opaque_ffi.rs"
-line = 6
 "#,
     );
 
@@ -569,11 +601,13 @@ pub fn invoke_opaque(cb: fn()) {
     let ffi_src = write_file(
         &dir,
         "opaque_ffi.rs",
-        r#"unsafe extern "C" {
+        r#"// SAFETY: SITE-FFI-001: declared for the test.
+unsafe extern "C" {
     fn foreign_symbol();
 }
 
 pub fn portable_ffi_caller() {
+    // SAFETY: SITE-FFI-002: never called.
     unsafe { foreign_symbol() };
 }
 "#,
@@ -659,7 +693,6 @@ package = "fos-frame-mm"
 target_kind = "lib"
 target_name = "fos_frame_mm"
 path = "crates/frame/fos-frame-mm/src/a/mod.rs"
-line = 42
 "#,
     )
     .expect("valid ledger");
@@ -669,15 +702,87 @@ line = 42
     };
     assert!(
         multi_policy
-            .find_ledger_site("fos-frame-mm", "lib", "fos_frame_mm", "src/b/mod.rs", 42)
+            .find_ledger_site(
+                "fos-frame-mm",
+                "lib",
+                "fos_frame_mm",
+                "src/b/mod.rs",
+                "SITE-A"
+            )
             .is_none(),
         "cross-directory basename match must fail closed"
     );
-    assert!(
-        multi_policy
-            .find_ledger_site("fos-frame-mm", "lib", "fos_frame_mm", "src/a/mod.rs", 42)
-            .is_some()
-    );
+    for (id, known) in [("SITE-A", true), ("SITE-B", false)] {
+        let row = multi_policy.find_ledger_site(
+            "fos-frame-mm",
+            "lib",
+            "fos_frame_mm",
+            "src/a/mod.rs",
+            id,
+        );
+        assert_eq!(row.is_some(), known, "{id}");
+    }
+
+    // The id comes from the comment right before the site and from nowhere else.
+    use fos_mir_gate::ledger::site_id;
+    for (source, line, id) in [
+        ("// SAFETY: SITE-A-1: why\nunsafe {}", 2, Some("SITE-A-1")),
+        ("// SAFETY: SITE-A-1\nunsafe {}", 2, Some("SITE-A-1")),
+        (
+            "    // SAFETY: SITE-A-1: why;\n    // more {\n    let x =\n        unsafe {};",
+            4,
+            Some("SITE-A-1"),
+        ),
+        ("// SAFETY: SITE-A-1: why\nlet x = 1;\nunsafe {}", 3, None),
+        (
+            "// SAFETY: SITE-A-1: why\nlet x = 1; // one\nunsafe {}",
+            3,
+            None,
+        ),
+        ("// SAFETY: SITE-A-1: why\nfn f() {\nunsafe {}\n}", 3, None),
+        ("// SAFETY: SITE-A-1: why\n}\nunsafe {}", 3, None),
+        ("// SAFETY: why\nunsafe {}", 2, None),
+        // Code that is commented out has no site any more.
+        (
+            "// // SAFETY: SITE-A-1: why\n// unsafe {}\nunsafe {}",
+            3,
+            None,
+        ),
+        ("//// SAFETY: SITE-A-1: why\nunsafe {}", 2, None),
+        ("/// SAFETY: SITE-A-1: why\nunsafe {}", 2, Some("SITE-A-1")),
+        // The next match arm has another site.
+        (
+            "// SAFETY: SITE-A-1: why\n0 => a(),\n_ => unsafe {}",
+            3,
+            None,
+        ),
+        (
+            "// SAFETY: SITE-A-1: why\nlet (a, b) =\nunsafe {}",
+            3,
+            Some("SITE-A-1"),
+        ),
+        // A wrapped list between the comment and the site.
+        (
+            "// SAFETY: SITE-A-1: why\nlet (\na,\nb,\n) = unsafe {};",
+            5,
+            Some("SITE-A-1"),
+        ),
+        (
+            "// SAFETY: SITE-A-1: why\n#[expect(\na,\nreason = \"b\"\n)]\nunsafe {}",
+            6,
+            Some("SITE-A-1"),
+        ),
+        ("// SAFETY: SITE-A-1: why\na(b), // why\nunsafe {}", 3, None),
+        ("a(\n// SAFETY: SITE-A-1: why\nb,\nunsafe {})", 4, None),
+        ("// SAFETY: as SITE-A-1: why\nunsafe {}", 2, None),
+        ("// SAFETY: SITE-A-1 why\nunsafe {}", 2, None),
+        ("// SAFETY: SITE-A-1x: why\nunsafe {}", 2, None),
+        ("// SAFETY: SITE-A-1: why\nunsafe {}", 3, None),
+        ("unsafe {}", 1, None),
+        ("unsafe {}", 0, None),
+    ] {
+        assert_eq!(site_id(source, line), id, "{source} at {line}");
+    }
     assert!(
         fos_mir_gate::ledger::parse_unsafe_ledger_toml(
             "schema = 1\n[[sites]]\nid = \"bad\" \"quote\"\n"
@@ -1690,6 +1795,7 @@ pub fn leaks_on_unwind(l: &RawLock, v: u8) -> u8 {
         &dir,
         "asm_subject.rs",
         r#"pub fn nop_barrier() {
+    // SAFETY: SITE-ASM-001: `nop` changes nothing.
     unsafe { core::arch::asm!("nop") };
 }
 "#,
@@ -1706,7 +1812,6 @@ package = "fos-frame-mm"
 target_kind = "lib"
 target_name = "subject"
 path = "asm_subject.rs"
-line = 2
 "#,
     );
     let asm_summary = write_file(&dir, "asm_summaries.tsv", "InlineAsm\tinline_asm\tnone\n");
@@ -1781,6 +1886,7 @@ pub fn leaks_on_diverging_call(l: &RawLock, flag: bool) {
         r#"#![forbid(unsafe_code)]
 pub fn ok(p: *const u8) -> u8 {
     let _: u32 = "type_error_aborts_before_mir";
+    // SAFETY: SITE-FORBID-001: never compiled to the end.
     unsafe { core::ptr::read_volatile(p) }
 }
 "#,
@@ -1796,7 +1902,6 @@ package = "fos-frame-mm"
 target_kind = "lib"
 target_name = "subject"
 path = "forbid_ledgered.rs"
-line = 4
 "#,
     );
     let allow2 = write_file(

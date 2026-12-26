@@ -64,6 +64,7 @@ const _: () = assert!(
 mod part {
     use super::*;
 
+    // SAFETY: SITE-X86-099: See the comment on this module.
     global_asm!(
         ".text",
         ".balign 4096, 0xcc",
@@ -305,6 +306,7 @@ mod part {
 mod kernel {
     use super::*;
 
+    // SAFETY: SITE-X86-100: See the comment on this module.
     global_asm!(
         ".text",
         ".global fos_x86_user_enter",
@@ -523,6 +525,8 @@ mod kernel {
     );
 }
 
+// SAFETY: SITE-X86-101: The two `global_asm` blocks of this file define these symbols. Rust
+// uses their addresses, and `hw.rs` calls the entry with the registers that its block asks for.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_x86_entry_text: u8;
@@ -794,7 +798,7 @@ fn load_segments(cpu: usize, place: impl Fn(PartPage) -> u64) {
     let gdt = user::gdt(there + offset_of!(Segments, tss) as u64);
     let limit = (size_of_val(&gdt) - 1) as u16;
     let [linked, there] = [own as u64, there].map(|base| GdtPointer { limit, base });
-    // SAFETY: Each processor does this with IRQs masked, for the descriptors that
+    // SAFETY: SITE-X86-034: Each processor does this with IRQs masked, for the descriptors that
     // nobody else uses, in a static page that stays mapped RW+NX at its own address.
     // `place` is that address or the one in the processor's part, on a root that has
     // it. The far return reloads CS from the new table, and SS, DS and ES are reloaded
@@ -840,8 +844,8 @@ fn load_gates(base: u64) {
         limit: (size_of::<Idt>() - 1) as u16,
         base,
     };
-    // SAFETY: The boot processor filled the static table in before it or any other loads
-    // it, and nobody changes it. Its gates name the kernel's code selector, which every
+    // SAFETY: SITE-X86-066: The boot processor filled the static table in before it or any other
+    // loads it, and nobody changes it. Its gates name the kernel's code selector, which every
     // processor's own GDT has.
     unsafe {
         asm!("lidt [{}]", in(reg) &raw const table, options(readonly, nostack, preserves_flags))
@@ -852,7 +856,7 @@ fn load_gates(base: u64) {
 /// still the live one. Interrupts are masked, and only the boot processor runs.
 #[allow(unsafe_code)]
 pub(super) fn install_early() -> Result<(), &'static str> {
-    // SAFETY: Only the boot processor runs, and neither table is in use.
+    // SAFETY: SITE-X86-023: Only the boot processor runs, and neither table is in use.
     let (early, late) = unsafe { (&mut *EARLY_GATES.get(), &mut *GATES.get()) };
     for gate in gates() {
         early.set_gate(gate.vector, gate.stub, user::KERNEL_CODE, gate.stack)?;
@@ -889,7 +893,7 @@ pub(super) fn link(
         }
     }
     let at = TABLES.get() as u64;
-    // SAFETY: Only the boot processor runs, and no root leads to these tables yet.
+    // SAFETY: SITE-X86-102: Only the boot processor runs, and no root leads to these tables yet.
     let part = unsafe { &mut *TABLES.get() };
     part.build(at, &behind).map_err(|_| "entry_tables")?;
     if !part.maps(at, &behind) || tables.pml4.entries[entry::SLOT] != 0 {

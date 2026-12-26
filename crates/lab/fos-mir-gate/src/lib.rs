@@ -13,6 +13,7 @@ pub mod ledger;
 pub mod mir;
 pub mod sha256;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -225,6 +226,19 @@ pub fn verify_source(config: &GateConfig) -> Result<AnalysisReport, GateUnavaila
     let functions = collect_mir_functions(&mir_dir, &strip_prefix)?;
     drop(scratch);
 
+    // A site in another module of the crate has its id in that module's file.
+    // Without the file it has no id, and is then not in the ledger.
+    let mut source_bytes = BTreeMap::from([(src_name, src_bytes)]);
+    for diag in &unsafe_diags {
+        for file in [&diag.expanded_span.file, &diag.call_site_span.file] {
+            if !source_bytes.contains_key(file)
+                && let Ok(bytes) = fs::read(Path::new(&strip_prefix).join(file))
+            {
+                source_bytes.insert(file.clone(), bytes);
+            }
+        }
+    }
+
     let analysis_input = AnalysisInput {
         package: config.package.clone(),
         target_kind: config.target_kind.clone(),
@@ -234,7 +248,7 @@ pub fn verify_source(config: &GateConfig) -> Result<AnalysisReport, GateUnavaila
         compiler_tag: config.compiler_tag.clone(),
         deps_digest: config.deps_digest.clone(),
         proof_digest: config.proof_digest.clone(),
-        source_bytes: vec![(src_name, src_bytes)],
+        source_bytes: source_bytes.into_iter().collect(),
         registry_bytes,
         expected_receipt: config.expected_receipt.clone(),
     };

@@ -33,8 +33,8 @@ const PSCI_SYSTEM_OFF: u64 = fos_frame_api::power::PSCI_SYSTEM_OFF as u64;
 #[repr(C, align(4096))]
 struct BootCell<T>(UnsafeCell<T>);
 
-// SAFETY: `FRM.03` early bring-up executes strictly single-core on the BSP before SMP start.
-// The secondaries `FRM.07` starts touch no `BootCell` but the stacks of kernel
+// SAFETY: SITE-ARM-001: `FRM.03` early bring-up executes strictly single-core on the BSP before SMP
+// start. The secondaries `FRM.07` starts touch no `BootCell` but the stacks of kernel
 // threads, and `threads` gives each of those to one processor at a time.
 #[allow(unsafe_code)]
 unsafe impl<T> Sync for BootCell<T> {}
@@ -77,21 +77,22 @@ static TIMER_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[allow(unsafe_code)]
 #[inline(always)]
 fn mmio_read32(addr: u64) -> u32 {
-    // SAFETY: Caller supplies a discovered, 4-byte aligned MMIO register address.
+    // SAFETY: SITE-ARM-002: Caller supplies a discovered, 4-byte aligned MMIO register address.
     unsafe { core::ptr::read_volatile(addr as *const u32) }
 }
 
 #[allow(unsafe_code)]
 #[inline(always)]
 fn mmio_write32(addr: u64, val: u32) {
-    // SAFETY: Caller supplies a discovered, 4-byte aligned MMIO register address.
+    // SAFETY: SITE-ARM-003: Caller supplies a discovered, 4-byte aligned MMIO register address.
     unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
 }
 
 #[allow(unsafe_code)]
 #[inline(always)]
 fn mmio_write8(addr: u64, val: u8) {
-    // SAFETY: Caller supplies a discovered MMIO byte register address (GIC IPRIORITYR).
+    // SAFETY: SITE-ARM-004: Caller supplies a discovered MMIO byte register address (GIC
+    // IPRIORITYR).
     unsafe { core::ptr::write_volatile(addr as *mut u8, val) }
 }
 
@@ -135,7 +136,7 @@ fn emit_marker(stage: &str, attempt: &str, details: &str, ok: bool) {
 #[allow(unsafe_code)]
 pub fn psci_system_off() -> ! {
     pl011_flush();
-    // SAFETY: PSCI 0.2+ `SYSTEM_OFF` hypervisor call terminates QEMU `virt` cleanly.
+    // SAFETY: SITE-ARM-005: PSCI 0.2+ `SYSTEM_OFF` hypervisor call terminates QEMU `virt` cleanly.
     unsafe {
         asm!(
             "hvc #0; 2: wfi; b 2b",
@@ -145,6 +146,8 @@ pub fn psci_system_off() -> ! {
     }
 }
 
+// SAFETY: SITE-ARM-006: The name occurs once. Only the stub for a synchronous exception at EL1
+// calls it.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn fos_aarch64_sync_handler(esr: u64, elr: u64, far: u64, sp: u64) -> u64 {
@@ -180,6 +183,7 @@ extern "C" fn fos_aarch64_sync_handler(esr: u64, elr: u64, far: u64, sp: u64) ->
     }
 }
 
+// SAFETY: SITE-ARM-007: The name occurs once. Only the stub for an IRQ at EL1 calls it.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn fos_aarch64_irq_handler() {
@@ -201,7 +205,7 @@ fn acknowledge_irq() -> (u32, Option<u64>) {
     let ver = GIC_ACTIVE_VER.load(Ordering::Acquire);
     let intid = if ver == 3 {
         let iar: u64;
-        // SAFETY: GICv3 system register interface is active (`ICC_SRE_EL1.SRE == 1`).
+        // SAFETY: SITE-ARM-008: GICv3 system register interface is active (`ICC_SRE_EL1.SRE == 1`).
         unsafe {
             asm!("mrs {}, s3_0_c12_c12_0", out(reg) iar, options(nomem, nostack));
         }
@@ -209,13 +213,14 @@ fn acknowledge_irq() -> (u32, Option<u64>) {
         if intid < 1020 {
             if intid == ppi {
                 let ctl: u64;
-                // SAFETY: Sample and disable the EL1 physical timer before ICC_EOIR1_EL1.
+                // SAFETY: SITE-ARM-009: Sample and disable the EL1 physical timer before
+                // ICC_EOIR1_EL1.
                 unsafe {
                     asm!("mrs {}, cntp_ctl_el0", "msr cntp_ctl_el0, xzr", "isb", out(reg) ctl);
                 }
                 timer = BootTimer::raised(ctl);
             }
-            // SAFETY: Only acknowledge real INTIDs via ICC_EOIR1_EL1.
+            // SAFETY: SITE-ARM-010: Only acknowledge real INTIDs via ICC_EOIR1_EL1.
             unsafe {
                 asm!("msr s3_0_c12_c12_1, {}; dsb sy; isb", in(reg) iar, options(nomem, nostack));
             }
@@ -227,7 +232,7 @@ fn acknowledge_irq() -> (u32, Option<u64>) {
         let intid = iar & 0x3FF;
         if intid == ppi {
             let ctl: u64;
-            // SAFETY: Sample and disable the EL1 physical timer before GICC_EOIR.
+            // SAFETY: SITE-ARM-011: Sample and disable the EL1 physical timer before GICC_EOIR.
             unsafe {
                 asm!("mrs {}, cntp_ctl_el0", "msr cntp_ctl_el0, xzr", "isb", out(reg) ctl);
             }
@@ -240,6 +245,8 @@ fn acknowledge_irq() -> (u32, Option<u64>) {
     };
     (intid, timer)
 }
+// SAFETY: SITE-ARM-012: The name occurs once. The vectors that nothing expects go here, and it
+// powers off.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn fos_aarch64_unhandled_handler() -> ! {
@@ -259,6 +266,7 @@ mod asm_stubs {
     use super::{fos_aarch64_irq_handler, fos_aarch64_sync_handler};
     use core::arch::global_asm;
 
+    // SAFETY: SITE-ARM-013: See the comment on this module.
     global_asm!(
         ".text",
         ".balign 4",
@@ -328,6 +336,7 @@ mod asm_stubs {
     );
 }
 
+// SAFETY: SITE-ARM-014: `ap_stubs` defines the label, and only its address is used.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_aarch64_ap_entry: u8;
@@ -341,7 +350,8 @@ pub fn probe_arm_ids() -> RawArmIds {
     let id_aa64isar0_el1: u64;
     let id_aa64pfr0_el1: u64;
     let midr_el1: u64;
-    // SAFETY: Reading architectural EL1 ID system registers is read-only and side-effect free.
+    // SAFETY: SITE-ARM-015: Reading architectural EL1 ID system registers is read-only and
+    // side-effect free.
     unsafe {
         asm!("mrs {}, CurrentEL", out(reg) current_el_raw, options(nomem, nostack));
         asm!("mrs {}, id_aa64mmfr0_el1", out(reg) id_aa64mmfr0_el1, options(nomem, nostack));
@@ -368,7 +378,8 @@ fn sample_rndr_words() -> Option<[u64; 4]> {
         for _ in 0..16 {
             let val: u64;
             let good: u64;
-            // SAFETY: Called only after `ID_AA64ISAR0_EL1.RNDR >= 1` confirms FEAT_RNG.
+            // SAFETY: SITE-ARM-016: Called only after `ID_AA64ISAR0_EL1.RNDR >= 1` confirms
+            // FEAT_RNG.
             unsafe {
                 asm!(
                     "mrs {v}, s3_3_c2_c4_0",
@@ -399,13 +410,14 @@ fn install_el1(
 ) -> Result<(u64, bool), &'static str> {
     let (text_start, text_end) = (cfg.text_start, cfg.text_end);
     // Mask all EL1 interrupts/exceptions while switching VBAR_EL1 and both roots.
-    // SAFETY: Single-core BSP early bring-up before enabling timer IRQs.
+    // SAFETY: SITE-ARM-017: Single-core BSP early bring-up before enabling timer IRQs.
     unsafe {
         asm!("msr daifset, #0xf", "isb", options(nomem, nostack));
     }
 
     // Enable PAN via architectural system register S3_0_C4_C2_3 (bit 22 = PAN).
-    // SAFETY: `ArmFeatures::check_required` already verified `ID_AA64MMFR1_EL1.PAN >= 1`.
+    // SAFETY: SITE-ARM-018: `ArmFeatures::check_required` already verified `ID_AA64MMFR1_EL1.PAN
+    // >= 1`.
     unsafe {
         let pan_bit: u64 = 1 << 22;
         asm!("msr s3_0_c4_c2_3, {}", "isb", in(reg) pan_bit, options(nomem, nostack));
@@ -419,7 +431,7 @@ fn install_el1(
     let run = cfg.frames.user_run().ok_or("user_run_missing")?;
     let stack_before: u64;
 
-    // SAFETY: Only the BSP owns the two aligned statics. Initialize the
+    // SAFETY: SITE-ARM-019: Only the BSP owns the two aligned statics. Initialize the
     // copy under the firmware map. Only a shared borrow survives the switch.
     let (root, entry_root, snapshot) = unsafe {
         let page = &mut *HANDOFF.get();
@@ -491,8 +503,8 @@ fn install_el1(
     // cannot fault against EDK2's old table depth.
     // The same ISB installs CPACR_EL1: FPEN on, and ZEN, SMEN and TTA off, so EL0 has only the
     // vector state `fos_el0_enter` saves, and an SVE or SME instruction traps (`fos-lsuqz`).
-    // SAFETY: The checked root maps text RO+X, the copy RO+NX and the live stack RW+NX. EL1 is
-    // compiled for NEON, which FPEN keeps on, and uses neither SVE nor SME.
+    // SAFETY: SITE-ARM-020: The checked root maps text RO+X, the copy RO+NX and the live stack
+    // RW+NX. EL1 is compiled for NEON, which FPEN keeps on, and uses neither SVE nor SME.
     let vectors_valid = unsafe {
         let mut sctlr: u64;
         asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack));
@@ -559,8 +571,8 @@ fn install_el1(
 
 #[allow(unsafe_code)]
 fn install_vbar_el1() {
-    // SAFETY: The entry part begins with the vectors, and TTBR1_EL1 leads to it on every
-    // processor that has its MMU on.
+    // SAFETY: SITE-ARM-021: The entry part begins with the vectors, and TTBR1_EL1 leads to it
+    // on every processor that has its MMU on.
     unsafe {
         asm!("msr vbar_el1, {}", "isb", in(reg) crate::entry::VECTORS, options(nomem, nostack));
     }
@@ -568,7 +580,8 @@ fn install_vbar_el1() {
 
 #[allow(unsafe_code)]
 fn trigger_brk() {
-    // SAFETY: `VBAR_EL1` Synchronous handler catches `EC=0x3C` and advances `ELR_EL1 += 4`.
+    // SAFETY: SITE-ARM-022: `VBAR_EL1` Synchronous handler catches `EC=0x3C` and advances
+    // `ELR_EL1 += 4`.
     unsafe {
         asm!("brk #0");
     }
@@ -603,7 +616,7 @@ fn probe_page<const STORE: bool>(at: Probed<'_>) -> bool {
             ptr.cast::<u8>().with_addr(guard as usize)
         }
     };
-    // SAFETY: The BSP owns both BootCells with no outstanding borrows.
+    // SAFETY: SITE-ARM-023: The BSP owns both BootCells with no outstanding borrows.
     // Even a permitted store targets a live byte. One of a pool page is atomic,
     // and nobody else uses it meanwhile. The synchronous handler
     // resumes only the instruction at 2: via eret to 3:.
@@ -654,7 +667,8 @@ fn run_gic_and_generic_timer_check(
     TIMER_PPI_ACTIVE.store(ppi, Ordering::Release);
 
     // Mask IRQs and silence any residual UEFI timer before configuring GIC (`fos-hoi`).
-    // SAFETY: Masking DAIF.I and disabling EL1 physical/virtual timers before GIC init.
+    // SAFETY: SITE-ARM-024: Masking DAIF.I and disabling EL1 physical/virtual timers before GIC
+    // init.
     unsafe {
         asm!(
             "msr daifset, #2",
@@ -687,7 +701,8 @@ fn run_gic_and_generic_timer_check(
 
     // Read CNTFRQ_EL0 and arm physical timer (~5ms) while IRQ is MASKED!
     let (freq, timer): (u64, BootTimer);
-    // SAFETY: Reading CNTFRQ_EL0 and writing CNTP_TVAL_EL0/CNTP_CTL_EL0 are architectural EL1 ops.
+    // SAFETY: SITE-ARM-026: Reading CNTFRQ_EL0 and writing CNTP_TVAL_EL0/CNTP_CTL_EL0 are
+    // architectural EL1 ops.
     unsafe {
         asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack));
         timer = BootTimer::from_frequency(freq, fos_frame_api::Provenance::Native)?;
@@ -700,7 +715,7 @@ fn run_gic_and_generic_timer_check(
     let mut expired = false;
     for _ in 0..20_000_000 {
         let ctl: u64;
-        // SAFETY: Read-only status poll of CNTP_CTL_EL0.
+        // SAFETY: SITE-ARM-027: Read-only status poll of CNTP_CTL_EL0.
         unsafe {
             asm!("mrs {}, cntp_ctl_el0", out(reg) ctl, options(nomem, nostack));
         }
@@ -718,7 +733,7 @@ fn run_gic_and_generic_timer_check(
     }
 
     // Now unmask IRQs -> deferred PPI MUST fire immediately!
-    // SAFETY: `VBAR_EL1` IRQ handler acknowledges and disables timer cleanly.
+    // SAFETY: SITE-ARM-028: `VBAR_EL1` IRQ handler acknowledges and disables timer cleanly.
     unsafe {
         asm!("msr daifclr, #2", "isb");
     }
@@ -728,7 +743,7 @@ fn run_gic_and_generic_timer_check(
         }
         core::hint::spin_loop();
     }
-    // SAFETY: Re-mask IRQs after timer delivery is verified.
+    // SAFETY: SITE-ARM-029: Re-mask IRQs after timer delivery is verified.
     unsafe {
         asm!("msr daifset, #2", "isb", options(nostack));
     }
@@ -785,7 +800,7 @@ fn route_timer_here() -> Result<(), &'static str> {
     mmio_write32(sgi + 0x0100, 1u32 << ppi);
 
     // Enable GICv3 CPU system register interface.
-    // SAFETY: The boot processor's `features.gic_sysregs` verified
+    // SAFETY: SITE-ARM-025: The boot processor's `features.gic_sysregs` verified
     // `ID_AA64PFR0_EL1.GIC >= 1`, and a GICv3 has one such interface for each
     // processor with a redistributor.
     unsafe {
@@ -1080,7 +1095,7 @@ extern "C" fn fos_aarch64_ap_main(slot: u64, generation: u64) {
 #[allow(unsafe_code)]
 pub fn mpidr_el1() -> u64 {
     let mpidr: u64;
-    // SAFETY: Reading MPIDR_EL1 at EL1 has no side effect.
+    // SAFETY: SITE-ARM-038: Reading MPIDR_EL1 at EL1 has no side effect.
     unsafe {
         asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack, preserves_flags));
     }
@@ -1097,7 +1112,7 @@ impl smp::Machine for Secondaries {
     #[allow(unsafe_code)]
     fn cpu_on(&mut self, mpidr: u64, context: u64) -> i64 {
         let status: u64;
-        // SAFETY: PSCI CPU_ON over HVC, the conduit the description names
+        // SAFETY: SITE-ARM-039: PSCI CPU_ON over HVC, the conduit the description names
         // (`supports_early_mmio` requires it), powers a listed processor on at
         // the entry in `.text`; PSCI writes no memory of ours. DSB ISH first
         // completes the open word's and the record's stores. SMCCC may
@@ -1120,7 +1135,7 @@ impl smp::Machine for Secondaries {
     #[allow(unsafe_code)]
     fn count(&mut self) -> u64 {
         let ticks: u64;
-        // SAFETY: CNTPCT_EL0 is readable at EL1 and reading it has no side effect.
+        // SAFETY: SITE-ARM-040: CNTPCT_EL0 is readable at EL1 and reading it has no side effect.
         // The ISB, and no `nomem`, keep the read behind the loop or lock before it.
         unsafe {
             asm!("isb", "mrs {}, cntpct_el0", out(reg) ticks, options(nostack, preserves_flags));
@@ -1176,7 +1191,7 @@ fn start_secondaries(
         Ordering::Release,
     );
     let (mair, tcr, ttbr0, ttbr1, sctlr): (u64, u64, u64, u64, u64);
-    // SAFETY: Reads the BSP's own live MAIR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1
+    // SAFETY: SITE-ARM-041: Reads the BSP's own live MAIR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1
     // and SCTLR_EL1, which reading does not change.
     unsafe {
         asm!(
@@ -1197,7 +1212,7 @@ fn start_secondaries(
     for (word, value) in AP_BOOT.0.iter().zip(boot.words()) {
         word.store(value, Ordering::Relaxed);
     }
-    // SAFETY: DC CVAC cleans each word of the record, a mapped static, to the
+    // SAFETY: SITE-ARM-042: DC CVAC cleans each word of the record, a mapped static, to the
     // point of coherency, where a secondary with its MMU off reads it. DSB
     // ISH completes the cleans before the first CPU_ON.
     unsafe {
@@ -1217,8 +1232,8 @@ mod ap_stubs {
     use crate::smp::{STACK_SHIFT, layout};
     use core::arch::global_asm;
 
-    // FRM.07 (`docs/spec/smp.md`): PSCI CPU_ON enters at EL1 with the MMU
-    // off, exceptions masked and x0 = generation << 32 | slot. Until the MMU
+    // SAFETY: SITE-ARM-043: FRM.07 (`docs/spec/smp.md`): PSCI CPU_ON enters at EL1 with the
+    // MMU off, exceptions masked and x0 = generation << 32 | slot. Until the MMU
     // is on, data accesses are Device-nGnRnE, so the record is read from
     // memory, where the BSP cleaned it. Every vector of the secondary's
     // table parks, and so does a slot past the count or a record without a
@@ -1378,7 +1393,7 @@ fn run_workers(
             let prior = TIMER_IRQ_COUNT.load(Ordering::Acquire);
             let sp: *mut u8;
             let ordinal: u64;
-            // SAFETY: The BSP owns both stacks, checked RW+NX under the active
+            // SAFETY: SITE-ARM-030: The BSP owns both stacks, checked RW+NX under the active
             // root. IRQ entry preserves the worker GPRs and grows below its
             // aligned local frame. No Rust borrow or control address is stored
             // across turns. Restore SP and mask interrupts on all exits.
@@ -1437,7 +1452,7 @@ fn run_workers(
         &mut |step| enter_user(step, cfg.boot.is_some()),
         &mut |step| loaded.step(step),
         LOADED,
-        // SAFETY: The BSP finished every store probe. The reserved pages
+        // SAFETY: SITE-ARM-034: The BSP finished every store probe. The reserved pages
         // remain supervisor RO+PXN+UXN under this root for the entire call.
         unsafe { &*HANDOFF.get() },
         lent.as_mut().map(|d| d as &mut dyn fos_frame_pci::Disk),
@@ -1532,6 +1547,7 @@ const USER_DATA_PAGES: u64 = 3;
 static USER_DATA: BootCell<[AlignedPage; USER_DATA_PAGES as usize]> =
     BootCell::new([const { AlignedPage([0; 4096]) }; USER_DATA_PAGES as usize]);
 
+// SAFETY: SITE-ARM-031: `user_stubs` defines these labels, and only their addresses are used.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_el0_program: u8;
@@ -1560,7 +1576,7 @@ fn enter_user(
     let root = EARLY_TABLES.get() as u64;
     let active: u64;
     let trap;
-    // SAFETY: The BSP exclusively owns the immutable translation root. Only
+    // SAFETY: SITE-ARM-032: The BSP exclusively owns the immutable translation root. Only
     // trusted linked offsets and the reserved stack reach ERET. The fixed
     // integer program uses no platform, vector or TLS registers. The lower
     // synchronous vector returns through the saved EL1 frame, never an EL0 LR.
@@ -1710,7 +1726,7 @@ fn enter_el0(
     if signs_here() {
         set_keys(thread.keys());
     }
-    // SAFETY: Only a plan `Arm64UserContext::validate` accepted (a linked or
+    // SAFETY: SITE-ARM-044: Only a plan `Arm64UserContext::validate` accepted (a linked or
     // loaded entry, a sealed gateway resume, or a tick's) reaches ERET, or the
     // probe's, whose SPSR_EL1 makes ERET stay at EL1 and run nothing.
     // `fos_el0_enter` keeps the buffer's address in its EL1 frame; the lower
@@ -1748,7 +1764,7 @@ fn enter_el0(
 /// reach any run: callers hide or retire it first, with the TLB invalidated.
 #[allow(unsafe_code)]
 fn with_run<R>(run: u64, op: impl FnOnce(&mut [u8]) -> R) -> Result<R, &'static str> {
-    // SAFETY: The shared read of the BSP-owned tables ends at the check. It
+    // SAFETY: SITE-ARM-045: The shared read of the BSP-owned tables ends at the check. It
     // found the run's one identity block writable and no user table linked,
     // so the whole slice is mapped and EL0 cannot reach it. The pool took the
     // loaded runs out for good and only this function names them, on the
@@ -1781,7 +1797,7 @@ fn sync_staged_code(frames: &LoadedFrames, image: &LoadedImage) {
             (span.end() - span.base) as usize,
         )
     });
-    // SAFETY: Cache maintenance by address on the runs, which `with_run` just
+    // SAFETY: SITE-ARM-046: Cache maintenance by address on the runs, which `with_run` just
     // found mapped at EL1, for the pieces of spans `LOADED.accepts_block`
     // found inside them, then on this PE's instruction cache. No data changes.
     unsafe {
@@ -1816,7 +1832,7 @@ fn with_live_tables(
     op: impl FnOnce(&mut EarlyArmTables, u64) -> Result<(), MmuError>,
 ) -> Result<(), &'static str> {
     let root = EARLY_TABLES.get() as u64;
-    // SAFETY: The BSP exclusively owns the early tables; no reference to
+    // SAFETY: SITE-ARM-047: The BSP exclusively owns the early tables; no reference to
     // them is live across this call. The barriers publish the descriptor
     // writes to the table walker before and after the invalidation.
     unsafe {
@@ -1944,7 +1960,7 @@ impl LoadedRun {
     ) -> Result<LoadedStop, &'static str> {
         let root = EARLY_TABLES.get() as u64;
         let frames = self.frames()?;
-        // SAFETY: A shared read of the BSP-owned tables; it ends before the
+        // SAFETY: SITE-ARM-048: A shared read of the BSP-owned tables; it ends before the
         // exception return.
         if !unsafe { (*EARLY_TABLES.get()).maps_loaded(root, frames, image) } {
             return Err("reason=loaded_root");
@@ -1991,6 +2007,7 @@ mod user_stubs {
     use crate::vectors::TaskState;
     use core::arch::global_asm;
     use fos_frame_api::mmu::TaskLoss;
+    // SAFETY: SITE-ARM-033: See the comment on this module.
     global_asm!(
         ".text",
         ".global fos_el0_enter",
@@ -2424,7 +2441,7 @@ impl fos_frame_pci::Port for LoanPort {
 
     #[allow(unsafe_code)]
     fn register(&mut self, va: u64, len: u8, store: Option<u32>) -> u32 {
-        // SAFETY: A loan passes `len` bytes (1, 2 or 4) aligned to their
+        // SAFETY: SITE-ARM-036: A loan passes `len` bytes (1, 2 or 4) aligned to their
         // size, inside a memory BAR `ecam::claim` mapped Device-nGnRnE in
         // this root (identity or the remap gigabyte) for the loan's function,
         // or at a configuration dword of it inside its ECAM window, which `scan`
@@ -2461,7 +2478,7 @@ impl fos_frame_pci::Port for LoanPort {
     fn page(&mut self, va: u64, access: fos_frame_pci::PageAccess<'_>) {
         use fos_frame_pci::PageAccess;
         let at = core::ptr::with_exposed_provenance_mut::<u8>(va as usize);
-        // SAFETY: A loan passes an access inside one of its own pages,
+        // SAFETY: SITE-ARM-037: A loan passes an access inside one of its own pages,
         // `DISK_PAGES` for the disk, `NIC_PAGES` for the network function or
         // `CONSOLE_PAGES` for the console,
         // which only that loan names: identity-mapped RW, never executable,
@@ -2507,7 +2524,7 @@ fn scan_pci(
         }
     };
     let (root, mair): (u64, u64);
-    // SAFETY: Reading TTBR0_EL1 and MAIR_EL1 has no side effects. `scan` and
+    // SAFETY: SITE-ARM-035: Reading TTBR0_EL1 and MAIR_EL1 has no side effects. `scan` and
     // `quiesce` touch ECAM only after the root they name maps every byte of
     // every window as writable Device-nGnRnE memory, and attribute 0 is
     // Device-nGnRnE. `scan` reads aligned dwords at offsets 0, 8 and 0xC of
@@ -3207,7 +3224,7 @@ impl LoadedRun {
 /// count is written, so a zero count never meets an old enable and pulses it.
 #[allow(unsafe_code)]
 fn set_tick(ticks: Option<u64>) {
-    // SAFETY: Writes CNTP_TVAL_EL0 and CNTP_CTL_EL0 at EL1. The boot's own timer
+    // SAFETY: SITE-ARM-049: Writes CNTP_TVAL_EL0 and CNTP_CTL_EL0 at EL1. The boot's own timer
     // checks arm the timer themselves each time and leave it off, and IRQs are
     // masked outside those, so nothing else is using it.
     unsafe {
@@ -3527,7 +3544,7 @@ impl OneShot for BootOneShot {
 #[allow(unsafe_code)]
 fn timer_state() -> (u64, u64, u64) {
     let (control, compare, count): (u64, u64, u64);
-    // SAFETY: The three registers are readable at EL1 and reading them has no side
+    // SAFETY: SITE-ARM-050: The three registers are readable at EL1 and reading them has no side
     // effect. The ISB before the last keeps the count from being the oldest one.
     unsafe {
         asm!("isb", "mrs {}, cntp_ctl_el0", "mrs {}, cntp_cval_el0", "isb", "mrs {}, cntpct_el0",
@@ -3540,7 +3557,7 @@ fn timer_state() -> (u64, u64, u64) {
 /// Let a pending interrupt in, with IRQs masked before and after.
 #[allow(unsafe_code)]
 fn take_pending_irq() {
-    // SAFETY: The IRQ vector is live and finishes every line that the GIC
+    // SAFETY: SITE-ARM-051: The IRQ vector is live and finishes every line that the GIC
     // passes on. The ISB takes a pending interrupt before IRQs are masked again.
     unsafe {
         asm!(
@@ -4052,7 +4069,7 @@ impl ProbeSide {
     #[allow(unsafe_code)]
     fn broadcast() {
         let page = PROBE_AT >> 12;
-        // SAFETY: At EL1 the barriers and TLBI only discard cached
+        // SAFETY: SITE-ARM-052: At EL1 the barriers and TLBI only discard cached
         // translations. The control build tells no other processor.
         unsafe {
             if cfg!(feature = "lab-probe-no-invalidate") {
@@ -4070,7 +4087,7 @@ impl ProbeCpu for ProbeSide {
     #[allow(unsafe_code)]
     fn load(&mut self) -> u32 {
         let word: u32;
-        // SAFETY: The gate asks for a load only while the address leads to a
+        // SAFETY: SITE-ARM-053: The gate asks for a load only while the address leads to a
         // readable probe frame, after a broadcast. If that was missed, the
         // stale translation leads to the other one. No Rust reference covers
         // either.
@@ -4084,7 +4101,7 @@ impl ProbeCpu for ProbeSide {
     #[allow(unsafe_code)]
     fn call(&mut self) -> u32 {
         let word: u32;
-        // SAFETY: The gate asks for a call only when every processor has seen
+        // SAFETY: SITE-ARM-054: The gate asks for a call only when every processor has seen
         // the last remap and acknowledged this one, to the code frame, RO+X.
         // It holds `mov w0, value; ret`, which changes only W0.
         unsafe { asm!("blr {at}", at = in(reg) PROBE_AT, lateout("w0") word, out("lr") _) };
@@ -4104,7 +4121,7 @@ impl ProbeCpu for ProbeSide {
 
     #[allow(unsafe_code)]
     fn synchronize(&mut self) {
-        // SAFETY: ISB only discards instructions already fetched.
+        // SAFETY: SITE-ARM-055: ISB only discards instructions already fetched.
         unsafe { asm!("isb", options(nostack, preserves_flags)) };
     }
 
@@ -4143,7 +4160,7 @@ impl ProbeOwner for ProbeSide {
             ProbePage::Tasks => Some((&raw const fos_el0_tasks as u64, false, true, true)),
         };
         let root = EARLY_TABLES.get() as u64;
-        // SAFETY: Only the BSP changes the tables, here with interrupts
+        // SAFETY: SITE-ARM-056: Only the BSP changes the tables, here with interrupts
         // masked and no other borrow of them, and no processor uses the
         // address until the next step. The frames are this image's own.
         let broken = unsafe { (*EARLY_TABLES.get()).set_probe_page(root, None) }.is_ok();
@@ -4151,7 +4168,7 @@ impl ProbeOwner for ProbeSide {
         if !broken || leaf.is_none() {
             return broken;
         }
-        // SAFETY: As above; the barriers show the new leaf to every walk.
+        // SAFETY: SITE-ARM-057: As above; the barriers show the new leaf to every walk.
         unsafe {
             let made = (*EARLY_TABLES.get()).set_probe_page(root, leaf).is_ok();
             asm!("dsb ishst", "isb", options(nostack, preserves_flags));
@@ -4163,7 +4180,7 @@ impl ProbeOwner for ProbeSide {
     fn write_code(&mut self, value: u32) {
         // `mov w0, value; ret`, for a value of 16 bits.
         let code = u64::from(0x5280_0000 | (value & 0xffff) << 5) | 0xD65F_03C0 << 32;
-        // SAFETY: The address leads to the code frame, writable and not
+        // SAFETY: SITE-ARM-058: The address leads to the code frame, writable and not
         // executable, and every processor has acknowledged that.
         unsafe {
             asm!("str {code}, [{at}]", at = in(reg) PROBE_AT, code = in(reg) code,
@@ -4173,7 +4190,7 @@ impl ProbeOwner for ProbeSide {
 
     #[allow(unsafe_code)]
     fn publish_code(&mut self) {
-        // SAFETY: Cache maintenance by address, on the mapped code frame. The
+        // SAFETY: SITE-ARM-059: Cache maintenance by address, on the mapped code frame. The
         // function lies in one line, and DSB ISH completes it on every
         // processor. Each then needs its own ISB.
         unsafe {
@@ -4248,7 +4265,7 @@ struct ProbeTask {
     state: UnsafeCell<TaskState>,
 }
 
-// SAFETY: Only `ProbeTask::with` reaches the state, and `taken` admits one
+// SAFETY: SITE-ARM-060: Only `ProbeTask::with` reaches the state, and `taken` admits one
 // processor at a time.
 #[allow(unsafe_code)]
 unsafe impl Sync for ProbeTask {}
@@ -4267,7 +4284,7 @@ impl ProbeTask {
         if self.taken.swap(true, Ordering::Acquire) {
             return None;
         }
-        // SAFETY: The swap found nobody at the state, and nobody else gets
+        // SAFETY: SITE-ARM-061: The swap found nobody at the state, and nobody else gets
         // there before the store below, which comes after the last use.
         let result = op(unsafe { &mut *self.state.get() });
         self.taken.store(false, Ordering::Release);
@@ -4275,6 +4292,8 @@ impl ProbeTask {
     }
 }
 
+// SAFETY: SITE-ARM-062: `user_stubs` defines these labels, and only their addresses are used,
+// to map their page and to check where its words are.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_el0_tasks: u8;
@@ -4379,7 +4398,7 @@ fn watch_is_lost(task: usize, state: &mut TaskState) -> bool {
 #[allow(unsafe_code)]
 fn set_watches(watch: &DebugRegs) {
     let [first, second, ..] = watch.watch_addrs;
-    // SAFETY: At EL1, with the OS lock open (`prepare_el0`). Every processor
+    // SAFETY: SITE-ARM-063: At EL1, with the OS lock open (`prepare_el0`). Every processor
     // has these two watchpoints, and they stop only EL0's accesses. In between,
     // both are off.
     unsafe {
@@ -4406,7 +4425,7 @@ fn set_watches(watch: &DebugRegs) {
 /// `set_watches` installs trap, and the keys that `set_keys` installs sign.
 #[allow(unsafe_code)]
 fn prepare_el0() {
-    // SAFETY: At EL1. ID_AA64DFR0_EL1 says how many breakpoints and watchpoints
+    // SAFETY: SITE-ARM-064: At EL1. ID_AA64DFR0_EL1 says how many breakpoints and watchpoints
     // there are, less one, and only those are written. MDSCR_EL1 gets MDE and
     // nothing else, so debug exceptions come from EL0 only.
     unsafe {
@@ -4461,7 +4480,7 @@ fn return_refused(elr: u64, frame: u64) -> bool {
     const IL: u64 = 1 << 20;
     /// EL1h, DAIF masked, PAN set.
     const STATUS: u64 = 0x0040_03c5;
-    // SAFETY: The vector's code still has interrupts masked, so SPSR_EL1 is
+    // SAFETY: SITE-ARM-065: The vector's code still has interrupts masked, so SPSR_EL1 is
     // this exception's. The word is the last of the entry's frame on this
     // processor's stack, just above the vector's own frame. If no entry made
     // it, it belongs to a caller of the code that faulted, and is only read.
@@ -4543,7 +4562,7 @@ fn fresh_keys() -> PointerKeys {
 #[allow(unsafe_code)]
 fn prepare_keys() {
     let (isar1, isar2, control): (u64, u64, u64);
-    // SAFETY: Reads of ID registers and SCTLR_EL1 at EL1. A processor without
+    // SAFETY: SITE-ARM-066: Reads of ID registers and SCTLR_EL1 at EL1. A processor without
     // ID_AA64ISAR2_EL1, S3_0_C0_C6_2, reads it as zero.
     unsafe {
         asm!(
@@ -4557,7 +4576,7 @@ fn prepare_keys() {
     } else {
         control & !crate::vectors::SIGN_ADDRESSES
     };
-    // SAFETY: Only the four bits that let the signing instructions work are
+    // SAFETY: SITE-ARM-067: Only the four bits that let the signing instructions work are
     // other than they were. No code at EL1 has such an instruction, and the
     // firmware does not run again.
     unsafe {
@@ -4570,7 +4589,7 @@ fn prepare_keys() {
 #[allow(unsafe_code)]
 fn signs_here() -> bool {
     let control: u64;
-    // SAFETY: A read of SCTLR_EL1 at EL1.
+    // SAFETY: SITE-ARM-068: A read of SCTLR_EL1 at EL1.
     unsafe {
         asm!("mrs {}, sctlr_el1", out(reg) control, options(nomem, nostack, preserves_flags));
     }
@@ -4581,7 +4600,7 @@ fn signs_here() -> bool {
 /// `signs_here`.
 #[allow(unsafe_code)]
 fn set_keys(keys: &PointerKeys) {
-    // SAFETY: Reads the ten words behind a live reference and writes the key
+    // SAFETY: SITE-ARM-069: Reads the ten words behind a live reference and writes the key
     // registers, which `signs_here` says exist. No code at EL1 uses them, and
     // the ERET to EL0 synchronizes them.
     unsafe {
@@ -4727,7 +4746,7 @@ impl LastCpu for BootCpu<'_> {
 #[allow(unsafe_code)]
 fn active_root() -> u64 {
     let root: u64;
-    // SAFETY: Reading TTBR0_EL1 at EL1 changes nothing.
+    // SAFETY: SITE-ARM-070: Reading TTBR0_EL1 at EL1 changes nothing.
     unsafe {
         asm!("mrs {}, ttbr0_el1", out(reg) root, options(nomem, nostack, preserves_flags));
     }
@@ -4738,7 +4757,7 @@ fn active_root() -> u64 {
 /// the wait but is not taken, and one that is pending already ends it at once.
 #[allow(unsafe_code)]
 fn wait_for_interrupt() {
-    // SAFETY: WFI only pauses this processor. The timer is armed, or it is another
+    // SAFETY: SITE-ARM-071: WFI only pauses this processor. The timer is armed, or it is another
     // processor that ends the wait with a call.
     unsafe {
         asm!("dsb sy", "wfi", options(nostack, preserves_flags));
@@ -4750,7 +4769,7 @@ fn wait_for_interrupt() {
 #[allow(unsafe_code)]
 fn psci_system_reset() {
     pl011_flush();
-    // SAFETY: The platform description names HVC as the PSCI conduit. The call
+    // SAFETY: SITE-ARM-072: The platform description names HVC as the PSCI conduit. The call
     // takes no pointer, and every register it may change is given up.
     unsafe {
         asm!(

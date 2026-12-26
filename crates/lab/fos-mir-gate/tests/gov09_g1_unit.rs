@@ -64,7 +64,6 @@ package = "fos-frame-sync"
 target_kind = "lib"
 target_name = "subject"
 path = "sync_ops.rs"
-line = 10
 
 [[sites]]
 id = "SITE-SYNC-002"
@@ -72,7 +71,6 @@ package = "fos-frame-sync"
 target_kind = "lib"
 target_name = "subject"
 path = "sync_ops.rs"
-line = 11
 "#,
     );
     let src = write_file(
@@ -87,7 +85,9 @@ pub fn publish_and_read(flag: &AtomicU64, cell: &UnsafeCell<u64>) -> u64 {
     let _old = flag.fetch_add(1, Ordering::AcqRel);
     fence(Ordering::SeqCst);
     let p = cell.get();
+    // SAFETY: SITE-SYNC-001: `p` points into `cell`.
     unsafe { core::ptr::write_volatile(p, v) };
+    // SAFETY: SITE-SYNC-002: as above.
     unsafe { core::ptr::read_volatile(p) }
 }
 "#,
@@ -146,10 +146,12 @@ pub fn publish_and_read(flag: &AtomicU64, cell: &UnsafeCell<u64>) -> u64 {
     let ffi_src = write_file(
         &dir,
         "opaque_mem.rs",
-        r#"unsafe extern "C" {
+        r#"// SAFETY: SITE-FFI-1: declared for the test.
+unsafe extern "C" {
     fn mmio_kick();
 }
 pub fn kick_device() {
+    // SAFETY: SITE-FFI-2: never called.
     unsafe { mmio_kick() };
 }
 "#,
@@ -166,7 +168,6 @@ package = "fos-seam-hosted-ffi"
 target_kind = "lib"
 target_name = "subject"
 path = "opaque_mem.rs"
-line = 1
 
 [[sites]]
 id = "SITE-FFI-2"
@@ -174,7 +175,6 @@ package = "fos-seam-hosted-ffi"
 target_kind = "lib"
 target_name = "subject"
 path = "opaque_mem.rs"
-line = 5
 "#,
     );
     let ffi_fail = verify_source(&GateConfig {

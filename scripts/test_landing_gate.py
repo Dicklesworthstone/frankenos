@@ -953,7 +953,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(len(builds), 2)
 
     def test_registry_cli_requires_current_complete_events(self):
-        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 54)
+        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 58)
         base = "9" * 40
         run = "00000000-1111-2222-3333-444444444444"
         common = dict(tree=base, run=run, embedding="Static",
@@ -967,7 +967,7 @@ class Landing(unittest.TestCase):
                  diagnostic=gate.gov02_diagnostic(code, fields))
             for i, (case, code, fields) in enumerate(gate.GOV02_CASES, 1)
         ]
-        summary = dict(common, attempt="fos-gov02-e2e-fixture", expected=54, passed=54,
+        summary = dict(common, attempt="fos-gov02-e2e-fixture", expected=58, passed=58,
                        failed=[], unrun=[], duplicates=[], foreign=[], events="events.jsonl")
 
         def judge(rows, terminal=summary):
@@ -2523,25 +2523,33 @@ class Landing(unittest.TestCase):
 
     def test_gov02_compiled_unsafe_site_diagnostics_require_exact_site_coordinates(self):
         by_case = {case: (code, fields) for case, code, fields in gate.gov02.CASES}
-        # Moving a Frame site can leave both frozen diagnostics stale even
-        # when the live ledger is correct. Check both before a remote build.
-        case = "fn3-freestanding-dropped-site"
+        # A new Frame site can leave the frozen row numbers stale even when
+        # the live ledger is correct. Check them before a remote build.
         with (gate.ROOT / "registries/unsafe_ledger.toml").open("rb") as ledger:
             sites = tomllib.load(ledger)["sites"]
         site, = (s for s in sites if s["id"] == "SITE-X86-028")
         # The scanner walks targets and then paths by component (hw/ before
-        # hw.rs). Check the two frozen row numbers independently of either
-        # diagnostic, even when a new module moves this site in the census.
-        ordered = sorted(sites, key=lambda s: (s["package"], s["target_kind"], s["target_name"],
-                                              Path(s["path"]).parts, s["line"]))
-        row = ordered.index(site) + 1
-        key = (f"{site['package']}/{site['target_kind']}/{site['target_name']}:"
-               f"{site['path']}:{site['line']}")
-        self.assertEqual(by_case[case], (1, f"UnsafeLedger {row} {key} UnledgeredUnsafeSite"))
-        self.assertEqual(gate.gov02_fixtures.CASES[case], (1, (
-            "status=failed", "group=UnsafeLedger", f"row={row}", f"key={key}",
-            "reason=UnledgeredUnsafeSite",
-        )))
+        # hw.rs). Take the order in a file from its own comments, not from
+        # either diagnostic.
+        files = {(s["package"], s["target_kind"], s["target_name"], Path(s["path"]).parts) for s in sites}
+        ordered = [found for *_, parts in sorted(files) for found in re.findall(
+            r"^\s*// SAFETY: (SITE-[A-Z0-9-]+):",
+            gate.ROOT.joinpath(*parts).read_text(encoding="utf-8"), re.MULTILINE)]
+        self.assertEqual(sorted(ordered), sorted(s["id"] for s in sites))
+        row = ordered.index(site["id"]) + 1
+        for case, row, key, reason in (
+            ("fn3-freestanding-dropped-site", row, f"{site['id']}:{site['path']}", "UnledgeredUnsafeSite"),
+            ("fn3-freestanding-moved-site", len(sites), f"{site['id']}:moved_here", "MovedUnsafeSite"),
+            ("fn3-freestanding-orphan-ledger-row", len(sites) + 1, "SITE-ARM-ORPHAN", "StaleLedgerRow"),
+        ):
+            self.assertEqual(by_case[case], (1, f"UnsafeLedger {row} {key} {reason}"))
+            self.assertEqual(gate.gov02_fixtures.CASES[case], (1, (
+                "status=failed", "group=UnsafeLedger", f"row={row}", f"key={key}", f"reason={reason}",
+            )))
+        count = f"ledger_sites={len(sites)} "
+        for case in ("clean-live-workspace-scan", "fn3-freestanding-inserted-line"):
+            self.assertIn(count, by_case[case][1])
+            self.assertIn(count.strip(), gate.gov02_fixtures.CASES[case][1])
 
         code, fields = by_case["fn3-compiled-unsafe-control"]
         self.assertEqual(code, 0)
@@ -2556,11 +2564,11 @@ class Landing(unittest.TestCase):
         self.assertEqual(
             exact,
             "registry-check status=failed group=UnsafeLedger row=2 "
-            "key=fos-frame-mm/lib/fos_frame_mm:crates/frame/fos-frame-mm/src/lib.rs:14 "
+            "key=SITE-MM-002:crates/frame/fos-frame-mm/src/lib.rs "
             "reason=UnledgeredUnsafeSite",
         )
         for mutated in (
-            exact.replace(":14", ":15"),
+            exact.replace("MM-002", "MM-001"),
             exact.replace("src/lib.rs", "src/other.rs"),
             exact.replace("UnledgeredUnsafeSite", "UnledgeredUnsafeSiteOther"),
             exact.replace("row=2", "row=1"),
@@ -2570,7 +2578,7 @@ class Landing(unittest.TestCase):
     def test_gov02_attempt_inputs_overlay_and_incomplete_evidence(self):
         run = "cf38b934-d853-44c9-8390-baea7f455184"
         inputs = gate.gov02_fixtures.fixture_digests(run)
-        self.assertEqual(len(inputs), 54)
+        self.assertEqual(len(inputs), 58)
         self.assertEqual(inputs, gate.gov02_fixtures.fixture_digests(run))
         self.assertNotEqual(
             inputs["fn3-omitted-compiled-unsafe-site"],
@@ -2671,8 +2679,8 @@ class Landing(unittest.TestCase):
             attempt=attempt,
             tree=base,
             embedding="Static",
-            expected=54,
-            passed=54,
+            expected=58,
+            passed=58,
             failed=[],
             unrun=[],
             duplicates=[],
@@ -2705,12 +2713,15 @@ class Landing(unittest.TestCase):
         idx = next(i for i, e in enumerate(events) if e["case"] == "fn3-omitted-compiled-unsafe-site")
         uncompiled = events[:idx] + [dict(events[idx], compiled=False)] + events[idx + 1:]
         self.assertEqual(gate.gov02_verdict(build_log(uncompiled), 0, manifest), gate.FAIL)
-        wrong_site = (
-            events[:idx]
-            + [dict(events[idx], diagnostic=events[idx]["diagnostic"].replace(":14", ":99"))]
-            + events[idx + 1:]
-        )
-        self.assertEqual(gate.gov02_verdict(build_log(wrong_site), 0, manifest), gate.FAIL)
+        for right, wrong in (("SITE-MM-002", "SITE-MM-003"), ("/lib.rs", "/other.rs")):
+            diagnostic = events[idx]["diagnostic"]
+            self.assertIn(right, diagnostic)
+            wrong_site = (
+                events[:idx]
+                + [dict(events[idx], diagnostic=diagnostic.replace(right, wrong))]
+                + events[idx + 1:]
+            )
+            self.assertEqual(gate.gov02_verdict(build_log(wrong_site), 0, manifest), gate.FAIL)
         self.assertEqual(
             gate.gov02_verdict(build_log(events, term=dict(summary, passed=0)), 0, manifest),
             gate.FAIL,
@@ -7118,7 +7129,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(lanes["GOV.09 G2 GenMC verification"]["checker"], "gov09-g2")
         self.assertEqual(len(lanes["GOV.09 G2 GenMC verification"]["cases"]), 16)
         self.assertEqual(lanes["GOV.02 registries and unsafe ledger"]["checker"], "gov02")
-        self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 54)
+        self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 58)
         self.assertEqual(lanes["AGT.01 Nerve surfaces"]["checker"], "agt01")
         self.assertEqual(lanes["AGT.01 Nerve surfaces"]["embedding"], "Hosted+Contract")
         self.assertEqual(len(lanes["AGT.01 Nerve surfaces"]["cases"]), 23)

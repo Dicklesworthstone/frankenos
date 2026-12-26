@@ -23,7 +23,8 @@ use registry_check::registries::{
     CargoEdgeObservation, DepClosureObservation, GateInvariantReport, GateLaneObservation,
     GenmcRecordTools, RegistryGroup, RegistryTexts, UnsafeSiteObservation, check_claims_text,
     check_deps_text, check_genmc_record_tools, check_invariants_for_gate, check_perf_ledger_text,
-    check_registry_texts, parse_genmc_record_tools, scan_rust_unsafe_lines,
+    check_registry_texts, list_unsafe_sites, parse_genmc_record_tools, parse_unsafe_sites_tsv,
+    scan_rust_unsafe_sites,
 };
 use registry_check::scripts_gate::{
     ScriptDispositionReport, check_script_dispositions, format_iso_date_from_days,
@@ -196,45 +197,9 @@ fn parse_edges_tsv(path: &Path) -> Result<Vec<CargoEdgeObservation>, String> {
     Ok(out)
 }
 
-fn parse_unsafe_sites_tsv(path: &Path) -> Result<Vec<UnsafeSiteObservation>, String> {
+fn read_unsafe_sites_tsv(path: &Path) -> Result<Vec<UnsafeSiteObservation>, String> {
     let text = fs::read_to_string(path).map_err(|_| "cannot read unsafe-sites-tsv".to_owned())?;
-    let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut fields = trimmed.split('\t');
-        let (
-            Some(package),
-            Some(target_kind),
-            Some(target_name),
-            Some(file_path),
-            Some(line_raw),
-            None,
-        ) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        )
-        else {
-            return Err(format!("malformed unsafe-sites-tsv row {}", idx + 1));
-        };
-        let line_num = line_raw
-            .parse::<u64>()
-            .map_err(|_| format!("invalid line number in unsafe-sites-tsv row {}", idx + 1))?;
-        out.push(UnsafeSiteObservation {
-            package: package.to_owned(),
-            target_kind: target_kind.to_owned(),
-            target_name: target_name.to_owned(),
-            path: file_path.to_owned(),
-            line: line_num,
-        });
-    }
-    Ok(out)
+    parse_unsafe_sites_tsv(&text)
 }
 
 struct TargetEntry {
@@ -413,13 +378,13 @@ fn scan_targets(
                         .join("/")
                 })
                 .map_err(|_| "source outside workspace")?;
-            for line in scan_rust_unsafe_lines(&src) {
+            for site in scan_rust_unsafe_sites(&src) {
                 sites.push(UnsafeSiteObservation {
                     package: target.package.clone(),
                     target_kind: target.target_kind.clone(),
                     target_name: target.target_name.clone(),
                     path: rel.clone(),
-                    line,
+                    site,
                 });
             }
         }
@@ -746,6 +711,7 @@ fn run() -> ExitCode {
     let mut plan_path: Option<PathBuf> = None;
     let mut source_root: Option<PathBuf> = None;
     let mut check_scripts = false;
+    let mut list_sites = false;
     let mut as_of_date: Option<String> = None;
     let mut crates_root: Option<PathBuf> = None;
     let mut check_page_size_literals_flag = false;
@@ -896,6 +862,9 @@ fn run() -> ExitCode {
             }
             Some("--check-scripts") => {
                 check_scripts = true;
+            }
+            Some("--list-unsafe-sites") => {
+                list_sites = true;
             }
             Some("--as-of-date") => {
                 let Some(val) = args.next() else {
@@ -1461,20 +1430,20 @@ fn run() -> ExitCode {
         Err(code) => return code,
     };
 
-    let Some(edges) = edges_path
+    let edges = edges_path
         .as_deref()
         .and_then(|p| parse_edges_tsv(p).ok())
-        .filter(|v| !v.is_empty())
-    else {
+        .unwrap_or_default();
+    if edges.is_empty() && !list_sites {
         eprintln!("registry-check status=unavailable group=Edges reason=MissingInventory");
         return ExitCode::from(2);
-    };
+    }
     if sites_path.is_none() && targets_path.is_none() {
         eprintln!("registry-check status=unavailable group=Targets reason=MissingInventory");
         return ExitCode::from(2);
     }
     let mut sites = match sites_path {
-        Some(path) => match parse_unsafe_sites_tsv(&path) {
+        Some(path) => match read_unsafe_sites_tsv(&path) {
             Ok(v) => v,
             Err(_) => {
                 eprintln!("registry-check status=unavailable group=Targets reason=MissingFile");
@@ -1498,6 +1467,21 @@ fn run() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+    if list_sites {
+        return match list_unsafe_sites(&unsafe_ledger, &sites) {
+            Ok((lines, faults)) => {
+                for line in &lines {
+                    println!("{line}");
+                }
+                println!("sites={} faults={faults}", sites.len());
+                ExitCode::from(u8::from(faults > 0))
+            }
+            Err(fault) => {
+                eprintln!("registry-check status=failed {fault}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     let gate_lanes = match gate_lanes_path {

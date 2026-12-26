@@ -54,7 +54,7 @@ static PARTS: [Part; 1 + smp::MAX_APS] = [const {
 /// The threads of the run, for the processors that it has called.
 struct Stage(UnsafeCell<Option<&'static dyn Hooks>>);
 
-// SAFETY: `run` alone writes, one at a time, while no processor is called. Only a
+// SAFETY: SITE-X86-082: `run` alone writes, one at a time, while no processor is called. Only a
 // called one reads, before its own `Seat::leave`, and `run` waits for that before it
 // writes again.
 #[allow(unsafe_code)]
@@ -80,6 +80,7 @@ static TIMER: Rate = Rate::new();
 mod stubs {
     use super::{fos_x86_thread_main, global_asm};
 
+    // SAFETY: SITE-X86-083: See the comment on this module.
     global_asm!(
         ".text",
         ".global fos_x86_thread_switch",
@@ -226,7 +227,8 @@ struct Held {
     pattern: u64,
 }
 
-// What `fos_x86_keep` calls is Rust's again, and it only hands on the argument.
+// SAFETY: SITE-X86-084: The `global_asm` block above defines these symbols with these
+// arguments. What `fos_x86_keep` calls is Rust's again, and it only hands on the argument.
 #[allow(unsafe_code, improper_ctypes)]
 unsafe extern "sysv64" {
     fn fos_x86_thread_start();
@@ -259,7 +261,7 @@ fn hooks() -> Option<&'static dyn Hooks> {
     if !here().processor.seat.is_called() {
         return None;
     }
-    // SAFETY: `run` has written this before it called this processor, and writes
+    // SAFETY: SITE-X86-085: `run` has written this before it called this processor, and writes
     // again only after it has left.
     unsafe { *STAGE.0.get() }
 }
@@ -271,7 +273,7 @@ impl IrqMask for Interrupts {
     #[allow(unsafe_code)]
     fn save_and_mask(&self) -> bool {
         let was = self.is_masked();
-        // SAFETY: Masking interrupts at ring 0 has no other effect.
+        // SAFETY: SITE-X86-086: Masking interrupts at ring 0 has no other effect.
         unsafe { asm!("cli", options(nostack)) };
         was
     }
@@ -279,7 +281,7 @@ impl IrqMask for Interrupts {
     #[allow(unsafe_code)]
     fn restore(&self, prev_masked: bool) {
         if !prev_masked {
-            // SAFETY: All gates are live, and what an interrupt needs for its return
+            // SAFETY: SITE-X86-087: All gates are live, and what an interrupt needs for its return
             // lies on the stack, so another one may come inside it. What the section
             // wrote is written, because this is not `nomem`.
             unsafe { asm!("sti", options(nostack)) };
@@ -289,7 +291,7 @@ impl IrqMask for Interrupts {
     #[allow(unsafe_code)]
     fn is_masked(&self) -> bool {
         let flags: u64;
-        // SAFETY: It reads RFLAGS by way of the present stack.
+        // SAFETY: SITE-X86-088: It reads RFLAGS by way of the present stack.
         unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
         flags & (1 << 9) == 0
     }
@@ -321,6 +323,8 @@ pub(super) fn hand_on(turn: &UserTrap) {
     }
 }
 
+// SAFETY: SITE-X86-090: The name occurs once. Only the first frame of a thread calls it, with
+// the number of the thread's own stack.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "sysv64" fn fos_x86_thread_main(stack: usize) -> ! {
@@ -350,7 +354,7 @@ pub fn spawn(stack: usize) -> Result<(), SwitchError> {
     let words = [0, 0, 0, 0, stack as u64, 0, start];
     let sp = top.wrapping_sub(words.len());
     for (at, word) in words.into_iter().enumerate() {
-        // SAFETY: The claim made this stack ours, nobody is on it, and the words
+        // SAFETY: SITE-X86-091: The claim made this stack ours, nobody is on it, and the words
         // lie in its uppermost page, which is mapped writable and is not borrowed.
         unsafe { sp.add(at).write(word) };
     }
@@ -374,7 +378,7 @@ fn go(next: Next, ends: bool) -> Result<(), SwitchError> {
     // Where this runs can change until the interrupts are masked, and then it stays.
     let masked = Interrupts.is_masked();
     let switch = here().processor.leave(&SAVED, next, ends, masked)?;
-    // SAFETY: Interrupts are masked, or `leave` had refused. It took the stack at
+    // SAFETY: SITE-X86-092: Interrupts are masked, or `leave` had refused. It took the stack at
     // `switch.sp` for this processor, and `spawn` or this same call left its
     // registers there. The word of the present stack is written after the processor
     // has left it, and from then on that stack belongs to whoever takes it.
@@ -406,7 +410,7 @@ pub(super) fn takes_part(cpu: usize) -> bool {
 /// alone does not hold it back.
 #[allow(unsafe_code)]
 pub(super) fn settle_stores() {
-    // SAFETY: The two instructions order others and change nothing.
+    // SAFETY: SITE-X86-093: The two instructions order others and change nothing.
     unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
 }
 
@@ -433,7 +437,7 @@ pub fn wait() {
 #[allow(unsafe_code)]
 pub fn hold(pattern: u64) -> bool {
     const TURNS: u64 = 20_000;
-    // SAFETY: It has no memory but its own frame, which it leaves as it was, and it
+    // SAFETY: SITE-X86-094: It has no memory but its own frame, which it leaves as it was, and it
     // saves the registers that a call keeps. An interrupt keeps all of them.
     let held = unsafe { fos_x86_hold(pattern, TURNS) };
     held.differs == 0 && held.pattern == pattern
@@ -447,7 +451,7 @@ pub fn keep(pattern: u64, between: &dyn Fn()) -> bool {
     extern "sysv64" fn call(between: &&dyn Fn()) {
         between();
     }
-    // SAFETY: It has no memory but its own frame, it saves the registers that a call
+    // SAFETY: SITE-X86-095: It has no memory but its own frame, it saves the registers that a call
     // keeps, and it calls `call` with the reference that it needs.
     let held = unsafe { fos_x86_keep(pattern, call, &between) };
     held.differs == 0 && held.pattern == pattern
@@ -496,7 +500,7 @@ fn stop_at_guard(at: u64) {
 #[allow(unsafe_code)]
 pub(super) fn stop_at_double_fault(rsp: u64) {
     let cr2: u64;
-    // SAFETY: Reading CR2 changes nothing. It has the address of the last push that
+    // SAFETY: SITE-X86-096: Reading CR2 changes nothing. It has the address of the last push that
     // failed, and that one can lie some words below the stack pointer.
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
     stop_at_guard(cr2);
@@ -572,7 +576,7 @@ pub fn run(threads: &dyn Hooks, online: u128) {
     let apic = rdmsr(MSR_X2APIC_ID) as u32;
     own.apic.store(apic, Ordering::SeqCst);
     super::spaces::forget_kernel();
-    // SAFETY: This is the only run and no processor is called yet, so nobody reads
+    // SAFETY: SITE-X86-097: This is the only run and no processor is called yet, so nobody reads
     // this. The lifetime is longer than the borrow in name only: everybody who is
     // called leaves before this function returns, no thread is left that could go
     // on later, and then the borrow is gone from here.
@@ -611,7 +615,7 @@ pub fn run(threads: &dyn Hooks, online: u128) {
     }
     own.processor.seat.leave();
     own.apic.store(NOWHERE, Ordering::Release);
-    // SAFETY: Everybody has left, so nobody reads this.
+    // SAFETY: SITE-X86-098: Everybody has left, so nobody reads this.
     unsafe {
         *STAGE.0.get() = None;
     }

@@ -32,6 +32,7 @@ const SHARED: usize = 4096;
 mod part {
     use super::*;
 
+    // SAFETY: SITE-ARM-092: See the comment on this module.
     global_asm!(
         ".text",
         ".balign 4096, 0",
@@ -144,6 +145,8 @@ const _: () = assert!(
         && entry::LEAVE == entry::BASE + 2048
 );
 
+// SAFETY: SITE-ARM-093: The `global_asm` blocks of this file and of `hw.rs` define these
+// labels, and only their addresses are used.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_aarch64_entry_text: u8;
@@ -205,7 +208,7 @@ pub(super) fn link(
         frames: &frames,
     };
     let at = TABLES.get() as u64;
-    // SAFETY: Only the boot processor runs, and no root leads to these tables yet.
+    // SAFETY: SITE-ARM-094: Only the boot processor runs, and no root leads to these tables yet.
     let part = unsafe { &mut *TABLES.get() };
     part.build(at, &behind).map_err(|_| "entry_tables")?;
     if !part.maps(at, &behind) {
@@ -237,8 +240,8 @@ pub(super) fn link(
 #[allow(unsafe_code)]
 pub(super) fn is_text(address: u64) -> bool {
     let found: u64;
-    // SAFETY: The instruction asks for the translation of an address for a read at EL1 and
-    // touches no memory. PAR_EL1 has the answer after the ISB, and nothing else uses it.
+    // SAFETY: SITE-ARM-095: The instruction asks for the translation of an address for a read at
+    // EL1 and touches no memory. PAR_EL1 has the answer after the ISB, and nothing else uses it.
     unsafe {
         asm!(
             "at s1e1r, {address}",

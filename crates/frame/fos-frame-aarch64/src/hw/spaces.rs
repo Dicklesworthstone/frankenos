@@ -50,9 +50,10 @@ pub(super) fn split_blocks(
     pool: &BootFrames,
 ) -> Result<(), &'static str> {
     let (at, entries) = pool.leaves().ok_or("page_records")?;
-    // SAFETY: The firmware still maps all RAM writable at its own address. The pool has set these
-    // bytes aside for good and names them to this function only, which runs once. They are aligned,
-    // and any bytes are an `AtomicU64`. Later the processors read them too, and no walk writes there.
+    // SAFETY: SITE-ARM-105: The firmware still maps all RAM writable at its own address. The pool
+    // has set these bytes aside for good and names them to this function only, which runs once.
+    // They are aligned, and any bytes are an `AtomicU64`. Later the processors read them too, and
+    // no walk writes there.
     let leaves = unsafe {
         let first = core::ptr::with_exposed_provenance::<AtomicU64>(at as usize);
         core::slice::from_raw_parts(first, entries)
@@ -72,8 +73,9 @@ pub fn prepare() -> Result<Programs, &'static str> {
     if threads::cpu() != 0 || threads::on_thread() || DONE.swap(true, Ordering::Relaxed) {
         return Err("page_records_order");
     }
-    // SAFETY: Only the boot processor changes these tables, and never inside this function, which
-    // runs there and on no thread. So this shared reference is the only one while it lives.
+    // SAFETY: SITE-ARM-096: Only the boot processor changes these tables, and never inside this
+    // function, which runs there and on no thread. So this shared reference is the only one while
+    // it lives.
     let tables = unsafe { &*EARLY_TABLES.get() };
     let root = EARLY_TABLES.get() as u64;
     let mapped = |start, len| tables.maps_boot_data(root, start, len);
@@ -81,9 +83,9 @@ pub fn prepare() -> Result<Programs, &'static str> {
         return Err("page_records_mapping");
     }
     let leaves = tables.leaves_of(root, &pool.numbered_blocks());
-    // SAFETY: The kernel's root maps these bytes writable at their own address, as just checked, and
-    // nothing takes them out of it later. The pool has set them aside for good and names them here
-    // only, once. They are aligned, and any bytes are an `AtomicU64`.
+    // SAFETY: SITE-ARM-097: The kernel's root maps these bytes writable at their own address, as
+    // just checked, and nothing takes them out of it later. The pool has set them aside for good
+    // and names them here only, once. They are aligned, and any bytes are an `AtomicU64`.
     let records = unsafe {
         let first = core::ptr::with_exposed_provenance::<AtomicU64>(at as usize);
         core::slice::from_raw_parts(first, pages)
@@ -198,19 +200,20 @@ impl Machine for Memory {
     #[allow(unsafe_code)]
     fn words(&self, page: PageNumber) -> &Words {
         let at = core::ptr::with_exposed_provenance::<Words>(self.address(page) as usize);
-        // SAFETY: `Spaces` alone has this value, and it names a page that `take` has given it and
-        // that it has not given back, or the page of code, to which it never writes. So the pool
-        // lends the page to nobody else. The kernel's root maps all pages with a number at their own
-        // address (`prepare`), and the page of code. It writes only where that is allowed: `Spaces`
-        // writes to no page that it has sealed, until a flush has followed `unseal`. Every access of
-        // the kernel is atomic, and what programs and processors do there meanwhile is none of Rust's.
+        // SAFETY: SITE-ARM-098: `Spaces` alone has this value, and it names a page that `take` has
+        // given it and that it has not given back, or the page of code, to which it never writes.
+        // So the pool lends the page to nobody else. The kernel's root maps all pages with a number
+        // at their own address (`prepare`), and the page of code. It writes only where that is
+        // allowed: `Spaces` writes to no page that it has sealed, until a flush has followed
+        // `unseal`. Every access of the kernel is atomic, and what programs and processors do there
+        // meanwhile is none of Rust's.
         unsafe { &*at }
     }
 
     /// Walks are observers of their own. The barrier ends when all of them see the store.
     #[allow(unsafe_code)]
     fn publish(&self) {
-        // SAFETY: A barrier changes nothing.
+        // SAFETY: SITE-ARM-099: A barrier changes nothing.
         unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
     }
 
@@ -240,8 +243,9 @@ impl Machine for Memory {
         self.leaves[page.0 as usize].fetch_or(DESC_AP_RO_EL1, Ordering::SeqCst);
         self.publish();
         let start = self.address(page);
-        // SAFETY: Every processor has the register, and `mrs` only reads it. The kernel's root maps
-        // the page at its own address, as in `words`. To write lines back changes no contents.
+        // SAFETY: SITE-ARM-104: Every processor has the register, and `mrs` only reads it. The
+        // kernel's root maps the page at its own address, as in `words`. To write lines back
+        // changes no contents.
         unsafe {
             let ctr: u64;
             asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
@@ -263,8 +267,8 @@ impl Machine for Memory {
     /// written back, and the second one when all processors have done their part.
     #[allow(unsafe_code)]
     fn drop_kernel_translations(&self, _cpu: usize, _pause: &mut dyn FnMut()) {
-        // SAFETY: Fewer translations in a TLB and fewer instructions in a cache change no meaning, only
-        // what is looked up and fetched again.
+        // SAFETY: SITE-ARM-106: Fewer translations in a TLB and fewer instructions in a cache
+        // change no meaning, only what is looked up and fetched again.
         unsafe {
             asm!(
                 "dsb ish",
@@ -302,8 +306,9 @@ impl Machine for Memory {
     /// what they did with an old translation is over. So nobody is called and nobody waited for.
     #[allow(unsafe_code)]
     fn drop_translations(&self, _cpu: usize, space: usize, _pause: &mut dyn FnMut()) {
-        // SAFETY: The first barrier ends when the walks of all processors see the stores before it.
-        // Fewer translations in a TLB change no meaning, only what is looked up again.
+        // SAFETY: SITE-ARM-100: The first barrier ends when the walks of all processors see the
+        // stores before it. Fewer translations in a TLB change no meaning, only what is looked up
+        // again.
         unsafe {
             asm!(
                 "dsb ish",
@@ -367,7 +372,8 @@ fn enter_masked(
 /// so it learns no other one before it is inside again.
 #[allow(unsafe_code)]
 fn forget(place: usize, address: u64) {
-    // SAFETY: Fewer translations in a TLB change no meaning, only what is looked up again.
+    // SAFETY: SITE-ARM-101: Fewer translations in a TLB change no meaning, only what is looked up
+    // again.
     unsafe {
         asm!(
             "tlbi vae1, {}",
@@ -386,6 +392,7 @@ fn forget(place: usize, address: u64) {
 mod program {
     use super::{global_asm, space};
 
+    // SAFETY: SITE-ARM-102: See the comment on this module.
     global_asm!(
         ".text",
         ".balign 4096, 0",
@@ -420,6 +427,7 @@ mod program {
     );
 }
 
+// SAFETY: SITE-ARM-103: The module above defines the label, and only its address is used.
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_aarch64_space_program: u8;

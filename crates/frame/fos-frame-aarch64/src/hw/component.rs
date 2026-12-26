@@ -31,6 +31,7 @@ static PHASE: BootCell<AtomicU64> = BootCell::new(AtomicU64::new(0));
 #[allow(unsafe_code)]
 mod stub {
     use super::Registers;
+    // SAFETY: SITE-FRM16-ARM-001: See the comment on this module.
     core::arch::global_asm!(
         r#"
         .text
@@ -254,7 +255,7 @@ mod stub {
         drive = sym super::drive,
     );
 
-    // SAFETY: Signatures match the AAPCS64 stubs above. The other labels
+    // SAFETY: SITE-FRM16-ARM-002: Signatures match the AAPCS64 stubs above. The other labels
     // are compared by address only, never invoked as C functions.
     unsafe extern "C" {
         pub(super) fn fos_component_on_core(host: *mut (), top: *mut u8);
@@ -349,7 +350,7 @@ impl Machine for Arm {
     #[allow(unsafe_code)]
     fn cross(&mut self, stack: StackHandle, transfer: Transfer) -> Result<Crossing, Fault> {
         let view = layout(stack)?;
-        // SAFETY: No other CPU is running. The old view was invalidated
+        // SAFETY: SITE-FRM16-ARM-003: No other CPU is running. The old view was invalidated
         // before the previous return. The fixed stub does not use core data
         // in the restricted interval. STLR publishes the aligned phase word.
         // Every return path restores the full core root, VBAR and SP_EL0.
@@ -409,7 +410,7 @@ fn scrub(storage: Storage) -> bool {
             (top.wrapping_sub(bytes).cast::<u64>(), bytes)
         }
     };
-    // SAFETY: Inputs are limited to the detached bank, the retired exception
+    // SAFETY: SITE-FRM16-ARM-004: Inputs are limited to the detached bank, the retired exception
     // stack and the four usable pages of an inactive BootStacks stack. Each
     // is mapped writable and aligned in the active core view.
     unsafe {
@@ -429,7 +430,7 @@ struct Trial<'a> {
 
 #[allow(unsafe_code)]
 extern "C" fn drive(context: *mut ()) {
-    // SAFETY: The outer stub passes the caller's unique pointer through
+    // SAFETY: SITE-FRM16-ARM-005: The outer stub passes the caller's unique pointer through
     // unchanged for this one synchronous call on the bounded kernel stack.
     let trial = unsafe { &mut *context.cast::<Trial<'_>>() };
     let mut outputs = trial.observations.iter_mut();
@@ -452,7 +453,7 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
         (TABLES.get() as u64, core::mem::size_of::<Tables>() as u64),
         (BANKS[0].get() as u64, core::mem::size_of_val(&BANKS) as u64),
     ];
-    // SAFETY: The live, exclusively owned BSP root has already checked
+    // SAFETY: SITE-FRM16-ARM-006: The live, exclusively owned BSP root has already checked
     // BootStacks. Verify the remaining spans and the interrupt, ASID and
     // stack selection preconditions before the balanced assembly call.
     // Its temporary stack is inactive again when the caller scrubs it.

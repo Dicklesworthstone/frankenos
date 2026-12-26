@@ -36,7 +36,6 @@ pub struct LedgerSite {
     pub target_kind: String,
     pub target_name: String,
     pub path: String,
-    pub line: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -98,22 +97,22 @@ impl PolicyInputs {
         ))
     }
 
-    /// Look up a matching ledger row for `(package, target_kind, target_name)` at
-    /// either the exact path or a path-boundary suffix match and line number.
+    /// Look up the ledger row `id` for `(package, target_kind, target_name)` at
+    /// either the exact path or a path-boundary suffix match.
     pub fn find_ledger_site(
         &self,
         package: &str,
         target_kind: &str,
         target_name: &str,
         rel_path: &str,
-        line: u64,
+        id: &str,
     ) -> Option<&LedgerSite> {
         let norm = normalize_rel_path(rel_path);
         self.ledger_sites.iter().find(|site| {
             if site.package != package
                 || site.target_kind != target_kind
                 || site.target_name != target_name
-                || site.line != line
+                || site.id != id
             {
                 return false;
             }
@@ -123,6 +122,59 @@ impl PolicyInputs {
                 || norm.ends_with(&format!("/{site_norm}"))
         })
     }
+}
+
+/// The id that the source gives the unsafe site on `line`: `SITE-A-1` in
+/// `// SAFETY: SITE-A-1: why it is sound`.
+///
+/// The comment is the last `SAFETY:` comment before the site, and the code
+/// between the two ends nothing.
+pub fn site_id(source: &str, line: u64) -> Option<&str> {
+    let line = usize::try_from(line).ok()?;
+    let lines: Vec<&str> = source.lines().take(line).collect();
+    if lines.len() != line {
+        return None;
+    }
+    let mut between = Vec::new();
+    for (above, text) in lines.into_iter().rev().enumerate() {
+        let text = text.trim();
+        if let Some(comment) = text.strip_prefix("//") {
+            // `// // SAFETY:` and `//// SAFETY:` are code that is commented out.
+            let comment = comment.strip_prefix(['/', '!']).unwrap_or(comment);
+            if let Some(text) = comment.trim_start().strip_prefix("SAFETY:") {
+                let text = text.trim_start();
+                let id = text.split([':', ' ']).next()?;
+                let is_id = id.starts_with("SITE-")
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
+                let rest = &text[id.len()..];
+                let is_whole = rest.is_empty() || rest.starts_with(':');
+                return (is_id && is_whole && !ends_something(between)).then_some(id);
+            }
+        } else if above > 0 {
+            let code = text.split_once("//").map_or(text, |(code, _)| code);
+            between.push(code.trim_end());
+        }
+    }
+    None
+}
+
+/// Whether lines of code, the last one first, end a statement, match arm or
+/// argument, or open or close a block. The `;` and `,` in brackets that open in
+/// these lines end nothing: a pattern or attribute may take several lines.
+fn ends_something(code: Vec<&str>) -> bool {
+    let mut open = 0_i64;
+    code.into_iter().rev().any(|line| {
+        for byte in line.bytes() {
+            match byte {
+                b'(' | b'[' => open += 1,
+                b')' | b']' => open -= 1,
+                _ => {}
+            }
+        }
+        line.ends_with(['{', '}']) || (open <= 0 && line.ends_with([';', ',']))
+    })
 }
 
 pub fn normalize_rel_path(path: &str) -> String {
@@ -165,22 +217,12 @@ pub fn parse_unsafe_ledger_toml(text: &str) -> Result<Vec<LedgerSite>, String> {
         let target_kind = req_str(&row, "target_kind", idx + 1)?;
         let target_name = req_str(&row, "target_name", idx + 1)?;
         let path = req_str(&row, "path", idx + 1)?;
-        let line_raw = row
-            .get("line")
-            .ok_or_else(|| format!("missing line at row {}", idx + 1))?;
-        let line = line_raw
-            .parse::<u64>()
-            .map_err(|_| format!("invalid line integer at row {}", idx + 1))?;
-        if line == 0 {
-            return Err(format!("zero line number at row {}", idx + 1));
-        }
         out.push(LedgerSite {
             id,
             package,
             target_kind,
             target_name,
             path,
-            line,
         });
     }
     Ok(out)

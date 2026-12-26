@@ -12,7 +12,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::ledger::{AccessKind, OpaqueKind, OpaqueSummary, PolicyInputs, TraceAnnotation};
+use crate::ledger::{
+    AccessKind, OpaqueKind, OpaqueSummary, PolicyInputs, TraceAnnotation, site_id,
+};
 use crate::mir::{
     CallArg, CallTarget, GenericArg, MirFunction, MirStmt, MirTerminator, Span, UnsafeDiagnostic,
     extract_closure_key, extract_trait_call_self_ty, strip_generics,
@@ -259,6 +261,7 @@ pub fn run_analysis(
     // 1. Post-expansion unsafe verification (fos-ffp).
     let mut ledgered_unsafe_count = 0usize;
     let mut seen_unsafe: BTreeSet<(Span, Span)> = BTreeSet::new();
+    let mut site_of_id: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
     let target_admitted =
         policy.is_target_admitted(&input.package, &input.target_kind, &input.target_name);
 
@@ -282,24 +285,25 @@ pub fn run_analysis(
             });
             continue;
         }
-        let matched_row = policy
-            .find_ledger_site(
-                &input.package,
-                &input.target_kind,
-                &input.target_name,
-                &diag.expanded_span.file,
-                diag.expanded_span.line,
-            )
-            .or_else(|| {
-                policy.find_ledger_site(
+        let ledgered = [&diag.expanded_span, &diag.call_site_span]
+            .into_iter()
+            .any(|span| {
+                let Some(id) = source_site_id(&input.source_bytes, span) else {
+                    return false;
+                };
+                let row = policy.find_ledger_site(
                     &input.package,
                     &input.target_kind,
                     &input.target_name,
-                    &diag.call_site_span.file,
-                    diag.call_site_span.line,
-                )
+                    &span.file,
+                    id,
+                );
+                // A row admits one line, however often a macro expands it.
+                // GOV.02 counts the sites on the line and compares their item.
+                let place = (span.file.as_str(), span.line);
+                row.is_some() && *site_of_id.entry(id).or_insert(place) == place
             });
-        if matched_row.is_some() {
+        if ledgered {
             ledgered_unsafe_count += 1;
         } else {
             let mut detail = format!("expanded={}", diag.expanded_span);
@@ -2478,6 +2482,12 @@ fn dfs_lock_cycles<'a>(
         path_edges.pop();
         path_nodes.pop();
     }
+}
+
+/// The id of the unsafe site at `span`, read from the file that has it.
+fn source_site_id<'a>(sources: &'a [(String, Vec<u8>)], span: &Span) -> Option<&'a str> {
+    let (_, bytes) = sources.iter().find(|(path, _)| *path == span.file)?;
+    site_id(std::str::from_utf8(bytes).ok()?, span.line)
 }
 
 fn resolve_unsafe_owner(
