@@ -1016,6 +1016,12 @@ x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 3
 aarch64_source = "probe:constants-v1-aarch64"
 
+# Linux 7.0.0-56-generic, x86_64 TCP loopback (fos-5tj1, observation 1920).
+# Leave one byte unread, watch IN and RDHUP and drain the initial edge. After
+# shutdown(SHUT_WR), IN can arrive once immediately and again after the peer
+# reads EOF, without another byte being sent. Edges can coalesce. The probe
+# recorded readiness, not packet timing. SHA256 of the fin-linux2 trace:
+# ae41705b03324e78431043f0d17f805c93778ba490b64d83827959aa105f0016
 [[flags]]
 group = "epoll_flag"
 name = "EPOLLET"
