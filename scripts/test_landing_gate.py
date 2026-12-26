@@ -3241,13 +3241,17 @@ class Landing(unittest.TestCase):
             "crates/b/part-of/src/ast.rs": "one", "crates/b/part/src/ast.rs": "one",
             "crates/a/used/Cargo.toml": "one", "crates/a/used/src/deep/lib.rs": "one", "crates/a/used/tests/t.rs": "one",
             "crates/a/unused/src/lib.rs": "one", "web/engine/fos-web.wasm": "one", "web/engine/fos-guest.wasm": "two"}
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(gate, "ROOT", Path(tmp).resolve()):
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(gate, "ROOT", Path(tmp).resolve()),
+              mock.patch.dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "caller" / "index"))):
+            # A staged check can have its own index. The fixture must never add its files to it.
+            env = gate.fixture_git_env()
+
             def write(name, text):
                 (gate.ROOT / name).parent.mkdir(parents=True, exist_ok=True)
                 (gate.ROOT / name).write_text(text)
 
             def run(*command):
-                return subprocess.check_output(command, cwd=gate.ROOT, text=True, stderr=subprocess.STDOUT).strip()
+                return subprocess.check_output(command, cwd=gate.ROOT, env=env, text=True, stderr=subprocess.STDOUT).strip()
 
             for name, text in files.items():
                 write(name, text)
@@ -3277,6 +3281,8 @@ class Landing(unittest.TestCase):
             self.assertEqual(gate.web_older(), both)
             # A commit has the same name as its files, whatever lies beside it in the checkout.
             run("git", "init", "-q")
+            self.assertEqual(Path(run("git", "rev-parse", "--path-format=absolute", "--git-path", "index")).resolve(),
+                             gate.ROOT / ".git/index")
             run("git", "add", "crates/a/used/src/deep", "crates/a/used/Cargo.toml", "crates/b", "web", "Cargo.toml",
                 "rust-toolchain.toml")
             run("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "one")

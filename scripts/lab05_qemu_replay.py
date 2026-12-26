@@ -45,6 +45,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -3509,6 +3510,10 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
     def test_record_qemu_tcg_capture_preserves_unfinalized_header_and_partial_serial_without_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            # A worker's scratch path may already exceed the byte capacity of sun_path.
+            scratch = tmp / ("é" * 60)
+            scratch.mkdir()
+            bound = []
             efi = tmp / "clean.efi"
             fw = tmp / "edk2.fd"
             efi.write_bytes(b"MZ-fake-efi-payload")
@@ -3549,20 +3554,35 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
 
             class _FakeQmp:
                 def __init__(self, sock_path: Path, timeout: float = 15.0) -> None:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as endpoint:
+                        endpoint.bind(os.fspath(sock_path))
+                    bound.append(sock_path)
                     raise TimeoutError(f"timed out connecting to unix:{sock_path}")
 
-            with mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
+            with mock.patch.dict(os.environ, BIG_SCRATCH=str(scratch)), \
+                 mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
                  mock.patch.object(lab06.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
                  mock.patch.object(lab06, "find_edk2_firmware", return_value=str(fw)), \
                  mock.patch.object(lab06.subprocess, "run", side_effect=fake_subproc_run), \
                  mock.patch.object(lab06.subprocess, "Popen", side_effect=_FakeProc), \
                  mock.patch.object(lab06, "QmpClient", side_effect=_FakeQmp):
+                # A short socket path cannot make a comma in the drive options safe.
+                refused = lab06.record_qemu_tcg_capture(
+                    tmp / "bad,drive", "x86_64", efi, "att-bad",
+                    candidate_tree="c" * 40, run_id="run-bad", timeout_sec=1.0,
+                )
+                self.assertEqual((refused["status"], refused["exit_code"], refused["error_code"]),
+                                 ("did-not-run", 2, "InvalidQmpPath"))
+                self.assertFalse((tmp / "bad,drive" / "initial_disk.raw").exists())
                 res = lab06.record_qemu_tcg_capture(
                     cap_dir, "x86_64", efi, "att1",
                     candidate_tree="c" * 40, run_id="run-1", timeout_sec=1.0,
                 )
 
             self.assertEqual(res["status"], "failed")
+            self.assertEqual([path.name for path in bound], ["qmp_rec.sock"])
+            self.assertFalse(bound[0].parent.exists())
+            self.assertEqual(list(scratch.iterdir()), [])
             self.assertEqual(res["exit_code"], 1)
             self.assertEqual(res["stage"], "capture")
             self.assertIn(res["error_code"], ("QemuRecordTimeout", "UnfinalizedReplayLogHeader"))

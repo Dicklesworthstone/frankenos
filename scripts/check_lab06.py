@@ -1877,12 +1877,22 @@ def _record_qemu_tcg_capture_impl(
             status="failed", exit_code=1, stage="capture", error_code="CaptureAlreadyExists",
             raw_context="choose a new capture directory to preserve the previous attempt",
         )
-    # A deep export path can overflow sockaddr_un.sun_path on Darwin. Keep the
-    # control sockets outside the bundle so copies never inherit live endpoints;
-    # the outer wrapper removes this transient directory on every exit path.
-    sockets = Path(tempfile.mkdtemp(prefix="qmp-", dir=os.getenv("BIG_SCRATCH")))
-    _sockets_box.append(sockets)
-    if len(os.fsencode(sockets / "qmp_load.sock")) >= 104 or "," in str(sockets):
+    # Keep the disk and replay log in the capture directory. Only the control
+    # sockets need a short private path. Check the longest name in bytes before
+    # launching QEMU, and keep commas out of its option lists.
+    sockets = None
+    for parent in (os.getenv("BIG_SCRATCH"), "/tmp"):
+        try:
+            candidate = Path(tempfile.mkdtemp(prefix="qmp-", dir=parent))
+        except OSError:
+            break
+        _sockets_box.append(candidate)
+        if any("," in str(path) for path in (candidate, capture_dir, fw_path)):
+            break
+        if len(os.fsencode(candidate / "qmp_load.sock")) < 104:
+            sockets = candidate
+            break
+    if sockets is None:
         return _fail_record(
             status="did-not-run", exit_code=2, stage="prerequisites", error_code="InvalidQmpPath",
             raw_context="QMP requires a short comma-free scratch directory",
