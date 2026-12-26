@@ -300,7 +300,13 @@ verified independently for linearizability over the cross-CPU monotonic clock.
     floor serves the earliest deadline of all groups, so it can finish the work of one
     group before its part has paid. The rest stays on the account with its deadline until
     it is paid, because another group has waited for it. So a group gets the same answers
-    whatever the others do. Idle time and time above the floor cost no part.
+    whatever the others do.
+    Time pays the parts also while the floor has nothing to do. Whoever cleans in its place
+    leaves on the account what the floor would have done, or the same time would pay twice
+    and the parts could promise more than the floor can do. So on a CPU without a thread a
+    slice is one of the floor whenever that is due, and the rest of the time is free. A slice
+    before the floor is due is free as well. Of a slice on another CPU a tenth of its length
+    stays on the account.
   - *Floor.* While accepted work waits, a slice of it begins at the latest ten times the
     length of the last one after that one could begin. The floor serves the earliest
     deadline first and does not ask for priorities. Each accepted cleanup ends in its
@@ -315,7 +321,7 @@ verified independently for linearizability over the cross-CPU monotonic clock.
     interrupt came late. So a quiet hour allows no storm, and a CPU that was away for
     longer, for example because its host stopped it, does not catch up.
   - *Idle CPUs.* A CPU without a thread runs its own cleanup, then that of the nearest
-    CPU that has some, except pinned work. This counts against neither of them. If it
+    CPU that has some, except pinned work. Help makes no rest there longer. If it
     stops before the region is clean, it calls the CPU that has the place. Whoever has
     taken from a lane what it does now, and leaves more that others may do, calls the
     nearest CPU without a thread. So does a CPU at each dispatch whose own lane has such
@@ -676,13 +682,18 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   the save, a wake count read too late, a slot left too early, a lost grant, a call under
   another lock, a region left half clean without a word to its CPU, a call for help that
   nobody hears, a clock that stands still.
-* `fos-lwt2`: groups open, move and close regions at random, all at once and one by one,
+* `fos-lwt2`: groups open and close regions at random, all at once and one by one,
   beside threads that never stop. An observer keeps its own account of time and checks
   that each accepted cleanup ends in its window, that a refusal hits only the group that
   asks for too much, that no stretch of a CPU with a thread gives cleanup more than
   `C_max` and one slice, that an idle CPU never leaves cleanup waiting, that the thread
   pays nothing, and that each ticket counts once. Each rule must catch a planted mistake
   of the caller or of the lane. Help from an idle CPU makes the rest here no longer.
+  In a second campaign every group takes all that it gets, for windows of any length. Then
+  the CPU has no thread for a while, or others help it, and every group takes all once
+  more. At the end only the floor is left, and all of it still has to end in its window.
+  Regions that move to another CPU while they are open are in the race above, which judges
+  that they get clean, not when.
 * `fos-5gru`: delay virtual-CPU slot relinquishment; reject simultaneous direct
   dispatch and stale handoff generations before acknowledgment. A sibling that takes the
   slot over on the same CPU gets a new generation, and nobody can confirm that an occupied

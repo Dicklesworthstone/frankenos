@@ -425,7 +425,7 @@ def expected_samples(test: str) -> set[str]:
     keys.update(CONTROLS.get(test, ()))
     keys.update(SEEDS.get(test, {}))
     if test == FINALIZERS[0]:
-        keys.add("cleanup")
+        keys.update(("cleanup", "cleanup-full"))
     if test in (FINALIZERS[5], FINALIZERS[7]):
         keys.update(("cpus-1", "cpus-4"))
     return keys
@@ -501,6 +501,14 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
             done, refused, tightest = map(int, result.groups())
             if min(done, refused) > 10_000 and 900 < tightest <= 1000:
                 return "cleanup", f"{done} {refused} {tightest}"
+        result = re.fullmatch(
+            r"Simulated: with full accounts ([0-9]+) cleanups in time, "
+            r"the tightest took ([0-9]+) thousandths of its window", line,
+        )
+        if result:
+            done, tightest = map(int, result.groups())
+            if done > 2_000 and 900 < tightest <= 1000:
+                return "cleanup-full", f"{done} {tightest}"
         return None
     if test in (FINALIZERS[5], FINALIZERS[7]):
         seeds, kind, least = (
@@ -1192,6 +1200,13 @@ print(len(tests), "tests, 0 benchmarks")
         assert campaign(FINALIZERS[0], clean)
         assert not campaign(FINALIZERS[0], clean.replace("901", "900"))
         assert not campaign(FINALIZERS[0], clean.replace("901", "1001"))
+        full = "Simulated: with full accounts 2001 cleanups in time, the tightest took 901 thousandths of its window"
+        assert campaign(FINALIZERS[0], full)
+        assert not campaign(FINALIZERS[0], full.replace("2001", "2000"))
+        assert not campaign(FINALIZERS[0], full.replace("901", "900"))
+        assert not campaign(FINALIZERS[0], full.replace("901", "1001"))
+        both = observations(f"---- {FINALIZERS[0]} stdout ----\n{clean}\n{full}\n", FINALIZERS[0], "r")
+        assert both[0].keys() == expected_samples(FINALIZERS[0]) and not both[1]
         churn = 'Simulated churn of Shared: 96 seeds, {"completed seed": 96, "switch": 7}'
         assert campaign(LAB[2], churn)
         assert not campaign(LAB[2], churn.replace("96 seeds", "95 seeds"))

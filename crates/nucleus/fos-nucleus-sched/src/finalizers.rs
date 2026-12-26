@@ -103,6 +103,8 @@ struct Slice {
     began_ns: u64,
     floor: bool,
     ceiling: bool,
+    /// Another CPU runs it.
+    away: bool,
 }
 
 /// The accepted work of a group on this CPU.
@@ -341,7 +343,8 @@ impl FinalizerLane {
 
     /// The slice to run before a thread of priority `runs`, or on a CPU without one. The floor
     /// follows the deadlines. Above it the highest priority comes first, below the ceiling and
-    /// not before a thread of a higher priority. Idle time is free.
+    /// not before a thread of a higher priority. A CPU without a thread takes no rest, but the
+    /// floor has its slices there as well, because time pays for them (see [`Self::settle`]).
     pub fn next(&mut self, now_ns: u64, runs: Option<u8>) -> Option<FinalizerRun> {
         let floor = now_ns >= self.floor_from_ns;
         let place = if floor {
@@ -356,17 +359,19 @@ impl FinalizerLane {
             began_ns: now_ns,
             floor,
             ceiling: runs.is_some(),
+            away: false,
         };
         Some(self.begin(place, slice))
     }
 
-    /// A slice for another CPU that has nothing to do. It costs this one nothing.
+    /// A slice for another CPU that has nothing to do. It makes no rest here longer.
     pub fn next_for_idle(&mut self, now_ns: u64) -> Option<FinalizerRun> {
         let (at, _) = self.most_urgent(true)?;
         let slice = Slice {
             began_ns: now_ns,
             floor: false,
             ceiling: false,
+            away: true,
         };
         let mut run = self.begin(at, slice);
         // It keeps nobody here from the floor.
@@ -387,8 +392,16 @@ impl FinalizerLane {
         let did = ran_ns.min(due.left_ns);
         due.left_ns -= did;
         if !slice.floor {
-            // Nobody's part of the floor paid for this.
-            due.owed_ns = due.owed_ns.saturating_sub(did);
+            // Nobody's part of the floor paid for this. But the floor may have had nothing else
+            // to do while another CPU had this region, and time pays the parts all the same. So
+            // what the floor could have done meanwhile stays on the account.
+            let floor = ran_ns.saturating_mul(FINALIZER_FLOOR_NUM);
+            let missed = if slice.away {
+                floor.div_ceil(FINALIZER_FLOOR_DEN)
+            } else {
+                0
+            };
+            due.owed_ns = due.owed_ns.saturating_sub(did.saturating_sub(missed));
         }
         due.clean = done;
         if done {
@@ -598,6 +611,8 @@ impl FinalizerLane {
     /// nobody else. The floor serves the earliest deadline of all groups. As long as each part
     /// alone would be in time, so is the floor. For that, what it did early for one group must
     /// still cost the part of that group, with the same deadline: another one waited meanwhile.
+    /// Time pays the parts also while the floor does nothing. So whoever cleans in its place has
+    /// to leave as much on the account as the floor would have done.
     fn settle(&mut self, group: Option<GroupId>, now_ns: u64) {
         let (work, wall) = self.part(group, self.weights);
         let Some(account) = self.account(group) else {

@@ -120,10 +120,15 @@ struct World {
     plant: Plant,
     now_ns: u64,
     thread: Option<u8>,
+    /// The thread that is there from the end of the slice on.
+    comes: Option<u8>,
     open: Vec<Region>,
     groups: Vec<GroupId>,
     here: Option<Busy>,
-    helper: Option<Busy>,
+    /// Slices on other CPUs.
+    helpers: Vec<Busy>,
+    /// So many other CPUs have nothing to do and take one slice after the other.
+    helps: usize,
     /// The next interrupt of this CPU.
     look_ns: Option<u64>,
 }
@@ -140,10 +145,12 @@ impl World {
             plant,
             now_ns: 0,
             thread: Some(7),
+            comes: Some(7),
             open: Vec::new(),
             groups: Vec::new(),
             here: None,
-            helper: None,
+            helpers: Vec::new(),
+            helps: 0,
             look_ns: None,
         }
     }
@@ -194,9 +201,62 @@ impl World {
         }
     }
 
+    /// Every account takes all that it gets for one window, mostly for this one, and closes it.
+    fn fill(&mut self, window: usize) {
+        let groups: Vec<_> = self.groups.iter().copied().map(Some).collect();
+        for group in groups.into_iter().chain([None]) {
+            let window = if self.rng.one_in(4) {
+                self.rng.below(9) as usize
+            } else {
+                window
+            };
+            let asks = |work_ns| FinalizerWork {
+                pinned: false,
+                ..work(group, window, work_ns)
+            };
+            let (mut least, mut most) = (0, FINALIZER_WINDOWS_NS[window]);
+            while least < most {
+                let half = (least + most).div_ceil(2);
+                match self.lane.reserve(asks(half), self.now_ns) {
+                    Ok(ticket) => {
+                        self.lane.release(ticket).unwrap();
+                        least = half;
+                    }
+                    Err(error) => {
+                        assert_eq!(error, SchedError::FinalizerOvercommitted);
+                        most = half - 1;
+                    }
+                }
+            }
+            if least == 0 {
+                self.judge.refused += 1;
+                continue;
+            }
+            let ticket = self.lane.reserve(asks(least), self.now_ns).unwrap();
+            let region = Region {
+                ticket,
+                work: asks(least),
+                needs_ns: least,
+                had_ns: 0,
+                closed_ns: None,
+                runs: false,
+            };
+            self.closes(region, 0);
+        }
+    }
+
+    /// From the end of the slice on that is under way, if any.
+    fn changes_to(&mut self, thread: Option<u8>) {
+        self.comes = thread;
+        if self.here.is_none() {
+            self.thread = thread;
+            self.look_ns = Some(self.now_ns);
+        }
+    }
+
     fn close_one(&mut self) {
         let at = self.rng.below(self.open.len() as u64) as usize;
-        let mut region = self.open.swap_remove(at);
+        let region = self.open.swap_remove(at);
         if self.rng.one_in(10) {
             assert_eq!(self.lane.release(region.ticket), Ok(region.work));
             let again = self.lane.close(region.ticket, 1, self.now_ns);
@@ -204,6 +264,10 @@ impl World {
             return;
         }
         let priority = self.rng.below(8) as u8;
+        self.closes(region, priority);
+    }
+
+    fn closes(&mut self, mut region: Region, priority: u8) {
         self.lane
             .close(region.ticket, priority, self.now_ns)
             .unwrap();
@@ -238,8 +302,8 @@ impl World {
                 self.interrupt(self.now_ns);
             }
             _ if !siege && self.here.is_none() => {
-                self.thread = [None, Some(7), Some(3), Some(0)][self.rng.below(4) as usize];
-                self.look_ns = Some(self.now_ns);
+                let thread = [None, Some(7), Some(3), Some(0)][self.rng.below(4) as usize];
+                self.changes_to(thread);
             }
             _ => {}
         }
@@ -321,9 +385,16 @@ impl World {
     /// Let everything happen that comes up to this time.
     fn run_until(&mut self, end_ns: u64) -> Result<(), String> {
         loop {
-            let ends = |busy: &Option<Busy>| busy.as_ref().map(|busy| busy.end_ns);
+            while self.helpers.len() < self.helps
+                && let Some(run) = self.lane.next_for_idle(self.now_ns)
+            {
+                let busy = self.begins(run);
+                self.helpers.push(busy);
+            }
+            let here = self.here.as_ref().map(|busy| busy.end_ns);
+            let helped = self.helpers.iter().map(|busy| busy.end_ns).min();
             let look = self.look_ns.filter(|_| self.here.is_none());
-            let next = [ends(&self.here), ends(&self.helper), look];
+            let next = [here, helped, look];
             let next_ns = next.into_iter().flatten().min().unwrap_or(end_ns);
             let at_ns = next_ns.min(end_ns).max(self.now_ns);
             self.judge.time(at_ns, self.thread, self.here.is_some())?;
@@ -333,8 +404,10 @@ impl World {
             }
             if let Some(busy) = self.here.take_if(|busy| busy.end_ns <= at_ns) {
                 self.ends(busy)?;
+                self.thread = self.comes;
                 self.look()?;
-            } else if let Some(busy) = self.helper.take_if(|busy| busy.end_ns <= at_ns) {
+            } else if let Some(at) = self.helpers.iter().position(|busy| busy.end_ns <= at_ns) {
+                let busy = self.helpers.swap_remove(at);
                 self.ends(busy)?;
                 self.interrupt(at_ns);
             } else if self.here.is_none() && self.look_ns.is_some_and(|look| look <= at_ns) {
@@ -372,18 +445,49 @@ fn storm(seed: u64, plant: Plant) -> Result<Judge, String> {
         world.run_until(world.now_ns + pause)?;
         world.act(siege);
         if !siege
-            && world.helper.is_none()
+            && world.helpers.is_empty()
             && world.rng.one_in(3)
             && let Some(run) = world.lane.next_for_idle(world.now_ns)
         {
             let mut closed = world.judge.closed.iter();
             assert!(closed.any(|r| r.ticket == run.ticket && !r.work.pinned));
-            world.helper = Some(world.begins(run));
+            let busy = world.begins(run);
+            world.helpers.push(busy);
         }
     }
     while !world.open.is_empty() {
         world.close_one();
     }
+    drained(world)
+}
+
+/// Every account is full, again and again, for windows of any length. In between the CPU has no
+/// thread for a while, or others have nothing to do and help. Then a thread of the highest level
+/// leaves only the floor, and that has to be enough: whatever was cleaned meanwhile, and by whom,
+/// must not have let anybody promise more than the floor can do. That is tightest if some of the
+/// first work is done and the accounts are filled up for a window that ends a little sooner.
+fn squeeze(seed: u64) -> Result<Judge, String> {
+    let mut world = World::new(seed, Plant::None);
+    for _ in 0..world.rng.below(3) {
+        world.add_group();
+    }
+    for _ in 0..1 + world.rng.below(4) {
+        let window = 1 + world.rng.below(8) as usize;
+        world.fill(window);
+        let idle = world.rng.one_in(2);
+        world.changes_to((!idle).then_some(7));
+        world.helps = world.rng.below(3) as usize;
+        let pause = 1 + world.rng.below(FINALIZER_WINDOWS_NS[window] / 16);
+        world.run_until(world.now_ns + pause)?;
+        world.changes_to(Some(7));
+        world.helps = 0;
+        world.fill(window - 1);
+    }
+    drained(world)
+}
+
+/// Everything that has closed gets clean.
+fn drained(mut world: World) -> Result<Judge, String> {
     // Longer than all accepted windows, and enough for the work that was not reserved.
     for _ in 0..2_000 {
         if world.judge.closed.is_empty() {
@@ -409,6 +513,18 @@ fn fos_lwt2_storms_end_in_time_below_the_ceiling() {
     );
     // A campaign that never comes near the limits shows nothing about them.
     assert!(in_time > 10_000 && refused > 10_000 && tightest > 900);
+
+    let (mut in_time, mut tightest) = (0, 0);
+    for seed in 0..400 {
+        let judge = squeeze(seed).unwrap_or_else(|wrong| panic!("full, seed {seed}: {wrong}"));
+        in_time += judge.in_time;
+        tightest = tightest.max(judge.tightest);
+    }
+    println!(
+        "Simulated: with full accounts {in_time} cleanups in time, the tightest took {tightest} \
+         thousandths of its window"
+    );
+    assert!(in_time > 2_000 && tightest > 900);
 }
 
 #[test]
@@ -682,13 +798,34 @@ fn fos_lwt2_work_done_early_still_costs_the_part_of_its_group() {
     for now_ns in [full, 2_000_000, 4_949_973] {
         assert_eq!(two.reserve(work(Some(1), 0, full), now_ns), over);
     }
-    // An idle CPU serves the other one. That costs nobody anything.
+    // An idle CPU serves the other one while the floor rests. That costs nobody anything.
     let run = two.next(1_000_000, None).unwrap();
     assert_eq!((run.ticket, run.run_ns), (second, full));
     two.ran(run, full, true).unwrap();
     two.reserve(work(Some(2), 0, full), 1_000_000 + full)
         .unwrap();
     two.reserve(work(Some(1), 0, full), 4_950_000).unwrap();
+
+    // When the floor is due, the slice is the floor's, with a thread or without one: time pays
+    // for it as well. So the part has paid after 4.95 ms, as above.
+    let mut idle = lane(&[100]);
+    let ticket = idle.reserve(request, 0).unwrap();
+    idle.close(ticket, 0, 0).unwrap();
+    let run = idle.next(0, None).unwrap();
+    idle.ran(run, duration, true).unwrap();
+    assert_eq!(idle.reserve(request, 4_949_999), over);
+    idle.reserve(request, 4_950_000).unwrap();
+
+    // Another CPU does the work, and the floor here has nothing to do for 371_250 ns. It would
+    // have done a tenth of that, 37_125. Of this the part has paid 27_843 and 3/4 already. The
+    // other 9_281 and 1/4 take it 123_750 ns.
+    let mut helped = lane(&[100]);
+    let ticket = helped.reserve(request, 0).unwrap();
+    helped.close(ticket, 0, 0).unwrap();
+    let run = helped.next_for_idle(0).unwrap();
+    helped.ran(run, duration, true).unwrap();
+    assert_eq!(helped.reserve(request, duration + 123_749), over);
+    helped.reserve(request, duration + 123_750).unwrap();
 }
 
 /// Above the floor the priority decides, on the floor the deadline, and an overrun comes last.
