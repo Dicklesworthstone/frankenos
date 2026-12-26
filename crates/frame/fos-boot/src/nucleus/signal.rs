@@ -18,6 +18,7 @@ use linux_abi::common::errno::EINTR;
 fn addressee<'a>(task: &'a mut LinuxTask, zone: &'a mut ZoneSignals) -> Addressee<'a> {
     Addressee {
         pid: task.pid,
+        tid: task.settings.thread.tid(task.pid),
         most: task.settings.signals.soft,
         signals: &mut task.signals,
         zone,
@@ -92,6 +93,29 @@ impl Signalled for GuestCaller<'_, '_> {
 
     fn addressee(&mut self, pid: u64) -> Option<Addressee<'_>> {
         self.proc.signals_of(pid)
+    }
+
+    fn task(&mut self, tid: u64) -> Option<Addressee<'_>> {
+        let proc = &mut *self.proc;
+        let running = core::iter::once(&mut proc.task);
+        let parked = proc.parked.iter_mut().map(|p| &mut p.task);
+        let mut all = running.chain(parked);
+        if let Some(other) = proc
+            .siblings
+            .iter_mut()
+            .find(|s| s.thread.tid(s.pid) == tid)
+        {
+            let owner = all.find(|task| task.pid == other.pid)?;
+            return Some(Addressee {
+                pid: other.pid,
+                tid,
+                most: owner.settings.signals.soft,
+                signals: &mut other.signals,
+                zone: &mut proc.signals,
+            });
+        }
+        let task = all.find(|p| p.settings.thread.tid(p.pid) == tid)?;
+        Some(addressee(task, &mut proc.signals))
     }
 
     fn uid(&self) -> u32 {

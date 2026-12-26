@@ -9,7 +9,9 @@ impl LinuxProcState {
     /// A listener can wake a caller before it gets another turn. Remember
     /// that event on the wait, independent of later changes to the file.
     pub(super) fn wake_connects(&mut self, file: usize, wake: Wake) {
-        let waiting = self.parked.iter_mut().filter_map(|p| match &mut p.wake {
+        let parked = self.parked.iter_mut().map(|p| &mut p.wake);
+        let others = self.siblings.iter_mut().map(|s| &mut s.wake);
+        let waiting = parked.chain(others).filter_map(|call| match call {
             LinuxWake::Files(_, wait) => wait.connects.as_mut(),
             _ => None,
         });
@@ -390,7 +392,7 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
                 let Some(open) = open else {
                     return Ok(None);
                 };
-                match open.shutdown(a as u32 as u64) {
+                match open.shutdown(a) {
                     Ok(()) => {
                         self.proc.sets.news(file as u64, ANY_NEWS);
                         0

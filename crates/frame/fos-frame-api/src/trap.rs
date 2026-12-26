@@ -826,9 +826,18 @@ pub const fn loaded_call_resumes(id: u16) -> bool {
 /// Published Linux `_exit(2)` / `exit_group(2)` exit status decoder per ISA
 /// (clean-room §32.7: man2/_exit.2, man2/exit_group.2, System V AMD64 & AAPCS64 Linux ABI).
 pub const fn linux_exit_status(isa: Isa, nr: u64, arg0: u64) -> Option<u64> {
+    match linux_exit(isa, nr, arg0) {
+        Some((status, _)) => Some(status),
+        None => None,
+    }
+}
+
+/// Status and whether this ends the entire thread group.
+const fn linux_exit(isa: Isa, nr: u64, arg0: u64) -> Option<(u64, bool)> {
     match (isa, nr) {
         // The parent is told only these bits of it.
-        (Isa::X86_64, 60 | 231) | (Isa::Aarch64, 93 | 94) => Some(arg0 & 0xFF),
+        (Isa::X86_64, 60) | (Isa::Aarch64, 93) => Some((arg0 & 0xFF, false)),
+        (Isa::X86_64, 231) | (Isa::Aarch64, 94) => Some((arg0 & 0xFF, true)),
         _ => None,
     }
 }
@@ -1248,6 +1257,22 @@ pub enum LoadedStep<'a> {
         slot: usize,
         stack: u64,
     },
+    /// Save a second Linux return from this call. The slot holds only a
+    /// register file, including vector state and the thread pointer. Its
+    /// owner is the live address space even while that space is parked.
+    Thread {
+        slot: usize,
+        stack: u64,
+        tls: Option<u64>,
+    },
+    /// Change register files within the live address space. Only a raw
+    /// thread exit consumes the old file instead of saving it in the slot.
+    SwitchThread {
+        slot: usize,
+        ending: bool,
+    },
+    /// Drop every other task in the live group before leaving the instance.
+    EndThreads,
     /// Write the live program's memory over that of the one in `slot`, which
     /// waited for a child to which it lent it. [`LoadedStop::MemoryDenied`],
     /// with nothing changed, if the pool has too few runs for the blocks the
@@ -1403,6 +1428,172 @@ impl LoadedContext {
 }
 
 pub type LoadedEntry<'a> = dyn FnMut(LoadedStep<'_>) -> Result<LoadedStop, &'static str> + 'a;
+
+/// Numbers seen at the hardware boundary of a Linux instance. Keep
+/// this in Frame's window, outside every program and spare. A fork or
+/// an exec neither copies the counts nor starts them over. A refused
+/// call still entered the kernel. No user data or results go on the line.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LoadedCalls {
+    words: [u64; 8],
+    total: u64,
+    outside: u64,
+}
+
+impl LoadedCalls {
+    /// Count one accepted user stop, including the final exit. Neither a
+    /// timer tick nor a kernel retry brings in a second system call.
+    pub fn finish(
+        &mut self,
+        record: &mut LoadedRecord,
+        step: LoadedStep<'_>,
+        stop: LoadedStop,
+    ) -> Result<(), &'static str> {
+        let killed = matches!(step, LoadedStep::Kill);
+        record.apply(step, stop)?;
+        if killed {
+            *self = Self::default();
+        } else if let LoadedStop::LinuxSyscall { nr, .. } = stop {
+            self.total = self
+                .total
+                .checked_add(1)
+                .ok_or("reason=loaded_accounting")?;
+            if nr < 512 {
+                self.words[(nr / 64) as usize] |= 1 << (nr % 64);
+            } else {
+                self.outside += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Eight words of 64 numbers in ascending word order. A Linux
+    /// program that exited always made at least the exit call.
+    pub fn write_line(
+        &self,
+        out: &mut dyn core::fmt::Write,
+        record: &LoadedRecord,
+        arch: &str,
+        attempt: &str,
+    ) -> Result<(), &'static str> {
+        if !record.complete() || !record.linux || self.total == 0 {
+            return Err("reason=loaded_incomplete");
+        }
+        const LINE: &str = "reason=loaded_line";
+        write!(
+            out,
+            "FOS_GRAFT:calls arch={arch} attempt={attempt} total={} outside={} words=",
+            self.total, self.outside
+        )
+        .map_err(|_| LINE)?;
+        for word in self.words {
+            write!(out, "{word:016x}").map_err(|_| LINE)?;
+        }
+        writeln!(out, " ok").map_err(|_| LINE)
+    }
+}
+
+/// Register slots owned by each address space. A slot in any such set is
+/// never an independent program. Whole-program moves carry the set, while
+/// fork starts a new, empty set and exec retires the old one. The masks
+/// are small enough to check a proposed change on a copy before installing
+/// any state, including on a refused stack or TLS address.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LoadedThreads {
+    live: u8,
+    parked: [u8; LOADED_SPARES],
+}
+
+impl LoadedThreads {
+    /// Plan on copies of the ownership and program records. Frame commits
+    /// both only after the operation succeeds. The returned mask names the
+    /// register files to retire with their group, never memory runs.
+    pub fn change(
+        &mut self,
+        isa: Isa,
+        record: &mut LoadedRecord,
+        last: Option<LoadedStop>,
+        step: &LoadedStep<'_>,
+    ) -> Result<u8, &'static str> {
+        const ORDER: &str = "reason=loaded_order";
+        const { assert!(LOADED_SPARES <= u8::BITS as usize) };
+        let slot = match *step {
+            LoadedStep::Thread { slot, .. }
+            | LoadedStep::SwitchThread { slot, .. }
+            | LoadedStep::Fork { slot, .. }
+            | LoadedStep::Share { slot }
+            | LoadedStep::Swap { slot }
+            | LoadedStep::Replace { slot }
+            | LoadedStep::Discard { slot } => slot,
+            LoadedStep::Reap | LoadedStep::EndThreads => {
+                return Ok(core::mem::take(&mut self.live));
+            }
+            _ => return Ok(0),
+        };
+        if slot >= LOADED_SPARES {
+            return Err(ORDER);
+        }
+        let bit = 1u8 << slot;
+        if let LoadedStep::SwitchThread { ending, .. } = *step {
+            if self.live & bit == 0
+                || !record.linux
+                || record.pages == 0
+                || record.retired
+                || record.refused
+            {
+                return Err(ORDER);
+            }
+            match last {
+                Some(
+                    LoadedStop::Tick
+                    | LoadedStop::LinuxSyscall {
+                        exit_status: None, ..
+                    },
+                ) if record.open() && !ending => {}
+                Some(LoadedStop::LinuxSyscall {
+                    nr,
+                    args,
+                    exit_status: Some(status),
+                    ..
+                }) if ending
+                    && record.status == Some(status)
+                    && linux_exit(isa, nr, args[0]) == Some((status, false)) =>
+                {
+                    record.status = None;
+                    self.live &= !bit;
+                }
+                _ => return Err(ORDER),
+            }
+            return Ok(0);
+        }
+        if self.live & bit != 0 || self.parked.iter().any(|group| group & bit != 0) {
+            return Err(ORDER);
+        }
+        match step {
+            LoadedStep::Thread { .. } => {
+                if !record.linux
+                    || !record.open()
+                    || !matches!(
+                        last,
+                        Some(LoadedStop::LinuxSyscall {
+                            exit_status: None,
+                            ..
+                        })
+                    )
+                {
+                    return Err(ORDER);
+                }
+                self.live |= bit;
+            }
+            LoadedStep::Swap { .. } => core::mem::swap(&mut self.live, &mut self.parked[slot]),
+            LoadedStep::Replace { .. } | LoadedStep::Discard { .. } => {
+                return Ok(core::mem::take(&mut self.parked[slot]));
+            }
+            _ => {}
+        }
+        Ok(0)
+    }
+}
 
 /// What Frame saw of one loaded program, step by step. Frame prints the
 /// `FOS_PROC:exit` line from this record alone, only once it is complete.

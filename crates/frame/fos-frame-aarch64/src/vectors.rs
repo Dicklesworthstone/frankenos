@@ -108,6 +108,11 @@ impl ThreadState {
         self.tpidr_el0
     }
 
+    /// The new task's TPIDR_EL0. EL0 may itself put any word here.
+    pub fn set_thread_pointer(&mut self, value: u64) {
+        self.tpidr_el0 = value;
+    }
+
     pub const fn watch(&self) -> &DebugRegs {
         &self.watch
     }
