@@ -160,6 +160,32 @@ fn fos_t0n0_changed_body_under_same_operation_key_fails_without_second_spend() {
     assert_eq!(broker.total_debited_units, 25);
     assert_eq!(broker.upstream_dispatches, 1);
 
+    // `fos-gmu0o.7`: each dispatch comes out of the grant of 100 units. After 25
+    // a request for 76 is refused whole and one for 75 takes the rest.
+    let mut spender = setup_broker();
+    for (key, units, refusal) in [
+        ("op-first", 25, None),
+        ("op-over", 76, Some(75)),
+        ("op-rest", 75, None),
+        ("op-none-left", 1, Some(0)),
+    ] {
+        let mut request = mutated.clone();
+        request.operation_key = key.into();
+        request.stream_cost_units = units;
+        let answer = spender.dispatch_http(&meta, &request, 0);
+        assert_eq!(
+            answer.err(),
+            refusal.map(|remaining| EgressError::BudgetExhausted {
+                requested: units,
+                remaining,
+            })
+        );
+    }
+    assert_eq!(
+        (spender.total_spend_events, spender.total_debited_units),
+        (2, 100)
+    );
+
     // Regression: replaying the same operation_key & body_digest against a DIFFERENT path or method
     // MUST fail closed without returning the original receipt or spending again!
     let mut diff_path = mutated;
@@ -323,6 +349,9 @@ fn fos_9hul_fos_9vb1_unapproved_upgrade_and_warden_crash_recovery_fail_closed() 
                 decision_snapshot_seq: 1,
             },
         };
+        // `fos-gmu0o.7`: a new approval gives the policy state a new number, which
+        // every later decision is stamped with.
+        let before_approval = eng.capture_snapshot(&mut alloc).unwrap().snapshot_seq;
         eng.register_approval_grant(
             ApprovalGrant {
                 grant_id: 1,
@@ -348,6 +377,10 @@ fn fos_9hul_fos_9vb1_unapproved_upgrade_and_warden_crash_recovery_fail_closed() 
             &mut alloc,
         )
         .unwrap();
+        assert_eq!(
+            eng.capture_snapshot(&mut alloc).unwrap().snapshot_seq,
+            before_approval + 1
+        );
         eng.observe_audit_degraded(true);
         assert_eq!(
             eng.reserve_permit_and_intent(&admin_r0, 100, &mut alloc),

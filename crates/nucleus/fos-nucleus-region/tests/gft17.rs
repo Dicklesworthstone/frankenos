@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 use fos_nucleus_region::seccomp_landlock::{
-    BPF_JMP_JEQ_K, BPF_LD_W_ABS, BPF_MAXINSNS, BPF_RET_K, FilterError, FilteredThread,
-    SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_TRAP, SeccompData, SigSysMetadata,
-    SockFilter, SyscallDispatchOutcome, ThreadGroupSeccomp, VerifiedBpfProgram,
+    BPF_JMP_JA, BPF_JMP_JEQ_K, BPF_JMP_JGT_K, BPF_LD_W_ABS, BPF_MAXINSNS, BPF_RET_K, FilterError,
+    FilteredThread, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_TRAP, SeccompData,
+    SigSysMetadata, SockFilter, SyscallDispatchOutcome, ThreadGroupSeccomp, VerifiedBpfProgram,
     compose_seccomp_actions, make_landlock_layer,
 };
 use std::collections::BTreeSet;
@@ -67,6 +67,29 @@ fn fos_6byw_fos_099m_cbpf_limits_stacking_and_pre_decode_unknown_syscall() {
             max: BPF_MAXINSNS
         }
     );
+
+    // `fos-gmu0o.7`: a jump may reach the last instruction and none behind it.
+    // Instruction 0 of 3 jumps by 1 (allowed) and by 2 (just past the end).
+    let ret = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    };
+    for (code, jt, jf, k) in [
+        (BPF_JMP_JA, 0, 0, 1),
+        (BPF_JMP_JEQ_K, 1, 0, 0),
+        (BPF_JMP_JEQ_K, 0, 1, 0),
+        (BPF_JMP_JGT_K, 1, 0, 0),
+        (BPF_JMP_JGT_K, 0, 1, 0),
+    ] {
+        let to_last = SockFilter { code, jt, jf, k };
+        assert!(VerifiedBpfProgram::verify(2, vec![to_last, ret, ret]).is_ok());
+        assert_eq!(
+            VerifiedBpfProgram::verify(2, vec![to_last, ret]).unwrap_err(),
+            FilterError::JumpOutOfBounds { pc: 0, target: 2 }
+        );
+    }
 
     // Stack two valid filters: ERRNO(13) vs ERRNO(1) -> most-restrictive (EPERM = 1) wins!
     assert_eq!(

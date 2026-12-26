@@ -197,8 +197,11 @@ fn fos_gmu0o_5_post_truncation_retained_record_verifies_against_old_signed_head(
     let cur_head_37 = eng.frontier();
 
     // Test BOTH a skewed truncation horizon (10) AND a power-of-two truncation horizon (16)!
+    let stored = eng.stored_node_count();
     let dropped_10 = eng.truncate_prefix(10, &mut alloc).expect("truncate 10");
     assert!(dropped_10 > 0);
+    // `fos-gmu0o.7`: the nodes it reports as dropped are gone from storage.
+    assert_eq!(eng.stored_node_count(), stored - dropped_10);
     // Leaf 10 (seq 11) and leaf 17 (seq 18) are retained -> MUST verify against old_head_20!
     for &idx in &[10u64, 15, 17, 19] {
         let p20 = eng

@@ -3942,3 +3942,55 @@ fn fos_gmu0o_7_views_files_and_escrows_end_where_they_end() {
         assert_eq!(closing.region(region).unwrap().cancel_kind, Some(kept));
     }
 }
+
+/// A new manifest drops the planned order until it is planned again, a started
+/// service records one instance at most, and a drained audit line is not
+/// drained again.
+#[test]
+fn fos_gmu0o_7_init_replans_after_a_new_manifest_counts_instances_and_drains_once() {
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::init_supervisor::{InitSupervisor, RestartPolicy, ServiceManifest};
+    let mut alloc = AllocBudget::unlimited();
+    let manifest = |id: u64, requires: &[u64]| {
+        ServiceManifest::new(
+            id,
+            b"svc",
+            Rights::READ.bits(),
+            requires,
+            &[],
+            RestartPolicy::Permanent,
+            0,
+            1000,
+            1,
+            10,
+            false,
+            false,
+        )
+        .unwrap()
+    };
+    let mut sup = InitSupervisor::new(Rights::READ.bits(), 1, None, 8, 8);
+    sup.register_manifest(manifest(1, &[]), &mut alloc).unwrap();
+    assert_eq!(sup.validate_and_plan_boot_order(&mut alloc), Ok(1));
+    assert_eq!(sup.topo_order(), [1]);
+    sup.register_manifest(manifest(2, &[1]), &mut alloc)
+        .unwrap();
+    assert!(sup.topo_order().is_empty(), "a new manifest drops the plan");
+    assert_eq!(sup.validate_and_plan_boot_order(&mut alloc), Ok(2));
+    assert_eq!(sup.topo_order(), [1, 2]);
+
+    sup.start_service(1, 10, &mut alloc).unwrap();
+    let slot = sup.service_slot(1).unwrap();
+    assert_eq!(
+        (slot.active_instances, slot.max_concurrent_instances),
+        (1, 1)
+    );
+
+    let first = sup.drain_to_serial_sink();
+    assert!(first >= 1, "the start left an audit line");
+    assert_eq!(
+        sup.drain_to_serial_sink(),
+        0,
+        "a drained line stays drained"
+    );
+    assert_eq!(sup.situation_slice().drained_serial_lines, first as u64);
+}

@@ -734,6 +734,7 @@ ISOLATED = {
                 "fos_gmu0o_7_a_private_read_and_a_release_leave_their_marks",
                 "fos_gmu0o_7_the_label_history_is_what_happened",
                 "fos_gmu0o_7_views_files_and_escrows_end_where_they_end",
+                "fos_gmu0o_7_init_replans_after_a_new_manifest_counts_instances_and_drains_once",
             ],
             "nuc14": [
                 "fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit",
@@ -743,6 +744,7 @@ ISOLATED = {
                 "fos_ijbq_foreign_mapping_charges_home_once_and_preserves_sealed_cache_floor",
                 "fos_wvnr_fixed_fallback_reclaims_clean_pages_deterministically_with_adaptation_disabled",
                 "fos_qur2_fos_dz8i_reserved_writeback_under_zero_credits_and_cross_isa_sampling",
+                "fos_gmu0o_7_reclaim_decisions_have_their_own_steps_and_writeback_returns_its_slots",
             ],
             "nuc19_transport": [
                 "nuc19_transport_parses_qemu_layout_and_refuses_hostile_capabilities",
@@ -791,6 +793,7 @@ ISOLATED = {
                 "fos_khqf_buffered_mode_change_before_guardian_replacement_withholds_until_watermark",
                 "fos_po8f_fos_nykv_interrupted_paste_prefix_retirement_and_keeper_rebind_race",
                 "fos_swtr_custom_vintr_requires_signal_authority_and_echo_headroom_prevents_partial_admission",
+                "fos_gmu0o_7_pty_echo_default_takeover_replay_sequence_and_retirement_hold",
             ],
             "sta01_mmr": [
                 "fos_gmu0o_5_mmr_matches_full_tree_oracle_at_powers_of_two_skewed_and_every_cut",

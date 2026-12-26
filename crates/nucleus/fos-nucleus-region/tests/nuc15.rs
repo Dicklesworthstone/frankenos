@@ -139,3 +139,23 @@ fn fos_qur2_fos_dz8i_reserved_writeback_under_zero_credits_and_cross_isa_samplin
         }
     }
 }
+
+/// `fos-gmu0o.7`: each decision of the controller has its own step, in order,
+/// and a flush hands back every reserve slot it took.
+#[test]
+fn fos_gmu0o_7_reclaim_decisions_have_their_own_steps_and_writeback_returns_its_slots() {
+    let mut rc = ReclaimController::new(0, 2);
+    rc.register_region(1, 0);
+    for id in [401, 402, 403] {
+        rc.insert_page(id, 1, PageClass::CleanFile, S3Queue::Small, true, false)
+            .unwrap();
+    }
+    assert_eq!(rc.flush_dirty_with_reserve(3), Ok(vec![401, 402]));
+    assert_eq!(rc.writeback_reserve_slots, 2);
+    assert_eq!(rc.flush_dirty_with_reserve(3), Ok(vec![403]));
+    assert_eq!(rc.writeback_reserve_slots, 2);
+    assert_eq!(rc.reclaim_clean(3), vec![401, 402, 403]);
+    assert!(rc.reclaim_clean(1).is_empty());
+    let steps: Vec<u64> = rc.decision_log().iter().map(|d| d.step).collect();
+    assert_eq!(steps, (1..=7).collect::<Vec<u64>>());
+}

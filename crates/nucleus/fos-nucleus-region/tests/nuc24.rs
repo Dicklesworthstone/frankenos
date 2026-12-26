@@ -225,3 +225,70 @@ fn fos_swtr_custom_vintr_requires_signal_authority_and_echo_headroom_prevents_pa
         "echo headroom exhaustion must admit zero partial bytes"
     );
 }
+
+/// `fos-gmu0o.7`: five changes no test above notices. A new terminal echoes, so
+/// its echo room limits input; each input gets the next sequence number; the
+/// highest retired number is kept; a takeover withholds input even from a
+/// token that claims the new watermark; the termios of the takeover is the one
+/// that holds after the replay.
+#[test]
+fn fos_gmu0o_7_pty_echo_default_takeover_replay_sequence_and_retirement_hold() {
+    let mut pty = PtyCustody::new(5, 4);
+    let tok = pty.current_token();
+    assert_eq!(
+        pty.enqueue_input("too-long", tok, b"hello", false, None)
+            .unwrap_err(),
+        PtyError::EchoHeadroomExhausted {
+            needed: 5,
+            available: 4
+        }
+    );
+    let first = pty
+        .enqueue_input("fits", tok, b"abc", false, None)
+        .expect("three bytes fit in four of echo room");
+    assert_eq!(pty.echo_used, 3);
+    let second = pty
+        .enqueue_input("last-byte", tok, b"d", false, None)
+        .expect("the last byte of echo room");
+    assert_eq!(second.seq, first.seq + 1);
+
+    assert_eq!(pty.retire_input_slot(1, "last-byte"), Ok(second.seq));
+    assert_eq!(pty.retire_input_slot(1, "fits"), Ok(first.seq));
+    assert_eq!(
+        pty.retired_seq, second.seq,
+        "an older retirement keeps the highest"
+    );
+    assert_eq!(pty.retire_input_slot(1, "never-sent"), Ok(second.seq));
+
+    let mut pty = PtyCustody::new(9, 64);
+    let next = TermiosState {
+        canonical: false,
+        echo: false,
+        vintr_byte: 0x1c,
+    };
+    let required = pty.buffer_mode_change_and_begin_takeover(next);
+    let mut ahead = pty.current_token();
+    ahead.observed_watermark = required;
+    assert_eq!(
+        pty.enqueue_input("during-replay", ahead, b"x", false, None)
+            .unwrap_err(),
+        PtyError::WithheldPendingWatermark {
+            required_watermark: required,
+            observed_watermark: required,
+        }
+    );
+    assert!(pty.delivered_bytes_for(9).is_empty());
+
+    assert_eq!(pty.complete_guardian_replay(), required);
+    assert_eq!(pty.termios, next);
+    let tok = pty.current_token();
+    pty.enqueue_input("old-ctrl-c", tok, b"\x03", false, None)
+        .expect("0x03 is plain input once VINTR is 0x1c");
+    assert_eq!(
+        pty.enqueue_input("new-intr", tok, b"\x1c", false, None)
+            .unwrap_err(),
+        PtyError::SignalAuthorityRequired { vintr_byte: 0x1c }
+    );
+    assert_eq!(pty.echo_used, 0, "no echo room is taken with echo off");
+    assert_eq!(pty.delivered_bytes_for(9), b"\x03");
+}
