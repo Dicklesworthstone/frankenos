@@ -1236,7 +1236,12 @@ struct OooSeg {
     len: usize,
     payload: [u8; 128],
     fin: bool,
-    valid: bool,
+}
+
+impl OooSeg {
+    fn fin_seq(&self) -> Option<u32> {
+        self.fin.then_some(self.seq.wrapping_add(self.len as u32))
+    }
 }
 
 /// Deterministic keyed Initial Sequence Number derived from caller entropy seed (`§13.2`).
@@ -1690,81 +1695,71 @@ impl TcpEndpoint {
         None
     }
 
-    fn drain_ooo(&mut self, budget: &mut AllocBudget) -> Result<(), NetError> {
-        let mut fin_consumed = matches!(self.state, TcpState::CloseWait | TcpState::Closed);
-        loop {
-            let mut advanced = false;
-            for i in 0..self.ooo_queue.len() {
-                let seg = self.ooo_queue.as_slice()[i];
-                if !seg.valid {
-                    continue;
-                }
-                let seg_end = seg.seq.wrapping_add(seg.len as u32);
-                if seg.len == 0 {
-                    if seg.fin && seg.seq == self.rcv_nxt && !fin_consumed {
-                        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-                        self.fin_received = true;
-                        self.state = match self.state {
-                            TcpState::FinWait1 => TcpState::Closed,
-                            _ => TcpState::CloseWait,
-                        };
-                        if let Some(om) = self.ooo_queue.get_mut(i) {
-                            om.valid = false;
-                        }
-                        fin_consumed = true;
+    fn receive_fin(&mut self) {
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        self.fin_received = true;
+        self.state = match self.state {
+            TcpState::FinWait1 => TcpState::Closed,
+            _ => TcpState::CloseWait,
+        };
+        self.ooo_queue.clear();
+    }
+
+    /// Accept bytes starting at RCV.NXT and any queued data they make contiguous.
+    fn receive_contiguous(
+        &mut self,
+        bytes: &[u8],
+        end: Option<u32>,
+        budget: &mut AllocBudget,
+    ) -> Result<(), NetError> {
+        // A larger retransmission can cover all the bytes of a queued
+        // segment without its FIN. Locate the end before retiring duplicates
+        // or delivering any bytes, regardless of the queue's arrival order.
+        let fin = self
+            .ooo_queue
+            .as_slice()
+            .iter()
+            .filter_map(OooSeg::fin_seq)
+            .chain(end)
+            .min_by_key(|end| end.wrapping_sub(self.rcv_nxt));
+        // Do not advance the acknowledgement or publish a partial slice
+        // if the allocation is refused.
+        let mut deliver = |next: u32, bytes: &[u8]| -> Result<u32, NetError> {
+            let accepted = fin
+                .and_then(|at| bytes.get(..at.wrapping_sub(next) as usize))
+                .unwrap_or(bytes);
+            let len = u32::try_from(accepted.len()).map_err(|_| NetError::OversizedLength)?;
+            self.delivered
+                .try_extend_from_slice(accepted, budget)
+                .map_err(|_| NetError::OutOfMemory)?;
+            Ok(next.wrapping_add(len))
+        };
+        self.rcv_nxt = deliver(self.rcv_nxt, bytes)?;
+        while Some(self.rcv_nxt) != fin {
+            let before = self.rcv_nxt;
+            for seg in self.ooo_queue.as_slice() {
+                // For a segment beyond a gap the wrapping distance is
+                // larger than the entire payload.
+                let skip = self.rcv_nxt.wrapping_sub(seg.seq) as usize;
+                if skip < seg.len {
+                    let tail = seg
+                        .payload
+                        .get(skip..seg.len)
+                        .ok_or(NetError::OversizedLength)?;
+                    self.rcv_nxt = deliver(self.rcv_nxt, tail)?;
+                    if Some(self.rcv_nxt) == fin {
                         break;
                     }
-                    if seq_le(seg_end, self.rcv_nxt)
-                        && let Some(om) = self.ooo_queue.get_mut(i)
-                    {
-                        om.valid = false;
-                    }
-                    continue;
-                }
-                if seq_le(seg_end, self.rcv_nxt) {
-                    // Fully duplicate segment -> discard cleanly!
-                    if let Some(om) = self.ooo_queue.get_mut(i) {
-                        om.valid = false;
-                    }
-                    continue;
-                }
-                if seq_le(seg.seq, self.rcv_nxt) && seq_lt(self.rcv_nxt, seg_end) {
-                    let skip = self.rcv_nxt.wrapping_sub(seg.seq) as usize;
-                    let before_len = self.delivered.len();
-                    for &b in &seg.payload[skip..seg.len] {
-                        if self.delivered.try_push(b, budget).is_err() {
-                            while self.delivered.len() > before_len {
-                                let _ = self.delivered.pop();
-                            }
-                            return Err(NetError::OutOfMemory);
-                        }
-                    }
-                    self.rcv_nxt = seg_end;
-                    if let Some(om) = self.ooo_queue.get_mut(i) {
-                        om.valid = false;
-                    }
-                    if seg.fin && !fin_consumed {
-                        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-                        self.fin_received = true;
-                        self.state = match self.state {
-                            TcpState::FinWait1 => TcpState::Closed,
-                            _ => TcpState::CloseWait,
-                        };
-                        fin_consumed = true;
-                        break;
-                    }
-                    advanced = true;
                 }
             }
-            if !advanced || fin_consumed {
+            if before == self.rcv_nxt {
                 break;
             }
         }
-        while let Some(used) = self.ooo_queue.as_slice().iter().position(|o| !o.valid) {
-            let _removed = self
-                .ooo_queue
-                .try_swap_remove(used)
-                .expect("ooo_queue index selected from live slice is in bounds");
+        if Some(self.rcv_nxt) == fin {
+            self.receive_fin();
+        } else {
+            self.ooo_queue.retain(|s| seq_lt(self.rcv_nxt, s.seq));
         }
         Ok(())
     }
@@ -1777,6 +1772,9 @@ impl TcpEndpoint {
         now_ms: u64,
         budget: &mut AllocBudget,
     ) -> Result<Option<TcpSegment>, NetError> {
+        if seg.len > seg.payload.len() {
+            return Err(NetError::OversizedLength);
+        }
         let h = seg.hdr;
         match self.state {
             TcpState::Listen => {
@@ -1893,123 +1891,44 @@ impl TcpEndpoint {
         if (h.flags & TCP_ACK) != 0 {
             fast_retx = self.process_ack(h, seg.len, now_ms);
         }
-        let mut need_ack = false;
         let has_fin = (h.flags & TCP_FIN) != 0;
-        let mut buffered_ooo_fin = false;
+        let need_ack = seg.len > 0 || has_fin;
         let peer_fin_seen = matches!(self.state, TcpState::CloseWait | TcpState::Closed);
-        if peer_fin_seen {
-            // Peer has already sent FIN: ignore any post-FIN payload and re-ACK retransmissions.
-            if seg.len > 0 || has_fin {
-                need_ack = true;
-            }
-            if let Some(mut retx) = fast_retx {
-                retx.hdr.ack = self.rcv_nxt;
-                return Ok(Some(retx));
-            }
-            if need_ack {
-                return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
-            }
-            return Ok(None);
-        }
-        if seg.len > 0 {
+        // After the FIN, keep acknowledging retransmissions without
+        // delivering any more bytes.
+        if need_ack && !peer_fin_seen {
             let seg_end = h.seq.wrapping_add(seg.len as u32);
             if seq_le(seg_end, self.rcv_nxt) {
-                // Exact or older duplicate -> do NOT redeliver bytes, just re-ACK!
-                need_ack = true;
+                // The bytes can be duplicates while the FIN is new.
+                if has_fin && seg_end == self.rcv_nxt {
+                    self.receive_fin();
+                }
             } else if seq_le(h.seq, self.rcv_nxt) {
-                // In-order (or partially overlapping) prefix -> deliver new tail atomically!
                 let skip = self.rcv_nxt.wrapping_sub(h.seq) as usize;
-                let before_len = self.delivered.len();
-                for &b in &seg.payload[skip..seg.len] {
-                    if self.delivered.try_push(b, budget).is_err() {
-                        while self.delivered.len() > before_len {
-                            let _ = self.delivered.pop();
-                        }
-                        return Err(NetError::OutOfMemory);
-                    }
+                let tail = seg
+                    .payload
+                    .get(skip..seg.len)
+                    .ok_or(NetError::OversizedLength)?;
+                self.receive_contiguous(tail, has_fin.then_some(seg_end), budget)?;
+            } else if let Some(pos) = self.ooo_queue.as_slice().iter().position(|o| {
+                (o.seq == h.seq && o.len == seg.len) || (seg.len == 0 && o.fin_seq() == Some(h.seq))
+            }) {
+                // A repeat can add the FIN to a segment already waiting.
+                if has_fin && let Some(queued) = self.ooo_queue.get_mut(pos) {
+                    queued.fin = true;
                 }
-                self.rcv_nxt = seg_end;
-                if has_fin {
-                    // Consume the in-order FIN BEFORE draining OOO so queued post-FIN bytes
-                    // cannot be injected into the stream or displace the FIN sequence!
-                    self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-                    self.fin_received = true;
-                    self.state = match self.state {
-                        TcpState::FinWait1 => TcpState::Closed,
-                        _ => TcpState::CloseWait,
-                    };
-                    self.ooo_queue.clear();
-                    buffered_ooo_fin = true;
-                } else {
-                    self.drain_ooo(budget)?;
-                }
-                need_ack = true;
-            } else {
-                // Out-of-order future segment -> buffer for deterministic reassembly!
-                if let Some(pos) = self
-                    .ooo_queue
-                    .as_slice()
-                    .iter()
-                    .position(|o| o.valid && o.seq == h.seq && o.len == seg.len)
-                {
-                    if has_fin && let Some(om) = self.ooo_queue.get_mut(pos) {
-                        om.fin = true;
-                    }
-                    buffered_ooo_fin = has_fin;
-                } else if self.ooo_queue.len() < MAX_OOO_SEGMENTS {
-                    self.ooo_queue
-                        .try_push(
-                            OooSeg {
-                                seq: h.seq,
-                                len: seg.len,
-                                payload: seg.payload,
-                                fin: has_fin,
-                                valid: true,
-                            },
-                            budget,
-                        )
-                        .map_err(|_| NetError::OutOfMemory)?;
-                    buffered_ooo_fin = has_fin;
-                }
-                need_ack = true;
-            }
-        }
-        if has_fin && !buffered_ooo_fin {
-            let fin_seq = h.seq.wrapping_add(seg.len as u32);
-            if fin_seq == self.rcv_nxt
-                && !matches!(self.state, TcpState::CloseWait | TcpState::Closed)
-            {
-                self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-                self.fin_received = true;
-                self.state = match self.state {
-                    TcpState::FinWait1 => TcpState::Closed,
-                    _ => TcpState::CloseWait,
-                };
-                need_ack = true;
-            } else if seq_lt(fin_seq, self.rcv_nxt) {
-                // Retransmitted FIN whose prior ACK was lost -> always re-ACK!
-                need_ack = true;
-            } else if seg.len == 0 && seq_lt(self.rcv_nxt, fin_seq) {
-                let dup_fin = self
-                    .ooo_queue
-                    .as_slice()
-                    .iter()
-                    .any(|o| o.valid && o.fin && o.seq.wrapping_add(o.len as u32) == fin_seq);
-                if !dup_fin && self.ooo_queue.len() < MAX_OOO_SEGMENTS {
-                    self.ooo_queue
-                        .try_push(
-                            OooSeg {
-                                seq: fin_seq,
-                                len: 0,
-                                payload: [0u8; 128],
-                                fin: true,
-                                valid: true,
-                            },
-                            budget,
-                        )
-                        .map_err(|_| NetError::OutOfMemory)?;
-                }
-                need_ack = true;
+            } else if self.ooo_queue.len() < MAX_OOO_SEGMENTS {
+                self.ooo_queue
+                    .try_push(
+                        OooSeg {
+                            seq: h.seq,
+                            len: seg.len,
+                            payload: seg.payload,
+                            fin: has_fin,
+                        },
+                        budget,
+                    )
+                    .map_err(|_| NetError::OutOfMemory)?;
             }
         }
         if let Some(mut retx) = fast_retx {
@@ -3028,11 +2947,12 @@ impl TcpStream {
                 let Some(input) = got else {
                     break;
                 };
-                // A reset is remembered, and the next call reports it.
-                let Ok(answer) = self.on_frame(input, &rx, budget) else {
-                    break;
+                last = match self.on_frame(input, &rx, budget) {
+                    Ok(answer) => answer,
+                    // A reset is remembered, and the next call reports it.
+                    Err(StreamError::Reset) => break,
+                    Err(error) => return Err(error),
                 };
-                last = answer;
             }
         }
         if let Some(refusal) = self.refusal.take() {
@@ -4980,6 +4900,140 @@ mod receive_tests {
             sockets.deliver(&ack, None, budget),
             Routed::Reset(_)
         ));
+    }
+
+    #[test]
+    fn fos_p3cu_an_oversized_segment_cannot_retire_a_write_or_enter_the_queue() {
+        let cfg = link(4032);
+        let budget = &mut AllocBudget::unlimited();
+        let mut ep = TcpEndpoint::resume_established(
+            cfg.local_ip,
+            cfg.local_port,
+            cfg.remote_ip,
+            cfg.remote_port,
+            100,
+            100,
+            9,
+            false,
+        );
+        ep.send_data(b"x", 0, budget).unwrap();
+        let mut reply = TcpSegment {
+            hdr: TcpHeader {
+                src_port: cfg.remote_port,
+                dst_port: cfg.local_port,
+                seq: 10,
+                ack: 101,
+                flags: TCP_ACK | TCP_FIN,
+                window: 4096,
+            },
+            payload: [1; 128],
+            len: 129,
+        };
+        let short = &mut AllocBudget::fail_from(1);
+        assert_eq!(
+            ep.on_segment(&reply, 1, short),
+            Err(NetError::OversizedLength)
+        );
+        assert_eq!((ep.snd_una, ep.rcv_nxt, short.allocations), (100, 9, 0));
+        assert!(ep.ooo_queue.is_empty());
+        // A full-sized in-order segment can acknowledge the same write.
+        reply.hdr.seq = 9;
+        reply.len = reply.payload.len();
+        let ack = ep.on_segment(&reply, 2, budget).unwrap().unwrap();
+        assert_eq!((ep.snd_una, ack.hdr.ack), (101, 138));
+        assert_eq!(ep.delivered_bytes(), &reply.payload);
+    }
+
+    #[test]
+    fn fos_p3cu_filling_the_gap_keeps_the_fin_even_when_its_bytes_are_duplicates() {
+        let cfg = link(4032);
+        for first in [9u32, u32::MAX - 4] {
+            for shut in [false, true] {
+                // A retransmission covers part, all, or more than all
+                // of the last three bytes that arrived with the FIN.
+                for (fill, queued) in [(3, false), (5, false), (6, false), (7, false), (2, true)] {
+                    let budget = &mut AllocBudget::unlimited();
+                    let mut ep = TcpEndpoint::resume_established(
+                        cfg.local_ip,
+                        cfg.local_port,
+                        cfg.remote_ip,
+                        cfg.remote_port,
+                        100,
+                        100,
+                        first,
+                        false,
+                    );
+                    if shut {
+                        ep.close(0, budget).unwrap();
+                    }
+                    let ack = ep.snd_nxt;
+                    let mut send = |ep: &mut TcpEndpoint, at: u32, flags, data: &[u8]| {
+                        let frame = peer(cfg, TCP_ACK | flags, first.wrapping_add(at), ack, data);
+                        let (_, _, h, bytes) = decode_tcp_eth_frame(&frame).unwrap();
+                        ingest_large_tcp_payload(ep, h, bytes, 1, budget)
+                            .unwrap()
+                            .unwrap()
+                            .hdr
+                            .ack
+                    };
+                    if queued {
+                        // An earlier arrival in the queue spans the end.
+                        assert_eq!(send(&mut ep, 2, 0, b"cdef!"), first);
+                    }
+                    assert_eq!(send(&mut ep, 3, TCP_FIN, b"def"), first);
+                    assert!(ep.delivered_bytes().is_empty());
+                    let end = first.wrapping_add(7);
+                    assert_eq!(send(&mut ep, 0, 0, &b"abcdef!"[..fill]), end);
+                    assert_eq!(ep.delivered_bytes(), b"abcdef");
+                    let terminal = if shut {
+                        TcpState::Closed
+                    } else {
+                        TcpState::CloseWait
+                    };
+                    assert_eq!(ep.state, terminal);
+                    assert_eq!(send(&mut ep, 3, TCP_FIN, b"def"), end);
+                    assert_eq!(ep.delivered_bytes(), b"abcdef");
+                    assert!(ep.ooo_queue.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fos_p3cu_the_final_drain_reports_a_refused_receive_allocation() {
+        let cfg = link(4032);
+        let budget = &mut AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let (mut stream, ack) = open_with_window(cfg, 4096, &mut sockets, budget);
+        let data = peer(cfg, TCP_ACK | TCP_FIN, 9, ack, b"reply");
+        // Room is already available. Only the final window update drains
+        // this frame. Fund the two scratch frames but no receive storage.
+        for refused in [true, false] {
+            assert_eq!(sockets.deliver(&data, None, budget), Routed::Taken);
+            let mut short = AllocBudget::fail_from(3);
+            let result = stream.run_shared(
+                StreamCall::Room,
+                free_turn(200),
+                &mut sockets,
+                |_, _, _| Ok(None),
+                if refused { &mut short } else { budget },
+            );
+            if refused {
+                assert_eq!(short.allocations, 3);
+                assert_eq!(result, Err(StreamError::Net(NetError::OutOfMemory)));
+                assert_eq!(stream.ep.rcv_nxt, 9);
+                assert!(stream.ready().is_empty() && !stream.at_end());
+            } else {
+                assert_eq!(result, Ok(0));
+                assert_eq!(stream.ep.rcv_nxt, 15);
+                assert_eq!(stream.ready(), b"reply");
+                assert!(stream.ended());
+            }
+        }
     }
 
     #[test]
