@@ -424,7 +424,8 @@ fn proc_view(name: &str) -> io::Result<String> {
 }
 
 fn console() -> io::Result<()> {
-    if !proc_view("status")?.contains("Personality:\tlinux") {
+    // Linux has no such page. Another error is an answer of FrankenOS, about a damaged log for example.
+    if proc_view("witness").is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
         return Err(io::Error::other("requires the FrankenOS guest"));
     }
     println!(
