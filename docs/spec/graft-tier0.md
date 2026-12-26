@@ -177,6 +177,25 @@ Bind the source tree, image builder and each selected EFI before the
 first disk. The primary table, child and BusyBox disks must agree
 on those inputs. Check the files again at completion.
 
+For the table and child disks require one ready marker for this boot,
+the verified slot and program hash, one Linux exit with status zero
+and an ordinary zero exit from QEMU. The table calls `sched_yield`
+once and prints each probe name in order. The timed child test never
+calls it and prints `child exit=9`. Require these complete transcripts
+through the final `t0 done` line, even when the disk bytes agree.
+
+Read `t0.out` from the original data partition. Require a single
+regular file of that name in the root directory. Its extents and
+the directory's must cover the bytes read, stay inside the one-group
+volume and never assign a block twice. Reject malformed output on
+that disk and keep reporting the other requested observations.
+
+A host command that times out leaves that disk unmeasured. A command
+that reports failure fails the disk. Keep both requested architectures
+and their denominators in the report. Neither a missing input nor a
+later success clears an earlier failure. Keep the private scratch path
+and command arguments out of the report, including on early returns.
+
 Use the same ext4 image before either mount and record its SHA-256.
 On Linux, mount a fresh copy at `/data`, give uid and gid 1000 ownership
 of that directory and mount a fresh tmpfs at `/dev/shm`. Start the shell
