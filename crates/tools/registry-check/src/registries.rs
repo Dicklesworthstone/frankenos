@@ -823,8 +823,8 @@ const LAYOUT_KEYS: [&str; 11] = [
     "console",
 ];
 /// `scripts/probe_linux_constants.py` (`probe:constants-v1`): single-bit groups enforce powers of two,
-/// `dirfd`, `si_code`, `rlim` and `rusage_who` carry signed values including `RUSAGE_CHILDREN`.
-const CONSTANT_GROUPS: [&str; 83] = [
+/// signed groups include C int arguments such as the mode of shutdown(2).
+const CONSTANT_GROUPS: [&str; 84] = [
     "syscalls",
     "errno",
     "open",
@@ -836,6 +836,7 @@ const CONSTANT_GROUPS: [&str; 83] = [
     "ioctl",
     "af",
     "sock",
+    "shutdown",
     "sockopt_level",
     "sockopt",
     "tcpopt",
@@ -909,7 +910,7 @@ const CONSTANT_GROUPS: [&str; 83] = [
     "seals",
     "seal",
 ];
-const CONSTANT_KEYS: [&str; 88] = [
+const CONSTANT_KEYS: [&str; 89] = [
     "source",
     "isa",
     "embedding",
@@ -926,6 +927,7 @@ const CONSTANT_KEYS: [&str; 88] = [
     "ioctl",
     "af",
     "sock",
+    "shutdown",
     "sockopt_level",
     "sockopt",
     "tcpopt",
@@ -1031,7 +1033,7 @@ const SINGLE_BIT_GROUPS: [&str; 30] = [
     "rename_flag",
     "grnd",
 ];
-const SIGNED_FLAG_GROUPS: [&str; 4] = ["dirfd", "si_code", "rlim", "rusage_who"];
+const SIGNED_FLAG_GROUPS: [&str; 5] = ["dirfd", "shutdown", "si_code", "rlim", "rusage_who"];
 /// The groups that one ISA does not have.
 const ABSENT_GROUPS: [(&str, &str); 2] = [("aarch64", "arch_prctl"), ("x86_64", "signal_fp")];
 
@@ -1492,6 +1494,14 @@ fn observed_constants<'a>(
                     return None;
                 }
             }
+        }
+        if group == "shutdown"
+            && (values.len() != 3
+                || ["SHUT_RD", "SHUT_WR", "SHUT_RDWR"]
+                    .iter()
+                    .any(|name| values.get(*name).and_then(|n| n.as_u64()).is_none()))
+        {
+            return None;
         }
         let mut distinct = BTreeSet::new();
         let is_signed = SIGNED_FLAG_GROUPS.contains(&group);
@@ -3029,6 +3039,24 @@ pub fn check_registry_texts(
     check_linux_layouts(&abi_doc, texts.linux_layouts)?;
     let scanner = check_linux_census(&abi_doc, texts.linux_census)?;
     check_linux_constants(&abi_doc, texts.linux_constants, &scanner)?;
+
+    // GFT.03. RegistryTexts contains Linux observations only. No input
+    // attests that this tree ran a guest handler on either ISA. Check this
+    // after provenance so a malformed fact keeps its own diagnostic.
+    if let Some(idx) = abi_doc
+        .arrays
+        .get("syscalls")
+        .into_iter()
+        .flatten()
+        .position(|call| matches!(call.get_str("status"), Some("implemented" | "partial")))
+    {
+        return Err(finding(
+            RegistryGroup::LinuxAbi,
+            idx + 1,
+            "syscalls",
+            RegistryReason::MissingGateResult,
+        ));
+    }
 
     // 7. Cross-check observed unsafe sites against exact admitted targets and ledger rows (fos-fn3).
     let mut matched_ledger = BTreeSet::new();

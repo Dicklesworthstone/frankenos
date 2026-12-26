@@ -812,9 +812,28 @@ x86_64_nr = 90002
 aarch64_source = "probe:other-aarch64"
 "#;
         let baseline = live + sample;
-        regs.linux_abi.clone_from(&baseline);
         let edges = live_scaffold_edges();
+        // The sourced numbers are valid in their own ISA spaces. Making a
+        // support claim additionally needs guest execution on the same tree.
+        regs.linux_abi = baseline.replacen(
+            "tier = 0\nstatus = \"implemented\"",
+            "status = \"absent\"",
+            1,
+        );
+        assert_ne!(regs.linux_abi, baseline);
         check_registry_texts(&regs.as_texts(), &[], &edges).expect("sourced per-ISA facts");
+        for status in ["implemented", "partial"] {
+            regs.linux_abi = baseline.replacen(
+                "status = \"implemented\"",
+                &format!("status = \"{status}\""),
+                1,
+            );
+            let err = check_registry_texts(&regs.as_texts(), &[], &edges).unwrap_err();
+            assert_eq!(err.group, RegistryGroup::LinuxAbi, "{status}");
+            assert_eq!(err.row, 380);
+            assert_eq!(err.key, "syscalls");
+            assert_eq!(err.reason, RegistryReason::MissingGateResult, "{status}");
+        }
         use RegistryReason::{DuplicateId, ParseError, UnsupportedAbiSource, UnsupportedSchema};
         for (from, to, reason) in [
             ("refused:ENOENT", "supported", ParseError),
@@ -1253,6 +1272,19 @@ aarch64_source = "probe:other-aarch64"
             format!("{before}\"DT_SOCK\": 256{rest}"),
             format!("{field}\"SOCK_TYPE_MASK\": 0{after}"),
             format!("{field}\"SOCK_TYPE_MASK\": 14{after}"),
+            last(&live.linux_constants, "\"SHUT_RD\":", "\"SHUT_OTHER\":"),
+            last(&live.linux_constants, "\"SHUT_WR\": 1,", "\"SHUT_WR\": 0,"),
+            last(&live.linux_constants, "\"SHUT_WR\": 1,", "\"SHUT_WR\": -1,"),
+            last(
+                &live.linux_constants,
+                "\"SHUT_WR\": 1,",
+                "\"SHUT_WR\": 2147483648,",
+            ),
+            last(
+                &live.linux_constants,
+                "\"SHUT_WR\": 1,",
+                "\"SHUT_WR\": true,",
+            ),
             live.linux_constants
                 .replace(&scanner[..64], &"0".repeat(64)),
             last(&live.linux_constants, "\"POLLIN\": 1,", "\"POLLIN\": 3,"),
@@ -1275,6 +1307,16 @@ aarch64_source = "probe:other-aarch64"
                 ("constant_reference", ParseError)
             );
         }
+        // A valid but different int is a mismatch on just the observed
+        // architecture. The other ISA's matching row cannot vouch for it.
+        let mut shifted = live.clone();
+        shifted.linux_constants = last(&live.linux_constants, "\"SHUT_WR\": 1,", "\"SHUT_WR\": 3,");
+        let err = check_registry_texts(&shifted.as_texts(), &[], &edges).unwrap_err();
+        assert_eq!(
+            (err.key.as_str(), err.reason),
+            ("shutdown.SHUT_WR:aarch64", UnsupportedAbiSource)
+        );
+
         // A consistent change to both the observation and the row is the only way to move a value.
         let mut regs = live.clone();
         // No error has this number, so only its own row disagrees.
