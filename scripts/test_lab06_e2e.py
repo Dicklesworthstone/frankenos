@@ -850,8 +850,13 @@ class Lab06UnitTests(unittest.TestCase):
                 self.assertEqual({key: need(sleep=sleep, rests=rests)[key] for key in ("on", "interrupt")}, {"on": on, "interrupt": interrupt})
                 over(f"can need {on + 15008 + call} bytes", sleep=sleep, rests=rests)
                 # A name that is left out or counted in a way of its own is gone.
-                for name in ("page", "wide", "stop", "switch_to", "switch", "keep", "sleep", "main", "look", "arrived", "ended", "handler", "begin"):
+                for name in ("page", "wide", "stop", "switch_to", "switch", "keep", "sleep", "main", "look", "arrived", "ended", "begin"):
                     over("no function has the name", unnamed=(name,))
+                # On x86_64 the entry of an interrupt calls the handler, which need not have a public name.
+                if isa == "x86":
+                    self.assertEqual(need(unnamed=("handler",)), good)
+                else:
+                    over("no function has the name", unnamed=("handler",))
                 # A new call through a pointer, to a function and to one in a trait object's table.
                 far = {"far": [("frame", 2000), ("call", "farther")], "farther": [("frame", 3008)]}
                 # The last two are records of a text and a function, and a trait object in a static that
@@ -886,6 +891,10 @@ class Lab06UnitTests(unittest.TestCase):
                     over("no function at", sleep=sleep, **far)
                 if isa == "x86":
                     over("does not call the look", stub=[b"\x50", ("call", "act")])
+                    # Without its name the handler is still what the entry calls, and calls the hook itself.
+                    # `keep` calls through a pointer too, but has a name of its own.
+                    for stub, unnamed in (("act", ("handler",)), ("keep", ()), ("keep", ("handler",)), ("far", ()), ("far", ("handler",))):
+                        over("does not call the look", stub=[b"\x50", ("call", stub)], unnamed=unnamed, far=[("call", "handler")])
                 else:
                     # A sum that the code never makes, and one that ends within a function, are no addresses of
                     # functions, unless there is a name.

@@ -1296,8 +1296,7 @@ def thread_stack(efi, names):
         hooks |= dict.fromkeys(find(r"\bfos_aarch64_irq_handler\b"), look)
         pushed = 0
     else:
-        [enter], [at] = find("fos_x86_look_handler"), find(r"\bfos_x86_turn_kept\b")
-        hooks[enter] = look
+        [at] = find(r"\bfos_x86_turn_kept\b")
         # The processor's five words from an aligned address on, the vector, and the registers that are
         # pushed before the call.
         spot, pushed = _pe_offset(sections, at), 56
@@ -1307,8 +1306,12 @@ def thread_stack(efi, names):
             pushed += 8 * (0x50 <= insn.op < 0x58)
             spot += insn.length
             insn = _x86_decode(efi, spot)
-        if insn.op != 0xE8 or insn.target + gap != enter:
+        # The handler has no public name if the compiler puts it into one unit with its entry.
+        enter = insn.target + gap if insn.op == 0xE8 else 0
+        handler = {f for f, name in named.items() if "fos_x86_look_handler" in name} or {enter} - named.keys()
+        if not in_code(enter) or enter not in handler:
             raise ValueError("the entry of an interrupt does not call the look")
+        hooks[enter] = look
 
     pointers, (rva, size) = {}, dirs[5]
     at = _pe_offset(sections, rva) if size else 0
@@ -1382,6 +1385,8 @@ def thread_stack(efi, names):
         if taken <= roots:
             raise ValueError(f"no function at {', '.join(f'{f:#x}' for f in sorted(taken - set(frames)))}")
         roots |= taken
+    if not arm and enter not in jumps:
+        raise ValueError("the entry of an interrupt does not call the look")
     for f in eaters | leave | stop:
         calls[f] = set()
         odd.pop(f, None)
