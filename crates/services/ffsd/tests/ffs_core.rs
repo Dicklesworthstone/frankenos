@@ -22,6 +22,7 @@ use ffsd::server::{
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,10 +38,17 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        Self::under(&std::env::temp_dir())
+    }
+
+    fn under(parent: &Path) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ffsd-core-{}-{n}", std::process::id()));
-        fs::create_dir(&dir).expect("scratch directory");
+        let dir = parent.join(format!("ffsd-core-{}-{n}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("private scratch directory");
         Self(dir)
     }
 
@@ -55,14 +63,19 @@ impl Drop for Scratch {
     }
 }
 
-fn tool(name: &str, args: &[&str], image: &Path) -> Result<(), String> {
-    let output = Command::new(name).args(args).arg(image).output();
+fn run_tool(command: &mut Command) -> Result<(), String> {
+    let output = command.output();
+    let name = command.get_program().to_string_lossy();
     let output = output.unwrap_or_else(|e| panic!("DID NOT RUN: `{name}` is needed: {e}"));
     if output.status.success() {
         return Ok(());
     }
     let said = [output.stdout, output.stderr].concat();
     Err(format!("{name}: {}", String::from_utf8_lossy(&said)))
+}
+
+fn check_image(image: &Path) -> Result<(), String> {
+    run_tool(Command::new("e2fsck").arg("-fn").arg(image))
 }
 
 /// A fresh image of 16 MiB with a journal of 4 MiB.
@@ -83,7 +96,7 @@ fn format_image(image: &Path) {
         "-L",
         "JOURNALED",
     ];
-    tool("mkfs.ext4", &args, image).expect("format");
+    run_tool(Command::new("mkfs.ext4").args(args).arg(image)).expect("format");
 }
 
 fn formatted() -> Vec<u8> {
@@ -359,7 +372,7 @@ fn judge(image: &[u8]) -> Result<(), String> {
     let scratch = Scratch::new();
     let path = scratch.file("judged.ext4");
     fs::write(&path, image).expect("write image");
-    tool("e2fsck", &["-fn"], &path)
+    check_image(&path)
 }
 
 // ── Through the socket ───────────────────────────────────────────────────
@@ -404,7 +417,12 @@ fn request(op: &str, path: &str) -> SocketRequest {
 #[test]
 fn the_socket_serves_an_image_with_a_journal_and_a_restart_keeps_it() {
     let scratch = Scratch::new();
-    let image = scratch.file("root.ext4");
+    // The worker's image directory alone can be longer than a Unix socket address.
+    let images = scratch.file(&"nested-image-root-".repeat(6));
+    fs::create_dir(&images).expect("image directory");
+    let image = images.join("root.ext4");
+    // Only the sockets need short names, including the private name used before publication.
+    let sockets = Scratch::under(Path::new("/tmp"));
     format_image(&image);
     let big: Vec<u8> = (0..300_000_u32).map(|n| (n % 251) as u8).collect();
     let with = |op, path, data: &[u8]| SocketRequest {
@@ -412,7 +430,7 @@ fn the_socket_serves_an_image_with_a_journal_and_a_restart_keeps_it() {
         ..request(op, path)
     };
 
-    serve(&image, &scratch.file("1"), 1, |ask| {
+    serve(&image, &sockets.file("1"), 1, |ask| {
         let ok = |request: SocketRequest| {
             let reply = ask(request.clone());
             assert!(reply.contains("\"ok\":true"), "{request:?}: {reply}");
@@ -455,7 +473,7 @@ fn the_socket_serves_an_image_with_a_journal_and_a_restart_keeps_it() {
             Err(FfsdError::Io(_))
         ));
     });
-    tool("e2fsck", &["-fn"], &image).expect("clean image");
+    check_image(&image).expect("clean image");
 
     let mut expected = Model::default();
     expected.apply(&mkdir("/etc/fos"));
@@ -481,8 +499,11 @@ fn the_socket_serves_an_image_with_a_journal_and_a_restart_keeps_it() {
     ));
     let mut options = ServeOptions::default_for_mount(3);
     options.persistence_profile = PersistenceProfile::DishonestDropFlushes;
-    assert!(serve_unix_socket_with_options(&image, &scratch.file("2"), options).is_err());
-    tool("e2fsck", &["-fn"], &image).expect("clean image");
+    assert!(matches!(
+        serve_unix_socket_with_options(&image, &sockets.file("2"), options),
+        Err(FfsdError::Io(reason)) if reason.contains("dishonest flush profiles")
+    ));
+    check_image(&image).expect("clean image");
 }
 
 // ── Preparation and verdict ──────────────────────────────────────────────
