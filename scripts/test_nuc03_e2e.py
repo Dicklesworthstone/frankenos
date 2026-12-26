@@ -23,6 +23,10 @@ Covers every frozen work-unit row for `fos-8jmrg` plus companion contract suites
   - SMP migration and all three planted SMP faults in the simulator
   - Concurrent SchedCore dispatch, register handover, slots and thread lifetime
   - Finalizer storms, scheduler campaigns and the first fault in each planted run
+  - `fos-62ijz` and `fos-t1lof`: no ready thread waits beside an idle CPU that may
+    take it, and the CPUs of a group without a free slot let one another sleep
+  - `fos-gmu0o.3.11`: closed regions are cleaned in slices, by idle threads and
+    beside the threads of the kernel, with four planted faults on 1 and 4 CPUs
 
 Prerequisites:
   - Python 3.11+
@@ -75,6 +79,11 @@ SHARED = (
     "fos_8jmrg_a_thread_that_goes_hides_no_other",
     "fos_8jmrg_a_cpu_leaves_a_blocked_thread_without_any_memory",
 )
+IDLE = (
+    "fos_gmu0o_3_11_an_idle_cpu_and_a_free_thread_find_each_other",
+    "fos_62ijz_no_idle_cpu_beside_a_thread_that_it_may_take",
+    "fos_t1lof_a_full_group_keeps_nobody_awake",
+)
 FROZEN_NUC03_TESTS: tuple[str, ...] = (
     "two_thread_timer_driven_preemption_and_tickless_deadlines",
     "fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle",
@@ -88,6 +97,7 @@ FROZEN_NUC03_TESTS: tuple[str, ...] = (
     "fallible_allocation_failure_and_double_runqueue_lock_order_refusals",
     SMP,
     *SHARED,
+    *IDLE,
 )
 FINALIZERS = (
     "fos_lwt2_storms_end_in_time_below_the_ceiling",
@@ -95,6 +105,9 @@ FINALIZERS = (
     "fos_lwt2_only_the_group_that_asks_for_too_much_is_refused",
     "fos_lwt2_work_done_early_still_costs_the_part_of_its_group",
     "fos_lwt2_the_order_and_the_rests_of_one_lane",
+    "fos_gmu0o_3_11_closed_regions_are_cleaned_in_the_lane",
+    "fos_gmu0o_3_11_each_planted_mistake_is_found",
+    "fos_gmu0o_3_11_the_loop_cleans_in_the_idle_threads",
 )
 LAB = (
     "fos_gmu0o_3_2_lab_seeded_multicpu_campaign_and_offline_topology",
@@ -119,6 +132,11 @@ JUDGES = {
     )
 } | {"Charge in Whole/Conservation", "Pin in Shared/Placement"}
 STORMS = ("Sleepy", "Long", "Lazy", "Early")
+# What a closed region shows when its cleanup breaks one rule, on 1 CPU and on 4.
+CLEANUPS = {
+    "AtOnce": "a thread waits", "Unpaid": "a thread waits",
+    "Unhanded": "late", "TooEarly": "before it is clean",
+}
 RACES = {
     "Kick": r"(?:[0-9]+ is ready while CPU [0-9]+|region [0-9]+(?: of CPU [0-9]+)? "
             r"is not clean while (?:its )?CPU [0-9]+) sleeps[,.].*",
@@ -131,7 +149,10 @@ RACES = {
     "Help": r"region [0-9]+ of CPU [0-9]+ is not clean, and no CPU that sleeps is called\..*",
     "Clock": r"[0-9]+ waited [1-9][0-9]* dispatches",
 }
-CONTROLS = {FINALIZERS[1]: set(STORMS), LAB[4]: JUDGES, LAB[6]: set(RACES)}
+CONTROLS = {
+    FINALIZERS[1]: set(STORMS), LAB[4]: JUDGES, LAB[6]: set(RACES),
+    FINALIZERS[6]: {f"{slip} on {cpus}" for slip in CLEANUPS for cpus in (1, 4)},
+}
 
 # Frozen fos-4r2k row table mapping every NUC.03 work unit and invariant contract
 # to its focused integration tests and negative controls. Each row belongs to one binary.
@@ -235,9 +256,23 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
     {
         "case": "finalizer-storms",
         "unit": "fos-lwt2",
-        "tests": FINALIZERS,
+        "tests": FINALIZERS[:5],
         "seeded_controls": STORMS,
         "expected": "bounded cleanup under contention, isolated refusal and four distinct faulty runs",
+    },
+    {
+        "case": "idle-cpus-ready-threads-and-free-slots",
+        "unit": "fos-62ijz",
+        "tests": IDLE,
+        "seeded_controls": (),
+        "expected": "one call for each ready thread that an idle CPU may take, and none among CPUs without a slot",
+    },
+    {
+        "case": "region-cleanup-in-slices",
+        "unit": "fos-gmu0o.3.11",
+        "tests": FINALIZERS[5:],
+        "seeded_controls": tuple(sorted(CONTROLS[FINALIZERS[6]])),
+        "expected": "every closed region clean in time on 1 and 4 CPUs, and each planted fault seen on both",
     },
     {
         "case": "smp-topology-and-queue-ownership",
@@ -325,11 +360,19 @@ def expected_samples(test: str) -> set[str]:
     keys.update(SEEDS.get(test, {}))
     if test == FINALIZERS[0]:
         keys.add("cleanup")
+    if test in (FINALIZERS[5], FINALIZERS[7]):
+        keys.update(("cpus-1", "cpus-4"))
     return keys
 
 
 def planted(test: str, line: str) -> tuple[str, str] | None:
     """Keep the seed and check that fired. Raw diagnostics never leave the runner."""
+    if test == FINALIZERS[6]:
+        match = re.fullmatch(r"Simulated control ([A-Za-z]+): ([14]) CPUs, seed (1?[0-9]), (.+)", line)
+        words = CLEANUPS.get(match[1]) if match else None
+        if not words or words not in match[4]:
+            return None
+        return f"{match[1]} on {match[2]}", f"seed {match[3]}"
     match = re.fullmatch(r"Simulated control ([^:]+): seed (0|[1-9][0-9]?), (.+)", line)
     if not match or test not in CONTROLS:
         return None
@@ -393,6 +436,24 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
             if min(done, refused) > 10_000 and 900 < tightest <= 1000:
                 return "cleanup", f"{done} {refused} {tightest}"
         return None
+    if test in (FINALIZERS[5], FINALIZERS[7]):
+        seeds, kind, least = (
+            (r"seeds 0 to 59, no wait above [0-9]+", "Tally",
+             {"closed": 1000, "in_slices": 500, "no_time": 100, "no_money": 100})
+            if test == FINALIZERS[5]
+            else ("seeds 0 to 79", "Seen",
+                  {"cleaned": 1000, "refused": 20, "beside": 500, "idle": 100, "looks": 100, "no_memory": 100})
+        )
+        result = re.fullmatch(rf"Simulated: ([14]) CPUs, {seeds}: {kind} \{{ (.+) \}}", line)
+        if not result:
+            return None
+        try:
+            counts = unique_tally([(name, int(n)) for name, n in re.findall(r"([a-z_]+): ([0-9]+)", result[2])])
+        except ValueError:
+            return None
+        if any(counts.get(name, 0) <= n for name, n in least.items()):
+            return None
+        return f"cpus-{result[1]}", " ".join(f"{name}={counts[name]}" for name in least)
     match = re.fullmatch(r"Simulated ([^:]+): ([1-9][0-9]*) seeds, (.+)", line)
     if not match:
         return None
@@ -935,7 +996,7 @@ def report(t, omit=False, wrong=False):
             print("wake", os.environ["FOS_NUC03_RUN"], row)
         print("successes:")
         print("   ", t)
-    print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s")
+    print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {len(FROZEN_NUC03_TESTS) - 1} filtered out; finished in 0.01s")
 """
     path.write_text(fixture + body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -1012,6 +1073,25 @@ def run_self_test() -> int:
         assert not campaign(LAB[2], churn.replace(": 7", ": true"))
         assert not campaign(LAB[2], churn[:-1])
         assert not campaign(LAB[2], churn.replace(": 7", ": -2"))
+        slip = "Simulated control AtOnce: 4 CPUs, seed 0, CPU 2: a thread waits"
+        assert planted(FINALIZERS[6], slip) == ("AtOnce on 4", "seed 0")
+        assert not planted(FINALIZERS[6], slip.replace("4 CPUs", "2 CPUs"))
+        assert not planted(FINALIZERS[6], slip.replace("seed 0", "seed 20"))
+        assert not planted(FINALIZERS[6], slip.replace("a thread waits", "late"))
+        assert not planted(FINALIZERS[6], slip.replace("AtOnce", "Unknown"))
+        lives = ("Simulated: 1 CPUs, seeds 0 to 59, no wait above 9: Tally { closed: 1001, in_slices: 501, "
+                 "no_time: 101, no_money: 101, slices: [101, 0, 0, 0], longest_wait_ns: 7, tightest: 900 }")
+        assert campaign(FINALIZERS[5], lives)
+        assert not campaign(FINALIZERS[5], lives.replace("1 CPUs", "2 CPUs"))
+        assert not campaign(FINALIZERS[5], lives.replace("1001", "1000"))
+        assert not campaign(FINALIZERS[5], lives.replace("no_money: 101, ", ""))
+        assert not campaign(FINALIZERS[7], lives)
+        loop = ("Simulated: 4 CPUs, seeds 0 to 79: Seen { cleaned: 1001, refused: 21, beside: 501, idle: 101, "
+                "helped: 101, looks: 101, no_memory: 341, longest_idle_ns: 0, longest_wait_ns: 7 }")
+        assert campaign(FINALIZERS[7], loop)
+        assert not campaign(FINALIZERS[7], loop.replace("0 to 79", "0 to 9"))
+        assert not campaign(FINALIZERS[7], loop.replace("beside: 501", "beside: 0"))
+        assert not campaign(FINALIZERS[7], loop.replace("idle: 101", "idle: 101, idle: 101"))
         for mode, expected in (("clean", 2), ("omitted", 2), ("undetected", 1)):
             binary = make_mock_bin(tmp / mode, f"""import sys
 tests = {list(FROZEN_NUC03_TESTS)!r}
@@ -1025,8 +1105,8 @@ report(t, omit=second and {mode == 'omitted'}, wrong=second and {mode == 'undete
 """)
             rc, s = evaluate(binary)
             assert rc == expected, (mode, s)
-            assert s["cases_passed"] == (10 if mode == "clean" else 9), (mode, s)
-            assert s["cases_unrun"] == (6 if mode == "omitted" else 5), (mode, s)
+            assert s["cases_passed"] == (11 if mode == "clean" else 10), (mode, s)
+            assert s["cases_unrun"] == (7 if mode == "omitted" else 6), (mode, s)
             outcome = {"clean": "passed", "omitted": "did-not-run", "undetected": "failed"}[mode]
             assert s["events"][0]["attempts"][WAKE] == ["passed", outcome]
             assert not s["qualifies_simulated_nuc03_g1"]
@@ -1119,7 +1199,7 @@ report(t)
         rc, s = evaluate(list_crash)
         assert rc == 1 and s["status"] == "failed", s
 
-    print(json.dumps({"self_test": "passed", "negative_controls_verified": 45}, indent=2))
+    print(json.dumps({"self_test": "passed", "negative_controls_verified": 56}, indent=2))
     return 0
 
 
