@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use fos_boot::programs::{Plan, Slip as Planned};
+use fos_fuzz::each;
 use fos_fuzz::programs::{Arch, ENOUGH, Outcome, Slip, run};
 
 const ARCHS: [Arch; 2] = [Arch::X86, Arch::Arm];
@@ -21,9 +22,13 @@ fn plan(seed: u64, rounds: u64, slip: Planned) -> Plan {
 fn fos_gmu0o_3_3_lab_the_boots_programs_do_their_work_on_every_cpu() {
     let mut digests = BTreeMap::new();
     let (mut turns, mut ended, mut together) = (0, 0, 0);
-    for seed in 0..32 {
+    let done = each(0..32, |seed| {
         let (cpus, arch) = (1 + (seed % 4) as usize, ARCHS[(seed / 4 % 2) as usize]);
-        let got = run(seed, all(cpus), plan(1, 1, Planned::None), arch, Slip::None).unwrap();
+        let plan = plan(1, 1, Planned::None);
+        let got = run(seed, all(cpus), plan, arch, Slip::None).unwrap();
+        (cpus, arch, got)
+    });
+    for (seed, (cpus, arch, got)) in done.into_iter().enumerate() {
         assert!(
             got.passed(),
             "seed {seed}, {cpus} CPUs of {arch:?}: {got:?}"
@@ -56,8 +61,11 @@ const ANSWERS: [(usize, u64, u64); 6] = [
 
 #[test]
 fn fos_gmu0o_3_3_lab_answers_are_those_that_the_guests_are_compared_with() {
-    for (arch, (cpus, steps, digest)) in ARCHS.into_iter().cycle().zip(ANSWERS) {
-        let got = run(1, all(cpus), Plan::default(), arch, Slip::None).unwrap();
+    let guests = ARCHS.into_iter().cycle().zip(ANSWERS);
+    let done = each(guests.clone(), |(arch, (cpus, ..))| {
+        run(1, all(cpus), Plan::default(), arch, Slip::None).unwrap()
+    });
+    for ((arch, (cpus, steps, digest)), got) in guests.zip(done) {
         assert!(got.passed(), "{cpus} CPUs of {arch:?}: {got:?}");
         let report = got.report.unwrap();
         assert_eq!(
@@ -107,8 +115,9 @@ const DRAWN: &[u64] = &[0];
 const PRIORITIES: &[u64] = &[1];
 
 /// Each of these kinds of schedule finds the mistake, and with the same seed nothing is wrong
-/// without it.
-fn find(name: &str, arch: Arch, (planned, slip): (Planned, Slip), kinds: &[u64]) {
+/// without it. The answer says which seeds these are.
+fn find(name: &str, arch: Arch, (planned, slip): (Planned, Slip), kinds: &[u64]) -> String {
+    let mut lines = String::new();
     for &first in kinds {
         let fault = |seed: u64| {
             let cpus = 2 + (seed / 2 % 3) as usize;
@@ -127,30 +136,34 @@ fn find(name: &str, arch: Arch, (planned, slip): (Planned, Slip), kinds: &[u64])
         let mut seeds = (first..96).step_by(2);
         let found = seeds.find_map(|seed| Some((seed, fault(seed)?)));
         let (seed, said) = found.unwrap_or_else(|| panic!("nobody found {name} on {arch:?}"));
-        println!("Simulated control {name} on {arch:?}: seed {seed}, {said:.300}");
+        lines += &format!("Simulated control {name} on {arch:?}: seed {seed}, {said:.300}\n");
     }
+    lines
 }
 
 /// The mistakes that a guest can plant are found by its own report, or it stops.
 #[test]
 fn fos_gmu0o_3_3_lab_programs_catch_each_planted_mistake() {
-    for arch in ARCHS {
-        for (name, planned) in [
-            ("no shootdown", Planned::Flush),
-            ("shared page written", Planned::Write),
-            ("entries stay", Planned::Clear),
-            ("page without a copy", Planned::Copy),
-            ("space of another family", Planned::Root),
-        ] {
-            find(name, arch, (planned, Slip::None), BOTH);
-        }
-    }
+    let planted = [
+        ("no shootdown", Planned::Flush),
+        ("shared page written", Planned::Write),
+        ("entries stay", Planned::Clear),
+        ("page without a copy", Planned::Copy),
+        ("space of another family", Planned::Root),
+    ];
+    let controls = ARCHS
+        .into_iter()
+        .flat_map(|arch| planted.map(|one| (arch, one)));
+    let found = each(controls, |(arch, (name, planned))| {
+        find(name, arch, (planned, Slip::None), BOTH)
+    });
+    print!("{}", found.concat());
 }
 
 /// Mistakes of the machine below.
 #[test]
 fn fos_gmu0o_3_3_lab_programs_catch_each_mistake_of_the_machine() {
-    for (name, arch, slip, kinds) in [
+    let controls = [
         // On x86_64 a program loses its translations when it is interrupted. So the CPU that is left
         // out has to stand still in the middle of its program during the flush. With priorities it
         // hardly ever does: of 96 such schedules none showed it, and 21 of 96 drawn ones did.
@@ -163,7 +176,9 @@ fn fos_gmu0o_3_3_lab_programs_catch_each_mistake_of_the_machine() {
         ("closed at once", Arch::Arm, Slip::ClosesAtOnce, PRIORITIES),
         ("sealed page written", Arch::X86, Slip::KernelWrites, BOTH),
         ("kernel keeps its own", Arch::Arm, Slip::KernelKeeps, BOTH),
-    ] {
-        find(name, arch, (Planned::None, slip), kinds);
-    }
+    ];
+    let found = each(controls.into_iter(), |(name, arch, slip, kinds)| {
+        find(name, arch, (Planned::None, slip), kinds)
+    });
+    print!("{}", found.concat());
 }

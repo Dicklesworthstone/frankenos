@@ -2,6 +2,7 @@
 //! the guest (`fos-gmu0o.3.2`) and the full per-CPU scheduler (`fos-8jmrg`).
 #![forbid(unsafe_code)]
 
+use fos_fuzz::each;
 use fos_fuzz::nuc03::{
     Kind, Oracle, Outcome, Plant, Scene, Slip, Tally, churn, flood, hold, race, roam,
 };
@@ -79,10 +80,14 @@ fn fos_gmu0o_3_2_lab_catches_all_three_seeded_smp_scheduler_faults() {
 const KINDS: [Kind; 2] = [Kind::Whole, Kind::Shared];
 
 /// Run a campaign with every rule on. The first broken one stops it and names the seed.
-fn sound(name: &str, seeds: u64, campaign: impl Fn(u64) -> Result<Outcome, String>) -> Tally {
+fn sound(
+    name: &str,
+    seeds: u64,
+    campaign: impl Fn(u64) -> Result<Outcome, String> + Sync,
+) -> Tally {
     let mut total = Tally::default();
-    for seed in 0..seeds {
-        let run = campaign(seed).unwrap();
+    for (seed, run) in each(0..seeds, campaign).into_iter().enumerate() {
+        let run = run.unwrap();
         assert_eq!(run.first, None, "{name} seed {seed}: {:?}", run.tally);
         total.add(&run.tally);
         *total.counts.entry("completed seed").or_default() += 1;
@@ -294,8 +299,9 @@ fn fos_8jmrg_lab_judge_catches_each_planted_defect() {
 fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
     for (scene, seeds) in [(Scene::Mixed, 192), (Scene::Crowd, 24)] {
         let mut total = Tally::default();
-        for seed in 0..seeds {
-            let run = race(seed, scene, Slip::None).unwrap();
+        let runs = each(0..seeds, |seed| race(seed, scene, Slip::None));
+        for (seed, run) in runs.into_iter().enumerate() {
+            let run = run.unwrap();
             assert_eq!(run.fault, None, "{scene:?}, seed {seed}");
             total.add(&run.tally);
         }
@@ -339,8 +345,9 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
 #[test]
 fn fos_dej1_lab_holders_of_locks_do_not_wait_for_weaker_threads() {
     let mut total = Tally::default();
-    for seed in 0..192 {
-        let run = race(seed, Scene::Holders, Slip::None).unwrap();
+    let runs = each(0..192, |seed| race(seed, Scene::Holders, Slip::None));
+    for (seed, run) in runs.into_iter().enumerate() {
+        let run = run.unwrap();
         assert_eq!(run.fault, None, "seed {seed}");
         total.add(&run.tally);
     }

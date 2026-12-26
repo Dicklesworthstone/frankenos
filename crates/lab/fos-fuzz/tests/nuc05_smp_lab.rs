@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use fos_fuzz::each;
 use fos_fuzz::nuc05::{
     Campaign, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region, discards_across_borders,
     large_program, parts_of_mappings, refused_seals, run, small_core,
@@ -15,8 +15,11 @@ use fos_fuzz::nuc05::{
 /// runs a flush drops no more than it has to, and in the other all of the space, as `Spaces` does.
 fn sound(campaign: Campaign, seeds: u64) -> BTreeMap<&'static str, u64> {
     let mut total = BTreeMap::new();
-    for (seed, whole) in (0..seeds).flat_map(|seed| [(seed, false), (seed, true)]) {
-        let ran = run(campaign, seed, whole, Slip::None).unwrap();
+    let runs = (0..seeds).flat_map(|seed| [(seed, false), (seed, true)]);
+    let done = each(runs.clone(), |(seed, whole)| {
+        run(campaign, seed, whole, Slip::None).unwrap()
+    });
+    for ((seed, whole), ran) in runs.zip(done) {
         assert_eq!(
             ran.fault, None,
             "{campaign:?} seed {seed} {whole}: {:?}",
@@ -33,41 +36,48 @@ fn sound(campaign: Campaign, seeds: u64) -> BTreeMap<&'static str, u64> {
 /// Run every case of a small campaign once for each step before which CPU 0 can stop.
 fn every_stop(campaign: Campaign) -> BTreeMap<&'static str, u64> {
     let cases = campaign.cases().unwrap();
-    let (next, total) = (AtomicU64::new(0), Mutex::new(BTreeMap::new()));
-    let work = || {
-        loop {
-            let next = next.fetch_add(1, Ordering::Relaxed);
-            let (case, whole) = (next / 2, next % 2 == 1);
-            if case >= cases {
+    let runs = (0..cases).flat_map(|case| [(case, false), (case, true)]);
+    let done = each(runs, |(case, whole)| {
+        let mut tally = BTreeMap::<_, u64>::new();
+        for seed in (case..).step_by(cases as usize) {
+            let ran = run(campaign, seed, whole, Slip::None).unwrap();
+            if let Some(fault) = ran.fault {
+                return Err(format!("seed {seed} {whole}: {fault}, {:?}", ran.tally));
+            }
+            let stopped = ran.tally.contains_key("stopped");
+            for (class, count) in ran.tally {
+                *tally.entry(class).or_default() += count;
+            }
+            if !stopped {
                 break;
             }
-            for stop in 0.. {
-                let seed = case + stop * cases;
-                let ran = run(campaign, seed, whole, Slip::None).unwrap();
-                assert_eq!(
-                    ran.fault, None,
-                    "{campaign:?} seed {seed} {whole}: {:?}",
-                    ran.tally
-                );
-                let stopped = ran.tally.contains_key("stopped");
-                let mut total = total.lock().unwrap();
-                for (class, count) in ran.tally {
-                    *total.entry(class).or_default() += count;
-                }
-                if !stopped {
-                    break;
-                }
-            }
         }
-    };
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(work);
-        }
+        Ok(tally)
     });
-    let total = total.into_inner().unwrap();
+    let mut total = BTreeMap::new();
+    for case in done {
+        for (class, count) in case.unwrap_or_else(|fault| panic!("{campaign:?} {fault}")) {
+            *total.entry(class).or_default() += count;
+        }
+    }
     println!("Simulated {campaign:?}: {cases} cases, {total:?}");
     total
+}
+
+/// The second of the numbers waits until the third has ended. The results keep their order all the same, and each
+/// number has its turn once.
+#[test]
+fn fos_paeu2_lab_results_come_in_the_order_of_their_seeds() {
+    let ended = AtomicBool::new(false);
+    let done = each(0..100, |number| {
+        while number == 1 && !ended.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        ended.fetch_or(number == 2, Ordering::Release);
+        number
+    });
+    assert!(done.into_iter().eq(0..100));
+    assert!(each(0..0, |number: u64| number).is_empty());
 }
 
 fn reached(total: &BTreeMap<&'static str, u64>, classes: &[&str]) {

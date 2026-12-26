@@ -281,6 +281,7 @@ ISOLATED = {
                 "fos_i2be_lab_separate_root_slots_share_no_lock",
                 "fos_i2be_lab_judge_catches_each_planted_mistake",
                 "fos_i2be_lab_a_region_full_of_objects_still_pays_for_a_page",
+                "fos_paeu2_lab_results_come_in_the_order_of_their_seeds",
                 "fos_gmu0o_3_3_lab_what_a_small_core_refuses_leaves_nothing",
                 "fos_gmu0o_3_3_lab_a_large_program_runs_as_a_whole",
                 "fos_gmu0o_3_3_lab_a_refused_seal_changes_nothing",
