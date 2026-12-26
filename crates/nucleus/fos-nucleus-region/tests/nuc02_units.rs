@@ -3104,3 +3104,841 @@ fn region_with_a_device() -> (RegionRuntime, usize) {
     rt.verify_invariants().unwrap();
     (rt, id)
 }
+
+fn messaging_thread(slot: u32, dispatcher: bool) -> fos_nucleus_region::channel::ThreadConfig {
+    use fos_nucleus_region::channel::{SealedDispatcherProfile, ThreadConfig};
+    use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
+    ThreadConfig {
+        principal: PrincipalRef {
+            slot,
+            generation: 1,
+            stable_id: 7000 + u64::from(slot),
+        },
+        home_region: 1 + slot as usize,
+        cpu_id: 0,
+        affinity_mask: 0xF,
+        security_tag: 10,
+        smt_sibling_tag: Some(10),
+        team_id: 1,
+        lease_epoch: 1,
+        priority: 4,
+        budget_cost: 100,
+        budget_cpu: 1000,
+        label: LabelSet::new(1, 8, 0, 1),
+        dispatcher: dispatcher.then_some(SealedDispatcherProfile {
+            adopt_on_receive: true,
+            recovery_unit_id: 1,
+            supervisor_continuation: 0x1111,
+            reserved_grace_cpu: 10,
+            supervisory_grace_window: 50,
+        }),
+    }
+}
+
+/// `fos-gmu0o.7`: a message carries exactly as many handles as the channel
+/// allows, and a handle that was passed on can be passed on again. Passing the
+/// duty to reply to another thread ends the first thread's token: only the new
+/// holder with the new token can answer. A thread inside a cancelled activation
+/// can start no further one.
+#[test]
+fn fos_gmu0o_7_handles_and_reply_duties_move_to_one_holder() {
+    use fos_nucleus_object::{ObjectKind, Rights};
+    use fos_nucleus_region::channel::{ChannelError, HandleTransferItem, IpcRuntime};
+    use fos_nucleus_region::cx::LabelSet;
+    let mut b = AllocBudget::unlimited();
+    let mut ipc = IpcRuntime::new(1);
+    let client = ipc
+        .spawn_thread(messaging_thread(0, false), &mut b)
+        .unwrap();
+    let server = ipc.spawn_thread(messaging_thread(1, true), &mut b).unwrap();
+    let helper = ipc.spawn_thread(messaging_thread(2, true), &mut b).unwrap();
+    let (client_ep, server_ep) = ipc
+        .create_channel(client, server, 8, 256, 2, &mut b)
+        .unwrap();
+
+    // Two handles fit into a message of this channel and three do not.
+    let rights = Rights::READ.union(Rights::TRANSFER);
+    let mut file = || {
+        let handle = ipc
+            .insert_handle(
+                client,
+                ObjectKind::File,
+                rights,
+                LabelSet::new(1, 8, 0, 1),
+                &mut b,
+            )
+            .unwrap();
+        HandleTransferItem {
+            handle,
+            requested_rights: rights,
+        }
+    };
+    let files = [file(), file(), file()];
+    assert_eq!(
+        ipc.channel_send_one_way(None, client_ep, b"three", &files, &mut b),
+        Err(ChannelError::TooManyHandles)
+    );
+    ipc.channel_send_one_way(None, client_ep, b"two", &files[..2], &mut b)
+        .unwrap();
+    let got = ipc.channel_receive(server_ep, &mut b).unwrap().unwrap();
+    assert_eq!(got.handles.len(), 2);
+    let back = HandleTransferItem {
+        handle: got.handles.as_slice()[0],
+        requested_rights: rights,
+    };
+    ipc.channel_send_one_way(None, server_ep, b"back", &[back], &mut b)
+        .unwrap();
+    let returned = ipc.channel_receive(client_ep, &mut b).unwrap().unwrap();
+    assert_eq!(returned.handles.len(), 1);
+
+    // The duty to reply moves from the server to the helper.
+    ipc.channel_call(client_ep, b"question", &[], 1000, &mut b)
+        .unwrap();
+    let asked = ipc.channel_receive(server_ep, &mut b).unwrap().unwrap();
+    let old = asked.reply_token.unwrap();
+    let new = ipc.transfer_reply_token(server, helper, old).unwrap();
+    for (replier, token, refusal) in [
+        (server, old, ChannelError::StaleToken),
+        (helper, old, ChannelError::StaleToken),
+        (server, new, ChannelError::ReplyTokenNotOwned),
+    ] {
+        assert_eq!(
+            ipc.channel_reply(replier, token, b"answer", &[], &mut b),
+            Err(refusal)
+        );
+    }
+    ipc.channel_reply(helper, new, b"answer", &[], &mut b)
+        .unwrap();
+    assert_eq!(
+        ipc.channel_reply(helper, new, b"again", &[], &mut b),
+        Err(ChannelError::StaleToken)
+    );
+
+    // Both messages are received before the first call is cancelled.
+    let (cancelled, _) = ipc
+        .channel_call(client_ep, b"first", &[], 1000, &mut b)
+        .unwrap();
+    let first = ipc.channel_receive(server_ep, &mut b).unwrap().unwrap();
+    ipc.channel_call(client_ep, b"second", &[], 1000, &mut b)
+        .unwrap();
+    let second = ipc.channel_receive(server_ep, &mut b).unwrap().unwrap();
+    ipc.adopt_received_message(server, &first, &mut b).unwrap();
+    ipc.cancel_call(cancelled, CancelKind::User).unwrap();
+    assert_eq!(
+        ipc.adopt_received_message(server, &second, &mut b),
+        Err(ChannelError::DetachedCancelledOnlyReleaseAllowed)
+    );
+    let fenced = ipc.current_activation(server).unwrap().unwrap();
+    ipc.cx_exit_finish(server, fenced).unwrap();
+    ipc.adopt_received_message(server, &second, &mut b).unwrap();
+    ipc.verify_invariants().unwrap();
+}
+
+/// `fos-gmu0o.7`: every lease and every forced revocation takes the next fence
+/// number, so whatever the old holder still has is refused. A principal's slot
+/// that is used again describes the new principal alone.
+#[test]
+fn fos_gmu0o_7_revoked_leases_and_reused_principals_leave_no_authority() {
+    use fos_nucleus_region::cx::{CxError, CxManager, PrincipalKind};
+    use fos_nucleus_region::mail_leases::{MailLeaseError, MailLeaseRuntime, MediationLevel};
+    let mut b = AllocBudget::unlimited();
+    let mut rt = MailLeaseRuntime::new(MediationLevel::CooperativeGate);
+    rt.bind_path_alias(0xA, 10, &mut b).unwrap();
+    rt.bind_path_alias(0xB, 11, &mut b).unwrap();
+    let first = rt.acquire_lease(1, 1, 0xA, 0x1, 100, &mut b).unwrap();
+    let other = rt.acquire_lease(1, 1, 0xB, 0x1, 100, &mut b).unwrap();
+    assert_ne!(first.lease_id, other.lease_id);
+    assert!(other.fence_token > first.fence_token);
+    assert_eq!(rt.validate_mutation(1, 0xA, Some(first)), Ok(()));
+
+    let fence = rt.force_revoke_lease(0xA).unwrap();
+    assert_eq!(
+        (fence.object_id, fence.revoked_lease_id),
+        (10, first.lease_id)
+    );
+    assert!(fence.new_fence_floor > other.fence_token);
+    assert_eq!(
+        rt.validate_mutation(1, 0xA, Some(first)),
+        Err(MailLeaseError::StaleLeaseToken)
+    );
+    assert_eq!(
+        rt.force_revoke_lease(0xA),
+        Err(MailLeaseError::StaleLeaseToken)
+    );
+    let next = rt.acquire_lease(2, 1, 0xA, 0x2, 100, &mut b).unwrap();
+    assert!(next.fence_token > fence.new_fence_floor);
+    assert_eq!(rt.validate_mutation(1, 0xA, Some(next)), Ok(()));
+    assert!(matches!(
+        rt.validate_mutation(1, 0xA, Some(first)),
+        Err(MailLeaseError::LeaseHeld(_))
+    ));
+    // The other object's lease was never touched.
+    assert_eq!(rt.validate_mutation(1, 0xB, Some(other)), Ok(()));
+    rt.verify_invariants().unwrap();
+
+    let mut mgr = CxManager::try_new(1);
+    let agent = mgr
+        .create_principal(PrincipalKind::Agent, 501, 0x1234, None, &mut b)
+        .unwrap();
+    mgr.retire_principal(agent).unwrap();
+    let service = mgr
+        .create_principal(PrincipalKind::Service, 601, 0x5678, None, &mut b)
+        .unwrap();
+    assert_eq!(
+        (service.slot, service.generation),
+        (agent.slot, agent.generation + 1)
+    );
+    assert_eq!(
+        mgr.principal_metadata(service),
+        Ok((PrincipalKind::Service, 0x5678))
+    );
+    assert_eq!(
+        mgr.principal_metadata(agent),
+        Err(CxError::StalePrincipalGeneration)
+    );
+}
+
+/// `fos-gmu0o.7`: a fault inside core code marks the shared state as touched and
+/// leaves no thread of the component inside it; a fault outside core code
+/// retires the component and names the fault. The last free page can be held.
+#[test]
+fn fos_gmu0o_7_component_faults_leave_no_thread_in_core() {
+    use fos_nucleus_region::containment::{
+        ComponentFaultKind, ContainmentError, ContainmentRuntime,
+    };
+    let mut b = AllocBudget::unlimited();
+    let mut rt = ContainmentRuntime::new(32);
+    assert!(!rt.core_state_dirty());
+    let mut component = |rt: &mut ContainmentRuntime, n: u64| {
+        let id = rt
+            .create_instance(n as usize, n as u16, n * 0x1000_0000, 8, 500, &mut b)
+            .unwrap();
+        rt.register_thread(n * 10, id, 0xA000, &mut b).unwrap();
+        rt.register_thread(n * 10 + 1, id, 0xB000, &mut b).unwrap();
+        id
+    };
+    let faulting = component(&mut rt, 1);
+    let expiring = component(&mut rt, 2);
+    let retired = component(&mut rt, 3);
+
+    let mut b = AllocBudget::unlimited();
+    rt.enter_core_mutation(10).unwrap();
+    assert!(rt.core_state_dirty());
+    assert_eq!(
+        rt.inject_component_fault(faulting, 11, ComponentFaultKind::Panic, &mut b),
+        Err(ContainmentError::CoreFaultEscalated)
+    );
+    assert_eq!(rt.thread(10).unwrap().core_depth, 0);
+    assert!(!rt.core_state_dirty());
+
+    rt.enter_core_mutation(20).unwrap();
+    assert!(rt.core_state_dirty());
+    assert_eq!(
+        rt.expire_nested_handler_during_core(20, false, &mut b),
+        Err(ContainmentError::CoreFaultEscalated)
+    );
+    assert_eq!(rt.thread(20).unwrap().core_depth, 0);
+    assert!(!rt.core_state_dirty());
+
+    // 32 pages, three components of 8: exactly 8 are free.
+    assert_eq!(rt.current_free_frames(), 8);
+    rt.acquire_hold(expiring, 1, 8, true, &mut b).unwrap();
+    assert_eq!(rt.current_free_frames(), 0);
+    assert_eq!(
+        rt.acquire_hold(expiring, 2, 1, true, &mut b),
+        Err(ContainmentError::OutOfMemory)
+    );
+
+    rt.inject_component_fault(retired, 30, ComponentFaultKind::WatchdogExpiry, &mut b)
+        .unwrap();
+    assert_eq!(
+        rt.instance(retired).unwrap().fault_kind,
+        Some(ComponentFaultKind::WatchdogExpiry)
+    );
+    assert_eq!(rt.current_free_frames(), 8);
+    rt.verify_invariants().unwrap();
+}
+
+/// `fos-gmu0o.7`: a withdrawn grant starts nothing, not even for a caller who
+/// guesses its next generation, and a spawn from a template keeps to its
+/// deadline to the nanosecond.
+#[test]
+fn fos_gmu0o_7_withdrawn_grants_and_late_templates_start_no_process() {
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::gateway::Personality;
+    use fos_nucleus_region::process::{
+        ProcessError, ProcessManager, SpawnHandleEntry, SpawnParent, SpawnSpec,
+    };
+    let mut b = AllocBudget::unlimited();
+    let label = LabelSet::new(1, 0xFF, 1, 1);
+    let mut pm = ProcessManager::try_new(ROOT_REGION, &mut b).unwrap();
+    let (grant_id, generation) = pm.register_grant(50, Rights::READ, label, &mut b).unwrap();
+    let handle = |expected_gen| {
+        [SpawnHandleEntry {
+            target_slot: 0,
+            grant_id,
+            expected_gen,
+            requested_rights: Rights::READ,
+        }]
+    };
+    let current = handle(generation);
+    let guessed = handle(generation + 1);
+    let spec = SpawnSpec {
+        executable_digest: 0x55,
+        executable_sealed: true,
+        depot_admitted: true,
+        personality: Personality::Native,
+        isolation_domain: 1,
+        parent: SpawnParent::CallerRegion(ROOT_REGION),
+        spawner_label: label,
+        derived_cx_label: label,
+        args_label: label,
+        handles: &current,
+        mappings: &[],
+        deadline_ns: 100,
+        cancelled: false,
+    };
+    let source = pm.process_spawn(&spec, &mut b).unwrap();
+    let template = pm.template_create(source, true, &mut b).unwrap();
+    pm.revoke_grant(grant_id).unwrap();
+    let processes = pm.process_count();
+    for handles in [&current, &guessed] {
+        let spec = SpawnSpec {
+            handles,
+            ..spec.clone()
+        };
+        assert_eq!(
+            pm.process_spawn(&spec, &mut b),
+            Err(ProcessError::StaleGrant)
+        );
+        assert_eq!(
+            pm.template_spawn(template, &spec, false, &mut b),
+            Err(ProcessError::StaleGrant)
+        );
+    }
+
+    pm.advance_clock(100);
+    let bare = SpawnSpec {
+        handles: &[],
+        ..spec
+    };
+    assert_eq!(
+        pm.template_spawn(template, &bare, false, &mut b),
+        Err(ProcessError::SpawnTimedOut)
+    );
+    assert_eq!(pm.process_count(), processes);
+    let in_time = SpawnSpec {
+        deadline_ns: 101,
+        ..bare
+    };
+    pm.template_spawn(template, &in_time, false, &mut b)
+        .unwrap();
+}
+
+/// `fos-gmu0o.7`: only a change of a file's size ends the leases on its
+/// attributes, and only a shorter file ends the mappings of its tail. Pages cut
+/// off a file are free again at once.
+#[test]
+fn fos_gmu0o_7_same_size_keeps_leases_and_mappings_and_a_cut_frees_pages() {
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::page_cache::{PageCacheRuntime, VmoKind};
+    use fos_nucleus_region::vfs::{NodeKind, VfsError, VfsRuntime};
+    let mut b = AllocBudget::unlimited();
+    let mut vfs = VfsRuntime::new();
+    let root = vfs.mount_zone_root(1, 1, &mut b).unwrap();
+    let file = vfs
+        .create_entry(
+            root,
+            "data",
+            2,
+            NodeKind::File,
+            None,
+            0,
+            0,
+            0o644,
+            0,
+            &mut b,
+        )
+        .unwrap();
+    let handle = vfs
+        .open_node(
+            1,
+            1,
+            file,
+            Rights::READ.union(Rights::WRITE),
+            0,
+            None,
+            &mut b,
+        )
+        .unwrap();
+    vfs.write_file(handle, 0, b"abcdefgh").unwrap();
+    let generation = vfs.mount(1).unwrap().mount_gen;
+    let lease = vfs.grant_attribute_lease(file, generation, &mut b).unwrap();
+    let map = vfs.map_tail(handle, 4, 2, &mut b).unwrap();
+    vfs.write_file(handle, 4, b"EFGH").unwrap();
+    vfs.truncate_file(handle, 8).unwrap();
+    assert_eq!(vfs.read_leased_attr(lease).unwrap().cached_size, 8);
+    let mut tail = [0; 2];
+    assert_eq!(vfs.read_mapped_tail(map, &mut tail), Ok(2));
+    assert_eq!(&tail, b"EF");
+    vfs.truncate_file(handle, 7).unwrap();
+    assert_eq!(vfs.read_leased_attr(lease), Err(VfsError::LeaseInvalidated));
+    assert_eq!(
+        vfs.read_mapped_tail(map, &mut tail),
+        Err(VfsError::TruncatedTailInvalidated)
+    );
+
+    let mut pc = PageCacheRuntime::try_new(4, 1, &mut b).unwrap();
+    pc.register_zone(1, 4, 4, &mut b).unwrap();
+    let kind = VmoKind::PagerBacked {
+        mount_id: 1,
+        mount_gen: pc.register_mount(1, 4, &mut b).unwrap(),
+        inode_id: 10,
+    };
+    let vmo = pc.create_vmo(kind, 10, 4, 1, 1, false, &mut b).unwrap();
+    let writer = pc.open_handle(vmo, true, false, false, &mut b).unwrap();
+    for page in 0..3 {
+        pc.write_via_handle(writer, page, 0, b"page", &mut b)
+            .unwrap();
+    }
+    assert_eq!(pc.free_frame_count(), 1);
+    assert_eq!(pc.truncate_via_handle(writer, 1), Ok(0));
+    assert_eq!(pc.free_frame_count(), 3);
+    pc.verify_invariants().unwrap();
+}
+
+/// `fos-gmu0o.7`: a stopped queue records each attempt to use it, no two
+/// submissions share a generation, a thread's block may end exactly at the
+/// limit of user addresses, and the read-only agent template allows nothing
+/// that lasts or leaves the zone.
+#[test]
+fn fos_gmu0o_7_stopped_queues_address_limit_and_read_only_zone() {
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::elf_loader::{
+        ElfError, TargetIsa, TlsTemplate, TlsThreadRuntime, USER_VA_LIMIT,
+    };
+    use fos_nucleus_region::virtqueue_guard::{
+        DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1,
+        VirtioDeviceClass, VirtqueueGuard,
+    };
+    use fos_nucleus_region::zone::{ZoneTemplate, ZoneTemplateKind};
+    let mut b = AllocBudget::unlimited();
+    let msix = MsixWindow {
+        table_pa: 0xFEB0_2000,
+        table_len: 0x1000,
+        pba_pa: 0xFEB0_3000,
+        pba_len: 0x1000,
+    };
+    let mut guard = VirtqueueGuard::negotiate(
+        VirtioDeviceClass::Block,
+        false,
+        VIRTIO_F_VERSION_1,
+        true,
+        false,
+        msix,
+        1,
+    )
+    .unwrap();
+    let rights = Rights::READ.union(Rights::WRITE);
+    for (handle, frame) in [(1, 0x100), (2, 0x101), (3, 0x102), (4, 0x200), (5, 0x201)] {
+        guard
+            .register_buffer(handle, frame, 4096, rights, false, false, &mut b)
+            .unwrap();
+    }
+    guard.create_guarded_queue(0, 4, 1, 2, 3, &mut b).unwrap();
+    let request = |buf_handle| {
+        [GuardDescRequest {
+            buf_handle,
+            offset: 0,
+            len: 64,
+            direction: DmaDirection::DeviceWrite,
+        }]
+    };
+    let (_, first) = guard.poll_submit_chain(0, &request(4), &mut b).unwrap();
+    let (head, second) = guard.poll_submit_chain(0, &request(5), &mut b).unwrap();
+    assert!(second > first);
+    // Two submissions are open and the device claims three.
+    assert_eq!(
+        guard.reap_used_element(0, 3, u32::from(head), 64, None, &mut b),
+        Err(GuardError::UsedIndexJump)
+    );
+    let recorded = guard.refusals().len();
+    assert_eq!(
+        guard.poll_submit_chain(0, &request(4), &mut b),
+        Err(GuardError::QueueQuarantined)
+    );
+    assert_eq!(guard.refusals().len(), recorded + 1);
+    let refusal = guard.refusals()[recorded];
+    assert_eq!(
+        (refusal.seq, refusal.error, refusal.detail),
+        (recorded as u64 + 1, GuardError::QueueQuarantined, 0)
+    );
+
+    // 64 bytes of data, 64 for the control block and 64 behind it.
+    let template = TlsTemplate {
+        file_offset: 0,
+        file_size: 0,
+        mem_size: 64,
+        align: 16,
+    };
+    let last = USER_VA_LIMIT - 192;
+    for (base, fits) in [(last, true), (last + 16, false)] {
+        let mut threads = TlsThreadRuntime::new(TargetIsa::X86_64, base);
+        let block = threads.spawn_thread_tls(1, template, 0x5A, &mut b);
+        if fits {
+            assert_eq!(block.unwrap().thread_pointer, last + 64);
+        } else {
+            assert_eq!(block, Err(ElfError::InvalidTlsTemplate));
+        }
+    }
+
+    let reader = ZoneTemplate::standard(ZoneTemplateKind::AgentReadonly, 1);
+    assert_eq!(
+        (
+            reader.allow_zone_create,
+            reader.allow_standing_grants,
+            reader.allow_egress
+        ),
+        (false, false, false)
+    );
+}
+
+/// `fos-gmu0o.7`: the audit log takes a payload of exactly the largest size,
+/// gives a region its quota back for records lost with the power, drops the
+/// nodes a truncation says it dropped, and refuses a checkpoint that could not
+/// list every open intent.
+#[test]
+fn fos_gmu0o_7_audit_log_limits_hold_at_their_edges() {
+    use fos_nucleus_region::witness::{
+        CHECKPOINT_INTENT_CAP, DurabilityClass, MmrPeak, WITNESS_PAYLOAD_MAX, WitnessError,
+        WitnessKind, WitnessStore, mmr_compute_frontier_and_root,
+    };
+    let mut b = AllocBudget::unlimited();
+    let mut append = |ws: &mut WitnessStore, region, kind, payload: &[u8], flush| {
+        ws.append_framed(
+            42,
+            42,
+            1,
+            region,
+            0,
+            DurabilityClass::Sync,
+            kind,
+            payload,
+            flush,
+            &mut b,
+        )
+    };
+    let mut ws = WitnessStore::new(42, 32, 8);
+    let largest = [0x5A; WITNESS_PAYLOAD_MAX];
+    assert_eq!(
+        append(&mut ws, 1, WitnessKind::Ordinary, &largest, true),
+        Ok(1)
+    );
+    let larger = [0x5A; WITNESS_PAYLOAD_MAX + 1];
+    assert_eq!(
+        append(&mut ws, 1, WitnessKind::Ordinary, &larger, true),
+        Err(WitnessError::InvalidConfig)
+    );
+
+    // Region 7 may keep two ordinary records. The second one is never flushed.
+    let mut ws = WitnessStore::new(42, 32, 8);
+    ws.register_region_quota(7, 2, &mut AllocBudget::unlimited())
+        .unwrap();
+    assert_eq!(append(&mut ws, 7, WitnessKind::Ordinary, b"1", true), Ok(1));
+    ws.publish_commit_slot(true).unwrap();
+    assert_eq!(
+        append(&mut ws, 7, WitnessKind::Ordinary, b"2", false),
+        Ok(2)
+    );
+    assert_eq!(
+        append(&mut ws, 7, WitnessKind::Ordinary, b"3", false),
+        Err(WitnessError::RegionBudgetExhausted)
+    );
+    assert_eq!(ws.recover_after_power_loss().unwrap().recovered_seq, 1);
+    assert_eq!(append(&mut ws, 7, WitnessKind::Ordinary, b"2", true), Ok(2));
+
+    // One open intent more than a checkpoint can list.
+    let mut ws = WitnessStore::new(42, 32, 8);
+    let cap = CHECKPOINT_INTENT_CAP as u64;
+    for id in 1..=cap + 1 {
+        let kind = WitnessKind::EffectIntent(id);
+        assert_eq!(append(&mut ws, 1, kind, b"intent", true), Ok(id));
+    }
+    ws.publish_commit_slot(true).unwrap();
+    assert_eq!(ws.rotate_checkpoint(cap, false), Ok(CHECKPOINT_INTENT_CAP));
+    assert_eq!(
+        ws.rotate_checkpoint(cap + 1, false),
+        Err(WitnessError::CheckpointCapacityExceeded)
+    );
+    // There are two commitment slots.
+    assert_eq!(
+        ws.inject_damage_peer_slot_and_lose_tail(2),
+        Err(WitnessError::InvalidConfig)
+    );
+
+    // A peak of height 64 would span more leaves than a count can hold.
+    let peak = MmrPeak {
+        height: 64,
+        hash: [0; 32],
+    };
+    assert_eq!(
+        mmr_compute_frontier_and_root(1, 1, &[peak]),
+        Err(WitnessError::InvalidMmrHeight)
+    );
+}
+
+/// A driver's doorbell keeps the last value, a vector is masked from the start and whenever it is
+/// refused, and nothing of the time before a reset counts after it.
+#[test]
+fn fos_gmu0o_7_a_driver_starts_over_after_a_reset() {
+    use fos_nucleus_region::drv_framework::{DriverFramework, DrvError};
+    let mut alloc = AllocBudget::unlimited();
+    let mut fw = DriverFramework::new();
+    fw.discover_function(1, 1, 1, 1, true, 3, &mut alloc)
+        .unwrap();
+    assert!(!fw.function(1).unwrap().bus_mastering);
+    let topology = fw.topology_gen();
+    fw.admit_isolation_group(&[1], topology).unwrap();
+    assert!(fw.function(1).unwrap().bus_mastering);
+
+    fw.issue_register_grant(
+        1,
+        0xFEB0_0000,
+        0x4000,
+        0,
+        0x1000,
+        0x2000,
+        4,
+        4096,
+        &mut alloc,
+    )
+    .unwrap();
+    for value in [7, 9] {
+        fw.mediated_mmio_write(1, 0x2000, 4, value).unwrap();
+    }
+    let grant = fw.register_grant(1).unwrap();
+    let doorbell = (grant.mediated_doorbell_writes, grant.last_doorbell_value);
+    assert_eq!(doorbell, (2, 9));
+
+    fw.bind_irq(5, 1, &mut alloc).unwrap();
+    assert!(fw.irq(5).unwrap().masked);
+    assert_eq!(fw.deliver_irq_edge(5, true), Ok(1));
+    assert!(fw.irq(5).unwrap().port_overflow_pending);
+    fw.crash_and_quarantine(1, &mut alloc).unwrap();
+    // Something unmasks the vector of a stopped driver. Its next request masks it again.
+    fw.interrupt_arm_unconditional_mutant(5).unwrap();
+    assert!(!fw.irq(5).unwrap().masked);
+    assert_eq!(fw.interrupt_arm(5, 1), Err(DrvError::RetirementNotProven));
+    assert!(fw.irq(5).unwrap().masked);
+
+    fw.trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc)
+        .unwrap();
+    assert_eq!(fw.interrupt_arm(5, 0), Ok(()));
+    fw.on_topology_change();
+    let device = fw.function(1).unwrap();
+    assert!(!device.bus_mastering);
+    assert_eq!(device.domain_id, None);
+}
+
+/// What a private read did to the graph is in the node, in the report and in the log, and a
+/// receipt releases what it says it releases, once.
+#[test]
+fn fos_gmu0o_7_a_private_read_and_a_release_leave_their_marks() {
+    use fos_nucleus_region::labels::{
+        CAT_PUBLIC, CAT_SECRET_CRED, Clearance, EndorsementReceipt, InfoLabel, Integrity,
+        LabelError, LabelPolicyEngine, SinkPolicy, TAINT_NONE, TAINT_PII,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut eng = LabelPolicyEngine::new(3);
+    let public = InfoLabel::new(CAT_PUBLIC, Integrity::Operator, TAINT_NONE);
+    for (node, max_conf, allowed_taint) in
+        [(1, CAT_SECRET_CRED, TAINT_PII), (2, CAT_PUBLIC, TAINT_NONE)]
+    {
+        let clearance = Clearance {
+            max_conf,
+            min_integrity: Integrity::Untrusted,
+            allowed_taint,
+        };
+        eng.add_node(node, public, clearance, &mut alloc).unwrap();
+    }
+    let edge = eng.add_edge(1, 2, false, &mut alloc).unwrap();
+    let before = eng.node(1).unwrap().transition_epoch;
+    let records = eng.audit_log().len();
+
+    let read = InfoLabel::new(CAT_SECRET_CRED, Integrity::Operator, TAINT_NONE);
+    let report = eng.private_read_and_propagate(1, read, &mut alloc).unwrap();
+    assert_eq!((report.nodes_raised, report.edges_cut), (1, 1));
+    assert!(!eng.edge(edge).unwrap().active);
+    let node = eng.node(1).unwrap();
+    assert_eq!(node.effective_label.conf, CAT_SECRET_CRED);
+    assert_eq!(node.transition_epoch, before + 1);
+    assert_eq!(eng.audit_log().len(), records + 1);
+    let last = eng.audit_log().last().unwrap();
+    assert_eq!((last.node_id, last.sink_id), (1, 0));
+    assert_eq!((last.allowed, last.error), (true, None));
+    assert_eq!(last.edges_revoked, 1);
+
+    let sink = SinkPolicy {
+        sink_id: 1,
+        max_conf: CAT_PUBLIC,
+        min_integrity: Integrity::Untrusted,
+        forbidden_taint: TAINT_NONE,
+        allows_endorsement: true,
+    };
+    eng.add_sink(sink, &mut alloc).unwrap();
+    let receipt = EndorsementReceipt {
+        receipt_id: 1,
+        sink_id: 1,
+        artifact_digest: 42,
+        policy_revision: 3,
+        clears_taint: TAINT_NONE,
+        endorses_to_integrity: Integrity::Untrusted,
+        releases_conf: CAT_SECRET_CRED,
+        remaining_uses: 1,
+    };
+    eng.issue_endorsement(receipt, &mut alloc).unwrap();
+    for (receipt, want) in [
+        (None, Err(LabelError::SinkDeniedConfidentiality)),
+        (Some(1), Ok(())),
+        (Some(1), Err(LabelError::EndorsementBudgetExhausted)),
+    ] {
+        assert_eq!(eng.evaluate_sink(1, 1, 42, receipt, &mut alloc), want);
+    }
+    assert_eq!(eng.sink_outputs_emitted(), 1);
+    eng.verify_invariants().unwrap();
+}
+
+/// The history of a shared address space holds what happened, in order, and no more.
+#[test]
+fn fos_gmu0o_7_the_label_history_is_what_happened() {
+    use fos_nucleus_region::label_flow::{
+        ConfidentialityLevel::{Private, Public},
+        FlowHistoryEvent, LabelFlowKernel,
+    };
+    let mut k = LabelFlowKernel::new();
+    // Nothing is raised by starting at the bottom.
+    k.create_address_space(1, Public);
+    assert_eq!(k.history(), []);
+    k.attach_thread(10, 1).unwrap();
+    for id in [7, 8] {
+        k.queue_output(id, 10, Public, Public, false, 48).unwrap();
+    }
+    assert_eq!(k.dispatch_output(7, true), Ok(48));
+    k.deliver_read(10, Private, 16).unwrap();
+    k.dispatch_output(8, false).unwrap_err();
+    assert_eq!(k.exit_thread(10), Ok(Private));
+
+    let queued = |seq, output_id| FlowHistoryEvent::QueueOutput {
+        seq,
+        output_id,
+        as_id: 1,
+        captured_label: Public,
+        sink_ceiling: Public,
+    };
+    let dispatched = |seq, output_id, admitted, effective_label| FlowHistoryEvent::DispatchOutput {
+        seq,
+        output_id,
+        admitted,
+        effective_label,
+    };
+    let want = [
+        queued(1, 7),
+        queued(2, 8),
+        dispatched(3, 7, true, Public),
+        FlowHistoryEvent::RaiseFloor {
+            seq: 4,
+            as_id: 1,
+            new_floor: Private,
+        },
+        FlowHistoryEvent::DeliverPrivateRead {
+            seq: 5,
+            thread_id: 10,
+            as_id: 1,
+            data_label: Private,
+        },
+        dispatched(6, 8, false, Private),
+        FlowHistoryEvent::ThreadExit {
+            seq: 7,
+            thread_id: 10,
+            as_id: 1,
+            retained_floor: Private,
+        },
+    ];
+    assert_eq!(k.history(), want);
+    k.verify_serialized_history().unwrap();
+}
+
+/// A view that skipped nothing is complete, a write that was answered is in the local copy, a
+/// file ends with its last page, and an escrow can be drawn to its last unit.
+#[test]
+fn fos_gmu0o_7_views_files_and_escrows_end_where_they_end() {
+    use fos_nucleus_region::CancelKind;
+    use fos_nucleus_region::atlas::{
+        AtlasError, AtlasLogRecord, AtlasRecordKind, AtlasReplica, AtlasTransactor,
+        SUPPORTED_SCHEMA_VERSION,
+    };
+    use fos_nucleus_region::bootfs::{
+        BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_READ, build_bootfs,
+    };
+    use fos_nucleus_region::finalizer::{FinalizerError, FinalizerRuntime, PerCpuEscrow};
+    let mut alloc = AllocBudget::unlimited();
+
+    let mut view = AtlasReplica::new();
+    let row = AtlasLogRecord {
+        seq: 1,
+        schema_ver: SUPPORTED_SCHEMA_VERSION,
+        kind: AtlasRecordKind::RowUpsert,
+        optional_hint: false,
+        row_id: 1,
+        zone_id: 1,
+        principal_id: 1,
+        label_level: 1,
+        join_key: 1,
+        value: 100,
+        poison_predicate: false,
+    };
+    assert_eq!(view.apply_batch_with_cut(&[row], None, &mut alloc), Ok(1));
+    assert_eq!((view.meta_skips(), view.is_incomplete()), (0, false));
+
+    let mut store = AtlasTransactor::new(1);
+    let written = store.submit_conditional_batch(1, 500, 0xCAFE, 1, 11, 22, false, &mut alloc);
+    assert_eq!(written, Ok(2));
+    assert_eq!(store.local_get(11), Some(22));
+    let lost = store.submit_conditional_batch(1, 501, 0xCAFF, 2, 11, 33, true, &mut alloc);
+    assert_eq!(lost, Err(AtlasError::SyncReplyLost));
+    assert_eq!(store.local_get(11), Some(22));
+
+    let body = [0x33; BOOTFS_PAGE_SIZE + 17];
+    let input = BootfsInput {
+        path: "/sbin/test",
+        mode: MODE_READ,
+        body: &body,
+    };
+    let built = build_bootfs(&[input], &mut alloc).unwrap();
+    let root = Some(built.root_digest);
+    let mut archive = BootfsArchive::mount(built.image.as_slice(), root, &mut alloc).unwrap();
+    let file = archive.open_sealed("/sbin/test", &mut alloc).unwrap();
+    assert_eq!(file.page_count, 2);
+    assert_eq!(
+        archive.verify_and_fault_page(&file, 2, &[0; BOOTFS_PAGE_SIZE], &mut alloc),
+        Err(BootfsError::PageOutOfRange)
+    );
+
+    let mut escrow = PerCpuEscrow::new(2, 100).unwrap();
+    assert_eq!(escrow.draw(0, 100), Ok(()));
+    assert_eq!(escrow.draw(1, 1), Err(FinalizerError::InsufficientEscrow));
+    escrow.verify_conservation().unwrap();
+
+    // A region keeps the most severe reason it was cancelled for.
+    let mut closing = FinalizerRuntime::new();
+    let region = closing.create_region(100, 10, &mut alloc).unwrap();
+    for (kind, kept) in [
+        (CancelKind::User, CancelKind::User),
+        (CancelKind::Shutdown, CancelKind::Shutdown),
+        (CancelKind::Timeout, CancelKind::Shutdown),
+    ] {
+        closing.cancel_region(region, kind).unwrap();
+        assert_eq!(closing.region(region).unwrap().cancel_kind, Some(kept));
+    }
+}

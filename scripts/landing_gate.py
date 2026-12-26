@@ -651,6 +651,7 @@ ISOLATED = {
                 "fos_rl4w_broker_only_synthetic_dns_zero_upstream_disclosure_and_metadata_rebind_refusal",
                 "fos_m469_10000_wildcard_exhaustion_preserves_exact_names_and_never_recycles_stale_ips",
                 "fos_8svc_in_ttl_revocation_fences_pooled_conn_and_shared_ip_requires_sni_mediation",
+                "fos_gmu0o_7_routes_timers_names_and_icmp_errors_hold_at_their_edges",
             ],
             "net06": [
                 "fos_bhb2_substituted_zone_generation_rejected_without_contacting_endpoint",
@@ -698,6 +699,7 @@ ISOLATED = {
                 "a_process_that_starts_a_linux_program_obeys_its_filter",
                 "memory_behind_a_display_resource_stays",
                 "a_chain_of_callers_ends_at_its_limit",
+                "fos_gmu0o_7_each_frame_of_a_stream_has_its_own_ip_identification",
             ],
             "nuc02_e2e": [
                 "nuc02_e2e_harness_passes_controls",
@@ -721,6 +723,17 @@ ISOLATED = {
                 "fos_7jp8h_a_closed_channel_gives_its_record_back",
                 "fos_gmu0o_3_11_slices_and_one_close_end_alike",
                 "fos_b62dp_template_allow_egress_enforcement_all_seven_templates",
+                "fos_gmu0o_7_handles_and_reply_duties_move_to_one_holder",
+                "fos_gmu0o_7_revoked_leases_and_reused_principals_leave_no_authority",
+                "fos_gmu0o_7_component_faults_leave_no_thread_in_core",
+                "fos_gmu0o_7_withdrawn_grants_and_late_templates_start_no_process",
+                "fos_gmu0o_7_same_size_keeps_leases_and_mappings_and_a_cut_frees_pages",
+                "fos_gmu0o_7_stopped_queues_address_limit_and_read_only_zone",
+                "fos_gmu0o_7_audit_log_limits_hold_at_their_edges",
+                "fos_gmu0o_7_a_driver_starts_over_after_a_reset",
+                "fos_gmu0o_7_a_private_read_and_a_release_leave_their_marks",
+                "fos_gmu0o_7_the_label_history_is_what_happened",
+                "fos_gmu0o_7_views_files_and_escrows_end_where_they_end",
             ],
             "nuc14": [
                 "fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit",

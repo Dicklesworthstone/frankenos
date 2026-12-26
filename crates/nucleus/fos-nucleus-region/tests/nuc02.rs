@@ -11594,3 +11594,44 @@ fn a_chain_of_callers_ends_at_its_limit() {
     let more = chain.with_appended(caller(MAX_CHAIN_DEPTH));
     assert_eq!(more, Err(CxError::DelegationDepthExceeded));
 }
+
+/// Every IP datagram that a stream sends carries its own identification, so
+/// the fragments of two datagrams are never put back together as one: the
+/// stream's frames do not set Don't Fragment (RFC 791) (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_each_frame_of_a_stream_has_its_own_ip_identification() {
+    use fos_nucleus_region::net_proto::{L2LinkConfig, StreamCall, TcpStream};
+    let link = L2LinkConfig {
+        local_mac: [2, 0, 0, 0, 0, 1],
+        gateway_mac: [2, 0, 0, 0, 0, 2],
+        local_ip: [10, 0, 2, 15],
+        remote_ip: [10, 0, 2, 2],
+        local_port: 49_300,
+        remote_port: 80,
+        seed: 5,
+    };
+    let mut far = FarEnd::new(link);
+    let mut stream = TcpStream::new(link);
+    let mut idents = Vec::new();
+    for call in [
+        StreamCall::Connect,
+        StreamCall::Send(b"first"),
+        StreamCall::Send(b"second"),
+    ] {
+        let done = stream.run(
+            call,
+            1_200,
+            |tx, rx, wait| {
+                if let Some(frame) = tx {
+                    idents.push(u16::from_be_bytes([frame[18], frame[19]]));
+                }
+                Ok(far.step(tx, rx, wait))
+            },
+            &mut AllocBudget::unlimited(),
+        );
+        assert!(done.is_ok(), "{done:?}");
+    }
+    assert!(idents.len() >= 4, "{idents:?}");
+    let distinct: std::collections::BTreeSet<_> = idents.iter().collect();
+    assert_eq!(distinct.len(), idents.len(), "{idents:?}");
+}

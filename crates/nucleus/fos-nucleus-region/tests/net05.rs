@@ -667,3 +667,138 @@ fn fos_8svc_in_ttl_revocation_fences_pooled_conn_and_shared_ip_requires_sni_medi
         );
     }
 }
+
+/// What a caller sees of the route table, the timers, the zone resolver and a
+/// received ICMP error at their edges (`fos-gmu0o.7`: planted defects that no
+/// test caught).
+#[test]
+fn fos_gmu0o_7_routes_timers_names_and_icmp_errors_hold_at_their_edges() {
+    use fos_nucleus_region::net_proto::{
+        NetError, PROTO_TCP, decode_icmp_error, encode_icmp_error,
+    };
+
+    // Timers that are due fire by deadline, and by number at one deadline,
+    // whatever order they were set in.
+    let mut clock = TimeAuthority::new(1_700_000_000_000_000_000, *b"NTSKEY01");
+    clock.schedule_timer(30, 300);
+    clock.schedule_timer(20, 200);
+    clock.schedule_timer(10, 200);
+    clock.schedule_timer(40, 900);
+    clock.advance_monotonic(300);
+    assert_eq!(clock.poll_expired_timers(), vec![10, 20, 30]);
+    clock.advance_monotonic(600);
+    assert_eq!(clock.poll_expired_timers(), vec![40]);
+
+    // A route to one host (/32) is a route; a prefix longer than an address is
+    // refused and changes nothing. Each change that was made is a new
+    // generation for those who cached a lookup.
+    let mut routes = RouteTable::default();
+    routes
+        .upsert_interface(InterfaceConfig {
+            if_name: "eth0".into(),
+            ipv4_addr: [10, 0, 0, 2],
+            prefix_len: 24,
+            mtu: 1500,
+            up: true,
+        })
+        .unwrap();
+    let route = |dest_network, prefix_len, gateway| RouteEntry {
+        dest_network,
+        prefix_len,
+        gateway,
+        if_name: "eth0".into(),
+        metric: 10,
+    };
+    let start = routes.generation();
+    routes
+        .upsert_route(route([0, 0, 0, 0], 0, [10, 0, 0, 1]))
+        .unwrap();
+    let after_default = routes.generation();
+    assert!(after_default > start);
+    routes
+        .upsert_route(route([192, 0, 2, 7], 32, [10, 0, 0, 9]))
+        .unwrap();
+    let after_host = routes.generation();
+    assert!(after_host > after_default);
+    assert_eq!(
+        routes.lookup([192, 0, 2, 7]).unwrap().gateway,
+        [10, 0, 0, 9]
+    );
+    assert_eq!(
+        routes.lookup([192, 0, 2, 8]).unwrap().gateway,
+        [10, 0, 0, 1]
+    );
+    assert_eq!(
+        routes.upsert_route(route([192, 0, 2, 7], 33, [10, 0, 0, 8])),
+        Err(NetConfigError::InvalidPrefixLen(33))
+    );
+    assert_eq!(routes.generation(), after_host);
+    assert_eq!(
+        routes.lookup([192, 0, 2, 7]).unwrap().gateway,
+        [10, 0, 0, 9]
+    );
+
+    // A name asked for again within its time to live keeps its generation and
+    // lives on from the new answer, exact and wildcard alike.
+    let mut dns = ZoneDnsResolver::new(ZoneNetworkPolicy::BrokerOnlySynthetic, 2, 60_000);
+    dns.admit_exact_name("db.exact.example");
+    dns.admit_wildcard_suffix(".wild.example");
+    for name in ["db.exact.example", "a.wild.example"] {
+        let first = dns.resolve(name, 1_000, 1_000).unwrap();
+        assert_eq!(first.ttl_expires_ms, 2_000, "{name}");
+        let again = dns.resolve(name, 1_500, 1_000).unwrap();
+        assert_eq!(again.ttl_expires_ms, 2_500, "{name}");
+        assert_eq!(again.generation, first.generation, "{name}");
+        assert_eq!(again.synthetic_ip, first.synthetic_ip, "{name}");
+        // Past the first answer's end, but within the second's: still the same.
+        let later = dns.resolve(name, 2_200, 1_000).unwrap();
+        assert_eq!(later.generation, first.generation, "{name}");
+        // Past the second's end it is a new generation of the same address.
+        let expired = dns.resolve(name, 3_300, 1_000).unwrap();
+        assert!(expired.generation > first.generation, "{name}");
+        assert_eq!(expired.synthetic_ip, first.synthetic_ip, "{name}");
+    }
+
+    // A wildcard pool of two holds two live names, and a third is refused
+    // while both live; once one has expired, the third takes a fresh address.
+    let b = dns.resolve("b.wild.example", 3_300, 10_000).unwrap();
+    assert_eq!(
+        dns.resolve("c.wild.example", 3_400, 10_000),
+        Err(NetConfigError::WildcardPoolExhausted)
+    );
+    let a_ip = dns
+        .resolve("a.wild.example", 3_400, 10_000)
+        .unwrap()
+        .synthetic_ip;
+    let c = dns.resolve("c.wild.example", 13_500, 10_000).unwrap();
+    assert_ne!(c.synthetic_ip, a_ip);
+    assert_ne!(c.synthetic_ip, b.synthetic_ip);
+
+    // An ICMP error damaged on the way is refused, not believed: the quoted
+    // ports are covered by the ICMP checksum only.
+    let mut icmp = [0u8; 36];
+    let len = encode_icmp_error(
+        3,
+        3,
+        PROTO_TCP,
+        [10, 0, 2, 15],
+        [10, 0, 2, 2],
+        49_152,
+        80,
+        &mut icmp,
+    )
+    .unwrap();
+    assert_eq!(
+        decode_icmp_error(&icmp[..len]).unwrap().quoted_src_port,
+        49_152
+    );
+    for at in [1, 5, 8 + 20, 8 + 23] {
+        let mut damaged = icmp;
+        damaged[at] ^= 0x01;
+        assert_eq!(
+            decode_icmp_error(&damaged[..len]),
+            Err(NetError::BadChecksum),
+            "byte {at}"
+        );
+    }
+}
