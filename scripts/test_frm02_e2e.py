@@ -483,6 +483,10 @@ def case_inventory(base: tuple[str, ...], extra_args: list[str]) -> tuple[str, .
 CONSOLE_DEVICE = "virtconsole,bus=vs0.0,chardev=vcon0"
 
 
+def trace_path(img_path: Path) -> Path:
+    return img_path.with_name(img_path.name + ".trace")
+
+
 def console_path(img_path: Path) -> Path:
     return img_path.with_name(img_path.name + ".console")
 
@@ -623,8 +627,18 @@ class StillDisk:
             buf.extend(chunk)
         return bytes(buf)
 
+    def _send(self, conn: socket.socket, data: bytes) -> None:
+        """Send all of `data`. A busy host may take longer than the socket's timeout (fos-viy14)."""
+        left = memoryview(data)
+        while left:
+            try:
+                left = left[conn.send(left):]
+            except socket.timeout:
+                if self._stop.is_set():
+                    raise
+
     def _send_opt_reply(self, conn: socket.socket, opt: int, reply_type: int, payload: bytes) -> None:
-        conn.sendall(struct.pack(">QIII", self._NBD_REP_MAGIC, opt, reply_type, len(payload)) + payload)
+        self._send(conn, struct.pack(">QIII", self._NBD_REP_MAGIC, opt, reply_type, len(payload)) + payload)
 
     def _hold_guest_request(self) -> bool:
         self._held = True
@@ -661,7 +675,7 @@ class StillDisk:
     def _serve_conn(self, conn: socket.socket, disk, size: int) -> None:
         # Fixed newstyle handshake with NO_ZEROES, FLUSH, and FUA.
         trans_flags = 0x0001 | 0x0004 | 0x0008
-        conn.sendall(struct.pack(">8s8sH", self._NBD_MAGIC, self._NBD_IHAVEOPT, 0x0003))
+        self._send(conn, struct.pack(">8s8sH", self._NBD_MAGIC, self._NBD_IHAVEOPT, 0x0003))
         raw_flags = self._recv_exact(conn, 4)
         if raw_flags is None:
             return
@@ -691,9 +705,9 @@ class StillDisk:
                 if opt == self._NBD_OPT_GO:
                     break
             elif opt == self._NBD_OPT_EXPORT_NAME:
-                conn.sendall(struct.pack(">QH", size, trans_flags))
+                self._send(conn, struct.pack(">QH", size, trans_flags))
                 if not (client_flags & 2):
-                    conn.sendall(b"\0" * 124)
+                    self._send(conn, b"\0" * 124)
                 break
             elif opt == self._NBD_OPT_ABORT:
                 self._send_opt_reply(conn, opt, self._NBD_REP_ACK, b"")
@@ -728,24 +742,24 @@ class StillDisk:
                     return
             if cmd == self._NBD_CMD_READ:
                 if length > self._MAX_IO or offset + length > size:
-                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
+                    self._send(conn, struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
                 else:
                     disk.seek(offset)
                     data = disk.read(length)
                     if len(data) != length:
                         raise ValueError("short disk image read")
-                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, 0, handle) + data)
+                    self._send(conn, struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, 0, handle) + data)
             elif cmd == self._NBD_CMD_WRITE:
                 if offset + length > size:
-                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
+                    self._send(conn, struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
                 else:
                     error = self._write(disk, offset, payload, bool(flags & self._NBD_CMD_FLAG_FUA))
-                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, error, handle))
+                    self._send(conn, struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, error, handle))
             elif cmd == self._NBD_CMD_FLUSH:
                 self._flush(disk)
-                conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, 0, handle))
+                self._send(conn, struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, 0, handle))
             else:
-                conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
+                self._send(conn, struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
 
     def _run(self, img_path: Path) -> None:
         assert self._sock is not None
@@ -938,6 +952,7 @@ def run_qemu_case(
     console = console_path(img_path)
     if console.exists():
         raise ValueError("the case's console file already exists")
+    disk = lab06.DiskTrace(trace_path(img_path))
     with (still.serve(img_path) if still else contextlib.nullcontext()):
         drive = still.drive_arg if still else f"if=virtio,format=raw,file={img_path}"
         argv = [
@@ -954,6 +969,7 @@ def run_qemu_case(
             "-monitor",
             "none",
             "-no-reboot",
+            *disk.argv(),
             *vector_args(),
             *nic_args(attempt, extra_args, netdev),
             *console_args(img_path),
@@ -966,7 +982,7 @@ def run_qemu_case(
         ]
         with (observer if observer is not None else contextlib.nullcontext()):
             t0 = time.monotonic()
-            rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s, still, observer=observer)
+            rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s, still, observer=observer, disk=disk)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
     clean_out = lab06.serial_text(raw_out)
     # Judge the original framing, before filtering firmware noise for the log.
@@ -989,6 +1005,7 @@ def run_qemu_case(
         "timed_out": rc is None,
         "stop": stop,
         "unreached": unreached(rc is None, clean_out, printed),
+        "held_ms": disk.longest_ms,
         "returncode": rc,
         "elapsed_ms": elapsed_ms,
         "marker_lines": marker_lines,
@@ -2002,7 +2019,7 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
     if tree == "unbound":
         errors.append("runner source tree is unbound")
     passed = 0
-    unreached = []
+    unreached, held = [], []
     for step, ev in enumerate(events, 1):
         cid = ev["case"]
         if (type(ev.get("step")) is not int or (ev["run"], ev["tree"], ev["step"]) != (run, tree, step)
@@ -2011,6 +2028,8 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
             errors.append(f"unexpected event {step} for {cid}")
         elif ev.get("unreached") is True and ev["first_divergence"] is None:
             unreached.append(cid)  # fos-zzfwd: stopped before the firmware handed over; did not run
+        elif ev["first_divergence"] is not None and lab06.host_held(ev.get("held_ms")):
+            held.append(cid)  # fos-viy14: the host held its disk for too long; did not run
         elif ev["first_divergence"] is not None:
             errors.append(f"{cid}: {ev['first_divergence']}")
         elif ev["judged_verdict"] != ("passed" if ev.get("mode") in ("pass", *SUPERVISED_MODES, *PAIR_MODES)
@@ -2020,9 +2039,9 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
             errors.append(f"wrong negative control for {cid}")
         else:
             passed += 1
-    unrun = len(missing) + len(unreached)
+    unrun = len(missing) + len(unreached) + len(held)
     return dict(cases_total=len(expected), cases_passed=passed, cases_failed=len(expected) - passed - unrun,
-                cases_unrun=unrun, missing=missing, unreached=unreached, failures=errors)
+                cases_unrun=unrun, missing=missing, unreached=unreached, held=held, failures=errors)
 
 
 def suite_status(counts: dict) -> tuple[str, int]:
@@ -2038,7 +2057,8 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
     for event in events:
         event["embedding"] = "Native"
     # fos-zzfwd: replaying a capture that was never taken does not run either.
-    uncaptured = any(ev.get("unreached") is True and ev["attempt"] == clean_id for ev in events)
+    uncaptured = any((ev.get("unreached") is True or lab06.host_held(ev.get("held_ms")))
+                     and ev["attempt"] == clean_id for ev in events)
     controls = (
         (clean_id, [line for line in markers if not line.startswith(f"FOS_BOOT:{omitted} ")], "StageOutOfOrder"),
         ("foreign-" + run, markers, "ForeignAttemptMarker"),
@@ -2075,6 +2095,8 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
                 wire = {k: event[k] for k in keys}
                 if event["unreached"] and event["first_divergence"] is None:
                     wire["unreached"] = True
+                elif event["first_divergence"] is not None and lab06.host_held(event.get("held_ms")):
+                    wire["held_ms"] = event["held_ms"]
                 print("row=frame " + json.dumps(wire, sort_keys=True))
     return counts
 
@@ -2084,6 +2106,7 @@ def cleanup_case_artifacts(img_path: Path) -> None:
     for artifact in (
         img_path,
         console_path(img_path),
+        trace_path(img_path),
         img_path.with_suffix(".vars"),
         img_path.with_suffix(".writes"),
     ):
@@ -2376,6 +2399,7 @@ def main() -> int:
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
                 "unreached": res["unreached"],
+                "held_ms": res["held_ms"],
                 "first_divergence": div,
             }
         )

@@ -203,6 +203,10 @@ def component_divergence(lines, arch, attempt):
     return None
 
 
+# As check_lab06.DISK_WAIT_MS.
+DISK_WAIT_MS = 30_000
+
+
 def observation(row, manifest, arch, step, *, interrupted=False):
     """Accept only the fixed public fields. Errors identify the first mismatch without echoing guest bytes."""
     if not isinstance(row, dict) or not 1 <= step <= len(CASES[arch]):
@@ -214,6 +218,13 @@ def observation(row, manifest, arch, step, *, interrupted=False):
                     machine=machine, cpu=cpu, attempt=attempt, embedding="Native", returncode=0)
     if interrupted and row.get("unreached") is True:
         expected.update(returncode=None, unreached=True)
+    elif interrupted and "held_ms" in row:
+        # fos-viy14: the host held the case's disk for longer than the kernel waits. It has no verdict.
+        if type(row["held_ms"]) is not int or row["held_ms"] <= DISK_WAIT_MS:
+            raise ValueError("held_ms")
+        if row.get("returncode") is not None and type(row["returncode"]) is not int:
+            raise ValueError("returncode")
+        expected.update(returncode=row.get("returncode"), held_ms=row["held_ms"])
     if set(row) != expected.keys() | {"marker_lines", "efi_sha256", "image_sha256"}:
         raise ValueError("row schema")
     for key, value in expected.items():
@@ -224,9 +235,9 @@ def observation(row, manifest, arch, step, *, interrupted=False):
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
             raise ValueError(key)
     stream = row["marker_lines"]
-    if "unreached" in expected:
+    if "unreached" in expected or "held_ms" in expected:
         if stream != []:
-            raise ValueError("unreached guest emitted markers")
+            raise ValueError("unreached guest emitted markers" if "unreached" in expected else "held guest has markers")
         return
     if not isinstance(stream, list) or not all(isinstance(line, str) for line in stream):
         raise ValueError("marker stream")

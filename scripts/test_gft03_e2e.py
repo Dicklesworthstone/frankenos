@@ -429,7 +429,7 @@ def run_lifetime(tool, efi, event, timeout):
         # Only the identified inputs and results belong in the transcript.
         for key in ("efi_sha256", "program_sha256", "volume_sha256", "before_sha256", "after_sha256",
                     "stop", "returncode", "firmware_sha256", "vars_template_sha256", "selector_sha256",
-                    "host_checks"):
+                    "host_checks", "held_ms"):
             if key in sample:
                 event[key] = sample[key]
     if disk is None:
@@ -471,7 +471,7 @@ def check_lifetime_terminal(arch, event):
 
 
 def native(tool, images, timeout):
-    from test_tier0_e2e import NativeInputs
+    from test_tier0_e2e import NativeInputs, wrong
 
     inputs = NativeInputs(tool, images, "scripts/test_gft03_e2e.py")
     tree = inputs.tree
@@ -501,6 +501,9 @@ def native(tool, images, timeout):
             event["first_divergence"] = type(exc).__name__
         else:
             event["status"] = "passed"
+        if event["status"] == "failed":
+            end = wrong(event, event["first_divergence"])
+            event.update(status=end["status"], first_divergence=end["detail"])
         event["elapsed_ms"] = int((time.monotonic() - began) * 1000)
     counts = Counter(e["status"] for e in events)
     seen = [e["arch"] for e in events]

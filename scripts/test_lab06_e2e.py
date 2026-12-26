@@ -1044,6 +1044,12 @@ class Lab06UnitTests(unittest.TestCase):
                 "t0 = time.monotonic()\n"
                 "assert read_blk(1, 0, 16) == b'FIRMWARE-SECTOR!' \n"
                 "assert time.monotonic() - t0 < 0.5\n"
+                "if how == 'slow':\n"
+                "    # fos-viy14: a busy host takes its time with a large answer.\n"
+                "    s.sendall(struct.pack('>IHHQQI', 0x25609513, 0, 0, 8, 2048, 1 << 21))\n"
+                "    time.sleep(0.7)\n"
+                "    assert struct.unpack('>IIQ', rx(16)) == (0x67446698, 0, 8)\n"
+                "    assert rx(1 << 21) == b'7' * (1 << 21)\n"
                 "os.write(1, b'FOS_BOOT:mmu x\\r\\n')\n"
                 "if how == 'silent':\n"
                 "    os.write(1, b'FOS_BOOT:ready x\\r\\n')\n"
@@ -1063,13 +1069,15 @@ class Lab06UnitTests(unittest.TestCase):
                 "s.sendall(struct.pack('>IHHQQI', 0x25609513, 0, 2, 7, 0, 0))\n"
             )
             fake.chmod(0o755)
-            for how, fault in (("waits", None), ("hasty", "the guest did not wait for its disk"),
+            for how, fault in (("waits", None), ("slow", None), ("hasty", "the guest did not wait for its disk"),
                                ("silent", "the disk was never held still and let go"),
                                ("bad", "the disk server failed: NBD client did not negotiate fixed newstyle")):
                 img = Path(scratch) / f"still-{how}.img"
                 raw_img = bytearray(4096)
                 raw_img[0:16] = b"FIRMWARE-SECTOR!"
                 raw_img[512:528] = b"GUEST-SECTOR-OK!"
+                if how == "slow":
+                    raw_img[2048:] = b"7" * (1 << 21)
                 img.write_bytes(raw_img)
                 still = x86.StillDisk()
                 still.SECONDS = 1.0
@@ -1120,6 +1128,96 @@ class Lab06UnitTests(unittest.TestCase):
                                           "t", "x86_64", "frm02-clean-1-current", [], "trap")
                 self.assertEqual(x86.suite_status(counts), expect)
                 self.assertEqual(counts["cases_unrun"], unrun)
+
+    def test_a_case_whose_disk_the_host_held_for_too_long_did_not_run(self) -> None:
+        # fos-viy14: the times come from QEMU's trace. The stand-in writes its lines as QEMU 11.1 does.
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        import frame_evidence as frame
+        import test_frm02_e2e as x86
+
+        source = (ROOT / "crates/nucleus/fos-nucleus-region/src/virtio_ring_io.rs").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"pub const WAIT_NS: u64 = ([0-9_]+);", source), ["30_000_000_000"])
+        self.assertEqual((lab06.DISK_WAIT_MS, frame.DISK_WAIT_MS), (30_000, 30_000))
+        for held_ms in (None, 0, 30_000, 31_000.0, True, "31000"):
+            self.assertIsNone(lab06.host_held(held_ms))
+        self.assertEqual(lab06.host_held(31_249), "the host held a disk request for 31.2 s, the kernel waits 30 s")
+
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import sys, time\n"
+            "from datetime import datetime, timezone\n"
+            "how = [a for a in sys.argv if a.startswith('how=')][0][4:]\n"
+            "trace = open(sys.argv[sys.argv.index('-D') + 1], 'w', buffering=1)\n"
+            "def line(event, request, ago=0.0):\n"
+            "    at = datetime.fromtimestamp(time.time() - ago, timezone.utc)\n"
+            "    return f'{at:%Y-%m-%dT%H:%M:%S.%f}Z {event} vdev 0x1 req {request} sector 0 nsectors 8\\n'\n"
+            "def say(*what):\n"
+            "    trace.write(line(*what))\n"
+            "READ, WRITE, DONE = 'virtio_blk_handle_read', 'virtio_blk_handle_write', 'virtio_blk_req_complete'\n"
+            "FILE, FILED = 'thread_pool_submit_aio', 'thread_pool_complete_aio'\n"
+            "print('BdsDxe: loading Boot0001\\nFOS_BOOT:loader x', flush=True)\n"
+            "if how == 'read': say(READ, '0xa', 31); say(READ, '0xb'); say(DONE, '0xb'); say(DONE, '0xa')\n"
+            "if how == 'write': say(WRITE, '0xa', 31); say(DONE, '0xa')\n"
+            "if how == 'flush': say(FILE, '0xa', 31); say(READ, '0xa'); say(DONE, '0xa'); say(FILED, '0xa'); say(DONE, '0xa')\n"
+            "if how == 'split':\n"
+            "    text = line(READ, '0xa', 31)\n"
+            "    trace.write(text[:40]); trace.flush(); time.sleep(1); trace.write(text[40:]); say(DONE, '0xa')\n"
+            "if how == 'below': say(READ, '0xa', 29); say(DONE, '0xa')\n"
+            "if how == 'again': say(READ, '0xa', 31); say(READ, '0xa'); say(DONE, '0xa')\n"
+            "if how == 'noise':\n"
+            "    trace.write('yesterdayZ virtio_blk_handle_read vdev 0x1 req 0xa sector 0\\nqemu: a word\\n')\n"
+            "    say('virtio_blk_reset', '0xa', 31); say(DONE, '0xa')\n"
+            "    trace.write('2026-12-26T03:58:23.814850Z virtio_blk_handle_read vdev 0x1 req 0xa')\n"
+            "if how == 'open': say(FILE, '0xa'); time.sleep(60)\n"
+            "if how == 'late': say(FILE, '0xa'); time.sleep(8); say(FILED, '0xa'); print('FOS_BOOT:handoff x')\n"
+            "while how == 'busy': say(READ, '0xa'); say(DONE, '0xa'); time.sleep(0.05)\n"
+        )
+        with mock.patch.object(lab06, "host_crowding", return_value=1.0), tempfile.TemporaryDirectory() as scratch, \
+                ThreadPoolExecutor() as pool:
+            fake = Path(scratch) / "qemu-held"
+            fake.write_text(script)
+            fake.chmod(0o755)
+
+            def boot(how):
+                return x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / f"{how}.img", "max",
+                                         ["how=" + how], "one", timeout_s=5.0, cap_s=10.0)
+
+            ends = {"read": (None, 31_000), "write": (None, 31_000), "flush": (None, 31_000), "split": (None, 31_000), "below": (None, 29_000),
+                    "again": (None, 0), "noise": (None, 0),
+                    # While the host has a request the guest's silence does not count. A guest that asks and
+                    # asks without a word is silent.
+                    "open": ("cap", 5_000), "late": (None, 7_900), "busy": ("quiet", 0)}
+            for (how, (stop, least)), res in zip(ends.items(), pool.map(boot, ends), strict=True):
+                with self.subTest(how=how):
+                    self.assertEqual((res["stop"], res["returncode"]), (stop, None if stop else 0))
+                    self.assertGreaterEqual(res["held_ms"], least - 1)
+                    self.assertLess(res["held_ms"], least + 5_500)
+                    self.assertIs(lab06.host_held(res["held_ms"]) is None, how not in ("read", "write", "flush", "split"))
+
+        inventory = x86.EXPECTED
+        clean = inventory.index("fos-64e-721-clean-boot-rdrand")
+        events = [dict(case=cid, step=i, run="current", tree="t", mode="pass", judged_verdict="passed", held_ms=31_000,
+                       attempt="frm02-clean-1-current" if i == clean + 1 else f"{i}-current", first_divergence=None)
+                  for i, cid in enumerate(inventory, 1)]
+        # A guest that did all it should stays passed, however long it waited.
+        self.assertEqual(x86.suite_status(x86.reconcile(inventory, events, "current", "t")), ("passed", 0))
+        held = dict(events[0], judged_verdict="failed", first_divergence="guest fell silent before shutdown")
+        for other, held_ms, expect, unrun in (
+            (events[1], 31_000, ("did-not-run", 2), [inventory[0]]), (events[1], 30_000, ("failed", 1), []),
+            (events[1], None, ("failed", 1), []), (dict(events[1], judged_verdict="failed"), 31_000, ("failed", 1), [inventory[0]]),
+        ):
+            counts = x86.reconcile(inventory, [dict(held, held_ms=held_ms), other, *events[2:]], "current", "t")
+            self.assertEqual((x86.suite_status(counts), counts["held"], counts["cases_unrun"]), (expect, unrun, len(unrun)))
+        # Without the clean case's capture its two replays did not run either.
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.object(x86, "current_git_tree", return_value="t"), \
+                mock.patch.dict(os.environ, {"FOS_FRAME_RUN": ""}):
+            rows = [dict(ev) for ev in events[:-3]]
+            rows[clean].update(judged_verdict="failed", first_divergence="guest fell silent before shutdown")
+            counts = x86.finish_suite(Path(scratch) / "events.jsonl", rows, inventory, "current", "t", "x86_64",
+                                      "frm02-clean-1-current", [], "trap")
+            self.assertEqual((x86.suite_status(counts), counts["cases_unrun"]), (("did-not-run", 2), 3))
 
     def test_frame_suites_require_unique_current_results_and_precise_refusal(self) -> None:
         import test_frm02_e2e as x86

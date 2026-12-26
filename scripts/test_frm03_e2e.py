@@ -376,6 +376,7 @@ def main() -> int:
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
                 "unreached": res["unreached"],
+                "held_ms": res["held_ms"],
                 "first_divergence": div,
             }
         )

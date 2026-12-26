@@ -55,6 +55,7 @@ from typing import Any, Callable, Iterator, NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_frm01 import staging_inputs
+from check_lab06 import host_held
 import rel01_milestone_observer as milestones
 
 FROZEN_CASES: tuple[tuple[str, str], ...] = (
@@ -1742,6 +1743,7 @@ def boot_again(event: dict[str, Any], made: PreparedGuest, required: tuple[str, 
                                  ["-object", f"filter-dump,id=wire,netdev=n0,file={wire}"], attempt, timeout_s,
                                  rel01_selector=made.selector)
     after, stop = again.read_bytes(), stop_kind(result)
+    event["held_ms"] = max(event["held_ms"], result["held_ms"])
     event["again"] = dict(stop=stop, markers=result["marker_lines"], after_sha256=hashlib.sha256(after).hexdigest(),
                           audit=audit_log(after), mode=event["mode"], replay_argv=result["argv"])
     if stop == "host" or (stop == "deadline" and deadline_unrun(result, written, after)):
@@ -1797,6 +1799,7 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     event.update(markers=lines, slot_lines=result["slot_lines"], proc_lines=result.get("proc_lines"),
                  stages=result["judged"]["stages_passed"], returncode=result["returncode"],
                  stop=stop_kind(result), first_stage=lines[0][9:].split(" ", 1)[0] if lines else None,
+                 held_ms=result["held_ms"],
                  after_sha256=hashlib.sha256(after).hexdigest(), replay_argv=result["argv"])
     grant = ("authority=validate init=withheld" if case not in GRANTED_CASES else
              "authority=execute init=pinned" if case in PROGRAM_CASES else
@@ -1933,7 +1936,8 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
             except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
                 event["detail"] = str(exc)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-                event.update(status="failed", detail=str(exc))
+                held = host_held(event.get("held_ms"))
+                event.update(status="did-not-run" if held else "failed", detail=f"{held}: {exc}" if held else str(exc))
             event["elapsed_ms"] = int((time.monotonic() - started) * 1000)
             # A passed case's disks are spent (~75 MB each, ~15 per run on $BIG_SCRATCH). Keep the
             # scratch of a case that failed or did not run, for its replay_argv.

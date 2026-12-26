@@ -846,7 +846,7 @@ def client_case(case, tool, efi, timeout, event):
     finally:
         for key in ("efi_sha256", "program_sha256", "volume_sha256", "before_sha256", "after_sha256",
                     "stop", "returncode", "firmware_sha256", "vars_template_sha256", "selector_sha256",
-                    "host_checks"):
+                    "host_checks", "held_ms"):
             if key in sample:
                 event[key] = sample[key]
     if disk is None:
@@ -930,7 +930,7 @@ def check_terminal(arch, case, event):
 
 
 def native(tool: Path, images: dict[str, Path | None], timeout: float) -> int:
-    from test_tier0_e2e import NativeInputs
+    from test_tier0_e2e import NativeInputs, wrong
 
     inputs = NativeInputs(tool, images, "scripts/test_gft03_e2e.py", "scripts/test_gft07_e2e.py")
     tree = inputs.tree
@@ -962,6 +962,9 @@ def native(tool: Path, images: dict[str, Path | None], timeout: float) -> int:
                 event["first_divergence"] = type(exc).__name__
             else:
                 event["status"] = "passed"
+            if event["status"] == "failed":
+                end = wrong(event, event["first_divergence"])
+                event.update(status=end["status"], first_divergence=end["detail"])
             event["elapsed_ms"] = int((time.monotonic() - began) * 1000)
     counts = Counter(row["status"] for row in events)
     # Use a separate inventory so deleting a launch cannot shrink the denominator.

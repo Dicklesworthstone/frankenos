@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -422,6 +423,77 @@ def host_crowding() -> float:
     return max(1.0, os.getloadavg()[0] / (os.cpu_count() or 1))
 
 
+# How long Nucleus waits for a disk request (WAIT_NS in fos-nucleus-region/src/virtio_ring_io.rs).
+DISK_WAIT_MS = 30_000
+# QEMU's trace events that begin (True) or end a request: the guest's own, and QEMU's work on the disk's
+# file. A flush begins only in the second kind.
+DISK_EVENTS = {"virtio_blk_handle_read": True, "virtio_blk_handle_write": True, "virtio_blk_req_complete": False,
+               "thread_pool_submit_aio": True, "thread_pool_complete_aio": False}
+_DISK_EVENT = re.compile(r"(\S+)Z (\w+) .*?\breq (0x[0-9a-f]+)\b")
+
+
+class DiskTrace:
+    """fos-viy14: how long the host took for the disk requests of one guest, from QEMU's own trace.
+    QEMU begins and ends every request, so a guest cannot make one look longer than it was."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.longest_ms = 0
+        self._open: dict[tuple[str, str], float] = {}
+        self._at, self._rest = 0, b""
+
+    def argv(self) -> list[str]:
+        return ["-msg", "timestamp=on", "-D", str(self.path),
+                *(arg for event in DISK_EVENTS for arg in ("-trace", event))]
+
+    def _took(self, begun: float, ended: float) -> None:
+        self.longest_ms = max(self.longest_ms, int((ended - begun) * 1000))
+
+    def _read(self) -> None:
+        try:
+            with self.path.open("rb") as trace:
+                trace.seek(self._at)
+                more = trace.read()
+        except OSError:
+            return
+        self._at += len(more)
+        *lines, self._rest = (self._rest + more).split(b"\n")
+        for line in lines:
+            match = _DISK_EVENT.match(line.decode("ascii", "replace"))
+            begins = DISK_EVENTS.get(match[2]) if match else None
+            if begins is None:
+                continue
+            try:
+                at = datetime.fromisoformat(match[1] + "+00:00").timestamp()
+            except ValueError:
+                continue
+            # QEMU uses the address of a finished request again.
+            request = (match[2].split("_", 1)[0], match[3])
+            if begins:
+                self._open[request] = at
+            elif request in self._open:
+                self._took(self._open.pop(request), at)
+
+    def held(self) -> float:
+        """For how many seconds the host has had the oldest request that is still open."""
+        self._read()
+        return time.time() - min(self._open.values()) if self._open else 0.0
+
+    def end(self) -> None:
+        """The guest is about to be judged. A request that is still open took at least until now."""
+        self._read()
+        for begun in self._open.values():
+            self._took(begun, time.time())
+
+
+def host_held(held_ms: object) -> str | None:
+    """fos-viy14: why a case that did not pass says nothing about the kernel, or None if it does. The kernel
+    gives a request up after DISK_WAIT_MS and is right to refuse what needs it."""
+    if type(held_ms) is not int or held_ms <= DISK_WAIT_MS:
+        return None
+    return f"the host held a disk request for {held_ms / 1000:.1f} s, the kernel waits {DISK_WAIT_MS // 1000} s"
+
+
 def capture_qemu_serial(argv: list[str], timeout_sec: float) -> tuple[int | None, bytes]:
     """Return the child status (None on deadline) and the exact serial stream."""
     rc, raw, _ = watch_qemu_serial(argv, timeout_sec, None)
@@ -429,13 +501,15 @@ def capture_qemu_serial(argv: list[str], timeout_sec: float) -> tuple[int | None
 
 
 def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
-                      still=None, *, observer=None) -> tuple[int | None, bytes, str | None]:
+                      still=None, *, observer=None,
+                      disk: DiskTrace | None = None) -> tuple[int | None, bytes, str | None]:
     """Run QEMU to its exit, to cap_sec, or (fos-t9jbc) until its serial stream has not grown for
     quiet_sec. Return the child status (None on either limit), the exact serial stream and the limit
     that ended it: "quiet", "cap" or None.
     Both limits are for a host with a processor for every thread. On a crowded one the firmware alone
     can stay silent for longer (fos-ay93u), so they grow with the most crowding seen during the run.
     That only delays giving up: a guest that prints too little still fails.
+    Silence does not count while the host has had one request of `disk` for a second or more (fos-viy14).
     `still` (fos-w6o81, fos-se9p4) receives the serial file descriptor before launch so it can
     inspect the serial stream synchronously when a guest disk request arrives.
     A REL.01 observer can copy the existing clock state to a nonblocking pipe.
@@ -450,17 +524,19 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=serial, stderr=subprocess.DEVNULL)
         rc = stop = None
         try:
-            start = last = time.monotonic()
+            start = last = waited = time.monotonic()
             seen, crowding = 0, 1.0
             while True:
                 now = time.monotonic()
                 size = os.fstat(serial.fileno()).st_size
                 if size != seen:
                     seen, last = size, now
+                if disk is not None and disk.held() >= 1.0:
+                    waited = now
                 crowding = max(crowding, host_crowding())
                 stop, limit = "cap", start + cap_sec * crowding
-                if quiet_sec is not None and last + quiet_sec * crowding < limit:
-                    stop, limit = "quiet", last + quiet_sec * crowding
+                if quiet_sec is not None and max(last, waited) + quiet_sec * crowding < limit:
+                    stop, limit = "quiet", max(last, waited) + quiet_sec * crowding
                 if observer is not None:
                     observer.publish(start, now, last, limit, stop, size)
                 if now >= limit:
@@ -476,6 +552,8 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
                 except subprocess.TimeoutExpired:
                     pass
         finally:
+            if disk is not None:
+                disk.end()
             if rc is None:
                 child.kill()
                 child.wait()

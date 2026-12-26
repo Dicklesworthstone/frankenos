@@ -2133,6 +2133,7 @@ def signed_guest(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeo
                                  netdev=network.netdev() if network is not None else frame.USER_NETWORK)
     after, lines = guest.image.read_bytes(), result["marker_lines"]
     event.update(stop=rel.stop_kind(result), returncode=result["returncode"], replay_argv=result["argv"],
+                 held_ms=result["held_ms"],
                  after_sha256=hashlib.sha256(after).hexdigest())
     if event["stop"] == "host" or event["stop"] == "deadline" and rel.deadline_unrun(result, guest.before, after):
         event["detail"] = "the host stopped QEMU" if event["stop"] == "host" else "the firmware never handed over"
@@ -2187,7 +2188,7 @@ def boot(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeout_s: fl
     finally:
         for key in ("efi_sha256", "program_sha256", "volume_sha256", "before_sha256", "after_sha256",
                     "stop", "returncode", "firmware_sha256", "vars_template_sha256", "selector_sha256",
-                    "host_checks", "stack_depth"):
+                    "host_checks", "stack_depth", "held_ms"):
             if key in sample:
                 event[key] = sample[key]
     if guest is None:
@@ -2214,6 +2215,14 @@ def boot(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeout_s: fl
                 raise ValueError("unexpected child clock")
             event["child_clock"] = clocks[0]
     return data
+
+
+def wrong(event: dict[str, Any], why: str) -> dict[str, str]:
+    """The end of a guest that did not do as Linux: no verdict if the host held its disk for too long (fos-viy14)."""
+    from check_lab06 import host_held
+
+    held = host_held(event.get("held_ms"))
+    return dict(status="did-not-run", detail=f"{held}: {why}") if held else dict(status="failed", detail=why)
 
 
 def check_child(tool, efi, timeout_s, rows, event, sample):
@@ -2257,9 +2266,13 @@ def check_programs(tool, efi, timeout_s, rows, event):
                 event.update(status="did-not-run", detail=detail)
         except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-            sample.update(status="failed", detail=detail)
-            event["problems"].append(f"{label}: {detail}")
-            event.update(status="failed", detail=event["problems"][0])
+            sample.update(wrong(sample, detail))
+            if sample["status"] == "failed":
+                failure = f"{label}: {detail}"
+                event["problems"].append(failure)
+                event.update(status="failed", detail=event["detail"] if event["status"] == "failed" else failure)
+            elif event["status"] == "passed":
+                event.update(status="did-not-run", detail=sample["detail"])
 
 
 def check_table(tool, efi, timeout_s, rows, program, entry, event):
@@ -2286,7 +2299,7 @@ def check_table(tool, efi, timeout_s, rows, program, entry, event):
         event.update(status="did-not-run", detail=detail)
         return
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        event["detail"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        event.update(wrong(event, str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
         return
     if data is None:
         event["status"] = "did-not-run"
@@ -2294,12 +2307,13 @@ def check_table(tool, efi, timeout_s, rows, program, entry, event):
     try:
         found, event["console_sha256"] = compare_guest(program, data, entry)
     except (KeyError, OSError, TypeError, ValueError) as exc:
-        event["detail"] = str(exc)
+        event.update(wrong(event, str(exc)))
         return
     problems = verdict(found, entry["open"])
-    event.update(status="failed" if problems else "passed", problems=problems, counts=counts(arch, found, rows),
+    event.update(problems=problems, counts=counts(arch, found, rows),
                  changed=[name for name, why in found.items() if (name in entry["open"]) != bool(why)],
-                 differences={name: why for name, why in found.items() if why}, detail=problems[0] if problems else "ok")
+                 differences={name: why for name, why in found.items() if why},
+                 **(wrong(event, problems[0]) if problems else dict(status="passed", detail="ok")))
     check_programs(tool, efi, timeout_s, rows, event)
 
 

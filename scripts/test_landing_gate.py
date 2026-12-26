@@ -4162,6 +4162,26 @@ class Landing(unittest.TestCase):
                 # The same rows do not get milder by calling the suite incomplete.
                 self.assertEqual(judged(2, output)[0], gate.FAIL)
 
+            # fos-viy14: a guest whose disk the host held for too long has no verdict either. Its row says so.
+            held = dict(held_ms=31_000, judged_verdict="failed", marker_lines=[], first_divergence="guest fell silent")
+            for returncode in (None, 0, 1):
+                counts, code, output = close(**{f"_{middle}": held | dict(returncode=returncode)})
+                verdict, rows = judged(code, output)
+                self.assertEqual((counts["held"], counts["cases_failed"], code, verdict),
+                                 ([roster[middle][0]], 0, 2, gate.MISSING))
+                self.assertEqual([at for at, row in enumerate(rows) if "held_ms" in row], [middle])
+                for rc in (0, 1):
+                    self.assertEqual(judged(rc, output)[0], gate.FAIL)
+                kept = output.splitlines()
+                body = gate.decode(kept[middle].removeprefix("row=frame "))
+                for wrong in (dict(held_ms=30_000), dict(held_ms=31_000.0), dict(held_ms=True), dict(held_ms=None),
+                              dict(returncode="0"), dict(unreached=True), dict(marker_lines=["FOS_BOOT:loader x"])):
+                    kept[middle] = "row=frame " + json.dumps(body | wrong)
+                    self.assertEqual(judged(2, "\n".join(kept))[0], gate.FAIL, wrong)
+            for fields in (held | dict(held_ms=30_000, returncode=0), held | dict(held_ms=None, returncode=0)):
+                counts, code, output = close(**{f"_{middle}": fields})
+                self.assertEqual((counts["cases_failed"], code, judged(code, output)[0]), (1, 1, gate.FAIL))
+
             def row(at, **changed):
                 body = gate.decode(lines[at].removeprefix("row=frame ")) | changed
                 return "row=frame " + json.dumps({k: v for k, v in body.items() if v != "drop"})
@@ -4671,7 +4691,7 @@ class Landing(unittest.TestCase):
                     b"".join([f"t0 {name}\n".encode("ascii") for name in linux[arch]["rows"]]))
             console = b"firmware\n" + header + body + tier.DONE
             ready = f"FOS_BOOT:ready {stamp} granule=4096 status=brought_up ok"
-            good = dict(returncode=0, timed_out=False, slot_lines=[verified, selected], proc_lines=[exited],
+            good = dict(returncode=0, timed_out=False, held_ms=0, slot_lines=[verified, selected], proc_lines=[exited],
                         marker_lines=[ready], console=console, argv=["PRIVATE"] + (["-icount", tier.CHILD_CLOCK] if child else []))
 
             def prepare(tool, image, sample, *args, elf=elf, digest=digest, **kwargs):
@@ -5052,6 +5072,79 @@ class Landing(unittest.TestCase):
             flipped = f"{int(buffers[0][:2], 16) ^ 1:02x}" + buffers[0][2:]
             self.assertIn("buffer 1 at 0", tier0.difference(row, [results, buffers], [results, [flipped, *buffers[1:]]]))
 
+    def test_tier0_has_no_verdict_on_a_guest_whose_disk_the_host_held(self):
+        """fos-viy14: for each of the three disks. The time comes from the run of QEMU, through the real `boot`."""
+        import test_frm02_e2e as frame
+        import test_rel01_e2e as rel
+
+        tier0, here = gate.tier0, Path(__file__)
+        stopped, held = "the program stopped in read", "the host held a disk request for 31.0 s"
+        good, late, wrong, slow = (None, 0), (None, 31_000), (stopped, 30_000), (stopped, 31_000)
+        for table, problems, child, busybox, expect, detail in (
+            (slow, [], good, good, ("did-not-run", None, None), held),
+            (wrong, [], good, good, ("failed", None, None), stopped),
+            (late, ["getpid"], good, good, ("did-not-run", "passed", "passed"), held),
+            ((None, 30_000), ["getpid"], good, good, ("failed", "passed", "passed"), "getpid"),
+            (good, [], slow, good, ("did-not-run", "did-not-run", "passed"), held),
+            (good, [], wrong, good, ("failed", "failed", "passed"), f"wait4 usage: {stopped}"),
+            (good, [], good, slow, ("did-not-run", "passed", "did-not-run"), held),
+            (good, [], good, wrong, ("failed", "passed", "failed"), f"BusyBox: {stopped}"),
+            # What another disk shows still counts, and is what the report names.
+            (late, ["getpid"], wrong, good, ("failed", "failed", "passed"), f"wait4 usage: {stopped}"),
+            (good, ["getpid"], slow, good, ("failed", "did-not-run", "passed"), "getpid"),
+            # A right answer stays right however long the host took.
+            (late, [], late, late, ("passed", "passed", "passed"), "ok"),
+        ):
+            def guest(_tool, efi, sample, elf, _timeout, _launch, extra, _done, volume):
+                why, sample["held_ms"] = busybox if volume is not None else child if extra else table
+                sample.update(efi_sha256=hashlib.sha256(efi.read_bytes()).hexdigest(),
+                              program_sha256=hashlib.sha256(elf).hexdigest())
+                if why is not None:
+                    raise ValueError(why)
+                return b"", b"", {"argv": extra}
+
+            def applet(event, *_rest):
+                event["applet_lines"] = []
+
+            with (self.subTest(table=table, problems=problems, child=child, busybox=busybox),
+                  mock.patch.object(frame, "current_git_tree", return_value="1" * 40),
+                  mock.patch.object(rel, "ext4_place", return_value=slice(0)),
+                  mock.patch.object(rel, "program_facts", return_value=""),
+                  mock.patch.object(gate.frame, "child_cpu"),
+                  mock.patch.multiple(tier0, signed_guest=guest, applet_program=lambda _arch: b"elf",
+                                      written=lambda _volume: b"", probe_observation=mock.DEFAULT,
+                                      applet_observation=applet, child_times=mock.DEFAULT,
+                                      compare_guest=lambda *_rest: ({}, ""), verdict=lambda *_rest: list(problems))):
+                [event] = tier0.run(here, {"x86_64": here}, 1.0)["events"]
+                self.assertEqual((event["status"], *(event.get(key, {}).get("status") for key in ("child", "busybox"))), expect)
+                self.assertTrue(event["detail"].startswith(detail), event["detail"])
+
+    def test_network_and_lifetime_guests_have_no_verdict_on_a_held_disk(self):
+        """fos-viy14, for the harnesses that start the same signed guest themselves."""
+        import test_frm02_e2e as frame
+        import test_gft03_e2e as lifetime
+        import test_gft07_e2e as network
+
+        here = Path(__file__)
+        for harness, cases in ((lifetime, 1), (network, 6)):
+            for held_ms, expect in ((31_000, (2, 0, cases)), (30_000, (1, cases, 0))):
+                def guest(_tool, _efi, sample, *_rest, **_options):
+                    sample["held_ms"] = held_ms
+                    raise ValueError("PRIVATE")
+
+                out = io.StringIO()
+                with (self.subTest(harness=harness.__name__, held_ms=held_ms),
+                      mock.patch.object(frame, "current_git_tree", return_value="1" * 40),
+                      mock.patch.object(gate.tier0, "signed_guest", side_effect=guest),
+                      mock.patch.object(gate.tier0, "applet_program", return_value=b"elf"),
+                      mock.patch.object(sys, "stdout", out)):
+                    status = harness.native(here, {"x86_64": here}, 1)
+                report = json.loads(out.getvalue())
+                self.assertEqual((status, report["cases_failed"], report["cases_missing"]), expect)
+                self.assertEqual({row["first_divergence"].startswith("the host held a disk") for row in report["events"]},
+                                 {held_ms > 30_000})
+                self.assertNotIn("PRIVATE", out.getvalue())
+
     def test_rel01_program_selection_and_guest_denominator(self):
         """fos-g7zzo. Inspect the CLI dispatch without executing or crediting any workload."""
         import io
@@ -5113,15 +5206,16 @@ class Landing(unittest.TestCase):
 
         # A passed case removes its scratch; a failed or unrun case keeps it for replay.
         with tempfile.TemporaryDirectory() as scratch:
-            outcomes = {"clean-1": "passed", "clean-2": ValueError("diverged"),
-                        "journal-mac": FileNotFoundError("no firmware")}
+            # fos-viy14: a wrong end has no verdict if the host held the disk for too long.
+            outcomes = {"clean-1": ("passed", 31_000), "clean-2": (ValueError("diverged"), 30_000),
+                        "journal-mac": (FileNotFoundError("no firmware"), None), "raw-missing": (ValueError("diverged"), 31_000)}
 
             def boot(_bin, _efi, event, *_rest):
                 root = Path(scratch) / event["case"]
                 root.mkdir()
                 (root / "guest.img").write_bytes(b"disk")
                 event["root"] = str(root)
-                outcome = outcomes[event["case"]]
+                outcome, event["held_ms"] = outcomes[event["case"]]
                 if isinstance(outcome, Exception):
                     raise outcome
                 event["status"] = outcome
@@ -5129,8 +5223,10 @@ class Landing(unittest.TestCase):
             with (mock.patch.object(rel, "planned_cases", return_value=tuple(outcomes)),
                   mock.patch.object(rel, "boot_generated", side_effect=boot)):
                 native = rel.run_guests(x86, {"x86_64": x86}, "scratch", "test")
-            self.assertEqual([row["status"] for row in native["events"]], ["passed", "failed", "did-not-run"])
-            self.assertEqual(sorted(p.name for p in Path(scratch).iterdir()), ["clean-2", "journal-mac"])
+            self.assertEqual([row["status"] for row in native["events"]], ["passed", "failed", "did-not-run", "did-not-run"])
+            self.assertEqual(native["events"][3]["detail"],
+                             "the host held a disk request for 31.0 s, the kernel waits 30 s: diverged")
+            self.assertEqual(sorted(p.name for p in Path(scratch).iterdir()), ["clean-2", "journal-mac", "raw-missing"])
 
         for arches, status in (
             ((), "did-not-run"), (("arm",), "failed"), (("aarch64", "aarch64"), "failed"),
@@ -5864,7 +5960,7 @@ class Landing(unittest.TestCase):
                 def stop(*args, **kwargs):
                     wire = Path(args[6][-1].split("file=")[-1])
                     wire.write_bytes(capture)
-                    return dict(argv=["PRIVATE ARGV"], returncode=0, timed_out=False,
+                    return dict(argv=["PRIVATE ARGV"], returncode=0, timed_out=False, held_ms=0,
                                 marker_lines=["FOS_BOOT:ready reason=PRIVATE fail"],
                                 console=b"PRIVATE CONSOLE" + (tier.DONE if complete else b""))
 
@@ -7092,7 +7188,8 @@ class Landing(unittest.TestCase):
             s_pass = base / "frm02-pass"
             s_pass.mkdir()
             img = s_pass / "case1.img"
-            for p in (img, test_frm02_e2e.console_path(img), img.with_suffix(".vars"), img.with_suffix(".writes")):
+            for p in (img, test_frm02_e2e.console_path(img), test_frm02_e2e.trace_path(img), img.with_suffix(".vars"),
+                      img.with_suffix(".writes")):
                 p.write_bytes(b"artifact")
             ev = s_pass / "events.jsonl"
             ev.write_text("{}\n", encoding="utf-8")
