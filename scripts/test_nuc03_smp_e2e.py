@@ -467,8 +467,11 @@ def main(argv: list[str] | None = None) -> int:
         programs = frm02.programs_lines(serial)
         sockets = 2 if _extra_args in (xcpu.X86_NUMA_12_ARGS, xcpu.ARM_NUMA_8_ARGS) else 1
         wrong = frm02.threads_divergence(lines, arch, attempt, ncpus, online, plan, sockets)
-        workload = {"configured_cpus": ncpus, "seed": plan[0], "rounds": plan[1], "threads": lines,
-                    "values": values, "programs": programs}
+        # They tell a processor that did not report in time from one that got lost on its way to the scheduler.
+        came_up = [line.strip() for line in serial.splitlines()
+                   if line.lstrip().startswith(("FOS_SMP:", "FOS_MM:smp"))]
+        workload = {"configured_cpus": ncpus, "seed": plan[0], "rounds": plan[1], "start": came_up,
+                    "threads": lines, "values": values, "programs": programs}
         ready = any("FOS_BOOT:ready" in line and line.rstrip().endswith(" ok") for line in serial.splitlines())
         if slip and slip.startswith("programs-"):
             # The threads' own work is done and sound. Then one line says what is wrong, that of the
