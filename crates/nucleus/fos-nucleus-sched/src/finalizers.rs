@@ -137,6 +137,18 @@ fn at_mut<T>(list: &mut FallibleVec<T>, at: usize) -> &mut T {
         .expect("a ticket or a search in this list named this entry")
 }
 
+/// Whole ns of service and the fraction to carry into the next interval.
+/// The rate is work / wall. For the 1/10 floor and 1/4 system share, work
+/// is at most 3 times a u64 weight and wall at most 40 times a u64 sum.
+/// Multiplying by the full elapsed time can overflow even u128. Divide the
+/// high word first and carry its remainder into the low word. Both partial
+/// numerators fit in 103 bits. No ns or fractional credit gets rounded up.
+fn service(elapsed: u64, work: u128, wall: u128, rest: u128) -> (u128, u128) {
+    let high = u128::from(elapsed >> 32) * work;
+    let low = u128::from(elapsed as u32) * work + rest + ((high % wall) << 32);
+    (((high / wall) << 32) + low / wall, low % wall)
+}
+
 impl FinalizerLane {
     pub fn new(cpu: CpuId) -> Self {
         Self {
@@ -179,6 +191,9 @@ impl FinalizerLane {
         now_ns: u64,
         budget: &mut AllocBudget,
     ) -> Result<(), SchedError> {
+        if weight == 0 {
+            return Err(SchedError::InvalidCapacity);
+        }
         let all = self
             .weights
             .checked_add(weight)
@@ -186,8 +201,6 @@ impl FinalizerLane {
         for at in 0..self.groups.len() {
             let (id, _) = self.groups.as_slice()[at];
             self.settle(Some(id), now_ns);
-            // It counts in parts of the old weights.
-            at_mut(&mut self.groups, at).1.rest = 0;
             if !self.fits(Some(id), all, now_ns, 0) {
                 return Err(SchedError::FinalizerOvercommitted);
             }
@@ -197,6 +210,11 @@ impl FinalizerLane {
 
     /// Add a group that [`Self::admits_group`] has let in.
     pub fn add_group(&mut self, id: GroupId, weight: u64, now_ns: u64) {
+        // Fractions are in units of the old weight sum. Discard them
+        // only once every CPU and allocation has accepted the change.
+        for at in 0..self.groups.len() {
+            at_mut(&mut self.groups, at).1.rest = 0;
+        }
         let place = self.groups.as_slice().partition_point(|(g, _)| *g < id);
         let account = Account {
             weight,
@@ -587,9 +605,9 @@ impl FinalizerLane {
         };
         let passed = now_ns.saturating_sub(account.settled_ns);
         account.settled_ns = account.settled_ns.max(now_ns);
-        let total = u128::from(passed) * work + account.rest;
-        account.rest = total % wall;
-        let (mut paid, mut owes, mut at) = (total / wall, false, 0);
+        let (mut paid, rest) = service(passed, work, wall, account.rest);
+        account.rest = rest;
+        let (mut owes, mut at) = (false, 0);
         while at < self.due.len() {
             if self.group_of(&self.due.as_slice()[at]) != group {
                 at += 1;
@@ -627,9 +645,16 @@ impl FinalizerLane {
                 Err(_) => return false,
             },
         };
+        let rest = if weights == self.weights {
+            account.rest
+        } else {
+            0
+        };
         let in_time = |window: u64, demand: u128| {
-            let room = u128::from(window.saturating_sub(FINALIZER_DELAY_NS));
-            window < least_ns || demand * wall <= room * work + account.rest
+            // Compare whole ns. Cross-multiplying an oversized request can
+            // wrap to zero even though the group has no room for it.
+            let room = window.saturating_sub(FINALIZER_DELAY_NS);
+            window < least_ns || demand <= service(room, work, wall, rest).0
         };
         let due = self.due.as_slice().iter();
         let mut due = due

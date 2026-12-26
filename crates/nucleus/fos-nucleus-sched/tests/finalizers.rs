@@ -422,6 +422,20 @@ fn fos_lwt2_storms_catch_each_planted_mistake() {
         let found = (0..100).find_map(|seed| Some((seed, storm(seed, plant).err()?)));
         let (seed, said) = found.unwrap_or_else(|| panic!("nobody found {plant:?}"));
         assert!(said.contains(words), "{plant:?}, seed {seed}: {said}");
+        if let Ok(run) = std::env::var("FOS_G1_RUN") {
+            let rule = if said.starts_with("late: ") {
+                "late"
+            } else if said.starts_with("above the ceiling by ") {
+                "ceiling"
+            } else if said == "an idle CPU leaves cleanup waiting" {
+                "idle"
+            } else {
+                "unknown"
+            };
+            // Each seed starts a fresh world. The first failure is one-based.
+            let step = seed + 1;
+            println!("row=g1-observation {run} storm-{plant:?} {step} {step} {rule}");
+        }
         println!("Simulated control {plant:?}: seed {seed}, {said}");
     }
 }
@@ -467,16 +481,52 @@ fn under_siege(lane: &mut FinalizerLane, mut now_ns: u64, end_ns: u64) -> u64 {
 fn fos_lwt2_only_the_group_that_asks_for_too_much_is_refused() {
     let over = Err(SchedError::FinalizerOvercommitted);
     assert_eq!(FINALIZER_DELAY_NS, 5_050_000);
+    assert_eq!(
+        lane(&[]).admits_group(0, 0, &mut AllocBudget::unlimited()),
+        Err(SchedError::InvalidCapacity)
+    );
+    // A single group gets 3/40 of the window after the initial delay,
+    // regardless of its weight. The first rejected product is 5 * 2^128.
+    let (mut refusals, mut saturated) = (0, 0);
+    for weight in [1 << 63, u64::MAX, 1] {
+        let mut wide = lane(&[weight]);
+        for amount in [1 << 62, u64::MAX, 371_251] {
+            let oversized = wide.reserve(work(Some(1), 0, amount), 0);
+            assert_eq!(oversized, over);
+            refusals += usize::from(oversized == over);
+        }
+        wide.reserve(work(Some(1), 0, 371_250), 0).unwrap();
+        let extra = wide.reserve(work(Some(1), 0, 1), 0);
+        assert_eq!(extra, over);
+        saturated += usize::from(extra == over);
+    }
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!("row=g1-observation {run} cleanup-wide {refusals} 0 {saturated}");
+    }
+
     let mut one = lane(&[100]);
     let all = one.reserve(work(Some(1), 0, 371_250), 0).unwrap();
-    assert_eq!(one.reserve(work(Some(1), 0, 1), 0), over);
+    let short = one.reserve(work(Some(1), 0, 1), 0);
+    assert_eq!(short, over);
     // Longer windows have more room. The work of the short one counts there too.
-    assert_eq!(one.reserve(work(Some(1), 1, 750_001), 0), over);
+    let long = one.reserve(work(Some(1), 1, 750_001), 0);
+    assert_eq!(long, over);
     one.reserve(work(Some(1), 1, 750_000), 0).unwrap();
     assert_eq!(one.reserve(work(Some(1), 1, 1), 0), over);
     // The system does not notice, and has its own limit.
-    one.reserve(work(None, 0, 123_750), 0).unwrap();
-    assert_eq!(one.reserve(work(None, 0, 1), 0), over);
+    let system = one.reserve(work(None, 0, 123_750), 0);
+    system.unwrap();
+    let extra = one.reserve(work(None, 0, 1), 0);
+    assert_eq!(extra, over);
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} cleanup-admission 4 0 {:?},{:?},{},{:?}",
+            short.unwrap_err(),
+            long.unwrap_err(),
+            system.is_ok(),
+            extra.unwrap_err()
+        );
+    }
     // What is given back is free again.
     one.release(all).unwrap();
     one.reserve(work(Some(1), 0, 371_250), 0).unwrap();
@@ -524,6 +574,76 @@ fn fos_lwt2_only_the_group_that_asks_for_too_much_is_refused() {
 #[test]
 fn fos_lwt2_work_done_early_still_costs_the_part_of_its_group() {
     let over = Err(SchedError::FinalizerOvercommitted);
+    // The same promise must become available after the same elapsed time
+    // at every weight. The long interval crosses the u128 product limit.
+    let duration = 371_250;
+    let long = (u64::MAX / 3) * 2 + 1;
+    let mut repaid = 0;
+    for weight in [1 << 63, u64::MAX, 1] {
+        let mut wide = lane(&[weight]);
+        let request = work(Some(1), 0, duration);
+        let ticket = wide.reserve(request, 0).unwrap();
+        wide.close(ticket, 0, 0).unwrap();
+        let run = wide.next(0, Some(7)).unwrap();
+        assert_eq!(run.run_ns, duration);
+        wide.ran(run, duration, true).unwrap();
+        assert_eq!(wide.reserve(request, duration), over);
+        let later = wide.reserve(request, duration + long);
+        later.unwrap();
+        repaid += usize::from(later.is_ok());
+    }
+
+    // At 371_250 ns the group has paid 27_843 and 3/4 ns. A refused
+    // weight change must leave it the fraction. Exactly 343_406 and
+    // 1/4 more ns of service are available by 4_950_000 ns.
+    let mut one = lane(&[100]);
+    let request = work(Some(1), 0, duration);
+    let ticket = one.reserve(request, 0).unwrap();
+    one.close(ticket, 0, 0).unwrap();
+    let run = one.next(0, Some(7)).unwrap();
+    one.ran(run, duration, true).unwrap();
+    let mut budget = AllocBudget::unlimited();
+    let refused = one.admits_group(100, duration, &mut budget);
+    assert_eq!(refused, Err(SchedError::FinalizerOvercommitted));
+    let early = one.reserve(request, 4_949_999);
+    assert_eq!(early, over);
+    let exact = one.reserve(request, 4_950_000);
+    exact.unwrap();
+
+    // The old remainder of 30/40 cannot be spent as 30/80. At 10 ns
+    // the proposed half share could pay only 185_624 and 5/8 ns.
+    let mut full = lane(&[1]);
+    let half = work(Some(1), 0, 185_625);
+    let ticket = full.reserve(half, 0).unwrap();
+    full.close(ticket, 0, 0).unwrap();
+    let split = full.admits_group(1, 10, &mut budget);
+    assert_eq!(split, Err(SchedError::FinalizerOvercommitted));
+
+    // A smaller debt lets the change go through. Ten ns of debt
+    // at 3/80 take 267 ns to pay under the new weights.
+    let mut light = lane(&[1]);
+    let ticket = light.reserve(work(Some(1), 0, 10), 0).unwrap();
+    light.close(ticket, 0, 0).unwrap();
+    let run = light.next(0, Some(7)).unwrap();
+    light.ran(run, 10, true).unwrap();
+    light.admits_group(1, 10, &mut budget).unwrap();
+    light.add_group(2, 1, 10);
+    let before = light.reserve(half, 276);
+    assert_eq!(before, over);
+    let after = light.reserve(half, 277);
+    after.unwrap();
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} cleanup-credit {repaid} 0 {:?},{:?},{},{:?},{:?},{}",
+            refused.unwrap_err(),
+            early.unwrap_err(),
+            exact.is_ok(),
+            split.unwrap_err(),
+            before.unwrap_err(),
+            after.is_ok()
+        );
+    }
+
     let mut two = lane(&[100, 100]);
     // Half of three quarters of a tenth of 4.95 ms.
     let full = 185_625;
@@ -606,12 +726,26 @@ fn fos_lwt2_the_order_and_the_rests_of_one_lane() {
     let run = one.next(0, Some(7)).unwrap();
     assert_eq!(run.ticket, first);
     one.ran(run, 90_000, true).unwrap();
-    assert_eq!(one.next(150_000, Some(5)), None);
-    assert_eq!(one.raise(last, 8), Err(SchedError::InvalidPriority));
+    let before = one.next(150_000, Some(5));
+    assert_eq!(before, None);
+    let invalid = one.raise(last, 8);
+    assert_eq!(invalid, Err(SchedError::InvalidPriority));
     one.raise(last, 5).unwrap();
     one.raise(last, 3).unwrap();
-    assert_eq!(one.next(150_000, Some(6)), None);
-    assert_eq!(one.next(150_000, Some(5)).unwrap().ticket, last);
+    let higher = one.next(150_000, Some(6));
+    assert_eq!(higher, None);
+    let chosen = one.next(150_000, Some(5)).unwrap();
+    assert_eq!(chosen.ticket, last);
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} cleanup-priority 4 0 {},{:?},{},{},{}",
+            before.is_some(),
+            invalid.unwrap_err(),
+            higher.is_some(),
+            chosen.ticket == last,
+            chosen.run_ns
+        );
+    }
 
     // An idle CPU helps while this one rests. That makes the rest here no longer.
     let mut one = lane(&[100]);
