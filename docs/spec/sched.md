@@ -180,8 +180,24 @@ now. If it finds none, it idles. A CPU that had no thread before then reports th
 the caller dispatches again. Until then the CPU counts as idle, so that others can still
 call it, also for cleanup, which gives memory back.
 
+**Direct switch (§8.6, `fos-5gru`).** `switch_to` is for a thread that calls another one and
+waits for its answer. It wakes the other thread and blocks the caller. If the other one slept
+on this CPU, it runs at once, without a choice and without the queue. It goes on with the rest
+of the caller's turn, so two threads that call each other keep the CPU from the others for no
+longer than one that never stops. If both are of one group, the slot goes from one to the other
+in a new generation, and no other CPU sees it empty. If not, the caller's slot goes to whoever
+waits for it, and the other thread needs a free one of its own group.
+
+It takes the ordinary way instead, through the queue and the next dispatch, if the other thread
+is awake or slept elsewhere, if its budget is spent, if the CPU is leased to another group, if
+the turn or the budget of the caller is over, if its group has no slot for it, or if a thread
+that is ready here would take the CPU from it at once. What is still in the inbox does not count;
+then the next deadline is now. A refusal leaves the caller where it was. The turn counts once,
+for the caller. The other thread is charged for its own time. The caller's budget goes along only
+with `ADOPT_ON_RECEIVE` (NUC.07), and core tags and teams come with NUC.04.
+
 `SchedCore` covers threads, groups, slots, their budgets and finalizers. It does not
-have region timers (NUC.10) or direct switches yet. `Scheduler` has them, for one
+have region timers (NUC.10) yet. `Scheduler` has them, for one
 caller that owns all CPUs. Both use the same functions for the order of threads, the
 wake placement, the charge, the group clocks and the finalizer lane. The boot image
 runs its kernel threads on `SchedCore` (`fos-gmu0o.3.2`, [smp.md](smp.md)). The
@@ -670,7 +686,11 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
 * `fos-5gru`: delay virtual-CPU slot relinquishment; reject simultaneous direct
   dispatch and stale handoff generations before acknowledgment. A sibling that takes the
   slot over on the same CPU gets a new generation, and nobody can confirm that an occupied
-  slot has been left.
+  slot has been left. Let threads call each other, in one group and between two: they have one
+  turn and one slot at a time, a thread that waits gets the CPU when that turn is over, and a
+  group whose thread was called after a long sleep has no more than its share. Take the ordinary
+  way for each reason that there is, and check after each refusal that nothing has changed. In
+  the race above, half of the threads that block call another one.
 * `fos-dej1`, claims: give the holder of a lock its slot from the weakest of the threads that
   have one on other CPUs, whatever lane that is in, and from nobody who is as strong. Change the
   strength of an occupant while the claim is on its way, and take both steps of each side in

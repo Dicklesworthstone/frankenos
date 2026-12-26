@@ -384,6 +384,11 @@ OBSERVATIONS |= {
         "siblings": r"\[\(Some\(1\), ([0-9]+)\), \(Some\(2\), (?!\1\))([0-9]+)\), "
                     r"\(Some\(1\), (?!(?:\1|\2)\))([0-9]+)\), \(Some\(2\), (?!(?:\1|\2|\3)\))[0-9]+\)\]",
         "used-token": re.escape("Err(StaleSlotHandoff) Err(StaleSlotHandoff)"),
+        # Threads 1 and 2 call each other within one turn, in a group with one slot and with two. Each time
+        # the slot is left, confirmed and entered. Thread 2 has had it before.
+        "calls": re.escape("[[(Some(1), 5), (Some(2), 8), (Some(1), 11), (Some(2), 14), (None, 16)], "
+                           "[(Some(1), 5), (Some(2), 8), (Some(1), 11), (Some(2), 14), (None, 16)]]"),
+        "refused-calls": re.escape("Err(InvalidThread) Err(WakePending)"),
     },
     PRI2: {
         "sweep": re.escape("[Some(1), Some(10), Some(11), Some(12), Some(20)]"),
@@ -536,7 +541,8 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
         due.extend(("thread that changes its CPU", "no free slot"))
         if name == "race, Mixed":
             due.extend((
-                "wake before the block", "slot left in two steps", "slot left after the next dispatch",
+                "wake before the block", "call that goes straight on", "call that waits for a dispatch",
+                "slot left in two steps", "slot left after the next dispatch",
                 "refused by a full inbox", "budget spent", "no memory", "goes on without memory", "region refused",
                 "region without a place", "region that takes its place along",
                 "region cleaned by its own CPU", "region cleaned by another CPU",
@@ -1023,6 +1029,9 @@ SAID = {
         "refused Err(SlotBusy) Err(StaleSlotHandoff) [StaleSlotHandoff, StaleSlotHandoff]", "taken Some(2)",
         "siblings [(Some(1), 1), (Some(2), 2), (Some(1), 3), (Some(2), 4)]",
         "used-token Err(StaleSlotHandoff) Err(StaleSlotHandoff)",
+        "calls [[(Some(1), 5), (Some(2), 8), (Some(1), 11), (Some(2), 14), (None, 16)], "
+        "[(Some(1), 5), (Some(2), 8), (Some(1), 11), (Some(2), 14), (None, 16)]]",
+        "refused-calls Err(InvalidThread) Err(WakePending)",
     ],
     PRI2: [
         "sweep [Some(1), Some(10), Some(11), Some(12), Some(20)]",
@@ -1170,6 +1179,7 @@ def run_self_test() -> int:
             (GRU5, "generations", ("1 2 3", "1 2 2")), (GRU5, "refused", ("Err(SlotBusy)", "Ok(())")),
             (GRU5, "taken", ("Some(2)", "None")), (GRU5, "siblings", ("(Some(2), 4)", "(Some(2), 2)")),
             (GRU5, "used-token", ("Err(StaleSlotHandoff) Err", "Ok(()) Err")),
+            (GRU5, "calls", ("(Some(2), 8)", "(Some(2), 6)")), (GRU5, "refused-calls", ("Err(WakePending)", "Ok(None)")),
             (PRI2, "sweep", ("Some(12), Some(20)", "Some(20), Some(12)")), (PRI2, "storm", ("[1, 20,", "[20, 1,")),
             (PRI2, "storm-without-boost", ("12, 20, 21]]", "20, 12, 21]]")), (PRI2, "levels", ("3, 2]]", "2, 3]]")),
         ):

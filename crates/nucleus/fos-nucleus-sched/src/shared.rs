@@ -1429,6 +1429,134 @@ impl SchedCore {
         self.put_away(port, ThreadState::Blocked, Some(seen), keep_slot, at)
     }
 
+    /// The running thread waits for a wake as after [`Self::block`], and `to` is woken. If `to`
+    /// slept on this CPU and nothing here goes before it, it runs at once, without a choice and
+    /// without the queue (§8.6). It goes on with the turn of the caller and with its slot, if
+    /// that is of its group. So threads that call each other keep the CPU from the others for no
+    /// longer than a single one could.
+    ///
+    /// The answer is that of a dispatch. If there is none, `to` is awake in the ordinary way:
+    /// call [`Self::tick`] for the next thread. After a refusal the running thread goes on. If
+    /// that is because a wake came for it (`WakePending`), `to` is awake all the same.
+    pub fn switch_to<M: IrqMask>(
+        &self,
+        port: &mut CpuPort,
+        now_ns: u64,
+        to: ThreadId,
+        seen: u64,
+        budget: &mut AllocBudget,
+        at: At<'_, M>,
+    ) -> Result<Option<TickOutcome>, SchedError> {
+        self.advance(port, now_ns)?;
+        let me = self.cpu(port.cpu)?;
+        let caller = port.current.as_ref().ok_or(SchedError::WrongState)?;
+        let (group, rest_ns, ended) = (caller.group, caller.slice_remaining_ns, caller.ended);
+        let over = rest_ns == 0 || caller.budget.active_ns() == 0;
+        // For `to`, if it has to wait here beside the caller.
+        self.make_room(me, budget, at)?;
+        let taken = self.rouse(port, me, to, at)?;
+        if taken.is_none() {
+            port.kicks |= self.wake(to, at)?.map_or(0, |cpu| 1 << cpu);
+        }
+        let away = self.put_away(port, ThreadState::Blocked, Some(seen), true, at);
+        let mut left = away.as_ref().ok().and_then(|(_, left)| *left);
+        if let Some(mut t) = taken {
+            let goes = away.is_ok() && !over && !self.outranked(me, &t, at);
+            let slot = goes.then(|| self.slot_after(&t, &mut left, port.cpu));
+            let priority = t.effective_priority();
+            if let Some(slot) = slot.flatten() {
+                t.slice_remaining_ns = rest_ns;
+                let ended = if t.group == group {
+                    ended
+                } else {
+                    Ended::Nothing
+                };
+                self.enters_group(port, me, &t, t.group != group, &locked(&me.queue, at));
+                port.runs(t, slot, ended);
+                // Whatever has come in since the last dispatch waits for the next one.
+                port.again |= !self.says(me, u64::from(priority) + 1, at);
+                self.confirm_left(port, left);
+                let queue = locked(&me.queue, at);
+                self.wait_for_slots(port, &queue, at);
+                self.claim_slots(port, &queue, at);
+                drop(queue);
+                self.take_seat(port, at);
+                return self.outcome(port, me, at).map(Some);
+            }
+            self.join(port, me, t, at);
+            if away.is_err() {
+                let own = self.kick_for(port.cpu, priority, at);
+                port.kicks |= own.map_or(0, |cpu| 1 << cpu);
+            }
+        }
+        self.confirm_left(port, left);
+        away.map(|_| None)
+    }
+
+    /// Wake a thread that slept on this CPU and may run here, and take it out of its cell.
+    /// `None` if it does not sleep, or not here.
+    fn rouse<M: IrqMask>(
+        &self,
+        port: &mut CpuPort,
+        me: &CpuShared,
+        tid: ThreadId,
+        at: At<'_, M>,
+    ) -> Result<Option<ThreadRecord>, SchedError> {
+        let mut cell = self.cell(tid, at)?;
+        // Its registers are saved, because the caller has been loaded here since.
+        let here = |t: &mut ThreadRecord| {
+            t.state == ThreadState::Blocked
+                && t.last_cpu == port.cpu
+                && t.budget.active_ns() != 0
+                && me.topology.admits(t.group)
+        };
+        let Some(mut t) = cell.record.take_if(here) else {
+            return Ok(None);
+        };
+        cell.wake_gen += 1;
+        t.wake_gen = cell.wake_gen;
+        let requests = cell.moves_to(Some(port.cpu));
+        drop(cell);
+        requests.apply(&mut t, &mut port.next_seq);
+        Ok(Some(t))
+    }
+
+    /// Whether a thread that is ready here would take the CPU from this one at once.
+    fn outranked<M: IrqMask>(&self, me: &CpuShared, t: &ThreadRecord, at: At<'_, M>) -> bool {
+        let queue = locked(&me.queue, at);
+        queue
+            .ready
+            .as_slice()
+            .iter()
+            .any(|other| preempts(other, t))
+    }
+
+    /// The slot in which `t` goes on: the one that was just left, if that is of its group, or
+    /// else a free one. `None` if its group has none for it.
+    fn slot_after(
+        &self,
+        t: &ThreadRecord,
+        left: &mut Option<SlotRelinquishToken>,
+        cpu: CpuId,
+    ) -> Option<Option<(SlotId, u64)>> {
+        let (_, group) = self.group(t.group)?;
+        if let Some((_, id, _)) = left.take_if(|(own, ..)| *own == t.group) {
+            let slot = group.slots.get(id)?;
+            // As if its CPU had confirmed that it is empty and `t` had entered it.
+            let generation = slot.next_generation(2);
+            slot.occupant.store(t.id + 1, Ordering::Release);
+            return Some(Some((id, generation)));
+        }
+        group.enter(t.id, cpu)
+    }
+
+    /// The slot that a thread of this CPU has left is empty, and goes to whoever waits for it.
+    fn confirm_left(&self, port: &mut CpuPort, left: Option<SlotRelinquishToken>) {
+        if let Some(token) = left {
+            port.kicks |= self.ack_slot_relinquish(token, port.cpu).unwrap_or(0);
+        }
+    }
+
     /// The running thread ends. Call [`Self::tick`] for the next one.
     pub fn exit<M: IrqMask>(
         &self,
@@ -1548,7 +1676,19 @@ impl SchedCore {
         self.take_seat(port, at);
         self.pass_on_slots(port);
         self.send_on(port, me, at);
+        match short {
+            Some(err) if port.current.is_none() && port.loaded.is_none() => Err(err),
+            _ => self.outcome(port, me, at),
+        }
+    }
 
+    /// What the caller has to do now that the choice is made, and until when.
+    fn outcome<M: IrqMask>(
+        &self,
+        port: &mut CpuPort,
+        me: &CpuShared,
+        at: At<'_, M>,
+    ) -> Result<TickOutcome, SchedError> {
         let from = port.loaded;
         let next = port.current.as_ref().map(|t| {
             let slice = t.wall_slice_ns(me.topology.capacity);
@@ -1582,12 +1722,6 @@ impl SchedCore {
         port.switching = next.map(|(tid, ..)| tid) != from;
         if !port.switching {
             self.leave_rest(port, me, at);
-        }
-        if let Some(err) = short
-            && next.is_none()
-            && from.is_none()
-        {
-            return Err(err);
         }
         Ok(TickOutcome {
             action,
@@ -1725,9 +1859,7 @@ impl SchedCore {
             .unwrap_or_default()
     }
 
-    /// A woken thread enters the queue. A group that had nothing to do on any
-    /// CPU starts no further back than the groups that have work here at this
-    /// priority, so that sleep gives no credit (§8.3).
+    /// A woken thread enters the queue.
     fn join<M: IrqMask>(
         &self,
         port: &mut CpuPort,
@@ -1740,30 +1872,43 @@ impl SchedCore {
         t.last_cpu = port.cpu;
         t.on_queue_cpu = Some(port.cpu);
         t.ready_since_ns = port.now_ns;
-        let own = self.group(t.group).map(|(place, _)| place);
         let mut queue = locked(&me.queue, at);
-        if let Some(place) = own {
-            let part = &me.parts.as_slice()[place];
-            let slept = self
-                .cpus
-                .as_slice()
-                .iter()
-                .all(|cpu| cpu.parts.as_slice()[place].members.load(Ordering::Relaxed) == 0);
-            let others = queue.ready.as_slice().iter().chain(&port.current);
-            let first = others
-                .filter(|o| slept && o.group != t.group)
-                .filter(|o| o.effective_priority() == t.effective_priority())
-                .filter_map(|o| self.clock(port, me, self.group(o.group)?.0))
-                .min();
-            if let (Some(first), Some(clock)) = (first, self.clock(port, me, place)) {
-                let behind = u64::try_from(first.saturating_sub(clock)).unwrap_or(u64::MAX);
-                let raised = part.raised_ns.load(Ordering::Relaxed);
-                part.raised_ns
-                    .store(raised.saturating_add(behind), Ordering::Relaxed);
-            }
-            part.members.fetch_add(1, Ordering::Relaxed);
-        }
+        self.enters_group(port, me, &t, true, &queue);
         queue.put(t, &me.count);
+    }
+
+    /// A woken thread counts for its group on this CPU. If the group had nothing to do on any
+    /// CPU, it starts no further back than the groups that have work here at this priority, so
+    /// that sleep gives no credit (§8.3). With `came` false it has not slept: the thread takes
+    /// the place of one that left just now.
+    fn enters_group(
+        &self,
+        port: &CpuPort,
+        me: &CpuShared,
+        t: &ThreadRecord,
+        came: bool,
+        queue: &RunQueue,
+    ) {
+        let Some((place, _)) = self.group(t.group) else {
+            return;
+        };
+        let part = &me.parts.as_slice()[place];
+        let mut cpus = self.cpus.as_slice().iter();
+        let slept = came
+            && cpus.all(|cpu| cpu.parts.as_slice()[place].members.load(Ordering::Relaxed) == 0);
+        let others = queue.ready.as_slice().iter().chain(&port.current);
+        let first = others
+            .filter(|o| slept && o.group != t.group)
+            .filter(|o| o.effective_priority() == t.effective_priority())
+            .filter_map(|o| self.clock(port, me, self.group(o.group)?.0))
+            .min();
+        if let (Some(first), Some(clock)) = (first, self.clock(port, me, place)) {
+            let behind = u64::try_from(first.saturating_sub(clock)).unwrap_or(u64::MAX);
+            let raised = part.raised_ns.load(Ordering::Relaxed);
+            part.raised_ns
+                .store(raised.saturating_add(behind), Ordering::Relaxed);
+        }
+        part.members.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Look at the queue of this CPU once, and switch if another thread wins.

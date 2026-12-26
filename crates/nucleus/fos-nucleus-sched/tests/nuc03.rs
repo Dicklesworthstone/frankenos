@@ -1955,6 +1955,11 @@ fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff()
     check_slot_oracle();
     check_slot_generations();
     check_used_tokens();
+    check_calls_within_a_turn();
+    check_calls_between_groups();
+    check_calls_that_wait();
+    check_refused_calls();
+    check_calls_give_no_credit();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -2138,6 +2143,344 @@ fn check_used_tokens() {
     let twice = s.core.ack_slot_relinquish(second, 0);
     observed("used-token", format!("{after_another:?} {twice:?}"));
     assert_eq!([after_another, twice], [stale; 2]);
+}
+
+/// The running thread of a CPU goes to sleep.
+fn sleeps(s: &mut SharedTurns, cpu: usize) -> u64 {
+    let (at, port) = (quiet(cpu, &s.mask), &mut s.ports[cpu]);
+    let seen = s.core.wakes_of(port.current().unwrap().id, at).unwrap();
+    s.core.block(port, s.now, seen, false, at).unwrap().0
+}
+
+/// The running thread of a CPU calls `to` at this time. Whether that one runs there at once.
+fn calls(s: &mut SharedTurns, cpu: usize, to: u64, now_ns: u64) -> Result<bool, SchedError> {
+    s.now = now_ns;
+    let (at, port) = (quiet(cpu, &s.mask), &mut s.ports[cpu]);
+    let caller = port.current().unwrap().id;
+    let seen = s.core.wakes_of(caller, at).unwrap();
+    let mut budget = AllocBudget::unlimited();
+    let next = s.core.switch_to(port, s.now, to, seen, &mut budget, at)?;
+    let Some(next) = next else {
+        assert_eq!(port.current().map(|t| t.id), None, "the caller waits");
+        return Ok(false);
+    };
+    s.due = deadline_of(next.action);
+    let DispatchAction::Switch {
+        from: Some(from),
+        to: runs,
+        ..
+    } = next.action
+    else {
+        panic!("{next:?}");
+    };
+    assert_eq!((from, runs), (caller, to));
+    s.core.switched(port, at).unwrap();
+    Ok(true)
+}
+
+/// CPU 0 has thread 2 of `group`, which sleeps there, and thread 1 of group 1, which runs.
+fn caller_and_server(groups: usize, slots: Option<usize>, server: ThreadSpec) -> SharedTurns {
+    let mut s = shared_turns(3, &vec![100; groups], slots);
+    s.add(server);
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+    assert_eq!(sleeps(&mut s, 0), 2);
+    s.add(stays(1, 4, LaneKind::Ready, 0));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    s
+}
+
+/// The same, but thread 2 has used up its time to the last nanosecond.
+fn caller_and_spent_server(exhaustion: ExhaustionPolicy) -> SharedTurns {
+    let mut s = shared_turns(1, &[100], None);
+    let remaining_ns = 1_000;
+    s.add(ThreadSpec {
+        budget: BudgetMode::Own {
+            remaining_ns,
+            exhaustion,
+        },
+        ..stays(2, 4, LaneKind::Ready, 0)
+    });
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+    s.now += remaining_ns;
+    assert_eq!(sleeps(&mut s, 0), 2);
+    s.add(stays(1, 4, LaneKind::Ready, 0));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    s
+}
+
+/// Threads 1 and 2 call each other. Each runs at once, although thread 3 has waited longer, but
+/// together they have one turn and one slot. (`fos-5gru`, §8.6)
+fn check_calls_within_a_turn() {
+    use LaneKind::Ready;
+    let mut handed = Vec::new();
+    for slots in [None, Some(1), Some(2)] {
+        let mut s = caller_and_server(1, slots, stays(2, 4, Ready, 0));
+        let end = s.due.unwrap();
+        for (id, cpu) in [(3, 0), (4, 1), (5, 2)] {
+            s.add(stays(id, 4, Ready, cpu));
+        }
+        assert_eq!(looks(&mut s, 0), (Some(1), 0));
+        let beside = [looks(&mut s, 1).0, looks(&mut s, 2).0];
+        let wanted = match slots {
+            None => [Some(4), Some(5)],
+            Some(1) => [None, None],
+            Some(_) => [Some(4), None],
+        };
+        assert_eq!(beside, wanted);
+        let slot = |s: &SharedTurns| s.core.slots_of(1).next();
+        let mut had = vec![slot(&s)];
+        for (part, to) in [(1, 2), (2, 1), (3, 2)] {
+            let now = end - (4 - part) * DEFAULT_TIMESLICE_NS / 4;
+            assert_eq!(calls(&mut s, 0, to, now), Ok(true), "slots {slots:?}");
+            assert_eq!(s.due, Some(end), "still the turn of thread 1");
+            assert_eq!(s.ports[0].take_kicks(), 0, "nobody else gets the slot");
+            had.push(slot(&s));
+        }
+        s.look(0, end);
+        let next = s.ports[0].current().map(|t| t.id);
+        let kicks = s.ports[0].take_kicks();
+        had.push(slot(&s));
+        match slots {
+            None => {
+                assert_eq!((next, kicks), (Some(3), 0));
+                assert_eq!(had, [None; 5]);
+            }
+            // The turn is over, and so a CPU that waits for the slot gets it.
+            Some(count) => {
+                assert_eq!((next, kicks), (None, 1 << count));
+                let had: Vec<_> = had.into_iter().flatten().collect();
+                let first = had[0].1;
+                let owners = [Some(1), Some(2), Some(1), Some(2)];
+                for ((has, owner), turn) in had.iter().zip(owners).zip(0..) {
+                    assert_eq!(*has, (owner, first + 3 * turn));
+                }
+                assert_eq!(had[4], (None, first + 11));
+                handed.push(had);
+            }
+        }
+    }
+    observed("calls", format!("{handed:?}"));
+
+    // A call counts as a wake. Whoever ran for it does not sleep with the count from before.
+    let mut s = caller_and_server(1, None, stays(2, 4, Ready, 0));
+    let before = s.core.wakes_of(2, quiet(0, &s.mask)).unwrap();
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(true));
+    let (at, port) = (quiet(0, &s.mask), &mut s.ports[0]);
+    let slept = s.core.block(port, s.now, before, false, at);
+    assert_eq!(slept, Err(SchedError::WakePending));
+}
+
+/// The caller's slot goes to whoever waits for it if the other thread is of another group. That
+/// one needs a slot of its own.
+fn check_calls_between_groups() {
+    use LaneKind::Ready;
+    let of = |group, new| ThreadSpec { group, ..new };
+    let server = of(2, stays(2, 4, Ready, 0));
+    let mut s = caller_and_server(2, Some(1), server);
+    let end = s.due.unwrap();
+    for (id, cpu) in [(3, 0), (4, 1), (5, 1)] {
+        s.add(stays(id, 4, Ready, cpu));
+    }
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    assert_eq!(looks(&mut s, 1), (None, 0));
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(true));
+    assert_eq!(s.ports[0].take_kicks(), 1 << 1, "CPU 1 waits for the slot");
+    assert_eq!(looks(&mut s, 1), (Some(4), 0));
+    // Thread 3 has waited since for the slot that CPU 0 had before, and CPU 1 knows that.
+    s.look(1, end + DEFAULT_TIMESLICE_NS / 2);
+    assert_eq!(
+        s.ports[1].take_kicks(),
+        1 << 0,
+        "CPU 0 waits for a slot too"
+    );
+
+    // The other group has no slot.
+    let mut s = caller_and_server(2, Some(1), server);
+    s.add(of(2, stays(6, 4, Ready, 1)));
+    assert_eq!(looks(&mut s, 1), (Some(6), 0));
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(false));
+    assert_eq!(looks(&mut s, 0), (None, 0));
+    assert_eq!(s.core.slots_of(1).next().unwrap().0, None);
+    assert_eq!(sleeps(&mut s, 1), 6);
+    assert_eq!(s.ports[1].take_kicks(), 1 << 0);
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+
+    // A thread that is weaker than the caller can have a slot that somebody claims.
+    let mut s = caller_and_server(1, Some(1), stays(2, 3, Ready, 0));
+    s.add(stays(9, 3, Ready, 1));
+    s.lends(9, 4);
+    s.lends(1, 5);
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    assert_eq!(looks(&mut s, 1), (None, 0));
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(true));
+    assert_eq!(s.due, Some(s.now), "CPU 0 has to look again");
+    assert_eq!(looks(&mut s, 0), (None, 1 << 1));
+    assert_eq!(looks(&mut s, 1), (Some(9), 0));
+
+    // CPU 0 has claimed a slot of group 2 for thread 7, and now something more urgent runs there.
+    let mut s = caller_and_server(3, Some(1), of(3, stays(2, 6, Ready, 0)));
+    s.add(of(2, stays(6, 4, Ready, 1)));
+    assert_eq!(looks(&mut s, 1), (Some(6), 0));
+    s.add(of(2, stays(7, 3, Ready, 0)));
+    s.lends(7, 5);
+    assert_eq!(looks(&mut s, 0), (Some(1), 1 << 1));
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(true));
+    assert_eq!(looks(&mut s, 1), (Some(6), 0), "nobody claims it any more");
+}
+
+/// If the other thread cannot go on in the turn of the caller, it wakes in the ordinary way.
+fn check_calls_that_wait() {
+    use LaneKind::Ready;
+    // Thread 3 waits here and is stronger than the one that is called.
+    let mut s = caller_and_server(1, None, stays(2, 3, Ready, 0));
+    s.lends(1, 5);
+    s.add(stays(3, 4, Ready, 0));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(false));
+    assert_eq!(looks(&mut s, 0), (Some(3), 0));
+    assert_eq!(sleeps(&mut s, 0), 3);
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+
+    // The turn of the caller is over, and thread 3 has waited longer.
+    let mut s = caller_and_server(1, None, stays(2, 4, Ready, 0));
+    let end = s.due.unwrap();
+    s.add(stays(3, 4, Ready, 0));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    assert_eq!(calls(&mut s, 0, 2, end), Ok(false));
+    assert_eq!(looks(&mut s, 0), (Some(3), 0));
+
+    // It slept on another CPU, or is awake already.
+    let mut s = shared_turns(2, &[100], None);
+    for (id, cpu) in [(1, 0), (2, 1)] {
+        s.add(stays(id, 4, Ready, cpu));
+        assert_eq!(looks(&mut s, cpu), (Some(id), 0));
+    }
+    assert_eq!(sleeps(&mut s, 1), 2);
+    assert_eq!(looks(&mut s, 1), (None, 0));
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(false));
+    assert_eq!(s.ports[0].take_kicks(), 1 << 1);
+    assert_eq!(looks(&mut s, 1), (Some(2), 0));
+    assert_eq!(looks(&mut s, 0), (None, 0));
+
+    let mut s = caller_and_server(1, None, stays(2, 4, Ready, 0));
+    s.core.wake(2, quiet(0, &s.mask)).unwrap();
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(false));
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+
+    // Something more urgent has come in, and the CPU has not looked since.
+    let mut s = caller_and_server(1, None, stays(2, 4, Ready, 0));
+    s.add(stays(3, 5, Ready, 0));
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(true));
+    assert_eq!(s.due, Some(now), "CPU 0 has to look again");
+    assert_eq!(looks(&mut s, 0), (Some(3), 0));
+
+    // It has no time of its own left, and the caller's turn gives it none.
+    let mut s = caller_and_spent_server(ExhaustionPolicy::Throttle);
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(false));
+    assert_eq!(looks(&mut s, 0), (None, 0));
+    s.core.refill(2, 1_000, quiet(0, &s.mask)).unwrap();
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+}
+
+/// A refused call leaves the caller where it was.
+fn check_refused_calls() {
+    use LaneKind::Ready;
+    let server = || stays(2, 4, Ready, 0);
+    let mut s = caller_and_server(1, Some(1), server());
+    let now = s.now;
+    let unknown = calls(&mut s, 0, 77, now);
+    assert_eq!(unknown, Err(SchedError::InvalidThread));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    let now = s.now;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(true));
+
+    // Nobody can wake a thread that has failed for want of time.
+    let mut s = caller_and_spent_server(ExhaustionPolicy::Fail);
+    let now = s.now;
+    let spent = calls(&mut s, 0, 2, now);
+    assert_eq!(spent, Err(SchedError::BudgetExhausted));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+
+    // A wake for the caller has come. Thread 2 is awake all the same.
+    let mut s = caller_and_server(1, Some(1), server());
+    let at = quiet(0, &s.mask);
+    let seen = s.core.wakes_of(1, at).unwrap();
+    s.core.wake(1, at).unwrap();
+    let mut budget = AllocBudget::unlimited();
+    let port = &mut s.ports[0];
+    let late = s.core.switch_to(port, s.now, 2, seen, &mut budget, at);
+    assert_eq!(late, Err(SchedError::WakePending));
+    observed("refused-calls", format!("{unknown:?} {late:?}"));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    assert_eq!(sleeps(&mut s, 0), 1);
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+
+    // It is stronger than the caller, so this CPU has to look again.
+    let mut s = caller_and_server(1, Some(1), stays(2, 5, Ready, 0));
+    let at = quiet(0, &s.mask);
+    let port = &mut s.ports[0];
+    let late = s.core.switch_to(port, s.now, 2, 99, &mut budget, at);
+    assert_eq!(late, Err(SchedError::WakePending));
+    assert_eq!(looks(&mut s, 0), (Some(2), 1 << 0));
+
+    // There is no memory for one more thread in the queue.
+    let mut s = caller_and_server(1, Some(1), server());
+    let mut refused = 0;
+    for id in 10..20 {
+        s.add(stays(id, 3, Ready, 0));
+        assert_eq!(looks(&mut s, 0), (Some(1), 0));
+        let at = quiet(0, &s.mask);
+        let seen = [1, 2].map(|id| s.core.wakes_of(id, at).unwrap());
+        let mut none = AllocBudget::fail_from(1);
+        let port = &mut s.ports[0];
+        match s.core.switch_to(port, s.now, 2, seen[0], &mut none, at) {
+            Err(SchedError::OutOfMemory) => {
+                refused += 1;
+                assert_eq!(seen, [1, 2].map(|id| s.core.wakes_of(id, at).unwrap()));
+                assert_eq!(looks(&mut s, 0), (Some(1), 0));
+                let now = s.now;
+                assert_eq!(calls(&mut s, 0, 2, now), Ok(true));
+            }
+            got => {
+                assert!(matches!(got, Ok(Some(_))), "{got:?}");
+                s.core.switched(&mut s.ports[0], at).unwrap();
+            }
+        }
+        let now = s.now;
+        assert_eq!(calls(&mut s, 0, 1, now), Ok(true));
+    }
+    assert_ne!(refused, 0);
+}
+
+/// A group whose thread slept for long while it was not called has no more than its share after
+/// that.
+fn check_calls_give_no_credit() {
+    let slice = DEFAULT_TIMESLICE_NS;
+    let of = |group, new| ThreadSpec { group, ..new };
+    let mut s = caller_and_server(2, None, of(2, stays(2, 4, LaneKind::Ready, 0)));
+    s.add(stays(3, 4, LaneKind::Ready, 0));
+    for turn in 1..=50 {
+        s.look(0, turn * slice);
+        assert_ne!(s.ports[0].current().unwrap().id, 2);
+    }
+    if s.ports[0].current().unwrap().id == 3 {
+        s.look(0, 51 * slice);
+    }
+    let start = s.now;
+    assert_eq!(calls(&mut s, 0, 2, start), Ok(true));
+    let ran = (1..=20).map(|turn| s.turn(0, start + turn * slice));
+    let others = ran.filter(|id| *id == 3).count();
+    assert!((9..=11).contains(&others), "{others} of 20");
 }
 
 fn check_leased_handoff() {

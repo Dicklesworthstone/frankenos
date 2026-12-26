@@ -2551,6 +2551,8 @@ struct Racer<'a> {
     owed: Vec<(u64, u64)>,
     /// The slot of a thread that has blocked, until its CPU says that it has left it.
     leaves: Option<SlotRelinquishToken>,
+    /// A call has gone straight to the other thread, and this CPU has not loaded that yet.
+    goes_on: Option<TickOutcome>,
 }
 
 impl Racer<'_> {
@@ -3072,10 +3074,12 @@ impl Racer<'_> {
         let mut left: Option<(u64, bool)> = None;
         let mut gives_up = false;
         while !self.race.over() && !stopped() {
+            // An interrupt that has come during a call waits for the dispatch after it.
+            let calls = self.goes_on.is_some();
             self.cpu(|cpu| {
                 cpu.executes = None;
                 cpu.inside = true;
-                cpu.kicked = false;
+                cpu.kicked &= calls;
                 cpu.again = false;
             });
             self.pay_debts();
@@ -3092,10 +3096,12 @@ impl Racer<'_> {
                 AllocBudget::unlimited()
             };
             let (core, at) = (&self.race.core, self.at);
-            let got = if gives_up && port.current().is_some() {
-                core.yield_current(port, now, &mut budget, at)
-            } else {
-                core.tick(port, now, &mut budget, at)
+            let got = match self.goes_on.take() {
+                Some(outcome) => Ok(outcome),
+                None if gives_up && port.current().is_some() => {
+                    core.yield_current(port, now, &mut budget, at)
+                }
+                None => core.tick(port, now, &mut budget, at),
             };
             let outcome = match got {
                 Ok(outcome) => outcome,
@@ -3368,17 +3374,27 @@ impl Racer<'_> {
         if !early && has_letters() {
             return None;
         }
-        {
+        let calls = self.below(2) == 0;
+        let callee = {
             let mut seen = self.race.account();
-            if !keeps_slot {
+            // Most often one that slept here, because only that one can go on at once.
+            let sleepers = seen.runners.iter().filter(|(_, t)| t.known && t.sleeps);
+            let callee = sleepers.max_by_key(|(_, t)| t.last == Some(me));
+            let callee = callee.map(|(&id, _)| id).filter(|_| calls);
+            if !keeps_slot || callee.is_some() {
                 seen.cpus[me].executes = None;
             }
             if let Some(t) = seen.runners.get_mut(&id) {
                 t.sleeps = true;
             }
-        }
+            callee
+        };
         let now = self.now();
-        match self.race.core.block(port, now, wakes, keeps_slot, self.at) {
+        let got = match callee {
+            Some(to) => self.call(port, now, to, wakes).map(|()| (id, None)),
+            None => self.race.core.block(port, now, wakes, keeps_slot, self.at),
+        };
+        match got {
             Ok((_, token)) => {
                 if self.race.slip != Slip::Slot {
                     self.pause("race_slot");
@@ -3411,6 +3427,51 @@ impl Racer<'_> {
                 None
             }
         }
+    }
+
+    /// The running thread writes to another one and waits for the answer. If the scheduler
+    /// refuses that, it goes on as after a wake, and the letter is there all the same.
+    fn call(
+        &mut self,
+        port: &mut CpuPort,
+        now: u64,
+        to: u64,
+        wakes: u64,
+    ) -> Result<(), SchedError> {
+        if let Some(t) = self.race.account().runners.get_mut(&to) {
+            t.mail += 1;
+        }
+        let mut budget = if self.below(8) == 0 {
+            AllocBudget::fail_from(1)
+        } else {
+            AllocBudget::unlimited()
+        };
+        let core = &self.race.core;
+        let got = core.switch_to(port, now, to, wakes, &mut budget, self.at);
+        match got {
+            Ok(next) => {
+                let mut seen = self.race.account();
+                seen.became_ready(to);
+                seen.tally.hit(if next.is_some() {
+                    "call that goes straight on"
+                } else {
+                    "call that waits for a dispatch"
+                });
+                drop(seen);
+                self.goes_on = next;
+                return Ok(());
+            }
+            Err(SchedError::WakePending) => self.race.account().became_ready(to),
+            Err(SchedError::OutOfMemory | SchedError::InboxFull) => self.owe(to, 0),
+            Err(SchedError::BudgetExhausted) => self.owe(to, 1 + MS),
+            Err(error) => {
+                let mut seen = self.race.account();
+                if seen.runners.get(&to).is_some_and(|t| !t.ended) {
+                    seen.blame(|| format!("call of {to}: {error:?}"));
+                }
+            }
+        }
+        Err(SchedError::WakePending)
     }
 
     fn leave_slot(&mut self, how: &'static str) {
@@ -3581,6 +3642,7 @@ pub fn race(seed: u64, scene: Scene, slip: Slip) -> Result<RaceOutcome, String> 
             ),
             owed: Vec::new(),
             leaves: None,
+            goes_on: None,
         };
         if scene == Scene::Holders {
             racer.cpu(|cpu| cpu.inside = true);

@@ -305,6 +305,8 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
         } else {
             &[
                 "wake before the block",
+                "call that goes straight on",
+                "call that waits for a dispatch",
                 "slot left in two steps",
                 "slot left after the next dispatch",
                 "refused by a full inbox",
