@@ -3916,6 +3916,31 @@ class Landing(unittest.TestCase):
         want[2] = (names[2], 101, names[2], done)
         self.assertEqual(receipts, want)
 
+    def test_a_guest_suite_may_take_longer_than_a_lane_and_still_ends(self):
+        # fos-gmu0o.11: on a crowded host suites that passed took longer than a lane may take.
+        manifest = dict(self.expected, run=str(uuid.uuid4()), commands={
+            "fmt": ["cargo", "fmt"], "efi-aarch64": ["rch", "exec", "build"], "FRM.03 QEMU aarch64": ["python3", "frm03"],
+            "NET.01 QEMU TCP/HTTP aarch64": ["python3", "nic"]})
+        limits = {}
+
+        def invoke(command, **options):
+            limits[command[-1]] = options["timeout"]
+            if command[-1] == "nic":
+                raise subprocess.TimeoutExpired(command, options["timeout"], output=b"partial")
+            return subprocess.CompletedProcess(command, 0, receipt("completed") if command[-1] == "build" else b"", b"")
+
+        with mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                mock.patch.object(gate, "matching_overlay", return_value=True), \
+                mock.patch.object(gate, "efi_product", return_value="c" * 64), \
+                mock.patch.object(gate, "verify_source", return_value=True), \
+                mock.patch.object(gate, "record", side_effect=lambda manifest, *receipt: receipt), \
+                mock.patch("builtins.print"), mock.patch.object(gate.sys, "stderr", io.StringIO()):
+            receipts = gate.execute(manifest, [], timeout=100)["receipts"]
+        self.assertEqual(limits, dict(fmt=100, build=100, frm03=400, nic=400))
+        # One that takes even longer did not run. Its lane has no exit status.
+        self.assertEqual([(name, rc) for name, rc, *_ in receipts],
+                         [("fmt", 0), ("efi-aarch64", 0), ("FRM.03 QEMU aarch64", 0), ("NET.01 QEMU TCP/HTTP aarch64", None)])
+
     def test_frame_rechecks_guest_identity_and_first_divergence(self):
         manifest = dict(self.expected, run=str(uuid.uuid4()))
         loader = ("loader slot=0 trial=0 exit_boot_services=1 bootinfo_validated=1 "

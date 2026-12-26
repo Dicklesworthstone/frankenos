@@ -84,6 +84,9 @@ OFFLOAD_TRIES = 12
 OFFLOAD_PAUSE = 300
 # Lanes that this machine sends out at the same time.
 OFFLOAD_AT_ONCE = 8
+# A guest suite may take so many times the limit of a lane. It gives each guest a limit of its own and stretches that on
+# a crowded host. With the plain limit, suites that had passed there counted as not run (fos-gmu0o.11).
+GUESTS_TAKE = 4
 G2_TARGET_DIR = "target-g2"
 G2_BIN = f"{G2_TARGET_DIR}/aarch64-apple-darwin/debug/fos-mir-gate"
 LAB02_BUILD = "fos-lab-host-build"
@@ -5529,7 +5532,8 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
                 print(f"running {name}", flush=True)
                 began = time.monotonic()
                 try:
-                    p = subprocess.run(command, cwd=cwd, timeout=timeout,
+                    limit = timeout * GUESTS_TAKE if name in guests else timeout
+                    p = subprocess.run(command, cwd=cwd, timeout=limit,
                                        stdout=subprocess.PIPE, stderr=stderr, env=env)
                 finally:
                     tell_times(name, since, time.monotonic() - began)
