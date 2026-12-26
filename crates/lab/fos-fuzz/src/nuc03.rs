@@ -169,6 +169,8 @@ struct Seen {
     in_sweep: bool,
     /// Runs because its group had to leave the cancel lane.
     broke: bool,
+    /// Runs because the holders of locks had to let others go first.
+    whole: bool,
     /// Turns of its group and level that went to others while it waited to cancel.
     waited: u32,
     /// The most cancel-lane threads of its group and level in its queue meanwhile.
@@ -259,6 +261,9 @@ pub struct Judge {
     /// Cancellations in a row for each group, level and queue: the turns of its CPU, and thefts.
     /// No campaign gives a group a single slot, where a theft counts as a turn.
     streak: BTreeMap<(u64, u8, usize, bool), u32>,
+    /// In the same way, the turns in a row of threads with a lock that others wait for, if the
+    /// group has a cap.
+    holders: BTreeMap<(u64, u8, usize, bool), u32>,
     /// For each group, level and CPU, how long the group waits for a turn.
     waits: BTreeMap<(u64, u8, usize), Wait>,
     /// When each CPU last worked for each group.
@@ -285,6 +290,7 @@ impl Judge {
             groups: BTreeMap::new(),
             threads: BTreeMap::new(),
             streak: BTreeMap::new(),
+            holders: BTreeMap::new(),
             waits: BTreeMap::new(),
             served: BTreeMap::new(),
             reach: None,
@@ -434,6 +440,7 @@ impl Judge {
                 slice_left: DEFAULT_TIMESLICE_NS,
                 in_sweep: false,
                 broke: false,
+                whole: false,
                 waited: 0,
                 crowd: 0,
                 moves: 0,
@@ -519,7 +526,7 @@ impl Judge {
         }
         let t = self.seen(id);
         t.place = if gone { Place::Gone } else { Place::Parked };
-        t.broke = false;
+        (t.broke, t.whole) = (false, false);
         if t.slice_left == 0 {
             t.slice_left = DEFAULT_TIMESLICE_NS;
         }
@@ -865,13 +872,14 @@ impl Judge {
     }
 
     /// A slice may be cut short by a higher level, a boosted lock holder, or a cancellation
-    /// that finds an ordinary thread which did not just break a streak (§8.3).
+    /// that finds an ordinary thread which did not just break a streak (§8.3). Whoever runs
+    /// because the lock holders had their share gives way to a higher level only.
     fn displaces(&self, to: u64, cur: u64) -> bool {
         let (new, old) = (&self.threads[&to], &self.threads[&cur]);
         match new.level().cmp(&old.level()) {
             Ordering::Greater => true,
             Ordering::Less => false,
-            Ordering::Equal if new.group != old.group => false,
+            Ordering::Equal if new.group != old.group || old.whole => false,
             Ordering::Equal if new.boosted() != old.boosted() => new.boosted(),
             Ordering::Equal => new.cancels() && old.want == Want::Ready && !old.broke,
         }
@@ -888,12 +896,21 @@ impl Judge {
     ) {
         let (group, level) = (self.threads[&to].group, self.level(to));
         let sweeping = self.sweeping(queue, to);
+        let count = (group, level, queue, queue != cpu);
+        // With a cap the holders of locks go first, and after a long run of theirs the others.
+        let peers = |id: &u64| {
+            let t = &self.threads[id];
+            t.group == group && t.level() == level
+        };
+        let run = self.holders.get(&count).copied().unwrap_or(0);
+        let turn_of = |id: &u64| self.threads[id].boosted() == (run < CANCEL_STREAK_LIMIT);
+        let split =
+            self.groups[&group].cap.is_some() && here.iter().filter(|id| peers(id)).any(turn_of);
         let first = |cancel: bool| {
             here.iter()
                 .copied()
                 .filter(|id| {
-                    let t = &self.threads[id];
-                    t.group == group && t.level() == level && t.cancels() == cancel
+                    peers(id) && (!split || turn_of(id)) && self.threads[id].cancels() == cancel
                 })
                 .min_by_key(|&id| {
                     let t = &self.threads[&id];
@@ -915,7 +932,6 @@ impl Judge {
                     }
                 })
         };
-        let count = (group, level, queue, queue != cpu);
         let streak = self.streak.get(&count).copied().unwrap_or(0);
         let (cancel, ordinary) = (first(true), first(false));
         let due = if streak >= CANCEL_STREAK_LIMIT {
@@ -932,7 +948,7 @@ impl Judge {
             _ => Oracle::Order,
         };
         let detail = format!(
-            "runs {to} ({:?}) before {due:?} ({:?}) after {streak} cancellations",
+            "runs {to} ({:?}) before {due:?} ({:?}) after {streak} cancellations, {run} holders",
             want(to),
             due.map(want)
         );
@@ -994,7 +1010,7 @@ impl Judge {
         let (arrival, now) = (self.arrive(), self.clock[cpu]);
         let t = self.seen(id);
         t.slice_left = DEFAULT_TIMESLICE_NS;
-        t.broke = false;
+        (t.broke, t.whole) = (false, false);
         t.forget_wait();
         if t.left() != 0 {
             t.arrival = arrival;
@@ -1022,6 +1038,8 @@ impl Judge {
         let theft = queue != cpu;
         let t = &self.threads[&to];
         let (group, level, cancels) = (t.group, t.level(), t.cancels());
+        // With a cap the holders of locks and the others take turns, by a rule of their own.
+        let holds = self.groups[&group].cap.map(|_| t.boosted());
         let beside = cancels && !t.in_sweep && self.sweeping(queue, to);
         let new_sweep = cancels && !t.in_sweep && !beside;
         let peers = self.ids(|t| {
@@ -1032,7 +1050,8 @@ impl Judge {
         for id in peers.into_iter().filter(|&id| id != to) {
             let t = self.seen(id);
             t.in_sweep |= new_sweep;
-            t.waited += u32::from(!(theft && t.pinned));
+            let apart = holds.is_some_and(|holds| holds != t.boosted());
+            t.waited += u32::from(!(theft && t.pinned || apart));
             t.crowd = t.crowd.max(crowd);
             let bound = 2 * t.crowd + (2 * t.crowd).div_ceil(CANCEL_STREAK_LIMIT);
             if t.waited >= bound {
@@ -1045,6 +1064,23 @@ impl Judge {
         let streak = self.streak.entry((group, level, queue, theft)).or_insert(0);
         let broke = !cancels && *streak >= CANCEL_STREAK_LIMIT;
         *streak = if cancels { *streak + 1 } else { 0 };
+        let mut whole = false;
+        if let Some(holds) = holds {
+            let run = self
+                .holders
+                .entry((group, level, queue, theft))
+                .or_insert(0);
+            whole = !holds && *run >= CANCEL_STREAK_LIMIT;
+            *run = match (holds, *run) {
+                (false, _) => 0,
+                // Nobody else was there.
+                (true, CANCEL_STREAK_LIMIT..) => 1,
+                (true, run) => run + 1,
+            };
+            if holds {
+                self.tally.hit("turn of a lock holder under a cap");
+            }
+        }
         if new_sweep {
             self.tally.hit("sweep");
         }
@@ -1058,7 +1094,7 @@ impl Judge {
         t.place = Place::Running(cpu);
         t.last = cpu;
         t.in_sweep = false;
-        t.broke = broke;
+        (t.broke, t.whole) = (broke, whole);
         t.moves = 0;
         t.forget_wait();
         if queue != cpu && !self.threads[&to].asked.is_empty() {
@@ -2066,6 +2102,8 @@ pub enum Slip {
     None,
     /// Some interrupts between CPUs do not arrive.
     Kick,
+    /// No interrupt arrives while a thread runs.
+    Busy,
     /// A CPU reports the switch before it has saved the registers.
     Switched,
     /// A thread looks for letters first and reads its wake count after that.
@@ -2082,6 +2120,45 @@ pub enum Slip {
     Rest,
     /// Nobody hears that a CPU wants help with cleanup.
     Help,
+}
+
+/// What the threads of a race do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scene {
+    /// They come, block and end, and anything can change from outside.
+    Mixed,
+    /// None sleeps before the end, and nothing changes from outside. Then every thread has to get
+    /// its turns.
+    Crowd,
+    /// None sleeps before the end or leaves its CPU, and there are fewer slots than CPUs. Only
+    /// the locks change that a thread holds and somebody waits for.
+    Holders,
+}
+
+/// How fast a race goes on.
+struct Pace {
+    /// A thread runs for fewer steps than this before its CPU dispatches again.
+    burst: u64,
+    /// One of so many dispatches begins with a change from outside.
+    dispatches: u64,
+    /// One of so many looks of an idle CPU makes one.
+    looks: u64,
+}
+
+impl Scene {
+    /// Holders run long and their locks change seldom. A CPU that misses the call for its slot
+    /// would else look by itself before the others can see it.
+    const fn pace(self) -> Pace {
+        let (burst, dispatches, looks) = match self {
+            Self::Holders => (24, 12, 64),
+            Self::Mixed | Self::Crowd => (6, 3, 4),
+        };
+        Pace {
+            burst,
+            dispatches,
+            looks,
+        }
+    }
 }
 
 /// The interrupt mask of a virtual CPU. Every lock of the scheduler masks once, so the depth is
@@ -2114,6 +2191,17 @@ impl IrqMask for Nest {
 struct Runner {
     group: u64,
     pinned: bool,
+    /// The CPU that it was spawned on, and its own level.
+    cpu: usize,
+    level: u8,
+    /// The level of whoever waits for a lock of it, how many ask for a change of that just now,
+    /// and whether two did so at once. Then only the scheduler knows who was last.
+    boost: Option<u8>,
+    asks: u32,
+    crossed: bool,
+    unsure: bool,
+    /// It had a boost at some time.
+    lent: bool,
     /// Its spawn has returned, so others may name it.
     known: bool,
     ended: bool,
@@ -2130,6 +2218,14 @@ struct Runner {
     ready: Option<Vec<u64>>,
     /// Dispatches of all CPUs since then.
     waited: u64,
+}
+
+impl Runner {
+    /// Its level, and whether that is one that somebody has lent to it.
+    fn strength(&self) -> (u8, bool) {
+        let lent = self.boost.filter(|level| *level > self.level);
+        (lent.unwrap_or(self.level), lent.is_some())
+    }
 }
 
 /// A region whose cleanup has a place on a CPU, as the observer knows it.
@@ -2165,11 +2261,15 @@ struct RacingCpu {
     kicked: bool,
     /// The thread whose code runs here.
     executes: Option<u64>,
+    /// The scheduler wants this CPU to look again at once.
+    again: bool,
     /// It asks for a region to clean, and the answer is not written down yet.
     asks: bool,
     /// It cleans a region.
     cleans: bool,
     dispatches: u64,
+    /// Those after which a thread that ever had a boost runs here, in a group with a cap.
+    lent_turns: u32,
     /// The numbers of its last two dispatches after which it cleaned nothing. After each of
     /// them it calls for help with what waits.
     asked: [u64; 2],
@@ -2203,9 +2303,7 @@ struct Race {
     clock: AtomicU64,
     /// For each group, how many of its threads may run at once.
     caps: Vec<(u64, Option<usize>)>,
-    /// No thread sleeps before the end, and nothing changes from outside. Then every thread has
-    /// to get its turns.
-    crowd: bool,
+    scene: Scene,
     /// Many threads begin on one CPU, whose queue has to grow. Memory is often short.
     many: bool,
     /// All CPUs are on one node, so each may take what waits anywhere.
@@ -2285,6 +2383,25 @@ impl Account {
             self.blame(|| state);
         }
     }
+
+    /// Whoever leaves a region to a CPU that sleeps wakes it. That holds whatever the others do,
+    /// unless one of them asks for a region just now. The answer is whether it is so.
+    fn judge_left(&mut self) -> bool {
+        let asks = self.cpus.iter().any(|cpu| cpu.asks);
+        let forgotten = self.regions.iter().find(|(_, region)| {
+            let owner = &self.cpus[region.home];
+            !asks && region.waits() && owner.asleep.is_some() && !owner.kicked
+        });
+        let Some((id, region)) = forgotten else {
+            return true;
+        };
+        let state = format!(
+            "region {id} is not clean while its CPU {} sleeps. {:?} {:?}",
+            region.home, self.regions, self.cpus
+        );
+        self.blame(|| state);
+        false
+    }
 }
 
 impl Race {
@@ -2296,7 +2413,7 @@ impl Race {
 
     /// Nothing new comes, and threads end when they run.
     fn closing(&self, seen: &Account) -> bool {
-        if self.crowd {
+        if self.scene == Scene::Crowd {
             seen.dispatches().iter().sum::<u64>() > 2 * self.patience
         } else {
             seen.changes_left == 0
@@ -2320,22 +2437,64 @@ impl Race {
             && !(cap == Some(1) && seen.runners.values().any(stays))
     }
 
+    /// The holder of a lock does not wait for a slot beside a weaker thread that has one, once
+    /// every CPU has looked. Whether a run of holders has used up its debt only the scheduler
+    /// knows, so this judges each CPU as long as it cannot have had such a run. A thread that may
+    /// move can wait on any CPU and bring the run of another one along, so this judges only the
+    /// scene in which all of them stay.
+    fn judge_holders(&self, seen: &mut Account) {
+        let moves = |cpu: &RacingCpu| cpu.inside || cpu.kicked || cpu.again;
+        if self.scene != Scene::Holders || seen.cpus.iter().any(moves) {
+            return;
+        }
+        let fresh = |t: &Runner| seen.cpus[t.cpu].lent_turns < CANCEL_STREAK_LIMIT;
+        let mut waits = 0;
+        let mut fault = None;
+        for (id, t) in &seen.runners {
+            let cap = self.caps.iter().find(|(group, _)| *group == t.group);
+            let (level, lent) = t.strength();
+            let holds = lent && !t.unsure && t.ready.is_some() && fresh(t);
+            let Some(cap) = cap.and_then(|(_, cap)| *cap).filter(|_| holds) else {
+                continue;
+            };
+            let own = &seen.cpus[t.cpu];
+            // It would run at once if it had a slot.
+            let next = match own.executes.map(|id| &seen.runners[&id]) {
+                Some(cur) => cur.group != t.group && !cur.unsure && cur.strength().0 < level,
+                None => own.asleep.is_some(),
+            };
+            let running = seen.cpus.iter().filter_map(|cpu| cpu.executes);
+            let taken: Vec<_> = running
+                .filter(|id| seen.runners[id].group == t.group)
+                .collect();
+            if !next || taken.len() < cap {
+                continue;
+            }
+            waits += 1;
+            let weaker = taken.iter().find(|id| {
+                let other = &seen.runners[id];
+                !other.unsure && fresh(other) && other.strength() < (level, true)
+            });
+            if let Some(other) = weaker {
+                fault = Some(format!(
+                    "{id} holds a lock and waits for the slot of {other}. {:?} {:?}",
+                    seen.runners, seen.cpus
+                ));
+            }
+        }
+        if waits != 0 {
+            seen.tally.hit("lock holder waits for a slot");
+        }
+        if let Some(fault) = fault {
+            seen.blame(|| fault);
+        }
+    }
+
     /// `me` sleeps. When no CPU is inside the scheduler and no interrupt is on its way, nothing
     /// may wait that could go on.
     fn rest(&self, seen: &mut Account, me: usize) {
-        // Whoever leaves a region to a CPU that sleeps wakes it. That holds whatever the others
-        // do, unless one of them asks for a region just now.
-        let asks = seen.cpus.iter().any(|cpu| cpu.asks);
-        let forgotten = seen.regions.iter().find(|(_, region)| {
-            let owner = &seen.cpus[region.home];
-            !asks && region.waits() && owner.asleep.is_some() && !owner.kicked
-        });
-        if let Some((id, region)) = forgotten {
-            let state = format!(
-                "region {id} is not clean while its CPU {} sleeps. {:?} {:?}",
-                region.home, seen.regions, seen.cpus
-            );
-            return seen.blame(|| state);
+        if !seen.judge_left() {
+            return;
         }
         let busy = seen.owed != 0 || seen.cpus.iter().any(|cpu| cpu.inside || cpu.kicked);
         let Some(began) = seen.cpus[me].asleep.clone().filter(|_| !busy) else {
@@ -2418,10 +2577,14 @@ impl Racer<'_> {
     fn kick(&mut self, cpus: CpuSet) {
         let count = self.race.account().cpus.len();
         for cpu in (0..count).filter(|cpu| cpus >> cpu & 1 != 0) {
-            if self.race.slip == Slip::Kick && self.below(4) == 0 {
-                continue;
+            let lost = match self.race.slip {
+                Slip::Kick => self.below(4) == 0,
+                Slip::Busy => self.race.account().cpus[cpu].executes.is_some(),
+                _ => false,
+            };
+            if !lost {
+                self.race.account().cpus[cpu].kicked = true;
             }
-            self.race.account().cpus[cpu].kicked = true;
         }
     }
 
@@ -2456,6 +2619,26 @@ impl Racer<'_> {
         self.answered(id, "wake", got);
         if got == Err(SchedError::InboxFull) {
             self.owe(id, 0);
+        }
+    }
+
+    /// Another thread waits for a lock of this one, or no longer does.
+    fn lend(&mut self, id: u64, boost: Option<u8>) {
+        if let Some(t) = self.race.account().runners.get_mut(&id) {
+            t.asks += 1;
+            t.crossed |= t.asks > 1;
+            t.lent = true;
+        }
+        let got = self.race.core.set_pi_boost(id, boost, self.at);
+        let took = self.answered(id, "boost", got);
+        if let Some(t) = self.race.account().runners.get_mut(&id) {
+            t.asks -= 1;
+            if t.crossed {
+                t.unsure = true;
+            } else if took {
+                (t.boost, t.unsure) = (boost, false);
+            }
+            t.crossed &= t.asks != 0;
         }
     }
 
@@ -2498,11 +2681,15 @@ impl Racer<'_> {
             seen.next_id += 1;
             seen.next_id
         };
-        let (any, crowd) = (self.below(cpus) as usize, self.race.crowd);
+        let any = self.below(cpus) as usize;
         let cpu = if here { self.at.cpu } else { any };
         let pinned = self.below(4) == 0 || here;
         let spec = ThreadSpec {
-            base_priority: if !crowd && self.below(4) == 0 { 5 } else { 4 },
+            base_priority: match self.race.scene {
+                Scene::Mixed => 4 + u8::from(self.below(4) == 0),
+                Scene::Crowd => 4,
+                Scene::Holders => 3 + self.below(3) as u8,
+            },
             pinned,
             budget: BudgetMode::Own {
                 remaining_ns: budget,
@@ -2518,6 +2705,8 @@ impl Racer<'_> {
         let runner = Runner {
             group,
             pinned,
+            cpu,
+            level: spec.base_priority,
             mail: 1,
             sleeps: true,
             ..Runner::default()
@@ -2545,7 +2734,8 @@ impl Racer<'_> {
             }
             seen.changes_left -= 1;
         }
-        if self.below(3) == 0 {
+        let mixed = self.race.scene == Scene::Mixed;
+        if mixed && self.below(3) == 0 {
             return self.change_region();
         }
         let ids: Vec<u64> = {
@@ -2553,7 +2743,7 @@ impl Racer<'_> {
             let known = seen.runners.iter().filter(|(_, t)| t.known && !t.ended);
             known.map(|(&id, _)| id).collect()
         };
-        let kind = self.below(8);
+        let kind = if mixed { self.below(8) } else { 6 };
         if ids.is_empty() || (kind == 0 && ids.len() < 8) {
             let group = 1 + self.below(self.race.caps.len() as u64);
             let budget = [1 << 40, 3 * MS][self.below(2) as usize];
@@ -2568,8 +2758,7 @@ impl Racer<'_> {
             }
             6 => {
                 let boost = Some(self.below(7) as u8).filter(|b| *b > 3);
-                let got = self.race.core.set_pi_boost(id, boost, self.at);
-                self.answered(id, "boost", got);
+                self.lend(id, boost);
             }
             _ => {
                 let severity = self.below(4) as u8;
@@ -2706,6 +2895,8 @@ impl Racer<'_> {
             region.leaves = None;
             region.since = now;
         }
+        // Not only when a CPU that sleeps looks: mostly this one soon takes the region again.
+        seen.judge_left();
     }
 
     fn wait_for_region(&mut self) {
@@ -2763,7 +2954,7 @@ impl Racer<'_> {
             }
         };
         let id = run.region;
-        let needs_ns = {
+        let (needs_ns, home) = {
             let mut seen = self.race.account();
             seen.cpus[me].asks = false;
             seen.cpus[me].cleans = true;
@@ -2787,15 +2978,23 @@ impl Racer<'_> {
                 "region cleaned by another CPU"
             });
             seen.judge_call(me, before);
-            needs_ns
+            (needs_ns, home)
         };
         let mut most_ns = run.run_ns;
         if self.below(3) == 0 {
             self.device_here();
         }
-        for _ in 0..self.below(6) {
+        // The region's own CPU can fall asleep while this one helps. Often enough it gets the
+        // time for that, and the slice ends right then. So this one has to wake it.
+        let long = me != home && self.below(2) == 0;
+        let pauses = if long { 64 } else { self.below(6) };
+        for _ in 0..pauses {
             if self.cpu(|cpu| cpu.kicked) {
                 most_ns = most_ns.div_ceil(2);
+                break;
+            }
+            if long && self.race.account().cpus[home].asleep.is_some() {
+                most_ns = most_ns.min(needs_ns.div_ceil(2));
                 break;
             }
             self.pause("race_clean");
@@ -2815,7 +3014,8 @@ impl Racer<'_> {
                 region.leaves = (me != home).then_some(me);
                 region.needs_ns -= ran_ns;
                 seen.tally.hit("region left half clean");
-                if seen.cpus[home].asleep.is_some() {
+                // One that has been called before looks at the region anyway.
+                if seen.cpus[home].asleep.is_some() && !seen.cpus[home].kicked {
                     seen.tally
                         .hit("region left half clean while its CPU sleeps");
                 }
@@ -2851,9 +3051,9 @@ impl Racer<'_> {
     }
 
     fn now(&mut self) -> u64 {
-        let step = match (self.race.slip, self.race.crowd) {
+        let step = match (self.race.slip, self.race.scene) {
             (Slip::Clock, _) => 0,
-            (_, true) => DEFAULT_TIMESLICE_NS / 2,
+            (_, Scene::Crowd) => DEFAULT_TIMESLICE_NS / 2,
             _ => 1 + self.below(DEFAULT_TIMESLICE_NS / 2),
         };
         self.race.clock.fetch_add(step, Relaxed) + step
@@ -2876,16 +3076,17 @@ impl Racer<'_> {
                 cpu.executes = None;
                 cpu.inside = true;
                 cpu.kicked = false;
+                cpu.again = false;
             });
             self.pay_debts();
-            if self.below(3) == 0 {
+            if self.below(self.race.scene.pace().dispatches) == 0 {
                 self.meddle();
             }
 
             let now = self.now();
             let short = if self.race.many { 2 } else { 8 };
             // Memory that is short stays short for the whole dispatch, however often it tries.
-            let mut budget = if !self.race.crowd && self.below(short) == 0 {
+            let mut budget = if self.race.scene != Scene::Crowd && self.below(short) == 0 {
                 AllocBudget::fail_from(1)
             } else {
                 AllocBudget::unlimited()
@@ -3027,6 +3228,13 @@ impl Racer<'_> {
             {
                 let mut seen = self.race.account();
                 seen.cpus[me].dispatches += 1;
+                seen.cpus[me].again = deadline.is_some_and(|deadline| deadline <= now);
+                let lent = running.is_some_and(|id| {
+                    let t = &seen.runners[&id];
+                    let caps = &self.race.caps;
+                    t.lent && caps.iter().any(|&(id, cap)| id == t.group && cap.is_some())
+                });
+                seen.cpus[me].lent_turns += u32::from(lent);
                 let limit = self.race.patience;
                 let (mut late, mut refused) = (None, false);
                 let taken = |group| {
@@ -3037,7 +3245,7 @@ impl Racer<'_> {
                     if Some(*id) != running && t.ready.is_some() {
                         t.waited += 1;
                         refused |= !refused && taken(t.group);
-                        if self.race.crowd && t.waited > limit {
+                        if self.race.scene == Scene::Crowd && t.waited > limit {
                             late = Some(*id);
                         }
                     }
@@ -3082,8 +3290,9 @@ impl Racer<'_> {
                 if cap.is_some_and(|cap| count > cap) {
                     seen.blame(|| format!("{count} threads of group {group} run, cap {cap:?}"));
                 }
+                self.race.judge_holders(&mut seen);
             }
-            for _ in 0..self.below(6) {
+            for _ in 0..self.below(self.race.scene.pace().burst) {
                 if self.cpu(|cpu| cpu.kicked) {
                     break;
                 }
@@ -3109,6 +3318,7 @@ impl Racer<'_> {
         registers: &mut u64,
     ) -> Option<(u64, bool)> {
         let me = self.at.cpu;
+        let mixed = self.race.scene == Scene::Mixed;
         let ends = self.below(6) == 0;
         let keeps_slot = self.below(2) == 0;
         let (unread, closing) = {
@@ -3119,10 +3329,10 @@ impl Racer<'_> {
             let unread = t.mail > t.read;
             t.read = t.mail;
             *registers += 1;
-            t.ended = !unread && (closing || (ends && !self.race.crowd));
+            t.ended = !unread && (closing || (ends && mixed));
             (unread, closing)
         };
-        if unread || (self.race.crowd && !closing) {
+        if unread || !(mixed || closing) {
             return None;
         }
         let ended = self.race.account().runners[&id].ended;
@@ -3246,6 +3456,7 @@ impl Racer<'_> {
                     break;
                 }
                 self.race.rest(&mut seen, me);
+                self.race.judge_holders(&mut seen);
                 let all = seen.cpus.iter().all(|cpu| cpu.asleep.is_some());
                 let sleepers = seen.runners.iter().find(|(_, t)| t.known && t.sleeps);
                 let id = sleepers.map(|(&id, _)| id);
@@ -3263,7 +3474,7 @@ impl Racer<'_> {
                     id
                 }
             };
-            if self.below(4) == 0 {
+            if self.below(self.race.scene.pace().looks) == 0 {
                 self.cpu(|cpu| cpu.inside = true);
                 match sleeper {
                     Some(id) => self.write_to(id),
@@ -3288,21 +3499,23 @@ pub struct RaceOutcome {
 }
 
 /// Two to four virtual CPUs dispatch, steal, wake, ask, block, spawn and end threads on one
-/// [`SchedCore`]. They change over inside its calls, at each point that it names. In a `crowd`
-/// more threads want to run than there are CPUs and slots.
-pub fn race(seed: u64, crowd: bool, slip: Slip) -> Result<RaceOutcome, String> {
+/// [`SchedCore`]. They change over inside its calls, at each point that it names.
+pub fn race(seed: u64, scene: Scene, slip: Slip) -> Result<RaceOutcome, String> {
     let cpus = 2 + (seed % 3) as usize;
     let one_node = seed & 8 == 0;
     let topology: Vec<_> = (0..cpus)
         .map(|c| CpuTopology::uniform(c, c / 2, if one_node { 0 } else { c / 2 }))
         .collect();
-    let cap = 1 + (seed / 3 % 2) as usize;
-    let many = !crowd && seed % 5 == 4;
+    let mut cap = 1 + (seed / 3 % 2) as usize;
+    if scene == Scene::Holders {
+        cap = cap.min(cpus - 1);
+    }
+    let many = scene == Scene::Mixed && seed % 5 == 4;
     let caps = vec![(1, None), (2, Some(cap))];
     let mut budget = AllocBudget::unlimited();
     // Small, so that an inbox is full now and then.
     let inbox = match seed & 4 {
-        _ if crowd || many => 16,
+        _ if scene != Scene::Mixed || many => 16,
         0 => 4,
         _ => 2,
     };
@@ -3326,12 +3539,16 @@ pub fn race(seed: u64, crowd: bool, slip: Slip) -> Result<RaceOutcome, String> {
         core,
         account: Mutex::new(Account {
             cpus: vec![RacingCpu::default(); cpus],
-            changes_left: if crowd { 0 } else { 90 * cpus as u64 },
+            changes_left: match scene {
+                Scene::Mixed => 90 * cpus as u64,
+                Scene::Crowd => 0,
+                Scene::Holders => 16 * cpus as u64,
+            },
             ..Account::default()
         }),
         clock: AtomicU64::new(0),
         caps,
-        crowd,
+        scene,
         many,
         one_node,
         patience: patience(cpus, crowd_size(cpus)),
@@ -3339,7 +3556,7 @@ pub fn race(seed: u64, crowd: bool, slip: Slip) -> Result<RaceOutcome, String> {
     };
     // A CPU that waits for its turn makes no progress under PCT, so it proves nothing there
     // about how long a thread waits.
-    let mode = if crowd || seed.is_multiple_of(2) {
+    let mode = if scene == Scene::Crowd || seed.is_multiple_of(2) {
         ScheduleMode::Uniform
     } else {
         ScheduleMode::pct(2, 1 << 13).map_err(|e| format!("PCT mode: {e:?}"))?
@@ -3365,7 +3582,15 @@ pub fn race(seed: u64, crowd: bool, slip: Slip) -> Result<RaceOutcome, String> {
             owed: Vec::new(),
             leaves: None,
         };
-        if (crowd || many) && id == 0 {
+        if scene == Scene::Holders {
+            racer.cpu(|cpu| cpu.inside = true);
+            racer.spawn(2, 1 << 50, true);
+            // Beside a thread of the other group the CPU does not sleep while the first one waits.
+            if racer.below(2) == 0 {
+                racer.spawn(1, 1 << 50, true);
+            }
+        }
+        if (scene == Scene::Crowd || many) && id == 0 {
             racer.cpu(|cpu| cpu.inside = true);
             // A queue has room for eight at first.
             let threads = if many { 12 } else { crowd_size(cpus) };

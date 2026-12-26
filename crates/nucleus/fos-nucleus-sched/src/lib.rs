@@ -432,7 +432,8 @@ pub struct ThreadRecord {
     // While pending, this position cannot be reused by the bounded ring.
     pending_wake: Option<(CpuId, usize)>,
     pub in_cancel_cohort: bool,
-    streak_break: bool,
+    /// By the turn that it has now.
+    ended: Ended,
     pub on_queue_cpu: Option<CpuId>,
     /// When it entered the run queue that it waits in.
     ready_since_ns: u64,
@@ -626,7 +627,7 @@ impl ThreadSpec {
             wake_gen: 1,
             pending_wake: None,
             in_cancel_cohort: false,
-            streak_break: false,
+            ended: Ended::Nothing,
             on_queue_cpu: Some(self.initial_cpu),
             ready_since_ns: 0,
         }
@@ -790,6 +791,24 @@ impl GroupSlotPool {
 /// Dispatches in a row, for each priority level.
 pub type Streaks = [u32; PRIORITY_LEVELS];
 
+/// Which long run of others a turn has ended. They may not take the CPU back within it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Ended {
+    #[default]
+    Nothing,
+    Cancels,
+    Holders,
+}
+
+/// Who goes first among threads of one level in a group: those with a lock that others wait for,
+/// or for once the rest (§8.3). Without a cap a boost says nothing beyond its level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holders {
+    AsOthers,
+    First,
+    Last,
+}
+
 /// Count a turn that a CPU has given out of its own queue.
 fn count_turn(clock_turns: &mut Streaks, level: u8, overdue: bool) {
     if let Some(turns) = clock_turns.get_mut(usize::from(level)) {
@@ -806,6 +825,9 @@ pub struct TurnHistory {
     /// `Cancel` dispatches in a row.
     pub own: Streaks,
     pub stolen: Streaks,
+    /// Dispatches in a row of threads with a donated priority, if the group has a cap: those of
+    /// the owner, and thefts.
+    pub holders: [Streaks; 2],
     /// When the owner last gave it a turn, for each priority level.
     pub last_ns: [u64; PRIORITY_LEVELS],
 }
@@ -814,6 +836,7 @@ impl TurnHistory {
     const NONE: Self = Self {
         own: [0; PRIORITY_LEVELS],
         stolen: [0; PRIORITY_LEVELS],
+        holders: [[0; PRIORITY_LEVELS]; 2],
         last_ns: [0; PRIORITY_LEVELS],
     };
 
@@ -828,8 +851,42 @@ impl TurnHistory {
         self.last_ns.get(usize::from(level)).copied().unwrap_or(0)
     }
 
-    /// Count a dispatch. The answer is whether it ended a long run of cancellations.
-    fn count(&mut self, theft: bool, level: u8, lane: LaneKind, now_ns: u64) -> bool {
+    /// Whether those with a donated priority go first at this level of a group with a cap. After
+    /// a long run of theirs somebody else has a whole turn, so a boost that never ends cannot
+    /// hold up a cancellation for ever.
+    fn holders(&self, theft: bool, level: u8) -> Holders {
+        let turns = self.holders[usize::from(theft)].get(usize::from(level));
+        if turns.is_some_and(|turns| *turns >= CANCEL_STREAK_LIMIT) {
+            Holders::Last
+        } else {
+            Holders::First
+        }
+    }
+
+    /// Count a dispatch. `boosted` is there if the group has a cap. The answer is which long run
+    /// of others it has ended.
+    fn count(
+        &mut self,
+        theft: bool,
+        level: u8,
+        lane: LaneKind,
+        boosted: Option<bool>,
+        now_ns: u64,
+    ) -> Ended {
+        let turns = self.holders[usize::from(theft)].get_mut(usize::from(level));
+        let mut ended = Ended::Nothing;
+        if let Some((turns, boosted)) = turns.zip(boosted) {
+            if !boosted {
+                if core::mem::take(turns) >= CANCEL_STREAK_LIMIT {
+                    ended = Ended::Holders;
+                }
+            } else if *turns >= CANCEL_STREAK_LIMIT {
+                // The others had their chance, and none was there.
+                *turns = 1;
+            } else {
+                *turns += 1;
+            }
+        }
         let streaks = if theft {
             &mut self.stolen
         } else {
@@ -839,13 +896,14 @@ impl TurnHistory {
             &mut self.own
         };
         let Some(streak) = streaks.get_mut(usize::from(level)) else {
-            return false;
+            return ended;
         };
         if lane == LaneKind::Cancel {
             *streak = streak.saturating_add(1);
-            return false;
+        } else if core::mem::take(streak) >= CANCEL_STREAK_LIMIT && ended == Ended::Nothing {
+            ended = Ended::Cancels;
         }
-        core::mem::take(streak) >= CANCEL_STREAK_LIMIT
+        ended
     }
 }
 
@@ -1071,6 +1129,7 @@ impl Floor {
 struct GroupTurn {
     id: GroupId,
     one_slot: bool,
+    holders: Holders,
     /// Its threads may run: it is not throttled, and a slot is free or comes
     /// back with this switch.
     open: bool,
@@ -1109,7 +1168,7 @@ fn pick<'a>(
         let sweeping = peers.clone().any(|t| t.in_cancel_cohort);
         let eligible = peers.filter(|t| competes(t, group));
         let streak = group.cancel_streak;
-        pick_lane(eligible, group.one_slot, streak, sweeping, returning)
+        pick_lane(eligible, group.holders, streak, sweeping, returning)
     };
     let Some(moves) = movable else {
         let waits = |t: &ThreadRecord| returning.is_none_or(|(id, _)| id != t.id);
@@ -1173,7 +1232,7 @@ fn pick<'a>(
 /// Apply the lane rules to one group's threads of one priority in one run queue.
 fn pick_lane<'a>(
     eligible: impl Iterator<Item = &'a ThreadRecord> + Clone,
-    one_slot: bool,
+    holders: Holders,
     cancel_streak: u32,
     sweeping: bool,
     returning: Option<(ThreadId, u64)>,
@@ -1182,9 +1241,15 @@ fn pick_lane<'a>(
         Some((tid, seq)) if tid == t.id => seq,
         _ => t.lane.enqueue_seq(),
     };
-    // Others wait for the locks of boosted threads, so these go first. Among them the lanes count.
-    let holders = one_slot && eligible.clone().any(ThreadRecord::is_boosted);
-    let eligible = eligible.filter(move |t| !holders || t.is_boosted());
+    // Others wait for the locks of boosted threads, so these go first, or for once the rest does.
+    // Among those who go first the lanes count.
+    let first = match holders {
+        Holders::AsOthers => None,
+        Holders::First => Some(true),
+        Holders::Last => Some(false),
+    };
+    let first = first.filter(|&boosted| eligible.clone().any(|t| t.is_boosted() == boosted));
+    let eligible = eligible.filter(move |t| first.is_none_or(|first| t.is_boosted() == first));
 
     // Timed precedes Ready. Both can break a long cancellation streak.
     let ordinary = eligible
@@ -1227,17 +1292,28 @@ fn pick_lane<'a>(
 
 /// Whether a ready thread takes the CPU from the running one before its slice ends.
 fn preempts(cand: &ThreadRecord, cur: &ThreadRecord) -> bool {
-    if cand.effective_priority() != cur.effective_priority() {
+    if cand.group != cur.group {
         return cand.effective_priority() > cur.effective_priority();
     }
-    if cand.group != cur.group {
-        return false;
-    }
-    // Equal-priority displacement by PI-boosted holder or Cancel against ordinary Ready (§8.3).
-    if cand.is_boosted() != cur.is_boosted() {
-        return cand.is_boosted();
-    }
-    cand.lane.kind() == LaneKind::Cancel && cur.lane.kind() == LaneKind::Ready && !cur.streak_break
+    claim_of(cand) > hold_of(cur)
+}
+
+/// How strong a ready thread is against a running one of its group. The level counts most. At the
+/// same level the holder of a lock is ahead of all others, and a cancellation is ahead of `Ready`
+/// (§8.3). A claim is above 0 for each thread with a donated priority.
+fn claim_of(t: &ThreadRecord) -> u32 {
+    let cancel = t.lane.kind() == LaneKind::Cancel;
+    4 * u32::from(t.effective_priority()) + 2 * u32::from(t.is_boosted()) + u32::from(cancel)
+}
+
+/// What a claim has to exceed for this thread to give way before its slice ends.
+fn hold_of(t: &ThreadRecord) -> u32 {
+    let holds = match t.ended {
+        Ended::Holders => 3,
+        Ended::Nothing if t.lane.kind() == LaneKind::Ready => 2 * u32::from(t.is_boosted()),
+        Ended::Nothing | Ended::Cancels => 2 * u32::from(t.is_boosted()) + 1,
+    };
+    4 * u32::from(t.effective_priority()) + holds
 }
 
 /// How far a CPU is from another one. A thief looks at the nearest first (§8.5).
@@ -1596,7 +1672,7 @@ impl<'r> Scheduler<'r> {
                 _ => return Err(SchedError::WrongState),
             };
             t.state = ThreadState::Blocked;
-            t.streak_break = false;
+            t.ended = Ended::Nothing;
             t.on_queue_cpu = None;
             if t.slice_remaining_ns == 0 {
                 t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
@@ -1666,7 +1742,7 @@ impl<'r> Scheduler<'r> {
                 _ => return Err(SchedError::WrongState),
             };
             t.state = ThreadState::Exited;
-            t.streak_break = false;
+            t.ended = Ended::Nothing;
             t.on_queue_cpu = None;
             (t.group, held)
         };
@@ -2560,7 +2636,7 @@ impl<'r> Scheduler<'r> {
         }
         rq.current = None;
         rq.slice_deadline_ns = None;
-        t.streak_break = false;
+        t.ended = Ended::Nothing;
         if let Some(state) = stop {
             t.state = state;
             t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
@@ -2659,13 +2735,18 @@ impl<'r> Scheduler<'r> {
             let (id, level) = (t.group, t.effective_priority());
             let g = self.groups.get(&id)?;
             let history = &g.queues.get(cpu)?.history;
+            let theft = steals && g.slots.cap != Some(1);
             Some(GroupTurn {
                 id,
                 one_slot: g.slots.cap == Some(1),
+                holders: match g.slots.cap {
+                    Some(_) => history.holders(theft, level),
+                    None => Holders::AsOthers,
+                },
                 open: !g.throttled && (Some(id) == local_slot || g.slots.has_free_slot()),
                 vruntime_ns: g.vruntime_on(cpu),
                 total_service_ns: g.total_service_ns,
-                cancel_streak: history.streak(steals && g.slots.cap != Some(1), level),
+                cancel_streak: history.streak(theft, level),
                 last_turn_ns: history.last_turn_ns(level),
             })
         };
@@ -2740,6 +2821,7 @@ impl<'r> Scheduler<'r> {
             return Err(SchedError::SlotBusy);
         }
         let (gid, level, lane_kind) = (t.group, t.effective_priority(), t.lane.kind());
+        let boosted = t.is_boosted();
         let source = if redispatch {
             Some(cpu)
         } else {
@@ -2792,8 +2874,9 @@ impl<'r> Scheduler<'r> {
             // The history belongs to the queue that the thread waited in.
             let owner = source.unwrap_or(cpu);
             let theft = owner != cpu && grp.slots.cap != Some(1);
+            let boosted = grp.slots.cap.map(|_| boosted);
             let queue = grp.queues.get_mut(owner).ok_or(SchedError::InvalidCpu)?;
-            let broke_cancel_streak = queue.history.count(theft, level, lane_kind, now_ns);
+            let ended = (queue.history).count(theft, level, lane_kind, boosted, now_ns);
             let rq = self.cpu_mut(cpu)?;
             if source == Some(cpu) {
                 rq.remove_thread(tid);
@@ -2807,7 +2890,7 @@ impl<'r> Scheduler<'r> {
             t.on_queue_cpu = None;
             t.pending_wake = None;
             t.in_cancel_cohort = false;
-            t.streak_break = broke_cancel_streak;
+            t.ended = ended;
             Ok::<(), SchedError>(())
         })();
         self.cpu_mut(cpu)?.lock_state.release(lock, hook)?;

@@ -269,6 +269,7 @@ ISOLATED = {
                 "fos_8jmrg_lab_judge_catches_each_planted_defect",
                 "fos_8jmrg_lab_cpus_that_race_lose_nothing",
                 "fos_8jmrg_lab_race_catches_each_planted_mistake",
+                "fos_dej1_lab_holders_of_locks_do_not_wait_for_weaker_threads",
             ],
             "nuc05_smp_lab": [
                 "fos_i2be_lab_cpus_that_share_address_spaces_agree_with_the_reference",

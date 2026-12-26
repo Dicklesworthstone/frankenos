@@ -740,8 +740,15 @@ fn check_full_inbox() {
 #[test]
 fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
     check_rule_order();
+    check_holder_debt();
     check_displacement();
     check_cancel_among_ready();
+    check_slot_claims();
+    check_claims_that_change();
+    check_claims_of_the_past();
+    check_claim_debt();
+    check_thief_debt();
+    check_claim_and_seat();
     check_return_order();
     check_remote_streak();
     let mut budget = AllocBudget::unlimited();
@@ -936,6 +943,8 @@ fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
         );
     }
     sched.rebalance(0, &mut AllocBudget::fail_on(3)).unwrap();
+    let parts = [1, 2].map(|id| sched.group(id).unwrap().per_cpu_share.as_slice());
+    observed("parts", format!("{parts:?}"));
     assert_eq!(
         sched.group(1).unwrap().per_cpu_share.as_slice(),
         sched.group(2).unwrap().per_cpu_share.as_slice(),
@@ -956,6 +965,8 @@ fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
 
     let svc1 = sched.group(1).unwrap().total_service_ns;
     let svc2 = sched.group(2).unwrap().total_service_ns;
+    let slices = [svc1, svc2].map(|ns| ns / DEFAULT_TIMESLICE_NS);
+    observed("service", format!("{slices:?}"));
     let diff = svc1.abs_diff(svc2);
     assert!(
         diff <= 4 * DEFAULT_TIMESLICE_NS,
@@ -1047,15 +1058,21 @@ fn check_skewed_turns() {
     let slices = 200;
     let first = [0; 97].into_iter().chain([1, 2, 3]).map(|cpu| (1, cpu));
     let threads: Vec<_> = first.chain((0..4).map(|cpu| (2, cpu))).collect();
-    for s in loads(4, &[100, 100]) {
+    let turns_on = |s| {
         let got = turns_under(s, 4, &threads, slices);
         let mut turns = [0; 4];
         for (&(group, cpu), (had, _)) in threads.iter().zip(got) {
             turns[cpu] += if group == 1 { had } else { 0 };
         }
-        let fair = |&had: &u64| had.abs_diff(slices / 2) <= slices / 20;
-        assert!(turns.iter().all(fair), "turns of group 1: {turns:?}");
-    }
+        turns
+    };
+    let fair = |&had: &u64| had.abs_diff(slices / 2) <= slices / 20;
+    let [equal, wrong] = [[100, 100], [300, 100]].map(|weights| loads(4, &weights).map(&turns_on));
+    observed("turns", format!("{equal:?}"));
+    // Told another weight than the judge, the schedulers give wrong turns on every CPU.
+    observed("wrong-weight", format!("{wrong:?}"));
+    assert!(equal.iter().flatten().all(fair), "of group 1: {equal:?}");
+    assert!(!wrong.iter().flatten().any(fair), "of group 1: {wrong:?}");
 }
 
 fn check_weighted_clock() {
@@ -1900,6 +1917,7 @@ fn check_finalizer_timer() {
 /// The oracle names each way in which a slot can have a wrong owner.
 fn check_slot_oracle() {
     let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut found = Vec::new();
     for planted in [
         OracleFault::RelinquishingSlotOccupied(1, 0),
         OracleFault::SlotExclusivityViolation(1, 0),
@@ -1922,8 +1940,11 @@ fn check_slot_oracle() {
             OracleFault::SlotExclusivityViolation(..) => slot.occupant = other,
             _ => slot.generation += 1,
         }
-        assert_eq!(SchedulerOracle::verify(&s), Err(planted));
+        let fault = SchedulerOracle::verify(&s).unwrap_err();
+        assert_eq!(fault, planted);
+        found.push(fault);
     }
+    observed("planted", format!("{found:?}"));
 }
 
 /// `fos-5gru`: Delay virtual-CPU slot relinquishment; reject simultaneous direct dispatch into
@@ -1968,10 +1989,8 @@ fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff()
     SchedulerOracle::verify(&sched).unwrap();
 
     // Simultaneous direct dispatch into the still-relinquishing slot MUST be rejected!
-    assert_eq!(
-        sched.direct_dispatch_slot(1, 2, 0, rel_gen, &mut budget, &hook),
-        Err(SchedError::SlotBusy)
-    );
+    let early = sched.direct_dispatch_slot(1, 2, 0, rel_gen, &mut budget, &hook);
+    assert_eq!(early, Err(SchedError::SlotBusy));
     // Ordinary dispatch on CPU 1 also stays Idle while slot is relinquishing.
     assert!(matches!(
         sched.dispatch_cpu(1, &mut budget, &hook).unwrap(),
@@ -1979,27 +1998,26 @@ fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff()
     ));
 
     // Wrong generation acknowledgment is rejected.
-    assert_eq!(
-        sched.ack_slot_relinquish(1, 0, old_gen),
-        Err(SchedError::StaleSlotHandoff)
-    );
+    let foreign = sched.ack_slot_relinquish(1, 0, old_gen);
+    assert_eq!(foreign, Err(SchedError::StaleSlotHandoff));
     // Acknowledge relinquishment -> fresh generation issued!
     let fresh_gen = sched.ack_slot_relinquish(1, 0, rel_gen).unwrap();
     // Stale handoff using old_gen or rel_gen is rejected!
-    assert_eq!(
-        sched.direct_dispatch_slot(1, 2, 0, old_gen, &mut budget, &hook),
-        Err(SchedError::StaleSlotHandoff)
-    );
-    assert_eq!(
-        sched.direct_dispatch_slot(1, 2, 0, rel_gen, &mut budget, &hook),
-        Err(SchedError::StaleSlotHandoff)
-    );
+    let late = [old_gen, rel_gen].map(|generation| {
+        sched
+            .direct_dispatch_slot(1, 2, 0, generation, &mut budget, &hook)
+            .unwrap_err()
+    });
+    assert_eq!(late, [SchedError::StaleSlotHandoff; 2]);
+    observed("generations", format!("{old_gen} {rel_gen} {fresh_gen}"));
+    observed("refused", format!("{early:?} {foreign:?} {late:?}"));
     // Fresh authoritative generation succeeds!
     let act = sched
         .direct_dispatch_slot(1, 2, 0, fresh_gen, &mut budget, &hook)
         .unwrap();
     assert!(matches!(act, DispatchAction::Switch { to: 2, .. }));
     SchedulerOracle::verify(&sched).unwrap();
+    observed("taken", format!("{:?}", sched.cpu(1).unwrap().current));
 
     // Direct dispatch onto a BUSY CPU cleanly preempts the prior occupant without leaking its slot.
     sched.add_group(2, 100, Some(1), &mut budget).unwrap();
@@ -2092,6 +2110,7 @@ fn check_slot_generations() {
         }
         assert_eq!(s.core.slots_of(1).next(), Some(held));
     }
+    observed("siblings", format!("{seen:?}"));
 }
 
 /// A token is good once. After the slot has had another thread, it does not confirm that this one
@@ -2114,9 +2133,11 @@ fn check_used_tokens() {
     s.core.ack_slot_relinquish(first, 0).unwrap();
     let second = leaves(&mut s, 2);
     let stale = Err(SchedError::StaleSlotHandoff);
-    assert_eq!(s.core.ack_slot_relinquish(first, 0), stale);
+    let after_another = s.core.ack_slot_relinquish(first, 0);
     s.core.ack_slot_relinquish(second, 0).unwrap();
-    assert_eq!(s.core.ack_slot_relinquish(second, 0), stale);
+    let twice = s.core.ack_slot_relinquish(second, 0);
+    observed("used-token", format!("{after_another:?} {twice:?}"));
+    assert_eq!([after_another, twice], [stale; 2]);
 }
 
 fn check_leased_handoff() {
@@ -2364,6 +2385,11 @@ fn fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort() {
     let c4 = sched.dispatch_cpu(0, &mut budget, &hook).unwrap();
     assert!(matches!(c4, DispatchAction::Switch { to: 20, .. }));
     SchedulerOracle::verify(&sched).unwrap();
+    let order = [first, c1, c2, c3, c4].map(|act| match act {
+        DispatchAction::Switch { to, .. } => Some(to),
+        _ => None,
+    });
+    observed("sweep", format!("{order:?}"));
 }
 
 /// `FOS-INV-34`: A server thread running on a donated/adopted budget is NEVER throttled
@@ -3113,13 +3139,20 @@ const fn waits(id: u64, lane: LaneKind, level: u8, severity: u8, deadline_ms: u6
     }
 }
 
+/// What a test saw, for the script of `fos-4r2k`, which has expectations of its own.
+fn observed(name: &str, seen: impl core::fmt::Display) {
+    if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+        println!("wake {run} {name} {seen}");
+    }
+}
+
 /// The turns of threads that all wait on one CPU, in one group, before the first turn. `threads`
 /// is in the order in which they came. This is the text of the plan and knows no queue.
-fn order_by_rules(threads: &[Waits], one_slot: bool) -> Vec<u64> {
+fn order_by_rules(threads: &[Waits], capped: bool) -> Vec<u64> {
     let mut order = threads.to_vec();
     // The sort is stable, so whoever came first stays first among equals.
     order.sort_by_key(|t| {
-        let holder = one_slot && t.effective() > t.own();
+        let holder = capped && t.effective() > t.own();
         let lane = match t.lane {
             LaneKind::Cancel => (0, u64::from(u8::MAX - t.severity)),
             LaneKind::Timed => (1, t.deadline_ns),
@@ -3150,11 +3183,9 @@ fn one_cpu(slots: Option<usize>) -> [Box<dyn Turns>; 2] {
     [Box::new(whole), Box::new(shared)]
 }
 
-/// Give both schedulers these threads. The answer is the first step at which one of them does not
-/// do what the rules want for `judged`: the step, whose turn it was, and who had it.
-fn first_fault(given: &[Waits], judged: &[Waits], one_slot: bool) -> Option<(usize, u64, u64)> {
-    let expected = order_by_rules(judged, one_slot);
-    let found = one_cpu(one_slot.then_some(1)).map(|mut s| {
+/// Give both schedulers these threads. The answer is who has the turns, one after another.
+fn turns_of(given: &[Waits], slots: Option<usize>) -> Vec<u64> {
+    let [whole, shared] = one_cpu(slots).map(|mut s| {
         for t in given {
             s.arrives(ThreadSpec {
                 cancel_severity: t.severity,
@@ -3165,15 +3196,22 @@ fn first_fault(given: &[Waits], judged: &[Waits], one_slot: bool) -> Option<(usi
                 s.boosts(t.id, t.boost);
             }
         }
-        let turns = expected.iter().map(|&id| (id, s.next(0)));
-        let mut steps = turns.enumerate();
-        steps.find_map(|(step, (id, ran))| (id != ran).then_some((step, id, ran)))
+        given.iter().map(|_| s.next(0)).collect::<Vec<_>>()
     });
-    assert_eq!(
-        found[0], found[1],
-        "the two schedulers differ for {given:?}"
-    );
-    found[0]
+    assert_eq!(whole, shared, "the two schedulers differ for {given:?}");
+    shared
+}
+
+/// The first step at which the schedulers do not do what the rules want for `judged`: the step,
+/// whose turn it was, and who had it.
+fn first_fault(
+    given: &[Waits],
+    judged: &[Waits],
+    slots: Option<usize>,
+) -> Option<(usize, u64, u64)> {
+    let expected = order_by_rules(judged, slots.is_some());
+    let mut steps = expected.into_iter().zip(turns_of(given, slots)).enumerate();
+    steps.find_map(|(step, (id, ran))| (id != ran).then_some((step, id, ran)))
 }
 
 /// Who runs next, for every rule of the order at once. The order is written down by hand as well.
@@ -3205,12 +3243,16 @@ fn check_rule_order() {
             ..waits(13, Ready, 6, 0, 0)
         },
     ];
-    for (one_slot, order) in [
-        (true, [13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10]),
-        (false, [8, 13, 6, 7, 5, 4, 9, 11, 3, 1, 2, 12, 10]),
+    let turns = [Some(1), None].map(|slots| turns_of(&threads, slots));
+    observed("order", format!("{turns:?}"));
+    let holders_first = [13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10];
+    for (slots, order) in [
+        (Some(1), holders_first),
+        (Some(2), holders_first),
+        (None, [8, 13, 6, 7, 5, 4, 9, 11, 3, 1, 2, 12, 10]),
     ] {
-        assert_eq!(order_by_rules(&threads, one_slot), order);
-        assert_eq!(first_fault(&threads, &threads, one_slot), None);
+        assert_eq!(order_by_rules(&threads, slots.is_some()), order);
+        assert_eq!(first_fault(&threads, &threads, slots), None);
     }
 
     // The scheduler is told something else about one thread than the judge. The first wrong turn
@@ -3229,11 +3271,11 @@ fn check_rule_order() {
     for (at, lie, wrong) in lies {
         let mut given = threads;
         lie(&mut given[at]);
-        assert_eq!(
-            first_fault(&given, &threads, true),
-            Some(wrong),
-            "{given:?}"
-        );
+        let found = first_fault(&given, &threads, Some(1));
+        if at == 5 {
+            observed("wrong-lane", format!("{found:?}"));
+        }
+        assert_eq!(found, Some(wrong), "{given:?}");
     }
 
     // Any other set. There are fewer cancellations than end a streak.
@@ -3258,8 +3300,69 @@ fn check_rule_order() {
                 )
             })
             .collect();
-        let fault = first_fault(&threads, &threads, round % 2 == 0);
+        let slots = [None, Some(1), Some(2)][round % 3];
+        let fault = first_fault(&threads, &threads, slots);
         assert_eq!(fault, None, "round {round}, {threads:?}");
+    }
+}
+
+/// With a cap the holders of locks go first, but after a long run of theirs the others have a
+/// turn. That one is whole: nobody of the same level ends it early. (`fos-dej1`)
+fn check_holder_debt() {
+    let limit = u64::from(CANCEL_STREAK_LIMIT);
+    for slots in [Some(1), Some(2), None] {
+        for (which, mut s) in ["Whole", "Shared"].into_iter().zip(one_cpu(slots)) {
+            s.comes(1, LaneKind::Ready, 0, true);
+            s.comes(2, LaneKind::Cancel, 0, true);
+            for id in 10..=10 + limit {
+                s.arrives(ThreadSpec {
+                    base_priority: 3,
+                    ..waiting(id, LaneKind::Ready, 0, true)
+                });
+                s.boosts(id, Some(4));
+            }
+            let order: Vec<_> = (0..limit + 3).map(|_| s.next(0)).collect();
+            if slots == Some(1) {
+                observed(&format!("debt-{which}"), format!("{order:?}"));
+            }
+            let expected: Vec<_> = match slots {
+                Some(_) => (10..10 + limit).chain([2, 10 + limit, 1]).collect(),
+                None => [2, 1].into_iter().chain(10..=10 + limit).collect(),
+            };
+            assert_eq!(order, expected, "slots {slots:?}");
+        }
+    }
+
+    // One holder that never gives its boost back, and one ordinary thread.
+    for (slots, lane) in [Some(1), Some(2)]
+        .into_iter()
+        .flat_map(|slots| [LaneKind::Ready, LaneKind::Cancel].map(|lane| (slots, lane)))
+    {
+        for mut s in loads_with(1, &[100], slots) {
+            s.add(spec(1, 1, 4, lane, 0, None));
+            s.add(spec(10, 1, 3, LaneKind::Cancel, 0, None));
+            s.lends(10, 4);
+            for turn in 0..2 * (limit + 1) {
+                let has = if turn % (limit + 1) == limit { 1 } else { 10 };
+                let begins = turn * DEFAULT_TIMESLICE_NS;
+                for part in 0..4 {
+                    let runs = s.turn(0, begins + part * DEFAULT_TIMESLICE_NS / 4);
+                    assert_eq!(
+                        runs, has,
+                        "turn {turn}, part {part}, slots {slots:?}, {lane:?}"
+                    );
+                }
+            }
+            // More urgent work does not wait for the end of such a turn.
+            let begins = 2 * (limit + 1) * DEFAULT_TIMESLICE_NS;
+            for turn in 0..limit {
+                assert_eq!(s.turn(0, begins + turn * DEFAULT_TIMESLICE_NS), 10);
+            }
+            let begins = begins + limit * DEFAULT_TIMESLICE_NS;
+            assert_eq!(s.turn(0, begins), 1);
+            s.add(spec(3, 1, 5, LaneKind::Ready, 0, None));
+            assert_eq!(s.turn(0, begins + DEFAULT_TIMESLICE_NS / 4), 3);
+        }
     }
 }
 
@@ -3298,8 +3401,7 @@ fn check_displacement() {
 }
 
 /// One slot, 100 ready threads on CPU 0 and a cancellation on CPU 0 or 1. It gets the slot within
-/// one slice, or within two if the slot has to change its CPU. An ordinary thread in its place
-/// waits for the others.
+/// one slice, on whichever of them it waits. An ordinary thread in its place waits for the others.
 fn check_cancel_among_ready() {
     let step = DEFAULT_TIMESLICE_NS / 4;
     let wait = |s: &mut Box<dyn Load>, lane, cpu| {
@@ -3324,17 +3426,340 @@ fn check_cancel_among_ready() {
     println!("waits in ns, Scheduler and SchedCore, by case: {waits:?}");
     let slice = DEFAULT_TIMESLICE_NS;
     let [here, there, ordinary] = waits;
+    let steps = [here[0], here[1], there[1]].map(|ns| ns.map(|ns| ns / step));
+    observed("cancel-steps", format!("{steps:?}"));
     let within = |ns: Option<u64>, most| ns.is_some_and(|ns| ns <= most);
     // It takes the CPU at the next look, not when the slice of the other one ends.
     assert!(here.iter().all(|&ns| within(ns, step)), "{here:?}");
     // One CPU drives `Scheduler`, so nothing there hands a slot to another one.
-    assert!(within(there[1], 2 * slice), "{there:?}");
+    assert!(within(there[1], slice), "{there:?}");
     assert!(
         ordinary
             .iter()
             .all(|ns| ns.is_none_or(|ns| ns > 50 * slice)),
         "{ordinary:?}"
     );
+}
+
+fn stays(id: u64, level: u8, lane: LaneKind, cpu: usize) -> ThreadSpec {
+    ThreadSpec {
+        pinned: true,
+        ..spec(id, 1, level, lane, cpu, Some(9_000_000))
+    }
+}
+
+/// Each of these has a CPU and a slot, threads 1, 2 and so on. Two more CPUs have nothing.
+fn slots_taken(by: &[(u8, LaneKind)]) -> SharedTurns {
+    let mut s = shared_turns(by.len() + 2, &[100, 100], Some(by.len()));
+    for (cpu, &(level, lane)) in by.iter().enumerate() {
+        let id = cpu as u64 + 1;
+        s.add(stays(id, level, lane, cpu));
+        assert_eq!(looks(&mut s, cpu), (Some(id), 0));
+    }
+    s
+}
+
+/// Who runs on this CPU after its next look, and which CPUs it interrupts.
+fn looks(s: &mut SharedTurns, cpu: usize) -> (Option<u64>, CpuSet) {
+    s.tick(cpu);
+    let port = &mut s.ports[cpu];
+    (port.current().map(|t| t.id), port.take_kicks())
+}
+
+/// Whoever waited for a lock of the thread has stopped.
+fn takes_back(s: &SharedTurns, id: u64) {
+    let at = quiet(0, &s.mask);
+    s.core.set_pi_boost(id, None, at).unwrap();
+}
+
+/// The holder of a lock gets the slot of the weakest thread that has one, on whichever CPU, and
+/// within that thread's turn. (`fos-dej1`)
+fn check_slot_claims() {
+    use LaneKind::{Cancel, Ready, Timed};
+    let cases: [(&[(u8, LaneKind)], usize); 10] = [
+        (&[(4, Ready)], 0),
+        (&[(4, Timed)], 0),
+        (&[(4, Cancel)], 0),
+        (&[(4, Ready), (4, Ready)], 0),
+        (&[(4, Timed), (4, Ready)], 1),
+        (&[(4, Cancel), (4, Ready)], 1),
+        (&[(4, Ready), (4, Cancel)], 0),
+        (&[(4, Ready), (3, Cancel)], 1),
+        (&[(5, Ready), (4, Cancel)], 1),
+        (&[(5, Ready), (6, Ready), (4, Timed)], 2),
+    ];
+    let mut called = Vec::new();
+    for (by, weakest) in cases {
+        let here = by.len();
+        let mut s = slots_taken(by);
+        s.add(stays(9, 3, Ready, here));
+        assert_eq!(looks(&mut s, here), (None, 0), "no lock, {by:?}");
+        s.lends(9, 4);
+        let claim = looks(&mut s, here);
+        called.push(claim.1.trailing_zeros());
+        assert_eq!(claim, (None, 1 << weakest), "{by:?}");
+        for cpu in (0..here).filter(|cpu| *cpu != weakest) {
+            let same = (Some(cpu as u64 + 1), 0);
+            assert_eq!(looks(&mut s, cpu), same, "CPU {cpu}, {by:?}");
+        }
+        assert_eq!(looks(&mut s, weakest), (None, 1 << here), "{by:?}");
+        assert_eq!(looks(&mut s, here), (Some(9), 0), "{by:?}");
+    }
+    observed("claims", format!("{called:?}"));
+
+    // It takes nothing from a thread of a higher level or from another holder. Without a lock
+    // not even a more urgent thread takes a slot of another CPU within a turn.
+    for (level, boost, comes, lent) in [
+        (5, None, (3, Cancel), Some(4)),
+        (3, Some(4), (3, Ready), Some(4)),
+        (4, None, (6, Cancel), None),
+    ] {
+        let mut s = slots_taken(&[(level, Ready)]);
+        if let Some(boost) = boost {
+            s.lends(1, boost);
+            assert_eq!(looks(&mut s, 0), (Some(1), 0));
+        }
+        s.add(stays(9, comes.0, comes.1, 1));
+        if let Some(lent) = lent {
+            s.lends(9, lent);
+        }
+        assert_eq!(looks(&mut s, 1), (None, 0), "level {level}, {comes:?}");
+        assert_eq!(looks(&mut s, 0), (Some(1), 0), "level {level}, {comes:?}");
+    }
+
+    // A slot that comes free goes to whoever claims one, before the next CPU in turn.
+    let mut s = slots_taken(&[(6, Ready)]);
+    s.add(stays(8, 5, Ready, 1));
+    s.add(stays(9, 3, Ready, 2));
+    s.lends(9, 4);
+    assert_eq!([1, 2].map(|cpu| looks(&mut s, cpu)), [(None, 0); 2]);
+    assert_eq!(s.ends(0), 1);
+    assert_eq!(s.ports[0].take_kicks(), 1 << 2);
+    assert_eq!(looks(&mut s, 2), (Some(9), 0));
+
+    // The CPU of the holder has more urgent work of another group. Then it could not use a slot.
+    for (level, claims) in [(5, false), (4, false), (3, true)] {
+        let mut s = slots_taken(&[(4, Ready)]);
+        s.add(ThreadSpec {
+            group: 2,
+            ..stays(8, level, Ready, 1)
+        });
+        assert_eq!(looks(&mut s, 1), (Some(8), 0));
+        s.add(stays(9, 3, Ready, 1));
+        s.lends(9, 4);
+        assert_eq!(looks(&mut s, 1), (Some(8), CpuSet::from(claims)));
+        if !claims {
+            assert_eq!(looks(&mut s, 0), (Some(1), 0));
+            assert_eq!(s.ends(1), 8);
+            assert_eq!(looks(&mut s, 1), (None, 1));
+        }
+        let still = claims.then_some(8);
+        assert_eq!(looks(&mut s, 0), (None, 1 << 1));
+        assert_eq!(s.ports[1].current().map(|t| t.id), still);
+        assert_eq!(looks(&mut s, 1), (Some(9), 0));
+    }
+}
+
+/// Between the claim and the look that it asks for, either side can become another one.
+fn check_claims_that_change() {
+    use LaneKind::{Ready, Timed};
+    // The thread that was the weakest is stronger now, so its CPU calls the next one.
+    let mut s = slots_taken(&[(4, Ready), (4, Timed)]);
+    s.add(stays(9, 3, Ready, 2));
+    s.lends(9, 4);
+    assert_eq!(looks(&mut s, 2), (None, 1));
+    s.lends(1, 5);
+    assert_eq!(looks(&mut s, 0), (Some(1), 1 << 1));
+    assert_eq!(looks(&mut s, 1), (None, 1 << 2));
+    assert_eq!(looks(&mut s, 2), (Some(9), 0));
+
+    // The other holder has given its lock back. Its CPU finds the claim itself.
+    let mut s = slots_taken(&[(3, Ready)]);
+    s.lends(1, 4);
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    s.add(stays(9, 3, Ready, 1));
+    s.lends(9, 4);
+    assert_eq!(looks(&mut s, 1), (None, 0));
+    takes_back(&s, 1);
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    assert_eq!(s.due, Some(s.now), "CPU 0 has to look again");
+    assert_eq!(looks(&mut s, 0), (None, 1 << 1));
+    assert_eq!(looks(&mut s, 1), (Some(9), 0));
+
+    // The claim is gone before the other CPU looks.
+    let mut s = slots_taken(&[(4, Ready)]);
+    s.add(stays(9, 3, Ready, 1));
+    s.lends(9, 4);
+    assert_eq!(looks(&mut s, 1), (None, 1));
+    takes_back(&s, 9);
+    assert_eq!(looks(&mut s, 1), (None, 0));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+
+    // Two claims and two slots. The stronger one is first, and whoever has got its slot calls the
+    // next CPU for the other one.
+    let mut s = slots_taken(&[(4, Ready), (4, Ready)]);
+    for (id, cpu, level) in [(8, 2, 4), (9, 3, 5)] {
+        s.add(stays(id, 3, Ready, cpu));
+        s.lends(id, level);
+        assert_eq!(looks(&mut s, cpu), (None, 1));
+    }
+    assert_eq!(looks(&mut s, 0), (None, 1 << 3));
+    assert_eq!(looks(&mut s, 3), (Some(9), 1 << 1));
+    assert_eq!(looks(&mut s, 1), (None, 1 << 2));
+    assert_eq!(looks(&mut s, 2), (Some(8), 0));
+}
+
+/// What a CPU said before it left its slot, got one or took other work counts no longer.
+fn check_claims_of_the_past() {
+    use LaneKind::Ready;
+    let claims = |s: &mut SharedTurns| {
+        s.add(stays(9, 3, Ready, 2));
+        s.lends(9, 4);
+        looks(s, 2)
+    };
+    // Thread 1 was the weakest. It has left its slot, which waits for a CPU or for the word that
+    // it is empty. The claim goes to the CPU that still has a thread in one.
+    let mut s = slots_taken(&[(3, Ready), (4, Ready)]);
+    s.add(stays(8, 5, Ready, 3));
+    assert_eq!(looks(&mut s, 3), (None, 0));
+    assert_eq!(s.ends(0), 1);
+    assert_eq!(s.ports[0].take_kicks(), 1 << 3);
+    assert_eq!(claims(&mut s), (None, 1 << 1));
+
+    let mut s = slots_taken(&[(3, Ready), (4, Ready)]);
+    let at = quiet(0, &s.mask);
+    let seen = s.core.wakes_of(1, at).unwrap();
+    let left = s.core.block(&mut s.ports[0], s.now, seen, true, at);
+    assert!(matches!(left, Ok((1, Some(_)))), "{left:?}");
+    assert_eq!(claims(&mut s), (None, 1 << 1));
+
+    // CPU 2 has got its slot and has not looked yet. Nobody else gives one up for it.
+    let mut s = slots_taken(&[(3, Ready), (4, Ready)]);
+    assert_eq!(claims(&mut s), (None, 1));
+    assert_eq!(looks(&mut s, 0), (None, 1 << 2));
+    assert_eq!(looks(&mut s, 1), (Some(2), 0));
+    assert_eq!(looks(&mut s, 2), (Some(9), 0));
+
+    // It claims a slot and then finds more urgent work on CPU 3, so it has to look again at once.
+    let mut s = slots_taken(&[(4, Ready), (4, Ready)]);
+    for (id, level, pinned) in [(20, 6, true), (21, 5, false)] {
+        s.add(ThreadSpec {
+            group: 2,
+            pinned,
+            ..stays(id, level, Ready, 3)
+        });
+        assert_eq!(looks(&mut s, 3).0, Some(20));
+    }
+    assert_eq!(claims(&mut s), (Some(21), 1));
+    assert_eq!(s.due, Some(s.now), "CPU 2 has to look again");
+    assert_eq!(looks(&mut s, 2), (Some(21), 0));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+}
+
+/// One slot, a holder on CPU 1 that never gives its boost back, and thread 1 on CPU 0. In each
+/// round of the holder's debt thread 1 has one whole turn.
+fn check_claim_debt() {
+    let mut s = slots_taken(&[(4, LaneKind::Ready)]);
+    s.add(stays(9, 3, LaneKind::Ready, 1));
+    s.lends(9, 4);
+    let mut turns: Vec<(u64, u32)> = Vec::new();
+    for part in 1..=400 {
+        let now = part * DEFAULT_TIMESLICE_NS / 4;
+        for cpu in 0..2 {
+            s.look(cpu, now);
+        }
+        let Some(has) = s.core.slots_of(1).next().unwrap().0 else {
+            continue;
+        };
+        match turns.last_mut() {
+            Some((id, parts)) if *id == has => *parts += 1,
+            _ => turns.push((has, 1)),
+        }
+    }
+    let whole = |&(id, parts): &(u64, u32)| id == 1 && parts >= 4;
+    let rounds: Vec<_> = turns.split(whole).collect();
+    assert!(rounds.len() > 3, "{turns:?}");
+    for round in &rounds[..rounds.len() - 1] {
+        let held = round.iter().filter(|(id, _)| *id == 9).count();
+        assert_eq!(held, CANCEL_STREAK_LIMIT as usize, "{turns:?}");
+    }
+}
+
+/// A CPU says what it wants and then looks who has a slot, while the other one says what it has
+/// and then looks who wants one. Whatever comes between the two steps, thread 9 gets the slot.
+fn check_claim_and_seat() {
+    for (first, point, ends, busy) in [
+        (1, "sched_waits", false, false),
+        (1, "sched_claims", false, false),
+        (0, "sched_seat", false, false),
+        (1, "sched_waits", true, false),
+        (1, "sched_waits", false, true),
+        (1, "sched_claims", false, true),
+        (0, "sched_seat", false, true),
+        (1, "sched_waits", true, true),
+    ] {
+        let mut s = slots_taken(&[(3, LaneKind::Ready)]);
+        if busy {
+            // CPU 1 has something to run meanwhile, but thread 9 goes before that.
+            s.add(ThreadSpec {
+                group: 2,
+                ..stays(8, 3, LaneKind::Ready, 1)
+            });
+            assert_eq!(looks(&mut s, 1), (Some(8), 0));
+        }
+        s.lends(1, 4);
+        assert_eq!(looks(&mut s, 0), (Some(1), 0));
+        s.add(stays(9, 3, LaneKind::Ready, 1));
+        // Neither CPU has looked since. Without its lock thread 1 is the weaker one. If it ends
+        // instead, thread 9 needs a lock only to go before thread 8.
+        if busy || !ends {
+            s.lends(9, 4);
+        }
+        if !ends {
+            takes_back(&s, 1);
+        }
+        let SharedTurns {
+            core, ports, now, ..
+        } = s;
+        let ports: Vec<_> = ports.into_iter().map(std::cell::RefCell::new).collect();
+        let masks = [(); 2].map(|()| AtomicIrqMask::new(false));
+        let called = std::cell::Cell::new(0);
+        let look = |cpu: usize, hook: &dyn YieldHook| {
+            called.set(called.get() & !(1 << cpu));
+            let (mask, mut port) = (&masks[cpu], ports[cpu].borrow_mut());
+            let at = At { cpu, mask, hook };
+            let next = core.tick(&mut port, now, &mut AllocBudget::unlimited(), at);
+            let action = next.unwrap().action;
+            if !matches!(
+                action,
+                DispatchAction::Continue { .. } | DispatchAction::Idle { from: None, .. }
+            ) {
+                core.switched(&mut port, at).unwrap();
+            }
+            let again = CpuSet::from(deadline_of(action) == Some(now)) << cpu;
+            called.set(called.get() | port.take_kicks() | again);
+        };
+        let came = std::cell::Cell::new(false);
+        let meanwhile = |at: &'static str| {
+            if at == point && !came.replace(true) {
+                if ends {
+                    let gone = core.exit(&mut ports[0].borrow_mut(), now, quiet(0, &masks[0]));
+                    assert_eq!(gone, Ok(1));
+                }
+                look(1 - first, &NoopYield);
+            }
+        };
+        look(first, &Meanwhile(&meanwhile));
+        assert!(came.get(), "nobody comes to {point}");
+        for _ in 0..8 {
+            if called.get() != 0 {
+                look(called.get().trailing_zeros() as usize, &NoopYield);
+            }
+        }
+        let runs = ports[1].borrow().current().map(|t| t.id);
+        let case = format!("{point}, ends {ends}, busy {busy}");
+        assert_eq!((called.get(), runs), (0, Some(9)), "{case}");
+    }
 }
 
 /// One slot, three cancellations, and the holder of a lock on a lower level that one of them waits
@@ -3359,14 +3784,13 @@ fn storm(s: &mut Box<dyn Turns>, boost: Option<u8>) -> Vec<u64> {
 /// The holder runs first, and those who waited when the sweep began run before all who came later.
 fn check_storm() {
     // The holder has gone when thread 20 comes, so that one belongs to the sweep and leads it.
-    let order = [1, 20, 10, 11, 12];
-    for mut s in one_cpu(Some(1)) {
-        assert_eq!(storm(&mut s, Some(4)), order);
-    }
+    let boosted = one_cpu(Some(1)).map(|mut s| storm(&mut s, Some(4)));
+    observed("storm", format!("{boosted:?}"));
+    assert_eq!(boosted, [[1, 20, 10, 11, 12]; 2]);
     // Without the boost the holder waits below the storm, and thread 20 comes within the sweep.
-    for mut s in one_cpu(Some(1)) {
-        assert_eq!(storm(&mut s, None), [10, 11, 12, 20, 21]);
-    }
+    let below = one_cpu(Some(1)).map(|mut s| storm(&mut s, None));
+    observed("storm-without-boost", format!("{below:?}"));
+    assert_eq!(below, [[10, 11, 12, 20, 21]; 2]);
 }
 
 /// A sweep belongs to one level. Below it nobody's place is fixed yet, so the most severe
@@ -3376,41 +3800,66 @@ fn check_sweep_levels() {
         base_priority: level,
         ..waiting(id, LaneKind::Cancel, severity, false)
     };
-    for mut s in one_cpu(None) {
+    let turns = one_cpu(None).map(|mut s| {
         for t in [cancel(1, 4, 1), cancel(2, 3, 1)] {
             s.arrives(t);
         }
-        assert_eq!(s.next(0), 1);
+        let first = s.next(0);
         s.arrives(cancel(3, 3, 9));
-        assert_eq!([s.next(0), s.next(0)], [3, 2]);
-    }
+        [first, s.next(0), s.next(0)]
+    });
+    observed("levels", format!("{turns:?}"));
+    assert_eq!(turns, [[1, 3, 2]; 2]);
+}
+
+/// Both schedulers with two CPUs and one group.
+fn two_cpus(slots: Option<usize>) -> [Box<dyn Turns>; 2] {
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut b = AllocBudget::unlimited();
+    let mut whole = Scheduler::try_new(&cpus, 64, &mut b).unwrap();
+    whole.add_group(1, 100, slots, &mut b).unwrap();
+    let mut core = SchedCore::try_new(&cpus, 8, 512, &mut b).unwrap();
+    core.add_group(1, 100, slots, &mut b).unwrap();
+    let ports = [0, 1].map(|cpu| core.open_port(cpu, 0, &mut b).unwrap());
+    let mut shared = SharedTurns {
+        core,
+        ports: ports.into(),
+        filler: 1000,
+        now: 0,
+        due: None,
+        mask: AtomicIrqMask::new(false),
+    };
+    shared.fill(0);
+    shared.fill(1);
+    [Box::new(whole), Box::new(shared)]
 }
 
 fn check_thief_turns_of_both() {
-    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
-    check_thief_turns(|| {
-        let mut b = AllocBudget::unlimited();
-        let mut s = Scheduler::try_new(&cpus, 64, &mut b).unwrap();
-        s.add_group(1, 100, None, &mut b).unwrap();
-        Box::new(s)
-    });
-    check_thief_turns(|| {
-        let mut b = AllocBudget::unlimited();
-        let mut core = SchedCore::try_new(&cpus, 8, 512, &mut b).unwrap();
-        core.add_group(1, 100, None, &mut b).unwrap();
-        let ports = [0, 1].map(|cpu| core.open_port(cpu, 0, &mut b).unwrap());
-        let mut s = SharedTurns {
-            core,
-            ports: ports.into(),
-            filler: 1000,
-            now: 0,
-            due: None,
-            mask: AtomicIrqMask::new(false),
-        };
-        s.fill(0);
-        s.fill(1);
-        Box::new(s)
-    });
+    for which in 0..2 {
+        check_thief_turns(|| {
+            let [whole, shared] = two_cpus(None);
+            if which == 0 { whole } else { shared }
+        });
+    }
+}
+
+/// What a thief takes makes a run of its own. After a long one of lock holders it takes somebody
+/// else, whatever the owner had before. (`fos-dej1`)
+fn check_thief_debt() {
+    let limit = u64::from(CANCEL_STREAK_LIMIT);
+    for (which, mut s) in ["Whole", "Shared"].into_iter().zip(two_cpus(Some(2))) {
+        s.comes(1, LaneKind::Cancel, 0, false);
+        for id in 10..=10 + limit {
+            s.arrives(ThreadSpec {
+                base_priority: 3,
+                ..waiting(id, LaneKind::Ready, 0, false)
+            });
+            s.boosts(id, Some(4));
+        }
+        let order: Vec<_> = (0..limit + 2).map(|_| s.next(1)).collect();
+        let expected: Vec<_> = (10..10 + limit).chain([1, 10 + limit]).collect();
+        assert_eq!(order, expected, "{which}");
+    }
 }
 
 /// Two cancellations that never finish share CPU 0 with ordinary thread 3, while CPU 1 runs
@@ -5560,18 +6009,20 @@ fn fos_8jmrg_cpus_that_run_at_once_lose_no_thread_wake_or_register() {
     }
 }
 
-/// The CPU that has just said that a thread's registers are saved stands still
-/// there until the other CPU has read them, or for some time.
+/// A CPU that has just said something at this step stands still there until the other CPU has
+/// read it, or for some time.
 struct StandsStill<'a> {
+    step: &'static str,
     said: &'a AtomicBool,
     read: &'a AtomicBool,
+    turns: usize,
 }
 
 impl YieldHook for StandsStill<'_> {
     fn yield_at(&self, point: &'static str) {
-        if point == "sched_switched" {
+        if point == self.step {
             self.said.store(true, Ordering::Relaxed);
-            for _ in 0..500 {
+            for _ in 0..self.turns {
                 if self.read.load(Ordering::Relaxed) {
                     break;
                 }
@@ -5657,7 +6108,12 @@ fn fos_8jmrg_the_next_cpu_reads_the_registers_that_the_last_one_saved() {
             });
             saved.store(SAVED, Ordering::Relaxed);
             let still = At {
-                hook: &StandsStill { said, read },
+                hook: &StandsStill {
+                    step: "sched_switched",
+                    said,
+                    read,
+                    turns: 500,
+                },
                 ..at
             };
             core.switched(&mut here, still).unwrap();
@@ -5686,6 +6142,70 @@ fn one_then_the_other(first: impl FnOnce() + Send, second: impl FnOnce()) {
     });
 }
 
+/// The CPU of a lock holder claims a slot and then looks whose thread is the weakest. The one
+/// whose thread has become weaker says that and then looks who claims its slot. The first of the
+/// two stands still in between while the other makes its whole call. It has to see what that one
+/// has said, and gets no more order from it than the scheduler gives. (`fos-dej1`)
+fn check_claim_crosses_seat(claims_first: bool) {
+    let mut s = slots_taken(&[(3, LaneKind::Ready)]);
+    s.lends(1, 4);
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    s.add(stays(9, 3, LaneKind::Ready, 1));
+    s.lends(9, 4);
+    takes_back(&s, 1);
+    let SharedTurns {
+        core,
+        mut ports,
+        now,
+        ..
+    } = s;
+    let [here, there, ..] = ports.as_mut_slice() else {
+        unreachable!("there are three CPUs");
+    };
+    let masks = [(); 2].map(|()| AtomicIrqMask::new(false));
+    // Whether the CPU has to look again at once, and which ones it interrupts.
+    let look = |port: &mut CpuPort, hook: &dyn YieldHook| {
+        let cpu = port.cpu();
+        let at = At {
+            cpu,
+            mask: &masks[cpu],
+            hook,
+        };
+        let next = core.tick(port, now, &mut AllocBudget::unlimited(), at)?;
+        let again = deadline_of(next.action) == Some(now);
+        Ok::<_, SchedError>((again, port.take_kicks()))
+    };
+    let (first, second, step, sees) = if claims_first {
+        // CPU 1 sees that the thread of CPU 0 is weaker.
+        (there, here, "sched_claims", (false, 1))
+    } else {
+        // CPU 0 sees the claim.
+        (here, there, "sched_seat", (true, 0))
+    };
+    let (said, read) = (&AtomicBool::new(false), &AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let look = &look;
+        let other = scope.spawn(move || {
+            while !said.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            let got = look(second, &HostYield);
+            read.store(true, Ordering::Relaxed);
+            got
+        });
+        let still = StandsStill {
+            step,
+            said,
+            read,
+            turns: usize::MAX,
+        };
+        let got = look(first, &still);
+        let stood = said.swap(true, Ordering::Relaxed);
+        assert!(other.join().unwrap().is_ok());
+        assert_eq!((got, stood), (Ok(sees), true), "{step}");
+    });
+}
+
 /// A CPU says that it has nothing to run and then looks into its inbox. A waker
 /// posts and then looks what the CPU runs. The same holds for a CPU that waits
 /// for a slot and one that leaves it. Whoever comes second has to see the first.
@@ -5695,6 +6215,9 @@ fn fos_8jmrg_of_two_cpus_that_cross_the_second_sees_the_first() {
         DispatchAction::Switch { to, .. } => Some(to),
         _ => None,
     };
+    for claims_first in [false, true] {
+        check_claim_crosses_seat(claims_first);
+    }
     for (cap, first) in [(None, 0), (None, 1), (Some(1), 0), (Some(1), 1)] {
         let mut budget = AllocBudget::unlimited();
         let topologies = [0, 1].map(|cpu| CpuTopology::uniform(cpu, 0, 0));

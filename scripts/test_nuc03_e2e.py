@@ -117,6 +117,7 @@ LAB = (
     "fos_8jmrg_lab_judge_catches_each_planted_defect",
     "fos_8jmrg_lab_cpus_that_race_lose_nothing",
     "fos_8jmrg_lab_race_catches_each_planted_mistake",
+    "fos_dej1_lab_holders_of_locks_do_not_wait_for_weaker_threads",
 )
 PROGRAMS = {"nuc03": FROZEN_NUC03_TESTS, "finalizers": FINALIZERS, "nuc03_smp_lab": LAB}
 
@@ -140,6 +141,7 @@ CLEANUPS = {
 RACES = {
     "Kick": r"(?:[0-9]+ is ready while CPU [0-9]+|region [0-9]+(?: of CPU [0-9]+)? "
             r"is not clean while (?:its )?CPU [0-9]+) sleeps[,.].*",
+    "Busy": r"[0-9]+ holds a lock and waits for the slot of [0-9]+\..*",
     "Switched": r"CPU ([0-9]+) loads [0-9]+ while CPU ([0-9]+) has its registers",
     "Seen": r"[0-9]+ sleeps and has [1-9][0-9]* letters\..*",
     "Slot": r"([0-9]+) threads of group [0-9]+ run, cap Some\(([0-9]+)\)",
@@ -300,7 +302,8 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
         "unit": "fos-8jmrg",
         "tests": LAB[5:],
         "seeded_controls": tuple(RACES),
-        "expected": "192 ordinary and 24 crowded races, every lost resource caught for the right reason",
+        "expected": "192 mixed races, 24 of a crowd and 192 of lock holders, "
+                    "every lost resource caught for the right reason",
     },
 )
 
@@ -340,6 +343,56 @@ OBSERVATIONS = {
         "unlocked_shared_counter": r"passed=false work=16/16 counter=(?:[0-9]|1[0-5])",
     },
 }
+# Worked out by hand from docs/spec/sched.md. A list per scheduler has Scheduler first, SchedCore second.
+DEJ1, HTX4, GRU5, PRI2 = (
+    next(test for test in FROZEN_NUC03_TESTS if test.startswith(unit))
+    for unit in ("fos_dej1_", "fos_htx4_", "fos_5gru_", "fos_2pri_")
+)
+HOLDER_TURNS = re.escape(str([*range(10, 26), 2, 26, 1]))
+OBSERVATIONS |= {
+    DEJ1: {
+        # With a cap the lock holders of a level come first, without one the lanes alone decide.
+        "order": re.escape("[[13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10], "
+                           "[8, 13, 6, 7, 5, 4, 9, 11, 3, 1, 2, 12, 10]]"),
+        # Thread 6 is told to be Ready. The fifth turn was its own and goes to thread 7.
+        "wrong-lane": re.escape("Some((4, 6, 7))"),
+        # 16 turns of holders, one of the Cancel lane, the last holder, the Ready thread.
+        "debt-Whole": HOLDER_TURNS,
+        "debt-Shared": HOLDER_TURNS,
+        # In quarters of a slice: the next look on the same CPU, one slice from another one.
+        "cancel-steps": r"\[Some\(1\), Some\(1\), Some\([1-4]\)\]",
+        # The CPU of the weakest occupant for each of the ten cases, the first one among equals.
+        "claims": re.escape("[0, 0, 0, 0, 1, 1, 0, 1, 1, 2]"),
+    },
+    HTX4: {
+        # 100 * 1024 over four equal CPUs, however many threads wait on one of them.
+        "parts": re.escape(str([[25600] * 4] * 2)),
+        # 40 slices on each of four CPUs, at most four apart.
+        "service": r"\[(?:78, 82|79, 81|80, 80|81, 79|82, 78)\]",
+        # Of 200 turns on each CPU half, with 5 in 100 to spare.
+        "turns": r"\[\[{0}\], \[{0}\]\]".format(", ".join([r"(?:9[0-9]|10[0-9]|110)"] * 4)),
+        # Three times the weight takes three quarters.
+        "wrong-weight": r"\[\[{0}\], \[{0}\]\]".format(", ".join([r"(?:14[0-9]|15[0-9]|160)"] * 4)),
+    },
+    GRU5: {
+        "planted": re.escape("[RelinquishingSlotOccupied(1, 0), SlotExclusivityViolation(1, 0), "
+                             "SlotOwnershipMismatch(1, 0)]"),
+        # Each step of the handoff has a generation of its own.
+        "generations": r"([0-9]+) (?!\1 )([0-9]+) (?!\1$|\2$)[0-9]+",
+        "refused": re.escape("Err(SlotBusy) Err(StaleSlotHandoff) [StaleSlotHandoff, StaleSlotHandoff]"),
+        "taken": r"Some\(2\)",
+        "siblings": r"\[\(Some\(1\), ([0-9]+)\), \(Some\(2\), (?!\1\))([0-9]+)\), "
+                    r"\(Some\(1\), (?!(?:\1|\2)\))([0-9]+)\), \(Some\(2\), (?!(?:\1|\2|\3)\))[0-9]+\)\]",
+        "used-token": re.escape("Err(StaleSlotHandoff) Err(StaleSlotHandoff)"),
+    },
+    PRI2: {
+        "sweep": re.escape("[Some(1), Some(10), Some(11), Some(12), Some(20)]"),
+        # The holder first. Thread 20 is there when the sweep begins and is the most severe.
+        "storm": re.escape(str([[1, 20, 10, 11, 12]] * 2)),
+        "storm-without-boost": re.escape(str([[10, 11, 12, 20, 21]] * 2)),
+        "levels": re.escape(str([[1, 3, 2]] * 2)),
+    },
+}
 # Reuse the independent Appendix C expectations for the same test subjects.
 G1 = {
     probe.case: {name: re.escape(f"{count} {step} {value}")
@@ -350,7 +403,8 @@ G1 = {
 SEEDS = {
     LAB[2]: {"churn of Whole": 96, "flood of Whole": 8, "churn of Shared": 96, "flood of Shared": 8},
     LAB[3]: {"hold of Whole": 24, "hold of Shared": 24, "roam": 24},
-    LAB[5]: {"race, crowd false": 192, "race, crowd true": 24},
+    LAB[5]: {"race, Mixed": 192, "race, Crowd": 24},
+    LAB[7]: {"race, Holders": 192},
 }
 
 
@@ -460,7 +514,7 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
     name, seeds, tally = match.groups()
     if SEEDS.get(test, {}).get(name) != int(seeds):
         return None
-    if test == LAB[5]:
+    if test in (LAB[5], LAB[7]):
         fields = re.fullmatch(r"Tally \{ counts: (\{[^{}]+\}), (.+) \}", tally)
         if not fields:
             return None
@@ -471,7 +525,7 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
         return None
     if not isinstance(counts, dict) or any(type(v) is not int or v < 0 for v in counts.values()):
         return None
-    if test != LAB[5] and counts.get("completed seed") != int(seeds):
+    if test not in (LAB[5], LAB[7]) and counts.get("completed seed") != int(seeds):
         return None
     due = ["switch"]
     if test == LAB[3]:
@@ -480,7 +534,7 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
             due.extend(("thread sent where its group runs", "thread sent where its group has none"))
     if test == LAB[5]:
         due.extend(("thread that changes its CPU", "no free slot"))
-        if name == "race, crowd false":
+        if name == "race, Mixed":
             due.extend((
                 "wake before the block", "slot left in two steps", "slot left after the next dispatch",
                 "refused by a full inbox", "budget spent", "no memory", "goes on without memory", "region refused",
@@ -488,6 +542,8 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
                 "region cleaned by its own CPU", "region cleaned by another CPU",
                 "region left half clean", "region left half clean while its CPU sleeps",
             ))
+    if test == LAB[7]:
+        due.extend(("no free slot", "lock holder waits for a slot"))
     if any(not counts.get(key) for key in due):
         return None
     return name, f"{seeds} seeds " + " ".join(f"{key}={counts[key]}" for key in due)
@@ -947,6 +1003,35 @@ def evaluate(
     return rc, summary
 
 
+# What the four units print when all is well, for the self-test.
+SAID = {
+    DEJ1: [
+        "order [[13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10], [8, 13, 6, 7, 5, 4, 9, 11, 3, 1, 2, 12, 10]]",
+        "wrong-lane Some((4, 6, 7))",
+        "debt-Whole [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 2, 26, 1]",
+        "debt-Shared [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 2, 26, 1]",
+        "cancel-steps [Some(1), Some(1), Some(4)]", "claims [0, 0, 0, 0, 1, 1, 0, 1, 1, 2]",
+    ],
+    HTX4: [
+        "parts [[25600, 25600, 25600, 25600], [25600, 25600, 25600, 25600]]", "service [80, 80]",
+        "turns [[100, 90, 110, 99], [100, 100, 100, 100]]",
+        "wrong-weight [[150, 140, 160, 149], [150, 150, 150, 150]]",
+    ],
+    GRU5: [
+        "planted [RelinquishingSlotOccupied(1, 0), SlotExclusivityViolation(1, 0), SlotOwnershipMismatch(1, 0)]",
+        "generations 1 2 3",
+        "refused Err(SlotBusy) Err(StaleSlotHandoff) [StaleSlotHandoff, StaleSlotHandoff]", "taken Some(2)",
+        "siblings [(Some(1), 1), (Some(2), 2), (Some(1), 3), (Some(2), 4)]",
+        "used-token Err(StaleSlotHandoff) Err(StaleSlotHandoff)",
+    ],
+    PRI2: [
+        "sweep [Some(1), Some(10), Some(11), Some(12), Some(20)]",
+        "storm [[1, 20, 10, 11, 12], [1, 20, 10, 11, 12]]",
+        "storm-without-boost [[10, 11, 12, 20, 21], [10, 11, 12, 20, 21]]", "levels [[1, 3, 2], [1, 3, 2]]",
+    ],
+}
+
+
 def make_mock_bin(path: Path, body: str) -> Path:
     fixture = f"""#!/usr/bin/env python3
 import os
@@ -968,6 +1053,7 @@ def report(t, omit=False, wrong=False):
             rows.append("lost 2 Ok(())" if wrong else "lost 2 Err(LostRunnableInstance(2))")
     if t == {SMP!r}:
         rows = ["dropped 1 3", "double 1", "counter true true"]
+    rows += {SAID!r}.get(t, [])
     if t == {FROZEN_NUC03_TESTS[4]!r}:
         print("successes:")
         print("----", t, "stdout ----")
@@ -1073,6 +1159,33 @@ def run_self_test() -> int:
         assert not campaign(LAB[2], churn.replace(": 7", ": true"))
         assert not campaign(LAB[2], churn[:-1])
         assert not campaign(LAB[2], churn.replace(": 7", ": -2"))
+        # A wrong turn, share, generation or order of any unit is refused, and so is a missing one.
+        for test, name, wrong in (
+            (DEJ1, "order", ("[[13, 8,", "[[8, 13,")), (DEJ1, "wrong-lane", ("Some((4, 6, 7))", "None")),
+            (DEJ1, "debt-Shared", ("25, 2, 26, 1", "25, 26, 2, 1")), (DEJ1, "debt-Whole", ("2, 26, 1", "26, 2, 1")),
+            (DEJ1, "cancel-steps", ("Some(4)", "Some(5)")), (DEJ1, "claims", ("1, 1, 0, 1", "1, 0, 0, 1")),
+            (HTX4, "parts", ("25600, 25600]]", "25600, 25599]]")), (HTX4, "service", ("80, 80", "77, 83")),
+            (HTX4, "turns", ("90", "89")), (HTX4, "wrong-weight", ("160", "110")),
+            (GRU5, "planted", ("SlotOwnershipMismatch", "SlotExclusivityViolation")),
+            (GRU5, "generations", ("1 2 3", "1 2 2")), (GRU5, "refused", ("Err(SlotBusy)", "Ok(())")),
+            (GRU5, "taken", ("Some(2)", "None")), (GRU5, "siblings", ("(Some(2), 4)", "(Some(2), 2)")),
+            (GRU5, "used-token", ("Err(StaleSlotHandoff) Err", "Ok(()) Err")),
+            (PRI2, "sweep", ("Some(12), Some(20)", "Some(20), Some(12)")), (PRI2, "storm", ("[1, 20,", "[20, 1,")),
+            (PRI2, "storm-without-boost", ("12, 20, 21]]", "20, 12, 21]]")), (PRI2, "levels", ("3, 2]]", "2, 3]]")),
+        ):
+            said = "".join(f"wake r {row}\n" for row in SAID[test])
+            seen, error = observations(f"---- {test} stdout ----\n{said}", test, "r")
+            assert error is None and seen.keys() == expected_samples(test), (test, error)
+            row = next(row for row in SAID[test] if row.startswith(name + " "))
+            assert wrong[0] in row, row
+            bad = f"wake r {row.replace(*wrong)}\n"
+            assert observations(f"---- {test} stdout ----\n{bad}", test, "r")[1] == f"wrong observation {name}"
+        held = ('Simulated race, Holders: 192 seeds, Tally { counts: {"lock holder waits for a slot": 3, '
+                '"no free slot": 5, "switch": 7}, longest_window_ns: 0, trace: 0 }')
+        assert campaign(LAB[7], held)
+        assert not campaign(LAB[7], held.replace("slot\": 3", "slot\": 0"))
+        assert not campaign(LAB[7], held.replace("192 seeds", "24 seeds"))
+        assert not campaign(LAB[5], held)
         slip = "Simulated control AtOnce: 4 CPUs, seed 0, CPU 2: a thread waits"
         assert planted(FINALIZERS[6], slip) == ("AtOnce on 4", "seed 0")
         assert not planted(FINALIZERS[6], slip.replace("4 CPUs", "2 CPUs"))

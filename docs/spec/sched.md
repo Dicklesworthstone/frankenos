@@ -232,10 +232,15 @@ verified independently for linearizability over the cross-CPU monotonic clock.
      queue**. An ordinary thread that runs on one CPU, or at another level, does
      nothing for an ordinary thread that waits here, so it must not restart this
      count. Thefts out of a queue have a count of their own, see step 6.
-     Inside a one-slot group, a PI-boosted lock holder outranks non-boosted
+     Inside a group with a cap, a PI-boosted lock holder outranks non-boosted
      cancel threads so the holder clears its lock while the frozen cancel cohort
      still drains (`fos-2pri`, `fos-dej1`). Several such holders keep the order
-     of the lanes among themselves.
+     of the lanes among themselves. Without a cap a boost gives the thread its
+     level and nothing more.
+     The debt of a boost is bounded. After `CANCEL_STREAK_LIMIT` turns of such
+     holders in a row, counted per group, level and run queue like the turns of the
+     cancel lane, the others go first for one turn. Nobody of the group and level
+     takes the CPU back within that turn.
   6. If the local CPU has no eligible work, steal via try-lock in topology order
      (cache sibling, home NUMA node, imbalanced remote node), taking `Cancel`,
      then `Timed`, then at most half the cold end of `Ready`, never stealing
@@ -444,6 +449,23 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   takes precedence over unboosted cancellation work at equal priority.
   No other CPU's slot is available by this rule. Explicit handoffs still
   require an already free slot and its exact generation.
+* **A slot for the holder of a lock (§8.3, `fos-dej1`), in `SchedCore`.** A CPU whose next
+  thread is a boosted holder and finds no slot *claims* one:
+  - It publishes how strong the holder is, by the rule that decides who takes a CPU within a
+    slice: the level, then the boost, then `Cancel` before `Ready`. It enters itself among
+    those that wait, looks for a free slot once more, and interrupts the CPU whose thread
+    holds a slot of the group most weakly, if the claim is stronger.
+  - That CPU gives the slot up at its next look, as at the end of a turn, and the slot is
+    reserved for the CPU with the strongest claim. If its own thread has become stronger
+    meanwhile, it keeps the slot and interrupts the one that is weakest now.
+  - Each side publishes first and reads after a full fence: the claim before the seats, a new
+    seat before the claims. So one of the two sees the other.
+  - Only a thread that the CPU would run at once may claim. A holder that waits behind more
+    urgent work of another group does not, because its CPU would hand the slot on unused.
+    It waits for the end of a turn, like others.
+  - The debt bounds claims as well. When it is used up, the CPU waits for the end of a turn,
+    so that turn is a whole one. With the slot that it gets then, it may claim again.
+  A waiting thread without a boost never interrupts another CPU for a slot.
 * **Budget charging:** Elapsed execution normalized by core capacity debits the
   active `BudgetMode`. Under `BudgetMode::Own`, exhaustion throttles, cancels
   (`CostBudget`), or fails per policy at a safe preemption boundary. Under
@@ -493,9 +515,11 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   be stolen, only the turns of its own CPU count, and thefts cost it nothing.
   At most `C - 1` were there first and go before it, at most `C - 1` go before
   it in its own sweep, and each of the two streak counts adds one ordinary turn
-  at once and one for each full streak. Turns of a boosted holder of a one-slot
-  group do not count here. Nothing in G1 limits how long such a holder may keep its boost;
-  `NUC.04` bounds that debt.
+  at once and one for each full streak. Turns of a boosted holder in a group with a cap
+  do not count here. At most `CANCEL_STREAK_LIMIT` of them come between two others, so
+  they multiply the bound by `CANCEL_STREAK_LIMIT + 1` at the most. Each run queue
+  has its own count. How long a thread may keep its boost is not limited, only what
+  that costs the others.
   Between groups: while a group has eligible work in a run queue, at the highest level
   there that has any, it gets a turn of that CPU within `GROUP_WAIT_NS` and
   `(CLOCK_TURN_LIMIT + 1) * G` further turns, where `G` is the largest number of groups
@@ -631,7 +655,8 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   CPU sleeps or while another one sleeps that may help, and that no CPU asks for two locks
   at once. It makes no claim about a thread of a one-slot group while another one waits
   there that has to stay on its CPU (dispatch order, step 6). Each rule
-  must catch a planted mistake of the caller: a lost interrupt, a switch reported before
+  must catch a planted mistake of the caller: a lost interrupt, one that is lost only while
+  the CPU runs a thread, a switch reported before
   the save, a wake count read too late, a slot left too early, a lost grant, a call under
   another lock, a region left half clean without a word to its CPU, a call for help that
   nobody hears, a clock that stands still.
@@ -646,6 +671,15 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   dispatch and stale handoff generations before acknowledgment. A sibling that takes the
   slot over on the same CPU gets a new generation, and nobody can confirm that an occupied
   slot has been left.
+* `fos-dej1`, claims: give the holder of a lock its slot from the weakest of the threads that
+  have one on other CPUs, whatever lane that is in, and from nobody who is as strong. Change the
+  strength of an occupant while the claim is on its way, and take both steps of each side in
+  every order: no order may end with the holder waiting beside a weaker thread. A holder that
+  never gives its boost back leaves every other CPU a whole turn in each round of its debt.
+  In a race of two to four CPUs with fewer slots than CPUs, only the locks change that threads
+  hold. Whenever no CPU is inside the scheduler and no interrupt is on its way, no holder that
+  could run at once waits for the slot of a weaker thread. The observer judges the turns before
+  a debt can be used up.
 * `fos-2pri`: flood a one-slot group with cancels behind a PI-boosted lock holder;
   verify holder progress and bounded service of the original frozen cancel cohort. A sweep
   at one level fixes nobody's place at another one.

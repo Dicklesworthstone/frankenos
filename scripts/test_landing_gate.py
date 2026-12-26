@@ -641,10 +641,10 @@ class Landing(unittest.TestCase):
                 self.assertEqual(replay(live, observed_view | {name: wrong}), gate.FAIL)
         self.assertEqual(replay(live, {"atlas-extra": (4, 1, "true-true-false")}), gate.FAIL)
 
-        lanes = {"lanes-Whole": (104, 0, "22"), "lanes-Shared": (104, 0, "26")}
+        lanes = {"lanes-Whole": (104, 0, "23"), "lanes-Shared": (104, 0, "26")}
         self.assertEqual(replay(campaigns, lanes), gate.PASS)
         self.assertEqual(replay(campaigns, {"lanes-Shared": (104, 0, "25")}), gate.FAIL)
-        self.assertEqual(replay(campaigns, {"lanes-Whole": (96, 0, "22")}), gate.FAIL)
+        self.assertEqual(replay(campaigns, {"lanes-Whole": (96, 0, "23")}), gate.FAIL)
         observed_turns = {}
         for kind in ("Whole", "Shared"):
             label = f"cancel-{kind}-bypassed"

@@ -2,7 +2,9 @@
 //! the guest (`fos-gmu0o.3.2`) and the full per-CPU scheduler (`fos-8jmrg`).
 #![forbid(unsafe_code)]
 
-use fos_fuzz::nuc03::{Kind, Oracle, Outcome, Plant, Slip, Tally, churn, flood, hold, race, roam};
+use fos_fuzz::nuc03::{
+    Kind, Oracle, Outcome, Plant, Scene, Slip, Tally, churn, flood, hold, race, roam,
+};
 use fos_fuzz::nuc03_smp::{
     DEFAULT_SMP_CPU_COUNTS, DEFAULT_SMP_LAB_SEEDS, run_nuc03_smp_fault_controls,
     run_nuc03_smp_lab_campaign,
@@ -100,7 +102,10 @@ fn fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets() {
             flood(kind, seed, false, None)
         }));
         let own: &[&str] = match kind {
-            Kind::Whole => &["repeated wake before the first arrived"],
+            Kind::Whole => &[
+                "repeated wake before the first arrived",
+                "turn of a lock holder under a cap",
+            ],
             Kind::Shared => &[
                 "spawn refused by a full inbox",
                 "request refused by a full inbox",
@@ -287,15 +292,15 @@ fn fos_8jmrg_lab_judge_catches_each_planted_defect() {
 /// Several virtual CPUs use one `SchedCore` at the same time.
 #[test]
 fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
-    for (crowd, seeds) in [(false, 192), (true, 24)] {
+    for (scene, seeds) in [(Scene::Mixed, 192), (Scene::Crowd, 24)] {
         let mut total = Tally::default();
         for seed in 0..seeds {
-            let run = race(seed, crowd, Slip::None).unwrap();
-            assert_eq!(run.fault, None, "crowd {crowd}, seed {seed}");
+            let run = race(seed, scene, Slip::None).unwrap();
+            assert_eq!(run.fault, None, "{scene:?}, seed {seed}");
             total.add(&run.tally);
         }
-        println!("Simulated race, crowd {crowd}: {seeds} seeds, {total:?}");
-        let changes: &[&str] = if crowd {
+        println!("Simulated race, {scene:?}: {seeds} seeds, {total:?}");
+        let changes: &[&str] = if scene == Scene::Crowd {
             &[]
         } else {
             &[
@@ -320,11 +325,27 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
             .chain(changes)
         {
             let seen = total.counts.get(class).copied().unwrap_or(0);
-            assert_ne!(seen, 0, "crowd {crowd}: no seed reached {class:?}");
+            assert_ne!(seen, 0, "{scene:?}: no seed reached {class:?}");
         }
-        let [first, again] = [(); 2].map(|()| race(5, crowd, Slip::None));
+        let [first, again] = [(); 2].map(|()| race(5, scene, Slip::None));
         assert_eq!(first, again, "one seed gave two histories");
     }
+}
+
+/// The holder of a lock gets the slot of a weaker thread on another CPU, in whatever order the
+/// CPUs take their steps. (`fos-dej1`)
+#[test]
+fn fos_dej1_lab_holders_of_locks_do_not_wait_for_weaker_threads() {
+    let mut total = Tally::default();
+    for seed in 0..192 {
+        let run = race(seed, Scene::Holders, Slip::None).unwrap();
+        assert_eq!(run.fault, None, "seed {seed}");
+        total.add(&run.tally);
+    }
+    println!("Simulated race, Holders: 192 seeds, {total:?}");
+    // Beside a thread that is as strong it does wait. That has to come often, or nothing is judged.
+    let waits = total.counts.get("lock holder waits for a slot").copied();
+    assert!(waits.is_some_and(|waits| waits > 100), "{waits:?}");
 }
 
 /// Each rule of the observer has to find, by its own words, the mistake of the caller that was
@@ -332,18 +353,19 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
 #[test]
 fn fos_8jmrg_lab_race_catches_each_planted_mistake() {
     let planted = [
-        (false, Slip::Kick, "sleeps"),
-        (false, Slip::Switched, "has its registers"),
-        (false, Slip::Seen, "letters"),
-        (false, Slip::Slot, "run, cap"),
-        (false, Slip::Grant, "granted and run"),
-        (false, Slip::Mask, "locks at once"),
-        (false, Slip::Rest, "is not clean"),
-        (false, Slip::Help, "is not clean"),
-        (true, Slip::Clock, "waited"),
+        (Scene::Mixed, Slip::Kick, "sleeps"),
+        (Scene::Holders, Slip::Busy, "waits for the slot"),
+        (Scene::Mixed, Slip::Switched, "has its registers"),
+        (Scene::Mixed, Slip::Seen, "letters"),
+        (Scene::Mixed, Slip::Slot, "run, cap"),
+        (Scene::Mixed, Slip::Grant, "granted and run"),
+        (Scene::Mixed, Slip::Mask, "locks at once"),
+        (Scene::Mixed, Slip::Rest, "is not clean"),
+        (Scene::Mixed, Slip::Help, "is not clean"),
+        (Scene::Crowd, Slip::Clock, "waited"),
     ];
-    for (crowd, slip, words) in planted {
-        let run = |seed| race(seed, crowd, slip).unwrap().fault;
+    for (scene, slip, words) in planted {
+        let run = |seed| race(seed, scene, slip).unwrap().fault;
         let found = (0..32)
             .find_map(|seed| Some((seed, run(seed).filter(|fault| fault.contains(words))?)))
             .unwrap_or_else(|| panic!("nobody found {slip:?}"));
