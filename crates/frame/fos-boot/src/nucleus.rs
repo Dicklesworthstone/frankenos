@@ -34671,6 +34671,16 @@ mod tests {
             window: 4096,
         };
         io.peers[0].silent = 0;
+        // A delayed window probe carries the final ACK number but precedes
+        // the receive window. Neither set hears until an acceptable reply.
+        let probe = TcpHeader {
+            seq: answer.seq.wrapping_sub(1),
+            ack: answer.ack.wrapping_add(1),
+            ..answer
+        };
+        io.peers[0].put(&link, probe, &[]);
+        assert_eq!(calls.told(io, set), None);
+        assert_eq!(calls.told(io, reads), None);
         for (advance, edge) in [(0, false), (2, false), (1, true), (1, false)] {
             let ack = answer.ack.wrapping_add(advance);
             io.peers[0].put(&link, TcpHeader { ack, ..answer }, &[]);
