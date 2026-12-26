@@ -4334,6 +4334,15 @@ class Landing(unittest.TestCase):
             other = "aarch64" if arch == "x86_64" else "x86_64"
             marker, = row["applet_lines"]
             applet = row["applet"]
+            # Python compares these equal to the recorded integers even
+            # though neither value is a JSON integer.
+            for field in ("uid", "gid"):
+                with self.subTest(arch=arch, field=field):
+                    changed = copy.deepcopy(row)
+                    changed["applet"]["launch"][field] = 1000.0
+                    altered = "row=tier0 " + json.dumps(changed)
+                    self.assertEqual(gate.tier0_verdict(altered, 0, manifest, arch, efi, builder), gate.FAIL)
+                    self.assertTrue(gate.record(manifest, name, 0, altered)["log"].startswith("row=invalid-tier0"))
             for damaged, judged_as, context in (
                 (row | dict(tree="old"), arch, manifest), (row | dict(status="failed"), arch, manifest),
                 (row | dict(embedding="Simulated"), arch, manifest), (row | dict(calls=row["calls"] - 1), arch, manifest),
@@ -4377,6 +4386,40 @@ class Landing(unittest.TestCase):
             self.assertRegex(gate.record(manifest, name, 1, moved)["log"],
                              r"^row=invalid-tier0 mismatch=\w+ changed=getpid$")
 
+    def blank_probe_results(self, program):
+        """Read the call records from the ELF's second load segment. Leave output buffers empty."""
+        tier = gate.tier0
+        offset, base = struct.unpack_from("<QQ", program.elf, 64 + 56 + 8)
+        start = offset + tier.TABLE_AT - base
+        last = program.table.children[-1][-1]
+        size = last.at + tier.RECORD - tier.TABLE_AT
+        data = bytearray(program.end - tier.TABLE_AT)
+        data[:size] = program.elf[start:start + size]
+        return data
+
+    def test_tier0_checks_the_emitted_call_records(self):
+        tier = gate.tier0
+        for arch, entry in tier.reference().items():
+            program = tier.build(arch, tier.registry())
+            data = self.blank_probe_results(program)
+            table = program.table
+            calls = (table.main[0], table.main[-1], table.children[0][0], table.children[-1][-1])
+            # Alter the inputs while preserving the decoded answers. Cover
+            # the last argument, indirect loads and the child branch too.
+            answers = tier.answers(program, data)
+            for call in calls:
+                for byte in (0, 8, 55, 64, 79):
+                    broken = data.copy()
+                    broken[call.at - tier.TABLE_AT + byte] ^= 1
+                    with self.subTest(arch=arch, call=call.name, byte=byte):
+                        self.assertEqual(tier.answers(program, broken), answers)
+                        with self.assertRaisesRegex(ValueError, "call record"):
+                            tier.compare_guest(program, broken, entry)
+            with (self.subTest(arch=arch, source="Linux"),
+                  mock.patch.object(tier, "written", return_value=broken),
+                  self.assertRaisesRegex(ValueError, "call record")):
+                tier.record_linux({arch: Path(tier.__file__)}, "fixture")
+
     def test_wait4_records_see_billed_sleep_and_missing_user_work(self):
         """fos-1sq19. Change one field of the raw program output at a time.
         Correct-looking status and pid alone must not pass the clock check."""
@@ -4384,7 +4427,7 @@ class Landing(unittest.TestCase):
         for arch in tier.ARCHES:
             program = tier.child_program(arch, tier.registry())
             t = program.table
-            data = bytearray(program.end - tier.TABLE_AT)
+            data = self.blank_probe_results(program)
             for pid, name in enumerate(("sleep", "compute"), 5):
                 calls, buffers = t.rows[name]
                 for rec, result in zip(calls, (0, pid, pid, 0, -t.ECHILD), strict=True):
@@ -4415,6 +4458,11 @@ class Landing(unittest.TestCase):
                                         before=[10, 11_200], after=[20, 15_300], reaped=[500_422, 2_000],
                                         ticks=[0, 1, 50, 0]))
             gate.frame.child_cpu(good, t.CLK_TCK)
+            for call in (t.main[0], t.children[-1][-1]):
+                broken = data.copy()
+                broken[call.at - tier.TABLE_AT + tier.ON_ZERO] ^= 1
+                with self.subTest(arch=arch, call=call.name), self.assertRaisesRegex(ValueError, "call record"):
+                    tier.child_times(program, broken)
             sleep, compute = (t.rows[name][1][1].at - tier.TABLE_AT + 1 for name in ("sleep", "compute"))
             # Charge the full sleep to either counter. Even after the
             # extra second the sum still fits inside the elapsed interval.
@@ -4454,12 +4502,20 @@ class Landing(unittest.TestCase):
         # The table, wait4 probe and BusyBox workload are independently
         # evaluated. A successful last disk must never clear earlier evidence.
         arch = "x86_64"
+        timeout = subprocess.TimeoutExpired(["builder", "PRIVATE"], 30)
+        refused = subprocess.CalledProcessError(1, ["signer", "PRIVATE"])
         for prior, cpu, app, outcome in (
             ("failed", None, None, "failed"),
             ("passed", ValueError("bad clock"), FileNotFoundError("no ELF"), "failed"),
             ("passed", FileNotFoundError("no image"), ValueError("bad output"), "failed"),
             ("passed", FileNotFoundError("no image"), None, "did-not-run"),
             ("passed", None, FileNotFoundError("no ELF"), "did-not-run"),
+            ("passed", timeout, None, "did-not-run"),
+            ("passed", None, timeout, "did-not-run"),
+            ("failed", timeout, timeout, "failed"),
+            ("passed", ValueError("bad clock"), timeout, "failed"),
+            ("passed", timeout, refused, "failed"),
+            ("passed", refused, timeout, "failed"),
             ("passed", None, None, "passed"),
         ):
             event = dict(arch=arch, attempt="bound", status=prior, problems=["wrong read"] if prior == "failed" else [],
@@ -4479,12 +4535,173 @@ class Landing(unittest.TestCase):
                 tier0.check_programs(None, None, 1, rows, event)
             self.assertEqual((child.call_count, shell.call_count), (1, 1))
             self.assertEqual(event["status"], outcome)
+            self.assertNotIn("PRIVATE", json.dumps(event))
+            for key, problem in (("child", cpu), ("busybox", app)):
+                if isinstance(problem, subprocess.SubprocessError):
+                    want = "did-not-run" if problem is timeout else "failed"
+                    self.assertEqual(event[key]["status"], want)
             if prior == "failed":
                 self.assertEqual(event["detail"], "wrong read")
             if isinstance(cpu, ValueError):
                 self.assertEqual(event["detail"], "wait4 usage: bad clock")
             if isinstance(app, ValueError):
                 self.assertEqual(event["detail"], "BusyBox: bad output")
+
+    def test_tier0_builder_failure_preserves_both_tables_and_no_private_command(self):
+        import test_frm02_e2e as frame
+        tier = gate.tier0
+        image = Path(frame.__file__)
+        for error, want in ((subprocess.TimeoutExpired(["PRIVATE"], 30), "did-not-run"),
+                            (subprocess.CalledProcessError(1, ["PRIVATE"]), "failed")):
+            def stopped(tool, efi, sample, *args, error=error):
+                sample.update(root="/PRIVATE", replay_argv=["PRIVATE"])
+                raise error
+
+            with (self.subTest(problem=type(error)),
+                  mock.patch.object(frame, "current_git_tree", return_value="a" * 40),
+                  mock.patch.object(tier, "signed_guest", side_effect=stopped) as launch):
+                report = tier.run(image, {arch: image for arch in tier.ARCHES}, 1)
+                self.assertEqual(launch.call_count, 2)
+                self.assertNotIn("PRIVATE", json.dumps(report))
+                self.assertEqual(report["status"], want)
+                self.assertEqual([e["arch"] for e in report["events"]], list(tier.ARCHES))
+                for event in report["events"]:
+                    self.assertEqual(event["status"], want)
+                    counts = event["counts"]
+                    self.assertGreater(counts["rows"], 0)
+                    self.assertEqual(set(counts["probe_table"].values()), {"did-not-run"})
+                    self.assertEqual(set(counts["call_table"].values()), {"did-not-run"})
+
+    def test_tier0_reads_one_complete_output_from_the_original_volume(self):
+        import test_rel01_e2e as rel
+        tier = gate.tier0
+        block = 4096
+        data = b"a" * block + b"second block"
+        volume = rel.ext4_volume(32, "t0.out", data)
+        table = struct.unpack_from("<I", volume, block + 8)[0] * block
+        inode = table + 10 * 256
+        directory = struct.unpack_from("<I", volume, table + 256 + 60)[0] * block
+        entry = volume.index(b"t0.out", directory) - 8
+        self.assertEqual(tier.written(volume), data)
+        self.assertIsNone(tier.written(volume, "absent"))
+        # The second extent need not follow the first on disk.
+        split = bytearray(volume)
+        struct.pack_into("<H", split, inode + 42, 2)
+        struct.pack_into("<H", split, inode + 56, 1)
+        struct.pack_into("<IHHI", split, inode + 64, 1, 1, 0, 31)
+        split[31 * block:31 * block + 12] = data[block:]
+        self.assertEqual(tier.written(memoryview(split)), data)
+        duplicate = bytearray(volume)
+        duplicate[directory:directory + block] = rel.dir_blocks([(2, 2, "."), (2, 2, ".."),
+                                                                  (11, 1, "t0.out"), (11, 1, "t0.out")])
+        for bad in (volume[:100], volume[:-1], duplicate):
+            with self.subTest(length=len(bad)), self.assertRaises(ValueError):
+                tier.written(bad)
+        for offset, fmt, value in (
+            (block + 8, "I", 33), (entry, "I", 129), (entry + 4, "H", 8), (entry + 7, "B", 2),
+            (inode, "H", 0o40755), (inode + 4, "I", 2 * block + 1), (inode + 108, "I", 1),
+            (inode + 58, "H", 1), (inode + 60, "I", 4), (inode + 60, "I", directory // block),
+            (inode + 64, "I", 2), (inode + 68, "H", 0), (inode + 72, "I", 32),
+            (inode + 72, "I", struct.unpack_from("<I", split, inode + 60)[0]),
+        ):
+            broken = split.copy()
+            struct.pack_into("<" + fmt, broken, offset, value)
+            with self.subTest(offset=offset, value=value), self.assertRaises(ValueError):
+                tier.written(broken)
+
+    def test_tier0_broken_partition_leaves_the_next_architecture_measurable(self):
+        import test_frm02_e2e as frame
+        import test_rel01_e2e as rel
+        tier = gate.tier0
+        image = Path(frame.__file__)
+        short = bytes(512) + b"EFI PART"
+
+        def disk(start):
+            result = bytearray(512 * 384)
+            result[512:520] = b"EFI PART"
+            struct.pack_into("<QII", result, 512 + 72, 2, 2, 128)
+            struct.pack_into("<16s16xQQ", result, 1024, frame.ESP_TYPE, 32, 55)
+            struct.pack_into("<16s16xQQ", result, 1152, frame.DATA_TYPE, start, start + 8 + 32 * 8 - 1)
+            result[rel.ext4_place(result)] = rel.ext4_volume(32, "t0.out", b"same file")
+            return bytes(result)
+
+        for before, after, reason in ((short, short, "invalid"), (disk(56), disk(64), "changed")):
+            with (self.subTest(partition=reason),
+                  mock.patch.object(frame, "current_git_tree", return_value="a" * 40),
+                  mock.patch.object(tier, "signed_guest", side_effect=[
+                      (before, after, {}), FileNotFoundError("private path")]) as launch):
+                report = tier.run(image, dict.fromkeys(tier.ARCHES, image), 1)
+                self.assertEqual(launch.call_count, 2)
+                self.assertEqual([event["status"] for event in report["events"]], ["failed", "did-not-run"])
+                self.assertEqual(report["events"][0]["detail"], f"{reason} output partition")
+                self.assertEqual(report["status"], "failed")
+                self.assertNotIn("private path", json.dumps(report))
+
+    def test_tier0_probe_disks_need_their_own_clean_exit_and_console(self):
+        import test_frm02_e2e as frame
+        import test_rel01_e2e as rel
+        tier = gate.tier0
+        rows = tier.registry()
+        linux = tier.reference()
+        for arch, child in itertools.product(tier.ARCHES, (False, True)):
+            program = (tier.child_program if child else tier.build)(arch, rows)
+            elf = program.elf
+            digest = hashlib.sha256(elf).hexdigest()
+            stamp = f"arch={arch} attempt=trial"
+            verified = f"FOS_SLOT:verified {stamp} slot=1 generation=1 bootfs=1 file=1 authority=execute init=pinned ok"
+            selected = f"FOS_SLOT:program {stamp} path=bin/tier0 sha256={digest} ok"
+            # The static program makes one sched_yield call. The child program makes none.
+            facts = rel.program_facts(elf).split(" ", 1)[0]
+            exited = f"FOS_PROC:exit {stamp} {facts} yields={int(not child)} status=0 personality=linux ok"
+            header = frame.console_line(arch, "trial")
+            # Derive the expected transcript from the committed Linux order,
+            # independently of the rebuilt program passed to the reader.
+            body = (b"child exit=9\n" if child else
+                    b"".join([f"t0 {name}\n".encode("ascii") for name in linux[arch]["rows"]]))
+            console = b"firmware\n" + header + body + tier.DONE
+            ready = f"FOS_BOOT:ready {stamp} granule=4096 status=brought_up ok"
+            good = dict(returncode=0, timed_out=False, slot_lines=[verified, selected], proc_lines=[exited],
+                        marker_lines=[ready], console=console, argv=["PRIVATE"] + (["-icount", tier.CHILD_CLOCK] if child else []))
+
+            def prepare(tool, image, sample, *args, elf=elf, digest=digest, **kwargs):
+                sample.update(root="/PRIVATE", program_sha256=digest)
+                guest = mock.Mock(linux=elf, before=b"disk")
+                guest.image.read_bytes.return_value = b"disk"
+                return guest
+
+            def observe(change, *, arch=arch, program=program, child=child, good=good, prepare=prepare):
+                # The report is written with sorted keys. Console order belongs to the program.
+                counts = tier.counts(arch, {}, rows)
+                counts["probe_table"] = dict(sorted(counts["probe_table"].items()))
+                event = dict(arch=arch, attempt="trial", case="dev-linux", counts=counts)
+                with (mock.patch.object(rel, "prepare_guest", side_effect=prepare),
+                      mock.patch.object(frame, "run_qemu_case", return_value=good | change),
+                      mock.patch.object(rel, "ext4_place", return_value=slice(None)),
+                      mock.patch.object(tier, "written", return_value=b"same file")):
+                    result = tier.boot(None, Path(tier.__file__), event, program.elf, 1, child=child,
+                                       probes=() if child else tuple(program.table.rows))
+                    return result, event
+
+            with self.subTest(arch=arch, child=child, control="complete"):
+                data, event = observe({})
+                self.assertEqual(data, b"same file")
+                self.assertNotIn("PRIVATE", json.dumps(event))
+            if child:
+                for argv in ([], ["-icount", "wrong"], [*good["argv"], "-icount"], good["argv"] * 2):
+                    with self.subTest(arch=arch, argv=argv), self.assertRaisesRegex(ValueError, "child clock"):
+                        observe(dict(argv=argv))
+            for change in (
+                dict(returncode=1), dict(returncode=False), dict(timed_out=True, unreached=False),
+                dict(proc_lines=[]), dict(proc_lines=[exited, exited]),
+                dict(proc_lines=[exited.replace("status=0", "status=1")]),
+                dict(proc_lines=[exited.replace("trial", "another")]),
+                dict(slot_lines=[verified, selected.replace(digest, "0" * 64)]),
+                dict(marker_lines=[ready, ready]), dict(marker_lines=[ready.replace("trial", "another")]),
+                dict(console=console + tier.DONE), dict(console=header + header + body + tier.DONE),
+                dict(console=header + body.partition(b"\n")[2] + tier.DONE),
+            ):
+                with self.subTest(arch=arch, child=child, control=next(iter(change))), self.assertRaises(ValueError):
+                    observe(change)
 
     def test_tier0_observations_belong_to_the_launch(self):
         import test_frm02_e2e as frame
@@ -4564,13 +4781,34 @@ class Landing(unittest.TestCase):
         with mock.patch.object(Path, "read_bytes", return_value=json.dumps(bits).encode()), self.assertRaises(ValueError):
             net.model_inputs("half", "fos-75pq")
 
+    def test_tier0_requires_text_for_the_recorded_applet_and_its_tools(self):
+        tier = gate.tier0
+        record = tier.reference()
+        image = Path(tier.__file__)
+        for field, value in (("file", 1), ("kernel", True), ("strace", 612), ("kernel", " "), ("strace", "\n")):
+            changed = copy.deepcopy(record)
+            for entry in changed.values():
+                entry["busybox"][field] = value
+            with (self.subTest(field=field, value=value),
+                  mock.patch.object(tier, "reference", return_value=changed),
+                  mock.patch.object(tier, "source_tree", return_value="a" * 40),
+                  mock.patch.object(tier, "boot", return_value=None) as launch):
+                report = tier.run(image, dict.fromkeys(tier.ARCHES, image), 1)
+                launch.assert_not_called()
+                self.assertEqual([e["arch"] for e in report["events"]], list(tier.ARCHES))
+                for event in report["events"]:
+                    self.assertEqual(event["status"], "failed")
+                    self.assertTrue(event["detail"].startswith("BusyBox reference:"))
+                    self.assertGreater(event["counts"]["calls"], 0)
+                    self.assertEqual(event["counts"]["rows_as_linux"], 0)
+
     def test_tier0_relations_compare_raw_words_before_normalizing(self):
         tier = gate.tier0
         for arch, entry in tier.reference().items():
             program = tier.build(arch, tier.registry())
             for name in ("getpid", "getppid", "gettid", "set_tid_address", "wait4", "brk"):
                 calls, buffers = program.table.rows[name]
-                memory = bytearray(program.end - tier.TABLE_AT)
+                memory = self.blank_probe_results(program)
                 results, outputs = entry["rows"][name]
                 for call, value in zip(calls, results, strict=True):
                     struct.pack_into("<q", memory, call.at + tier.RESULT - tier.TABLE_AT, value)
@@ -4603,9 +4841,17 @@ class Landing(unittest.TestCase):
             program = tier.build(arch, rows)
             table = entry["rows"]
             results, buffers = table["getppid"]
+            affinity, masks = table["sched_getaffinity"]
+            terminal, settings = table["ioctl:TCGETS"]
             for name, value in (("getpid", [[True, 1], []]), ("getpid", [[1, False], []]),
                                 ("getpid", [[1, 2], []]), ("getpid", [[1, 1], [], []]),
                                 ("getpid", []), ("getpid", [[1 << 63, 1], []]),
+                                ("getpid", [[0, 1], []]), ("getpid", [[-1, 1], []]), ("getpid", [[2, 1], []]),
+                                ("sched_getaffinity", [affinity, ["", *masks[1:]]]),
+                                ("sched_getaffinity", [affinity, ["02", *masks[1:]]]),
+                                ("sched_getaffinity", [affinity, ["0101", *masks[1:]]]),
+                                ("ioctl:TCGETS", [terminal, [*settings[:-1], "01"]]),
+                                ("ioctl:TCGETS", [terminal, [*settings[:-1], "00" * 63 + "01"]]),
                                 ("getppid", [results, buffers[:-1]]),
                                 *(("getppid", [results, buffers[:-1] + [bad]])
                                   for bad in (True, "", "02", "0", "01ff", "0100", "xx"))):
@@ -4751,7 +4997,7 @@ class Landing(unittest.TestCase):
             # must not hide a wrong byte on the guest's known serial line.
             measured = json.loads((gate.ROOT / "registries/linux_abi_layouts.json").read_bytes())[arch]
             settings = bytes.fromhex(measured["console"])
-            memory = bytearray(program.end - tier0.TABLE_AT)
+            memory = self.blank_probe_results(program)
             positions = {}
             for name in ("ioctl:TCGETS", "ioctl:TIOCGWINSZ"):
                 calls, outputs = program.table.rows[name]

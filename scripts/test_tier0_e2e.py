@@ -1553,12 +1553,25 @@ def child_program(arch: str, rows: dict[str, Any]) -> Program:
     return emit(t, CODE[arch] + digit + spin)
 
 
+def check_call_records(program: Program, data: bytes) -> None:
+    """Only the result word of a call can change as the loop executes it."""
+    if len(data) != program.end - TABLE_AT:
+        raise ValueError("incomplete call record table")
+    # emit() places the writable segment last, ending at program.end.
+    original = memoryview(program.elf)[TABLE_AT - program.end:]
+    for calls in (program.table.main, *program.table.children):
+        for call in calls:
+            at = call.at - TABLE_AT
+            if (data[at:at + RESULT] != original[at:at + RESULT]
+                    or data[at + LOADS:at + RECORD] != original[at + LOADS:at + RECORD]):
+                raise ValueError(f"changed {call.name} call record at offset {at}")
+
+
 def child_times(program: Program, data: bytes) -> dict[str, list[int]]:
     """Read the raw wait results, their guards and the independent wall clock.
     No normalization of the time fields as in the frozen portability table."""
     t = program.table
-    if len(data) != program.end - TABLE_AT:
-        raise ValueError("incomplete child record")
+    check_call_records(program, data)
 
     def at(blob: Blob) -> bytes:
         start = blob.at - TABLE_AT
@@ -1787,17 +1800,21 @@ def valid_answer(row: tuple[list[Rec], list[Blob]], answer: object) -> bool:
     for rec, value in zip(calls, returns, strict=True):
         if type(value) is not int or not -(1 << 63) <= value < 1 << 63:
             return False
-        if isinstance(rec.rule, Rec) and value != 1:
+        if (isinstance(rec.rule, Rec) or rec.rule == "set") and value != 1:
             return False
     for blob, text in zip(blobs, outputs, strict=True):
         if (not isinstance(text, str) or len(text) > 2 * blob.size or len(text) % 2
                 or text.endswith("00") or not re.fullmatch("[0-9a-f]*", text)):
             return False
+        data = bytes.fromhex(text)
         for offset, length, rule in blob.rules or ():
-            if isinstance(rule, Rec):
-                field = bytes.fromhex(text)[offset:offset + length]
-                if int.from_bytes(field, "little") != 1:
-                    return False
+            # answers() strips trailing zero bytes. A missing field therefore
+            # means zero, valid only for an ignored field.
+            if not isinstance(rule, Rec) and rule not in ("set", "any"):
+                return False
+            field = int.from_bytes(data[offset:offset + length], "little")
+            if field != (0 if rule == "any" else 1):
+                return False
     return True
 
 
@@ -1875,6 +1892,7 @@ def serial_buffers(arch: str, root: Path = ROOT) -> dict[str, bytes]:
 
 def compare_guest(program: Program, data: bytes, entry: dict[str, Any]) -> tuple[dict[str, str | None], dict[str, str]]:
     """Linux may have recorded another terminal. Keep its masks and check the guest's serial line separately."""
+    check_call_records(program, data)
     told = answers(program, data)
     found = {name: difference(row, entry["rows"][name], told[name]) for name, row in program.table.rows.items()}
     hashes = {}
@@ -1929,19 +1947,21 @@ def busybox_launch(launch: object) -> bool:
 
 def applet_plan(arch: str, entry: dict[str, Any], rows: dict[str, Any]) -> dict[str, Any]:
     """Compare the traced set to the frozen denominator without changing either one."""
-    ref = entry["busybox"]
+    ref = entry.get("busybox")
+    required_text = ("kernel", "strace", "file", "volume_sha256", "trace_sha256")
+    if not isinstance(ref, dict) or any(not isinstance(ref.get(k), str) or not ref[k].strip() for k in required_text):
+        raise ValueError("missing or malformed BusyBox reference text")
     args = ["/data/" + BUSYBOX_PATH, *BUSYBOX_ARGS]
     argv = argv_sha256(args)
-    if (ref["program_sha256"] != BUSYBOX[arch][1] or ref["argv"] != args or ref["argv_sha256"] != argv
-            or not busybox_launch(ref["launch"])
+    if (ref.get("program_sha256") != BUSYBOX[arch][1] or ref.get("argv") != args or ref.get("argv_sha256") != argv
+            or not busybox_launch(ref.get("launch"))
             or not re.fullmatch("[0-9a-f]{64}", ref["volume_sha256"]) or ref["volume_sha256"] == "0" * 64
-            or not re.fullmatch("[0-9a-f]{64}", ref["trace_sha256"]) or ref["trace_sha256"] == "0" * 64
-            or not ref["file"] or not ref["kernel"] or not ref["strace"]):
+            or not re.fullmatch("[0-9a-f]{64}", ref["trace_sha256"]) or ref["trace_sha256"] == "0" * 64):
         raise ValueError("BusyBox reference does not cover these inputs")
     nr = f"{arch}_nr"
     numbers = {row["name"]: row[nr] for row in rows["syscalls"] if nr in row}
-    traced = ref["calls"]
-    trace = ref["trace"]
+    traced = ref.get("calls")
+    trace = ref.get("trace")
     if (not isinstance(traced, dict) or not traced or any(type(n) is not int or n <= 0 for n in traced.values())
             or not isinstance(trace, list) or not all(isinstance(line, str) and line for line in trace)
             or traced.get("getcwd") != 1
@@ -2330,6 +2350,7 @@ def record_linux(images: dict[str, Path], kernel: str) -> dict[str, Any]:
         data = written(path.read_bytes())
         if data is None:
             raise ValueError(f"no {OUTPUT} in {path}")
+        check_call_records(program, data)
         record[arch].update(kernel=kernel, program_sha256=hashlib.sha256(program.elf).hexdigest(),
                             rows=answers(program, data))
         if problem := record_defect(arch, program, record[arch], rows):

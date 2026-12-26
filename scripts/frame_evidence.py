@@ -428,6 +428,10 @@ def tier0_observation(row, manifest, arch, planned):
     for key, value in expected.items():
         if type(row[key]) is not type(value) or row[key] != value:
             raise ValueError(key)
+    # Equality of the outer dictionaries permits 1000.0 in place of 1000.
+    launch = row["applet"]["launch"]
+    if type(launch["uid"]) is not int or type(launch["gid"]) is not int:
+        raise ValueError("applet launch identity")
     for key in sorted(digests):
         if not isinstance(row[key], str) or not re.fullmatch("[0-9a-f]{64}", row[key]) or row[key] == "0" * 64:
             raise ValueError(key)
