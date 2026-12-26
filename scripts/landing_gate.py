@@ -48,9 +48,14 @@ PASS, FAIL, MISSING = "passed", "failed", "did not run"
 RCH_UNCONFIRMED = re.compile(r"(?m)^\[RCH\] remote \S+ completion unconfirmed; ")
 # How a request to the build workers ended, in rch's own words (fos-p0qo6). Only `completed` makes the exit status the
 # command's. `refused` has started nothing. After the two unconfirmed ends rch keeps the attempt, and nobody knows yet
-# what became of it. After `undelivered` the command has succeeded, but its files are not here (fos-f56i8). The gate leaves
-# what it cannot place `unrecognized`, and the exit status then counts as it stands.
-OFFLOAD_ENDS = ("completed", "refused", "selection_unconfirmed", "completion_unconfirmed", "undelivered", "unrecognized")
+# what became of it. After `undelivered` the command has succeeded, but its files are not here (fos-f56i8). `stopped` is a
+# command that rch ended itself. The gate leaves what it cannot place `unrecognized`, and the exit status then counts as it
+# stands.
+OFFLOAD_ENDS = ("completed", "refused", "selection_unconfirmed", "completion_unconfirmed", "undelivered", "stopped",
+                "unrecognized")
+# Why rch ends a command: its time or its disk space on the worker is used up, or somebody cancelled it. It exits as if the
+# command had been killed, which the gate took for a failure (fos-gmu0o.11).
+OFFLOAD_STOPPED = ("deadline_exceeded", "disk_budget_exceeded", "cancelled")
 # The ends without a result that leave an attempt to look up, and what rch exits with.
 OFFLOAD_UNCONFIRMED = dict(selection_unconfirmed=1, completion_unconfirmed=1, undelivered=102)
 RCH_ATTEMPT = r"rchw-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -80,10 +85,15 @@ G2_WORKERS = "ts1,vmi1152480"
 # would take the job. On a shared fleet that says nothing about the lane, so it is asked again.
 OFFLOAD_REFUSED = (103, 120)
 OFFLOAD_TRIES = 12
-# A try that is refused at once waits as long as RCH itself waits for a free worker, so the tries last an hour.
+# A try that is refused at once is made again after so many seconds.
 OFFLOAD_PAUSE = 300
-# Lanes that this machine sends out at the same time.
-OFFLOAD_AT_ONCE = 8
+# So long a lane keeps its place in the queue of the workers, unless the caller's RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS says
+# something else. By itself rch waits 330 seconds, and whoever asks again starts at the end. In a long queue no lane would
+# have its turn that way (fos-gmu0o.11). After this time no new try is made.
+OFFLOAD_QUEUE = 4 * 3600
+# Lanes that this machine sends out at the same time. The workers are shared, and they run one build of a project at a time
+# each, so more lanes would only stand in the queue.
+OFFLOAD_AT_ONCE = 12
 # A guest suite may take so many times the limit of a lane. It gives each guest a limit of its own and stretches that on
 # a crowded host. With the plain limit, suites that had passed there counted as not run (fos-gmu0o.11).
 GUESTS_TAKE = 4
@@ -5375,6 +5385,10 @@ def offload_end(said, log, rc):
                 return ended("completed", attempt, status=status)
             if type(status) is int and status == 0 and not COMMAND_FAILED.search(log):
                 return ended("undelivered", attempt)
+        # What the compiler or a test said before counts.
+        if (outcome in OFFLOAD_STOPPED and rc and type(receipt["remote_exit_code"]) is int
+                and receipt["remote_exit_code"] == rc and not COMMAND_FAILED.search(log)):
+            return ended("stopped", attempt)
         # The journal keeps rch's own exit status here, not the command's, so only the log can contradict.
         if (outcome == "transport_error" and rc == 1 and RCH_LOST.findall(log)[-1:] == [attempt]
                 and not COMMAND_FAILED.search(log)):
@@ -5433,19 +5447,24 @@ def unresolved(report):
 def offload(name, command, manifest, paths, timeout, since=None):
     """Run one lane on the build workers. A refusal has started nothing, so it is asked again, up to OFFLOAD_TRIES.
 
-    Only rch can say that nothing has started. Whatever else has no result stays as it is, and is not asked again."""
+    Only rch can say that nothing has started. Whatever else has no result stays as it is, and is not asked again.
+    `timeout` is for the command on its worker, and rch ends it there. The time in the queue does not count."""
     env = build_environment(name, manifest)
-    since = time.monotonic() if since is None else since
+    queue = int(env.setdefault("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS", str(OFFLOAD_QUEUE)))
+    env.update(RCH_BUILD_TIMEOUT_SEC=str(timeout), RCH_TEST_TIMEOUT_SEC=str(timeout))
+    asked = time.monotonic()
+    since = asked if since is None else since
     for attempt in range(1, OFFLOAD_TRIES + 1):
         if not matching_overlay(paths):
             raise OSError("working overlay differs from staged tree")
         began = time.monotonic()
-        log, rc, ended = run_rch(command, timeout, env)
+        # The limit here is for an rch that hangs. It leaves as much again for the way of the sources and the products.
+        log, rc, ended = run_rch(command, queue + 2 * timeout, env)
         took = time.monotonic() - began
         refused = rc in OFFLOAD_REFUSED and ended["end"] == "refused"
         said = [line for line in log.splitlines() if refused and line.startswith("[RCH] ")]
         print(f"offloaded {name} try={attempt} exit={rc} {took:.0f}s {ended['end']}", *said[-1:], flush=True)
-        if not refused or attempt == OFFLOAD_TRIES:
+        if not refused or attempt == OFFLOAD_TRIES or time.monotonic() - asked >= queue:
             break
         if "requires a probe after budget release" in log:
             try:

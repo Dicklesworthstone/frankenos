@@ -3644,6 +3644,56 @@ class Landing(unittest.TestCase):
             self.assertEqual((pause.call_count, calls[-1]), (tries - 1, ["rch", "exec", "--json", "--require-remote"]))
             self.assertIn(ended["end"], gate.OFFLOAD_ENDS)
 
+    def test_a_lane_keeps_its_place_in_the_queue_and_its_limit_starts_on_the_worker(self):
+        # fos-gmu0o.11: rch waited for 330 seconds, and each new try started at the end of the queue. The time in the queue
+        # also counted against the limit of the lane.
+        class Clock:
+            now = 0
+
+            def sleep(self, seconds):
+                self.now += seconds
+
+        name, command = "fos-abi", ["rch", "exec", "--require-remote"]
+        wait, limits = "RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS", ("RCH_BUILD_TIMEOUT_SEC", "RCH_TEST_TIMEOUT_SEC")
+        for given, takes, ends, tries, pauses in (
+            # The caller's wait, how long each request takes, what it exits with, the requests that are made, the time between.
+            (None, 20_000, [0], 1, 0),
+            ("60", 90, [0], 1, 0),
+            # Refused after the whole wait: nobody asks again.
+            (None, gate.OFFLOAD_QUEUE, [103, 0], 1, 0),
+            # Refused before that: asked again, but not any more when the wait is over.
+            (None, gate.OFFLOAD_QUEUE // 2, [103, 103, 0], 2, 0),
+            ("400", 1, [103] * 20, 3, 2 * (gate.OFFLOAD_PAUSE - 1)),
+            (None, 0, [120] * 20, gate.OFFLOAD_TRIES, (gate.OFFLOAD_TRIES - 1) * gate.OFFLOAD_PAUSE),
+        ):
+            clock, asked = Clock(), []
+
+            def invoke(command, **options):
+                asked.append((options["env"], options["timeout"]))
+                clock.sleep(takes)
+                rc = ends[len(asked) - 1]
+                return subprocess.CompletedProcess(command, rc, receipt("refused" if rc else "completed"), b"")
+
+            with self.subTest(given=given, takes=takes, ends=ends[:3]), \
+                    mock.patch.dict(os.environ, {wait: given} if given else {}), \
+                    mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                    mock.patch.object(gate, "matching_overlay", return_value=True), \
+                    mock.patch.object(gate.time, "monotonic", side_effect=lambda: clock.now), \
+                    mock.patch.object(gate.time, "sleep", side_effect=clock.sleep), mock.patch("builtins.print"):
+                if not given:
+                    os.environ.pop(wait, None)
+                before = dict(os.environ)
+                gate.offload(name, command, self.expected, [], 100)
+                self.assertEqual(dict(os.environ), before)
+            queue = given or str(gate.OFFLOAD_QUEUE)
+            self.assertEqual(len(asked), tries)
+            self.assertEqual(clock.now, tries * takes + pauses)
+            for env, limit in asked:
+                self.assertEqual([env[wait], *(env[key] for key in limits)], [queue, "100", "100"])
+                # rch has to end by itself first, also when the lane gets its worker in the last second.
+                self.assertGreater(limit, int(queue) + 100)
+        self.assertGreater(gate.OFFLOAD_QUEUE, 330)
+
     def test_a_lane_ends_as_rch_says_and_never_as_its_own_output_says(self):
         # fos-p0qo6: rch exits 1 for a request whose worker it does not know yet, and also for a refusal for good. The gate
         # took both for a failed build. Every row runs through the capture, the saved report and the offline verdict.
@@ -3690,6 +3740,23 @@ class Landing(unittest.TestCase):
             ("no files on this host", 102, receipt("collection_error", 101, location="local"), done, None, "unrecognized", None),
             ("no files, no attempt", 102, receipt("collection_error", 101, attempt="an attempt"), done, None,
              "unrecognized", None),
+            # rch has ended the command itself (fos-gmu0o.11). It exits like a command that was killed.
+            ("time used up", 137, receipt("deadline_exceeded", remote_exit_code=137), "", None, "stopped", None),
+            ("disk space used up", 137, receipt("disk_budget_exceeded", remote_exit_code=137, error_code="RCH-E330"), "", None,
+             "stopped", None),
+            ("cancelled by somebody", 130, receipt("cancelled", remote_exit_code=130), "", None, "stopped", None),
+            ("time used up after a compiler error", 137, receipt("deadline_exceeded", remote_exit_code=137), broke, None,
+             "unrecognized", bad),
+            ("time used up, another exit", 1, receipt("deadline_exceeded", remote_exit_code=137), "", None, "unrecognized", bad),
+            ("time used up, no status", 137, receipt("deadline_exceeded"), "", None, "unrecognized", bad),
+            ("time used up on this host", 137, receipt("deadline_exceeded", remote_exit_code=137, location="local"), "", None,
+             "unrecognized", bad),
+            ("time used up, no attempt", 137, receipt("deadline_exceeded", remote_exit_code=137, attempt="an attempt"), "", None,
+             "unrecognized", bad),
+            ("time used up, and success", 0, receipt("deadline_exceeded", remote_exit_code=0), done, None, "unrecognized", None),
+            ("killed, and not by rch", 137, receipt("completed", 137), "", None, "completed", bad),
+            ("killed, for a reason the gate does not know", 137, receipt("source_receipt_error", remote_exit_code=137), "", None,
+             "unrecognized", bad),
             # The command writes what rch would write. rch says that the command has ended.
             ("imitated selection", 1, receipt("completed", 1), f"Error: {selection()}\n", journal(), "completed", bad),
             ("imitated receipt", 1, receipt("completed", 1), broken_off(selection()).decode() + "\n", journal(),
@@ -3813,6 +3880,7 @@ class Landing(unittest.TestCase):
             (103, receipt("refused"), "", None, True), (1, receipt("refused"), "", None, True),
             (1, broken_off(selection()), "", None, False), (1, receipt("transport_error"), lost, None, False),
             (102, receipt("collection_error"), "", None, False), (102, receipt("collection_error", 101), "", 101, False),
+            (137, receipt("deadline_exceeded", remote_exit_code=137), "", None, False), (137, receipt("completed", 137), "", 137, False),
             # A source receipt that fits does not replace the missing word that the command has ended.
             (0, b"", signed(remote, ""), None, False), (0, receipt("completed", 101), signed(remote, ""), None, False),
         )
@@ -3838,7 +3906,8 @@ class Landing(unittest.TestCase):
                     # AGT.14 tells only whether its lab test failed.
                     self.assertEqual(rc, usable and 1 if runner is history else usable)
                     self.assertEqual(len(asked), 2 if again and runner is seam else 1)
-                    if usable is None and not again and exits and runner in (service, seam):
+                    # A command that rch has stopped is not open any more.
+                    if usable is None and not again and exits not in (0, 137) and runner in (service, seam):
                         self.assertIn(ATTEMPT, reason)
 
     def test_a_saved_end_must_fit_its_lane(self):
@@ -3848,6 +3917,7 @@ class Landing(unittest.TestCase):
         refused = dict(end="refused", attempt=ATTEMPT, state=None, phase=None)
         unknown = dict(end="unrecognized", attempt=None, state=None, phase=None)
         missing = dict(refused, end="undelivered")
+        stopped = dict(refused, end="stopped")
 
         def judged(*rows, manifest=manifest):
             report = dict(manifest=manifest, receipts=[gate.record(manifest, *row) for row in rows])
@@ -3870,6 +3940,7 @@ class Landing(unittest.TestCase):
             (dict(unknown, attempt=ATTEMPT), 1, ""), (dict(unknown, end=None), 1, ""), (dict(refused, end="passed"), 1, ""),
             (missing, 0, ""), (missing, 1, ""), (missing, 101, ""), (dict(missing, state="queued"), 102, ""),
             (dict(missing, attempt=None), 102, ""), (waiting, 102, ""),
+            (stopped, 0, ""), (dict(stopped, state="queued"), 137, ""), (dict(stopped, attempt=None), 137, ""),
         ):
             row = gate.record(manifest, "clippy", rc, log)
             row = dict(row, offload=ended, binding=gate.binding(manifest, "clippy", rc, row["log"], ended))
@@ -3894,7 +3965,7 @@ class Landing(unittest.TestCase):
         failing = self.log.replace("test refuse ... ok", "test refuse ... FAILED").replace(
             "ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed")
         for log, verdict in ((failing, gate.FAIL), (self.log, gate.MISSING)):
-            for rc, ended in ((1, lost), (102, missing)):
+            for rc, ended in ((1, lost), (102, missing), (137, stopped)):
                 report = dict(manifest=self.expected, receipts=[gate.record(self.expected, "cargo-test", rc, log, ended)])
                 self.assertEqual(gate.judge(self.expected, report)["cargo-test"], verdict)
 
@@ -3947,7 +4018,7 @@ class Landing(unittest.TestCase):
                 mock.patch.object(gate, "record", side_effect=lambda manifest, *receipt: receipt), \
                 mock.patch("builtins.print"), mock.patch.object(gate.sys, "stderr", io.StringIO()):
             receipts = gate.execute(manifest, [], timeout=100)["receipts"]
-        self.assertEqual(limits, dict(fmt=100, build=100, frm03=400, nic=400))
+        self.assertEqual(limits, dict(fmt=100, build=gate.OFFLOAD_QUEUE + 200, frm03=400, nic=400))
         # One that takes even longer did not run. Its lane has no exit status.
         self.assertEqual([(name, rc) for name, rc, *_ in receipts],
                          [("fmt", 0), ("efi-aarch64", 0), ("FRM.03 QEMU aarch64", 0), ("NET.01 QEMU TCP/HTTP aarch64", None)])
