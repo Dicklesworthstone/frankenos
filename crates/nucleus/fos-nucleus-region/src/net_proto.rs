@@ -2629,6 +2629,12 @@ impl TcpStream {
         self.ep.snd_una != self.ep.snd_nxt
     }
 
+    /// The FIN takes one sequence number after the last byte. Only a cumulative
+    /// acknowledgement through that number completes our half of the close.
+    pub fn finish_acknowledged(&self) -> bool {
+        self.finished && !self.reset && !self.unacknowledged()
+    }
+
     /// Earliest timer the caller must service while an end is outstanding.
     pub const fn retransmit_at_ms(&self) -> Option<u64> {
         self.ep.rto_deadline_ms
@@ -2828,7 +2834,7 @@ impl TcpStream {
                     self.at_end() || self.room() == 0 || (self.readable() > 0 && idle > 0)
                 }
                 StreamCall::Room => self.takes_more(),
-                StreamCall::Finish | StreamCall::Close => self.finished && !self.unacknowledged(),
+                StreamCall::Finish | StreamCall::Close => self.finish_acknowledged(),
                 StreamCall::Reset => self.reset,
             };
             if done && raw == 0 {
@@ -5355,6 +5361,8 @@ mod receive_tests {
             datagrams: &mut DatagramTable::new(),
         };
         let (mut stream, seq) = open_with_window(cfg, 4096, &mut sockets, &mut budget);
+        // All data is acknowledged, but we have not yet sent the FIN.
+        assert!(!stream.unacknowledged() && !stream.finish_acknowledged());
         let mut sent = Vec::new();
         let mut acknowledged = Vec::new();
         let mut wire = VecDeque::new();
@@ -5390,10 +5398,14 @@ mod receive_tests {
                     &mut budget,
                 )
                 .unwrap();
+            if now == 200 {
+                assert!(stream.unacknowledged() && !stream.finish_acknowledged());
+            }
         }
         assert_eq!(sent, [(200, seq), (400, seq)]);
         assert!(wire.is_empty());
         assert!(stream.ended() && !stream.unacknowledged());
+        assert!(stream.finish_acknowledged());
         assert_eq!(acknowledged, [seq.wrapping_add(1)]);
     }
 
