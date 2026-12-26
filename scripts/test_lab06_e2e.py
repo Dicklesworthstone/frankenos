@@ -1494,15 +1494,15 @@ class Lab06UnitTests(unittest.TestCase):
                 header[16:20] = bytes(4)
                 self.assertEqual(fields[3], zlib.crc32(header))
             # fos-ourhk: files that fill the partition to the last sector fit. One byte more is
-            # refused with both sizes, in the other formatter too.
+            # refused with both sizes, in the other formatter too, and ends the suite without a traceback.
             room = (16384 - 161 - 3 - 1) * 512
             full = x86.build_fat16_esp_image(Path(scratch) / "full.img", bytes([7]) * room, b"BOOTX64 EFI",
                                              b"attempt=x\n", disk_signature=4, data=False).read_bytes()
             self.assertEqual(full[(2048 + 16384 - 1 - 1) * 512 : (2048 + 16384 - 1) * 512], bytes([7]) * 512)
             self.assertEqual(full[(2048 + 16384 - 1) * 512 : (2048 + 16384) * 512], b"attempt=x\n".ljust(512, b"\0"))
-            sizes = "need 8306688 bytes and the boot partition has 8306176"
+            sizes = "^status=failed the boot files need 8306688 bytes and the boot partition has 8306176$"
             for n, build in enumerate((x86.build_fat16_esp_image, lab06.build_lab05_esp_image)):
-                with self.assertRaisesRegex(ValueError, sizes):
+                with self.assertRaisesRegex(SystemExit, sizes):
                     build(Path(scratch) / f"over{n}.img", bytes(room + 1), b"BOOTX64 EFI", b"attempt=x\n", disk_signature=5)
                 self.assertFalse((Path(scratch) / f"over{n}.img").exists())
             # The EFI System Partition by its type, not its place in the table.

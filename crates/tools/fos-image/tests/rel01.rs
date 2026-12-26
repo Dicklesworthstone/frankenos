@@ -1333,6 +1333,13 @@ sys.stdout.buffer.write(rel.prepare_esp(root, arch, pe, "simulated"))"#,
     esp[32] = 1; // conflicting 32-bit sector count
     assert!(build(&esp).is_err());
     esp[32] = 0;
+    // Sectors for each FAT: 64 for this volume, 24 for the 3 MiB that it had before.
+    assert_eq!(esp[22..24], [64, 0]);
+    for wrong in [24, 63, 65] {
+        esp[22] = wrong;
+        assert!(build(&esp).is_err(), "{wrong} sectors for each FAT");
+    }
+    esp[22] = 64;
     check_qemu_authority(arch, &esp, pin);
     check_installed_recovery(arch, Some(&esp));
     let built = build(&esp).unwrap();
@@ -1350,6 +1357,8 @@ sys.stdout.buffer.write(rel.prepare_esp(root, arch, pe, "simulated"))"#,
     assert_eq!(verify(&image).unwrap().qemu_esp_sha256, Some(pin));
     let gpt = validate_gpt_image(&image).unwrap();
     assert_eq!(gpt.partitions.len(), 10);
+    // DATA did not get smaller when the two ESPs grew (fos-ourhk).
+    assert_eq!(gpt.partition("DATA").unwrap().byte_len(), 17695 * 512);
     for (name, lba) in [("ESP-A", 2048), ("ESP-B", 18432)] {
         let p = gpt.partition(name).unwrap();
         assert_eq!((p.first_lba, p.byte_len()), (lba, 16384 * 512));

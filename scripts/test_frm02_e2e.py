@@ -185,7 +185,8 @@ def build_fat16_esp_image(
     if efi_filename_83 not in (b"BOOTX64 EFI", b"BOOTAA64EFI"):
         raise ValueError("wrong EFI boot filename")
     if problem := lab06.esp_room_problem([len(part) for part in (efi_bytes, boot_cfg_bytes, *(probe or {}).values())]):
-        raise ValueError(problem)
+        # fos-ourhk: whichever suite wanted this disk, it ends as failed (exit 1) and says both sizes.
+        raise SystemExit(f"status=failed {problem}")
     sector_size = 512
     part_start_lba = 2048
     part_sectors = lab06.ESP_SECTORS
