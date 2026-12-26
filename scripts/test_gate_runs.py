@@ -214,10 +214,11 @@ class GateRunsOnARepository(unittest.TestCase):
 
     def test_the_second_of_three_skipped_commits_is_named_in_one_bead(self):
         # The lane `kit` never runs here, so the verdict of a healthy commit is `did not run`. That is no failure.
-        self.once(2)
+        said = self.once(2)
         first = self.show(self.commits[0], 2)
         self.assertEqual(first["runs"][0]["times"], {"build": {"ran_s": 4, "waited_s": 5}})
         report = self.at / "state/trees" / first["tree"] / "report-1.json"
+        self.assertIn(f"status page: python3 -IB scripts/render_status.py --render --gate-report {report}\n", said)
         self.assertEqual(json.loads(report.read_text()), first["runs"][0]["lanes"])
         # A commit that changes no file has the tree and the verdict of the one before.
         self.commits += [self.commit(sum=4), self.commit(sum=4, more=1), self.commit(sum=5),
@@ -227,7 +228,8 @@ class GateRunsOnARepository(unittest.TestCase):
         self.assertEqual(self.beads(), [])
         why = self.show(self.commits[2], 2)["why"]
         self.assertEqual(why, f"passed over for {self.commits[5][:12]}")
-        self.once(1)
+        # A commit in the middle is judged to find the first red one. The page is about the newest.
+        self.assertNotIn("status page: ", self.once(1))
         self.assertIn("filed t-", self.once(1))
         self.assertEqual(self.judged(), [0, 5, 3, 2])
         # Nothing is left to do, and a pass that died right after `br create` has left no note.

@@ -1,20 +1,18 @@
-"""REL.02 integrated unit + end-to-end verification script (fos-glemb).
+"""REL.02 integrated unit + end-to-end verification script (fos-glemb, fos-181vd).
 
 Prerequisites:
-  - Python 3.11+, Git
-  - `registries/claims.toml`, `registries/invariants.toml`, `registries/proof_manifest.toml`,
-    `registries/unsafe_ledger.toml`, `IMPLEMENTATION_STATUS.md`, `docs/NEGATIVE_EVIDENCE.md`,
-    `README.md`, `scripts/render_status.py`
+  - Python 3.11+, Git, and for the end-to-end part a Git checkout of the commit under test
 
 Invocation:
-  python3 -IB scripts/test_rel02_e2e.py          # scripted E2E harness
-  python3 -IB scripts/test_rel02_e2e.py --unit   # focused unittest controls
+  python3 -IB scripts/test_rel02_e2e.py                   # scripted E2E harness
+  python3 -IB scripts/test_rel02_e2e.py --unit            # focused unittest controls
+  python3 -IB scripts/test_rel02_e2e.py --report REPORT   # the page in this checkout against a real gate report
 
-Clean setup & teardown:
-  Copies fixture files into an isolated scratch directory per case under `$BIG_SCRATCH`
-  (or system temp), never modifying repository files. Retains `events.jsonl` and exits 0
-  only when every frozen case executed and matched (1 on failure, 2 on unrun).
+The end-to-end part makes a Git repository of its own under `$BIG_SCRATCH` (or system temp) and never
+changes a file of this one. It retains `events.jsonl` and exits 0 only when every frozen case executed
+and matched (1 on failure, 2 on unrun).
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -35,122 +33,68 @@ from landing_gate import fixture_git_env, reconcile_static_events, scenario_tree
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts/render_status.py"
-HEAD_COMMIT = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
-SNAPSHOT_TREE = "5fea176f661271469553052a915c3d4834409934"
-OLD_COMMIT = "76cd228000000000000000000000000000000000"
+COMMIT = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
+TREE = "5fea176f661271469553052a915c3d4834409934"
+X86, ARM = rs.BOOT_LANES
 
 # Frozen case inventory: case_id -> (expected_exit, required_substrings)
 CASES = {
-    "live-repo-status-check": (0, ("status=passed", "claims=7", "targets=3", "unrun=12", "evidence=historical-fixture")),
+    "page-in-a-later-commit": (2, ("status=incomplete", "evidence=controlled-fixture", "claims=7", "withdrawn=5",
+                                   "failed=0", "report_sha256=", "renderer_sha256=")),
+    "registry-of-a-later-commit-does-not-count": (2, ("status=incomplete", "withdrawn=5")),
+    "render-beside-the-checkout": (2, ("status=rendered", "withdrawn=5")),
+    "another-commit-wanted": (1, ("group=GateReport", "key=commit", "reason=StaleCommit")),
+    "commit-outside-the-history": (1, ("group=GateReport", "key=commit", "reason=ForeignCommit")),
+    "same-commit-wrong-tree": (1, ("group=GateReport", "key=tree", "reason=StaleTree")),
+    "staged-preview": (1, ("group=GateReport", "key=mode", "reason=CommittedReportRequired")),
+    "hand-written-lanes": (1, ("group=GateReport", "reason=UnverifiedReport")),
     "missing-gate-report": (2, ("status=unavailable", "reason=MissingFile")),
-    "valid-fixture-with-gate-report": (0, ("status=passed", "unrun=12")),
-    "hosted-presented-as-native": (1, ("status=failed", "group=Claims", "key=CLM-02", "reason=EmbeddingMismatch")),
-    "stale-commit-in-ledger-row": (1, ("status=failed", "group=Claims", "key=CLM-01", "reason=StaleCommit")),
-    "unrun-lane-propagates-to-status": (0, ("status=rendered", "unrun=12")),
-    "omitted-unrun-lane-rejected": (1, ("status=failed", "group=StatusDoc", "key=LAB.02 fresh seeds", "reason=MissingUnrunLane")),
-    "claim-without-gate-result": (1, ("status=failed", "group=Claims", "key=CLM-01", "reason=MissingGateResult")),
-    "readme-unledgered-measurement": (1, ("status=failed", "group=Readme", "key=Status", "reason=UnledgeredMeasurement")),
-    "readme-invented-target": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
-    "readme-wrong-threshold": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
-    "readme-reversed-threshold": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
-    "readme-inclusive-threshold": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
-    "readme-measured-target": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
-    "readme-unledgered-ratio": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
-    "readme-wrong-gate": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
-    "readme-extra-measurement": (1, ("status=failed", "group=Readme", "reason=UnledgeredMeasurement")),
-    "readme-status-mismatch": (1, ("status=failed", "group=Readme", "key=Status", "reason=ReadmeStatusMismatch")),
-    "invalid-target-marked-measured": (1, ("status=failed", "group=Targets", "key=TGT-01", "reason=InvalidTargetClaim")),
-    "release-notes-registry-diff": (0, ("Added (1): CLM-99", "Removed (0): none")),
-    "preflight-refuses-dnr-and-missing-input": (1, ("status=failed", "group=Preflight", "key=DNR-001", "reason=DoNotRetryMatched")),
-    "missing-claims-file": (2, ("status=unavailable", "reason=MissingFile")),
-    "unverified-summary": (1, ("group=GateReport", "reason=UnverifiedReport")),
-    "staged-preview": (1, ("group=GateReport", "reason=CommittedReportRequired")),
-    "foreign-tree": (1, ("group=GateReport", "reason=StaleTree")),
-    "arm-missing": (1, ("key=FRM.03 QEMU aarch64", "reason=MissingGateResult")),
-    "fixture-missing-lab": (1, ("group=GateReport", "reason=InvalidHistoricalResults")),
-    "arm-unrun": (1, ("key=CLM-07", "reason=MissingGateResult")),
-    "arm-failed": (1, ("key=CLM-07", "reason=MissingGateResult")),
-    "fixture-promoted": (1, ("group=GateReport", "reason=InvalidHistoricalResults")),
-    "readme-guest-scope": (1, ("group=Readme", "reason=ReadmeStatusMismatch")),
-    "readme-plan-count": (1, ("group=Readme", "reason=ReadmeStatusMismatch")),
-    "readme-suite-convergence": (1, ("group=Readme", "reason=ReadmeStatusMismatch")),
-    "readme-lead-scope-mutated": (1, ("group=Readme", "key=LeadScope", "reason=ReadmeStatusMismatch")),
-    "readme-inventory-note-mutated": (1, ("group=Readme", "key=InventoryNote", "reason=ReadmeStatusMismatch")),
-    "readme-verification-note-mutated": (1, ("group=Readme", "key=VerificationNote", "reason=ReadmeStatusMismatch")),
-    "live-controlled-two-target-pass": (2, ("status=incomplete", "evidence=controlled-fixture", "failed=0", "verifier=", "report_sha256=", "renderer_sha256=")),
-    "live-refuse-promote-to-newer-tree": (1, ("group=GateReport", "key=commit", "reason=StaleCommit")),
-    "live-drop-arm-receipt": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
-    "live-exchange-targets": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
-    "live-same-commit-wrong-tree": (1, ("group=GateReport", "key=tree", "reason=StaleTree")),
-    "live-alter-one-receipt-binding": (1, ("group=GateReport", "key=verifier", "reason=VerificationFailed")),
-    "live-alter-one-receipt-field": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
-    "live-reuse-staged-preview": (1, ("group=GateReport", "key=mode", "reason=CommittedReportRequired")),
-    "live-force-zero-cases": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
-    "live-flip-unrun-in-summary-only": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
-    "live-failed-assertion-in-arm-reported": (1, ("status=failed", "evidence=controlled-fixture", "failed=1")),
-    "live-foreign-root-and-historical-as-current-refused": (1, ("group=GateReport", "key=root", "reason=ForeignRoot")),
+    "altered-receipt": (1, ("group=GateReport", "key=verifier", "reason=VerificationFailed")),
+    "another-renderer": (1, ("group=GateReport", "key=scripts/render_status.py", "reason=ForeignInput")),
+    "foreign-root": (1, ("group=GateReport", "key=root", "reason=ForeignRoot")),
+    "arm-receipt-dropped": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
+    "targets-exchanged": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
+    "arm-marker-altered": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
+    "no-cases": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
+    "verdict-only-in-the-summary": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
+    "arm-failed-and-page-not-rendered": (1, ("group=Claims", "key=CLM-07", "reason=MissingGateResult")),
+    "arm-failed-and-page-rendered": (1, ("status=failed", "withdrawn=6", "failed=1")),
+    "page-edited": (1, ("group=StatusDoc", "key=IMPLEMENTATION_STATUS.md", "reason=StatusDrift")),
+    "readme-status-edited": (1, ("group=Readme", "key=Status", "reason=ReadmeStatusMismatch")),
+    "readme-measurement": (1, ("group=Readme", "key=Status", "reason=UnledgeredMeasurement")),
+    "release-notes": (0, ("Added (1): CLM-99", "Removed (0): none")),
+    "preflight": (1, ("status=failed", "group=Preflight", "key=DNR-001", "reason=DoNotRetryMatched")),
 }
 
 
-def sha_tree(directory: Path) -> str:
-    hasher = hashlib.sha256()
-    for path in sorted(p for p in directory.rglob("*") if p.is_file()):
-        rel = path.relative_to(directory).as_posix()
-        hasher.update(rel.encode())
-        hasher.update(b"\0")
-        hasher.update(path.read_bytes())
-        hasher.update(b"\0")
-    return hasher.hexdigest()
+def judged(**verdicts: str) -> dict:
+    """What `verify_current` gives for a run in which the lane of every claim passed. `verdicts` go by claim ID.
+    A renderer control only: no guest ran and no receipt was judged."""
+    lanes = {"some-crate": dict(verdict="did not run", embedding=None, cases=0)}
+    for row in rs.load_toml(ROOT / "registries/claims.toml", "Claims")["claims"]:
+        if row["state"] != "designed":
+            lanes[row["gate_lane"]] = dict(verdict=verdicts.get(row["id"], "passed"), embedding=row["embedding"], cases=2)
+    lanes[ARM] = dict(lanes[X86], verdict=verdicts.get("ARM", "passed"))
+    return dict(commit=COMMIT, tree=TREE, lanes=lanes, gate_exit=2, run="control")
 
 
-def base_gate_report(commit: str = HEAD_COMMIT) -> dict:
-    return {
-        "commit": commit,
-        "tree": SNAPSHOT_TREE,
-        "lanes": {
-            "controls": {"verdict": "passed", "embedding": "Simulated", "commit": commit},
-            "services": {"verdict": "passed", "embedding": "Hosted+Simulated", "commit": commit},
-            "registry-check": {"verdict": "passed", "embedding": "Static", "commit": commit},
-            "hosted-macos": {"verdict": "did not run", "embedding": "Hosted", "commit": commit},
-            "FRM.02 QEMU x86_64": {"verdict": "did not run", "embedding": "Native", "commit": commit},
-            "LAB.02 fresh seeds": {"verdict": "did not run", "embedding": "Simulated", "commit": commit},
-            "LAB.04 kernel oracles": {"verdict": "did not run", "embedding": "Simulated", "commit": commit},
-            "LAB.09 fuzz replay": {"verdict": "did not run", "embedding": "Simulated", "commit": commit},
-            "FRM.03 QEMU aarch64": {"verdict": "did not run", "embedding": "Native", "commit": commit},
-            "GOV.09 MIR verification": {"verdict": "did not run", "embedding": "Static", "commit": commit},
-            "GOV.04 G0 specifications": {"verdict": "did not run", "embedding": "Static", "commit": commit},
-            "AGT.01 Nerve surfaces": {"verdict": "did not run", "embedding": "Contract", "commit": commit},
-            "Appendix C G0 checkers": {"verdict": "did not run", "embedding": "Static", "commit": commit},
-        },
-    }
-
-
-def copy_fixture(dest: Path, *, omit_claims: bool = False) -> None:
-    (dest / "registries").mkdir(parents=True)
-    (dest / "docs").mkdir(parents=True)
-    for name in ("claims.toml", "invariants.toml", "proof_manifest.toml", "unsafe_ledger.toml"):
-        if omit_claims and name == "claims.toml":
-            continue
-        shutil.copy2(ROOT / "registries" / name, dest / "registries" / name)
-    shutil.copy2(ROOT / "docs/NEGATIVE_EVIDENCE.md", dest / "docs/NEGATIVE_EVIDENCE.md")
-    shutil.copy2(ROOT / "IMPLEMENTATION_STATUS.md", dest / "IMPLEMENTATION_STATUS.md")
-    shutil.copy2(ROOT / "README.md", dest / "README.md")
-    for name in ("COMPREHENSIVE_PLAN_FOR_FRANKENOS.md", "constellation.lock"):
-        shutil.copy2(ROOT / name, dest / name)
+def page(gate: dict, registry: dict | None = None) -> tuple[list[dict], list[dict], list[str], str, str]:
+    registry = registry or rs.load_toml(ROOT / "registries/claims.toml", "Claims")
+    claims, targets, unrun = rs.validate_claims(registry, gate)
+    summary = rs.summarize(ROOT, gate, claims)
+    return claims, targets, unrun, summary, rs.render_page(ROOT, gate, claims, targets, unrun, summary)
 
 
 class Rel02UnitControls(unittest.TestCase):
     @staticmethod
     def paired_output():
         # Test the judge-to-renderer boundary only. No guest or receipt credit.
-        manifest = dict(mode="committed", base=HEAD_COMMIT, tree=SNAPSHOT_TREE, run="control",
+        manifest = dict(mode="committed", base=COMMIT, tree=TREE, run="control",
                         fixtures={}, commands={}, mir_fixtures={}, isolated={}, subjects={
-                            "FRM.02 QEMU x86_64": dict(embedding="Native", checker="frame",
-                                                      kind="qemu-x86_64", cases=["x1", "x2"]),
-                            "FRM.03 QEMU aarch64": dict(embedding="Native", checker="frame",
-                                                       kind="qemu-aarch64", cases=["a1"]),
+                            X86: dict(embedding="Native", checker="frame", kind="qemu-x86_64", cases=["x1", "x2"]),
+                            ARM: dict(embedding="Native", checker="frame", kind="qemu-aarch64", cases=["a1"]),
                         })
-        output = (f"tree={SNAPSHOT_TREE} mode=committed run=control\n"
+        output = (f"tree={TREE} mode=committed run=control\n"
                   "FRM.02 QEMU x86_64 native guests=2 passed=2\n"
                   "FRM.03 QEMU aarch64 native guests=1 passed=1\n"
                   "passed  FRM.02 QEMU x86_64\n"
@@ -159,25 +103,33 @@ class Rel02UnitControls(unittest.TestCase):
                   "passed=2  failed=0  did not run=1\n")
         return manifest, output
 
-    def test_both_targets_bind_the_resolved_claim_without_changing_the_registry(self):
+    def refuses(self, key, reason, call, *args, **kwargs):
+        with self.assertRaises(rs.StatusError) as caught:
+            call(*args, **kwargs)
+        self.assertEqual((caught.exception.key, caught.exception.reason), (key, reason))
+
+    @staticmethod
+    def registry():
+        return rs.load_toml(ROOT / "registries/claims.toml", "Claims")
+
+    def boot_claim(self):
+        return next(row for row in self.registry()["claims"] if row["id"] == "CLM-07")
+
+    def test_the_boot_claim_needs_both_architectures(self):
         manifest, output = self.paired_output()
         report = rs.verified_lanes(manifest, output, 2)
         self.assertEqual(report["gate_exit"], 2)
-        data = rs.load_toml(ROOT / "registries/claims.toml", "Claims")
-        boot = next(row for row in data["claims"] if row["id"] == "CLM-07")
-        boot.update(state="native", evidence_status="passed", ledger_commit="@report")
-        claims = dict(claims=[boot])
-        with self.assertRaisesRegex(rs.StatusError, "StaleCommit"):
-            rs.validate_claims(claims, report, HEAD_COMMIT, SNAPSHOT_TREE)
-        rows, _, missing = rs.validate_claims(claims, report, HEAD_COMMIT, SNAPSHOT_TREE,
-                                             verified_subject=True)
-        self.assertEqual(rows[0]["ledger_commit"], HEAD_COMMIT)
-        self.assertEqual(boot["ledger_commit"], "@report")
+        boot = self.boot_claim()
+        rows, _, missing = rs.validate_claims({"claims": [boot]}, report)
+        self.assertEqual((rows[0]["state"], rows[0]["verdict"], rows[0]["commit"]), ("native", "passed", COMMIT))
+        self.assertEqual(rows[0]["lanes"], [X86, ARM])
         self.assertEqual(missing, ["fos-mir-gate-test"])
-        for field, value in (("rung", "V1"), ("gate_lane", "FRM.03 QEMU aarch64")):
-            with self.subTest(field=field), self.assertRaisesRegex(rs.StatusError, "InvalidBootTarget"):
-                rs.validate_claims({"claims": [dict(rows[0], **{field: value})]}, report,
-                                   HEAD_COMMIT, SNAPSHOT_TREE)
+        for field, value in (("rung", "V1"), ("gate_lane", ARM), ("embedding", "Hosted"), ("state", "in the lab")):
+            with self.subTest(field=field):
+                self.refuses("CLM-07", "InvalidBootTarget", rs.validate_claims,
+                             {"claims": [dict(boot, **{field: value})]}, report)
+        del report["lanes"][ARM]
+        self.refuses(ARM, "MissingGateResult", rs.validate_claims, {"claims": [boot]}, report)
 
     def test_verifier_requires_the_exact_inventory_and_terminal(self):
         manifest, output = self.paired_output()
@@ -185,79 +137,140 @@ class Rel02UnitControls(unittest.TestCase):
             (output, 0), (output, 1), (output, 124), ("", 1),
             (output.replace("passed=2  failed=0", "passed=3  failed=0"), 2),
             (output.replace("mode=committed", "mode=staged"), 2),
-            (output.replace(SNAPSHOT_TREE, "b" * 40), 2),
+            (output.replace(TREE, "b" * 40), 2),
             (output.replace("passed  FRM.03 QEMU aarch64\n", ""), 2),
             (output.replace("passed  FRM.03 QEMU aarch64", "passed  FRM.02 QEMU x86_64"), 2),
             (output.replace("guests=1 passed=1", "guests=0 passed=0"), 2),
             (output.replace("guests=2 passed=2", "guests=1 passed=1"), 2),
             (output.replace("did not run  fos-mir-gate-test", "passed  fos-mir-gate-test"), 2),
+            (output.replace("passed=2  failed=0", "passed  no such lane\npassed=3  failed=0"), 2),
         ):
             with self.subTest(code=rc, terminal=bad), self.assertRaises(rs.StatusError):
                 rs.verified_lanes(manifest, bad, rc)
         for field, value in (("cases", []), ("kind", "qemu-x86_64"), ("embedding", "Hosted")):
             bad, _ = self.paired_output()
-            bad["subjects"]["FRM.03 QEMU aarch64"][field] = value
+            bad["subjects"][ARM][field] = value
             with self.subTest(field=field), self.assertRaisesRegex(rs.StatusError, "InvalidBootTarget"):
                 rs.verified_lanes(bad, output, 2)
 
-    def test_failed_arm_and_unrun_lanes_remain_distinct(self):
+    def test_swapped_boot_targets_and_overlapping_cases_rejected(self):
+        manifest, output = self.paired_output()
+        # Swap target scripts / increments / duplicate case IDs across architectures.
+        for mutate in (
+            lambda m: m["subjects"][X86].update(target="scripts/test_frm03_e2e.py"),
+            lambda m: m["subjects"][ARM].update(increment="FRM.02"),
+            lambda m: m["subjects"][ARM].update(cases=["x1"]),
+        ):
+            bad = json.loads(json.dumps(manifest))
+            mutate(bad)
+            with self.assertRaisesRegex(rs.StatusError, "InvalidBootTarget"):
+                rs.verified_lanes(bad, output, 2)
+
+    def test_a_failed_guest_withdraws_the_claim_and_stays_apart_from_unrun_lanes(self):
         manifest, output = self.paired_output()
         output = output.replace("FRM.03 QEMU aarch64 native guests=1 passed=1\n", "")
         output = output.replace("passed  FRM.03", "failed  FRM.03")
         output = output.replace("passed=2  failed=0", "passed=1  failed=1")
         checked = rs.verified_lanes(manifest, output, 1)
         self.assertEqual(checked["gate_exit"], 1)
-        lanes = checked["lanes"]
-        data = rs.load_toml(ROOT / "registries/claims.toml", "Claims")
-        boot = next(row for row in data["claims"] if row["id"] == "CLM-07")
-        report = dict(commit=HEAD_COMMIT, tree=SNAPSHOT_TREE, lanes=lanes)
-        rows, targets, unrun = rs.validate_claims({"claims": [boot]}, report, HEAD_COMMIT, SNAPSHOT_TREE)
-        self.assertEqual(unrun, ["fos-mir-gate-test"])
-        doc = rs.render_implementation_status(rows, targets, unrun, commit=HEAD_COMMIT,
-                                              tree=SNAPSHOT_TREE, lanes=lanes, invariant_count=1,
-                                              model_count=1, summary="Control")
-        self.assertIn("`FRM.03 QEMU aarch64` — `failed`", doc)
-        self.assertIn("`FRM.02 QEMU x86_64` — `passed`", doc)
-        self.assertIn("`fos-mir-gate-test` — `did not run`", doc)
+        rows, _, unrun, summary, doc = page(checked, {"claims": [self.boot_claim()]})
+        self.assertEqual((rows[0]["state"], rows[0]["verdict"], unrun),
+                         (rs.WITHDRAWN, "failed", ["fos-mir-gate-test"]))
+        self.assertIn("is withdrawn. `FRM.02 QEMU x86_64` and `FRM.03 QEMU aarch64`: failed.", summary)
+        self.assertIn("## Failed lanes\n\n- `FRM.03 QEMU aarch64` — `failed`\n", doc)
+        self.assertIn("- `FRM.02 QEMU x86_64` — `passed`\n", doc)
+        self.assertIn("- `fos-mir-gate-test` — `did not run`\n", doc)
         self.assertNotIn("`FRM.03 QEMU aarch64` — `did not run`", doc)
 
-    def test_missing_lane_commit_or_stale_report_cannot_support_a_claim(self):
-        import tomllib
-        data = tomllib.loads((ROOT / "registries/claims.toml").read_text(encoding="utf-8"))
-        for field in ("commit", "lane"):
-            report = base_gate_report()
-            if field == "commit":
-                report["commit"] = OLD_COMMIT
+    def test_a_claim_is_withdrawn_when_its_lane_stops_passing(self):
+        good = judged()
+        claims, *_, before = page(good)
+        claimed = [row for row in claims if row["state"] != "designed"]
+        self.assertGreaterEqual(len(claimed), 6)
+        for row in claimed:
+            for what in ("failed", "did not run", "no cases"):
+                worse = judged(**{row["id"]: "passed" if what == "no cases" else what})
+                if what == "no cases":
+                    worse["lanes"][row["gate_lane"]]["cases"] = 0
+                verdict = "did not run" if what == "no cases" else what
+                now, _, unrun, summary, after = page(worse)
+                with self.subTest(claim=row["id"], what=what):
+                    states = {each["id"]: (each["state"], each["verdict"]) for each in now}
+                    self.assertEqual(states.pop(row["id"]), (rs.WITHDRAWN, verdict))
+                    self.assertEqual(set(states), {each["id"] for each in claims} - {row["id"]})
+                    self.assertNotIn(rs.WITHDRAWN, {state for state, _ in states.values()})
+                    self.assertIn(f"- **{row['capability']}** is withdrawn.", summary)
+                    # The page of the better run still claims it.
+                    self.refuses(row["id"], "MissingGateResult", rs.check_page, before, after, now, worse, unrun)
+                    rs.check_page(after, after, now, worse, unrun)
+        self.assertEqual(rs.claim_verdict([]), "did not run")
+
+    def test_the_page_names_the_judged_commit_and_the_limits_of_each_claim(self):
+        claims, _, _, summary, doc = page(judged())
+        self.assertIn(f"Evidence snapshot at `{COMMIT}`, tree `{TREE}`.", doc)
+        self.assertIn(f"judged commit `{COMMIT[:12]}`: 7 lanes passed, 0 failed and 1 did not run.", summary)
+        for row in claims:
+            line = next(each for each in doc.splitlines() if each.startswith(f"| `{row['id']}` |"))
+            self.assertIn(row["limits"], line)
+            if row["state"] == "designed":
+                self.assertIn("`did not run` | — |", line)
+                self.assertIn(f"- **{row['capability']}** is only designed.", summary)
             else:
-                report["lanes"]["controls"]["commit"] = ""
-            with self.assertRaises(rs.StatusError) as ctx:
-                rs.validate_claims(data, report, HEAD_COMMIT, SNAPSHOT_TREE)
-            self.assertEqual(ctx.exception.reason, "StaleCommit")
+                self.assertIn(f"`passed` | `{COMMIT[:12]}` |", line)
+                self.assertIn(f"Not covered: {row['limits']}", summary)
+                self.assertIn(f"({row['embedding']}, ", summary)
+        self.assertIn("## Failed lanes\n\n- None\n", doc)
 
-    def test_rejects_hosted_as_native_and_stale_commit(self):
-        import tomllib
+    def test_no_lane_and_no_edit_can_be_left_out_of_the_page(self):
+        gate = judged(ARM="failed")
+        claims, _, unrun, _, doc = page(gate)
+        rs.check_page(doc, doc, claims, gate, unrun)
+        self.refuses("some-crate", "MissingUnrunLane", rs.check_page,
+                     doc.replace("- `some-crate` — `did not run`\n", ""), doc, claims, gate, unrun)
+        self.refuses(ARM, "MissingFailedLane", rs.check_page,
+                     doc.replace(f"- `{ARM}` — `failed`\n", ""), doc, claims, gate, unrun)
+        self.refuses("IMPLEMENTATION_STATUS.md", "StatusDrift", rs.check_page, doc + "\n", doc, claims, gate, unrun)
 
-        data = tomllib.loads((ROOT / "registries/claims.toml").read_text(encoding="utf-8"))
-        report = base_gate_report()
-        # Promote CLM-02 (Hosted) to Native while gate report says Hosted.
-        bad_embed = tomllib.loads((ROOT / "registries/claims.toml").read_text(encoding="utf-8"))
-        bad_embed["claims"][1]["state"] = "native"
-        bad_embed["claims"][1]["embedding"] = "Native"
-        with self.assertRaises(rs.StatusError) as ctx:
-            rs.validate_claims(bad_embed, report, HEAD_COMMIT, SNAPSHOT_TREE)
-        self.assertEqual(ctx.exception.reason, "EmbeddingMismatch")
+    def test_the_registry_makes_a_claim_and_never_its_evidence(self):
+        gate = judged()
+        first = self.registry()["claims"][0]
+        for changed, reason in (
+            (dict(first, evidence_status="passed"), "InvalidFields"),
+            (dict(first, ledger_commit=COMMIT), "InvalidFields"),
+            ({name: value for name, value in first.items() if name != "limits"}, "InvalidFields"),
+            (dict(first, limits=" "), "MissingLimits"),
+            (dict(first, state=rs.WITHDRAWN), "InvalidState"),
+            (dict(first, gate_lane="no such lane"), "MissingGateResult"),
+            (dict(first, kind="performance"), "UnledgeredMeasurement"),
+        ):
+            with self.subTest(reason=reason, changed=sorted(set(changed) ^ set(first))):
+                self.refuses(first["id"], reason, rs.validate_claims, {"claims": [changed]}, gate)
+        self.refuses(first["id"], "DuplicateId", rs.validate_claims, {"claims": [first, first]}, gate)
+        self.refuses("claims", "EmptyClaims", rs.validate_claims, {"claims": []}, gate)
 
-        # Substitute an old commit in CLM-01.
-        stale = tomllib.loads((ROOT / "registries/claims.toml").read_text(encoding="utf-8"))
-        stale["claims"][0]["ledger_commit"] = OLD_COMMIT
-        with self.assertRaises(rs.StatusError) as ctx:
-            rs.validate_claims(stale, report, HEAD_COMMIT, SNAPSHOT_TREE)
-        self.assertEqual(ctx.exception.reason, "StaleCommit")
+    def test_evidence_of_one_kind_never_supports_a_claim_of_another(self):
+        gate = judged()
+        for index, row in enumerate(self.registry()["claims"]):
+            if row["state"] == "designed" or row["id"] == "CLM-07":
+                continue
+            # First the claim has another embedding than its lane, then another state than its embedding allows.
+            for state, embedding in (("native", "Native"), ("hosted", "Hosted"), ("in the lab", "Formal"),
+                                     *((each, row["embedding"]) for each in ("native", "hosted", "in the lab")
+                                       if each != row["state"])):
+                data = self.registry()
+                data["claims"][index].update(state=state, embedding=embedding)
+                with self.subTest(claim=row["id"], state=state, embedding=embedding):
+                    self.refuses(row["id"], "EmbeddingMismatch", rs.validate_claims, data, gate)
+        # The lane decides, whatever the registry says.
+        gate["lanes"]["controls"]["embedding"], gate["lanes"]["services"]["embedding"] = "Hosted+Simulated", "Simulated"
+        self.refuses("CLM-01", "EmbeddingMismatch", rs.validate_claims, self.registry(), gate)
 
-        # Propagate unrun lanes from gate report.
-        _, _, unrun = rs.validate_claims(data, report, HEAD_COMMIT, SNAPSHOT_TREE)
-        self.assertIn("LAB.02 fresh seeds", unrun)
-        self.assertIn("FRM.02 QEMU x86_64", unrun)
+    def test_a_target_is_never_a_measurement(self):
+        for field, value in (("measured", True), ("label", "Cold boot < 30 ms"), ("gate", "G9"), ("comparison_cell", " ")):
+            data = self.registry()
+            data["targets"][0][field] = value
+            with self.subTest(field=field):
+                self.refuses("TGT-01", "InvalidTargetClaim", rs.validate_claims, data, judged())
 
     def test_reviewed_suite_census_includes_the_hosted_filesystem(self):
         # Read the actual consumers. A lock entry does not identify the
@@ -287,91 +300,56 @@ class Rel02UnitControls(unittest.TestCase):
 
     def test_preflight_blocks_do_not_retry_and_admits_clean(self):
         ne = ROOT / "docs/NEGATIVE_EVIDENCE.md"
-        with self.assertRaises(rs.StatusError) as ctx:
-            rs.check_preflight(ne, "global-kernel-lock")
-        self.assertEqual(ctx.exception.reason, "DoNotRetryMatched")
+        self.refuses("DNR-001", "DoNotRetryMatched", rs.check_preflight, ne, "global-kernel-lock")
         rs.check_preflight(ne, "per-core-runqueue-batching")
 
-    def test_live_rendering_avoids_self_hash_while_historical_stays_dated(self):
-        manifest, output = self.paired_output()
-        checked = rs.verified_lanes(manifest, output, 2)
-        data = rs.load_toml(ROOT / "registries/claims.toml", "Claims")
-        boot = next(row for row in data["claims"] if row["id"] == "CLM-07")
-        boot.update(state="native", evidence_status="passed", ledger_commit="@report")
-        rows, targets, unrun = rs.validate_claims({"claims": [boot]}, checked, HEAD_COMMIT, SNAPSHOT_TREE,
-                                                  verified_subject=True)
-        live_summary = rs.status_summary(ROOT, HEAD_COMMIT, rows, False, embed_subject_hash=False)
-        live_doc = rs.render_implementation_status(
-            rows, targets, unrun, commit=HEAD_COMMIT, tree=SNAPSHOT_TREE,
-            lanes=checked["lanes"], invariant_count=8, model_count=2,
-            summary=live_summary, embed_subject_hash=False,
-        )
-        self.assertNotIn(HEAD_COMMIT, live_doc)
-        self.assertNotIn(HEAD_COMMIT[:12], live_summary)
-        self.assertNotIn(SNAPSHOT_TREE, live_doc)
-        self.assertIn("`@report`", live_doc)
-        self.assertIn("offline-verified gate report", live_summary)
-        hist_summary = rs.status_summary(ROOT, HEAD_COMMIT, rows, True)
-        self.assertIn("Historical fixture from 2026-12-13", hist_summary)
-        self.assertIn(HEAD_COMMIT[:12], hist_summary)
-        self.assertIn("This fixture gives no current gate credit.", hist_summary)
+    def test_only_the_status_section_of_the_readme_is_generated(self):
+        text = (ROOT / "README.md").read_text(encoding="utf-8")
+        before, status, after = rs.split_readme(text)
+        self.assertEqual(before + status + after, text)
+        self.assertTrue(before.endswith("\n## Status\n") and after.startswith("\n## "))
+        for bad in (text.replace("\n## Status\n", "\n## State\n"), text + "\n## Status\n"):
+            self.refuses("Status", "ReadmeStatusMismatch", rs.split_readme, bad)
 
-    def test_swapped_boot_targets_and_overlapping_cases_rejected(self):
-        manifest, output = self.paired_output()
-        # Swap target scripts / increments / duplicate case IDs across architectures.
-        for mutate in (
-            lambda m: m["subjects"]["FRM.02 QEMU x86_64"].update(target="scripts/test_frm03_e2e.py"),
-            lambda m: m["subjects"]["FRM.03 QEMU aarch64"].update(increment="FRM.02"),
-            lambda m: m["subjects"]["FRM.03 QEMU aarch64"].update(cases=["x1"]),
+    def test_the_readme_claims_no_more_than_the_page(self):
+        claims, targets, _, summary, _ = page(judged())
+        before, _, after = rs.split_readme((ROOT / "README.md").read_text(encoding="utf-8"))
+        good = f"{before}\n{summary}\n{after}"
+        rs.check_readme_status(good, claims, targets, summary)
+        unledgered, mismatch = ("Status", "UnledgeredMeasurement"), ("Status", "ReadmeStatusMismatch")
+        for old, new, refusal in (
+            ("## Status\n", "## Status\n\nMeasured 12.5 ms latency.\n", unledgered),
+            ("## Status\n", "## Status\n\nMeasured speedup of 2x.\n", unledgered),
+            ("TGT-01 and TGT-02", "TGT-010 and TGT-02", unledgered),
+            ("below 30 ms", "below 900 ms", unledgered),
+            ("below 30 ms", "above 30 ms", unledgered),
+            ("below 30 ms", "<= 30 ms", unledgered),
+            ("below 30 ms", "measured 30 ms", unledgered),
+            ("G4 comparison cells", "G3 comparison cells", unledgered),
+            ("TGT-01 and TGT-02.", "TGT-01 and TGT-02. Measured 2 ms.", unledgered),
+            ("All performance thresholds are targets.", "Performance is final.", mismatch),
+            ("programs run on one", "programs run on all of them", mismatch),
+            ("direct task dependencies", "task dependencies", mismatch),
+            ("g0-inventory-unconverged", "fully-admitted", mismatch),
+            ("See [status](#status) for the scope of the kernel and QEMU tests",
+             "The kernel and QEMU images are complete", ("LeadScope", "ReadmeStatusMismatch")),
+            ("distinguishes observed revisions from admitted ones", "admits every suite crate today",
+             ("InventoryNote", "ReadmeStatusMismatch")),
+            ("scripts/render_status.py --check", "manual inspection", ("VerificationNote", "ReadmeStatusMismatch")),
         ):
-            bad = json.loads(json.dumps(manifest))
-            mutate(bad)
-            with self.assertRaisesRegex(rs.StatusError, "InvalidBootTarget"):
-                rs.verified_lanes(bad, output, 2)
+            with self.subTest(new=new):
+                self.assertIn(old, good)
+                self.refuses(*refusal, rs.check_readme_status, good.replace(old, new, 1), claims, targets, summary)
 
-    def test_readme_outside_status_callouts_checked(self):
-        data = rs.load_toml(ROOT / "registries/claims.toml", "Claims")
-        report = base_gate_report()
-        rows, targets, _ = rs.validate_claims(data, report, HEAD_COMMIT, SNAPSHOT_TREE)
-        summary = rs.status_summary(ROOT, HEAD_COMMIT, rows, True)
-        with tempfile.TemporaryDirectory(prefix="fos-rel02-unit-") as td:
-            readme = Path(td) / "README.md"
-            orig = (ROOT / "README.md").read_text(encoding="utf-8")
-            for key, old, new in (
-                ("LeadScope", "See [status](#status) for the scope of the kernel and QEMU tests",
-                 "The kernel and QEMU images are complete"),
-                ("InventoryNote", "distinguishes observed revisions from admitted ones",
-                 "admits every suite crate today"),
-                ("VerificationNote", "scripts/render_status.py --check",
-                 "manual inspection"),
-            ):
-                readme.write_text(orig.replace(old, new, 1), encoding="utf-8")
-                with self.subTest(key=key), self.assertRaises(rs.StatusError) as ctx:
-                    rs.check_readme_status(readme, rows, targets, summary)
-                self.assertEqual(ctx.exception.key, key)
-                self.assertEqual(ctx.exception.reason, "ReadmeStatusMismatch")
-
-    def test_controlled_fixture_refuses_root_and_self_hash_inside_root(self):
+    def test_only_a_repository_of_its_own_can_be_a_fixture(self):
+        report = {"manifest": {"mode": "committed", "base": COMMIT}, "receipts": []}
         with tempfile.TemporaryDirectory(prefix="fos-rel02-ctrl-") as td:
-            fake = Path(td) / "r.json"
-            payload = {"manifest": {"mode": "committed"}, "receipts": []}
-            fake.write_text(json.dumps(payload), encoding="utf-8")
-            with self.assertRaisesRegex(rs.StatusError, "ForeignRoot"):
-                rs.verify_current(fake, payload, HEAD_COMMIT, ROOT, controlled_fixture=True)
-            with self.assertRaisesRegex(rs.StatusError, "ForeignRoot"):
-                rs.verify_current(fake, payload, HEAD_COMMIT, ROOT / "scripts", controlled_fixture=True)
-
-    def test_valid_commit_wrong_tree_and_swapped_embeddings_rejected(self):
-        data = rs.load_toml(ROOT / "registries/claims.toml", "Claims")
-        wrong_tree = base_gate_report()
-        wrong_tree["tree"] = "f" * 40
-        with self.assertRaisesRegex(rs.StatusError, "StaleTree"):
-            rs.validate_claims(data, wrong_tree, HEAD_COMMIT, SNAPSHOT_TREE)
-        swapped = base_gate_report()
-        swapped["lanes"]["controls"]["embedding"] = "Hosted+Simulated"
-        swapped["lanes"]["services"]["embedding"] = "Simulated"
-        with self.assertRaisesRegex(rs.StatusError, "EmbeddingMismatch"):
-            rs.validate_claims(data, swapped, HEAD_COMMIT, SNAPSHOT_TREE)
+            path = Path(td) / "r.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            for root, fixture in ((ROOT, True), (ROOT / "scripts", True), (Path(td), False)):
+                with self.subTest(root=root.name):
+                    self.refuses("root", "ForeignRoot", rs.verify_current, path, COMMIT, root, Path(td),
+                                 controlled_fixture=fixture)
 
 
 def _signed_rch_log(command: list[str], body: str, manifest_files: dict, worker: str = "trj") -> str:
@@ -448,705 +426,275 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def _build_controlled_fixture(dest: Path, *, clm07_native: bool) -> dict:
-    """Create a standalone scratch Git repo (not a linked worktree) with ROOT's exact committed
-    check.sh/landing_gate.py, live @report claims, renderer-produced docs without self-hash,
-    and a genuine landing_gate manifest + bound two-target receipts."""
-    dest.mkdir(parents=True, exist_ok=True)
-    archive = subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=ROOT, capture_output=True, check=True, timeout=60)
-    subprocess.run(["tar", "-xf", "-"], cwd=dest, input=archive.stdout, check=True, timeout=60)
-    # Use the render_status.py under test while keeping check.sh and landing_gate.py identical to HEAD.
-    shutil.copy2(TOOL, dest / "scripts/render_status.py")
+def _git(repo: Path, *args: str, text: str | None = None) -> str:
+    return subprocess.run(["git", *args], cwd=repo, env=_git_env(), input=text, check=True, capture_output=True,
+                          text=True, timeout=120).stdout.strip()
 
-    # Configure claims.toml for controlled two-target evaluation: only CLM-07 is active when clm07_native=True;
-    # all other claims remain honestly designed/did not run so we never fabricate passes for unrelated lanes.
-    claims_path = dest / "registries/claims.toml"
-    claims_text = claims_path.read_text(encoding="utf-8")
-    for cid, old_state, old_emb in (
-        ("CLM-01", "in the lab", "Simulated"),
-        ("CLM-02", "hosted", "Hosted+Simulated"),
-        ("CLM-04", "in the lab", "Static"),
-    ):
-        head, sep, tail = claims_text.partition(f'id = "{cid}"')
-        assert sep
-        tail = tail.replace(f'state = "{old_state}"', 'state = "designed"', 1)
-        tail = tail.replace(f'ledger_commit = "{HEAD_COMMIT}"', 'ledger_commit = ""', 1)
-        tail = tail.replace('evidence_status = "passed"', 'evidence_status = "did not run"', 1)
-        claims_text = head + sep + tail
-    if clm07_native:
-        head, sep, tail = claims_text.partition('id = "CLM-07"')
-        assert sep
-        tail = tail.replace('state = "designed"', 'state = "native"', 1)
-        tail = tail.replace('ledger_commit = ""', 'ledger_commit = "@report"', 1)
-        tail = tail.replace('evidence_status = "did not run"', 'evidence_status = "passed"', 1)
-        claims_text = head + sep + tail
-    claims_path.write_text(claims_text, encoding="utf-8")
 
-    # Render README.md (## Status) and IMPLEMENTATION_STATUS.md without embedding self-hash.
-    env = _git_env()
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=dest, env=env, check=True, timeout=30)
-    subprocess.run(["git", "add", "-A"], cwd=dest, env=env, check=True, timeout=60)
-    subprocess.run(["git", "commit", "-q", "-m", "controlled fixture seed"], cwd=dest, env=env, check=True, timeout=60)
-    seed_commit, seed_tree = subprocess.check_output(
-        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=dest, env=env, text=True, timeout=15
-    ).splitlines()
+def _tool(root: Path, mode: str, report: Path | None, *more: str, fixture: bool = True, tool: Path = TOOL,
+          scratch: Path | None = None) -> subprocess.CompletedProcess:
+    command = [sys.executable, "-IB", str(tool), mode, "--root", str(root), *more]
+    if report:
+        command += ["--gate-report", str(report)]
+    if fixture:
+        command.append("--controlled-verifier-fixture")
+    env = fixture_git_env()
+    if scratch:
+        env["BIG_SCRATCH"] = str(scratch)
+    return subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
 
-    def build_manifest_for(commit_sha: str, tree_sha: str, run_uuid: str) -> dict:
-        with tempfile.TemporaryDirectory(prefix="fos-rel02-export-") as exp_td:
-            exp_arch = subprocess.run(
-                ["git", "archive", "--format=tar", tree_sha],
-                cwd=dest, env=env, capture_output=True, check=True, timeout=60,
-            )
-            subprocess.run(["tar", "-xf", "-"], cwd=exp_td, input=exp_arch.stdout, check=True, timeout=60)
-            code = (
-                "import json, sys; sys.path.insert(0, 'scripts'); import landing_gate as lg; "
-                f"remote = ['rch', 'exec', '--require-remote', '--base', {commit_sha!r}, '--clean-overlay', '--source-content-receipt', '--no-overlay', '--', 'cargo']; "
-                f"m = lg.build_manifest({commit_sha!r}, {tree_sha!r}, 'committed', {run_uuid!r}, 'aarch64-apple-darwin', remote); "
-                "print(json.dumps(m))"
-            )
-            raw = subprocess.check_output([sys.executable, "-IB", "-c", code], cwd=exp_td, env=env, text=True, timeout=90)
-            return json.loads(raw)
 
-    seed_run = str(uuid.uuid4())
-    seed_manifest = build_manifest_for(seed_commit, seed_tree, seed_run)
+class Fixture:
+    """A repository of its own with two commits. The first one is judged: its manifest comes from the real gate, and
+    its two EFI builds and both guest suites have receipts in the form of the gate. They are made up, so this shows
+    what the renderer does with a report and nothing about a guest. The second commit holds the page."""
 
-    # Synthesize the lane verdict map matching the controlled two-target run (both QEMU pass if clm07_native,
-    # or x86_64 pass + aarch64 fail when testing the failed-assertion-in-arm status doc).
-    def compute_docs(manifest: dict, *, arm_failed: bool) -> tuple[str, str]:
-        subjects = {**manifest["fixtures"], **manifest["mir_fixtures"], **manifest["subjects"]}
-        for pkg in manifest["isolated"].values():
-            subjects.update(pkg["fixtures"])
-        due = set(subjects) | set(manifest["commands"]) | {"fos-mir-gate-test"}
-        lanes = {}
-        for name in due:
-            subj = subjects.get(name, {})
-            if name in ("efi-x86_64", "efi-aarch64", "FRM.02 QEMU x86_64"):
-                verdict = "passed"
-            elif name == "FRM.03 QEMU aarch64":
-                verdict = "failed" if arm_failed else "passed"
-            else:
-                verdict = "did not run"
-            lanes[name] = dict(
-                verdict=verdict,
-                embedding=subj.get("embedding"),
-                commit=manifest["base"],
-                tree=manifest["tree"],
-                cases=len(subj.get("cases", [])),
-            )
-        claims_d = rs.load_toml(dest / "registries/claims.toml", "Claims")
-        inv_d = rs.load_toml(dest / "registries/invariants.toml", "Invariants")
-        proof_d = rs.load_toml(dest / "registries/proof_manifest.toml", "ProofManifest")
-        rep = dict(commit=manifest["base"], tree=manifest["tree"], lanes=lanes)
-        c_rows, t_rows, unrun = rs.validate_claims(claims_d, rep, manifest["base"], manifest["tree"], verified_subject=True)
-        summary = rs.status_summary(dest, manifest["base"], c_rows, False, embed_subject_hash=False)
-        doc = rs.render_implementation_status(
-            c_rows, t_rows, unrun,
-            commit=manifest["base"], tree=manifest["tree"],
-            lanes=lanes,
-            invariant_count=sum(
-                1
-                for row in inv_d.get("invariants", [])
-                if isinstance(row, dict) and row.get("required_from") == "G0"
-            ),
-            model_count=sum(
-                1
-                for row in proof_d.get("models", [])
-                if isinstance(row, dict) and row.get("due_gate") == "G0"
-            ),
-            summary=summary,
-            embed_subject_hash=False,
-        )
-        return summary, doc
+    def __init__(self, repo: Path, committed: bytes) -> None:
+        self.repo = repo
+        # The gate judges a plain export. In the repository it would count the files below `.git` too.
+        export = repo.with_name("export")
+        for folder in (repo, export):
+            folder.mkdir()
+            subprocess.run(["tar", "-xf", "-"], cwd=folder, input=committed, check=True, timeout=120)
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "add", "-A", "-f")
+        _git(repo, "commit", "-q", "-m", "judged")
+        self.judged = _git(repo, "rev-parse", "HEAD")
+        self.run = str(uuid.uuid4())
+        code = ("import json, sys; base, tree, run, scripts = sys.argv[1:]; "
+                "sys.path.insert(0, scripts); import landing_gate as lg; "
+                "remote = ['rch', 'exec', '--require-remote', '--base', base, '--clean-overlay', "
+                "'--source-content-receipt', '--no-overlay', '--', 'cargo']; "
+                "print(json.dumps(lg.build_manifest(base, tree, 'committed', run, 'aarch64-apple-darwin', remote)))")
+        made = subprocess.run([sys.executable, "-IB", "-c", code, self.judged, _git(repo, "rev-parse", "HEAD^{tree}"),
+                               self.run, str(export / "scripts")], cwd=repo, env=_git_env(), capture_output=True,
+                              timeout=300)
+        if made.returncode:
+            print(f"did not run: no manifest: {made.stderr.decode(errors='replace').strip()[-300:]}", file=sys.stderr)
+            sys.exit(2)
+        self.manifest = json.loads(made.stdout)
+        self.efi = {"x86_64": "1" * 64, "aarch64": "2" * 64}
+        self.logs = {f"efi-{arch}": _signed_rch_log(
+            self.manifest["commands"][f"efi-{arch}"],
+            f"    Finished `release` profile [optimized] target(s) in 1.00s\nrow=efi {digest}", self.manifest["files"])
+            for arch, digest in self.efi.items()}
+        self.logs |= {X86: self.guests("x86_64"), ARM: self.guests("aarch64")}
 
-    summary_text, status_doc = compute_docs(seed_manifest, arm_failed=not clm07_native)
-    readme_path = dest / "README.md"
-    readme_text = readme_path.read_text(encoding="utf-8")
-    before_status, sep, after_status = readme_text.partition("## Status\n")
-    assert sep
-    _, next_sep, tail_after = after_status.partition("\n## ")
-    assert next_sep
-    readme_path.write_text(f"{before_status}## Status\n\n{summary_text}\n{next_sep}{tail_after}", encoding="utf-8")
-    (dest / "IMPLEMENTATION_STATUS.md").write_text(status_doc, encoding="utf-8")
+    def guests(self, arch: str, **options) -> str:
+        return _frame_log_for_arch(self.manifest, arch, self.efi[arch], **options)
 
-    subprocess.run(["git", "add", "README.md", "IMPLEMENTATION_STATUS.md"], cwd=dest, env=env, check=True, timeout=30)
-    subprocess.run(["git", "commit", "-q", "-m", "render live docs without self-hash"], cwd=dest, env=env, check=True, timeout=60)
-    head, tree = subprocess.check_output(
-        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=dest, env=env, text=True, timeout=15
-    ).splitlines()
-    run_id = str(uuid.uuid4())
-    manifest = build_manifest_for(head, tree, run_id)
+    def report(self, manifest: dict | None = None, codes: dict | None = None, **logs: str | None) -> dict:
+        """Receipts as the gate binds them. A log of None leaves its receipt out."""
+        manifest, codes, receipts = manifest or self.manifest, codes or {}, []
+        for target, log in (self.logs | logs).items():
+            if log is not None:
+                code = codes.get(target, 0)
+                bound = json.dumps([self.manifest, target, code, log], sort_keys=True).encode()
+                receipts.append(dict(target=target, binding=hashlib.sha256(bound).hexdigest(), log=log, exit=code))
+        return dict(manifest=manifest, receipts=receipts)
 
-    def make_receipt(target: str, rc: int | None, log: str, m: dict = manifest) -> dict:
-        b = hashlib.sha256(json.dumps([m, target, rc, log], sort_keys=True).encode()).hexdigest()
-        return {"target": target, "binding": b, "log": log, "exit": rc}
+    def publish(self, report: Path) -> subprocess.CompletedProcess:
+        """Render into the checkout and commit the result, as a person does after a gate run."""
+        done = _tool(self.repo, "--render", report)
+        if done.returncode in (1, 2) and "status=rendered" in done.stdout:
+            _git(self.repo, "commit", "-q", "-m", "page", "--", "README.md", "IMPLEMENTATION_STATUS.md")
+        return done
 
-    efi_x86 = "1" * 64
-    efi_arm = "2" * 64
-    efi_x86_log = _signed_rch_log(
-        manifest["commands"]["efi-x86_64"],
-        f"    Finished `release` profile [optimized] target(s) in 1.00s\nrow=efi {efi_x86}",
-        manifest["files"],
-    )
-    efi_arm_log = _signed_rch_log(
-        manifest["commands"]["efi-aarch64"],
-        f"    Finished `release` profile [optimized] target(s) in 1.00s\nrow=efi {efi_arm}",
-        manifest["files"],
-    )
-    frm02_log = _frame_log_for_arch(manifest, "x86_64", efi_x86)
-    frm03_log = _frame_log_for_arch(manifest, "aarch64", efi_arm, fail_step=(None if clm07_native else 1))
-    frm03_rc = 0 if clm07_native else 1
-    report = {
-        "manifest": manifest,
-        "receipts": [
-            make_receipt("efi-x86_64", 0, efi_x86_log),
-            make_receipt("efi-aarch64", 0, efi_arm_log),
-            make_receipt("FRM.02 QEMU x86_64", 0, frm02_log),
-            make_receipt("FRM.03 QEMU aarch64", frm03_rc, frm03_log),
-        ],
+    def copy(self, dest: Path) -> Path:
+        shutil.copytree(self.repo, dest, symlinks=True)
+        return dest
+
+
+def run_case(case: str, here: Path, made: Fixture, canary: str) -> tuple[subprocess.CompletedProcess, bool, Path | None]:
+    """The case's own call of the tool, whether everything else about it was right, and the report it used."""
+    report = here / "report.json"
+
+    def keep(value: dict, path: Path = report) -> Path:
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
+
+    if case == "missing-gate-report":
+        return _tool(made.repo, "--check", None), True, None
+    if case == "preflight":
+        return _preflight("global-kernel-lock"), _preflight("per-core-runqueue-batching").returncode == 0, None
+    if case == "release-notes":
+        old, new = here / "old", here / "new"
+        for side in (old, new):
+            (side / "registries").mkdir(parents=True)
+            for name in ("claims.toml", "invariants.toml", "proof_manifest.toml", "unsafe_ledger.toml"):
+                shutil.copy2(ROOT / "registries" / name, side / "registries" / name)
+        with (new / "registries/claims.toml").open("a", encoding="utf-8") as claims:
+            claims.write('\n[[claims]]\nid = "CLM-99"\n')
+        return subprocess.run([sys.executable, "-IB", str(TOOL), "--release-notes", str(old), str(new)],
+                              capture_output=True, text=True, timeout=60), True, None
+
+    keep(made.report())
+    page_file, readme = made.repo / "IMPLEMENTATION_STATUS.md", made.repo / "README.md"
+    if case == "page-in-a-later-commit":
+        scratch = here / "scratch"
+        scratch.mkdir()
+        first, second = (_tool(made.repo, "--check", report, "--commit", made.judged, scratch=scratch) for _ in range(2))
+        text, front = page_file.read_text(encoding="utf-8"), readme.read_text(encoding="utf-8")
+        before, _, after = rs.split_readme(front)
+        old_before, _, old_after = rs.split_readme(_git(made.repo, "show", f"{made.judged}:README.md") + "\n")
+        return first, (
+            second.stdout == first.stdout and not list(scratch.iterdir())
+            and _git(made.repo, "rev-parse", "HEAD~1") == made.judged and not _git(made.repo, "status", "--porcelain")
+            and (before, after) == (old_before, old_after)
+            and f"`{made.judged}`" in text and f"`{made.judged[:12]}`" in front
+            and "| `CLM-07` | The kernel boots in QEMU on x86_64 and aarch64 | `native` |" in text
+            and "| `CLM-01` | Reference model and deterministic lab | `withdrawn` |" in text
+            and f"- `{X86}` — `passed`" in text and f"- `{ARM}` — `passed`" in text
+            and "- `controls` — `did not run`" in text), report
+    if case == "registry-of-a-later-commit-does-not-count":
+        repo = made.copy(here / "repo")
+        claims = repo / "registries/claims.toml"
+        text = claims.read_text(encoding="utf-8")
+        planted = text.replace('state = "hosted"\nembedding = "Hosted+Simulated"',
+                               f'# {canary}\nstate = "native"\nembedding = "Native"')
+        claims.write_text(planted, encoding="utf-8")
+        _git(repo, "commit", "-q", "-a", "-m", "promise more")
+        return _tool(repo, "--check", report), planted != text, report
+    if case == "render-beside-the-checkout":
+        out = here / "page.md"
+        done = _tool(made.repo, "--render", report, "--out", str(out))
+        return done, out.read_bytes() == page_file.read_bytes() and not _git(made.repo, "status", "--porcelain"), report
+    if case == "another-commit-wanted":
+        return _tool(made.repo, "--check", report, "--commit", _git(made.repo, "rev-parse", "HEAD")), True, report
+    if case == "commit-outside-the-history":
+        beside = _git(made.repo, "commit-tree", f"{made.judged}^{{tree}}", "-m", "beside")
+        return _tool(made.repo, "--check", keep(made.report(dict(made.manifest, base=beside)))), True, report
+    if case == "same-commit-wrong-tree":
+        return _tool(made.repo, "--check", keep(made.report(dict(made.manifest, tree="a" * 40)))), True, report
+    if case == "staged-preview":
+        return _tool(made.repo, "--check", keep(made.report(dict(made.manifest, mode="staged")))), True, report
+    if case == "hand-written-lanes":
+        lanes = {"lanes": {ARM: {"verdict": "passed"}}}
+        return _tool(made.repo, "--check", keep(made.report() | lanes)), True, report
+    if case == "altered-receipt":
+        value = made.report()
+        value["receipts"][-1]["log"] = value["receipts"][-1]["log"].replace("restored=7153", "restored=7152", 1)
+        return _tool(made.repo, "--check", keep(value)), value != made.report(), report
+    if case == "another-renderer":
+        scripts = here / "scripts"
+        scripts.mkdir()
+        other = scripts / TOOL.name
+        other.write_text(TOOL.read_text(encoding="utf-8") + "# One more line.\n", encoding="utf-8")
+        return _tool(made.repo, "--check", report, tool=other), True, report
+    if case == "foreign-root":
+        return _tool(made.repo, "--check", report, fixture=False), True, report
+    if case == "arm-receipt-dropped":
+        return _tool(made.repo, "--check", keep(made.report(**{ARM: None}))), True, report
+    if case == "targets-exchanged":
+        return _tool(made.repo, "--check", keep(made.report(**{X86: made.logs[ARM], ARM: made.logs[X86]}))), True, report
+    if case == "arm-marker-altered":
+        damaged = made.logs[ARM].replace("restored=7153", "restored=7152", 1)
+        return _tool(made.repo, "--check", keep(made.report(**{ARM: damaged}))), damaged != made.logs[ARM], report
+    if case == "no-cases":
+        return _tool(made.repo, "--check", keep(made.report(**{X86: ""}))), True, report
+    if case == "verdict-only-in-the-summary":
+        count = len(made.manifest["subjects"][ARM]["cases"])
+        boast = f"{ARM} native guests={count} passed={count}\npassed  {ARM}\n"
+        return _tool(made.repo, "--check", keep(made.report(**{ARM: boast}))), True, report
+    if case.startswith("arm-failed"):
+        keep(made.report(codes={ARM: 1}, **{ARM: made.guests("aarch64", fail_step=1)}))
+        if case == "arm-failed-and-page-not-rendered":
+            return _tool(made.repo, "--check", report), True, report
+        again = Fixture.__new__(Fixture)
+        again.repo = made.copy(here / "repo")
+        published = again.publish(report)
+        text = (again.repo / "IMPLEMENTATION_STATUS.md").read_text(encoding="utf-8")
+        front = (again.repo / "README.md").read_text(encoding="utf-8")
+        return _tool(again.repo, "--check", report), (
+            published.returncode == 1 and "status=rendered" in published.stdout
+            and "| `CLM-07` | The kernel boots in QEMU on x86_64 and aarch64 | `withdrawn` |" in text
+            and f"- `{X86}` — `passed`" in text and f"## Failed lanes\n\n- `{ARM}` — `failed`\n" in text
+            and "**The kernel boots in QEMU on x86_64 and aarch64** is withdrawn." in front), report
+    edits = {
+        "page-edited": ("IMPLEMENTATION_STATUS.md", "The hardware is emulated", "The hardware is real"),
+        "readme-status-edited": ("README.md", "All performance thresholds are targets.", "Performance is final."),
+        "readme-measurement": ("README.md", "## Status\n", f"## Status\n\nMeasured 12.5 ms latency ({canary}).\n"),
     }
-    return {
-        "repo": dest,
-        "commit": head,
-        "tree": tree,
-        "run": run_id,
-        "manifest": manifest,
-        "report": report,
-        "efi_x86": efi_x86,
-        "efi_arm": efi_arm,
-        "efi_x86_log": efi_x86_log,
-        "efi_arm_log": efi_arm_log,
-        "frm02_log": frm02_log,
-        "frm03_log": frm03_log,
-        "make_receipt": make_receipt,
-    }
+    name, old, new = edits[case]
+    repo = made.copy(here / "repo")
+    text = (repo / name).read_text(encoding="utf-8")
+    (repo / name).write_text(text.replace(old, new), encoding="utf-8")
+    return _tool(repo, "--check", report), old in text, report
+
+
+def _preflight(candidate: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-IB", str(TOOL), "--preflight", candidate, "--root", str(ROOT)],
+                          capture_output=True, text=True, timeout=60)
 
 
 def run_e2e() -> int:
-    if not TOOL.is_file():
-        print(json.dumps(dict(status="unavailable", error="scripts/render_status.py missing")), file=sys.stderr)
-        return 2
-
     tree = scenario_tree("scripts/test_rel02_e2e.py", "scripts/render_status.py", "registries",
                          "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md", "constellation.lock",
                          "docs/NEGATIVE_EVIDENCE.md", "IMPLEMENTATION_STATUS.md", "README.md")
+    committed = subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=ROOT, capture_output=True, check=True,
+                               timeout=120).stdout
+    if tree != subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True, timeout=15).strip():
+        print("did not run: the index holds something else than HEAD, and the fixture is made of HEAD", file=sys.stderr)
+        return 2
     run_id = str(uuid.uuid4())
     canary = uuid.uuid4().hex
-    scratch_base = os.getenv("BIG_SCRATCH") or None
-    work_dir = Path(tempfile.mkdtemp(prefix="fos-rel02-e2e-", dir=scratch_base))
+    work_dir = Path(tempfile.mkdtemp(prefix="fos-rel02-e2e-", dir=os.getenv("BIG_SCRATCH") or None))
     events_path = work_dir / "events.jsonl"
     replay_cmd = "python3 -IB scripts/test_rel02_e2e.py"
     print(f"run={run_id} tree={tree} embedding=Static events={events_path}", flush=True)
 
     failed: list[str] = []
-    seen: set[str] = set()
-    controlled_pass = _build_controlled_fixture(work_dir / "_controlled_pass_repo", clm07_native=True)
-    controlled_fail_arm = _build_controlled_fixture(work_dir / "_controlled_fail_arm_repo", clm07_native=False)
-    fixture_env = fixture_git_env()
+    # The copies of the tree go with this folder. The events and the good report stay.
+    with tempfile.TemporaryDirectory(prefix="copies-", dir=work_dir) as copies:
+        made = Fixture(Path(copies) / "repo", committed)
+        good = work_dir / "good.json"
+        good.write_text(json.dumps(made.report()), encoding="utf-8")
+        published = made.publish(good)
+        if published.returncode != 2:
+            print(f"the fixture's own page: exit {published.returncode} {published.stdout}{published.stderr}", file=sys.stderr)
+            return 1
 
-    try:
-      with events_path.open("x", encoding="utf-8") as events:
-        for step, (case, (expected_rc, required_tokens)) in enumerate(CASES.items(), 1):
-            started = time.monotonic()
-            case_dir = work_dir / case
-            case_dir.mkdir()
-            extra_ok = True
-            report_digest: str | None = None
-            verifier_rev: str | None = None
+        def attempt(case: str) -> tuple:
+            here, started = Path(copies) / case, time.monotonic()
+            here.mkdir()
+            done, right, report = run_case(case, here, made, canary)
+            return done, right, report, round((time.monotonic() - started) * 1000)
 
-            if case == "live-repo-status-check":
-                report_path = case_dir / "gate.json"
-                report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(ROOT),
-                       "--commit", HEAD_COMMIT, "--gate-report", str(report_path)]
-            elif case == "missing-gate-report":
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(ROOT), "--commit", HEAD_COMMIT]
-            elif case == "valid-fixture-with-gate-report":
-                copy_fixture(case_dir)
-                report_path = case_dir / "gate.json"
-                report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
-                # Render status doc with gate report so unrun lane LAB.02 fresh seeds is propagated.
-                subprocess.run(
-                    [sys.executable, "-IB", str(TOOL), "--render", "--root", str(case_dir),
-                     "--historical-fixture", "--gate-report", str(report_path), "--commit", HEAD_COMMIT],
-                    check=True,
-                    capture_output=True,
-                    timeout=60,
-                )
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--gate-report", str(report_path), "--commit", HEAD_COMMIT]
-            elif case == "hosted-presented-as-native":
-                copy_fixture(case_dir)
-                report_path = case_dir / "gate.json"
-                report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
-                claims = case_dir / "registries/claims.toml"
-                text = claims.read_text(encoding="utf-8")
-                text = text.replace('state = "hosted"\nembedding = "Hosted+Simulated"', f'# canary {canary}\nstate = "native"\nembedding = "Native"', 1)
-                claims.write_text(text, encoding="utf-8")
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--gate-report", str(report_path), "--commit", HEAD_COMMIT]
-            elif case == "stale-commit-in-ledger-row":
-                copy_fixture(case_dir)
-                report_path = case_dir / "gate.json"
-                report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
-                claims = case_dir / "registries/claims.toml"
-                text = claims.read_text(encoding="utf-8")
-                text = text.replace(f'ledger_commit = "{HEAD_COMMIT}"', f'ledger_commit = "{OLD_COMMIT}"', 1)
-                claims.write_text(text, encoding="utf-8")
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--gate-report", str(report_path), "--commit", HEAD_COMMIT]
-            elif case == "unrun-lane-propagates-to-status":
-                copy_fixture(case_dir)
-                report_path = case_dir / "gate.json"
-                report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
-                out_md = case_dir / "rendered.md"
-                cmd = [sys.executable, "-IB", str(TOOL), "--render", "--root", str(case_dir), "--gate-report", str(report_path), "--commit", HEAD_COMMIT, "--out", str(out_md)]
-            elif case == "omitted-unrun-lane-rejected":
-                copy_fixture(case_dir)
-                report_path = case_dir / "gate.json"
-                report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
-                status = case_dir / "IMPLEMENTATION_STATUS.md"
-                text = status.read_text(encoding="utf-8")
-                status.write_text(text.replace("- `LAB.02 fresh seeds` — `did not run`\n", ""), encoding="utf-8")
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--gate-report", str(report_path), "--commit", HEAD_COMMIT]
-            elif case == "claim-without-gate-result":
-                copy_fixture(case_dir)
-                report = base_gate_report()
-                del report["lanes"]["controls"]
-                report_path = case_dir / "gate.json"
-                report_path.write_text(json.dumps(report), encoding="utf-8")
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--gate-report", str(report_path), "--commit", HEAD_COMMIT]
-            elif case in {"unverified-summary", "staged-preview", "foreign-tree", "arm-missing", "fixture-missing-lab",
-                          "arm-unrun", "arm-failed", "fixture-promoted"}:
-                copy_fixture(case_dir)
-                report = base_gate_report()
-                if case == "staged-preview":
-                    report = {"manifest": {"mode": "staged"}, "receipts": []}
-                elif case == "foreign-tree":
-                    report["tree"] = "a" * 40
-                elif case == "arm-missing":
-                    del report["lanes"]["FRM.03 QEMU aarch64"]
-                elif case == "fixture-missing-lab":
-                    del report["lanes"]["LAB.02 fresh seeds"]
-                elif case != "unverified-summary":
-                    claims = case_dir / "registries/claims.toml"
-                    prefix, boot = claims.read_text(encoding="utf-8").split('id = "CLM-07"')
-                    boot = boot.replace('state = "designed"', 'state = "native"')
-                    boot = boot.replace('ledger_commit = ""', f'ledger_commit = "{HEAD_COMMIT}"')
-                    boot = boot.replace('evidence_status = "did not run"', 'evidence_status = "passed"')
-                    claims.write_text(prefix + 'id = "CLM-07"' + boot, encoding="utf-8")
-                    report["lanes"]["FRM.02 QEMU x86_64"]["verdict"] = "passed"
-                    report["lanes"]["FRM.03 QEMU aarch64"]["verdict"] = {
-                        "arm-failed": "failed", "arm-unrun": "did not run", "fixture-promoted": "passed"
-                    }[case]
-                report_path = case_dir / "gate.json"
-                report_path.write_text(json.dumps(report), encoding="utf-8")
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir),
-                       "--gate-report", str(report_path), "--commit", HEAD_COMMIT]
-            elif case.startswith("readme-") and case != "readme-status-mismatch":
-                copy_fixture(case_dir)
-                readme = case_dir / "README.md"
-                text = readme.read_text(encoding="utf-8")
-                before, after = {
-                    "readme-unledgered-measurement": ("## Status\n", f"## Status\n\nMeasured 12.5 ms latency ({canary}).\n"),
-                    "readme-invented-target": ("TGT-01 and TGT-02", "TGT-010 and TGT-02"),
-                    "readme-wrong-threshold": ("below 30 ms", "below 900 ms"),
-                    "readme-reversed-threshold": ("below 30 ms", "above 30 ms"),
-                    "readme-inclusive-threshold": ("below 30 ms", "<= 30 ms"),
-                    "readme-measured-target": ("below 30 ms", "measured 30 ms"),
-                    "readme-unledgered-ratio": ("## Status\n", "## Status\n\nMeasured speedup of 2x.\n"),
-                    "readme-wrong-gate": ("G4 comparison cells", "G3 comparison cells"),
-                    "readme-extra-measurement": ("TGT-01 and TGT-02.", "TGT-01 and TGT-02. Measured 2 ms."),
-                    "readme-guest-scope": ("a fixed linked program", "any external program"),
-                    "readme-plan-count": ("892 direct task dependencies", "847 direct task dependencies"),
-                    "readme-suite-convergence": ("g0-inventory-unconverged", "fully-admitted"),
-                    "readme-lead-scope-mutated": (
-                        "See [status](#status) for the scope of the kernel and QEMU tests",
-                        "The kernel and QEMU images are complete",
-                    ),
-                    "readme-inventory-note-mutated": (
-                        "distinguishes observed revisions from admitted ones",
-                        "admits every suite crate today",
-                    ),
-                    "readme-verification-note-mutated": (
-                        "scripts/render_status.py --check",
-                        "manual inspection",
-                    ),
-                }[case]
-                if before not in text:
-                    raise ValueError(f"{case} plants nothing: README.md has no {before!r}")
-                text = text.replace(before, after, 1)
-                readme.write_text(text, encoding="utf-8")
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--commit", HEAD_COMMIT]
-            elif case == "readme-status-mismatch":
-                copy_fixture(case_dir)
-                readme = case_dir / "README.md"
-                text = readme.read_text(encoding="utf-8")
-                text = text.replace("All performance thresholds are targets.", "Performance is finalized.", 1)
-                readme.write_text(text, encoding="utf-8")
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--commit", HEAD_COMMIT]
-            elif case == "invalid-target-marked-measured":
-                copy_fixture(case_dir)
-                claims = case_dir / "registries/claims.toml"
-                text = claims.read_text(encoding="utf-8")
-                text = text.replace("measured = false", "measured = true", 1)
-                claims.write_text(text, encoding="utf-8")
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--commit", HEAD_COMMIT]
-            elif case == "release-notes-registry-diff":
-                old_dir = case_dir / "old"
-                new_dir = case_dir / "new"
-                copy_fixture(old_dir)
-                copy_fixture(new_dir)
-                new_claims = new_dir / "registries/claims.toml"
-                new_claims.write_text(
-                    new_claims.read_text(encoding="utf-8")
-                    + '\n[[claims]]\nid = "CLM-99"\nkind = "capability"\ncapability = "Test"\nstate = "designed"\nembedding = "Static"\nrung = "V0"\ngate_lane = "test"\nledger_commit = ""\nledger_row = ""\nevidence_status = "did not run"\nnote = "diff test"\n',
-                    encoding="utf-8",
-                )
-                cmd = [sys.executable, "-IB", str(TOOL), "--release-notes", str(old_dir), str(new_dir)]
-            elif case == "preflight-refuses-dnr-and-missing-input":
-                copy_fixture(case_dir)
-                cmd = [sys.executable, "-IB", str(TOOL), "--preflight", "global-kernel-lock", "--root", str(case_dir)]
-            elif case == "missing-claims-file":
-                copy_fixture(case_dir, omit_claims=True)
-                cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--commit", HEAD_COMMIT]
-            elif case == "live-controlled-two-target-pass":
-                ctx = controlled_pass
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(ctx["report"]), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-                # Also test deterministic second recheck + external artifact --embed-report-identity vs self-hash refusal.
-                second = subprocess.run(cmd, env=fixture_env, capture_output=True, text=True, timeout=180)
-                ext_out = case_dir / "external-status.md"
-                render_ext = subprocess.run(
-                    [
-                        sys.executable, "-IB", str(TOOL), "--render", "--controlled-verifier-fixture",
-                        "--embed-report-identity", "--root", str(ctx["repo"]),
-                        "--commit", ctx["commit"], "--gate-report", str(rep_path), "--out", str(ext_out),
-                    ],
-                    env=fixture_env, capture_output=True, text=True, timeout=180,
-                )
-                self_hash_refused = subprocess.run(
-                    [
-                        sys.executable, "-IB", str(TOOL), "--render", "--controlled-verifier-fixture",
-                        "--embed-report-identity", "--root", str(ctx["repo"]),
-                        "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                        "--out", str(ctx["repo"] / "IMPLEMENTATION_STATUS.md"),
-                    ],
-                    env=fixture_env, capture_output=True, text=True, timeout=180,
-                )
-                tracked_doc = (ctx["repo"] / "IMPLEMENTATION_STATUS.md").read_text(encoding="utf-8")
-                tracked_readme = (ctx["repo"] / "README.md").read_text(encoding="utf-8")
-                ext_text = ext_out.read_text(encoding="utf-8") if ext_out.is_file() else ""
-                extra_ok = (
-                    second.returncode == 2
-                    and render_ext.returncode == 2
-                    and self_hash_refused.returncode == 1
-                    and "SelfHashForbidden" in self_hash_refused.stderr
-                    and ctx["commit"] not in tracked_doc
-                    and ctx["commit"][:12] not in tracked_readme
-                    and ctx["tree"] not in tracked_doc
-                    and ctx["commit"] in ext_text
-                    and ctx["tree"] in ext_text
-                    and "`FRM.02 QEMU x86_64` — `passed`" in tracked_doc
-                    and "`FRM.03 QEMU aarch64` — `passed`" in tracked_doc
-                )
-            elif case == "live-refuse-promote-to-newer-tree":
-                ctx = controlled_pass
-                promoted_repo = case_dir / "repo"
-                shutil.copytree(ctx["repo"], promoted_repo)
-                ne = promoted_repo / "docs/NEGATIVE_EVIDENCE.md"
-                ne.write_text(ne.read_text(encoding="utf-8") + "\n<!-- promote-check -->\n", encoding="utf-8")
-                subprocess.run(["git", "add", "docs/NEGATIVE_EVIDENCE.md"], cwd=promoted_repo, env=_git_env(), check=True, timeout=30)
-                subprocess.run(["git", "commit", "-q", "-m", "newer commit"], cwd=promoted_repo, env=_git_env(), check=True, timeout=30)
-                newer_commit = subprocess.check_output(
-                    ["git", "rev-parse", "HEAD"], cwd=promoted_repo, env=fixture_env, text=True, timeout=15,
-                ).strip()
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(ctx["report"]), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = newer_commit
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(promoted_repo), "--commit", newer_commit, "--gate-report", str(rep_path),
-                ]
-            elif case == "live-drop-arm-receipt":
-                ctx = controlled_pass
-                mutated = {
-                    "manifest": ctx["manifest"],
-                    "receipts": [r for r in ctx["report"]["receipts"] if r["target"] != "FRM.03 QEMU aarch64"],
-                }
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(mutated), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            elif case == "live-exchange-targets":
-                ctx = controlled_pass
-                mutated = {
-                    "manifest": ctx["manifest"],
-                    "receipts": [
-                        ctx["make_receipt"]("efi-x86_64", 0, ctx["efi_x86_log"]),
-                        ctx["make_receipt"]("efi-aarch64", 0, ctx["efi_arm_log"]),
-                        ctx["make_receipt"]("FRM.02 QEMU x86_64", 0, ctx["frm03_log"]),
-                        ctx["make_receipt"]("FRM.03 QEMU aarch64", 0, ctx["frm02_log"]),
-                    ],
-                }
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(mutated), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            elif case == "live-same-commit-wrong-tree":
-                ctx = controlled_pass
-                bad_manifest = dict(ctx["manifest"], tree="a" * 40)
-                mutated = {"manifest": bad_manifest, "receipts": ctx["report"]["receipts"]}
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(mutated), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            elif case == "live-alter-one-receipt-binding":
-                ctx = controlled_pass
-                mutated = json.loads(json.dumps(ctx["report"]))
-                for r in mutated["receipts"]:
-                    if r["target"] == "FRM.03 QEMU aarch64":
-                        r["log"] = r["log"].replace("restored=7153", "restored=7152", 1)
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(mutated), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            elif case == "live-alter-one-receipt-field":
-                ctx = controlled_pass
-                damaged_arm = ctx["frm03_log"].replace("restored=7153", "restored=7152", 1)
-                mutated = {
-                    "manifest": ctx["manifest"],
-                    "receipts": [
-                        ctx["make_receipt"]("efi-x86_64", 0, ctx["efi_x86_log"]),
-                        ctx["make_receipt"]("efi-aarch64", 0, ctx["efi_arm_log"]),
-                        ctx["make_receipt"]("FRM.02 QEMU x86_64", 0, ctx["frm02_log"]),
-                        ctx["make_receipt"]("FRM.03 QEMU aarch64", 0, damaged_arm),
-                    ],
-                }
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(mutated), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            elif case == "live-reuse-staged-preview":
-                ctx = controlled_pass
-                staged_manifest = dict(ctx["manifest"], mode="staged")
-                mutated = {"manifest": staged_manifest, "receipts": ctx["report"]["receipts"]}
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(mutated), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            elif case == "live-force-zero-cases":
-                ctx = controlled_pass
-                mutated = {
-                    "manifest": ctx["manifest"],
-                    "receipts": [
-                        ctx["make_receipt"]("efi-x86_64", 0, ctx["efi_x86_log"]),
-                        ctx["make_receipt"]("efi-aarch64", 0, ctx["efi_arm_log"]),
-                        ctx["make_receipt"]("FRM.02 QEMU x86_64", 0, ""),
-                        ctx["make_receipt"]("FRM.03 QEMU aarch64", 0, ctx["frm03_log"]),
-                    ],
-                }
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(mutated), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            elif case == "live-flip-unrun-in-summary-only":
-                ctx = controlled_pass
-                fake_summary_log = "FRM.03 QEMU aarch64 native guests=39 passed=39\npassed  FRM.03 QEMU aarch64\n"
-                mutated = {
-                    "manifest": ctx["manifest"],
-                    "receipts": [
-                        ctx["make_receipt"]("efi-x86_64", 0, ctx["efi_x86_log"]),
-                        ctx["make_receipt"]("efi-aarch64", 0, ctx["efi_arm_log"]),
-                        ctx["make_receipt"]("FRM.02 QEMU x86_64", 0, ctx["frm02_log"]),
-                        ctx["make_receipt"]("FRM.03 QEMU aarch64", 0, fake_summary_log),
-                    ],
-                }
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(mutated), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                # Also confirm hand-authored "lanes" key alongside manifest/receipts is refused as UnverifiedReport.
-                hand_authored_path = case_dir / f"{ctx['run']}-lanes.json"
-                hand_authored_path.write_text(
-                    json.dumps({**mutated, "lanes": {"FRM.03 QEMU aarch64": {"verdict": "passed"}}}),
-                    encoding="utf-8",
-                )
-                hand_proc = subprocess.run(
-                    [
-                        sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                        "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(hand_authored_path),
-                    ],
-                    env=fixture_env, capture_output=True, text=True, timeout=180,
-                )
-                extra_ok = hand_proc.returncode == 1 and "UnverifiedReport" in hand_proc.stderr
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            elif case == "live-failed-assertion-in-arm-reported":
-                # (a) Against CLM-07 native, a failed Arm assertion MUST refuse CLM-07!
-                ctx_n = controlled_pass
-                fail_arm_native = {
-                    "manifest": ctx_n["manifest"],
-                    "receipts": [
-                        ctx_n["make_receipt"]("efi-x86_64", 0, ctx_n["efi_x86_log"]),
-                        ctx_n["make_receipt"]("efi-aarch64", 0, ctx_n["efi_arm_log"]),
-                        ctx_n["make_receipt"]("FRM.02 QEMU x86_64", 0, ctx_n["frm02_log"]),
-                        ctx_n["make_receipt"](
-                            "FRM.03 QEMU aarch64", 1,
-                            _frame_log_for_arch(ctx_n["manifest"], "aarch64", ctx_n["efi_arm"], fail_step=1),
-                        ),
-                    ],
-                }
-                rep_n = case_dir / f"{ctx_n['run']}.json"
-                rep_n.write_text(json.dumps(fail_arm_native), encoding="utf-8")
-                refuse_native = subprocess.run(
-                    [
-                        sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                        "--root", str(ctx_n["repo"]), "--commit", ctx_n["commit"], "--gate-report", str(rep_n),
-                    ],
-                    env=fixture_env, capture_output=True, text=True, timeout=180,
-                )
-                # (b) Against CLM-07 designed, status check exits 1 (failed=1) and surfaces FRM.03 failed + FRM.02 passed + unrun lanes!
-                ctx = controlled_fail_arm
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(ctx["report"]), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                fail_doc = (ctx["repo"] / "IMPLEMENTATION_STATUS.md").read_text(encoding="utf-8")
-                extra_ok = (
-                    refuse_native.returncode == 1
-                    and "key=CLM-07" in refuse_native.stderr
-                    and "MissingGateResult" in refuse_native.stderr
-                    and "- `FRM.02 QEMU x86_64` — `passed`" in fail_doc
-                    and "- `FRM.03 QEMU aarch64` — `failed`" in fail_doc
-                    and "## Failed lanes\n\n- `FRM.03 QEMU aarch64` — `failed`" in fail_doc
-                    and "## Unrun Lanes (`did not run`)" in fail_doc
-                )
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            elif case == "live-foreign-root-and-historical-as-current-refused":
-                ctx = controlled_pass
-                rep_path = case_dir / f"{ctx['run']}.json"
-                rep_path.write_text(json.dumps(ctx["report"]), encoding="utf-8")
-                report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
-                verifier_rev = ctx["commit"]
-                hist_path = case_dir / "historical.json"
-                hist_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
-                hist_as_current = subprocess.run(
-                    [
-                        sys.executable, "-IB", str(TOOL), "--check", "--root", str(ROOT),
-                        "--commit", HEAD_COMMIT, "--gate-report", str(hist_path),
-                    ],
-                    capture_output=True, text=True, timeout=60,
-                )
-                extra_ok = hist_as_current.returncode == 1 and "UnverifiedReport" in hist_as_current.stderr
-                cmd = [
-                    sys.executable, "-IB", str(TOOL), "--check",
-                    "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
-                ]
-            else:
-                raise ValueError(f"unhandled case {case}")
-
-            if case.startswith("readme-") or case == "invalid-target-marked-measured":
-                report_path = case_dir / "gate.json"
-                report_path.write_text(json.dumps(base_gate_report()), encoding="utf-8")
-                cmd.extend(["--gate-report", str(report_path)])
-            if "--gate-report" in cmd and case not in {"unverified-summary", "staged-preview"} and not case.startswith("live-"):
-                cmd.append("--historical-fixture")
-            if case == "live-repo-status-check":
-                cmd.append("--historical-fixture")
-            fixture_digest = sha_tree(case_dir)
-            proc = subprocess.run(cmd, env=None if str(ROOT) in cmd else fixture_env,
-                                  capture_output=True, text=True, timeout=180)
-            combined = proc.stdout + proc.stderr
-            if case == "unrun-lane-propagates-to-status":
-                rendered_text = (case_dir / "rendered.md").read_text(encoding="utf-8")
-                extra_ok = "- `LAB.02 fresh seeds` — `did not run`" in rendered_text
-            leaked_canary = canary in combined
-            tokens_ok = all(tok in combined for tok in required_tokens)
-            matched = (proc.returncode == expected_rc) and tokens_ok and extra_ok and not leaked_canary
-            if not matched:
-                failed.append(case)
-            if case in seen:
-                raise RuntimeError(f"duplicate case {case}")
-            seen.add(case)
-            safe_diag = combined.strip().splitlines()[0] if combined.strip() else ""
-            if canary in safe_diag:
-                safe_diag = "<redacted-canary-leak>"
-            event = {
-                "run": run_id,
-                "attempt": work_dir.name,
-                "case": case,
-                "step": step,
-                "tree": tree,
-                "embedding": "Static",
-                "target": "render_status",
-                "fixture": fixture_digest,
-                "report_digest": report_digest,
-                "verifier_revision": verifier_rev,
-                "expected": expected_rc,
-                "observed": proc.returncode,
-                "reason": ",".join(required_tokens),
-                "diagnostic": safe_diag,
-                "leaked_canary": leaked_canary,
-                "matched": matched,
-                "elapsed_ms": round((time.monotonic() - started) * 1000),
-                "first_divergence": failed[0] if failed else None,
-                "replay_cmd": replay_cmd,
-            }
-            print(json.dumps(event, sort_keys=True), file=events, flush=True)
-            print(
-                f"step={step:02d} case={case} expected={expected_rc} observed={proc.returncode} "
-                f"{'matched' if matched else 'DIVERGED'} | {safe_diag}",
-                flush=True,
-            )
-    finally:
-        # Clean up large exported scratch repo copies while retaining events.jsonl for offline audit.
-        for heavy in (
-            work_dir / "_controlled_pass_repo",
-            work_dir / "_controlled_fail_arm_repo",
-            work_dir / "live-refuse-promote-to-newer-tree" / "repo",
-        ):
-            if heavy.exists():
-                shutil.rmtree(heavy, ignore_errors=True)
+        with events_path.open("x", encoding="utf-8") as events, ThreadPoolExecutor(3) as pool:
+            for step, (case, observed) in enumerate(zip(CASES, pool.map(attempt, CASES)), 1):
+                done, right, report, elapsed = observed
+                expected, tokens = CASES[case]
+                said = done.stdout + done.stderr
+                leaked = canary in said
+                matched = done.returncode == expected and all(token in said for token in tokens) and right and not leaked
+                if not matched:
+                    failed.append(case)
+                first_line = "<redacted-canary-leak>" if leaked else next(iter(said.strip().splitlines()), "")
+                print(json.dumps({
+                    "run": run_id,
+                    "attempt": work_dir.name,
+                    "case": case,
+                    "step": step,
+                    "tree": tree,
+                    "embedding": "Static",
+                    "target": "render_status",
+                    "fixture": hashlib.sha256(report.read_bytes() if report else case.encode()).hexdigest(),
+                    "judged": made.judged,
+                    "expected": expected,
+                    "observed": done.returncode,
+                    "reason": ",".join(tokens),
+                    "diagnostic": first_line,
+                    "leaked_canary": leaked,
+                    "matched": matched,
+                    "elapsed_ms": elapsed,
+                    "first_divergence": failed[0] if failed else None,
+                    "replay_cmd": replay_cmd,
+                }, sort_keys=True), file=events, flush=True)
+                print(f"step={step:02d} case={case} expected={expected} observed={done.returncode} "
+                      f"{'matched' if matched else 'DIVERGED'} | {first_line}", flush=True)
 
     failed, missing = reconcile_static_events(events_path, CASES, run_id, tree, "render_status")
-    summary = {
+    print(json.dumps({
         "run": run_id,
         "tree": tree,
         "embedding": "Static",
@@ -1156,13 +704,34 @@ def run_e2e() -> int:
         "unrun": missing,
         "events": events_path.name,
         "replay_cmd": replay_cmd,
-    }
-    print(json.dumps(summary, sort_keys=True), flush=True)
+    }, sort_keys=True), flush=True)
     return 1 if failed else 2 if missing else 0
+
+
+def check_real_report(path: Path) -> int:
+    """The page in this checkout against the report it was rendered from. A copy of the report without the receipt of
+    a guest suite has to be refused: the page still claims what that suite showed."""
+    kept = path.read_bytes()
+    report = json.loads(kept)
+    report["receipts"] = [row for row in report["receipts"] if row["target"] != ARM]
+    with tempfile.TemporaryDirectory(prefix="fos-rel02-report-", dir=os.getenv("BIG_SCRATCH")) as scratch:
+        real, doctored = Path(scratch) / "real.json", Path(scratch) / "doctored.json"
+        real.write_bytes(kept)
+        doctored.write_text(json.dumps(report), encoding="utf-8")
+        done, refused = (_tool(ROOT, "--check", each, fixture=False) for each in (real, doctored))
+    print((done.stdout + done.stderr).strip())
+    print(f"without {ARM}: {(refused.stdout + refused.stderr).strip()}", flush=True)
+    if refused.returncode != 1 or "key=CLM-07 reason=MissingGateResult" not in refused.stderr:
+        return 1
+    return done.returncode if "status=" in done.stdout else 1
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--unit"]:
         sys.argv.pop(1)
         unittest.main()
+    if sys.argv[1:2] == ["--report"] and len(sys.argv) == 3:
+        sys.exit(check_real_report(Path(sys.argv[2]).resolve()))
+    if sys.argv[1:]:
+        sys.exit("usage: test_rel02_e2e.py [--unit | --report REPORT]")
     sys.exit(run_e2e())

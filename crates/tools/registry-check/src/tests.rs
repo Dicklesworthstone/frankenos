@@ -2022,37 +2022,39 @@ fn real() {
         let claims =
             fs::read_to_string(repo_root().join("registries/claims.toml")).expect("claims.toml");
         let commit = "7a3e27252ee1f84fab9a87cf101aef8a632351e8";
-        let lanes = vec![
-            GateLaneObservation {
-                lane: "controls".into(),
-                verdict: "passed".into(),
-                embedding: "Simulated".into(),
-                commit: commit.into(),
-            },
-            GateLaneObservation {
-                lane: "services".into(),
-                verdict: "passed".into(),
-                embedding: "Hosted+Simulated".into(),
-                commit: commit.into(),
-            },
-            GateLaneObservation {
-                lane: "registry-check".into(),
-                verdict: "passed".into(),
-                embedding: "Static".into(),
-                commit: commit.into(),
-            },
-        ];
+        let lanes = [
+            ("controls", "Simulated"),
+            ("services", "Hosted+Simulated"),
+            ("registry-check", "Static"),
+            ("GOV.02 registries and unsafe ledger", "Static"),
+            ("NUC.01/02 differential", "Simulated"),
+            ("FRM.02 QEMU x86_64", "Native"),
+        ]
+        .map(|(lane, embedding)| GateLaneObservation {
+            lane: lane.into(),
+            verdict: "passed".into(),
+            embedding: embedding.into(),
+            commit: commit.into(),
+        })
+        .to_vec();
         let rep = check_claims_text(&claims, commit, &lanes)
             .expect("live claims.toml passes with matching lanes");
         assert_eq!(rep.claims, 7);
         assert_eq!(rep.targets, 3);
-        assert_eq!(rep.unrun, 4);
+        assert_eq!(rep.unrun, 1);
 
-        // Missing supporting gate result fails registry-check.
+        // Missing supporting gate result fails registry-check, and so does one that did not pass.
         let err = check_claims_text(&claims, commit, &lanes[1..]).unwrap_err();
         assert_eq!(err.group, RegistryGroup::Claims);
         assert_eq!(err.key, "CLM-01");
         assert_eq!(err.reason, RegistryReason::MissingGateResult);
+        for verdict in ["failed", "did not run"] {
+            let mut worse = lanes.clone();
+            worse[5].verdict = verdict.into();
+            let err = check_claims_text(&claims, commit, &worse).unwrap_err();
+            assert_eq!(err.key, "CLM-07");
+            assert_eq!(err.reason, RegistryReason::MissingGateResult);
+        }
 
         // Presenting Hosted success as Native fails registry-check.
         let promoted = claims.replace(
@@ -2064,12 +2066,17 @@ fn real() {
         assert_eq!(err.key, "CLM-02");
         assert_eq!(err.reason, RegistryReason::EmbeddingMismatch);
 
-        // Substituting an old commit in an otherwise correct ledger row fails registry-check.
-        let stale = claims.replacen(commit, "76cd228000000000000000000000000000000000", 1);
-        let err = check_claims_text(&stale, commit, &lanes).unwrap_err();
+        // An observation of another commit fails registry-check.
+        let other = "76cd228000000000000000000000000000000000";
+        let err = check_claims_text(&claims, other, &lanes).unwrap_err();
         assert_eq!(err.group, RegistryGroup::Claims);
         assert_eq!(err.key, "CLM-01");
         assert_eq!(err.reason, RegistryReason::StaleCommit);
+        // A claim has to say what its lane does not show.
+        let silent = claims.replacen("limits = ", "note = ", 1);
+        let err = check_claims_text(&silent, commit, &lanes).unwrap_err();
+        assert_eq!(err.key, "limits");
+        assert_eq!(err.reason, RegistryReason::ParseError);
         let mut duplicate = lanes.clone();
         duplicate.push(lanes[0].clone());
         assert_eq!(

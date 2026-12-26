@@ -1,21 +1,20 @@
 # REL.02 public capability, performance, and design-target claims registry (plan §31.7, C5).
-# Every non-designed claim must cite its exact embedding, verification rung, gate lane,
-# and committed revision verified by that lane. Performance figures remain absent until
-# measured by LAB.08/LAB.12.
+# A row says what is claimed, which gate lane has to show it, and what that lane does not show (`limits`).
+# It holds no evidence. scripts/render_status.py takes the verdict and the commit from a gate report and
+# withdraws a claim whose lane did not pass. A claim on FRM.02 needs FRM.03 as well.
+# Performance figures remain absent until measured by LAB.08/LAB.12.
 schema = 1
 
 [[claims]]
 id = "CLM-01"
 kind = "capability"
-capability = "Safe G0 workspace seam, standalone reference model, and deterministic lab"
+capability = "Reference model and deterministic lab"
 state = "in the lab"
 embedding = "Simulated"
 rung = "V1"
 gate_lane = "controls"
-ledger_commit = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
 ledger_row = ""
-evidence_status = "passed"
-note = "Exercises standalone fos-reference and fos-lab controls only; no Nucleus V2 differential or hardware enforcement."
+limits = "The controls run the model and the simulator by themselves. They say nothing about the kernel or about hardware."
 
 [[claims]]
 id = "CLM-02"
@@ -25,10 +24,8 @@ state = "hosted"
 embedding = "Hosted+Simulated"
 rung = "V1"
 gate_lane = "services"
-ledger_commit = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
 ledger_row = ""
-evidence_status = "passed"
-note = "Development-only Linux host verification; never native enforcement or power-loss durability."
+limits = "A development build on a Linux host. It shows neither native enforcement nor durability across a power loss."
 
 [[claims]]
 id = "CLM-03"
@@ -38,62 +35,52 @@ state = "designed"
 embedding = "Hosted"
 rung = "V1"
 gate_lane = "hosted-macos"
-ledger_commit = ""
 ledger_row = ""
-evidence_status = "did not run"
-note = "macOS qualification remains pending; no macOS runner receipt recorded."
+limits = "The landing gate has no macOS lane. The two-host check is separate and not part of the gate's report."
 
 [[claims]]
 id = "CLM-04"
 kind = "capability"
-capability = "G0 scaffold target/invariant/subject and live Cargo edge validator"
+capability = "Checks of the registries and of the Cargo dependency edges"
 state = "in the lab"
 embedding = "Static"
 rung = "V0"
 gate_lane = "registry-check"
-ledger_commit = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
 ledger_row = ""
-evidence_status = "passed"
-note = "Covers the committed scaffold controls, Cargo edge inventory, and GFT.01 linux_abi.toml probe definitions only."
+limits = "These are the checker's own tests. They read files and run no part of the system."
 
 [[claims]]
 id = "CLM-05"
 kind = "capability"
-capability = "Full GOV.02 workspace registries and unsafe-boundary landing gate"
-state = "designed"
+capability = "Every unsafe site has a row in the ledger"
+state = "in the lab"
 embedding = "Static"
 rung = "V0"
 gate_lane = "GOV.02 registries and unsafe ledger"
-ledger_commit = ""
 ledger_row = ""
-evidence_status = "did not run"
-note = "Remains unrun in scripts/landing_gate.py until committed and connected under fos-l2smu; never replaces GOV.09 MIR checks or LAB.10 proofs."
+limits = "The lane compares source and ledger. It does not prove that a site is sound."
 
 [[claims]]
 id = "CLM-06"
 kind = "capability"
-capability = "Nucleus vs fos-reference differential (NUC.01/02)"
-state = "designed"
+capability = "The kernel's objects and regions behave like the reference model"
+state = "in the lab"
 embedding = "Simulated"
 rung = "V2"
 gate_lane = "NUC.01/02 differential"
-ledger_commit = ""
 ledger_row = ""
-evidence_status = "did not run"
-note = "No Nucleus implementation exists yet; V2 model-differential lane remains unrun."
+limits = "The simulator compares objects and regions step by step. Scheduler, address spaces and drivers are not part of it, and nothing here ran natively."
 
 [[claims]]
 id = "CLM-07"
 kind = "capability"
-capability = "Native QEMU boot images (x86_64 and aarch64)"
-state = "designed"
+capability = "The kernel boots in QEMU on x86_64 and aarch64"
+state = "native"
 embedding = "Native"
 rung = "V6"
 gate_lane = "FRM.02 QEMU x86_64"
-ledger_commit = ""
 ledger_row = ""
-evidence_status = "did not run"
-note = "No kernel or bootable image exists yet; native boot lanes remain unrun."
+limits = "The hardware is emulated, and no physical machine has booted it. Several processors run kernel threads, but programs run on one. The public test key permits validation only."
 
 # Registered [TARGET] design thresholds carry zero measurement credit (C5).
 [[targets]]

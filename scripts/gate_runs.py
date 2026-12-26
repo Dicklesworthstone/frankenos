@@ -8,6 +8,7 @@ dsr starts `once` and `nightly` from timers on the build host (checks in repos.d
 A pass of `once` runs the gate at most once: on the newest commit, or, when a lane is red there, on a commit in the
 middle of those that nobody tested, until the first red one is known. Then it files one bead. A newer commit always
 goes first. `nightly` runs the scripts of registries/script_dispositions.toml that are due, on the newest commit.
+After a complete run of the newest commit `once` prints the command that renders the status page from its report.
 
 It never pushes, changes the checkout or deletes anything. Exit codes are those of the gate, for the newest commit or
 the one asked for: 0 passed, 1 failed, 2 did not run. `nightly`: 1 if a script failed, 2 if one did not
@@ -162,7 +163,10 @@ class Job:
         told = [json.loads(line.removeprefix("times=")) for line in output.splitlines() if line.startswith("times=")]
         report = re.findall(r"(?m)^report=(.+)$", output)
         if report and Path(report[-1]).is_file():
-            shutil.copyfile(report[-1], place / f"report-{number}.json")
+            kept = place / f"report-{number}.json"
+            shutil.copyfile(report[-1], kept)
+            if lanes and not gate_args and commit == self.history[-1]:
+                print(f"status page: python3 -IB scripts/render_status.py --render --gate-report {kept}")
         run = dict(commit=commit, tree=tree, began=stamp(began), ended=stamp(time.time()), verdict=how, why=why,
                    lanes=lanes, times={row.pop("lane"): row for row in told})
         write(place / f"run-{number}.json", run)

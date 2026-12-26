@@ -3467,6 +3467,7 @@ pub fn check_registry_texts(
 /// Validate `registries/claims.toml` in memory against supplied gate-lane observations (REL.02 / C5).
 /// Performs zero I/O; rejects missing gate results, embedding promotion (e.g. Hosted as Native),
 /// stale commits, unledgered performance measurements, and invalid `[TARGET]` entries.
+/// The registry only makes the claims. Verdict and commit come from the observations.
 pub fn check_claims_text(
     claims_toml: &str,
     expected_commit: &str,
@@ -3601,36 +3602,15 @@ pub fn check_claims_text(
             row,
             RegistryReason::ParseError,
         )?;
-        req_non_empty(
-            table,
-            "capability",
-            RegistryGroup::Claims,
-            row,
-            RegistryReason::ParseError,
-        )?;
-        let status = req_non_empty(
-            table,
-            "evidence_status",
-            RegistryGroup::Claims,
-            row,
-            RegistryReason::ParseError,
-        )?;
-        if !matches!(status, "passed" | "failed" | "did not run") {
-            return Err(finding(
+        for field in ["capability", "limits"] {
+            req_non_empty(
+                table,
+                field,
                 RegistryGroup::Claims,
                 row,
-                id,
                 RegistryReason::ParseError,
-            ));
+            )?;
         }
-        let Some(commit) = table.get_str("ledger_commit") else {
-            return Err(finding(
-                RegistryGroup::Claims,
-                row,
-                id,
-                RegistryReason::ParseError,
-            ));
-        };
         let Some(ledger_row) = table.get_str("ledger_row") else {
             return Err(finding(
                 RegistryGroup::Claims,
@@ -3648,26 +3628,9 @@ pub fn check_claims_text(
                 RegistryReason::UnledgeredMeasurement,
             ));
         }
-        if status == "did not run" {
+        if state == "designed" {
             unrun_count += 1;
-        }
-        if state != "designed" {
-            if status != "passed" {
-                return Err(finding(
-                    RegistryGroup::Claims,
-                    row,
-                    id,
-                    RegistryReason::MissingGateResult,
-                ));
-            }
-            if commit != expected_commit {
-                return Err(finding(
-                    RegistryGroup::Claims,
-                    row,
-                    id,
-                    RegistryReason::StaleCommit,
-                ));
-            }
+        } else {
             if (state == "native" && embedding != "Native")
                 || (state == "hosted" && !matches!(embedding, "Hosted" | "Hosted+Simulated"))
                 || (state == "in the lab" && !matches!(embedding, "Simulated" | "Static"))
@@ -3711,13 +3674,6 @@ pub fn check_claims_text(
                     RegistryReason::StaleCommit,
                 ));
             }
-        } else if status == "passed" {
-            return Err(finding(
-                RegistryGroup::Claims,
-                row,
-                id,
-                RegistryReason::MissingGateResult,
-            ));
         }
     }
 

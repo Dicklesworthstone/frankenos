@@ -1,44 +1,58 @@
 """REL.02 status document renderer, claims/README validator, preflight checker, and release-notes differ.
 
+  render_status.py --render --gate-report REPORT   write IMPLEMENTATION_STATUS.md and README.md's Status section
+  render_status.py --check --gate-report REPORT    compare both with what the report says
+
 Implements plan §31.7 and §29.10 honesty rules (C5):
-  - Validates `registries/claims.toml` against a gate verdict report and expected commit/tree.
-  - Rejects claims without supporting gate results, embedding promotions (e.g. Hosted as Native),
-    stale commit/tree citations, unledgered measurements in `README.md`, and malformed `[TARGET]` rows.
-  - Renders `IMPLEMENTATION_STATUS.md` deterministically, propagating every `did not run` lane.
+  - Judges a committed gate report again, offline, with the gate of the commit that it names. The page names that
+    commit. It is part of the history of the checkout, and usually older than it, because the page is committed after
+    the run. Every input of the page comes from that commit.
+  - Takes the verdict and the commit of each claim from the report. `registries/claims.toml` says what is claimed,
+    which lane has to show it and what that lane does not show. A claim whose lane did not pass is withdrawn.
+  - Rejects embedding promotions (e.g. Hosted as Native), unledgered measurements in `README.md`, and malformed
+    `[TARGET]` rows.
+  - Lists every lane that failed or did not run.
   - Checks `docs/NEGATIVE_EVIDENCE.md` do-not-retry predicates for campaign preflight (§30.5).
   - Generates Markdown release notes from the difference between two registry states.
 
 Exit codes:
   0  validated / rendered cleanly
-  1  validation failure or preflight refusal
+  1  validation failure, preflight refusal, or a lane that failed in the judged run
   2  unavailable / missing required input file or incomplete committed run
 """
 import argparse
 from collections import Counter
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
+import uuid
 
 
 VALID_STATES = ("designed", "in the lab", "hosted", "native", "gated")
+# What the page shows for a claim whose lane did not pass. The registry cannot say it.
+WITHDRAWN = "withdrawn"
 VALID_EMBEDDINGS = ("Static", "Simulated", "Hosted", "Hosted+Simulated", "Native", "Contract", "Formal")
 VALID_RUNGS = ("V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7")
 VALID_STATUSES = ("passed", "failed", "did not run")
 VALID_GATES = ("G0", "G1", "G2", "G3", "G4", "G5")
 ROOT = Path(__file__).resolve().parents[1]
-HISTORICAL_COMMIT = "7a3e27252ee1f84fab9a87cf101aef8a632351e8"
-HISTORICAL_TREE = "5fea176f661271469553052a915c3d4834409934"
 BOOT_LANES = {"FRM.02 QEMU x86_64": "x86_64", "FRM.03 QEMU aarch64": "aarch64"}
-HISTORICAL_PASSED = {"controls", "services", "registry-check"}
-HISTORICAL_UNRUN = {
-    *BOOT_LANES, "hosted-macos", "LAB.02 fresh seeds", "LAB.04 kernel oracles",
-    "LAB.09 fuzz replay", "GOV.09 MIR verification", "GOV.04 G0 specifications",
-    "AGT.01 Nerve surfaces", "Appendix C G0 checkers",
-}
+# The page is made of these files of the judged commit, never of the checkout around it.
+INPUTS = (
+    "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md",
+    "constellation.lock",
+    "registries/claims.toml",
+    "registries/invariants.toml",
+    "registries/proof_manifest.toml",
+)
+# All that the registry may say about a claim. Its verdict and its commit are not for it to say.
+CLAIM_FIELDS = {"id", "kind", "capability", "state", "embedding", "rung", "gate_lane", "ledger_row", "limits"}
 
 DNR_RE = re.compile(r"^<!--\s*DO-NOT-RETRY:\s*([A-Z0-9-]+)\s*\|\s*([^|]+?)\s*\|\s*([^>]+?)\s*-->$", re.M)
 # Scan the entire README. Only registered thresholds outside Status can be targets.
@@ -73,7 +87,6 @@ def load_gate_report(path: Path | None) -> dict:
         raise FileNotFoundError("GateReport:required")
     if not path.is_file():
         raise FileNotFoundError(f"GateReport:{path.name}")
-    import json
 
     def unique(pairs):
         if len(pairs) != len(dict(pairs)):
@@ -150,136 +163,87 @@ def verified_lanes(manifest: dict, output: str, code: int) -> dict:
     return dict(commit=commit, tree=tree, lanes=lanes, gate_exit=code, run=manifest["run"])
 
 
-def verify_current(
-    path: Path,
-    report: dict,
-    commit: str | None,
-    root: Path,
-    *,
-    check_mode: bool = False,
-    controlled_fixture: bool = False,
-) -> dict:
+def verify_current(path: Path, commit: str | None, root: Path, inputs: Path, *,
+                   controlled_fixture: bool = False) -> dict:
+    """Judge the report again, offline, with the gate of the commit it is about. Put that commit's INPUTS below `inputs`."""
+    report = load_gate_report(path)
     if (set(report) != {"manifest", "receipts"} or not isinstance(report["manifest"], dict)
             or not isinstance(report["receipts"], list)):
         raise StatusError("GateReport", "manifest", "UnverifiedReport")
     manifest = report["manifest"]
     if manifest.get("mode") != "committed":
         raise StatusError("GateReport", "mode", "CommittedReportRequired")
-    resolved_root = root.resolve()
-    if controlled_fixture:
-        if resolved_root == ROOT or resolved_root.is_relative_to(ROOT):
-            raise StatusError("GateReport", "root", "ForeignRoot")
-        repo = resolved_root
-    else:
-        if resolved_root != ROOT:
-            raise StatusError("GateReport", "root", "ForeignRoot")
-        repo = ROOT
+    repo = root.resolve()
+    if controlled_fixture == (repo == ROOT or repo.is_relative_to(ROOT)):
+        raise StatusError("GateReport", "root", "ForeignRoot")
+    base, files = manifest.get("base"), manifest.get("files")
+    if not isinstance(base, str) or not re.fullmatch("[a-f0-9]{40}", base) or commit not in (None, base):
+        raise StatusError("GateReport", "commit", "StaleCommit")
+    if not isinstance(files, dict):
+        raise StatusError("GateReport", "files", "InvalidInventory")
+    renderer = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+    if (files.get("scripts/render_status.py") or [None])[0] != renderer:
+        raise StatusError("GateReport", "scripts/render_status.py", "ForeignInput")
+
+    def committed(name: str, where: Path = repo, revision: str = base) -> bytes:
+        return subprocess.check_output(["git", "show", f"{revision}:{name}"], cwd=where, timeout=15)
+
     try:
-        head, tree = subprocess.check_output(
-            ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=repo, text=True, timeout=15,
-        ).splitlines()
-        if head != commit or manifest.get("base") != head:
-            raise StatusError("GateReport", "commit", "StaleCommit")
+        known = subprocess.run(["git", "merge-base", "--is-ancestor", base, "HEAD"], cwd=repo, capture_output=True,
+                               timeout=15)
+        if known.returncode:
+            raise StatusError("GateReport", "commit", "ForeignCommit")
+        tree = subprocess.check_output(["git", "rev-parse", f"{base}^{{tree}}"], cwd=repo, text=True,
+                                       timeout=15).strip()
         if manifest.get("tree") != tree:
             raise StatusError("GateReport", "tree", "StaleTree")
-        # Invoke the committed wrapper from Git, never a script supplied by a dirty working tree.
-        wrapper_bytes = subprocess.check_output(["git", "show", f"{head}:scripts/check.sh"],
-                                                cwd=repo, timeout=15)
         if controlled_fixture:
-            # Cryptographically bind the controlled fixture to ROOT's committed offline verifier.
-            for verifier_file in ("scripts/check.sh", "scripts/landing_gate.py"):
-                root_bytes = subprocess.check_output(
-                    ["git", "show", f"HEAD:{verifier_file}"], cwd=ROOT, timeout=15
-                )
-                repo_bytes = subprocess.check_output(
-                    ["git", "show", f"{head}:{verifier_file}"], cwd=repo, timeout=15
-                )
-                if hashlib.sha256(root_bytes).hexdigest() != hashlib.sha256(repo_bytes).hexdigest():
-                    raise StatusError("GateReport", verifier_file, "ForeignVerifier")
-        report_bytes = path.resolve().read_bytes()
-        report_sha256 = hashlib.sha256(report_bytes).hexdigest()
-        result = subprocess.run(["bash", "-s", "--", "--verify", str(path.resolve())],
-                                input=wrapper_bytes.decode("utf-8"), cwd=repo,
-                                capture_output=True, text=True, timeout=180)
-        if (report != load_gate_report(path)
-                or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo,
-                                           text=True, timeout=15).strip() != head):
-            raise StatusError("GateReport", "verifier", "ChangedDuringVerification")
-    except StatusError:
-        raise
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            # The fixture is a repository of its own. Its verdict has to come from the same judge.
+            for name in ("scripts/check.sh", "scripts/landing_gate.py"):
+                if committed(name) != committed(name, ROOT, "HEAD"):
+                    raise StatusError("GateReport", name, "ForeignVerifier")
+        for name in INPUTS:
+            if name not in files:
+                raise FileNotFoundError(name)
+            (inputs / name).parent.mkdir(parents=True, exist_ok=True)
+            (inputs / name).write_bytes(committed(name))
+        # The gate finds the run in the name of the file. A report that somebody kept may have another name.
+        copy = inputs / f"{uuid.UUID(manifest.get('run'))}.json"
+        copy.write_text(json.dumps(report), encoding="utf-8")
+        # The committed wrapper, never one of a dirty checkout. Its export goes away with `inputs`.
+        result = subprocess.run(["bash", "-s", "--", "--commit", base, "--verify", str(copy)],
+                                input=committed("scripts/check.sh").decode("utf-8"), cwd=repo,
+                                env={**os.environ, "BIG_SCRATCH": str(inputs)},
+                                capture_output=True, text=True, timeout=600)
+    except (subprocess.SubprocessError, UnicodeDecodeError, TypeError, AttributeError, ValueError) as exc:
         raise StatusError("GateReport", "verifier", "VerificationUnavailable") from exc
     checked = verified_lanes(manifest, result.stdout, result.returncode)
-    required_files = [
-        "scripts/render_status.py",
-        "scripts/check.sh",
-        "scripts/landing_gate.py",
-        "registries/claims.toml",
-        "registries/invariants.toml",
-        "registries/proof_manifest.toml",
-        "constellation.lock",
-        "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md",
-        "docs/NEGATIVE_EVIDENCE.md",
-    ]
-    if check_mode:
-        required_files.extend(["README.md", "IMPLEMENTATION_STATUS.md"])
-    manifest_files = manifest.get("files")
-    if not isinstance(manifest_files, dict):
-        raise StatusError("GateReport", "files", "InvalidInventory")
-    for name in required_files:
-        entry = manifest_files.get(name)
-        file_path = repo / name
-        if (not isinstance(entry, list) or not entry or not file_path.is_file()
-                or hashlib.sha256(file_path.read_bytes()).hexdigest() != entry[0]):
-            raise StatusError("GateReport", name, "ForeignInput")
-    checked["verifier_commit"] = head
-    checked["report_sha256"] = report_sha256
-    checked["renderer_sha256"] = hashlib.sha256((repo / "scripts/render_status.py").read_bytes()).hexdigest()
+    checked["report_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    checked["renderer_sha256"] = renderer
     return checked
 
 
-def validate_claims(
-    claims_data: dict,
-    gate_report: dict | None,
-    expected_commit: str | None,
-    expected_tree: str,
-    *,
-    verified_subject: bool = False,
-) -> tuple[list[dict], list[dict], list[str]]:
-    claims = claims_data.get("claims")
+def claim_verdict(lanes: list[dict]) -> str:
+    """One word for all the lanes of a claim. A lane without cases showed nothing."""
+    states = [each["verdict"] if each["cases"] or each["verdict"] != "passed" else "did not run" for each in lanes]
+    return next((state for state in ("failed", "did not run", "passed") if state in states), "did not run")
+
+
+def validate_claims(claims_data: dict, gate: dict) -> tuple[list[dict], list[dict], list[str]]:
+    """The claims as the report leaves them, the targets, and every lane that did not run.
+
+    A claim gets its verdict and its commit from the lanes that it names. If they did not pass, it is withdrawn."""
+    claims, lanes = claims_data.get("claims"), gate["lanes"]
     if not isinstance(claims, list) or not claims:
         raise StatusError("Claims", "claims", "EmptyClaims")
-
-    seen_ids: set[str] = set()
-    validated_claims: list[dict] = []
-    if gate_report is None:
-        raise FileNotFoundError("GateReport:required")
-    target_commit = gate_report.get("commit")
-    if (not isinstance(target_commit, str) or not re.fullmatch("[a-f0-9]{40}", target_commit)
-            or expected_commit != target_commit):
-        raise StatusError("GateReport", "commit", "StaleCommit")
-    if (not isinstance(expected_tree, str) or not re.fullmatch("[a-f0-9]{40}", expected_tree)
-            or gate_report.get("tree") != expected_tree):
-        raise StatusError("GateReport", "tree", "StaleTree")
-    lanes = gate_report.get("lanes")
-    if not isinstance(lanes, dict):
-        raise StatusError("GateReport", "lanes", "InvalidGateReport")
-    for lane_name, info in lanes.items():
-        if (not isinstance(info, dict) or info.get("verdict") not in VALID_STATUSES
-                or "embedding" not in info
-                or info["embedding"] not in (*VALID_EMBEDDINGS, "Hosted+Contract",
-                                              "Simulated+Static", "CompileFail", None)):
-            raise StatusError("GateReport", "lanes", "InvalidGateReport")
-        if info.get("commit") != target_commit:
-            raise StatusError("GateReport", "lanes", "StaleCommit")
-        if info.get("tree", expected_tree) != expected_tree:
-            raise StatusError("GateReport", lane_name, "StaleTree")
     for name in BOOT_LANES:
         if name not in lanes:
             raise StatusError("GateReport", name, "MissingGateResult")
         if lanes[name]["embedding"] != "Native":
             raise StatusError("GateReport", name, "EmbeddingMismatch")
 
+    seen_ids: set[str] = set()
+    validated_claims: list[dict] = []
     for idx, row in enumerate(claims, 1):
         if not isinstance(row, dict):
             raise StatusError("Claims", f"row-{idx}", "InvalidRow")
@@ -289,17 +253,9 @@ def validate_claims(
         if cid in seen_ids:
             raise StatusError("Claims", cid, "DuplicateId")
         seen_ids.add(cid)
-
-        kind = row.get("kind")
-        state = row.get("state")
-        embedding = row.get("embedding")
-        rung = row.get("rung")
-        lane = row.get("gate_lane")
-        commit = row.get("ledger_commit")
-        ledger_row = row.get("ledger_row")
-        status = row.get("evidence_status")
-        capability = row.get("capability")
-
+        if set(row) != CLAIM_FIELDS:
+            raise StatusError("Claims", cid, "InvalidFields")
+        kind, state, embedding, rung, lane = (row[name] for name in ("kind", "state", "embedding", "rung", "gate_lane"))
         if kind not in ("capability", "performance"):
             raise StatusError("Claims", cid, "InvalidKind")
         if state not in VALID_STATES:
@@ -308,52 +264,35 @@ def validate_claims(
             raise StatusError("Claims", cid, "InvalidEmbedding")
         if rung not in VALID_RUNGS:
             raise StatusError("Claims", cid, "InvalidRung")
-        if not isinstance(lane, str) or not lane.strip():
-            raise StatusError("Claims", cid, "MissingGateLane")
-        if not isinstance(capability, str) or not capability.strip():
-            raise StatusError("Claims", cid, "MissingCapability")
-        if status not in VALID_STATUSES:
-            raise StatusError("Claims", cid, "InvalidEvidenceStatus")
-        if not isinstance(commit, str) or not isinstance(ledger_row, str):
+        for name, reason in (("gate_lane", "MissingGateLane"), ("capability", "MissingCapability"),
+                             ("limits", "MissingLimits")):
+            if not isinstance(row[name], str) or not row[name].strip():
+                raise StatusError("Claims", cid, reason)
+        if not isinstance(row["ledger_row"], str):
             raise StatusError("Claims", cid, "InvalidLedgerFields")
-
-        if kind == "performance" and not ledger_row.strip():
+        if kind == "performance" and not row["ledger_row"].strip():
             raise StatusError("Claims", cid, "UnledgeredMeasurement")
-        if cid == "CLM-07" or lane in BOOT_LANES:
-            if (lane != "FRM.02 QEMU x86_64" or embedding != "Native" or rung != "V6"
-                    or state not in ("designed", "native", "gated")):
-                raise StatusError("Claims", cid, "InvalidBootTarget")
-            if state != "designed" and any(lanes[n]["verdict"] != "passed" or lanes[n].get("cases") == 0
-                                            for n in BOOT_LANES):
-                raise StatusError("Claims", cid, "MissingGateResult")
+        if (cid == "CLM-07" or lane in BOOT_LANES) and (
+                lane != "FRM.02 QEMU x86_64" or embedding != "Native" or rung != "V6"
+                or state not in ("designed", "native", "gated")):
+            raise StatusError("Claims", cid, "InvalidBootTarget")
 
-        # Non-designed claims require passing evidence and a fresh commit.
+        # Both architectures have to boot.
+        names = list(BOOT_LANES) if lane in BOOT_LANES else [lane]
+        due = [lanes[name] for name in names if name in lanes]
+        verdict = claim_verdict(due)
         if state != "designed":
-            if status != "passed":
-                raise StatusError("Claims", cid, "UnprovenClaimState")
-            if not commit.strip():
-                raise StatusError("Claims", cid, "MissingCommit")
-            # A registry in the subject cannot contain its own Git hash. A
-            # report-relative citation resolves only after offline verification.
-            if commit == "@report" and verified_subject:
-                row = dict(row, ledger_commit=target_commit)
-            elif commit != target_commit:
-                raise StatusError("Claims", cid, "StaleCommit")
-            lane_info = lanes.get(lane)
-            if not lane_info or lane_info["verdict"] != "passed" or lane_info.get("cases") == 0:
+            if not due:
                 raise StatusError("Claims", cid, "MissingGateResult")
-            if lane_info["embedding"] != embedding:
+            if (any(each["embedding"] != embedding for each in due)
+                    or state == "native" and embedding != "Native"
+                    or state == "hosted" and embedding not in ("Hosted", "Hosted+Simulated")
+                    or state == "in the lab" and embedding not in ("Static", "Simulated")):
                 raise StatusError("Claims", cid, "EmbeddingMismatch")
-            if state == "native" and embedding != "Native":
-                raise StatusError("Claims", cid, "EmbeddingMismatch")
-            if state == "hosted" and embedding not in ("Hosted", "Hosted+Simulated"):
-                raise StatusError("Claims", cid, "EmbeddingMismatch")
-            if state == "in the lab" and embedding not in ("Static", "Simulated"):
-                raise StatusError("Claims", cid, "EmbeddingMismatch")
-        elif status == "passed":
-            raise StatusError("Claims", cid, "UnprovenClaimState")
-
-        validated_claims.append(row)
+            if verdict != "passed":
+                state = WITHDRAWN
+        validated_claims.append(dict(row, state=state, verdict=verdict, lanes=names,
+                                     commit="" if verdict == "did not run" else gate["commit"]))
 
     # Validate [TARGET] design thresholds separately (C5).
     targets = claims_data.get("targets", [])
@@ -366,7 +305,7 @@ def validate_claims(
             raise StatusError("Targets", f"row-{idx}", "InvalidTargetClaim")
         tid = row.get("id")
         label = row.get("label")
-        gate = row.get("gate")
+        due_gate = row.get("gate")
         cell = row.get("comparison_cell")
         measured = row.get("measured")
         if (
@@ -375,7 +314,7 @@ def validate_claims(
             or tid in seen_targets
             or not isinstance(label, str)
             or "[TARGET]" not in label
-            or gate not in VALID_GATES
+            or due_gate not in VALID_GATES
             or not isinstance(cell, str)
             or not cell.strip()
             or measured is not False
@@ -384,63 +323,46 @@ def validate_claims(
         seen_targets.add(tid)
         validated_targets.append(row)
 
-    # Collect every unrun lane from both claims and the gate report.
-    unrun: list[str] = []
-    for row in validated_claims:
-        if row["evidence_status"] == "did not run" and row["gate_lane"] not in lanes:
-            unrun.append(row["gate_lane"])
-    for lane_name, info in sorted(lanes.items()):
-        if info["verdict"] == "did not run" and lane_name not in unrun:
-            unrun.append(lane_name)
-
+    # A lane that only a claim knows did not run either.
+    unrun = {name for name, lane in lanes.items() if lane["verdict"] == "did not run"}
+    unrun |= {name for row in validated_claims for name in row["lanes"] if name not in lanes}
     return validated_claims, validated_targets, sorted(unrun)
 
 
-def status_summary(
-    root: Path,
-    commit: str,
-    claims: list[dict],
-    historical: bool,
-    *,
-    embed_subject_hash: bool | None = None,
-) -> str:
-    plan = (root / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md").read_text(encoding="utf-8")
+def summarize(inputs: Path, gate: dict, claims: list[dict]) -> str:
+    """README.md's Status section, and the summary on the page."""
+    plan = (inputs / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md").read_text(encoding="utf-8")
     tasks = plan.partition("### 33.4 Tasks\n")[2].partition("### 33.5 ")[0]
     rows = re.findall(r"^\| ([A-Z]{3}\.\d\d) \| [^|]+ \| ([^|]+) \|", tasks, re.M)
     ids = {name for name, _ in rows}
     edges = [(name, dep) for name, deps in rows for dep in re.findall(r"[A-Z]{3}\.\d\d", deps)]
     if not rows or len(ids) != len(rows) or any(dep not in ids for _, dep in edges):
         raise StatusError("Plan", "33.4", "InvalidTaskGraph")
-    inventory, linked = load_inventory(root)
-    passed = ", ".join(f"`{row['id']}` ({row['embedding']})"
-                       for row in claims if row["evidence_status"] == "passed") or "none"
-    if embed_subject_hash is None:
-        embed_subject_hash = historical
-    if historical:
-        lead = (
-            f"**Historical fixture from 2026-12-13.** The [capability matrix](IMPLEMENTATION_STATUS.md) "
-            f"for `{commit[:12]}` lists these passing claims — {passed}. "
-            "This fixture gives no current gate credit. "
-        )
-    elif embed_subject_hash:
-        lead = (
-            f"**Committed evidence.** The [capability matrix](IMPLEMENTATION_STATUS.md) "
-            f"for `{commit[:12]}` lists these passing claims — {passed}. "
-        )
-    else:
-        # Tracked README.md inside the subject tree never embeds its own Git commit hash.
-        lead = (
-            "**Committed evidence.** The [capability matrix](IMPLEMENTATION_STATUS.md) "
-            f"lists these passing claims for the offline-verified gate report — {passed}. "
-        )
-    return (
-        f"{lead}All performance thresholds are targets.\n\n"
-        "The x86_64 and aarch64 QEMU tests exercise a fixed linked program on the boot CPU. "
-        "The fixture key permits validation only. Running an external OS image needs separate authorization. "
-        "Hosted and Simulated checks cannot establish Native execution.\n\n"
+    inventory, linked = load_inventory(inputs)
+    counts = Counter(lane["verdict"] for lane in gate["lanes"].values())
+    lines = [
+        f"The landing gate judged commit `{gate['commit'][:12]}`: {counts['passed']} lanes passed, "
+        f"{counts['failed']} failed and {counts['did not run']} did not run. "
+        "The [status page](IMPLEMENTATION_STATUS.md) names each lane that did not pass. "
+        "Nothing here speaks for a later commit.",
+        "",
+    ]
+    for row in claims:
+        lanes = " and ".join(f"`{name}`" for name in row["lanes"])
+        if row["verdict"] == "passed" and row["state"] != "designed":
+            lines.append(f"- **{row['capability']}** ({row['embedding']}, {lanes}). Not covered: {row['limits']}")
+        elif row["state"] == WITHDRAWN:
+            lines.append(f"- **{row['capability']}** is withdrawn. {lanes}: {row['verdict']}.")
+        else:
+            lines.append(f"- **{row['capability']}** is only designed.")
+    lines += [
+        "",
+        "Simulated and Hosted results say nothing about Native execution. All performance thresholds are targets.",
+        "",
         f"The plan lists {len(ids)} tasks and {len(edges)} direct task dependencies in §33.4. "
-        f"The suite inventory is `{inventory}`. {linked}"
-    )
+        f"The suite inventory is `{inventory}`. {linked}",
+    ]
+    return "\n".join(lines)
 
 
 # What the status says about the suite crates that are linked. Another list needs another sentence.
@@ -482,29 +404,29 @@ def review_inventory(lock: dict) -> tuple[str, str]:
     raise StatusError("Inventory", "constellation.lock", "ReviewConvergence")
 
 
-def render_implementation_status(
-    claims: list[dict],
-    targets: list[dict],
-    unrun_lanes: list[str],
-    *,
-    commit: str,
-    invariant_count: int,
-    model_count: int,
-    summary: str,
-    lanes: dict,
-    tree: str,
-    embed_subject_hash: bool = True,
-) -> str:
-    header_line = (
-        f"> Evidence snapshot at `{commit}`, tree `{tree}`. The current registry lists {invariant_count} G0 invariants and {model_count} model subjects."
-        if embed_subject_hash
-        else f"> Evidence bound to the offline-verified committed gate report (`@report`; subject commit/tree checked externally by `scripts/render_status.py`). The current registry lists {invariant_count} G0 invariants and {model_count} model subjects."
-    )
+def claim_line(row: dict) -> str:
+    lanes = ", ".join(f"`{name}`" for name in row["lanes"])
+    commit = f"`{row['commit'][:12]}`" if row["commit"] else "—"
+    return (f"| `{row['id']}` | {row['capability']} | `{row['state']}` | `{row['embedding']}` | `{row['rung']}` | "
+            f"{lanes} | `{row['verdict']}` | {commit} | {row['limits']} |")
+
+
+def render_page(inputs: Path, gate: dict, claims: list[dict], targets: list[dict], unrun: list[str],
+                summary: str) -> str:
+    """IMPLEMENTATION_STATUS.md."""
+    def due_at_g0(name: str, group: str, table: str, field: str) -> int:
+        rows = load_toml(inputs / "registries" / name, group).get(table, [])
+        return sum(1 for row in rows if isinstance(row, dict) and row.get(field) == "G0")
+
+    lanes = gate["lanes"]
+    failed = sorted(name for name, lane in lanes.items() if lane["verdict"] == "failed")
     lines = [
         "# Implementation Status",
         "",
         "> GENERATED FILE — DO NOT HAND-EDIT (`REL.02` / plan §31.7, C5).",
-        header_line,
+        f"> Evidence snapshot at `{gate['commit']}`, tree `{gate['tree']}`. "
+        f"Its registries list {due_at_g0('invariants.toml', 'Invariants', 'invariants', 'required_from')} G0 invariants "
+        f"and {due_at_g0('proof_manifest.toml', 'ProofManifest', 'models', 'due_gate')} model subjects.",
         "",
         "## Summary",
         "",
@@ -512,74 +434,62 @@ def render_implementation_status(
         "",
         "## Capability Matrix",
         "",
-        "| ID | Capability | State | Embedding | Rung | Gate Lane | Verdict | Commit |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| ID | Capability | State | Embedding | Rung | Gate lanes | Verdict | Commit | Not covered |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        *map(claim_line, claims),
+        "",
+        "## QEMU results by architecture",
+        "",
+        *(f"- `{name}` — `{lanes[name]['verdict']}`" for name in BOOT_LANES),
+        "",
+        "## Failed lanes",
+        "",
+        *([f"- `{name}` — `failed`" for name in failed] or ["- None"]),
+        "",
+        "## Unrun Lanes (`did not run`)",
+        "",
+        *([f"- `{name}` — `did not run`" for name in unrun] or ["- None"]),
+        "",
+        "## Registered Design Targets (`[TARGET]` — Unmeasured)",
+        "",
+        "| ID | Target | Gate | Comparison Cell | Measured |",
+        "| --- | --- | --- | --- | --- |",
+        *(f"| `{row['id']}` | {row['label']} | `{row['gate']}` | {row['comparison_cell']} | `false` |"
+          for row in targets),
+        "",
     ]
-    for row in claims:
-        if not row["ledger_commit"]:
-            short_commit = "—"
-        elif embed_subject_hash:
-            short_commit = row["ledger_commit"][:12]
-        else:
-            short_commit = "@report"
-        lines.append(
-            f"| `{row['id']}` | {row['capability']} | `{row['state']}` | `{row['embedding']}` | "
-            f"`{row['rung']}` | `{row['gate_lane']}` | `{row['evidence_status']}` | `{short_commit}` |"
-        )
-
-    lines.extend(["", "## QEMU results by architecture", ""])
-    for name in BOOT_LANES:
-        lines.append(f"- `{name}` — `{lanes[name]['verdict']}`")
-    failed = sorted(
-        {name for name, info in lanes.items() if info["verdict"] == "failed"}
-        | {
-            row["gate_lane"]
-            for row in claims
-            if row["evidence_status"] == "failed" and row["gate_lane"] not in lanes
-        }
-    )
-    if failed:
-        lines.extend(["", "## Failed lanes", ""])
-        lines.extend(f"- `{name}` — `failed`" for name in failed)
-    lines.extend(
-        [
-            "",
-            "## Unrun Lanes (`did not run`)",
-            "",
-        ]
-    )
-    if unrun_lanes:
-        for lane in unrun_lanes:
-            lines.append(f"- `{lane}` — `did not run`")
-    else:
-        lines.append("- None")
-
-    lines.extend(
-        [
-            "",
-            "## Registered Design Targets (`[TARGET]` — Unmeasured)",
-            "",
-            "| ID | Target | Gate | Comparison Cell | Measured |",
-            "| --- | --- | --- | --- | --- |",
-        ]
-    )
-    for row in targets:
-        lines.append(
-            f"| `{row['id']}` | {row['label']} | `{row['gate']}` | {row['comparison_cell']} | `false` |"
-        )
-    lines.append("")
     return "\n".join(lines)
 
 
-def check_readme_status(readme_path: Path, claims: list[dict], targets: list[dict], summary: str) -> None:
-    if not readme_path.is_file():
-        raise FileNotFoundError(f"Readme:{readme_path.name}")
-    text = readme_path.read_text(encoding="utf-8")
-    if "## Status\n" not in text:
+def check_page(existing: str, rendered: str, claims: list[dict], gate: dict, unrun: list[str]) -> None:
+    """The page in the checkout is the one that the report gives. A claim without its evidence is named first."""
+    lines = set(existing.splitlines())
+    for row in claims:
+        if row["state"] == WITHDRAWN and claim_line(row) not in lines:
+            raise StatusError("Claims", row["id"], "MissingGateResult")
+    for name in unrun:
+        if f"- `{name}` — `did not run`" not in lines:
+            raise StatusError("StatusDoc", name, "MissingUnrunLane")
+    for name, lane in sorted(gate["lanes"].items()):
+        if lane["verdict"] == "failed" and f"- `{name}` — `failed`" not in lines:
+            raise StatusError("StatusDoc", name, "MissingFailedLane")
+    if existing != rendered:
+        raise StatusError("StatusDoc", "IMPLEMENTATION_STATUS.md", "StatusDrift")
+
+
+def split_readme(text: str) -> tuple[str, str, str]:
+    """README.md before its Status section, that section, and what follows."""
+    if text.count("\n## Status\n") != 1:
         raise StatusError("Readme", "Status", "ReadmeStatusMismatch")
-    status_section = text.split("## Status\n", 1)[1].split("\n## ", 1)[0]
+    before, mark, rest = text.partition("\n## Status\n")
+    status, following, after = rest.partition("\n## ")
+    return before + mark, status, following + after
+
+
+def check_readme_status(text: str, claims: list[dict], targets: list[dict], summary: str) -> None:
+    before, status_section, after = split_readme(text)
     measurements = [c for c in claims if c["kind"] == "performance" and c["ledger_row"].strip()
-                    and c["evidence_status"] == "passed"]
+                    and c["verdict"] == "passed"]
     registered = {row["id"]: row for row in targets}
 
     def cited(line, token):
@@ -608,10 +518,9 @@ def check_readme_status(readme_path: Path, claims: list[dict], targets: list[dic
                 continue
         if not any(cited(line, c["id"]) and cited(line, c["ledger_row"]) for c in measurements):
             raise StatusError("Readme", "Status", "UnledgeredMeasurement")
-    if text.count("## Status\n") != 1 or status_section.strip() != summary:
+    if status_section.strip() != summary:
         raise StatusError("Readme", "Status", "ReadmeStatusMismatch")
     # Reconcile key scope and convergence callouts outside ## Status (fos-yc53m lines 16, 492, 692).
-    outside_status = text.replace(status_section, "", 1)
     for key, required_clause in (
         ("LeadScope", "See [status](#status) for the scope of the kernel and QEMU tests"),
         (
@@ -621,7 +530,7 @@ def check_readme_status(readme_path: Path, claims: list[dict], targets: list[dic
         ),
         ("VerificationNote", "scripts/render_status.py --check"),
     ):
-        if required_clause not in outside_status:
+        if required_clause not in before and required_clause not in after:
             raise StatusError("Readme", key, "ReadmeStatusMismatch")
 
 
@@ -670,31 +579,22 @@ def generate_release_notes(old_dir: Path, new_dir: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="REL.02 status documents, claims validator, and preflight tool")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--render", action="store_true", help="Render IMPLEMENTATION_STATUS.md")
-    mode.add_argument("--check", action="store_true", help="Validate claims, status doc, negative evidence, and README")
+    mode.add_argument("--render", action="store_true",
+                      help="Write IMPLEMENTATION_STATUS.md and README.md's Status section from a gate report")
+    mode.add_argument("--check", action="store_true",
+                      help="Compare both with the gate report, and check negative evidence and the README")
     mode.add_argument("--preflight", metavar="CANDIDATE", help="Check optimization candidate against NEGATIVE_EVIDENCE.md")
     mode.add_argument("--release-notes", nargs=2, metavar=("OLD_DIR", "NEW_DIR"), help="Generate release notes from two trees")
 
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--gate-report", type=Path)
-    fixture_mode = parser.add_mutually_exclusive_group()
-    fixture_mode.add_argument(
-        "--historical-fixture",
-        action="store_true",
-        help="Reproduce the dated 7a3e272 test fixture only, without current evidence credit",
-    )
-    fixture_mode.add_argument(
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--gate-report", type=Path, help="the report of a committed run of scripts/check.sh")
+    parser.add_argument("--commit", help="refuse a report about any other commit")
+    parser.add_argument("--out", type=Path, help="with --render: write the status page here and leave README.md alone")
+    parser.add_argument(
         "--controlled-verifier-fixture",
         action="store_true",
         help="Exercise the real offline check.sh/landing_gate verifier against an isolated scratch Git fixture outside ROOT",
     )
-    parser.add_argument(
-        "--embed-report-identity",
-        action="store_true",
-        help="Stamp exact commit/tree into an external --out artifact outside --root (never inside the subject tree)",
-    )
-    parser.add_argument("--commit", type=str)
-    parser.add_argument("--out", type=Path)
     parser.add_argument("--negative-evidence", type=Path)
     args = parser.parse_args()
 
@@ -710,129 +610,51 @@ def main() -> int:
             print(notes)
             return 0
 
-        if args.embed_report_identity and (not args.render or args.out is None):
-            raise StatusError("StatusDoc", "out", "SelfHashForbidden")
-
-        claims_data = load_toml(args.root / "registries/claims.toml", "Claims")
-        inv_data = load_toml(args.root / "registries/invariants.toml", "Invariants")
-        proof_data = load_toml(args.root / "registries/proof_manifest.toml", "ProofManifest")
-        gate_report = load_gate_report(args.gate_report)
-        if args.historical_fixture:
-            if args.commit != HISTORICAL_COMMIT or set(gate_report) != {"commit", "tree", "lanes"}:
-                raise StatusError("GateReport", "fixture", "InvalidHistoricalSubject")
-            tree = HISTORICAL_TREE
-            evidence = "historical-fixture"
-            verifier_commit = HISTORICAL_COMMIT
-            report_sha256 = hashlib.sha256(args.gate_report.resolve().read_bytes()).hexdigest()
-            renderer_sha256 = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
-        else:
-            gate_report = verify_current(
-                args.gate_report,
-                gate_report,
-                args.commit,
-                args.root,
-                check_mode=args.check,
-                controlled_fixture=args.controlled_verifier_fixture,
-            )
-            tree = gate_report["tree"]
-            evidence = "controlled-fixture" if args.controlled_verifier_fixture else "committed"
-            verifier_commit = gate_report["verifier_commit"]
-            report_sha256 = gate_report["report_sha256"]
-            renderer_sha256 = gate_report["renderer_sha256"]
-        claims, targets, unrun = validate_claims(claims_data, gate_report, args.commit, tree,
-                                                verified_subject=not args.historical_fixture)
-        lanes = gate_report["lanes"]
-        if args.historical_fixture:
-            passing = {name for name, info in lanes.items() if info["verdict"] == "passed"}
-            missing = {name for name, info in lanes.items() if info["verdict"] == "did not run"}
-            if (passing != HISTORICAL_PASSED or missing != HISTORICAL_UNRUN
-                    or set(lanes) != passing | missing):
-                raise StatusError("GateReport", "fixture", "InvalidHistoricalResults")
-        embed_hash = args.historical_fixture or args.embed_report_identity
-        summary = status_summary(
-            args.root,
-            args.commit,
-            claims,
-            args.historical_fixture,
-            embed_subject_hash=embed_hash,
-        )
-        rendered = render_implementation_status(
-            claims,
-            targets,
-            unrun,
-            commit=args.commit,
-            invariant_count=sum(
-                1
-                for row in inv_data.get("invariants", [])
-                if isinstance(row, dict) and row.get("required_from") == "G0"
-            ),
-            model_count=sum(
-                1
-                for row in proof_data.get("models", [])
-                if isinstance(row, dict) and row.get("due_gate") == "G0"
-            ),
-            summary=summary,
-            lanes=lanes,
-            tree=tree,
-            embed_subject_hash=embed_hash,
-        )
-        failed_lanes = sorted(
-            {name for name, info in lanes.items() if info["verdict"] == "failed"}
-            | {
-                row["gate_lane"]
-                for row in claims
-                if row["evidence_status"] == "failed" and row["gate_lane"] not in lanes
-            }
-        )
-        if args.historical_fixture:
-            gate_exit = 0
-        elif gate_report["gate_exit"] == 1 or failed_lanes:
-            gate_exit = 1
-        elif gate_report["gate_exit"] == 2 or unrun:
-            gate_exit = 2
-        else:
-            gate_exit = 0
+        with tempfile.TemporaryDirectory(prefix="fos-rel02-", dir=os.getenv("BIG_SCRATCH")) as scratch:
+            inputs = Path(scratch)
+            gate = verify_current(args.gate_report, args.commit, args.root, inputs,
+                                  controlled_fixture=args.controlled_verifier_fixture)
+            claims, targets, unrun = validate_claims(load_toml(inputs / "registries/claims.toml", "Claims"), gate)
+            summary = summarize(inputs, gate, claims)
+            rendered = render_page(inputs, gate, claims, targets, unrun, summary)
+        failed = sum(lane["verdict"] == "failed" for lane in gate["lanes"].values())
         details = (
-            f"evidence={evidence} claims={len(claims)} targets={len(targets)} unrun={len(unrun)} "
-            f"failed={len(failed_lanes)} "
-            f"commit={args.commit} tree={tree} verifier={verifier_commit} "
-            f"report_sha256={report_sha256[:16]} renderer_sha256={renderer_sha256[:16]}"
+            f"evidence={'controlled-fixture' if args.controlled_verifier_fixture else 'committed'} "
+            f"claims={len(claims)} withdrawn={sum(row['state'] == WITHDRAWN for row in claims)} "
+            f"targets={len(targets)} unrun={len(unrun)} failed={failed} commit={gate['commit']} tree={gate['tree']} "
+            f"report_sha256={gate['report_sha256'][:16]} renderer_sha256={gate['renderer_sha256'][:16]}"
         )
-
-        if args.render:
-            dest = args.out or (args.root / "IMPLEMENTATION_STATUS.md")
-            resolved_dest = dest.resolve()
-            if (args.historical_fixture or args.controlled_verifier_fixture) and resolved_dest.is_relative_to(ROOT):
-                raise StatusError("StatusDoc", "fixture", "ScratchOutputRequired")
-            if args.embed_report_identity and resolved_dest.is_relative_to(args.root.resolve()):
-                raise StatusError("StatusDoc", "out", "SelfHashForbidden")
-            tmp = dest.parent / f".{dest.name}.{os.getpid()}.tmp"
-            tmp.write_text(rendered, encoding="utf-8")
-            os.replace(tmp, dest)
-            print(f"rel02-status status=rendered {details}")
-            return gate_exit
-
-        # --check mode
-        parse_negative_evidence(args.root / "docs/NEGATIVE_EVIDENCE.md")
-        check_readme_status(args.root / "README.md", claims, targets, summary)
-        status_path = args.root / "IMPLEMENTATION_STATUS.md"
-        if not status_path.is_file():
-            raise FileNotFoundError("StatusDoc:IMPLEMENTATION_STATUS.md")
-        existing = status_path.read_text(encoding="utf-8")
-        for lane in unrun:
-            if f"- `{lane}` — `did not run`" not in existing:
-                raise StatusError("StatusDoc", lane, "MissingUnrunLane")
-        if existing != rendered:
-            raise StatusError("StatusDoc", "IMPLEMENTATION_STATUS.md", "StatusDrift")
-        verdict = ("passed", "failed", "incomplete")[gate_exit]
+        page, readme = args.root / "IMPLEMENTATION_STATUS.md", args.root / "README.md"
+        for path in () if args.render and args.out else (page, readme):
+            if not path.is_file():
+                raise FileNotFoundError(f"StatusDoc:{path.name}")
+        if args.render and args.out:
+            write(args.out, rendered)
+        elif args.render:
+            before, _, after = split_readme(readme.read_text(encoding="utf-8"))
+            text = f"{before}\n{summary}\n{after}"
+            check_readme_status(text, claims, targets, summary)
+            write(page, rendered)
+            write(readme, text)
+        else:
+            parse_negative_evidence(args.root / "docs/NEGATIVE_EVIDENCE.md")
+            check_page(page.read_text(encoding="utf-8"), rendered, claims, gate, unrun)
+            check_readme_status(readme.read_text(encoding="utf-8"), claims, targets, summary)
+        verdict = "rendered" if args.render else ("passed", "failed", "incomplete")[gate["gate_exit"]]
         print(f"rel02-status status={verdict} {details}")
-        return gate_exit
+        return gate["gate_exit"]
     except FileNotFoundError as exc:
         print(f"rel02-status status=unavailable key={exc} reason=MissingFile", file=sys.stderr)
         return 2
     except StatusError as exc:
         print(f"rel02-status status=failed {exc}", file=sys.stderr)
         return 1
+
+
+def write(path: Path, text: str) -> None:
+    part = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    part.write_text(text, encoding="utf-8")
+    os.replace(part, path)
 
 
 if __name__ == "__main__":
