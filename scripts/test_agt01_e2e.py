@@ -302,23 +302,21 @@ def current_git_head() -> str:
 
 
 def make_scratch_dir() -> Path:
-    base = os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()
-    # Unix-domain socket paths have ~104-byte limits on macOS; keep scratch path short in /tmp if needed.
-    short_base = Path(tempfile.gettempdir())
-    if len(str(base)) < 48:
-        short_base = Path(base)
-    path = short_base / f"agt01-{uuid.uuid4().hex[:8]}"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    base = Path(os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()).absolute()
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="agt01-", dir=base))
 
 
 def run_nervec(
-    bin_path: Path, args: list[str], canary: str
+    bin_path: Path, args: list[str], canary: str, scratch: Path
 ) -> tuple[int, str, str, dict[str, Any] | None]:
     env = os.environ.copy()
     env["FOS_AGT01_CANARY_TOKEN"] = canary
+    # Keep the Unix socket names relative to this run's private directory. Both
+    # BIG_SCRATCH and TMPDIR can already exceed sun_path on a build worker.
     proc = subprocess.run(
-        [str(bin_path), *args],
+        [str(bin_path.absolute()), *args],
+        cwd=scratch,
         capture_output=True,
         text=True,
         env=env,
@@ -367,7 +365,7 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
         validator: Any,
     ) -> dict[str, Any] | None:
         t0 = time.monotonic()
-        rc, stdout, stderr, payload = run_nervec(bin_path, args, canary)
+        rc, stdout, stderr, payload = run_nervec(bin_path, args, canary, scratch)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         leaked = (canary in stdout) or (canary in stderr)
         divergence: str | None = None
@@ -571,11 +569,10 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
         step_no += 1
 
     # 14. fos-jdt: hosted sample over real Unix-domain socket across IPC, MCP, CLI
-    sock1 = scratch / "lease1.sock"
     exec_case(
         step_no,
         "fos-jdt-hosted-sample-three-surfaces",
-        ["hosted-sample", "--socket", str(sock1)],
+        ["hosted-sample", "--socket", "lease1.sock"],
         b"hosted-sample-1",
         0,
         lambda p: (
@@ -827,12 +824,11 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
     step_no += 1
 
     # 23. Clean-fixture repeat on fresh socket + source immutability check
-    sock2 = scratch / "lease2.sock"
     final_sha = sha256_bytes(LEASE_NERVE.read_bytes())
     exec_case(
         step_no,
         "clean-fixture-repeat-hosted-sample",
-        ["hosted-sample", "--socket", str(sock2)],
+        ["hosted-sample", "--socket", "lease2.sock"],
         b"hosted-sample-repeat",
         0,
         lambda p: (
