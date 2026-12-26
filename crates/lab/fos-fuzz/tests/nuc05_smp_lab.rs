@@ -1,12 +1,15 @@
 //! `NUC.05` G1 (`fos-i2be`, `fos-gmu0o.3.3`): address spaces that several CPUs change and fork at the
-//! same time (`docs/spec/vm.md`, lab scenarios 16 and 17).
+//! same time (`docs/spec/vm.md`, lab scenarios 16 to 18).
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fos_fuzz::nuc05::{Campaign, FORK_PARTS, PARTS, Slip, crowded_region, run, small_core};
+use fos_fuzz::nuc05::{
+    Campaign, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region, large_program, refused_seals,
+    run, small_core,
+};
 
 /// Run a campaign without a mistake. The first broken rule stops it and names the seed. In one half of the
 /// runs a flush drops no more than it has to, and in the other all of the space, as `Spaces` does.
@@ -100,6 +103,11 @@ fn fos_i2be_lab_cpus_that_share_address_spaces_agree_with_the_reference() {
             "parked",
             "object of another space",
             "page of code",
+            "load",
+            "seal",
+            "loaded program",
+            "copy",
+            "copy that ends early",
         ],
     );
     let [first, again] = [(); 2].map(|()| run(Campaign::Mixed, 5, true, Slip::None));
@@ -147,6 +155,19 @@ fn fos_gmu0o_3_3_lab_a_fork_has_the_contents_of_one_moment() {
     let classes = ["fork", "page copied", "parked", "busy", "access", "map"];
     reached(&total, &classes);
     reached(&total, &["unmap", "protect", "space destroyed"]);
+}
+
+/// Every pair of operations around a program that is loaded, sealed and run, and copies between the kernel
+/// and a space that has forked, with one CPU stopped before each of its steps in turn.
+#[test]
+fn fos_gmu0o_3_3_lab_a_program_is_what_was_loaded_and_nobody_changes_it() {
+    let total = every_stop(Campaign::Loads);
+    let loads = ["load", "seal", "loaded program", "map", "object destroyed"];
+    reached(&total, &loads);
+    let refused = ["load that is refused", "seal that is refused"];
+    reached(&total, &refused);
+    reached(&total, &["seal without all pages", "copy", "page copied"]);
+    reached(&total, &["copy that waits", "copy that ends early", "fork"]);
 }
 
 /// Calls in different root slots, with different objects, have no lock in common.
@@ -211,10 +232,29 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
             [0, 2],
             "has value 0, reference",
         ),
+        (Campaign::Loads, Slip::NoPublish, [0, 10], "has value"),
+        (Campaign::Loads, Slip::KernelWrites, [0, 10], "can write it"),
+        (Campaign::Loads, Slip::NoSealFlush, [0, 10], "can write it"),
+        (
+            Campaign::Loads,
+            Slip::LateSealFlush,
+            [0, 10],
+            "can write it",
+        ),
+        (
+            Campaign::Loads,
+            Slip::StaysSealed,
+            [1, 10],
+            "for the kernel",
+        ),
+        (Campaign::Loads, Slip::OldInstructions, [1, 10], "has value"),
+        (Campaign::Loads, Slip::LostHolder, [4, 5], "takes no bytes"),
+        (Campaign::Loads, Slip::EmptyCopy, [4, 5], "reference"),
     ];
     for (campaign, slip, [first, second], words) in planted {
         let parts = match campaign {
             Campaign::Forks => FORK_PARTS,
+            Campaign::Loads => LOAD_PARTS,
             _ => PARTS,
         };
         let cases = campaign.cases().unwrap();
@@ -240,6 +280,28 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
 fn fos_i2be_lab_a_region_full_of_objects_still_pays_for_a_page() {
     // It is home to the space too.
     assert_eq!(crowded_region(), Ok((8190, true)));
+}
+
+/// The pages of a large object lie in more than one node, and each of them has to be there, to be sealed and to
+/// come back.
+#[test]
+fn fos_gmu0o_3_3_lab_a_large_program_runs_as_a_whole() {
+    let outcome = large_program().unwrap();
+    assert_eq!(outcome.fault, None);
+    reached(&outcome.tally, &["seal without all pages"]);
+    assert_eq!(outcome.tally.get("loaded program"), Some(&515));
+}
+
+/// An object whose seal is refused is what it was, and so are its pages for whoever maps it.
+#[test]
+fn fos_gmu0o_3_3_lab_a_refused_seal_changes_nothing() {
+    let outcome = refused_seals().unwrap();
+    assert_eq!(outcome.fault, None);
+    let count = |class| outcome.tally.get(class).copied();
+    assert_eq!(count("seal that is refused"), Some(3));
+    assert_eq!(count("load that is refused"), Some(3));
+    assert_eq!(count("page copied"), Some(1));
+    assert_eq!(count("loaded program"), Some(2));
 }
 
 /// A refused call keeps no place and no count. An address beyond the last root slot is a fault like any other.

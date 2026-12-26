@@ -11,7 +11,8 @@
 //!
 //! Each page has a value (`fos-gmu0o.3.3`). A CPU that writes stores a new one, there and in the
 //! reference, which copies the values of the private objects in the moment of a fork. Whoever reads
-//! compares the two.
+//! compares the two. A CPU fetches instructions through a cache of its own, and what that gets is as old as
+//! the last time that the machine published the page.
 //!
 //! With a [`Slip`] the machine or a caller makes a mistake that the judge has to find.
 //!
@@ -26,7 +27,9 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use fos_frame_api::mmu;
-use fos_frame_api::space::{self, Machine, Over, PageNumber, Space, SpaceCensus, Spaces, Words};
+use fos_frame_api::space::{
+    self, Machine, Over, PageNumber, Sealed, Space, SpaceCensus, Spaces, Words,
+};
 use fos_frame_sync::{AllocBudget, IrqMask, NoopYield, YieldHook};
 use fos_lab::cpu::{self, ScheduleMode};
 use fos_nucleus_vm::shared::{
@@ -66,6 +69,9 @@ pub enum Campaign {
     /// The same with one part of [`FORK_PARTS`] each, in a space with a private and a shared object, or
     /// CPU 1 in the child that it has forked before.
     Forks,
+    /// The same with one part of [`LOAD_PARTS`] each, in a space that has forked before and has a program
+    /// that every CPU has run.
+    Loads,
 }
 
 impl Campaign {
@@ -76,6 +82,7 @@ impl Campaign {
         match self {
             Self::Pairs => Some(PARTS * PARTS),
             Self::Forks => Some(2 * FORK_PARTS * FORK_PARTS),
+            Self::Loads => Some(LOAD_PARTS * LOAD_PARTS),
             _ => None,
         }
     }
@@ -96,12 +103,21 @@ pub const PARTS: u64 = 12;
 /// read it then.
 pub const FORK_PARTS: u64 = 13;
 
+/// What a CPU does in [`Campaign::Loads`]: load a second program, seal it and run it, put a new program in the
+/// place of the first, map the object of the second for writing and write there, end that object, write
+/// or read three pages from the kernel of which the child has two, fork and use both spaces that way,
+/// unmap or protect these pages, let the program write and read them, run the first program, end the
+/// space with its objects, close the region of the mappings, or seal the second program too early.
+pub const LOAD_PARTS: u64 = 14;
+
 const PLACES: Places = Places {
     spaces: 5,
     roots: ROOTS,
-    objects: 13,
+    objects: 14,
     regions: 5,
 };
+/// The scripts put new objects in so many slots. Behind these are the ones of forks.
+const OURS: usize = 7;
 
 /// Pages of code in the image, and the value of the first. The object of code has some of them.
 const CODE: u64 = 640;
@@ -132,6 +148,18 @@ pub enum Slip {
     StaysWritable,
     /// A copy has zeros and not the contents of the page.
     EmptyCopy,
+    /// A page is sealed, and instruction fetches do not get what was written to it.
+    NoPublish,
+    /// The kernel can still write to a page that is sealed.
+    KernelWrites,
+    /// A flush for sealed pages lets the CPUs keep the instructions that they have.
+    OldInstructions,
+    /// It asks no other CPU to forget the kernel's old translations.
+    NoSealFlush,
+    /// It does not wait for the others.
+    LateSealFlush,
+    /// The kernel cannot write to a page again that was sealed.
+    StaysSealed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -147,6 +175,19 @@ pub struct Page(usize, space::Page);
 
 /// When the reference gave up a translation that is still in a table or a TLB.
 type Revoked = Option<u64>;
+
+/// The kernel's own mapping of a page: whether it allows writes, and since when. A CPU that has forgotten
+/// its translations later than that has no other one.
+#[derive(Clone, Copy, Default)]
+struct Kernel {
+    is_sealed: bool,
+    since: u64,
+}
+
+/// A CPU is asked to forget the kernel's translations, and not those of a space.
+const KERNEL: usize = usize::MAX;
+/// No CPU waits for the answer.
+const NOBODY: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
@@ -179,6 +220,11 @@ enum What {
     DestroyObject(ObjectKey),
     /// The new space is at home in this region.
     Fork(SpaceKey, RegionKey),
+    /// Copy these bytes of a program into the kernel, or write them there.
+    Copy(SpaceKey, Span, Access),
+    /// Write into an object, from the beginning of the first of these pages to the first word of the last.
+    Load(ObjectKey, Span),
+    Seal(ObjectKey),
 }
 
 impl What {
@@ -192,8 +238,29 @@ impl What {
             Self::DestroySpace(_) => "space destroyed",
             Self::DestroyObject(_) => "object destroyed",
             Self::Fork(..) => "fork",
+            Self::Copy(..) => "copy",
+            Self::Load(..) => "load",
+            Self::Seal(_) => "seal",
         }
     }
+
+    /// The bytes that it copies, and whether it writes them.
+    fn bytes(&self) -> Option<(Span, bool)> {
+        match *self {
+            Self::Copy(_, span, access) => Some((span, access == Access::Write)),
+            Self::Load(_, (first, end)) => Some(((first * PAGE, (end - 1) * PAGE + WORD), true)),
+            _ => None,
+        }
+    }
+}
+
+/// The word at the beginning of a page is its value.
+const WORD: u64 = 8;
+
+/// Page `number` of those that a range of bytes meets, and the bytes of the range in it.
+fn part_of(span: Span, number: u64) -> (u64, Span) {
+    let page = (span.0 & !(PAGE - 1)) + number * PAGE;
+    (page, (span.0.max(page), span.1.min(page + PAGE)))
 }
 
 /// A call that has not returned yet.
@@ -207,8 +274,11 @@ struct Call {
     removed: u64,
     /// The ranges in which other CPUs may still use what this call revoked, and when it did.
     leaves: Vec<(usize, Span, u64)>,
-    /// The private objects of a space, each with its copy in the fork.
+    /// The private objects of a space, each with its copy in the fork, or an object and what it is after a seal.
     born: Vec<(ObjectId, ObjectId)>,
+    /// How many pages it has copied, and what it writes, or has read as the reference has it.
+    copied: u64,
+    bytes: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -230,6 +300,12 @@ struct Processor {
     copied: Option<(usize, usize)>,
     /// What its last fork has made: the space and its private objects.
     forked: Option<(SpaceKey, Vec<ObjectKey>)>,
+    /// What its last seal has made.
+    sealed: Option<(ObjectKey, Rights)>,
+    /// The value of each page from which it has fetched instructions, as it was then.
+    instructions: BTreeMap<usize, u64>,
+    /// When it last forgot the kernel's translations.
+    forgot: u64,
     call: Option<Call>,
     /// At its last step it had its interrupts masked.
     masked: bool,
@@ -261,8 +337,10 @@ struct Object {
     home: RegionId,
     /// The only space that can map it.
     owner: Option<SpaceKey>,
+    pages: u64,
     /// It is [`OBJECT_OF_CODE`].
     is_code: bool,
+    is_sealed: bool,
     life: Life,
 }
 
@@ -282,14 +360,22 @@ struct World {
     /// Tables that [`Slip::EarlyTable`] has given back.
     early: BTreeSet<usize>,
     pages_left: usize,
+    /// After so many the machine leaves the pages as they are that it should seal.
+    seals_left: usize,
     /// How many holders each page has, and its value. Those of code come last.
     pages: Vec<(u32, u64)>,
+    /// The value that an instruction fetch gets from each page, if the CPU does not have it itself.
+    fetched: Vec<u64>,
+    kernel: Vec<Kernel>,
     /// The value that was stored last.
     stored: u64,
     /// Where each space begins and ends.
     ends: Span,
     cpus: Vec<Processor>,
     model: Vm,
+    /// A region, a space and its area that only the reference has. There it gets the pages of an object
+    /// that no space maps.
+    aside: (RegionId, SpaceId, AreaId),
     spaces: Vec<(SpaceKey, SpaceId, AreaId, Life)>,
     objects: Vec<Object>,
     regions: Vec<(RegionKey, RegionId, Life)>,
@@ -369,7 +455,6 @@ impl World {
         objects.any(|object| object.id == id && object.owner.is_some())
     }
 
-    /// A map of a private object in another space, or while the object is mapped already.
     fn is_code(&self, page: usize) -> bool {
         page + CODE as usize >= self.pages.len()
     }
@@ -384,6 +469,46 @@ impl World {
         self.backing.get(&key).copied()
     }
 
+    /// Whether the page belongs to an object that was sealed.
+    fn is_sealed(&self, page: usize) -> bool {
+        let mut keys = self.backing.iter().filter(|(_, frame)| **frame == page);
+        let sealed = |id: ObjectId| self.objects.iter().any(|o| o.id == id && o.is_sealed);
+        keys.any(|(key, _)| sealed(key.0))
+    }
+
+    fn is_mapped(&self, id: ObjectId) -> bool {
+        self.model.mappings().any(|(_, m)| m.object == id)
+    }
+
+    /// Every rule that refuses to load or seal this object as it is.
+    fn refusals(&self, what: &What) -> Vec<VmError> {
+        let (What::Load(key, _) | What::Seal(key)) = *what else {
+            return Vec::new();
+        };
+        let Some(object) = self.object(key) else {
+            return Vec::new();
+        };
+        let mut rules = Vec::new();
+        if self.is_mapped(object.id) {
+            rules.push(VmError::Busy);
+        }
+        let (first, end) = match *what {
+            What::Load(_, pages) => pages,
+            _ => (0, object.pages),
+        };
+        let mut there = self.backing.range((object.id, first)..(object.id, end));
+        let count = there.clone().count() as u64;
+        let shared = there.any(|(_, &page)| self.pages[page].0 > 1);
+        if object.is_code || object.is_sealed || shared {
+            rules.push(VmError::Rule);
+        }
+        if count != object.pages && matches!(what, What::Seal(_)) {
+            rules.push(VmError::Range);
+        }
+        rules
+    }
+
+    /// A map of a private object in another space, or while the object is mapped already.
     fn breaks_ownership(&self, what: &What) -> (bool, bool) {
         let What::Map(space, request) = what else {
             return (false, false);
@@ -392,8 +517,7 @@ impl World {
         let Some((id, owner)) = object.and_then(|o| Some((o.id, o.owner?))) else {
             return (false, false);
         };
-        let mapped = self.model.mappings().any(|(_, m)| m.object == id);
-        (owner != *space, mapped)
+        (owner != *space, self.is_mapped(id))
     }
 
     fn life_of_space(&self, key: SpaceKey) -> Life {
@@ -409,12 +533,15 @@ impl World {
                     .max(self.life_of_region(request.region))
                     != Life::Live
             }
-            What::Unmap(space, ..) | What::Protect(space, ..) | What::Fault(space, ..) => {
-                self.life_of_space(*space) != Life::Live
-            }
+            What::Unmap(space, ..)
+            | What::Protect(space, ..)
+            | What::Fault(space, ..)
+            | What::Copy(space, ..) => self.life_of_space(*space) != Life::Live,
             What::CloseRegion(region) => self.life_of_region(*region) == Life::Gone,
             What::DestroySpace(space) => self.life_of_space(*space) == Life::Gone,
-            What::DestroyObject(object) => self.life_of_object(*object) != Life::Live,
+            What::DestroyObject(object) | What::Load(object, _) | What::Seal(object) => {
+                self.life_of_object(*object) != Life::Live
+            }
             What::Fork(space, region) => {
                 self.life_of_space(*space).max(self.life_of_region(*region)) != Life::Live
             }
@@ -436,7 +563,16 @@ impl World {
     }
 
     fn forget(&mut self, cpu: usize, place: usize, span: Span) {
+        let keeps = self.slip == Slip::OldInstructions;
         let cpu = &mut self.cpus[cpu];
+        if place == KERNEL {
+            self.clock += 1;
+            cpu.forgot = self.clock;
+            if !keeps {
+                cpu.instructions.clear();
+            }
+            return;
+        }
         cpu.tlb
             .retain(|entry| entry.place != place || !contains(span, entry.page));
         cpu.near
@@ -447,7 +583,30 @@ impl World {
     fn answer(&mut self, cpu: usize) {
         for (from, place, span) in std::mem::take(&mut self.cpus[cpu].asked) {
             self.forget(cpu, place, span);
-            self.cpus[from].waits -= 1;
+            if from != NOBODY {
+                self.cpus[from].waits -= 1;
+            }
+        }
+    }
+
+    /// The kernel writes to a page on CPU `cpu`. It must not meet a translation that allows none.
+    fn judge_kernel_write(&mut self, cpu: usize, page: usize) {
+        let kernel = self.kernel[page];
+        if kernel.is_sealed || kernel.since > self.cpus[cpu].forgot {
+            self.blame(|| {
+                format!("CPU {cpu} can stop when it writes page {page:x} for the kernel")
+            });
+        }
+    }
+
+    /// Programs can run a page from now on. No CPU can write there for the kernel.
+    fn judge_code(&mut self, page: usize) {
+        let kernel = self.kernel[page];
+        let writer = self.cpus.iter().position(|cpu| cpu.forgot < kernel.since);
+        if !kernel.is_sealed || writer.is_some() {
+            self.blame(|| {
+                format!("page {page:x} is code, and the kernel can write it: {writer:?}")
+            });
         }
     }
 
@@ -474,7 +633,7 @@ impl World {
         let places: BTreeSet<_> = cached.map(|entry| entry.place).collect();
         let left = self.pages[page].0;
         // The spaces share an object of code, and it is one holder.
-        let shares = self.is_code(page) && left != 0;
+        let shares = left != 0 && (self.is_code(page) || self.is_sealed(page));
         if places.len() > left as usize && !shares {
             self.blame(|| {
                 format!("page {page:x} has {left} holders left, and spaces {places:?} reach it")
@@ -523,17 +682,190 @@ impl World {
             let space = spaces.find(|space| space.0.place() == entry.place);
             let found = space.and_then(|space| self.mapped(space.1, entry.page));
             if let Some(key) = found.map(|(mapping, number)| (mapping.object, number)) {
-                self.compare_value(cpu, entry.page, key, entry.frame);
+                let mut value = self.pages[entry.frame].1;
+                if access == Access::Execute {
+                    let fetched = self.fetched[entry.frame];
+                    let own = &mut self.cpus[cpu].instructions;
+                    value = *own.entry(entry.frame).or_insert(fetched);
+                    if !self.is_code(entry.frame) {
+                        self.count("loaded program");
+                    }
+                }
+                self.compare_value(cpu, entry.page, key, value);
             }
         }
     }
 
-    fn compare_value(&mut self, cpu: usize, page: u64, key: (ObjectId, u64), frame: usize) {
+    /// The value of an object page in the reference.
+    fn value_of(&self, key: (ObjectId, u64)) -> u64 {
         let code = self.backing(key).filter(|page| self.is_code(*page));
         let code = code.map(|_| CODE_VALUE + OBJECT_OF_CODE.0 + key.1);
-        let value = self.values.get(&key).copied();
-        let wanted = code.or(value).unwrap_or(0);
-        let value = self.pages[frame].1;
+        code.or(self.values.get(&key).copied()).unwrap_or(0)
+    }
+
+    /// The machine reads or writes these bytes of a page for the call of `cpu`. The reference says which
+    /// page that has to be, and what is in it then.
+    fn copies(&mut self, cpu: usize, frame: usize, bytes: Span, writes: bool) {
+        let Some(mut call) = self.cpus[cpu].call.take() else {
+            return self.blame(|| format!("CPU {cpu}: a copy without a call"));
+        };
+        let (span, _) = call.what.bytes().unwrap_or_default();
+        let (page, part) = part_of(span, call.copied);
+        let key = match call.what {
+            What::Copy(space, _, access) if writes == (access == Access::Write) => {
+                let space = self.space(space).map(|space| space.1);
+                let found = space.and_then(|space| self.mapped(space, page));
+                let found = found.filter(|(m, _)| m.perm != Perm::None);
+                let found = found.filter(|(m, _)| !writes || m.perm.writable());
+                found.map(|(mapping, number)| (mapping.object, number))
+            }
+            What::Load(object, _) if writes => self.loads(object, page / PAGE, frame),
+            _ => None,
+        };
+        let changes = self.pages[frame].0 == 1 && !self.is_code(frame) && !self.is_sealed(frame);
+        let right = key.and_then(|key| self.backing(key)) == Some(frame);
+        if !right || (writes && !changes) || (page + bytes.0, page + bytes.1) != part {
+            let (what, holders) = (call.what, self.pages[frame].0);
+            self.blame(|| {
+                format!(
+                    "CPU {cpu}: {what:x?} copies {bytes:?} of page {frame:x}, which has {holders} holders"
+                )
+            });
+        } else if let Some(key) = key {
+            let mut word = self.value_of(key).to_le_bytes();
+            for (address, byte) in (page..).zip(&mut word) {
+                if contains(part, address) {
+                    let other = &mut call.bytes[(address - span.0) as usize];
+                    if writes {
+                        *byte = *other;
+                    } else {
+                        *other = *byte;
+                    }
+                }
+            }
+            if writes {
+                self.values.insert(key, u64::from_le_bytes(word));
+            }
+        }
+        call.copied += 1;
+        if part.1 == span.1 {
+            let all = matches!(call.what, What::Copy(..)).then_some((span.1 - span.0) * 8);
+            call.answer = Some(Ok(all.unwrap_or(0)));
+        }
+        self.cpus[cpu].call = Some(call);
+    }
+
+    /// A load has this page of an object. The reference gets one too if it is new.
+    fn loads(&mut self, object: ObjectKey, number: u64, frame: usize) -> Option<(ObjectId, u64)> {
+        let object = self.object(object)?;
+        let (key, is_private) = ((object.id, number), object.owner.is_some());
+        if object.life != Life::Live || number >= object.pages {
+            return None;
+        }
+        if is_private && self.is_mapped(key.0) {
+            return None;
+        }
+        if self.backing(key).is_none() {
+            self.commit(key, Perm::RW).ok()?;
+            self.backing.insert(key, frame);
+        }
+        Some(key)
+    }
+
+    /// The reference gives an object its page. For that it maps it aside.
+    fn commit(&mut self, (object, number): (ObjectId, u64), perm: Perm) -> Result<(), VmError> {
+        let (alloc, (region, space, area)) = (&mut unlimited(), self.aside);
+        let rights = Rights::MAP_READ.union(Rights::MAP_WRITE);
+        let request = MapRequest {
+            start: ROOT,
+            len: PAGE,
+            offset: number * PAGE,
+            perm,
+            sharing: Sharing::Shared,
+            region,
+        };
+        let handle = ObjectHandle { object, rights };
+        self.model.vm_map(area, handle, request, alloc)?;
+        let access = [Access::Read, Access::Write][usize::from(perm.writable())];
+        let got = self.model.fault(space, ROOT, access, alloc)?;
+        self.model.vm_unmap(area, ROOT, PAGE, alloc)?;
+        let new = matches!(got, vm::Resolved::Mapped { committed, .. } if committed);
+        new.then_some(()).ok_or(VmError::Rule)
+    }
+
+    /// The reference has a new object with the same pages, and the old one is gone.
+    fn seal(&mut self, what: &What) -> Result<(ObjectId, ObjectId), VmError> {
+        if let Some(rule) = self.refusals(what).first() {
+            return Err(*rule);
+        }
+        let What::Seal(key) = *what else {
+            return Err(VmError::Rule);
+        };
+        let object = self.object(key).ok_or(VmError::Stale)?;
+        let (old, home, pages) = (object.id, object.home, object.pages);
+        let handle = ObjectHandle {
+            object: old,
+            rights: Rights::READ,
+        };
+        let new = self.model.vmo_seal(handle, true, &mut unlimited())?.object;
+        for page in 0..pages {
+            self.commit((new, page), Perm::R)?;
+            let frame = self.backing.remove(&(old, page)).ok_or(VmError::Range)?;
+            self.backing.insert((new, page), frame);
+            if let Some(value) = self.values.remove(&(old, page)) {
+                self.values.insert((new, page), value);
+            }
+        }
+        self.model.vmo_destroy(old)?;
+        self.objects.push(Object {
+            key: None,
+            id: new,
+            home,
+            owner: None,
+            pages,
+            is_code: false,
+            is_sealed: true,
+            life: Life::Live,
+        });
+        Ok((old, new))
+    }
+
+    /// The seal of `cpu` returns with this key.
+    fn name_sealed(&mut self, cpu: usize, made: (ObjectKey, Rights)) {
+        let call = self.cpus[cpu].call.as_ref();
+        let born = call.and_then(|call| call.born.first().copied());
+        let mut objects = self.objects.iter_mut();
+        let object = born.and_then(|born| objects.find(|o| o.id == born.1 && o.key.is_none()));
+        let rights = Rights::READ.union(Rights::MAP_READ);
+        match object {
+            Some(object) if made.1 == rights.union(Rights::EXECUTE) => object.key = Some(made.0),
+            _ => self.blame(|| format!("CPU {cpu}: {made:?} is the seal of nothing")),
+        }
+        self.cpus[cpu].sealed = Some(made);
+    }
+
+    /// The step of a copy in which its next page is settled.
+    fn copy_step(
+        &mut self,
+        cpu: usize,
+        call: &mut Call,
+        (space, span, access): (SpaceKey, Span, Access),
+    ) {
+        let (page, part) = part_of(span, call.copied);
+        match self.ask_model(&What::Fault(space, page, access)) {
+            Ok(event @ 0..2) => call.answer = Some(Ok((part.0 - span.0) * 8 + 1 + event)),
+            Ok(found) => {
+                if self.check_page(cpu, space, page, found == 3) {
+                    let leaves = self.revoke(space.place(), (page, page + PAGE));
+                    call.leaves.push(leaves);
+                }
+            }
+            Err(error) => call.answer = Some(Err(error)),
+        }
+    }
+
+    fn compare_value(&mut self, cpu: usize, page: u64, key: (ObjectId, u64), value: u64) {
+        let wanted = self.value_of(key);
         if value != wanted {
             self.blame(|| format!("CPU {cpu}: {page:#x} has value {value}, reference {wanted}"));
         }
@@ -632,6 +964,20 @@ impl World {
             company = true;
             call.company = true;
         }
+        // Each word that it writes is a new one. The other bytes belong to no word.
+        let (span, writes) = what.bytes().unwrap_or_default();
+        let mut bytes = vec![if writes { 0xEE } else { 0 }; (span.1 - span.0) as usize];
+        for page in (span.0 & !(PAGE - 1)..span.1)
+            .step_by(PAGE as usize)
+            .filter(|_| writes)
+        {
+            self.stored += 1;
+            for (address, byte) in (page..).zip(self.stored.to_le_bytes()) {
+                if contains(span, address) {
+                    bytes[(address - span.0) as usize] = byte;
+                }
+            }
+        }
         self.cpus[cpu].cleared = false;
         self.cpus[cpu].copied = None;
         self.cpus[cpu].call = Some(Call {
@@ -642,6 +988,8 @@ impl World {
             removed: 0,
             leaves: Vec::new(),
             born: Vec::new(),
+            copied: 0,
+            bytes,
         });
     }
 
@@ -705,8 +1053,8 @@ impl World {
                 self.values.retain(|key, _| key.0 != object);
                 Ok(0)
             }
-            // See `fork`. It is never refused there.
-            What::Fork(..) => Ok(0),
+            // See `fork`, `copy_step`, `copies` and `seal`.
+            What::Fork(..) | What::Copy(..) | What::Load(..) | What::Seal(_) => Ok(0),
         }
     }
 
@@ -736,7 +1084,8 @@ impl World {
                 pair.1
             } else if self.is_private(m.object) {
                 let source = self.objects.iter().find(|object| object.id == m.object);
-                let home = source.ok_or(VmError::Stale)?.home;
+                let source = source.ok_or(VmError::Stale)?;
+                let (home, pages) = (source.home, source.pages);
                 let handle = ObjectHandle {
                     object: m.object,
                     rights: Rights::READ,
@@ -747,7 +1096,9 @@ impl World {
                     id,
                     home,
                     owner: Some(child),
+                    pages,
                     is_code: false,
+                    is_sealed: false,
                     life: Life::Live,
                 });
                 born.push((m.object, id));
@@ -814,7 +1165,7 @@ impl World {
                 let mut spaces = self.spaces.iter_mut().rev();
                 spaces.find(|s| s.0 == *key).expect("made here").3 = now;
             }
-            What::DestroyObject(key) => {
+            What::DestroyObject(key) | What::Seal(key) => {
                 let mut objects = self.objects.iter_mut().rev();
                 let object = objects.find(|o| o.key == Some(*key));
                 object.expect("made here").life = now;
@@ -852,6 +1203,11 @@ impl World {
                 if matches!(call.what, What::DestroyObject(_)) {
                     call.answer = Some(self.ask_model(&call.what));
                 }
+                if matches!(call.what, What::Seal(_)) {
+                    let sealed = self.seal(&call.what);
+                    call.born.extend(sealed.ok());
+                    call.answer = Some(sealed.map(|_| 0));
+                }
             }
             Step::Removed { space, start, end } => {
                 let met = self.meets(space, (start, end));
@@ -876,6 +1232,9 @@ impl World {
                 if self.slip != Slip::TwoSteps {
                     self.blame(|| format!("CPU {cpu}: {:x?} took effect twice", call.what));
                 }
+            }
+            Step::Answer if let What::Copy(space, span, access) = call.what => {
+                self.copy_step(cpu, &mut call, (space, span, access));
             }
             Step::Answer => {
                 let broken = self.breaks_ownership(&call.what);
@@ -941,9 +1300,15 @@ impl World {
             });
         }
         if let (Some(key), Some(frame)) = (key, installed) {
-            self.compare_value(cpu, page, key, frame);
+            self.compare_value(cpu, page, key, self.pages[frame].1);
         }
         is_copy
+    }
+
+    /// What the call of `cpu` writes, or has read.
+    fn bytes_of(&self, cpu: usize) -> Vec<u8> {
+        let call = self.cpus[cpu].call.as_ref();
+        call.map_or(Vec::new(), |call| call.bytes.clone())
     }
 
     /// Whether a fork of this space can lack a place.
@@ -976,6 +1341,22 @@ impl World {
                 self.count("parked");
                 call.company
             }
+            // The same with the bytes that it has copied before.
+            (None, Ok(code)) if matches!(call.what, What::Copy(..)) && code % 8 == 4 => {
+                self.count("copy that waits");
+                let (span, _) = call.what.bytes().unwrap_or_default();
+                call.company && code / 8 == part_of(span, call.copied).1.0 - span.0
+            }
+            (None, Err(error @ (VmError::Busy | VmError::Rule | VmError::Range)))
+                if matches!(call.what, What::Load(..) | What::Seal(_)) =>
+            {
+                self.count(match (call.what, error) {
+                    (What::Load(..), _) => "load that is refused",
+                    (_, VmError::Range) => "seal without all pages",
+                    _ => "seal that is refused",
+                });
+                call.company || self.refusals(&call.what).contains(&error)
+            }
             (None, Ok(_) | Err(VmError::Overlap)) => false,
             (None, Err(VmError::Stale)) => self.is_dead(&call.what),
             (None, Err(VmError::Busy)) => {
@@ -994,7 +1375,10 @@ impl World {
                 self.short
                     && !matches!(
                         call.what,
-                        What::CloseRegion(_) | What::DestroySpace(_) | What::DestroyObject(_)
+                        What::CloseRegion(_)
+                            | What::DestroySpace(_)
+                            | What::DestroyObject(_)
+                            | What::Seal(_)
                     )
             }
             (None, Err(VmError::Limit)) => {
@@ -1016,7 +1400,13 @@ impl World {
                 expected == got || expected == Err(VmError::Stale)
             }
         };
-        if !right || (call.late && got.is_ok()) {
+        // What was gone before the call began will not come back. So nobody has to wait for it.
+        let waits = got == Err(VmError::Busy)
+            && matches!(
+                call.what,
+                What::Load(..) | What::Seal(_) | What::DestroyObject(_)
+            );
+        if !right || (call.late && (got.is_ok() || waits)) {
             let state = (call.late, call.company, call.answer);
             self.blame(|| {
                 format!(
@@ -1075,6 +1465,7 @@ struct Ram {
     /// What is in each page, once it has been taken.
     words: Vec<OnceLock<Box<Words>>>,
     records: Vec<AtomicU64>,
+    sealed: Sealed,
     world: Mutex<World>,
 }
 
@@ -1099,6 +1490,17 @@ impl Port {
         &self.words(page)[index]
     }
 
+    fn wait_for_answers(&self, cpu: usize, pause: &mut dyn FnMut()) {
+        loop {
+            let world = self.world();
+            if world.cpus[cpu].waits == 0 || world.fault.is_some() {
+                break;
+            }
+            drop(world);
+            pause();
+        }
+    }
+
     /// An entry as the judge has it. One that has been cleared is empty there.
     fn shows(&self, table: PageNumber, index: usize) -> Option<Entry> {
         let entry = self.word(table, index).load(SeqCst);
@@ -1106,7 +1508,13 @@ impl Port {
             return Some(Entry::Empty);
         }
         let page = self.page_at(entry & ADDRESS)?;
-        let is_table = self.record(page).load(SeqCst) >> 62 == 2;
+        // A page of code is not in the pool, so it is no table.
+        let table = self
+            .world()
+            .tables
+            .get(page.0 as usize)
+            .map(|table| table[0]);
+        let is_table = table.is_some_and(|first| first != Entry::Poison);
         let perm = match (entry & WRITES != 0, entry & RUNS != 0) {
             (writes, false) => [Perm::R, Perm::RW][usize::from(writes)],
             (false, true) => Perm::RX,
@@ -1140,6 +1548,8 @@ impl Machine for Port {
             return None;
         };
         world.taken = page;
+        // It is a page of zeros because somebody has written them.
+        world.judge_kernel_write(CPU.get(), page);
         world.pages[page].1 = 0;
         if let Some(words) = self.words[page].get() {
             words.iter().for_each(|word| word.store(0, SeqCst));
@@ -1157,6 +1567,9 @@ impl Machine for Port {
         let cpu = world.cpus.iter().position(reaches);
         if let Some(cpu) = cpu.filter(|_| world.whole) {
             world.blame(|| format!("page {page:x} goes to the pool, and CPU {cpu} reaches it"));
+        }
+        for cpu in 0..world.cpus.len() {
+            world.judge_kernel_write(cpu, page);
         }
         world.pool.push(page);
     }
@@ -1199,17 +1612,75 @@ impl Machine for Port {
         ROOTS
     }
 
-    fn read(&self, page: PageNumber, _at: usize, into: &mut [u8]) {
-        into.fill(self.world().pages[page.0 as usize].1 as u8);
+    fn read(&self, page: PageNumber, at: usize, into: &mut [u8]) {
+        let word = self.world().pages[page.0 as usize].1.to_le_bytes();
+        for (at, into) in (at..).zip(into) {
+            *into = word.get(at).copied().unwrap_or(0);
+        }
     }
 
-    fn write(&self, page: PageNumber, _at: usize, from: &[u8]) {
-        let value = from.first().copied().unwrap_or(0);
-        self.world().pages[page.0 as usize].1 = value.into();
+    fn write(&self, page: PageNumber, at: usize, from: &[u8]) {
+        let mut world = self.world();
+        world.judge_kernel_write(CPU.get(), page.0 as usize);
+        let value = &mut world.pages[page.0 as usize].1;
+        let mut word = value.to_le_bytes();
+        for (at, from) in word.iter_mut().skip(at).zip(from) {
+            *at = *from;
+        }
+        *value = u64::from_le_bytes(word);
+    }
+
+    fn sealed(&self) -> &Sealed {
+        &self.sealed
+    }
+
+    fn seal(&self, page: PageNumber) {
+        let mut world = self.world();
+        let page = page.0 as usize;
+        let user = world
+            .cpus
+            .iter()
+            .position(|cpu| cpu.tlb.iter().any(|e| e.frame == page));
+        if let Some(cpu) = user {
+            world.blame(|| format!("page {page:x} is sealed, and CPU {cpu} uses it"));
+        }
+        if world.slip != Slip::NoPublish {
+            world.fetched[page] = world.pages[page].1;
+        }
+        if world.slip != Slip::KernelWrites {
+            world.change_kernel(page, true);
+        }
+    }
+
+    fn unseal(&self, page: PageNumber) {
+        let mut world = self.world();
+        if world.slip != Slip::StaysSealed {
+            world.change_kernel(page.0 as usize, false);
+        }
+    }
+
+    fn drop_kernel_translations(&self, cpu: usize, pause: &mut dyn FnMut()) {
+        {
+            let mut world = self.world();
+            world.count("flush for sealed pages");
+            world.forget(cpu, KERNEL, ALL);
+            for other in (0..world.cpus.len()).filter(|&other| other != cpu) {
+                if world.alone {
+                    world.forget(other, KERNEL, ALL);
+                } else if world.slip == Slip::LateSealFlush {
+                    world.cpus[other].asked.push((NOBODY, KERNEL, ALL));
+                } else if world.slip != Slip::NoSealFlush {
+                    world.cpus[other].asked.push((cpu, KERNEL, ALL));
+                    world.cpus[cpu].waits += 1;
+                }
+            }
+        }
+        self.wait_for_answers(cpu, pause);
     }
 
     fn copy(&self, from: PageNumber, to: PageNumber) {
         let mut world = self.world();
+        world.judge_kernel_write(CPU.get(), to.0 as usize);
         let empty = world.slip == Slip::EmptyCopy;
         let value = world.pages[from.0 as usize].1;
         world.pages[to.0 as usize].1 = if empty { 0 } else { value };
@@ -1248,14 +1719,7 @@ impl Machine for Port {
                 }
             }
         }
-        loop {
-            let world = self.world();
-            if world.cpus[cpu].waits == 0 || world.fault.is_some() {
-                break;
-            }
-            drop(world);
-            pause();
-        }
+        self.wait_for_answers(cpu, pause);
     }
 }
 
@@ -1274,6 +1738,13 @@ fn over(above: Above<'_, Sheet>) -> (Place, Over<'_>) {
 }
 
 impl World {
+    /// The kernel's own mapping of the page changes in the tables, and the CPUs keep what they have.
+    fn change_kernel(&mut self, page: usize, is_sealed: bool) {
+        self.clock += 1;
+        let since = self.clock;
+        self.kernel[page] = Kernel { is_sealed, since };
+    }
+
     fn table(&mut self, place: Place) -> &mut Vec<Entry> {
         match place {
             Place::Top(place) => &mut self.tops[place],
@@ -1335,6 +1806,7 @@ impl Board {
             let wanted = SpaceCensus {
                 tables: places.len() as u32,
                 memory: memory.filter(|&page| world.pages[page].0 != 0).count() as u32,
+                sealed: world.kernel.iter().filter(|page| page.is_sealed).count() as u32,
                 holders: world.pages.iter().map(|page| u64::from(page.0)).sum(),
                 ..SpaceCensus::default()
             };
@@ -1494,7 +1966,8 @@ impl Hardware for Board {
         let real = self.spaces.is_shared(&page.1);
         let mut world = self.world();
         // Code counts as shared, so whoever wants to write to it gets a copy.
-        let shared = world.pages[page.0].0 > 1 || world.is_code(page.0);
+        let is_fixed = world.is_code(page.0) || world.kernel[page.0].is_sealed;
+        let shared = world.pages[page.0].0 > 1 || is_fixed;
         if world.whole && shared != real {
             world.blame(|| format!("page {:x} is shared: {shared}, and {real}", page.0));
         }
@@ -1508,12 +1981,70 @@ impl Hardware for Board {
             world.count("page copied");
             let (holders, new) = (world.pages[from.0].0, world.pages[to.0].0);
             let alone = world.cpus[me].call.as_ref().is_some_and(|c| !c.company);
-            if holders == 0 || new != 1 || holders == 1 && alone {
+            // The page can be sealed although the object could not be.
+            let needless = holders == 1 && alone && !world.kernel[from.0].is_sealed;
+            if holders == 0 || new != 1 || needless {
                 world.blame(|| format!("CPU {me} copies {:x} with {holders} holders", from.0));
             }
             world.cpus[me].copied = Some((from.0, to.0));
         }
         self.spaces.copy(&from.1, &mut to.1);
+    }
+
+    fn read(&self, page: &Page, at: usize, into: &mut [u8]) {
+        let bytes = (at as u64, (at + into.len()) as u64);
+        self.world().copies(CPU.get(), page.0, bytes, false);
+        if !self.spaces.read(&page.1, at, into) {
+            let mut world = self.world();
+            world.blame(|| format!("page {:x} has no bytes {bytes:?}", page.0));
+        }
+    }
+
+    fn write(&self, page: &Page, at: usize, from: &[u8]) {
+        let bytes = (at as u64, (at + from.len()) as u64);
+        self.world().copies(CPU.get(), page.0, bytes, true);
+        if !self.spaces.write(&page.1, at, from) {
+            let mut world = self.world();
+            world.blame(|| format!("page {:x} takes no bytes {bytes:?}", page.0));
+        }
+    }
+
+    fn seal(&self, page: &mut Page) {
+        let works = {
+            let mut world = self.world();
+            let left = world.seals_left;
+            world.seals_left = left.saturating_sub(1);
+            left != 0
+        };
+        if works {
+            self.spaces.seal(&mut page.1);
+        }
+    }
+
+    fn flush_sealed<M: IrqMask>(&self, at: At<'_, M>) {
+        at.hook.yield_at("vm_flush");
+        if at.mask.is_masked() {
+            let mut world = self.world();
+            world.blame(|| format!("CPU {} waits for the others with interrupts masked", at.cpu));
+        }
+        Hardware::flush_sealed(&self.spaces, at);
+    }
+
+    fn is_code(&self, page: &Page) -> bool {
+        let real = self.spaces.is_code(&page.1);
+        let mut world = self.world();
+        if real && !world.is_code(page.0) {
+            world.judge_code(page.0);
+        }
+        real
+    }
+
+    fn reclaim<M: IrqMask>(&self, at: At<'_, M>) {
+        if at.mask.is_masked() {
+            let mut world = self.world();
+            world.blame(|| format!("CPU {} can wait here with interrupts masked", at.cpu));
+        }
+        Hardware::reclaim(&self.spaces, at);
     }
 
     fn link(&self, above: Above<'_, Sheet>, index: usize, below: &mut Sheet) {
@@ -1558,8 +2089,12 @@ impl Hardware for Board {
             } else {
                 "page of memory"
             });
-            if perm.writable() && is_code || perm.executable() && !is_code {
+            let is_fixed = is_code || world.is_sealed(page.0);
+            if perm.writable() && is_fixed || perm.executable() && !is_fixed {
                 world.blame(|| format!("page {:x} gets {perm:?}, so code can change", page.0));
+            }
+            if perm.executable() && !is_code {
+                world.judge_code(page.0);
             }
             let entry = &mut world.tables[leaf.0][index];
             let old = std::mem::replace(entry, Entry::Page(page.0, perm, None));
@@ -1757,6 +2292,43 @@ fn call<M: IrqMask>(
         What::Fork(space, region) => core.fork(at, space, region, alloc).map(|forked| {
             let mut world = core.hardware().world();
             world.name_objects(at.cpu, forked.space, &forked.objects);
+            0
+        }),
+        What::Copy(space, span, access) => {
+            let mut bytes = core.hardware().world().bytes_of(at.cpu);
+            let copied = if access == Access::Write {
+                core.write(at, space, span.0, &bytes, alloc)
+            } else {
+                // Nothing in the simulated memory has this value.
+                bytes.fill(0x55);
+                core.read(at, space, span.0, &mut bytes, alloc)
+            };
+            if let (Ok(copied), true) = (copied, access != Access::Write) {
+                let mut world = core.hardware().world();
+                let mut wanted = world.bytes_of(at.cpu);
+                wanted[copied.bytes..].fill(0x55);
+                if bytes != wanted {
+                    world.blame(|| format!("CPU {}: {what:x?} gets other bytes", at.cpu));
+                }
+            }
+            copied.map(|copied| {
+                let code = match copied.stopped {
+                    None => 0,
+                    Some(Resolved::Event(vm::FaultEvent::NoMapping)) => 1,
+                    Some(Resolved::Event(_)) => 2,
+                    Some(Resolved::Parked) => 4,
+                    Some(Resolved::Mapped { .. }) => 7,
+                };
+                copied.bytes as u64 * 8 + code
+            })
+        }
+        What::Load(object, (first, _)) => {
+            let bytes = core.hardware().world().bytes_of(at.cpu);
+            let loaded = core.object_write(at, object, first * PAGE, &bytes, alloc);
+            loaded.map(|()| 0)
+        }
+        What::Seal(object) => core.object_seal(at, object).map(|made| {
+            core.hardware().world().name_sealed(at.cpu, made);
             0
         }),
     };
@@ -1969,9 +2541,9 @@ impl<M: IrqMask> Script<'_, M> {
             }
         }
         let home = slots.regions[pick % slots.regions.len()];
-        // Behind these are the ones of forks. They come with a fork only.
+        // The others come with a fork only.
         let mixed = matches!(self.campaign, Campaign::Mixed | Campaign::Short);
-        let ours = if mixed { 6 } else { slots.objects.len() };
+        let ours = if mixed { OURS } else { slots.objects.len() };
         for at in 0..ours {
             if world.life_of_object(slots.objects[at].0) == Life::Gone {
                 let owner = (3..5).contains(&at).then(|| slots.spaces[at - 3]);
@@ -2021,7 +2593,9 @@ impl<M: IrqMask> Script<'_, M> {
                     id: handle.object,
                     home: region,
                     owner,
+                    pages: pages_of(at),
                     is_code: at == 5,
+                    is_sealed: false,
                     life: Life::Live,
                 });
                 *slot = made;
@@ -2095,7 +2669,7 @@ impl<M: IrqMask> Script<'_, M> {
     /// One step of the mixed script.
     fn act(&mut self) {
         let closes = matches!(self.campaign, Campaign::Mixed | Campaign::Short);
-        let dice = self.below(if closes { 108 } else { 84 });
+        let dice = self.below(if closes { 124 } else { 84 });
         let pick = self.below(1 << 20) as usize;
         let (space, object, region) = {
             let (slots, world) = (self.slots(), self.world());
@@ -2180,12 +2754,105 @@ impl<M: IrqMask> Script<'_, M> {
             94..100 => {
                 self.make(What::DestroyObject(object.0));
             }
-            100.. => {
+            100..108 => {
                 self.fork(space, region);
+            }
+            108..116 => {
+                // From somewhere in one page to somewhere in the same or one of the next.
+                let start = self.page_of(space) + 4 * self.below(PAGE / 4);
+                let end = start + 1 + self.below(2 * PAGE);
+                let access = [Access::Read, Access::Write][self.below(2) as usize];
+                self.copy(space, (start, end), access);
+            }
+            116..119 => {
+                // Most of them are for the object that is there for this.
+                let small = self.slots().objects[OURS - 1];
+                let object = if self.one_in(4) { object } else { small };
+                let first = self.below(4);
+                let end = first + 1 + self.below(4 - first);
+                self.make(What::Load(object.0, (first, end)));
+                if self.one_in(4) {
+                    self.make(What::Seal(object.0));
+                }
+            }
+            119.. => {
+                let slot = OURS - 1;
+                let start = [ROOT - 2 * PAGE, ROOT, 9 * ROOT][self.below(3) as usize];
+                self.start_program(space, slot, (start, pages_of(slot)), region);
             }
             _ => {}
         }
         self.revive();
+    }
+
+    /// Copy until the end, or until the program could not go on either.
+    fn copy(&mut self, space: SpaceKey, mut span: Span, access: Access) {
+        loop {
+            match self.call(What::Copy(space, span, access)) {
+                Ok(code) if code % 8 == 4 => {
+                    span.0 += code / 8;
+                    if self.world().fault.is_some() {
+                        return;
+                    }
+                    self.at.hook.yield_at("vm_idle");
+                }
+                Ok(code) => {
+                    let whole = code % 8 == 0;
+                    let class = ["copy that ends early", "copy"][usize::from(whole)];
+                    return self.world().count(class);
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Load the object in this slot, seal it, map all of it from `start` on and run each page.
+    fn start_program(
+        &mut self,
+        space: SpaceKey,
+        slot: usize,
+        (start, pages): (u64, u64),
+        region: RegionKey,
+    ) {
+        let object = self.slots().objects[slot].0;
+        self.make(What::Load(object, (0, pages)));
+        if self.seal(object, slot) {
+            self.run_program(space, slot, (start, pages), region);
+        }
+    }
+
+    /// Seal an object, and put what it is then in its slot.
+    fn seal(&mut self, object: ObjectKey, slot: usize) -> bool {
+        self.make(What::Seal(object));
+        let sealed = self.world().cpus[self.at.cpu].sealed.take();
+        let done = sealed.is_some();
+        if let Some(sealed) = sealed {
+            self.slots().objects[slot] = sealed;
+        }
+        done
+    }
+
+    fn run_program(
+        &mut self,
+        space: SpaceKey,
+        slot: usize,
+        (start, pages): (u64, u64),
+        region: RegionKey,
+    ) {
+        let (object, rights) = self.slots().objects[slot];
+        let request = Request {
+            start,
+            len: pages * PAGE,
+            object,
+            rights,
+            offset: 0,
+            perm: Perm::RX,
+            region,
+        };
+        self.make(What::Map(space, request));
+        for page in 0..pages {
+            self.touch(space, start + page * PAGE, Access::Execute);
+        }
     }
 
     fn part(&mut self, part: u64) {
@@ -2247,7 +2914,7 @@ impl<M: IrqMask> Script<'_, M> {
             };
             let rights = slots.objects[0].1;
             for &object in objects.iter().filter(|_| kept) {
-                let mut old = slots.objects.iter_mut().skip(6);
+                let mut old = slots.objects.iter_mut().skip(OURS);
                 match old.find(|old| world.life_of_object(old.0) == Life::Gone) {
                     Some(old) => old.0 = object,
                     None => slots.objects.push((object, rights)),
@@ -2365,6 +3032,98 @@ impl<M: IrqMask> Script<'_, M> {
         }
     }
 
+    /// A part of [`Campaign::Loads`].
+    fn load_part(&mut self, part: u64) {
+        let (space, region, payer) = {
+            let slots = self.slots();
+            (slots.spaces[0], slots.regions[1], slots.regions[2])
+        };
+        let second = self.slots().objects[3].0;
+        let own = (ROOT - PAGE + 4, ROOT + PAGE + WORD);
+        match part {
+            0 => {
+                if self.insist(What::Load(second, (0, 3))).is_ok() && self.seal(second, 3) {
+                    self.run_program(space, 3, (SECOND, 3), region);
+                }
+            }
+            1 => {
+                let first = self.slots().objects[2].0;
+                for what in [
+                    What::Unmap(space, (FIRST, FIRST + 3 * PAGE)),
+                    What::DestroyObject(first),
+                ] {
+                    if self.insist(what).is_err() {
+                        return;
+                    }
+                }
+                let mut made = self.slots().objects[2];
+                let mut world = self.world();
+                let new = self.core.object_create(payer, pages_of(7), Some(space));
+                self.note_object(&mut world, &mut made, payer, (7, Some(space)), new);
+                drop(world);
+                self.slots().objects[2] = made;
+                self.start_program(space, 2, (FIRST, 3), region);
+            }
+            2 => {
+                let (object, rights) = self.slots().objects[3];
+                let request = Request {
+                    start: SECOND,
+                    len: 3 * PAGE,
+                    object,
+                    rights,
+                    offset: 0,
+                    perm: Perm::RW,
+                    region,
+                };
+                self.make(What::Map(space, request));
+                for page in [0, 2] {
+                    self.touch(space, SECOND + page * PAGE, Access::Write);
+                }
+                let range = (SECOND, SECOND + 3 * PAGE);
+                if self.insist(What::Unmap(space, range)).is_ok() {
+                    self.world().count("unmap");
+                }
+            }
+            3 => self.make(What::DestroyObject(second)),
+            4 => self.copy(space, own, Access::Write),
+            5 => self.copy(space, own, Access::Read),
+            6 => {
+                if self.insist(What::Fork(space, payer)).is_err() {
+                    return;
+                }
+                self.world().count("fork");
+                let forked = self.world().cpus[self.at.cpu].forked.take();
+                let Some((child, _)) = forked else { return };
+                self.touch(child, FIRST + PAGE, Access::Execute);
+                self.copy(child, own, Access::Write);
+                self.copy(space, own, Access::Read);
+                // The first program could not go as long as this space has it.
+                self.leave(child);
+            }
+            7 => self.make(What::Unmap(space, HALVES)),
+            8 => self.make(What::Protect(space, HALVES, Perm::R)),
+            9 => {
+                self.touch(space, ROOT, Access::Write);
+                self.touch(space, ROOT + PAGE, Access::Read);
+            }
+            10 => {
+                self.world().cpus[self.at.cpu].tlb.clear();
+                for page in 0..3 {
+                    self.touch(space, FIRST + page * PAGE, Access::Execute);
+                }
+            }
+            11 => self.leave(space),
+            12 => self.make(What::CloseRegion(region)),
+            _ => {
+                self.make(What::Load(second, (0, 1)));
+                if self.seal(second, 3) || self.call(What::Load(second, (1, 3))).is_err() {
+                    return;
+                }
+                self.seal(second, 3);
+            }
+        }
+    }
+
     /// The object goes, and then the region that pays for its pages. The next one in that place
     /// comes at once.
     fn take_away(&mut self, space: SpaceKey, object: ObjectKey) {
@@ -2403,10 +3162,20 @@ impl<M: IrqMask> Script<'_, M> {
     }
 }
 
-/// How many pages the object in this place has. The last of the first six is code.
+/// How many pages the object in this place has. The last but one of [`OURS`] is code, and the last one is
+/// there to be loaded. The one after that is a program of [`Campaign::Loads`].
 fn pages_of(at: usize) -> u64 {
-    if matches!(at, 2 | 5) { 600 } else { 1 << 28 }
+    match at {
+        2 | 5 => 600,
+        6 => 4,
+        7 => 3,
+        _ => 1 << 28,
+    }
 }
+
+/// Where the programs of [`Campaign::Loads`] begin. The first lies across the border of two root slots.
+const FIRST: u64 = 3 * ROOT - PAGE;
+const SECOND: u64 = 3 * ROOT + LEAF;
 
 /// The same object in the reference. Two of code never exist at once, so they can be in one place.
 fn model_object(
@@ -2428,6 +3197,11 @@ fn machine(cpus: usize, short: bool, whole: bool, slip: Slip) -> Board {
     let (tables, pages) = if short { (24, 7) } else { (320, 256) };
     // A page without a holder can still wait for a flush.
     let size = PLACES.spaces + tables + 2 * pages;
+    let (mut model, alloc) = (Vm::new(), &mut unlimited());
+    let region = model.region_open(u64::MAX, alloc);
+    let region = region.expect("the reference has room");
+    let space = model.space_create(region, USER_START, USER_END, alloc);
+    let (space, area) = space.expect("the reference has room");
     let world = Mutex::new(World {
         slip,
         short,
@@ -2439,14 +3213,21 @@ fn machine(cpus: usize, short: bool, whole: bool, slip: Slip) -> Board {
         tables_left: tables,
         early: BTreeSet::new(),
         pages_left: pages,
+        seals_left: usize::MAX,
         pages: (0..size)
             .map(|_| (0, 0))
             .chain((0..CODE).map(|which| (0, CODE_VALUE + which)))
             .collect(),
+        fetched: (0..size)
+            .map(|_| 0)
+            .chain((0..CODE).map(|which| CODE_VALUE + which))
+            .collect(),
+        kernel: vec![Kernel::default(); size + CODE as usize],
         stored: 0,
         ends: (USER_START, USER_END),
         cpus: (0..cpus).map(|_| Processor::default()).collect(),
-        model: Vm::new(),
+        model,
+        aside: (region, space, area),
         spaces: Vec::new(),
         objects: Vec::new(),
         regions: Vec::new(),
@@ -2462,6 +3243,7 @@ fn machine(cpus: usize, short: bool, whole: bool, slip: Slip) -> Board {
     let port = Port(Arc::new(Ram {
         words: (0..size).map(|_| OnceLock::new()).collect(),
         records: (0..size).map(|_| AtomicU64::new(0)).collect(),
+        sealed: Sealed::new(),
         world,
     }));
     let places = (0..PLACES.spaces).map(|_| Space::empty()).collect();
@@ -2572,6 +3354,112 @@ pub fn small_core() -> Result<(), String> {
     right("the end of the region".into(), ended, Ok(()))
 }
 
+/// Load a program that needs two nodes of the index, and run every page of it. As long as nobody has loaded
+/// its last page it cannot become code, and it stays memory that can be written. The reference judges each
+/// step, and in the end all is taken apart. The pool has these pages and no more.
+pub fn large_program() -> Result<Outcome, VmError> {
+    const PAGES: u64 = FANOUT as u64 + 3;
+    let mask = Nest::default();
+    let board = machine(1, false, true, Slip::None);
+    board.world().pages_left = PAGES as usize;
+    let mut core = VmCore::try_new(board, PLACES, &mut unlimited())?;
+    let slots = first_slots(&core, Campaign::OnePage, 1)?;
+    let memory = new_object(&core, 0, PAGES, None)?.0;
+    let go = |what| call(&core, rest(&mask), what, &mut unlimited());
+    go(What::Load(memory, (0, PAGES - 1)))?;
+    if go(What::Seal(memory)) != Err(VmError::Range) {
+        return Err(VmError::Rule);
+    }
+    go(What::Load(memory, (PAGES - 1, PAGES)))?;
+    let place = (slots.spaces[0], slots.regions[1]);
+    run_sealed(&core, place, memory, (2 * ROOT, PAGES))?;
+    clean_up(&mut core);
+    let outcome = core.hardware().world().outcome();
+    Ok(outcome)
+}
+
+/// Each seal that has to be refused although nobody else is there: when the machine does not seal every page,
+/// when a fork has a page too, and when the object is sealed or part of the image. After each refusal the
+/// object is what it was, and it can be sealed once nothing speaks against that any more.
+pub fn refused_seals() -> Result<Outcome, VmError> {
+    const PAGES: u64 = 2;
+    let mask = Nest::default();
+    let board = machine(1, false, true, Slip::None);
+    let mut core = VmCore::try_new(board, PLACES, &mut unlimited())?;
+    let slots = first_slots(&core, Campaign::OnePage, 1)?;
+    let (space, region) = (slots.spaces[0], slots.regions[1]);
+    let go = |what| call(&core, rest(&mask), what, &mut unlimited());
+    let refused = |what| match go(what) {
+        Err(VmError::Rule) => Ok(()),
+        _ => Err(VmError::Rights),
+    };
+    let span = (2 * ROOT, 2 * ROOT + PAGES * PAGE);
+    let (memory, rights) = new_object(&core, 0, PAGES, Some(space))?;
+    go(What::Load(memory, (0, PAGES)))?;
+
+    // One of the two pages is sealed then. It can be read, and a write gets a copy.
+    core.hardware().world().seals_left = 1;
+    let half = core.object_seal(rest(&mask), memory);
+    core.hardware().world().seals_left = usize::MAX;
+    if half != Err(VmError::Rule) {
+        return Err(VmError::Rights);
+    }
+    let request = Request {
+        start: span.0,
+        len: PAGES * PAGE,
+        ..whole((memory, rights), region)
+    };
+    go(What::Map(space, request))?;
+    let busy = go(What::Load(memory, (0, 1)));
+    if busy != Err(VmError::Busy) {
+        return Err(VmError::Rights);
+    }
+    for access in [Access::Read, Access::Write] {
+        go(What::Copy(space, span, access))?;
+    }
+
+    go(What::Fork(space, region))?;
+    let forked = core.hardware().world().cpus[0].forked.take();
+    let (child, copies) = forked.ok_or(VmError::Stale)?;
+    go(What::Unmap(space, span))?;
+    refused(What::Seal(memory))?;
+    refused(What::Load(memory, (0, 1)))?;
+    go(What::DestroySpace(child))?;
+    for copy in copies {
+        go(What::DestroyObject(copy))?;
+    }
+
+    let sealed = run_sealed(&core, (space, region), memory, (span.0, PAGES))?.0;
+    go(What::Unmap(space, span))?;
+    refused(What::Seal(sealed))?;
+    refused(What::Load(sealed, (0, 1)))?;
+    // Who gets its place next has an object of memory.
+    go(What::DestroyObject(sealed))?;
+    let (next, _) = new_object(&core, 0, PAGES, None)?;
+    go(What::Load(next, (0, PAGES)))?;
+
+    let home = core.hardware().world().regions[0];
+    let (code, _) = core.code_create(home.0, OBJECT_OF_CODE.0, OBJECT_OF_CODE.1)?;
+    {
+        let mut world = core.hardware().world();
+        let id = model_object(&mut world.model, home.1, OBJECT_OF_CODE.1, true)?.object;
+        world.objects.push(Object {
+            key: Some(code),
+            id,
+            home: home.1,
+            owner: None,
+            pages: OBJECT_OF_CODE.1,
+            is_code: true,
+            is_sealed: false,
+            life: Life::Live,
+        });
+    }
+    refused(What::Seal(code))?;
+    clean_up(&mut core);
+    let outcome = core.hardware().world().outcome();
+    Ok(outcome)
+}
+
 /// Run one campaign with one seed. With `whole` a flush drops all of a space, as [`Spaces`] wants it, and
 /// the tables that it writes are compared. `Err` says that the run itself did not come to its end.
 pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Outcome, String> {
@@ -2581,7 +3469,7 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
     };
     let board = machine(cpus, campaign == Campaign::Short, whole, slip);
     let mut places = PLACES;
-    if campaign == Campaign::Forks {
+    if matches!(campaign, Campaign::Forks | Campaign::Loads) {
         // A fork looks at each root slot, so there are only a few.
         places.roots = 4;
         board.world().ends = (USER_START, 4 * ROOT);
@@ -2591,7 +3479,7 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
     let slots = Mutex::new(first_slots(&core, campaign, cpus).map_err(failed)?);
 
     let steps = match campaign {
-        Campaign::OnePage | Campaign::Pairs | Campaign::Forks => 1,
+        Campaign::OnePage | Campaign::Pairs | Campaign::Forks | Campaign::Loads => 1,
         _ => 40,
     };
     // PCT stops a CPU once, at one of so many yields. A CPU that waits makes no progress then. The
@@ -2651,6 +3539,9 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
                     let other = seed / (FORK_PARTS * FORK_PARTS) % 2;
                     script.fork_part(part, id * other as usize);
                 }
+                Campaign::Loads => {
+                    script.load_part(seed / LOAD_PARTS.pow(id as u32) % LOAD_PARTS);
+                }
                 Campaign::OnePage => {
                     let space = script.slots().spaces[0];
                     script.touch(space, ROOT + 5 * LEAF, Access::Write);
@@ -2701,11 +3592,11 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
         Campaign::Apart | Campaign::Together => (2, cpus, 1),
         Campaign::OnePage => (2, 1, 1),
         Campaign::Pairs => (3, 1, 1),
-        Campaign::Forks => (4, 1, 1),
+        Campaign::Forks | Campaign::Loads => (4, 1, 1),
     };
     let owners = match campaign {
         Campaign::Mixed | Campaign::Short => 2,
-        Campaign::Forks => 1,
+        Campaign::Forks | Campaign::Loads => 1,
         _ => 0,
     };
     let mut slots = Slots {
@@ -2720,9 +3611,13 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
         world.regions.push((key, id, Life::Live));
         slots.regions.push(key);
     }
-    let home = (slots.regions[0], 0);
+    let region = |at: usize| {
+        let (key, id, _) = core.hardware().world().regions[at];
+        (key, id)
+    };
+    let home = region(0);
     let owner = match campaign {
-        Campaign::Pairs | Campaign::Forks => (slots.regions[2], 2),
+        Campaign::Pairs | Campaign::Forks | Campaign::Loads => region(2),
         _ => home,
     };
     for _ in 0..spaces {
@@ -2734,10 +3629,13 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
         slots.spaces.push(key);
     }
     let private = slots.spaces.iter().take(owners).map(|space| Some(*space));
-    let code = matches!(campaign, Campaign::Mixed | Campaign::Short).then_some(None);
+    let more = match campaign {
+        Campaign::Mixed | Campaign::Short => OURS - 5,
+        _ => 0,
+    };
     for (at, only) in std::iter::repeat_n(None, objects)
         .chain(private)
-        .chain(code)
+        .chain(std::iter::repeat_n(None, more))
         .enumerate()
     {
         // The small ones are for the scripts that also end objects.
@@ -2770,13 +3668,18 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
             id: handle.object,
             home: owner.1,
             owner: only,
+            pages,
             is_code: at == 5,
+            is_sealed: false,
             life: Life::Live,
         });
         slots.objects.push(made);
     }
-    if campaign == Campaign::Forks {
+    if matches!(campaign, Campaign::Forks | Campaign::Loads) {
         first_fork(core, &mut slots)?;
+    }
+    if campaign == Campaign::Loads {
+        first_program(core, &mut slots)?;
     }
     if matches!(campaign, Campaign::OnePage | Campaign::Pairs) {
         let (mask, space) = (Nest::default(), slots.spaces[0]);
@@ -2838,6 +3741,81 @@ fn first_fork(core: &VmCore<Board>, slots: &mut Slots) -> Result<(), VmError> {
         core.hardware().world().warm(space.place());
     }
     Ok(())
+}
+
+/// A program in the first space, of which every CPU has run each page, and the object of a second one, which
+/// has no page yet.
+fn first_program(core: &VmCore<Board>, slots: &mut Slots) -> Result<(), VmError> {
+    let (mask, space) = (Nest::default(), slots.spaces[0]);
+    let pages = pages_of(7);
+    for _ in 0..2 {
+        let made = new_object(core, 2, pages, Some(space))?;
+        slots.objects.push(made);
+    }
+    let memory = slots.objects[2].0;
+    let load = What::Load(memory, (0, pages));
+    call(core, rest(&mask), load, &mut unlimited())?;
+    slots.objects[2] = run_sealed(core, (space, slots.regions[1]), memory, (FIRST, pages))?;
+    Ok(())
+}
+
+/// An object of memory for the core and the reference, at home in this one of the first regions.
+fn new_object(
+    core: &VmCore<Board>,
+    region: usize,
+    pages: u64,
+    owner: Option<SpaceKey>,
+) -> Result<(ObjectKey, Rights), VmError> {
+    let (key, home, _) = core.hardware().world().regions[region];
+    let made = core.object_create(key, pages, owner)?;
+    let mut world = core.hardware().world();
+    let handle = model_object(&mut world.model, home, pages, false)?;
+    world.objects.push(Object {
+        key: Some(made.0),
+        id: handle.object,
+        home,
+        owner,
+        pages,
+        is_code: false,
+        is_sealed: false,
+        life: Life::Live,
+    });
+    Ok(made)
+}
+
+/// Seal an object that has been loaded, map so many of its pages at `start`, and have every CPU run each.
+fn run_sealed(
+    core: &VmCore<Board>,
+    (space, region): (SpaceKey, RegionKey),
+    memory: ObjectKey,
+    (start, pages): (u64, u64),
+) -> Result<(ObjectKey, Rights), VmError> {
+    let mask = Nest::default();
+    let go = |what| call(core, rest(&mask), what, &mut unlimited());
+    go(What::Seal(memory))?;
+    let sealed = core.hardware().world().cpus[0].sealed.take();
+    let sealed = sealed.ok_or(VmError::Stale)?;
+    let request = Request {
+        start,
+        len: pages * PAGE,
+        offset: 0,
+        perm: Perm::RX,
+        ..whole(sealed, region)
+    };
+    go(What::Map(space, request))?;
+    for page in 0..pages {
+        go(What::Fault(space, start + page * PAGE, Access::Execute))?;
+    }
+    let mut world = core.hardware().world();
+    world.warm(space.place());
+    for cpu in 0..world.cpus.len() {
+        world.cpus[cpu].inside = Some(space);
+        for (.., entry) in world.installed(space.place(), (start, start + pages * PAGE)) {
+            world.access(cpu, entry, Access::Execute);
+        }
+        world.cpus[cpu].inside = None;
+    }
+    Ok(sealed)
 }
 
 /// Where a call runs when no virtual CPU does.
@@ -2949,7 +3927,13 @@ fn compare(core: &VmCore<Board>) {
     }
     for at in 0..world.regions.len() {
         let (key, id, life) = world.regions[at];
-        let (charged, wanted) = (core.charged(key).ok(), world.model.region_charged(id));
+        // In the reference nobody pays for a sealed object. In the core its home still pays for the
+        // pages that were loaded.
+        let paid = |o: &&Object| o.is_sealed && o.home == id && o.life != Life::Gone;
+        let sealed: u64 = world.objects.iter().filter(paid).map(|o| o.pages).sum();
+        let charged = core.charged(key).ok();
+        let wanted = world.model.region_charged(id);
+        let wanted = wanted.map(|bytes| bytes + sealed * PAGE);
         if life == Life::Live && charged != wanted {
             world.blame(|| format!("{key:?} pays {charged:?}, reference {wanted:?}"));
         }

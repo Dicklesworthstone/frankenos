@@ -1168,17 +1168,19 @@ impl BootFrames {
         })
     }
 
-    /// Set memory aside for one record of eight bytes per page of the window, for the rest of the boot
-    /// (`fos-gmu0o.3.3`, `docs/spec/page-tables-and-seam.md`, item 6). It is the highest place that has
-    /// room, so the low run the kernel heap takes does not move.
+    /// Set memory aside for the rest of the boot: for each page of the window a record of eight bytes, and
+    /// as much again for the kernel's own leaf tables ([`Self::leaves`], `fos-gmu0o.3.3`,
+    /// `docs/spec/page-tables-and-seam.md`, item 6). It is the highest place that has room, so the low
+    /// run the kernel heap takes does not move.
     pub fn carve_records(&self) -> Result<(), &'static str> {
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
         if state.records.load(Ordering::Relaxed) != 0 || !state.is_idle() {
             return Err("page_records_order");
         }
-        // The 64 pages of one word have room for the records of 512 words.
+        // Half of the 64 pages of one word have room for the records of 256 words, and the other half
+        // for the leaf tables of the same pages.
         let words = state.active_words.load(Ordering::Relaxed).min(WORDS);
-        let need = words.div_ceil(512).max(1);
+        let need = words.div_ceil(256).max(1);
         let first = usize::from(state.base.load(Ordering::Relaxed) == 0);
         let start = (first..(words + 1).saturating_sub(need))
             .rev()
@@ -1196,6 +1198,29 @@ impl BootFrames {
         let records = state.records.load(Ordering::Relaxed);
         let pages = state.active_words.load(Ordering::Relaxed).min(WORDS) * 64;
         (records != 0).then_some((records, pages))
+    }
+
+    /// Where the kernel's own leaf tables have their place, and how many entries that is. Entry `i` is for
+    /// the page `i` of [`FrameId::index`]. They are whole tables, one for each block of 2 MiB.
+    pub fn leaves(&self) -> Option<(u64, usize)> {
+        let (records, pages) = self.records()?;
+        let tables = pages.div_ceil(512);
+        // The records have the first half of the words that were taken for both.
+        let half = pages.div_ceil(256 * 64).max(1) as u64 * 32 * PAGE;
+        Some((records + half, tables * 512))
+    }
+
+    /// The blocks of 2 MiB from which [`Self::alloc_numbered`] can ever give a page, as bits.
+    pub fn numbered_blocks(&self) -> [u64; WORDS / 512] {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let words = state.active_words.load(Ordering::Relaxed).min(WORDS);
+        let mut blocks = [0; WORDS / 512];
+        for (word, pages) in state.managed[..words].iter().enumerate() {
+            if pages.load(Ordering::Relaxed) != 0 {
+                blocks[word / 512] |= 1 << (word / 8 % 64);
+            }
+        }
+        blocks
     }
 
     /// Whether `mapped` holds for every page that [`Self::alloc_numbered`] or
@@ -2382,8 +2407,12 @@ mod tests {
             assert_eq!(records, at);
             let last = ranges.iter().map(|&(_, end)| end.min(WINDOW)).max();
             assert!(pages as u64 * PAGE >= last.unwrap());
-            let bytes = words as u64 * 64 * PAGE;
-            assert!(pages as u64 * 8 <= bytes && pages as u64 * 8 + 64 * PAGE > bytes);
+            // Half of it is for the records, and half for whole leaf tables of the same pages.
+            let (bytes, half) = (words as u64 * 64 * PAGE, words as u64 * 32 * PAGE);
+            assert!(pages as u64 * 8 <= half && pages as u64 * 8 + 32 * PAGE > half);
+            let (leaves, entries) = pool.leaves().unwrap();
+            assert_eq!(leaves, records + half);
+            assert!(entries >= pages && entries % 512 == 0 && entries as u64 * 8 <= half);
             assert!(pool.excludes_boot_span(records, bytes));
             let after = pool.verify_invariants().unwrap();
             assert_eq!(after.total, before.total - words * 64);
@@ -2415,24 +2444,29 @@ mod tests {
             }
             given.sort_unstable();
             assert!(given == asked);
+            let mut blocks = [0; WORDS / 512];
+            for block in given.iter().map(|at| (at / (2 * MIB)) as usize) {
+                blocks[block / 64] |= 1 << (block % 64);
+            }
+            assert_eq!(pool.numbered_blocks(), blocks);
             (given.len(), pool)
         };
         // A guest with 128 MiB, a machine with 1 GiB and more, and one whose records lie on both sides
         // of 512 MiB.
-        let (all, small) = carved(&[(MIB, 84 * MIB)], 84 * MIB - MIB / 4, 1);
-        assert_eq!(all, 83 * 256 - 64);
+        let (all, small) = carved(&[(MIB, 84 * MIB)], 84 * MIB - MIB / 2, 2);
+        assert_eq!(all, 83 * 256 - 128);
         assert_eq!(small.available(), 0);
-        carved(&[(MIB, 150 * MIB)], 150 * MIB - MIB / 2, 2);
+        carved(&[(MIB, 150 * MIB)], 150 * MIB - 3 * MIB / 4, 3);
         let (all, large) = carved(
             &[(MIB, WINDOW), (WINDOW, WINDOW + 2 * PAGE)],
-            WINDOW - 2 * MIB,
-            8,
+            WINDOW - 4 * MIB,
+            16,
         );
-        assert_eq!(all, 1023 * 256 - 512);
+        assert_eq!(all, 1023 * 256 - 1024);
         let extra = large.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
         assert_eq!((extra.address, large.available()), (WINDOW, 1));
         let hole = 513 * MIB;
-        carved(&[(MIB, hole), (WINDOW - PAGE, WINDOW)], hole - 2 * MIB, 8);
+        carved(&[(MIB, hole), (WINDOW - PAGE, WINDOW)], hole - 4 * MIB, 16);
 
         let idle = || boxed_pool(0, core::iter::once(MIB..hole)).unwrap();
         let (mut whole, mut pool) = (idle(), idle());

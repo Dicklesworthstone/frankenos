@@ -27,6 +27,7 @@ use fos_frame_x86_64::smp::{
 };
 use fos_frame_x86_64::topology::{self, ApicLayout, LayoutError, Numa, Topology, TopologyError};
 use fos_frame_x86_64::user::{self, EntryPlan, Tss, UserImage, UserStep, UserTrap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn full_valid_cpuid() -> RawCpuid {
     RawCpuid {
@@ -673,7 +674,8 @@ fn tables_of(t: &EarlyPageTables) -> Vec<&PageTable> {
     tables.extend([&t.probe_pdpt, &t.probe_pd, &t.probe_pt]);
     tables.extend([&t.program.pml4, &t.program.pdpt, &t.program.pd]);
     tables.extend(&t.program.pts);
-    assert_eq!(tables.len() * 4096, size_of::<EarlyPageTables>());
+    // After them comes where the leaf tables of the pool are.
+    assert_eq!((tables.len() + 1) * 4096, size_of::<EarlyPageTables>());
     tables
 }
 
@@ -694,19 +696,28 @@ struct Reached {
     run: bool,
 }
 
+/// The entries of the pool's leaf table at this address, if one is there.
+fn pool_table(t: &EarlyPageTables, at: u64) -> Option<[u64; 512]> {
+    let mut tables = t.leaves?.as_chunks::<512>().0.iter();
+    let table = tables.find(|table| table.as_ptr().addr() as u64 == at)?;
+    Some(core::array::from_fn(|i| table[i].load(Ordering::Relaxed)))
+}
+
 /// Go from the top-level table at `top` to each leaf, as the CPU does, in the
-/// bundle at `root`. The second answer has each link that leaves the bundle.
+/// bundle at `root` and the pool's leaf tables. The second answer has each link
+/// that leads elsewhere.
 fn walk(t: &EarlyPageTables, root: u64, top: u64) -> (Vec<Reached>, Vec<(u64, u64)>) {
     let tables = tables_of(t);
     let (mut leaves, mut out) = (Vec::new(), Vec::new());
     let mut todo = vec![(top, 39u32, 0u64, [true; 3])];
     while let Some((table, shift, base, [user, write, run])) = todo.pop() {
         let found = table.checked_sub(root).map(|offset| offset as usize / 4096);
-        let Some(found) = found.and_then(|n| tables.get(n)) else {
+        let own = found.and_then(|n| tables.get(n)).map(|own| own.entries);
+        let Some(entries) = own.or_else(|| pool_table(t, table)) else {
             out.push((base, table));
             continue;
         };
-        for (i, &entry) in found.entries.iter().enumerate() {
+        for (i, entry) in entries.into_iter().enumerate() {
             if entry & PTE_PRESENT == 0 {
                 continue;
             }
@@ -8426,4 +8437,129 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
     let before = snapshot(&tables);
     assert!(tables.unmap_guard(root, 0x0B00_0000).is_err());
     assert!(snapshot(&tables) == before);
+}
+
+/// Memory for leaf tables, with what somebody else has left in it.
+#[repr(C, align(4096))]
+struct Leaves([AtomicU64; Self::BLOCKS * 512]);
+
+impl Leaves {
+    const BLOCKS: usize = 70;
+
+    const fn used() -> Self {
+        Self([const { AtomicU64::new(u64::MAX) }; Self::BLOCKS * 512])
+    }
+}
+
+/// These blocks as bits.
+fn bits(blocks: &[usize]) -> [u64; 2] {
+    let mut bits = [0; 2];
+    for block in blocks {
+        bits[block / 64] |= 1 << (block % 64);
+    }
+    bits
+}
+
+/// `fos-gmu0o.3.3`: each page that an address space can get has an entry of its own in the kernel's
+/// tables, so that it can be sealed. Nothing is translated in another way than before.
+#[test]
+fn fos_gmu0o_3_3_pages_of_the_pool_have_an_entry_each() {
+    static LEAVES: [Leaves; 2] = [const { Leaves::used() }; 2];
+    let [first, second] = LEAVES.each_ref().map(|leaves| &leaves.0[..]);
+    // What each page of the first GiB is, in blocks of either size.
+    let pages = |t: &EarlyPageTables, root| {
+        let (leaves, out) = walk(t, root, root);
+        assert_eq!(out, []);
+        let low = leaves.into_iter().filter(|leaf| leaf.at < 1 << 30);
+        let pages = low.flat_map(|leaf| {
+            (0..leaf.bytes).step_by(4096).map(move |more| Reached {
+                at: leaf.at + more,
+                frame: leaf.frame + more,
+                bytes: 4096,
+                ..leaf
+            })
+        });
+        pages.collect::<Vec<_>>()
+    };
+    // As the boot leaves them: a program of the image, guards in its block and in the next one.
+    let image = image();
+    let boot = || {
+        let (mut tables, root) = early_tables();
+        assert_eq!(tables.install_user_image(root, image), Ok(()));
+        for guard in [0x063F_0000, 0x0640_0000] {
+            assert_eq!(tables.unmap_guard(root, guard), Ok(()));
+        }
+        (tables, root)
+    };
+    let (mut whole, root) = boot();
+    let (mut tables, _) = boot();
+    let blocks = bits(&[1, 2, 49, 50, 64, 69]);
+    assert!(tables.leaves_of(root, &blocks).is_none());
+    assert_eq!(tables.split_blocks(root, 0, first, &blocks), Ok(()));
+    assert!(pages(&tables, root) == pages(&whole, root));
+    // Every other block is as large as before.
+    for (block, entry) in tables.pds[0].entries.iter().enumerate() {
+        let is_split = block < 128 && blocks[block / 64] >> (block % 64) & 1 != 0;
+        assert_eq!(entry & PTE_HUGE == 0, is_split, "{block}");
+    }
+    // The tables of the bundle that the blocks had are empty, and so is each that nobody uses.
+    assert!(tables.pts.iter().all(|table| table.entries == [0; 512]));
+    for (block, table) in first.as_chunks::<512>().0.iter().enumerate() {
+        let is_used = blocks[block / 64] >> (block % 64) & 1 != 0;
+        let is_empty = table.iter().all(|leaf| leaf.load(Ordering::Relaxed) == 0);
+        assert_eq!(is_empty, !is_used, "{block}");
+    }
+    assert!(tables.maps_boot_info(root, image.info) && tables.maps_user_image(root, image));
+    assert!(tables.maps_boot_data(root, 1 << 21, 2 << 21));
+    assert!(core::ptr::eq(
+        tables.leaves_of(root, &blocks).unwrap(),
+        first
+    ));
+    for other in [51, 0, 71, 127] {
+        let more = bits(&[1, other]);
+        assert!(tables.leaves_of(root, &more).is_none(), "{other}");
+    }
+    assert!(tables.leaves_of(root + 4096, &blocks).is_none());
+
+    // What the CPU notes in the entries says nothing about where they lead. One page can be sealed.
+    let page = 64 * 512 + 7;
+    let at = page as u64 * 4096;
+    first[page].fetch_or(PTE_ACCESSED | PTE_DIRTY, Ordering::Relaxed);
+    tables.pds[0].entries[64] |= PTE_ACCESSED;
+    assert!(tables.leaves_of(root, &blocks).is_some());
+    assert!(tables.maps_boot_data(root, 64 << 21, 1 << 21));
+    first[page].fetch_and(!PTE_WRITABLE, Ordering::Relaxed);
+    let sealed = pages(&tables, root).into_iter();
+    let news = sealed
+        .zip(pages(&whole, root))
+        .filter(|(new, old)| new != old);
+    let news: Vec<_> = news.collect();
+    assert_eq!(news.len(), 1);
+    assert!(news[0].0.at == at && !news[0].0.write && news[0].1.write);
+    assert!(!tables.maps_boot_data(root, at, 4096));
+    assert!(tables.maps_boot_data(root, at - 4096, 4096));
+    assert!(tables.maps_boot_data(root, at + 4096, 4096));
+    first[page].fetch_or(PTE_WRITABLE, Ordering::Relaxed);
+
+    // The program of the image goes, with the same result.
+    for tables in [&mut whole, &mut tables] {
+        assert_eq!(tables.retire_user_image(root, image), Ok(()));
+        assert!(!tables.maps_user_image(root, image));
+    }
+    assert!(pages(&tables, root) == pages(&whole, root));
+    assert!(pages(&tables, root).iter().all(|leaf| !leaf.user));
+
+    // What the pool cannot name, a device, a table that begins inside a page, and a second time.
+    let refused = |root, base, leaves, device| {
+        let (mut tables, _) = boot();
+        if device {
+            assert_eq!(tables.map_uncached_page(0x000F_F000, 64 << 21), Ok(()));
+        }
+        assert!(tables.split_blocks(root, base, leaves, &blocks).is_err());
+    };
+    refused(root + 4096, 0, second, false);
+    refused(root, 1 << 30, second, false);
+    refused(root, 0, &second[1..], false);
+    refused(root, 0, second, true);
+    assert!(tables.split_blocks(root, 0, second, &blocks).is_err());
 }

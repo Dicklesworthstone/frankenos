@@ -1,6 +1,8 @@
 //! x86_64 4-level page-table encoding, W^X verification, and guard-page splitting (plan §§6.5, 6.8).
 //! 100% safe Rust.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 pub const PAGE_SIZE_4K: u64 = 4096;
 pub const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
 pub const ENTRIES_PER_TABLE: usize = 512;
@@ -194,6 +196,8 @@ pub const EARLY_SPLITS: usize = 4;
 ///   both guards, `boot_info` and the user data pages are split into 4 KiB
 ///   pages. Text is RO + X, both guards are unmapped, all handoff pages are
 ///   RO + NX and remaining data is RW + NX.
+/// - Each window with pages that address spaces can get has a leaf table in the
+///   frame pool ([`Self::split_blocks`]).
 #[repr(C, align(4096))]
 pub struct EarlyPageTables {
     pub pml4: PageTable,
@@ -221,6 +225,9 @@ pub struct EarlyPageTables {
     pub probe_pt: PageTable,
     /// The loaded program's root and tables. No table above leads here.
     pub program: ProgramTables,
+    /// The tables that [`Self::split_blocks`] has linked. Entry `i` is for page
+    /// `i` of the RAM that starts at address 0.
+    pub leaves: Option<&'static [AtomicU64]>,
 }
 
 /// The root of the loaded program and the tables below it (`fos-gmu0o.3.3`).
@@ -485,13 +492,10 @@ impl EarlyPageTables {
                 addr = (addr & ADDR_MASK_2M) + PAGE_SIZE_2M;
                 continue;
             }
-            let Some(split) = Self::split_of(root, entry) else {
-                return false;
-            };
-            let pt = &self.pts[split];
             let leaf =
                 addr | PTE_PRESENT | PTE_NO_EXECUTE | if writable { PTE_WRITABLE } else { 0 };
-            if pt.entries[((addr >> 12) & 511) as usize] & !hw != leaf {
+            let found = self.split_leaf(root, entry, addr);
+            if found.is_none_or(|found| found & !hw != leaf) {
                 return false;
             }
             addr += PAGE_SIZE_4K;
@@ -542,10 +546,11 @@ impl EarlyPageTables {
             let supervisor = make_leaf_4k(addr, i >= 2, i < 2, false)?;
             let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
             // The image was checked mapped above, so a split window holds it.
-            let Some(split) = self.split_holding(root, addr) else {
-                continue;
-            };
-            self.pts[split].entries[((addr >> 12) & 511) as usize] = supervisor;
+            if let Some(split) = self.split_holding(root, addr) {
+                self.pts[split].entries[((addr >> 12) & 511) as usize] = supervisor;
+            } else if let Some(leaf) = self.pool_leaf(self.pds[gb].entries[pd], addr) {
+                leaf.store(supervisor, Ordering::Relaxed);
+            }
             self.pds[gb].entries[pd] &= !PTE_USER;
         }
         self.pml4.entries[0] &= !PTE_USER;
@@ -559,10 +564,10 @@ impl EarlyPageTables {
     }
 
     fn has_bootstrap_user_leaves(&self) -> bool {
-        self.pts
-            .iter()
-            .flat_map(|pt| &pt.entries)
-            .any(|&e| (e & (PTE_PRESENT | PTE_USER)) == (PTE_PRESENT | PTE_USER))
+        let own = self.pts.iter().flat_map(|pt| pt.entries);
+        let pool = self.leaves.into_iter().flatten();
+        own.chain(pool.map(|leaf| leaf.load(Ordering::Relaxed)))
+            .any(|e| (e & (PTE_PRESENT | PTE_USER)) == (PTE_PRESENT | PTE_USER))
     }
 
     /// Recheck exact address, access, write and execute bits at each entry.
@@ -843,8 +848,94 @@ impl EarlyPageTables {
             return None;
         }
         let entry = self.pds[gb].entries[((addr >> 21) & 511) as usize];
-        let split = Self::split_of(root, entry)?;
-        Some(self.pts[split].entries[((addr >> 12) & 511) as usize])
+        self.split_leaf(root, entry, addr)
+    }
+
+    /// The 4 KiB leaf for `addr` in the table that the directory entry `entry`
+    /// links: one of this bundle or one of the pool.
+    fn split_leaf(&self, root: u64, entry: u64, addr: u64) -> Option<u64> {
+        if let Some(split) = Self::split_of(root, entry) {
+            return Some(self.pts[split].entries[((addr >> 12) & 511) as usize]);
+        }
+        let leaf = self.pool_leaf(entry, addr)?;
+        Some(leaf.load(Ordering::Relaxed))
+    }
+
+    /// The entry for `addr` in the pool's leaf tables, if `link` leads to the
+    /// one for its window.
+    fn pool_leaf(&self, link: u64, addr: u64) -> Option<&'static AtomicU64> {
+        let leaves = self.leaves?;
+        let page = (addr / PAGE_SIZE_4K) as usize;
+        let table = &raw const *leaves.get(page & !(ENTRIES_PER_TABLE - 1))?;
+        let leads = links(link, table.addr() as u64);
+        leads.then(|| leaves.get(page)).flatten()
+    }
+
+    /// Let the leaf tables of the frame pool translate these windows of the RAM
+    /// that starts at `base`, so that Frame can give up its own right to write
+    /// for a single page (`fos-gmu0o.3.3`). Entry `i` of `leaves` is for page
+    /// `i`. Nothing is translated in another way than before. A window that is
+    /// split already hands its entries over, and its old table is empty then.
+    /// Only before the bundle is in use, because nobody drops an old
+    /// translation here.
+    pub fn split_blocks(
+        &mut self,
+        root: u64,
+        base: u64,
+        leaves: &'static [AtomicU64],
+        blocks: &[u64],
+    ) -> Result<(), PagingError> {
+        let first = leaves.as_ptr().addr() as u64;
+        if base != 0 || first & !ADDR_MASK_4K != 0 || self.leaves.is_some() {
+            return Err(PagingError::MisalignedAddress);
+        }
+        self.leaves = Some(leaves);
+        for (block, table) in leaves.as_chunks::<ENTRIES_PER_TABLE>().0.iter().enumerate() {
+            let has_pages = blocks.get(block / 64);
+            if has_pages.is_none_or(|bits| bits >> (block % 64) & 1 == 0) {
+                for slot in table {
+                    slot.store(0, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let start = block as u64 * PAGE_SIZE_2M;
+            let (gb, pd) = self
+                .identity_entry(root, start)
+                .ok_or(PagingError::OutOfEarlyIdentityRange)?;
+            let entry = self.pds[gb].entries[pd];
+            let old = Self::split_of(root, entry);
+            if old.is_none() && entry != Self::run_block(start) {
+                return Err(PagingError::OutOfEarlyIdentityRange);
+            }
+            for (i, slot) in table.iter().enumerate() {
+                let addr = start + i as u64 * PAGE_SIZE_4K;
+                let leaf = match old {
+                    Some(split) => self.pts[split].entries[i],
+                    None => make_leaf_4k(addr, true, false, false)?,
+                };
+                slot.store(leaf, Ordering::Relaxed);
+            }
+            if let Some(split) = old {
+                self.pts[split].entries.fill(0);
+            }
+            // Programs of the image reach their pages through the same link.
+            let user = if old.is_some() { entry & PTE_USER } else { 0 };
+            let table = first + block as u64 * PAGE_SIZE_4K;
+            self.pds[gb].entries[pd] = table | PTE_PRESENT | PTE_WRITABLE | user;
+        }
+        Ok(())
+    }
+
+    /// The pool's leaf tables, if each of these windows has its own there.
+    pub fn leaves_of(&self, root: u64, blocks: &[u64]) -> Option<&'static [AtomicU64]> {
+        let leaves = self.leaves?;
+        let mut numbers = (0..blocks.len() * 64).filter(|n| blocks[n / 64] >> (n % 64) & 1 != 0);
+        let all = numbers.all(|block| {
+            let start = block as u64 * PAGE_SIZE_2M;
+            let entry = self.identity_entry(root, start);
+            entry.is_some_and(|(gb, pd)| self.pool_leaf(self.pds[gb].entries[pd], start).is_some())
+        });
+        all.then_some(leaves)
     }
 
     /// Which of [`Self::pts`] the directory entry `entry` links, for a bundle
@@ -1027,6 +1118,7 @@ impl EarlyPageTables {
             probe_pd: PageTable::empty(),
             probe_pt: PageTable::empty(),
             program: ProgramTables::empty(),
+            leaves: None,
         }
     }
 
@@ -1283,6 +1375,7 @@ impl EarlyPageTables {
         self.hi_pdpt = PageTable::empty();
         self.hi_pd = PageTable::empty();
         self.pt_dev = PageTable::empty();
+        self.leaves = None;
         for table in [
             &mut self.fb_pdpt,
             &mut self.fb_pd,

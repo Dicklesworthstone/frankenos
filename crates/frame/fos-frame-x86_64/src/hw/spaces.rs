@@ -2,16 +2,18 @@
 //! 6): the memory below [`Spaces`], and the way into a program on whatever processor its thread runs.
 //! What an entry looks like is in [`crate::paging`], and what a program keeps in [`crate::user`].
 
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fos_frame_api::mmu::Perm;
-use fos_frame_api::space::{self, Machine, PageNumber, Space, Spaces, Stop, Visit, Words};
+use fos_frame_api::space::{
+    self, Drops, Machine, PageNumber, Sealed, Space, Spaces, Stop, Visit, Words,
+};
 use fos_frame_mm::{BootFrames, FrameId, FreeOutcome, IrqMask, NoopYield, SMP_BOOT_FRAMES};
 
 use super::threads::{self, Interrupts};
-use super::{EARLY_TABLES, USER_CPUS, enter_ring3, entry, user_cpu};
-use crate::paging::{PAGE_SIZE_4K, program_leaf, program_link};
+use super::{EARLY_TABLES, Probed, USER_CPUS, enter_ring3, entry, probe_page, user_cpu};
+use crate::paging::{EarlyPageTables, PAGE_SIZE_4K, PTE_WRITABLE, program_leaf, program_link};
 use crate::user::Program;
 
 /// How many address spaces there can be at a time.
@@ -22,6 +24,8 @@ const CODE: usize = 1;
 static SPACES: [Space; PLACES] = [const { Space::empty() }; PLACES];
 static VISITS: [Visit; USER_CPUS.len()] = [const { Visit::none() }; USER_CPUS.len()];
 static CODE_RECORDS: [AtomicU64; CODE] = [const { AtomicU64::new(0) }; CODE];
+static DROPS: Drops<[AtomicU64; USER_CPUS.len()]> =
+    Drops::new([const { AtomicU64::new(0) }; USER_CPUS.len()]);
 
 /// The pages of the pool, their records and the code of the image. [`Spaces`] has the only one.
 pub struct Memory {
@@ -29,12 +33,38 @@ pub struct Memory {
     /// The address of the page with number 0.
     base: u64,
     records: &'static [AtomicU64],
+    /// The kernel's own entries for the same pages.
+    leaves: &'static [AtomicU64],
+    sealed: Sealed,
     /// The kernel's own entry that every top table gets.
     entry_part: u64,
 }
 
 /// Every address space of the boot.
 pub type Programs = Spaces<Memory, &'static [Space]>;
+
+/// Give each page that an address space can get an entry of its own in the kernel's tables, so that it
+/// can be sealed. This is for the boot, before the tables are in use.
+#[allow(unsafe_code)]
+pub(super) fn split_blocks(
+    tables: &mut EarlyPageTables,
+    root: u64,
+    pool: &BootFrames,
+) -> Result<(), &'static str> {
+    let (at, entries) = pool.leaves().ok_or("page_records")?;
+    // SAFETY: The firmware still maps all RAM writable at its own address. The pool has set these
+    // bytes aside for good and names them to this function only, which runs once. They are aligned,
+    // and any bytes are an `AtomicU64`. Later the processors read them too, and set the accessed and dirty
+    // bits there themselves.
+    let leaves = unsafe {
+        let first = core::ptr::with_exposed_provenance::<AtomicU64>(at as usize);
+        core::slice::from_raw_parts(first, entries)
+    };
+    let split = tables.split_blocks(root, pool.base(), leaves, &pool.numbered_blocks());
+    split.map_err(|_| "page_leaves")?;
+    let mapped = tables.maps_boot_data(root, at, (entries * size_of::<u64>()) as u64);
+    mapped.then_some(()).ok_or("page_leaves_mapping")
+}
 
 /// Set up what programs need, once. It is for the boot processor, before threads run there.
 #[allow(unsafe_code)]
@@ -53,6 +83,7 @@ pub fn prepare() -> Result<Programs, &'static str> {
     if !mapped(at, (pages * size_of::<u64>()) as u64) || !pool.numbered_mapped(mapped) {
         return Err("page_records_mapping");
     }
+    let leaves = tables.leaves_of(root, &pool.numbered_blocks());
     // SAFETY: The kernel's root maps these bytes writable at their own address, as just checked, and
     // nothing takes them out of it later. The pool has set them aside for good and names them here
     // only, once. They are aligned, and any bytes are an `AtomicU64`.
@@ -67,8 +98,11 @@ pub fn prepare() -> Result<Programs, &'static str> {
         pool,
         base: pool.base(),
         records,
+        leaves: leaves.ok_or("page_leaves")?,
+        sealed: Sealed::new(),
         entry_part: tables.entry_part(),
     };
+    memory.try_seal()?;
     Ok(Spaces::new(memory, &SPACES))
 }
 
@@ -85,7 +119,38 @@ fn here<R>(run: impl FnOnce(usize) -> R) -> R {
     done
 }
 
+/// What each processor does for a flush of the kernel's own translations: when it is called, when it
+/// begins to take part, and while it waits for others.
+#[allow(unsafe_code)]
+pub(super) fn forget_kernel() {
+    // SAFETY: It loads the root that is loaded already. Without PCIDs and global entries that drops
+    // every translation, and only what is looked up again changes. Interrupts are masked, so nothing
+    // loads another root between the two.
+    let reload = || unsafe {
+        asm!("mov {root}, cr3", "mov cr3, {root}", root = out(reg) _, options(nostack, preserves_flags));
+    };
+    here(|cpu| DROPS.answer(cpu, reload));
+}
+
 impl Memory {
+    /// Seal a page and take that back, as it is done with the page of a program's code. The kernel's own
+    /// store has to fault in between, and to arrive afterwards. Every processor that takes part in the
+    /// flushes has to answer.
+    fn try_seal(&self) -> Result<(), &'static str> {
+        let page = self.take().ok_or("page_seal_memory")?;
+        let word = &self.words(page)[0];
+        let flush = || here(|cpu| self.drop_kernel_translations(cpu, &mut || {}));
+        self.seal(page);
+        flush();
+        let is_refused = probe_page::<true>(Probed::Page(word));
+        self.unseal(page);
+        flush();
+        let is_written =
+            !probe_page::<true>(Probed::Page(word)) && word.load(Ordering::Relaxed) != 0;
+        self.give(page);
+        (is_refused && is_written).then_some(()).ok_or("page_seal")
+    }
+
     fn id(&self, page: PageNumber) -> FrameId {
         FrameId {
             index: page.0 as usize,
@@ -149,9 +214,10 @@ impl Machine for Memory {
         let at = core::ptr::with_exposed_provenance::<Words>(self.address(page) as usize);
         // SAFETY: `Spaces` alone has this value, and it names a page that `take` has given it and
         // that it has not given back, or the page of code, to which it never writes. So the pool
-        // lends the page to nobody else. The kernel's root maps all pages with a number, writable
-        // at their own address (`prepare`), and the page of code to be read. Every access of the
-        // kernel is atomic, and what programs and processors do there meanwhile is none of Rust's.
+        // lends the page to nobody else. The kernel's root maps all pages with a number at their own
+        // address (`prepare`), and the page of code. It writes only where that is allowed: `Spaces`
+        // writes to no page that it has sealed, until a flush has followed `unseal`. Every access of
+        // the kernel is atomic, and what programs and processors do there meanwhile is none of Rust's.
         unsafe { &*at }
     }
 
@@ -173,6 +239,31 @@ impl Machine for Memory {
     /// The lower half of the addresses.
     fn own_entries(&self) -> usize {
         space::ENTRIES / 2
+    }
+
+    fn sealed(&self) -> &Sealed {
+        &self.sealed
+    }
+
+    /// A processor sets the accessed and dirty bits itself, so only the one bit changes here.
+    /// Instruction fetches see every store. One can have looked ahead only where it had a translation,
+    /// and none has one of a page that no space has as code.
+    fn seal(&self, page: PageNumber) {
+        self.leaves[page.0 as usize].fetch_and(!PTE_WRITABLE, Ordering::SeqCst);
+    }
+
+    fn unseal(&self, page: PageNumber) {
+        self.leaves[page.0 as usize].fetch_or(PTE_WRITABLE, Ordering::SeqCst);
+    }
+
+    /// A processor that has not offered itself for threads yet is not asked. It touches no page of an
+    /// address space before it does, and then it forgets what it has.
+    fn drop_kernel_translations(&self, _cpu: usize, pause: &mut dyn FnMut()) {
+        let call = |cpu| here(|_| threads::interrupt(cpu));
+        DROPS.run(threads::takes_part, call, forget_kernel, &mut || {
+            pause();
+            core::hint::spin_loop();
+        });
     }
 
     /// For the processor that this runs on, whatever `_cpu` is. Interrupts are masked.

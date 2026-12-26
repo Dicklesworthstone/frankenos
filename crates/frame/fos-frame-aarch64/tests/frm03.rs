@@ -22,6 +22,7 @@ use fos_frame_aarch64::vectors::{
     is_translation_fault, is_valid_vbar_el1, lookup_fixup,
 };
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn armv81_max_ids() -> RawArmIds {
     RawArmIds {
@@ -1187,6 +1188,7 @@ fn copy_arm(t: &EarlyArmTables) -> Box<EarlyArmTables> {
             l2: t.program.l2,
             l3: t.program.l3,
         },
+        leaves: t.leaves,
     })
 }
 
@@ -1197,7 +1199,8 @@ fn tables_of(t: &EarlyArmTables) -> Vec<&TranslationTable> {
     tables.extend([&t.l2_low, &t.l3_c, &t.probe_l2, &t.probe_l3]);
     tables.extend([&t.program.l0, &t.program.l1, &t.program.l2]);
     tables.extend(&t.program.l3);
-    assert_eq!(tables.len() * 4096, size_of::<EarlyArmTables>());
+    // After them comes where the leaf tables of the pool are.
+    assert_eq!((tables.len() + 1) * 4096, size_of::<EarlyArmTables>());
     tables
 }
 
@@ -1224,16 +1227,25 @@ struct Reached {
     global: bool,
 }
 
+/// The entries of the pool's leaf table at this address, if one is there.
+fn pool_table(t: &EarlyArmTables, at: u64) -> Option<[u64; 512]> {
+    let mut tables = t.leaves?.as_chunks::<512>().0.iter();
+    let table = tables.find(|table| table.as_ptr().addr() as u64 == at)?;
+    Some(core::array::from_fn(|i| table[i].load(Ordering::Relaxed)))
+}
+
 /// Go from the first table at `top` to each leaf, as the processor does, in the
-/// bundle at `root`. No link leaves the bundle.
+/// bundle at `root` and the pool's leaf tables. No link leads elsewhere.
 fn walk(t: &EarlyArmTables, root: u64, top: u64) -> Vec<Reached> {
     const FRAME: u64 = 0x0000_FFFF_FFFF_F000;
     let tables = tables_of(t);
     let mut leaves = Vec::new();
     let mut todo = vec![(top, 39u32, 0u64)];
     while let Some((table, shift, base)) = todo.pop() {
-        let found = tables[usize::try_from(table - root).unwrap() / 4096];
-        for (i, &entry) in found.entries.iter().enumerate() {
+        let own = usize::try_from(table - root).unwrap() / 4096;
+        let own = tables.get(own).map(|own| own.entries);
+        let entries = own.or_else(|| pool_table(t, table)).unwrap();
+        for (i, entry) in entries.into_iter().enumerate() {
             let at = base | (i as u64) << shift;
             match (entry & 0b11, shift) {
                 (0b00 | 0b10, _) => {}
@@ -6674,4 +6686,124 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
     assert_ne!(tables.l3_c.entries, TranslationTable::empty().entries);
     build(&mut tables, text + 0x3000, guards, info).unwrap();
     assert_eq!(tables.l3_c.entries, TranslationTable::empty().entries);
+}
+
+/// Memory for leaf tables, with what somebody else has left in it.
+#[repr(C, align(4096))]
+struct Leaves([AtomicU64; Self::BLOCKS * 512]);
+
+impl Leaves {
+    const BLOCKS: usize = 70;
+
+    const fn used() -> Self {
+        Self([const { AtomicU64::new(u64::MAX) }; Self::BLOCKS * 512])
+    }
+}
+
+/// These blocks as bits.
+fn bits(blocks: &[usize]) -> [u64; 2] {
+    let mut bits = [0; 2];
+    for block in blocks {
+        bits[block / 64] |= 1 << (block % 64);
+    }
+    bits
+}
+
+/// `fos-gmu0o.3.3`: each page that an address space can get has an entry of its own in the kernel's
+/// tables, so that it can be sealed. Nothing is translated in another way than before.
+#[test]
+fn fos_gmu0o_3_3_pages_of_the_pool_have_an_entry_each() {
+    use fos_frame_aarch64::vectors::UserImage;
+    const RAM: u64 = 1 << 30;
+    static LEAVES: [Leaves; 2] = [const { Leaves::used() }; 2];
+    let [first, second] = LEAVES.each_ref().map(|leaves| &leaves.0[..]);
+    let root = 0x4100_0000;
+    // What each page is, in blocks of either size.
+    let pages = |t: &EarlyArmTables| {
+        let pages = walk(t, root, root).into_iter().flat_map(|leaf| {
+            (0..leaf.bytes).step_by(4096).map(move |more| Reached {
+                at: leaf.at + more,
+                frame: leaf.frame + more,
+                bytes: 4096,
+                ..leaf
+            })
+        });
+        pages.collect::<Vec<_>>()
+    };
+    // As the boot leaves them: a program of the image in two blocks, and a guard in a third one.
+    let image = UserImage {
+        program: 0x441F_F000,
+        gateway: 0x4420_0000,
+        stack: 0x4420_1000,
+        info: 0x4420_8000,
+        boot_file: true,
+    };
+    let guards = [0x4420_4000, 0x4420_5000];
+    let [l2, l3_a, l3_b] = [2, 3, 4].map(|table| root + table * 4096);
+    let boot = || {
+        let mut tables = Box::new(EarlyArmTables::empty());
+        let (text, end) = (image.program, image.stack);
+        let built = tables.build_virt_early(l2, l3_a, l3_b, text, end, guards, image.info);
+        assert_eq!(built, Ok(()));
+        assert_eq!(tables.install_user_image(root, image), Ok(()));
+        assert_eq!(tables.unmap_guard(root, 0x4460_0000), Ok(()));
+        tables
+    };
+    let (mut whole, mut tables) = (boot(), boot());
+    let blocks = bits(&[0, 32, 33, 35, 64, 69]);
+    assert!(tables.leaves_of(root, &blocks).is_none());
+    assert_eq!(tables.split_blocks(root, RAM, first, &blocks), Ok(()));
+    assert!(pages(&tables) == pages(&whole));
+    // The tables of the bundle that the blocks had are empty, and so is each that nobody uses.
+    for table in [&tables.l3_a, &tables.l3_b, &tables.l3_c] {
+        assert!(table.entries == [0; 512]);
+    }
+    for (block, table) in first.as_chunks::<512>().0.iter().enumerate() {
+        let is_used = blocks[block / 64] >> (block % 64) & 1 != 0;
+        let is_empty = table.iter().all(|leaf| leaf.load(Ordering::Relaxed) == 0);
+        assert_eq!(is_empty, !is_used, "{block}");
+    }
+    assert!(tables.maps_boot_info(root, image.info) && tables.maps_user_image(root, image));
+    assert!(tables.maps_boot_data(root, RAM, 2 << 21));
+    assert!(core::ptr::eq(
+        tables.leaves_of(root, &blocks).unwrap(),
+        first
+    ));
+    for other in [34, 1, 71, 127] {
+        let more = bits(&[0, other]);
+        assert!(tables.leaves_of(root, &more).is_none(), "{other}");
+    }
+    assert!(tables.leaves_of(root + 4096, &blocks).is_none());
+
+    // One page can be sealed.
+    let page = 64 * 512 + 7;
+    let at = RAM + page as u64 * 4096;
+    first[page].fetch_or(DESC_AP_RO_EL1, Ordering::Relaxed);
+    let sealed = pages(&tables).into_iter();
+    let news = sealed.zip(pages(&whole)).filter(|(new, old)| new != old);
+    let news: Vec<_> = news.collect();
+    assert_eq!(news.len(), 1);
+    assert!(news[0].0.at == at && !news[0].0.write && news[0].1.write);
+    assert!(!tables.maps_boot_data(root, at, 4096));
+    assert!(tables.maps_boot_data(root, at - 4096, 4096));
+    assert!(tables.maps_boot_data(root, at + 4096, 4096));
+    first[page].fetch_and(!DESC_AP_RO_EL1, Ordering::Relaxed);
+
+    // The program of the image goes, with the same result.
+    for tables in [&mut whole, &mut tables] {
+        assert_eq!(tables.retire_user_image(root, image), Ok(()));
+        assert!(!tables.maps_user_image(root, image));
+    }
+    assert!(pages(&tables) == pages(&whole));
+    assert!(pages(&tables).iter().all(|leaf| !leaf.user));
+
+    // What the pool cannot name, a table that begins inside a page, and a second time.
+    let refused = |root, base, leaves| {
+        let mut tables = boot();
+        assert!(tables.split_blocks(root, base, leaves, &blocks).is_err());
+    };
+    refused(root + 4096, RAM, second);
+    refused(root, 0, second);
+    refused(root, RAM, &second[1..]);
+    assert!(tables.split_blocks(root, RAM, second, &blocks).is_err());
 }

@@ -19,8 +19,8 @@ use fos_boot::threads::{Kernel, Platform};
 use fos_frame_aarch64::mmu;
 use fos_frame_api::mmu::Perm;
 use fos_frame_api::space::{
-    Access, COUNT, ENTRIES, LOAD, Machine, PageNumber, STORE, Space, SpaceCensus, Spaces, Stop,
-    Visit, Words,
+    Access, COUNT, ENTRIES, LOAD, Machine, PageNumber, STORE, Sealed, Space, SpaceCensus, Spaces,
+    Stop, Visit, Words, write_bytes,
 };
 use fos_frame_sync::{AllocBudget, YieldHook};
 use fos_frame_x86_64::paging;
@@ -30,8 +30,8 @@ use fos_nucleus_sched::shared::CpuSet;
 use crate::threads::{Kind, Lab, explore};
 
 const PAGE: u64 = 4096;
-/// Enough for four families with two spaces each.
-const PAGES: usize = 112;
+/// Enough for four families with two spaces each, and code that is loaded.
+const PAGES: usize = 116;
 /// The number of the page of code.
 const CODE: PageNumber = PageNumber(PAGES as u32);
 /// The address of the first page.
@@ -113,8 +113,13 @@ pub enum Slip {
     KeepsRefused,
     /// Whoever closes a space does not wait for the programs there.
     ClosesAtOnce,
-    /// No mistake: once, before a flush, a CPU stands still, as one of a guest does while its host runs
-    /// something else. A page that it copies is away until then, and others ask for it hundreds of times.
+    /// The kernel can still write to a page that was sealed.
+    KernelWrites,
+    /// No CPU forgets the kernel's own translations when it is asked to.
+    KernelKeeps,
+    /// No mistake: after a flush a CPU stands still, as one of a guest does while its host runs something
+    /// else. A page that it copies is away until then, and once others ask for it hundreds of times.
+    /// Before the flush they would not ask, because they still have their old translations.
     StandsStill,
 }
 
@@ -143,9 +148,18 @@ struct Walker {
     again: bool,
 }
 
+/// The kernel's own entry for a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Own {
+    writes: bool,
+    /// No CPU has a translation from before it was like this.
+    everywhere: bool,
+}
+
 struct World {
     pool: Vec<PageNumber>,
     cpus: Vec<Walker>,
+    own: Vec<Own>,
 }
 
 pub struct Ram {
@@ -154,6 +168,7 @@ pub struct Ram {
     words: Vec<Box<Words>>,
     records: Vec<AtomicU64>,
     visits: Vec<Visit>,
+    sealed: Sealed,
     /// The faults of the programs in each space.
     faults: [AtomicU64; PLACES],
     /// So many of them came at most while a CPU stood still.
@@ -189,18 +204,29 @@ pub struct Virtual {
 
 impl Ram {
     fn new(arch: Arch, slip: Slip, cpus: usize) -> Self {
-        let page = |_| Box::new([const { AtomicU64::new(0) }; ENTRIES]);
+        // Each word of the page of code is another one.
+        let word = |page, index| match page == PAGES {
+            true => (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            false => 0,
+        };
+        let page = |page| Box::new(std::array::from_fn(|at| AtomicU64::new(word(page, at))));
+        let writes = |page| Own {
+            writes: page < PAGES,
+            everywhere: true,
+        };
         Self {
             arch,
             slip,
             words: (0..=PAGES).map(page).collect(),
             records: (0..=PAGES).map(|_| AtomicU64::new(0)).collect(),
             visits: (0..cpus).map(|_| Visit::none()).collect(),
+            sealed: Sealed::new(),
             faults: [const { AtomicU64::new(0) }; PLACES],
             asked: AtomicU64::new(0),
             world: Mutex::new(World {
                 pool: (0..CODE.0).map(PageNumber).collect(),
                 cpus: (0..cpus).map(|_| Walker::default()).collect(),
+                own: (0..=PAGES).map(writes).collect(),
             }),
             kernel: OnceLock::new(),
         }
@@ -293,7 +319,7 @@ impl Ram {
         }
     }
 
-    /// Until no program in this space has a fault any more, or enough had one. That happens once.
+    /// Until no program in this space has a fault any more, or enough had one. Enough is once in a run.
     fn stand_still(&self, space: usize) {
         let faults = || self.faults[space].load(SeqCst);
         let (first, mut last, mut quiet) = (faults(), faults(), 0);
@@ -318,15 +344,20 @@ impl Ram {
             return fault(pc, Access::Execute);
         };
         let part = pc % PAGE;
-        if page != CODE.0 || ![STORE, LOAD, COUNT].contains(&part) {
-            self.fail(format!("a program runs {pc:#x}, which is in page {page}"));
+        let own = self.world().own[page as usize];
+        let is_code = Own {
+            writes: false,
+            everywhere: true,
+        };
+        if own != is_code || ![STORE, LOAD, COUNT].contains(&part) {
+            self.fail(format!("a program runs {pc:#x} in page {page}, {own:?}"));
         }
         let writes = part == STORE || program.has_read;
         let access = if writes { Access::Write } else { Access::Read };
         let Some(page) = self.translate(cpu, place, address, access) else {
             return fault(address, access);
         };
-        if writes && page == CODE.0 {
+        if writes && !self.world().own[page as usize].writes {
             self.fail(format!("a program writes code at {address:#x}"));
         }
         let word = &self.words[page as usize][(address % PAGE / 8) as usize];
@@ -345,6 +376,14 @@ impl Ram {
         program.has_read = false;
         program.args = [address, new, times.wrapping_sub(1)];
         (part == STORE || times == 1).then_some(Stop::Call)
+    }
+
+    /// The kernel writes to this page.
+    fn kernel_writes(&self, page: PageNumber) {
+        let own = self.world().own[page.0 as usize];
+        if !own.writes || !own.everywhere {
+            self.fail(format!("the kernel writes to {page:?}, {own:?}"));
+        }
     }
 
     /// Run the program on this CPU, whose interrupts are masked, until it stops or one is raised.
@@ -403,10 +442,23 @@ impl Machine for Port {
     fn take(&self) -> Option<PageNumber> {
         self.step("take");
         let page = self.world().pool.pop()?;
+        self.kernel_writes(page);
         for word in self.words(page) {
             word.store(0, SeqCst);
         }
         Some(page)
+    }
+
+    fn write(&self, page: PageNumber, at: usize, from: &[u8]) {
+        self.kernel_writes(page);
+        write_bytes(self.words(page), at, from);
+    }
+
+    fn copy(&self, from: PageNumber, to: PageNumber) {
+        self.kernel_writes(to);
+        for (from, to) in self.words(from).iter().zip(self.words(to)) {
+            to.store(from.load(SeqCst), SeqCst);
+        }
     }
 
     fn give(&self, page: PageNumber) {
@@ -459,6 +511,43 @@ impl Machine for Port {
         ENTRIES / 2
     }
 
+    fn sealed(&self) -> &Sealed {
+        &self.sealed
+    }
+
+    /// Only copies of the page of code are sealed here.
+    fn seal(&self, page: PageNumber) {
+        self.step("seal");
+        let differs = |(a, b): (&AtomicU64, &AtomicU64)| a.load(SeqCst) != b.load(SeqCst);
+        let mut both = self.words(page).iter().zip(self.words(CODE));
+        if let Some(word) = both.position(differs) {
+            self.fail(format!("word {word} of {page:?} is not that of the code"));
+        }
+        self.world().own[page.0 as usize] = Own {
+            writes: self.slip == Slip::KernelWrites,
+            everywhere: false,
+        };
+    }
+
+    fn unseal(&self, page: PageNumber) {
+        self.step("unseal");
+        self.world().own[page.0 as usize] = Own {
+            writes: true,
+            everywhere: false,
+        };
+    }
+
+    /// Everybody forgets at once, somewhere between the two steps.
+    fn drop_kernel_translations(&self, _cpu: usize, _pause: &mut dyn FnMut()) {
+        self.step("forget kernel");
+        if self.slip != Slip::KernelKeeps {
+            for own in &mut self.world().own {
+                own.everywhere = true;
+            }
+        }
+        self.step("forgot kernel");
+    }
+
     fn say_inside(&self, _cpu: usize, space: Option<usize>) {
         self.step("say");
         let own = &self.visits[Lab::this_cpu()];
@@ -476,9 +565,6 @@ impl Machine for Port {
     }
 
     fn drop_translations(&self, _cpu: usize, space: usize, pause: &mut dyn FnMut()) {
-        if self.slip == Slip::StandsStill && self.kernel().platform.below(4) == 0 {
-            self.stand_still(space);
-        }
         let leaves_out = usize::from(self.slip == Slip::LeavesOutOne);
         match self.arch {
             Arch::X86 => {
@@ -494,6 +580,9 @@ impl Machine for Port {
                     self.forget(cpu, space);
                 }
             }
+        }
+        if self.slip == Slip::StandsStill {
+            self.stand_still(space);
         }
     }
 }

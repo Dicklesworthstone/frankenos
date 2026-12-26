@@ -300,6 +300,8 @@ impl IrqMask for Interrupts {
 /// the thread may go on elsewhere before this returns.
 pub(super) extern "sysv64" fn fos_x86_look_handler(vector: usize) {
     wrmsr(MSR_X2APIC_EOI, 0);
+    // Another processor may wait until this one has forgotten its translations.
+    super::spaces::forget_kernel();
     // A processor on its boot stack waits for its call, or is on its way out.
     if vector != VECTOR_TICK
         && here().processor.thread().is_some()
@@ -392,6 +394,11 @@ pub fn interrupt(cpu: usize) {
         let vector = if own { VECTOR_LOOK } else { VECTOR_CALL };
         wrmsr(MSR_X2APIC_ICR, to | 0x4000 | vector as u64);
     }
+}
+
+/// Whether [`interrupt`] reaches this processor.
+pub(super) fn takes_part(cpu: usize) -> bool {
+    PARTS[cpu].apic.load(Ordering::SeqCst) != NOWHERE
 }
 
 /// Whoever gets the interrupt that is sent next sees all that is written here so
@@ -500,7 +507,9 @@ pub(super) fn stop_at_double_fault(rsp: u64) {
 pub fn serve() -> ! {
     let part = here();
     let own = rdmsr(MSR_X2APIC_ID) as u32;
-    part.apic.store(own, Ordering::Release);
+    // Whoever flushes from now on calls this processor. What came before is forgotten here.
+    part.apic.store(own, Ordering::SeqCst);
+    super::spaces::forget_kernel();
     let seat = &part.processor.seat;
     loop {
         seat.wait();
@@ -561,7 +570,8 @@ pub fn run(threads: &dyn Hooks, online: u128) {
         stop(format_args!("reason=second_run"));
     }
     let apic = rdmsr(MSR_X2APIC_ID) as u32;
-    own.apic.store(apic, Ordering::Release);
+    own.apic.store(apic, Ordering::SeqCst);
+    super::spaces::forget_kernel();
     // SAFETY: This is the only run and no processor is called yet, so nobody reads
     // this. The lifetime is longer than the borrow in name only: everybody who is
     // called leaves before this function returns, no thread is left that could go

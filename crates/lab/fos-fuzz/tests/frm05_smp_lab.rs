@@ -68,6 +68,9 @@ fn fos_gmu0o_3_3_lab_no_caller_of_the_tables_gets_a_used_page_into_the_pool() {
             "refused",
             "without a holder",
             "code runs",
+            "sealed page runs",
+            "sealed page back in the pool",
+            "flush for sealed pages that waits",
         ],
     );
     let [first, again] = [(); 2].map(|()| run(campaign, 7, Slip::None));
@@ -88,7 +91,15 @@ fn fos_gmu0o_3_3_lab_any_two_calls_on_the_tables_keep_a_used_page() {
     reached(
         campaign,
         total,
-        &["access", "stopped", "flush that waits", "refused"],
+        &[
+            "access",
+            "stopped",
+            "flush that waits",
+            "refused",
+            "sealed page runs",
+            "sealed page back in the pool",
+            "flush for sealed pages that waits",
+        ],
     );
 }
 
@@ -114,6 +125,12 @@ fn fos_gmu0o_3_3_lab_judge_of_the_tables_catches_each_planted_mistake() {
         (Slip::NoDrop, Campaign::Any, 0, 1, "still reaches it"),
         (Slip::LeavesOutOne, Campaign::Any, 0, 1, "still reaches it"),
         (Slip::KeepsTables, Campaign::Any, 0, 1, "still reaches it"),
+        (Slip::KernelWrites, Campaign::Any, 0, 1, "becomes code"),
+        (Slip::NoSealFlush, Campaign::Any, 0, 1, "becomes code"),
+        (Slip::LateSealFlush, Campaign::Any, 0, 1, "becomes code"),
+        // Here the entry that a CPU still has is the one of a page that was sealed before.
+        (Slip::AnswersFirst, Campaign::Any, 0, 1, "for the kernel"),
+        (Slip::StaysSealed, Campaign::Any, 0, 1, "for the kernel"),
         (
             Slip::LateInside,
             Campaign::Pairs,
@@ -122,12 +139,21 @@ fn fos_gmu0o_3_3_lab_judge_of_the_tables_catches_each_planted_mistake() {
             "which is in the pool",
         ),
     ] {
+        let mut other = None;
         let found = (0..100).find_map(|number| {
             let seed = first + number * step;
             let fault = run(campaign, seed, slip).unwrap().fault?;
-            fault.contains(words).then_some((seed, fault))
+            let fits = fault.contains(words);
+            let fault = Some((seed, fault));
+            if fits {
+                fault
+            } else {
+                other = other.take().or(fault);
+                None
+            }
         });
-        let (seed, fault) = found.unwrap_or_else(|| panic!("no seed found {slip:?}"));
+        let (seed, fault) =
+            found.unwrap_or_else(|| panic!("no seed found {slip:?} by its rule, but: {other:?}"));
         println!("Simulated control {slip:?}: seed {seed}, {fault}");
     }
 }

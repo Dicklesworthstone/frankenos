@@ -1787,12 +1787,12 @@ def threads_divergence(lines: list[str], arch: str, attempt: str, listed: int, o
 # for every schedule and on both architectures.
 PROGRAMS_DEFAULT = (1, 2)
 PROGRAMS_ANSWERS = {
-    2: (100, "0xf3955a63752d47d1"),
-    4: (156, "0x6f00c94044827fd4"),
-    6: (212, "0xdcb1da499cb7ac63"),
-    8: (268, "0x988420c9a7209b55"),
-    12: (364, "0x324a9027daf111ca"),
-    16: (460, "0xdccb8b8faf76e8e5"),
+    2: (101, "0xf7e18b61dcd687cd"),
+    4: (158, "0xb61673f1dde059f3"),
+    6: (215, "0x6387a1492531217a"),
+    8: (272, "0x8c43768c06efcc17"),
+    12: (368, "0x749305dff67388b3"),
+    16: (464, "0xbcbb1b03a5a04618"),
 }
 PROGRAMS_LINE = re.compile(
     r"FOS_VM:programs arch=(\S+) attempt=(\S+) cpus=(\d+) workers=(\d+) families=(\d+) rounds=(\d+) seed=(\d+) "

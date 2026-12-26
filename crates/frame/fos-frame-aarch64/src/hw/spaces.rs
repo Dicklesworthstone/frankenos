@@ -6,14 +6,15 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fos_frame_api::mmu::Perm;
-use fos_frame_api::space::{self, Machine, PageNumber, Space, Spaces, Stop, Visit, Words};
+use fos_frame_api::space::{self, Machine, PageNumber, Sealed, Space, Spaces, Stop, Visit, Words};
 use fos_frame_mm::{BootFrames, FrameId, FreeOutcome, IrqMask, NoopYield, SMP_BOOT_FRAMES};
 
 use super::threads::{self, Interrupts};
-use super::{EARLY_TABLES, enter_el0, entry, fresh_keys};
+use super::{EARLY_TABLES, Probed, enter_el0, entry, fresh_keys, probe_page};
 use crate::discovery::MAX_CPUS;
 use crate::mmu::{
-    FIRST_SPACE, PAGE_SIZE_4K, SPACES_END, program_leaf, program_link, space_base, space_page,
+    DESC_AP_RO_EL1, EarlyArmTables, FIRST_SPACE, PAGE_SIZE_4K, SPACES_END, program_leaf,
+    program_link, space_base, space_page,
 };
 use crate::vectors::Program;
 
@@ -32,10 +33,35 @@ pub struct Memory {
     /// The address of the page with number 0.
     base: u64,
     records: &'static [AtomicU64],
+    /// The kernel's own entries for the same pages.
+    leaves: &'static [AtomicU64],
+    sealed: Sealed,
 }
 
 /// Every address space of the boot.
 pub type Programs = Spaces<Memory, &'static [Space]>;
+
+/// Give each page that an address space can get an entry of its own in the kernel's tables, so that it
+/// can be sealed. This is for the boot, before the tables are in use.
+#[allow(unsafe_code)]
+pub(super) fn split_blocks(
+    tables: &mut EarlyArmTables,
+    root: u64,
+    pool: &BootFrames,
+) -> Result<(), &'static str> {
+    let (at, entries) = pool.leaves().ok_or("page_records")?;
+    // SAFETY: The firmware still maps all RAM writable at its own address. The pool has set these
+    // bytes aside for good and names them to this function only, which runs once. They are aligned,
+    // and any bytes are an `AtomicU64`. Later the processors read them too, and no walk writes there.
+    let leaves = unsafe {
+        let first = core::ptr::with_exposed_provenance::<AtomicU64>(at as usize);
+        core::slice::from_raw_parts(first, entries)
+    };
+    let split = tables.split_blocks(root, pool.base(), leaves, &pool.numbered_blocks());
+    split.map_err(|_| "page_leaves")?;
+    let mapped = tables.maps_boot_data(root, at, (entries * size_of::<u64>()) as u64);
+    mapped.then_some(()).ok_or("page_leaves_mapping")
+}
 
 /// Set up what programs need, once. It is for the boot processor, before threads run there.
 #[allow(unsafe_code)]
@@ -54,6 +80,7 @@ pub fn prepare() -> Result<Programs, &'static str> {
     if !mapped(at, (pages * size_of::<u64>()) as u64) || !pool.numbered_mapped(mapped) {
         return Err("page_records_mapping");
     }
+    let leaves = tables.leaves_of(root, &pool.numbered_blocks());
     // SAFETY: The kernel's root maps these bytes writable at their own address, as just checked, and
     // nothing takes them out of it later. The pool has set them aside for good and names them here
     // only, once. They are aligned, and any bytes are an `AtomicU64`.
@@ -69,7 +96,10 @@ pub fn prepare() -> Result<Programs, &'static str> {
         pool,
         base,
         records,
+        leaves: leaves.ok_or("page_leaves")?,
+        sealed: Sealed::new(),
     };
+    memory.try_seal()?;
     Ok(Spaces::new(memory, &SPACES))
 }
 
@@ -87,6 +117,24 @@ fn here<R>(run: impl FnOnce(usize) -> R) -> R {
 }
 
 impl Memory {
+    /// Seal a page and take that back, as it is done with the page of a program's code. The kernel's own
+    /// store has to fault in between, and to arrive afterwards. Every processor that takes part in the
+    /// flushes has to answer.
+    fn try_seal(&self) -> Result<(), &'static str> {
+        let page = self.take().ok_or("page_seal_memory")?;
+        let word = &self.words(page)[0];
+        let flush = || here(|cpu| self.drop_kernel_translations(cpu, &mut || {}));
+        self.seal(page);
+        flush();
+        let is_refused = probe_page::<true>(Probed::Page(word));
+        self.unseal(page);
+        flush();
+        let is_written =
+            !probe_page::<true>(Probed::Page(word)) && word.load(Ordering::Relaxed) != 0;
+        self.give(page);
+        (is_refused && is_written).then_some(()).ok_or("page_seal")
+    }
+
     fn id(&self, page: PageNumber) -> FrameId {
         FrameId {
             index: page.0 as usize,
@@ -152,9 +200,10 @@ impl Machine for Memory {
         let at = core::ptr::with_exposed_provenance::<Words>(self.address(page) as usize);
         // SAFETY: `Spaces` alone has this value, and it names a page that `take` has given it and
         // that it has not given back, or the page of code, to which it never writes. So the pool
-        // lends the page to nobody else. The kernel's root maps all pages with a number, writable
-        // at their own address (`prepare`), and the page of code to be read. Every access of the
-        // kernel is atomic, and what programs and processors do there meanwhile is none of Rust's.
+        // lends the page to nobody else. The kernel's root maps all pages with a number at their own
+        // address (`prepare`), and the page of code. It writes only where that is allowed: `Spaces`
+        // writes to no page that it has sealed, until a flush has followed `unseal`. Every access of
+        // the kernel is atomic, and what programs and processors do there meanwhile is none of Rust's.
         unsafe { &*at }
     }
 
@@ -179,6 +228,53 @@ impl Machine for Memory {
     /// A program's addresses end at `1 << 47`, as on x86_64. `TTBR0_EL1` translates as many again.
     fn own_entries(&self) -> usize {
         space::ENTRIES / 2
+    }
+
+    fn sealed(&self) -> &Sealed {
+        &self.sealed
+    }
+
+    /// The data caches pass on what is in the page to where instructions are fetched from.
+    #[allow(unsafe_code)]
+    fn seal(&self, page: PageNumber) {
+        self.leaves[page.0 as usize].fetch_or(DESC_AP_RO_EL1, Ordering::SeqCst);
+        self.publish();
+        let start = self.address(page);
+        // SAFETY: Every processor has the register, and `mrs` only reads it. The kernel's root maps
+        // the page at its own address, as in `words`. To write lines back changes no contents.
+        unsafe {
+            let ctr: u64;
+            asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+            let line = 4 << (ctr >> 16 & 0xf);
+            for at in (start..start + PAGE_SIZE_4K).step_by(line) {
+                asm!("dc cvau, {}", in(reg) at, options(nostack, preserves_flags));
+            }
+        }
+    }
+
+    fn unseal(&self, page: PageNumber) {
+        self.leaves[page.0 as usize].fetch_and(!DESC_AP_RO_EL1, Ordering::SeqCst);
+        self.publish();
+    }
+
+    /// Every processor hears of it and drops all the translations and all the instructions that it
+    /// has. A cache may keep those of one page under each address at which a program had it, and only
+    /// this is sure to find them all. The first barrier also ends when the lines of `seal` have been
+    /// written back, and the second one when all processors have done their part.
+    #[allow(unsafe_code)]
+    fn drop_kernel_translations(&self, _cpu: usize, _pause: &mut dyn FnMut()) {
+        // SAFETY: Fewer translations in a TLB and fewer instructions in a cache change no meaning, only
+        // what is looked up and fetched again.
+        unsafe {
+            asm!(
+                "dsb ish",
+                "tlbi vmalle1is",
+                "ic ialluis",
+                "dsb ish",
+                "isb",
+                options(nostack, preserves_flags),
+            );
+        }
     }
 
     /// For the processor that this runs on, whatever `_cpu` is. Interrupts are masked.

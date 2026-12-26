@@ -46,12 +46,12 @@ fn fos_gmu0o_3_3_lab_the_boots_programs_do_their_work_on_every_cpu() {
 /// How many answers the default plan has on so many CPUs, and what comes of them. FRM.02 and FRM.03
 /// compare a guest's line with the same numbers (`PROGRAMS_ANSWERS` in `scripts/test_frm02_e2e.py`).
 const ANSWERS: [(usize, u64, u64); 6] = [
-    (1, 100, 0xf395_5a63_752d_47d1),
-    (2, 156, 0x6f00_c940_4482_7fd4),
-    (3, 212, 0xdcb1_da49_9cb7_ac63),
-    (4, 268, 0x9884_20c9_a720_9b55),
-    (8, 364, 0x324a_9027_daf1_11ca),
-    (12, 460, 0xdccb_8b8f_af76_e8e5),
+    (1, 101, 0xf7e1_8b61_dcd6_87cd),
+    (2, 158, 0xb616_73f1_dde0_59f3),
+    (3, 215, 0x6387_a149_2531_217a),
+    (4, 272, 0x8c43_768c_06ef_cc17),
+    (8, 368, 0x7493_05df_f673_88b3),
+    (12, 464, 0xbcbb_1b03_a5a0_4618),
 ];
 
 #[test]
@@ -156,6 +156,8 @@ fn fos_gmu0o_3_3_lab_programs_catch_each_mistake_of_the_machine() {
         // It shows when a program stands still during the whole close, and drawn turns are too
         // even for that.
         ("closed at once", Arch::Arm, Slip::ClosesAtOnce, PRIORITIES),
+        ("sealed page written", Arch::X86, Slip::KernelWrites, BOTH),
+        ("kernel keeps its own", Arch::Arm, Slip::KernelKeeps, BOTH),
     ] {
         find(name, arch, (Planned::None, slip), kinds);
     }

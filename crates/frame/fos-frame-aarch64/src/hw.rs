@@ -448,6 +448,7 @@ fn install_el1(
             .install_user_image(root, user)
             .map_err(|_| "user_mappings")?;
         threads::guard_stacks(tables, root)?;
+        spaces::split_blocks(tables, root, cfg.frames)?;
         // FRM.10: map each PCI window writable. The scan and quiesce touch
         // none that failed to map, and say why.
         for w in ecam.iter().flatten() {
@@ -573,25 +574,38 @@ fn trigger_brk() {
     }
 }
 
+/// The byte that a probe reads or writes.
+enum Probed<'a> {
+    /// One of the boot's own pages, by its number: a page of the handoff or a guard.
+    Own(usize),
+    /// The first of a page of the pool that the caller has for itself.
+    Page(&'a AtomicU64),
+}
+
 #[allow(unsafe_code)]
-fn probe_page<const STORE: bool>(index: usize) -> bool {
+fn probe_page<const STORE: bool>(at: Probed<'_>) -> bool {
     let fslot = &PF_FIXUP_FAULT_PC as *const AtomicU64 as u64;
     let rslot = &PF_FIXUP_RECOVER_PC as *const AtomicU64 as u64;
     let recovered: u32;
-    let target = if STORE {
-        let Some(target) = BootPages::probe_target(HANDOFF.get(), index) else {
-            return false;
-        };
-        target
-    } else {
-        let ptr = STACKS.get();
-        let Some(&guard) = BootStacks::guards(ptr).get(index) else {
-            return false;
-        };
-        ptr.cast::<u8>().with_addr(guard as usize)
+    let target = match at {
+        Probed::Page(word) => word.as_ptr().cast::<u8>(),
+        Probed::Own(index) if STORE => {
+            let Some(target) = BootPages::probe_target(HANDOFF.get(), index) else {
+                return false;
+            };
+            target
+        }
+        Probed::Own(index) => {
+            let ptr = STACKS.get();
+            let Some(&guard) = BootStacks::guards(ptr).get(index) else {
+                return false;
+            };
+            ptr.cast::<u8>().with_addr(guard as usize)
+        }
     };
     // SAFETY: The BSP owns both BootCells with no outstanding borrows.
-    // Even a permitted store targets a live byte. The synchronous handler
+    // Even a permitted store targets a live byte. One of a pool page is atomic,
+    // and nobody else uses it meanwhile. The synchronous handler
     // resumes only the instruction at 2: via eret to 3:.
     unsafe {
         let before = if STORE { target.read_volatile() } else { 0 };
@@ -924,7 +938,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         psci_system_off();
     }
 
-    let pf_recovered = probe_page::<false>(0);
+    let pf_recovered = probe_page::<false>(Probed::Own(0));
     let pf_hits = PF_COUNT.load(Ordering::Acquire);
     let pf_far = PF_LAST_FAR.load(Ordering::Acquire);
     let guard_esr = PF_LAST_ESR.load(Ordering::Acquire);
@@ -941,7 +955,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
 
     for index in 0..BootPages::COUNT {
         let addr = HANDOFF.get() as u64 + index as u64 * fos_frame_mm::PAGE;
-        if !probe_page::<true>(index)
+        if !probe_page::<true>(Probed::Own(index))
             || PF_COUNT.load(Ordering::Acquire) != index + 2
             || !crate::vectors::boot_info_write_fault(
                 addr,
@@ -1300,7 +1314,7 @@ fn run_workers(
     out: &mut MarkerBuf<READY_CAPACITY>,
 ) -> Result<(), &'static str> {
     // The first guard and all protected stores ran in the trap stage.
-    if !probe_page::<false>(1)
+    if !probe_page::<false>(Probed::Own(1))
         || PF_COUNT.load(Ordering::Acquire) != BootPages::COUNT + 2
         || PF_LAST_FAR.load(Ordering::Acquire) != BootStacks::guards(STACKS.get())[1]
         || PF_LAST_ESR.load(Ordering::Acquire) & 0x7ff != 7

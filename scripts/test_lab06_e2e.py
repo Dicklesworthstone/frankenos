@@ -442,13 +442,13 @@ def threads_good(arch: str, cpus: int, attempt: str = "one") -> str:
 
 # The same for the programs that they run, with seed 1 and two rounds.
 PROGRAMS_GOOD = {
-    1: "cpus=1 workers=2 families=1 rounds=2 seed=1 steps=100 digest=0xf3955a63752d47d1 together=0 turns=14 "
+    1: "cpus=1 workers=2 families=1 rounds=2 seed=1 steps=101 digest=0xf7e18b61dcd687cd together=0 turns=14 "
        "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=40 runs=16 ok",
-    4: "cpus=4 workers=8 families=4 rounds=2 seed=1 steps=268 digest=0x988420c9a7209b55 together=300 turns=64 "
+    4: "cpus=4 workers=8 families=4 rounds=2 seed=1 steps=272 digest=0x8c43768c06efcc17 together=300 turns=64 "
        "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=30 runs=16 ok",
-    8: "cpus=8 workers=12 families=4 rounds=2 seed=1 steps=364 digest=0x324a9027daf111ca together=571 turns=162 "
+    8: "cpus=8 workers=12 families=4 rounds=2 seed=1 steps=368 digest=0x749305dff67388b3 together=571 turns=162 "
        "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=20 runs=16 ok",
-    12: "cpus=12 workers=16 families=4 rounds=2 seed=1 steps=460 digest=0xdccb8b8faf76e8e5 together=873 turns=230 "
+    12: "cpus=12 workers=16 families=4 rounds=2 seed=1 steps=464 digest=0xbcbb1b03a5a04618 together=873 turns=230 "
         "first=none tables=0 memory=0 left=0 refused=0 missing=0 spare=9 runs=16 ok",
 }
 
@@ -2410,8 +2410,8 @@ class Lab06UnitTests(unittest.TestCase):
             ("families=4", "families=1", "programs families=1, not 4"),
             ("rounds=2", "rounds=1", "programs rounds=1, not 2"),
             ("seed=1", "seed=2", "programs seed=2, not 1"),
-            ("steps=268", "steps=267", "programs steps=267, not 268"),
-            ("0x988420c9a7209b55", "0x988420c9a7209b54", "programs digest=0x988420c9a7209b54, not 0x988420c9a7209b55"),
+            ("steps=272", "steps=271", "programs steps=271, not 272"),
+            ("0x8c43768c06efcc17", "0x8c43768c06efcc16", "programs digest=0x8c43768c06efcc16, not 0x8c43768c06efcc17"),
             ("together=300", "together=0", "programs together=0 on 4 processors with 4 families"),
             ("turns=64", "turns=0", "programs turns=0"),
             ("first=none", "first=3/own-again/0x1/0x2", "programs answer differs at 3/own-again/0x1/0x2"),
@@ -2442,10 +2442,10 @@ class Lab06UnitTests(unittest.TestCase):
         self.assertIsNone(x86.programs_divergence([two], "x86_64", "one", 4, 0b11))
         self.assertEqual(x86.programs_divergence([two], "x86_64", "one", 4), "programs cpus=2, not 4")
         # Nobody knows the answers to another seed beforehand, only how many there are.
-        other = good.replace("seed=1", "seed=77").replace("0x988420c9a7209b55", "0x0123456789abcdef")
+        other = good.replace("seed=1", "seed=77").replace("0x8c43768c06efcc17", "0x0123456789abcdef")
         self.assertIsNone(x86.programs_divergence([other], "x86_64", "one", 4, seed=77))
-        self.assertEqual(x86.programs_divergence([other.replace("steps=268", "steps=269")], "x86_64", "one", 4, seed=77),
-                         "programs steps=269, not 268")
+        self.assertEqual(x86.programs_divergence([other.replace("steps=272", "steps=273")], "x86_64", "one", 4, seed=77),
+                         "programs steps=273, not 272")
         self.assertEqual(x86.programs_divergence([other], "x86_64", "one", 4), "programs seed=77, not 1")
 
     def test_fixed_stage_grammar_and_first_failure_on_both_targets(self) -> None:

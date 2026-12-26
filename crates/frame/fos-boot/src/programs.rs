@@ -148,6 +148,30 @@ impl<R: Runner> Hardware for Faulty<R> {
         self.runner.hardware().is_shared(frame)
     }
 
+    fn read(&self, frame: &Frame<R>, at: usize, into: &mut [u8]) {
+        self.runner.hardware().read(frame, at, into);
+    }
+
+    fn write(&self, frame: &Frame<R>, at: usize, from: &[u8]) {
+        self.runner.hardware().write(frame, at, from);
+    }
+
+    fn seal(&self, frame: &mut Frame<R>) {
+        self.runner.hardware().seal(frame);
+    }
+
+    fn flush_sealed<M: IrqMask>(&self, at: At<'_, M>) {
+        self.runner.hardware().flush_sealed(at);
+    }
+
+    fn is_code(&self, frame: &Frame<R>) -> bool {
+        self.runner.hardware().is_code(frame)
+    }
+
+    fn reclaim<M: IrqMask>(&self, at: At<'_, M>) {
+        self.runner.hardware().reclaim(at);
+    }
+
     fn copy(&self, from: &Frame<R>, to: &mut Frame<R>) {
         if self.slip != Slip::Copy {
             self.runner.hardware().copy(from, to);
@@ -614,7 +638,7 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
     /// just now. The lab has that happen.
     fn insist<T>(
         &self,
-        call: impl Fn(At<'_, P::Mask>, &mut AllocBudget) -> Result<T, VmError>,
+        mut call: impl FnMut(At<'_, P::Mask>, &mut AllocBudget) -> Result<T, VmError>,
     ) -> Result<T, VmError> {
         let now = || self.kernel.platform.now_ns();
         let end = now().saturating_add(R::PATIENCE_NS);
@@ -795,25 +819,55 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
         (word | 1 << 62) & !(1 << 63) & WHOSE
     }
 
-    fn open(&self) -> Scene {
+    fn open(&self, round: u64) -> Scene {
         let core = &self.play.core;
         let region = self.must(core.region_create(u64::MAX));
         let space = self.must(core.space_create(region, START, END));
-        let code = self.must(core.code_create(region, 0, 1));
+        let image = self.must(core.code_create(region, 0, 1));
         let own = self.must(core.object_create(region, MEMBERS, Some(space)));
         let shared = self.must(core.object_create(region, MEMBERS, None));
         let to = (space, region);
-        self.map(to, code, (CODE_AT, 1), Perm::RX);
+        self.map(to, image, (CODE_AT, 1), Perm::RX);
         self.map(to, own, (OWN_AT, MEMBERS), Perm::RW);
         self.map(to, shared, (SHARED_AT, MEMBERS), Perm::RW);
         self.map(to, shared, (VIEW_AT, MEMBERS), Perm::R);
+        let code = match (self.family as u64 + round) % 2 {
+            0 => image.0,
+            _ => self.load_code(to, image.0),
+        };
         Scene {
             region,
             space,
-            objects: [code.0, own.0, shared.0],
+            objects: [code, own.0, shared.0],
             copy: None,
             words: [0; MEMBERS as usize],
         }
+    }
+
+    /// Put a copy of the page of code in its place, as it is done with a program from a
+    /// file: load the bytes into memory, seal it, and map what it is then.
+    fn load_code(&self, to: (SpaceKey, RegionKey), image: ObjectKey) -> ObjectKey {
+        let core = &self.play.core;
+        let memory = self.must(core.object_create(to.1, 1, None)).0;
+        let mut bytes = [0; 512];
+        for offset in (0..PAGE).step_by(bytes.len()) {
+            let from = CODE_AT + offset;
+            let read = self.insist(|at, alloc| core.read(at, to.0, from, &mut bytes, alloc));
+            if self.must(read).stopped.is_some() {
+                self.stop("code cannot be read");
+            }
+            let load = |at: At<'_, P::Mask>, alloc: &mut AllocBudget| {
+                core.object_write(at, memory, offset, &bytes, alloc)
+            };
+            self.must(self.insist(load));
+        }
+        let code = self.must(self.insist(|at, _| core.object_seal(at, memory)));
+        let late = self.insist(|at, alloc| core.object_write(at, code.0, 0, &bytes, alloc));
+        self.answer("sealed", refused(late), End::Refused(VmError::Rule));
+        self.must(self.insist(|at, alloc| core.unmap(at, to.0, CODE_AT, PAGE, alloc)));
+        self.destroy_object(image);
+        self.map(to, code, (CODE_AT, 1), Perm::RX);
+        code.0
     }
 
     /// The space in which this worker runs its programs.
@@ -828,7 +882,7 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
         let (own, shared, view) = (OWN_AT + page, SHARED_AT + page, VIEW_AT + page);
         let value = |which| self.value(round, self.member as u64, which);
         if self.leads() {
-            self.set_scene(self.open());
+            self.set_scene(self.open(round));
         }
         self.meet_all();
 

@@ -8,7 +8,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::{self, ManuallyDrop};
-use core::ops::{Deref, DerefMut};
+use core::ops::{Deref, DerefMut, Range};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 
 use fos_frame_api::mmu;
@@ -81,8 +81,9 @@ pub enum Step {
 
 /// The page tables, the page pool and the other CPUs, as Frame provides them.
 ///
-/// Only [`Hardware::flush`] and [`Hardware::close`] may wait for another CPU. All
-/// others can be called while a lock is held.
+/// Only [`Hardware::flush`], [`Hardware::close`], [`Hardware::flush_sealed`] and
+/// [`Hardware::reclaim`] may wait for another CPU. All others can be called while a
+/// lock is held.
 pub trait Hardware {
     /// One page table. Whoever has the value has its page.
     type Table;
@@ -107,11 +108,26 @@ pub trait Hardware {
     fn give_frame(&self, frame: Self::Frame) -> bool;
     /// One holder more for the same page. There are never more than objects.
     fn share(&self, frame: &Self::Frame) -> Self::Frame;
-    /// Whether the page has another holder, or is one of code. If not, this CPU sees
-    /// all that the others did with the page before they gave it back.
+    /// Whether the page has another holder, is sealed, or is one of code. If not, this
+    /// CPU sees all that the others did with the page before they gave it back.
     fn is_shared(&self, frame: &Self::Frame) -> bool;
     /// Give one page the contents of another.
     fn copy(&self, from: &Self::Frame, to: &mut Self::Frame);
+    /// Read bytes of a page, which a program can change meanwhile.
+    fn read(&self, frame: &Self::Frame, at: usize, into: &mut [u8]);
+    /// Write bytes of a page that has no other holder.
+    fn write(&self, frame: &Self::Frame, at: usize, from: &[u8]);
+    /// Take the kernel's own right to write to this page away for good. If the page has
+    /// another holder, or an entry names it, it stays as it is.
+    fn seal(&self, frame: &mut Self::Frame);
+    /// Return when no CPU can write any more to what was sealed before this call, and
+    /// every CPU that fetches instructions from there gets what is in the page.
+    fn flush_sealed<M: IrqMask>(&self, at: At<'_, M>);
+    /// Whether programs can run the page: a flush has come since it was sealed. Once
+    /// the answer is yes it stays yes.
+    fn is_code(&self, frame: &Self::Frame) -> bool;
+    /// Sealed pages that nobody has any more go back to the pool.
+    fn reclaim<M: IrqMask>(&self, at: At<'_, M>);
     /// Let the walk through this empty entry reach `below`, which is new.
     fn link(&self, above: Above<'_, Self::Table>, index: usize, below: &mut Self::Table);
     /// Let the walk through this entry, which leads to `below`, reach nothing.
@@ -174,6 +190,30 @@ impl<M: Machine, S: AsRef<[space::Space]>> Hardware for Spaces<M, S> {
 
     fn copy(&self, from: &Self::Frame, to: &mut Self::Frame) {
         self.copy(from, to);
+    }
+
+    fn read(&self, frame: &Self::Frame, at: usize, into: &mut [u8]) {
+        self.read(frame, at, into);
+    }
+
+    fn write(&self, frame: &Self::Frame, at: usize, from: &[u8]) {
+        self.write(frame, at, from);
+    }
+
+    fn seal(&self, frame: &mut Self::Frame) {
+        self.seal(frame);
+    }
+
+    fn flush_sealed<M2: IrqMask>(&self, at: At<'_, M2>) {
+        self.flush_sealed(at.cpu, &mut || at.hook.yield_at("vm_shootdown"));
+    }
+
+    fn is_code(&self, frame: &Self::Frame) -> bool {
+        self.is_code(frame)
+    }
+
+    fn reclaim<M2: IrqMask>(&self, at: At<'_, M2>) {
+        self.reclaim(at.cpu, &mut || at.hook.yield_at("vm_shootdown"));
     }
 
     fn link(&self, above: Above<'_, Self::Table>, index: usize, below: &mut Self::Table) {
@@ -273,6 +313,15 @@ pub enum Resolved {
     Parked,
 }
 
+/// How far a copy between the kernel and a program came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Copied {
+    pub bytes: usize,
+    /// Why it ended before the last byte: an address that the program cannot use that
+    /// way either, or [`Resolved::Parked`].
+    pub stopped: Option<Resolved>,
+}
+
 /// What a fork has made.
 #[derive(Debug)]
 pub struct Forked {
@@ -330,7 +379,9 @@ const HOLD: u64 = 1 << 16;
 const MAX_HOLDS: u64 = (1 << 14) - 1;
 /// Spaces and objects leave room for the calls.
 const MAX_HOMES: u64 = MAX_HOLDS / 2;
-const MAX_OBJECT_MAPPINGS: usize = u16::MAX as usize;
+/// So many mappings has an object that one call has to itself.
+const ALONE: u64 = 0xFFFF;
+const MAX_OBJECT_MAPPINGS: usize = ALONE as usize - 1;
 
 /// The state of a place, its generation and who still needs it, in one word.
 /// Whoever joins changes the word that a close changes, so one of them is first.
@@ -398,6 +449,30 @@ impl Word {
         }
     }
 
+    /// Only for the one that has the place to itself, which goes on under a new
+    /// generation. `None` changes nothing: there is no generation left.
+    fn renew(&self) -> Option<u32> {
+        let next = self.read().generation().checked_add(1)?;
+        self.0.store(u64::from(next) << 32 | LIVE << 30, SeqCst);
+        Some(next)
+    }
+
+    /// Have an object that nothing maps for this call alone, until it leaves as
+    /// [`ALONE`]. Everybody else gets `Busy` meanwhile.
+    fn hold_alone(&self, key: Key) -> Result<(), VmError> {
+        let ready = |seen: Seen| seen.is(key) && seen.state() == LIVE;
+        match self.change(|seen| (ready(seen) && seen.mappings() == 0).then(|| seen.0 + ALONE)) {
+            Ok(_) => Ok(()),
+            Err(seen) if ready(seen) => Err(VmError::Busy),
+            Err(_) => Err(VmError::Stale),
+        }
+    }
+
+    /// Only for the call that has the object alone. The key is `Stale` from now on.
+    fn own(&self) {
+        self.0.store(self.read().with(PRIVATE), SeqCst);
+    }
+
     /// One more of `what`, unless there are `most`. Someone who is already
     /// counted here (`counted`) may still join while the place closes.
     fn join(&self, key: Key, what: u64, most: u64, counted: bool) -> Result<(), VmError> {
@@ -410,6 +485,7 @@ impl Word {
         };
         match self.change(|seen| (open(seen) && !full(seen)).then_some(seen.0 + what)) {
             Ok(_) => Ok(()),
+            Err(seen) if open(seen) && seen.mappings() == ALONE => Err(VmError::Busy),
             Err(seen) if open(seen) => Err(VmError::Limit),
             Err(_) => Err(VmError::Stale),
         }
@@ -1102,6 +1178,9 @@ struct ObjectCell<F> {
     owner: AtomicU64,
     /// The first of its pages in the image, or [`NO_CODE`].
     code: AtomicU64,
+    /// It has all its pages, and nobody writes to them any more. This and the owner
+    /// only change along with the key.
+    sealed: AtomicBool,
     index: IrqSpinMutex<Option<Hung<Index<F>>>>,
 }
 
@@ -1118,9 +1197,10 @@ impl<F> ObjectCell<F> {
     }
 
     fn kind(&self) -> ObjectKind {
-        match self.code.load(SeqCst) {
-            NO_CODE => ObjectKind::Anonymous,
-            _ => ObjectKind::Sealed,
+        if self.code.load(SeqCst) == NO_CODE && !self.sealed.load(SeqCst) {
+            ObjectKind::Anonymous
+        } else {
+            ObjectKind::Sealed
         }
     }
 }
@@ -1196,6 +1276,31 @@ fn next_node<F>(
         from = (from / width + 1) * width;
     }
     None
+}
+
+/// The same for the page's node, where all of its nodes are there.
+fn node_mut<F>(index: &mut Option<Hung<Index<F>>>, pages: u64, page: u64) -> Option<&mut Index<F>> {
+    let mut node = index.as_deref_mut()?;
+    for level in (1..=levels_above(pages)).rev() {
+        node = node.below[index_slot(page, level)].as_deref_mut()?;
+    }
+    Some(node)
+}
+
+/// Every page that the object has itself.
+fn frames<F>(index: &Option<Hung<Index<F>>>, pages: u64) -> impl Iterator<Item = &F> {
+    let mut from = 0;
+    let nodes = core::iter::from_fn(move || {
+        let (first, node) = next_node(index, pages, from)?;
+        from = first + FANOUT_4K as u64;
+        Some(node)
+    });
+    nodes
+        .flat_map(|node| node.slots.iter())
+        .filter_map(|page| match page {
+            Page::Here(frame) => Some(frame),
+            Page::Nothing | Page::Away => None,
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -1317,6 +1422,7 @@ impl<H: Hardware> VmCore<H> {
                         home: AtomicU64::new(0),
                         owner: AtomicU64::new(ANY_SPACE),
                         code: AtomicU64::new(NO_CODE),
+                        sealed: AtomicBool::new(false),
                         index: IrqSpinMutex::new(OBJECT_LOCK_BASE + place, None),
                     })
                 },
@@ -1650,6 +1756,7 @@ impl<H: Hardware> VmCore<H> {
                 cell.home.store(home.0.pack(), SeqCst);
                 cell.owner.store(owner, SeqCst);
                 cell.code.store(code, SeqCst);
+                cell.sealed.store(false, SeqCst);
                 let more = match cell.kind() {
                     ObjectKind::Sealed => Rights::EXECUTE,
                     _ => Rights::WRITE.union(Rights::MAP_WRITE),
@@ -1660,6 +1767,161 @@ impl<H: Hardware> VmCore<H> {
             }
         }
         Err(VmError::Limit)
+    }
+
+    /// Write into an anonymous object that nothing maps. Its home pays for the pages
+    /// that it does not have yet. `Busy` if something maps the object or writes into it
+    /// just now. `Rule` for a sealed one, and for a page that another object has too.
+    pub fn object_write<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        object: ObjectKey,
+        offset: u64,
+        from: &[u8],
+        alloc: &mut AllocBudget,
+    ) -> Result<(), VmError> {
+        let cell = self.object(object)?;
+        // The kind stays the same as long as the key is good. So this refusal is for good, and
+        // whoever tries again while the object is mapped has to hear it at once.
+        if cell.kind() != ObjectKind::Anonymous && cell.word.read().is(object.0) {
+            return Err(VmError::Rule);
+        }
+        // As a mapping counts: no seal, no destroy, and no map of a private object.
+        let joined = cell.word.join(object.0, MAPPING, 1, false);
+        joined.map_err(|error| match error {
+            VmError::Limit => VmError::Busy,
+            error => error,
+        })?;
+        let mut supply = Supply::new();
+        let done = self.fill(at, cell, offset, from, &mut supply, alloc);
+        self.give_back(at.hook, supply);
+        self.leave_object(object);
+        done
+    }
+
+    /// The object is counted, so it stays what it is.
+    fn fill<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        cell: &ObjectCell<H::Frame>,
+        offset: u64,
+        from: &[u8],
+        supply: &mut Supply<H>,
+        alloc: &mut AllocBudget,
+    ) -> Result<(), VmError> {
+        let pages = cell.pages.load(SeqCst);
+        let end = offset.checked_add(from.len() as u64);
+        if end.is_none_or(|end| end > pages * PAGE) {
+            return Err(VmError::Range);
+        }
+        let payer = RegionKey(Key::unpack(cell.home.load(SeqCst)));
+        for (number, first, part) in parts(offset, from.len()) {
+            loop {
+                let mut need = Need::default();
+                {
+                    let mut index = cell.index.lock(at.cpu, at.mask, at.hook);
+                    at.hook.yield_at("vm_object");
+                    match page_at(&index, pages, number, &mut need) {
+                        Page::Nothing => need.frame = Some(payer),
+                        Page::Here(frame) if self.hardware.is_shared(frame) => {
+                            return Err(VmError::Rule);
+                        }
+                        Page::Here(_) => {}
+                        Page::Away => return Err(VmError::Busy),
+                    }
+                    if supply.covers(&need) {
+                        let slots = slots_at(&mut index, pages, number, supply);
+                        let here = &mut slots[index_slot(number, 0)];
+                        if need.frame.is_some()
+                            && let Some(frame) = supply.frame.take()
+                        {
+                            *here = Page::Here(frame);
+                        }
+                        if let Page::Here(frame) = here {
+                            self.hardware.write(frame, first, &from[part]);
+                        }
+                        break;
+                    }
+                }
+                self.get(at.hook, payer, &need, supply, alloc)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make an anonymous object that nothing maps a sealed one, which no space owns. The
+    /// old key is `Stale` from then on. `Range` if the object lacks a page, `Rule` if
+    /// another object has a page of it too, and `Busy` if something maps it or writes
+    /// into it just now. An object that is refused stays as it is.
+    ///
+    /// Whoever asks has decided that a program may execute what is in the object.
+    pub fn object_seal<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        object: ObjectKey,
+    ) -> Result<(ObjectKey, Rights), VmError> {
+        let cell = self.object(object)?;
+        if cell.kind() != ObjectKind::Anonymous && cell.word.read().is(object.0) {
+            return Err(VmError::Rule);
+        }
+        cell.word.hold_alone(object.0)?;
+        // Nobody else gets at the object now, so its pages need no lock. Nothing maps it,
+        // and what has unmapped it has settled its entries, so none names its pages.
+        let mut index = cell.index.lock(at.cpu, at.mask, at.hook).take();
+        let refused = if cell.word.read().generation() == u32::MAX {
+            Some(VmError::Limit)
+        } else {
+            let pages = cell.pages.load(SeqCst);
+            self.seal_pages(at, &mut index, pages).err()
+        };
+        if refused.is_none() {
+            cell.word.own();
+            self.effect(at, Step::Closed);
+            cell.owner.store(ANY_SPACE, SeqCst);
+            cell.sealed.store(true, SeqCst);
+        }
+        *cell.index.lock(at.cpu, at.mask, at.hook) = index;
+        if let Some(error) = refused {
+            cell.word.leave(ALONE);
+            return Err(error);
+        }
+        let place = object.0.place;
+        let generation = cell.word.renew().ok_or(VmError::Limit)?;
+        let rights = Rights::READ.union(Rights::MAP_READ);
+        let key = ObjectKey(Key { place, generation });
+        Ok((key, rights.union(Rights::EXECUTE)))
+    }
+
+    /// Let programs run each page of an object that this call has to itself. A page that
+    /// is sealed when this fails can be read as before, and a write to it gets a copy.
+    fn seal_pages<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        index: &mut Option<Hung<Index<H::Frame>>>,
+        pages: u64,
+    ) -> Result<(), VmError> {
+        let mut count = 0;
+        for frame in frames(index, pages) {
+            if self.hardware.is_shared(frame) {
+                return Err(VmError::Rule);
+            }
+            count += 1;
+        }
+        if count != pages {
+            return Err(VmError::Range);
+        }
+        for first in (0..pages).step_by(FANOUT_4K) {
+            let node = node_mut(index, pages, first).ok_or(VmError::Range)?;
+            for page in &mut node.slots {
+                at.hook.yield_at("vm_seal");
+                if let Page::Here(frame) = page {
+                    self.hardware.seal(frame);
+                }
+            }
+        }
+        self.hardware.flush_sealed(at);
+        let all = frames(index, pages).all(|frame| self.hardware.is_code(frame));
+        all.then_some(()).ok_or(VmError::Rule)
     }
 
     /// Destroy an object that nothing maps, with its pages. `Busy` while a
@@ -1678,6 +1940,7 @@ impl<H: Hardware> VmCore<H> {
         let home = RegionKey(Key::unpack(cell.home.load(SeqCst)));
         let index = cell.index.lock(at.cpu, at.mask, at.hook).take();
         self.give_index(index, home);
+        self.hardware.reclaim(at);
         cell.word.finish(object.0)?;
         cell.word.free();
         self.payer(home).leave(HOLD, at.hook);
@@ -2215,19 +2478,99 @@ impl<H: Hardware> VmCore<H> {
     ) -> Result<Resolved, VmError> {
         let home = self.facts(space)?.home;
         let mut supply = Supply::new();
-        let resolved = self.resolve(at, space, home, addr, access, &mut supply, alloc);
+        let resolved = self.resolve(at, space, home, (addr, access), None, &mut supply, alloc);
         self.give_back(at.hook, supply);
         resolved
     }
 
+    /// Copy from a program into the kernel, page by page, as far as the program could
+    /// read itself. An error can come after some pages.
+    pub fn read<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        addr: u64,
+        into: &mut [u8],
+        alloc: &mut AllocBudget,
+    ) -> Result<Copied, VmError> {
+        let len = into.len();
+        self.each_page(
+            at,
+            space,
+            (addr, Access::Read),
+            len,
+            alloc,
+            &mut |hardware, frame, first, part| {
+                hardware.read(frame, first, &mut into[part]);
+            },
+        )
+    }
+
+    /// Copy from the kernel into a program, page by page, as far as the program could
+    /// write itself. An error can come after some pages.
+    pub fn write<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        addr: u64,
+        from: &[u8],
+        alloc: &mut AllocBudget,
+    ) -> Result<Copied, VmError> {
+        let len = from.len();
+        self.each_page(
+            at,
+            space,
+            (addr, Access::Write),
+            len,
+            alloc,
+            &mut |hardware, frame, first, part| {
+                hardware.write(frame, first, &from[part]);
+            },
+        )
+    }
+
+    fn each_page<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        (addr, access): (u64, Access),
+        len: usize,
+        alloc: &mut AllocBudget,
+        touch: TouchPart<'_, H>,
+    ) -> Result<Copied, VmError> {
+        let home = self.facts(space)?.home;
+        for (number, first, part) in parts(addr, len) {
+            let bytes = part.start;
+            let mut supply = Supply::new();
+            let mut here = |hardware: &H, frame: &H::Frame| {
+                touch(hardware, frame, first, part.clone());
+            };
+            let page = (number * PAGE, access);
+            let resolved = self.resolve(at, space, home, page, Some(&mut here), &mut supply, alloc);
+            self.give_back(at.hook, supply);
+            match resolved? {
+                Resolved::Mapped { .. } => {}
+                other => {
+                    let stopped = Some(other);
+                    return Ok(Copied { bytes, stopped });
+                }
+            }
+        }
+        Ok(Copied {
+            bytes: len,
+            stopped: None,
+        })
+    }
+
+    /// `touch` gets the page once, when the access is resolved and both locks are held.
     #[allow(clippy::too_many_arguments)]
     fn resolve<M: IrqMask>(
         &self,
         at: At<'_, M>,
         space: SpaceKey,
         home: RegionKey,
-        addr: u64,
-        access: Access,
+        (addr, access): (u64, Access),
+        mut touch: Option<Touch<'_, H>>,
         supply: &mut Supply<H>,
         alloc: &mut AllocBudget,
     ) -> Result<Resolved, VmError> {
@@ -2293,18 +2636,23 @@ impl<H: Hardware> VmCore<H> {
                         if let Some(frame) = frame {
                             *here = Page::Here(frame);
                         }
-                        if let (Some(leaf), Page::Here(frame)) = (leaf, here) {
+                        if let (Some(leaf), Page::Here(frame)) = (leaf, &*here) {
                             let kept = shared && m.perm.writable();
                             let perm = if kept { Perm::R } else { m.perm };
                             self.hardware.install(&mut leaf.own, entry, frame, perm);
                         }
                         self.effect(at, Step::Answer);
+                        if let (Some(touch), Page::Here(frame)) = (&mut touch, &*here) {
+                            touch(&self.hardware, frame);
+                        }
                         return Ok(Resolved::Mapped { committed });
                     }
                 }
             }
             if let Some((object, number, frame)) = away {
-                if self.replace(at, space, page, (object, number), frame, supply)? {
+                let done = self.replace(at, space, page, (object, number), frame, supply)?;
+                // For somebody who wants to touch it, the page is there to write to now.
+                if done && touch.is_none() {
                     return Ok(Resolved::Mapped { committed: false });
                 }
                 continue;
@@ -3003,6 +3351,25 @@ impl<H: Hardware> VmCore<H> {
         }
         Ok(())
     }
+}
+
+/// What a copy does with a page that it has reached.
+type Touch<'a, H> = &'a mut dyn FnMut(&H, &<H as Hardware>::Frame);
+/// The same for one page of many: where the bytes begin in it, and which they are.
+type TouchPart<'a, H> = &'a mut dyn FnMut(&H, &<H as Hardware>::Frame, usize, Range<usize>);
+
+/// The pages that `len` bytes from `start` on meet: the number of each, where the bytes
+/// begin in it, and which of them are there. It ends before an address that no number
+/// can name.
+fn parts(start: u64, len: usize) -> impl Iterator<Item = (u64, usize, Range<usize>)> {
+    let mut done = 0;
+    core::iter::from_fn(move || {
+        let here = start.checked_add(done as u64).filter(|_| done < len)?;
+        let first = (here % PAGE) as usize;
+        let part = done..len.min(done + PAGE as usize - first);
+        done = part.end;
+        Some((here / PAGE, first, part))
+    })
 }
 
 /// What is left of a mapping on both sides of `span`, if any of that is `here`.

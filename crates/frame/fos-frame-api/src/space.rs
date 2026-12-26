@@ -21,16 +21,25 @@ const VALID: u64 = 1;
 const STAMP_BITS: u32 = 22;
 const STAMP: u64 = (1 << STAMP_BITS) - 1;
 
-/// The record of a page of memory: its kind, the number of holders and the number of entries.
-const MEMORY: u64 = 1 << 62;
-/// The record of a page table.
-const TABLE: u64 = 2 << 62;
-/// The record of a page of code. It is no page of the pool, and nobody ever writes it.
-const CODE: u64 = 3 << 62;
-const HOLDER: u64 = 1 << 32;
-const MOST_HOLDERS: u64 = (1 << 30) - 1;
+/// The record of a page: its kind, a stamp, the number of holders and the number of entries. A page
+/// without a kind is in the pool.
+const KIND: u64 = 7 << 61;
+const MEMORY: u64 = 1 << 61;
+const TABLE: u64 = 2 << 61;
+/// It was sealed, and the kernel may write to it again. That is not known everywhere until a flush has
+/// covered the stamp. The number of the next page of this kind plus one stands in the lower half.
+const GOING: u64 = 3 << 61;
+/// Nobody writes to it any more. It is code when a flush has covered the stamp.
+const SEALING: u64 = 4 << 61;
+/// That flush has come. This has the bits of [`SEALING`] and one more.
+const SEALED: u64 = 5 << 61;
+/// Code of the image. It is no page of the pool, and nobody ever writes it.
+const CODE: u64 = 6 << 61;
+const STAMP_AT: u32 = 39;
+const HOLDER: u64 = 1 << 20;
+const MOST_HOLDERS: u64 = (1 << 19) - 1;
 const ENTRY: u64 = 1;
-const MOST_ENTRIES: u64 = (1 << 32) - 1;
+const MOST_ENTRIES: u64 = (1 << 20) - 1;
 
 /// No top table. The place is free.
 const NO_TOP: u32 = 0;
@@ -130,6 +139,17 @@ pub trait Machine {
             to.store(from.load(Relaxed), Relaxed);
         }
     }
+    /// The one value for all pages that have a record here.
+    fn sealed(&self) -> &Sealed;
+    /// The kernel's own mapping of the page allows no writes any more. A processor may have the old one
+    /// until the next [`Machine::drop_kernel_translations`]. What has been written is where instruction
+    /// fetches get it from.
+    fn seal(&self, page: PageNumber);
+    /// The kernel's own mapping allows writes again. A processor may have the old one here too.
+    fn unseal(&self, page: PageNumber);
+    /// Return when no processor has a translation of the kernel's own mapping from before this call, and
+    /// none has instructions from before of a page that is sealed now. `pause` is called while it waits.
+    fn drop_kernel_translations(&self, cpu: usize, pause: &mut dyn FnMut());
     /// Processor `cpu` is inside this space from now on, or has left the last one. Every processor sees
     /// that when this returns ([`Visit`]).
     fn say_inside(&self, cpu: usize, space: Option<usize>);
@@ -176,6 +196,61 @@ pub enum Over<'a> {
     Table(&'a mut Table),
 }
 
+/// Counts the flushes of one root.
+#[derive(Debug)]
+struct Flushes {
+    begun: AtomicU64,
+    /// Every flush that had read a smaller value from `begun` covers what was cleared before it.
+    done: AtomicU64,
+}
+
+impl Flushes {
+    const fn new() -> Self {
+        Self {
+            begun: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+        }
+    }
+
+    /// To be read after the store that a flush has to cover.
+    fn stamp(&self) -> u64 {
+        self.begun.load(SeqCst)
+    }
+
+    fn run(&self, flush: impl FnOnce()) {
+        let begun = self.begun.fetch_add(1, SeqCst);
+        flush();
+        self.done.fetch_max(begun + 1, SeqCst);
+    }
+
+    /// Whether a flush has covered a stamp of which only the lowest bits are left. One that no flush has
+    /// covered lies between the two counts. One that is ages old can look the same, until the next flush.
+    fn have_covered(&self, stamp: u64) -> bool {
+        let done = self.done.load(SeqCst);
+        let open = self.begun.load(SeqCst) - done;
+        stamp.wrapping_sub(done) & STAMP > open
+    }
+}
+
+/// What [`Spaces`] has to know of all sealed pages together.
+#[derive(Debug)]
+pub struct Sealed {
+    /// The flushes of the kernel's own mapping of the pages.
+    flushes: Flushes,
+    /// The number of the first page that is [`GOING`] plus one.
+    going: AtomicU32,
+}
+
+impl Sealed {
+    #[expect(clippy::new_without_default, reason = "there is one, in a static")]
+    pub const fn new() -> Self {
+        Self {
+            flushes: Flushes::new(),
+            going: AtomicU32::new(0),
+        }
+    }
+}
+
 /// A place for one address space.
 #[derive(Debug)]
 pub struct Space {
@@ -183,9 +258,7 @@ pub struct Space {
     top: AtomicU32,
     /// How many calls are just changing the top table.
     users: AtomicU32,
-    begun: AtomicU64,
-    /// Every flush that had read a smaller value from `begun` covers what was cleared before it.
-    done: AtomicU64,
+    flushes: Flushes,
 }
 
 impl Space {
@@ -193,8 +266,7 @@ impl Space {
         Self {
             top: AtomicU32::new(NO_TOP),
             users: AtomicU32::new(0),
-            begun: AtomicU64::new(0),
-            done: AtomicU64::new(0),
+            flushes: Flushes::new(),
         }
     }
 }
@@ -246,6 +318,64 @@ impl Visit {
     }
 }
 
+/// Flushes of the kernel's own translations where each processor has to do its part itself
+/// ([`Machine::drop_kernel_translations`]). `done` has a word for each processor.
+#[derive(Debug)]
+pub struct Drops<A> {
+    /// How many flushes have begun.
+    begun: AtomicU64,
+    /// Which of them the processor has done its part for: so many, from the first on.
+    done: A,
+}
+
+impl<A: AsRef<[AtomicU64]>> Drops<A> {
+    /// All words of `done` are 0.
+    pub const fn new(done: A) -> Self {
+        Self {
+            begun: AtomicU64::new(0),
+            done,
+        }
+    }
+
+    /// The part of processor `cpu` in every flush that has begun. It runs there, with interrupts masked.
+    /// `drop` has the processor forget the kernel's own translations. A processor does this when it is
+    /// called, and once when it has begun to take part.
+    pub fn answer(&self, cpu: usize, drop: impl FnOnce()) {
+        // One that begins later wants more than this processor is just forgetting. So the number is
+        // read first.
+        let begun = self.begun.load(SeqCst);
+        let done = &self.done.as_ref()[cpu];
+        if done.load(Relaxed) != begun {
+            drop();
+            done.store(begun, SeqCst);
+        }
+    }
+
+    /// Return when each processor that takes part has forgotten what it had before this call. `call`
+    /// interrupts one, and `own` is [`Self::answer`] on whichever processor this runs just then. It
+    /// comes again and again, so two that wait for each other with interrupts masked both go on.
+    ///
+    /// A processor that begins to take part while this runs is called, or it finds the new number when
+    /// it answers for the first time.
+    pub fn run(
+        &self,
+        takes_part: impl Fn(usize) -> bool,
+        call: impl Fn(usize),
+        own: impl Fn(),
+        pause: &mut dyn FnMut(),
+    ) {
+        let number = self.begun.fetch_add(1, SeqCst) + 1;
+        own();
+        let done = self.done.as_ref();
+        let is_open = |cpu: &usize| takes_part(*cpu) && done[*cpu].load(SeqCst) < number;
+        (0..done.len()).filter(is_open).for_each(call);
+        while (0..done.len()).any(|cpu| is_open(&cpu)) {
+            own();
+            pause();
+        }
+    }
+}
+
 /// What [`Spaces::census`] finds in the records.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpaceCensus {
@@ -253,6 +383,10 @@ pub struct SpaceCensus {
     pub memory: u32,
     /// Pages that only a cleared entry keeps from the pool.
     pub without_holder: u32,
+    /// How many of the pages of memory are sealed.
+    pub sealed: u32,
+    /// Pages that were sealed and that only a flush keeps from the pool ([`Spaces::reclaim`]).
+    pub going: u32,
     pub holders: u64,
     pub entries: u64,
     /// Tables that came back too early, and calls that no correct caller makes.
@@ -296,13 +430,13 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
     /// Change a count in the record of a page of memory. A count that has once been at its most stays
     /// there, and the page never comes back.
     fn count(&self, page: PageNumber, unit: u64, more: bool) -> u64 {
-        let (shift, most) = if unit == HOLDER {
-            (32, MOST_HOLDERS)
+        let most = if unit == HOLDER {
+            MOST_HOLDERS
         } else {
-            (0, MOST_ENTRIES)
+            MOST_ENTRIES
         };
         let next = |record: u64| {
-            let count = record >> shift & most;
+            let count = (record / unit) & most;
             Some(match (more, count == most) {
                 (_, true) => record,
                 (true, false) => record + unit,
@@ -318,10 +452,31 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
     /// One claim less. The last one, whichever it was, gives the page back.
     fn release(&self, page: PageNumber, unit: u64) -> u64 {
         let left = self.count(page, unit, false);
-        if left == MEMORY {
-            self.free(page);
+        if holders(left) == 0 && entries(left) == 0 {
+            match left & KIND {
+                MEMORY => self.free(page),
+                SEALING | SEALED => {
+                    self.machine.unseal(page);
+                    self.let_go(page, self.machine.sealed().flushes.stamp());
+                }
+                _ => {}
+            }
         }
         left
+    }
+
+    /// Keep a page that was sealed until a flush has covered this stamp.
+    fn let_go(&self, page: PageNumber, stamp: u64) {
+        let (record, going) = (self.machine.record(page), &self.machine.sealed().going);
+        let mut next = going.load(SeqCst);
+        loop {
+            let link = GOING | (stamp & STAMP) << STAMP_AT | u64::from(next);
+            record.store(link, SeqCst);
+            match going.compare_exchange(next, page.0 + 1, SeqCst, SeqCst) {
+                Ok(_) => return,
+                Err(other) => next = other,
+            }
+        }
     }
 
     fn free(&self, page: PageNumber) {
@@ -357,18 +512,82 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
         })
     }
 
-    /// Whether somebody else has the page too. A page of code always counts as shared, so whoever wants
-    /// to write to it gets a copy.
+    /// Whether somebody else has the page too. Code always counts as shared, so whoever wants to write to
+    /// it gets a copy.
     pub fn is_shared(&self, page: &Page) -> bool {
         let record = self.machine.record(page.0).load(SeqCst);
-        holders(record) > 1 || record & CODE == CODE
+        holders(record) > 1 || record & KIND != MEMORY
+    }
+
+    /// Let a page of memory become code for good. Nobody else has it, and no entry names it. Programs can
+    /// run it after the next [`Spaces::flush_sealed`].
+    pub fn seal(&self, page: &mut Page) {
+        let record = self.machine.record(page.0);
+        // Nobody else can use the page or its record as long as the caller has the only holder like this.
+        let alone = record.compare_exchange(MEMORY + HOLDER, SEALING + HOLDER, SeqCst, SeqCst);
+        if alone.is_err() {
+            return self.refuse();
+        }
+        self.machine.seal(page.0);
+        let stamp = self.machine.sealed().flushes.stamp() & STAMP;
+        record.fetch_or(stamp << STAMP_AT, SeqCst);
+    }
+
+    /// Return when nobody can write any more to what was sealed before the call, and every processor gets
+    /// the instructions that are there. The caller has no lock and can be interrupted.
+    pub fn flush_sealed(&self, cpu: usize, pause: &mut dyn FnMut()) {
+        let sealed = self.machine.sealed();
+        sealed
+            .flushes
+            .run(|| self.machine.drop_kernel_translations(cpu, pause));
+        let mut next = sealed.going.swap(0, SeqCst);
+        while let Some(page) = next.checked_sub(1).map(PageNumber) {
+            let record = self.machine.record(page).load(SeqCst);
+            next = record as u32;
+            let stamp = record >> STAMP_AT & STAMP;
+            if sealed.flushes.have_covered(stamp) {
+                self.free(page);
+            } else {
+                self.let_go(page, stamp);
+            }
+        }
+    }
+
+    /// Give the pool what was code and only waits for a flush. The caller has no lock and can be
+    /// interrupted.
+    pub fn reclaim(&self, cpu: usize, pause: &mut dyn FnMut()) {
+        if self.machine.sealed().going.load(SeqCst) != 0 {
+            self.flush_sealed(cpu, pause);
+        }
+    }
+
+    /// Whether programs can run the page. Whoever seals one asks this after the flush, and then the
+    /// answer stays yes. Much later the stamp could look like a new one.
+    pub fn is_code(&self, page: &Page) -> bool {
+        let record = self.machine.record(page.0);
+        let now = record.load(SeqCst);
+        let runs = self.runs(now);
+        if runs && now & KIND == SEALING {
+            record.fetch_or(SEALED, SeqCst);
+        }
+        runs
+    }
+
+    /// Whether programs can run a page with this record.
+    fn runs(&self, record: u64) -> bool {
+        let flushes = &self.machine.sealed().flushes;
+        match record & KIND {
+            CODE | SEALED => true,
+            SEALING => flushes.have_covered(record >> STAMP_AT & STAMP),
+            _ => false,
+        }
     }
 
     /// One holder less. The answer is whether it was the last one of a page of memory. Entries can keep
     /// the page from the pool a little longer.
     pub fn give_page(&self, page: Page) -> bool {
         let left = self.release(page.0, HOLDER);
-        holders(left) == 0 && left & CODE != CODE
+        holders(left) == 0 && left & KIND != CODE
     }
 
     /// Give a page that nobody else has the contents of another.
@@ -379,20 +598,26 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
         self.machine.copy(from.0, to.0);
     }
 
-    /// Read bytes of a page, which a program can change meanwhile.
+    /// Read bytes of a page, which a program can change meanwhile. `false` if the page does not have
+    /// them all.
     pub fn read(&self, page: &Page, at: usize, into: &mut [u8]) -> bool {
         let fits = fits(at, into.len());
         if fits {
             self.machine.read(page.0, at, into);
+        } else {
+            self.refuse();
         }
         fits
     }
 
-    /// Write bytes of a page that has no other holder.
+    /// Write bytes of a page that has no other holder. `false` if it has one, or does not have room for
+    /// them all.
     pub fn write(&self, page: &Page, at: usize, from: &[u8]) -> bool {
         let may = fits(at, from.len()) && !self.is_shared(page);
         if may {
             self.machine.write(page.0, at, from);
+        } else {
+            self.refuse();
         }
         may
     }
@@ -410,7 +635,7 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
             Link::In { .. } => false,
             Link::Out { space, stamp, .. } => {
                 let space = self.space(space as usize);
-                space.is_some_and(|space| stamp < space.done.load(SeqCst))
+                space.is_some_and(|space| stamp < space.flushes.done.load(SeqCst))
             }
         };
         // Nobody has cleared an entry since the table was taken out, so the flush covers them all.
@@ -574,7 +799,7 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
     /// To be read after the store that a flush has to cover.
     fn begun(&self, space: u32) -> u64 {
         let space = self.space(space as usize);
-        space.map_or(u64::MAX, |space| space.begun.load(SeqCst))
+        space.map_or(u64::MAX, |space| space.flushes.stamp())
     }
 
     /// The space of a leaf table that is in the tree.
@@ -604,12 +829,12 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
     /// over, nothing changes. The program's access then faults again. No page can both be written and run,
     /// through whatever entries: only code runs, and nobody writes that.
     pub fn install(&self, leaf: &mut Table, index: usize, page: &Page, perm: Perm) {
-        let code = self.machine.record(page.0).load(SeqCst) & CODE == CODE;
+        let record = self.machine.record(page.0).load(SeqCst);
         let right = match perm {
             Perm::None => false,
             Perm::Read => true,
-            Perm::ReadWrite => !code,
-            Perm::ReadExec => code,
+            Perm::ReadWrite => record & KIND == MEMORY,
+            Perm::ReadExec => self.runs(record),
         };
         if !right || self.leaf(leaf, index).is_none() {
             return self.refuse();
@@ -664,12 +889,7 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
         let Some(space) = self.space(space as usize) else {
             return false;
         };
-        // An entry that no flush has covered was stamped with a value between these two. One that has
-        // been here for ages can look the same, until the next flush.
-        let done = space.done.load(SeqCst);
-        let open = space.begun.load(SeqCst) - done;
-        let covered = stamp.wrapping_sub(done) & STAMP > open;
-        covered && self.empty(leaf.page, index, page)
+        space.flushes.have_covered(stamp) && self.empty(leaf.page, index, page)
     }
 
     fn empty(&self, leaf: PageNumber, index: usize, page: PageNumber) -> bool {
@@ -684,9 +904,9 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
         let Some(space) = self.space(place) else {
             return self.refuse();
         };
-        let begun = space.begun.fetch_add(1, SeqCst);
-        self.machine.drop_translations(cpu, place, pause);
-        space.done.fetch_max(begun + 1, SeqCst);
+        space
+            .flushes
+            .run(|| self.machine.drop_translations(cpu, place, pause));
     }
 
     /// Only while nobody changes anything.
@@ -697,17 +917,18 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
         };
         for page in 0..self.machine.pages() + self.machine.code() {
             let record = self.machine.record(PageNumber(page)).load(SeqCst);
-            match record & CODE {
-                MEMORY => {
-                    census.memory += 1;
-                    census.holders += holders(record);
-                    census.entries += record & MOST_ENTRIES;
-                    census.without_holder += u32::from(holders(record) == 0);
-                }
+            let kind = record & KIND;
+            match kind {
                 TABLE => census.tables += 1,
-                CODE => {
+                GOING => census.going += 1,
+                MEMORY | SEALING | SEALED | CODE => {
                     census.holders += holders(record);
-                    census.entries += record & MOST_ENTRIES;
+                    census.entries += entries(record);
+                    if kind != CODE {
+                        census.memory += 1;
+                        census.without_holder += u32::from(holders(record) == 0);
+                        census.sealed += u32::from(kind != MEMORY);
+                    }
                 }
                 _ => {}
             }
@@ -752,7 +973,11 @@ pub fn write_bytes(page: &Words, at: usize, from: &[u8]) {
 }
 
 const fn holders(record: u64) -> u64 {
-    record >> 32 & MOST_HOLDERS
+    (record / HOLDER) & MOST_HOLDERS
+}
+
+const fn entries(record: u64) -> u64 {
+    record & MOST_ENTRIES
 }
 
 fn fits(at: usize, len: usize) -> bool {

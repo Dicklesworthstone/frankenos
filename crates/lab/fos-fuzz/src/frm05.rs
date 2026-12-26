@@ -4,7 +4,9 @@
 //! Two to four virtual CPUs make any calls in any order, and programs read and write meanwhile. A
 //! second campaign has two CPUs do one thing each and stops the first at every step. The machine is
 //! simulated: memory, the pool, and for each CPU its translations and the tables that it
-//! remembers. The judge is asked when a page goes to the pool. Then nothing may lead to it.
+//! remembers. The judge is asked when a page goes to the pool. Then nothing may lead to it. It also
+//! knows how the kernel itself maps each page, and what each CPU may still have of that. So it says
+//! whether anybody could write to a page that programs run.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
@@ -13,7 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use fos_frame_api::mmu::Perm;
 use fos_frame_api::space::{
-    ENTRIES, Machine, Over, Page, PageNumber, Space, Spaces, Table, Visit, Words,
+    Drops, ENTRIES, Machine, Over, Page, PageNumber, Sealed, Space, Spaces, Table, Visit, Words,
 };
 use fos_frame_sync::YieldHook;
 use fos_lab::cpu::{self, ScheduleMode, Stop};
@@ -35,6 +37,10 @@ const VALID: u64 = 1;
 const USED: usize = 4;
 /// The entries of a top table that belong to the program.
 const OWN: usize = 256;
+/// A CPU is asked to forget the kernel's own translations, and not those of a space.
+const KERNEL: usize = usize::MAX;
+/// No CPU waits for the answer.
+const NOBODY: usize = usize::MAX;
 
 /// A mistake of the simulated machine that the judge has to find.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +54,50 @@ pub enum Slip {
     KeepsTables,
     /// A CPU says that it is inside when it already has the root.
     LateInside,
+    /// The kernel can still write to a page that is sealed.
+    KernelWrites,
+    /// A flush for sealed pages asks nobody.
+    NoSealFlush,
+    /// It does not wait for the others.
+    LateSealFlush,
+    /// A CPU that is called says that it has forgotten its translations, and forgets them then.
+    AnswersFirst,
+    /// The kernel cannot write again to a page that was sealed.
+    StaysSealed,
+}
+
+/// What a record says that a page is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Free,
+    Memory,
+    Table,
+    /// It was sealed, and nobody has it any more.
+    Going,
+    Sealed,
+    Code,
+}
+
+/// The kind of a page, its holders and its entries.
+fn parts_of(record: &AtomicU64) -> (Kind, u64, u64) {
+    let record = record.load(SeqCst);
+    let kind = match record >> 61 {
+        0 => return (Kind::Free, 0, 0),
+        1 => Kind::Memory,
+        2 => return (Kind::Table, 0, 0),
+        3 => return (Kind::Going, 0, 0),
+        4 | 5 => Kind::Sealed,
+        _ => Kind::Code,
+    };
+    (kind, record >> 20 & 0x7_FFFF, record & 0xF_FFFF)
+}
+
+/// The kernel's own mapping of a page: whether it allows no writes, and since when. A CPU that has
+/// forgotten its translations later than that has no other one.
+#[derive(Clone, Copy, Default)]
+struct Kernel {
+    is_sealed: bool,
+    since: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,9 +134,17 @@ struct Processor {
     near: Vec<Near>,
     /// It has dropped something, so a walk that is under way starts again.
     again: bool,
+    /// When it last forgot the kernel's own translations.
+    forgot: u64,
     asked: Vec<(usize, usize)>,
     /// An interrupt waits that ends its program's turn.
     called: bool,
+    /// An interrupt waits that has it forget the kernel's own translations.
+    drops: bool,
+    /// It takes no interrupt.
+    masked: bool,
+    /// It waits until the others have forgotten theirs.
+    flushes: bool,
     /// So many steps it has made since then.
     late: u64,
     waits: usize,
@@ -110,6 +168,9 @@ struct World {
     tables: Vec<bool>,
     /// Each top table gets a number when it is new.
     lives: Vec<u64>,
+    kernel: Vec<Kernel>,
+    /// Counts the changes of the kernel's own mapping, and the moments in which a CPU forgets it.
+    clock: u64,
     /// What programs have looked for.
     touched: Vec<(usize, u64)>,
     cpus: Vec<Processor>,
@@ -128,26 +189,51 @@ impl World {
         *self.tally.entry(class).or_default() += 1;
     }
 
+    fn change_kernel(&mut self, page: PageNumber, is_sealed: bool) {
+        self.clock += 1;
+        let since = self.clock;
+        self.kernel[page.0 as usize] = Kernel { is_sealed, since };
+    }
+
+    /// The kernel can write to the page on this CPU without a fault.
+    fn judge_kernel_write(&mut self, cpu: usize, page: PageNumber) {
+        let kernel = self.kernel[page.0 as usize];
+        if kernel.is_sealed || kernel.since > self.cpus[cpu].forgot {
+            self.blame(|| format!("CPU {cpu} can stop when it writes {page:?} for the kernel"));
+        }
+    }
+
     fn forget(&mut self, cpu: usize, space: usize) {
         let keeps = self.slip == Slip::KeepsTables;
+        if space == KERNEL {
+            self.clock += 1;
+            self.cpus[cpu].forgot = self.clock;
+            return;
+        }
         let cpu = &mut self.cpus[cpu];
         cpu.tlb.retain(|entry| entry.space != space);
         cpu.near.retain(|near| keeps || near.space != space);
         cpu.again = true;
     }
 
-    fn answer(&mut self, cpu: usize, waits: bool) {
-        self.cpus[cpu].late += 1;
-        if self.cpus[cpu].asked.is_empty() && !self.cpus[cpu].called {
-            self.cpus[cpu].late = 0;
+    /// Whether it also takes the interrupt that has it forget the kernel's own translations.
+    fn answer(&mut self, cpu: usize, waits: bool) -> bool {
+        let own = &mut self.cpus[cpu];
+        own.late += 1;
+        if own.asked.is_empty() && !own.called && !own.drops {
+            own.late = 0;
         }
-        if !waits && self.cpus[cpu].late <= self.delay {
-            return;
+        if !waits && own.late <= self.delay {
+            return false;
         }
-        for (from, space) in std::mem::take(&mut self.cpus[cpu].asked) {
+        let drops = std::mem::take(&mut own.drops);
+        for (from, space) in std::mem::take(&mut own.asked) {
             self.forget(cpu, space);
-            self.cpus[from].waits -= 1;
+            if from != NOBODY {
+                self.cpus[from].waits -= 1;
+            }
         }
+        drops
     }
 
     /// Whether the program on this CPU ends here because of a call.
@@ -162,7 +248,9 @@ struct Ram {
     arch: Arch,
     words: Vec<AtomicU64>,
     records: Vec<AtomicU64>,
+    sealed: Sealed,
     visits: Vec<Visit>,
+    drops: Drops<Vec<AtomicU64>>,
     world: Mutex<World>,
 }
 
@@ -190,6 +278,17 @@ impl Ram {
         }
         &self.words[page * ENTRIES + index]
     }
+
+    /// The table and the entry that names the page, if there is one: a valid one, or also a cleared one.
+    fn named(&self, page: PageNumber, valid: bool) -> Option<(usize, usize)> {
+        let address = BASE + u64::from(page.0) * PAGE as u64;
+        let tables = (0..PAGES).filter(|&at| parts_of(&self.records[at]).0 == Kind::Table);
+        let mut entries = tables.flat_map(|table| (0..USED).map(move |index| (table, index)));
+        entries.find(|&(table, index)| {
+            let entry = self.words[table * ENTRIES + index].load(SeqCst);
+            names(entry, address) && (!valid || entry & VALID != 0)
+        })
+    }
 }
 
 /// The machine as one CPU has it. Without a schedule nobody else runs.
@@ -206,18 +305,78 @@ impl Deref for Port<'_> {
 }
 
 impl Port<'_> {
+    fn me(&self) -> usize {
+        self.cpu.as_ref().map_or(0, |(me, _)| *me)
+    }
+
     fn judge_write(&self, page: PageNumber) {
-        let holders = self.records[page.0 as usize].load(SeqCst) >> 32 & 0x3FFF_FFFF;
-        if holders != 1 || is_code(page) {
-            self.world()
-                .blame(|| format!("somebody writes {page:?}, which has {holders} holders"));
+        let (kind, holders, _) = parts_of(&self.records[page.0 as usize]);
+        let mut world = self.world();
+        if holders != 1 || kind != Kind::Memory {
+            world.blame(|| format!("somebody writes {page:?}, {kind:?} with {holders} holders"));
         }
+        world.judge_kernel_write(self.me(), page);
+    }
+
+    /// Programs can run the page from now on. Nobody can write there through any translation, not
+    /// even the kernel through one that a CPU has from before.
+    fn judge_code(&self, page: PageNumber) {
+        let mut world = self.world();
+        let kernel = world.kernel[page.0 as usize];
+        let writes = |cpu: &Processor| {
+            let program = cpu
+                .tlb
+                .iter()
+                .any(|entry| entry.page == page && entry.writes);
+            program || cpu.forgot < kernel.since
+        };
+        let writer = world.cpus.iter().position(writes);
+        if !kernel.is_sealed || writer.is_some() {
+            world.blame(|| format!("{page:?} becomes code, and CPU {writer:?} can write there"));
+        }
+        world.count("sealed page runs");
+    }
+
+    fn wait_for_answers(&self, cpu: usize, pause: &mut dyn FnMut()) {
+        loop {
+            let world = self.world();
+            if world.cpus[cpu].waits == 0 || world.fault.is_some() {
+                break;
+            }
+            drop(world);
+            pause();
+        }
+    }
+
+    /// What a CPU does for each flush of the kernel's own translations on x86_64, without interrupts.
+    fn do_part(&self) {
+        let me = self.me();
+        let before = std::mem::replace(&mut self.world().cpus[me].masked, true);
+        let first = self.world().slip == Slip::AnswersFirst;
+        let forget = || {
+            self.step("forget kernel");
+            self.world().forget(me, KERNEL);
+            self.step("forgot kernel");
+        };
+        self.drops.answer(me, || {
+            if !first {
+                forget();
+            }
+        });
+        if first {
+            forget();
+        }
+        self.world().cpus[me].masked = before;
     }
 
     /// Others run here, and then this CPU takes its interrupts, sooner or later. One that has been
     /// stopped takes them too, if it does not take them late. Then it goes on when the other one waits.
     fn step(&self, point: &'static str) {
         let Some((me, lab)) = &self.cpu else { return };
+        if self.world().cpus[*me].masked {
+            lab.yield_at(point);
+            return assert_eq!(lab.finish(), Ok(()), "the schedule ended at {point}");
+        }
         if self.world().cpus[*me].done && point != "irq_spin_wait" {
             return;
         }
@@ -235,7 +394,8 @@ impl Port<'_> {
         let waits = point == "irq_spin_wait";
         if waits {
             let mut world = self.world();
-            if self.arch == Arch::X86 || world.cpus[*me].waits == 0 {
+            let asks = world.cpus[*me].waits != 0 || world.cpus[*me].flushes;
+            if !asks {
                 // It has no answer to wait for, so it waits until a program has left. The other one
                 // goes on for that. This is said once: if both did it again and again, neither would
                 // get on.
@@ -250,8 +410,11 @@ impl Port<'_> {
         loop {
             lab.yield_at(point);
             assert_eq!(lab.finish(), Ok(()), "the schedule ended at {point}");
-            let mut world = self.world();
-            world.answer(*me, waits);
+            if self.world().answer(*me, waits) {
+                self.world().count("flush for sealed pages that waits");
+                self.do_part();
+            }
+            let world = self.world();
             if world.turns.as_ref().is_none_or(|turns| turns.now == *me) {
                 return;
             }
@@ -298,6 +461,8 @@ impl Machine for &Port<'_> {
         let mut world = self.world();
         let page = world.pool.pop()?;
         world.tables[page.0 as usize] = false;
+        // It is a page of zeros because somebody writes them.
+        world.judge_kernel_write(self.me(), page);
         drop(world);
         for index in 0..ENTRIES {
             self.words[page.0 as usize * ENTRIES + index].store(0, SeqCst);
@@ -307,7 +472,6 @@ impl Machine for &Port<'_> {
 
     fn give(&self, page: PageNumber) {
         self.step("give");
-        let address = self.address(page);
         let mut world = self.world();
         world.count("page back in the pool");
         if world.pool.contains(&page) || is_code(page) {
@@ -327,17 +491,16 @@ impl Machine for &Port<'_> {
         if let Some(cpu) = world.cpus.iter().position(reaches) {
             world.blame(|| format!("{page:?} goes to the pool, and CPU {cpu} still reaches it"));
         }
-        for table in 0..PAGES {
-            let is_table = self.records[table].load(SeqCst) >> 62 == 2;
-            let left =
-                |&index: &usize| names(self.words[table * ENTRIES + index].load(SeqCst), address);
-            if is_table && let Some(index) = (0..USED).find(left) {
-                world.blame(|| {
-                    format!(
-                        "{page:?} goes to the pool, and entry {index} of table {table} names it"
-                    )
-                });
-            }
+        if let Some((table, index)) = self.named(page, false) {
+            world.blame(|| {
+                format!("{page:?} goes to the pool, and entry {index} of table {table} names it")
+            });
+        }
+        for cpu in 0..world.cpus.len() {
+            world.judge_kernel_write(cpu, page);
+        }
+        if world.kernel[page.0 as usize].since != 0 {
+            world.count("sealed page back in the pool");
         }
         world.pool.push(page);
     }
@@ -377,14 +540,18 @@ impl Machine for &Port<'_> {
         let old = self.word(table, index).swap(entry, SeqCst);
         // Entries of upper tables lead to tables.
         let page = self.page_at(entry & ADDRESS);
-        let page = page.filter(|page| self.records[page.0 as usize].load(SeqCst) >> 62 != 2);
+        let page = page.filter(|page| parts_of(&self.records[page.0 as usize]).0 != Kind::Table);
         if let (Some((_, Rights { writes, runs })), Some(page)) =
             (self.says(entry, page.is_some()), page)
         {
             let mut world = self.world();
             world.count(if runs { "code runs" } else { "page of memory" });
-            if writes && is_code(page) || runs && !is_code(page) {
+            if writes && (is_code(page) || world.kernel[page.0 as usize].is_sealed) {
                 world.blame(|| format!("{page:?} gets an entry {entry:x}, so code can change"));
+            }
+            drop(world);
+            if runs && !is_code(page) {
+                self.judge_code(page);
             }
         }
         if old != 0 && entry & VALID != 0 && !names(old, entry & ADDRESS) {
@@ -445,6 +612,78 @@ impl Machine for &Port<'_> {
         self.word(to, 0).store(value, SeqCst);
     }
 
+    fn sealed(&self) -> &Sealed {
+        &self.sealed
+    }
+
+    fn seal(&self, page: PageNumber) {
+        self.step("seal");
+        if let Some((table, index)) = self.named(page, false) {
+            self.world().blame(|| {
+                format!("{page:?} is sealed, and entry {index} of table {table} names it")
+            });
+        }
+        let mut world = self.world();
+        if world.slip != Slip::KernelWrites {
+            world.change_kernel(page, true);
+        }
+        drop(world);
+        self.step("sealed");
+    }
+
+    fn unseal(&self, page: PageNumber) {
+        self.step("unseal");
+        let named = self.named(page, false).is_some();
+        let mut world = self.world();
+        let reaches = |cpu: &Processor| cpu.tlb.iter().any(|entry| entry.page == page);
+        if named || world.cpus.iter().any(reaches) {
+            world.blame(|| format!("the kernel can write {page:?}, and a program reaches it"));
+        }
+        if world.slip != Slip::StaysSealed {
+            world.change_kernel(page, false);
+        }
+        drop(world);
+        self.step("unsealed");
+    }
+
+    fn drop_kernel_translations(&self, cpu: usize, pause: &mut dyn FnMut()) {
+        self.step("drop kernel");
+        {
+            let mut world = self.world();
+            world.count("flush for sealed pages");
+            if world.slip == Slip::NoSealFlush {
+                return;
+            }
+            let is_late = world.slip == Slip::LateSealFlush;
+            if self.arch == Arch::X86 && self.cpu.is_some() && !is_late {
+                world.cpus[cpu].flushes = true;
+                drop(world);
+                let call = |other: usize| {
+                    self.step("call");
+                    self.world().cpus[other].drops = true;
+                };
+                // After a fault the others go home and answer nobody.
+                let takes_part = |_| self.world().fault.is_none();
+                self.drops.run(takes_part, call, || self.do_part(), pause);
+                self.world().cpus[cpu].flushes = false;
+                return self.step("dropped kernel");
+            }
+            world.forget(cpu, KERNEL);
+            for other in (0..world.cpus.len()).filter(|&other| other != cpu) {
+                if self.cpu.is_none() {
+                    world.forget(other, KERNEL);
+                } else if world.slip == Slip::LateSealFlush {
+                    world.cpus[other].asked.push((NOBODY, KERNEL));
+                } else {
+                    world.cpus[other].asked.push((cpu, KERNEL));
+                    world.cpus[cpu].waits += 1;
+                }
+            }
+        }
+        self.wait_for_answers(cpu, pause);
+        self.step("dropped kernel");
+    }
+
     fn say_inside(&self, cpu: usize, space: Option<usize>) {
         self.step("leave");
         match space {
@@ -498,14 +737,7 @@ impl Machine for &Port<'_> {
                 world.cpus[cpu].waits += 1;
             }
         }
-        loop {
-            let world = self.world();
-            if world.cpus[cpu].waits == 0 || world.fault.is_some() {
-                break;
-            }
-            drop(world);
-            pause();
-        }
+        self.wait_for_answers(cpu, pause);
         self.step("dropped");
     }
 }
@@ -559,6 +791,18 @@ impl Script<'_, '_> {
         let ram = self.ram;
         self.spaces
             .flush(self.me, space, &mut || ram.step("irq_spin_wait"));
+    }
+
+    fn flush_sealed(&mut self) {
+        let ram = self.ram;
+        self.spaces
+            .flush_sealed(self.me, &mut || ram.step("irq_spin_wait"));
+    }
+
+    fn reclaim(&mut self) {
+        let ram = self.ram;
+        self.spaces
+            .reclaim(self.me, &mut || ram.step("irq_spin_wait"));
     }
 
     /// Every address that a walk finds now.
@@ -707,7 +951,7 @@ impl Script<'_, '_> {
         let space = if brief { 0 } else { space };
         let (branches, pages) = (self.hand.branches.len(), self.hand.pages.len());
         let entry = self.below(USED);
-        let what = self.below(32);
+        let what = self.below(35);
         let what = if brief && what < 24 {
             BRIEF[what]
         } else {
@@ -792,6 +1036,15 @@ impl Script<'_, '_> {
             }
             21 => self.flush(space),
             22 if brief || self.one_in(3) => self.close(space),
+            // Now and then without the flush.
+            32 | 33 if pages != 0 => {
+                let page = self.below(pages);
+                self.spaces.seal(&mut self.hand.pages[page]);
+                if !self.one_in(3) {
+                    self.flush_sealed();
+                }
+            }
+            34 => self.reclaim(),
             24.. => {
                 self.any();
             }
@@ -807,7 +1060,7 @@ impl Script<'_, '_> {
         let (tables, pages, branches) = (hand.loose.len(), hand.pages.len(), hand.branches.len());
         // There is no such place as the last one.
         let (index, space) = (self.below(USED), self.below(PLACES + 1));
-        let what = self.below(18);
+        let what = self.below(21);
         match what {
             0 | 1 if tables < 8 => self.hand.loose.extend(self.spaces.take_table()),
             // There is no such page as the last one.
@@ -862,6 +1115,12 @@ impl Script<'_, '_> {
             }
             16 => self.close(space),
             17 => self.flush(space),
+            18 if pages != 0 => {
+                let page = self.below(pages);
+                self.spaces.seal(&mut self.hand.pages[page]);
+            }
+            19 => self.flush_sealed(),
+            20 => self.reclaim(),
             _ => {
                 self.spaces.open(space);
             }
@@ -1080,13 +1339,48 @@ impl Script<'_, '_> {
                 self.flush(0);
                 self.touch(0, other, false);
             }
+            // The CPU's own page becomes code, as it should be and without the flush for that.
+            17 | 18 => {
+                self.clear(0);
+                self.flush(0);
+                self.settle(0);
+                if let Some(page) = self.hand.pages.first_mut() {
+                    self.spaces.seal(page);
+                }
+                if part == 17 {
+                    self.flush_sealed();
+                }
+                self.install(0, 0, Perm::ReadExec);
+                self.touch(0, mine, false);
+            }
+            // It was code, and goes back. The other one can flush too.
+            19 => {
+                self.clear(0);
+                self.flush(0);
+                self.settle(0);
+                if let Some(page) = self.hand.pages.first_mut() {
+                    self.spaces.seal(page);
+                }
+                self.give();
+                self.reclaim();
+            }
+            // New pages, which the kernel writes.
+            20 => {
+                self.flush_sealed();
+                for _ in 0..2 {
+                    if let Some(page) = self.spaces.take_page() {
+                        self.spaces.write(&page, 0, &[1; 8]);
+                        self.spaces.give_page(page);
+                    }
+                }
+            }
             _ => self.give(),
         }
     }
 }
 
 /// What a CPU does in [`Campaign::Pairs`], as numbers in [`Script::part`].
-const PARTS: u64 = 18;
+const PARTS: u64 = 22;
 /// The pairs, each with a branch for both CPUs, for one of them or for none, and on three kinds of
 /// machine. On the first a flush calls the CPUs inside, and on the others it asks everybody. On the
 /// last one a CPU answers only when it waits.
@@ -1128,7 +1422,9 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
         arch: if is_x86 { Arch::X86 } else { Arch::Arm },
         words,
         records: (0..size).map(|_| AtomicU64::new(0)).collect(),
+        sealed: Sealed::new(),
         visits: (0..cpus).map(|_| Visit::none()).collect(),
+        drops: Drops::new((0..cpus).map(|_| AtomicU64::new(0)).collect()),
         world: Mutex::new(World {
             slip,
             turns: pairs.then_some(Turns {
@@ -1143,6 +1439,8 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
             pool: (0..PAGES as u32).map(PageNumber).collect(),
             tables: vec![false; size],
             lives: vec![0; PAGES],
+            kernel: vec![Kernel::default(); size],
+            clock: 0,
             touched: Vec::new(),
             cpus: (0..cpus).map(|_| Processor::default()).collect(),
             tally: BTreeMap::new(),
@@ -1244,11 +1542,15 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
             return Err(format!("fos-lab stopped: {:?}", ran.err()));
         }
     }
+    // Whatever the caller has done, a flush gives the pool each page that was code.
+    if ram.world().fault.is_none() {
+        alone.reclaim(0, &mut || {});
+    }
     let census = alone.census();
     let mut world = ram.world();
     let named = |page: usize| {
         let address = (&&still).address(PageNumber(page as u32));
-        let tables = (0..PAGES).filter(|&table| ram.records[table].load(SeqCst) >> 62 == 2);
+        let tables = (0..PAGES).filter(|&at| parts_of(&ram.records[at]).0 == Kind::Table);
         let entries = tables.flat_map(|table| &ram.words[table * ENTRIES..table * ENTRIES + USED]);
         entries
             .filter(|word| names(word.load(SeqCst), address))
@@ -1256,14 +1558,14 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
     };
     if world.fault.is_none() {
         let known = (census.tables + census.memory) as usize;
-        if known + world.pool.len() != PAGES {
+        if known + world.pool.len() != PAGES || census.going != 0 {
             let pool = world.pool.len();
             world.blame(|| format!("{pool} pages in the pool of {PAGES}, and {census:?}"));
         }
         for (page, record) in ram.records.iter().enumerate() {
-            let record = record.load(SeqCst);
-            let entries = record & 0xFFFF_FFFF;
-            if record >> 62 & 1 == 1 && entries != named(page) {
+            let (kind, _, entries) = parts_of(record);
+            let counts = matches!(kind, Kind::Memory | Kind::Sealed | Kind::Code);
+            if counts && entries != named(page) {
                 world.blame(|| {
                     format!(
                         "page {page} has {entries} entries, and {} name it",

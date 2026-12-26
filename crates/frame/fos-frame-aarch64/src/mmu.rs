@@ -1,6 +1,8 @@
 //! aarch64 EL1 translation-table encoding, W^X verification, and guard-page splitting (plan §6.6).
 //! 100% safe Rust.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use fos_frame_api::mmu::Perm;
 use fos_frame_api::trap::{
     BLOCK_PAGES, LOADED_BLOCKS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess,
@@ -246,6 +248,8 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 ///   only while it leads somewhere ([`Self::set_probe_page`]).
 /// - The loaded program's root and tables, to which none of the others leads
 ///   ([`Self::install_loaded`]).
+/// - Leaf tables in the frame pool for each block with pages that address
+///   spaces can get ([`Self::split_blocks`]).
 ///
 /// No leaf is global, because the program's root maps other pages at the same
 /// addresses.
@@ -264,6 +268,9 @@ pub struct EarlyArmTables {
     pub probe_l2: TranslationTable,
     pub probe_l3: TranslationTable,
     pub program: ProgramTables,
+    /// The tables that [`Self::split_blocks`] has linked. Entry `i` is for page
+    /// `i` of the RAM that starts at [`PAGE_SIZE_1G`].
+    pub leaves: Option<&'static [AtomicU64]>,
 }
 
 /// The root of the loaded program and the tables below it (`fos-gmu0o.3.3`).
@@ -342,9 +349,95 @@ impl EarlyArmTables {
         } else if entry == link(core::mem::offset_of!(Self, l3_c)) {
             &self.l3_c
         } else {
-            return None;
+            let leaf = self.pool_leaf(entry, addr)?;
+            return Some((leaf.load(Ordering::Relaxed), PAGE_SIZE_4K));
         };
         Some((table.entries[((addr >> 12) & 511) as usize], PAGE_SIZE_4K))
+    }
+
+    /// The entry for `addr` in the pool's leaf tables, if `link` leads to the
+    /// one for its block.
+    fn pool_leaf(&self, link: u64, addr: u64) -> Option<&'static AtomicU64> {
+        let leaves = self.leaves?;
+        let page = (addr.checked_sub(PAGE_SIZE_1G)? / PAGE_SIZE_4K) as usize;
+        let table = &raw const *leaves.get(page & !(ENTRIES_PER_TABLE - 1))?;
+        let leads = link == table.addr() as u64 | DESC_VALID | DESC_TABLE_OR_PAGE;
+        leads.then(|| leaves.get(page)).flatten()
+    }
+
+    /// Write the leaf for `addr`, which lies in RAM in a block that is split.
+    fn set_leaf(&mut self, root: u64, addr: u64, leaf: u64) -> Result<(), MmuError> {
+        let link = self.l2_ram.entries[((addr >> 21) & 511) as usize];
+        if let Some(table) = self.split_table(root, addr) {
+            table.entries[((addr >> 12) & 511) as usize] = leaf;
+        } else {
+            let entry = self.pool_leaf(link, addr);
+            let entry = entry.ok_or(MmuError::OutOfEarlyRange)?;
+            entry.store(leaf, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Let the leaf tables of the frame pool translate these blocks of the RAM
+    /// that starts at `base`, so that Frame can give up its own right to write
+    /// for a single page (`fos-gmu0o.3.3`). Entry `i` of `leaves` is for page
+    /// `i`. Nothing is translated in another way than before. A block that is
+    /// split already hands its entries over, and its old table is empty then.
+    /// Only before the bundle is in use, because nobody drops an old
+    /// translation here.
+    pub fn split_blocks(
+        &mut self,
+        root: u64,
+        base: u64,
+        leaves: &'static [AtomicU64],
+        blocks: &[u64],
+    ) -> Result<(), MmuError> {
+        let first = leaves.as_ptr().addr() as u64;
+        if base != PAGE_SIZE_1G || first & !ADDR_MASK_4K != 0 || self.leaves.is_some() {
+            return Err(MmuError::MisalignedAddress);
+        }
+        self.leaves = Some(leaves);
+        for (block, table) in leaves.as_chunks::<ENTRIES_PER_TABLE>().0.iter().enumerate() {
+            let has_pages = blocks.get(block / 64);
+            if has_pages.is_none_or(|bits| bits >> (block % 64) & 1 == 0) {
+                for slot in table {
+                    slot.store(0, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let start = base + block as u64 * PAGE_SIZE_2M;
+            for (i, slot) in table.iter().enumerate() {
+                let addr = start + i as u64 * PAGE_SIZE_4K;
+                let leaf = match self.ram_entry(root, addr) {
+                    Some((leaf, PAGE_SIZE_4K)) => leaf,
+                    Some((entry, _)) if entry == Self::run_block(start) => {
+                        make_el1_page_4k(addr, true, false, false, true)?
+                    }
+                    _ => return Err(MmuError::OutOfEarlyRange),
+                };
+                slot.store(leaf, Ordering::Relaxed);
+            }
+            if let Some(old) = self.split_table(root, start) {
+                old.entries.fill(0);
+            }
+            let table = first + block as u64 * PAGE_SIZE_4K;
+            self.l2_ram.entries[((start >> 21) & 511) as usize] =
+                table | DESC_VALID | DESC_TABLE_OR_PAGE;
+        }
+        Ok(())
+    }
+
+    /// The pool's leaf tables, if each of these blocks has its own there.
+    pub fn leaves_of(&self, root: u64, blocks: &[u64]) -> Option<&'static [AtomicU64]> {
+        let leaves = self.leaves?;
+        let mut numbers = (0..blocks.len() * 64).filter(|n| blocks[n / 64] >> (n % 64) & 1 != 0);
+        let all = numbers.all(|block| {
+            let start = PAGE_SIZE_1G + block as u64 * PAGE_SIZE_2M;
+            let link = self.l2_ram.entries.get(block);
+            self.ram_entry(root, start).is_some()
+                && link.is_some_and(|&link| self.pool_leaf(link, start).is_some())
+        });
+        all.then_some(leaves)
     }
 
     /// The leaf table that splits the block of `addr`, which lies in RAM.
@@ -394,11 +487,7 @@ impl EarlyArmTables {
             }
             _ => return Err(MmuError::OutOfEarlyRange),
         }
-        let table = self
-            .split_table(root, page)
-            .ok_or(MmuError::OutOfEarlyRange)?;
-        table.entries[((page >> 12) & 511) as usize] = 0;
-        Ok(())
+        self.set_leaf(root, page, 0)
     }
 
     pub fn maps_boot_info(&self, root: u64, page: u64) -> bool {
@@ -488,10 +577,7 @@ impl EarlyArmTables {
         ];
         for (i, addr) in pages.into_iter().enumerate() {
             let supervisor = make_el1_page_4k(addr, i >= 2, i < 2, false, true)?;
-            let table = self
-                .split_table(root, addr)
-                .ok_or(MmuError::OutOfEarlyRange)?;
-            table.entries[((addr >> 12) & 511) as usize] = supervisor;
+            self.set_leaf(root, addr, supervisor)?;
         }
         if self.has_bootstrap_user_leaves() {
             return Err(MmuError::WritableAndExecutable);
@@ -500,12 +586,11 @@ impl EarlyArmTables {
     }
 
     fn has_bootstrap_user_leaves(&self) -> bool {
-        self.l3_a
-            .entries
-            .iter()
-            .chain(&self.l3_b.entries)
-            .chain(&self.l3_c.entries)
-            .any(|&e| (e & (DESC_VALID | DESC_AP_USER)) == (DESC_VALID | DESC_AP_USER))
+        let tables = [&self.l3_a, &self.l3_b, &self.l3_c].into_iter();
+        let own = tables.flat_map(|table| table.entries);
+        let pool = self.leaves.into_iter().flatten();
+        own.chain(pool.map(|leaf| leaf.load(Ordering::Relaxed)))
+            .any(|e| (e & (DESC_VALID | DESC_AP_USER)) == (DESC_VALID | DESC_AP_USER))
     }
 
     /// Recheck exact address, memory type, access and execute bits at each trap.
@@ -1031,6 +1116,7 @@ impl EarlyArmTables {
             probe_l2: TranslationTable::empty(),
             probe_l3: TranslationTable::empty(),
             program: ProgramTables::empty(),
+            leaves: None,
         }
     }
 
@@ -1106,6 +1192,7 @@ impl EarlyArmTables {
         self.probe_l2 = TranslationTable::empty();
         self.probe_l3 = TranslationTable::empty();
         self.program.clear();
+        self.leaves = None;
 
         // L1[0]: Device-nGnRnE blocks (`0x0000_0000..0x3FFF_FFFF`), RW + UXN + PXN. The
         // directory is in this same bundle.
