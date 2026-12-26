@@ -162,7 +162,14 @@ on Linux. Each value needs a second witness before the probe keeps it:
 - The process constants (`fos-tak1`) come from children the probe starts. The
   descriptor flag is what `F_GETFD` reports for a close-on-exec duplicate. The
   wait option is the one with which `wait4` returns at once while the child
-  still runs. The clone flags are those of the C library's `posix_spawn`. One
+  still runs. The C library's `posix_spawn` gives the process flags for
+  `clone`. To identify thread flags, trace `CLONE_THREAD` with one bit at a
+  time. None can supply both missing prerequisites. Compare the names with
+  Python, the mask and pointers of a real thread with the decoded trace,
+  and the two TID stores with what a child writes in shared memory.
+  `CLONE_LIBC_EXTRA` names the one unnamed bit the measured musl thread
+  passes. A separate child with that bit is still waitable and writes
+  neither TID. The raw Tier 0 program checks the clear on exit. One
   signal is the one the parent receives when a child ends, and the other is in
   the wait status of a child that read an unmapped address.
 - The socket types are what the C library passes for a pair or a socket it was
@@ -262,6 +269,14 @@ constants, layouts or numbered dispatch tables. `registry-check` independently
 verifies `registries/linux_abi_census.json` against `registries/linux_abi.toml`,
 tier/refusal boundaries, argument kinds, and `FOS-INV-10` Graft dependency edges.
 
+For GFT.03 a claim of `partial` or `implemented` also requires a verified
+Native run for that syscall, architecture and source tree. Linux observations
+establish ABI facts only. A handler path or a probe label supplied by the
+candidate cannot attest execution. The static GOV.02 checker has no verified
+per-call guest results as inputs. After checking provenance it rejects either
+claim with `MissingGateResult`, even when both numbers match the census.
+The live guest table reports progress independently of registry promotion.
+
 Capture the raw entry including architecture, instruction pointer, call
 number and six full-width arguments. Run the inherited filter stack first,
 including after debugger substitution. Only on allowance look up the number,
@@ -283,8 +298,26 @@ The lab and the boot kernel decide these groups of calls with the same code
   child that ended is asked about like one that runs until it was waited for. The
   answer to `sched_yield` is always 0, and each embedding decides on its own who
   runs next.
-- The end of a process (`exit` and `exit_group`): `graft_tier0::calls::exit_code`.
-  The parent is told the low eight bits of the argument.
+- For [thread creation](https://man7.org/linux/man-pages/man2/clone.2.html)
+  (`fos-tak1`), require VM, FS, FILES, SIGHAND and THREAD together. SYSVSEM
+  shares the empty adjustment list. Recognize the measured library bit only
+  in the library combination. A new TID shares its process ID, parent,
+  address space, descriptor table, working directory, limits and signal
+  dispositions. Reserve a bounded register slot before publishing the TID.
+  The parent gets that TID and the new thread gets zero on its own stack.
+  TLS and the child TID address exchange positions between x86_64 and arm64.
+  Copy four bytes for a requested TID store, to the parent before returning
+  and to the child before its first instruction. Neither store grants access
+  to an otherwise inaccessible address. A fault on a TID store leaves the
+  created thread alive. The Linux x86_64 probe with shared memory and both
+  stores requested returned a new TID for every combination of writable and
+  null addresses. Only the writable words changed.
+- [`set_tid_address`](https://man7.org/linux/man-pages/man2/set_tid_address.2.html)
+  replaces the caller's clear address. On `exit` with a sibling still alive,
+  clear four writable bytes there and wake one shared futex waiter. Retire
+  the caller's registers. Only the last thread or `exit_group` ends the
+  process. The parent gets the low eight bits of the exit code. No individual
+  thread is a child for `wait4`.
 - Waiting for a child (`wait4`, `fos-v32sw`, `fos-1sq19`) goes through
   `graft_tier0::process_calls::wait4`. Each embedding supplies the caller's
   children through the `Parent` trait. The boot kernel asks `process_calls::find`
@@ -323,7 +356,15 @@ The lab and the boot kernel decide these groups of calls with the same code
   `sync`, `syncfs`, `getcwd`, `pipe`, `pipe2` and `close`):
   `graft_tier0::file_calls::answer`. It decides what is refused and in
   which order. Each embedding supplies its files through the `Files` trait and
-  moves the bytes.
+  moves the bytes. On an anonymous pipe or a FIFO, count all vectors of one
+  write together. Up to 4096 bytes go in together or none do
+  ([pipe(7)](https://man7.org/linux/man-pages/man7/pipe.7.html)). A reader sees
+  only the bytes that were there at the start of this transfer. A fault in the
+  second part of a short read may leave the first part in the caller's memory.
+  It does not take those bytes from the queue or wake a writer. A write fault
+  leaves no new bytes or wakeup. A transfer of zero bytes on a valid end
+  succeeds even with no peer. Test both kinds of pipe with the same program
+  on Linux, in the lab and against the boot handlers.
 - Descriptors and their copies (`dup`, `dup2`, `dup3`, `close_range`, and `fcntl`
   with `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL` and
   `F_SETFL`): the same function. A descriptor has its own mark for closing when
@@ -377,7 +418,14 @@ The lab and the boot kernel decide these groups of calls with the same code
   unlink releases the name. Its last open end releases the bytes. A descriptor
   for the path alone counts for neither reading nor writing. A blocking open for
   one direction waits for the other end, even if it closes before the caller
-  runs again. Opening for both directions never waits. A nonblocking writer
+  runs again. During the wait a second thread that shares the table cannot use
+  or close the number. Allocation skips it and `dup2` or `dup3` onto it returns
+  `EBUSY` (the race in [dup(2)](https://man7.org/linux/man-pages/man2/dup.2.html)).
+  A fork during the wait gives the child neither the number nor the opening.
+  An interrupted open releases both. On success the waiting thread publishes the
+  original number with its requested flags. Test with a writer that closes before
+  the reader runs again, and a duplicate on each side of the wait.
+  Opening for both directions never waits. A nonblocking writer
   without a reader gets `ENXIO`. A nonblocking reader can open alone. With no
   writer it reads to the end, but `poll` shows a hangup only if a writer has
   been there since this opening, independently for each reader. While a writer
@@ -824,8 +872,12 @@ nothing to share there yet.
 About waiting for files these remain. `timerfd_create` refuses the two alarm clocks with
 `EINVAL`, and Linux tells a user without the privilege for them `EPERM`. The sets of a
 zone have 64 entries together, and one more is `ENOSPC`. `EPOLLEXCLUSIVE` is taken as
-Linux takes it, but wakes all who wait. A pipe has room again after one byte was read
-from it, where Linux needs a whole page of it to be free. A sender on a stream pair hears
+Linux takes it, but wakes all who wait. A pipe holds 8192 bytes. It reports room
+for writing once 4096 bytes are free. Linux accounts in pages, so even when
+the count of free bytes agrees, room for a particular write and the point at
+which a writer wakes may differ. For a read spanning several pages that faults
+after one of them, Linux can give the pages read whole. Here the queue keeps
+the entire transfer on a fault. A sender on a stream pair hears
 that it can write again when its peer has read all there is, or when a full pair has room;
 on Linux it does for each of its writes that was read whole. A `writev` to a counter
 returns after the first number that has to wait, with what it has added so far, and Linux
@@ -919,10 +971,22 @@ same tree.
   `/proc/<pid>/task/<tid>` exist for the instance's own processes only. Another
   number gives `ENOENT` and no gap record, since asking for it is no missing
   feature.
+- `/proc/thread-self` follows the calling thread to `<pid>/task/<tid>`.
+  Each living peer has its own directory in that group, including while it
+  waits. A thread created by `clone` has its caller's name until it sets its
+  own. A fork takes the caller's name too. The process files use the leader's
+  name. The task files use that thread's name, number and blocked signals.
+  `Tgid` and `NStgid` stay those of the process. Both `status` and field 20 of
+  `stat` count the group. See Linux `proc_pid_task(5)`, `proc_pid_status(5)`,
+  `proc_pid_stat(5)`, `proc_pid_comm(5)` and `PR_SET_NAME(2const)`.
+- If the leader exits first, keep its zombie entry and its exit code in
+  `stat` while a peer survives. Both still count in `Threads`. Only group
+  termination creates a waitable child. A Linux x86_64 probe with the
+  leader exiting 17 and the last peer exiting 23 sees 23 in the parent.
 - An open file keeps the text of its first read. A read at offset 0 makes it
   again. A listing is made again when its offset returns to 0.
-- `comm` can be written, by the process itself, and `PR_SET_NAME` sets the same
-  name. Fifteen bytes remain. `status` escapes a newline and a backslash in it,
+- `comm` can be written by a thread of the same process. `PR_SET_NAME` sets
+  the caller's `comm`. Fifteen bytes remain. `status` escapes a newline and a backslash in it,
   `stat` and `comm` do not.
 - `maps` lists what the program maps, by ascending address. The program's own
   file, the heap and the stack are named. A file that the program maps itself is
@@ -977,11 +1041,20 @@ keeps to. `RLIMIT_NOFILE` starts at 256, and no new descriptor reaches the soft
 limit. `RLIMIT_CORE` can be lowered too, since no core file is ever written. The
 stack and the number of processes have the size that the kernel is built for, and
 the rest are unlimited or 0. A program that lowers one of those gets `EPERM`. Linux
-would allow it, but here nothing would keep to the new limit. A program can hold
-256 descriptors, but all processes of a zone together 16 open files. The next
-`open` gives `ENFILE`. `capget` reports no capability, and a list of robust locks
-is kept and read back but never walked, because no process shares memory with
-another.
+would allow it, but here nothing would keep to the new limit.
+
+A process can hold 256 descriptors. A zone funds 32 open file descriptions at
+launch, shared by all its processes. This includes the three console openings.
+Each end of a pipe costs one opening. A duplicate or an inherited descriptor
+shares its opening until the last close. The launch fails if the budget cannot
+cover both the openings and the table of files on disk. At the zone limit,
+an operation that needs another opening gets `ENFILE` without changing any
+existing opening or watch. A duplicate may still succeed. Running out of
+descriptor numbers in the calling process gives `EMFILE`. The separate
+reservation for connections that must finish closing remains limited to 16.
+
+`capget` reports no capability. A process may register a list of robust locks
+and read its address back. Exit does not walk the list.
 
 The formats come from a Linux 6.12 guest on each ISA that printed its own files.
 The errors, modes, owners, sizes and positions come from small programs run on
