@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: a617d5d648afabf835d62681edb2f660cccf9756537527ac9836697896bce6ad
+//! Registry SHA-256: 930f78dba3dc2707dbcdac94c5e7dfb5182a40431b4e5f1b8ce102425f1f5042
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.

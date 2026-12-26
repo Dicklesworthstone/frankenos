@@ -5400,6 +5400,28 @@ mod receive_tests {
                 .unwrap();
             if now == 200 {
                 assert!(stream.unacknowledged() && !stream.finish_acknowledged());
+                // The ACK number covers the FIN, but the segment itself is outside
+                // the receive window. Keep the timer and the peer's previous grant.
+                let grant = stream.send_edge;
+                let edge = 9 + STREAM_WINDOW as u32;
+                let after = seq.wrapping_add(1);
+                for (start, bytes) in [(8, &b""[..]), (8, b"x"), (edge, b""), (edge, b"x")] {
+                    let frame = peer_window(cfg, TCP_ACK, start, after, bytes, 0);
+                    let reply = stream
+                        .on_frame(StreamInput::Raw(frame.len()), &frame, &mut budget)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        (reply.hdr.flags, reply.hdr.seq, reply.hdr.ack),
+                        (TCP_ACK, after, 9)
+                    );
+                    assert!(
+                        !stream.finish_acknowledged(),
+                        "seq {start}, bytes {bytes:?}"
+                    );
+                    assert_eq!(stream.retransmit_at_ms(), Some(400));
+                    assert_eq!(stream.send_edge, grant);
+                }
             }
         }
         assert_eq!(sent, [(200, seq), (400, seq)]);
