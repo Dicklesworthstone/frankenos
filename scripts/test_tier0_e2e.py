@@ -1612,28 +1612,59 @@ def child_times(program: Program, data: bytes) -> dict[str, list[int]]:
 
 def written(volume: bytes | memoryview, name: str = OUTPUT.rpartition("/")[2]) -> bytes | None:
     """A file in the root of a one-group ext4 volume, None if it is not there. The probes leave links and
-    pipes behind on Linux, which `ext4_tree` refuses."""
-    size, table = 4096, struct.unpack_from("<I", volume, 4096 + 8)[0]
+    pipes behind on Linux, which `ext4_tree` refuses. Read only the two dense files we need."""
+    size, sb = 4096, 1024
+    if len(volume) < 2 * size:
+        raise ValueError("short output volume")
+    inodes, blocks = struct.unpack_from("<II", volume, sb)
+    inode_size, = struct.unpack_from("<H", volume, sb + 88)
+    table, = struct.unpack_from("<I", volume, size + 8)
+    first = table + (inodes * inode_size + size - 1) // size
+    if (struct.unpack_from("<H", volume, sb + 56) != (0xEF53,) or len(volume) != blocks * size
+            or struct.unpack_from("<I", volume, sb + 24) != (2,) or inode_size != 256
+            or table < 4 or first >= blocks or blocks > 8 * size):
+        raise ValueError("output volume layout")
+    used: set[int] = set()
 
-    def content(number: int) -> bytes:
-        at = table * size + (number - 1) * 256
-        length, = struct.unpack_from("<I", volume, at + 4)
+    def content(number: int, kind: int) -> bytes:
+        if not 0 < number <= inodes:
+            raise ValueError(f"output inode {number}")
+        at = table * size + (number - 1) * inode_size
+        mode, _, length = struct.unpack_from("<HHI", volume, at)
         magic, count, _, depth = struct.unpack_from("<HHHH", volume, at + 40)
+        if mode >> 12 != kind or struct.unpack_from("<I", volume, at + 108) != (0,):
+            raise ValueError(f"type or size of inode {number}")
         if magic != 0xF30A or count > 4 or depth:
             raise ValueError(f"extents of inode {number}")
-        data = bytearray(-(-length // size) * size)
+        # A length in a damaged inode must never size an allocation or supply
+        # zeroes for a missing part of the output.
+        data = bytearray()
         for extent in range(count):
-            logical, run, _, start = struct.unpack_from("<IHHI", volume, at + 52 + 12 * extent)
-            data[logical * size:(logical + run) * size] = volume[start * size:(start + run) * size]
+            logical, run, high, start = struct.unpack_from("<IHHI", volume, at + 52 + 12 * extent)
+            if (logical * size != len(data) or not run or high or not first <= start <= blocks - run
+                    or not used.isdisjoint(range(start, start + run))):
+                raise ValueError(f"extent {extent} of inode {number}")
+            used.update(range(start, start + run))
+            data.extend(volume[start * size:(start + run) * size])
+        if length > len(data):
+            raise ValueError(f"length of inode {number}")
         return bytes(data[:length])
 
-    root, at = content(2), 0
+    root, at, found = content(2, 4), 0, None
+    if not root or len(root) % size:
+        raise ValueError("output directory length")
     while at < len(root):
-        entry, length, count, _ = struct.unpack_from("<IHBB", root, at)
+        if at % size > size - 8:
+            raise ValueError("short output directory record")
+        entry, length, count, kind = struct.unpack_from("<IHBB", root, at)
+        if length < 8 + count or length % 4 or at % size + length > size:
+            raise ValueError("output directory record")
         if entry and root[at + 8:at + 8 + count] == name.encode("ascii"):
-            return content(entry)
-        at += max(length, 8)
-    return None
+            if found is not None or kind != 1:
+                raise ValueError("expected one regular output file")
+            found = entry
+        at += length
+    return None if found is None else content(found, 8)
 
 
 def signed(memory: bytes, at: int) -> int:
@@ -1938,14 +1969,20 @@ def applet_plan(arch: str, entry: dict[str, Any], rows: dict[str, Any]) -> dict[
 
 
 def program_payload(event, result, facts, plan, path: str) -> bytes:
+    """Workloads recorded on Linux also require the exact starting volume."""
+    if not plan["volume_sha256"] or event.get("volume_sha256") != plan["volume_sha256"]:
+        raise ValueError("different Linux filesystem input")
+    return verified_console(event, result, facts, plan["program_sha256"], path)
+
+
+def verified_console(event, result, facts, program_sha256: str, path: str) -> bytes:
     """The single console payload from a verified slot and successful Linux process."""
     import test_frm02_e2e as frame
 
     arch, attempt = event["arch"], event["attempt"]
     stamp = f"arch={arch} attempt={attempt}"
     if (event["stop"] != "exit" or type(event["returncode"]) is not int or event["returncode"] != 0
-            or event["program_sha256"] != plan["program_sha256"]
-            or event.get("volume_sha256") != plan["volume_sha256"]
+            or event["program_sha256"] != program_sha256
             or result["slot_lines"] != [
                 f"FOS_SLOT:verified {stamp} slot=1 generation=1 bootfs=1 file=1 authority=execute init=pinned ok",
                 f"FOS_SLOT:program {stamp} path={path} sha256={event['program_sha256']} ok"]):
@@ -1969,8 +2006,9 @@ def applet_observation(event, result, facts, data, plan):
     if (payload != data + DONE or hashlib.sha256(payload).hexdigest() != plan["console_sha256"]
             or hashlib.sha256(data).hexdigest() != plan["file_sha256"]):
         raise ValueError("BusyBox output differs on console or volume")
-    event["applet_lines"] = result.get("graft_lines", [])
-    frame.frame_evidence.applet_calls(event["applet_lines"], arch, attempt, plan["words"])
+    lines = result.get("graft_lines", [])
+    frame.frame_evidence.applet_calls(lines, arch, attempt, plan["words"])
+    event["applet_lines"] = lines
 
 
 def planned(arch: str, root: Path = ROOT) -> dict[str, Any]:
@@ -2080,19 +2118,40 @@ def signed_guest(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeo
         event["detail"] = "the host stopped QEMU" if event["stop"] == "host" else "the firmware never handed over"
         return None
     console = result.get("console") or b""
-    began = [line[3:].decode("ascii", "replace") for line in console.split(b"\n") if line.startswith(b"t0 ")]
     if done not in console:
-        marker = began[-1].strip() if began else "its first calls"
+        began = [line[3:].decode("ascii", "replace") for line in console.split(b"\n") if line.startswith(b"t0 ")]
+        marker = began[-1] if began and began[-1] in PROBES else "its first calls"
         raise GuestStopped(f"the program stopped in {marker}", after, result)
-    if not (lines and lines[-1].startswith("FOS_BOOT:ready ") and lines[-1].endswith(" ok")):
-        marker = lines[-1][:200] if lines else "no marker"
-        raise GuestStopped(f"the guest did not end well: {marker}", after, result)
+    ready = [line for line in lines if line.startswith("FOS_BOOT:ready ")]
+    if (len(ready) != 1 or ready[0] != lines[-1]
+            or not ready[0].startswith(f"FOS_BOOT:ready arch={arch} attempt={attempt} ")
+            or not ready[0].endswith(" ok")):
+        raise GuestStopped("missing or conflicting ready marker", after, result)
     guest.verify_after()
     return guest.before, after, result
 
 
+def probe_observation(event, result, elf, probes):
+    """Check a table or timed child transcript against the program that produced it."""
+    import test_rel01_e2e as rel
+
+    facts = rel.program_facts(elf)
+    if probes is None:
+        expected = b"child exit=9\n" + DONE
+    else:
+        # The full table calls sched_yield once. Its execution order is
+        # independent of the key order of the published JSON counters.
+        if not probes or " yields=0 " not in facts:
+            raise ValueError("missing Tier 0 probes or unknown process facts")
+        facts = facts.replace(" yields=0 ", " yields=1 ")
+        expected = b"".join(f"t0 {name}\n".encode("ascii") for name in probes) + DONE
+    if verified_console(event, result, facts, hashlib.sha256(elf).hexdigest(), PROGRAM_PATH) != expected:
+        raise ValueError("different Tier 0 probe console")
+
+
 def boot(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeout_s: float,
-         *, child: bool = False, applet: dict[str, Any] | None = None) -> bytes | None:
+         *, child: bool = False, applet: dict[str, Any] | None = None,
+         probes: tuple[str, ...] = ()) -> bytes | None:
     """What the program wrote in the guest, None with the reason in `event` if no guest ran it."""
     import test_rel01_e2e as rel
 
@@ -2100,14 +2159,40 @@ def boot(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeout_s: fl
     extra = ["-icount", CHILD_CLOCK] if child else []
     done = b"child exit=9\n" + DONE if child else DONE
     volume = applet["volume_sha256"] if applet is not None else None
-    if (guest := signed_guest(tool, efi, event, elf, timeout_s, launch, extra, done, volume)) is None:
+    # Keep the signer's scratch directory and the QEMU command private,
+    # including when the host stops before it can return a guest.
+    sample = dict(arch=event["arch"], attempt=event["attempt"], case=event["case"])
+    try:
+        guest = signed_guest(tool, efi, sample, elf, timeout_s, launch, extra, done, volume)
+    finally:
+        for key in ("efi_sha256", "program_sha256", "volume_sha256", "before_sha256", "after_sha256",
+                    "stop", "returncode", "firmware_sha256", "vars_template_sha256", "selector_sha256",
+                    "host_checks", "stack_depth"):
+            if key in sample:
+                event[key] = sample[key]
+    if guest is None:
+        event["detail"] = sample["detail"]
         return None
-    _, after, result = guest
-    data = written(after[rel.ext4_place(after)])
+    before, after, result = guest
+    try:
+        volume = rel.ext4_place(before)
+        if len(after) != len(before) or rel.ext4_place(after) != volume:
+            raise ValueError("changed output partition")
+    except (struct.error, TypeError) as exc:
+        raise ValueError("invalid output partition") from exc
+    data = written(memoryview(after)[volume])
     if data is None:
         raise ValueError(f"no {OUTPUT} on the volume")
     if applet is not None:
         applet_observation(event, result, rel.program_facts(elf), data, applet)
+    else:
+        probe_observation(event, result, elf, None if child else probes)
+        if child:
+            argv = result["argv"]
+            clocks = [value for flag, value in zip(argv, argv[1:]) if flag == "-icount"]
+            if clocks != [CHILD_CLOCK] or argv.count("-icount") != 1:
+                raise ValueError("unexpected child clock")
+            event["child_clock"] = clocks[0]
     return data
 
 
@@ -2122,11 +2207,7 @@ def check_child(tool, efi, timeout_s, rows, event, sample):
         raise FileNotFoundError(sample["detail"])
     if sample["efi_sha256"] != event["efi_sha256"] or sample["program_sha256"] != event["child_sha256"]:
         raise ValueError("child boot used different inputs")
-    argv = sample["replay_argv"]
-    clocks = [value for flag, value in zip(argv, argv[1:]) if flag == "-icount"]
-    if clocks != [CHILD_CLOCK]:
-        raise ValueError("unexpected child clock")
-    event["child_clock"] = clocks[0]
+    event["child_clock"] = sample["child_clock"]
     event["child_hz"] = child.table.CLK_TCK
     event["child_usages"] = child_times(child, data)
     frame.frame_evidence.child_cpu(event["child_usages"], event["child_hz"])
@@ -2149,13 +2230,15 @@ def check_programs(tool, efi, timeout_s, rows, event):
                     raise ValueError("BusyBox boot used a different EFI")
                 event["applet_lines"] = sample["applet_lines"]
             sample["status"] = "passed"
-        except FileNotFoundError as exc:
-            sample.update(status="did-not-run", detail=str(exc))
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            detail = "host command timed out" if isinstance(exc, subprocess.TimeoutExpired) else "missing input or guest"
+            sample.update(status="did-not-run", detail=detail)
             if event["status"] == "passed":
-                event.update(status="did-not-run", detail=str(exc))
-        except (KeyError, OSError, TypeError, ValueError) as exc:
-            sample.update(status="failed", detail=str(exc))
-            event["problems"].append(f"{label}: {exc}")
+                event.update(status="did-not-run", detail=detail)
+        except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            sample.update(status="failed", detail=detail)
+            event["problems"].append(f"{label}: {detail}")
             event.update(status="failed", detail=event["problems"][0])
 
 
@@ -2177,12 +2260,13 @@ def check_table(tool, efi, timeout_s, rows, program, entry, event):
         return
     try:
         event["efi_sha256"] = hashlib.sha256(efi.read_bytes()).hexdigest()
-        data = boot(tool, efi, event, program.elf, timeout_s)
-    except FileNotFoundError as exc:
-        event.update(status="did-not-run", detail=str(exc))
+        data = boot(tool, efi, event, program.elf, timeout_s, probes=tuple(program.table.rows))
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        detail = "host command timed out" if isinstance(exc, subprocess.TimeoutExpired) else "missing input or guest"
+        event.update(status="did-not-run", detail=detail)
         return
-    except (OSError, ValueError) as exc:
-        event["detail"] = str(exc)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        event["detail"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         return
     if data is None:
         event["status"] = "did-not-run"
