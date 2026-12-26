@@ -6,6 +6,16 @@ license-file = "../../LICENSE"
 repository = "https://github.com/Dicklesworthstone/frankenos"
 description = "The website's in-browser engine: FrankenOS crates compiled to a WASI command that reads one JSON request on stdin and writes one JSON response on stdout. It ships with the website only."
 publish = false
+# Both programs are named here, because the second is not called after its directory.
+autobins = false
+
+[[bin]]
+name = "fos-web"
+path = "src/main.rs"
+
+[[bin]]
+name = "fos-guest"
+path = "src/bin/guest/main.rs"
 
 # A workspace of its own: the engine is not a member of the kernel workspace,
 # its gates or its release, and is only built for wasm32-wasip1.

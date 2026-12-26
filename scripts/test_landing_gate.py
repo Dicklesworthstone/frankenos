@@ -3105,6 +3105,178 @@ class Landing(unittest.TestCase):
         self.assertEqual(list(full), list(partial))
         self.assertEqual((full["cargo-test"], partial[gate.G2_BUILD]), (gate.PASS, gate.MISSING))
 
+    def test_the_website_kernel_counts_only_when_this_run_built_it_and_every_test_passed(self):
+        # fos-en45j: the kernel's interfaces changed four times in three days, and nothing said that the site's
+        # kernel no longer compiled.
+        commands = gate.web_commands(["rch", "exec", "--require-remote", "--", "cargo"])
+        fixtures = gate.freeze_web()
+        self.assertEqual({path.name for path in (gate.ROOT / "web/src").glob("*.test.ts")},
+                         {Path(name).name for name in (*gate.WEB_TESTS, gate.WEB_UNRUN)})
+        self.assertEqual(commands[gate.WEB_LANE], ["bun", "test", *fixtures])
+        self.assertEqual(commands[gate.WEB_CLIPPY][-3:], ["--", "-D", "warnings"])
+        for name in (gate.WEB_CLIPPY, gate.WEB_BUILD):
+            self.assertLessEqual({"web/engine/Cargo.toml", "wasm32-wasip1", "--bins", "--locked"}, set(commands[name]))
+        for source in ('test.skip("a", () => {});', 'test(`a ${1}`, () => {});', 'for (const a of b) test(a, c);'):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "without a plain name"):
+                gate.web_cases(source)
+
+        def said(change=lambda name, line: line, whole=28):
+            lines = ["bun test v1.4.3 (c6da4a4d3)", ""]
+            for name, row in fixtures.items():
+                lines += [f"{name}:", *(change(name, f"(pass) {case} [1.50ms]") for case in row["cases"]), ""]
+            return "\n".join([*lines, " 28 pass", " 0 fail", " 591 expect() calls",
+                              f"Ran {whole} tests across 2 files. [27.67s]"])
+
+        guest, first = fixtures["src/guest.test.ts"], "(pass) SQLite answers"
+        self.assertTrue(guest["cases"][0].startswith("SQLite answers"))
+        finished = "    Finished `release` profile [optimized] target(s) in 60.0s\n"
+        built = signed(commands[gate.WEB_BUILD], finished) + "row=web-build " + "1" * 64 + " " + "2" * 64
+        expected = dict(self.expected, web=fixtures, isolated={},
+                        commands={name: commands[name] for name in (gate.WEB_BUILD, gate.WEB_LANE)})
+        good, unrun, bad = gate.PASS, gate.MISSING, gate.FAIL
+        for build, lane, want in (
+            ((0, built), (0, said()), (good, good)),
+            # The site's tests alone say nothing about this tree.
+            (None, (0, said()), (unrun, unrun)),
+            ((0, built.replace("[RCH] source content receipt: ", "")), (0, said()), (unrun, unrun)),
+            ((0, built.split("row=")[0]), (0, said()), (unrun, unrun)),
+            ((103, "RCH-E330"), (None, "the website's kernel unavailable or changed"), (unrun, unrun)),
+            ((101, "error: could not compile `fos-web`"), (None, ""), (bad, unrun)),
+            ((0, built + "\nrow=web-path fos-guest"), (0, said()), (bad, unrun)),
+            ((0, built), (1, said(lambda name, line: line.replace(first, "(fail) SQLite answers"))), (good, bad)),
+            ((0, built), (0, said(lambda name, line: line.replace(first, "(skip) SQLite answers"))), (good, unrun)),
+            ((0, built), (0, said(lambda name, line: "" if line.startswith(first) else line, 27)), (good, unrun)),
+            ((0, built), (0, said(lambda name, line: line.replace(first, "(pass) Something answers"))), (good, unrun)),
+            ((0, built), (1, "error: 0 test files matched"), (good, bad)),
+            ((0, built), (0, "bun test v1.4.3\n 0 pass\n 0 fail\nRan 0 tests across 0 files."), (good, unrun)),
+            ((0, built), (None, "[Errno 2] No such file or directory: 'bun'"), (good, unrun)),
+            ((0, built), (-9, said()), (good, unrun)),
+            # A failure stays one when the run is stopped later. Output without its last line is not a whole run.
+            ((0, built), (-9, said(lambda name, line: line.replace(first, "(fail) SQLite answers"))), (good, bad)),
+            ((0, built), (0, said().rpartition("\n")[0]), (good, unrun)),
+        ):
+            with self.subTest(want=want, build=build and build[1][-60:], lane=lane[1][:60]):
+                rows = [gate.record(expected, gate.WEB_BUILD, *build)] if build else []
+                rows.append(gate.record(expected, gate.WEB_LANE, *lane))
+                self.assertNotRegex(rows[-1]["log"], r"\d(?:ms|s)\]")
+                results = gate.judge(expected, dict(manifest=expected, receipts=rows))
+                self.assertEqual((results[gate.WEB_BUILD], results[gate.WEB_LANE]), want)
+
+    def test_the_website_lane_runs_the_programs_that_the_build_left(self):
+        commands = gate.web_commands(["rch", "exec", "--", "cargo"])
+        manifest = dict(self.expected, commands={name: commands[name] for name in (gate.WEB_BUILD, gate.WEB_LANE)}, files={})
+        digest = lambda text: hashlib.sha256(text).hexdigest()
+        ours = {name: b"built " + name.encode() for name in gate.WEB_PROGRAMS}
+        with tempfile.TemporaryDirectory() as tmp:
+            def go(programs, during=lambda release: None, bun=0):
+                """What the two lanes record when the build leaves `programs` and the tests end with `bun`."""
+                root = Path(tempfile.mkdtemp(dir=tmp)).resolve()
+                release = root / gate.WEB_DIR / "wasm32-wasip1/release"
+                calls = []
+
+                def build(*_):
+                    release.mkdir(parents=True)
+                    for name, text in programs.items():
+                        (release / f"{name}.wasm").write_bytes(text)
+                    return "log", 0, None
+
+                def tests(command, **options):
+                    env = options["env"]
+                    calls.append((command, options["cwd"] == root / "web", env["FOS_ENGINE"] == str(release),
+                                  "CLAUDECODE" in env))
+                    during(release)
+                    return subprocess.CompletedProcess(command, bun, b"said", b"")
+
+                with mock.patch.object(gate, "ROOT", root), mock.patch.object(gate, "verify_source", return_value=True), \
+                        mock.patch.object(gate, "offload", side_effect=build), \
+                        mock.patch.object(gate.subprocess, "run", side_effect=tests), \
+                        mock.patch.dict(os.environ, CLAUDECODE="1"), \
+                        mock.patch.object(gate, "record", side_effect=lambda manifest, name, rc, log, ended=None: (rc, log)), \
+                        mock.patch("builtins.print"):
+                    return gate.execute(manifest, [])["receipts"], calls
+
+            (build, lane), calls = go(ours)
+            self.assertEqual((lane, calls), ((0, "said"), [(commands[gate.WEB_LANE], True, True, False)]))
+            self.assertEqual(build, (0, "log\nrow=web-build " + " ".join(map(digest, ours.values()))))
+            for named in (b"\0/home/ubuntu/x.rs", b"/data/tmp/rch/x.rs", b"/Users/me/x.rs"):
+                (build, _), _ = go({**ours, "fos-guest": named})
+                self.assertEqual(build[1].splitlines()[2:], ["row=web-path fos-guest"])
+            # No program, no lane. A program that changes while the tests run fails it.
+            for left in ({}, {"fos-web": ours["fos-web"]}, {**ours, "fos-guest": b""}):
+                (build, lane), calls = go(left)
+                self.assertEqual((build[0], lane[0], calls), (None, None, []))
+            swapped = lambda release: (release / "fos-guest.wasm").write_bytes(b"swapped")
+            self.assertEqual(go(ours, swapped)[0][1][0], 1)
+            self.assertEqual(go(ours, bun=1)[0][1][0], 1)
+
+    def test_the_gate_tells_which_programs_of_the_website_were_made_of_other_sources(self):
+        engine = gate.ROOT / "web/engine"
+        self.assertLessEqual(set(gate.web_older()), set(gate.WEB_PROGRAMS))
+        packages = {package["name"] for package in tomllib.loads((engine / "Cargo.lock").read_text())["package"]}
+        # The build script finds a crate by its folder.
+        self.assertEqual(packages - {"fos-web"}, {
+            name for name in packages if len([*gate.ROOT.glob(f"crates/*/{name}/Cargo.toml")]) == 1})
+        # And a crate that the programs include a file of by the path in the attribute.
+        for source in (engine / "src").rglob("*.rs"):
+            for line in source.read_text().splitlines():
+                if "#[path" in line:
+                    self.assertRegex(line, r'^ *#\[path = "(\.\./)+crates/[\w-]+/[\w-]+/src/[\w/]+\.rs"\]$', source)
+        script = "web/engine/build.sh"
+        files = {
+            script: (engine / "build.sh").read_text(), "rust-toolchain.toml": "one",
+            "web/engine/Cargo.lock": '[[package]]\nname = "used"\n\n[[package]]\nname = "fos-web"\n',
+            "web/engine/Cargo.toml": "one", "web/engine/disk.py": "one", "Cargo.toml": "one", "Cargo.lock": "one",
+            "web/engine/src/main.rs": '#[path = "../../../crates/b/part-of/src/ast.rs"]\nmod ast;\n',
+            "crates/b/part-of/src/ast.rs": "one", "crates/b/part/src/ast.rs": "one",
+            "crates/a/used/Cargo.toml": "one", "crates/a/used/src/deep/lib.rs": "one", "crates/a/used/tests/t.rs": "one",
+            "crates/a/unused/src/lib.rs": "one", "web/engine/fos-web.wasm": "one", "web/engine/fos-guest.wasm": "two"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(gate, "ROOT", Path(tmp).resolve()):
+            def write(name, text):
+                (gate.ROOT / name).parent.mkdir(parents=True, exist_ok=True)
+                (gate.ROOT / name).write_text(text)
+
+            def run(*command):
+                return subprocess.check_output(command, cwd=gate.ROOT, text=True, stderr=subprocess.STDOUT).strip()
+
+            for name, text in files.items():
+                write(name, text)
+            sources = run("bash", script, "--sources")
+            kept = dict({name: hashlib.sha256(files[f"web/engine/{name}.wasm"].encode()).hexdigest()
+                         for name in gate.WEB_PROGRAMS}, sources=sources)
+            write("web/engine/built.json", json.dumps(kept))
+            self.assertEqual(gate.web_older(), [])
+            both = list(gate.WEB_PROGRAMS)
+            for name, want in (("rust-toolchain.toml", both), ("web/engine/Cargo.toml", both), ("web/engine/src/main.rs", both),
+                               ("crates/a/used/Cargo.toml", both), ("crates/a/used/src/deep/lib.rs", both),
+                               ("web/engine/Cargo.lock", both), ("web/engine/fos-guest.wasm", ["fos-guest"]),
+                               ("Cargo.toml", both), ("crates/b/part-of/src/ast.rs", both),
+                               ("Cargo.lock", []), ("crates/b/part/src/ast.rs", []),
+                               ("web/engine/disk.py", []), ("crates/a/used/tests/t.rs", []), ("crates/a/unused/src/lib.rs", [])):
+                with self.subTest(changed=name):
+                    write(name, files[name] + "\n# changed")
+                    self.assertEqual(gate.web_older(), want)
+                    write(name, files[name])
+            write("crates/a/used/target/debug/x.rs", "what a build leaves")
+            self.assertEqual(gate.web_older(), [])
+            moved = gate.ROOT / "crates/a/used/src/deep/lib.rs"
+            moved.rename(moved.with_name("moved.rs"))
+            self.assertEqual(gate.web_older(), both)
+            moved.with_name("moved.rs").rename(moved)
+            write("crates/a/used/src/new.rs", "one more file")
+            self.assertEqual(gate.web_older(), both)
+            # A commit has the same name as its files, whatever lies beside it in the checkout.
+            run("git", "init", "-q")
+            run("git", "add", "crates/a/used/src/deep", "crates/a/used/Cargo.toml", "crates/b", "web", "Cargo.toml",
+                "rust-toolchain.toml")
+            run("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "one")
+            self.assertEqual(run("bash", script, "--sources", "HEAD"), sources)
+            with self.assertRaises(subprocess.CalledProcessError):
+                run("bash", script, "--sources", "nosuch")
+            for damaged in ({}, {name: text for name, text in kept.items() if name != "sources"}, dict(kept, more="x"), []):
+                write("web/engine/built.json", json.dumps(damaged))
+                with self.subTest(damaged=damaged), self.assertRaisesRegex(ValueError, "built.json is not whole"):
+                    gate.web_older()
+
     def test_every_separate_workspace_needs_a_reviewed_gate_row(self):
         self.assertEqual(gate.unreviewed_workspaces(), [])
         with tempfile.TemporaryDirectory() as tmp:
@@ -3228,6 +3400,7 @@ class Landing(unittest.TestCase):
             "fos-frame-aarch64-aarch64-uefi-clippy": "aarch64-unknown-uefi",
             "fos-boot-x86_64-uefi-clippy": "x86_64-unknown-uefi",
             "fos-boot-aarch64-uefi-clippy": "aarch64-unknown-uefi"})
+        lanes[gate.WEB_CLIPPY] = gate.web_commands(remote)[gate.WEB_CLIPPY]
         body = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.2s\n"
         for name, command in lanes.items():
             with self.subTest(lane=name):
@@ -7406,11 +7579,18 @@ class Landing(unittest.TestCase):
         self.assertEqual(wrong_bin["sta07"], gate.MISSING)
         self.assertEqual(wrong_bin[f"{crate}-test"], gate.MISSING)
 
-        # (f) Committed/staged full isolated validation rejects omitting hosted-plane crate.
+        # (f) Committed/staged full isolated validation rejects omitting hosted-plane crate, or a lane of the website.
         all_isolated = {
             name: dict(fixtures=gate.freeze_isolated(name), harnesses=gate.expected_isolated_harnesses(name))
             for name in gate.ISOLATED
         }
+        website = gate.web_commands(remote)
+        commands = gate.isolated_commands(remote) | website
+        self.assertTrue(gate.validate_isolated_manifest(all_isolated, require_all=True, commands=commands))
+        for lane in website:
+            with self.subTest(lane=lane), self.assertRaisesRegex(ValueError, "commands of the website's kernel"):
+                gate.validate_isolated_manifest(all_isolated, require_all=True, commands={
+                    name: command for name, command in commands.items() if name != lane})
         del all_isolated[crate]
         with self.assertRaisesRegex(ValueError, "isolated crate mismatch"):
             gate.validate_isolated_manifest(all_isolated, require_all=True)

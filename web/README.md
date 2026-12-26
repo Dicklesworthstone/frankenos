@@ -15,11 +15,13 @@ These outputs are kept in the repository because building them needs more than B
 
 | Output | What it is | Redraw it |
 |---|---|---|
-| `engine/fos-guest.wasm` | The boot image's kernel (`fos_boot::nucleus`) with the computer of `engine/src/bin/guest/` under it: an Arm64 interpreter for user programs, a disk and a network card | `bun run engine`, then `bun run test`, after changing the kernel or the computer. It builds the files as they are, so in a checkout with unfinished changes to the kernel build from `git archive` |
+| `engine/fos-guest.wasm` | The boot image's kernel (`fos_boot::nucleus`) with the computer of `engine/src/bin/guest/` under it: an Arm64 interpreter for user programs, a disk and a network card | `bun run engine <commit>`, then `bun run test`, after changing the kernel or the computer. A build worker makes it from exactly that commit. Without one it takes the files as they are, unfinished changes of others included |
 | `engine/fos-web.wasm` | The region, Warden, label, Witness and Nerve crates in one module | The same |
 | `engine/disks/` | A GPT and ext4 disk for each program, with the program's SHA-256 and place on it | `engine/programs.sh`, which builds SQLite, Lua, the console and the attacks' Lua as static Arm64 programs with zig and rustup |
 | `media/art/` | The chapters' objects, and the still that stands in for the opening until its scene loads | `bun run art [name…]` after changing `src/scene/` |
 | `media/share/` | A link preview for the home page, the plan and each of its sections | `bun run share [section…]` after changing `src/cards.ts` or `src/scene/` |
+
+The landing gate (`scripts/check.sh`) builds both engines from the commit under test and runs `src/engine.test.ts` and `src/guest.test.ts` with that build. It says when the files here were made of other sources (`engine/built.json` keeps a digest of them), and it fails when a program names a folder of the machine that built it. `src/highlight.test.ts` runs only in `bun run test`.
 
 The pictures need Chrome. Build again after either, because pages link to pictures by the hash of their contents. A new section in the plan needs a row in `src/cards.ts`; the build stops until it has one.
 

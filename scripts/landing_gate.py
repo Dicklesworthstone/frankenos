@@ -94,6 +94,20 @@ LAB02_BINARIES = ("fos-lab", "spark-replay")
 # this run verified. A Mac host cross-builds it on a darwin-capable worker, as G2 does.
 REL01_BUILD = "fos-image-host-build"
 REL01_DIR = "target-rel01"
+# fos-en45j: the website boots this kernel in the page, as a program for WASI on a computer of its own. No crate's
+# lane compiles that. One lane builds it from the exported tree, and the next runs the site's tests with that build.
+WEB_CLIPPY = "web-engine-clippy"
+WEB_BUILD = "web-engine-build"
+WEB_LANE = "website kernel"
+WEB_DIR = "target-web"
+WEB_PROGRAMS = ("fos-web", "fos-guest")
+# Test file below web/ -> its fewest tests. src/highlight.test.ts did not run here: it reads the plan through the
+# site's packages and the plan's date through git, and an export has neither. It runs nothing of the kernel.
+WEB_TESTS = {"src/engine.test.ts": 14, "src/guest.test.ts": 14}
+WEB_UNRUN = "src/highlight.test.ts"
+WEB_RESULT = re.compile(r"(\((?:pass|fail|skip|todo)\) .+?|Ran \d+ tests across \d+ files\.)(?: \[[\d.]+m?s\])?")
+# Everybody can read these programs, and a panic message names its source file. It must not name the builder's folders.
+WEB_PATHS = re.compile(rb"/(?:Users|Volumes|home|root|private|data/(?:tmp|projects))/")
 # Target -> (source, minimum tests, embedding). Empty bin harnesses earn no credit.
 TARGETS = {
     "fos-lab": ("lab/fos-lab/src/lib.rs", 1, "Simulated"),
@@ -2608,6 +2622,8 @@ def validate_isolated_manifest(isolated_map, *, expected_specs=None, require_all
             require({f"{crate}-test", f"{crate}-clippy",
                      *(f"{crate}-{isa}-uefi-clippy" for isa in spec.get("uefi", ()))} <= set(commands),
                     f"missing isolated commands for {crate}")
+    if commands is not None and require_all:
+        require({WEB_CLIPPY, WEB_BUILD, WEB_LANE} <= set(commands), "missing commands of the website's kernel")
     return True
 
 
@@ -2663,6 +2679,18 @@ def freeze_isolated(crate):
         fixtures[doc_suite] = dict(embedding="CompileFail", cases=doc_cases,
                                    fixture=doc_fixture)
     return fixtures
+
+
+def web_commands(remote):
+    """Lint and build the website's kernel on the workers, then run the site's tests here with that build."""
+    engine = ["--manifest-path", "web/engine/Cargo.toml", "--locked", "--offline", "-j", "2", "--bins",
+              "--target", "wasm32-wasip1"]
+    return {
+        WEB_CLIPPY: remote + ["clippy", *engine, "--", "-D", "warnings"],
+        WEB_BUILD: remote + ["build", *engine, "--release", "-Ztrim-paths",
+                             "--config", 'profile.release.trim-paths="all"'],
+        WEB_LANE: ["bun", "test", *WEB_TESTS],
+    }
 
 
 def isolated_commands(remote):
@@ -2811,6 +2839,41 @@ def coverage(outcomes, expected, percent):
     if len(outcomes) < expected or "unrun" in outcomes:
         return MISSING
     return PASS if outcomes.count("pass") * 100 >= expected * percent else FAIL
+
+
+def web_cases(source):
+    """The names by which bun reports a file's tests. All of them are plain text there, so none can come or go unseen."""
+    cases, group, groups = [], "", 0
+    for line in source.splitlines():
+        if line == "});":
+            group = ""
+        elif found := re.fullmatch(r'describe\("([^"\\]+)", \(\) => \{', line):
+            group, groups = found[1] + " > ", groups + 1
+        elif found := re.match(r'\s*test\("([^"\\]+)", ', line):
+            cases.append(group + found[1])
+    calls = re.findall(r"(?<![.\w])(?:describe|it|test)(?:\.\w+)*\(", source)
+    require(len(calls) == len(cases) + groups, "a test of the website without a plain name")
+    return cases
+
+
+def freeze_web():
+    fixtures = {}
+    for name, floor in WEB_TESTS.items():
+        path = ROOT / "web" / name
+        cases = web_cases(path.read_text())
+        require(len(cases) >= floor and len(set(cases)) == len(cases), f"missing or duplicate tests in web/{name}")
+        fixtures[name] = dict(embedding="Hosted", fixture=sha(path), cases=cases)
+    return fixtures
+
+
+def web_older():
+    """The programs in web/engine that were made of other sources than these. `web/engine/build.sh` notes in built.json
+    what it made them of. Their bytes do not say it: two workers give the same code in another order."""
+    kept = decode((ROOT / "web/engine/built.json").read_text())
+    require(isinstance(kept, dict) and set(kept) == {"sources", *WEB_PROGRAMS}, "web/engine/built.json is not whole")
+    sources = subprocess.check_output(["bash", "web/engine/build.sh", "--sources"], cwd=ROOT, text=True, timeout=60)
+    return [name for name in WEB_PROGRAMS
+            if (kept["sources"], kept[name]) != (sources.strip(), sha(ROOT / f"web/engine/{name}.wasm"))]
 
 
 def exported_files():
@@ -4752,6 +4815,25 @@ def tier0_verdict(log, rc, manifest, arch, efi, builder):
                            {"efi_sha256": efi, "builder_sha256": builder})
 
 
+def web_verdict(log, rc, fixtures):
+    """Each frozen test of the website's kernel passed once, in its own file."""
+    passed, name = {name: [] for name in fixtures}, None
+    for line in log.splitlines():
+        if line.endswith(":") and line[:-1] in fixtures:
+            name = line[:-1]
+        elif line.startswith("(fail) "):
+            return FAIL
+        elif line.startswith("(pass) ") and name:
+            passed[name].append(line.removeprefix("(pass) "))
+    if rc is None or rc < 0:
+        return MISSING
+    if rc:
+        return FAIL
+    whole = f"Ran {sum(len(row['cases']) for row in fixtures.values())} tests across {len(fixtures)} files."
+    return PASS if (whole in log.splitlines() and all(
+        sorted(passed[name]) == sorted(row["cases"]) for name, row in fixtures.items())) else MISSING
+
+
 def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     require(isinstance(report, dict) and set(report) == {"manifest", "receipts"}
             and isinstance(report["manifest"], dict) and isinstance(report["receipts"], list),
@@ -4822,7 +4904,7 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         else:
             # A local QEMU lane runs exported files and is bound to the verified EFI instead.
             needs_source = (
-                target not in ("fmt", mir.G2_LANE) and target not in frame.NIC_LANES | frame.THREADS_LANES
+                target not in ("fmt", mir.G2_LANE, WEB_LANE) and target not in frame.NIC_LANES | frame.THREADS_LANES
                 and target not in frame.REL_LANES and target not in frame.TIER0_LANES
                 and (target not in lanes or target in (mir.LANE, gov02.LANE, agt01.LANE))
             )
@@ -4883,6 +4965,18 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
                 else:
                     programs[frame.PROGRAMS[target]] = hashes[0]
                 results[target] = PASS
+        elif target == WEB_BUILD:
+            hashes = re.findall(r"(?m)^row=web-build [a-f0-9]{64} [a-f0-9]{64}$", log)
+            if rc is None or rc in (102, 103, 120, 124) or rc < 0:
+                results[target] = MISSING
+            elif rc != 0 or len(hashes) > 1 or re.search("(?m)^row=web-path ", log):
+                results[target] = FAIL
+            elif not hashes or "Finished " not in log or "profile" not in log:
+                results[target] = MISSING
+            else:
+                results[target] = PASS
+        elif target == WEB_LANE:
+            results[target] = web_verdict(log, rc, expected["web"])
         elif target == mir.LANE:
             if "mir_fixtures" in expected:
                 results.update(mir_suite_verdicts(log, rc, expected))
@@ -4933,6 +5027,9 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     # makes that binary this tree's verifier.
     if results.get(mir.G2_LANE) == PASS and results.get(G2_BUILD) != PASS:
         results[mir.G2_LANE] = MISSING
+    # The site's tests say nothing about this tree without a build of it.
+    if results.get(WEB_LANE) == PASS and results.get(WEB_BUILD) != PASS:
+        results[WEB_LANE] = MISSING
     if LAB02_LANE in expected["commands"]:
         results[LAB02_LANE] = lab02_verdict(*lab02_result, expected, lab02_binaries)
     for name, (log, rc) in frame_logs.items():
@@ -5057,6 +5154,12 @@ def record(manifest, target, rc, log, ended=None):
                 lines.append(line)
             except (KeyError, TypeError, ValueError, AttributeError):
                 lines.append(lab02_diagnostic(line, manifest))
+        elif target == WEB_LANE:
+            # bun also tells how long a test took and what a failed one saw. Neither belongs in a report.
+            if found := WEB_RESULT.fullmatch(line):
+                lines.append(found[1])
+            elif line.endswith(":") and line[:-1] in WEB_TESTS or line == "runner timeout":
+                lines.append(line)
         elif canary and canary in line:
             if target in G0_CANARY_SCRUB:
                 lines.append(G0_CANARY_SCRUB[target])
@@ -5145,6 +5248,21 @@ def program_product(arch):
     return sha(path) if path.is_file() and path.resolve() == path and path.stat().st_size else None
 
 
+def web_products():
+    """The digests of the website's two programs that this run has built, None without them."""
+    products = [ROOT / WEB_DIR / "wasm32-wasip1/release" / f"{name}.wasm" for name in WEB_PROGRAMS]
+    if not all(p.is_file() and p.resolve() == p and p.stat().st_size for p in products):
+        return None
+    return [sha(path) for path in products]
+
+
+def web_rows(hashes):
+    """What a build of the website's kernel says: its digests, and each program that names a folder of its builder."""
+    return ["row=web-build " + " ".join(hashes)] + [
+        f"row=web-path {name}" for name in WEB_PROGRAMS
+        if WEB_PATHS.search((ROOT / WEB_DIR / "wasm32-wasip1/release" / f"{name}.wasm").read_bytes())]
+
+
 def build_environment(name, manifest):
     """The environment of an offloaded lane. A build whose product this run uses gets its own fresh directory."""
     # RCH binds inherited Cargo profile settings to the command in its
@@ -5169,6 +5287,8 @@ def build_environment(name, manifest):
         what, directory = "LAB.02", ROOT / LAB02_DIR
     elif name == REL01_BUILD:
         what, directory = "REL.01", ROOT / REL01_DIR
+    elif name == WEB_BUILD:
+        what, directory = "the website's kernel", ROOT / WEB_DIR
     elif name == G2_BUILD:
         # RCH returns the artifacts here, inside this run's fresh export,
         # from whichever darwin-capable worker is free.
@@ -5339,12 +5459,13 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
     verified_efi = {}
     verified_rel01 = None
     verified_programs = {}
+    verified_web = None
     # Every QEMU lane boots the EFI this run built and verified, from the export.
     guests = frame.LANES | frame.NIC_LANES | frame.THREADS_LANES | frame.REL_LANES | frame.TIER0_LANES
     disks = frame.REL_LANES | frame.TIER0_LANES
 
     def is_local(name):
-        return (name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE)
+        return (name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE, WEB_LANE)
                 or name in PYTHON_SUITES or name in guests or name in LOCAL_STATIC_G0_LANES)
 
     def skipped(name):
@@ -5392,6 +5513,13 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
             if name in frame.REL_LANES and (
                     arch not in verified_programs or program_product(arch) != verified_programs[arch]):
                 raise OSError("Linux program unavailable or changed")
+            if name == WEB_LANE:
+                if not verified_web or web_products() != verified_web:
+                    raise OSError("the website's kernel unavailable or changed")
+                cwd = ROOT / "web"
+                # In the shell of an agent bun leaves out the tests that pass.
+                env = {key: value for key, value in os.environ.items() if key not in ("AGENT", "CLAUDECODE", "REPL_ID")}
+                env.update(FOS_ENGINE=str(ROOT / WEB_DIR / "wasm32-wasip1/release"), NO_COLOR="1")
             if name == mir.G2_LANE:
                 env = {**os.environ, "FOS_GENMC_RUN": manifest["run"],
                        "RCH_BUILD_SOURCE": manifest["tree"]}
@@ -5420,6 +5548,14 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
                 rc = 1
             if name in frame.REL_LANES and program_product(arch) != verified_programs[arch]:
                 rc = 1
+            if name == WEB_LANE and web_products() != verified_web:
+                rc = 1
+            if name == WEB_BUILD and rc == 0:
+                verified_web = web_products()
+                if not verified_web or not verify_source(log, command, manifest["files"]):
+                    rc = verified_web = None
+                else:
+                    log = "\n".join([log, *web_rows(verified_web)])
             if name in frame.PROGRAMS and rc == 0:
                 digest = program_product(arch)
                 if not digest or not verify_source(log, command, manifest["files"]):
@@ -5692,6 +5828,7 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
     ]
     commands[G2_BUILD], commands[mir.G2_LANE] = g2_commands(remote)
     commands.update(isolated_commands(remote))
+    commands.update(web_commands(remote))
     commands[gov02.LANE] = remote + [
         "test", "--locked", "--offline", "-j", "2", "-p", "registry-check",
         "--test", "gov02_e2e", "--config", f'env.FOS_GOV02_RUN="{run}"',
@@ -5733,7 +5870,7 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
         mir_lock=sha(ROOT / "crates/lab/fos-mir-gate/Cargo.lock"),
         gov02_inputs=gov02_fixtures.fixture_digests(run),
         agt01_inputs=agt01_fixtures.fixture_digests(ROOT / "nerve/lease.nerve"),
-        lock=sha(ROOT / "Cargo.lock"), commands=commands, fixtures=freeze(),
+        lock=sha(ROOT / "Cargo.lock"), commands=commands, fixtures=freeze(), web=freeze_web(), web_older=web_older(),
         files=exported_files(), subjects=lanes,
         obligations=freeze_obligations(FROZEN_OBLIGATIONS, staged=staged),
     )
@@ -5796,6 +5933,11 @@ def main():
         print(f"lab10 bounded cases={len(LAB10_FAULTS)} passed={len(LAB10_FAULTS)}")
     if results[LAB02_LANE] == PASS:
         print("lab02 fresh schedules=8 attempts=2 steps=1024")
+    if results[WEB_LANE] == PASS:
+        cases = sum(len(row["cases"]) for row in manifest["web"].values())
+        print(f"website kernel cases={cases} passed={cases}, web/{WEB_UNRUN} did not run")
+    for name in manifest["web_older"]:
+        print(f"web/engine/{name}.wasm was made of other sources than these, `bun run engine` makes it again")
     if results[mir.LANE] == PASS:
         print(f"gov09 cases={len(mir.CASES)} passed={len(mir.CASES)}")
     if results.get("gov09_g1_e2e") == PASS:

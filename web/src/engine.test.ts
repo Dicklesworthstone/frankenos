@@ -7,10 +7,12 @@ import { BUDGET, Machine } from "./driver";
 import { records } from "./session";
 import { treemap } from "./treemap";
 
-// Bun allows 5 seconds, which a busy machine can use up.
-setDefaultTimeout(20_000);
+// Bun allows 5 seconds, which a busy machine can use up. The gate runs on busier ones.
+setDefaultTimeout(process.env.FOS_ENGINE ? 200_000 : 20_000);
 const root = join(import.meta.dir, "..");
-const engine = await WebAssembly.compile(readFileSync(join(root, "engine/fos-web.wasm")));
+// The gate names the folder of the programs that it has just built. Otherwise these are the stored ones.
+const programs = process.env.FOS_ENGINE ?? join(root, "engine");
+const engine = await WebAssembly.compile(readFileSync(join(programs, "fos-web.wasm")));
 const kernel = async (grant: number, ops: KernelOp[]) =>
   (await ask<{ steps: Step[] }>(engine, "kernel", { grant, ops })).steps;
 interface Desk {

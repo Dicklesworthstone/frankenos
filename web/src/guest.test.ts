@@ -10,11 +10,13 @@ import { supply } from "./client/wasi";
 import { queries, songs, tour } from "./programs";
 import { records, session } from "./session";
 
-// Bun allows 5 seconds, which a busy machine can use up.
-setDefaultTimeout(20_000);
+// Bun allows 5 seconds, which a busy machine can use up. The gate runs on busier ones.
+setDefaultTimeout(process.env.FOS_ENGINE ? 200_000 : 20_000);
 const engine = join(import.meta.dir, "../engine");
-const kernel = await WebAssembly.compile(readFileSync(join(engine, "fos-guest.wasm")));
-const parts = await WebAssembly.compile(readFileSync(join(engine, "fos-web.wasm")));
+// The gate names the folder of the programs that it has just built. Otherwise these are the stored ones.
+const programs = process.env.FOS_ENGINE ?? engine;
+const kernel = await WebAssembly.compile(readFileSync(join(programs, "fos-guest.wasm")));
+const parts = await WebAssembly.compile(readFileSync(join(programs, "fos-web.wasm")));
 const disks = new Map<Program, [Disk, Uint8Array]>();
 function disk(name: Program) {
   if (!disks.has(name))
