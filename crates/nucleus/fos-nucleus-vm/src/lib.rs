@@ -734,6 +734,11 @@ impl Vm {
             let table = space.table;
             self.assign(table, m.start, m.end, None);
         }
+        self.unlist(id, &m);
+    }
+
+    /// Take a mapping whose record is gone out of the lists and counts. Never allocates.
+    fn unlist(&mut self, id: MappingId, m: &Mapping) {
         if !self.seeded(Seed::ForgetUnlink) {
             if let Ok(region) = self.region_mut(m.region)
                 && let Some(at) = region.list.as_slice().iter().position(|&x| x == id)
@@ -807,6 +812,22 @@ impl Vm {
     }
 
     /// Cleanup helper for rolling back newly created objects on failed `as_clone`.
+    /// An object loses the frame of this page. The last one that has the frame frees it.
+    fn drop_page(&mut self, key: (usize, u64), frame: FrameId) {
+        self.committed.remove(&key);
+        let still_shared = self.committed.as_slice().iter().any(|(_, f)| *f == frame);
+        if !still_shared
+            && self
+                .frames
+                .get(&frame)
+                .is_some_and(|meta| meta.pin_count == 0)
+            && let Some(meta) = self.frames.remove(&frame)
+            && let Some(payer) = meta.payer
+        {
+            self.refund(payer, meta.page_size);
+        }
+    }
+
     pub(crate) fn destroy_unmapped_object(&mut self, oid: ObjectId) {
         while let Some(&(key, frame)) = self
             .committed
@@ -814,18 +835,7 @@ impl Vm {
             .iter()
             .find(|((o, _), _)| *o == oid.0)
         {
-            self.committed.remove(&key);
-            let still_shared = self.committed.as_slice().iter().any(|(_, f)| *f == frame);
-            if !still_shared
-                && self
-                    .frames
-                    .get(&frame)
-                    .is_some_and(|meta| meta.pin_count == 0)
-                && let Some(meta) = self.frames.remove(&frame)
-                && let Some(payer) = meta.payer
-            {
-                self.refund(payer, meta.page_size);
-            }
+            self.drop_page(key, frame);
         }
         if let Some(slot) = self.object_reverse.get_mut(oid.0) {
             *slot = None;
@@ -1332,14 +1342,7 @@ impl Vm {
         let split = self
             .mappings()
             .find(|(_, m)| m.area == area && m.start < s && e < m.end)
-            .map(|(id, m)| (id, *m));
-        if let Some((_, m)) = split {
-            let listed = self.region(m.region)?.list.len();
-            if sp.mappings >= MAX_SPACE_MAPPINGS || listed >= MAX_REGION_MAPPINGS {
-                return Err(VmError::Limit);
-            }
-            self.afford(m.region, MAPPING_BYTES)?;
-        }
+            .map(|(id, _)| id);
 
         // Lock the union of `[s, e)` and every overlapping mapping's span in ascending
         // root-slot order so left-trim, right-trim, and split `vm_unmap` never mutate
@@ -1359,56 +1362,12 @@ impl Vm {
 
         let res = (|| {
             let splits = self.boundaries(sp.table, [s, e], alloc)?;
-            if let Some((_, m)) = split {
-                // Re-check when `m.region` is also `space.home` and just paid for page tables.
-                if let Err(err) = self.afford(m.region, MAPPING_BYTES) {
+            if let Some(id) = split {
+                if let Err(error) = self.split_mapping(id, e, alloc) {
                     self.unsplit_all(&splits);
-                    return Err(err);
+                    return Err(error);
                 }
-                let right = MappingId(self.mappings.len());
-                let right_gen = self.next_mapping_gen.saturating_add(1);
-                let right_offset = m.offset + (e - m.start);
-                if let Err(err) = self.mappings.try_push(
-                    Some(Mapping {
-                        start: e,
-                        offset: right_offset,
-                        generation: right_gen,
-                        ..m
-                    }),
-                    alloc,
-                ) {
-                    self.unsplit_all(&splits);
-                    return Err(err.into());
-                }
-                if let Err(err) = self.region_mut(m.region)?.list.try_push(right, alloc) {
-                    self.mappings.pop();
-                    self.unsplit_all(&splits);
-                    return Err(err.into());
-                }
-                let rev_entry = ReverseEntry {
-                    mapping: right,
-                    space: m.space,
-                    start: e,
-                    end: m.end,
-                    offset: right_offset,
-                    generation: right_gen,
-                    origin_gen: m.origin_gen,
-                };
-                if let Err(err) = self.reverse_insert(m.object, rev_entry, alloc) {
-                    if let Ok(r) = self.region_mut(m.region) {
-                        let _ = r.list.pop();
-                    }
-                    self.mappings.pop();
-                    self.unsplit_all(&splits);
-                    return Err(err);
-                }
-                self.next_mapping_gen = right_gen;
-                self.rename(sp.table, e, m.end, right);
-                // The split right half carries a new `right_gen`; invalidate any
-                // execute-publication proofs stamped with the pre-split `m.generation`.
-                self.invalidate_exec_range(space, e, m.end);
-                self.charge(m.region, MAPPING_BYTES);
-                self.space_mut(m.space)?.mappings += 1;
+                self.invalidate_exec_range(space, e, lock_end);
             }
             self.invalidate(space, s, e);
             self.assign(sp.table, s, e, None);
@@ -1420,7 +1379,7 @@ impl Vm {
                 if m.area != area || !overlaps((m.start, m.end), (s, e)) {
                     continue;
                 }
-                if split.is_some_and(|(sid, _)| sid == id) || m.start < s {
+                if m.start < s {
                     self.set_span(id, m.object, m.start, s, m.offset);
                 } else if m.end <= e {
                     self.drop_mapping(id);
@@ -1435,6 +1394,207 @@ impl Vm {
         res
     }
 
+    /// `vm_discard`: the private memory in the range is zero from now on, and its frames go.
+    /// The answer is how many pages had one. What has no mapping is passed over. An object
+    /// that others can see is refused with `Rule`: one that is mapped as shared, or one of
+    /// whose pages a second mapping has. A handle without the right to write is refused
+    /// with `Rights`, because the contents change.
+    pub fn vm_discard(&mut self, area: AreaId, start: u64, len: u64) -> Result<usize, VmError> {
+        let range = self.direct_range(area, AreaRights::UNMAP, start, len)?;
+        let space = self.area(area).ok_or(VmError::Stale)?.space;
+        let granule = self.space(space)?.granule;
+        let part = |m: &Mapping| {
+            let (from, to) = (range.0.max(m.start), range.1.min(m.end));
+            let first = m.offset + (from - m.start);
+            (first, first + (to - from))
+        };
+        for (id, m) in self.mappings() {
+            if m.area != area || !overlaps((m.start, m.end), range) {
+                continue;
+            }
+            if !m.ceiling.contains(Perm::RW.needs()) {
+                return Err(VmError::Rights);
+            }
+            let bytes = part(m);
+            let seen = self.mappings().any(|(other, o)| {
+                let span = (o.offset, o.offset + (o.end - o.start));
+                other != id && o.object == m.object && overlaps(span, bytes)
+            });
+            if m.sharing == Sharing::Shared || seen {
+                return Err(VmError::Rule);
+            }
+            self.may_discard(m.object, bytes)?;
+        }
+        self.locks.begin_op();
+        let slots = self.root_slot_range(granule, range.0, range.1);
+        for slot in slots.0..=slots.1 {
+            self.locks.acquire(LockKind::RootSlot { space, slot });
+        }
+        let mut count = 0;
+        for i in 0..self.mappings.len() {
+            if let Some(m) = self.mapping(MappingId(i)).copied()
+                && m.area == area
+                && overlaps((m.start, m.end), range)
+            {
+                count += self.discard_bytes(m.object, part(&m));
+            }
+        }
+        self.release_root_slot_range(space, Some(slots));
+        Ok(count)
+    }
+
+    /// The same for pages of an object, through whatever mappings.
+    pub fn vmo_discard(
+        &mut self,
+        object: ObjectId,
+        first: u64,
+        pages: u64,
+    ) -> Result<usize, VmError> {
+        let o = self.object(object).ok_or(VmError::Stale)?;
+        let end = first.checked_add(pages).ok_or(VmError::Range)?;
+        if pages == 0 || end > o.pages {
+            return Err(VmError::Range);
+        }
+        let bytes = (first * o.page_size, end * o.page_size);
+        self.may_discard(object, bytes)?;
+        Ok(self.discard_bytes(object, bytes))
+    }
+
+    /// Only memory can be discarded, and no page of which a device has the address or on
+    /// which a freeze waits.
+    fn may_discard(&self, object: ObjectId, bytes: (u64, u64)) -> Result<(), VmError> {
+        let o = self.object(object).ok_or(VmError::Stale)?;
+        if o.kind != ObjectKind::Anonymous {
+            return Err(VmError::Rule);
+        }
+        let pages = (bytes.0 / o.page_size, bytes.1 / o.page_size);
+        let busy = self.committed.as_slice().iter().any(|((of, page), frame)| {
+            let meta = self.frames.get(frame);
+            *of == object.0
+                && (pages.0..pages.1).contains(page)
+                && (meta.is_some_and(|meta| meta.pin_count != 0)
+                    || self.frame_has_pending_writers(*frame))
+        });
+        if busy { Err(VmError::Busy) } else { Ok(()) }
+    }
+
+    /// The bytes are whole pages.
+    fn discard_bytes(&mut self, object: ObjectId, bytes: (u64, u64)) -> usize {
+        for i in 0..self.mappings.len() {
+            if let Some(m) = self.mapping(MappingId(i)).copied()
+                && m.object == object
+                && overlaps((m.offset, m.offset + (m.end - m.start)), bytes)
+            {
+                let from = m.start + (bytes.0.max(m.offset) - m.offset);
+                let to = m.end.min(m.start + (bytes.1 - m.offset));
+                self.invalidate(m.space, from, to);
+            }
+        }
+        let page_size = self.object(object).map_or(PAGE, |o| o.page_size);
+        let pages = bytes.0 / page_size..bytes.1 / page_size;
+        let mut count = 0;
+        while let Some(&(key, frame)) = self
+            .committed
+            .as_slice()
+            .iter()
+            .find(|((of, page), _)| *of == object.0 && pages.contains(page))
+        {
+            self.drop_page(key, frame);
+            count += 1;
+        }
+        count
+    }
+
+    /// Split a mapping at a border of its table slots. The lower part keeps the name. The
+    /// upper one counts and is charged like a mapping, and a refusal changes nothing. It has
+    /// a new generation, so once nothing can be refused any more the caller takes away the
+    /// proofs of execution there.
+    fn split_mapping(
+        &mut self,
+        id: MappingId,
+        at: u64,
+        alloc: &mut AllocBudget,
+    ) -> Result<MappingId, VmError> {
+        let m = *self.mapping(id).ok_or(VmError::Stale)?;
+        let sp = *self.space(m.space)?;
+        let listed = self.region(m.region)?.list.len();
+        if sp.mappings >= MAX_SPACE_MAPPINGS || listed >= MAX_REGION_MAPPINGS {
+            return Err(VmError::Limit);
+        }
+        self.afford(m.region, MAPPING_BYTES)?;
+        let right = MappingId(self.mappings.len());
+        let generation = self.next_mapping_gen.saturating_add(1);
+        let offset = m.offset + (at - m.start);
+        let upper = Mapping {
+            start: at,
+            offset,
+            generation,
+            ..m
+        };
+        self.mappings.try_push(Some(upper), alloc)?;
+        if let Err(error) = self.region_mut(m.region)?.list.try_push(right, alloc) {
+            self.mappings.pop();
+            return Err(error.into());
+        }
+        let entry = ReverseEntry {
+            mapping: right,
+            space: m.space,
+            start: at,
+            end: m.end,
+            offset,
+            generation,
+            origin_gen: m.origin_gen,
+        };
+        if let Err(error) = self.reverse_insert(m.object, entry, alloc) {
+            if let Ok(region) = self.region_mut(m.region) {
+                let _ = region.list.pop();
+            }
+            self.mappings.pop();
+            return Err(error);
+        }
+        self.next_mapping_gen = generation;
+        self.rename(sp.table, at, m.end, right);
+        self.charge(m.region, MAPPING_BYTES);
+        self.space_mut(m.space)?.mappings += 1;
+        self.set_span(id, m.object, m.start, at, m.offset);
+        Ok(right)
+    }
+
+    /// The mapping that goes on where this one ends, if both are parts of what one map
+    /// made and nothing else tells them apart.
+    fn continuation(&self, id: MappingId) -> Option<MappingId> {
+        let m = self.mapping(id)?;
+        let mut others = self.mappings();
+        let next = others.find(|(_, next)| {
+            **next
+                == Mapping {
+                    start: m.end,
+                    end: next.end,
+                    offset: m.offset + (m.end - m.start),
+                    generation: next.generation,
+                    ..*m
+                }
+        });
+        next.map(|(id, _)| id)
+    }
+
+    /// Make a mapping and its continuation one, which has the name and the generation of the
+    /// first. Never allocates.
+    fn join_mappings(&mut self, left: MappingId, right: MappingId) {
+        let (Some(l), Some(r)) = (self.mapping(left).copied(), self.mapping(right).copied()) else {
+            return;
+        };
+        if let Ok(space) = self.space(l.space) {
+            let table = space.table;
+            self.rename(table, r.start, r.end, left);
+        }
+        if let Some(record) = self.mappings.get_mut(right.0) {
+            *record = None;
+        }
+        self.unlist(right, &r);
+        self.set_span(left, l.object, l.start, r.end, l.offset);
+    }
+
     fn set_span(&mut self, id: MappingId, object: ObjectId, start: u64, end: u64, offset: u64) {
         if let Some(m) = self.mappings.get_mut(id.0).and_then(Option::as_mut) {
             m.start = start;
@@ -1444,41 +1604,75 @@ impl Vm {
         self.reverse_update_span(object, id, start, end, offset);
     }
 
-    /// `vm_protect` over whole mappings. The new permission stays within the
-    /// handle rights recorded at map time and obeys the mapping rules.
+    /// `vm_protect`: give all that is mapped in the range this permission. A mapping that
+    /// the range cuts is split, so that can be refused like a map, and then nothing has
+    /// changed. Parts of one map that become alike again are one mapping afterwards. The
+    /// new permission stays within the handle rights recorded at map time and obeys the
+    /// mapping rules. The answer is how many mappings the range met.
     pub fn vm_protect(
         &mut self,
         area: AreaId,
         start: u64,
         len: u64,
         perm: Perm,
+        alloc: &mut AllocBudget,
     ) -> Result<usize, VmError> {
         let range = self.direct_range(area, AreaRights::PROTECT, start, len)?;
         let space = self.area(area).ok_or(VmError::Stale)?.space;
         let sp = *self.space(space)?;
+        let mut count = 0;
+        // What each end of the range cuts, and all that these mappings cover.
+        let mut cuts = [None; 2];
+        let mut reach = range;
+        for (id, m) in self.mappings() {
+            if m.area != area || !overlaps((m.start, m.end), range) {
+                continue;
+            }
+            if !m.ceiling.contains(perm.needs()) && !self.seeded(Seed::ProtectAllowsRx) {
+                return Err(VmError::Rights);
+            }
+            let kind = self.object(m.object).ok_or(VmError::Stale)?.kind;
+            if !(self.seeded(Seed::ProtectAllowsRx) && perm == Perm::RX) {
+                Self::rule(kind, perm)?;
+            }
+            count += 1;
+            for (cut, border) in cuts.iter_mut().zip([range.0, range.1]) {
+                if m.perm != perm && m.start < border && border < m.end {
+                    *cut = Some((id, border));
+                    reach = (reach.0.min(m.start), reach.1.max(m.end));
+                }
+            }
+        }
         self.locks.begin_op();
-        let slots = self.root_slot_range(sp.granule, range.0, range.1);
+        let slots = self.root_slot_range(sp.granule, reach.0, reach.1);
         for slot in slots.0..=slots.1 {
             self.locks.acquire(LockKind::RootSlot { space, slot });
         }
 
         let res = (|| {
-            let mut count = 0;
-            for (_, m) in self.mappings() {
-                if m.area != area || !overlaps((m.start, m.end), range) {
-                    continue;
+            let [low, high] = cuts;
+            let splits = match (low.or(high), high.or(low)) {
+                (Some((_, first)), Some((_, second))) => {
+                    self.boundaries(sp.table, [first, second], alloc)?
                 }
-                if m.start < range.0 || range.1 < m.end {
-                    return Err(VmError::Range);
+                _ => [None; 2],
+            };
+            // The upper end comes first, because the lower part keeps the name.
+            let mut done = None;
+            for (id, border) in [high, low].into_iter().flatten() {
+                match self.split_mapping(id, border, alloc) {
+                    Ok(right) => done = Some((id, right)),
+                    Err(error) => {
+                        if let Some((left, right)) = done {
+                            self.join_mappings(left, right);
+                        }
+                        self.unsplit_all(&splits);
+                        return Err(error);
+                    }
                 }
-                if !m.ceiling.contains(perm.needs()) && !self.seeded(Seed::ProtectAllowsRx) {
-                    return Err(VmError::Rights);
-                }
-                let kind = self.object(m.object).ok_or(VmError::Stale)?.kind;
-                if !(self.seeded(Seed::ProtectAllowsRx) && perm == Perm::RX) {
-                    Self::rule(kind, perm)?;
-                }
-                count += 1;
+            }
+            if let Some((_, border)) = low.or(high) {
+                self.invalidate_exec_range(space, border, reach.1);
             }
             for i in 0..self.mappings.len() {
                 if let Some(m) = self.mappings.get_mut(i).and_then(Option::as_mut)
@@ -1489,6 +1683,21 @@ impl Vm {
                 }
             }
             self.invalidate(space, range.0, range.1);
+            for i in 0..self.mappings.len() {
+                let left = MappingId(i);
+                while let Some(right) = self.continuation(left)
+                    && let (Some(l), Some(r)) = (self.mapping(left), self.mapping(right).copied())
+                {
+                    let whole = self.root_slot_range(sp.granule, l.start, r.end);
+                    let near = l.area == area && range.0 <= l.end && l.end <= range.1;
+                    // Only what is locked.
+                    if !near || whole.0 < slots.0 || slots.1 < whole.1 {
+                        break;
+                    }
+                    self.invalidate_exec_range(space, r.start, r.end);
+                    self.join_mappings(left, right);
+                }
+            }
             Ok(count)
         })();
 

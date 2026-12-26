@@ -308,19 +308,25 @@ fn nuc05_wx_rules_and_per_page_census() {
         )
         .unwrap();
     assert_eq!(
-        w.vm.vm_protect(spaces[1].1, BASE + MIB, 4 * PAGE, Perm::RX),
+        w.vm.vm_protect(spaces[1].1, BASE + MIB, 4 * PAGE, Perm::RX, &mut alloc()),
         Err(VmError::Rights)
     );
     assert_eq!(
-        w.vm.vm_protect(w.root, BASE, 4 * PAGE, Perm::RW),
+        w.vm.vm_protect(w.root, BASE, 4 * PAGE, Perm::RW, &mut alloc()),
         Err(VmError::Rights)
     );
     assert_eq!(
-        w.vm.vm_protect(w.root, BASE, 2 * PAGE, Perm::R),
-        Err(VmError::Range)
+        w.vm.vm_protect(w.root, BASE, 2 * PAGE, Perm::R, &mut alloc()),
+        Ok(1)
     );
-    assert_eq!(w.vm.vm_protect(w.root, BASE, 4 * PAGE, Perm::R), Ok(1));
-    assert_eq!(w.vm.vm_protect(w.root, BASE, 4 * PAGE, Perm::RX), Ok(1));
+    assert_eq!(
+        w.vm.vm_protect(w.root, BASE, 4 * PAGE, Perm::R, &mut alloc()),
+        Ok(2)
+    );
+    assert_eq!(
+        w.vm.vm_protect(w.root, BASE, 4 * PAGE, Perm::RX, &mut alloc()),
+        Ok(1)
+    );
     let check = |case: &str, result| {
         if let Ok(run) = std::env::var("FOS_G1_RUN") {
             let (step, observed) = match &result {
@@ -342,7 +348,7 @@ fn nuc05_wx_rules_and_per_page_census() {
     // Seeded: protect yields RX on anonymous pages also mapped RW elsewhere.
     w.vm.seed(Seed::ProtectAllowsRx);
     assert_eq!(
-        w.vm.vm_protect(spaces[1].1, BASE + MIB, 4 * PAGE, Perm::RX),
+        w.vm.vm_protect(spaces[1].1, BASE + MIB, 4 * PAGE, Perm::RX, &mut alloc()),
         Ok(1)
     );
     assert_eq!(
@@ -1003,7 +1009,10 @@ fn nuc05_fault_commits_on_first_touch_and_invalidates_on_change() {
     }
 
     // protect drops translations; the next write is a permission event.
-    assert_eq!(w.vm.vm_protect(w.root, BASE, 64 * PAGE, Perm::R), Ok(1));
+    assert_eq!(
+        w.vm.vm_protect(w.root, BASE, 64 * PAGE, Perm::R, &mut alloc()),
+        Ok(1)
+    );
     assert_eq!(w.vm.translation(w.space, BASE + 5 * PAGE), None);
     assert_eq!(
         w.vm.fault(w.space, BASE + 5 * PAGE, Access::Write, &mut alloc()),
@@ -2306,8 +2315,10 @@ fn fos_bjud_separate_execute_publication_from_mapping_permission() {
     ));
 
     // 4. PTE change (protect R -> RX) advances exec_gen and invalidates both CPUs!
-    w.vm.vm_protect(w.root, BASE, PAGE, Perm::R).unwrap();
-    w.vm.vm_protect(w.root, BASE, PAGE, Perm::RX).unwrap();
+    w.vm.vm_protect(w.root, BASE, PAGE, Perm::R, &mut alloc())
+        .unwrap();
+    w.vm.vm_protect(w.root, BASE, PAGE, Perm::RX, &mut alloc())
+        .unwrap();
     let post_change =
         w.vm.fault_on_cpu(0, w.space, BASE, Access::Execute, &mut alloc())
             .unwrap();
@@ -3276,7 +3287,10 @@ fn fos_71g2_interleaved_protect_unmap_and_close_at_both_granules() {
         ));
 
         // Interleave protect RW -> R on cross-root mapping r1.
-        assert_eq!(vm.vm_protect(root, r1, 2 * psize, Perm::R), Ok(1));
+        assert_eq!(
+            vm.vm_protect(root, r1, 2 * psize, Perm::R, &mut alloc()),
+            Ok(1)
+        );
         for i in 0..2 {
             model.insert(r1 + i * psize, (reg_b, Perm::R));
         }
@@ -3524,6 +3538,23 @@ fn nuc05_a_refused_allocation_leaves_no_trace() {
         refuse("split", &data, &|w, budget| {
             w.vm.vm_unmap(w.root, BASE + 5 * PAGE, PAGE, budget)
         });
+        refuse("protect", &data, &|w, budget| {
+            w.vm.vm_protect(w.root, BASE + 5 * PAGE, PAGE, Perm::R, budget)
+                .map(|_| ())
+        });
+        // The proof that a CPU can run a page stays too if the second split is refused.
+        let proven = || {
+            let mut w = sealed();
+            let page = BASE + 9 * PAGE;
+            w.vm.sync_icache_for_exec(w.space, page, 1, &mut alloc())
+                .unwrap();
+            assert!(w.vm.cpu_synced_exec_gen(1, w.space, page).is_some());
+            w
+        };
+        refuse("protect code", &proven, &|w, budget| {
+            w.vm.vm_protect(w.root, BASE + 5 * PAGE, PAGE, Perm::R, budget)
+                .map(|_| ())
+        });
         refuse("move", &data, &|w, budget| {
             let to = BASE + 32 * MIB + 3 * PAGE;
             w.vm.vm_move(w.root, BASE, w.root, to, 4096 * PAGE, budget)
@@ -3755,7 +3786,8 @@ fn nuc05_clones_pins_and_copies_are_paid_for_first() {
     let root = w.root;
     let parent = mapped(&mut w, root, BASE, 1, Sharing::Private);
     let shared = written(&mut w, 1, BASE);
-    w.vm.vm_protect(w.root, BASE, PAGE, Perm::RW).unwrap();
+    w.vm.vm_protect(w.root, BASE, PAGE, Perm::RW, &mut alloc())
+        .unwrap();
     let poor = w.vm.region_open(PAGE - 1, &mut alloc()).unwrap();
     let copy = w.vm.vmo_clone(parent, poor, &mut alloc()).unwrap();
     let request = req(BASE + MIB, 1, Perm::RW, w.owner);
@@ -3883,7 +3915,7 @@ fn nuc05_a_clone_has_the_same_areas_and_a_move_changes_its_area() {
     let area = copy.area;
     assert_eq!(w.vm.area(area).unwrap().space, child);
     assert_eq!(
-        w.vm.vm_protect(area, BASE + MIB, 2 * PAGE, Perm::R),
+        w.vm.vm_protect(area, BASE + MIB, 2 * PAGE, Perm::R, &mut alloc()),
         Err(VmError::Rights)
     );
 
@@ -3967,11 +3999,13 @@ fn nuc05_each_operation_takes_exactly_its_locks() {
     assert_eq!(taken, guard, "late_store_via_stale_tlb");
     // The write protection takes the last writer away, which ends the freeze.
     let taken = locks(&mut w, space, |vm| {
-        vm.vm_protect(root, BASE, 4 * PAGE, Perm::R).unwrap()
+        vm.vm_protect(root, BASE, 4 * PAGE, Perm::R, &mut alloc())
+            .unwrap()
     });
     assert_eq!(taken, [slot(0), LockKind::FrameGuard(frame)], "vm_protect");
     assert!(w.vm.frame_meta(frame).unwrap().epoch.is_frozen());
-    w.vm.vm_protect(root, BASE, 4 * PAGE, Perm::RW).unwrap();
+    w.vm.vm_protect(root, BASE, 4 * PAGE, Perm::RW, &mut alloc())
+        .unwrap();
     let fault =
         w.vm.fault_on_cpu(1, space, BASE + PAGE, Access::Write, &mut alloc());
     let Ok(Resolved::Mapped { frame: second, .. }) = fault else {
@@ -4010,6 +4044,16 @@ fn nuc05_each_operation_takes_exactly_its_locks() {
         vm.vm_unmap(root, far, 3 * PAGE, &mut alloc()).unwrap()
     });
     assert_eq!(taken, [slot(2), reverse], "vm_unmap of everything");
+    let start = (1 << 39) - PAGE;
+    let request = MapRequest {
+        sharing: Sharing::Private,
+        ..req(start, 2, Perm::RW, owner)
+    };
+    w.vm.vm_map(root, object, request, &mut alloc()).unwrap();
+    let taken = locks(&mut w, space, |vm| {
+        vm.vm_discard(root, start, 2 * PAGE).unwrap()
+    });
+    assert_eq!(taken, [slot(0), slot(1)], "vm_discard over a border");
     assert_eq!(w.vm.census(), Ok(()));
 }
 
@@ -4215,4 +4259,371 @@ fn fos_i2be_a_split_keeps_the_tables_of_the_pages_that_stay() {
         w.vm.region_charged(w.home)
     });
     assert_eq!(paid[0], paid[1]);
+}
+
+/// Every mapping as its first page, the page after its last one, the first page of the object
+/// that it shows, and its permission. Pages count from `from`.
+fn parts(w: &World, from: u64) -> Vec<(u64, u64, u64, Perm)> {
+    let page = |addr: u64| (addr - from) / PAGE;
+    let all = w.vm.mappings();
+    let mut all: Vec<_> = all
+        .map(|(_, m)| (page(m.start), page(m.end), m.offset / PAGE, m.perm))
+        .collect();
+    all.sort_by_key(|part| part.0);
+    all
+}
+
+fn protect(w: &mut World, first: u64, pages: u64, perm: Perm) -> Result<usize, VmError> {
+    let start = BASE + first * PAGE;
+    let met =
+        w.vm.vm_protect(w.root, start, pages * PAGE, perm, &mut alloc());
+    assert_eq!(w.vm.census(), Ok(()));
+    met
+}
+
+#[test]
+fn fos_gmu0o_3_3_protect_splits_a_mapping_and_joins_its_parts() {
+    use Perm::{R, RW};
+    let mut w = world();
+    let root = w.root;
+    let object = mapped(&mut w, root, BASE, 8, Sharing::Private);
+    let frame = written(&mut w, 1, BASE + 3 * PAGE);
+    assert_eq!(protect(&mut w, 2, 3, R), Ok(1));
+    assert_eq!(
+        parts(&w, BASE),
+        [(0, 2, 0, RW), (2, 5, 2, R), (5, 8, 5, RW)]
+    );
+    assert_eq!(w.vm.region_charged(w.owner), Some(3 * MAPPING_BYTES));
+    // Only the middle refuses a write now, and what it shows has stayed.
+    let write = |w: &mut World, page: u64| {
+        let addr = BASE + page * PAGE;
+        w.vm.fault(w.space, addr, Access::Write, &mut alloc())
+    };
+    assert!(matches!(write(&mut w, 3), Ok(Resolved::Event(_))));
+    for page in [1, 5] {
+        assert!(matches!(write(&mut w, page), Ok(Resolved::Mapped { .. })));
+    }
+    // A part that has the permission already needs no split.
+    assert_eq!(protect(&mut w, 3, 1, R), Ok(1));
+    assert_eq!(parts(&w, BASE).len(), 3);
+    // The border moves: one page goes from the middle to the lower part.
+    assert_eq!(protect(&mut w, 2, 1, RW), Ok(1));
+    assert_eq!(
+        parts(&w, BASE),
+        [(0, 3, 0, RW), (3, 5, 3, R), (5, 8, 5, RW)]
+    );
+    assert_eq!(protect(&mut w, 0, 8, RW), Ok(3));
+    assert_eq!(parts(&w, BASE), [(0, 8, 0, RW)]);
+    assert_eq!(w.vm.region_charged(w.owner), Some(MAPPING_BYTES));
+    assert_eq!(written(&mut w, 1, BASE + 3 * PAGE), frame);
+
+    // Another map of the pages that follow is another mapping, however much it looks alike.
+    let request = |first: u64, perm| MapRequest {
+        offset: first * PAGE,
+        ..req(BASE + MIB + first * PAGE, 4, perm, w.owner)
+    };
+    let [low, high] = [request(0, RW), request(4, R)];
+    for request in [low, high] {
+        w.vm.vm_map(root, object, request, &mut alloc()).unwrap();
+    }
+    assert_eq!(protect(&mut w, MIB / PAGE, 8, R), Ok(2));
+    assert_eq!(parts(&w, BASE).len(), 3);
+
+    // The proof that a CPU can run a page names its mapping, and what joins another mapping
+    // gets another name.
+    let mut w = world();
+    let code = w.vm.vmo_seal(w.anon, true, &mut alloc()).unwrap();
+    let request = req(BASE, 12, Perm::RX, w.owner);
+    w.vm.vm_map(w.root, code, request, &mut alloc()).unwrap();
+    assert_eq!(protect(&mut w, 4, 4, R), Ok(1));
+    let last = BASE + 9 * PAGE;
+    w.vm.sync_icache_for_exec(w.space, last, 1, &mut alloc())
+        .unwrap();
+    assert_eq!(protect(&mut w, 4, 4, Perm::RX), Ok(1));
+    assert_eq!(parts(&w, BASE), [(0, 12, 0, Perm::RX)]);
+    assert_eq!(w.vm.cpu_synced_exec_gen(1, w.space, last), None);
+}
+
+/// An allocator makes a large area usable page by page, and that must not use up the mappings.
+#[test]
+fn fos_gmu0o_3_3_an_area_that_grows_by_protect_stays_two_mappings() {
+    let mut w = world();
+    let pages = 2 * MAX_SPACE_MAPPINGS as u64;
+    let object =
+        w.vm.vmo_create(w.home, pages, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+    let request = req(BASE, pages, Perm::None, w.owner);
+    w.vm.vm_map(w.root, object, request, &mut alloc()).unwrap();
+    for page in 0..pages {
+        assert_eq!(protect(&mut w, page, 1, Perm::RW), Ok(1));
+        let usable = (0, page + 1, 0, Perm::RW);
+        let rest = (page + 1, pages, page + 1, Perm::None);
+        let both = [usable, rest];
+        let there = if page + 1 == pages { 1 } else { 2 };
+        assert_eq!(parts(&w, BASE), both[..there]);
+    }
+}
+
+#[test]
+fn fos_gmu0o_3_3_a_refused_protect_changes_nothing() {
+    let middle = |w: &mut World| protect(w, 1, 1, Perm::R);
+    // There is room for one more mapping, and a cut in the middle needs two.
+    let mut w = world();
+    let root = w.root;
+    for n in 0..MAX_SPACE_MAPPINGS as u64 - 1 {
+        let request = req(BASE + 4 * n * PAGE, 3, Perm::RW, w.owner);
+        w.vm.vm_map(root, w.anon, request, &mut alloc()).unwrap();
+    }
+    let before = kept_state(&w.vm);
+    assert_eq!(middle(&mut w), Err(VmError::Limit));
+    assert_eq!(kept_state(&w.vm), before);
+    assert_eq!(protect(&mut w, 0, 1, Perm::R), Ok(1));
+    assert_eq!(protect(&mut w, 4, 1, Perm::R), Err(VmError::Limit));
+    // Where nothing changes, nothing is split.
+    assert_eq!(protect(&mut w, 4, 1, Perm::RW), Ok(1));
+
+    // The region of the mapping can pay for one more, and not for two.
+    let mut w = world();
+    let poor = w.vm.region_open(2 * MAPPING_BYTES, &mut alloc()).unwrap();
+    let request = req(BASE, 3, Perm::RW, poor);
+    w.vm.vm_map(w.root, w.anon, request, &mut alloc()).unwrap();
+    let before = kept_state(&w.vm);
+    assert_eq!(middle(&mut w), Err(VmError::NoMemory));
+    assert_eq!(kept_state(&w.vm), before);
+    assert_eq!(protect(&mut w, 0, 1, Perm::R), Ok(1));
+    assert_eq!(w.vm.region_charged(poor), Some(2 * MAPPING_BYTES));
+}
+
+/// A walk that began before a split or a join finds all pages that it has seen.
+#[test]
+fn fos_gmu0o_3_3_a_reverse_walk_finds_what_was_split_or_joined() {
+    const BORDER: u64 = 1 << 39;
+    let mut w = world();
+    let (space, root) =
+        w.vm.space_create(w.home, BASE, 3 << 39, &mut alloc())
+            .unwrap();
+    let from = BORDER - 4 * PAGE;
+    let set = |w: &mut World, first: u64, pages: u64, perm| {
+        let start = from + first * PAGE;
+        let met =
+            w.vm.vm_protect(root, start, pages * PAGE, perm, &mut alloc());
+        assert_eq!(w.vm.census(), Ok(()));
+        met.unwrap()
+    };
+    let walk = |w: &mut World| {
+        w.vm.reverse_walk_begin(w.anon.object, &mut alloc())
+            .unwrap()
+    };
+    let request = req(from, 8, Perm::RW, w.owner);
+
+    // Split after the walk began.
+    w.vm.vm_map(root, w.anon, request, &mut alloc()).unwrap();
+    let mut seen = walk(&mut w);
+    assert_eq!(set(&mut w, 2, 4, Perm::R), 1);
+    assert_eq!(parts(&w, from).len(), 3);
+    let step = w.vm.reverse_walk_step(&mut seen, ReverseAction::Unmap);
+    assert!(matches!(step, Ok(ReverseStepOutcome::Applied { .. })));
+    assert_eq!(parts(&w, from), []);
+
+    // What reaches into a root slot that the protect does not lock stays apart.
+    w.vm.vm_map(root, w.anon, request, &mut alloc()).unwrap();
+    assert_eq!(set(&mut w, 4, 4, Perm::R), 1);
+    assert_eq!(set(&mut w, 4, 4, Perm::RW), 1);
+    let halves = [(0, 4, 0, Perm::RW), (4, 8, 4, Perm::RW)];
+    assert_eq!(parts(&w, from), halves);
+
+    // Joined after the walk began. The first entry was in one root slot, and what has its
+    // pages now is in two, so the step needs both locks.
+    let mut seen = walk(&mut w);
+    assert_eq!(set(&mut w, 0, 8, Perm::RW), 2);
+    assert_eq!(parts(&w, from), [(0, 8, 0, Perm::RW)]);
+    let step = w.vm.reverse_walk_step(&mut seen, ReverseAction::Unmap);
+    assert!(matches!(step, Ok(ReverseStepOutcome::Applied { .. })));
+    let (all, len) = w.vm.last_lock_set();
+    for slot in [0, 1] {
+        let lock = Some(LockKind::RootSlot { space, slot });
+        assert!(all[..len].contains(&lock), "{slot}");
+    }
+    assert_eq!(parts(&w, from), []);
+    let step = w.vm.reverse_walk_step(&mut seen, ReverseAction::Unmap);
+    assert!(matches!(step, Ok(ReverseStepOutcome::SkippedStale { .. })));
+    assert_eq!(w.vm.census(), Ok(()));
+}
+
+fn discard(w: &mut World, first: u64, pages: u64) -> Result<usize, VmError> {
+    let gone = w.vm.vm_discard(w.root, BASE + first * PAGE, pages * PAGE);
+    assert_eq!(w.vm.census(), Ok(()));
+    gone
+}
+
+/// What a program reads there, and whether its object has the page only since then.
+fn read(w: &mut World, space: SpaceId, page: u64) -> (u64, bool) {
+    let addr = BASE + page * PAGE;
+    match w.vm.fault(space, addr, Access::Read, &mut alloc()) {
+        Ok(Resolved::Mapped { frame, committed }) => {
+            (w.vm.frame_content(frame).unwrap(), committed)
+        }
+        other => panic!("no page at {addr:#x}: {other:?}"),
+    }
+}
+
+/// Store the number of the page plus 10 in it.
+fn store(w: &mut World, page: u64) {
+    let addr = BASE + page * PAGE;
+    let got = w.vm.fault(w.space, addr, Access::Write, &mut alloc());
+    let Ok(Resolved::Mapped { frame, .. }) = got else {
+        panic!("no writable page at {addr:#x}: {got:?}");
+    };
+    w.vm.write_frame_content(frame, 10 + page).unwrap();
+}
+
+#[test]
+fn fos_gmu0o_3_3_a_discarded_page_is_zero_and_the_others_stay() {
+    let mut w = world();
+    let (root, space) = (w.root, w.space);
+    let low = mapped(&mut w, root, BASE, 3, Sharing::Private);
+    mapped(&mut w, root, BASE + 4 * PAGE, 2, Sharing::Private);
+    let paid = |w: &World| w.vm.region_charged(w.home).unwrap();
+    for page in [0, 1, 2, 4] {
+        store(&mut w, page);
+    }
+    // It begins and ends in the middle of a mapping. Page 3 has none, and page 5 no frame.
+    let before = paid(&w);
+    assert_eq!(discard(&mut w, 1, 5), Ok(3));
+    assert_eq!(paid(&w), before - 3 * PAGE);
+    let (all, len) = w.vm.last_lock_set();
+    assert_eq!(all[..len], [Some(LockKind::RootSlot { space, slot: 0 })]);
+    assert_eq!(parts(&w, BASE).len(), 2);
+    assert_eq!(read(&mut w, space, 0), (10, false));
+    for page in [1, 2, 4, 5] {
+        assert_eq!(read(&mut w, space, page), (0, true), "{page}");
+    }
+    // The permission does not matter, because the program could change it.
+    assert_eq!(protect(&mut w, 0, 3, Perm::None), Ok(1));
+    assert_eq!(discard(&mut w, 0, 1), Ok(1));
+    assert_eq!(discard(&mut w, 0, 1), Ok(0));
+    assert_eq!(protect(&mut w, 0, 3, Perm::RW), Ok(1));
+    assert_eq!(read(&mut w, space, 0), (0, true));
+
+    // The same by the object, through whatever mappings.
+    store(&mut w, 1);
+    store(&mut w, 2);
+    assert_eq!(w.vm.vmo_discard(low.object, 2, 1), Ok(1));
+    assert_eq!(w.vm.census(), Ok(()));
+    assert_eq!(read(&mut w, space, 1), (11, false));
+    assert_eq!(read(&mut w, space, 2), (0, true));
+
+    // A frame that a child has too goes with the last one that has it.
+    store(&mut w, 0);
+    let home = w.home;
+    let (child, child_root) = w.vm.as_clone(space, home, &mut alloc()).unwrap();
+    let before = paid(&w);
+    assert_eq!(discard(&mut w, 0, 2), Ok(2));
+    assert_eq!(paid(&w), before);
+    assert_eq!(read(&mut w, child, 0), (10, false));
+    assert_eq!(read(&mut w, child, 1), (11, false));
+    assert_eq!(w.vm.vm_discard(child_root, BASE, 2 * PAGE), Ok(2));
+    assert_eq!(paid(&w), before - 2 * PAGE);
+    assert_eq!(w.vm.census(), Ok(()));
+    assert_eq!(read(&mut w, space, 0), (0, true));
+}
+
+#[test]
+fn fos_gmu0o_3_3_a_refused_discard_changes_nothing() {
+    /// Pages 0 to 3 are private memory with something in it. `spoil` changes one thing, for
+    /// which a discard of pages 0 to 7 is refused.
+    fn refused(name: &str, error: VmError, spoil: impl FnOnce(&mut World)) {
+        let mut w = world();
+        let root = w.root;
+        mapped(&mut w, root, BASE, 4, Sharing::Private);
+        for page in 0..4 {
+            store(&mut w, page);
+        }
+        spoil(&mut w);
+        let before = kept_state(&w.vm);
+        assert_eq!(discard(&mut w, 0, 8), Err(error), "{name}");
+        assert_eq!(kept_state(&w.vm), before, "{name}");
+    }
+    /// The object of pages 0 to 3, and the frame of the last one.
+    fn last(w: &World) -> (ObjectId, FrameId) {
+        let (_, m) = w.vm.mappings().find(|(_, m)| m.start == BASE).unwrap();
+        (m.object, w.vm.committed_frame(m.object, 3).unwrap())
+    }
+    let next = BASE + 4 * PAGE;
+    refused("a shared mapping", VmError::Rule, |w| {
+        let root = w.root;
+        mapped(w, root, next, 2, Sharing::Shared);
+    });
+    refused("a second mapping of a page", VmError::Rule, |w| {
+        let handle = ObjectHandle {
+            object: last(w).0,
+            rights: w.anon.rights,
+        };
+        let request = MapRequest {
+            offset: 3 * PAGE,
+            ..req(BASE + MIB, 1, Perm::R, w.owner)
+        };
+        w.vm.vm_map(w.root, handle, request, &mut alloc()).unwrap();
+    });
+    refused("a sealed object", VmError::Rights, |w| {
+        let code = w.vm.vmo_seal(w.anon, true, &mut alloc()).unwrap();
+        let request = req(next, 1, Perm::RX, w.owner);
+        w.vm.vm_map(w.root, code, request, &mut alloc()).unwrap();
+    });
+    refused("memory of a device", VmError::Rule, |w| {
+        let kind = ObjectKind::Physical;
+        let pinned =
+            w.vm.vmo_pin(w.home, 1, kind, 0x9000_0000, false, &mut alloc())
+                .unwrap();
+        let request = req(next, 1, Perm::RW, w.owner);
+        w.vm.vm_map(w.root, pinned, request, &mut alloc()).unwrap();
+    });
+    refused("a pinned page", VmError::Busy, |w| {
+        w.vm.frame_pin(last(w).0, 3, &mut alloc()).unwrap();
+    });
+    refused("a page that a CPU can still write", VmError::Busy, |w| {
+        written(w, 1, BASE + 3 * PAGE);
+        w.vm.begin_cow_freeze(last(w).1).unwrap();
+    });
+    refused("an area below", VmError::Overlap, |w| {
+        w.vm.area_create(w.root, next, PAGE, AreaRights::ALL, &mut alloc())
+            .unwrap();
+    });
+
+    let mut w = world();
+    let rights = AreaRights::MAP.union(AreaRights::PROTECT);
+    let area =
+        w.vm.area_create(w.root, BASE, 4 * PAGE, rights, &mut alloc())
+            .unwrap();
+    let object = mapped(&mut w, area, BASE, 4, Sharing::Private).object;
+    store(&mut w, 0);
+    let before = kept_state(&w.vm);
+    let got = w.vm.vm_discard(area, BASE, PAGE);
+    assert_eq!(got, Err(VmError::Rights));
+    for (start, len) in [(BASE + 1, PAGE), (BASE, PAGE - 1), (BASE, 0), (TOP, PAGE)] {
+        let got = w.vm.vm_discard(w.root, start, len);
+        assert_eq!(got, Err(VmError::Range), "{start:#x} {len:#x}");
+    }
+    for (first, pages) in [(0, 0), (0, 5), (4, 1), (u64::MAX, 2)] {
+        let got = w.vm.vmo_discard(object, first, pages);
+        assert_eq!(got, Err(VmError::Range), "{first} {pages}");
+    }
+    assert_eq!(kept_state(&w.vm), before);
+    // A second mapping of other pages of the object is nobody's business.
+    let handle = w.anon;
+    for (start, offset) in [(BASE + MIB, 0), (BASE + 2 * MIB, 2 * PAGE)] {
+        let request = MapRequest {
+            offset,
+            ..req(start, 2, Perm::RW, w.owner)
+        };
+        w.vm.vm_map(w.root, handle, request, &mut alloc()).unwrap();
+    }
+    let second = 2 * MIB / PAGE;
+    for page in [MIB / PAGE + 1, second, second + 1] {
+        store(&mut w, page);
+    }
+    assert_eq!(discard(&mut w, MIB / PAGE, 2), Ok(1));
+    assert_eq!(discard(&mut w, second, 1), Ok(1));
+    let space = w.space;
+    assert_eq!(read(&mut w, space, second + 1), (11 + second, false));
 }

@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fos_fuzz::nuc05::{
-    Campaign, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region, large_program, refused_seals,
-    run, small_core,
+    Campaign, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region, discards_across_borders,
+    large_program, parts_of_mappings, refused_seals, run, small_core,
 };
 
 /// Run a campaign without a mistake. The first broken rule stops it and names the seed. In one half of the
@@ -87,6 +87,8 @@ fn fos_i2be_lab_cpus_that_share_address_spaces_agree_with_the_reference() {
             "map",
             "unmap",
             "protect",
+            "protect that splits",
+            "protect that joins",
             "region closed",
             "space destroyed",
             "object destroyed",
@@ -108,6 +110,9 @@ fn fos_i2be_lab_cpus_that_share_address_spaces_agree_with_the_reference() {
             "loaded program",
             "copy",
             "copy that ends early",
+            "discard",
+            "discard that waits",
+            "discard that is refused",
         ],
     );
     let [first, again] = [(); 2].map(|()| run(Campaign::Mixed, 5, true, Slip::None));
@@ -118,7 +123,7 @@ fn fos_i2be_lab_cpus_that_share_address_spaces_agree_with_the_reference() {
 fn fos_i2be_lab_refusals_for_lack_of_memory_change_nothing() {
     let total = sound(Campaign::Short, 192);
     reached(&total, &["no memory", "access", "map", "unmap", "busy"]);
-    reached(&total, &["fork", "page copied"]);
+    reached(&total, &["fork", "page copied", "discard"]);
 }
 
 /// Two CPUs take a page for the same place, and one of them goes back.
@@ -144,6 +149,10 @@ fn fos_i2be_lab_any_two_operations_agree_with_the_reference() {
     reached(&total, &classes);
     reached(&total, &["space destroyed", "fault without a mapping"]);
     reached(&total, &["busy with a part"]);
+    reached(&total, &["protect that splits", "protect that joins"]);
+    reached(&total, &["slice", "busy with a program"]);
+    reached(&total, &["space that another call has ended"]);
+    reached(&total, &["space that begins elsewhere"]);
 }
 
 /// Every pair of operations in a space that has forked, or in the space and its child, with one CPU
@@ -154,7 +163,8 @@ fn fos_gmu0o_3_3_lab_a_fork_has_the_contents_of_one_moment() {
     let total = every_stop(Campaign::Forks);
     let classes = ["fork", "page copied", "parked", "busy", "access", "map"];
     reached(&total, &classes);
-    reached(&total, &["unmap", "protect", "space destroyed"]);
+    reached(&total, &["unmap", "protect", "space destroyed", "slice"]);
+    reached(&total, &["discard", "discard that waits"]);
 }
 
 /// Every pair of operations around a program that is loaded, sealed and run, and copies between the kernel
@@ -185,7 +195,7 @@ fn fos_i2be_lab_separate_root_slots_share_no_lock() {
 fn fos_i2be_lab_judge_catches_each_planted_mistake() {
     // The parts of the two CPUs that show it, so none depends on a lucky seed.
     let planted = [
-        (Campaign::Pairs, Slip::NoShootdown, [1, 9], "still reaches"),
+        (Campaign::Pairs, Slip::NoShootdown, [1, 10], "still reaches"),
         (
             Campaign::Pairs,
             Slip::IdleShootdown,
@@ -195,18 +205,21 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
         (
             Campaign::Pairs,
             Slip::Masked,
-            [1, 9],
+            [1, 10],
             "with interrupts masked",
         ),
         (
             Campaign::Pairs,
             Slip::EarlyTable,
-            [1, 10],
+            [1, 11],
             "through a table of the pool",
         ),
         (Campaign::Pairs, Slip::TwoSteps, [1, 0], "gave Ok"),
         (Campaign::Pairs, Slip::EarlyClose, [1, 6], "gave Ok"),
         (Campaign::Pairs, Slip::TwoPages, [7, 7], "gave Ok(3)"),
+        (Campaign::Forks, Slip::OneSlice, [8, 2], "gave Ok"),
+        (Campaign::Forks, Slip::ShortDiscard, [3, 13], "gave Ok"),
+        (Campaign::Forks, Slip::NoShootdown, [13, 2], "has discarded"),
         (
             Campaign::Forks,
             Slip::NoShootdown,
@@ -290,6 +303,26 @@ fn fos_gmu0o_3_3_lab_a_large_program_runs_as_a_whole() {
     assert_eq!(outcome.fault, None);
     reached(&outcome.tally, &["seal without all pages"]);
     assert_eq!(outcome.tally.get("loaded program"), Some(&515));
+}
+
+/// A discard goes on behind each border at which it has to stop, and nothing that has to refuse it gets lost.
+#[test]
+fn fos_gmu0o_3_3_lab_a_discard_goes_on_behind_every_border() {
+    let outcome = discards_across_borders().unwrap();
+    assert_eq!(outcome.fault, None);
+    let refused = outcome.tally.get("discard that is refused");
+    assert_eq!(refused, Some(&3));
+}
+
+/// Parts of one map are one mapping again when nothing tells them apart, and a refused split counts nothing.
+#[test]
+fn fos_gmu0o_3_3_lab_parts_of_a_mapping_come_together_again() {
+    let outcome = parts_of_mappings().unwrap();
+    assert_eq!(outcome.fault, None);
+    reached(
+        &outcome.tally,
+        &["protect that splits", "protect that joins"],
+    );
 }
 
 /// An object whose seal is refused is what it was, and so are its pages for whoever maps it.

@@ -11,8 +11,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use fos_frame_api::space::{self, COUNT, LOAD, STORE, SpaceCensus};
 use fos_frame_sync::{AllocBudget, IrqMask, IrqSpinMutex};
 use fos_nucleus_vm::shared::{
-    Above, At, Hardware, ObjectKey, Places, RegionKey, Request, Resolved, SpaceKey, Span, Step,
-    VmCore,
+    Above, At, Hardware, ObjectKey, Places, RegionKey, Request, Resolved, Slice, SpaceKey, Span,
+    Step, VmCore,
 };
 use fos_nucleus_vm::{
     AREA_BYTES, Access, FaultEvent, MAPPING_BYTES, PAGE, Perm, Rights, VmError, slot_span,
@@ -118,6 +118,10 @@ impl<R: Runner> Hardware for Faulty<R> {
 
     fn close<M: IrqMask>(&self, at: At<'_, M>, space: usize) {
         self.runner.hardware().close(at, space);
+    }
+
+    fn is_visited<M: IrqMask>(&self, at: At<'_, M>, space: usize) -> bool {
+        self.runner.hardware().is_visited(at, space)
     }
 
     fn take_table(&self) -> Option<Table<R>> {
@@ -673,9 +677,18 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
         self.must(self.insist(|at, alloc| core.map(at, space, &request, alloc)));
     }
 
+    /// Take one mapping out at a time until nothing is left. Each call that is not the last
+    /// one takes something, so this ends.
+    fn end<T>(
+        &self,
+        mut slice: impl FnMut(At<'_, P::Mask>, &mut AllocBudget) -> Result<Slice<T>, VmError>,
+    ) {
+        while self.must(self.insist(&mut slice)).end.is_none() {}
+    }
+
     fn destroy_space(&self, space: SpaceKey) {
         let core = &self.play.core;
-        self.must(self.insist(|at, alloc| core.space_destroy(at, space, alloc)));
+        self.end(|at, alloc| core.space_destroy(at, space, 1, alloc));
     }
 
     fn destroy_object(&self, object: ObjectKey) {
@@ -685,7 +698,7 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
 
     fn close_region(&self, region: RegionKey) {
         let core = &self.play.core;
-        self.must(self.insist(|at, alloc| core.region_close(at, region, alloc)));
+        self.end(|at, alloc| core.region_close(at, region, 1, alloc));
     }
 
     /// A copy of the space, its region and the copy of its private object.
@@ -996,7 +1009,7 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
             self.until_it_counts(space, VIEW_AT + at(member), word);
         }
         let len = MEMBERS * PAGE;
-        self.must(self.insist(|at, _| core.protect(at, space, SHARED_AT, len, Perm::R)));
+        self.must(self.insist(|at, alloc| core.protect(at, space, SHARED_AT, len, Perm::R, alloc)));
         for member in self.partners() {
             let still = self.load(space, VIEW_AT + at(member));
             self.dawdle(space, OWN_AT);

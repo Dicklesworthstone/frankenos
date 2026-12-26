@@ -558,6 +558,11 @@ impl Machine for Port {
         self.step("said");
     }
 
+    fn is_visited(&self, space: usize) -> bool {
+        self.step("is visited");
+        self.slip != Slip::ClosesAtOnce && Visit::any(&self.visits, space)
+    }
+
     fn await_exits(&self, space: usize, pause: &mut dyn FnMut()) {
         if self.slip != Slip::ClosesAtOnce {
             Visit::end_all(&self.visits, space, |_| {}, pause);

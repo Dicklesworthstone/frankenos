@@ -103,6 +103,7 @@ fn fos_gmu0o_3_3_lab_programs_wait_for_a_cpu_that_stands_still() {
 
 /// Even seeds draw each turn, and odd ones give the CPUs priorities.
 const BOTH: &[u64] = &[0, 1];
+const DRAWN: &[u64] = &[0];
 const PRIORITIES: &[u64] = &[1];
 
 /// Each of these kinds of schedule finds the mistake, and with the same seed nothing is wrong
@@ -122,7 +123,8 @@ fn find(name: &str, arch: Arch, (planned, slip): (Planned, Slip), kinds: &[u64])
             assert!(clean.passed(), "seed {seed}, no mistake: {clean:?}");
             Some(format!("{got:?}"))
         };
-        let mut seeds = (first..24).step_by(2);
+        // One schedule in five shows the rarest of them, so a dozen can all miss it.
+        let mut seeds = (first..96).step_by(2);
         let found = seeds.find_map(|seed| Some((seed, fault(seed)?)));
         let (seed, said) = found.unwrap_or_else(|| panic!("nobody found {name} on {arch:?}"));
         println!("Simulated control {name} on {arch:?}: seed {seed}, {said:.300}");
@@ -149,7 +151,10 @@ fn fos_gmu0o_3_3_lab_programs_catch_each_planted_mistake() {
 #[test]
 fn fos_gmu0o_3_3_lab_programs_catch_each_mistake_of_the_machine() {
     for (name, arch, slip, kinds) in [
-        ("flush leaves one out", Arch::X86, Slip::LeavesOutOne, BOTH),
+        // On x86_64 a program loses its translations when it is interrupted. So the CPU that is left
+        // out has to stand still in the middle of its program during the flush. With priorities it
+        // hardly ever does: of 96 such schedules none showed it, and 21 of 96 drawn ones did.
+        ("flush leaves one out", Arch::X86, Slip::LeavesOutOne, DRAWN),
         ("flush leaves one out", Arch::Arm, Slip::LeavesOutOne, BOTH),
         ("refused access stays", Arch::Arm, Slip::KeepsRefused, BOTH),
         // On x86_64 the flush before it waits for the same CPUs, so nothing would change there.

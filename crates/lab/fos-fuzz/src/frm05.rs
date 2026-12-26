@@ -693,6 +693,11 @@ impl Machine for &Port<'_> {
         self.step("enter");
     }
 
+    fn is_visited(&self, space: usize) -> bool {
+        self.step("is visited");
+        Visit::any(&self.visits, space)
+    }
+
     fn await_exits(&self, space: usize, pause: &mut dyn FnMut()) {
         self.step("await exits");
         Visit::end_all(&self.visits, space, |_| {}, pause);

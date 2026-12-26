@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::Seq
 use fos_frame_api::mmu;
 use fos_frame_api::space::{self, Machine, Over, Spaces};
 use fos_frame_sync::{AllocBudget, IrqMask, IrqSpinMutex, IrqSpinMutexGuard, YieldHook};
-use fos_nucleus_collections::FallibleVec;
+pub use fos_nucleus_collections::FallibleVec;
 
 use crate::table::{FANOUT_4K, LEVELS, slot_span};
 use crate::{
@@ -77,6 +77,9 @@ pub enum Step {
     /// The space of the running fork and this one have the same contents. The
     /// steps of the fork before that concern only this one, which nobody knows yet.
     Forked { child: SpaceKey },
+    /// This page of the object is zero, and nobody has reached it since the discard
+    /// has marked it.
+    Discarded { object: ObjectKey, page: u64 },
 }
 
 /// The page tables, the page pool and the other CPUs, as Frame provides them.
@@ -96,6 +99,8 @@ pub trait Hardware {
     /// No CPU uses that top table any more, and nothing hangs from it. This may wait
     /// for other CPUs, as [`Hardware::flush`] does.
     fn close<M: IrqMask>(&self, at: At<'_, M>, space: usize);
+    /// Whether a CPU is inside this space.
+    fn is_visited<M: IrqMask>(&self, at: At<'_, M>, space: usize) -> bool;
     /// An empty page table from the pool.
     fn take_table(&self) -> Option<Self::Table>;
     /// The table is out of the tree, and a flush has come since.
@@ -158,6 +163,10 @@ impl<M: Machine, S: AsRef<[space::Space]>> Hardware for Spaces<M, S> {
 
     fn close<M2: IrqMask>(&self, at: At<'_, M2>, space: usize) {
         self.close(at.cpu, space, &mut || at.hook.yield_at("vm_shootdown"));
+    }
+
+    fn is_visited<M2: IrqMask>(&self, _at: At<'_, M2>, space: usize) -> bool {
+        self.is_visited(space)
     }
 
     fn take_table(&self) -> Option<Self::Table> {
@@ -286,6 +295,47 @@ impl SpaceKey {
     pub const fn place(self) -> usize {
         self.0.place as usize
     }
+
+    /// One number, for whoever keeps the key and need not know what it names. No two
+    /// spaces ever have the same one.
+    pub const fn pack(self) -> u64 {
+        self.0.pack()
+    }
+}
+
+/// What one call did to end a space or a region.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "there can be more to do"]
+pub struct Slice<T> {
+    /// So many mappings went.
+    pub mappings: usize,
+    /// `None` if there is more to do. Then the caller calls again.
+    pub end: Option<T>,
+}
+
+impl<T> Slice<T> {
+    /// A call ends early. The caller has to hear what it has done, so an error always
+    /// means that this was nothing. If the reason stays, the next call names it.
+    fn stopped(mappings: usize, error: VmError) -> Result<Self, VmError> {
+        if mappings == 0 {
+            return Err(error);
+        }
+        Ok(Self {
+            mappings,
+            end: None,
+        })
+    }
+}
+
+/// The space with this key has ended: no program runs there, and none ever will. Only
+/// [`VmCore::space_destroy`] makes this.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gone(SpaceKey);
+
+impl Gone {
+    pub const fn space(&self) -> SpaceKey {
+        self.0
+    }
 }
 
 /// What `map` needs besides the space.
@@ -341,6 +391,9 @@ pub struct Mapping {
     pub perm: Perm,
     /// The rights of the handle at map time.
     pub ceiling: Rights,
+    /// All parts of what one map has made have the same number here, and nothing else in
+    /// the space has it.
+    origin: u64,
 }
 
 impl Mapping {
@@ -643,8 +696,11 @@ type Index<F> = Node<Page<F>, ()>;
 enum Page<F> {
     Nothing,
     Here(F),
-    /// A write that copies it has the frame until it puts one back.
+    /// Another call decides what comes here: a write that copies the page and has the
+    /// frame, or a discard where there was none.
     Away,
+    /// A discard takes this frame out as soon as no CPU reaches it any more.
+    Leaving(F),
 }
 
 impl<S, X> Node<S, X> {
@@ -1024,6 +1080,63 @@ impl<T> Root<T> {
         place as Owner + 1
     }
 
+    fn set(&mut self, place: usize, entry: Option<Entry>) {
+        if let Some(old) = self.entries.get_mut(place) {
+            *old = entry;
+        }
+    }
+
+    fn place_of(&self, m: &Mapping) -> Option<usize> {
+        let same = |entry: &Option<Entry>| matches!(entry, Some(Entry::Live(live)) if live == m);
+        self.entries.as_slice().iter().position(same)
+    }
+
+    /// Two parts of a mapping are two from now on, and both have pages of this root slot.
+    /// The one with fewer of them gets another name. The answer is the one that keeps it.
+    fn part(&mut self, (space, slot): (usize, usize), left: Mapping, right: Mapping) -> Mapping {
+        let here = root_span(slot);
+        let left_part = (left.start.max(here.0), left.end);
+        let right_part = (right.start, right.end.min(here.1));
+        let left_is_less = left_part.1 - left_part.0 < right_part.1 - right_part.0;
+        let (kept, moved, part) = if left_is_less {
+            (right, left, left_part)
+        } else {
+            (left, right, right_part)
+        };
+        let id = self.put(Entry::Live(moved));
+        self.slot(space, slot).give(LEVELS, here.0, part, id);
+        kept
+    }
+
+    /// The opposite: a mapping goes on over the next one.
+    fn join(&mut self, (space, slot): (usize, usize), left: &Mapping, right: &Mapping) {
+        let here = root_span(slot);
+        let whole = Mapping {
+            end: right.end,
+            ..*left
+        };
+        let place = match (self.place_of(left), self.place_of(right)) {
+            (Some(one), Some(other)) => {
+                let left_part = (left.start.max(here.0), left.end);
+                let right_part = (right.start, right.end.min(here.1));
+                let left_is_less = left_part.1 - left_part.0 < right_part.1 - right_part.0;
+                let (kept, gone, part) = if left_is_less {
+                    (other, one, left_part)
+                } else {
+                    (one, other, right_part)
+                };
+                let id = kept as Owner + 1;
+                self.slot(space, slot).give(LEVELS, here.0, part, id);
+                self.set(gone, None);
+                Some(kept)
+            }
+            (one, other) => one.or(other),
+        };
+        if let Some(place) = place {
+            self.set(place, Some(Entry::Live(whole)));
+        }
+    }
+
     /// Move the entries to a larger list. The old one comes back, because memory
     /// is not freed under a lock.
     fn grow(&mut self, mut larger: FallibleVec<Option<Entry>>) -> FallibleVec<Option<Entry>> {
@@ -1046,6 +1159,11 @@ struct Locked<'a, T, M: IrqMask> {
 }
 
 impl<T, M: IrqMask> Locked<'_, T, M> {
+    fn root(&self, slot: usize) -> Option<&Root<T>> {
+        let at = slot.checked_sub(self.first)?;
+        self.roots.get(at)?.as_deref()
+    }
+
     fn iter(&self) -> impl Iterator<Item = (usize, &Root<T>)> {
         let numbers = self.first..;
         numbers.zip(self.roots.iter().flatten().map(|root| &**root))
@@ -1167,7 +1285,38 @@ struct SpaceCell<T> {
     /// of the private objects. Whoever wants to change them looks here under the
     /// lock of a root slot.
     forking: AtomicBool,
+    /// The first one is for the root slot in which the space begins.
     roots: FallibleVec<IrqSpinMutex<Root<T>>>,
+}
+
+impl<T> SpaceCell<T> {
+    fn first_root(&self) -> usize {
+        root_slot(self.start.load(SeqCst))
+    }
+
+    /// What there is of this root slot, unless the space cannot reach it.
+    fn root_mut(&mut self, slot: usize) -> Option<&mut Root<T>> {
+        let at = slot.checked_sub(self.first_root())?;
+        self.roots.get_mut(at).map(|root| root.get_mut())
+    }
+
+    fn root_slots(&self) -> Range<usize> {
+        let first = self.first_root();
+        first..first + self.roots.len()
+    }
+}
+
+/// The tables go one after the other, without a call within a call for each level.
+impl<T> Drop for SpaceCell<T> {
+    fn drop(&mut self) {
+        let mut tables = Chain::default();
+        for at in 0..self.roots.len() {
+            let root = self.roots.get_mut(at).map(|root| root.get_mut());
+            if let Some(first) = root.and_then(|root| root.below.take()) {
+                tables.push(first.down());
+            }
+        }
+    }
 }
 
 struct ObjectCell<F> {
@@ -1190,6 +1339,15 @@ const ANY_SPACE: u64 = u64::MAX;
 
 /// An object of memory. There is no page of code with this number.
 const NO_CODE: u64 = u64::MAX;
+
+impl<F> Drop for ObjectCell<F> {
+    fn drop(&mut self) {
+        let mut nodes = Chain::default();
+        if let Some(first) = self.index.get_mut().take() {
+            nodes.push(first.down());
+        }
+    }
+}
 
 impl<F> ObjectCell<F> {
     fn is_private(&self) -> bool {
@@ -1299,7 +1457,7 @@ fn frames<F>(index: &Option<Hung<Index<F>>>, pages: u64) -> impl Iterator<Item =
         .flat_map(|node| node.slots.iter())
         .filter_map(|page| match page {
             Page::Here(frame) => Some(frame),
-            Page::Nothing | Page::Away => None,
+            Page::Nothing | Page::Away | Page::Leaving(_) => None,
         })
 }
 
@@ -1332,7 +1490,7 @@ struct Cut {
 #[derive(Clone, Copy, Debug)]
 pub struct Places {
     pub spaces: usize,
-    /// How many root slots each space has, from the first one on: 1 to [`ROOTS`].
+    /// How many root slots a space can reach, from the one on in which it begins: 1 to [`ROOTS`].
     pub roots: usize,
     pub objects: usize,
     pub regions: usize,
@@ -1348,29 +1506,6 @@ pub struct VmCore<H: Hardware> {
     spaces: FallibleVec<SpaceCell<H::Table>>,
     objects: FallibleVec<ObjectCell<H::Frame>>,
     regions: FallibleVec<RegionCell>,
-}
-
-impl<H: Hardware> Drop for VmCore<H> {
-    fn drop(&mut self) {
-        let (mut tables, mut nodes) = (Chain::default(), Chain::default());
-        for at in 0..self.spaces.len() {
-            let Some(cell) = self.spaces.get_mut(at) else {
-                continue;
-            };
-            for slot in 0..cell.roots.len() {
-                let root = cell.roots.get_mut(slot).map(|root| root.get_mut());
-                if let Some(first) = root.and_then(|root| root.below.take()) {
-                    tables.push(first.down());
-                }
-            }
-        }
-        for at in 0..self.objects.len() {
-            let cell = self.objects.get_mut(at);
-            if let Some(first) = cell.and_then(|cell| cell.index.get_mut().take()) {
-                nodes.push(first.down());
-            }
-        }
-    }
 }
 
 fn cells<T>(
@@ -1446,6 +1581,12 @@ impl<H: Hardware> VmCore<H> {
         &self.hardware
     }
 
+    /// Take the core apart, for one after it on the same hardware. The trees of spaces and objects that
+    /// are still there go with their cells. Their pages stay with the hardware, which counts them.
+    pub fn into_hardware(self) -> H {
+        self.hardware
+    }
+
     fn space(&self, key: SpaceKey) -> Result<&SpaceCell<H::Table>, VmError> {
         self.spaces.get(key.place()).ok_or(VmError::Stale)
     }
@@ -1496,8 +1637,15 @@ impl<H: Hardware> VmCore<H> {
             first,
             roots: [const { None }; MAX_LOCKED_ROOTS],
         };
-        let roots = cell.roots.as_slice().get(first..=last);
-        for (guard, root) in locked.roots.iter_mut().zip(roots.ok_or(VmError::Range)?) {
+        let base = cell.first_root();
+        let here = first.checked_sub(base).zip(last.checked_sub(base));
+        let roots = here.and_then(|(first, last)| cell.roots.as_slice().get(first..=last));
+        let Some(roots) = roots else {
+            // The next space in this place can begin elsewhere.
+            self.facts(key)?;
+            return Err(VmError::Range);
+        };
+        for (guard, root) in locked.roots.iter_mut().zip(roots) {
             at.hook.yield_at("vm_lock");
             *guard = Some(root.lock(at.cpu, at.mask, at.hook));
             at.hook.yield_at("vm_root");
@@ -1510,11 +1658,11 @@ impl<H: Hardware> VmCore<H> {
         }
     }
 
-    /// The root slot that answers for an address. No mapping lies beyond the last
-    /// one, and its lock tells as well as another whether the space is open.
+    /// The root slot that answers for an address. No mapping lies before the first or
+    /// beyond the last one, and each lock tells whether the space is open.
     fn slot_for(&self, space: SpaceKey, addr: u64) -> Result<usize, VmError> {
-        let roots = self.space(space)?.roots.len();
-        Ok(root_slot(addr).min(roots.saturating_sub(1)))
+        let slots = self.space(space)?.root_slots();
+        Ok(root_slot(addr).min(slots.end - 1).max(slots.start))
     }
 
     /// `Busy` while a fork needs the mappings as they are. The caller has the
@@ -1574,7 +1722,8 @@ impl<H: Hardware> VmCore<H> {
         index.into_iter().for_each(|node| nodes.push(node.down()));
         while let Some(mut node) = nodes.fell() {
             for page in &mut node.slots {
-                if let Page::Here(frame) = mem::replace(page, Page::Nothing) {
+                let page = mem::replace(page, Page::Nothing);
+                if let Page::Here(frame) | Page::Leaving(frame) = page {
                     self.give_frame(frame, home);
                 }
             }
@@ -1677,7 +1826,8 @@ impl<H: Hardware> VmCore<H> {
         let len = end.wrapping_sub(start);
         let (start, end) = span_with_page(start, len, USER_START, USER_END, PAGE)?;
         let any = self.spaces.get(0).ok_or(VmError::Limit)?;
-        if roots_of((start, end)).1 >= any.roots.len() {
+        let (first, last) = roots_of((start, end));
+        if last - first >= any.roots.len() {
             return Err(VmError::Limit);
         }
         let region = self.region(home)?;
@@ -1827,7 +1977,7 @@ impl<H: Hardware> VmCore<H> {
                             return Err(VmError::Rule);
                         }
                         Page::Here(_) => {}
-                        Page::Away => return Err(VmError::Busy),
+                        Page::Away | Page::Leaving(_) => return Err(VmError::Busy),
                     }
                     if supply.covers(&need) {
                         let slots = slots_at(&mut index, pages, number, supply);
@@ -2028,6 +2178,7 @@ impl<H: Hardware> VmCore<H> {
             region: request.region,
             perm: request.perm,
             ceiling: request.rights,
+            origin: self.space(space)?.tickets.fetch_add(1, SeqCst),
         };
         let mut supply = Supply::new();
         let done = self.publish(at, space, facts.home, &mapping, alone, &mut supply, alloc);
@@ -2305,20 +2456,7 @@ impl<H: Hardware> VmCore<H> {
                 }
             }
             let entry = match halves(&m, span, here) {
-                (Some(left), Some(right)) => {
-                    // The half with fewer pages here gets another name.
-                    let left_part = (left.start.max(here.0), left.end);
-                    let right_part = (right.start, right.end.min(here.1));
-                    let left_is_less = left_part.1 - left_part.0 < right_part.1 - right_part.0;
-                    let (kept, moved, part) = if left_is_less {
-                        (right, left, left_part)
-                    } else {
-                        (left, right, right_part)
-                    };
-                    let id = root.put(Entry::Live(moved));
-                    root.slot(place.0, slot).give(LEVELS, here.0, part, id);
-                    Entry::Live(kept)
-                }
+                (Some(left), Some(right)) => Entry::Live(root.part(place, left, right)),
                 (Some(half), None) | (None, Some(half)) => Entry::Live(half),
                 (None, None) => {
                     let whole = span.0 <= m.start && m.end <= span.1;
@@ -2332,9 +2470,7 @@ impl<H: Hardware> VmCore<H> {
                     }
                 }
             };
-            if let Some(place) = root.entries.get_mut(at) {
-                *place = Some(entry);
-            }
+            root.set(at, Some(entry));
         }
         if fence {
             root.put(Entry::Fence {
@@ -2415,8 +2551,10 @@ impl<H: Hardware> VmCore<H> {
         Ok(())
     }
 
-    /// Change the permission of whole mappings. When this returns, no CPU uses
-    /// the old one. The answer is how many mappings that were.
+    /// Change the permission of all that is mapped in the range. A mapping that the range
+    /// cuts is split, and parts of one map that are alike again become one mapping. When
+    /// this returns, no CPU uses the old permission. The answer is how many mappings the
+    /// range met.
     pub fn protect<M: IrqMask>(
         &self,
         at: At<'_, M>,
@@ -2424,45 +2562,191 @@ impl<H: Hardware> VmCore<H> {
         start: u64,
         len: u64,
         perm: Perm,
+        alloc: &mut AllocBudget,
     ) -> Result<usize, VmError> {
         let facts = self.facts(space)?;
         let span = span_with_page(start, len, facts.start, facts.end, PAGE)?;
-        let (first, last) = roots_of(span);
-        if last - first >= MAX_LOCKED_ROOTS {
-            return Err(VmError::Limit);
-        }
-        let mut count = 0;
-        {
-            let mut roots = self.lock(at, space, (first, last), false)?;
-            self.no_fork(space)?;
-            self.effect(at, Step::Answer);
-            for (slot, root) in roots.iter() {
-                for m in root.live(span) {
-                    if m.start < span.0 || span.1 < m.end {
-                        return Err(VmError::Range);
-                    }
-                    if !m.ceiling.contains(perm.needs()) {
-                        return Err(VmError::Rights);
-                    }
-                    Vm::rule(self.object(m.object)?.kind(), perm)?;
-                    count += usize::from(root_slot(m.start) == slot);
-                }
-            }
-            for (_, root) in roots.iter_mut() {
-                for place in 0..root.entries.len() {
-                    if let Some(Some(Entry::Live(m))) = root.entries.get_mut(place)
-                        && overlaps(m.span(), span)
-                    {
-                        m.perm = perm;
-                    }
-                }
-            }
-        }
+        let mut supply = Supply::new();
+        let count = self.change(at, space, facts.home, (span, perm), &mut supply, alloc);
+        self.give_back(at.hook, supply);
+        let count = count?;
         // If the space is gone meanwhile, its teardown has done this.
         if count != 0 && self.sweep(at, space, span, Sweep::Clear).is_ok() {
             self.hardware.flush(at, space.place(), span);
         }
         Ok(count)
+    }
+
+    /// Change the records for a protect, in all their root slots in one step.
+    fn change<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        home: RegionKey,
+        (span, perm): (Span, Perm),
+        supply: &mut Supply<H>,
+        alloc: &mut AllocBudget,
+    ) -> Result<usize, VmError> {
+        let mut slots = roots_of(span);
+        loop {
+            if slots.1 - slots.0 >= MAX_LOCKED_ROOTS {
+                return Err(VmError::Limit);
+            }
+            let mut need = Need::default();
+            {
+                let mut roots = self.lock(at, space, slots, false)?;
+                self.no_fork(space)?;
+                supply.make_room(&mut roots);
+                let mut count = 0;
+                let mut cuts = [None; 2];
+                let mut reach = roots_of(span);
+                for (slot, root) in roots.iter() {
+                    for m in root.live(span) {
+                        let allowed = if m.ceiling.contains(perm.needs()) {
+                            Vm::rule(self.object(m.object)?.kind(), perm)
+                        } else {
+                            Err(VmError::Rights)
+                        };
+                        if let Err(error) = allowed {
+                            self.effect(at, Step::Answer);
+                            return Err(error);
+                        }
+                        count += usize::from(root_slot(m.start.max(span.0)) == slot);
+                        for (cut, border) in cuts.iter_mut().zip([span.0, span.1]) {
+                            if m.perm != perm && m.start < border && border < m.end {
+                                *cut = Some((border, *m));
+                                let (first, last) = roots_of(m.span());
+                                reach = (reach.0.min(first), reach.1.max(last));
+                            }
+                        }
+                    }
+                }
+                // A mapping changes in all its root slots or in none.
+                if reach != slots {
+                    slots = reach;
+                    continue;
+                }
+                for (slot, root) in roots.iter() {
+                    let here = root_span(slot);
+                    let borders = cuts.map(|cut| {
+                        let border = cut.map(|(border, _)| border);
+                        border.filter(|border| here.0 < *border && *border < here.1)
+                    });
+                    need.tables(borders.map(|border| {
+                        let missing = border.map(|border| root.missing(border, false));
+                        missing.unwrap_or_default()
+                    }));
+                    need.entries(slot, root, borders.iter().flatten().count());
+                }
+                if supply.covers(&need) {
+                    self.split_off(at, space, cuts, &mut roots, supply)?;
+                    for (_, root) in roots.iter_mut() {
+                        for place in 0..root.entries.len() {
+                            if let Some(Some(Entry::Live(m))) = root.entries.get_mut(place)
+                                && overlaps(m.span(), span)
+                            {
+                                m.perm = perm;
+                            }
+                        }
+                    }
+                    self.join_parts(at, space, (span, slots), &mut roots);
+                    self.effect(at, Step::Answer);
+                    return Ok(count);
+                }
+            }
+            self.get(at.hook, home, &need, supply, alloc)?;
+        }
+    }
+
+    /// Split these mappings, each at its border. All that can be refused comes first.
+    fn split_off<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        cuts: [Option<(u64, Mapping)>; 2],
+        roots: &mut Locked<'_, H::Table, M>,
+        supply: &mut Supply<H>,
+    ) -> Result<(), VmError> {
+        for (done, cut) in cuts.iter().enumerate() {
+            if let Some((_, m)) = cut {
+                self.admit(space, m, true, false).inspect_err(|_| {
+                    let before = cuts[..done].iter().flatten();
+                    before.for_each(|(_, m)| self.dismiss(at, space, m));
+                })?;
+            }
+        }
+        for (slot, root) in roots.iter_mut() {
+            let place = (space.place(), slot);
+            for (border, _) in cuts.into_iter().flatten() {
+                let cut = |m: &Mapping| m.start < border && border < m.end;
+                let live = |entry: &Option<Entry>| matches!(entry, Some(Entry::Live(m)) if cut(m));
+                let Some(at) = root.entries.as_slice().iter().position(live) else {
+                    continue;
+                };
+                let Some(Some(Entry::Live(m))) = root.entries.get(at).copied() else {
+                    continue;
+                };
+                let kept = match halves(&m, (border, border), root_span(slot)) {
+                    (Some(left), Some(right)) => {
+                        root.split(place, border, false, &self.hardware, supply);
+                        root.part(place, left, right)
+                    }
+                    (left, right) => left.or(right).unwrap_or(m),
+                };
+                root.set(at, Some(Entry::Live(kept)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Make parts of one map one mapping again if nothing else tells them apart, at both
+    /// ends of the range and at each border inside it. What reaches beyond the locked root
+    /// slots stays as it is.
+    fn join_parts<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        (span, slots): (Span, (usize, usize)),
+        roots: &mut Locked<'_, H::Table, M>,
+    ) {
+        for slot in slots.0..=slots.1 {
+            let mut place = 0;
+            while let Some(&entry) = roots.root(slot).and_then(|root| root.entries.get(place)) {
+                place += 1;
+                let Some(Entry::Live(mut m)) = entry else {
+                    continue;
+                };
+                // The last page before a border is in one root slot.
+                while span.0 <= m.end
+                    && m.end <= span.1
+                    && root_slot(m.end - 1) == slot
+                    && slots.0 <= root_slot(m.start)
+                    && let Some(root) = roots.root(root_slot(m.end))
+                    && let Some(&next) = root.at(m.end)
+                    && next
+                        == (Mapping {
+                            end: next.end,
+                            ..m.from(m.end)
+                        })
+                    && root_slot(next.end - 1) <= slots.1
+                {
+                    for (slot, root) in roots.iter_mut() {
+                        root.join((space.place(), slot), &m, &next);
+                    }
+                    self.dismiss(at, space, &next);
+                    m.end = next.end;
+                }
+            }
+        }
+    }
+
+    /// The opposite of [`Self::admit`].
+    fn dismiss<M: IrqMask>(&self, at: At<'_, M>, space: SpaceKey, m: &Mapping) {
+        self.leave_object(m.object);
+        self.payer(m.region).refund(MAPPING_BYTES);
+        self.payer(m.region).leave(MAPPING, at.hook);
+        let cell = self.space(space).expect("a key names a place");
+        cell.word.leave(MAPPING);
     }
 
     /// Resolve a fault. A write to a page that another object has too copies it,
@@ -2562,6 +2846,140 @@ impl<H: Hardware> VmCore<H> {
         })
     }
 
+    /// Take back the pages that a program has in private memory there. The next access
+    /// finds zeros, and when this returns no CPU reaches an old page. The answer is how
+    /// many bytes are done, from the start on. If these are not all, another CPU is
+    /// forking the space or has the next page away, and the caller lets others run and
+    /// goes on from there. An error can come after some pages.
+    pub fn discard<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        start: u64,
+        len: u64,
+    ) -> Result<u64, VmError> {
+        let facts = self.facts(space)?;
+        let (mut from, end) = span_with_page(start, len, facts.start, facts.end, PAGE)?;
+        while from < end {
+            let (to, marked) = self.mark(at, space, (from, end))?;
+            if to == from {
+                break;
+            }
+            if let Some((object, first)) = marked {
+                self.hardware.flush(at, space.place(), (from, to));
+                let settled = self.sweep(at, space, (from, to), Sweep::Settle);
+                self.free_marked(at, object, first..first + (to - from) / PAGE);
+                self.leave_object(object);
+                self.space(space)?.word.leave(HOLD);
+                settled?;
+            }
+            from = to;
+        }
+        Ok(from - start)
+    }
+
+    /// Go on with a discard, as far as one mapping, one page table and one node of an
+    /// index reach. The answer is how far that is, and the object with its first page
+    /// there if it has any. Then all of them are marked, so nobody else gets at them, and
+    /// this call holds the space and the object. If this comes no further than `from`,
+    /// another CPU is forking the space or has the page away.
+    fn mark<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        (from, end): Span,
+    ) -> Result<(u64, Option<(ObjectKey, u64)>), VmError> {
+        let slot = root_slot(from);
+        let end = end.min(root_span(slot).1);
+        let mut roots = self.lock(at, space, (slot, slot), false)?;
+        let (_, root) = roots.iter_mut().next().ok_or(VmError::Stale)?;
+        let next = root.live((from, end)).min_by_key(|m| m.start).copied();
+        let Some(m) = next.filter(|m| m.start <= from) else {
+            return Ok((next.map_or(end, |m| m.start), None));
+        };
+        let object = self.object(m.object)?;
+        let refused = if !m.ceiling.contains(Perm::RW.needs()) {
+            Some(VmError::Rights)
+        } else if !object.is_private() {
+            Some(VmError::Rule)
+        } else {
+            None
+        };
+        if let Some(error) = refused {
+            self.effect(at, Step::Answer);
+            return Err(error);
+        }
+        if self.no_fork(space).is_err() {
+            return Ok((from, None));
+        }
+        let end = end.min(m.end);
+        let address = |page: u64| m.start + (page * PAGE - m.offset);
+        let pages = object.pages.load(SeqCst);
+        let number = m.page_number(from);
+        let first = number - number % FANOUT_4K as u64;
+        let mut index = object.index.lock(at.cpu, at.mask, at.hook);
+        at.hook.yield_at("vm_object");
+        // The object has nothing before its next node.
+        let node = next_node(&index, pages, first).map(|(page, _)| page);
+        if node != Some(first) {
+            return Ok((node.map_or(end, |page| end.min(address(page))), None));
+        }
+        let table = slot_span(2);
+        let end = end
+            .min((from / table + 1) * table)
+            .min(address(first + FANOUT_4K as u64));
+        let node = node_mut(&mut index, pages, number).ok_or(VmError::Stale)?;
+        let here = &mut node.slots[index_slot(number, 0)..][..((end - from) / PAGE) as usize];
+        let taken = |page: &Page<_>| matches!(page, Page::Away | Page::Leaving(_));
+        let free = here.iter().position(taken).unwrap_or(here.len());
+        let (here, to) = (&mut here[..free], from + free as u64 * PAGE);
+        if !here.iter().any(|page| matches!(page, Page::Here(_))) {
+            return Ok((to, None));
+        }
+        self.hold(space, m.object)?;
+        let mut leaf = None;
+        if root.missing(from, true).iter().all(Option::is_none) {
+            let place = (space.place(), slot);
+            leaf = root.split(place, from, true, &self.hardware, &mut Supply::new());
+        }
+        for (entry, page) in (index_at(from, 1)..).zip(here) {
+            if let Some(leaf) = &mut leaf {
+                self.hardware.clear(&mut leaf.own, entry);
+            }
+            if let Page::Here(frame) = mem::replace(page, Page::Away) {
+                *page = Page::Leaving(frame);
+            }
+        }
+        Ok((to, Some((m.object, number))))
+    }
+
+    /// The pages that [`Self::mark`] has marked leave their object, a few for each time
+    /// that this takes the lock. No CPU reaches one of them any more.
+    fn free_marked<M: IrqMask>(&self, at: At<'_, M>, object: ObjectKey, pages: Range<u64>) {
+        const FEW: usize = 16;
+        let cell = self.object(object).expect("a key names a place");
+        let home = RegionKey(Key::unpack(cell.home.load(SeqCst)));
+        for first in pages.clone().step_by(FEW) {
+            let mut gone = [const { None }; FEW];
+            {
+                let mut index = cell.index.lock(at.cpu, at.mask, at.hook);
+                at.hook.yield_at("vm_object");
+                let node = node_mut(&mut index, cell.pages.load(SeqCst), first);
+                let node = node.expect("a marked page has a node");
+                let slots = &mut node.slots[index_slot(first, 0)..];
+                for ((page, slot), gone) in (first..pages.end).zip(slots).zip(&mut gone) {
+                    if let Page::Leaving(frame) = mem::replace(slot, Page::Nothing) {
+                        *gone = Some(frame);
+                    }
+                    self.effect(at, Step::Discarded { object, page });
+                }
+            }
+            for frame in gone.into_iter().flatten() {
+                self.give_frame(frame, home);
+            }
+        }
+    }
+
     /// `touch` gets the page once, when the access is resolved and both locks are held.
     #[allow(clippy::too_many_arguments)]
     fn resolve<M: IrqMask>(
@@ -2604,7 +3022,7 @@ impl<H: Hardware> VmCore<H> {
                 let (new, shared) = match page_at(&index, pages, number, &mut need) {
                     Page::Nothing => (true, false),
                     Page::Here(frame) => (false, self.hardware.is_shared(frame)),
-                    Page::Away => return Ok(Resolved::Parked),
+                    Page::Away | Page::Leaving(_) => return Ok(Resolved::Parked),
                 };
                 let committed = new && code == NO_CODE;
                 let copies = shared && access == Access::Write;
@@ -2613,7 +3031,7 @@ impl<H: Hardware> VmCore<H> {
                 }
                 if supply.covers(&need) {
                     if copies {
-                        self.hold_for_copy(space, m.object)?;
+                        self.hold(space, m.object)?;
                     }
                     let place = (space.place(), slot);
                     let entry = index_at(page, 1);
@@ -2666,8 +3084,8 @@ impl<H: Hardware> VmCore<H> {
         }
     }
 
-    /// The space and the object stay while a fault has a page of the object.
-    fn hold_for_copy(&self, space: SpaceKey, object: ObjectKey) -> Result<(), VmError> {
+    /// The space and the object stay while a call has a page of the object.
+    fn hold(&self, space: SpaceKey, object: ObjectKey) -> Result<(), VmError> {
         let cell = self.space(space)?;
         let word = &self.object(object)?.word;
         cell.word.join(space.0, HOLD, MAX_HOLDS, false)?;
@@ -2755,7 +3173,8 @@ impl<H: Hardware> VmCore<H> {
     ) -> Option<(SpaceKey, Span)> {
         let cell = self.spaces.get(place)?;
         at.hook.yield_at("vm_lock");
-        let root = cell.roots.get(slot)?.lock(at.cpu, at.mask, at.hook);
+        let here = slot.checked_sub(cell.first_root())?;
+        let root = cell.roots.get(here)?.lock(at.cpu, at.mask, at.hook);
         at.hook.yield_at("vm_find");
         let key = SpaceKey(Key {
             place: place as u32,
@@ -2765,21 +3184,24 @@ impl<H: Hardware> VmCore<H> {
         Some((key, found.span()))
     }
 
-    /// Close a region: remove its mappings from every space. `Busy` without any
-    /// change while it is home to a space or an object, or while another call has
-    /// a page that it pays for. `Busy` also if another CPU is still removing one
-    /// of its mappings. The region stays closed then, and the caller calls again.
+    /// Close a region: remove its mappings from every space, but not more than `most`
+    /// in one call, which should not be 0. `Busy` without any change while it is home
+    /// to a space or an object, or while another call has a page that it pays for.
+    /// `Busy` also if another CPU is still removing one of its mappings. The region
+    /// stays closed then, and the caller calls again. This waits for a CPU only if a
+    /// program runs there in a space from which it removes something.
     pub fn region_close<M: IrqMask>(
         &self,
         at: At<'_, M>,
         region: RegionKey,
+        most: usize,
         alloc: &mut AllocBudget,
-    ) -> Result<usize, VmError> {
+    ) -> Result<Slice<()>, VmError> {
         let cell = self.region(region)?;
         if cell.word.close(region.0, |seen| seen.holds() != 0)? {
             self.effect(at, Step::Closed);
         }
-        let mut removed = 0;
+        let mut mappings = 0;
         let slots = (0..).zip(self.spaces.as_slice()).flat_map(|(place, cell)| {
             // A space with a mapping of this region has been there since before the close.
             let (start, end) = (cell.start.load(SeqCst), cell.end.load(SeqCst));
@@ -2791,58 +3213,88 @@ impl<H: Hardware> VmCore<H> {
                 break;
             }
             while let Some((space, span)) = self.find(at, slot, |m| m.region == region) {
+                if mappings == most {
+                    return Slice::stopped(mappings, VmError::Busy);
+                }
                 match self.take_out(at, space, span, Which::Mapping(Some(region)), alloc) {
-                    Ok(done) => removed += usize::from(done),
+                    Ok(done) => mappings += usize::from(done),
                     // The space has gone meanwhile, and the mapping with it.
                     Err(VmError::Stale) => {}
-                    Err(error) => return Err(error),
+                    Err(error) => return Slice::stopped(mappings, error),
                 }
             }
         }
-        cell.word.finish(region.0)?;
+        if let Err(error) = cell.word.finish(region.0) {
+            return Slice::stopped(mappings, error);
+        }
         self.effect(at, Step::Answer);
         cell.word.free();
-        Ok(removed)
+        Ok(Slice {
+            mappings,
+            end: Some(()),
+        })
     }
 
-    /// Destroy an address space with all its mappings. `Busy` if another CPU is
-    /// still unmapping something there. The space stays closed then, and the
-    /// caller calls again. Programs may run there meanwhile. When this returns,
-    /// none does any more.
+    /// Destroy an address space with all its mappings, but not with more than `most`
+    /// of them in one call, which should not be 0. `Busy` at once while a program is
+    /// inside, and also if another CPU is still unmapping something there. The space
+    /// stays closed then, so no program comes in any more, and the caller calls again.
+    /// This waits for no program.
     pub fn space_destroy<M: IrqMask>(
         &self,
         at: At<'_, M>,
         space: SpaceKey,
+        most: usize,
         alloc: &mut AllocBudget,
-    ) -> Result<(), VmError> {
+    ) -> Result<Slice<Gone>, VmError> {
         let cell = self.space(space)?;
         if cell.word.close(space.0, |_| false)? {
             self.effect(at, Step::Closed);
         }
+        // Whoever comes in from here on is told that the space is not open.
+        if self.hardware.is_visited(at, space.place()) {
+            return Err(VmError::Busy);
+        }
         let facts = self.facts(space)?;
         let (home, (first, last)) = (facts.home, roots_of((facts.start, facts.end)));
+        let mut mappings = 0;
         for slot in first..=last {
             if cell.word.read().mappings() == 0 {
                 break;
             }
-            while let Some((space, span)) = self.find(at, (space.place(), slot), |_| true) {
-                self.take_out(at, space, span, Which::Mapping(None), alloc)?;
+            while let Some((found, span)) = self.find(at, (space.place(), slot), |_| true) {
+                // Another CPU has ended this space, and the next one is in its place.
+                if found != space {
+                    return Slice::stopped(mappings, VmError::Stale);
+                }
+                if mappings == most {
+                    return Slice::stopped(mappings, VmError::Busy);
+                }
+                match self.take_out(at, space, span, Which::Mapping(None), alloc) {
+                    Ok(done) => mappings += usize::from(done),
+                    Err(error) => return Slice::stopped(mappings, error),
+                }
             }
         }
-        cell.word.finish(space.0)?;
+        if let Err(error) = cell.word.finish(space.0) {
+            return Slice::stopped(mappings, error);
+        }
         self.effect(at, Step::Answer);
         self.hardware.close(at, space.place());
         cell.word.free();
         self.payer(home).refund(AREA_BYTES + PAGE);
         self.payer(home).leave(HOLD, at.hook);
-        Ok(())
+        Ok(Slice {
+            mappings,
+            end: Some(Gone(space)),
+        })
     }
 
     /// Let a program run in a space. `enter` gets the machine, the place of the
     /// space and a question. It has to ask that as soon as the others can see that
     /// its CPU is inside, and may go on only if the answer is yes: `space` is still
-    /// the one in this place, and it is open. A teardown first makes the answer no
-    /// and later waits for the CPUs inside. So no program ever runs in the space
+    /// the one in this place, and it is open. A teardown first makes the answer no,
+    /// and it goes on only once nobody is inside. So no program ever runs in the space
     /// that has the place after this one. `None` also if the space has gone.
     pub fn enter<R>(
         &self,
@@ -2873,7 +3325,13 @@ impl<H: Hardware> VmCore<H> {
         let forked = if cell.forking.swap(true, SeqCst) {
             Err(VmError::Busy)
         } else {
-            let forked = self.fork_marked(at, space, region, alloc);
+            let mut made = None;
+            let done = self.fork_marked(at, space, region, &mut made, alloc);
+            let forked = match (made, done) {
+                (Some(forked), Ok(())) => Ok(forked),
+                (Some(forked), Err(error)) => self.take_back(at, forked, alloc).and(Err(error)),
+                (None, done) => done.and(Err(VmError::Stale)),
+            };
             cell.forking.store(false, SeqCst);
             forked
         };
@@ -2881,41 +3339,48 @@ impl<H: Hardware> VmCore<H> {
         forked
     }
 
+    /// `made` gets the new space as soon as there is one, also if the rest is refused.
+    #[inline(never)]
     fn fork_marked<M: IrqMask>(
         &self,
         at: At<'_, M>,
         space: SpaceKey,
         region: RegionKey,
+        made: &mut Option<Forked>,
         alloc: &mut AllocBudget,
-    ) -> Result<Forked, VmError> {
+    ) -> Result<(), VmError> {
         let facts = self.facts(space)?;
         let mappings = self.freeze(at, space, &facts, alloc)?;
-        let mut forked = Forked {
+        let forked = made.insert(Forked {
             space: self.space_create(region, facts.start, facts.end)?,
             objects: Vec::new(),
-        };
-        let filled = self
-            .fill_fork(at, &mappings, region, &mut forked, alloc)
-            .and_then(|()| {
-                // Its contents are still those of the freeze, so this is the moment.
-                let open = self.space(space)?.word.read().state() == LIVE;
-                open.then_some(()).ok_or(VmError::Stale)
-            });
-        match filled {
-            Ok(()) => {
-                let child = forked.space;
-                self.effect(at, Step::Forked { child });
-                Ok(forked)
-            }
-            Err(error) => {
-                // Nobody knows the new space, so nothing of it is busy.
-                self.space_destroy(at, forked.space, alloc)?;
-                for (_, object) in forked.objects {
-                    self.object_destroy(at, object)?;
-                }
-                Err(error)
-            }
+        });
+        self.fill_fork(at, &mappings, region, forked, alloc)?;
+        // Its contents are still those of the freeze, so this is the moment.
+        if self.space(space)?.word.read().state() != LIVE {
+            return Err(VmError::Stale);
         }
+        let child = forked.space;
+        self.effect(at, Step::Forked { child });
+        Ok(())
+    }
+
+    /// What a refused fork has made goes again. On the stack this lies beside the frame of
+    /// [`VmCore::fork_marked`] and not on top of it, because it is the deepest call here.
+    #[inline(never)]
+    fn take_back<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        forked: Forked,
+        alloc: &mut AllocBudget,
+    ) -> Result<(), VmError> {
+        // Nobody knows the new space, so nothing of it is busy.
+        let gone = self.space_destroy(at, forked.space, usize::MAX, alloc)?;
+        gone.end.ok_or(VmError::Busy)?;
+        for (_, object) in forked.objects {
+            self.object_destroy(at, object)?;
+        }
+        Ok(())
     }
 
     /// Every mapping of a space that is marked as forking. When this returns, no
@@ -2991,6 +3456,7 @@ impl<H: Hardware> VmCore<H> {
             let mapping = Mapping {
                 object,
                 region,
+                origin: self.space(space)?.tickets.fetch_add(1, SeqCst),
                 ..*m
             };
             let mut supply = Supply::new();
@@ -3132,7 +3598,7 @@ fn count_frames<F>(
             count += match page {
                 Page::Nothing => 0,
                 Page::Here(frame) => u64::from(visit(frame)),
-                Page::Away => return None,
+                Page::Away | Page::Leaving(_) => return None,
             };
         }
         from = first + FANOUT_4K as u64;
@@ -3142,9 +3608,8 @@ fn count_frames<F>(
 
 /// Every mapping of a space once, by its record in its first root slot.
 fn each_mapping<T>(cell: &mut SpaceCell<T>, mut visit: impl FnMut(&Mapping)) {
-    for slot in 0..cell.roots.len() {
-        if let Some(root) = cell.roots.get_mut(slot) {
-            let root = root.get_mut();
+    for slot in cell.root_slots() {
+        if let Some(root) = cell.root_mut(slot) {
             let first = root.live(root_span(slot));
             first
                 .filter(|m| root_slot(m.start) == slot)
@@ -3186,9 +3651,9 @@ impl<H: Hardware> VmCore<H> {
                 if live && cell.home.load(SeqCst) == key.0.pack() {
                     holds += 1;
                     bytes += AREA_BYTES + PAGE;
-                    for slot in 0..cell.roots.len() {
-                        let root = cell.roots.get_mut(slot).ok_or("a root slot is missing")?;
-                        if let Some(first) = &root.get_mut().below {
+                    for slot in cell.root_slots() {
+                        let root = cell.root_mut(slot).ok_or("a root slot is missing")?;
+                        if let Some(first) = &root.below {
                             let base = root_span(slot).0;
                             let tables = count_tables(first, base, &mut |_, _, _| true);
                             bytes += PAGE * tables.ok_or("a page table is empty or miscounted")?;
@@ -3271,10 +3736,9 @@ impl<H: Hardware> VmCore<H> {
         if seen.state() != LIVE && (seen.state() != FREE || mappings != 0) {
             return Err("a space is half destroyed");
         }
-        for slot in 0..cell.roots.len() {
+        for slot in cell.root_slots() {
             let here = root_span(slot);
-            let root = cell.roots.get_mut(slot).ok_or("a root slot is missing")?;
-            let root = root.get_mut();
+            let root = cell.root_mut(slot).ok_or("a root slot is missing")?;
             if root.fenced((0, u64::MAX)) {
                 return Err("a fence is left");
             }
@@ -3332,15 +3796,15 @@ impl<H: Hardware> VmCore<H> {
                 return Err("a page of a mapping has no owner, or two");
             }
         }
-        for slot in 0..cell.roots.len() {
+        for slot in cell.root_slots() {
             let copies = |at: usize, cell: &mut SpaceCell<H::Table>, m: &Mapping| {
-                let root = cell.roots.get_mut(at).map(|root| root.get_mut());
+                let root = cell.root_mut(at);
                 root.is_some_and(|root| root.live(m.span()).any(|other| other == m))
             };
-            let root = cell.roots.get_mut(slot).ok_or("a root slot is missing")?;
-            for at in 0..root.get_mut().entries.len() {
-                let root = cell.roots.get_mut(slot).ok_or("a root slot is missing")?;
-                let Some(Some(Entry::Live(m))) = root.get_mut().entries.get(at).copied() else {
+            let root = cell.root_mut(slot).ok_or("a root slot is missing")?;
+            for at in 0..root.entries.len() {
+                let root = cell.root_mut(slot).ok_or("a root slot is missing")?;
+                let Some(Some(Entry::Live(m))) = root.entries.get(at).copied() else {
                     continue;
                 };
                 let (first, last) = roots_of(m.span());

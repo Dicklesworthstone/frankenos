@@ -34,7 +34,7 @@ use fos_frame_sync::{AllocBudget, IrqMask, NoopYield, YieldHook};
 use fos_lab::cpu::{self, ScheduleMode};
 use fos_nucleus_vm::shared::{
     Above, At, Hardware, MAX_LOCKED_ROOTS, ObjectKey, Places, ROOTS, RegionKey, Request, Resolved,
-    SpaceKey, Span, Step, VmCore,
+    Slice, SpaceKey, Span, Step, VmCore,
 };
 use fos_nucleus_vm::{
     self as vm, Access, AreaId, MapRequest, ObjectHandle, ObjectId, ObjectKind, PAGE, Perm,
@@ -90,18 +90,19 @@ impl Campaign {
 
 /// What a CPU does in [`Campaign::Pairs`]: touch a page that nobody has touched yet, unmap everything
 /// or the middle, protect, put a mapping of another region in the place of this one, close the
-/// region of the mapping, destroy the space, resolve a fault while no thread is there, take away
-/// the object with the region that pays for its pages, or read the two pages that are there: with
-/// their translations at hand, with their leaf tables only, or with nothing.
-pub const PARTS: u64 = 12;
+/// region of the mapping, destroy the space and make the next one there, which begins in the same or
+/// in another root slot, resolve a fault while no thread is there, take away the object with the
+/// region that pays for its pages, protect the middle and take that back, or read the two pages that
+/// are there: with their translations at hand, with their leaf tables only, or with nothing.
+pub const PARTS: u64 = 14;
 
 /// What a CPU does in [`Campaign::Forks`]: write a page that both spaces have, write one that only the
-/// parent has, read all three, fork and use the new space, unmap everything or the middle, protect,
+/// parent has and the next one, which nobody has, read all three, fork and use the new space, unmap everything or the middle, protect,
 /// close the region of the mappings, end the space with its object, put another private object in
 /// the place of the first and end that one, write a page of the shared object, read all three with
-/// only their leaf tables at hand, or resolve a write to the first page while no thread is there and
-/// read it then.
-pub const FORK_PARTS: u64 = 13;
+/// only their leaf tables at hand, resolve a write to the first page while no thread is there and
+/// read it then, or discard the middle and read a page of it.
+pub const FORK_PARTS: u64 = 14;
 
 /// What a CPU does in [`Campaign::Loads`]: load a second program, seal it and run it, put a new program in the
 /// place of the first, map the object of the second for writing and write there, end that object, write
@@ -140,6 +141,10 @@ pub enum Slip {
     TwoSteps,
     /// A caller takes `Busy` for the end of a close.
     EarlyClose,
+    /// A caller takes the first slice of a close for all of it.
+    OneSlice,
+    /// A caller takes a discard that has to wait for one that is done.
+    ShortDiscard,
     /// The machine charges the reader of a page that is there already for a new one.
     TwoPages,
     /// The machine does not count another holder of a page.
@@ -225,6 +230,7 @@ enum What {
     /// Write into an object, from the beginning of the first of these pages to the first word of the last.
     Load(ObjectKey, Span),
     Seal(ObjectKey),
+    Discard(SpaceKey, Span),
 }
 
 impl What {
@@ -241,6 +247,7 @@ impl What {
             Self::Copy(..) => "copy",
             Self::Load(..) => "load",
             Self::Seal(_) => "seal",
+            Self::Discard(..) => "discard",
         }
     }
 
@@ -270,6 +277,8 @@ struct Call {
     late: bool,
     /// Another call ran at the same time.
     company: bool,
+    /// The machine has told it that a program is inside the space.
+    visited: bool,
     answer: Option<Answer>,
     removed: u64,
     /// The ranges in which other CPUs may still use what this call revoked, and when it did.
@@ -279,6 +288,14 @@ struct Call {
     /// How many pages it has copied, and what it writes, or has read as the reference has it.
     copied: u64,
     bytes: Vec<u8>,
+    /// For a discard: every rule that refused it at its moment,
+    rules: Vec<VmError>,
+    /// the pages of each object that its range has shown since it began,
+    reach: BTreeSet<(ObjectId, u64, u64)>,
+    /// the pages that were there all the time, by their addresses, which have to go,
+    owed: Vec<(u64, (ObjectId, u64))>,
+    /// and the maps that have to refuse it as long as something of them is there.
+    barred: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -311,7 +328,15 @@ struct Processor {
     masked: bool,
     /// The space in which its program runs.
     inside: Option<SpaceKey>,
+    /// It has been told there that the space is open, so its program runs until it leaves.
+    runs: bool,
     done: bool,
+}
+
+impl Processor {
+    fn is_inside(&self, place: usize) -> bool {
+        self.inside.is_some_and(|key| key.place() == place)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -430,6 +455,13 @@ impl World {
         if open != (life == Some(Life::Live)) {
             self.blame(|| format!("CPU {me} is told {open} about {key:x?}, which is {life:?}"));
         }
+        self.cpus[me].runs = open;
+    }
+
+    /// How many mappings the call of this CPU has removed until now.
+    fn removed_by(&self, cpu: usize) -> usize {
+        let call = self.cpus[cpu].call.as_ref();
+        call.map_or(0, |call| call.removed as usize)
     }
 
     fn space(&self, key: SpaceKey) -> Option<&(SpaceKey, SpaceId, AreaId, Life)> {
@@ -508,6 +540,75 @@ impl World {
         rules
     }
 
+    /// The rule for which this mapping refuses a discard.
+    fn keeps(&self, m: &vm::Mapping) -> Option<VmError> {
+        match m.ceiling.contains(Perm::RW.needs()) {
+            false => Some(VmError::Rights),
+            true => (!self.is_private(m.object)).then_some(VmError::Rule),
+        }
+    }
+
+    /// The pages that a discard can take out in a range: the object, the first and the end.
+    fn shown(&self, space: SpaceKey, span: Span) -> Vec<(ObjectId, u64, u64)> {
+        let part = |m: &vm::Mapping| {
+            let number = |at: u64| (m.offset + (at - m.start)) / PAGE;
+            let (first, end) = (span.0.max(m.start), span.1.min(m.end));
+            (m.object, number(first), number(end))
+        };
+        let open = |m: &&vm::Mapping| self.keeps(m).is_none();
+        self.meets(space, span).filter(open).map(part).collect()
+    }
+
+    /// After each step: what the range of each discard shows now, and what of the pages that it
+    /// has to take out has been there without a break.
+    fn follow_discards(&mut self) {
+        for cpu in 0..self.cpus.len() {
+            let Some(mut call) = self.cpus[cpu].call.take() else {
+                continue;
+            };
+            if let What::Discard(space, span) = call.what {
+                call.reach.extend(self.shown(space, span));
+                let id = self.space(space).map(|space| space.1);
+                call.owed.retain(|&(page, key)| {
+                    let found = id.and_then(|id| self.mapped(id, page));
+                    let same = found.is_some_and(|(m, number)| (m.object, number) == key);
+                    same && self.backing.contains_key(&key)
+                });
+            }
+            self.cpus[cpu].call = Some(call);
+        }
+    }
+
+    /// A discard takes this page out of its object. It has to be one that its range has shown, and
+    /// no CPU gets to it through the space of the object any more.
+    fn discarded(&mut self, cpu: usize, call: &Call, (object, page): (ObjectKey, u64)) {
+        let Some((id, owner)) = self.object(object).map(|o| (o.id, o.owner)) else {
+            return self.blame(|| format!("CPU {cpu} discards page {page} of {object:?}"));
+        };
+        let shown =
+            |&(of, first, end): &(ObjectId, u64, u64)| of == id && contains((first, end), page);
+        let is_asked = matches!(call.what, What::Discard(..)) && call.reach.iter().any(shown);
+        let frame = self.backing.remove(&(id, page));
+        self.values.remove(&(id, page));
+        let gone = self.model.vmo_discard(id, page, 1);
+        if !is_asked || gone != Ok(usize::from(frame.is_some())) {
+            let what = call.what;
+            self.blame(|| {
+                format!("CPU {cpu}: {what:x?} discards page {page} of {id:?}, reference {gone:?}")
+            });
+        }
+        let (Some(frame), Some(owner)) = (frame, owner) else {
+            return;
+        };
+        let tables = self.installed(owner.place(), (0, USER_END)).into_iter();
+        let cached = self.cpus.iter().flat_map(|cpu| &cpu.tlb).copied();
+        let mut all = tables.map(|(.., entry)| entry).chain(cached);
+        let left = all.find(|entry| entry.place == owner.place() && entry.frame == frame);
+        if let Some(entry) = left {
+            self.blame(|| format!("CPU {cpu} has discarded page {page}, and one has {entry:x?}"));
+        }
+    }
+
     /// A map of a private object in another space, or while the object is mapped already.
     fn breaks_ownership(&self, what: &What) -> (bool, bool) {
         let What::Map(space, request) = what else {
@@ -536,7 +637,8 @@ impl World {
             What::Unmap(space, ..)
             | What::Protect(space, ..)
             | What::Fault(space, ..)
-            | What::Copy(space, ..) => self.life_of_space(*space) != Life::Live,
+            | What::Copy(space, ..)
+            | What::Discard(space, ..) => self.life_of_space(*space) != Life::Live,
             What::CloseRegion(region) => self.life_of_region(*region) == Life::Gone,
             What::DestroySpace(space) => self.life_of_space(*space) == Life::Gone,
             What::DestroyObject(object) | What::Load(object, _) | What::Seal(object) => {
@@ -978,19 +1080,40 @@ impl World {
                 }
             }
         }
+        let (mut owed, mut barred) = (Vec::new(), Vec::new());
+        if let What::Discard(space, span) = what {
+            for m in self.meets(space, span) {
+                barred.extend(self.keeps(m).map(|_| m.origin_gen));
+                let there = self.backing.range((m.object, 0)..(m.object, u64::MAX));
+                let there = there.map(|(&key, _)| {
+                    (
+                        m.start.wrapping_sub(m.offset).wrapping_add(key.1 * PAGE),
+                        key,
+                    )
+                });
+                let part = (span.0.max(m.start), span.1.min(m.end));
+                owed.extend(there.filter(|&(page, _)| contains(part, page)));
+            }
+        }
         self.cpus[cpu].cleared = false;
         self.cpus[cpu].copied = None;
         self.cpus[cpu].call = Some(Call {
             what,
             late,
             company,
+            visited: false,
             answer: None,
             removed: 0,
             leaves: Vec::new(),
             born: Vec::new(),
             copied: 0,
             bytes,
+            rules: Vec::new(),
+            reach: BTreeSet::new(),
+            owed,
+            barred,
         });
+        self.follow_discards();
     }
 
     fn ask_model(&mut self, what: &What) -> Answer {
@@ -1022,7 +1145,14 @@ impl World {
             }
             What::Protect(space, (start, end), perm) => {
                 let area = self.space(space).ok_or(VmError::Stale)?.2;
-                let changed = self.model.vm_protect(area, start, end - start, perm);
+                let before = self.model.mappings().count();
+                let changed = self.model.vm_protect(area, start, end - start, perm, alloc);
+                let after = self.model.mappings().count();
+                if before < after {
+                    self.count("protect that splits");
+                } else if after < before {
+                    self.count("protect that joins");
+                }
                 changed.map(|count| count as u64)
             }
             What::Fault(space, addr, access) => {
@@ -1052,6 +1182,10 @@ impl World {
                 self.backing.retain(|key, _| key.0 != object);
                 self.values.retain(|key, _| key.0 != object);
                 Ok(0)
+            }
+            What::Discard(space, span) => {
+                let rule = self.meets(space, span).find_map(|m| self.keeps(m));
+                rule.map_or(Ok(0), Err)
             }
             // See `fork`, `copy_step`, `copies` and `seal`.
             What::Fork(..) | What::Copy(..) | What::Load(..) | What::Seal(_) => Ok(0),
@@ -1212,12 +1346,16 @@ impl World {
             Step::Removed { space, start, end } => {
                 let met = self.meets(space, (start, end));
                 let owners: Vec<_> = met.map(|mapping| mapping.region).collect();
-                let region = match call.what {
-                    What::CloseRegion(key) => self.regions.iter().rev().find(|r| r.0 == key),
-                    _ => None,
+                // The end of a region leaves the mappings of every other one alone, and that of a space
+                // leaves the next space in its place alone.
+                let own = match call.what {
+                    What::CloseRegion(key) => {
+                        let region = self.regions.iter().rev().find(|r| r.0 == key);
+                        region.is_some_and(|region| owners.iter().all(|&owner| owner == region.1))
+                    }
+                    What::DestroySpace(key) => key == space,
+                    _ => true,
                 };
-                // The end of a region leaves the mappings of every other one alone.
-                let own = region.is_none_or(|region| owners.iter().all(|&owner| owner == region.1));
                 let removed = self.ask_model(&What::Unmap(space, (start, end)));
                 if removed != Ok(0) || !own {
                     self.blame(|| {
@@ -1228,6 +1366,7 @@ impl World {
                 let leaves = self.revoke(space.place(), (start, end));
                 call.leaves.push(leaves);
             }
+            Step::Discarded { object, page } => self.discarded(cpu, &call, (object, page)),
             Step::Answer if call.answer.is_some() => {
                 if self.slip != Slip::TwoSteps {
                     self.blame(|| format!("CPU {cpu}: {:x?} took effect twice", call.what));
@@ -1237,6 +1376,10 @@ impl World {
                 self.copy_step(cpu, &mut call, (space, span, access));
             }
             Step::Answer => {
+                if let What::Discard(space, span) = call.what {
+                    let met = self.meets(space, span);
+                    call.rules = met.filter_map(|m| self.keeps(m)).collect();
+                }
                 let broken = self.breaks_ownership(&call.what);
                 let mut answer = self.ask_model(&call.what);
                 if answer.is_ok() && broken != (false, false) {
@@ -1279,6 +1422,7 @@ impl World {
             }
         }
         self.cpus[cpu].call = Some(call);
+        self.follow_discards();
     }
 
     /// The fault has installed the one page that the object has there, or now has a copy of it there.
@@ -1331,6 +1475,24 @@ impl World {
             )
         };
         let right = match (&call.answer, got) {
+            // The mapping that refuses it is one of those in the range.
+            (Some(_), Err(error)) if matches!(call.what, What::Discard(..)) => {
+                self.count("discard that is refused");
+                call.rules.contains(&error)
+            }
+            // What is done has none of the pages that it had to take out, and nothing that refuses it.
+            // The rest has to wait for another CPU.
+            (None, Ok(done)) if let What::Discard(space, (start, end)) = call.what => {
+                let done = start + done;
+                if done < end {
+                    self.count("discard that waits");
+                }
+                let is_clean = call.owed.iter().all(|&(page, _)| page >= done);
+                let mut met = self.meets(space, (start, done));
+                let is_open = done == start || !met.any(|m| call.barred.contains(&m.origin_gen));
+                is_clean && is_open && (done == end || done < end && call.company)
+            }
+            (None, Err(VmError::Busy)) if matches!(call.what, What::Discard(..)) => false,
             // If several rules refuse it, either may be named.
             (Some(expected), _) => {
                 *expected == got
@@ -1358,10 +1520,19 @@ impl World {
                 call.company || self.refusals(&call.what).contains(&error)
             }
             (None, Ok(_) | Err(VmError::Overlap)) => false,
-            (None, Err(VmError::Stale)) => self.is_dead(&call.what),
+            (None, Err(VmError::Stale)) => {
+                if !call.late && matches!(call.what, What::DestroySpace(_)) {
+                    self.count("space that another call has ended");
+                }
+                self.is_dead(&call.what)
+            }
             (None, Err(VmError::Busy)) => {
                 self.count("busy");
+                if call.visited {
+                    self.count("busy with a program");
+                }
                 call.company
+                    || call.visited
                     || self.breaks_ownership(&call.what).1
                     || self.ask_model(&call.what) == got
             }
@@ -1379,21 +1550,22 @@ impl World {
                             | What::DestroySpace(_)
                             | What::DestroyObject(_)
                             | What::Seal(_)
+                            | What::Discard(..)
                     )
             }
             (None, Err(VmError::Limit)) => {
-                self.count("too many root slots");
-                match call.what {
+                let large = match call.what {
                     What::Map(_, r) => slots((r.start, r.start + r.len)) > MAX_LOCKED_ROOTS as u64,
-                    What::Protect(_, span, _) => slots(span) > MAX_LOCKED_ROOTS as u64,
-                    What::Unmap(space, span) => {
+                    What::Unmap(space, span) | What::Protect(space, span, _) => {
                         let met = self.meets(space, span);
                         let met = met.fold(span, |all, m| (all.0.min(m.start), all.1.max(m.end)));
                         call.company || slots(met) > MAX_LOCKED_ROOTS as u64
                     }
                     What::Fork(space, _) => call.company || self.is_full(space),
                     _ => false,
-                }
+                };
+                self.count(["too many mappings", "too many root slots"][usize::from(large)]);
+                large || self.ask_model(&call.what) == got
             }
             (None, Err(_)) => {
                 let expected = self.ask_model(&call.what);
@@ -1690,12 +1862,21 @@ impl Machine for Port {
         unreachable!("the programs of this lab have an address space of the judge");
     }
 
+    fn is_visited(&self, space: usize) -> bool {
+        self.world().cpus.iter().any(|cpu| cpu.is_inside(space))
+    }
+
     fn await_exits(&self, space: usize, pause: &mut dyn FnMut()) {
-        let inside = |cpu: &Processor| cpu.inside.is_some_and(|key| key.place() == space);
         loop {
-            let world = self.world();
-            if world.fault.is_some() || !world.cpus.iter().any(inside) {
+            let mut world = self.world();
+            let mut inside = world.cpus.iter().filter(|cpu| cpu.is_inside(space));
+            // One that has only come in is about to be told that it has to leave.
+            let runs = inside.clone().any(|cpu| cpu.runs);
+            if world.fault.is_some() || inside.next().is_none() {
                 return;
+            }
+            if runs {
+                return world.blame(|| "a close waits for a program".to_owned());
             }
             drop(world);
             pause();
@@ -1877,6 +2058,15 @@ impl Hardware for Board {
             .close(at.cpu, space, &mut || at.hook.yield_at("vm_shootdown"));
         // Until here a program that was inside could walk through it. No step lies between.
         self.world().tops[space].fill(Entry::Poison);
+    }
+
+    fn is_visited<M: IrqMask>(&self, at: At<'_, M>, space: usize) -> bool {
+        at.hook.yield_at("vm_visited");
+        let visited = self.spaces.is_visited(space);
+        if let Some(call) = self.world().cpus[at.cpu].call.as_mut() {
+            call.visited = visited;
+        }
+        visited
     }
 
     fn take_table(&self) -> Option<Sheet> {
@@ -2204,6 +2394,8 @@ struct Slots {
     objects: Vec<(ObjectKey, Rights)>,
     /// Nobody closes the first.
     regions: Vec<RegionKey>,
+    /// How far above [`HALVES`] a pair of parts has the mapping of the first space.
+    up: u64,
 }
 
 struct Script<'a, M: IrqMask> {
@@ -2247,6 +2439,37 @@ fn whole((object, rights): (ObjectKey, Rights), region: RegionKey) -> Request {
     }
 }
 
+/// End something slice by slice, as its owner does. CPU 0 takes one mapping out at a time, and each of
+/// the others one more than the CPU before it. The answer is how many went in all.
+fn in_slices<T, M: IrqMask>(
+    core: &VmCore<Board>,
+    at: At<'_, M>,
+    slip: Slip,
+    mut next: impl FnMut(usize) -> Result<Slice<T>, VmError>,
+) -> Result<usize, VmError> {
+    let (most, mut all) = (at.cpu + 1, 0);
+    loop {
+        let before = core.hardware().world().removed_by(at.cpu);
+        let got = next(most);
+        let mut world = core.hardware().world();
+        let went = world.removed_by(at.cpu) - before;
+        let told = got.as_ref().map_or(0, |slice| slice.mappings);
+        let idle = got.as_ref().is_ok_and(|slice| slice.end.is_none()) && went == 0;
+        if world.fault.is_none() && (told != went || went > most || idle) {
+            let cpu = at.cpu;
+            world.blame(|| format!("CPU {cpu}: {told} of at most {most} went, and really {went}"));
+        }
+        let slice = got?;
+        all += slice.mappings;
+        if slice.end.is_some() || slip == Slip::OneSlice || world.fault.is_some() {
+            return Ok(all);
+        }
+        world.count("slice");
+        drop(world);
+        at.hook.yield_at("vm_slice");
+    }
+}
+
 /// Make a call, and let the judge see its beginning and its end.
 fn call<M: IrqMask>(
     core: &VmCore<Board>,
@@ -2272,7 +2495,7 @@ fn call<M: IrqMask>(
             unmapped.map(|()| 0)
         }
         What::Protect(space, (start, end), perm) => core
-            .protect(at, space, start, end - start, perm)
+            .protect(at, space, start, end - start, perm, alloc)
             .map(|count| count as u64),
         What::Fault(space, addr, access) => {
             core.fault(at, space, addr, access, alloc)
@@ -2284,10 +2507,19 @@ fn call<M: IrqMask>(
                     Resolved::Parked => 4,
                 })
         }
-        What::CloseRegion(region) => core
-            .region_close(at, region, alloc)
-            .map(|removed| removed as u64),
-        What::DestroySpace(space) => core.space_destroy(at, space, alloc).map(|()| 0),
+        What::CloseRegion(region) => in_slices(core, at, slip, |most| {
+            core.region_close(at, region, most, alloc)
+        })
+        .map(|removed| removed as u64),
+        What::DestroySpace(space) => in_slices(core, at, slip, |most| {
+            let slice = core.space_destroy(at, space, most, alloc)?;
+            if slice.end.as_ref().is_some_and(|gone| gone.space() != space) {
+                let mut world = core.hardware().world();
+                world.blame(|| format!("the end of {space:x?} names another space"));
+            }
+            Ok(slice)
+        })
+        .map(|_| 0),
         What::DestroyObject(object) => core.object_destroy(at, object).map(|()| 0),
         What::Fork(space, region) => core.fork(at, space, region, alloc).map(|forked| {
             let mut world = core.hardware().world();
@@ -2331,6 +2563,11 @@ fn call<M: IrqMask>(
             core.hardware().world().name_sealed(at.cpu, made);
             0
         }),
+        What::Discard(space, (start, end)) => {
+            let done = core.discard(at, space, start, end - start);
+            let all = slip == Slip::ShortDiscard;
+            done.map(|done| if all { end - start } else { done })
+        }
     };
     let closes = matches!(what, What::CloseRegion(_) | What::DestroySpace(_));
     let got = if slip == Slip::EarlyClose && closes && got == Err(VmError::Busy) {
@@ -2418,7 +2655,9 @@ impl<M: IrqMask> Script<'_, M> {
                 let open = is_open();
                 self.world().told(me, space, open);
                 let reached = open.then(|| self.reaches(place, page, access));
-                self.world().cpus[me].inside = None;
+                let mut world = self.world();
+                world.cpus[me].runs = false;
+                world.cpus[me].inside = None;
                 reached
             });
             match reached {
@@ -2517,13 +2756,18 @@ impl<M: IrqMask> Script<'_, M> {
         }
     }
 
-    /// Put something new where the scripts found something that is gone.
-    fn revive(&mut self) {
+    /// Put something new where the scripts found something that is gone. No new space begins below
+    /// `from`.
+    fn revive(&mut self, from: u64) {
         let budget = match self.campaign {
             Campaign::Short => 24 * PAGE,
             _ => u64::MAX,
         };
-        let pick = self.below(3) as usize;
+        let mut pick = self.below(3) as usize;
+        if self.campaign == Campaign::Pairs {
+            // A part ends the last region and waits until nothing has its home there.
+            pick %= 2;
+        }
         let mut slots = self.slots();
         let mut world = self.world();
         for at in 1..slots.regions.len() {
@@ -2565,7 +2809,7 @@ impl<M: IrqMask> Script<'_, M> {
         for at in 0..slots.spaces.len().min(2) {
             if world.life_of_space(slots.spaces[at]) == Life::Gone {
                 drop(world);
-                self.new_space(&mut slots.spaces[at], home);
+                self.new_space(&mut slots.spaces[at], home, from);
                 world = self.world();
             }
         }
@@ -2606,9 +2850,10 @@ impl<M: IrqMask> Script<'_, M> {
         }
     }
 
-    fn new_space(&self, slot: &mut SpaceKey, home: RegionKey) {
+    fn new_space(&self, slot: &mut SpaceKey, home: RegionKey, from: u64) {
         // This one asks the machine for a top table.
-        let (start, end) = self.world().ends;
+        let (first, end) = self.world().ends;
+        let start = first.max(from);
         let made = self.core.space_create(home, start, end);
         let mut world = self.world();
         match made {
@@ -2622,6 +2867,9 @@ impl<M: IrqMask> Script<'_, M> {
                     world.blame(|| format!("{key:?} in a region that is closed"));
                 }
                 world.spaces.push((key, space, area, Life::Live));
+                if start != first {
+                    world.count("space that begins elsewhere");
+                }
                 *slot = key;
             }
             Err(VmError::Limit) => {}
@@ -2669,7 +2917,7 @@ impl<M: IrqMask> Script<'_, M> {
     /// One step of the mixed script.
     fn act(&mut self) {
         let closes = matches!(self.campaign, Campaign::Mixed | Campaign::Short);
-        let dice = self.below(if closes { 124 } else { 84 });
+        let dice = self.below(if closes { 132 } else { 84 });
         let pick = self.below(1 << 20) as usize;
         let (space, object, region) = {
             let (slots, world) = (self.slots(), self.world());
@@ -2775,6 +3023,10 @@ impl<M: IrqMask> Script<'_, M> {
                     self.make(What::Seal(object.0));
                 }
             }
+            124.. => {
+                let range = self.range();
+                self.discard(space, range);
+            }
             119.. => {
                 let slot = OURS - 1;
                 let start = [ROOT - 2 * PAGE, ROOT, 9 * ROOT][self.below(3) as usize];
@@ -2782,7 +3034,7 @@ impl<M: IrqMask> Script<'_, M> {
             }
             _ => {}
         }
-        self.revive();
+        self.revive(USER_START);
     }
 
     /// Copy until the end, or until the program could not go on either.
@@ -2803,6 +3055,20 @@ impl<M: IrqMask> Script<'_, M> {
                 }
                 Err(_) => return,
             }
+        }
+    }
+
+    /// Discard until the end, or until something in the range refuses it.
+    fn discard(&mut self, space: SpaceKey, mut span: Span) {
+        while let Ok(done) = self.call(What::Discard(space, span)) {
+            span.0 += done;
+            if span.0 >= span.1 {
+                return self.world().count("discard");
+            }
+            if self.world().fault.is_some() {
+                return;
+            }
+            self.at.hook.yield_at("vm_idle");
         }
     }
 
@@ -2871,16 +3137,31 @@ impl<M: IrqMask> Script<'_, M> {
             3 => What::Protect(space, HALVES, Perm::R),
             4 => What::Map(space, whole(object, other)),
             5 => What::CloseRegion(region),
-            6 => return self.destroy_space(space),
+            6 | 13 => {
+                self.destroy_space(space);
+                // The next one comes into the place at once, with a mapping of its own. Whoever is still
+                // ending the first leaves that alone, also if the next one begins in another root slot.
+                let up = if part == 13 { ROOT } else { 0 };
+                self.revive(up);
+                self.slots().up = up;
+                let request = whole(object, other);
+                let start = request.start + up;
+                What::Map(self.slots().spaces[0], Request { start, ..request })
+            }
             7 => What::Fault(space, ROOT - 5 * LEAF, Access::Read),
-            8 => return self.take_away(space, object.0),
+            8 => return self.take_away(object.0),
+            9 => {
+                let middle = (ROOT - LEAF, ROOT + LEAF);
+                self.make(What::Protect(space, middle, Perm::R));
+                What::Protect(space, middle, Perm::RW)
+            }
             _ => {
                 let mut world = self.world();
                 let cpu = &mut world.cpus[self.at.cpu];
-                if part > 9 {
+                if part > 10 {
                     cpu.tlb.clear();
                 }
-                if part > 10 {
+                if part > 11 {
                     cpu.near.clear();
                 }
                 drop(world);
@@ -2963,7 +3244,11 @@ impl<M: IrqMask> Script<'_, M> {
         };
         match part {
             0 => self.touch(space, ROOT, Access::Write),
-            1 => self.touch(space, ROOT + PAGE, Access::Write),
+            1 => {
+                for page in [ROOT + PAGE, ROOT + 2 * PAGE] {
+                    self.touch(space, page, Access::Write);
+                }
+            }
             2 | 11 => {
                 if part == 11 {
                     self.world().cpus[self.at.cpu].tlb.clear();
@@ -3024,6 +3309,10 @@ impl<M: IrqMask> Script<'_, M> {
             12 => {
                 self.make(What::Fault(space, ROOT, Access::Write));
                 self.touch(space, ROOT, Access::Read);
+            }
+            13 => {
+                self.discard(space, (ROOT - LEAF, ROOT + LEAF));
+                self.touch(space, ROOT + PAGE, Access::Read);
             }
             _ => {
                 self.touch(space, 2 * ROOT, Access::Write);
@@ -3126,12 +3415,18 @@ impl<M: IrqMask> Script<'_, M> {
 
     /// The object goes, and then the region that pays for its pages. The next one in that place
     /// comes at once.
-    fn take_away(&mut self, space: SpaceKey, object: ObjectKey) {
+    fn take_away(&mut self, object: ObjectKey) {
         let payer = self.slots().regions[2];
         for what in [What::DestroyObject(object), What::CloseRegion(payer)] {
             loop {
                 if matches!(what, What::DestroyObject(_)) {
-                    self.make(What::Unmap(space, HALVES));
+                    // Another CPU can end the space and map the object in the next one, perhaps
+                    // further up.
+                    let (space, up) = {
+                        let slots = self.slots();
+                        (slots.spaces[0], slots.up)
+                    };
+                    self.make(What::Unmap(space, (HALVES.0 + up, HALVES.1 + up)));
                 }
                 if self.call(what) != Err(VmError::Busy) || self.world().fault.is_some() {
                     break;
@@ -3140,7 +3435,7 @@ impl<M: IrqMask> Script<'_, M> {
                 self.at.hook.yield_at("vm_idle");
             }
         }
-        self.revive();
+        self.revive(USER_START);
     }
 
     /// Make a call, and count it if it was not refused.
@@ -3158,7 +3453,10 @@ impl<M: IrqMask> Script<'_, M> {
             world.count("end of a space with a program");
         }
         drop(world);
-        self.make(What::DestroySpace(space));
+        let what = What::DestroySpace(space);
+        if self.insist(what).is_ok() {
+            self.world().count(what.class());
+        }
     }
 }
 
@@ -3284,8 +3582,9 @@ pub fn crowded_region() -> Result<(usize, bool), VmError> {
 }
 
 /// Ask a core that has a place for one space and one object for what it does not have: more places, code
-/// that is not in the image, and addresses beyond the last root slot. Then end all that there is. A region
-/// can only close if no refused call has left something there. `Err` names the first wrong answer.
+/// that is not in the image, and addresses that no root slot of a space reaches. One space after the other
+/// comes into the place, and each begins in another root slot. Then end all that there is. A region can only
+/// close if no refused call has left something there. `Err` names the first wrong answer.
 pub fn small_core() -> Result<(), String> {
     let (alloc, mask) = (&mut unlimited(), Nest::default());
     let places = Places {
@@ -3298,10 +3597,16 @@ pub fn small_core() -> Result<(), String> {
     let core = VmCore::try_new(machine(1, false, true, Slip::None), places, alloc);
     let core = core.map_err(failed)?;
     let region = core.region_create(u64::MAX).map_err(failed)?;
-    let right = |what: String, got: Result<(), VmError>, want| match got == want {
-        true => Ok(()),
-        false => Err(format!("{what}: {got:?} and not {want:?}")),
-    };
+    fn right<T: core::fmt::Debug + PartialEq>(
+        what: String,
+        got: Result<T, VmError>,
+        want: Result<T, VmError>,
+    ) -> Result<(), String> {
+        match got == want {
+            true => Ok(()),
+            false => Err(format!("{what}: {got:?} and not {want:?}")),
+        }
+    }
     let code = |(first, pages)| {
         let got = core.code_create(region, first, pages);
         (
@@ -3319,39 +3624,220 @@ pub fn small_core() -> Result<(), String> {
         let (what, got) = code(part);
         right(what, got, Err(VmError::Range))?;
     }
-    let (object, _) = core.object_create(region, 1, None).map_err(failed)?;
+    let (object, rights) = core.object_create(region, 1, None).map_err(failed)?;
     let (what, got) = code((0, 1));
     right(what, got, Err(VmError::Limit))?;
     let more = core.object_create(region, 1, None).map(drop);
     right("one more object".into(), more, Err(VmError::Limit))?;
 
-    let space = core.space_create(region, USER_START, 2 * ROOT);
-    let space = space.map_err(failed)?;
-    let more = core.space_create(region, USER_START, 2 * ROOT).map(drop);
-    right("one more space".into(), more, Err(VmError::Limit))?;
-    for addr in [
-        2 * ROOT - PAGE,
-        2 * ROOT,
-        3 * ROOT,
-        USER_END - PAGE,
-        u64::MAX,
-    ] {
-        let got = core.fault(rest(&mask), space, addr, Access::Read, alloc);
-        let mapping = core.mapping_at(rest(&mask), space, addr);
-        let event = matches!(got, Ok(Resolved::Event(vm::FaultEvent::NoMapping)));
-        if !event || !matches!(mapping, Ok(None)) {
-            return Err(format!("address {addr:#x}: {got:?} and {mapping:?}"));
+    for first in [0, 3, USER_END / ROOT - 2, 1] {
+        let (start, end) = ((first * ROOT).max(USER_START), (first + 2) * ROOT);
+        let what = format!("a space from root slot {first} on");
+        if first != 0 {
+            let more = core.space_create(region, start - PAGE, end);
+            right(
+                format!("{what} and one page more"),
+                more,
+                Err(VmError::Limit),
+            )?;
         }
+        let space = core.space_create(region, start, end).map_err(failed)?;
+        let more = core.space_create(region, start, end).map(drop);
+        right("one more space".into(), more, Err(VmError::Limit))?;
+        // Its last page, then nothing before and behind.
+        let request = Request {
+            start: end - PAGE,
+            len: PAGE,
+            ..whole((object, rights), region)
+        };
+        right(
+            what.clone(),
+            core.map(rest(&mask), space, &request, alloc),
+            Ok(()),
+        )?;
+        let got = core.fault(rest(&mask), space, end - PAGE, Access::Write, alloc);
+        // The object keeps its page, so only the first space brings one.
+        let committed = first == 0;
+        let there = got == Ok(Resolved::Mapped { committed });
+        let mapping = core.mapping_at(rest(&mask), space, end - PAGE);
+        if !there || !matches!(mapping, Ok(Some(m)) if m.start == end - PAGE) {
+            return Err(format!("{what}: {got:?} and {mapping:?}"));
+        }
+        let outside = [0, PAGE, start - PAGE, end, end + ROOT, USER_END, u64::MAX];
+        let within = [start, end - 2 * PAGE];
+        for addr in outside.into_iter().chain(within) {
+            let got = core.fault(rest(&mask), space, addr, Access::Read, alloc);
+            let mapping = core.mapping_at(rest(&mask), space, addr);
+            let event = matches!(got, Ok(Resolved::Event(vm::FaultEvent::NoMapping)));
+            if !event || !matches!(mapping, Ok(None)) {
+                return Err(format!("{what}, {addr:#x}: {got:?} and {mapping:?}"));
+            }
+        }
+        let ended = core.space_destroy(rest(&mask), space, 1, alloc);
+        let ended = ended.map(|slice| (slice.mappings, slice.end.map(|gone| gone.space())));
+        right(format!("the end of {what}"), ended, Ok((1, Some(space))))?;
+        // Whoever still has the old id finds nothing, wherever the next space begins.
+        let late = core.mapping_at(rest(&mask), space, end - PAGE).map(drop);
+        right(format!("{what} after its end"), late, Err(VmError::Stale))?;
     }
     let ended = core.object_destroy(rest(&mask), object);
     right("the end of the object".into(), ended, Ok(()))?;
     let (key, _) = core.code_create(region, CODE - 1, 1).map_err(failed)?;
     let ended = core.object_destroy(rest(&mask), key);
     right("the end of the code".into(), ended, Ok(()))?;
-    let ended = core.space_destroy(rest(&mask), space, alloc);
-    right("the end of the space".into(), ended, Ok(()))?;
-    let ended = core.region_close(rest(&mask), region, alloc).map(drop);
-    right("the end of the region".into(), ended, Ok(()))
+    let ended = core.region_close(rest(&mask), region, 1, alloc);
+    let all = Slice {
+        mappings: 0,
+        end: Some(()),
+    };
+    right("the end of the region".into(), ended, Ok(all))
+}
+
+/// Discard across every border at which a discard has to stop and go on: the end of a leaf table and that of a
+/// node of the index, which are different pages here, a gap between two mappings, and a node that the object
+/// does not have. What lies beside the range stays. Then try it where the handle cannot write, and in an object
+/// that others can map. The reference judges each step.
+pub fn discards_across_borders() -> Result<Outcome, VmError> {
+    const PAGES: u64 = FANOUT as u64 + 188;
+    let mask = Nest::default();
+    let board = machine(1, false, true, Slip::None);
+    let mut core = VmCore::try_new(board, PLACES, &mut unlimited())?;
+    let slots = first_slots(&core, Campaign::OnePage, 1)?;
+    let (space, region) = (slots.spaces[0], slots.regions[1]);
+    let go = |what| call(&core, rest(&mask), what, &mut unlimited());
+    let map = |start, (object, rights), pages, perm| {
+        let request = Request {
+            start,
+            len: pages * PAGE,
+            perm,
+            ..whole((object, rights), region)
+        };
+        go(What::Map(space, request))
+    };
+    let touch = |start: u64, pages: &[u64], access| {
+        pages.iter().try_for_each(|page| {
+            let word = start + page * PAGE;
+            go(What::Copy(space, (word, word + WORD), access)).map(drop)
+        })
+    };
+    let refused = |span, error| match go(What::Discard(space, span)) {
+        Err(got) if got == error => Ok(()),
+        _ => Err(VmError::Busy),
+    };
+
+    // The leaf table ends in front of page 412, and the node behind page 511.
+    let first = 2 * ROOT + 100 * PAGE;
+    let own = new_object(&core, 0, PAGES, Some(space))?;
+    map(first, own, PAGES, Perm::RW)?;
+    let pages = [0, 1, 411, 412, 511, 512, PAGES - 2, PAGES - 1];
+    touch(first, &pages, Access::Write)?;
+    go(What::Discard(
+        space,
+        (first + PAGE, first + (PAGES - 1) * PAGE),
+    ))?;
+    touch(first, &pages, Access::Read)?;
+
+    // A gap, and then an object of which only the second node is there.
+    let behind = first + (PAGES + 10) * PAGE;
+    let sparse = new_object(&core, 0, PAGES, Some(space))?;
+    map(behind, sparse, PAGES, Perm::RW)?;
+    touch(behind, &[600], Access::Write)?;
+    touch(first, &pages, Access::Write)?;
+    go(What::Discard(space, (first + PAGE, behind + PAGES * PAGE)))?;
+    touch(first, &pages, Access::Read)?;
+    touch(behind, &[0, 600], Access::Read)?;
+
+    // The program could not write what it finds then, or others would find it.
+    let start = behind + (PAGES + 10) * PAGE;
+    let (closed, _) = new_object(&core, 0, 4, Some(space))?;
+    map(start, (closed, Rights::MAP_READ), 4, Perm::R)?;
+    let open = start + 4 * PAGE;
+    map(open, new_object(&core, 0, 4, None)?, 4, Perm::RW)?;
+    touch(start, &[0, 1], Access::Read)?;
+    touch(open, &[0, 1], Access::Write)?;
+    refused((start, open), VmError::Rights)?;
+    refused((open, open + 4 * PAGE), VmError::Rule)?;
+    refused((behind, start + PAGE), VmError::Rights)?;
+    touch(open, &[0, 1], Access::Read)?;
+    compare(&core, &[first, behind, start, open]);
+    clean_up(&mut core);
+    let outcome = core.hardware().world().outcome();
+    Ok(outcome)
+}
+
+/// Split mappings and put them together again. After each step both have the same parts and charge the same
+/// for them: when parts differ in what they allow, when they are alike again, when a part reaches beyond the
+/// root slots of the call, and when the space has room for one more mapping but the call needs two.
+pub fn parts_of_mappings() -> Result<Outcome, VmError> {
+    let mask = Nest::default();
+    let board = machine(1, false, true, Slip::None);
+    let mut core = VmCore::try_new(board, PLACES, &mut unlimited())?;
+    let slots = first_slots(&core, Campaign::OnePage, 1)?;
+    let (space, region) = (slots.spaces[0], slots.regions[1]);
+    let go = |what| call(&core, rest(&mask), what, &mut unlimited());
+    let object = new_object(&core, 0, 1 << 30, None)?;
+    let map = |start, len| {
+        let request = Request {
+            start,
+            len,
+            ..whole(object, region)
+        };
+        go(What::Map(space, request))
+    };
+    go(What::Unmap(space, HALVES))?;
+    // In one root slot, and across four of them.
+    for (start, end, cut) in [
+        (
+            2 * ROOT,
+            2 * ROOT + 8 * PAGE,
+            (2 * ROOT + 2 * PAGE, 2 * ROOT + 5 * PAGE),
+        ),
+        (4 * ROOT, 8 * ROOT, (5 * ROOT + LEAF, 5 * ROOT + 2 * LEAF)),
+    ] {
+        let (from, to) = cut;
+        let edges = [5 * ROOT, 6 * ROOT, 6 * ROOT - PAGE, 7 * ROOT];
+        let mut pages = vec![start, from - PAGE, from, to - PAGE, to, end - PAGE];
+        pages.extend(
+            edges
+                .into_iter()
+                .filter(|page| contains((start, end), *page)),
+        );
+        let protect = |span, perm| {
+            go(What::Protect(space, span, perm))?;
+            compare(&core, &pages);
+            Ok::<(), VmError>(())
+        };
+        map(start, end - start)?;
+        go(What::Fault(space, to, Access::Write))?;
+        protect(cut, Perm::R)?;
+        protect(cut, Perm::RW)?;
+        protect((start, to), Perm::R)?;
+        protect((from, end), Perm::R)?;
+        protect((start, end), Perm::RW)?;
+        go(What::Unmap(space, (start, end)))?;
+        compare(&core, &pages);
+    }
+
+    // One more mapping has room, and both cuts are in the last one.
+    let last = 9 * ROOT;
+    map(last, 8 * PAGE)?;
+    for at in 1..vm::MAX_SPACE_MAPPINGS as u64 - 1 {
+        map(last + 16 * at * PAGE, PAGE)?;
+    }
+    let both = (last + 2 * PAGE, last + 5 * PAGE);
+    if go(What::Protect(space, both, Perm::R)) != Err(VmError::Limit) {
+        return Err(VmError::Busy);
+    }
+    let pages = [last, both.0, both.1, last + 7 * PAGE];
+    compare(&core, &pages);
+    go(What::Protect(space, (last, both.1), Perm::R))?;
+    compare(&core, &pages);
+    if map(last + 8 * PAGE, PAGE) != Err(VmError::Limit) {
+        return Err(VmError::Busy);
+    }
+    clean_up(&mut core);
+    let outcome = core.hardware().world().outcome();
+    Ok(outcome)
 }
 
 /// Load a program that needs two nodes of the index, and run every page of it. As long as nobody has loaded
@@ -3603,6 +4089,7 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
         spaces: Vec::new(),
         objects: Vec::new(),
         regions: Vec::new(),
+        up: 0,
     };
     for _ in 0..regions {
         let key = core.region_create(limit)?;
@@ -3831,7 +4318,7 @@ fn rest(mask: &Nest) -> At<'_, Nest> {
 fn clean_up(core: &mut VmCore<Board>) {
     CPU.set(0);
     take_apart(core, Life::Closing);
-    compare(core);
+    compare(core, &[]);
     census(core);
     core.hardware().compare_tables();
     take_apart(core, Life::Live);
@@ -3891,8 +4378,8 @@ fn census(core: &mut VmCore<Board>) {
     }
 }
 
-/// Both have the same mappings, and both charge the same for them.
-fn compare(core: &VmCore<Board>) {
+/// Both have the same mappings at the edges and at these pages, and both charge the same for them.
+fn compare(core: &VmCore<Board>, more: &[u64]) {
     let mask = Nest::default();
     let mut world = core.hardware().world();
     let spaces: Vec<_> = world
@@ -3903,7 +4390,8 @@ fn compare(core: &VmCore<Board>) {
         .collect();
     for (key, id, ..) in spaces {
         let ends = EDGES.iter().flat_map(|&edge| [edge - PAGE, edge]);
-        for page in ends.chain([9 * ROOT - PAGE, 9 * ROOT, USER_START]) {
+        let ends = ends.chain([9 * ROOT - PAGE, 9 * ROOT, USER_START]);
+        for page in ends.chain(more.iter().copied()) {
             drop(world);
             let found = core.mapping_at(rest(&mask), key, page);
             world = core.hardware().world();

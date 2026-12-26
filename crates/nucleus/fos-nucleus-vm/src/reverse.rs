@@ -9,7 +9,9 @@
 //! mapping lock so a concurrent same-address replacement is never clobbered.
 
 use crate::locking::LockKind;
-use crate::{CensusFault, MappingId, ObjectId, Perm, Seed, SpaceId, Vm, VmError};
+use crate::{
+    CensusFault, Mapping, MappingId, ObjectId, Perm, Seed, SpaceId, Vm, VmError, overlaps,
+};
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 
@@ -25,6 +27,14 @@ pub struct ReverseEntry {
     /// Stable pre-split origin generation so a middle-split `vm_unmap` cannot let
     /// the surviving right half escape an in-flight reverse walk.
     pub origin_gen: u64,
+}
+
+impl ReverseEntry {
+    /// Whether this mapping still has a page of what was listed here.
+    fn is_part(&self, object: ObjectId, m: &Mapping) -> bool {
+        (m.space, m.object, m.origin_gen) == (self.space, object, self.origin_gen)
+            && overlaps((m.start, m.end), (self.start, self.end))
+    }
 }
 
 /// Operation applied to each validated mapping during a reverse walk.
@@ -214,8 +224,15 @@ impl Vm {
         walk.cursor += 1;
 
         self.locks.begin_op();
+        // A `vm_protect` can have split what the walk saw, and joined it to other parts.
+        let (mut start, mut end) = (entry.start, entry.end);
+        for (_, m) in self.mappings() {
+            if entry.is_part(walk.object, m) {
+                (start, end) = (start.min(m.start), end.max(m.end));
+            }
+        }
         let slots = match self.space(entry.space) {
-            Ok(sp) => Some(self.root_slot_range(sp.granule, entry.start, entry.end)),
+            Ok(sp) => Some(self.root_slot_range(sp.granule, start, end)),
             Err(_) => None,
         };
         if let Some((first, last)) = slots {
@@ -274,10 +291,10 @@ impl Vm {
             }
         } else {
             // Safe path: revalidate space, object, and pre-split `origin_gen` across all
-            // surviving pieces strictly inside the already-locked `[entry.start, entry.end)`.
-            // A concurrent trim or middle-split `vm_unmap` preserves `origin_gen` so no
-            // surviving split half can escape `Unmap`, `WriteProtect`, or `InvalidateTranslations`,
-            // while same-address replacements or `vm_move` targets mint a new `origin_gen`.
+            // surviving pieces that meet `[entry.start, entry.end)`. All of them are locked.
+            // A concurrent trim, split or join preserves `origin_gen`, so no page of the
+            // entry can escape `Unmap`, `WriteProtect`, or `InvalidateTranslations`, while
+            // same-address replacements or `vm_move` targets mint a new `origin_gen`.
             let mut first_applied: Option<(MappingId, SpaceId, u64)> = None;
             let total_mappings = self.mappings.len();
             for i in 0..total_mappings {
@@ -285,12 +302,7 @@ impl Vm {
                 let Some(m) = self.mapping(mid).copied() else {
                     continue;
                 };
-                if m.space != entry.space
-                    || m.object != walk.object
-                    || m.origin_gen != entry.origin_gen
-                    || m.start < entry.start
-                    || m.end > entry.end
-                {
+                if !entry.is_part(walk.object, &m) {
                     continue;
                 }
                 match action {

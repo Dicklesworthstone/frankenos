@@ -153,6 +153,8 @@ pub trait Machine {
     /// Processor `cpu` is inside this space from now on, or has left the last one. Every processor sees
     /// that when this returns ([`Visit`]).
     fn say_inside(&self, cpu: usize, space: Option<usize>);
+    /// Whether a processor is inside this space.
+    fn is_visited(&self, space: usize) -> bool;
     /// Return when each processor that is inside the space now has left once. `pause` is called while
     /// it waits.
     fn await_exits(&self, space: usize, pause: &mut dyn FnMut());
@@ -299,6 +301,11 @@ impl Visit {
 
     pub fn is_inside(&self, place: usize) -> bool {
         self.0.load(SeqCst) & (Self::LEFT - 1) == place as u64 + 1
+    }
+
+    /// Whether one of these processors is inside.
+    pub fn any(visits: &[Self], place: usize) -> bool {
+        visits.iter().any(|visit| visit.is_inside(place))
     }
 
     /// Return when each processor that is inside now has left once. `call` interrupts one, which ends
@@ -716,6 +723,13 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
         let done = root.map(run);
         self.machine.say_inside(cpu, None);
         done
+    }
+
+    /// Whether a processor is inside this space. If the answer of `is_open` is no by then and nobody is
+    /// inside, no program runs there from now on. A processor can still come in, but only to be told that
+    /// it has to leave.
+    pub fn is_visited(&self, place: usize) -> bool {
+        self.machine.is_visited(place)
     }
 
     /// The root for a processor that has said it is inside.

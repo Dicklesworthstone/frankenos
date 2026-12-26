@@ -275,6 +275,10 @@ impl Machine for Memory {
         }
     }
 
+    fn is_visited(&self, space: usize) -> bool {
+        Visit::any(&VISITS, space)
+    }
+
     fn await_exits(&self, space: usize, pause: &mut dyn FnMut()) {
         Visit::end_all(&VISITS, space, |_| {}, &mut || {
             pause();
