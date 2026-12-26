@@ -19,9 +19,12 @@
 
 For the G1 QEMU run, supply the existing FRM FAT16 validation volume to
 `fos-image build --qemu-esp PATH --expected-esp SHA256`. Keep the compact
-512 KiB layout for offline tests. The QEMU layout places two 6144-sector
-ESPs at LBAs 2048 and 8192, followed by both slots, both journals, Witness,
-the vault, the recovery log and DATA. Preserve the prepared ESP bytes in
+512 KiB layout for offline tests. The QEMU layout places two 16384-sector
+ESPs at LBAs 2048 and 18432, followed by both slots, both journals, Witness,
+the vault, the recovery log and DATA. The FRM guests' own disks use an ESP of
+the same size. Its 8 MiB hold the loader and the probe files. A harness that
+gets a larger loader fails before the first guest and names both sizes
+(`fos-ourhk`). Preserve the prepared ESP bytes in
 A. Relocate the hidden-sector field for B. Check the input length, digest,
 FAT geometry, mirror and architecture of the fallback EFI application.
 `--init` seals `/sbin/init` in the slot bootfs as in the compact profile.
@@ -35,7 +38,7 @@ program on the data volume](boot.md#a-pinned-linux-program-on-the-data-volume)
 and the SHA-256 of `FILE`, a static program for the image's ISA of at most
 8 MiB. Each `--program-arg TEXT` after it seals one argument. It does not put
 the file on the volume. A slot takes `--init` or `--program`, never both.
-`verify` reports the pin it read back. The QEMU image is 16 MiB, so DATA has
+`verify` reports the pin it read back. The QEMU image is 26 MiB, so DATA has
 room for the largest program.
 
 Seal the two whole-volume SHA-256 digests in A then B order in the read-only

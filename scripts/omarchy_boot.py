@@ -1423,7 +1423,7 @@ def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_build_usb_image(args: argparse.Namespace) -> int:
-    """Build a standalone 5 MiB GPT + FAT16 EFI System Partition image file for USB/VM boot.
+    """Build a standalone 10 MiB GPT + FAT16 EFI System Partition image file for USB/VM boot.
 
     Never writes to a raw block device (refuses non-regular /dev/* paths); prints the exact
     SHA-256 and a verbatim `dd` command for owner review if flashing a removable USB drive.

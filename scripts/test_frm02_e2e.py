@@ -176,7 +176,7 @@ def build_fat16_esp_image(
     disk_signature: int,
     data: bool = True,
 ) -> Path:
-    """Create a 5 MiB GPT disk with one FAT16 EFI System Partition in pure Python, laid out as
+    """Create a 10 MiB GPT disk with one FAT16 EFI System Partition in pure Python, laid out as
     UEFI writes one: a protective MBR, the primary header at LBA 1 and 128 entries at LBA 2 to
     33, and the backup array and header at the end. With `data`, an empty FrankenOS data
     partition of 1024 blocks follows the ESP, for the guest's first write. The disk signature
@@ -184,16 +184,18 @@ def build_fat16_esp_image(
     block vary per case and a guest's read of them, and its write, is fresh."""
     if efi_filename_83 not in (b"BOOTX64 EFI", b"BOOTAA64EFI"):
         raise ValueError("wrong EFI boot filename")
+    if problem := lab06.esp_room_problem([len(part) for part in (efi_bytes, boot_cfg_bytes, *(probe or {}).values())]):
+        raise ValueError(problem)
     sector_size = 512
     part_start_lba = 2048
-    part_sectors = 6144  # 3 MiB -> 6063 data clusters (valid FAT16 range 4085..65524)
+    part_sectors = lab06.ESP_SECTORS
     total_sectors = part_start_lba + part_sectors + 2048  # room for the backup GPT
     rsvd_sectors = 1
     num_fats = 2
-    fat_sectors = 24
+    fat_sectors = lab06.ESP_FAT_SECTORS
     root_entries = 512
     root_sectors = (root_entries * 32) // sector_size  # 32
-    data_start_rel = rsvd_sectors + num_fats * fat_sectors + root_sectors  # 81
+    data_start_rel = rsvd_sectors + num_fats * fat_sectors + root_sectors  # 161
 
     img = bytearray(total_sectors * sector_size)
 
@@ -267,8 +269,6 @@ def build_fat16_esp_image(
         nonlocal next_cluster
         n_clus = max(1, (len(payload) + sector_size - 1) // sector_size)
         first = next_cluster
-        if first + n_clus > part_sectors - data_start_rel + 2:
-            raise ValueError("ESP payload exceeds FAT data area")
         for i in range(n_clus):
             c = first + i
             fat[c] = (c + 1) if i + 1 < n_clus else 0xFFFF
@@ -2181,11 +2181,14 @@ def main() -> int:
     # fos-uamkm: a thread that uses up its stack stops the machine, and only if an interrupt comes at its deepest point.
     threads, thread_problem = frame_evidence.thread_stack_record(efi_bytes, names)
     stack |= threads
-    if stack_problem or thread_problem:
+    # fos-ourhk: the probe's files beside the loader take less than 64 KiB.
+    room_problem = lab06.esp_room_problem([len(efi_bytes), 1 << 16])
+    problems = [problem for problem in (stack_problem, thread_problem, room_problem) if problem]
+    if problems:
         print(json.dumps({"run": run_id, "tree": tree, "arch": "x86_64", "evidence_class": "Native",
                           "efi_sha256": efi_sha, "status": "failed", "qualifies_frm02_qemu_x86_64": False,
                           **stack, "cases_total": len(EXPECTED), "cases_passed": 0, "cases_failed": 0,
-                          "cases_unrun": len(EXPECTED), "failures": [p for p in (stack_problem, thread_problem) if p]}, indent=2, sort_keys=True))
+                          "cases_unrun": len(EXPECTED), "failures": problems}, indent=2, sort_keys=True))
         return 1
     scratch = safe_scratch_base() / f"frm02-e2e-{uuid.uuid4().hex[:10]}"
     scratch.mkdir(parents=True, exist_ok=True)

@@ -1410,31 +1410,31 @@ class Lab06UnitTests(unittest.TestCase):
                      for n in (1, 2)]
             facts = [x86.disk_facts(disk) for disk in disks]
             # Directories in clusters 2 to 4, the EFI file in 5, BOOT.CFG in 6, then the archive:
-            # its byte 4096 in cluster 15, volume block 81 + 13.
-            self.assertEqual([(n, v[:2] + v[3:]) for (n, _), v, _ in facts], [(10240, (2048, 6144, 94))] * 2)
+            # its byte 4096 in cluster 15, volume block 161 + 13.
+            self.assertEqual([(n, v[:2] + v[3:]) for (n, _), v, _ in facts], [(20480, (2048, 16384, 174))] * 2)
             # The empty data partition follows the ESP. The record the guest must write there names
             # the ESP's first block, so it differs per case.
-            self.assertEqual([d[:2] for _, _, d in facts], [(8192, 1024)] * 2)
+            self.assertEqual([d[:2] for _, _, d in facts], [(18432, 1024)] * 2)
             for _, v, d in facts:
                 self.assertEqual(d[2], x86.DATA_MAGIC + struct.pack("<Q", v[2]) + bytes(488))
             self.assertNotEqual(facts[0][2][2], facts[1][2][2])
             self.assertNotEqual(facts[0][0][1], facts[1][0][1])
             self.assertNotEqual(facts[0][1][2], facts[1][1][2])
             data = disks[0].read_bytes()
-            self.assertEqual(len(data), 10240 * 512)
+            self.assertEqual(len(data), 20480 * 512)
             self.assertEqual(data[34 * 512 : 2048 * 512], bytes((2048 - 34) * 512))
-            self.assertEqual(data[8192 * 512 : 9216 * 512], bytes(1024 * 512))
+            self.assertEqual(data[18432 * 512 : 19456 * 512], bytes(1024 * 512))
             self.assertEqual(data[-512:-504], b"EFI PART")
             self.assertEqual(data[440:444], (1).to_bytes(4, "little"))
             self.assertEqual((data[446 + 4], struct.unpack_from("<I", data, 446 + 8)[0]), (0xEE, 1))
             self.assertEqual(facts[0][1][2], x86.fnv1a64(data[2048 * 512 : 2049 * 512]))
-            self.assertEqual(data[(2048 + 94) * 512 : (2048 + 95) * 512], archive[4096:4608])
-            self.assertEqual(data[8192 * 512 : 9216 * 512], bytes(1024 * 512))
+            self.assertEqual(data[(2048 + 174) * 512 : (2048 + 175) * 512], archive[4096:4608])
+            self.assertEqual(data[18432 * 512 : 19456 * 512], bytes(1024 * 512))
             # After poweroff: exactly the record in the partition's first block, nothing else; and a
             # refused boot writes nothing.
             after = x86.written_image(data)
-            self.assertEqual(after[8192 * 512 : 8193 * 512], facts[0][2][2])
-            self.assertEqual(after[: 8192 * 512] + after[8193 * 512 :], data[: 8192 * 512] + data[8193 * 512 :])
+            self.assertEqual(after[18432 * 512 : 18433 * 512], facts[0][2][2])
+            self.assertEqual(after[: 18432 * 512] + after[18433 * 512 :], data[: 18432 * 512] + data[18433 * 512 :])
             self.assertIsNone(x86.image_divergence(data, after, "pass"))
             self.assertIsNone(x86.image_divergence(data, data, "refuse"))
             # fos-lbmwn: a supervised restart writes its record like any passing boot.
@@ -1444,8 +1444,8 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertIsNone(x86.image_divergence(data, after, "loaded"))
             self.assertIsNotNone(x86.image_divergence(data, data, "loaded"))
             stray = bytearray(after)
-            stray[9215 * 512] ^= 1
-            foreign = after[: 8192 * 512] + facts[1][2][2] + after[8193 * 512 :]
+            stray[19455 * 512] ^= 1
+            foreign = after[: 18432 * 512] + facts[1][2][2] + after[18433 * 512 :]
             for got, mode in ((data, "pass"), (bytes(stray), "pass"), (foreign, "pass"), (after[:-512], "pass"),
                               (after, "refuse")):
                 self.assertIsNotNone(x86.image_divergence(data, got, mode))
@@ -1458,22 +1458,22 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(no_data[1024 + 128 : 1024 + 256], bytes(128))
             entry = data[1024 + 128 : 1024 + 256]
             self.assertEqual(entry[:16], x86.DATA_TYPE)
-            self.assertEqual(struct.unpack_from("<QQQ", entry, 32), (8192, 9215, 0))
+            self.assertEqual(struct.unpack_from("<QQQ", entry, 32), (18432, 19455, 0))
             self.assertEqual(entry[56:72], "DATA".encode("utf-16-le") + bytes(8))
             self.assertNotEqual(entry[16:32], disks[1].read_bytes()[1024 + 128 + 16 : 1024 + 128 + 32])
             # The guest writes the first data partition in table order, as the judge expects.
             second = bytearray(data)
             second[1024 + 256 : 1024 + 384] = entry
-            struct.pack_into("<QQ", second, 1024 + 256 + 32, 9216, 9727)
+            struct.pack_into("<QQ", second, 1024 + 256 + 32, 19456, 19967)
             self.assertEqual(x86.data_volume(bytes(second)), facts[0][2])
             # The judge follows the FAT: the same bytes in another cluster, relinked.
-            esp = bytearray(data[2048 * 512 : (2048 + 6144) * 512])
-            for fat in (1, 25):
+            esp = bytearray(data[2048 * 512 : (2048 + 16384) * 512])
+            for fat in (1, 65):
                 struct.pack_into("<HH", esp, fat * 512 + 14 * 2, 100, 16)
                 struct.pack_into("<H", esp, fat * 512 + 100 * 2, 16)
-            esp[(81 + 98) * 512 : (81 + 99) * 512] = archive[4096:4608]
-            self.assertEqual(x86.esp_file_block(bytes(esp), x86.BOOTFS_PATH, 4096), 81 + 98)
-            self.assertEqual(x86.esp_file_block(bytes(esp), x86.BOOTFS_PATH, 4608), 81 + 14)
+            esp[(161 + 98) * 512 : (161 + 99) * 512] = archive[4096:4608]
+            self.assertEqual(x86.esp_file_block(bytes(esp), x86.BOOTFS_PATH, 4096), 161 + 98)
+            self.assertEqual(x86.esp_file_block(bytes(esp), x86.BOOTFS_PATH, 4608), 161 + 14)
             with self.assertRaises(ValueError):
                 x86.esp_file_block(bytes(esp), x86.BOOTFS_PATH, 8192)
             with self.assertRaises(ValueError):
@@ -1484,15 +1484,27 @@ class Lab06UnitTests(unittest.TestCase):
                 x86.boot_volume(no_bootfs)
             # Primary and backup headers name each other and the same entries, CRCs intact.
             entries = data[2 * 512 : 2 * 512 + 128 * 128]
-            for at, own, other, entry_lba in ((512, 1, 10239, 2), (10239 * 512, 10239, 1, 10207)):
+            for at, own, other, entry_lba in ((512, 1, 20479, 2), (20479 * 512, 20479, 1, 20447)):
                 header = bytearray(data[at : at + 92])
                 fields = struct.unpack_from("<8sIIIIQQQQ16sQIII", header)
                 self.assertEqual(fields[:3] + fields[5:9] + fields[10:13],
-                                 (b"EFI PART", 0x0001_0000, 92, own, other, 34, 10206, entry_lba, 128, 128))
+                                 (b"EFI PART", 0x0001_0000, 92, own, other, 34, 20446, entry_lba, 128, 128))
                 self.assertEqual(data[entry_lba * 512 : entry_lba * 512 + len(entries)], entries)
                 self.assertEqual(fields[13], zlib.crc32(entries))
                 header[16:20] = bytes(4)
                 self.assertEqual(fields[3], zlib.crc32(header))
+            # fos-ourhk: files that fill the partition to the last sector fit. One byte more is
+            # refused with both sizes, in the other formatter too.
+            room = (16384 - 161 - 3 - 1) * 512
+            full = x86.build_fat16_esp_image(Path(scratch) / "full.img", bytes([7]) * room, b"BOOTX64 EFI",
+                                             b"attempt=x\n", disk_signature=4, data=False).read_bytes()
+            self.assertEqual(full[(2048 + 16384 - 1 - 1) * 512 : (2048 + 16384 - 1) * 512], bytes([7]) * 512)
+            self.assertEqual(full[(2048 + 16384 - 1) * 512 : (2048 + 16384) * 512], b"attempt=x\n".ljust(512, b"\0"))
+            sizes = "need 8306688 bytes and the boot partition has 8306176"
+            for n, build in enumerate((x86.build_fat16_esp_image, lab06.build_lab05_esp_image)):
+                with self.assertRaisesRegex(ValueError, sizes):
+                    build(Path(scratch) / f"over{n}.img", bytes(room + 1), b"BOOTX64 EFI", b"attempt=x\n", disk_signature=5)
+                self.assertFalse((Path(scratch) / f"over{n}.img").exists())
             # The EFI System Partition by its type, not its place in the table.
             other = bytearray(data)
             other[1024 + 128 : 1024 + 256] = data[1024 : 1024 + 128]

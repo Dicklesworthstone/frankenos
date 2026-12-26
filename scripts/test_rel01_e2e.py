@@ -1621,7 +1621,7 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
     before = guest.read_bytes()
     digest = hashlib.sha256(before).hexdigest()
     if (builds[0] != builds[1] or repeat.read_bytes() != before
-            or builds[0]["image_sha256"] != digest or len(before) != 16 * 1024 * 1024):
+            or builds[0]["image_sha256"] != digest or len(before) != 26 * 1024 * 1024):
         raise ValueError("generated image digest, size or repeat build differs")
     layout = builds[0]["layout_identity"]
     event.update(image_sha256=digest, layout_identity=layout, esp_sha256=pin, policy_sha256=policy_digest(before))

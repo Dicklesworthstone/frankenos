@@ -8,10 +8,11 @@ pub const GPT_ENTRY_SIZE: usize = 128;
 pub const GPT_NUM_ENTRIES: usize = 128;
 pub const GPT_ARRAY_SECTORS: u64 = ((GPT_ENTRY_SIZE * GPT_NUM_ENTRIES) / SECTOR_SIZE) as u64; // 32
 pub const DEFAULT_IMAGE_SECTORS: u64 = 1024; // 512 KiB disposable loop image
-pub const QEMU_ESP_BYTES: usize = 6144 * SECTOR_SIZE;
-/// 16 MiB. DATA takes what the other areas leave, 8.6 MiB, so its volume
+/// 8 MiB, as `scripts/check_lab06.py` formats it.
+pub const QEMU_ESP_BYTES: usize = 16384 * SECTOR_SIZE;
+/// 26 MiB. DATA takes what the other areas leave, 8.6 MiB, so its volume
 /// holds the largest program the guest loads.
-pub const QEMU_IMAGE_SECTORS: u64 = 32768;
+pub const QEMU_IMAGE_SECTORS: u64 = 53248;
 
 /// All ten normative §21.3 disk partitions required before operational boot.
 pub const REQUIRED_PARTITIONS: [&str; 10] = [
@@ -300,10 +301,11 @@ pub(crate) fn qemu_partition_specs(disk_guid: [u8; 16]) -> Vec<PartitionSpec> {
 /// occupy one cluster, files use contiguous chains, and each entry has a
 /// short name. Reject aliasing, truncated files and divergent FAT copies.
 pub(crate) fn qemu_loader<'a>(esp: &'a [u8], name: &[u8; 11]) -> Option<&'a [u8]> {
-    const ROOT: usize = 49 * SECTOR_SIZE;
+    const FAT_END: usize = 65 * SECTOR_SIZE;
+    const ROOT: usize = 129 * SECTOR_SIZE;
     const DATA: usize = ROOT + 32 * SECTOR_SIZE;
     if esp.len() != QEMU_ESP_BYTES
-        || esp[11..24] != [0, 2, 1, 1, 0, 2, 0, 2, 0, 24, 0xf8, 24, 0]
+        || esp[11..24] != [0, 2, 1, 1, 0, 2, 0, 2, 0, 64, 0xf8, 64, 0]
         || esp[28..32] != 2048u32.to_le_bytes()
         || esp[32..36] != [0; 4]
         || &esp[54..62] != b"FAT16   "
@@ -311,8 +313,8 @@ pub(crate) fn qemu_loader<'a>(esp: &'a [u8], name: &[u8; 11]) -> Option<&'a [u8]
     {
         return None;
     }
-    let fat = &esp[SECTOR_SIZE..25 * SECTOR_SIZE];
-    if fat[..4] != [0xf8, 0xff, 0xff, 0xff] || fat != &esp[25 * SECTOR_SIZE..ROOT] {
+    let fat = &esp[SECTOR_SIZE..FAT_END];
+    if fat[..4] != [0xf8, 0xff, 0xff, 0xff] || fat != &esp[FAT_END..ROOT] {
         return None;
     }
     let check_dir = |directory: &[u8], allowed: &[&[u8; 11]]| -> Option<()> {

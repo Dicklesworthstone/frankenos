@@ -1104,6 +1104,21 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# The FAT16 boot partition of every test disk: 8 MiB in clusters of one sector, 16223 of them
+# (FAT16 allows 4085 to 65524). `fos-image` refuses any other size.
+ESP_SECTORS = 16384
+ESP_FAT_SECTORS = 64
+ESP_DATA_SECTORS = ESP_SECTORS - 1 - 2 * ESP_FAT_SECTORS - 32
+
+
+def esp_room_problem(sizes: list[int]) -> str | None:
+    """Why files of these sizes do not fit on the boot partition beside its three directories."""
+    need = 3 + sum(max(1, -(-size // 512)) for size in sizes)
+    if need <= ESP_DATA_SECTORS:
+        return None
+    return f"the boot files need {need * 512} bytes and the boot partition has {ESP_DATA_SECTORS * 512}"
+
+
 def build_lab05_esp_image(
     dest: Path,
     efi_bytes: bytes,
@@ -1113,16 +1128,18 @@ def build_lab05_esp_image(
     *,
     disk_signature: int,
 ) -> Path:
-    """Create a 5 MiB GPT+FAT16 EFI System Partition image with optional `\\EFI\\FOS\\LAB05.IN`."""
+    """Create a 10 MiB GPT+FAT16 EFI System Partition image with optional `\\EFI\\FOS\\LAB05.IN`."""
     if efi_filename_83 not in (b"BOOTX64 EFI", b"BOOTAA64EFI"):
         raise ValueError("wrong EFI boot filename")
+    if problem := esp_room_problem([len(data) for data in (efi_bytes, boot_cfg_bytes, workload_bytes) if data is not None]):
+        raise ValueError(problem)
     sector_size = 512
     part_start_lba = 2048
-    part_sectors = 6144
+    part_sectors = ESP_SECTORS
     total_sectors = part_start_lba + part_sectors + 2048
     rsvd_sectors = 1
     num_fats = 2
-    fat_sectors = 24
+    fat_sectors = ESP_FAT_SECTORS
     root_entries = 512
     root_sectors = (root_entries * 32) // sector_size
     data_start_rel = rsvd_sectors + num_fats * fat_sectors + root_sectors
@@ -1203,8 +1220,6 @@ def build_lab05_esp_image(
         nonlocal next_cluster
         n_clus = max(1, (len(payload) + sector_size - 1) // sector_size)
         first = next_cluster
-        if first + n_clus > part_sectors - data_start_rel + 2:
-            raise ValueError("ESP payload exceeds FAT data area")
         for i in range(n_clus):
             c = first + i
             fat[c] = (c + 1) if i + 1 < n_clus else 0xFFFF

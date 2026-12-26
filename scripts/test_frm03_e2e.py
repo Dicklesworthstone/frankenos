@@ -138,12 +138,15 @@ def main() -> int:
     # fos-uamkm: a thread that uses up its stack stops the machine, and only if an interrupt comes at its deepest point.
     threads, thread_problem = frame_evidence.thread_stack_record(efi_bytes, names)
     stack |= threads
-    if stack_problem or thread_problem:
+    # fos-ourhk: the probe's files beside the loader take less than 64 KiB.
+    room_problem = lab06.esp_room_problem([len(efi_bytes), 1 << 16])
+    problems = [problem for problem in (stack_problem, thread_problem, room_problem) if problem]
+    if problems:
         print(json.dumps({"run": run_id, "tree": tree, "arch": "aarch64", "evidence_class": "Native",
                           "efi_sha256": efi_sha, "status": "failed", "qualifies_frm03_qemu_aarch64": False,
                           "qualifies_apple_virtualization_framework": False, **stack,
                           "cases_total": len(EXPECTED), "cases_passed": 0, "cases_failed": 0,
-                          "cases_unrun": len(EXPECTED), "failures": [p for p in (stack_problem, thread_problem) if p]}, indent=2, sort_keys=True))
+                          "cases_unrun": len(EXPECTED), "failures": problems}, indent=2, sort_keys=True))
         return 1
     scratch = safe_scratch_base() / f"frm03-e2e-{uuid.uuid4().hex[:10]}"
     scratch.mkdir(parents=True, exist_ok=True)

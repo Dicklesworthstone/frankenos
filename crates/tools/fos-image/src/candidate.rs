@@ -1393,12 +1393,15 @@ fn verify_signed_slot(
             return Err(VerifyError::EspMismatch);
         }
         let first = &image[partition_range(gpt, "ESP-A")?];
-        let second = &image[partition_range(gpt, "ESP-B")?];
+        let place = partition_range(gpt, "ESP-B")?;
+        // The second volume differs from the first only in the sector where it begins.
+        let begins = (place.start / SECTOR_SIZE) as u32;
+        let second = &image[place];
         let pin = sha256(first);
         if binding.bytes.get(..32) != Some(pin.as_slice())
             || binding.bytes.get(32..) != Some(sha256(second).as_slice())
             || first[..28] != second[..28]
-            || second[28..32] != 8192u32.to_le_bytes()
+            || second[28..32] != begins.to_le_bytes()
             || first[32..] != second[32..]
         {
             return Err(VerifyError::EspMismatch);

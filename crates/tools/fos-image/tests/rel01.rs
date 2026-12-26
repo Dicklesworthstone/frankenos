@@ -1350,9 +1350,9 @@ sys.stdout.buffer.write(rel.prepare_esp(root, arch, pe, "simulated"))"#,
     assert_eq!(verify(&image).unwrap().qemu_esp_sha256, Some(pin));
     let gpt = validate_gpt_image(&image).unwrap();
     assert_eq!(gpt.partitions.len(), 10);
-    for (name, lba) in [("ESP-A", 2048), ("ESP-B", 8192)] {
+    for (name, lba) in [("ESP-A", 2048), ("ESP-B", 18432)] {
         let p = gpt.partition(name).unwrap();
-        assert_eq!((p.first_lba, p.byte_len()), (lba, 6144 * 512));
+        assert_eq!((p.first_lba, p.byte_len()), (lba, 16384 * 512));
         let start = p.byte_offset();
         let volume = &image[start..start + p.byte_len()];
         assert_eq!(&volume[..28], &esp[..28]);
@@ -1377,7 +1377,7 @@ sys.stdout.buffer.write(rel.prepare_esp(root, arch, pe, "simulated"))"#,
     assert!(build(&esp).is_err());
     esp[512] ^= 1;
     // Keep both FATs identical while making the first directory cyclic.
-    for table in [512, 25 * 512] {
+    for table in [512, 65 * 512] {
         esp[table + 4..table + 6].copy_from_slice(&2u16.to_le_bytes());
     }
     assert!(build(&esp).is_err());
