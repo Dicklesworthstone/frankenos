@@ -2141,12 +2141,32 @@ impl HostedWitness {
         kind: WitnessKind,
         payload: JsonValue,
     ) -> Result<WitnessRecord, PlaneError> {
-        let payload = self.with_request(op_id, kind, payload);
         if self.mmr_enabled {
+            let payload = self.with_request(op_id, kind, payload);
             return self
                 .append_sync_with_mmr(op_id, principal, kind, payload)
                 .map(|(rec, _)| rec);
         }
+        self.append_after(op_id, principal, kind, payload, |_| Ok(()))
+    }
+
+    /// `append`, for a record that something else has to be ready for
+    /// (`fos-phl4l.2`). `ready` sees the record as it is going to be, before any of
+    /// it is written. If `ready` fails, nothing is recorded.
+    pub(crate) fn append_after(
+        &mut self,
+        op_id: &str,
+        principal: &str,
+        kind: WitnessKind,
+        payload: JsonValue,
+        ready: impl FnOnce(&WitnessRecord) -> Result<(), PlaneError>,
+    ) -> Result<WitnessRecord, PlaneError> {
+        if self.mmr_enabled {
+            return Err(PlaneError::InvalidInput(
+                "a log with MMR commitments cannot show a record before it is written".into(),
+            ));
+        }
+        let payload = self.with_request(op_id, kind, payload);
         if op_id.is_empty()
             || principal.is_empty()
             || op_id.contains('\0')
@@ -2189,6 +2209,7 @@ impl HostedWitness {
                 self.log_bytes
             )));
         }
+        ready(&rec)?;
         if let Err(e) = write_line(&mut file, line.as_bytes()).and_then(|()| sync_file(&file)) {
             // Callers stop at an error, so it has to mean "not recorded".
             return Err(match cut_back(&file, self.log_bytes) {
@@ -2605,9 +2626,12 @@ pub(crate) mod settle_tests {
         }
     }
 
+    type Watch = Box<dyn FnMut(DiskStep)>;
+
     thread_local! {
         static PLAN: RefCell<Vec<DiskStep>> = const { RefCell::new(Vec::new()) };
         static PASSES: Cell<usize> = const { Cell::new(0) };
+        static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
         /// How often this thread checked all lines of a log that has any.
         pub(crate) static WHOLE_READS: Cell<u64> = const { Cell::new(0) };
         /// What `now_ms` answers in this thread, in place of the real time.
@@ -2661,7 +2685,20 @@ pub(crate) mod settle_tests {
         PLAN.with_borrow(Vec::is_empty)
     }
 
+    /// `seen` gets each step of `work` before the step happens. So it can look at what
+    /// a stop at that moment leaves on the disk.
+    pub(crate) fn watch(seen: impl FnMut(DiskStep) + 'static, work: impl FnOnce()) {
+        WATCH.set(Some(Box::new(seen)));
+        work();
+        WATCH.set(None);
+    }
+
     pub(crate) fn disk(step: DiskStep) -> io::Result<()> {
+        WATCH.with_borrow_mut(|watch| {
+            if let Some(seen) = watch {
+                seen(step);
+            }
+        });
         PLAN.with_borrow_mut(|plan| {
             if plan.first() != Some(&step) {
                 return Ok(());

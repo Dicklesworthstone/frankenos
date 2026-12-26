@@ -12,7 +12,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::durable;
+use crate::durable::{self, Failure};
 use crate::json::{JsonValue, parse_json};
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
@@ -25,7 +25,9 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// The sealed credential state, beside the vault's Witness log (`fos-k378y`).
-const CUSTODY_FILE: &str = "secrets-custody.sealed";
+pub(crate) const CUSTODY_FILE: &str = "secrets-custody.sealed";
+/// The state after a change that is not finished (`fos-phl4l.2`).
+const PENDING_FILE: &str = "secrets-custody.pending";
 const CUSTODY_KDF_CONTEXT: &str = "FrankenOS hosted-plane SEC.05 sealed custody v1";
 /// Witness method that commits the profile's custody salt before the first seal.
 const CUSTODY_BIND: &str = "secret.custody_bind";
@@ -203,22 +205,52 @@ pub enum SecretError {
     BrokerRoleRequired,
     InvalidOperatorPassphrase,
     PassphraseNotSet,
-    ReleaseProfileMismatch { expected: String, observed: String },
-    HostConfigDigestMismatch { expected: String, observed: String },
+    ReleaseProfileMismatch {
+        expected: String,
+        observed: String,
+    },
+    HostConfigDigestMismatch {
+        expected: String,
+        observed: String,
+    },
     UnsignedReleaseRefused,
-    RollbackBelowFloor { observed: u64, floor: u64 },
+    RollbackBelowFloor {
+        observed: u64,
+        floor: u64,
+    },
     RawBytesForbiddenOutsideCustody,
     UnknownSecret(String),
     SecretRevoked(String),
-    VersionConflict { expected: u64, current: u64 },
+    VersionConflict {
+        expected: u64,
+        current: u64,
+    },
     UnknownCredentialRef(String),
     ClientIdentityMismatch,
     OperationNotAuthorized(CustodyOp),
-    DestinationNotAuthorized { expected: String, observed: String },
-    SessionBindingMismatch { expected: String, observed: String },
+    DestinationNotAuthorized {
+        expected: String,
+        observed: String,
+    },
+    SessionBindingMismatch {
+        expected: String,
+        observed: String,
+    },
     CredentialRefExhausted(String),
     UpstreamRedirectOrEchoForbidden,
     Witness(String),
+    /// The log may have the record of the call (`fos-phl4l.2`).
+    OutcomeUnknown(String),
+}
+
+impl SecretError {
+    /// Why a record failed, and whether the log can have it all the same.
+    fn not_recorded(e: PlaneError) -> Self {
+        match e {
+            PlaneError::OutcomeUnknown(why) => Self::OutcomeUnknown(why),
+            e => Self::Witness(e.to_string()),
+        }
+    }
 }
 
 impl fmt::Display for SecretError {
@@ -236,6 +268,10 @@ impl fmt::Display for SecretError {
             ),
             Self::PassphraseNotSet => f.write_str(
                 "nobody gave this server a passphrase for its vault. Start it with one in FOS_VAULT_PASSPHRASE",
+            ),
+            Self::OutcomeUnknown(why) => write!(
+                f,
+                "this may or may not be recorded, look at the vault before you retry: {why}"
             ),
             other => write!(f, "{other:?}"),
         }
@@ -257,6 +293,25 @@ pub struct SecretsVault {
     next_audit_seq: u64,
     custody: Option<CustodyKey>,
     custody_cache: Result<CachedWitnessCustody, &'static str>,
+    unfinished: Option<Unfinished>,
+}
+
+/// A change of the vault that is recorded, while its file is not in place yet
+/// (`fos-phl4l.2`).
+#[derive(Default)]
+struct Unfinished {
+    /// The file has its name, and only its directory is not synced.
+    renamed: bool,
+    why: String,
+}
+
+/// What an unlock found on the disk.
+struct Restored {
+    secrets: BTreeMap<String, SecretEntry>,
+    tightened_egress_zones: BTreeSet<String>,
+    custody: CustodyKey,
+    /// It was in the pending file, so the change that made it is not finished.
+    unfinished: bool,
 }
 
 impl SecretsVault {
@@ -285,6 +340,7 @@ impl SecretsVault {
             next_audit_seq,
             custody: None,
             custody_cache,
+            unfinished: None,
         }
     }
 
@@ -296,7 +352,7 @@ impl SecretsVault {
         &mut self.witness
     }
 
-    fn record_audit_raw(
+    fn record_audit(
         &mut self,
         actor: &str,
         method: &str,
@@ -306,11 +362,16 @@ impl SecretsVault {
         let payload = JsonValue::obj(vec![
             ("actor", JsonValue::str_val(actor)),
             ("method", JsonValue::str_val(method)),
-            ("summary", JsonValue::str_val(summary)),
+            ("summary", JsonValue::str_val(self.scrub_text(summary).0)),
         ]);
         self.witness
             .append(&op_id, actor, WitnessKind::OpCommit, payload)
-            .map_err(|e| SecretError::Witness(e.to_string()))?;
+            .map_err(SecretError::not_recorded)?;
+        self.take_in_record();
+        Ok(())
+    }
+
+    fn take_in_record(&mut self) {
         if let Ok(cache) = &mut self.custody_cache
             && let Some(tail) = self.witness.records().get(cache.applied_seq as usize..)
             && let Err(e) = cache.apply_all(tail)
@@ -320,17 +381,6 @@ impl SecretsVault {
         // A number that no record has stays free. Otherwise the numbers get ahead of
         // the length of the log, and the next start gives one of them out again.
         self.next_audit_seq = self.next_audit_seq.saturating_add(1);
-        Ok(())
-    }
-
-    fn record_audit(
-        &mut self,
-        actor: &str,
-        method: &str,
-        summary: &str,
-    ) -> Result<(), SecretError> {
-        let safe_summary = self.scrub_text(summary).0;
-        self.record_audit_raw(actor, method, &safe_summary)
     }
 
     /// The caller refuses in any case. The log counts a record that it cannot take.
@@ -452,10 +502,15 @@ impl SecretsVault {
                     "secret.unlock",
                     "vault_unlocked_composite_seal_ok",
                 )?;
-                if let Some((secrets, zones, custody)) = restored {
-                    self.secrets = secrets;
-                    self.tightened_egress_zones = zones;
-                    self.custody = Some(custody);
+                if let Some(restored) = restored {
+                    self.secrets = restored.secrets;
+                    self.tightened_egress_zones = restored.tightened_egress_zones;
+                    self.custody = Some(restored.custody);
+                    if restored.unfinished {
+                        // The log took the record of this unlock, so its end is
+                        // synced, and with it the record of the change.
+                        self.must_finish();
+                    }
                 }
                 self.unlocked_by = Some(operator_id.clone());
                 self.sealed_available = true;
@@ -536,17 +591,13 @@ impl SecretsVault {
                 },
             );
         }
-        self.record_audit_raw(
+        self.change_custody(
             operator_id,
             "secret.add",
             &format!("added:{secret_id}:v{new_ver}"),
+            next_secrets,
+            self.tightened_egress_zones.clone(),
         )?;
-        if let Err(err) = self.seal_custody_snapshot(&next_secrets, &self.tightened_egress_zones) {
-            self.sealed_available = false;
-            self.custody = None;
-            return Err(err);
-        }
-        self.secrets = next_secrets;
         Ok(new_ver)
     }
 
@@ -590,17 +641,13 @@ impl SecretsVault {
             entry.material = sb.clone();
             entry.all_historical_materials.push(sb);
         }
-        self.record_audit_raw(
+        self.change_custody(
             operator_id,
             "secret.rotate",
             &format!("rotated:{secret_id}:v{next_ver}"),
+            next_secrets,
+            self.tightened_egress_zones.clone(),
         )?;
-        if let Err(err) = self.seal_custody_snapshot(&next_secrets, &self.tightened_egress_zones) {
-            self.sealed_available = false;
-            self.custody = None;
-            return Err(err);
-        }
-        self.secrets = next_secrets;
         Ok(next_ver)
     }
 
@@ -619,18 +666,13 @@ impl SecretsVault {
         if let Some(entry) = next_secrets.get_mut(secret_id) {
             entry.revoked = true;
         }
-        self.record_audit_raw(
+        self.change_custody(
             operator_id,
             "secret.revoke",
             &format!("revoked:{secret_id}"),
-        )?;
-        if let Err(err) = self.seal_custody_snapshot(&next_secrets, &self.tightened_egress_zones) {
-            self.sealed_available = false;
-            self.custody = None;
-            return Err(err);
-        }
-        self.secrets = next_secrets;
-        Ok(())
+            next_secrets,
+            self.tightened_egress_zones.clone(),
+        )
     }
 
     /// Write-only CLI metadata listing: NEVER prints secret bytes (`§22.7`).
@@ -894,19 +936,15 @@ impl SecretsVault {
         self.ensure_custody_bound(operator_id)?;
         let mut next_zones = self.tightened_egress_zones.clone();
         next_zones.insert(zone_id.to_string());
-        self.record_audit_raw(
+        self.change_custody(
             operator_id,
             "secret.r3_declassify",
             &format!(
                 "unbrokered_disclosure:secret={secret_id}:zone={zone_id}:egress_tightened=true"
             ),
+            self.secrets.clone(),
+            next_zones,
         )?;
-        if let Err(err) = self.seal_custody_snapshot(&self.secrets, &next_zones) {
-            self.sealed_available = false;
-            self.custody = None;
-            return Err(err);
-        }
-        self.tightened_egress_zones = next_zones;
         Ok(UnbrokeredDisclosureReceipt {
             secret_id: secret_id.to_string(),
             zone_id: zone_id.to_string(),
@@ -931,7 +969,12 @@ impl SecretsVault {
         if !has_history {
             return self.secrets.is_empty() && self.tightened_egress_zones.is_empty();
         }
-        custody_exists
+        // The file of the last change can still wait for its name (`fos-phl4l.2`).
+        let waits = || {
+            let file = fs::symlink_metadata(self.pending_path());
+            self.unfinished.is_some() && file.is_ok_and(|file| file.is_file())
+        };
+        (custody_exists || waits())
             && salt_digest.is_some()
             && self.sealed_available
             && self.custody.as_ref().is_some_and(|c| c.bound)
@@ -1171,23 +1214,8 @@ impl SecretsVault {
         self.witness.log_path().with_file_name(CUSTODY_FILE)
     }
 
-    /// Additional data for the sealed state: schema version, length-prefixed
-    /// seal policy fields, and the Witness record the state was sealed after.
-    fn custody_aad(&self, seq: u64, head: &str) -> Vec<u8> {
-        let p = &self.seal_policy;
-        let mut out = Vec::new();
-        let push_lp = |buf: &mut Vec<u8>, bytes: &[u8]| {
-            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            buf.extend_from_slice(bytes);
-        };
-        push_lp(&mut out, b"FOS-SEC05-CUSTODY-V2");
-        out.extend_from_slice(&1u64.to_le_bytes()); // schema = 1
-        push_lp(&mut out, p.expected_release_profile.as_bytes());
-        out.extend_from_slice(&p.min_rollback_floor.to_le_bytes());
-        push_lp(&mut out, p.host_config_digest.as_bytes());
-        out.extend_from_slice(&seq.to_le_bytes());
-        push_lp(&mut out, head.as_bytes());
-        out
+    fn pending_path(&self) -> PathBuf {
+        self.witness.log_path().with_file_name(PENDING_FILE)
     }
 
     /// Prepare to restore sealed credential state on an authorized unlock (`fos-k378y`)
@@ -1198,34 +1226,66 @@ impl SecretsVault {
     /// non-canonical file is `partial`, and versions, revocations or R3
     /// tightened-egress zones that disagree with the Witness are `lost_history`.
     /// Credential references and grants are never restored.
-    #[allow(clippy::type_complexity)]
-    fn prepare_restore_custody(
-        &self,
-        passphrase: &str,
-    ) -> Result<Option<(BTreeMap<String, SecretEntry>, BTreeSet<String>, CustodyKey)>, &'static str>
-    {
+    ///
+    /// A server that stopped after the record of a change left the state in the
+    /// pending file (`fos-phl4l.2`). That file has to pass the same checks.
+    fn prepare_restore_custody(&self, passphrase: &str) -> Result<Option<Restored>, &'static str> {
         if self.custody.is_some() {
             return Ok(None);
         }
-        let records = self.witness.records();
-        let (expected, salt_digest, expected_zones) = witness_custody(records)?;
-        let custody_path = self.custody_path();
-        match fs::symlink_metadata(&custody_path) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Err("unreadable"),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                if !expected.is_empty() || salt_digest.is_some() || !expected_zones.is_empty() {
-                    return Err("missing");
-                }
-                return Ok(Some((
-                    BTreeMap::new(),
-                    BTreeSet::new(),
-                    CustodyKey::derive(passphrase, os_random()?, false),
-                )));
+        let (expected, salt_digest, expected_zones) = witness_custody(self.witness.records())?;
+        let salt_digest = salt_digest.as_deref();
+        let nothing_recorded =
+            expected.is_empty() && salt_digest.is_none() && expected_zones.is_empty();
+        let (sealed, unfinished) = match self.read_sealed(&self.custody_path(), salt_digest) {
+            Ok(sealed) => (sealed, false),
+            Err("missing") if nothing_recorded => {
+                return Ok(Some(Restored {
+                    secrets: BTreeMap::new(),
+                    tightened_egress_zones: BTreeSet::new(),
+                    custody: CustodyKey::derive(passphrase, os_random()?, false),
+                    unfinished: false,
+                }));
             }
-            Err(_) => return Err("unreadable"),
+            Err(why @ ("missing" | "stale")) => {
+                let pending = self.read_sealed(&self.pending_path(), salt_digest);
+                (pending.map_err(|_| why)?, true)
+            }
+            Err(why) => return Err(why),
+        };
+        let (secrets, tightened_egress_zones, custody) =
+            sealed.open(passphrase, &self.seal_policy)?;
+        let agrees = secrets.len() == expected.len()
+            && secrets.values().all(|e| {
+                expected.get(&e.secret_id)
+                    == Some(&(e.version, e.all_historical_materials.len(), e.revoked))
+            })
+            && tightened_egress_zones == expected_zones;
+        if !agrees {
+            return Err("lost_history");
         }
-        let raw = fs::read(&custody_path).map_err(|_| "unreadable")?;
+        Ok(Some(Restored {
+            secrets,
+            tightened_egress_zones,
+            custody,
+            unfinished,
+        }))
+    }
+
+    /// Read a file with a sealed state. It belongs to this profile and to the last
+    /// change that the log knows, or it is refused.
+    fn read_sealed(
+        &self,
+        path: &Path,
+        salt_digest: Option<&str>,
+    ) -> Result<SealedCustody, &'static str> {
+        let records = self.witness.records();
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err("missing"),
+            _ => return Err("unreadable"),
+        }
+        let raw = fs::read(path).map_err(|_| "unreadable")?;
         let text = std::str::from_utf8(&raw).map_err(|_| "partial")?;
         let sealed = parse_json(text).map_err(|_| "partial")?;
         if text != sealed.to_canonical_string()
@@ -1235,7 +1295,7 @@ impl SecretsVault {
             return Err("partial");
         }
         let bytes = |name: &str| sealed.get(name).and_then(JsonValue::as_str).and_then(unhex);
-        let (Some(salt), Some(nonce), Some(mut buf), Some(tag)) = (
+        let (Some(salt), Some(nonce), Some(ciphertext), Some(tag)) = (
             bytes("salt").and_then(|v| <[u8; 32]>::try_from(v).ok()),
             bytes("nonce").and_then(|v| <[u8; aead::NONCE_LEN]>::try_from(v).ok()),
             bytes("ciphertext"),
@@ -1251,7 +1311,7 @@ impl SecretsVault {
             .get("witness_head")
             .and_then(JsonValue::as_str)
             .ok_or("partial")?;
-        if salt_digest.as_deref() != Some(blake3_hex(&salt).as_str())
+        if salt_digest != Some(blake3_hex(&salt).as_str())
             || !records
                 .iter()
                 .any(|r| r.seq == seq && r.record_hash == head)
@@ -1261,82 +1321,213 @@ impl SecretsVault {
         if records.iter().any(|r| r.seq > seq && custody_change(r)) {
             return Err("stale");
         }
-        let custody = CustodyKey::derive(passphrase, salt, true);
-        let aad = self.custody_aad(seq, head);
-        aead::open_in_place(&custody.key, &nonce, &[&aad], &mut buf, &tag)
-            .map_err(|_| "mismatched")?;
-        let restored = decode_custody(&buf);
-        scrub_bytes(&mut buf);
-        let (restored_secrets, restored_zones) = restored.ok_or("partial")?;
-        let agrees = restored_secrets.len() == expected.len()
-            && restored_secrets.values().all(|e| {
-                expected.get(&e.secret_id)
-                    == Some(&(e.version, e.all_historical_materials.len(), e.revoked))
-            })
-            && restored_zones == expected_zones;
-        if !agrees {
-            return Err("lost_history");
-        }
-        Ok(Some((restored_secrets, restored_zones, custody)))
+        Ok(SealedCustody {
+            salt,
+            nonce,
+            seq,
+            head: head.to_owned(),
+            ciphertext,
+            tag,
+        })
     }
 
     /// Commit the custody salt digest to the Witness before the profile's first
-    /// durable custody change so no Witness entry can outrun `CUSTODY_BIND`.
+    /// credential, so no Witness entry can outrun `CUSTODY_BIND`. That is a change
+    /// of its own with an empty vault, so the salt is on the disk before the log
+    /// names it (`fos-phl4l.2`).
     fn ensure_custody_bound(&mut self, actor: &str) -> Result<(), SecretError> {
-        let fail = |why: &str| SecretError::Witness(format!("custody_seal_failed:{why}"));
-        let (salt, bound) = match self.custody.as_ref() {
-            Some(c) => (c.salt, c.bound),
-            None => return Err(fail("no_custody_key")),
+        let salt = match &self.custody {
+            Some(custody) if custody.bound => return Ok(()),
+            Some(custody) => format!("salt:{}", blake3_hex(&custody.salt)),
+            None => return Err(SecretError::Witness("no_custody_key".into())),
         };
-        if !bound {
-            self.record_audit_raw(actor, CUSTODY_BIND, &format!("salt:{}", blake3_hex(&salt)))?;
-            if let Some(c) = self.custody.as_mut() {
-                c.bound = true;
-            }
+        self.change_custody(
+            actor,
+            CUSTODY_BIND,
+            &salt,
+            self.secrets.clone(),
+            self.tightened_egress_zones.clone(),
+        )
+    }
+
+    /// Give the vault this state (`fos-phl4l.2`). The record makes the change real.
+    /// The state is on the disk before that in the pending file, and the file gets
+    /// its name after it. So a stop at any point leaves the old state or the new one.
+    ///
+    /// After an error the old state stays. If the log cannot tell whether it has the
+    /// record, it takes no other one until `HostedWitness::settle` cut this one off,
+    /// and without a record nobody uses or changes a credential.
+    fn change_custody(
+        &mut self,
+        actor: &str,
+        method: &str,
+        summary: &str,
+        secrets: BTreeMap<String, SecretEntry>,
+        tightened_egress_zones: BTreeSet<String>,
+    ) -> Result<(), SecretError> {
+        // This needs the pending file, and the last change may need it still.
+        self.finish_change()?;
+        let change_id: [u8; 32] = os_random().map_err(|why| SecretError::Witness(why.into()))?;
+        let payload = JsonValue::obj(vec![
+            ("actor", JsonValue::str_val(actor)),
+            ("method", JsonValue::str_val(method)),
+            ("summary", JsonValue::str_val(summary)),
+            // Without it, two attempts at one change could have the same hash. Then
+            // the file of the first one would pass for the state of the second.
+            ("change_id", JsonValue::str_val(hex_bytes(&change_id))),
+        ]);
+        let op_id = format!("sec05-{}", self.next_audit_seq);
+        let pending = self.pending_path();
+        let Some(custody) = &self.custody else {
+            return Err(SecretError::Witness("no_custody_key".into()));
+        };
+        let ready = |record: &WitnessRecord| {
+            let not_saved = |why: &dyn fmt::Display| {
+                PlaneError::Io(format!("not recorded: the new state is not saved: {why}"))
+            };
+            let sealed = custody
+                .seal(&self.seal_policy, record, &secrets, &tightened_egress_zones)
+                .map_err(|why| not_saved(&why))?;
+            // A name that is not synced is not enough. A power cut could take the file
+            // and leave the record.
+            durable::replace(&pending, sealed.as_bytes(), Some(0o600)).map_err(|failure| {
+                let (Failure::Unchanged(why) | Failure::Unsettled(why)) = failure;
+                not_saved(&why)
+            })
+        };
+        self.witness
+            .append_after(&op_id, actor, WitnessKind::OpCommit, payload, ready)
+            .map_err(SecretError::not_recorded)?;
+        self.take_in_record();
+        self.secrets = secrets;
+        self.tightened_egress_zones = tightened_egress_zones;
+        if let Some(custody) = &mut self.custody {
+            custody.bound = true;
         }
+        self.must_finish();
         Ok(())
     }
 
-    /// Seal a candidate credential snapshot after the Witness has recorded its
-    /// change, without mutating `self` until durable storage succeeds.
-    fn seal_custody_snapshot(
-        &self,
-        secrets: &BTreeMap<String, SecretEntry>,
-        tightened_egress_zones: &BTreeSet<String>,
-    ) -> Result<(), SecretError> {
-        let fail = |why: &str| SecretError::Witness(format!("custody_seal_failed:{why}"));
-        let custody = self
-            .custody
-            .as_ref()
-            .ok_or_else(|| fail("no_custody_key"))?;
-        let nonce: [u8; aead::NONCE_LEN] = os_random().map_err(fail)?;
-        let seq = self.witness.head_seq();
-        let head = self.witness.head_hash().to_string();
-        let aad = self.custody_aad(seq, &head);
-        let mut buf = encode_custody(secrets, tightened_egress_zones).into_bytes();
-        let Ok(tag) = aead::seal_in_place(&custody.key, &nonce, &[&aad], &mut buf) else {
-            scrub_bytes(&mut buf);
-            return Err(fail("aead"));
+    /// The change is recorded, so what is left cannot fail it any more.
+    fn must_finish(&mut self) {
+        self.unfinished = Some(Unfinished::default());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "`unfinished` keeps the failure, and the next request tries again"
+        )]
+        let _ = self.finish_change();
+    }
+
+    /// Put the file of the last change in its place, if that is still to do.
+    pub(crate) fn finish_change(&mut self) -> Result<(), SecretError> {
+        let (pending, sealed) = (self.pending_path(), self.custody_path());
+        let Some(left) = &mut self.unfinished else {
+            return Ok(());
         };
-        let sealed = JsonValue::obj(vec![
-            ("schema", JsonValue::Int(1)),
-            ("salt", JsonValue::str_val(hex_bytes(&custody.salt))),
-            ("nonce", JsonValue::str_val(hex_bytes(&nonce))),
-            (
-                "witness_seq",
-                JsonValue::Int(i64::try_from(seq).map_err(|_| fail("seq"))?),
-            ),
-            ("witness_head", JsonValue::str_val(head)),
-            ("ciphertext", JsonValue::str_val(hex_bytes(&buf))),
-            ("tag", JsonValue::str_val(hex_bytes(&tag))),
-        ]);
-        let sealed = sealed.to_canonical_string();
-        durable::replace(&self.custody_path(), sealed.as_bytes(), Some(0o600))
-            .map_err(|failure| fail(&failure.to_string()))
+        let done = if left.renamed {
+            durable::sync_dir_of(&sealed).map_err(Failure::Unsettled)
+        } else {
+            durable::rename(&pending, &sealed)
+        };
+        if let Err(failure) = done {
+            left.renamed |= matches!(failure, Failure::Unsettled(_));
+            left.why = failure.to_string();
+            return Err(SecretError::Witness(format!(
+                "the last change is recorded, and its file is not in place: {failure}"
+            )));
+        }
+        self.unfinished = None;
+        Ok(())
+    }
+
+    /// Why the vault takes no change now, if its file is the reason.
+    pub(crate) fn unfinished(&self) -> Option<&str> {
+        self.unfinished.as_ref().map(|left| left.why.as_str())
     }
 }
 
+/// The contents of a file with a sealed state.
+struct SealedCustody {
+    salt: [u8; 32],
+    nonce: [u8; aead::NONCE_LEN],
+    /// The record of the change that made this state.
+    seq: u64,
+    head: String,
+    ciphertext: Vec<u8>,
+    tag: [u8; aead::TAG_LEN],
+}
+
+type OpenCustody = (BTreeMap<String, SecretEntry>, BTreeSet<String>, CustodyKey);
+
+impl SealedCustody {
+    fn open(
+        mut self,
+        passphrase: &str,
+        policy: &SimulatedSealPolicy,
+    ) -> Result<OpenCustody, &'static str> {
+        let custody = CustodyKey::derive(passphrase, self.salt, true);
+        let aad = custody_aad(policy, self.seq, &self.head);
+        let buf = &mut self.ciphertext;
+        aead::open_in_place(&custody.key, &self.nonce, &[&aad], buf, &self.tag)
+            .map_err(|_| "mismatched")?;
+        let restored = decode_custody(buf);
+        scrub_bytes(buf);
+        let (secrets, zones) = restored.ok_or("partial")?;
+        Ok((secrets, zones, custody))
+    }
+}
+
+/// Additional data for the sealed state: schema version, length-prefixed seal
+/// policy fields, and the Witness record of the change that made the state.
+fn custody_aad(policy: &SimulatedSealPolicy, seq: u64, head: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let push_lp = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    };
+    push_lp(&mut out, b"FOS-SEC05-CUSTODY-V2");
+    out.extend_from_slice(&1u64.to_le_bytes()); // schema = 1
+    push_lp(&mut out, policy.expected_release_profile.as_bytes());
+    out.extend_from_slice(&policy.min_rollback_floor.to_le_bytes());
+    push_lp(&mut out, policy.host_config_digest.as_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    push_lp(&mut out, head.as_bytes());
+    out
+}
+
 impl CustodyKey {
+    /// The content of the file for this state, sealed against the record of the
+    /// change that makes it.
+    fn seal(
+        &self,
+        policy: &SimulatedSealPolicy,
+        record: &WitnessRecord,
+        secrets: &BTreeMap<String, SecretEntry>,
+        tightened_egress_zones: &BTreeSet<String>,
+    ) -> Result<String, &'static str> {
+        let nonce: [u8; aead::NONCE_LEN] = os_random()?;
+        let seq = i64::try_from(record.seq).map_err(|_| "seq")?;
+        let aad = custody_aad(policy, record.seq, &record.record_hash);
+        let mut buf = encode_custody(secrets, tightened_egress_zones).into_bytes();
+        let Ok(tag) = aead::seal_in_place(&self.key, &nonce, &[&aad], &mut buf) else {
+            scrub_bytes(&mut buf);
+            return Err("aead");
+        };
+        let sealed = JsonValue::obj(vec![
+            ("schema", JsonValue::Int(1)),
+            ("salt", JsonValue::str_val(hex_bytes(&self.salt))),
+            ("nonce", JsonValue::str_val(hex_bytes(&nonce))),
+            ("witness_seq", JsonValue::Int(seq)),
+            (
+                "witness_head",
+                JsonValue::str_val(record.record_hash.as_str()),
+            ),
+            ("ciphertext", JsonValue::str_val(hex_bytes(&buf))),
+            ("tag", JsonValue::str_val(hex_bytes(&tag))),
+        ]);
+        Ok(sealed.to_canonical_string())
+    }
+
     fn derive(passphrase: &str, salt: [u8; 32], bound: bool) -> Self {
         let mut material = Vec::with_capacity(salt.len() + passphrase.len());
         material.extend_from_slice(&salt);
@@ -1871,4 +2062,729 @@ pub fn run_sec05_integrated(
         ("redacted_canary_matches", JsonValue::Int(redacted_i64)),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::witness::DiskStep::{self, Cut, Rename, Sync, SyncDir, Write};
+    use crate::witness::settle_tests::{all_failed, fail, fail_after, profile, watch};
+    use std::cell::RefCell;
+    use std::mem::take;
+    use std::os::unix::fs::PermissionsExt;
+    use std::rc::Rc;
+
+    const LOG: &str = "secrets-witness.log";
+    const PASS: &str = "passphrase-of-the-tests";
+    /// The files that a change of the vault writes.
+    const FILES: [&str; 3] = [LOG, CUSTODY_FILE, PENDING_FILE];
+    const VALUES: [&str; 5] = [
+        "canary-one",
+        "canary-two",
+        "canary-three",
+        "canary-four",
+        "canary-later",
+    ];
+    /// The disk's part in one change.
+    const STEPS: [DiskStep; 8] = [Write, Sync, Rename, SyncDir, Write, Sync, Rename, SyncDir];
+
+    type Bytes = Option<Vec<u8>>;
+    type Change = fn(&mut SecretsVault) -> Result<(), SecretError>;
+    /// Each credential with its version, whether it is revoked, and all its values.
+    /// Then the zones that got one.
+    type State = (Vec<(String, u64, bool, Vec<String>)>, Vec<String>);
+
+    /// Every kind of change, one after the other, and what its record says.
+    const CHANGES: [(&str, Change); 5] = [
+        ("added:key:v1", |v| add(v, "key", VALUES[0])),
+        ("added:other:v1", |v| add(v, "other", VALUES[1])),
+        ("rotated:key:v2", |v| {
+            v.rotate_secret(&me(), "key", VALUES[2].into(), 1).map(drop)
+        }),
+        (
+            "unbrokered_disclosure:secret=key:zone=z:egress_tightened=true",
+            |v| {
+                v.explicit_r3_declassify_to_zone(&me(), "key", "z")
+                    .map(drop)
+            },
+        ),
+        ("revoked:key", |v| v.revoke_secret(&me(), "key")),
+    ];
+
+    /// The state after so many of these changes.
+    fn state(changes: usize) -> State {
+        let entry = |id: &str, version, revoked, values: &[&str]| {
+            let values = values.iter().map(ToString::to_string).collect();
+            (id.to_owned(), version, revoked, values)
+        };
+        let secrets = match changes {
+            0 => vec![],
+            1 => vec![entry("key", 1, false, &["canary-one"])],
+            2 => vec![
+                entry("key", 1, false, &["canary-one"]),
+                entry("other", 1, false, &["canary-two"]),
+            ],
+            _ => vec![
+                entry("key", 2, changes == 5, &["canary-one", "canary-three"]),
+                entry("other", 1, false, &["canary-two"]),
+            ],
+        };
+        let zones = if changes < 4 {
+            vec![]
+        } else {
+            vec!["z".into()]
+        };
+        (secrets, zones)
+    }
+
+    /// The same with one more credential, which `finish` adds.
+    fn with_later(mut state: State) -> State {
+        let later = ("later".into(), 1, false, vec!["canary-later".into()]);
+        state.0.push(later);
+        state.0.sort();
+        state
+    }
+
+    fn me() -> VaultRole {
+        VaultRole::OperatorUnlock {
+            operator_id: "operator".into(),
+        }
+    }
+
+    fn add(vault: &mut SecretsVault, id: &str, value: &str) -> Result<(), SecretError> {
+        vault.add_secret(&me(), id, value.into()).map(drop)
+    }
+
+    /// Start on this profile and unlock the vault.
+    fn unlocked(root: &Path) -> Result<SecretsVault, SecretError> {
+        let log = HostedWitness::open(&ProfileJail::open(root).unwrap(), LOG).unwrap();
+        let policy = SimulatedSealPolicy {
+            expected_release_profile: "release".into(),
+            min_rollback_floor: 1,
+            host_config_digest: "config".into(),
+        };
+        let boot = ObservedBootProfile {
+            release_profile: "release".into(),
+            rollback_counter: 1,
+            host_config_digest: "config".into(),
+            release_signed: true,
+        };
+        let mut vault = SecretsVault::open(log, Some(PASS), policy, boot);
+        vault.unlock_vault(&me(), PASS)?;
+        Ok(vault)
+    }
+
+    fn held(vault: &SecretsVault) -> State {
+        let text = |value: &SecretBytes| String::from_utf8(value.as_slice().to_vec()).unwrap();
+        let secrets = vault.secrets.iter().map(|(id, entry)| {
+            assert_eq!(*id, entry.secret_id);
+            let values: Vec<_> = entry.all_historical_materials.iter().map(text).collect();
+            assert_eq!(values.last(), Some(&text(&entry.material)));
+            (id.clone(), entry.version, entry.revoked, values)
+        });
+        let zones = vault.tightened_egress_zones.iter().cloned();
+        (secrets.collect(), zones.collect())
+    }
+
+    /// A profile after so many changes.
+    fn after(name: &str, changes: usize) -> PathBuf {
+        let (root, _) = profile(name);
+        for (n, (_, change)) in CHANGES.iter().enumerate().take(changes) {
+            let mut vault = unlocked(&root).unwrap();
+            assert_eq!(held(&vault), state(n));
+            change(&mut vault).unwrap();
+            assert_eq!(held(&vault), state(n + 1));
+        }
+        root
+    }
+
+    /// No file of the profile has a credential, its digest or the passphrase, and
+    /// nobody else may read one, also while it is written.
+    fn assert_quiet(root: &Path) {
+        for file in fs::read_dir(root).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_file() {
+                assert_no_secret(&String::from_utf8_lossy(&fs::read(&path).unwrap()));
+                let mode = fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+            }
+        }
+    }
+
+    fn assert_no_secret(text: &str) {
+        for secret in VALUES.iter().chain([&PASS]) {
+            let digest = blake3_hex(secret.as_bytes());
+            let digest = digest.strip_prefix("blake3:").unwrap_or(&digest);
+            for form in [*secret, &hex_bytes(secret.as_bytes()), digest] {
+                assert!(!text.contains(form), "{form} is in {text}");
+            }
+        }
+    }
+
+    /// The log has the whole line of this change.
+    fn recorded(log: &Bytes, summary: &str) -> bool {
+        let log = String::from_utf8_lossy(log.as_deref().unwrap_or_default());
+        let summary = format!("\"{summary}\"");
+        let mut lines = log.split_inclusive('\n');
+        lines.any(|line| line.ends_with('\n') && line.contains(&summary))
+    }
+
+    /// What a stop leaves. The last ones are what the system has. After a power cut
+    /// it can be any of them, because nothing after the first one is synced yet. The
+    /// two files change by one rename, so they belong together.
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct Stop {
+        logs: Vec<Bytes>,
+        files: Vec<[Bytes; 2]>,
+    }
+
+    impl Stop {
+        fn now(root: &Path) -> Self {
+            let [log, main, pending] = FILES.map(|name| fs::read(root.join(name)).ok());
+            Self {
+                logs: vec![log],
+                files: vec![[main, pending]],
+            }
+        }
+
+        fn log(&self) -> &Bytes {
+            self.logs.last().unwrap()
+        }
+
+        fn put(&self, root: &Path) {
+            let [main, pending] = self.files.last().unwrap();
+            for (name, bytes) in FILES.iter().zip([self.log(), main, pending]) {
+                let path = root.join(name);
+                match bytes {
+                    Some(bytes) => {
+                        fs::write(&path, bytes).unwrap();
+                        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                    }
+                    None if path.exists() => fs::remove_file(path).unwrap(),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    struct Seen {
+        root: PathBuf,
+        disk: Stop,
+        steps: Vec<DiskStep>,
+        /// The last step, if it was one of the log or of the directory.
+        last: Option<DiskStep>,
+        stops: BTreeMap<Stop, String>,
+    }
+
+    impl Seen {
+        /// All that a stop before the next step can leave.
+        fn look(&mut self, next: Option<DiskStep>) -> Vec<Stop> {
+            assert_quiet(&self.root);
+            let now = Stop::now(&self.root);
+            match self.last {
+                Some(Sync) => self.disk.logs.clear(),
+                Some(SyncDir) => self.disk.files.clear(),
+                _ => {}
+            }
+            if self.disk.logs.last() != now.logs.last() {
+                self.disk.logs.extend(now.logs);
+            }
+            if self.disk.files.last() != now.files.last() {
+                self.disk.files.extend(now.files);
+            }
+            let mut logs = self.disk.logs.clone();
+            for pair in self.disk.logs.windows(2) {
+                let [Some(old), Some(new)] = pair else {
+                    continue;
+                };
+                // A part of a line can be there too.
+                if let Some(line) = new.strip_prefix(old.as_slice()) {
+                    let parts = [1, line.len() / 2, line.len() - 1];
+                    logs.extend(parts.map(|len| Some(new[..old.len() + len].to_vec())));
+                }
+            }
+            let mut stops = vec![self.disk.clone()];
+            for log in logs {
+                stops.extend(self.disk.files.iter().map(|files| Stop {
+                    logs: vec![log.clone()],
+                    files: vec![files.clone()],
+                }));
+            }
+            for stop in &stops {
+                let place = || format!("after {:?}", self.steps);
+                self.stops.entry(stop.clone()).or_insert_with(place);
+            }
+            let names = fs::read_dir(&self.root).unwrap();
+            let mut names = names.map(|file| file.unwrap().file_name());
+            let of_the_log = !names.any(|name| name.to_string_lossy().starts_with(".fos-tmp-"));
+            self.last = next.filter(|step| *step != Sync || of_the_log);
+            self.steps.extend(next);
+            stops
+        }
+    }
+
+    /// Every stop during `work`, which begins with this disk, and the ones after it.
+    fn stops(
+        root: &Path,
+        begin: &Stop,
+        work: impl FnOnce(),
+    ) -> (BTreeMap<Stop, String>, Vec<Stop>, Vec<DiskStep>) {
+        let seen = Rc::new(RefCell::new(Seen {
+            root: root.to_owned(),
+            disk: begin.clone(),
+            steps: Vec::new(),
+            last: None,
+            stops: BTreeMap::new(),
+        }));
+        let watched = Rc::clone(&seen);
+        let look = move |step| {
+            watched.borrow_mut().look(Some(step));
+        };
+        watch(look, work);
+        let mut seen = seen.borrow_mut();
+        let end = seen.look(None);
+        (take(&mut seen.stops), end, take(&mut seen.steps))
+    }
+
+    /// Stop one change at every point, and each recovery from that at every point.
+    fn stop_everywhere(done: usize) {
+        let (summary, change) = CHANGES[done];
+        let root = after(&format!("stop-{done}"), done);
+        let mut vault = unlocked(&root).unwrap();
+        let begin = Stop::now(&root);
+        let (found, end, _) = stops(&root, &begin, || change(&mut vault).unwrap());
+        // What the caller was told stays, whatever happens.
+        assert!(end.iter().all(|stop| recorded(stop.log(), summary)));
+        let expected = |stop: &Stop| state(done + usize::from(recorded(stop.log(), summary)));
+        let open = |stop: &Stop, place: &str| {
+            let vault = unlocked(&root);
+            let vault = vault.unwrap_or_else(|e| panic!("{summary}, stopped {place}: {e}"));
+            assert_eq!(held(&vault), expected(stop), "{summary}, stopped {place}");
+            vault
+        };
+        let (mut before, mut with, mut again) = (0, 0, 0);
+        for (stop, place) in &found {
+            stop.put(&root);
+            let (nested, ..) = stops(&root, stop, || drop(open(stop, place)));
+            // The vault works as before, and a file that was left is not in the way.
+            let mut vault = open(stop, place);
+            add(&mut vault, "later", VALUES[4]).unwrap();
+            let wanted = with_later(expected(stop));
+            assert_eq!(held(&vault), wanted, "{summary}, stopped {place}");
+            assert_eq!(held(&unlocked(&root).unwrap()), wanted);
+            for (second, then) in &nested {
+                second.put(&root);
+                open(second, &format!("{place}, and then {then}"));
+            }
+            again += nested.len();
+            *(if recorded(stop.log(), summary) {
+                &mut with
+            } else {
+                &mut before
+            }) += 1;
+        }
+        println!("VAULT_STOPS|{summary}|old={before}|new={with}|in_recovery={again}");
+        assert!(before > 3 && with > 3 && again > found.len());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fos_phl4l_2_a_stop_at_any_point_leaves_the_old_or_the_new_state() {
+        std::thread::scope(|threads| {
+            for done in 0..CHANGES.len() {
+                threads.spawn(move || stop_everywhere(done));
+            }
+        });
+    }
+
+    /// A file that somebody can find under one of the two names. `change` is the one
+    /// that it belongs to, 0 if that is none of this log.
+    #[derive(Clone, Copy)]
+    struct Found<'a> {
+        name: &'a str,
+        change: usize,
+        bytes: Option<&'a Vec<u8>>,
+    }
+
+    impl Found<'_> {
+        /// Why this file is not the one of the last change in the log.
+        fn refused(self, last: usize) -> Option<&'static str> {
+            match self.name {
+                "missing" => Some("missing"),
+                "half" | "empty" => Some("partial"),
+                _ if self.change == 0 || self.change > last => Some("mismatched"),
+                _ if self.change < last => Some("stale"),
+                _ => None,
+            }
+        }
+    }
+
+    /// Every main file with every pending file, all of these, for one log.
+    fn open_with_all(at: usize, last: usize, log: &Bytes, files: &[Found<'_>]) -> [usize; 2] {
+        let (root, _) = profile(&format!("files-{at}"));
+        let values = VALUES[..last.saturating_sub(1)].iter();
+        let values: Vec<String> = values.map(ToString::to_string).collect();
+        // The first change is the one of the salt, and it brings no credential.
+        let key = (last > 1).then(|| ("key".to_owned(), last as u64 - 1, false, values));
+        let state: State = (key.into_iter().collect(), vec![]);
+        let (mut opened, mut refused) = (0, 0);
+        for main in files {
+            for pending in files {
+                let case = format!("log {at}, main={} pending={}", main.name, pending.name);
+                let given = [main.bytes.cloned(), pending.bytes.cloned()];
+                let stop = Stop {
+                    logs: vec![log.clone()],
+                    files: vec![given.clone()],
+                };
+                stop.put(&root);
+                // Nothing is recorded yet, and nothing is there.
+                let fresh = last == 0 && main.name == "missing";
+                let expected = match main.refused(last).filter(|_| !fresh) {
+                    None if main.name == "damaged" => Err("mismatched"),
+                    None => Ok(given.clone()),
+                    Some(why @ ("missing" | "stale")) => match pending.refused(last) {
+                        None if pending.name == "damaged" => Err("mismatched"),
+                        None => Ok([pending.bytes.cloned(), None]),
+                        Some(_) => Err(why),
+                    },
+                    Some(why) => Err(why),
+                };
+                let vault = unlocked(&root);
+                let left = Stop::now(&root).files.remove(0);
+                match expected {
+                    Err(why) => {
+                        let why = format!("custody_unavailable:{why}");
+                        let error = vault.err();
+                        assert_eq!(error, Some(SecretError::Witness(why)), "{case}");
+                        assert!(left == given, "{case}: other files than before");
+                        refused += 1;
+                    }
+                    Ok(files) => {
+                        let mut vault = vault.unwrap_or_else(|e| panic!("{case}: {e}"));
+                        assert_eq!(held(&vault), state, "{case}");
+                        assert!(left == files, "{case}: other files than expected");
+                        // The next change does not mind what was left.
+                        add(&mut vault, "later", VALUES[4]).unwrap();
+                        let state = with_later(state.clone());
+                        assert_eq!(held(&unlocked(&root).unwrap()), state, "{case}");
+                        opened += 1;
+                    }
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+        [opened, refused]
+    }
+
+    #[test]
+    fn fos_phl4l_2_only_the_file_of_the_last_change_opens() {
+        /// The files after the salt and after each value of one credential, and the log.
+        fn history(name: &str) -> (PathBuf, Vec<Stop>) {
+            let (root, _) = profile(name);
+            let salt = unlocked(&root).unwrap().ensure_custody_bound("operator");
+            salt.unwrap();
+            let mut disks = vec![Stop::now(&root)];
+            for value in &VALUES[..3] {
+                add(&mut unlocked(&root).unwrap(), "key", value).unwrap();
+                disks.push(Stop::now(&root));
+            }
+            (root, disks)
+        }
+        let main = |stop: &Stop| stop.files[0][0].clone().unwrap();
+        let (root, disks) = history("files");
+        let (other, foreign) = history("files-other");
+        // The same change from the same log, with another value. It has the same
+        // number, version and summary.
+        disks[2].put(&other);
+        add(&mut unlocked(&other).unwrap(), "key", VALUES[3]).unwrap();
+        let abandoned = main(&Stop::now(&other));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(other).unwrap();
+        let foreign = main(&foreign[3]);
+        let [salt, first, old, new] = [0, 1, 2, 3].map(|n| main(&disks[n]));
+        let mut damaged = new.clone();
+        let text = String::from_utf8_lossy(&new);
+        let at = text.find("\"ciphertext\":\"").unwrap() + 14;
+        damaged[at] = if new[at] == b'0' { b'1' } else { b'0' };
+        let half = new[..new.len() / 2].to_vec();
+        let empty = Vec::new();
+        let files = [
+            ("missing", 0, None),
+            ("salt", 1, Some(&salt)),
+            ("first", 2, Some(&first)),
+            ("old", 3, Some(&old)),
+            ("new", 4, Some(&new)),
+            ("damaged", 4, Some(&damaged)),
+            ("abandoned", 0, Some(&abandoned)),
+            ("foreign", 0, Some(&foreign)),
+            ("half", 0, Some(&half)),
+            ("empty", 0, Some(&empty)),
+        ];
+        let files = files.map(|(name, change, bytes)| Found {
+            name,
+            change,
+            bytes,
+        });
+
+        // No log, the log before each change, with a part of its line, and all of it.
+        let whole = disks[3].log().clone().unwrap();
+        let (mut logs, mut end) = (vec![(0, None)], 0);
+        for line in whole.split_inclusive(|b| *b == b'\n') {
+            let text = String::from_utf8_lossy(line);
+            if text.contains("\"secret.custody_bind\"") || text.contains("\"added:key:v") {
+                let last = logs.len() / 2;
+                logs.push((last, Some(whole[..end].to_vec())));
+                logs.push((last, Some(whole[..end + line.len() / 2].to_vec())));
+            }
+            end += line.len();
+        }
+        logs.push((logs.len() / 2, Some(whole)));
+        let lasts: Vec<usize> = logs.iter().map(|(last, _)| *last).collect();
+        assert_eq!(lasts, [0, 0, 0, 1, 1, 2, 2, 3, 3, 4]);
+        let counts: Vec<[usize; 2]> = std::thread::scope(|threads| {
+            let mut running = Vec::new();
+            for (at, (last, log)) in logs.iter().enumerate() {
+                let files = &files;
+                running.push(threads.spawn(move || open_with_all(at, *last, log, files)));
+            }
+            let ended = running.into_iter().map(|thread| thread.join().unwrap());
+            ended.collect()
+        });
+        let [opened, refused] = [0, 1].map(|n| counts.iter().map(|count| count[n]).sum::<usize>());
+        println!("VAULT_FILES|opened={opened}|refused={refused}");
+        // With `last` changes, a good main file opens with all ten pending files, and a
+        // good pending file with a missing main file and with each older one.
+        let good = lasts.iter().map(|last| 10 + last).sum::<usize>();
+        assert_eq!((opened, refused), (good, 1000 - good));
+        assert_eq!(good, 116);
+    }
+
+    /// A stop left the last change with its file still pending. Now the disk refuses
+    /// each step of the unlock that finishes it.
+    #[test]
+    fn fos_phl4l_2_a_failed_step_of_an_unlock_loses_nothing() {
+        let root = after("unlock", 4);
+        let mut vault = unlocked(&root).unwrap();
+        fail_after(1, &[Rename]);
+        vault.revoke_secret(&me(), "key").unwrap();
+        assert!(all_failed());
+        drop(vault);
+        let found = Stop::now(&root);
+        assert!(found.files[0][1].is_some());
+        let steps = stops(&root, &found, || drop(unlocked(&root).unwrap())).2;
+        // The end of the log, the record of the unlock, and then the file.
+        assert_eq!(steps, [Write, Sync, Write, Sync, Rename, SyncDir]);
+        for (n, step) in steps.iter().enumerate() {
+            let place = format!("step {n}, {step:?}");
+            found.put(&root);
+            fail_after(steps[..n].iter().filter(|s| *s == step).count(), &[*step]);
+            let vault = unlocked(&root);
+            assert!(all_failed(), "{place}");
+            if n < 4 {
+                let error = vault.err().unwrap_or_else(|| panic!("{place}: it opened"));
+                assert_no_secret(&error.to_string());
+                // Both files stay as they were.
+                assert!(Stop::now(&root).files == found.files, "{place}");
+            } else {
+                let mut vault = vault.unwrap_or_else(|e| panic!("{place}: {e}"));
+                assert_eq!(held(&vault), state(5), "{place}");
+                assert!(vault.unfinished().is_some(), "{place}");
+                fail(&[*step]);
+                add(&mut vault, "later", VALUES[4]).unwrap_err();
+                assert!(all_failed(), "{place}");
+                vault.finish_change().unwrap();
+            }
+            assert_eq!(held(&unlocked(&root).unwrap()), state(5), "{place}");
+            assert_eq!(Stop::now(&root).files[0][1], None, "{place}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A reference to `key`, or to `other`, that somebody got before.
+    fn sign(vault: &mut SecretsVault, id: &str) -> Result<(), SecretError> {
+        let client = "client".to_owned();
+        let request = BrokerSignRequest {
+            ref_id: format!("ref-{id}"),
+            client_id: client.clone(),
+            session_binding: "session".into(),
+            destination: "destination".into(),
+            payload_digest: "payload".into(),
+        };
+        vault
+            .broker_sign(&VaultRole::BrokerClient { client_id: client }, &request)
+            .map(drop)
+    }
+
+    fn refer(vault: &mut SecretsVault, id: &str) {
+        let reference = CredentialRef {
+            ref_id: format!("ref-{id}"),
+            client_id: "client".into(),
+            secret_id: id.into(),
+            adapter: "adapter".into(),
+            allowed_destination: "destination".into(),
+            allowed_ops: BTreeSet::from([CustodyOp::SignRequest]),
+            bound_session_id: "session".into(),
+            remaining_uses: 9,
+        };
+        vault.issue_credential_ref(&me(), reference).unwrap();
+        sign(vault, id).unwrap();
+    }
+
+    /// The disk refuses each step of each change once, while the server runs.
+    #[test]
+    fn fos_phl4l_2_a_failed_step_keeps_the_old_state_or_is_done_later() {
+        let (copy, _) = profile("step-copy");
+        for (done, (_, change)) in CHANGES.iter().enumerate() {
+            // The first credential comes after the record of the salt.
+            let steps = STEPS.repeat(if done == 0 { 2 } else { 1 });
+            let root = after(&format!("step-{done}"), done);
+            let begin = Stop::now(&root);
+            let mut vault = unlocked(&root).unwrap();
+            let seen = stops(&root, &begin, || change(&mut vault).unwrap()).2;
+            assert_eq!(seen, steps);
+            for (n, step) in steps.iter().enumerate() {
+                let place = format!("change {done}, step {n}, {step:?}");
+                begin.put(&root);
+                let mut vault = unlocked(&root).unwrap();
+                if done == 4 {
+                    refer(&mut vault, "key");
+                    refer(&mut vault, "other");
+                }
+                fail_after(steps[..n].iter().filter(|s| *s == step).count(), &[*step]);
+                let result = change(&mut vault);
+                assert!(all_failed(), "{place}");
+                // Two steps come after the record.
+                let real = n % STEPS.len() > 5;
+                assert_eq!(result.is_ok(), real, "{place}: {result:?}");
+                if let Err(error) = result {
+                    assert_no_secret(&error.to_string());
+                }
+                let now = state(done + usize::from(real));
+                assert_eq!(held(&vault), now, "{place}");
+                Stop::now(&root).put(&copy);
+                assert_eq!(held(&unlocked(&copy).unwrap()), now, "{place}");
+                if done == 4 {
+                    let gone = Err(SecretError::SecretRevoked("key".into()));
+                    let wanted = if real { gone } else { Ok(()) };
+                    assert_eq!(sign(&mut vault, "key"), wanted, "{place}");
+                    assert_eq!(sign(&mut vault, "other"), Ok(()), "{place}");
+                }
+                // While the file is not in its place, there is no other change.
+                let left = n >= steps.len() - 2;
+                assert_eq!(vault.unfinished().is_some(), left, "{place}");
+                if left {
+                    let log = Stop::now(&root).logs;
+                    fail(&[*step]);
+                    let error = add(&mut vault, "later", VALUES[4]).unwrap_err();
+                    assert!(all_failed(), "{place}");
+                    assert_no_secret(&error.to_string());
+                    assert_eq!(held(&vault), now, "{place}");
+                    assert!(Stop::now(&root).logs == log, "{place}: a record");
+                    vault.finish_change().unwrap();
+                    assert_eq!(vault.unfinished(), None);
+                }
+                if !real {
+                    change(&mut vault).unwrap();
+                    assert_eq!(held(&vault), state(done + 1), "{place}");
+                }
+                assert_eq!(held(&unlocked(&root).unwrap()), state(done + 1), "{place}");
+                assert_eq!(Stop::now(&root).files[0][1], None, "{place}");
+                assert_quiet(&root);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+        fs::remove_dir_all(copy).unwrap();
+    }
+
+    /// The first file of a vault does not get its name. The vault has all that the
+    /// log says, so only its own changes wait for that.
+    #[test]
+    fn fos_phl4l_2_a_workspace_does_not_wait_for_the_file() {
+        let (root, jail) = profile("no-name");
+        let covers = |vault: &SecretsVault| {
+            SecretsVault::covers_workspace_history(Some(vault), &jail).unwrap()
+        };
+        let mut vault = unlocked(&root).unwrap();
+        // The name of the first pending file is no problem.
+        fail_after(1, &[Rename, Rename]);
+        add(&mut vault, "key", VALUES[0]).unwrap_err();
+        assert!(all_failed());
+        let waiting = Stop::now(&root);
+        assert_eq!(waiting.files[0][0], None);
+        assert!(covers(&vault));
+        // Without its file, no other server could open the vault.
+        fs::remove_file(root.join(PENDING_FILE)).unwrap();
+        assert!(!covers(&vault));
+        waiting.put(&root);
+        add(&mut vault, "key", VALUES[0]).unwrap();
+        assert!(covers(&vault));
+        // Without a change that waits, a file that is gone is a loss.
+        fs::remove_file(root.join(CUSTODY_FILE)).unwrap();
+        assert!(!covers(&vault));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Written by the code of `1f6397cd`: a credential, a rotation and a disclosure.
+    const OLD_LOG: &str = concat!(
+        r#"{"kind":"OpCommit","op_id":"sec05-1","payload":{"actor":"operator","method":"secret.unlock","summary":"vault_unlocked_composite_seal_ok"},"prev_hash":"blake3:0000000000000000000000000000000000000000000000000000000000000000","principal":"operator","record_hash":"blake3:c5c87d0f0354d9bf5d016f668b1f56f944503e82a53aaecb77a48324ce83143d","seq":1}"#,
+        "\n",
+        r#"{"kind":"OpCommit","op_id":"sec05-2","payload":{"actor":"operator","method":"secret.custody_bind","summary":"salt:blake3:42dd5c9b6a82014fd4a09d89bfef127043c1e40eed3b7101a5b59d096f767b2f"},"prev_hash":"blake3:c5c87d0f0354d9bf5d016f668b1f56f944503e82a53aaecb77a48324ce83143d","principal":"operator","record_hash":"blake3:d9c99646b95b052a1abe4d0b0a499bf61f70fb810ba6e3d8b0d77f29c084910b","seq":2}"#,
+        "\n",
+        r#"{"kind":"OpCommit","op_id":"sec05-3","payload":{"actor":"operator","method":"secret.add","summary":"added:key:v1"},"prev_hash":"blake3:d9c99646b95b052a1abe4d0b0a499bf61f70fb810ba6e3d8b0d77f29c084910b","principal":"operator","record_hash":"blake3:00c6c877ff5538752f09dca0f59c5c4465fafa565ad21122d6b65e734bdc0eb8","seq":3}"#,
+        "\n",
+        r#"{"kind":"OpCommit","op_id":"sec05-4","payload":{"actor":"operator","method":"secret.rotate","summary":"rotated:key:v2"},"prev_hash":"blake3:00c6c877ff5538752f09dca0f59c5c4465fafa565ad21122d6b65e734bdc0eb8","principal":"operator","record_hash":"blake3:937d744d5fea90560f2dc6323f05cd6d96561cb85442cd3a3d27bddaade742d1","seq":4}"#,
+        "\n",
+        r#"{"kind":"OpCommit","op_id":"sec05-5","payload":{"actor":"operator","method":"secret.r3_declassify","summary":"unbrokered_disclosure:secret=key:zone=z:egress_tightened=true"},"prev_hash":"blake3:937d744d5fea90560f2dc6323f05cd6d96561cb85442cd3a3d27bddaade742d1","principal":"operator","record_hash":"blake3:6252f95a35d45d43573db7e65697e402a2a8b61adfc2d4b27e5a3918445988b8","seq":5}"#,
+        "\n",
+    );
+    const OLD_FILE: &str = r#"{"ciphertext":"ff8eb9542ddbaf6505a490f0b8aa23d2739d6088669b52cc328581e6e5cb90f2c745dba77a1b7c5c6f7e6b7175036f868a68ca14a8cd189001e65c1143dec273568baa3f4c59bcba21d170978624acdf7d59adda54fc0a67647ce187ca08e4e8438cf897ef8ebd1041e8aa1bfa78d57317d25b8dc089a807113779f3258dd34f9d7e79bbf94865849228c8e36026c707edbddd","nonce":"c0a4a72569e4885cdc560e02","salt":"1f5558253a5872f87e86fe509957e4a1e720b55d40bca7d3ce9f48ac1555ae9a","schema":1,"tag":"3bad7e0bac6422278cf5e6d09a6bda02","witness_head":"blake3:6252f95a35d45d43573db7e65697e402a2a8b61adfc2d4b27e5a3918445988b8","witness_seq":5}"#;
+
+    #[test]
+    fn fos_phl4l_2_a_profile_from_before_opens() {
+        let (root, _) = profile("before");
+        fs::write(root.join(LOG), OLD_LOG).unwrap();
+        fs::write(root.join(CUSTODY_FILE), OLD_FILE).unwrap();
+        let values = vec![VALUES[0].into(), VALUES[2].into()];
+        let state: State = (vec![("key".into(), 2, false, values)], vec!["z".into()]);
+        let mut vault = unlocked(&root).unwrap();
+        assert_eq!(held(&vault), state);
+        add(&mut vault, "later", VALUES[4]).unwrap();
+        assert_eq!(held(&unlocked(&root).unwrap()), with_later(state));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The disk takes the record of a revocation, does not say so, and does not let
+    /// it be cut off. Until somebody knows, nothing is used and nothing is changed.
+    #[test]
+    fn fos_phl4l_2_a_change_that_may_be_recorded_stops_the_vault() {
+        let root = after("doubt", 4);
+        let (copy, _) = profile("doubt-copy");
+        let mut vault = unlocked(&root).unwrap();
+        refer(&mut vault, "key");
+        fail_after(1, &[Sync, Cut]);
+        let error = vault.revoke_secret(&me(), "key").unwrap_err();
+        assert!(all_failed());
+        assert!(matches!(error, SecretError::OutcomeUnknown(_)), "{error}");
+        assert_no_secret(&error.to_string());
+        let doubt = Stop::now(&root);
+        assert!(recorded(doubt.log(), "revoked:key"));
+        assert!(sign(&mut vault, "key").is_err());
+        add(&mut vault, "later", VALUES[4]).unwrap_err();
+        // The file of the change stays. A new server that finds the record needs it.
+        assert!(Stop::now(&root) == doubt);
+        doubt.put(&copy);
+        assert_eq!(held(&unlocked(&copy).unwrap()), state(5));
+
+        // This server told nobody that it is recorded, so it can still go.
+        vault.witness_mut().settle();
+        assert!(!recorded(Stop::now(&root).log(), "revoked:key"));
+        assert_eq!(held(&vault), state(4));
+        sign(&mut vault, "key").unwrap();
+        assert_eq!(held(&unlocked(&root).unwrap()), state(4));
+        let mut vault = unlocked(&root).unwrap();
+        vault.revoke_secret(&me(), "key").unwrap();
+        assert_eq!(held(&unlocked(&root).unwrap()), state(5));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(copy).unwrap();
+    }
 }

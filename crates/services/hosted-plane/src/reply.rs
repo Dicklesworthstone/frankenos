@@ -592,16 +592,31 @@ pub fn warn(reply: &mut JsonValue, code: &str, message: &str) {
 pub fn name_status_query(reply: &mut JsonValue, principal: &str, operation: &str) {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b);
     let nameable = !principal.starts_with('-') && principal.bytes().all(plain);
-    if nameable
-        && class_in(reply) == Some(Class::UnknownOutcome)
+    if nameable {
+        let line = format!("fos op status {principal} {operation}");
+        let why = "Ask what became of this operation. Do not send it again";
+        ask_instead(reply, vec![command(&line, why)]);
+    }
+}
+
+/// The same for a call of the vault whose name no log keeps, so nobody can ask for
+/// it by name. The vault itself shows what became of it (`fos-phl4l.2`).
+pub fn name_vault_queries(reply: &mut JsonValue) {
+    let log = "While `logs.not_writable` names secrets-witness.log, nobody can tell yet";
+    let vault = "After that, see which credentials and versions the vault holds. Do not send the call again before";
+    let queries = vec![
+        command("fos doctor --json", log),
+        command("fos secret list", vault),
+    ];
+    ask_instead(reply, queries);
+}
+
+fn ask_instead(reply: &mut JsonValue, queries: Vec<JsonValue>) {
+    if class_in(reply) == Some(Class::UnknownOutcome)
         && let JsonValue::Object(fields) = reply
         && let Some(JsonValue::Object(error)) = fields.get_mut("error")
     {
-        let query = command(
-            &format!("fos op status {principal} {operation}"),
-            "Ask what became of this operation. Do not send it again",
-        );
-        error.insert("fix".to_string(), JsonValue::Array(vec![query]));
+        error.insert("fix".to_string(), JsonValue::Array(queries));
     }
 }
 

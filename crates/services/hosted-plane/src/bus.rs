@@ -38,8 +38,8 @@ use crate::json::{JsonValue, parse_json};
 use crate::methods::{Authority, CONTRACTS, Contract, Method, Way, schema_name};
 use crate::reply;
 use crate::secrets::{
-    BrokerSignRequest, CredentialRef, CustodyOp, ObservedBootProfile, SecretError, SecretsVault,
-    SimulatedSealPolicy, VaultRole,
+    BrokerSignRequest, CUSTODY_FILE, CredentialRef, CustodyOp, ObservedBootProfile, SecretError,
+    SecretsVault, SimulatedSealPolicy, VaultRole,
 };
 use crate::session::{self, Caller, Introduced, MAX_APPROVAL_TTL_MS, Peer, Sessions};
 use crate::witness::{
@@ -550,6 +550,11 @@ impl HostedState {
             )]
             let _ = log.admit_lost();
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the vault keeps the failure, and it refuses every other change until the file is in place"
+        )]
+        let _ = self.vault.finish_change();
         let behind = self.depot.behind_journals();
         if behind.map_err(|e| PlaneError::Depot(e.to_string()))? {
             self.reload_depot()?;
@@ -645,6 +650,7 @@ impl HostedState {
         let refusals = [
             (WITNESS_FILE, self.witness.unsettled()),
             ("secrets-witness.log", self.vault.witness().unsettled()),
+            (CUSTODY_FILE, self.vault.unfinished()),
             ("identity-witness.log", self.identity.witness().unsettled()),
             ("depot", self.depot_refused.as_deref()),
             (ATLAS_FILE, self.view_unsaved.as_deref()),
@@ -788,10 +794,11 @@ impl HostedState {
 
     /// What only the end of a request can say: which method answered, from which
     /// cut of the log, and how to ask about the operation later.
-    fn sign_off(&self, reply: &mut JsonValue, principal: &str, op_id: &str, method: &str) {
+    fn sign_off(&self, reply: &mut JsonValue, principal: &str, op_id: &str, method: Method) {
+        let contract = method.contract();
         let ok = reply.get("ok").and_then(JsonValue::as_bool) == Some(true);
         if ok {
-            let schema = JsonValue::str_val(schema_name(method));
+            let schema = JsonValue::str_val(schema_name(contract.name));
             reply::set_meta(reply, "schema", schema);
         }
         let head = self.witness.head_hash();
@@ -813,7 +820,11 @@ impl HostedState {
             ]);
             reply::set_meta(reply, "idempotency", key);
         }
-        reply::name_status_query(reply, principal, &operation);
+        if contract.name.starts_with("secret.") && !contract.repeats() {
+            reply::name_vault_queries(reply);
+        } else {
+            reply::name_status_query(reply, principal, &operation);
+        }
     }
 
     /// The operation of this principal that a caller names by its key or by the
@@ -1172,7 +1183,7 @@ impl HostedState {
                         reply::unrecorded(reply);
                     }
                     let op_id = open.unwrap_or(op_id);
-                    self.sign_off(reply, principal, op_id, method.contract().name);
+                    self.sign_off(reply, principal, op_id, method);
                 }
                 outcome
             }
@@ -4967,6 +4978,7 @@ impl HostedState {
             SecretError::CredentialRefExhausted(_) => "CREDENTIAL_REF_EXHAUSTED",
             SecretError::UpstreamRedirectOrEchoForbidden => "UPSTREAM_REDIRECT_OR_ECHO_FORBIDDEN",
             SecretError::Witness(_) => "WITNESS_ERROR",
+            SecretError::OutcomeUnknown(_) => "OUTCOME_UNKNOWN",
         };
         (code, err.to_string())
     }
@@ -12121,9 +12133,9 @@ mod lease_tests {
 mod approval_tests {
     use super::lease_tests::{Plane, code, dice};
     use super::*;
-    use crate::witness::DiskStep::Write;
+    use crate::witness::DiskStep::{Cut, Rename, Sync, Write};
     use crate::witness::WitnessRecord;
-    use crate::witness::settle_tests::fail;
+    use crate::witness::settle_tests::{all_failed, fail, fail_after};
 
     /// It may change `net.dns.nameserver`, and it asks for the approvals.
     const OWNER: &str = "admin:net";
@@ -12843,6 +12855,53 @@ mod approval_tests {
         let key = words(&[("secret_id", "key"), ("value", "a-value-that-is-long")]);
         data(&plane.call(OWNER, "secret.add", key));
         plane
+    }
+
+    /// The log takes the record of a change of the vault, and the disk does not let
+    /// the new file take its place. The change holds, `plane.doctor` says what is
+    /// left, and the first request that can does it.
+    #[test]
+    fn fos_phl4l_2_the_server_finishes_a_change_of_its_vault() {
+        let mut plane = with_key("vault-late");
+        let rotate = |plane: &mut Plane, version| {
+            let mut args = words(&[("secret_id", "key"), ("value", "another-that-is-long")]);
+            args.push(("expected_version", JsonValue::Int(version)));
+            let reply = plane.call(OWNER, "secret.rotate", args);
+            assert!(all_failed(), "{reply:?}");
+            reply
+        };
+        let waiting = |plane: &mut Plane| {
+            let logs = data(&plane.call(OWNER, "plane.doctor", vec![]));
+            let logs = logs.get("logs").and_then(|logs| logs.get("not_writable"));
+            assert!(all_failed());
+            logs.unwrap().to_canonical_string()
+        };
+        // The first of the two names is the one of the pending file.
+        fail_after(1, &[Rename]);
+        data(&rotate(&mut plane, 1));
+        fail(&[Rename]);
+        let left = waiting(&mut plane);
+        assert!(left.contains("\"secrets-custody.sealed\""), "{left}");
+        // The request tries at its beginning, and the change tries once more.
+        fail(&[Rename, Rename]);
+        assert_eq!(code(&rotate(&mut plane, 2)), "WITNESS_ERROR");
+        assert_eq!(waiting(&mut plane), "[]");
+        data(&rotate(&mut plane, 2));
+        open_vault(&mut plane);
+        data(&rotate(&mut plane, 3));
+        // The log may have this one, and the reply does not say that nothing was
+        // written. The next request finds out.
+        fail_after(1, &[Sync, Cut]);
+        let reply = rotate(&mut plane, 4);
+        assert_eq!(code(&reply), "OUTCOME_UNKNOWN");
+        let error = reply.get("error").unwrap();
+        assert_eq!(error.get("wrote"), Some(&JsonValue::str_val("unknown")));
+        // No log keeps the name of this call, so its status would be "NotFound".
+        let fix = error.get("fix").and_then(JsonValue::as_array).unwrap();
+        let fix: Vec<_> = fix.iter().map(|step| text(step, "command")).collect();
+        assert_eq!(fix, ["fos doctor --json", "fos secret list"]);
+        data(&rotate(&mut plane, 4));
+        plane.remove();
     }
 
     /// A new session of an agent, as the server knows it later.
