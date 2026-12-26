@@ -1614,9 +1614,15 @@ impl TcpEndpoint {
             // Acknowledgement is cumulative, so what is done is a prefix.
             let sent = self.sent_queue.as_slice();
             let done = sent.iter().take_while(|s| s.acked).count();
-            self.sent_queue
-                .try_remove_range(0..done)
-                .expect("acked prefix length is bounded by sent_queue.len()");
+            if done == sent.len() && sent.last().is_some_and(|s| s.flags & TCP_FIN != 0) {
+                // No more writes or retries on this half. The peer's reply
+                // can still need the pages that held the upload.
+                self.sent_queue = FallibleVec::new();
+            } else {
+                self.sent_queue
+                    .try_remove_range(0..done)
+                    .expect("acked prefix length is bounded by sent_queue.len()");
+            }
 
             if self.cc_enabled && established_data {
                 if self.in_recovery {
@@ -4836,6 +4842,211 @@ mod receive_tests {
         assert!(!stream.opening());
         assert_eq!(stream.takes_more(), window != 0);
         (stream, ack)
+    }
+
+    #[test]
+    fn fos_p3cu_a_queued_byte_probes_closed_credit_without_duplicate_delivery() {
+        let cfg = link(4032);
+        let budget = &mut AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let (mut stream, seq) = open_with_window(cfg, 0, &mut sockets, budget);
+        let mut wire = Vec::new();
+        let mut submitted = 0;
+        // Only the first probe consumes a byte from the caller. The peer
+        // repeats ACK 0, then opens its window on the retransmission.
+        let pending = b"-window\n";
+        for (now, grant, count, writable) in [
+            (200, None, 0, false),
+            (399, None, 0, false),
+            (400, None, 1, false),
+            (401, Some((0, 0)), 0, false),
+            (599, None, 0, false),
+            (600, None, 0, false),
+            (601, Some((1, 4096)), 0, true),
+            (602, None, 7, true),
+            (603, Some((8, 4096)), 0, true),
+        ] {
+            if let Some((ack, room)) = grant {
+                let update = peer_window(cfg, TCP_ACK, 9, seq.wrapping_add(ack), &[], room);
+                assert_eq!(sockets.deliver(&update, None, budget), Routed::Taken);
+            }
+            let call = if submitted == 0 || now == 602 {
+                StreamCall::Send(&pending[submitted..])
+            } else {
+                StreamCall::Room
+            };
+            let got = stream.run_shared(
+                call,
+                free_turn(now),
+                &mut sockets,
+                |tx, _, _| {
+                    if let Some(frame) = tx {
+                        let (_, _, header, data) = decode_tcp_eth_frame(frame)?;
+                        if !data.is_empty() {
+                            wire.push((now, header.seq.wrapping_sub(seq), data.to_vec()));
+                        }
+                    }
+                    Ok(None)
+                },
+                budget,
+            );
+            assert_eq!(got, Ok(count), "at {now} ms");
+            submitted += got.unwrap();
+            assert_eq!(stream.takes_more(), writable, "at {now} ms");
+        }
+        assert_eq!(submitted, pending.len());
+        assert_eq!(
+            wire,
+            [
+                (400, 0, b"-".to_vec()),
+                (600, 0, b"-".to_vec()),
+                (602, 1, b"window\n".to_vec())
+            ]
+        );
+        assert!(!stream.unacknowledged());
+        stream.unregister(sockets.tcp);
+    }
+
+    #[test]
+    fn fos_p3cu_a_partial_send_resumes_at_the_same_byte_after_a_window_probe() {
+        let cfg = link(4031);
+        let budget = &mut AllocBudget::unlimited();
+        let mut sockets = SocketRx {
+            own: (cfg.local_mac, cfg.local_ip),
+            tcp: &mut TcpTable::default(),
+            datagrams: &mut DatagramTable::new(),
+        };
+        let (mut stream, seq) = open_with_window(cfg, 5, &mut sockets, budget);
+        let at = |i| seq.wrapping_add(i);
+        let mut writes = Vec::new();
+        let mut probes = Vec::new();
+        for (now, credit, call, expected, writable) in [
+            (200, None, StreamCall::Send(b"hello-window\n"), 5, false),
+            (201, Some(0), StreamCall::Room, 0, false),
+            (399, None, StreamCall::Room, 0, false),
+            (400, None, StreamCall::Room, 0, false),
+            (401, Some(8), StreamCall::Room, 0, true),
+            (402, None, StreamCall::Send(b"-window\n"), 8, false),
+        ] {
+            if let Some(credit) = credit {
+                let update = peer_window(cfg, TCP_ACK, 9, at(5), &[], credit);
+                assert_eq!(sockets.deliver(&update, None, budget), Routed::Taken);
+            }
+            let got = stream.run_shared(
+                call,
+                free_turn(now),
+                &mut sockets,
+                |tx, _, _| {
+                    if let Some(frame) = tx {
+                        let (_, _, tcp, payload) = decode_tcp_eth_frame(frame)?;
+                        if payload.is_empty() {
+                            if tcp.seq == at(4) {
+                                assert_eq!(tcp.flags, TCP_ACK);
+                                probes.push(now);
+                            }
+                        } else {
+                            writes.push((tcp.seq, payload.to_vec()));
+                        }
+                    }
+                    Ok(None)
+                },
+                budget,
+            );
+            assert_eq!(got, Ok(expected), "turn {now}");
+            assert_eq!(stream.takes_more(), writable, "turn {now}");
+        }
+        assert_eq!(probes, [400]);
+        assert_eq!(
+            writes,
+            [(seq, b"hello".to_vec()), (at(5), b"-window\n".to_vec())]
+        );
+        let ack = peer_window(cfg, TCP_ACK, 9, at(13), &[], 4096);
+        assert_eq!(sockets.deliver(&ack, None, budget), Routed::Taken);
+        let got = stream.run_shared(
+            StreamCall::Room,
+            free_turn(403),
+            &mut sockets,
+            |_, _, _| Ok(None),
+            budget,
+        );
+        assert_eq!(got, Ok(0));
+        assert!(stream.takes_more() && !stream.unacknowledged());
+        stream.unregister(sockets.tcp);
+        assert!(matches!(
+            sockets.deliver(&ack, None, budget),
+            Routed::Reset(_)
+        ));
+    }
+
+    #[test]
+    fn fos_p3cu_the_final_ack_releases_the_upload_queue() {
+        let cfg = link(4032);
+        let first = u32::MAX - 2047;
+        let end = first.wrapping_add(4096);
+        let mut ack = TcpSegment {
+            hdr: TcpHeader {
+                src_port: cfg.remote_port,
+                dst_port: cfg.local_port,
+                seq: 101,
+                ack: end,
+                flags: TCP_ACK,
+                window: 4096,
+            },
+            payload: [0; 128],
+            len: 0,
+        };
+        for peer_done in [true, false] {
+            let budget = &mut AllocBudget::unlimited();
+            let mut sender = TcpEndpoint::resume_established(
+                cfg.local_ip,
+                cfg.local_port,
+                cfg.remote_ip,
+                cfg.remote_port,
+                first,
+                first,
+                101,
+                peer_done,
+            );
+            sender.set_initial_cwnd(4096);
+            for byte in 0..32 {
+                sender.send_data(&[byte; 128], 0, budget).unwrap();
+            }
+            // The data ACK clears every segment but leaves room to send
+            // the FIN without asking the heap for another allocation.
+            ack.hdr.ack = end;
+            let short = &mut AllocBudget::fail_from(1);
+            assert_eq!(sender.on_segment(&ack, 1, short), Ok(None));
+            let fin = sender.close(2, short).unwrap();
+            assert_eq!((fin.hdr.seq, fin.hdr.flags), (end, TCP_FIN | TCP_ACK));
+            assert_eq!(short.allocations, 0);
+            // Neither a duplicate nor an ACK beyond the FIN pays for it.
+            for invalid in [end, end + 2] {
+                ack.hdr.ack = invalid;
+                assert_eq!(sender.on_segment(&ack, 3, short), Ok(None));
+                assert_eq!(sender.bytes_in_flight(), 1);
+            }
+            assert_eq!(sender.on_timer(202, budget), Ok(Some(fin)));
+            ack.hdr.ack = end + 1;
+            assert_eq!(sender.on_segment(&ack, 203, short), Ok(None));
+            assert_eq!(sender.bytes_in_flight(), 0);
+            assert_eq!(sender.on_timer(603, short), Ok(None));
+            assert_eq!(short.allocations, 0);
+            assert_eq!(sender.sent_queue.capacity(), 0);
+            if !peer_done {
+                // The client still has the whole download ahead of it.
+                let mut reply = ack;
+                reply.payload[..4].copy_from_slice(b"echo");
+                reply.len = 4;
+                let got = sender.on_segment(&reply, 604, budget).unwrap().unwrap();
+                assert_eq!(got.hdr.ack, 105);
+                assert_eq!(sender.delivered_bytes(), b"echo");
+                assert_eq!(sender.sent_queue.capacity(), 0);
+            }
+        }
     }
 
     #[test]

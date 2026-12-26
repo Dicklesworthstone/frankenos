@@ -7,7 +7,7 @@
 //! and scripts/probe_linux_connections.py for the two Linux observations.
 
 use super::linux_abi::common::{
-    errno::{ECONNRESET, EINVAL, EPIPE},
+    errno::{ECONNRESET, EPIPE},
     poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP},
 };
 use super::stream_calls::{Connection, Wire};
@@ -126,13 +126,8 @@ impl StreamEnd {
 
     /// Shut this end down. Deliver the change to its peer if still present.
     pub fn shutdown(&mut self, how: u64) -> Result<Shutdown, i64> {
-        if how > 2 {
-            return Err(-EINVAL);
-        }
-        let change = Shutdown {
-            reads: how != 1,
-            writes: how != 0,
-        };
+        let (reads, writes) = super::stream_calls::shutdown_directions(how)?;
+        let change = Shutdown { reads, writes };
         let wire = self.wire(0, false);
         match &mut self.local {
             Local::Tcp(is) => {

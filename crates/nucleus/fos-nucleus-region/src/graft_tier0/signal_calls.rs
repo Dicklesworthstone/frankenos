@@ -144,10 +144,10 @@ enum To {
     Process,
 }
 
-/// A signal that waits for the process `pid`, and is known by its origin.
+/// A signal with its origin. A process key is a PID, a thread key a TID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Waiting {
-    pid: u64,
+    target: u64,
     to: To,
     signal: u64,
     origin: Origin,
@@ -282,10 +282,29 @@ impl ZoneSignals {
         }
     }
 
+    /// A single task left the group. Do not discard process-directed signals
+    /// even when the task that exited was the group leader.
+    pub fn end_thread(&mut self, tid: u64) {
+        self.waiting
+            .retain(|of| of.to != To::Thread || of.target != tid);
+    }
+
+    /// The surviving task assumes the leader's ID on exec.
+    pub fn lead(&mut self, tid: u64, pid: u64) {
+        for at in 0..self.waiting.len() {
+            if let Some(of) = self.waiting.get_mut(at)
+                && of.to == To::Thread
+                && of.target == tid
+            {
+                of.target = pid;
+            }
+        }
+    }
+
     /// The process `pid` ended.
     pub fn end(&mut self, pid: u64) {
         self.actions.retain(|own| own.0 != pid);
-        self.waiting.retain(|waiting| waiting.pid != pid);
+        self.waiting.retain(|of| of.target != pid);
     }
 
     /// The signals that the process `pid` ignores, and those it catches.
@@ -424,6 +443,27 @@ pub struct Signals {
 }
 
 impl Signals {
+    /// CLONE_VM siblings inherit the mask, with no alternate stack, saved
+    /// mask or pending task signal. Timers and actions belong to the group.
+    #[must_use]
+    pub fn sibling(&self) -> Self {
+        Self {
+            mask: self.mask,
+            ..Self::default()
+        }
+    }
+
+    /// Only the private half of a parked task's state travels with it.
+    pub fn switch(&mut self, next: &mut Self) {
+        core::mem::swap(&mut self.mask, &mut next.mask);
+        core::mem::swap(&mut self.before, &mut next.before);
+        core::mem::swap(&mut self.stack, &mut next.stack);
+        core::mem::swap(
+            &mut self.pending[To::Thread as usize],
+            &mut next.pending[To::Thread as usize],
+        );
+    }
+
     /// Those of a child it forks: nothing waits for that yet, and no timer runs.
     #[must_use]
     pub fn fork(self) -> Self {
@@ -474,6 +514,7 @@ impl Signals {
 /// A process that has not ended, whom a signal can be sent to.
 pub struct Addressee<'a> {
     pub pid: u64,
+    pub tid: u64,
     pub signals: &'a mut Signals,
     /// How many signals may wait for its user before one more is too many for it.
     pub most: u64,
@@ -481,6 +522,13 @@ pub struct Addressee<'a> {
 }
 
 impl Addressee<'_> {
+    fn target(&self, to: To) -> u64 {
+        match to {
+            To::Thread => self.tid,
+            To::Process => self.pid,
+        }
+    }
+
     /// Send it `signal`. One that does nothing is gone at once, unless the process
     /// blocks it: it may yet change its mind. Only `tkill` is told that too many
     /// wait, and only for a real-time signal. All others wait at least once, though
@@ -504,7 +552,7 @@ impl Addressee<'_> {
         let by_tkill = origin.code == SI_TKILL;
         let over = self.zone.waiting.len() as u64 >= self.most;
         let waiting = Waiting {
-            pid: self.pid,
+            target: self.target(to),
             to,
             signal,
             origin,
@@ -535,15 +583,18 @@ impl Addressee<'_> {
         for pending in &mut self.signals.pending {
             *pending &= !set;
         }
-        let pid = self.pid;
-        let kept = |waiting: &Waiting| waiting.pid != pid || set & bit(waiting.signal) == 0;
+        let keys = [self.tid, self.pid];
+        let kept = |waiting: &Waiting| {
+            waiting.target != keys[waiting.to as usize] || set & bit(waiting.signal) == 0
+        };
         self.zone.waiting.retain(kept);
     }
 
     /// The oldest `signal` waits no longer. Returns its origin.
     fn take(&mut self, to: To, signal: u64) -> Origin {
+        let target = self.target(to);
         let all = self.zone.waiting.as_slice().iter().enumerate();
-        let mut own = all.filter(|(_, of)| (of.pid, of.to, of.signal) == (self.pid, to, signal));
+        let mut own = all.filter(|(_, of)| (of.target, of.to, of.signal) == (target, to, signal));
         let first = own.next().map(|(at, waiting)| (at, waiting.origin));
         if own.next().is_none() {
             self.signals.pending[to as usize] &= !bit(signal);
@@ -672,6 +723,9 @@ pub trait Signalled: Program {
     /// The process `pid`, if there is one that has not ended.
     fn addressee(&mut self, pid: u64) -> Option<Addressee<'_>>;
 
+    /// A live task of this zone. Its PID need not be its TID.
+    fn task(&mut self, tid: u64) -> Option<Addressee<'_>>;
+
     /// Its user, which is that of all the others.
     fn uid(&self) -> u32;
 
@@ -704,9 +758,31 @@ pub enum Outcome {
     Stops,
 }
 
-/// `kill`, and with one thread a process `tkill` and `tgkill`: `to` names the
-/// processes as it does for `wait4`.
-fn kill<S: Signalled>(process: &mut S, to: i32, signal: u64, code: i32) -> Outcome {
+/// `tkill` and `tgkill` select exactly one live task, including when
+/// probing with signal zero. A process group ID is not a thread group ID.
+fn tkill<S: Signalled>(process: &mut S, pid: Option<u64>, tid: u64, signal: u64) -> Outcome {
+    let origin = Origin {
+        code: SI_TKILL,
+        pid: process.own().pid,
+        uid: process.uid(),
+        status: 0,
+    };
+    let Some(mut task) = process.task(tid) else {
+        return Outcome::Return(-ESRCH);
+    };
+    if pid.is_some_and(|pid| pid != task.pid) {
+        return Outcome::Return(-ESRCH);
+    }
+    match signal {
+        0 => Outcome::Return(0),
+        SIGSTOP => Outcome::Stops,
+        n if n > SIGNALS => Outcome::Return(-EINVAL),
+        _ => Outcome::Return(task.send(To::Thread, signal, origin).err().unwrap_or(0)),
+    }
+}
+
+/// `kill`: `to` names the processes as it does for `wait4`.
+fn kill<S: Signalled>(process: &mut S, to: i32, signal: u64) -> Outcome {
     let (own, uid, group) = (process.own().pid, process.uid(), process.group());
     let meant =
         |peer: &Peer| names(to, group, (peer.pid, peer.group)) && !(to == -1 && peer.pid == own);
@@ -719,11 +795,6 @@ fn kill<S: Signalled>(process: &mut S, to: i32, signal: u64, code: i32) -> Outco
     if signal == 0 {
         return Outcome::Return(0);
     }
-    let whom = if code == SI_TKILL {
-        To::Thread
-    } else {
-        To::Process
-    };
     // All or none of them.
     let count = process.peers().count();
     for sends in [false, true] {
@@ -734,13 +805,13 @@ fn kill<S: Signalled>(process: &mut S, to: i32, signal: u64, code: i32) -> Outco
             };
             if sends {
                 let origin = Origin {
-                    code,
+                    code: SI_USER,
                     pid: own,
                     uid,
                     status: 0,
                 };
                 // Only a single one is ever refused.
-                if let Err(errno) = to.send(whom, signal, origin) {
+                if let Err(errno) = to.send(To::Process, signal, origin) {
                     return Outcome::Return(errno);
                 }
             } else if signal == SIGSTOP {
@@ -760,26 +831,20 @@ pub fn answer<S: Signalled>(
     budget: &mut AllocBudget,
 ) -> Result<Option<Outcome>, S::Stop> {
     let signal = |arg: u64| u64::from(arg as u32);
-    // A process is its only thread, and none has the number 0 or less.
-    let thread = |id: u64| Some(id as i32).filter(|&id| id > 0);
+    // Both pid_t arguments are signed, strictly positive, 32-bit IDs.
+    let thread = |id: u64| (id as i32 > 0).then_some(u64::from(id as u32));
     let value = match call {
         Syscall::Kill => {
-            return Ok(Some(kill(
-                process,
-                args[0] as i32,
-                signal(args[1]),
-                SI_USER,
-            )));
+            return Ok(Some(kill(process, args[0] as i32, signal(args[1]))));
         }
         Syscall::Tkill => match thread(args[0]) {
-            Some(id) => return Ok(Some(kill(process, id, signal(args[1]), SI_TKILL))),
+            Some(id) => return Ok(Some(tkill(process, None, id, signal(args[1])))),
             None => -EINVAL,
         },
         Syscall::Tgkill => match (thread(args[0]), thread(args[1])) {
-            (Some(group), Some(id)) if group == id => {
-                return Ok(Some(kill(process, id, signal(args[2]), SI_TKILL)));
+            (Some(group), Some(id)) => {
+                return Ok(Some(tkill(process, Some(group), id, signal(args[2]))));
             }
-            (Some(_), Some(_)) => -ESRCH,
             _ => -EINVAL,
         },
         Syscall::RtSigaction => rt_sigaction(process, args, budget)?,
@@ -1696,16 +1761,22 @@ mod tests {
         fn own(&mut self) -> Addressee<'_> {
             Addressee {
                 pid: OWN,
+                tid: OWN,
                 signals: &mut self.signals[0],
                 most: self.most,
                 zone: &mut self.zone,
             }
         }
 
+        fn task(&mut self, tid: u64) -> Option<Addressee<'_>> {
+            self.addressee(tid)
+        }
+
         fn addressee(&mut self, pid: u64) -> Option<Addressee<'_>> {
             let at = [OWN, CHILD].iter().position(|&own| own == pid)?;
             Some(Addressee {
                 pid,
+                tid: pid,
                 signals: &mut self.signals[at],
                 most: self.most,
                 zone: &mut self.zone,
@@ -2608,11 +2679,11 @@ mod tests {
         ] {
             // One of a terminal is sent as any other, as it would stop nobody here.
             for signal in [SIGALRM, SIGTSTP, SIGTTIN, SIGTTOU] {
-                let sent = kill(&mut machine, to, signal, SI_USER);
+                let sent = kill(&mut machine, to, signal);
                 assert_eq!(sent, Outcome::Return(0), "{to} {signal}");
                 assert_eq!(waits(&mut machine), reached, "{to} {signal}");
             }
-            assert_eq!(kill(&mut machine, to, SIGSTOP, SI_USER), Outcome::Stops);
+            assert_eq!(kill(&mut machine, to, SIGSTOP), Outcome::Stops);
             assert_eq!(waits(&mut machine), [false; 2], "{to}");
         }
         for (to, signal, errno) in [
@@ -2621,7 +2692,7 @@ mod tests {
             (-(CHILD as i32), 0, ESRCH),
             (OWN as i32, SIGNALS + 1, EINVAL),
         ] {
-            let sent = kill(&mut machine, to, signal, SI_USER);
+            let sent = kill(&mut machine, to, signal);
             assert_eq!(sent, Outcome::Return(-errno), "{to} {signal}");
         }
         assert_eq!(waits(&mut machine), [false; 2]);

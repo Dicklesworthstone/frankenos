@@ -92,9 +92,6 @@ pub const SEALED_GATEWAY_ADDR: u64 = 0x0000_7FFF_F000_0000;
 /// Compact simulated anonymous page payload size (`fos-onbj`).
 pub const ANON_PAGE_BYTES: usize = 64;
 
-/// Compact pipe buffer size (`fos-6nzp`, `fos-tak1`, `fos-0wt7`).
-pub const PIPE_BUF_BYTES: usize = 64;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraftError {
     OutOfMemory,
@@ -153,13 +150,108 @@ pub struct GraftOfd {
     pub ref_count: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PipeChannel {
     pipe_id: u64,
     writers_open: u32,
     readers_open: u32,
+    queue: PipeQueue,
+}
+
+/// Both kinds of lab pipe pay for their bytes with the queue slot. Only
+/// the prefix up to `len` has been published. A failed copy into the
+/// private tail cannot change any byte that a reader can see.
+struct PipeQueue {
+    buf: [u8; file_calls::PIPE_CAPACITY],
     len: usize,
-    buf: [u8; PIPE_BUF_BYTES],
+}
+
+impl PipeQueue {
+    fn new() -> Self {
+        Self {
+            buf: [0; file_calls::PIPE_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.buf.len() - self.len >= file_calls::PIPE_ATOMIC
+    }
+
+    /// Return the number of bytes and the news for the opposite end.
+    /// Count an entire writev before deciding whether any of it fits.
+    fn transfer(
+        &mut self,
+        way: file_calls::Way,
+        peer: bool,
+        want: usize,
+        copy: impl FnOnce(&mut [u8]) -> Result<(), i64>,
+    ) -> Result<(usize, u32), i64> {
+        if want == 0 {
+            return Ok((0, 0));
+        }
+        match way {
+            file_calls::Way::Write => {
+                if !peer {
+                    return Err(EPIPE);
+                }
+                let room = self.buf.len() - self.len;
+                if room == 0 || (want <= file_calls::PIPE_ATOMIC && want > room) {
+                    return Err(EAGAIN);
+                }
+                let take = want.min(room);
+                copy(&mut self.buf[self.len..self.len + take])?;
+                self.len += take;
+                Ok((take, READS))
+            }
+            file_calls::Way::Read => {
+                if self.len == 0 {
+                    return if peer { Err(EAGAIN) } else { Ok((0, 0)) };
+                }
+                let had_room = self.has_room();
+                let take = want.min(self.len);
+                copy(&mut self.buf[..take])?;
+                self.buf.copy_within(take..self.len, 0);
+                self.len -= take;
+                let woke = !had_room && self.has_room();
+                Ok((take, if woke { WRITES } else { 0 }))
+            }
+        }
+    }
+
+    fn parts(
+        &mut self,
+        way: file_calls::Way,
+        peer: bool,
+        mem: &mut UserAddressSpace,
+        parts: &[file_calls::Part],
+    ) -> Result<(usize, u32), i64> {
+        let want = parts
+            .iter()
+            .map(|p| p.1 as usize)
+            .fold(0, usize::saturating_add);
+        self.transfer(way, peer, want, |bytes| {
+            let mut done = 0;
+            for &(va, len) in parts {
+                let take = (len as usize).min(bytes.len() - done);
+                if take == 0 {
+                    continue;
+                }
+                let piece = &mut bytes[done..done + take];
+                match way {
+                    file_calls::Way::Write => mem.read_bytes(va, piece),
+                    file_calls::Way::Read => mem
+                        .check_writable(va, take)
+                        .and_then(|()| mem.write_bytes(va, piece)),
+                }
+                .map_err(|_| EFAULT)?;
+                done += take;
+                if done == bytes.len() {
+                    return Ok(());
+                }
+            }
+            Err(EFAULT)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,7 +261,6 @@ struct FdSlot {
     ofd_id: u64,
     ofd_gen: u64,
     cloexec: bool,
-    open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +370,37 @@ impl calls::Caller for LabCaller<'_> {
         procs.get_mut(at).map(|of| &mut of.settings)
     }
 
+    fn thread_by_tid(&mut self, tid: u32) -> Option<process_calls::Thread> {
+        let running = self
+            .graft
+            .procs
+            .as_slice()
+            .iter()
+            .filter(|p| p.state == ProcState::Running)
+            .map(|p| (p.pid, p.settings.thread));
+        let parked = self
+            .graft
+            .siblings
+            .as_slice()
+            .iter()
+            .map(|of| (of.pid, of.thread));
+        running
+            .chain(parked)
+            .find_map(|(pid, task)| (task.tid(pid) == u64::from(tid)).then_some(task))
+    }
+
+    fn wait_futex(&mut self, key: calls::FutexWait, until: Option<u64>) -> Option<i64> {
+        if self.graft.has_sibling(self.process.pid) {
+            self.graft.delay = Some(LabDelay::Futex(key, until));
+            return Some(0);
+        }
+        self.wait(until)
+    }
+
+    fn wake_futex(&mut self, wake: &mut calls::Wake) {
+        self.graft.wake(self.process.pid, wake);
+    }
+
     fn is_process(&self, pid: u32) -> bool {
         self.peers().any(|peer| peer.pid == u64::from(pid))
     }
@@ -303,9 +425,12 @@ impl calls::Caller for LabCaller<'_> {
         None
     }
 
-    /// Nothing happens during a wait but that the time passes, unless the alarm of the
-    /// program rings.
+    /// Another runnable thread takes its turn before advancing virtual time.
     fn wait(&mut self, until: Option<u64>) -> Option<i64> {
+        if self.graft.has_sibling(self.process.pid) {
+            self.graft.delay = Some(LabDelay::Sleep(until));
+            return Some(0);
+        }
         let broken_off = self.graft.passes(self.process.pid, until)?;
         broken_off.then_some(-EINTR)
     }
@@ -388,6 +513,35 @@ impl Signalled for LabCaller<'_> {
         self.graft.signals_of(pid)
     }
 
+    fn task(&mut self, tid: u64) -> Option<Addressee<'_>> {
+        let running = self.graft.procs.as_slice().iter();
+        if let Some(of) = running
+            .filter(|of| of.state == ProcState::Running)
+            .find(|of| of.settings.thread.tid(of.pid) == tid)
+        {
+            return self.graft.signals_of(of.pid);
+        }
+        let all = &mut self.graft.siblings;
+        let at = all
+            .as_slice()
+            .iter()
+            .position(|of| of.thread.tid(of.pid) == tid)?;
+        let task = all.get_mut(at)?;
+        let process = self
+            .graft
+            .procs
+            .as_slice()
+            .iter()
+            .find(|p| p.pid == task.pid)?;
+        Some(Addressee {
+            pid: task.pid,
+            tid,
+            most: process.settings.signals.soft,
+            signals: &mut task.signals,
+            zone: &mut self.graft.signals,
+        })
+    }
+
     fn uid(&self) -> u32 {
         self.process.uid
     }
@@ -422,6 +576,47 @@ impl Signalled for LabCaller<'_> {
     }
 }
 
+/// One task suspended in the current lab address space. The processor and
+/// address space stay with the running image. The lab models the same bound
+/// as Frame's LOADED_SPARES on the one loaded window.
+const LAB_SPARES: usize = 6;
+
+struct LabSibling {
+    pid: u64,
+    thread: process_calls::Thread,
+    signals: Signals,
+    registers: LabRegisters,
+    waiting: Option<LabWait>,
+}
+
+#[derive(Clone, Copy)]
+enum LabDelay {
+    Sleep(Option<u64>),
+    Futex(calls::FutexWait, Option<u64>),
+    OpenFifo(i32),
+}
+
+impl LabDelay {
+    fn until(self) -> Option<u64> {
+        match self {
+            Self::Sleep(at) | Self::Futex(_, at) => at,
+            Self::OpenFifo(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LabWait {
+    delay: LabDelay,
+    call: (Tier0Call, [u64; 6]),
+}
+
+/// Never leave half a TID at a page boundary if the second page is
+/// protected. A failed clear never wakes a waiter.
+fn store_tid(mem: &mut UserAddressSpace, at: u64, tid: u32) -> bool {
+    mem.check_writable(at, 4).is_ok() && mem.write_u32_le(at, tid).is_ok()
+}
+
 /// `GFT.03 G1` Tier 0 Linux Personality Runtime (`FOS-INV-10`, `FOS-INV-12`, `FOS-INV-14`, `FOS-INV-16`).
 pub struct GraftTier0Runtime {
     now_ms: u64,
@@ -432,6 +627,10 @@ pub struct GraftTier0Runtime {
     next_pipe_id: u64,
     next_file_id: u64,
     procs: FallibleVec<GraftProcess>,
+    siblings: FallibleVec<LabSibling>,
+    turn: usize,
+    /// Transferred to the saved registers when a wait suspends its caller.
+    delay: Option<LabDelay>,
     ofds: FallibleVec<GraftOfd>,
     pipes: FallibleVec<PipeChannel>,
     fds: FallibleVec<FdSlot>,
@@ -457,6 +656,9 @@ impl GraftTier0Runtime {
             next_pipe_id: 1,
             next_file_id: 1,
             procs: FallibleVec::new(),
+            siblings: FallibleVec::new(),
+            turn: 0,
+            delay: None,
             ofds: FallibleVec::new(),
             pipes: FallibleVec::new(),
             fds: FallibleVec::new(),
@@ -500,6 +702,108 @@ impl GraftTier0Runtime {
             .ok_or(GraftError::InvalidProcess)
     }
 
+    fn has_sibling(&self, pid: u64) -> bool {
+        self.siblings.as_slice().iter().any(|of| of.pid == pid)
+    }
+
+    /// Once a task is woken its saved return is final, even if the word
+    /// changes before that task next runs.
+    fn wake(&mut self, pid: u64, wake: &mut calls::Wake) {
+        for at in 0..self.siblings.len() {
+            if let Some(of) = self.siblings.get_mut(at)
+                && of.pid == pid
+                && let Some(wait) = &mut of.waiting
+                && let LabDelay::Futex(key, _) = &mut wait.delay
+                && wake.apply(key)
+            {
+                of.registers.regs[0] = 0;
+                of.waiting = None;
+            }
+        }
+    }
+
+    fn end_siblings(&mut self, pid: u64) {
+        let zone = &mut self.signals;
+        self.siblings.retain(|of| {
+            if of.pid != pid {
+                return true;
+            }
+            zone.end_thread(of.thread.tid(pid));
+            false
+        });
+        self.delay = None;
+    }
+
+    /// The parent TID cannot be observed until the register slot and signal
+    /// reservation have both succeeded. Never create a process or acquire a
+    /// second reference to a descriptor on this path.
+    fn start_thread(
+        &mut self,
+        pid: u64,
+        start: process_calls::ThreadStart,
+        mut registers: LabRegisters,
+        mem: &mut UserAddressSpace,
+        budget: &mut AllocBudget,
+    ) -> Result<i64, GraftExecFault> {
+        let tid = self.next_pid;
+        let parent = self.process(pid).map_err(GraftExecFault::Graft)?;
+        let live = self
+            .procs
+            .as_slice()
+            .iter()
+            .filter(|p| p.state == ProcState::Running)
+            .count()
+            + self.siblings.len()
+            + 1;
+        // Keep one spare for staging exec, just as the loaded window does.
+        if live > LAB_SPARES || tid > i32::MAX as u64 {
+            return Ok(-EAGAIN);
+        }
+        let align = match parent.isa {
+            TargetIsa::X86_64 => 8,
+            TargetIsa::Aarch64 => 16,
+        };
+        if !start.stack.is_multiple_of(align)
+            || start
+                .stack
+                .checked_sub(16)
+                .is_none_or(|at| mem.check_writable(at, 16).is_err())
+            || (parent.isa == TargetIsa::X86_64
+                && start
+                    .tls
+                    .is_some_and(|base| base >= memory_calls::limit(parent.isa)))
+        {
+            return Ok(-EFAULT);
+        }
+        if self.siblings.try_reserve(1, budget).is_err()
+            || self.signals.make_room(live, budget).is_err()
+        {
+            return Ok(-ENOMEM);
+        }
+        registers.sp = start.stack;
+        if let Some(tls) = start.tls {
+            registers.tls = tls;
+        }
+        registers.regs[0] = 0;
+        let sibling = LabSibling {
+            pid,
+            thread: process_calls::Thread::new(tid, start),
+            signals: parent.signals.sibling(),
+            registers,
+            waiting: None,
+        };
+        self.siblings
+            .try_push(sibling, budget)
+            .map_err(|_| GraftExecFault::OutOfMemory)?;
+        self.next_pid += 1;
+        // Like the child store this is a user access, not an extra grant.
+        // A fault here cannot take back the already created task.
+        if let Some(at) = start.parent_tid {
+            store_tid(mem, at, tid as u32);
+        }
+        Ok(tid as i64)
+    }
+
     pub fn spawn_process(
         &mut self,
         ppid: u64,
@@ -512,7 +816,7 @@ impl GraftTier0Runtime {
         let live = self.procs.as_slice().iter();
         let live = live.filter(|of| of.state == ProcState::Running).count();
         self.signals
-            .make_room(live + 1, budget)
+            .make_room(live + self.siblings.len() + 1, budget)
             .map_err(|_| GraftError::OutOfMemory)?;
         self.procs
             .try_push(
@@ -538,26 +842,33 @@ impl GraftTier0Runtime {
         Ok(pid)
     }
 
-    fn alloc_lowest_fd(&self, pid: u64) -> i32 {
-        let mut candidate = 0i32;
-        loop {
-            let used = self
+    /// Only open numbers occupy slots. Both ends of a pipe must fit
+    /// under the process limit before we spend any of its budget.
+    fn free_numbers<const N: usize>(&self, pid: u64) -> Result<[i32; N], GraftError> {
+        let process = self.process(pid)?;
+        if process.state != ProcState::Running {
+            return Err(GraftError::InvalidProcess);
+        }
+        let end = i32::try_from(process.settings.files.soft).unwrap_or(i32::MAX);
+        let mut free = (0..end).filter(|&fd| {
+            !self
                 .fds
                 .as_slice()
                 .iter()
-                .any(|f| f.pid == pid && f.open && f.fd == candidate);
-            if !used {
-                return candidate;
-            }
-            candidate += 1;
+                .any(|f| f.pid == pid && f.fd == fd)
+        });
+        let mut numbers = [0; N];
+        for number in &mut numbers {
+            *number = free.next().ok_or(GraftError::Errno(EMFILE))?;
         }
+        Ok(numbers)
     }
 
     fn find_open_fd(&self, pid: u64, fd: i32) -> Result<FdSlot, GraftError> {
         self.fds
             .as_slice()
             .iter()
-            .find(|f| f.pid == pid && f.open && f.fd == fd)
+            .find(|f| f.pid == pid && f.fd == fd)
             .copied()
             .ok_or(GraftError::Errno(EBADF))
     }
@@ -595,6 +906,7 @@ impl GraftTier0Runtime {
         let process = self.procs.get_mut(at)?;
         Some(Addressee {
             pid,
+            tid: process.settings.thread.tid(pid),
             most: process.settings.signals.soft,
             signals: &mut process.signals,
             zone: &mut self.signals,
@@ -686,110 +998,80 @@ impl GraftTier0Runtime {
         recorded.map_err(|_| GraftError::OutOfMemory)
     }
 
-    /// Create a pipe (`pipe2`) returning `(read_fd, write_fd)` owned by `pid`!
+    /// Publish the new openings and their first names together. A
+    /// description has a stable identity even when a table slot moves.
+    fn install<const N: usize>(
+        &mut self,
+        pid: u64,
+        numbers: [i32; N],
+        kinds: [OfdKind; N],
+        cloexec: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<(), GraftError> {
+        let end = self
+            .next_ofd_id
+            .checked_add(N as u64)
+            .filter(|&end| end <= LAB_OPENING)
+            .ok_or(GraftError::Errno(linux_abi::common::errno::ENFILE))?;
+        let files: [_; N] = core::array::from_fn(|i| GraftOfd {
+            ofd_id: self.next_ofd_id + i as u64,
+            ofd_gen: 1,
+            kind: kinds[i],
+            ref_count: 1,
+        });
+        let slots: [_; N] = core::array::from_fn(|i| FdSlot {
+            pid,
+            fd: numbers[i],
+            ofd_id: files[i].ofd_id,
+            ofd_gen: files[i].ofd_gen,
+            cloexec,
+        });
+        self.fds
+            .try_reserve(N, budget)
+            .map_err(|_| GraftError::OutOfMemory)?;
+        self.ofds
+            .try_extend_from_slice(&files, budget)
+            .map_err(|_| GraftError::OutOfMemory)?;
+        if self.fds.try_extend_from_slice(&slots, budget).is_err() {
+            for _ in 0..N {
+                let _ = self.ofds.pop();
+            }
+            return Err(GraftError::OutOfMemory);
+        }
+        self.next_ofd_id = end;
+        Ok(())
+    }
+
+    /// Create a pipe with distinct read and write descriptions.
     pub fn sys_pipe2(
         &mut self,
         pid: u64,
         cloexec: bool,
         budget: &mut AllocBudget,
     ) -> Result<(i32, i32), GraftError> {
-        if self.process(pid)?.state != ProcState::Running {
-            return Err(GraftError::InvalidProcess);
-        }
+        let [read, write] = self.free_numbers(pid)?;
         let pipe_id = self.next_pipe_id;
-        let r_ofd = self.next_ofd_id;
-        let w_ofd = self.next_ofd_id + 1;
-        let r_fd = self.alloc_lowest_fd(pid);
+        let ends = [
+            OfdKind::PipeRead { pipe_id },
+            OfdKind::PipeWrite { pipe_id },
+        ];
         self.pipes
             .try_push(
                 PipeChannel {
                     pipe_id,
                     writers_open: 1,
                     readers_open: 1,
-                    len: 0,
-                    buf: [0u8; PIPE_BUF_BYTES],
+                    queue: PipeQueue::new(),
                 },
                 budget,
             )
             .map_err(|_| GraftError::OutOfMemory)?;
-        if self
-            .ofds
-            .try_push(
-                GraftOfd {
-                    ofd_id: r_ofd,
-                    ofd_gen: 1,
-                    kind: OfdKind::PipeRead { pipe_id },
-                    ref_count: 1,
-                },
-                budget,
-            )
-            .is_err()
-        {
+        if let Err(error) = self.install(pid, [read, write], ends, cloexec, budget) {
             let _ = self.pipes.pop();
-            return Err(GraftError::OutOfMemory);
-        }
-        if self
-            .ofds
-            .try_push(
-                GraftOfd {
-                    ofd_id: w_ofd,
-                    ofd_gen: 1,
-                    kind: OfdKind::PipeWrite { pipe_id },
-                    ref_count: 1,
-                },
-                budget,
-            )
-            .is_err()
-        {
-            let _ = self.ofds.pop();
-            let _ = self.pipes.pop();
-            return Err(GraftError::OutOfMemory);
-        }
-        if self
-            .fds
-            .try_push(
-                FdSlot {
-                    pid,
-                    fd: r_fd,
-                    ofd_id: r_ofd,
-                    ofd_gen: 1,
-                    cloexec,
-                    open: true,
-                },
-                budget,
-            )
-            .is_err()
-        {
-            let _ = self.ofds.pop();
-            let _ = self.ofds.pop();
-            let _ = self.pipes.pop();
-            return Err(GraftError::OutOfMemory);
-        }
-        let w_fd = self.alloc_lowest_fd(pid);
-        if self
-            .fds
-            .try_push(
-                FdSlot {
-                    pid,
-                    fd: w_fd,
-                    ofd_id: w_ofd,
-                    ofd_gen: 1,
-                    cloexec,
-                    open: true,
-                },
-                budget,
-            )
-            .is_err()
-        {
-            let _ = self.fds.pop();
-            let _ = self.ofds.pop();
-            let _ = self.ofds.pop();
-            let _ = self.pipes.pop();
-            return Err(GraftError::OutOfMemory);
+            return Err(error);
         }
         self.next_pipe_id += 1;
-        self.next_ofd_id += 2;
-        Ok((r_fd, w_fd))
+        Ok((read, write))
     }
 
     pub fn open_regular_file(
@@ -797,43 +1079,10 @@ impl GraftTier0Runtime {
         pid: u64,
         budget: &mut AllocBudget,
     ) -> Result<(i32, u64), GraftError> {
-        if self.process(pid)?.state != ProcState::Running {
-            return Err(GraftError::InvalidProcess);
-        }
+        let [fd] = self.free_numbers(pid)?;
         let file_id = self.next_file_id;
-        let ofd_id = self.next_ofd_id;
-        let fd = self.alloc_lowest_fd(pid);
-        self.ofds
-            .try_push(
-                GraftOfd {
-                    ofd_id,
-                    ofd_gen: 1,
-                    kind: OfdKind::RegularFile { file_id },
-                    ref_count: 1,
-                },
-                budget,
-            )
-            .map_err(|_| GraftError::OutOfMemory)?;
-        if self
-            .fds
-            .try_push(
-                FdSlot {
-                    pid,
-                    fd,
-                    ofd_id,
-                    ofd_gen: 1,
-                    cloexec: false,
-                    open: true,
-                },
-                budget,
-            )
-            .is_err()
-        {
-            let _ = self.ofds.pop();
-            return Err(GraftError::OutOfMemory);
-        }
+        self.install(pid, [fd], [OfdKind::RegularFile { file_id }], false, budget)?;
         self.next_file_id += 1;
-        self.next_ofd_id += 1;
         Ok((fd, file_id))
     }
 
@@ -845,85 +1094,46 @@ impl GraftTier0Runtime {
         c_lflag: u32,
         budget: &mut AllocBudget,
     ) -> Result<i32, GraftError> {
-        if self.process(pid)?.state != ProcState::Running {
-            return Err(GraftError::InvalidProcess);
-        }
-        let ofd_id = self.next_ofd_id;
-        let fd = self.alloc_lowest_fd(pid);
-        self.ofds
-            .try_push(
-                GraftOfd {
-                    ofd_id,
-                    ofd_gen: 1,
-                    kind: OfdKind::ConsoleTty(console::Console {
-                        rows,
-                        cols,
-                        c_lflag,
-                    }),
-                    ref_count: 1,
-                },
-                budget,
-            )
-            .map_err(|_| GraftError::OutOfMemory)?;
-        if self
-            .fds
-            .try_push(
-                FdSlot {
-                    pid,
-                    fd,
-                    ofd_id,
-                    ofd_gen: 1,
-                    cloexec: false,
-                    open: true,
-                },
-                budget,
-            )
-            .is_err()
-        {
-            let _ = self.ofds.pop();
-            return Err(GraftError::OutOfMemory);
-        }
-        self.next_ofd_id += 1;
+        let [fd] = self.free_numbers(pid)?;
+        let tty = OfdKind::ConsoleTty(console::Console {
+            rows,
+            cols,
+            c_lflag,
+        });
+        self.install(pid, [fd], [tty], false, budget)?;
         Ok(fd)
     }
 
     pub fn open_epoll(&mut self, pid: u64, budget: &mut AllocBudget) -> Result<i32, GraftError> {
-        if self.process(pid)?.state != ProcState::Running {
-            return Err(GraftError::InvalidProcess);
-        }
-        let ofd_id = self.next_ofd_id;
-        let fd = self.alloc_lowest_fd(pid);
-        self.ofds
-            .try_push(
-                GraftOfd {
-                    ofd_id,
-                    ofd_gen: 1,
-                    kind: OfdKind::EpollInstance,
-                    ref_count: 1,
-                },
-                budget,
-            )
-            .map_err(|_| GraftError::OutOfMemory)?;
-        if self
-            .fds
-            .try_push(
-                FdSlot {
-                    pid,
-                    fd,
-                    ofd_id,
-                    ofd_gen: 1,
-                    cloexec: false,
-                    open: true,
-                },
-                budget,
-            )
-            .is_err()
-        {
-            let _ = self.ofds.pop();
-            return Err(GraftError::OutOfMemory);
-        }
-        self.next_ofd_id += 1;
+        let [fd] = self.free_numbers(pid)?;
+        self.install(pid, [fd], [OfdKind::EpollInstance], false, budget)?;
         Ok(fd)
+    }
+
+    fn opening_index(&self, slot: FdSlot) -> Result<usize, GraftError> {
+        self.ofds
+            .as_slice()
+            .iter()
+            .position(|file| {
+                file.ofd_id == slot.ofd_id && file.ofd_gen == slot.ofd_gen && file.ref_count != 0
+            })
+            .ok_or(GraftError::InvalidOfd)
+    }
+
+    /// Make one more name for a live opening. The count changes only
+    /// after we have secured the new slot. No other task runs in between.
+    fn add_reference(&mut self, slot: FdSlot, budget: &mut AllocBudget) -> Result<(), GraftError> {
+        let index = self.opening_index(slot)?;
+        let file = self.ofds.get_mut(index).ok_or(GraftError::InvalidOfd)?;
+        let count = file
+            .ref_count
+            .checked_add(1)
+            .ok_or(GraftError::Errno(linux_abi::common::errno::ENFILE))?;
+        self.fds
+            .try_push(slot, budget)
+            .map_err(|_| GraftError::OutOfMemory)?;
+        file.ref_count = count;
+        Ok(())
     }
 
     pub fn dup_fd(
@@ -932,29 +1142,12 @@ impl GraftTier0Runtime {
         fd: i32,
         budget: &mut AllocBudget,
     ) -> Result<i32, GraftError> {
-        if self.process(pid)?.state != ProcState::Running {
-            return Err(GraftError::InvalidProcess);
-        }
-        let slot = self.find_open_fd(pid, fd)?;
-        let new_fd = self.alloc_lowest_fd(pid);
-        self.fds
-            .try_push(
-                FdSlot {
-                    pid,
-                    fd: new_fd,
-                    ofd_id: slot.ofd_id,
-                    ofd_gen: slot.ofd_gen,
-                    cloexec: false,
-                    open: true,
-                },
-                budget,
-            )
-            .map_err(|_| GraftError::OutOfMemory)?;
-        self.bump_ofd_ref(slot.ofd_id, 1);
-        Ok(new_fd)
+        self.pass_fd(pid, fd, pid, budget)
     }
 
-    /// Pass an open descriptor's underlying OFD from `src_pid` to `dst_pid` (`SCM_RIGHTS` / `fos-0wt7`).
+    /// Transfer a reference directly between two simulated processes.
+    /// As with `dup`, the receiver gets its lowest free number and a
+    /// clear close-on-exec flag.
     pub fn pass_fd(
         &mut self,
         src_pid: u64,
@@ -962,74 +1155,21 @@ impl GraftTier0Runtime {
         dst_pid: u64,
         budget: &mut AllocBudget,
     ) -> Result<i32, GraftError> {
-        if self.process(src_pid)?.state != ProcState::Running
-            || self.process(dst_pid)?.state != ProcState::Running
-        {
+        if self.process(src_pid)?.state != ProcState::Running {
             return Err(GraftError::InvalidProcess);
         }
         let slot = self.find_open_fd(src_pid, src_fd)?;
-        let dst_fd = self.alloc_lowest_fd(dst_pid);
-        self.fds
-            .try_push(
-                FdSlot {
-                    pid: dst_pid,
-                    fd: dst_fd,
-                    ofd_id: slot.ofd_id,
-                    ofd_gen: slot.ofd_gen,
-                    cloexec: false,
-                    open: true,
-                },
-                budget,
-            )
-            .map_err(|_| GraftError::OutOfMemory)?;
-        self.bump_ofd_ref(slot.ofd_id, 1);
-        Ok(dst_fd)
-    }
-
-    fn bump_ofd_ref(&mut self, ofd_id: u64, delta: i32) {
-        if let Some(opos) = self.ofds.as_slice().iter().position(|o| o.ofd_id == ofd_id) {
-            let kind = self.ofds.as_slice()[opos].kind;
-            let prev = self.ofds.as_slice()[opos].ref_count;
-            let next = if delta >= 0 {
-                prev.saturating_add(delta as u32)
-            } else {
-                prev.saturating_sub(delta.unsigned_abs())
-            };
-            if let Some(om) = self.ofds.get_mut(opos) {
-                om.ref_count = next;
-            }
-            if prev > 0 && next == 0 {
-                match kind {
-                    OfdKind::PipeWrite { pipe_id } => {
-                        if let Some(ppos) = self
-                            .pipes
-                            .as_slice()
-                            .iter()
-                            .position(|p| p.pipe_id == pipe_id)
-                            && let Some(pm) = self.pipes.get_mut(ppos)
-                        {
-                            pm.writers_open = pm.writers_open.saturating_sub(1);
-                        }
-                        self.news(OfdKind::PipeRead { pipe_id }, POLLHUP);
-                    }
-                    OfdKind::PipeRead { pipe_id } => {
-                        if let Some(ppos) = self
-                            .pipes
-                            .as_slice()
-                            .iter()
-                            .position(|p| p.pipe_id == pipe_id)
-                            && let Some(pm) = self.pipes.get_mut(ppos)
-                        {
-                            pm.readers_open = pm.readers_open.saturating_sub(1);
-                        }
-                        self.news(OfdKind::PipeWrite { pipe_id }, WRITES | POLLERR);
-                    }
-                    OfdKind::RegularFile { .. } => self.locks.ended(ofd_id),
-                    _ => {}
-                }
-                self.sets.closed(ofd_id);
-            }
-        }
+        let [fd] = self.free_numbers(dst_pid)?;
+        self.add_reference(
+            FdSlot {
+                pid: dst_pid,
+                fd,
+                cloexec: false,
+                ..slot
+            },
+            budget,
+        )?;
+        Ok(fd)
     }
 
     /// Tell the sets that there is news with `bits` about the open file that is `kind`.
@@ -1040,106 +1180,119 @@ impl GraftTier0Runtime {
         }
     }
 
-    /// Write into a pipe write-end FD (`fos-6nzp`, `fos-tak1`).
-    pub fn pipe_write(&mut self, pid: u64, fd: i32, data: &[u8]) -> Result<usize, GraftError> {
-        let slot = self.find_open_fd(pid, fd)?;
-        let ofd = self.find_ofd(slot.ofd_id)?;
-        let OfdKind::PipeWrite { pipe_id } = ofd.kind else {
-            return Err(GraftError::Errno(EINVAL));
+    /// Validate the caller's own end before looking at the queue, even
+    /// when the request is empty. Only a successful transfer sends news.
+    fn on_pipe(
+        &mut self,
+        pid: u64,
+        fd: i32,
+        way: file_calls::Way,
+        transfer: impl FnOnce(&mut PipeQueue, bool) -> Result<(usize, u32), i64>,
+    ) -> Result<usize, GraftError> {
+        use file_calls::Way;
+        let file = self.find_ofd(self.find_open_fd(pid, fd)?.ofd_id)?;
+        let (pipe_id, other) = match (way, file.kind) {
+            (Way::Write, OfdKind::PipeWrite { pipe_id }) => {
+                (pipe_id, OfdKind::PipeRead { pipe_id })
+            }
+            (Way::Read, OfdKind::PipeRead { pipe_id }) => (pipe_id, OfdKind::PipeWrite { pipe_id }),
+            _ => return Err(GraftError::Errno(EINVAL)),
         };
-        let ppos = self
+        let at = self
             .pipes
             .as_slice()
             .iter()
             .position(|p| p.pipe_id == pipe_id)
             .ok_or(GraftError::InvalidOfd)?;
-        if self.pipes.as_slice()[ppos].readers_open == 0 {
-            return Err(GraftError::Errno(EPIPE));
-        }
-        let cur_len = self.pipes.as_slice()[ppos].len;
-        let space = PIPE_BUF_BYTES.saturating_sub(cur_len);
-        let n = data.len().min(space);
-        if n == 0 && !data.is_empty() {
-            return Err(GraftError::Errno(EAGAIN));
-        }
-        if let Some(pm) = self.pipes.get_mut(ppos) {
-            pm.buf[cur_len..cur_len + n].copy_from_slice(&data[..n]);
-            pm.len += n;
-        }
-        if n > 0 {
-            self.news(OfdKind::PipeRead { pipe_id }, READS);
-        }
-        Ok(n)
-    }
-
-    /// The index of the pipe whose read end `fd` is.
-    fn pipe_to_read(&self, pid: u64, fd: i32) -> Result<usize, GraftError> {
-        let slot = self.find_open_fd(pid, fd)?;
-        let ofd = self.find_ofd(slot.ofd_id)?;
-        let OfdKind::PipeRead { pipe_id } = ofd.kind else {
-            return Err(GraftError::Errno(EINVAL));
+        let pipe = self.pipes.get_mut(at).ok_or(GraftError::InvalidOfd)?;
+        let peer = match way {
+            Way::Write => pipe.readers_open != 0,
+            Way::Read => pipe.writers_open != 0,
         };
-        self.pipes
-            .as_slice()
-            .iter()
-            .position(|p| p.pipe_id == pipe_id)
-            .ok_or(GraftError::InvalidOfd)
-    }
-
-    /// How many bytes [`Self::pipe_read`] would find now, or 0 at the end.
-    fn pipe_ready(&self, pid: u64, fd: i32) -> Result<usize, GraftError> {
-        let pipe = self.pipes.as_slice()[self.pipe_to_read(pid, fd)?];
-        if pipe.len == 0 && pipe.writers_open > 0 {
-            return Err(GraftError::Errno(EAGAIN));
+        let (count, news) = transfer(&mut pipe.queue, peer).map_err(GraftError::Errno)?;
+        if news != 0 {
+            self.news(other, news);
         }
-        Ok(pipe.len)
+        Ok(count)
     }
 
-    /// Read from a pipe read-end FD (`fos-6nzp`, `fos-tak1`). Returns `Ok(0)` on clean EOF!
+    /// Write into a pipe write-end FD (`fos-6nzp`, `fos-tak1`).
+    pub fn pipe_write(&mut self, pid: u64, fd: i32, data: &[u8]) -> Result<usize, GraftError> {
+        let way = file_calls::Way::Write;
+        self.on_pipe(pid, fd, way, |queue, peer| {
+            queue.transfer(way, peer, data.len(), |dst| {
+                dst.copy_from_slice(&data[..dst.len()]);
+                Ok(())
+            })
+        })
+    }
+
+    /// Read queued bytes before EOF, even after the last writer exited.
     pub fn pipe_read(&mut self, pid: u64, fd: i32, out: &mut [u8]) -> Result<usize, GraftError> {
-        if self.pipe_ready(pid, fd)? == 0 {
-            return Ok(0);
-        }
-        let ppos = self.pipe_to_read(pid, fd)?;
-        let p = self.pipes.as_slice()[ppos];
-        let n = out.len().min(p.len);
-        out[..n].copy_from_slice(&p.buf[..n]);
-        if let Some(pm) = self.pipes.get_mut(ppos) {
-            for i in 0..(p.len - n) {
-                pm.buf[i] = pm.buf[i + n];
-            }
-            pm.len -= n;
-        }
-        if n > 0 && p.len == PIPE_BUF_BYTES {
-            let pipe_id = p.pipe_id;
-            self.news(OfdKind::PipeWrite { pipe_id }, WRITES);
-        }
-        Ok(n)
+        let way = file_calls::Way::Read;
+        self.on_pipe(pid, fd, way, |queue, peer| {
+            queue.transfer(way, peer, out.len(), |src| {
+                out[..src.len()].copy_from_slice(src);
+                Ok(())
+            })
+        })
     }
 
-    /// Close `(pid, fd)`:
-    /// - Releases POSIX process locks for `(pid, file_id)` on ANY fd close (`fos-0wt7`).
-    /// - Decrements OFD ref_count (releasing OFD locks / pipe ends ONLY on final close!). With
-    ///   the last one it leaves each set that it is in, so FD number reuse NEVER inherits old
-    ///   readiness (`fos-8sgz`). Until then it stays there, also under a number that is closed.
+    /// Closing any name releases the process's record locks. Watches,
+    /// OFD locks and pipe ends survive until the last reference to the
+    /// opening, even when that reference belongs to a different process.
     pub fn sys_close(&mut self, pid: u64, fd: i32) -> Result<(), GraftError> {
-        let fpos = self
+        let at = self
             .fds
             .as_slice()
             .iter()
-            .position(|f| f.pid == pid && f.open && f.fd == fd)
+            .position(|f| f.pid == pid && f.fd == fd)
             .ok_or(GraftError::Errno(EBADF))?;
-        let slot = self.fds.as_slice()[fpos];
-        if let Some(fm) = self.fds.get_mut(fpos) {
-            fm.open = false;
-        }
-        // Traditional POSIX process locks drop on ANY close of the underlying file by `pid`!
-        if let Ok(ofd) = self.find_ofd(slot.ofd_id)
-            && let OfdKind::RegularFile { file_id } = ofd.kind
-        {
+        let slot = self.fds.as_slice()[at];
+        let index = self.opening_index(slot)?;
+        let file = self.ofds.get_mut(index).ok_or(GraftError::InvalidOfd)?;
+        self.fds
+            .try_remove_range(at..at + 1)
+            .map_err(|_| GraftError::InvalidOfd)?;
+        if let OfdKind::RegularFile { file_id } = file.kind {
             self.locks.closed(pid, file_id);
         }
-        self.bump_ofd_ref(slot.ofd_id, -1);
+        file.ref_count -= 1;
+        if file.ref_count != 0 {
+            return Ok(());
+        }
+        let end = self
+            .ofds
+            .try_swap_remove(index)
+            .map_err(|_| GraftError::InvalidOfd)?;
+        self.sets.closed(end.ofd_id);
+        match end.kind {
+            OfdKind::PipeRead { pipe_id } | OfdKind::PipeWrite { pipe_id } => {
+                let at = self
+                    .pipes
+                    .as_slice()
+                    .iter()
+                    .position(|p| p.pipe_id == pipe_id)
+                    .ok_or(GraftError::InvalidOfd)?;
+                let pipe = self.pipes.get_mut(at).ok_or(GraftError::InvalidOfd)?;
+                let (peer, bits) = if matches!(end.kind, OfdKind::PipeRead { .. }) {
+                    pipe.readers_open = 0;
+                    (OfdKind::PipeWrite { pipe_id }, WRITES | POLLERR)
+                } else {
+                    pipe.writers_open = 0;
+                    (OfdKind::PipeRead { pipe_id }, POLLHUP)
+                };
+                if pipe.readers_open == 0 && pipe.writers_open == 0 {
+                    self.pipes
+                        .try_swap_remove(at)
+                        .map_err(|_| GraftError::InvalidOfd)?;
+                } else {
+                    self.news(peer, bits);
+                }
+            }
+            OfdKind::RegularFile { .. } => self.locks.ended(end.ofd_id),
+            _ => {}
+        }
         Ok(())
     }
 
@@ -1199,11 +1352,11 @@ impl GraftTier0Runtime {
         match self.find_ofd(ofd_id).ok()?.kind {
             OfdKind::PipeRead { pipe_id } => {
                 let pipe = pipe(pipe_id)?;
-                Some(on(pipe.len > 0, READS) | on(pipe.writers_open == 0, POLLHUP))
+                Some(on(pipe.queue.len != 0, READS) | on(pipe.writers_open == 0, POLLHUP))
             }
             OfdKind::PipeWrite { pipe_id } => {
                 let pipe = pipe(pipe_id)?;
-                let has_room = pipe.len < PIPE_BUF_BYTES;
+                let has_room = pipe.queue.has_room();
                 Some(on(has_room, WRITES) | on(pipe.readers_open == 0, POLLERR))
             }
             // Nobody types at it.
@@ -1221,7 +1374,15 @@ impl GraftTier0Runtime {
     ) -> Result<FallibleVec<(i32, u32)>, GraftError> {
         let set = self.epoll_of(pid, epoll_fd)?;
         let end = self.sets.end();
-        let mut ready = FallibleVec::new();
+        // The caller receives the whole batch or an error. Pay for it
+        // before consuming any edge or disarming a one-shot entry. No
+        // set can watch itself, even indirectly, so giving entries from
+        // this set cannot change what its watched files show.
+        let count = self
+            .sets
+            .ready_count(set, |file| self.shows(file).unwrap_or(0));
+        let mut ready =
+            FallibleVec::try_with_capacity(count, budget).map_err(|_| GraftError::OutOfMemory)?;
         while let Some(first) = self.sets.first(set, end) {
             let bits = self.shows(first.file).unwrap_or(0) & first.wants;
             if bits != 0 {
@@ -1339,7 +1500,7 @@ impl GraftTier0Runtime {
         }
     }
 
-    /// `fos-6nzp` + `fos-tak1`: Fork `parent_pid`, duplicating all open FDs (bumping OFD ref_counts!).
+    /// Copy the parent's open slots, including their close-on-exec flags.
     pub fn sys_fork(
         &mut self,
         parent_pid: u64,
@@ -1349,14 +1510,18 @@ impl GraftTier0Runtime {
         if parent.state != ProcState::Running {
             return Err(GraftError::InvalidProcess);
         }
-        let mut parent_fds: FallibleVec<FdSlot> = FallibleVec::new();
-        for f in self.fds.as_slice() {
-            if f.pid == parent_pid && f.open {
-                parent_fds
-                    .try_push(*f, budget)
-                    .map_err(|_| GraftError::OutOfMemory)?;
-            }
-        }
+        // The original prefix stays put through the copy. No temporary
+        // table, and no published child on a refused reservation.
+        let before = self.fds.len();
+        let count = self
+            .fds
+            .as_slice()
+            .iter()
+            .filter(|slot| slot.pid == parent_pid)
+            .count();
+        self.fds
+            .try_reserve(count, budget)
+            .map_err(|_| GraftError::OutOfMemory)?;
         let prev_next_pid = self.next_pid;
         let child_pid = self.spawn_process(
             parent_pid,
@@ -1372,64 +1537,34 @@ impl GraftTier0Runtime {
         }
         let live = self.procs.as_slice().iter();
         let live = live.filter(|of| of.state == ProcState::Running).count();
+        let live = live + self.siblings.len();
         let signals = self.signals.fork(parent_pid, child_pid, live, budget);
         if signals.is_err() {
             let _child = self.procs.pop();
             self.next_pid = prev_next_pid;
             return Err(GraftError::OutOfMemory);
         }
-        for &pf in parent_fds.as_slice() {
-            if self
-                .fds
-                .try_push(
-                    FdSlot {
-                        pid: child_pid,
-                        ..pf
-                    },
-                    budget,
-                )
-                .is_err()
-            {
-                while let Some(fd) = self
-                    .fds
-                    .as_slice()
-                    .iter()
-                    .find(|f| f.pid == child_pid && f.open)
-                    .map(|f| f.fd)
-                {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "only a descriptor that is not open is refused, and the loop just found this one open"
-                    )]
-                    let _ = self.sys_close(child_pid, fd);
-                }
-                let mut i = 0;
-                while i < self.fds.len() {
-                    if self.fds.as_slice()[i].pid == child_pid {
-                        let _removed = self
-                            .fds
-                            .try_swap_remove(i)
-                            .expect("loop bound i < self.fds.len()");
-                    } else {
-                        i += 1;
-                    }
-                }
-                if let Some(ppos) = self
-                    .procs
-                    .as_slice()
-                    .iter()
-                    .position(|p| p.pid == child_pid)
-                {
-                    let _removed = self
-                        .procs
-                        .try_swap_remove(ppos)
-                        .expect("procs index returned by position() is in bounds");
+        for at in 0..before {
+            let slot = self.fds.as_slice()[at];
+            if slot.pid != parent_pid {
+                continue;
+            }
+            let child = FdSlot {
+                pid: child_pid,
+                ..slot
+            };
+            if let Err(error) = self.add_reference(child, budget) {
+                // Only the new suffix belongs to this child. All its
+                // openings still have the original parent's reference.
+                while self.fds.len() > before {
+                    let fd = self.fds.as_slice()[before].fd;
+                    self.sys_close(child_pid, fd)?;
                 }
                 self.signals.end(child_pid);
+                let _child = self.procs.pop();
                 self.next_pid = prev_next_pid;
-                return Err(GraftError::OutOfMemory);
+                return Err(error);
             }
-            self.bump_ofd_ref(pf.ofd_id, 1);
         }
         Ok(child_pid)
     }
@@ -1442,8 +1577,10 @@ impl GraftTier0Runtime {
             .iter()
             .position(|p| p.pid == pid && p.state == ProcState::Running)
             .ok_or(GraftError::InvalidProcess)?;
+        self.end_siblings(pid);
         if let Some(pm) = self.procs.get_mut(ppos) {
             pm.image_id = new_image_id;
+            self.signals.lead(pm.settings.thread.tid(pid), pid);
             pm.settings = pm.settings.anew();
             pm.signals.exec();
         }
@@ -1452,7 +1589,7 @@ impl GraftTier0Runtime {
             .fds
             .as_slice()
             .iter()
-            .find(|f| f.pid == pid && f.open && f.cloexec)
+            .find(|f| f.pid == pid && f.cloexec)
             .map(|f| f.fd)
         {
             self.sys_close(pid, fd)?;
@@ -1473,11 +1610,14 @@ impl GraftTier0Runtime {
             .fds
             .as_slice()
             .iter()
-            .find(|f| f.pid == pid && f.open)
+            .find(|f| f.pid == pid)
             .map(|f| f.fd)
         {
             self.sys_close(pid, fd)?;
         }
+        self.end_siblings(pid);
+        self.signals
+            .end_thread(self.procs.as_slice()[ppos].settings.thread.tid(pid));
         self.signals.end(pid);
         let GraftProcess { ppid, uid, .. } = self.procs.as_slice()[ppos];
         let status = process_calls::ended_with(exit_code as u8);
@@ -1542,6 +1682,53 @@ impl GraftTier0Runtime {
     }
 
     pub fn verify_invariants(&self) -> Result<(), GraftError> {
+        let slots = self.fds.as_slice();
+        let files = self.ofds.as_slice();
+        for (i, slot) in slots.iter().enumerate() {
+            if self.process(slot.pid)?.state != ProcState::Running
+                || slots[..i]
+                    .iter()
+                    .any(|other| other.pid == slot.pid && other.fd == slot.fd)
+            {
+                return Err(GraftError::InvariantViolation(
+                    "orphan or duplicate descriptor",
+                ));
+            }
+            self.opening_index(*slot)?;
+        }
+        for (i, file) in files.iter().enumerate() {
+            let names = slots
+                .iter()
+                .filter(|slot| slot.ofd_id == file.ofd_id)
+                .count();
+            if names == 0
+                || names != file.ref_count as usize
+                || files[..i].iter().any(|other| other.ofd_id == file.ofd_id)
+            {
+                return Err(GraftError::InvariantViolation(
+                    "wrong open file reference count",
+                ));
+            }
+            if let OfdKind::PipeRead { pipe_id } | OfdKind::PipeWrite { pipe_id } = file.kind
+                && !self
+                    .pipes
+                    .as_slice()
+                    .iter()
+                    .any(|pipe| pipe.pipe_id == pipe_id)
+            {
+                return Err(GraftError::InvariantViolation("pipe end without backing"));
+            }
+        }
+        for pipe in self.pipes.as_slice() {
+            let pipe_id = pipe.pipe_id;
+            let count = |kind| files.iter().filter(|file| file.kind == kind).count();
+            if pipe.readers_open == 0 && pipe.writers_open == 0
+                || count(OfdKind::PipeRead { pipe_id }) != pipe.readers_open as usize
+                || count(OfdKind::PipeWrite { pipe_id }) != pipe.writers_open as usize
+            {
+                return Err(GraftError::InvariantViolation("orphan or miscounted pipe"));
+            }
+        }
         // Every active OFD lock must reference an OFD with `ref_count > 0`! Those
         // of a program that the lab runs are its own.
         for lock in self.locks.as_slice() {
@@ -1647,6 +1834,8 @@ pub enum GraftExecFault {
     WaitsForLock,
     /// It waits for a signal that nothing sends.
     WaitsForSignal,
+    /// All tasks wait on words, with no runnable task or deadline left.
+    WaitsForFutex,
     /// It waits for a file, and no time ends that.
     WaitsForFile,
     Elf(ElfError),
@@ -2044,6 +2233,8 @@ impl ZoneFdKind {
 /// A descriptor of the process: a number, and the open file that it names.
 struct ZoneFdSlot {
     fd: i32,
+    /// A FIFO opener holds this number until it meets its peer.
+    joining: bool,
     /// Whether it closes when the process runs another program.
     closes: bool,
     /// Where in [`ZoneProcIo::openings`] that file is.
@@ -2076,7 +2267,7 @@ impl ZoneOpening {
 /// Only real ends of this generation of the inode keep the queue alive.
 struct LabFifo {
     key: NodeKey,
-    bytes: FallibleVec<u8>,
+    queue: PipeQueue,
 }
 
 struct ZoneProcIo<'a> {
@@ -2129,6 +2320,7 @@ impl<'a> ZoneProcIo<'a> {
         ] {
             let slot = ZoneFdSlot {
                 fd,
+                joining: false,
                 closes: false,
                 opening: fd as usize,
             };
@@ -2187,6 +2379,152 @@ impl<'a> ZoneProcIo<'a> {
         Ok(())
     }
 
+    /// Choose a ready sibling in rotation. Only advance virtual time when
+    /// every remaining task waits. A futex wait with no matching wake and
+    /// no future event is a lab fault, never a successful join.
+    fn next_thread(
+        &self,
+        graft: &mut GraftTier0Runtime,
+        waiting: Option<LabWait>,
+        ended: bool,
+    ) -> Result<Option<usize>, GraftExecFault> {
+        let mut rang = false;
+        loop {
+            let now = graft.now_ns();
+            let process = graft.process(self.pid).map_err(GraftExecFault::Graft)?;
+            let alarm = process.signals.next_alarm().filter(|_| !rang);
+            let until = |wait: LabWait| wait.delay.until();
+            let ready = |wait: Option<LabWait>, signals: &Signals| {
+                wait.is_none()
+                    || wait.and_then(until).is_some_and(|at| at <= now)
+                    || matches!(wait.map(|w| w.delay), Some(LabDelay::OpenFifo(fd)) if self.met(fd))
+                    || graft.signals.acts(self.pid, signals)
+            };
+            let mut first = waiting.and_then(until).into_iter().chain(alarm).min();
+            let saved = graft.siblings.as_slice();
+            for offset in 0..saved.len() {
+                let at = (graft.turn + offset) % saved.len();
+                let next = &saved[at];
+                if next.pid != self.pid {
+                    continue;
+                }
+                let mut signals = process.signals;
+                let mut local = next.signals;
+                signals.switch(&mut local);
+                if ready(next.waiting, &signals) {
+                    return Ok(Some(at));
+                }
+                first = first.into_iter().chain(next.waiting.and_then(until)).min();
+            }
+            if !ended && ready(waiting, &process.signals) {
+                return Ok(None);
+            }
+            let Some(next) = first else {
+                if self.fds.as_slice().iter().any(|slot| slot.joining) {
+                    return Err(GraftExecFault::WaitsForFile);
+                }
+                return Err(GraftExecFault::WaitsForFutex);
+            };
+            graft.now_ms = graft.now_ms.max(next.div_ceil(1_000_000));
+            rang |= alarm.is_some_and(|at| at <= graft.now_ns());
+            self.rings(graft)?;
+        }
+    }
+
+    /// All descriptors and pages remain in place. Only a task's registers,
+    /// private signals, CPU account and suspended call change hands.
+    fn turn(
+        &mut self,
+        cpu: &mut impl Processor,
+        mem: &mut UserAddressSpace,
+        vfs: &mut VfsRuntime,
+        graft: &mut GraftTier0Runtime,
+        mut waiting: Option<LabWait>,
+        ended: bool,
+    ) -> Result<(), GraftExecFault> {
+        let pid = self.pid;
+        let missing = GraftExecFault::Graft(GraftError::InvalidProcess);
+        let own = graft
+            .procs
+            .as_slice()
+            .iter()
+            .position(|p| p.pid == pid)
+            .ok_or(missing)?;
+        if ended {
+            let left = graft.procs.as_slice()[own].settings.thread;
+            graft.signals.end_thread(left.tid(pid));
+            if left.clear_tid != 0 && store_tid(mem, left.clear_tid, 0) {
+                graft.wake(pid, &mut calls::Wake::clear(left.clear_tid));
+            }
+        }
+        if let Some(at) = self.next_thread(graft, waiting, ended)? {
+            let process = graft.procs.get_mut(own).ok_or(missing)?;
+            let next = graft.siblings.get_mut(at).ok_or(missing)?;
+            process
+                .settings
+                .thread
+                .switch(&mut next.thread, process.usage.own);
+            process.signals.switch(&mut next.signals);
+            core::mem::swap(&mut waiting, &mut next.waiting);
+            let saved = cpu.registers();
+            cpu.resumes(&next.registers);
+            next.registers = saved;
+            let task = &mut process.settings.thread;
+            if let Some(address) = task.set_tid.take() {
+                store_tid(mem, address, task.tid(pid) as u32);
+            }
+            if ended {
+                graft
+                    .siblings
+                    .try_remove_range(at..at + 1)
+                    .map_err(|_| missing)?;
+            }
+            graft.turn = at + usize::from(!ended);
+        }
+        graft.stands(pid, cpu.registers());
+        let signalled = graft.is_signalled(pid);
+        if let Some(wait) = waiting {
+            if let LabDelay::OpenFifo(fd) = wait.delay {
+                if self.met(fd) {
+                    self.slot_mut(fd).ok_or(missing)?.joining = false;
+                    if signalled {
+                        return self.goes_on(cpu, mem, graft, |process, registers| {
+                            signal_calls::deliver(process, registers, fd as u64, false)
+                        });
+                    }
+                    cpu.returns(fd as u64);
+                    return Ok(());
+                }
+                // A signal won the race. Drop the hidden end before a
+                // handler, or a restarted syscall, can observe it.
+                self.close_fd(fd, vfs, graft).ok_or(missing)?;
+            }
+            if signalled {
+                let now = graft.now_ns();
+                let left = wait.delay.until().map_or(0, |end| end.saturating_sub(now));
+                let mut caller = graft
+                    .caller(pid, Some(mem))
+                    .map_err(GraftExecFault::Graft)?;
+                let Ok((value, restarts)) =
+                    signal_calls::broken_off(&mut caller, wait.call, left, 0);
+                return self.goes_on(cpu, mem, graft, |process, registers| {
+                    signal_calls::deliver(process, registers, value as u64, restarts)
+                });
+            }
+            let value = if matches!(wait.delay, LabDelay::Futex(..)) {
+                -linux_abi::common::errno::ETIMEDOUT
+            } else {
+                0
+            };
+            cpu.returns(value as u64);
+        } else if signalled {
+            self.goes_on(cpu, mem, graft, |process, registers| {
+                signal_calls::handle(process, registers, None)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Run the program on `cpu` until it ends, or until it has made `most` steps.
     fn runs(
         &mut self,
@@ -2203,7 +2541,15 @@ impl<'a> ZoneProcIo<'a> {
             }
             self.steps += 1;
             if let Some(made) = cpu.step(mem)? {
+                let yields = decode_probed_syscall(self.isa, made.0) == Some(Tier0Call::SchedYield);
                 self.calls(cpu, made, mem, vfs, graft, budget)?;
+                if (yields || self.steps.is_multiple_of(STEPS_OF_A_TURN))
+                    && self.signal.is_none()
+                    && self.exited.is_none()
+                    && graft.has_sibling(self.pid)
+                {
+                    self.turn(cpu, mem, vfs, graft, None, false)?;
+                }
             } else if self.steps.is_multiple_of(STEPS_OF_A_TURN) {
                 self.sample_cpu(graft)?;
                 self.rings(graft)?;
@@ -2211,6 +2557,9 @@ impl<'a> ZoneProcIo<'a> {
                     self.goes_on(cpu, mem, graft, |process, registers| {
                         signal_calls::handle(process, registers, None)
                     })?;
+                }
+                if self.signal.is_none() && graft.has_sibling(self.pid) {
+                    self.turn(cpu, mem, vfs, graft, None, false)?;
                 }
             }
         }
@@ -2247,8 +2596,40 @@ impl<'a> ZoneProcIo<'a> {
             });
         }
         graft.broken_off = None;
-        let mut value = self.dispatch_syscall(nr, args, mem, vfs, graft, budget)?;
+        let thread = if call == Some(Tier0Call::Clone) {
+            process_calls::ThreadStart::parse(self.isa, args)
+        } else {
+            Ok(None)
+        };
+        let mut value = if let Some(creation) = thread.transpose() {
+            self.syscalls_executed += 1;
+            self.sample_cpu(graft)?;
+            match creation {
+                Ok(start) => graft.start_thread(self.pid, start, cpu.registers(), mem, budget)?,
+                Err(errno) => errno,
+            }
+        } else {
+            self.dispatch_syscall(nr, args, mem, vfs, graft, budget)?
+        };
+        if let (Some(delay), Some(call)) = (graft.delay.take(), call) {
+            // The opening and its flags are complete. Keep the number
+            // out of reach of siblings until this call returns.
+            if let LabDelay::OpenFifo(fd) = delay {
+                self.slot_mut(fd)
+                    .ok_or(GraftExecFault::WaitsForFile)?
+                    .joining = true;
+            }
+            let waiting = LabWait {
+                delay,
+                call: (call, args),
+            };
+            return self.turn(cpu, mem, vfs, graft, Some(waiting), false);
+        }
         if self.exited.is_some() {
+            if call == Some(Tier0Call::Exit) && graft.has_sibling(self.pid) {
+                self.exited = None;
+                return self.turn(cpu, mem, vfs, graft, None, true);
+            }
             return Ok(());
         }
         let mut restarts = false;
@@ -2328,7 +2709,17 @@ impl<'a> ZoneProcIo<'a> {
 
     /// Where in `openings` the file is that descriptor `fd` names.
     fn opening_of(&self, fd: i32) -> Option<usize> {
-        self.slot(fd).map(|slot| slot.opening)
+        self.slot(fd)
+            .filter(|slot| !slot.joining)
+            .map(|slot| slot.opening)
+    }
+
+    fn met(&self, fd: i32) -> bool {
+        self.slot(fd)
+            .filter(|slot| slot.joining)
+            .and_then(|slot| self.openings.as_slice().get(slot.opening))
+            .and_then(ZoneOpening::fifo)
+            .is_some_and(|(_, end)| end.met())
     }
 
     /// The number of the file at `at` in `openings` for the sets that it is in. That of a
@@ -2426,10 +2817,8 @@ impl<'a> ZoneProcIo<'a> {
         let opening = self.openings.get(at)?;
         if let Some((key, end)) = opening.fifo() {
             let (readers, writers) = self.fifo_sides(key);
-            let queue = self.fifos.as_slice().iter().find(|q| q.key == key)?;
-            let size = queue.bytes.len();
-            let room = file_calls::PIPE_CAPACITY - size >= file_calls::PIPE_ATOMIC;
-            return Some(end.shows(readers, writers, size != 0, room));
+            let fifo = self.fifos.as_slice().iter().find(|q| q.key == key)?;
+            return Some(end.shows(readers, writers, fifo.queue.len != 0, fifo.queue.has_room()));
         }
         match &opening.kind {
             // It is like a pipe that all of it was written to, and that was closed then.
@@ -2447,17 +2836,15 @@ impl<'a> ZoneProcIo<'a> {
         }
     }
 
-    fn rollback_pipe_fds(&self, graft: &mut GraftTier0Runtime, gr: i32, gw: i32) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "only a descriptor that is not open is refused, and `pipe2` just opened this one"
-        )]
-        let _ = graft.sys_close(self.pid, gr);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "only a descriptor that is not open is refused, and `pipe2` just opened this one"
-        )]
-        let _ = graft.sys_close(self.pid, gw);
+    /// Only ends that have no descriptor here still need to be closed.
+    fn rollback_pipe_fds(&self, graft: &mut GraftTier0Runtime, ends: &[i32]) {
+        for &fd in ends {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "each end was opened by pipe2 and has not been published"
+            )]
+            let _ = graft.sys_close(self.pid, fd);
+        }
     }
 
     fn write_fd_bytes(
@@ -2466,18 +2853,15 @@ impl<'a> ZoneProcIo<'a> {
         src: &[u8],
         pos_override: Option<usize>,
         vfs: &mut VfsRuntime,
-        graft: &mut GraftTier0Runtime,
         budget: &mut AllocBudget,
     ) -> i64 {
         let Some(at) = self.opening_of(fd) else {
             return -EBADF;
         };
-        let pid = self.pid;
         enum Action {
             Stdout,
             Stderr,
             Vfs { vfs_handle: u64, offset: usize },
-            Pipe { graft_fd: i32 },
         }
         let action = match &self.openings.as_slice()[at].kind {
             ZoneFdKind::Stdin { .. } | ZoneFdKind::GraftPipeRead { .. } => return -EBADF,
@@ -2489,9 +2873,7 @@ impl<'a> ZoneProcIo<'a> {
                 vfs_handle: *vfs_handle,
                 offset: pos_override.unwrap_or(*offset),
             },
-            ZoneFdKind::GraftPipeWrite { graft_fd, .. } => Action::Pipe {
-                graft_fd: *graft_fd,
-            },
+            ZoneFdKind::GraftPipeWrite { .. } => return -EINVAL,
             // `wait_calls` writes to it.
             ZoneFdKind::Made(_) => return -EINVAL,
         };
@@ -2525,11 +2907,6 @@ impl<'a> ZoneProcIo<'a> {
                 Err(VfsError::PermissionDenied) => -EACCES,
                 Err(_) => -EINVAL,
             },
-            Action::Pipe { graft_fd } => match graft.pipe_write(pid, graft_fd, src) {
-                Ok(n) => n as i64,
-                Err(GraftError::Errno(e)) => -e,
-                Err(_) => -EINVAL,
-            },
         }
     }
 
@@ -2539,16 +2916,13 @@ impl<'a> ZoneProcIo<'a> {
         dst: &mut [u8],
         pos_override: Option<usize>,
         vfs: &VfsRuntime,
-        graft: &mut GraftTier0Runtime,
     ) -> i64 {
         let Some(at) = self.opening_of(fd) else {
             return -EBADF;
         };
-        let pid = self.pid;
         enum Action {
             Stdin { offset: usize },
             Vfs { vfs_handle: u64, offset: usize },
-            Pipe { graft_fd: i32 },
         }
         let action = match &self.openings.as_slice()[at].kind {
             ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
@@ -2561,9 +2935,7 @@ impl<'a> ZoneProcIo<'a> {
                 vfs_handle: *vfs_handle,
                 offset: pos_override.unwrap_or(*offset),
             },
-            ZoneFdKind::GraftPipeRead { graft_fd, .. } => Action::Pipe {
-                graft_fd: *graft_fd,
-            },
+            ZoneFdKind::GraftPipeRead { .. } => return -EINVAL,
             // `wait_calls` reads from it.
             ZoneFdKind::Made(_) => return -EINVAL,
         };
@@ -2594,36 +2966,18 @@ impl<'a> ZoneProcIo<'a> {
                 }
                 n as i64
             }
-            Action::Pipe { graft_fd } => match graft.pipe_read(pid, graft_fd, dst) {
-                Ok(n) => n as i64,
-                Err(GraftError::Errno(e)) => -e,
-                Err(_) => -EINVAL,
-            },
         }
     }
 
     /// How many bytes [`Self::read_fd_bytes`] would find now, or the errno that
     /// it would give.
-    fn ready(
-        &self,
-        fd: i32,
-        pos_override: Option<usize>,
-        vfs: &VfsRuntime,
-        graft: &GraftTier0Runtime,
-    ) -> Result<usize, i64> {
+    fn ready(&self, fd: i32, pos_override: Option<usize>, vfs: &VfsRuntime) -> Result<usize, i64> {
         let at = self.opening_of(fd).ok_or(-EBADF)?;
         let (size, place) = match &self.openings.as_slice()[at].kind {
             ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
                 return Err(-EBADF);
             }
-            ZoneFdKind::GraftPipeRead { graft_fd, .. } => {
-                return graft
-                    .pipe_ready(self.pid, *graft_fd)
-                    .map_err(|error| match error {
-                        GraftError::Errno(errno) => -errno,
-                        _ => -EINVAL,
-                    });
-            }
+            ZoneFdKind::GraftPipeRead { .. } => return Err(-EINVAL),
             ZoneFdKind::Stdin { offset } => (self.stdin.len(), *offset),
             ZoneFdKind::VfsFile {
                 node_key, offset, ..
@@ -2648,6 +3002,7 @@ impl<'a> ZoneProcIo<'a> {
         let free = openings.position(|opening| opening.names == 0);
         let slot = ZoneFdSlot {
             fd,
+            joining: false,
             closes: flags & O_CLOEXEC != 0,
             opening: free.unwrap_or(self.openings.len()),
         };
@@ -2679,7 +3034,8 @@ impl<'a> ZoneProcIo<'a> {
         vfs: &mut VfsRuntime,
         graft: &mut GraftTier0Runtime,
     ) -> Option<i64> {
-        let at = self.opening_of(fd)?;
+        let slot = self.slot(fd)?;
+        let (at, joining) = (slot.opening, slot.joining);
         self.fds.retain(|slot| slot.fd != fd);
         let opening = self.openings.get_mut(at)?;
         opening.names = opening.names.saturating_sub(1);
@@ -2689,7 +3045,7 @@ impl<'a> ZoneProcIo<'a> {
         } = opening.kind.opened(self.pid, at);
         // Any descriptor of a file ends the locks of the process on it, but not one
         // for its path alone.
-        if opening.flags & O_PATH == 0 {
+        if !joining && opening.flags & O_PATH == 0 {
             graft.locks.closed(self.pid, file);
         }
         if opening.names > 0 {
@@ -3039,7 +3395,7 @@ impl LabFiles<'_, '_> {
         if first {
             let queue = LabFifo {
                 key,
-                bytes: FallibleVec::new(),
+                queue: PipeQueue::new(),
             };
             if self.io.fifos.try_push(queue, self.budget).is_err() {
                 self.vfs.close_handle(vfs_handle).map_err(vfs_errno)?;
@@ -3066,104 +3422,28 @@ impl LabFiles<'_, '_> {
         opened.map(|fd| fd as u32)
     }
 
-    /// The lab has no second process to make progress on a blocking
-    /// transfer. Move the bytes that fit or stop at the wait. An invalid
-    /// source can never publish part of a short, atomic write.
     fn move_fifo(
         &mut self,
         handle: u64,
         way: file_calls::Way,
         parts: &[file_calls::Part],
-        nonblock: bool,
-    ) -> Result<i64, GraftExecFault> {
-        use file_calls::{PIPE_ATOMIC, PIPE_CAPACITY, Way};
-        let writing = way == Way::Write;
+    ) -> Result<usize, i64> {
+        let writing = way == file_calls::Way::Write;
         let right = if writing { Rights::WRITE } else { Rights::READ };
-        let key = match self.vfs.fifo_key(handle, right) {
-            Ok(key) => key,
-            Err(error) => return Ok(vfs_errno(error)),
-        };
+        let key = self.vfs.fifo_key(handle, right).map_err(vfs_errno)?;
         let (readers, writers) = self.io.fifo_sides(key);
         let queues = &mut self.io.fifos;
         let at = queues.as_slice().iter().position(|q| q.key == key);
-        let Some(queue) = at.and_then(|at| queues.get_mut(at)) else {
-            return Ok(-EBADF);
-        };
-        let want = parts
-            .iter()
-            .map(|p| p.1 as usize)
-            .fold(0, usize::saturating_add);
-        if want == 0 {
-            return Ok(0);
+        let fifo = at.and_then(|at| queues.get_mut(at)).ok_or(-EBADF)?;
+        let peer = if writing { readers } else { writers };
+        let (done, bits) = fifo
+            .queue
+            .parts(way, peer, self.mem, parts)
+            .map_err(|errno| -errno)?;
+        if bits != 0 {
+            self.io.fifo_news(key, bits, self.graft);
         }
-        let len = queue.bytes.len();
-        let room = PIPE_CAPACITY - len;
-        let take = if writing {
-            if !readers {
-                return Ok(-EPIPE);
-            }
-            if want <= PIPE_ATOMIC && want > room {
-                0
-            } else {
-                want.min(room)
-            }
-        } else {
-            if len == 0 && !writers {
-                return Ok(0);
-            }
-            want.min(len)
-        };
-        if take == 0 {
-            return if nonblock {
-                Ok(-EAGAIN)
-            } else {
-                Err(GraftExecFault::WaitsForFile)
-            };
-        }
-        let mut scratch = [0; PIPE_CAPACITY];
-        let mut done = 0;
-        for &(va, n) in parts {
-            let next = done + (n as usize).min(take - done);
-            if next == done {
-                continue;
-            }
-            if writing {
-                if self.mem.read_bytes(va, &mut scratch[done..next]).is_err() {
-                    return Ok(-EFAULT);
-                }
-            } else if self.mem.check_writable(va, next - done).is_err()
-                || self
-                    .mem
-                    .write_bytes(va, &queue.bytes.as_slice()[done..next])
-                    .is_err()
-            {
-                if done == 0 {
-                    return Ok(-EFAULT);
-                }
-                break;
-            }
-            done = next;
-            if done == take {
-                break;
-            }
-        }
-        if writing {
-            let added = queue
-                .bytes
-                .try_extend_from_slice(&scratch[..done], self.budget);
-            if added.is_err() {
-                return Ok(-ENOMEM);
-            }
-            self.io.fifo_news(key, READS, self.graft);
-        } else {
-            if queue.bytes.try_remove_range(0..done).is_err() {
-                return Ok(-EINVAL);
-            }
-            if room < PIPE_ATOMIC && room + done >= PIPE_ATOMIC {
-                self.io.fifo_news(key, WRITES, self.graft);
-            }
-        }
-        Ok(done as i64)
+        Ok(done)
     }
 
     /// Give the regular file `key`, which the user may write, the size `size`.
@@ -3229,17 +3509,17 @@ impl LabFiles<'_, '_> {
 
     fn read_piece(&mut self, fd: u32, at: Option<u64>, (va, len): file_calls::Part) -> i64 {
         let (fd, at) = (fd as i32, at.map(|at| at as usize));
-        let ready = match self.io.ready(fd, at, self.vfs, self.graft) {
+        let ready = match self.io.ready(fd, at, self.vfs) {
             Ok(ready) => ready.min(len as usize),
             Err(errno) => return errno,
         };
         let mut bytes = [0u8; VFS_FILE_MAX_BYTES];
         let bytes = &mut bytes[..ready.min(VFS_FILE_MAX_BYTES)];
-        // First, as a pipe would lose what the program cannot take.
+        // Check before a read can advance the file offset.
         if self.mem.check_writable(va, bytes.len()).is_err() {
             return -EFAULT;
         }
-        let got = self.io.read_fd_bytes(fd, bytes, at, self.vfs, self.graft);
+        let got = self.io.read_fd_bytes(fd, bytes, at, self.vfs);
         let read = usize::try_from(got).map_or(&[][..], |got| &bytes[..got]);
         match self.mem.write_bytes(va, read) {
             Ok(()) => got,
@@ -3276,7 +3556,7 @@ impl LabFiles<'_, '_> {
         }
         let at = at.map(|_| start as usize);
         self.io
-            .write_fd_bytes(fd as i32, bytes, at, self.vfs, self.graft, self.budget)
+            .write_fd_bytes(fd as i32, bytes, at, self.vfs, self.budget)
     }
 }
 
@@ -3360,19 +3640,41 @@ impl file_calls::Files for LabFiles<'_, '_> {
         at: Option<u64>,
         parts: &[file_calls::Part],
     ) -> Result<i64, Self::Stop> {
-        if let Some(ZoneFdKind::Made(_)) = self.kind(fd) {
-            return wait_calls::transfer(self, fd, way, parts);
-        }
-        if let Some(opening) = self.opening(fd)
-            && let ZoneFdKind::VfsFile {
+        let Some(opening) = self.opening(fd) else {
+            return Ok(-EBADF);
+        };
+        let nonblock = opening.flags & O_NONBLOCK != 0;
+        let moved = match opening.kind {
+            ZoneFdKind::Made(_) => return wait_calls::transfer(self, fd, way, parts),
+            ZoneFdKind::VfsFile {
                 vfs_handle,
                 fifo: Some(_),
                 ..
-            } = opening.kind
-        {
-            return self.move_fifo(vfs_handle, way, parts, opening.flags & O_NONBLOCK != 0);
+            } => self.move_fifo(vfs_handle, way, parts),
+            ZoneFdKind::GraftPipeRead { graft_fd, .. }
+            | ZoneFdKind::GraftPipeWrite { graft_fd, .. } => {
+                let mem = &mut *self.mem;
+                self.graft
+                    .on_pipe(self.io.pid, graft_fd, way, |queue, peer| {
+                        queue.parts(way, peer, mem, parts)
+                    })
+                    .map_err(|error| match error {
+                        GraftError::Errno(errno) => -errno,
+                        _ => -EINVAL,
+                    })
+            }
+            _ => {
+                return file_calls::part_by_part(at, parts, |at, part| {
+                    Ok(self.move_part(fd, way, at, part))
+                });
+            }
+        };
+        // No second program can make progress during a blocking lab call.
+        match moved {
+            Err(errno) if errno == -EAGAIN && !nonblock => Err(GraftExecFault::WaitsForFile),
+            Err(errno) => Ok(errno),
+            Ok(count) => Ok(count as i64),
         }
-        file_calls::part_by_part(at, parts, |at, part| Ok(self.move_part(fd, way, at, part)))
     }
 
     fn resize(&mut self, fd: u32, size: u64) -> Result<i64, Self::Stop> {
@@ -3411,7 +3713,7 @@ impl file_calls::Files for LabFiles<'_, '_> {
         let mut at = 0;
         while let Some(&ZoneFdSlot { fd, .. }) = self.io.fds.as_slice().get(at) {
             // One that closes is not in the list any more, and the next one is here.
-            if !range.contains(&(fd as u32)) {
+            if !range.contains(&(fd as u32)) || self.reserved(fd as u32) {
                 at += 1;
             } else if on_exec {
                 self.set_closes(fd as u32, true);
@@ -3424,6 +3726,10 @@ impl file_calls::Files for LabFiles<'_, '_> {
 
     fn limit(&self) -> u32 {
         self.io.fds_end(self.graft) as u32
+    }
+
+    fn reserved(&self, fd: u32) -> bool {
+        self.io.slot(fd as i32).is_some_and(|slot| slot.joining)
     }
 
     fn flags(&self, fd: u32) -> Option<u64> {
@@ -3450,6 +3756,7 @@ impl file_calls::Files for LabFiles<'_, '_> {
         let opening = self.io.opening_of(old as i32).ok_or(-EBADF)?;
         let slot = ZoneFdSlot {
             fd: new as i32,
+            joining: false,
             closes: false,
             opening,
         };
@@ -3519,11 +3826,34 @@ impl file_calls::Files for LabFiles<'_, '_> {
     }
 
     fn open_pipe(&mut self, flags: u64) -> Result<[u32; 2], i64> {
+        // The executor has its own descriptor numbers. Secure room
+        // for both ends there before creating a pipe in the launch.
+        let mut available = (0..self.io.fds_end(self.graft)).filter(|&n| self.io.slot(n).is_none());
+        if available.nth(1).is_none() {
+            return Err(-EMFILE);
+        }
+        let reusable = self
+            .io
+            .openings
+            .as_slice()
+            .iter()
+            .filter(|file| file.names == 0)
+            .take(2)
+            .count();
+        self.io
+            .fds
+            .try_reserve(2, self.budget)
+            .map_err(|_| -ENOMEM)?;
+        self.io
+            .openings
+            .try_reserve(2 - reusable, self.budget)
+            .map_err(|_| -ENOMEM)?;
         let cloexec = flags & O_CLOEXEC != 0;
         let pipe = self.graft.next_pipe_id;
         let made = self.graft.sys_pipe2(self.io.pid, cloexec, self.budget);
         let (read, write) = made.map_err(|error| match error {
             GraftError::OutOfMemory => -ENOMEM,
+            GraftError::Errno(errno) => -errno,
             _ => -EINVAL,
         })?;
         let ends = [
@@ -3549,7 +3879,7 @@ impl file_calls::Files for LabFiles<'_, '_> {
                     if at > 0 {
                         self.io.close_fd(fds[0] as i32, self.vfs, self.graft);
                     }
-                    self.io.rollback_pipe_fds(self.graft, read, write);
+                    self.io.rollback_pipe_fds(self.graft, &[read, write][at..]);
                     return Err(errno);
                 }
             }
@@ -3558,6 +3888,7 @@ impl file_calls::Files for LabFiles<'_, '_> {
     }
 
     fn close(&mut self, fd: u32) -> Option<i64> {
+        self.io.opening_of(fd as i32)?;
         self.io.close_fd(fd as i32, self.vfs, self.graft)
     }
 
@@ -3998,14 +4329,19 @@ impl name_calls::Names for LabFiles<'_, '_> {
                 Ok(end) => end,
                 Err(errno) => return Ok(Err(errno)),
             };
-            if !end.met() && how.opening.flags() & O_NONBLOCK == 0 {
-                return Err(GraftExecFault::WaitsForFile);
-            }
             Some(end)
         } else {
             None
         };
-        Ok(self.open_or_make(what, how, fifo))
+        let waits = fifo.is_some_and(|end| !end.met()) && how.opening.flags() & O_NONBLOCK == 0;
+        if waits && !self.graft.has_sibling(self.io.pid) {
+            return Err(GraftExecFault::WaitsForFile);
+        }
+        let opened = self.open_or_make(what, how, fifo);
+        if waits && let Ok(fd) = opened {
+            self.graft.delay = Some(LabDelay::OpenFifo(fd as i32));
+        }
+        Ok(opened)
     }
 
     fn refuse_open(&mut self, _lacks: Lacks, errno: i64) -> i64 {
@@ -4208,6 +4544,8 @@ impl memory_calls::Memory for LabFiles<'_, '_> {
 struct LabRegisters {
     pc: u64,
     sp: u64,
+    /// Saved across a context switch but outside the signal frame.
+    tls: u64,
     flags: u64,
     regs: [u64; 31],
 }
@@ -4244,6 +4582,7 @@ fn flags_at(places: [u32; 4], flags: [bool; 4]) -> u64 {
 struct X86Cpu {
     regs: [u64; 16], // 0=rax,1=rcx,2=rdx,3=rbx,4=rsp,5=rbp,6=rsi,7=rdi,8..15=r8..r15
     rip: u64,
+    fs_base: u64,
     zf: bool,
     sf: bool,
     cf: bool,
@@ -4271,6 +4610,7 @@ impl Processor for X86Cpu {
         LabRegisters {
             pc: self.rip,
             sp: self.regs[4],
+            tls: self.fs_base,
             flags: flags_at(RFLAGS, [self.cf, self.zf, self.sf, self.of]),
             regs,
         }
@@ -4279,6 +4619,7 @@ impl Processor for X86Cpu {
     fn resumes(&mut self, at: &LabRegisters) {
         self.regs.copy_from_slice(&at.regs[..16]);
         (self.rip, self.regs[4]) = (at.pc, at.sp);
+        self.fs_base = at.tls;
         [self.cf, self.zf, self.sf, self.of] = RFLAGS.map(|flag| at.flags >> flag & 1 != 0);
     }
 }
@@ -4289,12 +4630,13 @@ enum X86Operand {
 }
 
 impl X86Cpu {
-    fn new(entry_va: u64, initial_sp: u64) -> Self {
+    fn new(entry_va: u64, initial_sp: u64, fs_base: u64) -> Self {
         let mut regs = [0u64; 16];
         regs[4] = initial_sp;
         Self {
             regs,
             rip: entry_va,
+            fs_base,
             zf: false,
             sf: false,
             cf: false,
@@ -4535,6 +4877,10 @@ impl X86Cpu {
     fn run_one(&mut self, mem: &mut UserAddressSpace) -> Result<(), GraftExecFault> {
         let pc_start = self.rip;
         let mut b = self.fetch_u8(mem)?;
+        let fs = b == 0x64;
+        if fs {
+            b = self.fetch_u8(mem)?;
+        }
         let (mut rex_w, mut rex_r, mut rex_x, mut rex_b) = (false, false, false, false);
         if (0x40..=0x4F).contains(&b) {
             rex_w = (b & 0x08) != 0;
@@ -4542,6 +4888,14 @@ impl X86Cpu {
             rex_x = (b & 0x02) != 0;
             rex_b = (b & 0x01) != 0;
             b = self.fetch_u8(mem)?;
+        }
+        // Only model FS-relative MOV. Never silently ignore the segment on
+        // an instruction whose effective address we do not handle.
+        if fs && !matches!(b, 0x89 | 0x8B) {
+            return Err(GraftExecFault::IllegalInstruction {
+                pc: pc_start,
+                opcode: 0x6400 | u32::from(b),
+            });
         }
 
         match b {
@@ -4579,14 +4933,15 @@ impl X86Cpu {
                     X86Operand::Mem(addr) => mem.write_u8(addr, byte),
                 }
             }
-            0x89 => {
-                let (reg, dst) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
-                let val = self.regs[reg];
-                self.write_op(&dst, val, rex_w, mem)
-            }
-            0x8B => {
-                let (reg, src) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
-                let val = self.read_op(&src, rex_w, mem)?;
+            0x89 | 0x8B => {
+                let (reg, mut operand) = self.decode_modrm(mem, rex_r, rex_x, rex_b)?;
+                if fs && let X86Operand::Mem(at) = &mut operand {
+                    *at = self.fs_base.wrapping_add(*at);
+                }
+                if b == 0x89 {
+                    return self.write_op(&operand, self.regs[reg], rex_w, mem);
+                }
+                let val = self.read_op(&operand, rex_w, mem)?;
                 self.regs[reg] = if rex_w { val } else { u64::from(val as u32) };
                 Ok(())
             }
@@ -4791,6 +5146,7 @@ struct Aarch64Cpu {
     x: [u64; 31], // X0..X30
     sp: u64,
     pc: u64,
+    tpidr_el0: u64,
     n: bool,
     z: bool,
     c: bool,
@@ -4816,6 +5172,7 @@ impl Processor for Aarch64Cpu {
         LabRegisters {
             pc: self.pc,
             sp: self.sp,
+            tls: self.tpidr_el0,
             flags: flags_at(NZCV, [self.n, self.z, self.c, self.v]),
             regs: self.x,
         }
@@ -4823,16 +5180,18 @@ impl Processor for Aarch64Cpu {
 
     fn resumes(&mut self, at: &LabRegisters) {
         (self.pc, self.sp, self.x) = (at.pc, at.sp, at.regs);
+        self.tpidr_el0 = at.tls;
         [self.n, self.z, self.c, self.v] = NZCV.map(|flag| at.flags >> flag & 1 != 0);
     }
 }
 
 impl Aarch64Cpu {
-    fn new(entry_va: u64, initial_sp: u64) -> Self {
+    fn new(entry_va: u64, initial_sp: u64, tpidr_el0: u64) -> Self {
         Self {
             x: [0u64; 31],
             sp: initial_sp,
             pc: entry_va,
+            tpidr_el0,
             n: false,
             z: false,
             c: false,
@@ -4896,6 +5255,18 @@ impl Aarch64Cpu {
 
         // NOP
         if insn == 0xD503_201F {
+            self.pc = next_pc;
+            return Ok(());
+        }
+        // MRS Xt, TPIDR_EL0 and MSR TPIDR_EL0, Xt.
+        let rt = (insn & 31) as usize;
+        if insn & !31 == 0xD53B_D040 {
+            self.write_xd_or_zr(rt, self.tpidr_el0);
+            self.pc = next_pc;
+            return Ok(());
+        }
+        if insn & !31 == 0xD51B_D040 {
+            self.tpidr_el0 = self.read_xn_or_zr(rt);
             self.pc = next_pc;
             return Ok(());
         }
@@ -5706,13 +6077,14 @@ impl GraftZoneExec {
         // 5. Execute real dual-ISA ELF64 instructions bounded by BOTH `max_steps` AND `zone.free_cpu`!
         let effective_max_steps = max_steps.min(zone_free_cpu);
         let (vfs, graft) = (&mut self.vfs, &mut self.graft);
+        let tls = tls_tp_base.unwrap_or(0);
         let ran = match isa {
             TargetIsa::X86_64 => {
-                let mut cpu = X86Cpu::new(entry_va, init_stack.initial_sp);
+                let mut cpu = X86Cpu::new(entry_va, init_stack.initial_sp, tls);
                 io.runs(&mut cpu, effective_max_steps, &mut mem, vfs, graft, budget)
             }
             TargetIsa::Aarch64 => {
-                let mut cpu = Aarch64Cpu::new(entry_va, init_stack.initial_sp);
+                let mut cpu = Aarch64Cpu::new(entry_va, init_stack.initial_sp, tls);
                 io.runs(&mut cpu, effective_max_steps, &mut mem, vfs, graft, budget)
             }
         };

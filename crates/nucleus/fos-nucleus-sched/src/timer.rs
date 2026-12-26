@@ -245,6 +245,13 @@ impl MinHeap {
     }
 }
 
+// One directory entry per word of the occupancy bitmap. Allocate the
+// corresponding bucket headers together, on the first arm or renewal in
+// that word. A near or overflow timer needs none of the 1,024 headers.
+type WheelWord = FallibleVec<FallibleVec<QueueEntry>>;
+const WORD_BITS: usize = u64::BITS as usize;
+const WORDS_PER_LEVEL: usize = WHEEL_SLOTS / WORD_BITS;
+
 /// Per-CPU hierarchical timer wheel + near-deadline heap + overflow heap (`NUC.10`, §8.10).
 pub struct CpuTimerWheel {
     now_ns: u64,
@@ -253,10 +260,9 @@ pub struct CpuTimerWheel {
     active_count: usize,
     /// Exact-nanosecond min-heap for near deadlines (`<= now_ns + NEAR_HORIZON_NS`).
     near_heap: MinHeap,
-    /// 4 hierarchical wheel levels x 256 slots (`4 * 256 = 1024` buckets).
-    wheel: FallibleVec<FallibleVec<QueueEntry>>,
-    /// Non-empty bucket occupancy bitmask (`4` levels x `4` u64 words = 256 bits per level).
-    wheel_bitmap: [[u64; 4]; WHEEL_LEVELS],
+    wheel: FallibleVec<WheelWord>,
+    /// A set bit always has a funded, nonempty bucket, even after a refusal.
+    wheel_bitmap: [[u64; WORDS_PER_LEVEL]; WHEEL_LEVELS],
     /// Min-heap for deadlines beyond wheel level 3 horizon.
     overflow_heap: MinHeap,
     // Scratch counts for long renewals. No allocation for one-shots or
@@ -266,10 +272,10 @@ pub struct CpuTimerWheel {
 
 impl CpuTimerWheel {
     pub fn try_new(initial_now_ns: u64, budget: &mut AllocBudget) -> Result<Self, TimerError> {
-        let total_buckets = WHEEL_LEVELS * WHEEL_SLOTS;
-        let mut wheel = FallibleVec::try_with_capacity(total_buckets, budget)
-            .map_err(|_| TimerError::OutOfMemory)?;
-        for _ in 0..total_buckets {
+        let words = WHEEL_LEVELS * WORDS_PER_LEVEL;
+        let mut wheel =
+            FallibleVec::try_with_capacity(words, budget).map_err(|_| TimerError::OutOfMemory)?;
+        for _ in 0..words {
             wheel
                 .try_push(FallibleVec::new(), budget)
                 .map_err(|_| TimerError::OutOfMemory)?;
@@ -281,7 +287,7 @@ impl CpuTimerWheel {
             active_count: 0,
             near_heap: MinHeap::new(),
             wheel,
-            wheel_bitmap: [[0u64; 4]; WHEEL_LEVELS],
+            wheel_bitmap: [[0; WORDS_PER_LEVEL]; WHEEL_LEVELS],
             overflow_heap: MinHeap::new(),
             renewals: FallibleMap::new(),
         })
@@ -299,19 +305,43 @@ impl CpuTimerWheel {
         self.active_count == 0
     }
 
-    #[inline]
-    fn bucket_index(level: usize, slot: usize) -> usize {
-        level * WHEEL_SLOTS + slot
+    fn word_index(level: usize, slot: usize) -> usize {
+        level * WORDS_PER_LEVEL + slot / WORD_BITS
+    }
+
+    // Prepare the whole word before setting any bit. If the subsequent
+    // entry reservation fails, keep the empty queues for the next arm.
+    fn fund_bucket<'a>(
+        wheel: &'a mut FallibleVec<WheelWord>,
+        level: usize,
+        slot: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<&'a mut FallibleVec<QueueEntry>, TimerError> {
+        let word = wheel
+            .get_mut(Self::word_index(level, slot))
+            .ok_or(TimerError::InvariantViolation("wheel word OOB"))?;
+        if word.is_empty() {
+            let mut buckets = WheelWord::try_with_capacity(WORD_BITS, budget)
+                .map_err(|_| TimerError::OutOfMemory)?;
+            for _ in 0..WORD_BITS {
+                buckets
+                    .try_push(FallibleVec::new(), budget)
+                    .map_err(|_| TimerError::OutOfMemory)?;
+            }
+            *word = buckets;
+        }
+        word.get_mut(slot % WORD_BITS)
+            .ok_or(TimerError::InvariantViolation("wheel bucket OOB"))
     }
 
     #[inline]
     fn set_bitmap(&mut self, level: usize, slot: usize) {
-        self.wheel_bitmap[level][slot / 64] |= 1u64 << (slot % 64);
+        self.wheel_bitmap[level][slot / WORD_BITS] |= 1u64 << (slot % WORD_BITS);
     }
 
     #[inline]
     fn clear_bitmap(&mut self, level: usize, slot: usize) {
-        self.wheel_bitmap[level][slot / 64] &= !(1u64 << (slot % 64));
+        self.wheel_bitmap[level][slot / WORD_BITS] &= !(1u64 << (slot % WORD_BITS));
     }
 
     fn live_entry(&self, entry: QueueEntry) -> Option<TimerSlot> {
@@ -358,10 +388,7 @@ impl CpuTimerWheel {
                     .try_push(entry, self.slots.as_slice(), budget)
             }
             Destination::Bucket(level, slot) => {
-                let bucket = self
-                    .wheel
-                    .get_mut(Self::bucket_index(level, slot))
-                    .ok_or(TimerError::InvariantViolation("wheel bucket OOB"))?;
+                let bucket = Self::fund_bucket(&mut self.wheel, level, slot, budget)?;
                 reclaim_stale(bucket, self.slots.as_slice(), 1)?;
                 bucket
                     .try_push(entry, budget)
@@ -535,18 +562,22 @@ impl CpuTimerWheel {
         }
         // 2. Scan non-empty hierarchical wheel buckets via occupancy bitmaps and promote due entries.
         for level in 0..WHEEL_LEVELS {
-            for word_idx in 0..4 {
+            for word_idx in 0..WORDS_PER_LEVEL {
                 let mut mask = self.wheel_bitmap[level][word_idx];
                 while mask != 0 {
                     let bit = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let slot = word_idx * 64 + bit;
-                    let bidx = Self::bucket_index(level, slot);
+                    let slot = word_idx * WORD_BITS + bit;
+                    let bucket = self
+                        .wheel
+                        .get_mut(Self::word_index(level, slot))
+                        .and_then(|word| word.get_mut(bit))
+                        .ok_or(TimerError::InvariantViolation("unfunded wheel bit"))?;
                     // Buckets are unordered. Remove each entry only after its
                     // transfer, so a later refusal cannot duplicate it on retry.
                     let mut i = 0;
-                    while let Some(&entry) = self.wheel.as_slice()[bidx].get(i) {
-                        if self.live_entry(entry).is_some() {
+                    while let Some(&entry) = bucket.get(i) {
+                        if entry.live_slot(self.slots.as_slice()).is_some() {
                             if entry.deadline_ns > horizon_ns {
                                 i += 1;
                                 continue;
@@ -554,13 +585,11 @@ impl CpuTimerWheel {
                             self.near_heap
                                 .try_push(entry, self.slots.as_slice(), budget)?;
                         }
-                        self.wheel
-                            .get_mut(bidx)
-                            .ok_or(TimerError::InvariantViolation("wheel bucket OOB"))?
+                        bucket
                             .try_swap_remove(i)
                             .map_err(|_| TimerError::InvariantViolation("missing wheel entry"))?;
                     }
-                    if self.wheel.as_slice()[bidx].is_empty() {
+                    if bucket.is_empty() {
                         self.clear_bitmap(level, slot);
                     }
                 }
@@ -725,10 +754,9 @@ impl CpuTimerWheel {
                     }
                     &mut self.overflow_heap.items
                 }
-                Destination::Bucket(level, slot) => self
-                    .wheel
-                    .get_mut(Self::bucket_index(level, slot))
-                    .ok_or(TimerError::InvariantViolation("wheel bucket OOB"))?,
+                Destination::Bucket(level, slot) => {
+                    Self::fund_bucket(&mut self.wheel, level, slot, budget)?
+                }
             };
             let additional = if let Some(keep) = survives {
                 // All survivors through the horizon will move into near
@@ -804,6 +832,24 @@ impl CpuTimerWheel {
 
     /// Independent structural invariant check on the timer wheel.
     pub fn verify_invariants(&self) -> Result<(), TimerError> {
+        if self.wheel.len() != WHEEL_LEVELS * WORDS_PER_LEVEL {
+            return Err(TimerError::InvariantViolation("wheel directory length"));
+        }
+        let masks = self.wheel_bitmap.iter().flatten();
+        for (&mask, word) in masks.zip(self.wheel.as_slice()) {
+            if !word.is_empty() && word.len() != WORD_BITS {
+                return Err(TimerError::InvariantViolation("partial wheel word"));
+            }
+            let mut occupied = 0;
+            for (bit, bucket) in word.as_slice().iter().enumerate() {
+                if !bucket.is_empty() {
+                    occupied |= 1u64 << bit;
+                }
+            }
+            if mask != occupied {
+                return Err(TimerError::InvariantViolation("wheel bitmap mismatch"));
+            }
+        }
         for heap in [&self.near_heap, &self.overflow_heap] {
             for (i, child) in heap.items.as_slice().iter().enumerate().skip(1) {
                 let parent = heap
@@ -829,6 +875,7 @@ impl CpuTimerWheel {
                         self.wheel
                             .as_slice()
                             .iter()
+                            .flat_map(|word| word.as_slice())
                             .flat_map(|bucket| bucket.as_slice()),
                     );
                 let copies = entries
@@ -858,5 +905,121 @@ impl CpuTimerWheel {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fos_p3cu_near_and_overflow_need_no_wheel_buckets() {
+        let b = &mut AllocBudget::unlimited();
+        let mut wheel = CpuTimerWheel::try_new(0, b).unwrap();
+        wheel.arm(1, 1, NEAR_HORIZON_NS, 0, b).unwrap();
+        wheel.arm(1, 2, u64::MAX, 0, b).unwrap();
+        // One 4 KiB boot frame must suffice for the directory alone.
+        let headers = core::mem::size_of_val(wheel.wheel.as_slice());
+        assert!(headers <= 4096, "{headers} bytes of empty queue headers");
+        assert!(wheel.wheel.as_slice().iter().all(|w| w.capacity() == 0));
+        wheel.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn fos_p3cu_timer_words_cover_every_slot_across_wrap() {
+        let b = &mut AllocBudget::unlimited();
+        for level in 0..WHEEL_LEVELS {
+            let stride = WHEEL_TICK_NS << (8 * level);
+            for origin in [0, 128] {
+                let mut wheel = CpuTimerWheel::try_new(origin * stride, b).unwrap();
+                let mut out = FallibleVec::new();
+                // Each sweep omits the near end. Shifting the origin by half
+                // a turn puts those slots in the middle of the other sweep.
+                for step in (8..256).rev() {
+                    let when = (origin + step) * stride;
+                    wheel.arm(1, step, when, 0, b).unwrap();
+                }
+                wheel.verify_invariants().unwrap();
+                let last = (origin + 255) * stride;
+                assert_eq!(wheel.advance_to(last - 1, &mut out, b), Ok(247));
+                assert_eq!(wheel.next_shot_ns(None, None), Some(last));
+                assert_eq!(wheel.advance_to(last, &mut out, b), Ok(1));
+                for (step, fired) in (8..256).zip(out.as_slice()) {
+                    assert_eq!(
+                        (fired.key, fired.deadline_ns),
+                        (step, (origin + step) * stride)
+                    );
+                }
+                assert_eq!(out.len(), 248);
+                assert!(wheel.is_idle());
+                assert_eq!(wheel.wheel_bitmap, [[0; 4]; WHEEL_LEVELS]);
+                wheel.verify_invariants().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn fos_p3cu_fund_each_timer_word_before_publishing() {
+        let period = 128 * WHEEL_TICK_NS;
+        // Reuse an existing slot. Refuse first the bucket headers, then
+        // the first entry in one of the newly funded queues.
+        for cut in 1..=2 {
+            let b = &mut AllocBudget::unlimited();
+            let mut w = CpuTimerWheel::try_new(0, b).unwrap();
+            let old = w.arm(1, 1, 2, 0, b).unwrap();
+            w.cancel(old).unwrap();
+            let mut short = AllocBudget::fail_from(cut);
+            assert_eq!(
+                w.arm(1, 2, period, 0, &mut short),
+                Err(TimerError::OutOfMemory)
+            );
+            assert!(w.is_idle());
+            assert_eq!(w.next_shot_ns(None, None), None);
+            w.verify_invariants().unwrap();
+            let next = w.arm(1, 2, period, 0, b).unwrap();
+            assert_eq!(next.slot, old.slot);
+            assert_eq!(w.cancel(old), Err(TimerError::StaleHandle));
+            w.verify_invariants().unwrap();
+        }
+
+        // Re-arming a periodic timer can touch a new word during a tick.
+        for cut in 1..=16 {
+            let b = &mut AllocBudget::unlimited();
+            let mut w = CpuTimerWheel::try_new(0, b).unwrap();
+            let mut out = FallibleVec::new();
+            let h = w
+                .arm_with_period(1, 2, 17, NonZeroU64::new(period), 0, b)
+                .unwrap();
+            let mut short = AllocBudget::fail_from(cut);
+            let attempt = w.prepare_advance(17, &mut out, Some(&|_| true), &mut short);
+            if attempt == Err(TimerError::OutOfMemory) {
+                assert!(out.is_empty());
+                assert_eq!(w.now_ns(), 0);
+                assert!(w.is_armed(h));
+                assert_eq!(w.next_shot_ns(None, None), Some(17));
+                w.verify_invariants().unwrap();
+                w.prepare_advance(17, &mut out, Some(&|_| true), b).unwrap();
+            } else {
+                attempt.unwrap();
+            }
+            let mut fixed = AllocBudget::fail_from(1);
+            assert_eq!(w.fire_prepared(17, &mut out, true, &mut fixed), Ok(1));
+            assert_eq!(fixed.allocations, 0);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out.as_slice()[0].handle, h);
+            assert_eq!(w.next_shot_ns(None, None), Some(17 + period));
+            w.verify_invariants().unwrap();
+            w.cancel(h).unwrap();
+            // Reuse a funded bucket and a free slot with no further growth.
+            let next = w.arm(1, 3, 17 + period, 0, &mut fixed).unwrap();
+            assert_eq!(w.cancel(h), Err(TimerError::StaleHandle));
+            assert_eq!(w.advance_to(17 + period, &mut out, b), Ok(1));
+            assert_eq!(out.as_slice()[1].handle, next);
+            w.verify_invariants().unwrap();
+            if attempt.is_ok() {
+                return;
+            }
+        }
+        panic!("no fully funded renewal");
     }
 }

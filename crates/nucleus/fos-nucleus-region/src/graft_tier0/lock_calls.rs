@@ -759,6 +759,10 @@ mod tests {
             unreachable!()
         }
 
+        fn reserved(&self, _: u32) -> bool {
+            unreachable!()
+        }
+
         fn flags(&self, _: u32) -> Option<u64> {
             unreachable!()
         }

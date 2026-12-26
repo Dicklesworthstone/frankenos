@@ -1,37 +1,23 @@
-//! `GFT.07 G1` (`fos-5del0`: `fos-75pq`, `fos-p3cu`, `fos-kfre`):
-//! Clean-room Graft G1 stream socket syscalls (`shutdown` half-close, POSIX
-//! network byte order, readiness transitions) and fragmented BusyBox TCP echo
-//! & HTTP/1.1 fetch clients over the connected transport (`§14`, `§13`,
-//! `Appendix B`, `§32.7` clean-room from published POSIX / RFC 9112).
-//!
-//! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates,
-//! fallible `AllocBudget` allocation discipline.
+//! GFT.07 simulated peers for the Graft TCP contract and fragmented
+//! echo and HTTP fixtures. Use the same Linux socket state machine as
+//! the guest. Actual BusyBox clients run in the signed QEMU lane.
 #![forbid(unsafe_code)]
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 
-/// Published POSIX/Linux `shutdown(2)` how values & `poll(2)` bit flags (`§32.7`).
-pub const SHUT_RD: i32 = 0;
-pub const SHUT_WR: i32 = 1;
-pub const SHUT_RDWR: i32 = 2;
-
-pub const POLLIN: u16 = 0x0001;
-pub const POLLOUT: u16 = 0x0004;
-pub const POLLHUP: u16 = 0x0010;
-pub const POLLRDHUP: u16 = 0x2000;
-
-/// Published POSIX errno numbers.
-pub const EBADF: i32 = 9;
-pub const EAGAIN: i32 = 11;
-pub const EINVAL: i32 = 22;
-pub const EPIPE: i32 = 32;
-pub const ENOTCONN: i32 = 107;
+use crate::graft_tier0::linux_abi::common::{af::AF_INET, errno::EISCONN};
+pub use crate::graft_tier0::linux_abi::common::{
+    errno::{EAGAIN, EINVAL, ENOTCONN, EPIPE},
+    poll::{POLLHUP, POLLIN, POLLOUT, POLLRDHUP},
+    shutdown::{SHUT_RD, SHUT_RDWR, SHUT_WR},
+};
+use crate::graft_tier0::stream_calls::{Connection, Wire};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraftSockError {
     OutOfMemory,
-    Errno(i32),
+    Errno(i64),
     HttpMalformed,
     HttpTruncated,
     EchoMismatch,
@@ -47,11 +33,9 @@ pub struct SockAddrIn {
 }
 
 impl SockAddrIn {
-    pub const AF_INET: u16 = 2;
-
     pub const fn from_host(ip: [u8; 4], host_port: u16) -> Self {
         Self {
-            family: Self::AF_INET,
+            family: AF_INET,
             port_be: host_port.to_be_bytes(),
             addr_be: ip,
         }
@@ -70,8 +54,7 @@ impl SockAddrIn {
 pub struct GraftStreamSocket {
     fd: i32,
     connected_peer: Option<SockAddrIn>,
-    local_wr_closed: bool,
-    local_rd_closed: bool,
+    connection: Connection,
     peer_fin_received: bool,
     rx_buf: FallibleVec<u8>,
     rx_offset: usize,
@@ -79,12 +62,11 @@ pub struct GraftStreamSocket {
 }
 
 impl GraftStreamSocket {
-    pub const fn new(fd: i32) -> Self {
+    pub fn new(fd: i32) -> Self {
         Self {
             fd,
             connected_peer: None,
-            local_wr_closed: false,
-            local_rd_closed: false,
+            connection: Connection::default(),
             peer_fin_received: false,
             rx_buf: FallibleVec::new(),
             rx_offset: 0,
@@ -100,8 +82,8 @@ impl GraftStreamSocket {
         self.connected_peer
     }
 
-    pub const fn is_write_closed(&self) -> bool {
-        self.local_wr_closed
+    pub fn is_write_closed(&self) -> bool {
+        self.connection.writes_no_more()
     }
 
     pub fn unread_len(&self) -> usize {
@@ -112,15 +94,28 @@ impl GraftStreamSocket {
         self.tx_buf.as_slice()
     }
 
+    /// The scripted transport has no send-side backpressure. The real
+    /// transport supplies its own room, queued bytes and peer FIN.
+    fn wire(&self) -> Wire {
+        Wire {
+            ready: self.unread_len(),
+            ended: self.peer_fin_received,
+            room: true,
+        }
+    }
+
     pub fn connect(&mut self, peer: SockAddrIn) -> Result<(), GraftSockError> {
-        if peer.family != SockAddrIn::AF_INET || peer.host_port() == 0 {
+        if peer.family != AF_INET || peer.host_port() == 0 {
             return Err(GraftSockError::Errno(EINVAL));
         }
+        if self.connected_peer.is_some() {
+            return Err(GraftSockError::Errno(EISCONN));
+        }
+        self.connection.opened();
         self.connected_peer = Some(peer);
         Ok(())
     }
 
-    /// Peer delivers a TCP segment chunk into the socket's receive queue.
     pub fn peer_deliver_chunk(
         &mut self,
         chunk: &[u8],
@@ -129,18 +124,14 @@ impl GraftStreamSocket {
         if self.connected_peer.is_none() {
             return Err(GraftSockError::Errno(ENOTCONN));
         }
-        if self.peer_fin_received {
+        if self.peer_fin_received || self.connection.hears_no_more() {
             return Err(GraftSockError::Errno(EPIPE));
-        }
-        if self.local_rd_closed {
-            return Ok(());
         }
         self.rx_buf
             .try_extend_from_slice(chunk, budget)
             .map_err(|_| GraftSockError::OutOfMemory)
     }
 
-    /// Peer closes its write half (sends TCP FIN) without discarding already-queued bytes!
     pub fn peer_send_fin(&mut self) -> Result<(), GraftSockError> {
         if self.connected_peer.is_none() {
             return Err(GraftSockError::Errno(ENOTCONN));
@@ -149,17 +140,13 @@ impl GraftStreamSocket {
         Ok(())
     }
 
-    /// Local `send(2)`: refuses writes after `SHUT_WR` with `EPIPE`!
     pub fn sys_send(
         &mut self,
         data: &[u8],
         budget: &mut AllocBudget,
     ) -> Result<usize, GraftSockError> {
-        if self.connected_peer.is_none() {
-            return Err(GraftSockError::Errno(ENOTCONN));
-        }
-        if self.local_wr_closed {
-            return Err(GraftSockError::Errno(EPIPE));
+        if let Some(result) = self.connection.write(data.len(), self.wire()) {
+            return usize::try_from(result).map_err(|_| GraftSockError::Errno(-result));
         }
         self.tx_buf
             .try_extend_from_slice(data, budget)
@@ -167,79 +154,38 @@ impl GraftStreamSocket {
         Ok(data.len())
     }
 
-    /// Local `recv(2)`: drains queued unread bytes FIRST even after `SHUT_WR` or peer FIN,
-    /// returning `0` (EOF) ONLY once unread buffer is completely drained and peer sent FIN
-    /// (or local `SHUT_RD` was invoked)!
+    /// A read drains queued bytes even if this end has stopped reading.
     pub fn sys_recv(&mut self, out: &mut [u8]) -> Result<usize, GraftSockError> {
-        if self.connected_peer.is_none() {
-            return Err(GraftSockError::Errno(ENOTCONN));
+        if let Some(result) = self.connection.read(out.len(), self.wire()) {
+            return usize::try_from(result).map_err(|_| GraftSockError::Errno(-result));
         }
-        if self.local_rd_closed {
-            return Ok(0);
+        let n = self.unread_len().min(out.len());
+        if n == 0 {
+            return Err(GraftSockError::Errno(EAGAIN));
         }
-        let avail = self.unread_len();
-        if avail > 0 {
-            let n = avail.min(out.len());
-            out[..n].copy_from_slice(&self.rx_buf.as_slice()[self.rx_offset..self.rx_offset + n]);
-            self.rx_offset += n;
-            if self.rx_offset == self.rx_buf.len() {
-                self.rx_buf.clear();
-                self.rx_offset = 0;
-            } else if self.rx_offset >= 1024 {
-                self.rx_buf
-                    .try_remove_range(0..self.rx_offset)
-                    .expect("rx_offset is always bounded by rx_buf.len()");
-                self.rx_offset = 0;
-            }
-            return Ok(n);
+        out[..n].copy_from_slice(&self.rx_buf.as_slice()[self.rx_offset..self.rx_offset + n]);
+        self.rx_offset += n;
+        if self.rx_offset == self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_offset = 0;
+        } else if self.rx_offset >= 1024 {
+            self.rx_buf
+                .try_remove_range(0..self.rx_offset)
+                .expect("only bytes just drained are removed");
+            self.rx_offset = 0;
         }
-        if self.peer_fin_received {
-            return Ok(0);
-        }
-        Err(GraftSockError::Errno(EAGAIN))
+        Ok(n)
     }
 
-    /// `fos-75pq`: Local `shutdown(fd, how)` half-close preserving unread bytes on `SHUT_WR`!
     pub fn sys_shutdown(&mut self, how: i32) -> Result<(), GraftSockError> {
-        if self.connected_peer.is_none() {
-            return Err(GraftSockError::Errno(ENOTCONN));
-        }
-        match how {
-            SHUT_RD => {
-                self.local_rd_closed = true;
-                Ok(())
-            }
-            SHUT_WR => {
-                self.local_wr_closed = true;
-                Ok(())
-            }
-            SHUT_RDWR => {
-                self.local_rd_closed = true;
-                self.local_wr_closed = true;
-                Ok(())
-            }
-            _ => Err(GraftSockError::Errno(EINVAL)),
-        }
+        self.connection
+            .shutdown(how as u64, self.wire())
+            .map(|_| ())
+            .map_err(|errno| GraftSockError::Errno(-errno))
     }
 
-    /// `fos-75pq`: POSIX/Linux `poll(2)` readiness bitmask across half-close & EOF transitions!
-    pub fn poll_readiness(&self) -> u16 {
-        let mut mask = 0u16;
-        if self.unread_len() > 0 || self.peer_fin_received || self.local_rd_closed {
-            mask |= POLLIN;
-        }
-        if self.peer_fin_received {
-            mask |= POLLRDHUP;
-        }
-        if !self.local_wr_closed && self.connected_peer.is_some() {
-            mask |= POLLOUT;
-        }
-        if (self.local_wr_closed && self.peer_fin_received)
-            || (self.local_rd_closed && self.local_wr_closed)
-        {
-            mask |= POLLHUP;
-        }
-        mask
+    pub fn poll_readiness(&self) -> u32 {
+        self.connection.events(self.wire())
     }
 
     pub fn verify_invariants(&self) -> Result<(), GraftSockError> {
@@ -252,7 +198,7 @@ impl GraftStreamSocket {
     }
 }
 
-/// `fos-p3cu`: BusyBox TCP echo client driving fragmented peer segments over `GraftStreamSocket`!
+/// A simulated echo exchange. Collect the reply in short reads.
 pub fn run_busybox_tcp_echo(
     peer: SockAddrIn,
     payload: &[u8],
@@ -337,8 +283,7 @@ fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// `fos-p3cu`: BusyBox HTTP/1.1 fetch client reassembling arbitrarily fragmented TCP response
-/// chunks over `GraftStreamSocket`, verifying status line + `Content-Length` + complete body!
+/// Parse a fragmented HTTP fixture over a simulated TCP connection.
 pub fn run_busybox_http_fetch(
     peer: SockAddrIn,
     request_line: &[u8],
@@ -373,9 +318,7 @@ pub fn run_busybox_http_fetch(
     let status_end = find_subslice(headers, b"\r\n").ok_or(GraftSockError::HttpMalformed)?;
     let status_line = &headers[..status_end];
     if status_line.len() < 12
-        || status_line
-            .iter()
-            .any(|&b| matches!(b, b'\r' | b'\n' | 0))
+        || status_line.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0))
         || !status_line.starts_with(b"HTTP/1.")
         || !matches!(status_line[7], b'0' | b'1')
         || status_line[8] != b' '
@@ -409,11 +352,7 @@ pub fn run_busybox_http_fetch(
             .position(|&b| b == b':')
             .ok_or(GraftSockError::HttpMalformed)?;
         let name = &line[..colon];
-        if name.is_empty()
-            || name
-                .iter()
-                .any(|&b| b <= b' ' || b >= 0x7f)
-        {
+        if name.is_empty() || name.iter().any(|&b| b <= b' ' || b >= 0x7f) {
             return Err(GraftSockError::HttpMalformed);
         }
         let val = trim_http_ows(&line[colon + 1..]);
@@ -446,4 +385,105 @@ pub fn run_busybox_http_fetch(
         },
         body,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graft_tier0::{
+        socket_pairs::{StreamEnd, Write},
+        stream_calls::local,
+    };
+
+    /// The three independent observations on a Linux TCP connection were
+    /// the bytes queued before shutdown, the error on a later write, and
+    /// readiness before and after both FINs. POLLOUT can report an error.
+    #[test]
+    fn fos_75pq_the_write_fails_immediately_while_poll_stays_writable() {
+        let alloc = &mut AllocBudget::unlimited();
+        let mut socket = GraftStreamSocket::new(3);
+        socket
+            .connect(SockAddrIn::from_host([127, 0, 0, 1], 8080))
+            .unwrap();
+        socket.peer_deliver_chunk(b"abc", alloc).unwrap();
+        assert_eq!(socket.poll_readiness(), POLLIN | POLLOUT);
+        socket.sys_shutdown(SHUT_WR).unwrap();
+        assert_eq!(
+            socket.sys_send(b"x", alloc),
+            Err(GraftSockError::Errno(EPIPE))
+        );
+        assert!(socket.tx_bytes().is_empty());
+        assert_eq!(socket.poll_readiness(), POLLIN | POLLOUT);
+        let mut buf = [0; 8];
+        assert_eq!(socket.sys_recv(&mut buf), Ok(3));
+        assert_eq!(&buf[..3], b"abc");
+        assert_eq!(socket.poll_readiness(), POLLOUT);
+        assert_eq!(
+            socket.sys_recv(&mut buf),
+            Err(GraftSockError::Errno(EAGAIN))
+        );
+        socket.peer_send_fin().unwrap();
+        assert_eq!(
+            socket.poll_readiness(),
+            POLLIN | POLLOUT | POLLRDHUP | POLLHUP
+        );
+        assert_eq!(socket.sys_recv(&mut buf), Ok(0));
+    }
+
+    #[test]
+    fn fos_75pq_shutdown_read_preserves_order_across_short_reads() {
+        for how in [SHUT_RD, SHUT_RDWR] {
+            let alloc = &mut AllocBudget::unlimited();
+            let mut s = GraftStreamSocket::new(3);
+            s.connect(SockAddrIn::from_host([127, 0, 0, 1], 8080))
+                .unwrap();
+            s.peer_deliver_chunk(b"ab", alloc).unwrap();
+            s.peer_deliver_chunk(b"cd", alloc).unwrap();
+            s.sys_shutdown(how).unwrap();
+            let mut buf = [0; 5];
+            assert_eq!(s.sys_recv(&mut buf[..1]), Ok(1));
+            assert_eq!(s.sys_recv(&mut buf[1..]), Ok(3));
+            assert_eq!(buf, *b"abcd\0");
+            assert_eq!(s.sys_recv(&mut buf), Ok(0));
+            let (hup, sent) = if how == SHUT_RD {
+                (0, Ok(1))
+            } else {
+                (POLLHUP, Err(GraftSockError::Errno(EPIPE)))
+            };
+            assert_eq!(s.poll_readiness(), POLLIN | POLLOUT | POLLRDHUP | hup);
+            assert_eq!(s.sys_send(b"!", alloc), sent);
+        }
+    }
+
+    #[test]
+    fn fos_75pq_streams_take_only_the_int_part_of_how() {
+        let wire = Wire {
+            ready: 3,
+            ended: false,
+            room: true,
+        };
+        for high in [0, 1 << 32, 0xffaa_9900_0000_0000] {
+            let invalid = high | 0x8000_0000;
+            let write = high | SHUT_WR as u64;
+            let mut conn = Connection::accepted();
+            assert_eq!(conn.shutdown(invalid, wire), Err(-EINVAL));
+            assert_eq!(conn.write(1, wire), None);
+            assert_eq!(conn.shutdown(write, wire), Ok(true));
+            assert_eq!(conn.shutdown(write, wire), Ok(false));
+            assert_eq!(conn.write(1, wire), Some(-EPIPE));
+            assert_eq!(conn.read(1, wire), None);
+            let mut pending = local::Socket::default();
+            pending.shutdown(write).unwrap();
+            let (mut joined, _) = pending.connection().unwrap();
+            assert_eq!(joined.write(1), Write::Answer(-EPIPE));
+            for mut caller in [StreamEnd::unix(), StreamEnd::loopback()] {
+                assert_eq!(caller.shutdown(invalid).unwrap_err(), -EINVAL);
+                assert_eq!(caller.write(1), Write::Send);
+                caller.shutdown(write).unwrap();
+                assert_eq!(caller.write(1), Write::Answer(-EPIPE));
+                assert_eq!(caller.read(1, 3), None);
+                assert_eq!(caller.read(1, 0), None);
+            }
+        }
+    }
 }

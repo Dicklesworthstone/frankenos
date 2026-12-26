@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: a2575bb389c63005e0eb1f951e679ba65437efb90d1d51d4367c96051f747351
+//! Registry SHA-256: a617d5d648afabf835d62681edb2f660cccf9756537527ac9836697896bce6ad
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -2217,6 +2217,12 @@ pub mod common {
         pub const SOCK_TYPE_MASK: u64 = 15;
     }
 
+    pub mod shutdown {
+        pub const SHUT_RD: i32 = 0;
+        pub const SHUT_WR: i32 = 1;
+        pub const SHUT_RDWR: i32 = 2;
+    }
+
     pub mod sockopt_level {
         pub const SOL_SOCKET: u64 = 1;
         pub const IPPROTO_TCP: u64 = 6;
@@ -2358,6 +2364,23 @@ pub mod common {
     pub mod clone {
         pub const CLONE_VM: u64 = 256;
         pub const CLONE_VFORK: u64 = 16384;
+        pub const CLONE_FS: u64 = 512;
+        pub const CLONE_FILES: u64 = 1024;
+        pub const CLONE_SIGHAND: u64 = 2048;
+        pub const CLONE_THREAD: u64 = 65536;
+        pub const CLONE_SYSVSEM: u64 = 262144;
+        pub const CLONE_SETTLS: u64 = 524288;
+        pub const CLONE_PARENT_SETTID: u64 = 1048576;
+        pub const CLONE_CHILD_CLEARTID: u64 = 2097152;
+        pub const CLONE_CHILD_SETTID: u64 = 16777216;
+        pub const CLONE_LIBC_EXTRA: u64 = 4194304;
+        pub const CLONE_NEWNS: u64 = 131072;
+        pub const CLONE_NEWCGROUP: u64 = 33554432;
+        pub const CLONE_NEWUTS: u64 = 67108864;
+        pub const CLONE_NEWIPC: u64 = 134217728;
+        pub const CLONE_NEWUSER: u64 = 268435456;
+        pub const CLONE_NEWPID: u64 = 536870912;
+        pub const CLONE_NEWNET: u64 = 1073741824;
     }
 
     pub mod signal {

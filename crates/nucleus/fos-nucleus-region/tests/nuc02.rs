@@ -7729,20 +7729,25 @@ fn verify_agt05_unit_suite() {
 
 fn verify_gft07_unit_suite() {
     use fos_nucleus_region::graft_sockets::{
-        ENOTCONN, GraftSockError, GraftStreamSocket, SHUT_RD, SockAddrIn,
+        ENOTCONN, EPIPE, GraftSockError, GraftStreamSocket, SHUT_RD, SockAddrIn,
     };
     let mut alloc = AllocBudget::unlimited();
     let mut s = GraftStreamSocket::new(7);
+    let mut out = [0u8; 8];
+    // tests/linux_connections.txt, "A socket that never had a connection".
+    assert_eq!(s.sys_recv(&mut out), Err(GraftSockError::Errno(ENOTCONN)));
     assert_eq!(
         s.sys_send(b"x", &mut alloc),
-        Err(GraftSockError::Errno(ENOTCONN))
+        Err(GraftSockError::Errno(EPIPE))
     );
     let peer = SockAddrIn::from_host([10, 0, 0, 1], 443);
     s.connect(peer).unwrap();
     s.peer_deliver_chunk(b"DATA", &mut alloc).unwrap();
     s.sys_shutdown(SHUT_RD).unwrap();
-    let mut out = [0u8; 8];
-    assert_eq!(s.sys_recv(&mut out).unwrap(), 0);
+    assert_eq!(s.sys_recv(&mut out), Ok(4));
+    assert_eq!(&out[..4], b"DATA");
+    assert_eq!(s.sys_recv(&mut out), Ok(0));
+    assert_eq!(s.sys_send(b"x", &mut alloc), Ok(1));
     s.verify_invariants().unwrap();
 }
 

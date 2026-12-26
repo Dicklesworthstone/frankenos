@@ -255,11 +255,9 @@ impl Socket {
     }
 
     pub fn shutdown(&mut self, how: u64) -> Result<(), i64> {
-        if how > 2 {
-            return Err(-EINVAL);
-        }
-        self.reads_shut |= how != 1;
-        self.writes_shut |= how != 0;
+        let (reads, writes) = super::shutdown_directions(how)?;
+        self.reads_shut |= reads;
+        self.writes_shut |= writes;
         Ok(())
     }
 
@@ -269,12 +267,13 @@ impl Socket {
         if self.listens() {
             return Err(-EINVAL);
         }
+        use super::super::linux_abi::common::shutdown::{SHUT_RD, SHUT_WR};
         let (mut caller, mut server) = (StreamEnd::unix(), StreamEnd::unix());
         if self.reads_shut {
-            server.peer_shutdown(caller.shutdown(0)?);
+            server.peer_shutdown(caller.shutdown(SHUT_RD as u64)?);
         }
         if self.writes_shut {
-            caller.shutdown(1)?;
+            caller.shutdown(SHUT_WR as u64)?;
         }
         Ok((caller, server))
     }

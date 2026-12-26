@@ -32,7 +32,7 @@ const LOWEST: u64 = 0x8000;
 
 /// Past the last address that a program can have. Those of x86_64 have 47 bits,
 /// and those of aarch64 have 48.
-fn limit(isa: TargetIsa) -> u64 {
+pub(super) fn limit(isa: TargetIsa) -> u64 {
     match isa {
         TargetIsa::X86_64 => 1 << 47,
         TargetIsa::Aarch64 => 1 << 48,

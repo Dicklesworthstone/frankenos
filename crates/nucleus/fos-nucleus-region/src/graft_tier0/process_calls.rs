@@ -7,15 +7,139 @@
 
 use super::calls::{Caller, Program};
 use super::linux_abi::common::{
-    errno::{ECHILD, EINVAL, ESRCH},
+    errno::{ECHILD, EINVAL, EPERM, ESRCH},
     rusage::{RU_BYTES, RU_MAXRSS, RU_STIME, RU_UTIME},
     rusage_who::{RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_THREAD},
     tms::{CLK_TCK, TMS_BYTES, TMS_CSTIME, TMS_CUTIME, TMS_STIME, TMS_UTIME},
     wait::{__WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WNOHANG, WUNTRACED},
 };
+use crate::elf_loader::TargetIsa;
 
 /// The options that `wait4` knows.
 const OPTIONS: u64 = WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE;
+
+/// What the two callers of clone(2) need before either can return. The two
+/// TID stores use the low four bytes, irrespective of the pointer width.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ThreadStart {
+    pub stack: u64,
+    pub tls: Option<u64>,
+    pub parent_tid: Option<u64>,
+    pub child_tid: Option<u64>,
+    pub clear_tid: u64,
+}
+
+impl ThreadStart {
+    /// None leaves a process request to the process creator. A refused
+    /// thread request can never fall through to it.
+    pub fn parse(isa: TargetIsa, args: [u64; 6]) -> Result<Option<Self>, i64> {
+        use super::linux_abi::common::clone::{
+            CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_LIBC_EXTRA,
+            CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
+            CLONE_NEWUTS, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM,
+            CLONE_THREAD, CLONE_VM,
+        };
+        const NAMESPACES: u64 = CLONE_NEWNS
+            | CLONE_NEWCGROUP
+            | CLONE_NEWUTS
+            | CLONE_NEWIPC
+            | CLONE_NEWUSER
+            | CLONE_NEWPID
+            | CLONE_NEWNET;
+        const SHARED: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+        const LIBC: u64 =
+            SHARED | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+
+        let [flags, stack, parent, fourth, fifth, _] = args;
+        if flags & NAMESPACES != 0 {
+            return Err(-EPERM);
+        }
+        if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
+            return Err(-EINVAL);
+        }
+        if flags & CLONE_THREAD == 0 {
+            return Ok(None);
+        }
+        if flags & SHARED != SHARED
+            || stack == 0
+            || (flags & !(LIBC | CLONE_CHILD_SETTID) != 0 && flags != (LIBC | CLONE_LIBC_EXTRA))
+        {
+            return Err(-EINVAL);
+        }
+        let (child, tls) = match isa {
+            TargetIsa::X86_64 => (fourth, fifth),
+            TargetIsa::Aarch64 => (fifth, fourth),
+        };
+        Ok(Some(Self {
+            stack,
+            tls: (flags & CLONE_SETTLS != 0).then_some(tls),
+            parent_tid: (flags & CLONE_PARENT_SETTID != 0).then_some(parent),
+            child_tid: (flags & CLONE_CHILD_SETTID != 0).then_some(child),
+            clear_tid: if flags & CLONE_CHILD_CLEARTID == 0 {
+                0
+            } else {
+                child
+            },
+        }))
+    }
+}
+
+/// The settings and time of just one thread. Time spent running siblings
+/// contributes to the process account but never to this one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Thread {
+    sibling: Option<u64>,
+    /// A store before the first instruction, made at most once.
+    pub set_tid: Option<u64>,
+    pub clear_tid: u64,
+    pub locks_held: u64,
+    ran: CpuTime,
+    began: CpuTime,
+}
+
+impl Thread {
+    const ZERO: CpuTime = CpuTime {
+        user_ns: 0,
+        system_ns: 0,
+    };
+
+    pub const LEADER: Self = Self {
+        sibling: None,
+        set_tid: None,
+        clear_tid: 0,
+        locks_held: 0,
+        ran: Self::ZERO,
+        began: Self::ZERO,
+    };
+
+    pub const fn new(tid: u64, start: ThreadStart) -> Self {
+        Self {
+            sibling: Some(tid),
+            set_tid: start.child_tid,
+            clear_tid: start.clear_tid,
+            ..Self::LEADER
+        }
+    }
+
+    pub fn tid(self, pid: u64) -> u64 {
+        self.sibling.unwrap_or(pid)
+    }
+
+    pub const fn used(self, total: CpuTime) -> CpuTime {
+        self.ran.plus(CpuTime {
+            user_ns: total.user_ns.saturating_sub(self.began.user_ns),
+            system_ns: total.system_ns.saturating_sub(self.began.system_ns),
+        })
+    }
+
+    /// Both threads belong to the same process. That process's CPU
+    /// account is sampled once, between their two turns.
+    pub fn switch(&mut self, next: &mut Self, total: CpuTime) {
+        self.ran = self.used(total);
+        core::mem::swap(self, next);
+        self.began = total;
+    }
+}
 
 /// Time on the CPU. Keep fractions of a microsecond until the last addition,
 /// including the time of children that a child itself waited for (fos-1sq19).
@@ -62,16 +186,20 @@ impl Usage {
         self.own.plus(self.waited)
     }
 
-    /// The selector is an int. A process has just one thread. Select the
+    /// The selector is an int. Select the
     /// account before touching memory, as getrusage(2) does on both ISAs.
-    pub(super) fn getrusage<P: Program>(
+    pub(super) fn getrusage<P: Caller>(
         self,
         caller: &mut P,
         who: u64,
         address: u64,
     ) -> Result<i64, P::Stop> {
         let used = match who as i32 {
-            RUSAGE_SELF | RUSAGE_THREAD => self.own,
+            RUSAGE_SELF => self.own,
+            RUSAGE_THREAD => match caller.thread() {
+                Some(thread) => thread.used(self.own),
+                None => return Ok(-ESRCH),
+            },
             RUSAGE_CHILDREN => self.waited,
             _ => return Ok(-EINVAL),
         };

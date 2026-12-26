@@ -125,7 +125,7 @@ pub fn answer<D: Datagrams>(
             Ok((_, None)) => Err(-ENOTCONN),
             Err(_) => Err(-EBADF),
         },
-        Syscall::Shutdown => Ok(shut_down(table(calls), number, args[1] as i32)),
+        Syscall::Shutdown => Ok(shut_down(table(calls), number, args[1])),
         Syscall::Sendto => {
             let to = match args[4] {
                 0 => Ok(None),
@@ -338,12 +338,10 @@ fn connect<D: Datagrams>(
     Ok(done.map(|()| 0).map_err(|_| -EBADF))
 }
 
-fn shut_down(table: &mut DatagramTable, number: u64, how: i32) -> i64 {
-    let (receive, send) = match how {
-        0 => (true, false),
-        1 => (false, true),
-        2 => (true, true),
-        _ => return -EINVAL,
+fn shut_down(table: &mut DatagramTable, number: u64, how: u64) -> i64 {
+    let (receive, send) = match super::stream_calls::shutdown_directions(how) {
+        Ok(directions) => directions,
+        Err(errno) => return errno,
     };
     // Without a peer the call fails, and has still done it.
     match (

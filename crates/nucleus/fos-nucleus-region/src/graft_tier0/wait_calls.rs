@@ -437,6 +437,20 @@ impl Sets {
         asked.fold(0, |all, (entry, _)| all | entry.wants())
     }
 
+    /// Count the events we can deliver before changing a queue. An entry
+    /// can still be queued after another reader drained its file.
+    pub(super) fn ready_count(&self, set: u64, shows: impl Fn(u64) -> u32) -> usize {
+        self.entries
+            .as_slice()
+            .iter()
+            .filter(|entry| {
+                entry.key.set == set
+                    && entry.turn.is_some()
+                    && entry.wants() & shows(entry.key.file) != 0
+            })
+            .count()
+    }
+
     /// The end of all queues: an entry that comes later or is given again stands behind it.
     pub const fn end(&self) -> u64 {
         self.turns
@@ -1351,6 +1365,84 @@ mod tests {
         }
         Calls::waits_on_no_set_without_room(-EINVAL).assert_each_mistake_shows(0);
         Calls::sets_of_sockets(TargetIsa::X86_64).assert_each_mistake_shows(0);
+    }
+
+    /// The producer exits before the child collects a single result. The
+    /// nine unread bytes and hangups stay pending even on a refused wait.
+    #[test]
+    fn fos_0wt7_a_refused_wait_never_spends_an_undelivered_edge() {
+        use crate::graft_tier0::{GraftError, GraftTier0Runtime, ProcessPersona};
+
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            for mode in [EPOLLET, EPOLLONESHOT, EPOLLET | EPOLLONESHOT] {
+                let budget = &mut AllocBudget::unlimited();
+                let mut rt = GraftTier0Runtime::new();
+                let parent = rt
+                    .spawn_process(0, isa, ProcessPersona::PureLinux, 1, budget)
+                    .unwrap();
+                let pipes = core::array::from_fn::<_, 9, _>(|_| {
+                    rt.sys_pipe2(parent, false, budget).unwrap()
+                });
+                let inner = rt.open_epoll(parent, budget).unwrap();
+                let outer = rt.open_epoll(parent, budget).unwrap();
+                for (read, _) in pipes {
+                    rt.epoll_add(parent, inner, read, POLLIN | mode, budget)
+                        .unwrap();
+                }
+                rt.epoll_add(parent, outer, inner, POLLIN, budget).unwrap();
+                assert_eq!(
+                    rt.epoll_add(parent, inner, outer, POLLIN, budget),
+                    Err(GraftError::Errno(ELOOP))
+                );
+                let child = rt.sys_fork(parent, budget).unwrap();
+                for (_, write) in pipes {
+                    rt.sys_close(child, write).unwrap();
+                }
+                let dry = &mut AllocBudget::fail_from(1);
+                assert!(rt.epoll_wait(child, outer, dry).unwrap().is_empty());
+                assert_eq!(dry.allocations, 0);
+                for (i, (_, write)) in pipes.into_iter().enumerate() {
+                    assert_eq!(rt.pipe_write(parent, write, &[i as u8]), Ok(1));
+                }
+                assert_eq!(rt.sys_exit(parent, 0), Ok(1));
+                assert_eq!(
+                    rt.epoll_wait(child, outer, budget).unwrap().as_slice(),
+                    [(inner, POLLIN)]
+                );
+                assert_eq!(
+                    rt.epoll_wait(child, inner, dry),
+                    Err(GraftError::OutOfMemory)
+                );
+                assert_eq!(
+                    rt.epoll_wait(child, outer, budget).unwrap().as_slice(),
+                    [(inner, POLLIN)]
+                );
+
+                // Refuse growth after one successful allocation. Whatever
+                // the allocator's first capacity, nobody got a prefix.
+                let one = &mut AllocBudget::fail_from(2);
+                let events = match rt.epoll_wait(child, inner, one) {
+                    Err(GraftError::OutOfMemory) => rt.epoll_wait(child, inner, budget).unwrap(),
+                    other => other.unwrap(),
+                };
+                assert_eq!(
+                    events.as_slice(),
+                    pipes.map(|(read, _)| (read, POLLIN | POLLHUP))
+                );
+                assert!(rt.epoll_wait(child, inner, dry).unwrap().is_empty());
+                assert!(rt.epoll_wait(child, outer, dry).unwrap().is_empty());
+                for (i, (read, _)) in pipes.into_iter().enumerate() {
+                    let mut byte = [0xff];
+                    assert_eq!(rt.pipe_read(child, read, &mut byte), Ok(1));
+                    assert_eq!(byte, [i as u8]);
+                    assert_eq!(rt.pipe_read(child, read, &mut byte), Ok(0));
+                    rt.sys_close(child, read).unwrap();
+                }
+                rt.sys_close(child, inner).unwrap();
+                assert!(rt.epoll_wait(child, outer, dry).unwrap().is_empty());
+                rt.verify_invariants().unwrap();
+            }
+        }
     }
 
     /// The numbers that no program here gets to.

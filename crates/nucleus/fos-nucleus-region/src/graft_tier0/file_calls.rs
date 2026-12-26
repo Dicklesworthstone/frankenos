@@ -14,8 +14,8 @@ use super::linux_abi::{
     common::{
         close_range::{CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE},
         errno::{
-            EAGAIN, EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, EMFILE, ENOENT, ENOMEM, ENOTDIR,
-            ENXIO, EOPNOTSUPP, EPERM, ERANGE, ESPIPE,
+            EAGAIN, EBADF, EBUSY, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, EMFILE, ENOENT, ENOMEM,
+            ENOTDIR, ENXIO, EOPNOTSUPP, EPERM, ERANGE, ESPIPE,
         },
         fcntl::{F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL},
         fd_flag::FD_CLOEXEC,
@@ -168,6 +168,9 @@ pub trait Files: Program {
     /// had before it lowered the limit stays open.
     fn limit(&self) -> u32;
 
+    /// Another thread is opening this number. It is neither free nor usable.
+    fn reserved(&self, fd: u32) -> bool;
+
     /// What `F_GETFL` reports for the open file that `fd` names, also for one that
     /// was opened with `O_PATH`, or `None` if it names nothing.
     fn flags(&self, fd: u32) -> Option<u64>;
@@ -294,13 +297,17 @@ fn copy_from<F: Files>(files: &mut F, old: u32, min: u32, on_exec: bool) -> i64 
 /// The lowest free descriptor from `min` up.
 pub(super) fn free_from<F: Files>(files: &F, min: u32) -> Result<u32, i64> {
     let mut all = min..files.limit();
-    all.find(|&fd| files.flags(fd).is_none()).ok_or(-EMFILE)
+    all.find(|&fd| !files.reserved(fd) && files.flags(fd).is_none())
+        .ok_or(-EMFILE)
 }
 
 /// Let `new` name what `old` does, another descriptor, whatever it named before.
 fn copy_to<F: Files>(files: &mut F, old: u32, new: u32, on_exec: bool) -> i64 {
     if files.flags(old).is_none() || new >= files.limit() {
         return -EBADF;
+    }
+    if files.reserved(new) {
+        return -EBUSY;
     }
     // Nobody is told that this lost what was written (`dup2(2)`).
     let _ = files.close(new);
@@ -1218,6 +1225,268 @@ mod tests {
     use super::*;
     use crate::graft_tier0::linux_calls::Calls;
     use fos_nucleus_object::Rights;
+
+    /// Only the first trip through this sequence can buy table space.
+    /// Number reuse must not join the next pipe to the old one, even
+    /// when a second process owns the last reader.
+    #[test]
+    fn fos_6nzp_last_close_returns_the_room_for_the_next_pipe() {
+        use crate::graft_tier0::{GraftError, GraftTier0Runtime, POLLIN, ProcessPersona};
+
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut rt = GraftTier0Runtime::new();
+            let full = &mut AllocBudget::unlimited();
+            let from = rt
+                .spawn_process(0, isa, ProcessPersona::PureLinux, 1, full)
+                .unwrap();
+            let to = rt
+                .spawn_process(0, isa, ProcessPersona::PureLinux, 2, full)
+                .unwrap();
+            let empty = &mut AllocBudget::fail_from(1);
+            for byte in 0..=63 {
+                let tables = if byte == 0 { &mut *full } else { &mut *empty };
+                let (read, write) = rt.sys_pipe2(from, false, tables).unwrap();
+                let copy = rt.dup_fd(from, write, tables).unwrap();
+                let reader = rt.pass_fd(from, read, to, tables).unwrap();
+                let set = rt.open_epoll(to, tables).unwrap();
+                assert_eq!((read, write, copy, reader, set), (0, 1, 2, 0, 1));
+                rt.epoll_add(to, set, reader, POLLIN, tables).unwrap();
+                rt.sys_close(from, read).unwrap();
+                rt.sys_close(from, write).unwrap();
+                assert_eq!(
+                    rt.pipe_write(from, write, &[byte]),
+                    Err(GraftError::Errno(EBADF))
+                );
+                assert_eq!(
+                    rt.pipe_read(to, reader, &mut [0]),
+                    Err(GraftError::Errno(EAGAIN))
+                );
+                assert!(rt.epoll_wait(to, set, tables).unwrap().is_empty());
+                assert_eq!(rt.pipe_write(from, copy, &[byte]), Ok(1));
+                rt.sys_close(from, copy).unwrap();
+                // The delivered events themselves always have their own budget.
+                let answer = rt
+                    .epoll_wait(to, set, &mut AllocBudget::unlimited())
+                    .unwrap();
+                assert_eq!(answer.as_slice(), [(reader, POLLIN | POLLHUP)]);
+                let mut buf = [!byte];
+                assert_eq!(rt.pipe_read(to, reader, &mut buf), Ok(1));
+                assert_eq!(buf, [byte]);
+                assert_eq!(rt.pipe_read(to, reader, &mut buf), Ok(0));
+                rt.sys_close(to, reader).unwrap();
+                assert!(rt.epoll_wait(to, set, tables).unwrap().is_empty());
+                rt.sys_close(to, set).unwrap();
+                rt.verify_invariants().unwrap();
+            }
+            assert_eq!(empty.allocations, 0);
+            assert!(rt.fds.is_empty() && rt.ofds.is_empty() && rt.pipes.is_empty());
+        }
+    }
+
+    #[test]
+    fn fos_6nzp_reserve_both_numbers_and_charge_the_receiver() {
+        use crate::graft_tier0::{GraftError, GraftTier0Runtime, ProcessPersona};
+
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut rt = GraftTier0Runtime::new();
+            let full = &mut AllocBudget::unlimited();
+            let parent = rt
+                .spawn_process(0, isa, ProcessPersona::PureLinux, 1, full)
+                .unwrap();
+            let child = rt.sys_fork(parent, full).unwrap();
+            let (file, _) = rt.open_regular_file(parent, full).unwrap();
+            let process = rt.procs.get_mut(1).unwrap();
+            assert_eq!(process.pid, child);
+            process.settings.files.soft = 1;
+            let empty = &mut AllocBudget::fail_from(1);
+            assert_eq!(
+                rt.sys_pipe2(child, true, empty),
+                Err(GraftError::Errno(EMFILE))
+            );
+            assert_eq!(empty.allocations, 0);
+            assert_eq!(rt.pass_fd(parent, file, child, full), Ok(0));
+            for refusal in [
+                rt.dup_fd(child, 0, empty),
+                rt.pass_fd(parent, file, child, empty),
+                rt.open_epoll(child, empty),
+            ] {
+                assert_eq!(refusal, Err(GraftError::Errno(EMFILE)));
+            }
+            assert_eq!(empty.allocations, 0);
+            assert_eq!(rt.dup_fd(parent, file, full), Ok(1));
+            assert_eq!(rt.sys_exit(parent, 0), Ok(1));
+            let owner = rt.lock_file(child, 0, (true, true), full).unwrap();
+            rt.verify_invariants().unwrap();
+            rt.sys_close(child, 0).unwrap();
+            assert!(!rt.holds_lock(owner));
+            assert_eq!(rt.open_epoll(child, full), Ok(0));
+            assert_eq!(rt.sys_exit(child, 0), Ok(0));
+            rt.verify_invariants().unwrap();
+            assert!(rt.fds.is_empty() && rt.ofds.is_empty() && rt.pipes.is_empty());
+        }
+    }
+
+    /// Refuse each table growth individually, and with a lasting shortage.
+    /// A retry must get the same numbers, data, lock and undelivered edge.
+    #[test]
+    fn fos_6nzp_a_refused_pipe_or_fork_publishes_nothing() {
+        use crate::graft_tier0::{GraftError, GraftTier0Runtime, POLLIN, ProcessPersona};
+
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let start = || {
+                let mut rt = GraftTier0Runtime::new();
+                let pid = rt
+                    .spawn_process(
+                        0,
+                        isa,
+                        ProcessPersona::PureLinux,
+                        1,
+                        &mut AllocBudget::unlimited(),
+                    )
+                    .unwrap();
+                (rt, pid)
+            };
+            let (mut control, pid) = start();
+            let mut costs = AllocBudget::unlimited();
+            assert_eq!(control.sys_pipe2(pid, true, &mut costs), Ok((0, 1)));
+            assert!(costs.allocations > 0);
+            for nth in 1..=costs.allocations {
+                for mut short in [AllocBudget::fail_on(nth), AllocBudget::fail_from(nth)] {
+                    let (mut rt, pid) = start();
+                    assert_eq!(
+                        rt.sys_pipe2(pid, true, &mut short),
+                        Err(GraftError::OutOfMemory)
+                    );
+                    assert_eq!((rt.next_pipe_id, rt.next_ofd_id), (1, 1));
+                    assert!(rt.fds.is_empty() && rt.ofds.is_empty() && rt.pipes.is_empty());
+                    assert_eq!(
+                        rt.sys_pipe2(pid, true, &mut AllocBudget::unlimited()),
+                        Ok((0, 1))
+                    );
+                    rt.verify_invariants().unwrap();
+                }
+            }
+
+            let with_files = || {
+                let (mut rt, pid) = start();
+                let full = &mut AllocBudget::unlimited();
+                let (r, w) = rt.sys_pipe2(pid, true, full).unwrap();
+                let set = rt.open_epoll(pid, full).unwrap();
+                rt.epoll_add(pid, set, r, POLLIN, full).unwrap();
+                assert_eq!(rt.pipe_write(pid, w, b"x"), Ok(1));
+                let (file, _) = rt.open_regular_file(pid, full).unwrap();
+                let owner = rt.lock_file(pid, file, (true, true), full).unwrap();
+                for fd in 4..8 {
+                    assert_eq!(rt.dup_fd(pid, file, full), Ok(fd));
+                }
+                (rt, pid, owner)
+            };
+            let (mut control, pid, _) = with_files();
+            let mut costs = AllocBudget::unlimited();
+            let expected = control.sys_fork(pid, &mut costs).unwrap();
+            assert!(costs.allocations > 0);
+            for nth in 1..=costs.allocations {
+                for mut short in [AllocBudget::fail_on(nth), AllocBudget::fail_from(nth)] {
+                    let (mut rt, pid, owner) = with_files();
+                    let slots = rt.fds.clone();
+                    let files = rt.ofds.clone();
+                    assert_eq!(rt.sys_fork(pid, &mut short), Err(GraftError::OutOfMemory));
+                    assert_eq!(rt.process(expected), Err(GraftError::InvalidProcess));
+                    assert_eq!(rt.fds.as_slice(), slots.as_slice());
+                    assert_eq!(rt.ofds.as_slice(), files.as_slice());
+                    rt.verify_invariants().unwrap();
+                    let full = &mut AllocBudget::unlimited();
+                    assert_eq!(rt.sys_fork(pid, full), Ok(expected));
+                    assert_eq!(rt.sys_exit(pid, 0), Ok(1));
+                    assert!(rt.holds_lock(owner));
+                    assert_eq!(
+                        rt.epoll_wait(expected, 2, full).unwrap().as_slice(),
+                        [(0, POLLIN)]
+                    );
+                    let mut byte = [0];
+                    assert_eq!(rt.pipe_read(expected, 0, &mut byte), Ok(1));
+                    assert_eq!(byte, *b"x");
+                    rt.sys_exec(expected, 2).unwrap();
+                    assert_eq!(
+                        rt.pipe_read(expected, 0, &mut byte),
+                        Err(GraftError::Errno(EBADF))
+                    );
+                    assert!(rt.pipes.is_empty() && rt.holds_lock(owner));
+                    assert_eq!(rt.sys_exit(expected, 0), Ok(0));
+                    assert!(!rt.holds_lock(owner));
+                    rt.verify_invariants().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fos_6nzp_a_stale_generation_and_wrong_counts_are_detected() {
+        use crate::graft_tier0::{GraftTier0Runtime, ProcessPersona};
+
+        let mut rt = GraftTier0Runtime::new();
+        let full = &mut AllocBudget::unlimited();
+        let pid = rt
+            .spawn_process(0, TargetIsa::X86_64, ProcessPersona::PureLinux, 1, full)
+            .unwrap();
+        rt.sys_pipe2(pid, false, full).unwrap();
+        rt.verify_invariants().unwrap();
+        rt.fds.get_mut(0).unwrap().ofd_gen += 1;
+        assert!(rt.verify_invariants().is_err());
+        rt.fds.get_mut(0).unwrap().ofd_gen -= 1;
+        rt.ofds.get_mut(0).unwrap().ref_count += 1;
+        assert!(rt.verify_invariants().is_err());
+        rt.ofds.get_mut(0).unwrap().ref_count -= 1;
+        rt.pipes.get_mut(0).unwrap().writers_open = 0;
+        assert!(rt.verify_invariants().is_err());
+        rt.pipes.get_mut(0).unwrap().writers_open = 1;
+        rt.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn fos_8sgz_short_pipe_writes_and_the_edge_for_room() {
+        use crate::graft_tier0::linux_abi::common::epoll_flag::EPOLLET;
+        use crate::graft_tier0::{EPIPE, GraftError, GraftTier0Runtime, POLLOUT, ProcessPersona};
+
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut rt = GraftTier0Runtime::new();
+            let full = &mut AllocBudget::unlimited();
+            let pid = rt
+                .spawn_process(0, isa, ProcessPersona::PureLinux, 1, full)
+                .unwrap();
+            let (r, w) = rt.sys_pipe2(pid, false, full).unwrap();
+            let set = rt.open_epoll(pid, full).unwrap();
+            rt.epoll_add(pid, set, w, POLLOUT | EPOLLET, full).unwrap();
+            let events = |rt: &mut GraftTier0Runtime| {
+                rt.epoll_wait(pid, set, &mut AllocBudget::unlimited())
+                    .unwrap()
+            };
+            assert_eq!(events(&mut rt).as_slice(), [(w, POLLOUT)]);
+            assert_eq!(rt.pipe_read(pid, r, &mut []), Ok(0));
+            assert_eq!(rt.pipe_write(pid, w, &[1; 8190]), Ok(8190));
+            let blocked = Err(GraftError::Errno(EAGAIN));
+            assert_eq!(rt.pipe_write(pid, w, b"abc"), blocked);
+            assert_eq!(rt.pipe_write(pid, w, b"xy"), Ok(2));
+            assert_eq!(rt.pipe_write(pid, w, b""), Ok(0));
+            assert_eq!(rt.pipe_write(pid, w, b"a"), blocked);
+            assert_eq!(rt.pipe_read(pid, r, &mut [0; 4095]), Ok(4095));
+            assert!(events(&mut rt).is_empty());
+            assert_eq!(rt.pipe_read(pid, r, &mut [0]), Ok(1));
+            assert_eq!(events(&mut rt).as_slice(), [(w, POLLOUT)]);
+            assert!(events(&mut rt).is_empty());
+            assert_eq!(rt.pipe_write(pid, w, &[2; 4096]), Ok(4096));
+            let mut buf = [0; 8192];
+            assert_eq!(rt.pipe_read(pid, r, &mut buf), Ok(8192));
+            assert_eq!(buf[..4094], [1; 4094]);
+            assert_eq!(&buf[4094..4096], b"xy");
+            assert_eq!(buf[4096..], [2; 4096]);
+            rt.sys_close(pid, r).unwrap();
+            assert_eq!(rt.pipe_write(pid, w, b""), Ok(0));
+            assert_eq!(rt.pipe_write(pid, w, b"a"), Err(GraftError::Errno(EPIPE)));
+            rt.sys_exit(pid, 0).unwrap();
+            rt.verify_invariants().unwrap();
+        }
+    }
 
     #[test]
     fn fos_gmu0o_3_7_the_lab_answers_on_files_as_linux_does() {

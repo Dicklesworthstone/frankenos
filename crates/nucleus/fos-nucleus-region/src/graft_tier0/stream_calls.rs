@@ -17,6 +17,19 @@ use super::linux_abi::common::{
     poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP},
 };
 
+/// shutdown(2) takes an int even when the syscall register is wider.
+/// Return the directions ended by this call, in receive, send order.
+/// A failed decode must leave both the socket and its waiters untouched.
+pub fn shutdown_directions(how: u64) -> Result<(bool, bool), i64> {
+    use super::linux_abi::common::shutdown::{SHUT_RD, SHUT_RDWR, SHUT_WR};
+    match how as i32 {
+        SHUT_RD => Ok((true, false)),
+        SHUT_WR => Ok((false, true)),
+        SHUT_RDWR => Ok((true, true)),
+        _ => Err(-EINVAL),
+    }
+}
+
 /// How far the socket's connection is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
@@ -260,12 +273,7 @@ impl Connection {
     /// `shutdown`. Afterwards the peer is to hear that no more follows if this
     /// is `Ok(true)`, and a connection that was only asked for is given up.
     pub fn shutdown(&mut self, how: u64, wire: Wire) -> Result<bool, i64> {
-        let (reads, writes) = match how {
-            0 => (true, false),
-            1 => (false, true),
-            2 => (true, true),
-            _ => return Err(-EINVAL),
-        };
+        let (reads, writes) = shutdown_directions(how)?;
         match self.phase {
             Phase::Listening => {
                 if reads {

@@ -15508,42 +15508,50 @@ fn cmd_gft07(case_id: &str) -> Result<(), String> {
     let mut alloc = AllocBudget::unlimited();
     match case_id {
         "fos-75pq-half-close-unread-bytes-byte-order-eof-and-readiness" => {
-            // Network byte order (port 8080 = 0x1F90 -> [0x1F, 0x90], IP 127.0.0.1 = 0x7F000001)!
+            // The in-memory transport drives the guest's TCP state machine.
             let peer = SockAddrIn::from_host([127, 0, 0, 1], 8080);
             let nbo_ok = peer.port_be == [0x1F, 0x90]
                 && peer.host_port() == 8080
                 && peer.ipv4_u32_be() == 0x7F00_0001;
             let mut sock = GraftStreamSocket::new(3);
             sock.connect(peer).map_err(|e| format!("{e:?}"))?;
-            // Queue unread bytes from peer, then half-close our write side (`SHUT_WR`)!
+            // Match the Linux probe's byte order and both directions of the close.
             sock.peer_deliver_chunk(b"UNREAD_PAYLOAD", &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let ready_before = sock.poll_readiness();
             sock.sys_shutdown(SHUT_WR).map_err(|e| format!("{e:?}"))?;
-            let epipe_after =
-                sock.sys_send(b"NOPE", &mut alloc) == Err(GraftSockError::Errno(EPIPE));
+            let epipe_after = sock.sys_send(b"NOPE", &mut alloc)
+                == Err(GraftSockError::Errno(EPIPE))
+                && sock.tx_bytes().is_empty();
             let ready_half = sock.poll_readiness();
-            // Peer sends FIN; unread bytes MUST still drain cleanly BEFORE EOF (0)!
             sock.peer_send_fin().map_err(|e| format!("{e:?}"))?;
             let ready_peer_fin = sock.poll_readiness();
             let mut buf = [0u8; 32];
-            let n1 = sock.sys_recv(&mut buf).map_err(|e| format!("{e:?}"))?;
-            let n2 = sock.sys_recv(&mut buf).map_err(|e| format!("{e:?}"))?;
+            let first = sock.sys_recv(&mut buf[..3]).map_err(|e| format!("{e:?}"))?;
+            let second = sock.sys_recv(&mut buf[3..]).map_err(|e| format!("{e:?}"))?;
+            let mut empty = [0xa5];
+            let eof = sock.sys_recv(&mut empty).map_err(|e| format!("{e:?}"))?;
             sock.verify_invariants().map_err(|e| format!("{e:?}"))?;
-            let readiness_exact = (ready_before == (POLLIN | POLLOUT))
-                && (ready_half == POLLIN)
-                && (ready_peer_fin == (POLLIN | POLLRDHUP | POLLHUP));
+            let masks = [
+                ready_before,
+                ready_half,
+                ready_peer_fin,
+                sock.poll_readiness(),
+            ];
+            let ready = POLLIN | POLLOUT;
+            let done = ready | POLLRDHUP | POLLHUP;
+            let readiness_exact = masks == [ready, ready, done, done];
             if !(nbo_ok
                 && epipe_after
-                && n1 == 14
+                && (first, second, eof) == (3, 11, 0)
                 && &buf[..14] == b"UNREAD_PAYLOAD"
-                && n2 == 0
+                && empty == [0xa5]
                 && readiness_exact)
             {
                 return Err("fos-75pq half-close or readiness mismatch".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-75pq\",\"case\":\"{case_id}\",\"network_byte_order_exact\":true,\"epipe_after_shut_wr\":true,\"unread_drained_then_eof\":true,\"poll_readiness_exact\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-75pq\",\"case\":\"{case_id}\",\"network_byte_order_exact\":true,\"epipe_after_shut_wr\":true,\"unread_drained_then_eof\":true,\"poll_readiness_exact\":true,\"poll_masks\":{masks:?},\"reads\":[{first},{second},{eof}]}}"
             );
             Ok(())
         }
@@ -15606,17 +15614,18 @@ fn cmd_gft07(case_id: &str) -> Result<(), String> {
                 && http_out.content_length == 16
                 && http_body.as_slice() == b"franken-os-ready")
             {
-                return Err(format!(
-                    "fos-p3cu unexpected body len={} body={:?}",
-                    http_body.len(),
-                    http_body.as_slice()
-                ));
+                return Err("fos-p3cu unexpected echo, HTTP status or body".into());
             }
             if !trunc_rejected {
                 return Err("fos-p3cu truncated HTTP body was not rejected".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-p3cu\",\"case\":\"{case_id}\",\"echo_exact\":true,\"http_200_exact\":true,\"truncated_http_rejected\":true,\"exit_status\":0}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-p3cu\",\"case\":\"{case_id}\",\"echo_exact\":true,\"http_200_exact\":true,\"truncated_http_rejected\":true,\"exit_status\":{echo_rc},\"http_exit_status\":{},\"echo_bytes\":{},\"body_bytes\":{},\"echo_fragments\":{},\"http_fragments\":{}}}",
+                http_out.exit_status,
+                echoed.len(),
+                http_body.len(),
+                echo_frags.len(),
+                http_frags.len()
             );
             Ok(())
         }

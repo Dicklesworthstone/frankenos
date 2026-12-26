@@ -1887,6 +1887,7 @@ impl Calls {
         calls.ask(read, &[is(READ_WRITE), nothing, is(8)], 0);
         calls.ask(size, &[is(READ_WRITE), is(14)], 0);
 
+        calls.pipe_copy(PIPE_OUT, PIPE_IN);
         // A pipe gives what it has.
         calls.ask(write, &[is(PIPE_IN), digits, is(4)], 4);
         let four = calls.room(8, b"0123");
@@ -3483,6 +3484,7 @@ impl Calls {
         c.ask(Read, &take(3, untouched), -EAGAIN);
         c.ask(Read, &take(4, untouched), -EBADF);
         c.ask(Write, &[is(3), bytes, is(1)], -EBADF);
+        c.pipe_copy(3, 4);
         c.polls_each(&[(3, 0), (4, OUT)]);
         c.ask(Write, &[is(4), bytes, is(6)], 6);
         c.polls_each(&[(3, IN), (4, OUT)]);
@@ -7060,6 +7062,30 @@ impl Calls {
     fn closes_from(&mut self, first: u64) {
         let all = [Arg::Is(first), Arg::Is(u64::from(u32::MAX)), NULL];
         self.ask(Syscall::CloseRange, &all, 0);
+    }
+
+    /// A bad second part of a short transfer cannot put bytes in the
+    /// queue or take them out. The first part of a read can still land.
+    fn pipe_copy(&mut self, reader: u64, writer: u64) {
+        use Syscall::{Read, Readv, Write, Writev};
+
+        let is = Arg::Is;
+        let (r, w) = (is(reader), is(writer));
+        let bytes = self.put(b"abcd");
+        let untouched = self.room(4, &[]);
+        self.ask(Read, &[r, untouched, is(0)], 0);
+        self.ask(Write, &[w, NOWHERE, is(0)], 0);
+        let bad = self.list(&[(bytes, 3), (NOWHERE, 1)]);
+        self.ask(Writev, &[w, bad, is(2)], -EFAULT);
+        self.ask(Read, &[r, untouched, is(4)], -EAGAIN);
+        self.ask(Write, &[w, bytes, is(4)], 4);
+        let prefix = self.room(4, b"abc");
+        let bad = self.list(&[(prefix, 3), (NOWHERE, 1)]);
+        self.ask(Readv, &[r, bad, is(2)], -EFAULT);
+        let whole = self.room(4, b"abcd");
+        let only_four = self.list(&[(whole, 4), (NOWHERE, 1)]);
+        self.ask(Readv, &[r, only_four, is(2)], 4);
+        self.ask(Read, &[r, untouched, is(4)], -EAGAIN);
     }
 
     /// Open a pipe that never waits. Its ends have these descriptors.
@@ -11876,6 +11902,505 @@ fn static_elf(isa: TargetIsa, code: &[u8], data: &[u8], whole: u64) -> Vec<u8> {
     file
 }
 
+/// A blocked FIFO opener has a reader but no usable descriptor. Its
+/// sibling must skip the number and cannot replace it. After a writer
+/// has opened and closed, the reader gets its original number and flags.
+#[cfg(test)]
+#[test]
+fn fos_8sgz_sibling_cannot_steal_a_fifo_open_in_progress() {
+    use super::linux_abi::common::clone::{
+        CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD,
+        CLONE_VM,
+    };
+    use fos_frame_sync::AllocBudget;
+    use fos_nucleus_object::Rights;
+
+    let flags = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_SYSVSEM
+        | CLONE_CHILD_CLEARTID;
+    let here = i64::from(AT_FDCWD) as u64;
+    let name = DATA_VA + 128;
+    for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+        let mut p = Code::new(isa, DATA_VA);
+        p.ask(Syscall::Mknodat, [here, name, S_IFIFO | 0o600, 0]);
+        p.keep(0);
+        let mut args = [flags, DATA_VA + 16384, 0, DATA_VA + 96, 0, 0];
+        if isa == TargetIsa::Aarch64 {
+            args.swap(3, 4);
+        }
+        p.call(Syscall::Clone, args.map(Value::Is));
+        let mut c = Code::new(isa, DATA_VA);
+        c.ask(Syscall::Openat, [here, name, O_RDONLY | O_CLOEXEC, 0]);
+        c.keep(64);
+        c.ask(Syscall::Fcntl, [3, F_GETFD, 0, 0]);
+        c.keep(72);
+        c.ask(Syscall::Read, [3, DATA_VA + 88, 2, 0]);
+        c.keep(80);
+        c.ask(Syscall::Close, [3, 0, 0, 0]);
+        c.ask(Syscall::Exit, [0; 4]);
+        p.unless_zero_skip(&c);
+        p.ask(Syscall::SchedYield, [0; 4]);
+        p.ask(Syscall::Fcntl, [1, F_DUPFD, 3, 0]);
+        p.keep(8);
+        p.ask(Syscall::Close, [4, 0, 0, 0]);
+        p.ask(Syscall::Fcntl, [3, F_GETFD, 0, 0]);
+        p.keep(16);
+        p.ask(Syscall::Close, [3, 0, 0, 0]);
+        p.keep(24);
+        p.ask(Syscall::Dup3, [1, 3, 0, 0]);
+        p.keep(32);
+        p.ask(Syscall::CloseRange, [3, 3, 0, 0]);
+        p.keep(40);
+        p.ask(Syscall::Openat, [here, name, O_WRONLY | O_NONBLOCK, 0]);
+        p.keep(48);
+        p.ask(Syscall::Write, [4, DATA_VA + 112, 2, 0]);
+        p.keep(56);
+        p.ask(Syscall::Close, [4, 0, 0, 0]);
+        p.ask(Syscall::Futex, [DATA_VA + 96, FUTEX_WAIT, 1, 0]);
+        p.ask(Syscall::Fcntl, [1, F_DUPFD, 3, 0]);
+        p.keep(104);
+        p.ask(Syscall::Write, [1, DATA_VA, 112, 0]);
+        p.ask(Syscall::ExitGroup, [0; 4]);
+
+        let mut data = [0; 144];
+        data[96] = 1;
+        data[112..114].copy_from_slice(b"ok");
+        data[128..136].copy_from_slice(b"/files/p");
+        let image = static_elf(isa, &p.bytes, &data, 16384);
+        let mut budget = AllocBudget::unlimited();
+        let mut zone = super::GraftZoneExec::try_new_confined_zone(
+            Rights::READ.union(Rights::WRITE),
+            100,
+            1_000_000,
+            &mut budget,
+        )
+        .unwrap();
+        zone.seed_file("files/one", b"1", 0o644, &mut budget)
+            .unwrap();
+        let got = zone
+            .exec_static_elf64(&image, isa, &["fifo"], &[], b"", 100_000, &mut budget)
+            .unwrap();
+        assert_eq!(got.fault, None, "{isa:?}");
+        assert_eq!(got.exit_code, Some(0));
+        let out = got.stdout.as_slice();
+        assert_eq!(out.len(), 112);
+        let bytes = i64::from(u16::from_le_bytes(*b"ok"));
+        let want = [0, 4, -EBADF, -EBADF, -EBUSY, 0, 4, 2, 3, 1, 2, bytes, 0, 3];
+        for (i, value) in want.into_iter().enumerate() {
+            assert_eq!(word(out, 8 * i), value, "{isa:?} output word {i}");
+        }
+        zone.close(&mut budget).unwrap();
+    }
+}
+
+/// The same two machine-code paths run in both lab processors. The parent
+/// joins on the TID word, without a sleep. Closing the write descriptor in
+/// the sibling must also close it in the parent. The read end still holds
+/// what was written. Neither a process fork nor a second return to the
+/// parent's registers can produce this history.
+#[cfg(test)]
+#[test]
+fn fos_tak1_a_sibling_shares_the_window_and_files_and_leaves_no_zombie() {
+    use super::linux_abi::common::clone::{
+        CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SETTLS,
+        CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM,
+    };
+    use fos_frame_sync::AllocBudget;
+    use fos_nucleus_object::Rights;
+
+    const TOP: u64 = DATA_VA + 16384;
+    const GUARD: u64 = 0x1234_5678_0000_0000;
+    let shared = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+    for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+        for redirect in [false, true] {
+            let mut parent = Code::new(isa, DATA_VA);
+            parent.ask(Syscall::Getpid, [0; 4]);
+            parent.keep(0);
+            parent.ask(Syscall::Gettid, [0; 4]);
+            parent.keep(8);
+            parent.ask(Syscall::Pipe2, [DATA_VA + 120, 0, 0, 0]);
+            let flags = shared | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+            let flags = if redirect {
+                flags | CLONE_SETTLS
+            } else {
+                flags
+            };
+            let mut args = [flags, TOP, DATA_VA + 24, DATA_VA + 56, DATA_VA + 256, 0];
+            if isa == TargetIsa::Aarch64 {
+                args.swap(3, 4);
+            }
+            parent.call(Syscall::Clone, args.map(Value::Is));
+
+            let mut child = Code::new(isa, DATA_VA);
+            child.ask(Syscall::Getpid, [0; 4]);
+            child.keep(32);
+            child.ask(Syscall::Gettid, [0; 4]);
+            child.keep(40);
+            if redirect {
+                child.ask(Syscall::SetTidAddress, [DATA_VA + 64, 0, 0, 0]);
+                child.keep(48);
+            }
+            child.ask(Syscall::Write, [4, DATA_VA + 40, 8, 0]);
+            child.ask(Syscall::Close, [4, 0, 0, 0]);
+            child.ask(Syscall::Exit, [17, 0, 0, 0]);
+            parent.unless_zero_skip(&child);
+            parent.keep(16);
+            let joined = if redirect { 64 } else { 56 };
+            parent.ask(Syscall::Futex, [DATA_VA + joined, FUTEX_WAIT, 1, 0]);
+            parent.keep(72);
+            parent.ask(Syscall::Gettid, [0; 4]);
+            parent.keep(80);
+            parent.ask(Syscall::Close, [4, 0, 0, 0]);
+            parent.keep(88);
+            parent.ask(Syscall::Wait4, [u64::MAX, 0, 0, 0]);
+            parent.keep(96);
+            parent.ask(Syscall::Read, [3, DATA_VA + 112, 8, 0]);
+            parent.keep(104);
+            parent.ask(Syscall::Write, [1, DATA_VA, 120, 0]);
+            parent.ask(Syscall::ExitGroup, [0; 4]);
+
+            let mut data = [0; 128];
+            for at in [24, 56, 64] {
+                data[at..at + 8].copy_from_slice(&(GUARD | 1).to_le_bytes());
+            }
+            let image = static_elf(isa, &parent.bytes, &data, TOP - DATA_VA);
+            let mut budget = AllocBudget::unlimited();
+            let rights = Rights::READ.union(Rights::WRITE);
+            let mut zone =
+                super::GraftZoneExec::try_new_confined_zone(rights, 100, 1_000_000, &mut budget)
+                    .unwrap();
+            let got = zone
+                .exec_static_elf64(&image, isa, &["join"], &[], b"", 100_000, &mut budget)
+                .unwrap();
+            assert_eq!(got.fault, None, "{isa:?} redirect={redirect}");
+            assert_eq!(got.exit_code, Some(0));
+            let out = got.stdout.as_slice();
+            assert_eq!(out.len(), 120);
+            let pid = got.pid as i64;
+            let tid = word(out, 16);
+            assert!(
+                tid > 0 && tid != pid,
+                "{isa:?} clone returned {tid}, pid {pid}"
+            );
+            let guard = GUARD as i64;
+            let expected = [
+                pid,
+                pid,
+                tid,
+                guard | tid,
+                pid,
+                tid,
+                if redirect { tid } else { 0 },
+                guard | i64::from(redirect),
+                guard | i64::from(!redirect),
+                0,
+                pid,
+                -EBADF,
+                -ECHILD,
+                8,
+                tid,
+            ];
+            for (i, want) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    word(out, i * 8),
+                    want,
+                    "{isa:?} redirect={redirect} word {i}"
+                );
+            }
+            assert_eq!((got.live_images_after, got.live_staged_pages_after), (0, 0));
+            zone.close(&mut budget).unwrap();
+        }
+    }
+}
+
+/// First set a thread pointer, then let a grandchild inherit it. The
+/// parent must get its own base back after both register files retire.
+#[cfg(test)]
+#[test]
+fn fos_tak1_thread_pointer_follows_the_thread_and_its_children() {
+    use super::linux_abi::common::clone::{
+        CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_FS, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM,
+        CLONE_THREAD, CLONE_VM,
+    };
+    use fos_frame_sync::AllocBudget;
+    use fos_nucleus_object::Rights;
+
+    const TOP: u64 = DATA_VA + 16384;
+    const TLS: u64 = DATA_VA + 256;
+    // The x86 TCB points at itself. The parent has no TCB so read
+    // its zero-filled word at FS:DATA_VA+128 instead.
+    fn save_tp(code: &mut Code, place: usize) {
+        match code.isa {
+            TargetIsa::X86_64 => {
+                code.bytes
+                    .extend_from_slice(&[0x64, 0x48, 0x8B, 0x04, 0x25]);
+                let offset = if place == 0 { DATA_VA as u32 + 128 } else { 0 };
+                code.bytes.extend_from_slice(&offset.to_le_bytes());
+            }
+            TargetIsa::Aarch64 => code.put(0xD53B_D040), // mrs x0, tpidr_el0
+        }
+        code.keep(place);
+    }
+
+    let shared = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_SYSVSEM
+        | CLONE_CHILD_CLEARTID;
+    for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+        let start = |code: &mut Code, flags: u64, sp: u64, join: u64, tls: u64| {
+            let mut args = [flags, sp, 0, join, tls, 0];
+            if isa == TargetIsa::Aarch64 {
+                args.swap(3, 4);
+            }
+            code.call(Syscall::Clone, args.map(Value::Is));
+        };
+        let mut p = Code::new(isa, DATA_VA);
+        let mut c = Code::new(isa, DATA_VA);
+        let mut g = Code::new(isa, DATA_VA);
+        start(&mut p, shared | CLONE_SETTLS, TOP, DATA_VA + 48, TLS);
+        save_tp(&mut c, 8);
+        start(&mut c, shared, TOP - 4096, DATA_VA + 56, u64::MAX);
+        save_tp(&mut g, 16);
+        g.ask(Syscall::Exit, [0; 4]);
+        c.unless_zero_skip(&g);
+        c.ask(Syscall::Futex, [DATA_VA + 56, FUTEX_WAIT, 1, 0]);
+        c.keep(32);
+        save_tp(&mut c, 24);
+        c.ask(Syscall::Exit, [0; 4]);
+        p.unless_zero_skip(&c);
+        p.ask(Syscall::Futex, [DATA_VA + 48, FUTEX_WAIT, 1, 0]);
+        p.keep(40);
+        save_tp(&mut p, 0);
+        for (i, sp) in [TOP - 1, DATA_VA + 8, 8].into_iter().enumerate() {
+            start(&mut p, shared, sp, DATA_VA + 48, 0);
+            p.keep(64 + i * 8);
+        }
+        p.ask(Syscall::Write, [1, DATA_VA, 88, 0]);
+        p.ask(Syscall::ExitGroup, [0; 4]);
+        let mut data = [0; 264];
+        data[48] = 1;
+        data[56] = 1;
+        data[256..].copy_from_slice(&TLS.to_le_bytes());
+        let image = static_elf(isa, &p.bytes, &data, TOP - DATA_VA);
+        let mut budget = AllocBudget::unlimited();
+        let mut zone = super::GraftZoneExec::try_new_confined_zone(
+            Rights::READ.union(Rights::WRITE),
+            100,
+            1_000_000,
+            &mut budget,
+        )
+        .unwrap();
+        let got = zone
+            .exec_static_elf64(&image, isa, &["tls"], &[], b"", 100_000, &mut budget)
+            .unwrap();
+        assert_eq!(got.fault, None, "{isa:?}");
+        assert_eq!(got.exit_code, Some(0));
+        let out = got.stdout.as_slice();
+        assert_eq!(out.len(), 88);
+        let tp = TLS as i64;
+        for (i, want) in [0, tp, tp, tp, 0, 0, 0, 0, -EFAULT, -EFAULT, -EFAULT]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(word(out, i * 8), want, "{isa:?} output word {i}");
+        }
+        zone.close(&mut budget).unwrap();
+    }
+}
+
+/// Exercise real machine instructions around the scheduler boundary, including
+/// a blocked sibling whose futex is moved without changing its bit set.
+#[cfg(test)]
+#[test]
+fn fos_tak1_a_leader_can_exit_first_and_a_requeued_wait_keeps_its_key() {
+    use super::linux_abi::common::{
+        clone::{
+            CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_SIGHAND,
+            CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM,
+        },
+        futex::FUTEX_CMP_REQUEUE,
+    };
+    use fos_frame_sync::AllocBudget;
+    use fos_nucleus_object::Rights;
+
+    const TOP: u64 = DATA_VA + 16384;
+    const SOURCE: u64 = DATA_VA + 160;
+    const MOVED: u64 = DATA_VA + 168;
+    const CHILD: u64 = DATA_VA + 144;
+    const LEADER: u64 = DATA_VA + 152;
+    const GUARD: u64 = 0x7654_3210_0000_0000;
+    let shared = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+    for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+        for leaves in [true, false] {
+            let mut p = Code::new(isa, DATA_VA);
+            p.ask(Syscall::SetTidAddress, [LEADER, 0, 0, 0]);
+            p.keep(0);
+            p.ask(Syscall::SetRobustList, [DATA_VA + 224, 24, 0, 0]);
+            let mut args = [
+                shared | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID,
+                TOP,
+                0,
+                CHILD,
+                0,
+                0,
+            ];
+            if isa == TargetIsa::Aarch64 {
+                args.swap(3, 4);
+            }
+            p.call(Syscall::Clone, args.map(Value::Is));
+
+            let mut c = Code::new(isa, DATA_VA);
+            c.ask(Syscall::Gettid, [0; 4]);
+            c.keep(16);
+            c.ask(Syscall::Getpid, [0; 4]);
+            c.keep(24);
+            c.ask(Syscall::GetRobustList, [0, DATA_VA + 32, DATA_VA + 40, 0]);
+            c.keep(48);
+            c.ask(Syscall::SetRobustList, [DATA_VA + 192, 24, 0, 0]);
+            let private = FUTEX_PRIVATE_FLAG;
+            if leaves {
+                c.ask(Syscall::Write, [1, DATA_VA, 176, 0]);
+            } else {
+                c.call(
+                    Syscall::Futex,
+                    [SOURCE, FUTEX_WAIT_BITSET | private, 7, 0, 0, 4].map(Value::Is),
+                );
+                c.keep(56);
+                c.ask(Syscall::Gettid, [0; 4]);
+                c.keep(64);
+            }
+            c.ask(Syscall::Exit, [0; 4]);
+            p.unless_zero_skip(&c);
+            p.keep(8);
+            if !leaves {
+                p.ask(Syscall::SchedYield, [0; 4]);
+                let at = Value::Is;
+                p.call(
+                    Syscall::GetRobustList,
+                    [
+                        Value::Kept(8, 0),
+                        at(DATA_VA + 72),
+                        at(DATA_VA + 80),
+                        at(0),
+                        at(0),
+                        at(0),
+                    ],
+                );
+                p.call(
+                    Syscall::GetRobustList,
+                    [0, DATA_VA + 88, DATA_VA + 96, 0, 0, 0].map(at),
+                );
+                let requeue = FUTEX_CMP_REQUEUE | private;
+                let bits = FUTEX_WAKE_BITSET | private;
+                for (i, args) in [
+                    [SOURCE, FUTEX_WAKE, 1, 0, 0, 0],
+                    [SOURCE, bits, 1, 0, 0, 2],
+                    [SOURCE, requeue, 0, 1, MOVED, 6],
+                    [SOURCE, requeue, 0, 1, MOVED, 7],
+                    [SOURCE, bits, 1, 0, 0, 4],
+                    [MOVED, bits, 1, 0, 0, 2],
+                    [MOVED, bits, 1, 0, 0, 4],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    p.call(Syscall::Futex, args.map(at));
+                    p.keep(if i < 5 {
+                        104 + 8 * i
+                    } else {
+                        176 + 8 * (i - 5)
+                    });
+                }
+                p.call(
+                    Syscall::Futex,
+                    [
+                        at(CHILD),
+                        at(FUTEX_WAIT),
+                        Value::Kept(8, 0),
+                        at(0),
+                        at(0),
+                        at(0),
+                    ],
+                );
+                p.keep(192);
+                p.ask(Syscall::Write, [1, DATA_VA, 200, 0]);
+            }
+            p.ask(Syscall::Exit, [u64::from(leaves), 0, 0, 0]);
+            let mut data = [0u8; 256];
+            for (offset, word) in [(144, GUARD | 1), (152, GUARD | 1), (160, 7)] {
+                data[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            let image = static_elf(isa, &p.bytes, &data, TOP - DATA_VA);
+            let mut budget = AllocBudget::unlimited();
+            let mut zone = super::GraftZoneExec::try_new_confined_zone(
+                Rights::READ.union(Rights::WRITE),
+                100,
+                1_000_000,
+                &mut budget,
+            )
+            .unwrap();
+            let got = zone
+                .exec_static_elf64(&image, isa, &["tasks"], &[], b"", 100_000, &mut budget)
+                .unwrap();
+            assert_eq!(
+                (got.fault, got.exit_code),
+                (None, Some(0)),
+                "{isa:?} leaves={leaves}"
+            );
+            let out = got.stdout.as_slice();
+            assert_eq!(out.len(), if leaves { 176 } else { 200 });
+            let pid = got.pid as i64;
+            let tid = word(out, 8);
+            assert!(tid > 0 && tid != pid);
+            let guard = GUARD as i64;
+            let mut expected = [
+                pid,
+                tid,
+                tid,
+                pid,
+                0,
+                24,
+                0,
+                0,
+                tid,
+                (DATA_VA + 192) as i64,
+                24,
+                (DATA_VA + 224) as i64,
+                24,
+                0,
+                0,
+                -EAGAIN,
+                1,
+                0,
+                guard,
+                guard | 1,
+                7,
+                0,
+                0,
+                1,
+                0,
+            ];
+            if leaves {
+                expected[7..18].fill(0);
+                expected[18] = guard | tid;
+                expected[19] = guard;
+            }
+            for (at, want) in expected.into_iter().take(out.len() / 8).enumerate() {
+                assert_eq!(word(out, at * 8), want, "{isa:?} leaves={leaves} word {at}");
+            }
+            assert_eq!((got.live_images_after, got.live_staged_pages_after), (0, 0));
+            zone.close(&mut budget).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 impl Calls {
     /// [`Self::wrong`] says `base` things of a run with the right answers, and
@@ -12166,9 +12691,10 @@ impl Calls {
     #[cfg(target_os = "linux")]
     pub(super) fn wrong_on_this_linux(&self, name: &str) -> Vec<String> {
         extern crate std;
-        use std::fs::{OpenOptions, Permissions};
+        use std::fs::{File, OpenOptions, Permissions};
         use std::io::{ErrorKind, Read, Write};
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         use std::os::unix::process::{CommandExt, ExitStatusExt};
         use std::process::{Command, Stdio};
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -12209,31 +12735,45 @@ impl Calls {
         let nth = STARTED.fetch_add(1, Ordering::Relaxed);
         let started = places.iter().find_map(|place| {
             let path = place.join(format!("fos-linux-{name}-{}-{nth}", who.ppid));
-            let mut command = Command::new(&path);
-            command.stdout(Stdio::piped()).current_dir("/");
-            // It leads a group of its own, as it does here. One that is to get a session of its
-            // own must not: Linux refuses that to the leader of a group.
-            let own_session =
-                |row: &Row| matches!((row.call, row.want), (Syscall::Setsid, Want::Pid));
-            if !self.rows.iter().any(own_session) {
-                command.process_group(0);
-            }
-            if root {
-                command.uid(uid).gid(gid);
-            }
             let one = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            let mut file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
                 Ok(file) => file,
                 Err(error) => {
                     refused.push(format!("{}: {error}", path.display()));
                     return None;
                 }
             };
-            let written = file
+            // Pin the exact generated ELF before dropping the writer. A
+            // relative temp directory need not mean the same thing under
+            // the child's cwd, and the name can change before exec. Linux
+            // rejects execution with an open writer. The read handle stays
+            // live until spawn and closes at exec, leaving the fd probes
+            // their normal starting table.
+            let pinned = file
                 .write_all(&program)
-                .and_then(|()| file.set_permissions(Permissions::from_mode(0o755)));
+                .and_then(|()| file.set_permissions(Permissions::from_mode(0o555)))
+                .and_then(|()| File::open(format!("/proc/self/fd/{}", file.as_raw_fd())));
             drop(file);
-            let child = written.and_then(|()| command.spawn());
+            let child = pinned.and_then(|elf| {
+                let mut command = Command::new(format!("/proc/self/fd/{}", elf.as_raw_fd()));
+                command.stdout(Stdio::piped()).current_dir("/");
+                // The program leads its group unless it is going to
+                // create a session. Linux refuses setsid for a leader.
+                let own_session =
+                    |row: &Row| matches!((row.call, row.want), (Syscall::Setsid, Want::Pid));
+                if !self.rows.iter().any(own_session) {
+                    command.process_group(0);
+                }
+                if root {
+                    command.uid(uid).gid(gid);
+                }
+                command.spawn()
+            });
             drop(one);
             match child {
                 Ok(child) => Some((child, path)),

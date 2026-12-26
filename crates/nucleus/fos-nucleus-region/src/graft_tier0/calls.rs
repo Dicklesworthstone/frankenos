@@ -38,7 +38,7 @@ use super::linux_abi::{
     },
     x86_64,
 };
-use super::process_calls::Usage;
+use super::process_calls::{Thread, Usage};
 use super::signal_calls::MOST_WAITING;
 use crate::elf_loader::TargetIsa;
 
@@ -88,9 +88,8 @@ pub struct Settings {
     /// How many signals may wait for the processes of its user before one more is
     /// too many for this one.
     pub signals: Limit,
-    /// Where the program says it lists the locks it holds. No process shares
-    /// memory with another, so none waits for a lock of one that ended.
-    pub locks_held: u64,
+    /// Settings of the thread currently running in the process.
+    pub thread: Thread,
 }
 
 impl Settings {
@@ -103,7 +102,7 @@ impl Settings {
                 hard: UNLIMITED,
             },
             signals: Limit::fixed(MOST_WAITING),
-            locks_held: 0,
+            thread: Thread::LEADER,
         }
     }
 
@@ -112,7 +111,7 @@ impl Settings {
     #[must_use]
     pub const fn anew(self) -> Self {
         Self {
-            locks_held: 0,
+            thread: Thread::LEADER,
             ..self
         }
     }
@@ -161,6 +160,17 @@ pub trait Caller: Program {
     /// process of a zone has the same user, so each may change those of each.
     fn settings(&mut self, pid: u32) -> Option<&mut Settings>;
 
+    fn thread(&mut self) -> Option<&mut Thread> {
+        let pid = self.ids().pid;
+        self.settings(pid as u32).map(|of| &mut of.thread)
+    }
+
+    /// Look up a live task by TID, including a parked group leader.
+    fn thread_by_tid(&mut self, tid: u32) -> Option<Thread>;
+
+    fn wait_futex(&mut self, key: FutexWait, until: Option<u64>) -> Option<i64>;
+    fn wake_futex(&mut self, wake: &mut Wake);
+
     /// Whether `pid` is a process of the zone, also one that ended and was not waited
     /// for.
     fn is_process(&self, pid: u32) -> bool;
@@ -188,8 +198,8 @@ pub trait Caller: Program {
     fn random(&mut self, bytes: &mut [u8]) -> Result<(), i64>;
 }
 
-/// What the parent is told if `call` ends the process, and `None` if it does
-/// not. A process has one thread, so both calls end all of it.
+/// The exit status. The caller distinguishes a thread exit with siblings
+/// remaining from the end of the whole group.
 pub fn exit_code(call: Syscall, args: [u64; 6]) -> Option<u8> {
     matches!(call, Syscall::Exit | Syscall::ExitGroup).then_some(args[0] as u8)
 }
@@ -202,8 +212,16 @@ pub fn answer<C: Caller>(
 ) -> Result<Option<i64>, C::Stop> {
     let ids = caller.ids();
     let value = match call {
-        // A process has one thread, which has the ID of the process.
-        Syscall::Getpid | Syscall::Gettid | Syscall::SetTidAddress => ids.pid as i64,
+        Syscall::Getpid => ids.pid as i64,
+        Syscall::Gettid | Syscall::SetTidAddress => match caller.thread() {
+            Some(own) => {
+                if call == Syscall::SetTidAddress {
+                    own.clear_tid = args[0];
+                }
+                own.tid(ids.pid) as i64
+            }
+            None => -ESRCH,
+        },
         Syscall::Getppid => ids.ppid as i64,
         Syscall::Getuid | Syscall::Geteuid => i64::from(ids.uid),
         Syscall::Getgid | Syscall::Getegid => i64::from(ids.gid),
@@ -226,7 +244,7 @@ pub fn answer<C: Caller>(
         },
         Syscall::Prlimit64 => prlimit64(caller, args)?,
         Syscall::SetRobustList if args[1] != robust_list_head::STRIDE as u64 => -EINVAL,
-        Syscall::SetRobustList => match caller.settings(ids.pid as u32) {
+        Syscall::SetRobustList => match caller.thread() {
             Some(own) => {
                 own.locks_held = args[0];
                 0
@@ -494,12 +512,15 @@ fn prlimit64<C: Caller>(caller: &mut C, args: [u64; 6]) -> Result<i64, C::Stop> 
     }
 }
 
-/// Where a process lists the locks it holds, once the size of the head is
+/// Where a thread lists the locks it holds, once the size of the head is
 /// written.
 fn get_robust_list<C: Caller>(caller: &mut C, args: [u64; 6]) -> Result<i64, C::Stop> {
-    let [pid, head_va, size_va, ..] = args;
-    let pid = named(caller, pid);
-    let Some(head) = caller.settings(pid).map(|of| of.locks_held) else {
+    let [tid, head_va, size_va, ..] = args;
+    let target = match tid as u32 {
+        0 => caller.thread().copied(),
+        tid => caller.thread_by_tid(tid),
+    };
+    let Some(head) = target.map(|of| of.locks_held) else {
         return Ok(-ESRCH);
     };
     for (va, value) in [(size_va, robust_list_head::STRIDE as u64), (head_va, head)] {
@@ -703,9 +724,78 @@ fn sleep<C: Caller>(
     Ok(caller.wait(Some(until)).unwrap_or(0))
 }
 
-/// `futex(2)` for a process that shares its memory with no other, so that no
-/// other thread or process ever waits on one of its words or wakes it. A wait
-/// ends with its time or with a signal, and a wake or a requeue finds nobody.
+/// A futex key is local to one address space here. Even in a single
+/// address space a private wake must not consume a shared wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FutexWait {
+    address: u64,
+    private: bool,
+    bits: u32,
+}
+
+impl FutexWait {
+    fn key(args: [u64; 6], command: u64) -> Self {
+        Self {
+            address: args[0],
+            private: args[1] & FUTEX_PRIVATE_FLAG != 0,
+            bits: if matches!(command, FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET) {
+                args[5] as u32
+            } else {
+                u32::MAX
+            },
+        }
+    }
+}
+
+/// One traversal of the thread group's waits, after validating both words
+/// and any comparison. A waiter that moves keeps its mask and deadline.
+pub struct Wake {
+    key: FutexWait,
+    wake: u32,
+    move_to: u64,
+    moves: u32,
+    count: u32,
+}
+
+impl Wake {
+    /// The shared wake of one waiter made by clear_child_tid at exit.
+    pub const fn clear(address: u64) -> Self {
+        Self {
+            key: FutexWait {
+                address,
+                private: false,
+                bits: u32::MAX,
+            },
+            wake: 1,
+            move_to: 0,
+            moves: 0,
+            count: 0,
+        }
+    }
+
+    /// Whether the caller must return zero to this waiter now.
+    pub fn apply(&mut self, wait: &mut FutexWait) -> bool {
+        if wait.address != self.key.address
+            || wait.private != self.key.private
+            || wait.bits & self.key.bits == 0
+        {
+            return false;
+        }
+        if self.wake > 0 {
+            self.wake -= 1;
+            self.count += 1;
+            return true;
+        }
+        if self.moves > 0 {
+            self.moves -= 1;
+            self.count += 1;
+            wait.address = self.move_to;
+        }
+        false
+    }
+}
+
+/// `futex(2)` on a word shared by threads in a single group.
 /// The operations that hand over a lock, and `FUTEX_WAKE_OP`, are not
 /// answered: the registry has no value for them.
 #[inline(never)]
@@ -741,8 +831,19 @@ fn futex<C: Caller>(caller: &mut C, args: [u64; 6]) -> Result<i64, C::Stop> {
             return Ok(-EAGAIN);
         }
     }
-    // Nobody waits to be woken or moved.
-    Ok(0)
+    let mut wake = Wake {
+        key: FutexWait::key(args, command),
+        wake: (args[2] as i32).max(i32::from(wakes)) as u32,
+        move_to: args[4],
+        moves: if moves {
+            (args[3] as i32).max(0) as u32
+        } else {
+            0
+        },
+        count: 0,
+    };
+    caller.wake_futex(&mut wake);
+    Ok(i64::from(wake.count))
 }
 
 /// `FUTEX_WAIT`, with a time to wait from now, and `FUTEX_WAIT_BITSET`, with
@@ -754,11 +855,12 @@ fn futex_wait<C: Caller>(
     date: bool,
 ) -> Result<i64, C::Stop> {
     // The call is made again after its wait.
+    let key = FutexWait::key(args, command);
     if let Some(until) = caller.until() {
         if until <= caller.now()? {
             return Ok(-ETIMEDOUT);
         }
-        return Ok(caller.wait(Some(until)).unwrap_or(-ETIMEDOUT));
+        return Ok(caller.wait_futex(key, Some(until)).unwrap_or(-ETIMEDOUT));
     }
     let mut time = None;
     if args[3] != 0 {
@@ -785,9 +887,7 @@ fn futex_wait<C: Caller>(
     if until.is_some_and(|until| until <= now) {
         return Ok(-ETIMEDOUT);
     }
-    // Nothing but a signal ends a wait with no time, and if none can come,
-    // it ends as if its time had.
-    Ok(caller.wait(until).unwrap_or(-ETIMEDOUT))
+    Ok(caller.wait_futex(key, until).unwrap_or(-ETIMEDOUT))
 }
 
 /// The word of a futex at `va`, which has to be aligned. The word is read if
@@ -957,6 +1057,16 @@ mod tests {
                 pid => (pid == self.who.pid).then_some(&mut self.settings),
             }
         }
+
+        fn thread_by_tid(&mut self, tid: u32) -> Option<Thread> {
+            self.settings(tid).map(|of| of.thread)
+        }
+
+        fn wait_futex(&mut self, _: FutexWait, until: Option<u64>) -> Option<i64> {
+            self.wait(until)
+        }
+
+        fn wake_futex(&mut self, _: &mut Wake) {}
 
         fn is_process(&self, pid: u32) -> bool {
             [self.who.pid, CHILD, ENDED].contains(&u64::from(pid))
@@ -1174,9 +1284,9 @@ mod tests {
 
         // A new process, or another program, keeps the limits and no locks.
         let of = bare.settings;
-        assert_eq!((of.files.soft, of.locks_held), (9, 40));
+        assert_eq!((of.files.soft, of.thread.locks_held), (9, 40));
         let new = Settings {
-            locks_held: 0,
+            thread: Thread::LEADER,
             ..of
         };
         assert_eq!(of.anew(), new);
