@@ -35,7 +35,7 @@ Prerequisites:
     from `crates/lab/fos-fuzz`. Use RCH with Cargo's --locked --test and
     --no-run options. Each attempt starts a new process with an empty model.
   - Optional: compiled `fos_nucleus_sched` lib test binary (`--lib-bin PATH`) to verify
-    the frozen 0-test lib target invariant of `scripts/landing_gate.py`
+    the exact timer test inventory. This checks the listing only.
 
 Invocation:
   python3 -IB scripts/test_nuc03_e2e.py --bin "$NUC03_BIN" --finalizers-bin "$FINALIZERS_BIN" --lab-bin "$NUC03_SMP_LAB_BIN" --events-out "$NEW_LOG"
@@ -67,6 +67,13 @@ ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = ROOT / "crates" / "nucleus" / "fos-nucleus-sched"
 sys.path.insert(0, str(ROOT / "scripts"))
 import g1_invariants_evidence as g1  # noqa: E402
+
+# Optional library inventory. The landing runner executes these tests.
+SCHED_LIB_TESTS = (
+    "timer::tests::fos_p3cu_near_and_overflow_need_no_wheel_buckets",
+    "timer::tests::fos_p3cu_timer_words_cover_every_slot_across_wrap",
+    "timer::tests::fos_p3cu_fund_each_timer_word_before_publishing",
+)
 
 # Frozen integration test roster matching `scripts/landing_gate.py` for `fos-nucleus-sched`.
 SMP = "fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faults"
@@ -779,7 +786,8 @@ def evaluate(
             check["status"] = "did-not-run"
         if check["status"] != "passed":
             gaps.append(f"{name} inventory or fixture {check['status']}")
-    lib_check = check_program(lib_bin, ())["status"] if lib_bin is not None else "skipped"
+    lib_inventory = check_program(lib_bin, SCHED_LIB_TESTS) if lib_bin is not None else {"status": "skipped"}
+    lib_check = lib_inventory["status"]
     if lib_check not in ("passed", "skipped"):
         gaps.append(f"lib target listing {lib_check}")
 
@@ -999,7 +1007,7 @@ def evaluate(
         ),
         "unsafe_hygiene": "clean" if not hygiene_errors else "failed",
         "hygiene_errors": hygiene_errors,
-        "lib_target_zero_tests": lib_check,
+        "lib_target_inventory": lib_inventory,
         "gaps": gaps,
         "qualifies_simulated_nuc03_g1": False,
         "qualifies_native_qemu": False,
@@ -1106,6 +1114,31 @@ def run_self_test() -> int:
         tmp = Path(td)
         rc, s = evaluate(tmp / "does-not-exist")
         assert rc == 2 and s["status"] == "did-not-run", f"expected rc=2: {rc}, {s}"
+
+        # The optional listing has its own denominator. It cannot fill
+        # in for the absent NUC.03, finalizer or lab test executions.
+        controls = (
+            ("all", SCHED_LIB_TESTS[::-1], "passed"),
+            ("empty", (), "did-not-run"),
+            ("incomplete", SCHED_LIB_TESTS[:-1], "did-not-run"),
+            ("duplicate", SCHED_LIB_TESTS + SCHED_LIB_TESTS[:1], "failed"),
+            ("foreign", SCHED_LIB_TESTS + ("foreign_test",), "failed"),
+        )
+        for name, inventory, expected in controls:
+            listing = make_mock_bin(
+                tmp / f"lib_{name}",
+                f"""import sys
+if sys.argv[1:] != ["--list"]:
+    sys.exit(2)
+tests = {inventory!r}
+for t in tests:
+    print(f"{{t}}: test")
+print(len(tests), "tests, 0 benchmarks")
+""")
+            rc, s = evaluate(tmp / "does-not-exist", lib_bin=listing)
+            assert rc == (1 if expected == "failed" else 2), (name, rc)
+            assert s["lib_target_inventory"]["status"] == expected, name
+            assert s["cases_passed"] == 0 and s["cases_unrun"] == len(FROZEN_ROWS)
 
         single = (f"running 1 test\ntest {WAKE} ... ok\n"
                   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.1s")
@@ -1322,7 +1355,8 @@ report(t)
         rc, s = evaluate(list_crash)
         assert rc == 1 and s["status"] == "failed", s
 
-    print(json.dumps({"self_test": "passed", "negative_controls_verified": 56}, indent=2))
+    rejected = sum(expected != "passed" for _, _, expected in controls)
+    print(json.dumps({"self_test": "passed", "negative_controls_verified": 56 + rejected}, indent=2))
     return 0
 
 
@@ -1336,7 +1370,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--lib-bin",
-        help="Optional path to compiled `fos_nucleus_sched` lib test binary (checks 0 lib tests)",
+        help="Optional fos_nucleus_sched library test executable for inventory comparison only",
     )
     parser.add_argument("--finalizers-bin", type=Path, help="Compiled finalizers integration test")
     parser.add_argument("--lab-bin", type=Path, help="Compiled nuc03_smp_lab integration test")

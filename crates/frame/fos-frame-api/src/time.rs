@@ -59,6 +59,24 @@ impl TimeError {
     pub const fn stops_boot(self) -> bool {
         matches!(self, Self::NoTrustedClockSource)
     }
+
+    /// Fixed boot diagnostics for the loaded window. A device's own
+    /// description, if any, stays in Frame.
+    pub const fn loaded_clock_reason(self) -> &'static str {
+        match self {
+            Self::ClockRegressed { .. } => "reason=clock_raw_back",
+            Self::TimeOutOfRange => "reason=clock_range",
+            _ => "reason=clock_source",
+        }
+    }
+}
+
+/// Add the time spent in one transfer to user mode to the counter shared
+/// across all loaded images on the boot CPU. The caller must end the run
+/// if the transfer interval or the cumulative charge is invalid.
+pub fn loaded_user_ns(charged: u64, before: u64, after: u64) -> Result<u64, &'static str> {
+    let elapsed = after.checked_sub(before).ok_or("reason=clock_entry_back")?;
+    charged.checked_add(elapsed).ok_or("reason=clock_range")
 }
 
 /// Hardware or simulated timer backing route (§6.5, §6.6, `fos-1kc`).
@@ -1483,7 +1501,8 @@ pub struct CrossCpuClockAudit {
     first_backward_from: core::sync::atomic::AtomicUsize,
     first_backward_to: core::sync::atomic::AtomicUsize,
     per_cpu_samples: [core::sync::atomic::AtomicU32; MAX_CROSS_CPU_CLOCK_CPUS],
-    pair_counts: [[core::sync::atomic::AtomicU32; MAX_CROSS_CPU_CLOCK_CPUS]; MAX_CROSS_CPU_CLOCK_CPUS],
+    pair_counts:
+        [[core::sync::atomic::AtomicU32; MAX_CROSS_CPU_CLOCK_CPUS]; MAX_CROSS_CPU_CLOCK_CPUS],
 }
 
 impl CrossCpuClockAudit {

@@ -142,8 +142,8 @@ pub(super) struct Found {
     pub(super) node: Node,
     /// The process it is about, or zero.
     pid: u64,
-    /// Whether it lies below `task`.
-    thread: bool,
+    /// The thread whose directory contains this path, or zero above `task`.
+    tid: u64,
 }
 
 /// Why a path leads nowhere here.
@@ -300,7 +300,7 @@ impl Found {
         Self {
             node,
             pid: 0,
-            thread: false,
+            tid: 0,
         }
     }
 
@@ -309,11 +309,15 @@ impl Found {
     }
 
     const fn of(pid: u64, node: Node) -> Self {
-        Self {
-            node,
-            pid,
-            thread: false,
-        }
+        Self { node, pid, tid: 0 }
+    }
+
+    const fn subject(self) -> u64 {
+        if self.tid == 0 { self.pid } else { self.tid }
+    }
+
+    fn expired(self, proc: &LinuxProcState) -> bool {
+        self.pid != 0 && proc.thread_view(self.pid, self.subject()).is_none()
     }
 
     const fn at(self, node: Node) -> Self {
@@ -327,7 +331,7 @@ impl Found {
         match self.node {
             Node::Link(Link::Own) => own(Node::Dir(Dir::Process)),
             Node::Link(Link::OwnThread) => Self {
-                thread: true,
+                tid: proc.task.settings.thread.tid(proc.task.pid),
                 ..own(Node::Dir(Dir::Process))
             },
             Node::Link(Link::OwnFds) => own(Node::Dir(Dir::Fds)),
@@ -397,9 +401,9 @@ impl Found {
         if self.pid != 0 {
             out.push_bytes(b"proc/");
             out.push_u64(self.pid);
-            if self.thread {
+            if self.tid != 0 {
                 out.push_bytes(b"/task/");
-                out.push_u64(self.pid);
+                out.push_u64(self.tid);
             }
         }
         let mut join = |name: &str| {
@@ -454,8 +458,8 @@ impl Found {
             Node::Mcp => 0x502,
             Node::Volume => return EXT4_ROOT_INO,
         };
-        let thread = if self.thread { 0x800 } else { 0 };
-        ZONE_INO | (self.pid as u32 & 0x3_FFFF) << 12 | thread | code
+        let thread = if self.tid != 0 { 0x800 } else { 0 };
+        ZONE_INO | (self.subject() as u32 & 0x3_FFFF) << 12 | thread | code
     }
 }
 
@@ -502,6 +506,14 @@ impl State {
             Self::Zombie => b"Z (zombie)",
         }
     }
+
+    const fn waiting(wake: &LinuxWake) -> Self {
+        match wake {
+            LinuxWake::Return(_) | LinuxWake::Tick => Self::Running,
+            LinuxWake::Files(..) | LinuxWake::Child(..) | LinuxWake::Lock(..) => Self::Sleeping,
+            LinuxWake::Vfork { .. } => Self::Vfork,
+        }
+    }
 }
 
 impl LinuxProcState {
@@ -518,16 +530,106 @@ impl LinuxProcState {
             return Some(State::Running);
         }
         if let Some(parked) = self.parked.iter().find(|parked| parked.task.pid == pid) {
-            return Some(match parked.wake {
-                LinuxWake::Return(_) | LinuxWake::Tick => State::Running,
-                LinuxWake::Files(..) | LinuxWake::Child(..) | LinuxWake::Lock(..) => {
-                    State::Sleeping
-                }
-                LinuxWake::Vfork { .. } => State::Vfork,
-            });
+            return Some(State::waiting(&parked.wake));
         }
         let mut ended = self.ended.iter().flatten();
         ended.any(|ended| ended.pid == pid).then_some(State::Zombie)
+    }
+
+    /// Name and mask of the caller or a suspended peer. The process's
+    /// pending set belongs to the whole group, even on a peer's status line.
+    fn thread_view(&self, pid: u64, tid: u64) -> Option<ThreadView<'_>> {
+        let shown = self.shown.of(pid)?;
+        let group = self.state_of(pid)?;
+        let task = self.task_of(pid);
+        let shared = task.map_or(0, |task| task.signals.shown()[1]);
+        let (state, peer, pending) =
+            if let Some(running) = task.filter(|t| t.settings.thread.tid(pid) == tid) {
+                (group, running.peer.as_ref(), running.signals.shown())
+            } else if let Some(other) = self
+                .siblings
+                .iter()
+                .find(|s| s.pid == pid && s.thread.tid(pid) == tid)
+            {
+                (
+                    State::waiting(&other.wake),
+                    other.peer.as_ref(),
+                    other.signals.shown(),
+                )
+            } else if tid == pid {
+                // The leader can exit before its last peer. Its entry survives
+                // until the group is reaped, without another runnable task.
+                (State::Zombie, None, [0; 3])
+            } else {
+                return None;
+            };
+        let (comm, started) = if tid == pid {
+            (&shown.comm, shown.started)
+        } else {
+            let peer = peer?;
+            (&peer.comm, peer.started)
+        };
+        Some(ThreadView {
+            comm,
+            started,
+            state,
+            signals: [pending[0], shared, pending[2]],
+        })
+    }
+
+    /// At most LOADED_SPARES live contexts and a departed leader.
+    fn threads(&self, pid: u64) -> ([u64; LOADED_SPARES + 1], usize) {
+        let mut ids = [0; LOADED_SPARES + 1];
+        ids[0] = pid;
+        let mut count = 1;
+        let active = self.task_of(pid).map(|t| t.settings.thread.tid(pid));
+        let others = self
+            .siblings
+            .iter()
+            .filter(|s| s.pid == pid)
+            .map(|s| s.thread.tid(pid));
+        for tid in active.into_iter().chain(others).filter(|&tid| tid != pid) {
+            let at = ids[..count].partition_point(|&other| other < tid);
+            ids.copy_within(at..count, at + 1);
+            ids[at] = tid;
+            count += 1;
+        }
+        (ids, count)
+    }
+
+    fn calling_name(&self) -> Option<&Name> {
+        match &self.task.peer {
+            Some(peer) => Some(&peer.comm),
+            None => self.shown.of(self.task.pid).map(|shown| &shown.comm),
+        }
+    }
+
+    pub(super) fn new_peer(&self) -> Result<Peer, &'static str> {
+        let comm = *self.calling_name().ok_or("reason=loaded_process")?;
+        Ok(Peer {
+            comm,
+            started: self.now,
+        })
+    }
+
+    /// Only a member of the same process may write a thread's comm.
+    fn rename_thread(&mut self, tid: u64, name: Name) -> Result<(), i64> {
+        let pid = self.task.pid;
+        let comm = if tid == pid {
+            &mut self.shown.of_mut(pid).ok_or(-LINUX_ESRCH)?.comm
+        } else {
+            let peer = if self.task.settings.thread.tid(pid) == tid {
+                self.task.peer.as_mut()
+            } else {
+                self.siblings
+                    .iter_mut()
+                    .find(|other| other.pid == pid && other.thread.tid(pid) == tid)
+                    .and_then(|other| other.peer.as_mut())
+            };
+            &mut peer.ok_or(-LINUX_ESRCH)?.comm
+        };
+        *comm = name;
+        Ok(())
     }
 
     /// Every process of the instance by its number, the lowest first, and how
@@ -583,9 +685,9 @@ pub(super) fn find(proc: &LinuxProcState, norm: &str) -> Result<Found, Missing> 
             (Dir::Proc, Some(pid)) if proc.state_of(pid).is_some() => {
                 Found::of(pid, Node::Dir(Dir::Process))
             }
-            (Dir::Tasks, Some(tid)) if tid == at.pid => Found {
-                thread: true,
-                ..Found::of(tid, Node::Dir(Dir::Process))
+            (Dir::Tasks, Some(tid)) if proc.thread_view(at.pid, tid).is_some() => Found {
+                tid,
+                ..Found::of(at.pid, Node::Dir(Dir::Process))
             },
             (Dir::Fds, Some(fd)) => {
                 let fd = u8::try_from(fd).map_err(|_| absent)?;
@@ -625,9 +727,9 @@ pub(super) fn find(proc: &LinuxProcState, norm: &str) -> Result<Found, Missing> 
 /// this kernel says about a process it says to that one alone.
 fn is_there(proc: &LinuxProcState, at: Found, node: Node) -> bool {
     match node {
-        Node::Dir(Dir::Tasks) => !at.thread,
+        Node::Dir(Dir::Tasks) => at.tid == 0,
         Node::Text(text) if at.pid != 0 && text.is_snapshot() => {
-            at.pid == proc.task.pid && !at.thread
+            at.pid == proc.task.pid && at.tid == 0
         }
         _ => true,
     }
@@ -735,7 +837,7 @@ pub(super) fn records(
     let mut records = alloc_zeroed_buf(size, budget).ok_or(-LINUX_ENOMEM)?;
     ext4_put_u16(&mut records, 4, size as u16);
     // A process that is gone has nothing in its directories.
-    if found.pid != 0 && proc.state_of(found.pid).is_none() {
+    if found.expired(proc) {
         return Ok(records);
     }
     let kind = |node: Node| match node {
@@ -749,7 +851,7 @@ pub(super) fn records(
             .map_err(linux_map_ext4_err)
     };
     let above = match dir {
-        Dir::Process if found.thread => Found::of(found.pid, Node::Dir(Dir::Tasks)),
+        Dir::Process if found.tid != 0 => Found::of(found.pid, Node::Dir(Dir::Tasks)),
         Dir::Fds | Dir::Tasks => found.at(Node::Dir(Dir::Process)),
         Dir::Process | Dir::ProcSys => Found::zone(Node::Dir(Dir::Proc)),
         Dir::Shm => Found::zone(Node::Dir(Dir::Dev)),
@@ -781,13 +883,10 @@ pub(super) fn records(
         }
         Dir::Tasks => {
             let process = found.at(Node::Dir(Dir::Process));
-            numbered(
-                found.pid,
-                Found {
-                    thread: true,
-                    ..process
-                },
-            )?;
+            let (tids, count) = proc.threads(found.pid);
+            for &tid in &tids[..count] {
+                numbered(tid, Found { tid, ..process })?;
+            }
         }
         Dir::Fds => {
             let task = proc.task_of(found.pid);
@@ -922,7 +1021,7 @@ fn link<I: LoadedIo>(
         Node::Link(Link::OwnThread) => {
             out.push_u64(pid);
             out.push_bytes(b"/task/");
-            out.push_u64(pid);
+            out.push_u64(proc.task.settings.thread.tid(pid));
         }
         Node::Link(Link::OwnFds) => out.push_bytes(b"/proc/self/fd"),
         Node::Link(Link::Std(fd)) => {
@@ -1158,6 +1257,20 @@ impl Name {
     }
 }
 
+/// Only a nonleader carries these with its own saved registers.
+#[derive(Clone, Copy)]
+pub(super) struct Peer {
+    comm: Name,
+    started: u64,
+}
+
+struct ThreadView<'a> {
+    comm: &'a Name,
+    started: u64,
+    state: State,
+    signals: [u64; 3],
+}
+
 /// What this tree shows of a process that nothing else in the kernel keeps.
 struct Shown {
     pid: u64,
@@ -1229,12 +1342,6 @@ impl ShownAll {
         self.0.iter_mut().find(|shown| shown.pid == pid)
     }
 
-    fn rename(&mut self, pid: u64, name: Name) {
-        if let Some(shown) = self.of_mut(pid) {
-            shown.comm = name;
-        }
-    }
-
     /// Get ready what a child of `pid` will show, and forget every process
     /// that is not `there` any more. No process has the number zero, so nobody
     /// sees the child before [`Self::fork`].
@@ -1259,9 +1366,12 @@ impl ShownAll {
     }
 
     /// The child made ready is `child`, and starts `now`.
-    pub(super) fn fork(&mut self, child: u64, now: u64) {
+    pub(super) fn fork(&mut self, child: u64, now: u64, caller: Option<Peer>) {
         if let Some(shown) = self.of_mut(0) {
             (shown.pid, shown.started) = (child, now);
+            if let Some(peer) = caller {
+                shown.comm = peer.comm;
+            }
         }
     }
 
@@ -1472,6 +1582,8 @@ impl Pages {
 /// Everything `stat` and `status` say about one process.
 struct About<'a> {
     pid: u64,
+    tgid: u64,
+    threads: u64,
     ppid: u64,
     /// The first process leads the one group and the one session.
     group: u64,
@@ -1498,24 +1610,34 @@ struct Live<'a> {
 }
 
 impl<'a> About<'a> {
-    fn of(proc: &'a LinuxProcState, pid: u64) -> Result<Self, i64> {
-        let state = proc.state_of(pid).ok_or(-LINUX_ESRCH)?;
+    fn of(proc: &'a LinuxProcState, found: Found) -> Result<Self, i64> {
+        let pid = found.pid;
+        let subject = proc.thread_view(pid, found.subject()).ok_or(-LINUX_ESRCH)?;
         let shown = proc.shown.of(pid).ok_or(-LINUX_ESRCH)?;
         let task = proc.task_of(pid);
         let ended = proc.ended.iter().flatten().find(|ended| ended.pid == pid);
         let [ignored, caught] = proc.signals.shown(pid);
-        let [thread, process, blocked] = task.map_or([0; 3], |task| task.signals.shown());
+        let [thread, process, blocked] = subject.signals;
         Ok(Self {
-            pid,
+            pid: found.subject(),
+            tgid: pid,
+            threads: proc.threads(pid).1 as u64,
             ppid: task.map_or_else(|| ended.map_or(0, |ended| ended.ppid), |task| task.ppid),
             group: proc.first,
-            state,
-            comm: shown.comm.as_slice(),
-            started: shown.started,
+            state: subject.state,
+            comm: subject.comm.as_slice(),
+            started: subject.started,
             signals: [thread, blocked, ignored, caught, process],
-            exit: ended.map_or(0, |ended| ended.status),
+            exit: if subject.state == State::Zombie {
+                task.map_or_else(
+                    || ended.map_or(0, |ended| ended.status),
+                    |t| u32::from(t.leader_code) << 8,
+                )
+            } else {
+                0
+            },
             cpus: proc.cpus,
-            live: task.map(|task| {
+            live: task.filter(|_| subject.state != State::Zombie).map(|task| {
                 let base = proc.window.at(task.image.entry).base;
                 Live {
                     program: &shown.program,
@@ -1538,7 +1660,7 @@ fn write_stat(out: &mut Lines<'_>, of: &About<'_>) {
     out.each(&[of.ppid, of.group, of.group, 0]).put(b" -1");
     // Flags, faults and times, which nothing here counts. Then the priority,
     // the nice value, how many threads there are, and a timer no more.
-    out.each(&[0; 9]).each(&[20, 0, 1, 0]);
+    out.each(&[0; 9]).each(&[20, 0, of.threads, 0]);
     out.each(&[of.started / TICK]);
     let live = of.live.as_ref();
     let pages = live.map_or_else(Pages::default, |live| live.pages);
@@ -1595,7 +1717,7 @@ fn write_status(out: &mut Lines<'_>, of: &About<'_>, isa: TargetIsa) {
         out.number(u64::from(live.umask), 8, 4, b'0').put(b"\n");
     }
     out.put(b"State:\t").put(of.state.text()).put(b"\n");
-    out.field(b"Tgid", of.pid).field(b"Ngid", 0);
+    out.field(b"Tgid", of.tgid).field(b"Ngid", 0);
     out.field(b"Pid", of.pid).field(b"PPid", of.ppid);
     out.field(b"TracerPid", 0);
     for name in [b"Uid:", b"Gid:"] {
@@ -1607,7 +1729,7 @@ fn write_status(out: &mut Lines<'_>, of: &About<'_>, isa: TargetIsa) {
     }
     let room = of.live.as_ref().map_or(0, |_| BOOT_MAX_DESCRIPTORS);
     out.field(b"FDSize", room as u64).put(b"Groups:\t \n");
-    out.field(b"NStgid", of.pid).field(b"NSpid", of.pid);
+    out.field(b"NStgid", of.tgid).field(b"NSpid", of.pid);
     out.field(b"NSpgid", of.group).field(b"NSsid", of.group);
     out.field(b"Kthread", 0);
     if let Some(live) = &of.live {
@@ -1624,7 +1746,7 @@ fn write_status(out: &mut Lines<'_>, of: &About<'_>, isa: TargetIsa) {
         out.pages(b"VmSwap", 0).pages(b"HugetlbPages", 0);
         out.field(b"CoreDumping", 0);
     }
-    out.field(b"Threads", 1);
+    out.field(b"Threads", of.threads);
     let [thread, blocked, ignored, caught, process] = of.signals;
     out.set(b"SigPnd", thread).set(b"ShdPnd", process);
     out.set(b"SigBlk", blocked).set(b"SigIgn", ignored);
@@ -2015,7 +2137,7 @@ fn text<I: LoadedIo>(
     if text.is_snapshot() {
         return Ok(snapshot(proc, services, text, budget));
     }
-    if pid != 0 && proc.state_of(pid).is_none() {
+    if found.expired(proc) {
         return Ok(Err(-LINUX_ESRCH));
     }
     let shown = proc.shown.of(pid);
@@ -2041,8 +2163,10 @@ fn text<I: LoadedIo>(
         Text::Online => write_list(&mut out, machine(enter)?.online),
         Text::Present | Text::Possible => write_list(&mut out, machine(enter)?.listed),
         Text::Comm => {
-            let comm = shown.map_or(&[][..], |shown| shown.comm.as_slice());
-            out.put(comm).put(b"\n");
+            let Some(subject) = proc.thread_view(pid, found.subject()) else {
+                return Ok(Err(-LINUX_ESRCH));
+            };
+            out.put(subject.comm.as_slice()).put(b"\n");
         }
         Text::Maps => {
             if let (Some(task), Some(shown)) = (proc.task_of(pid), shown) {
@@ -2052,7 +2176,7 @@ fn text<I: LoadedIo>(
                 write_maps(&mut out, (task, &shown.program), base, file);
             }
         }
-        _ => match About::of(proc, pid) {
+        _ => match About::of(proc, found) {
             Ok(about) if text == Text::Stat => write_stat(&mut out, &about),
             Ok(about) => write_status(&mut out, &about, proc.isa),
             Err(errno) => return Ok(Err(errno)),
@@ -2694,7 +2818,7 @@ pub(super) fn read<I: LoadedIo>(
         return Ok(0);
     }
     let settled = found.is_snapshot() || found.node == Node::Text(Text::Auxv);
-    if !settled && found.pid != 0 && proc.state_of(found.pid).is_none() {
+    if !settled && found.expired(proc) {
         return Ok(-LINUX_ESRCH);
     }
     let new = if settled || made && from != 0 {
@@ -2753,8 +2877,10 @@ pub(super) fn write(
     if found.pid != proc.task.pid {
         return Ok(-LINUX_EINVAL);
     }
-    proc.shown.rename(found.pid, Name::new(name));
-    Ok(len as i64)
+    Ok(proc
+        .rename_thread(found.subject(), Name::new(name))
+        .err()
+        .unwrap_or(len as i64))
 }
 
 /// What the link at `norm` says, which is not on the volume.
@@ -2906,8 +3032,8 @@ pub(super) fn set_name(
         Err(errno) if errno == -LINUX_EINVAL => {}
         Err(errno) => return Ok(errno),
     }
-    proc.shown.rename(proc.task.pid, Name::new(&name));
-    Ok(0)
+    let tid = proc.task.settings.thread.tid(proc.task.pid);
+    Ok(proc.rename_thread(tid, Name::new(&name)).err().unwrap_or(0))
 }
 
 /// `PR_GET_NAME` to the 16 bytes at `va`.
@@ -2917,8 +3043,8 @@ pub(super) fn get_name(
     va: u64,
 ) -> Result<i64, &'static str> {
     let mut name = [0; COMM + 1];
-    if let Some(shown) = proc.shown.of(proc.task.pid) {
-        let comm = shown.comm.as_slice();
+    if let Some(caller) = proc.calling_name() {
+        let comm = caller.as_slice();
         name[..comm.len()].copy_from_slice(comm);
     }
     Ok(linux_write_user(enter, va, &name)?.err().unwrap_or(0))
@@ -3062,6 +3188,140 @@ pub(super) mod tests {
         Ok(String::from_utf8(bytes).unwrap())
     }
 
+    #[test]
+    fn fos_tak1_task_paths_follow_a_thread_and_expire_with_it() {
+        use linux_abi::common::clone::{
+            CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM,
+        };
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut instance = instance(&elf(isa), isa, 4);
+            let proc = &mut instance[0];
+            let budget = &mut AllocBudget::unlimited();
+            let mut enter = |step: LoadedStep<'_>| match step {
+                LoadedStep::Thread { slot: 0, .. }
+                | LoadedStep::SwitchThread { slot: 0, .. }
+                | LoadedStep::Fork { slot: 1, .. } => Ok(LoadedStop::MemoryOk(0)),
+                LoadedStep::Clock { .. } => Ok(LoadedStop::Time(907_461_000_000)),
+                LoadedStep::ReadUser { va, dst } => {
+                    let name = if va == 1 {
+                        b"captain".as_slice()
+                    } else {
+                        b"navigator"
+                    };
+                    dst.fill(0);
+                    dst[..name.len()].copy_from_slice(name);
+                    Ok(LoadedStop::MemoryOk(dst.len()))
+                }
+                _ => Err("reason=loaded_order"),
+            };
+            let listing = |proc: &LinuxProcState, path: &str| {
+                let dir = find(proc, path).unwrap();
+                let bytes = records(proc, dir, &mut AllocBudget::unlimited()).unwrap();
+                let mut names = Vec::new();
+                let mut at = 0;
+                while at < bytes.len() {
+                    let rec = ext4_record(&bytes, at).unwrap();
+                    if rec.ino != 0 {
+                        names.push(String::from_utf8(rec.name.to_vec()).unwrap());
+                    }
+                    at = rec.next;
+                }
+                names
+            };
+            assert_eq!(set_name(&mut enter, proc, 1), Ok(0));
+            let flags = CLONE_VM | CLONE_FILES | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
+            let args = [flags, WINDOW.base + PAGE as u64, 0, 0, 0, 0];
+            assert!(matches!(
+                linux_clone(&mut enter, proc, args, budget),
+                Ok(LinuxTurn::Return(5))
+            ));
+            assert_eq!(listing(proc, "proc/self/task"), [".", "..", "4", "5"]);
+            let peer = find(proc, "proc/self/task/5/comm").unwrap();
+            assert_ne!(
+                peer.ino(),
+                find(proc, "proc/self/task/4/comm").unwrap().ino()
+            );
+            assert!(find(proc, "proc/self/task/5/task").is_err());
+            let wake = linux_switch_thread(&mut enter, proc, 0, Some(LinuxWake::Return(5)), None);
+            assert!(matches!(wake, Ok(LinuxWake::Return(0))));
+            assert_eq!(find(proc, "proc/thread-self/comm"), Ok(peer));
+            assert_eq!(
+                peer.path(&mut [0; BOOT_MAX_NORM_PATH]),
+                "proc/4/task/5/comm"
+            );
+            assert_eq!(read_of(proc, "proc/thread-self/comm").unwrap(), "captain\n");
+            assert_eq!(set_name(&mut enter, proc, 2), Ok(0));
+            proc.own_signals().block(1);
+            assert_eq!(
+                read_of(proc, "proc/self/task/5/comm").unwrap(),
+                "navigator\n"
+            );
+            assert_eq!(read_of(proc, "proc/self/comm").unwrap(), "captain\n");
+            for (path, id, blocked) in [("proc/self", 4, 0), ("proc/thread-self", 5, 1)] {
+                let status = read_of(proc, &std::format!("{path}/status")).unwrap();
+                for (key, value) in [
+                    ("Pid", id),
+                    ("NSpid", id),
+                    ("Tgid", 4),
+                    ("NStgid", 4),
+                    ("Threads", 2),
+                ] {
+                    assert!(
+                        status
+                            .lines()
+                            .any(|line| line == std::format!("{key}:\t{value}")),
+                        "{status}"
+                    );
+                }
+                assert!(
+                    status.contains(&std::format!("SigBlk:\t{blocked:016x}\n")),
+                    "{status}"
+                );
+                let stat = read_of(proc, &std::format!("{path}/stat")).unwrap();
+                assert_eq!(stat.split_whitespace().nth(19), Some("2"));
+                assert!(stat.starts_with(&std::format!("{id} (")));
+            }
+            assert!(matches!(
+                linux_fork(&mut enter, proc, 0, LinuxFork::Copy, budget),
+                Ok(LinuxTurn::Return(6))
+            ));
+            assert_eq!(read_of(proc, "proc/6/comm").unwrap(), "navigator\n");
+            assert_eq!(listing(proc, "proc/6/task"), [".", "..", "6"]);
+            assert!(find(proc, "proc/6/task/5/comm").is_err());
+            assert!(find(proc, "proc/4/task/6/comm").is_err());
+            assert!(matches!(
+                linux_end_thread(&mut enter, proc, 11),
+                Ok(LinuxTurn::Woke(LinuxWake::Return(5)))
+            ));
+            assert_eq!(listing(proc, "proc/self/task"), [".", "..", "4"]);
+            assert_eq!(read_of(proc, "proc/thread-self/comm").unwrap(), "captain\n");
+            assert_eq!(read_of(proc, "proc/4/task/5/comm"), Err(-LINUX_ENOENT));
+            let stale = text::<NoLoadedIo>(&mut enter, proc, None, peer, budget);
+            assert_eq!(stale, Ok(Err(-LINUX_ESRCH)));
+
+            // The leader can go first. A distinct entry for the zombie
+            // stays until group exit. Only the peer can run.
+            assert!(matches!(
+                linux_clone(&mut enter, proc, args, budget),
+                Ok(LinuxTurn::Return(7))
+            ));
+            assert!(matches!(
+                linux_end_thread(&mut enter, proc, 17),
+                Ok(LinuxTurn::Woke(LinuxWake::Return(0)))
+            ));
+            assert_eq!(listing(proc, "proc/self/task"), [".", "..", "4", "7"]);
+            let leader = read_of(proc, "proc/self/stat").unwrap();
+            assert!(leader.starts_with("4 (captain) Z "), "{leader}");
+            assert_eq!(leader.split_whitespace().nth(19), Some("2"));
+            assert_eq!(leader.split_whitespace().nth(51), Some("4352"));
+            let survivor = read_of(proc, "proc/thread-self/stat").unwrap();
+            assert!(survivor.starts_with("7 (captain) R "), "{survivor}");
+            assert_eq!(survivor.split_whitespace().nth(19), Some("2"));
+            assert_eq!(survivor.split_whitespace().nth(51), Some("0"));
+            assert_eq!(read_of(proc, "proc/4/task/5/comm"), Err(-LINUX_ENOENT));
+        }
+    }
+
     /// `stat` against the line that a Linux 6.12 guest wrote for `busybox`.
     #[test]
     fn fos_9xdjs_2_stat_line_is_the_recorded_one() {
@@ -3079,6 +3339,8 @@ pub(super) mod tests {
         };
         let mut about = About {
             pid: 1137,
+            tgid: 1137,
+            threads: 1,
             ppid: 458,
             group: 0,
             state: State::Running,
@@ -3132,6 +3394,8 @@ pub(super) mod tests {
         let program = Program::default();
         let mut about = About {
             pid: 1139,
+            tgid: 1139,
+            threads: 1,
             ppid: 458,
             group: 0,
             state: State::Running,
@@ -3565,14 +3829,22 @@ pub(super) mod tests {
         let isa = TargetIsa::X86_64;
         let mut instance = instance(&elf(isa), isa, 4);
         let proc = &mut instance[0];
-        let mut task = proc.task.clone();
-        task.pid = 5;
-        let wake = LinuxWake::Tick;
-        proc.parked.push(LinuxParked {
-            task,
-            slot: 0,
-            wake,
-        });
+        // Publish the child's /proc entry, its leader and inherited files
+        // together, as on the guest. A parked context alone has no task view.
+        let mut enter = |step: LoadedStep<'_>| match step {
+            LoadedStep::Clock { .. } => Ok(LoadedStop::Time(907_461_000_000)),
+            LoadedStep::Fork { slot: 0, stack: 0 } => Ok(LoadedStop::MemoryOk(0)),
+            _ => Err("reason=loaded_order"),
+        };
+        let budget = &mut AllocBudget::unlimited();
+        assert!(matches!(
+            linux_fork(&mut enter, proc, 0, LinuxFork::Copy, budget),
+            Ok(LinuxTurn::Return(5))
+        ));
+        assert_eq!(
+            find(proc, "proc/5/task/4/fd/1").unwrap_err().errno,
+            -LINUX_ENOENT
+        );
         for (own, other, is_open) in [
             (0b00, 0b00, true),
             (0b00, 0b01, true),
@@ -3585,7 +3857,7 @@ pub(super) mod tests {
             proc.task.binds.layers = own;
             proc.parked[0].task.binds.layers = other;
             let lets_through = |path: &str| find(proc, path).unwrap().lets_through(proc);
-            for path in ["fd/1", "exe", "task/5/fd/1"] {
+            for path in ["fd/1", "exe", "task/5/fd/1", "task/5/exe"] {
                 let path = std::format!("proc/5/{path}");
                 assert_eq!(lets_through(&path), is_open, "{path}: {own} {other}");
             }
@@ -3846,6 +4118,7 @@ pub(super) mod tests {
     /// processes are those that run and those nobody waited for.
     #[test]
     fn fos_kz7jx_sysinfo_says_what_proc_says() {
+        const SAMPLE_NS: u64 = 907_460_000_000;
         let budget = &mut AllocBudget::unlimited();
         for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
             let mut instance = instance_of(isa);
@@ -3862,10 +4135,10 @@ pub(super) mod tests {
                 // Uptime and three loads. Total, free, shared, buffers and
                 // two for swap. Processes, two for high memory, and the unit.
                 let want = [908, 0, 0, 0, total, free, 0, 0, 0, 0, procs, 0, 0, 1];
-                assert_eq!(sysinfo_at(proc, 907_460_000_000), want);
+                assert_eq!(sysinfo_at(proc, SAMPLE_NS), want);
                 free
             };
-            let alone = same(proc, 1);
+            // Exercise the rounding boundaries before the later process census.
             for (now, seconds) in [
                 (0, 0),
                 (1, 1),
@@ -3875,10 +4148,11 @@ pub(super) mod tests {
             ] {
                 assert_eq!(sysinfo_at(proc, now)[0], seconds);
             }
+            let alone = same(proc, 1);
 
             // A child has memory of its own.
             let mut enter = |step: LoadedStep<'_>| match step {
-                LoadedStep::Clock { until: 0 } => Ok(LoadedStop::Time(7)),
+                LoadedStep::Clock { until: 0 } => Ok(LoadedStop::Time(SAMPLE_NS)),
                 LoadedStep::Fork { .. } => Ok(LoadedStop::MemoryOk(0)),
                 _ => Err("reason=loaded_order"),
             };

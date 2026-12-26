@@ -410,12 +410,30 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   `/etc/hosts` says that `localhost` is 127.0.0.1, so that nobody outside is asked.
 * A Linux program can start others (`fos-tak1`): `fork`, `vfork`, and the
   `clone` flags that make a process (`SIGCHLD` alone, or with `CLONE_VFORK`
-  or both `CLONE_VM` and `CLONE_VFORK`). Other flags are `ENOSYS`: there are
-  no threads. All processes of the instance share its window, its thread and
-  its grant, and one runs at a time. The rest wait, each with the runs of its
-  own blocks. At most `LOADED_SPARES` (6) wait. One slot stays free for
-  `execve`, so an instance has at most six processes, and the next `fork` is
-  `EAGAIN`. A `fork` for which the pool has too few runs is `ENOMEM`.
+  or both `CLONE_VM` and `CLONE_VFORK`). The thread combinations in
+  [Graft](graft.md) use the same instance's CPU and grant. One context
+  runs at a time. A waiting process keeps the runs of its own blocks.
+  A waiting peer keeps only registers and private thread state. Of the six
+  spares one stays free for `execve`. At most six contexts, counting the one
+  running, fit. The next creation gives `EAGAIN`. A `fork` for which the pool
+  has too few runs gives `ENOMEM`. Lending with peers gives `EAGAIN`.
+* `Thread` saves a child return on its own stack. `SwitchThread` exchanges
+  registers with a peer of the same process, including the thread pointer
+  and floating point state. It keeps the page table and frame runs. A raw
+  thread exit with peers consumes its register set. A whole group exit
+  retires the other contexts, as does a successful `execve`. A failed
+  `execve` restores the old group. No peer can be installed in a different
+  process, even across a swap of the whole program.
+* After retiring a Linux program, Frame reports the raw trap numbers it
+  observed across that instance and all its processes (`fos-pi7oj`). The
+  line is `FOS_GRAFT:calls arch=<isa> attempt=<id> total=<n> outside=<m>
+  words=<hex> ok` on Frame's serial port. Each of eight consecutive words
+  has 16 lower-case hex digits. Bit `i % 64` of word `i / 64` means an
+  entry numbered `i` was seen. Count repetitions in `total` and numbers
+  above 511 in both counts. Record neither arguments nor results. A tick
+  or a kernel retry contributes nothing. A supervisor kill clears the
+  record before restart. The table proves entry only. The applet lane
+  checks the separate console, resulting volume and process exit as well.
 * Frame moves a whole program, its memory and registers, between the window
   and a spare (`LoadedStep::Swap`), or copies it (`Fork`). A move copies no
   memory: each program keeps its runs, and only the window's tables change
@@ -469,6 +487,13 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   `clock_nanosleep`, the timeouts of polls and `timerfd` follow it, with
   absolute times where Linux has them. A machine without a clock ends the
   first Linux program when its CPU accounting starts (`reason=no_clock`).
+  Nucleus accepts a wait sample only if it reaches the requested deadline
+  and is at least as recent as the last time it published. A bad sample
+  leaves the time, alarms and timer readiness unchanged. A bad pair of
+  CPU counters leaves the turn open and its usage unchanged. The boot
+  failure distinguishes a counter that went backwards in Frame from an
+  early or backwards reply to a wait, a wrong reply, or inconsistent CPU
+  accounting. Diagnostics expose only fixed reason codes (`fos-p3cu`).
 * A child starts with its parent's open files, working directory, signal mask
   and sandbox rules, and later changes to them are its own. A file closes when
   no process has a descriptor for it. `execve` closes the descriptors marked

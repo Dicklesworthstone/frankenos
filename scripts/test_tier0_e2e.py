@@ -18,20 +18,38 @@ import math
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import tomllib
 import uuid
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 ARCHES = ("x86_64", "aarch64")
+# SHA-256 of the sorted names, separated by LF. A same-size substitution
+# in target_tier must also require review of the denominator.
+TIER0_NAMES = {
+    "x86_64": "c48d91244597a3174c6c9d4bfe1e2f7c3121ecbf76b86f6f63d163e62bec82bb",
+    "aarch64": "12d813f016b26a9a0030469c0e2bb5300b6d8ca78eb2bac4a46fa3976d325b45",
+}
 PROGRAM_PATH = "bin/tier0"
 WORK, OUTPUT = "/data/t0", "/data/t0.out"
 DONE = b"t0 done\n"
+# The official busybox:1.37.0-musl image. Materialize only the pinned executable
+# as data for the signed guest. Its host filename and executable bits grant nothing.
+BUSYBOX = {
+    "x86_64": (1214736, "a8f8e4d190ee9a769d8e9487c3fd4b7031c7f3c3163bd20ab8a86d309c0a28eb"),
+    "aarch64": (1313000, "4153c38e5fae82970d47f082bd2de92cc52339220a601290b415de70e3990db0"),
+}
+BUSYBOX_PATH = "bin/busybox"
+BUSYBOX_ARGS = ("sh", "-ec", "cd /data;b=bin/busybox;p=/dev/shm/rows;"
+                "printf 'pear\\nlime\\npear\\n'|$b sort|$b uniq -c >$p;"
+                "$b tr a-z A-Z <$p >t0.out;$b stat -c %s $p >>t0.out;$b cat t0.out;echo t0 done")
 # Single-vCPU TCG advances the guest clock by four nanoseconds per
 # instruction. A host scheduling pause must not spend the child's timer.
 CHILD_CLOCK = "shift=2"
@@ -98,10 +116,7 @@ STACKS = {"x86_64": 0x9A, "aarch64": 0xA0}
 # What the registry has no row for. The recorder checks each on stock Linux: against the module that
 # Python has for it, or against the name that strace prints for the value.
 EXTRA = {
-    "SIGUSR1": (10, "signal"), "SHUT_WR": (1, "socket"), "R_OK": (4, "os"),
-    "CLONE_FS": (0x200, "os"), "CLONE_FILES": (0x400, "os"), "CLONE_SIGHAND": (0x800, "os"),
-    "CLONE_THREAD": (0x10000, "os"), "CLONE_SYSVSEM": (0x40000, "os"),
-    "CLONE_PARENT_SETTID": (0x100000, "strace"), "CLONE_CHILD_CLEARTID": (0x200000, "strace"),
+    "SIGUSR1": (10, "signal"),
 }
 
 
@@ -1403,22 +1418,25 @@ class Program(NamedTuple):
     end: int  # of the table and the buffers, in the program's memory
 
 
+def probe_names(numbers: Collection[str]) -> list[str]:
+    return [name for name in PROBES if name.startswith("path:") or name.partition(":")[0] in numbers]
+
+
 def build(arch: str, registry: dict[str, Any], leave_out: str | None = None) -> Program:
     """The program with every probe that has a call on `arch`."""
     t = Table(arch, registry)
     t.call("mkdirat", t.AT_FDCWD, t.text(WORK), 0o755)
     t.call("chdir", t.text(WORK))
     t.call("umask", 0o022)
-    for name, make in PROBES.items():
-        call = name.partition(":")[0]
-        if name == leave_out or (call != "path" and call not in t.numbers):
+    for name in probe_names(t.numbers):
+        if name == leave_out:
             continue
         # So a program that hangs says where.
         line = f"t0 {name}\n".encode("ascii")
         t.row = ([], [])
         t.call("write", 1, t.data(line), len(line))
         t.row = t.rows[name] = ([], [])
-        make(t)
+        PROBES[name](t)
     return emit(t, START[arch].ljust(LOOP - ENTRY, b"\0") + CODE[arch])
 
 
@@ -1630,19 +1648,29 @@ def answers(program: Program, memory: bytes) -> dict[str, list[list[Any]]]:
 
     def result(rec: Rec) -> int:
         value = signed(memory, rec.at + RESULT)
-        kept = {"any": value >= 0, "set": value > 0, "same": False}.get(
-            rec.rule, not isinstance(rec.rule, str) and value > 0 and value == signed(memory, rec.rule.at + RESULT))
-        return int(value > 0 or rec.rule != "any") if kept else value
+        if value <= 0 or rec.rule == "same":
+            return value
+        if isinstance(rec.rule, Rec):
+            # A wrong PID can itself be 1. Encode both outcomes of the
+            # comparison, never the unmatched value beside a success token.
+            return int(value == signed(memory, rec.rule.at + RESULT))
+        if rec.rule in ("set", "any"):
+            return 1
+        raise ValueError("unknown return rule")
 
     def buffer(blob: Blob) -> str:
         start = blob.at - TABLE_AT
         data = bytearray(memory[start:start + blob.size])
         for offset, length, rule in blob.rules or ():
             field = bytes(data[offset:offset + length])
-            if rule == "any":
-                data[offset:offset + length] = bytes(length)
-            elif any(field) if rule == "set" else int.from_bytes(field, "little") == signed(memory, rule.at + RESULT):
-                data[offset:offset + length] = b"\1".ljust(length, b"\0")
+            if isinstance(rule, Rec):
+                value = int.from_bytes(field, "little")
+                kept = value > 0 and value == signed(memory, rule.at + RESULT)
+            elif rule in ("any", "set"):
+                kept = rule == "set" and any(field)
+            else:
+                raise ValueError("unknown buffer rule")
+            data[offset:offset + length] = int(kept).to_bytes(length, "little")
         return bytes(data).rstrip(b"\0").hex()
     return {name: [[result(rec) for rec in calls], [buffer(blob) for blob in blobs]]
             for name, (calls, blobs) in program.table.rows.items()}
@@ -1671,8 +1699,33 @@ def tier0_calls(arch: str, rows: dict[str, Any]) -> list[str]:
     return sorted(row["name"] for row in rows["syscalls"] if row.get("target_tier") == 0 and f"{arch}_nr" in row)
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
+
+
+def linux_observations(path: Path) -> dict[str, Any]:
+    """These files record integer ABI facts for exactly the two supported targets."""
+    def invalid_number(_text):
+        raise ValueError("expected an integer")
+
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"), object_pairs_hook=unique_fields,
+                          parse_float=invalid_number, parse_constant=invalid_number)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid Linux observation JSON") from None
+    if not isinstance(data, dict) or data.keys() != set(ARCHES):
+        raise ValueError("wrong Linux observation architectures")
+    for arch in ARCHES:
+        if not isinstance(data[arch], dict):
+            raise ValueError("invalid Linux architecture record")
+    return data
+
+
 def reference(root: Path = ROOT) -> dict[str, Any]:
-    return json.loads((root / REFERENCE).read_text())
+    return linux_observations(root / REFERENCE)
 
 
 def reference_text(record: dict[str, Any]) -> str:
@@ -1683,9 +1736,38 @@ def reference_text(record: dict[str, Any]) -> str:
         head = {key: entry[key] for key in ("kernel", "program_sha256")}
         lines = ",\n".join(f"   {json.dumps(name)}: {json.dumps(row)}" for name, row in entry["rows"].items())
         still = ",\n".join(f"   {json.dumps(name)}" for name in entry["open"])
+        pending = f"[\n{still}\n  ]" if still else "[]"
+        applet = json.dumps(entry["busybox"], indent=1).replace("\n", "\n  ")
         parts.append(f' "{arch}": {{\n  ' + ",\n  ".join(f"{json.dumps(k)}: {json.dumps(v)}" for k, v in head.items())
-                     + f',\n  "open": [\n{still}\n  ],\n  "rows": {{\n{lines}\n  }}\n }}')
+                     + f',\n  "busybox": {applet}'
+                     + f',\n  "open": {pending},\n  "rows": {{\n{lines}\n  }}\n }}')
     return "{\n" + ",\n".join(parts) + "\n}\n"
+
+
+def valid_answer(row: tuple[list[Rec], list[Blob]], answer: object) -> bool:
+    """Require the exact format produced by answers(), including its equality checks."""
+    calls, blobs = row
+    if not isinstance(answer, list) or len(answer) != 2:
+        return False
+    returns, outputs = answer
+    if (not isinstance(returns, list) or len(returns) != len(calls)
+            or not isinstance(outputs, list) or len(outputs) != len(blobs)):
+        return False
+    for rec, value in zip(calls, returns, strict=True):
+        if type(value) is not int or not -(1 << 63) <= value < 1 << 63:
+            return False
+        if isinstance(rec.rule, Rec) and value != 1:
+            return False
+    for blob, text in zip(blobs, outputs, strict=True):
+        if (not isinstance(text, str) or len(text) > 2 * blob.size or len(text) % 2
+                or text.endswith("00") or not re.fullmatch("[0-9a-f]*", text)):
+            return False
+        for offset, length, rule in blob.rules or ():
+            if isinstance(rule, Rec):
+                field = bytes.fromhex(text)[offset:offset + length]
+                if int.from_bytes(field, "little") != 1:
+                    return False
+    return True
 
 
 def record_defect(arch: str, program: Program, entry: dict[str, Any], rows: dict[str, Any]) -> str | None:
@@ -1693,13 +1775,26 @@ def record_defect(arch: str, program: Program, entry: dict[str, Any], rows: dict
     calls = tier0_calls(arch, rows)
     if not calls:
         return "no Tier 0 call in the registry"
+    if hashlib.sha256("\n".join(calls).encode("ascii")).hexdigest() != TIER0_NAMES[arch]:
+        return f"changed Tier 0 list on {arch}"
     if missing := [name for name in calls if name not in program.table.rows]:
         return f"no probe for {missing}"
+    if not isinstance(entry.get("kernel"), str) or not entry["kernel"].strip():
+        return "missing Linux kernel identity"
+    opened = entry.get("open")
+    if (not isinstance(opened, list) or not all(isinstance(name, str) for name in opened)
+            or len(opened) != len(set(opened))):
+        return "invalid list of open Linux rows"
+    if not isinstance(entry.get("rows"), dict):
+        return "invalid Linux row table"
     if list(entry["rows"]) != list(program.table.rows):
         changed = sorted(set(entry["rows"]) ^ set(program.table.rows))
         return f"the Linux record has other rows: {changed or 'another order'}"
-    if entry["program_sha256"] != hashlib.sha256(program.elf).hexdigest():
+    if entry.get("program_sha256") != hashlib.sha256(program.elf).hexdigest():
         return "the probes changed since Linux was recorded: record it again"
+    for name, row in program.table.rows.items():
+        if not valid_answer(row, entry["rows"][name]):
+            return f"invalid Linux answers for {name}"
     if vain := [name for name in calls if name not in NEVER_WORK and not any(
             value >= 0 for rec, value in zip(program.table.rows[name][0], entry["rows"][name][0], strict=True)
             if rec.name == name)]:
@@ -1718,19 +1813,31 @@ def verdict(found: dict[str, str | None], still_open: list[str]) -> list[str]:
             + [f"{name} is as on Linux now: take it off the open rows" for name in still_open if found.get(name) is None])
 
 
-def counts(arch: str, found: dict[str, str | None], rows: dict[str, Any]) -> dict[str, int]:
-    """A call counts once, and only if every row of it is as on Linux."""
-    calls = tier0_calls(arch, rows)
-    good = sum(not any(why for name, why in found.items() if name.partition(":")[0] == call) for call in calls)
-    return {"calls": len(calls), "calls_as_linux": good, "rows": len(found),
-            "rows_as_linux": sum(why is None for why in found.values())}
+def counts(arch: str, found: dict[str, str | None], rows: dict[str, Any]) -> dict[str, Any]:
+    """Keep both denominators on early exit. A missing probe can never count as a match."""
+    numbers = {row["name"] for row in rows["syscalls"] if f"{arch}_nr" in row}
+    probes = {name: ("did-not-run" if name not in found else "passed" if found[name] is None else "failed")
+              for name in probe_names(numbers)}
+    if unknown := sorted(found.keys() - probes.keys()):
+        raise ValueError(f"unexpected Tier 0 rows: {unknown}")
+    # Each call needs its own probe and every variant. Failures survive
+    # incomplete runs. Paths have rows of their own and never add a call.
+    calls = {call: probes.get(call, "did-not-run") for call in tier0_calls(arch, rows)}
+    for name, status in probes.items():
+        call = name.partition(":")[0]
+        if call in calls and (status == "failed" or calls[call] == "passed"):
+            calls[call] = status
+    return {"calls": len(calls), "calls_as_linux": sum(s == "passed" for s in calls.values()),
+            "rows": len(probes), "rows_as_linux": sum(s == "passed" for s in probes.values()),
+            "call_table": calls, "probe_table": probes}
 
 
 def serial_buffers(arch: str, root: Path = ROOT) -> dict[str, bytes]:
     """The measured serial settings and unknown screen size. Both probes start with 64 zero bytes."""
-    line = json.loads((root / "registries/linux_abi_layouts.json").read_bytes())[arch]
+    line = linux_observations(root / "registries/linux_abi_layouts.json")[arch]
     settings = bytes.fromhex(line["console"])
-    if not 0 < len(settings) == line["layouts"]["kernel_termios"]["stride"] <= 64:
+    stride = line["layouts"]["kernel_termios"]["stride"]
+    if type(stride) is not int or not 0 < len(settings) == stride <= 64:
         raise ValueError("bad serial settings")
     return {"ioctl:TCGETS": settings.ljust(64, b"\0"), "ioctl:TIOCGWINSZ": bytes(64)}
 
@@ -1755,13 +1862,127 @@ def compare_guest(program: Program, data: bytes, entry: dict[str, Any]) -> tuple
     return found, hashes
 
 
+def applet_program(arch: str) -> bytes:
+    """Read an already provisioned binary once. Never pass a host path into a guest."""
+    supplied = os.environ.get("FOS_BUSYBOX_DIR")
+    if not supplied:
+        raise FileNotFoundError(f"set FOS_BUSYBOX_DIR containing bb137-{arch} (docs/spec/graft-tier0.md)")
+    size, digest = BUSYBOX[arch]
+    path = Path(supplied) / f"bb137-{arch}"
+    if not path.is_file():
+        raise FileNotFoundError(f"missing BusyBox fixture bb137-{arch}")
+    with path.open("rb") as file:
+        data = file.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"wrong BusyBox fixture bb137-{arch}, require {size} bytes sha256={digest}")
+    return data
+
+
+def argv_sha256(argv: list[str] | tuple[str, ...]) -> str:
+    """Hash the Linux argument bytes, including the terminator on each string."""
+    if not argv or not argv[0]:
+        raise ValueError("missing program path")
+    digest = hashlib.sha256()
+    for arg in argv:
+        if "\0" in arg:
+            raise ValueError("embedded NUL in argument")
+        digest.update(arg.encode("ascii"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def busybox_launch(launch: object) -> bool:
+    return (isinstance(launch, dict) and launch == {"cwd": "/", "env": {}, "uid": 1000, "gid": 1000}
+            and type(launch["uid"]) is int and type(launch["gid"]) is int)
+
+
+def applet_plan(arch: str, entry: dict[str, Any], rows: dict[str, Any]) -> dict[str, Any]:
+    """Compare the traced set to the frozen denominator without changing either one."""
+    ref = entry["busybox"]
+    args = ["/data/" + BUSYBOX_PATH, *BUSYBOX_ARGS]
+    argv = argv_sha256(args)
+    if (ref["program_sha256"] != BUSYBOX[arch][1] or ref["argv"] != args or ref["argv_sha256"] != argv
+            or not busybox_launch(ref["launch"])
+            or not re.fullmatch("[0-9a-f]{64}", ref["volume_sha256"]) or ref["volume_sha256"] == "0" * 64
+            or not re.fullmatch("[0-9a-f]{64}", ref["trace_sha256"]) or ref["trace_sha256"] == "0" * 64
+            or not ref["file"] or not ref["kernel"] or not ref["strace"]):
+        raise ValueError("BusyBox reference does not cover these inputs")
+    nr = f"{arch}_nr"
+    numbers = {row["name"]: row[nr] for row in rows["syscalls"] if nr in row}
+    traced = ref["calls"]
+    trace = ref["trace"]
+    if (not isinstance(traced, dict) or not traced or any(type(n) is not int or n <= 0 for n in traced.values())
+            or not isinstance(trace, list) or not all(isinstance(line, str) and line for line in trace)
+            or traced.get("getcwd") != 1
+            or Counter(" ".join(trace).split(" ")) != traced):
+        raise ValueError("empty or invalid BusyBox trace")
+    words = [0] * 8
+    for name in traced:
+        number = numbers.get(name)
+        if number is None or not 0 <= number < 512:
+            raise ValueError(f"unmapped BusyBox call {name}")
+        word, bit = divmod(number, 64)
+        if words[word] & (1 << bit):
+            raise ValueError(f"ambiguous BusyBox call {name}")
+        words[word] |= 1 << bit
+    payload = ref["file"].encode("ascii")
+    frozen = set(tier0_calls(arch, rows))
+    return dict(program_sha256=ref["program_sha256"], argv_sha256=argv,
+                launch=ref["launch"], volume_sha256=ref["volume_sha256"],
+                trace_sha256=ref["trace_sha256"], kernel=ref["kernel"], strace=ref["strace"],
+                calls=sorted(traced), outside_tier0=sorted(traced.keys() - frozen),
+                unseen_tier0=sorted(frozen - traced.keys()),
+                words="".join(f"{word:016x}" for word in words),
+                file_sha256=hashlib.sha256(payload).hexdigest(),
+                console_sha256=hashlib.sha256(payload + DONE).hexdigest())
+
+
+def program_payload(event, result, facts, plan, path: str) -> bytes:
+    """The single console payload from a verified slot and successful Linux process."""
+    import test_frm02_e2e as frame
+
+    arch, attempt = event["arch"], event["attempt"]
+    stamp = f"arch={arch} attempt={attempt}"
+    if (event["stop"] != "exit" or type(event["returncode"]) is not int or event["returncode"] != 0
+            or event["program_sha256"] != plan["program_sha256"]
+            or event.get("volume_sha256") != plan["volume_sha256"]
+            or result["slot_lines"] != [
+                f"FOS_SLOT:verified {stamp} slot=1 generation=1 bootfs=1 file=1 authority=execute init=pinned ok",
+                f"FOS_SLOT:program {stamp} path={path} sha256={event['program_sha256']} ok"]):
+        raise ValueError("the guest did not run its pinned program to completion")
+    if defect := frame.loaded_divergence(result["proc_lines"], arch, attempt, "program", facts):
+        raise ValueError(defect)
+    console = result.get("console") or b""
+    header = frame.console_line(arch, attempt)
+    prefix, found, payload = console.partition(header)
+    if not found or b"FOS_" in prefix or header in payload:
+        raise ValueError("missing or conflicting Linux program console header")
+    return payload
+
+
+def applet_observation(event, result, facts, data, plan):
+    """No success from the shell alone. Bind the disk, serial lines and separate console."""
+    import test_frm02_e2e as frame
+
+    arch, attempt = event["arch"], event["attempt"]
+    payload = program_payload(event, result, facts, plan, BUSYBOX_PATH)
+    if (payload != data + DONE or hashlib.sha256(payload).hexdigest() != plan["console_sha256"]
+            or hashlib.sha256(data).hexdigest() != plan["file_sha256"]):
+        raise ValueError("BusyBox output differs on console or volume")
+    event["applet_lines"] = result.get("graft_lines", [])
+    frame.frame_evidence.applet_calls(event["applet_lines"], arch, attempt, plan["words"])
+
+
 def planned(arch: str, root: Path = ROOT) -> dict[str, Any]:
     """What a passing run of this tree has to report: the Linux record with its open rows, against the frozen list."""
     entry = reference(root)[arch]
-    found = {name: "open" if name in entry["open"] else None for name in entry["rows"]}
     rows = registry(root)
+    if problem := record_defect(arch, build(arch, rows), entry, rows):
+        raise ValueError(problem)
+    found = {name: "open" if name in entry["open"] else None for name in entry["rows"]}
     child = child_program(arch, rows)
     return {"linux": entry["kernel"], "program_sha256": entry["program_sha256"],
+            "applet": applet_plan(arch, entry, rows),
             "console_sha256": {name: hashlib.sha256(buffer).hexdigest()
                                for name, buffer in serial_buffers(arch, root).items()},
             "child_sha256": hashlib.sha256(child.elf).hexdigest(), "child_hz": child.table.CLK_TCK,
@@ -1771,27 +1992,87 @@ def planned(arch: str, root: Path = ROOT) -> dict[str, Any]:
 def gate_row(event: dict[str, Any], tree: str) -> str:
     """The closing row for the landing gate (frame_evidence.tier0_observation)."""
     keys = ("run", "arch", "status", "linux", "efi_sha256", "builder_sha256", "program_sha256", "changed",
+            "applet", "applet_lines",
             "console_sha256", "child_sha256", "child_clock", "child_hz", "child_usages")
     row = {key: event.get(key) for key in keys} | {"tree": tree, "embedding": "Native"} | event.get("counts", {})
     return "row=tier0 " + json.dumps(row, sort_keys=True)
 
 
-def boot(tool: Path, efi: Path, event: dict[str, Any], program: Program, timeout_s: float,
-         *, child: bool = False) -> bytes | None:
-    """What the program wrote in the guest, None with the reason in `event` if no guest ran it."""
+class GuestStopped(ValueError):
+    """A missing terminal marker. Only the workload's judge can interpret partial output."""
+
+    def __init__(self, message, after, result):
+        super().__init__(message)
+        self.after = after
+        self.result = result
+
+
+def source_tree(*paths: str) -> str:
+    import test_frm02_e2e as frame
+
+    try:
+        tree = frame.current_git_tree("scripts/test_tier0_e2e.py", *paths)
+    except (OSError, subprocess.SubprocessError):
+        return "unbound"
+    return tree if re.fullmatch("[0-9a-f]{40}", tree) else "unbound"
+
+
+def binary_digest(binary: Path | None) -> str | None:
+    try:
+        if binary is not None and binary.is_file():
+            with binary.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        pass
+    return None
+
+
+class NativeInputs:
+    """Bind every signed boot in a run to the same initial source and binaries."""
+
+    def __init__(self, tool: Path | None, images: dict[str, Path | None], *paths: str):
+        self.paths = ("scripts/test_rel01_e2e.py", "scripts/rel01_milestone_observer.py",
+                      "registries/linux_abi.toml", "registries/linux_abi_constants.json",
+                      "registries/linux_abi_layouts.json", REFERENCE, *paths)
+        self.tree = source_tree(*self.paths)
+        self.tool = tool
+        self.builder = binary_digest(tool)
+        self.images = dict(images)
+        self.efi = {arch: binary_digest(path) for arch, path in images.items()}
+
+    def matches(self, arch: str, event: dict[str, Any]) -> bool:
+        image = self.efi[arch]
+        return (self.tree != "unbound" and source_tree(*self.paths) == self.tree
+                and self.builder is not None and self.builder == event.get("builder_sha256") == binary_digest(self.tool)
+                and image is not None and image == event.get("efi_sha256") == binary_digest(self.images[arch]))
+
+
+def signed_guest(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeout_s: float,
+                 launch: tuple[str, tuple[str, ...]], qemu_options: list[str] | Callable[[Path], list[str]],
+                 done: bytes, volume_sha256: str | None, *, network=None) -> tuple[bytes, bytes, dict[str, Any]] | None:
+    """Sign one program disk and verify it after shutdown. Keep the inputs for the workload's own judge."""
     import test_frm02_e2e as frame
     import test_rel01_e2e as rel
 
     arch, attempt = event["arch"], event["attempt"]
     with tempfile.TemporaryDirectory(dir=frame.safe_scratch_base(), prefix="tier0-") as folder:
         path = Path(folder) / "tier0"
-        path.write_bytes(program.elf)
+        path.write_bytes(elf)
         guest = rel.prepare_guest(tool, efi.read_bytes(), event, f"CANARY_TIER0_{uuid.uuid4().hex[:10]}", path,
-                                  launch=(PROGRAM_PATH, ()))
+                                  launch=launch)
+    if guest.linux != elf:
+        raise ValueError("different program on the guest disk")
+    if volume_sha256 is not None:
+        # Compare the filesystem input, before either OS mounts it.
+        event["volume_sha256"] = hashlib.sha256(guest.before[rel.ext4_place(guest.before)]).hexdigest()
+        if event["volume_sha256"] != volume_sha256:
+            raise ValueError("different Linux filesystem input")
+    # Capture options need the directory of this attempt's freshly verified disk.
+    extra = qemu_options(guest.image.parent) if callable(qemu_options) else qemu_options
     # The program prints on the console only, so a silent serial line says nothing about it.
-    extra = ["-icount", CHILD_CLOCK] if child else []
     result = frame.run_qemu_case(arch, guest.machine, guest.qemu, guest.firmware, guest.image, guest.cpu, extra, attempt,
-                                 timeout_s, cap_s=timeout_s, rel01_selector=guest.selector)
+                                 timeout_s, cap_s=timeout_s, rel01_selector=guest.selector,
+                                 netdev=network.netdev() if network is not None else frame.USER_NETWORK)
     after, lines = guest.image.read_bytes(), result["marker_lines"]
     event.update(stop=rel.stop_kind(result), returncode=result["returncode"], replay_argv=result["argv"],
                  after_sha256=hashlib.sha256(after).hexdigest())
@@ -1800,102 +2081,173 @@ def boot(tool: Path, efi: Path, event: dict[str, Any], program: Program, timeout
         return None
     console = result.get("console") or b""
     began = [line[3:].decode("ascii", "replace") for line in console.split(b"\n") if line.startswith(b"t0 ")]
-    done = b"child exit=9\n" + DONE if child else DONE
     if done not in console:
-        raise ValueError(f"the program stopped in {began[-1].strip() if began else 'its first calls'}")
+        marker = began[-1].strip() if began else "its first calls"
+        raise GuestStopped(f"the program stopped in {marker}", after, result)
     if not (lines and lines[-1].startswith("FOS_BOOT:ready ") and lines[-1].endswith(" ok")):
-        raise ValueError(f"the guest did not end well: {lines[-1][:200] if lines else 'no marker'}")
+        marker = lines[-1][:200] if lines else "no marker"
+        raise GuestStopped(f"the guest did not end well: {marker}", after, result)
     guest.verify_after()
+    return guest.before, after, result
+
+
+def boot(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeout_s: float,
+         *, child: bool = False, applet: dict[str, Any] | None = None) -> bytes | None:
+    """What the program wrote in the guest, None with the reason in `event` if no guest ran it."""
+    import test_rel01_e2e as rel
+
+    launch = (BUSYBOX_PATH, BUSYBOX_ARGS) if applet is not None else (PROGRAM_PATH, ())
+    extra = ["-icount", CHILD_CLOCK] if child else []
+    done = b"child exit=9\n" + DONE if child else DONE
+    volume = applet["volume_sha256"] if applet is not None else None
+    if (guest := signed_guest(tool, efi, event, elf, timeout_s, launch, extra, done, volume)) is None:
+        return None
+    _, after, result = guest
     data = written(after[rel.ext4_place(after)])
     if data is None:
         raise ValueError(f"no {OUTPUT} on the volume")
+    if applet is not None:
+        applet_observation(event, result, rel.program_facts(elf), data, applet)
     return data
 
 
-def run(tool: Path, images: dict[str, Path], timeout_s: float) -> dict[str, Any]:
+def check_child(tool, efi, timeout_s, rows, event, sample):
+    """Measure the reaped child's usage on a fresh disk with a fixed guest clock."""
     import test_frm02_e2e as frame
 
-    tree, rows, record = frame.current_git_tree(), registry(), reference()
+    child = child_program(event["arch"], rows)
+    event["child_sha256"] = hashlib.sha256(child.elf).hexdigest()
+    data = boot(tool, efi, sample, child.elf, timeout_s, child=True)
+    if data is None:
+        raise FileNotFoundError(sample["detail"])
+    if sample["efi_sha256"] != event["efi_sha256"] or sample["program_sha256"] != event["child_sha256"]:
+        raise ValueError("child boot used different inputs")
+    argv = sample["replay_argv"]
+    clocks = [value for flag, value in zip(argv, argv[1:]) if flag == "-icount"]
+    if clocks != [CHILD_CLOCK]:
+        raise ValueError("unexpected child clock")
+    event["child_clock"] = clocks[0]
+    event["child_hz"] = child.table.CLK_TCK
+    event["child_usages"] = child_times(child, data)
+    frame.frame_evidence.child_cpu(event["child_usages"], event["child_hz"])
+
+
+def check_programs(tool, efi, timeout_s, rows, event):
+    """Run both additional disks. Keep the first failure even if a later input is missing."""
+    arch = event["arch"]
+    for kind, suffix, label in (("child", "cpu", "wait4 usage"), ("busybox", "bb", "BusyBox")):
+        sample = dict(arch=arch, case="dev-linux", attempt=f"{event['attempt']}-{suffix}")
+        event[kind] = sample
+        try:
+            if kind == "child":
+                check_child(tool, efi, timeout_s, rows, event, sample)
+            else:
+                data = boot(tool, efi, sample, applet_program(arch), timeout_s, applet=event["applet"])
+                if data is None:
+                    raise FileNotFoundError(sample["detail"])
+                if sample["efi_sha256"] != event["efi_sha256"]:
+                    raise ValueError("BusyBox boot used a different EFI")
+                event["applet_lines"] = sample["applet_lines"]
+            sample["status"] = "passed"
+        except FileNotFoundError as exc:
+            sample.update(status="did-not-run", detail=str(exc))
+            if event["status"] == "passed":
+                event.update(status="did-not-run", detail=str(exc))
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            sample.update(status="failed", detail=str(exc))
+            event["problems"].append(f"{label}: {exc}")
+            event.update(status="failed", detail=event["problems"][0])
+
+
+def check_table(tool, efi, timeout_s, rows, program, entry, event):
+    """Check the primary disk first. A missing prerequisite keeps all its rows unmeasured."""
+    arch = event["arch"]
+    if problem := record_defect(arch, program, entry, rows):
+        event["detail"] = problem
+        return
+    event["linux"] = entry["kernel"]
+    try:
+        event["applet"] = applet_plan(arch, entry, rows)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        event["detail"] = f"BusyBox reference: {exc}"
+        return
+    if tool is None or event["builder_sha256"] is None or efi is None or not efi.is_file():
+        missing = "fos-image" if event["builder_sha256"] is None else f"{arch} EFI image"
+        event.update(status="did-not-run", detail=f"missing {missing}")
+        return
+    try:
+        event["efi_sha256"] = hashlib.sha256(efi.read_bytes()).hexdigest()
+        data = boot(tool, efi, event, program.elf, timeout_s)
+    except FileNotFoundError as exc:
+        event.update(status="did-not-run", detail=str(exc))
+        return
+    except (OSError, ValueError) as exc:
+        event["detail"] = str(exc)
+        return
+    if data is None:
+        event["status"] = "did-not-run"
+        return
+    try:
+        found, event["console_sha256"] = compare_guest(program, data, entry)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        event["detail"] = str(exc)
+        return
+    problems = verdict(found, entry["open"])
+    event.update(status="failed" if problems else "passed", problems=problems, counts=counts(arch, found, rows),
+                 changed=[name for name, why in found.items() if (name in entry["open"]) != bool(why)],
+                 differences={name: why for name, why in found.items() if why}, detail=problems[0] if problems else "ok")
+    check_programs(tool, efi, timeout_s, rows, event)
+
+
+def run(tool: Path | None, images: dict[str, Path | None], timeout_s: float) -> dict[str, Any]:
+    inputs = NativeInputs(tool, images)
+    rows = registry()
+    problem = None
+    try:
+        record = reference()
+    except FileNotFoundError:
+        problem = ("did-not-run", "missing Linux reference")
+    except (OSError, ValueError):
+        problem = ("failed", "invalid Linux reference")
     landing = os.environ.get("FOS_FRAME_RUN")
     run_id = f"tier0-{uuid.UUID(landing).hex if landing else uuid.uuid4().hex[:10]}"
-    builder = hashlib.sha256(tool.read_bytes()).hexdigest()
-    report: dict[str, Any] = {"run": run_id, "tree": tree, "embedding": "Native", "events": []}
+    report: dict[str, Any] = {"run": run_id, "tree": inputs.tree, "embedding": "Native", "events": []}
     for step, (arch, efi) in enumerate(images.items(), 1):
         program = build(arch, rows)
-        entry = record[arch]
         event: dict[str, Any] = {
             "run": run_id, "step": step, "arch": arch, "case": "dev-linux", "attempt": f"{run_id}-{arch}",
-            "status": "failed", "linux": entry["kernel"], "program_sha256": hashlib.sha256(program.elf).hexdigest(),
-            "efi_sha256": hashlib.sha256(efi.read_bytes()).hexdigest(), "builder_sha256": builder, "changed": None,
-            "replay": f"python3 -IB scripts/test_tier0_e2e.py --bin {tool.name} --efi-{arch} {efi.name}"}
+            "status": "failed", "linux": None, "program_sha256": hashlib.sha256(program.elf).hexdigest(),
+            "counts": counts(arch, {}, rows), "builder_sha256": inputs.builder, "changed": None,
+            "replay": f"python3 -IB scripts/test_tier0_e2e.py --bin fos-image --efi-{arch} {arch}.efi"}
         report["events"].append(event)
-        if problem := record_defect(arch, program, entry, rows):
-            event["detail"] = problem
+        if problem:
+            event["status"], event["detail"] = problem
+            continue
+        if inputs.tree == "unbound":
+            event.update(status="did-not-run", detail="missing source binding")
             continue
         try:
-            data = boot(tool, efi, event, program, timeout_s)
-        except FileNotFoundError as exc:
-            event.update(status="did-not-run", detail=str(exc))
-            continue
-        except (OSError, ValueError) as exc:
-            event["detail"] = str(exc)
-            continue
-        if data is None:
-            event["status"] = "did-not-run"
-            continue
-        try:
-            found, event["console_sha256"] = compare_guest(program, data, entry)
-        except (KeyError, OSError, TypeError, ValueError) as exc:
-            event["detail"] = str(exc)
-            continue
-        problems = verdict(found, entry["open"])
-        event.update(status="failed" if problems else "passed", problems=problems, counts=counts(arch, found, rows),
-                     changed=[name for name, why in found.items() if (name in entry["open"]) != bool(why)],
-                     table={name: why or "as Linux" for name, why in found.items()}, detail=problems[0] if problems else "ok")
-        # Even a known difference elsewhere in the table must not mask the
-        # timing check. Use a fresh signed disk and the very same EFI.
-        child = child_program(arch, rows)
-        child_event = dict(arch=arch, case="dev-linux", attempt=event["attempt"] + "-cpu")
-        event.update(child=child_event, child_sha256=hashlib.sha256(child.elf).hexdigest())
-        try:
-            data = boot(tool, efi, child_event, child, timeout_s, child=True)
-            if data is None:
-                raise FileNotFoundError(child_event["detail"])
-            if child_event["efi_sha256"] != event["efi_sha256"] or child_event["program_sha256"] != event["child_sha256"]:
-                raise ValueError("child boot used different inputs")
-            argv = child_event["replay_argv"]
-            clocks = [value for flag, value in zip(argv, argv[1:]) if flag == "-icount"]
-            if clocks != [CHILD_CLOCK]:
-                raise ValueError("unexpected child clock")
-            event["child_clock"] = clocks[0]
-            event["child_hz"] = child.table.CLK_TCK
-            event["child_usages"] = child_times(child, data)
-            frame.frame_evidence.child_cpu(event["child_usages"], event["child_hz"])
-            child_event["status"] = "passed"
-        except FileNotFoundError as exc:
-            child_event.update(status="did-not-run", detail=str(exc))
-            if not problems:
-                event.update(status="did-not-run", detail=str(exc))
-        except (OSError, ValueError) as exc:
-            child_event.update(status="failed", detail=str(exc))
-            problems.append(f"wait4 usage: {exc}")
-            event.update(status="failed", detail=problems[0])
+            check_table(tool, efi, timeout_s, rows, program, record[arch], event)
+        except (KeyError, TypeError, ValueError):
+            event.update(status="failed", detail="invalid Tier 0 observation")
+        if event["status"] == "passed" and not inputs.matches(arch, event):
+            event.update(status="failed", detail="source, builder or EFI changed during observation")
     states = [event["status"] for event in report["events"]]
     report["status"] = next((s for s in ("failed", "did-not-run") if s in states), "passed" if states else "did-not-run")
     return report
 
 
 def record_linux(images: dict[str, Path], kernel: str) -> dict[str, Any]:
-    """The record of volumes on which stock Linux ran the programs. The open rows stay as they are."""
+    """Refresh the table only. Keep the open rows and the independently traced applet workload."""
     rows = registry()
-    record = reference() if (ROOT / REFERENCE).is_file() else {arch: {"open": []} for arch in ARCHES}
+    record = reference()
     for arch, path in images.items():
         program = build(arch, rows)
         data = written(path.read_bytes())
         if data is None:
             raise ValueError(f"no {OUTPUT} in {path}")
-        record[arch] = {"kernel": kernel, "program_sha256": hashlib.sha256(program.elf).hexdigest(),
-                        "open": record[arch]["open"], "rows": answers(program, data)}
+        record[arch].update(kernel=kernel, program_sha256=hashlib.sha256(program.elf).hexdigest(),
+                            rows=answers(program, data))
         if problem := record_defect(arch, program, record[arch], rows):
             raise ValueError(problem)
     return record
@@ -1923,15 +2275,19 @@ def main() -> int:
         (ROOT / REFERENCE).write_text(reference_text(record_linux(images, args.record)))
         return 0
     images = {arch: path for arch in ARCHES if (path := getattr(args, f"efi_{arch}"))}
-    absent = [str(path) for path in (args.bin, *images.values()) if path is None or not path.is_file()]
-    if absent or not images:
-        print(json.dumps({"status": "did-not-run", "reason": f"missing {absent or 'an EFI image'}"}))
-        return 2
-    report = run(args.bin.resolve(), images, args.timeout)
+    report = run(args.bin.resolve() if args.bin else None, images or dict.fromkeys(ARCHES), args.timeout)
     for event in report["events"]:
-        for name, state in event.get("table", {}).items():
-            print(f"{event['arch']} {name}: {state}")
-        print(f"{event['arch']}: {event['status']}, {event.get('counts', '')} {event['detail']}")
+        arch, observed = event["arch"], event["counts"]
+        for name, state in observed["call_table"].items():
+            print(f"{arch} call {name}: {state}")
+        for name, state in observed["probe_table"].items():
+            why = event.get("differences", {}).get(name)
+            print(f"{arch} probe {name}: {state}" + (f" ({why})" if why else ""))
+        if "applet" in event:
+            for key in ("outside_tier0", "unseen_tier0"):
+                print(f"{arch} Linux BusyBox {key}: {','.join(event['applet'][key])}")
+        print(f"{arch}: {event['status']}, calls {observed['calls_as_linux']}/{observed['calls']}, "
+              f"probes {observed['rows_as_linux']}/{observed['rows']}, {event['detail']}")
     print(json.dumps(report, indent=1))
     if os.environ.get("FOS_FRAME_RUN"):
         print("\n".join(gate_row(event, report["tree"]) for event in report["events"]))

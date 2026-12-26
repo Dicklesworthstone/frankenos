@@ -494,6 +494,9 @@ ISOLATED = {
                 "atlas::tests::fos_z2sjt_a_hole_inside_the_log_is_never_a_lost_prefix",
                 "atlas::tests::fos_z2sjt_a_lost_past_is_refused_and_a_known_one_answered",
                 "atlas::tests::fos_z2sjt_nothing_seen_is_not_nothing_kept",
+                "graft_sockets::tests::fos_75pq_shutdown_read_preserves_order_across_short_reads",
+                "graft_sockets::tests::fos_75pq_streams_take_only_the_int_part_of_how",
+                "graft_sockets::tests::fos_75pq_the_write_fails_immediately_while_poll_stays_writable",
                 "graft_tier0::calls::tests::fos_9xdjs_2_affinity_is_the_grant",
                 "graft_tier0::calls::tests::fos_gmu0o_3_7_a_call_made_again_waits_no_longer",
                 "graft_tier0::calls::tests::fos_gmu0o_3_7_each_id_is_its_own",
@@ -505,6 +508,10 @@ ISOLATED = {
                 "graft_tier0::calls::tests::fos_pi7oj_futex_answers_as_linux_does",
                 "graft_tier0::calls::tests::fos_pi7oj_the_date_the_coarse_clocks_and_no_groups",
                 "graft_tier0::calls::tests::fos_pi7oj_the_limits_of_the_machine_and_of_a_child",
+                "graft_tier0::linux_calls::fos_8sgz_sibling_cannot_steal_a_fifo_open_in_progress",
+                "graft_tier0::linux_calls::fos_tak1_a_leader_can_exit_first_and_a_requeued_wait_keeps_its_key",
+                "graft_tier0::linux_calls::fos_tak1_a_sibling_shares_the_window_and_files_and_leaves_no_zombie",
+                "graft_tier0::linux_calls::fos_tak1_thread_pointer_follows_the_thread_and_its_children",
                 "graft_tier0::memory_calls::tests::fos_gmu0o_3_7_the_check_notices_each_wrong_answer_on_memory",
                 "graft_tier0::memory_calls::tests::fos_gmu0o_3_7_the_lab_answers_on_memory_as_linux_does",
                 "graft_tier0::memory_calls::tests::fos_gmu0o_3_7_the_lab_refuses_new_code_and_too_much_memory",
@@ -530,6 +537,7 @@ ISOLATED = {
                 "graft_tier0::stat_calls::tests::fos_k2d41_the_lab_tells_what_a_file_is_as_linux_does",
                 "graft_tier0::stat_calls::tests::fos_k2d41_this_linux_tells_what_a_file_is_as_recorded",
                 "graft_tier0::stat_calls::tests::fos_k2d41_who_may_set_the_times_of_a_file",
+                "graft_tier0::wait_calls::tests::fos_0wt7_a_refused_wait_never_spends_an_undelivered_edge",
                 "graft_tier0::wait_calls::tests::fos_6ne5g_a_set_is_full_and_a_queue_keeps_its_order",
                 "graft_tier0::wait_calls::tests::fos_6ne5g_the_check_notices_each_wrong_answer_on_waits",
                 "graft_tier0::wait_calls::tests::fos_6ne5g_the_lab_stops_a_program_that_waits_for_a_file",
@@ -587,6 +595,11 @@ ISOLATED = {
                 "graft_tier0::stream_calls::messages::tests::fos_kd6q3_stream_flags_match_linux_or_identify_the_gap",
                 "graft_tier0::stream_calls::tests::fos_zqnn7_a_call_that_waited_begins_no_connection",
                 "graft_tier0::stream_calls::tests::fos_zqnn7_connections_answer_as_linux_does",
+                "graft_tier0::file_calls::tests::fos_6nzp_a_refused_pipe_or_fork_publishes_nothing",
+                "graft_tier0::file_calls::tests::fos_6nzp_a_stale_generation_and_wrong_counts_are_detected",
+                "graft_tier0::file_calls::tests::fos_6nzp_last_close_returns_the_room_for_the_next_pipe",
+                "graft_tier0::file_calls::tests::fos_6nzp_reserve_both_numbers_and_charge_the_receiver",
+                "graft_tier0::file_calls::tests::fos_8sgz_short_pipe_writes_and_the_edge_for_room",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_a_flag_that_nothing_honours_is_a_gap",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_the_check_notices_each_wrong_answer_on_files",
                 "graft_tier0::file_calls::tests::fos_gmu0o_3_7_the_lab_answers_on_files_as_linux_does",
@@ -613,6 +626,9 @@ ISOLATED = {
                 "net_proto::receive_tests::fos_82bch_a_retry_does_not_swallow_the_next_ack",
                 "net_proto::receive_tests::fos_82bch_only_an_unanswered_write_or_window_probe_exhausts_patience",
                 "net_proto::receive_tests::fos_82bch_an_empty_wait_leaves_a_late_frame_on_the_card",
+                "net_proto::receive_tests::fos_p3cu_a_partial_send_resumes_at_the_same_byte_after_a_window_probe",
+                "net_proto::receive_tests::fos_p3cu_a_queued_byte_probes_closed_credit_without_duplicate_delivery",
+                "net_proto::receive_tests::fos_p3cu_the_final_ack_releases_the_upload_queue",
                 "net_proto::receive_tests::fos_rhdgw_window_updates_do_not_request_a_second_copy",
                 "net_proto::receive_tests::fos_rhdgw_two_replies_arrive_in_the_other_turn",
                 "net_proto::receive_tests::fos_rhdgw_a_waiting_connection_keeps_a_caller_and_a_datagram",
@@ -826,11 +842,16 @@ ISOLATED = {
     "fos-nucleus-sched": dict(
         root="nucleus/fos-nucleus-sched",
         targets={
-            "src/lib.rs": ("lib", "fos_nucleus_sched", None),
+            "src/lib.rs": ("lib", "fos_nucleus_sched", "fos-nucleus-sched"),
             "tests/finalizers.rs": ("test", "finalizers", "finalizers"),
             "tests/nuc03.rs": ("test", "nuc03", "nuc03"),
         },
         cases={
+            "fos-nucleus-sched": [
+                "timer::tests::fos_p3cu_near_and_overflow_need_no_wheel_buckets",
+                "timer::tests::fos_p3cu_timer_words_cover_every_slot_across_wrap",
+                "timer::tests::fos_p3cu_fund_each_timer_word_before_publishing",
+            ],
             "finalizers": [
                 "fos_lwt2_storms_end_in_time_below_the_ceiling",
                 "fos_lwt2_storms_catch_each_planted_mistake",
@@ -1217,9 +1238,12 @@ ISOLATED = {
                 "nucleus::tests::fos_8sgz_a_lost_last_name_keeps_the_queue_but_detaches_the_inode",
                 "nucleus::tests::fos_8sgz_bind_needs_the_directory_the_policy_and_the_audit_log",
                 "nucleus::tests::fos_9tcu_the_memory_mount_keeps_one_budget_per_zone",
+                "nucleus::tests::fos_0wt7_no_process_starts_with_a_partial_table",
+                "nucleus::tests::fos_0wt7_the_last_opening_keeps_its_flags_and_its_edge",
                 "nucleus::tests::fos_9tcu_reserve_the_opening_before_changing_a_memory_file",
                 "nucleus::tests::fos_9tcu_landlock_follows_the_memory_mount_through_proc",
                 "nucleus::tests::fos_9tcu_memory_directory_keeps_every_byte_of_its_names",
+                "nucleus::tests::fos_8sgz_sibling_cannot_steal_a_fifo_open_in_progress",
                 "nucleus::tests::fos_8sgz_fifo_open_releases_both_reservations_on_interrupt",
                 "nucleus::tests::fos_8sgz_fifo_alias_needs_a_record_before_the_first_byte",
                 "nucleus::tests::fos_8sgz_fifo_names_need_their_own_right",
@@ -1278,10 +1302,18 @@ ISOLATED = {
                 "nucleus::tests::fos_sqciw_native_programs_ask_the_policy_for_the_disk",
                 "nucleus::tests::fos_sqciw_a_signed_policy_counts_whole_or_not_at_all",
                 "nucleus::tests::fos_pi7oj_statfs_counts_the_data_blocks_of_the_volume",
+                "nucleus::tests::fos_75pq_a_card_caller_can_ask_twice_through_the_same_accept",
                 "nucleus::tests::fos_1sq19_a_wait_and_another_process_use_none_of_the_childs_cpu",
                 "nucleus::tests::fos_1sq19_inconsistent_cpu_samples_cannot_pay_for_a_turn",
                 "nucleus::tests::fos_pi7oj_an_empty_file_has_no_block",
+                "nucleus::tests::fos_75pq_shutdown_checks_the_descriptor_then_the_mode",
+                "nucleus::tests::fos_75pq_shutdown_keeps_pollout_and_drains_both_dispatchers",
+                "nucleus::tests::fos_p3cu_an_interrupted_connect_leaves_one_unsettled_handshake",
+                "nucleus::tests::fos_p3cu_an_interrupted_write_keeps_only_the_paid_prefix",
+                "nucleus::tests::fos_p3cu_bad_clock_cannot_ring_a_linux_timer",
+                "nucleus::tests::fos_p3cu_fragmented_download_keeps_its_reserved_tail",
                 "nucleus::zone_files::tests::fos_9xdjs_2_stat_line_is_the_recorded_one",
+                "nucleus::zone_files::tests::fos_tak1_task_paths_follow_a_thread_and_expire_with_it",
                 "nucleus::zone_files::tests::fos_9xdjs_2_status_has_the_recorded_lines",
                 "nucleus::zone_files::tests::fos_9xdjs_2_maps_follow_the_memory_of_the_process",
                 "nucleus::zone_files::tests::fos_9xdjs_2_cpuinfo_is_that_of_the_machine",
@@ -1366,6 +1398,7 @@ ISOLATED = {
                 "fos_jotdz_loaded_window_accepts_only_exact_composed_pages",
                 "fos_mgrdz_wrapping_clock_keeps_time_across_wraps",
                 "fos_m9w0_a_running_program_gains_no_executable_page",
+                "fos_pi7oj_linux_calls_count_user_entries_across_programs",
                 "fos_3k4gv_loaded_record_takes_ticks_of_linux_programs_only",
                 "fos_902ae_percpu_preempt_guard_ipi_and_watchdog_route_probing",
                 "fos_i1e28_cross_cpu_clock_pair_accounting_missing_pair_single_cpu_and_wrap",
@@ -1905,7 +1938,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 105),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 123),
     "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 4),
     "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 5),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
@@ -3346,7 +3379,7 @@ def subjects(staged, *, missing=None, verifiers=None, mode=None):
              fixture=sha(ROOT / "scripts/test_gov09_g2_e2e.py"), cases=g2_cases),
     )
     gov02_cases = [case for case, _, _ in gov02.CASES]
-    require(len(set(gov02_cases)) == len(gov02_cases) == 52
+    require(len(set(gov02_cases)) == len(gov02_cases) == 54
             and gov02_cases == list(gov02_fixtures.CASES),
             "GOV.02 case inventory mismatch")
     rows[gov02.LANE] = _attach_obligation(
@@ -5094,8 +5127,16 @@ def build_environment(name, manifest):
     # source receipt. Only the profiles in the exported tree and the
     # manifest's explicit arguments may choose how the gate builds.
     env = {key: value for key, value in os.environ.items()
-           if key not in ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL")
+           if key not in ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "FOS_FRAME_RUN", "FOS_SOURCE_TREE")
            and not key.startswith("CARGO_PROFILE_")}
+    if name == "fos-nucleus-region-test":
+        # The integrated Graft scripts run in a source-only export. Bind
+        # them to this run, never to an ambient tree or a directory name.
+        # verify_source still checks every byte and mode on the worker.
+        env["FOS_FRAME_RUN"] = manifest["run"]
+        env["FOS_SOURCE_TREE"] = manifest["tree"]
+        forwarded = [v.strip() for v in env.get("RCH_ENV_ALLOWLIST", "").split(",") if v.strip()]
+        env["RCH_ENV_ALLOWLIST"] = ",".join(dict.fromkeys([*forwarded, "FOS_FRAME_RUN", "FOS_SOURCE_TREE"]))
     if name in frame.BUILDS:
         what, directory = "Frame", ROOT / ("target-frame-" + frame.BUILDS[name])
     elif name in frame.PROGRAMS:

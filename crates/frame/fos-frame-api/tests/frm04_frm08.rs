@@ -1098,11 +1098,38 @@ fn fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock() {
     // CPU 1 advancing forward while still below CPU 0's watermark MUST NOT falsely fault as regressed!
     let t1_next = clock.sample(1, 2_395_000).unwrap();
     assert!(t1_next.ns >= t1.ns);
-    // Same CPU stepping backward fails closed with ClockRegressed!
+    // A bad sample must leave the previous tick intact. The boot diagnostic
+    // exposes neither the counter values nor a driver's description.
+    let backwards = clock.sample(0, 1_000_000).unwrap_err();
+    assert_eq!(
+        backwards,
+        TimeError::ClockRegressed {
+            previous_ticks: 2_400_000,
+            observed_ticks: 1_000_000,
+        }
+    );
+    assert_eq!(backwards.loaded_clock_reason(), "reason=clock_raw_back");
     assert!(matches!(
-        clock.sample(0, 1_000_000),
-        Err(TimeError::ClockRegressed { .. })
+        clock.sample(0, 2_000_000),
+        Err(TimeError::ClockRegressed {
+            previous_ticks: 2_400_000,
+            ..
+        })
     ));
+    assert_eq!(clock.sample(0, 2_400_000).unwrap().ns, t0.ns);
+    assert_eq!(
+        TimeError::TimeOutOfRange.loaded_clock_reason(),
+        "reason=clock_range"
+    );
+    assert_eq!(
+        TimeError::OneShotFault("PRIVATE").loaded_clock_reason(),
+        "reason=clock_source"
+    );
+    use fos_frame_api::time::loaded_user_ns;
+    assert_eq!(loaded_user_ns(7, 800, 813), Ok(20));
+    assert_eq!(loaded_user_ns(7, 800, 800), Ok(7));
+    assert_eq!(loaded_user_ns(7, 800, 799), Err("reason=clock_entry_back"));
+    assert_eq!(loaded_user_ns(u64::MAX, 1, 2), Err("reason=clock_range"));
 
     // 2. Unmasked TSC-deadline route, ACPI PM fallback, paravirtual fallback, and AArch64 CNTFRQ_EL0.
     let caps_tsc = CpuTimerCaps {
@@ -2873,6 +2900,87 @@ fn fos_mgrdz_wrapping_clock_keeps_time_across_wraps() {
     );
 }
 
+/// The counter belongs to the invocation, even when a child is current.
+/// All numbers here are artificial, chosen to straddle the word boundaries.
+#[test]
+fn fos_pi7oj_linux_calls_count_user_entries_across_programs() {
+    use fos_frame_api::trap::{LoadedCalls, LoadedRecord, LoadedStep, LoadedStop};
+    let open = LoadedRecord {
+        linux: true,
+        pages: 3,
+        ..LoadedRecord::default()
+    };
+    let line = |calls: &LoadedCalls, record: &LoadedRecord| {
+        let mut out = String::new();
+        calls
+            .write_line(&mut out, record, "x86_64", "a-1")
+            .map(|()| out)
+    };
+    let call = |nr, exit_status| LoadedStop::LinuxSyscall {
+        root: 0x1000,
+        instruction: 0x10_0010,
+        nr,
+        args: [u64::MAX; 6],
+        exit_status,
+        is_yield: nr == 1,
+    };
+    let mut record = open;
+    let mut calls = LoadedCalls::default();
+    let again = || LoadedStep::AfterLinuxSyscall(0);
+    assert!(
+        calls
+            .finish(&mut record, LoadedStep::AfterYield, call(1, None))
+            .is_err()
+    );
+    assert_eq!(calls, LoadedCalls::default());
+    calls.finish(&mut record, again(), call(1, None)).unwrap();
+    assert_ne!(calls, LoadedCalls::default());
+    calls
+        .finish(&mut record, LoadedStep::Kill, LoadedStop::Retired)
+        .unwrap();
+    assert_eq!(calls, LoadedCalls::default());
+
+    let mut parent = LoadedRecord {
+        killed: record.killed,
+        ..open
+    };
+    let mut child = LoadedRecord {
+        child: true,
+        ..open
+    };
+    calls
+        .finish(&mut parent, again(), LoadedStop::Tick)
+        .unwrap();
+    calls
+        .finish(&mut parent, LoadedStep::AfterTick, call(0, None))
+        .unwrap();
+    for nr in [63, 64, 511, 512, u64::MAX] {
+        calls.finish(&mut child, again(), call(nr, None)).unwrap();
+    }
+    calls
+        .finish(&mut child, again(), call(64, Some(0)))
+        .unwrap();
+    assert!(line(&calls, &child).is_err());
+    calls
+        .finish(&mut parent, again(), call(128, Some(0)))
+        .unwrap();
+    assert!(line(&calls, &parent).is_err());
+    calls
+        .finish(&mut parent, LoadedStep::Retire, LoadedStop::Retired)
+        .unwrap();
+    assert!(line(&LoadedCalls::default(), &parent).is_err());
+    assert_eq!(
+        line(&calls, &parent).unwrap(),
+        concat!(
+            "FOS_GRAFT:calls arch=x86_64 attempt=a-1 total=8 outside=2 words=",
+            "8000000000000001000000000000000100000000000000010000000000000000",
+            "0000000000000000000000000000000000000000000000008000000000000000 ok\n"
+        )
+    );
+    parent.linux = false;
+    assert!(line(&calls, &parent).is_err());
+}
+
 /// `fos-3k4gv`: a tick stops a Linux program at no place of its choosing. It is
 /// no refusal, the program goes on in either way, and neither line of the
 /// record says how often, for that depends on the machine's speed.
@@ -2986,7 +3094,10 @@ fn fos_902ae_percpu_preempt_guard_ipi_and_watchdog_route_probing() {
     let oob_cpu = PreemptState::new(4);
 
     // Migratable context (preempt depth == 0) is refused fail-closed.
-    assert_eq!(percpu.get_checked(&cpu0).err(), Some(SmpError::MigratableContext));
+    assert_eq!(
+        percpu.get_checked(&cpu0).err(),
+        Some(SmpError::MigratableContext)
+    );
     assert!(!cpu0.is_preempt_disabled());
 
     {
@@ -2996,13 +3107,22 @@ fn fos_902ae_percpu_preempt_guard_ipi_and_watchdog_route_probing() {
         {
             let g0_nested = cpu0.disable().expect("nested disable");
             assert_eq!(g0_nested.depth(), 2);
-            percpu.get(&g0_nested).unwrap().fetch_add(7, Ordering::Relaxed);
+            percpu
+                .get(&g0_nested)
+                .unwrap()
+                .fetch_add(7, Ordering::Relaxed);
         }
         assert_eq!(g0.depth(), 1);
-        assert_eq!(percpu.get_checked(&cpu0).unwrap().load(Ordering::Relaxed), 107);
+        assert_eq!(
+            percpu.get_checked(&cpu0).unwrap().load(Ordering::Relaxed),
+            107
+        );
     }
     assert_eq!(cpu0.depth(), 0);
-    assert_eq!(percpu.get_checked(&cpu0).err(), Some(SmpError::MigratableContext));
+    assert_eq!(
+        percpu.get_checked(&cpu0).err(),
+        Some(SmpError::MigratableContext)
+    );
 
     // OOB CPU is refused even with preemption disabled.
     let g_oob = oob_cpu.disable().expect("oob guard");
@@ -3114,7 +3234,9 @@ fn fos_902ae_percpu_preempt_guard_ipi_and_watchdog_route_probing() {
     );
     assert!(arm_nmi.is_non_maskable());
     bus.install_watchdog_route(arm_nmi);
-    let env = bus.send_watchdog(0, 1, 7).expect("FEAT_NMI watchdog delivers while IRQ masked");
+    let env = bus
+        .send_watchdog(0, 1, 7)
+        .expect("FEAT_NMI watchdog delivers while IRQ masked");
     assert_eq!(env.kind, IpiKind::WatchdogNmi { epoch: 7 });
     assert_eq!(bus.watchdog_deliveries(1).unwrap(), (1, Some(7)));
 
@@ -3127,13 +3249,12 @@ fn fos_902ae_percpu_preempt_guard_ipi_and_watchdog_route_probing() {
     assert_eq!(x86_nmi.kind(), WatchdogRouteKind::X86Nmi);
     assert!(x86_nmi.is_non_maskable());
     bus.install_watchdog_route(x86_nmi);
-    let env2 = bus.send_watchdog(0, 1, 8).expect("x86 NMI delivers while IRQ masked");
+    let env2 = bus
+        .send_watchdog(0, 1, 8)
+        .expect("x86 NMI delivers while IRQ masked");
     assert_eq!(env2.kind, IpiKind::WatchdogNmi { epoch: 8 });
     assert_eq!(bus.watchdog_deliveries(1).unwrap(), (2, Some(8)));
-    assert_eq!(
-        bus.send_watchdog(0, 3, 9),
-        Err(SmpError::CpuOffline(3))
-    );
+    assert_eq!(bus.send_watchdog(0, 3, 9), Err(SmpError::CpuOffline(3)));
 }
 
 #[test]
@@ -3155,7 +3276,15 @@ fn fos_i1e28_cross_cpu_clock_pair_accounting_missing_pair_single_cpu_and_wrap() 
     // 2. Missing pair on 3 CPUs is a coverage gap (NOT a pass), then next_missing_partner closes it.
     let missing = CrossCpuClockAudit::new(3, 2, u64::MAX);
     // Sequence covers (0,1),(1,0),(0,2),(2,0),(2,1) — deliberately omits (1,2)!
-    let seq = [(0, 10), (1, 20), (0, 30), (2, 40), (0, 50), (2, 60), (1, 70)];
+    let seq = [
+        (0, 10),
+        (1, 20),
+        (0, 30),
+        (2, 40),
+        (0, 50),
+        (2, 60),
+        (1, 70),
+    ];
     for (cpu, raw) in seq {
         assert_eq!(missing.record_locked(cpu, raw), Ok(true));
     }
@@ -3440,6 +3569,7 @@ fn fos_gmu0o_3_7_a_linux_exit_code_is_the_low_byte_of_its_argument() {
         (Isa::X86_64, [60, 231], [93, 94]),
         (Isa::Aarch64, [93, 94], [60, 231]),
     ] {
+        sibling_slots(isa, endings);
         for nr in endings {
             for (argument, code) in [
                 (0, 0),
@@ -3461,4 +3591,101 @@ fn fos_gmu0o_3_7_a_linux_exit_code_is_the_low_byte_of_its_argument() {
             assert_eq!(linux_exit_status(isa, nr, 0), None);
         }
     }
+}
+
+/// The CPUs both plan each slot change on copies. A task can only wake in
+/// its address space, even if its owner moved out of the live window. The
+/// process record survives an individual exit and keeps its prior yields.
+fn sibling_slots(isa: Isa, [exit, exit_group]: [u64; 2]) {
+    use fos_frame_api::trap::{LOADED_SPARES, LoadedRecord, LoadedStep, LoadedStop, LoadedThreads};
+    let start = || LoadedStep::Thread {
+        slot: 2,
+        stack: 0x20_1000,
+        tls: None,
+    };
+    let exchange = |ending| LoadedStep::SwitchThread { slot: 2, ending };
+    let call = |nr, exit_status| {
+        Some(LoadedStop::LinuxSyscall {
+            root: 0x1000,
+            instruction: 0x10_0010,
+            nr,
+            args: [7; 6],
+            exit_status,
+            is_yield: false,
+        })
+    };
+    let tick = Some(LoadedStop::Tick);
+    let open = LoadedRecord {
+        pages: 3,
+        yields: 19,
+        linux: true,
+        ..LoadedRecord::default()
+    };
+    let mut group = LoadedThreads::default();
+    let mut record = open;
+    let order = Err("reason=loaded_order");
+    assert_eq!(group.change(isa, &mut record, tick, &start()), order);
+    assert_eq!(
+        group.change(isa, &mut record, tick, &exchange(false)),
+        order
+    );
+    let stopped = call(0, None);
+    assert_eq!(group.change(isa, &mut record, stopped, &start()), Ok(0));
+    let saved = group;
+    for bad in [
+        start(),
+        LoadedStep::Swap { slot: 2 },
+        LoadedStep::Swap {
+            slot: LOADED_SPARES,
+        },
+        LoadedStep::Share { slot: 2 },
+        LoadedStep::Fork { slot: 2, stack: 0 },
+        LoadedStep::Replace { slot: 2 },
+        LoadedStep::Discard { slot: 2 },
+        exchange(true),
+    ] {
+        assert_eq!(group.change(isa, &mut record, stopped, &bad), order);
+        assert_eq!((group, record), (saved, open));
+    }
+    assert_eq!(
+        group.change(isa, &mut record, tick, &exchange(false)),
+        Ok(0)
+    );
+    let swap = LoadedStep::Swap { slot: 4 };
+    assert_eq!(group.change(isa, &mut record, tick, &swap), Ok(0));
+    let mut other = open.forked().unwrap();
+    assert_eq!(group.change(isa, &mut other, tick, &exchange(false)), order);
+    assert_eq!(group.change(isa, &mut other, stopped, &start()), order);
+    assert_eq!(
+        group.change(isa, &mut other, tick, &LoadedStep::EndThreads),
+        Ok(0)
+    );
+    for end in [
+        LoadedStep::Replace { slot: 4 },
+        LoadedStep::Discard { slot: 4 },
+    ] {
+        let mut closing = group;
+        assert_eq!(closing.change(isa, &mut other, None, &end), Ok(1 << 2));
+        assert_eq!(closing, LoadedThreads::default());
+    }
+    assert_eq!(group.change(isa, &mut other, tick, &swap), Ok(0));
+    assert_eq!(group, saved);
+    record.status = Some(7);
+    for bad in [call(exit_group, Some(7)), call(exit, Some(0)), tick, None] {
+        assert_eq!(group.change(isa, &mut record, bad, &exchange(true)), order);
+        assert_eq!((group, record.status), (saved, Some(7)));
+    }
+    assert_eq!(
+        group.change(isa, &mut record, call(exit, Some(7)), &exchange(false)),
+        order
+    );
+    assert_eq!(
+        group.change(isa, &mut record, call(exit, Some(7)), &exchange(true)),
+        Ok(0)
+    );
+    assert_eq!((group, record), (LoadedThreads::default(), open));
+    assert_eq!(
+        group.change(isa, &mut record, tick, &exchange(false)),
+        order
+    );
 }

@@ -1482,8 +1482,7 @@ fn run_workers(
     if let Ok(line) = crate::ecam::printed_line(cfg.attempt, printed) {
         pl011_write_str(line.as_str());
     }
-    // `fos-jotdz`: what Frame saw of the loaded program, once it is complete,
-    // after the run its supervisor killed, if any (`fos-lbmwn`).
+    // Frame reports any killed run (`fos-lbmwn`) before the final run (`fos-jotdz`).
     let mut line = MarkerBuf::new();
     if loaded
         .record
@@ -1504,6 +1503,7 @@ fn run_workers(
     if !loaded.record.complete() {
         return Err("reason=loaded_missing");
     }
+    loaded.write_calls(cfg.attempt)?;
     let irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
     if irqs != loaded.record.timer_irqs() {
         return Err("reason=worker_irq_count");
@@ -1823,9 +1823,8 @@ fn with_live_tables(
     }
 }
 
-/// Frame's loaded window (`fos-jotdz`), its staged and parked images, last
-/// stop, thread state, `FOS_PROC:` record and clocks. The free runs are zero
-/// (`fos-1njuo`). User time spans all Linux images on this CPU (`fos-1sq19`).
+/// Frame's loaded window (`fos-jotdz`) and its zeroed free runs (`fos-1njuo`).
+/// User time spans all Linux images on this CPU (`fos-1sq19`).
 #[derive(Default)]
 struct LoadedRun {
     runs: [Option<u64>; LOADED_BLOCKS],
@@ -1839,6 +1838,8 @@ struct LoadedRun {
     tick: u64,
     free: [Option<u64>; LOADED_POOL],
     parked: [Option<Parked>; LOADED_SPARES],
+    slots: fos_frame_api::trap::LoadedThreads,
+    calls: fos_frame_api::trap::LoadedCalls,
     boot_file: bool,
     bootstrap_retired: bool,
     kept: Option<KeptImage>,
@@ -1851,7 +1852,6 @@ impl LoadedRun {
     const ORDER: &'static str = "reason=loaded_order";
 
     fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        // Delegated below the ledgered unsafe sites so line numbers stay fixed.
         // Handles Native calls, Linux syscalls (FOS-INV-11), PAN UserCopy,
         // and loaded-page retirement/kill without shifting hw.rs unsafe rows.
         //
@@ -2638,7 +2638,7 @@ impl LoadedRun {
         step: LoadedStep<'_>,
         stop: LoadedStop,
     ) -> Result<LoadedStop, &'static str> {
-        self.record.apply(step, stop)?;
+        self.calls.finish(&mut self.record, step, stop)?;
         Ok(stop)
     }
 
@@ -2861,8 +2861,7 @@ impl LoadedRun {
         set_tick(Some(self.tick));
         let trap = finish_el0_tick(enter_el0(plan, regs, &mut self.thread));
         set_tick(None);
-        let elapsed = self.now()?.checked_sub(before).ok_or("reason=clock")?;
-        self.user_ns = self.user_ns.checked_add(elapsed).ok_or("reason=clock")?;
+        self.user_ns = fos_frame_api::time::loaded_user_ns(self.user_ns, before, self.now()?)?;
         Ok(trap)
     }
 
@@ -2881,10 +2880,11 @@ impl LoadedRun {
     fn now(&mut self) -> Result<u64, &'static str> {
         let clock = self.clock.as_mut().ok_or("reason=no_clock")?;
         let count = smp::Machine::count(&mut Secondaries { entry: 0 });
-        Ok(clock.sample(0, count).map_err(|_| "reason=clock")?.ns)
+        let time = clock.sample(0, count);
+        Ok(time.map_err(TimeError::loaded_clock_reason)?.ns)
     }
 
-    fn step_parked(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
+    fn step_window(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
         match step {
             LoadedStep::Fork { slot, stack } => self.fork(slot, stack),
             LoadedStep::Share { slot } => self.share(slot),
@@ -4763,6 +4763,89 @@ fn finish(cfg: &HandoffConfig<'_>, psci_hvc: bool, frequency_hz: u64, ready: boo
         power::after_ready(&mut cpu, cfg.after, &caps, "aarch64", cfg.attempt, ready);
     }
     psci_system_off();
+}
+
+impl LoadedRun {
+    fn write_calls(&self, attempt: &str) -> Result<(), &'static str> {
+        if self.record.linux {
+            let mut line = MarkerBuf::new();
+            self.calls
+                .write_line(&mut line, &self.record, "aarch64", attempt)?;
+            pl011_write_str(line.as_str());
+        }
+        Ok(())
+    }
+
+    /// Plan slot ownership before touching any program. The window operations
+    /// can refuse a request, in which case their old ownership stays intact.
+    fn step_parked(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
+        let (mut slots, mut record) = (self.slots, self.record);
+        let last = self.last.map(|(_, stop)| stop);
+        let retired = slots.change(fos_frame_api::trap::Isa::Aarch64, &mut record, last, &step)?;
+        let result = match step {
+            LoadedStep::Thread { slot, stack, tls } => self.start_thread(slot, stack, tls)?,
+            LoadedStep::SwitchThread { slot, ending } => {
+                let saved = self
+                    .parked
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .ok_or(Self::ORDER)?;
+                let last = self.last.as_mut().ok_or(Self::ORDER)?;
+                core::mem::swap(last, &mut saved.last);
+                core::mem::swap(&mut self.thread, &mut saved.thread);
+                if ending {
+                    self.parked[slot] = None;
+                }
+                self.record = record;
+                LoadedStop::MemoryOk(0)
+            }
+            LoadedStep::EndThreads => LoadedStop::MemoryOk(0),
+            other => self.step_window(other)?,
+        };
+        if result != LoadedStop::MemoryDenied {
+            self.slots = slots;
+            if retired != 0 {
+                for (at, saved) in self.parked.iter_mut().enumerate() {
+                    if retired & (1 << at) != 0 {
+                        *saved = None;
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Only the register file travels between siblings. Remaps, staging
+    /// and the exit record always use the group's current image.
+    fn start_thread(
+        &mut self,
+        slot: usize,
+        stack: u64,
+        tls: Option<u64>,
+    ) -> Result<LoadedStop, &'static str> {
+        self.empty_slot(slot)?;
+        let image = self.image.ok_or(Self::ORDER)?;
+        let (mut trap, stop) = self.last.ok_or(Self::ORDER)?;
+        let room = stack
+            .checked_sub(16)
+            .and_then(|at| image.user_slice_offset(LOADED, at, 16, true));
+        if !stack.is_multiple_of(16) || room.is_none() {
+            return Ok(LoadedStop::MemoryDenied);
+        }
+        let mut thread = self.thread;
+        if let Some(addr) = tls {
+            thread.set_thread_pointer(addr);
+        }
+        trap.sp = stack;
+        self.parked[slot] = Some(Parked {
+            image,
+            last: (trap, stop),
+            thread,
+            record: LoadedRecord::default(),
+            runs: [None; LOADED_BLOCKS],
+        });
+        Ok(LoadedStop::MemoryOk(0))
+    }
 }
 
 mod component;

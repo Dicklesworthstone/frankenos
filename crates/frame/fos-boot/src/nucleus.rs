@@ -12235,12 +12235,15 @@ use fos_nucleus_region::graft_tier0::signal_calls::{
 };
 use fos_nucleus_region::graft_tier0::socket_pairs::{StreamEnd, Write as PairWrite};
 use fos_nucleus_region::graft_tier0::stat_calls::{self, About, FileTimes, Holds, Moment, date_at};
-use fos_nucleus_region::graft_tier0::stream_calls::{Attempt, Connection, Wire, local, messages};
+use fos_nucleus_region::graft_tier0::stream_calls::{
+    Attempt, Connection, Wire, local, messages, shutdown_directions,
+};
 use fos_nucleus_region::graft_tier0::wait_calls::{self, Made, READS, Sets, WRITES, Waited};
 pub use pair::{PairFault, PairService, RouteSink, write_route_line};
 use zone_files::{Place, Shm};
 
-const BOOT_MAX_FDS: usize = 16;
+/// One bit per open file in `LinuxProcState::nonblock`, across the zone.
+const BOOT_MAX_FDS: usize = u32::BITS as usize;
 /// The descriptors of one process, of which more than one may name a file.
 const BOOT_MAX_DESCRIPTORS: usize = 256;
 // `/proc/self/fd` keeps one in a byte.
@@ -14232,6 +14235,12 @@ struct SeenDatagrams {
 struct LinuxTask {
     pid: u64,
     ppid: u64,
+    /// The leader's own exit while peers survive, for its stat line.
+    /// The last thread supplies the separate status that wait4 consumes.
+    leader_code: u8,
+    /// A nonleader carries its own name and birth time. The leader's
+    /// remain with the process even while a peer has the window.
+    peer: Option<zone_files::Peer>,
     /// Stays with this process across a switch or a change of image.
     usage: process_calls::Usage,
     /// The program in its memory.
@@ -14268,10 +14277,10 @@ struct LinuxTask {
 /// one, and all of them share its position and its contents.
 #[derive(Clone)]
 struct Descriptors {
-    /// The file that each names, as an index into [`LinuxProcState::fds`], or
-    /// [`Self::NONE`].
+    /// An index into [`LinuxProcState::fds`], [`Self::RESERVED`] for a number
+    /// held by an unfinished open, or [`Self::NONE`] for a free number.
     files: [u8; BOOT_MAX_DESCRIPTORS],
-    /// Those that close on `execve`, one bit each. None that is not open does.
+    /// Close-on-exec bits, including a waiting opener's requested flag.
     closes: [u64; BOOT_MAX_DESCRIPTORS / 64],
     /// How many a table of Linux would have room for by now: 64 at first,
     /// and then the least power of two above the highest that was ever open.
@@ -14281,10 +14290,12 @@ struct Descriptors {
 
 impl Descriptors {
     const NONE: u8 = u8::MAX;
+    const RESERVED: u8 = u8::MAX - 1;
     const FIRST_REACH: u16 = 64;
 
     /// The input and the two outputs that a first process starts with.
     fn first() -> Self {
+        const { assert!(BOOT_MAX_FDS <= Self::RESERVED as usize) };
         let mut files = [Self::NONE; BOOT_MAX_DESCRIPTORS];
         files[..3].copy_from_slice(&[0, 1, 2]);
         Self {
@@ -14300,8 +14311,27 @@ impl Descriptors {
 
     /// The file that `number` names, if it is open.
     fn file(&self, number: usize) -> Option<usize> {
-        let file = self.files.get(number).filter(|&&file| file != Self::NONE);
+        let file = self
+            .files
+            .get(number)
+            .filter(|&&file| file < Self::RESERVED);
         file.map(|&file| usize::from(file))
+    }
+
+    fn reserved(&self, number: usize) -> bool {
+        self.files.get(number) == Some(&Self::RESERVED)
+    }
+
+    /// A fork copies only published descriptors. A waiting opener and
+    /// its private file stay with the parent.
+    fn inherited(&self) -> Self {
+        let mut child = self.clone();
+        for number in 0..self.reach() {
+            if self.reserved(number) {
+                child.forget(number);
+            }
+        }
+        child
     }
 
     /// Those that are open.
@@ -14367,6 +14397,8 @@ impl LinuxTask {
         self.backed_blocks = image.blocks(window) as u8;
         (self.fs_base, self.gs_base) = (0, 0);
         self.settings = self.settings.anew();
+        self.peer = None;
+        self.leader_code = 0;
         self.image = image;
     }
 }
@@ -14379,6 +14411,8 @@ const WAIT_FOR_STEP: u32 = 1 << 16;
 /// What ends a wait.
 #[derive(Clone, Copy, Default)]
 struct LinuxWait {
+    /// A word in this process, with its private/shared key and bit set.
+    futex: Option<calls::FutexWait>,
     /// The poll bits of each open file that do.
     files: [u32; BOOT_MAX_FDS],
     /// The room in its pipe that a write waits for, if it is one.
@@ -14432,6 +14466,20 @@ struct LinuxParked {
     wake: LinuxWake,
 }
 
+/// A parked task in a process that owns the address space, descriptors,
+/// policy, limits and CPU account. There is no second copy of any of them.
+struct LinuxSibling {
+    pid: u64,
+    slot: usize,
+    thread: process_calls::Thread,
+    peer: Option<zone_files::Peer>,
+    signals: signal_calls::Signals,
+    moved: usize,
+    fs_base: u64,
+    gs_base: u64,
+    wake: LinuxWake,
+}
+
 /// A child that ended and that its parent has not waited for yet.
 #[derive(Clone, Copy)]
 struct LinuxEnded {
@@ -14475,6 +14523,8 @@ struct LinuxProcState {
     task: LinuxTask,
     /// Those outside it, the one that has waited longest first.
     parked: Vec<LinuxParked>,
+    siblings: Vec<LinuxSibling>,
+    order: [u64; LOADED_SPARES],
     ended: [Option<LinuxEnded>; MAX_CHILDREN],
     /// The first process. The instance ends when it does, as a process
     /// namespace does, and every process is in its group.
@@ -14521,14 +14571,14 @@ struct LinuxProcState {
     sandbox: KernelSandbox,
     agent: KernelAgentPlane,
     /// The open files. One closes when its last number in any process goes.
-    fds: [Option<LinuxFd>; BOOT_MAX_FDS],
+    fds: Vec<Option<LinuxFd>>,
     /// A closed file is reusable immediately. Its end and the time to give
     /// it up belong to the instance, including after a child has died.
     closing: Vec<(u64, LinuxStream)>,
     /// The files of the volume behind them, each once (`fos-7ti9z`).
-    files: [Option<OpenFile>; BOOT_MAX_FDS],
+    files: Vec<Option<OpenFile>>,
     /// The open files that never make a call wait, one bit each.
-    nonblock: u16,
+    nonblock: u32,
     /// What `F_GETFL` reports for each open file, but for `O_NONBLOCK`: what it
     /// keeps of the flags that `open` got ([`Opening::kept`]), or its
     /// [`linux_access_mode`]. With `O_APPEND`, every write goes to the end of the
@@ -14546,6 +14596,18 @@ struct LinuxProcState {
 }
 
 impl LinuxProcState {
+    /// Fund the whole table before admitting the first process. Neither
+    /// table grows in a call, and no kernel stack holds all its entries.
+    fn file_slots<T>(budget: &mut AllocBudget) -> Result<Vec<Option<T>>, &'static str> {
+        budget.charge().map_err(|_| "reason=loaded_memory")?;
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(BOOT_MAX_FDS)
+            .map_err(|_| "reason=loaded_memory")?;
+        slots.resize_with(BOOT_MAX_FDS, || None);
+        Ok(slots)
+    }
+
     /// Keep room for *every* live connection to close at once. No unbounded
     /// tail of previous connections can outlive reuse of a file number.
     fn fund_end(&mut self, budget: &mut AllocBudget) -> Result<(), i64> {
@@ -14556,7 +14618,9 @@ impl LinuxProcState {
             .filter(|fd| matches!(fd, LinuxFd::TcpSocket { stream, .. } if !stream.is_empty()))
             .count();
         let needed = live + self.closing.len() + 1;
-        if needed > BOOT_MAX_FDS {
+        // Extra openings do not buy more connections or a longer close queue.
+        const MAX_ENDS: usize = 16;
+        if needed > MAX_ENDS {
             return Err(-LINUX_ENOMEM);
         }
         if self.closing.capacity() < needed {
@@ -14622,7 +14686,8 @@ impl LinuxProcState {
     /// The unused descriptors from `min` up, the lowest first.
     fn free_numbers(&self, min: usize) -> impl Iterator<Item = usize> {
         let descriptors = &self.task.descriptors;
-        (min..self.numbers_end()).filter(move |&number| descriptors.file(number).is_none())
+        (min..self.numbers_end())
+            .filter(move |&number| descriptors.files[number] == Descriptors::NONE)
     }
 
     /// The lowest unused descriptor from `min` up.
@@ -14748,7 +14813,7 @@ impl LinuxProcState {
     /// never seen the descriptor. Undo it before an interrupt or a refusal.
     fn cancel_fifo_open(&mut self, wait: &LinuxWait) {
         if let Some((number, slot)) = wait.joining
-            && self.task.descriptors.file(number) == Some(slot)
+            && self.task.descriptors.reserved(number)
         {
             self.task.descriptors.forget(number);
             self.close_fd_index(slot);
@@ -15212,9 +15277,87 @@ impl LinuxProcState {
 }
 
 impl LinuxProcState {
+    fn occupied(&self) -> usize {
+        self.parked.len() + self.siblings.len()
+    }
+
+    fn has_sibling(&self) -> bool {
+        self.siblings.iter().any(|other| other.pid == self.task.pid)
+    }
+
+    /// Both queues share the same bounded slot space. Keep their common
+    /// order even as a process leaves the window with its other tasks.
+    fn last_in_line(&mut self, slot: usize) {
+        let last = self.order.iter().copied().max().unwrap_or(0);
+        self.order[slot] = last.saturating_add(1);
+    }
+
+    /// Index processes first, followed by their register-only slots.
+    /// The index is consumed before any of the queues can change.
+    fn oldest(
+        &self,
+        take: impl Fn(&LinuxWake, u64, usize, &signal_calls::Signals) -> bool,
+    ) -> Option<usize> {
+        let processes = self.parked.iter().enumerate().filter_map(|(at, p)| {
+            let task = &p.task;
+            take(&p.wake, task.pid, task.moved, &task.signals).then_some((self.order[p.slot], at))
+        });
+        let siblings = self.siblings.iter().enumerate().filter_map(|(at, s)| {
+            let mut signals = if self.task.pid == s.pid {
+                self.task.signals
+            } else {
+                self.parked
+                    .iter()
+                    .find(|p| p.task.pid == s.pid)?
+                    .task
+                    .signals
+            };
+            let mut local = s.signals;
+            signals.switch(&mut local);
+            take(&s.wake, s.pid, s.moved, &signals)
+                .then_some((self.order[s.slot], self.parked.len() + at))
+        });
+        processes.chain(siblings).min().map(|(_, at)| at)
+    }
+
+    /// Only matching waiters of this address space are eligible, even
+    /// when a different process is parked at exactly the same address.
+    fn wake_futex(&mut self, wake: &mut calls::Wake) {
+        let pid = self.task.pid;
+        // The running process has no entry in parked. Its other tasks
+        // are in siblings, in suspension order.
+        for other in self.siblings.iter_mut().filter(|s| s.pid == pid) {
+            if let LinuxWake::Files(_, wait) = &mut other.wake
+                && let Some(key) = &mut wait.futex
+                && wake.apply(key)
+            {
+                other.wake = LinuxWake::Return(0);
+            }
+        }
+    }
+
+    /// Called when a committed exec or an exit invalidates the whole
+    /// group's other register files. No task here owns a child status.
+    fn retire_siblings(&mut self) {
+        let pid = self.task.pid;
+        for at in (0..self.siblings.len()).rev() {
+            if self.siblings[at].pid != pid {
+                continue;
+            }
+            let other = self.siblings.remove(at);
+            if let LinuxWake::Files(_, wait) = other.wake {
+                self.cancel_fifo_open(&wait);
+            }
+            self.signals.end_thread(other.thread.tid(pid));
+        }
+    }
+
     /// The first free spare.
     fn free_slot(&self) -> Option<usize> {
-        (0..LOADED_SPARES).find(|slot| self.parked.iter().all(|parked| parked.slot != *slot))
+        (0..LOADED_SPARES).find(|slot| {
+            self.parked.iter().all(|p| p.slot != *slot)
+                && self.siblings.iter().all(|s| s.slot != *slot)
+        })
     }
 
     /// The children of the process `parent` that it has not waited for.
@@ -15233,9 +15376,7 @@ impl LinuxProcState {
 
     /// The process that has waited longest of those that can go on.
     fn next_ready(&self) -> Option<usize> {
-        self.parked
-            .iter()
-            .position(|parked| self.is_ready(&parked.task, &parked.wake))
+        self.oldest(|wake, pid, moved, signals| self.ready(wake, pid, moved, signals))
     }
 
     /// Reserve the receive allowance before borrowing a socket. Even
@@ -15260,16 +15401,26 @@ impl LinuxProcState {
 
     /// Whether `task` can go on as `wake` says, or has to look at a signal.
     fn is_ready(&self, task: &LinuxTask, wake: &LinuxWake) -> bool {
+        self.ready(wake, task.pid, task.moved, &task.signals)
+    }
+
+    fn ready(
+        &self,
+        wake: &LinuxWake,
+        pid: u64,
+        moved: usize,
+        signals: &signal_calls::Signals,
+    ) -> bool {
         match wake {
             LinuxWake::Vfork { .. } => false,
-            _ if self.is_signalled(task) => true,
+            _ if self.signals.acts(pid, signals) => true,
             LinuxWake::Return(_) | LinuxWake::Tick => true,
             LinuxWake::Files(_, wait) => {
-                wait.until.is_some_and(|at| at <= self.now) || self.has_found(wait, task.moved)
+                wait.until.is_some_and(|at| at <= self.now) || self.has_found(wait, moved)
             }
             LinuxWake::Lock(_, lock) => self.locks.in_the_way(lock).is_none(),
             LinuxWake::Child(_, want) => {
-                let children = self.children_of(task.pid);
+                let children = self.children_of(pid);
                 process_calls::find(children, self.first, *want) != process_calls::Found::Running
             }
         }
@@ -15383,9 +15534,7 @@ impl LinuxProcState {
 
     /// The process outside the window that has listened longest.
     fn next_listener(&self) -> Option<usize> {
-        self.parked
-            .iter()
-            .position(|parked| self.listens(&parked.wake))
+        self.oldest(|wake, _, _, _| self.listens(wake))
     }
 
     /// Pass a listener over at most [`TURNS_BEFORE_LISTENER`] times.
@@ -15403,7 +15552,13 @@ impl LinuxProcState {
     /// The next time at which one of the waits may end, `own` among them: one
     /// of the waits' own, or that of a timer or an alarm.
     fn next_time(&self, own: Option<&LinuxWake>) -> Option<u64> {
-        let wakes = self.parked.iter().map(|parked| &parked.wake).chain(own);
+        let other = self.siblings.iter().map(|s| &s.wake);
+        let wakes = self
+            .parked
+            .iter()
+            .map(|parked| &parked.wake)
+            .chain(other)
+            .chain(own);
         let ends = wakes.filter_map(|wake| match wake {
             LinuxWake::Files(_, wait) => wait.until,
             _ => None,
@@ -15418,8 +15573,14 @@ impl LinuxProcState {
     /// Read the clock, once it has reached `until`. Nothing runs before then.
     fn read_clock(&mut self, enter: &mut LoadedEntry<'_>, until: u64) -> Result<(), &'static str> {
         let LoadedStop::Time(now) = enter(LoadedStep::Clock { until })? else {
-            return Err("reason=clock");
+            return Err("reason=clock_stop");
         };
+        if now < self.now {
+            return Err("reason=clock_back");
+        }
+        if now < until {
+            return Err("reason=clock_early");
+        }
         self.now = now;
         self.ring();
         // The sets of each timer that has expired by now hear of it once.
@@ -15459,29 +15620,18 @@ fn alloc_linux_proc_state(
     signals
         .make_room(1, budget)
         .map_err(|_| "reason=loaded_memory")?;
-    let fds: [Option<LinuxFd>; BOOT_MAX_FDS] = [
-        Some(LinuxFd::ConsoleIn),
-        Some(LinuxFd::Console),
-        Some(LinuxFd::Console),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    ];
+    let mut fds = LinuxProcState::file_slots(budget)?;
+    let files = LinuxProcState::file_slots(budget)?;
+    fds[0] = Some(LinuxFd::ConsoleIn);
+    fds[1] = Some(LinuxFd::Console);
+    fds[2] = Some(LinuxFd::Console);
     let pipes: [Option<LinuxPipe>; BOOT_MAX_PIPES] =
         [None, None, None, None, None, None, None, None];
     let mut task = LinuxTask {
         pid,
         ppid: INIT_PID,
+        peer: None,
+        leader_code: 0,
         usage: process_calls::Usage::default(),
         image,
         heap: Heap { start: 0, now: 0 },
@@ -15511,6 +15661,8 @@ fn alloc_linux_proc_state(
         cpu_since: None,
         task,
         parked: Vec::new(),
+        siblings: Vec::new(),
+        order: [0; LOADED_SPARES],
         closing: Vec::new(),
         ended: [None; MAX_CHILDREN],
         first: pid,
@@ -15539,7 +15691,7 @@ fn alloc_linux_proc_state(
         sandbox: KernelSandbox::new(),
         agent,
         fds,
-        files: [const { None }; BOOT_MAX_FDS],
+        files,
         nonblock: 0,
         kept,
         options: [0; BOOT_MAX_FDS],
@@ -17306,7 +17458,17 @@ fn linux_make_large<I: LoadedIo>(
     let map = svc
         .ext4_open_file(file.name())
         .map_err(linux_map_ext4_err)?;
-    file.body = FileBody::Large(LargeFile::new(map));
+    let mut large = LargeFile::new(map);
+    // The bytes are on disk now. Keep the storage for the first
+    // streaming write instead of asking the heap for the same run again.
+    if let FileBody::Whole { buf, .. } = &mut file.body
+        && buf.capacity() >= EXT4_MAX_FILE_BYTES
+    {
+        large.buf = core::mem::take(buf);
+        large.buf.clear();
+        large.buf.resize(EXT4_MAX_FILE_BYTES, 0);
+    }
+    file.body = FileBody::Large(large);
     Ok(())
 }
 
@@ -17459,57 +17621,6 @@ fn linux_read_fd<I: LoadedIo>(
         Ok(i) if i < BOOT_MAX_FDS && proc.fds[i].is_some() => i,
         _ => return Ok(-LINUX_EBADF),
     };
-    let from = match proc.fds[idx] {
-        Some(LinuxFd::PipeRead(pipe)) => Some((pipe, false)),
-        Some(LinuxFd::Fifo { pipe, file, end }) if end.reads() => {
-            let Some(Some(file)) = proc.files.get(file) else {
-                return Ok(-LINUX_EBADF);
-            };
-            Some((pipe, file.is_secret))
-        }
-        _ => None,
-    };
-    if let Some((p_idx, secret)) = from {
-        if want == 0 {
-            return Ok(0);
-        }
-        let Some(pipe) = proc.pipes.get_mut(p_idx).and_then(Option::as_mut) else {
-            return Ok(-LINUX_EBADF);
-        };
-        let had_room = pipe.has_room();
-        if pipe.pos < pipe.buf.len() {
-            let next = pipe.next_read();
-            let take = want.min(next.len());
-            if take == 0 {
-                return Ok(0);
-            }
-            let Some(bytes) = pipe.buf.get(next.start..next.start + take) else {
-                return Ok(-LINUX_EIO);
-            };
-            if secret
-                && let Err(errno) =
-                    label_before_read(&mut proc.warden, services, LabelSource::Secret, budget)
-            {
-                return Ok(errno);
-            }
-            if let Err(errno) = linux_write_user(enter, buf_va, bytes)? {
-                return Ok(errno);
-            }
-            // What is left of a message is lost.
-            pipe.pos = if pipe.messages {
-                next.end
-            } else {
-                next.start + take
-            };
-            if pipe.pos >= pipe.buf.len() {
-                pipe.buf = Vec::new();
-                pipe.pos = 0;
-            }
-            proc.was_read(p_idx, had_room);
-            return Ok(take as i64);
-        }
-        return Ok(if pipe.writers == 0 { 0 } else { -LINUX_EAGAIN });
-    }
     if matches!(proc.fds[idx], Some(LinuxFd::Zone { .. })) {
         let place = (buf_va, want, explicit_off);
         return zone_files::read(enter, proc, services, idx, place, budget);
@@ -18008,7 +18119,48 @@ fn linux_write_fd<I: LoadedIo>(
             // Linux dates even a write from where the program has nothing.
             *owed = Owed::Bytes;
             file.stat.times = times;
-            if end > buf.len() {
+            if start >= buf.len() {
+                // A fragmented download can otherwise require both the old
+                // run and an almost equally large replacement on every write.
+                // Reserve only up to the small-file limit. No existing byte
+                // is a destination, so a failed copy can discard the tail.
+                let old = buf.len();
+                if end > buf.capacity() {
+                    let capacity = end.next_power_of_two().min(EXT4_MAX_FILE_BYTES);
+                    // On a growing stream the penultimate run would still
+                    // have to be live when we ask for the final one. Ask
+                    // while the old run is at most a quarter of that size.
+                    // The last run also backs writes past the small-file limit.
+                    let reserve = if start == old
+                        && buf.capacity() == EXT4_MAX_FILE_BYTES / 4
+                        && capacity == EXT4_MAX_FILE_BYTES / 2
+                    {
+                        EXT4_MAX_FILE_BYTES
+                    } else {
+                        capacity
+                    };
+                    if budget.charge().is_err() {
+                        return Ok(-LINUX_ENOMEM);
+                    }
+                    // A shorter run may still hold this write. Charge each
+                    // attempt and never fall back on a budget refusal.
+                    if buf.try_reserve_exact(reserve - old).is_err()
+                        && (reserve == capacity
+                            || budget.charge().is_err()
+                            || buf.try_reserve_exact(capacity - old).is_err())
+                    {
+                        return Ok(-LINUX_ENOMEM);
+                    }
+                }
+                buf.resize(end, 0);
+                let copied = linux_read_user(enter, buf_va, &mut buf[start..end]);
+                if !matches!(copied, Ok(Ok(()))) {
+                    buf.truncate(old);
+                }
+                if let Err(errno) = copied? {
+                    return Ok(errno);
+                }
+            } else if end > buf.len() {
                 let Some(mut grown) = alloc_zeroed_buf(end, budget) else {
                     return Ok(-LINUX_ENOMEM);
                 };
@@ -19074,7 +19226,11 @@ fn linux_datagram_call<I: LoadedIo>(
     // Its own sending is news to a socket, as is the end that it makes itself.
     let news = match (call, told) {
         (LinuxSyscall::Sendto | LinuxSyscall::Sendmsg, Some(0..)) => DATAGRAM_SENT,
-        (LinuxSyscall::Shutdown, Some(0)) if args[1] as i32 == 1 => DATAGRAM_SENT,
+        (LinuxSyscall::Shutdown, Some(0))
+            if args[1] as i32 == linux_abi::common::shutdown::SHUT_WR =>
+        {
+            DATAGRAM_SENT
+        }
         (LinuxSyscall::Shutdown, Some(0)) => ANY_NEWS,
         _ => 0,
     };
@@ -19345,7 +19501,7 @@ fn linux_recvfrom<I: LoadedIo>(
         if parts.iter().all(|part| part.1 == 0) {
             return Ok((0, result_flags));
         }
-        let n = linux_read_message(enter, proc, pipe, parts)?;
+        let n = linux_read_pipe(enter, proc, services, (pipe, false), parts, budget)?;
         if n >= 0 && (n as usize) < whole {
             result_flags |= LINUX_MSG_TRUNC as u32;
         }
@@ -20794,6 +20950,30 @@ impl calls::Caller for GuestCaller<'_, '_> {
             .map(|task| &mut task.settings)
     }
 
+    fn thread_by_tid(&mut self, tid: u32) -> Option<process_calls::Thread> {
+        let parked = self.proc.parked.iter().map(|p| &p.task);
+        let groups = core::iter::once(&self.proc.task)
+            .chain(parked)
+            .map(|p| (p.pid, p.settings.thread));
+        let others = self.proc.siblings.iter().map(|s| (s.pid, s.thread));
+        groups
+            .chain(others)
+            .find_map(|(pid, task)| (task.tid(pid) == u64::from(tid)).then_some(task))
+    }
+
+    fn wait_futex(&mut self, key: calls::FutexWait, until: Option<u64>) -> Option<i64> {
+        let wait = LinuxWait {
+            futex: Some(key),
+            until,
+            ..LinuxWait::default()
+        };
+        (until.is_some() || self.proc.may_wait).then(|| self.proc.must_wait(wait))
+    }
+
+    fn wake_futex(&mut self, wake: &mut calls::Wake) {
+        self.proc.wake_futex(wake);
+    }
+
     fn is_process(&self, pid: u32) -> bool {
         let (pids, count) = self.proc.processes();
         pids[..count].contains(&u64::from(pid))
@@ -21052,7 +21232,14 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
                 linux_write_fd(enter, proc, io, fd, va, len, at, budget)
             });
         }
-        match proc.fds.get(index) {
+        let source = match proc.fds.get(index) {
+            Some(&Some(LinuxFd::PipeRead(pipe))) => Some((pipe, false)),
+            Some(&Some(LinuxFd::Fifo { pipe, file, end })) if end.reads() => {
+                let Some(Some(file)) = proc.files.get(file) else {
+                    return Ok(-LINUX_EBADF);
+                };
+                Some((pipe, file.is_secret))
+            }
             Some(&Some(LinuxFd::UnixSocket { rx_pipe, .. }))
                 if proc
                     .pipes
@@ -21060,10 +21247,7 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
                     .and_then(Option::as_ref)
                     .is_some_and(|pipe| pipe.messages) =>
             {
-                if parts.iter().all(|part| part.1 == 0) {
-                    return Ok(0);
-                }
-                return linux_read_message(enter, proc, rx_pipe, parts);
+                Some((rx_pipe, false))
             }
             Some(Some(LinuxFd::UnixSocket { .. } | LinuxFd::TcpSocket { .. })) => {
                 // One readv takes one prefix, even across several iovecs.
@@ -21077,7 +21261,10 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
                     budget,
                 );
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(source) = source {
+            return linux_read_pipe(enter, proc, services.as_deref_mut(), source, parts, budget);
         }
         part_by_part(at, parts, |at, (va, len)| {
             let (io, at) = (services.as_deref_mut(), at.map(|at| at as usize));
@@ -21157,6 +21344,10 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
         self.proc.numbers_end() as u32
     }
 
+    fn reserved(&self, fd: u32) -> bool {
+        self.proc.task.descriptors.reserved(fd as usize)
+    }
+
     fn flags(&self, fd: u32) -> Option<u64> {
         let file = self.proc.file_of(fd.into())?;
         let waits = self.proc.nonblock >> file & 1 == 0;
@@ -21168,7 +21359,7 @@ impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
         if let Some(file) = self.file(fd) {
             let never = flags & LINUX_O_NONBLOCK != 0;
             self.proc.nonblock &= !(1 << file);
-            self.proc.nonblock |= u16::from(never) << file;
+            self.proc.nonblock |= u32::from(never) << file;
             self.proc.kept[file] = (flags & !LINUX_O_NONBLOCK) as u32;
         }
     }
@@ -23448,10 +23639,12 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                 ..
             })) = proc.fds.get_mut(idx)
             {
-                if args[1] <= 2 {
-                    // Each time, even if there was nothing left to end.
-                    proc.sets.news(idx as u64, ANY_NEWS);
-                }
+                let (_, writes) = match shutdown_directions(args[1]) {
+                    Ok(directions) => directions,
+                    Err(errno) => return Ok(errno),
+                };
+                // Each time, even if there was nothing left to end.
+                proc.sets.news(idx as u64, ANY_NEWS);
                 if let Some(end) = proc.pipes[rx_pipe].as_mut().and_then(|p| p.stream.as_mut()) {
                     let change = match end.shutdown(args[1]) {
                         Ok(change) => change,
@@ -23470,35 +23663,32 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                     }
                     return Ok(0);
                 }
-                return match args[1] {
-                    0 => Ok(0),
-                    1 | 2 => {
-                        if !*shutdown_wr {
-                            *shutdown_wr = true;
-                            if let Some(pipe) = proc.pipes.get_mut(tx_pipe).and_then(Option::as_mut)
-                            {
-                                pipe.writers = pipe.writers.saturating_sub(1);
-                                if pipe.readers == 0 && pipe.writers == 0 {
-                                    proc.pipes[tx_pipe] = None;
-                                }
-                            }
+                if !writes {
+                    return Ok(0);
+                }
+                if !*shutdown_wr {
+                    *shutdown_wr = true;
+                    if let Some(pipe) = proc.pipes.get_mut(tx_pipe).and_then(Option::as_mut) {
+                        pipe.writers = pipe.writers.saturating_sub(1);
+                        if pipe.readers == 0 && pipe.writers == 0 {
+                            proc.pipes[tx_pipe] = None;
                         }
-                        proc.tell_peer((rx_pipe, tx_pipe), ANY_NEWS);
-                        Ok(0)
                     }
-                    _ => Ok(-LINUX_EINVAL),
-                };
+                }
+                proc.tell_peer((rx_pipe, tx_pipe), ANY_NEWS);
+                return Ok(0);
             }
             let entry = match proc.fd_mut(args[0]) {
                 Ok(f) => f,
                 Err(e) => return Ok(e),
             };
             if !matches!(entry, LinuxFd::TcpSocket { .. }) {
-                return Ok(-LINUX_EINVAL);
+                return Ok(-LINUX_ENOTSOCK);
             }
-            if args[1] <= 2 {
-                proc.sets.news(idx as u64, ANY_NEWS);
+            if let Err(errno) = shutdown_directions(args[1]) {
+                return Ok(errno);
             }
+            proc.sets.news(idx as u64, ANY_NEWS);
             Ok(linux_shutdown_stream(
                 proc,
                 services,
@@ -23513,15 +23703,21 @@ fn linux_dispatch_syscall<I: LoadedIo>(
     }
 }
 
-/// Read one message of a pair of sockets that keeps them apart. It fills all of
-/// `parts` in turn, and the next message waits for the next read.
+/// One read or readv takes one prefix of a pipe, FIFO or message. A
+/// fault copying a subsequent part leaves a byte stream queued, even
+/// though earlier parts may have reached user memory.
 #[inline(never)]
-fn linux_read_message(
+fn linux_read_pipe<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    rx_pipe: usize,
+    services: Option<&mut I>,
+    (rx_pipe, secret): (usize, bool),
     parts: &[Part],
+    budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
+    if parts.iter().all(|part| part.1 == 0) {
+        return Ok(0);
+    }
     let Some(pipe) = proc.pipes.get_mut(rx_pipe).and_then(Option::as_mut) else {
         return Ok(-LINUX_EBADF);
     };
@@ -23530,13 +23726,25 @@ fn linux_read_message(
     }
     let had_room = pipe.has_room();
     let next = pipe.next_read();
-    let end = next.end;
-    let Some(message) = pipe.buf.get(next) else {
+    let Some(bytes) = pipe.buf.get(next.clone()) else {
         return Ok(-LINUX_EIO);
     };
-    let copied = linux_fill_parts(enter, parts, 0, message)?;
-    // The pair loses the rest of this message even on a copy fault.
-    pipe.pos = end;
+    if secret
+        && let Err(errno) =
+            label_before_read(&mut proc.warden, services, LabelSource::Secret, budget)
+    {
+        return Ok(errno);
+    }
+    let copied = linux_fill_parts(enter, parts, 0, bytes)?;
+    pipe.pos = if pipe.messages {
+        // A message socket loses the rest of this message even on a fault.
+        next.end
+    } else {
+        match copied {
+            Ok(count) => next.start + count,
+            Err(errno) => return Ok(errno),
+        }
+    };
     if pipe.pos >= pipe.buf.len() {
         pipe.buf = Vec::new();
         pipe.pos = 0;
@@ -23655,9 +23863,15 @@ fn linux_call<I: LoadedIo>(
     if let (Some(flags), Ok(number)) = (linux_new_fd_flags(call, &args), usize::try_from(ret)) {
         proc.flag_fd(number, flags);
     }
-    // The open has its flags and descriptor already. The waiting process
-    // cannot use the descriptor until another opening meets this one.
-    if let Some(wait) = proc.wait.take_if(|w| w.joining.is_some()) {
+    // The opening has its flags. Keep its number out of reach of the
+    // other threads sharing this table until the opener returns.
+    if let Some(wait) = proc.wait.take_if(|w| w.joining.is_some())
+        && let Some((number, slot)) = wait.joining
+    {
+        if proc.task.descriptors.file(number) != Some(slot) {
+            return Err("reason=loaded_process");
+        }
+        proc.task.descriptors.files[number] = Descriptors::RESERVED;
         return Ok(LinuxTurn::Wait(LinuxWake::Files(stop, wait)));
     }
     if ret == -LINUX_EAGAIN && proc.may_wait {
@@ -23677,6 +23891,21 @@ fn linux_call<I: LoadedIo>(
     Ok(LinuxTurn::Return(ret))
 }
 
+/// A TID store is a user access after creation. A fault cannot unwind
+/// the new task. Only a successful clear wakes a waiter. Frame failures
+/// still end the instance.
+fn linux_store_tid(
+    enter: &mut LoadedEntry<'_>,
+    address: u64,
+    value: u32,
+) -> Result<bool, &'static str> {
+    match linux_write_user(enter, address, &value.to_le_bytes())? {
+        Ok(()) => Ok(true),
+        Err(errno) if errno == -LINUX_EFAULT => Ok(false),
+        Err(_) => Err("reason=loaded_memory"),
+    }
+}
+
 /// One of Frame's steps that moves a program and has no other answer.
 fn linux_move(enter: &mut LoadedEntry<'_>, step: LoadedStep<'_>) -> Result<(), &'static str> {
     match enter(step)? {
@@ -23689,7 +23918,8 @@ fn linux_move(enter: &mut LoadedEntry<'_>, step: LoadedStep<'_>) -> Result<(), &
 fn linux_cpu_now(enter: &mut LoadedEntry<'_>) -> Result<(u64, u64), &'static str> {
     match enter(LoadedStep::CpuClock)? {
         LoadedStop::CpuClock { now, user } if user <= now => Ok((now, user)),
-        _ => Err("reason=clock"),
+        LoadedStop::CpuClock { .. } => Err("reason=clock_user_ahead"),
+        _ => Err("reason=clock_stop"),
     }
 }
 
@@ -23712,11 +23942,11 @@ impl LinuxProcState {
         let mut usage = self.task.usage;
         if let Some((start, before)) = self.cpu_since {
             let (end, after) = linux_cpu_now(enter)?;
-            let user_ns = after.checked_sub(before).ok_or("reason=clock")?;
-            let system_ns = end
-                .checked_sub(start)
-                .and_then(|elapsed| elapsed.checked_sub(user_ns))
-                .ok_or("reason=clock")?;
+            let user_ns = after.checked_sub(before).ok_or("reason=clock_user_back")?;
+            let elapsed = end.checked_sub(start).ok_or("reason=clock_turn_back")?;
+            let system_ns = elapsed
+                .checked_sub(user_ns)
+                .ok_or("reason=clock_overcharge")?;
             let used = process_calls::CpuTime { user_ns, system_ns };
             usage.own = usage.own.plus(used);
         }
@@ -23730,9 +23960,89 @@ impl LinuxProcState {
     }
 }
 
+/// Activate the chosen task. If it belongs to a parked group, install
+/// that group first. The task displaced inside that group did not run:
+/// it keeps its wait and its place in the line.
+fn linux_switch(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    next: usize,
+    leaves: Option<LinuxWake>,
+) -> Result<LinuxWake, &'static str> {
+    if next < proc.parked.len() {
+        return linux_swap_process(enter, proc, next, leaves);
+    }
+    let at = next - proc.parked.len();
+    let saved = proc.siblings.get(at).ok_or("reason=loaded_process")?;
+    let pid = saved.pid;
+    if pid == proc.task.pid {
+        return linux_switch_thread(enter, proc, at, leaves, None);
+    }
+    let group = proc
+        .parked
+        .iter()
+        .position(|p| p.task.pid == pid)
+        .ok_or("reason=loaded_process")?;
+    let order = proc.order[proc.parked[group].slot];
+    let displaced = linux_swap_process(enter, proc, group, leaves)?;
+    linux_switch_thread(enter, proc, at, Some(displaced), Some(order))
+}
+
+/// Only exchange task-local state. A task whose exit made room for a
+/// sibling has no new slot and contributes no waitable child.
+fn linux_switch_thread(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    at: usize,
+    leaves: Option<LinuxWake>,
+    order: Option<u64>,
+) -> Result<LinuxWake, &'static str> {
+    const ERR: &str = "reason=loaded_process";
+    proc.pause_cpu(enter)?;
+    let slot = proc
+        .siblings
+        .get(at)
+        .filter(|s| s.pid == proc.task.pid)
+        .ok_or(ERR)?
+        .slot;
+    linux_move(
+        enter,
+        LoadedStep::SwitchThread {
+            slot,
+            ending: leaves.is_none(),
+        },
+    )?;
+    let mut next = proc.siblings.remove(at);
+    let task = &mut proc.task;
+    task.settings
+        .thread
+        .switch(&mut next.thread, task.usage.own);
+    core::mem::swap(&mut task.peer, &mut next.peer);
+    task.signals.switch(&mut next.signals);
+    core::mem::swap(&mut task.moved, &mut next.moved);
+    core::mem::swap(&mut task.fs_base, &mut next.fs_base);
+    core::mem::swap(&mut task.gs_base, &mut next.gs_base);
+    proc.turn = 0;
+    if let Some(address) = task.settings.thread.set_tid.take() {
+        let tid = task.settings.thread.tid(task.pid);
+        linux_store_tid(enter, address, tid as u32)?;
+    }
+    let Some(wake) = leaves else {
+        return Ok(next.wake);
+    };
+    let woke = core::mem::replace(&mut next.wake, wake);
+    if let Some(place) = order {
+        proc.order[slot] = place;
+    } else {
+        proc.last_in_line(slot);
+    }
+    proc.siblings.push(next);
+    Ok(woke)
+}
+
 /// Bring the parked process `next` into the window. The one in it, if there
 /// is one, takes its place, at the end of the line.
-fn linux_switch(
+fn linux_swap_process(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     next: usize,
@@ -23749,6 +24059,7 @@ fn linux_switch(
     };
     let woke = core::mem::replace(&mut next.wake, wake);
     // In the room of the one just taken out.
+    proc.last_in_line(slot);
     proc.parked.push(next);
     Ok(woke)
 }
@@ -23767,8 +24078,12 @@ fn linux_go_on(
         LinuxWake::Return(ret) => Ok((signal::linux_deliver(enter, proc, ret, false)?, None)),
         LinuxWake::Tick => Ok((signal::linux_after_tick(enter, proc)?, None)),
         LinuxWake::Files(call, wait) => {
-            if let Some((number, _)) = wait.joining {
+            if let Some((number, slot)) = wait.joining {
+                if !proc.task.descriptors.reserved(number) {
+                    return Err("reason=loaded_process");
+                }
                 let value = if proc.has_found(&wait, 0) {
+                    proc.task.descriptors.files[number] = slot as u8;
                     number as u64
                 } else {
                     proc.cancel_fifo_open(&wait);
@@ -23912,8 +24227,105 @@ fn linux_await<I: LoadedIo>(
     if own.is_some_and(for_file) {
         return Ok((None, true));
     }
-    let next = proc.parked.iter().position(|parked| for_file(&parked.wake));
+    let next = proc.oldest(|wake, _, _, _| for_file(wake));
     next.map(|next| (Some(next), true)).ok_or(ERR)
+}
+
+/// Start a task in the same address space, after policy and signal checks.
+/// Neither a failed reservation nor a refused stack publishes a TID.
+#[inline(never)]
+fn linux_clone(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    args: [u64; 6],
+    budget: &mut AllocBudget,
+) -> Result<LinuxTurn, &'static str> {
+    let start = match process_calls::ThreadStart::parse(proc.isa, args) {
+        Err(errno) => return Ok(LinuxTurn::Return(errno)),
+        Ok(None) => {
+            return match linux_clone_makes(args[0]) {
+                Some(how) => linux_fork(enter, proc, args[1], how, budget),
+                None => Ok(LinuxTurn::Return(-LINUX_ENOSYS)),
+            };
+        }
+        Ok(Some(start)) => start,
+    };
+    let tid = proc.next_pid;
+    let live = proc.occupied() + 2;
+    let Some(slot) = proc
+        .free_slot()
+        .filter(|_| live <= LOADED_SPARES && tid <= i32::MAX as u64)
+    else {
+        return Ok(LinuxTurn::Return(-LINUX_EAGAIN));
+    };
+    if budget.charge().is_err()
+        || proc.siblings.try_reserve(1).is_err()
+        || proc.signals.make_room(live, budget).is_err()
+    {
+        return Ok(LinuxTurn::Return(-LINUX_ENOMEM));
+    }
+    let peer = proc.new_peer()?;
+    let step = LoadedStep::Thread {
+        slot,
+        stack: start.stack,
+        tls: start.tls,
+    };
+    match enter(step)? {
+        LoadedStop::MemoryOk(0) => {}
+        LoadedStop::MemoryDenied => return Ok(LinuxTurn::Return(-LINUX_EFAULT)),
+        _ => return Err("reason=loaded_process"),
+    }
+    proc.next_pid += 1;
+    proc.siblings.push(LinuxSibling {
+        pid: proc.task.pid,
+        slot,
+        thread: process_calls::Thread::new(tid, start),
+        peer: Some(peer),
+        signals: proc.task.signals.sibling(),
+        moved: 0,
+        fs_base: start.tls.unwrap_or(proc.task.fs_base),
+        gs_base: proc.task.gs_base,
+        wake: LinuxWake::Return(0),
+    });
+    proc.last_in_line(slot);
+    if let Some(address) = start.parent_tid {
+        linux_store_tid(enter, address, tid as u32)?;
+    }
+    Ok(LinuxTurn::Return(tid as i64))
+}
+
+/// A raw exit with at least one survivor. Transfer the window to a
+/// survivor of this process before scheduling any other group. It might
+/// itself be blocked, including on the word the exiting task just cleared.
+#[inline(never)]
+fn linux_end_thread(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    code: u8,
+) -> Result<LinuxTurn, &'static str> {
+    let task = proc.task.settings.thread;
+    let pid = proc.task.pid;
+    if task.tid(pid) == pid {
+        proc.task.leader_code = code;
+    }
+    if task.clear_tid != 0 && linux_store_tid(enter, task.clear_tid, 0)? {
+        proc.wake_futex(&mut calls::Wake::clear(task.clear_tid));
+    }
+    proc.signals.end_thread(task.tid(pid));
+    let at = proc
+        .siblings
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.pid == pid)
+        .min_by_key(|(_, s)| proc.order[s.slot])
+        .map(|(at, _)| at)
+        .ok_or("reason=loaded_process")?;
+    let wake = linux_switch_thread(enter, proc, at, None, None)?;
+    Ok(if proc.is_ready(&proc.task, &wake) {
+        LinuxTurn::Woke(wake)
+    } else {
+        LinuxTurn::Wait(wake)
+    })
 }
 
 /// What a new process has for memory, and whether its parent waits for it.
@@ -23939,16 +24351,21 @@ fn linux_fork(
     budget: &mut AllocBudget,
 ) -> Result<LinuxTurn, &'static str> {
     let ended = proc.ended.iter().flatten().count();
+    // Copying a vfork loan back would discard writes of any other task
+    // in the lending group. The loan needs exclusive use of its memory.
+    if how == LinuxFork::Lend && proc.has_sibling() {
+        return Ok(LinuxTurn::Return(-LINUX_EAGAIN));
+    }
     // One spare stays free, or no process could start a program.
     let slot = proc
         .free_slot()
-        .filter(|_| proc.parked.len() + 2 <= LOADED_SPARES)
+        .filter(|_| proc.occupied() + 2 <= LOADED_SPARES)
         .filter(|_| proc.parked.len() + 1 + ended < MAX_CHILDREN);
     let Some(slot) = slot else {
         return Ok(LinuxTurn::Return(-LINUX_EAGAIN));
     };
     let (pids, count) = proc.processes();
-    let (pid, live) = (proc.next_pid, proc.parked.len() + 2);
+    let (pid, live) = (proc.next_pid, proc.occupied() + 2);
     if budget.charge().is_err()
         || proc.parked.try_reserve(1).is_err()
         || !proc.shown.reserve(proc.task.pid, &pids[..count], budget)
@@ -23966,14 +24383,18 @@ fn linux_fork(
         _ => return Err("reason=loaded_process"),
     }
     proc.next_pid += 1;
-    proc.shown.fork(pid, proc.now);
+    proc.shown.fork(pid, proc.now, proc.task.peer);
+    proc.last_in_line(slot);
     proc.parked.push(LinuxParked {
         task: LinuxTask {
             pid,
             ppid: proc.task.pid,
+            peer: None,
+            leader_code: 0,
             usage: process_calls::Usage::default(),
             signals: proc.task.signals.fork(),
             settings: proc.task.settings.anew(),
+            descriptors: proc.task.descriptors.inherited(),
             ..proc.task.clone()
         },
         slot,
@@ -23988,8 +24409,7 @@ fn linux_fork(
     linux_switch(enter, proc, next, Some(wake)).map(LinuxTurn::Woke)
 }
 
-/// Which process the `clone` with `flags` makes, if it makes one at all. Threads
-/// are not supported.
+/// Process forms of `clone` after separating thread requests.
 fn linux_clone_makes(flags: u64) -> Option<LinuxFork> {
     match flags {
         LINUX_SIGCHLD => Some(LinuxFork::Copy),
@@ -24030,13 +24450,15 @@ fn linux_share_back(
     Ok(true)
 }
 
-/// Let the process go on that waits for the one in the window, whether or not it
-/// lent its memory: its call returns the child.
+/// A child copied with CLONE_VFORK can run alongside the caller's
+/// siblings. If a sibling ran, the caller now waits in a thread slot.
 fn linux_release_lender(proc: &mut LinuxProcState) {
     let pid = proc.task.pid;
-    for parked in &mut proc.parked {
-        if matches!(parked.wake, LinuxWake::Vfork { child, .. } if child == pid) {
-            parked.wake = LinuxWake::Return(pid);
+    let waits = proc.parked.iter_mut().map(|p| &mut p.wake);
+    for wake in waits.chain(proc.siblings.iter_mut().map(|s| &mut s.wake)) {
+        if matches!(*wake, LinuxWake::Vfork { child, .. } if child == pid) {
+            *wake = LinuxWake::Return(pid);
+            break;
         }
     }
 }
@@ -24089,6 +24511,8 @@ fn linux_end_child<I: LoadedIo>(
         return Err(ERR);
     }
     // It is no one's child now, and no signal reaches it.
+    proc.retire_siblings();
+    proc.signals.end_thread(proc.task.settings.thread.tid(pid));
     proc.task.ppid = INIT_PID;
     proc.task.signals = signal_calls::Signals::default();
     proc.signals.end(pid);
@@ -24128,6 +24552,9 @@ fn linux_end_others(
     }
     while let Some(LinuxParked { slot, .. }) = proc.parked.pop() {
         linux_move(enter, LoadedStep::Discard { slot })?;
+    }
+    if proc.has_sibling() {
+        linux_move(enter, LoadedStep::EndThreads)?;
     }
     Ok(())
 }
@@ -24361,6 +24788,9 @@ fn linux_execve<I: LoadedIo>(
         return refuse(errno);
     }
     linux_move(enter, LoadedStep::Replace { slot })?;
+    proc.retire_siblings();
+    let pid = proc.task.pid;
+    proc.signals.lead(proc.task.settings.thread.tid(pid), pid);
     let (image, mmap, restorer) = (composed.image, composed.mmap, composed.restorer);
     drop(composed);
     proc.task.runs(image, window, mmap, restorer);
@@ -24762,6 +25192,18 @@ fn run_linux_instance<I: LoadedIo>(
                 }
             }
         }
+        if let Some(status) = code
+            && decode_linux_syscall(isa, nr) == Some(LinuxSyscall::Exit)
+            && proc.has_sibling()
+        {
+            let next = linux_end_thread(enter, proc, status)
+                .and_then(|turn| linux_turn(enter, proc, turn, services.as_deref_mut(), budget));
+            match next {
+                Ok(next) => (stop, again) = next,
+                Err(reason) => break Err(reason),
+            }
+            continue;
+        }
         if let Some(code) = code
             && proc.task.pid != thread
         {
@@ -24829,10 +25271,7 @@ fn run_linux_instance<I: LoadedIo>(
         let turn = match decode_linux_syscall(isa, nr) {
             Some(LinuxSyscall::Fork) => linux_fork(enter, proc, 0, LinuxFork::Copy, budget),
             Some(LinuxSyscall::Vfork) => linux_fork(enter, proc, 0, LinuxFork::Lend, budget),
-            Some(LinuxSyscall::Clone) => match linux_clone_makes(args[0]) {
-                Some(how) => linux_fork(enter, proc, args[1], how, budget),
-                None => Ok(LinuxTurn::Return(-LINUX_ENOSYS)),
-            },
+            Some(LinuxSyscall::Clone) => linux_clone(enter, proc, args, budget),
             Some(LinuxSyscall::Wait4) => linux_wait4(enter, proc, &args, stop),
             Some(LinuxSyscall::RtSigreturn) => {
                 signal::linux_sigreturn(enter, proc).map(LinuxTurn::Stopped)
@@ -28991,6 +29430,9 @@ mod tests {
         Retire,
         Kill,
         Fork(usize, u64),
+        Thread(usize, u64),
+        SwitchThread(usize, bool),
+        EndThreads,
         Share(usize),
         Swap(usize),
         Replace(usize),
@@ -30391,6 +30833,9 @@ mod tests {
                 | LoadedStep::SetGsBase(_)
                 | LoadedStep::Machine(_)
                 | LoadedStep::Fork { .. }
+                | LoadedStep::Thread { .. }
+                | LoadedStep::SwitchThread { .. }
+                | LoadedStep::EndThreads
                 | LoadedStep::Share { .. }
                 | LoadedStep::Swap { .. }
                 | LoadedStep::Replace { .. }
@@ -31426,6 +31871,13 @@ mod tests {
 
     /// A Linux process under the policy of `io`, without a program: a test calls the kernel for it.
     fn lone_linux_proc(io: &SimLoadedIo, budget: &mut AllocBudget) -> Vec<LinuxProcState> {
+        try_lone_linux_proc(io, budget).unwrap()
+    }
+
+    fn try_lone_linux_proc(
+        io: &SimLoadedIo,
+        budget: &mut AllocBudget,
+    ) -> Result<Vec<LinuxProcState>, &'static str> {
         let image = LoadedImage {
             spans: [None; LOADED_SPANS],
             stack: WINDOW.base,
@@ -31441,7 +31893,26 @@ mod tests {
         let place = (image, (0, 0), None, WINDOW);
         let random = fos_kernel_crypto::csprng::BootCsprng::from_boot_seed(Some([0x3C; 32]));
         let random = Some(random.unwrap().spawn_process_rng(9, b"test"));
-        alloc_linux_proc_state(who, place, shown, io.os_release(), random, budget).unwrap()
+        alloc_linux_proc_state(who, place, shown, io.os_release(), random, budget)
+    }
+
+    #[test]
+    fn fos_0wt7_no_process_starts_with_a_partial_table() {
+        let io = SimLoadedIo::new(b"");
+        let mut full = AllocBudget::unlimited();
+        let processes = lone_linux_proc(&io, &mut full);
+        let first = &processes[0];
+        assert_eq!(first.fds.len(), 32);
+        assert_eq!(first.files.len(), 32);
+        assert_eq!(first.fds.iter().flatten().count(), 3);
+        assert!(first.files.iter().all(Option::is_none));
+        assert!(full.allocations >= 2);
+        for nth in 1..=full.allocations {
+            for mut budget in [AllocBudget::fail_on(nth), AllocBudget::fail_from(nth)] {
+                let refusal = try_lone_linux_proc(&io, &mut budget).err();
+                assert_eq!(refusal, Some("reason=loaded_memory"), "{budget:?}");
+            }
+        }
     }
 
     /// Fork copies the parent's /proc entry, even with no executable on disk.
@@ -31565,13 +32036,15 @@ mod tests {
         let io = SimLoadedIo::new(b"");
         let proc = &mut lone_linux_proc(&io, budget)[0];
         proc.cpu_since = Some((100, 30));
-        for stop in [
-            LoadedStop::CpuClock { now: 99, user: 31 },
-            LoadedStop::CpuClock { now: 102, user: 29 },
-            LoadedStop::CpuClock { now: 102, user: 33 },
-            LoadedStop::Time(103),
+        let sample = |now, user| LoadedStop::CpuClock { now, user };
+        for (stop, reason) in [
+            (sample(99, 31), "reason=clock_turn_back"),
+            (sample(102, 29), "reason=clock_user_back"),
+            (sample(102, 33), "reason=clock_overcharge"),
+            (sample(102, 103), "reason=clock_user_ahead"),
+            (LoadedStop::Time(103), "reason=clock_stop"),
         ] {
-            assert_eq!(proc.pause_cpu(&mut |_| Ok(stop)), Err("reason=clock"));
+            assert_eq!(proc.pause_cpu(&mut |_| Ok(stop)), Err(reason));
             assert_eq!(proc.cpu_since, Some((100, 30)));
             assert_eq!(proc.task.usage, process_calls::Usage::default());
         }
@@ -32143,6 +32616,23 @@ mod tests {
             [fd, WINDOW.base, len as u64, 0, 0, 0]
         }
 
+        /// Interrupt a blocked syscall at its actual saved instruction. A
+        /// partial transfer returns once and cannot restart in the next call.
+        fn interrupt(&mut self, wake: LinuxWake, expected: i64) {
+            let mut deliveries = 0;
+            let mut interrupted = |step: LoadedStep<'_>| match step {
+                LoadedStep::AfterLinuxSyscall(ret) => {
+                    deliveries += 1;
+                    Ok(LoadedStop::Time(ret))
+                }
+                _ => Err("unexpected delivery"),
+            };
+            let stopped = signal::linux_interrupt(&mut interrupted, self.proc, &wake);
+            assert_eq!(stopped, Ok(LoadedStop::Time(expected as u64)));
+            assert_eq!(deliveries, 1);
+            assert_eq!(self.proc.task.moved, 0);
+        }
+
         fn file_wait(
             &mut self,
             io: &mut SimLoadedIo,
@@ -32489,6 +32979,125 @@ mod tests {
         );
     }
 
+    /// A network reader fills a regular output file in pieces. Keep accepting
+    /// bytes in already funded space even if no new allocation is possible.
+    #[test]
+    fn fos_p3cu_fragmented_download_keeps_its_reserved_tail() {
+        use LinuxSyscall::{Fsync, Lseek, Openat, Write};
+        const CHUNK: usize = 8192;
+        let io = &mut SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let mut calls = PairCalls {
+            proc,
+            memory: [0; CHUNK],
+        };
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let a = WINDOW.base;
+        calls.memory[..12].copy_from_slice(b"/data/reply\0");
+        let make = [
+            here,
+            a,
+            LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_RDWR,
+            0o600,
+            0,
+            0,
+        ];
+        assert_eq!(calls.returns(io, Openat, make), 3);
+        let tell = [3, 0, LINUX_SEEK_CUR, 0, 0, 0];
+        let end = [3, 0, LINUX_SEEK_END, 0, 0, 0];
+        let write = |calls: &mut PairCalls<'_, CHUNK>, from, budget: &mut AllocBudget| {
+            let slot = calls.proc.file_of(3).unwrap();
+            linux_write_fd::<SimLoadedIo>(
+                &mut PairCalls::enter(&mut calls.memory),
+                calls.proc,
+                None,
+                slot as u64,
+                from,
+                CHUNK as u64,
+                None,
+                budget,
+            )
+            .unwrap()
+        };
+        // A refusal with no backing must still fail and keep the offset.
+        assert_eq!(
+            write(&mut calls, a, &mut AllocBudget::fail_from(1)),
+            -LINUX_ENOMEM
+        );
+        assert_eq!(calls.returns(io, Lseek, tell), 0);
+
+        let mut expected = std::vec::Vec::new();
+        for (byte, count) in [(0x13, CHUNK), (0x26, CHUNK), (0x79, 7777)] {
+            calls.memory.fill(byte);
+            if expected.len() == CHUNK {
+                // The shorter reservation is for a physical shortage only.
+                // A second charge would succeed, but the first was refused.
+                let mut once = AllocBudget::fail_on(1);
+                assert_eq!(write(&mut calls, a, &mut once), -LINUX_ENOMEM);
+                assert_eq!(once.allocations, 1);
+                assert_eq!(calls.returns(io, Lseek, tell), CHUNK as i64);
+                assert_eq!(calls.returns(io, Lseek, end), CHUNK as i64);
+            }
+            assert_eq!(
+                calls.returns(io, Write, [3, a, count as u64, 0, 0, 0]),
+                count as i64
+            );
+            expected.extend_from_slice(&calls.memory[..count]);
+        }
+        // The next chunk crosses the end of user memory only on its last
+        // copy. Bytes already copied must stay invisible.
+        calls.memory.fill(0x55);
+        assert_eq!(
+            write(&mut calls, a + 1, &mut AllocBudget::unlimited()),
+            -LINUX_EFAULT
+        );
+        assert_eq!(calls.returns(io, Lseek, tell), 24161);
+        assert_eq!(calls.returns(io, Lseek, end), 24161);
+
+        calls.memory.fill(0xa6);
+        let mut empty = AllocBudget::fail_from(1);
+        assert_eq!(write(&mut calls, a, &mut empty), CHUNK as i64);
+        assert_eq!(empty.allocations, 0);
+        expected.extend_from_slice(&calls.memory);
+        assert_eq!(calls.returns(io, Lseek, tell), 32353);
+        assert_eq!(calls.returns(io, Fsync, [3, 0, 0, 0, 0, 0]), 0);
+        let mut disk = std::vec![0; EXT4_MAX_FILE_BYTES];
+        assert_eq!(io.ext4_read_file("reply", &mut disk), Ok(expected.len()));
+        assert_eq!(&disk[..expected.len()], expected.as_slice());
+
+        // A 1-byte first packet and eleven full fragments left the output
+        // at 15841 bytes in a guest with another file held in memory. Deny
+        // all further allocations just before the next fragment arrives.
+        assert_eq!(
+            calls.returns(io, LinuxSyscall::Close, [3, 0, 0, 0, 0, 0]),
+            0
+        );
+        calls.memory[..12].copy_from_slice(b"/data/other\0");
+        assert_eq!(calls.returns(io, Openat, make), 3);
+        expected.clear();
+        for packet in 0..12 {
+            let size = if packet == 0 { 1 } else { 1440 };
+            calls.memory.fill(packet);
+            assert_eq!(
+                calls.returns(io, Write, [3, a, size as u64, 0, 0, 0]),
+                size as i64
+            );
+            expected.extend_from_slice(&calls.memory[..size]);
+        }
+        assert_eq!(calls.returns(io, Lseek, tell), 15841);
+        let mut pressure = AllocBudget::fail_from(1);
+        calls.memory.fill(0xd7);
+        assert_eq!(write(&mut calls, a + 1, &mut pressure), -LINUX_EFAULT);
+        assert_eq!(calls.returns(io, Lseek, end), 15841);
+        assert_eq!(write(&mut calls, a, &mut pressure), CHUNK as i64);
+        assert_eq!(pressure.allocations, 0);
+        expected.extend_from_slice(&calls.memory);
+        assert_eq!(calls.returns(io, Lseek, tell), expected.len() as i64);
+        assert_eq!(calls.returns(io, Fsync, [3, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(io.ext4_read_file("other", &mut disk), Ok(expected.len()));
+        assert_eq!(&disk[..expected.len()], expected.as_slice());
+    }
+
     /// Data belongs to this mount even after every descriptor has closed.
     /// An unlinked opening keeps its charge too. Failed growth, including a
     /// bad user slice, leaves both the old file and the opening intact.
@@ -32557,6 +33166,60 @@ mod tests {
         );
         calls.close(3);
         calls.proc.shm.retire().unwrap();
+    }
+
+    /// A zone can have more live files than any one process has open.
+    /// At its limit a new number for an existing file still works. A
+    /// refused opening must neither spend an edge nor release its watch.
+    #[test]
+    fn fos_0wt7_the_last_opening_keeps_its_flags_and_its_edge() {
+        use LinuxSyscall::{Dup, EpollCreate1, EpollPwait, Eventfd2, Fcntl, Read, Write};
+
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let io = &mut SimLoadedIo::new(b"");
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            proc.isa = isa;
+            let mut calls = PairCalls {
+                proc,
+                memory: [0; 96],
+            };
+            assert_eq!(calls.call(EpollCreate1, [0; 6]), 3);
+            for fd in 4..=31 {
+                assert_eq!(calls.call(Eventfd2, [0; 6]), fd, "{isa:?}, fd {fd}");
+            }
+            calls.adds(3, 31, LINUX_POLLIN | EPOLLET);
+            assert_eq!(calls.call(Dup, [31, 0, 0, 0, 0, 0]), 32);
+            let set = [32, LINUX_F_SETFL, LINUX_O_NONBLOCK, 0, 0, 0];
+            assert_eq!(calls.call(Fcntl, set), 0);
+            let flags = |fd| [fd, LINUX_F_GETFL, 0, 0, 0, 0];
+            let bit = LINUX_O_NONBLOCK as i64;
+            assert_eq!(calls.call(Fcntl, flags(31)) & bit, bit);
+            assert_eq!(calls.call(Fcntl, flags(15)) & bit, 0);
+            let read = [31, WINDOW.base, 8, 0, 0, 0];
+            assert_eq!(calls.returns(io, Read, read), -LINUX_EAGAIN);
+            calls.close(31);
+            calls.memory[..8].copy_from_slice(&1u64.to_le_bytes());
+            assert_eq!(calls.call(Write, [32, WINDOW.base, 8, 0, 0, 0]), 8);
+            assert_eq!(calls.call(EpollCreate1, [0; 6]), -LINUX_ENFILE);
+            assert_eq!(calls.told(io, 3), Some(LINUX_POLLIN));
+            let waits = [3, WINDOW.base, 1, 0, 0, 0];
+            assert_eq!(calls.returns(io, EpollPwait, waits), 0);
+            calls.close(32);
+            // Reuse both the number and the opening. The new counter is
+            // ready immediately but the previous watch has gone.
+            assert_eq!(calls.call(Eventfd2, [1, 0, 0, 0, 0, 0]), 31);
+            assert_eq!(calls.call(Fcntl, flags(31)) & bit, 0);
+            assert_eq!(calls.returns(io, EpollPwait, waits), 0);
+            assert_eq!(calls.call(Read, read), 8);
+            assert_eq!(&calls.memory[..8], &1u64.to_le_bytes());
+            let LinuxTurn::Wait(LinuxWake::Files(_, wait)) = calls.turn(io, Read, read, None)
+            else {
+                panic!("the new counter should block");
+            };
+            assert!(!calls.proc.has_found(&wait, 0));
+            assert_eq!(calls.call(Write, read), 8);
+            assert!(calls.proc.has_found(&wait, 0));
+        }
     }
 
     /// The opening table can fill before the process runs out of descriptor
@@ -32720,6 +33383,81 @@ mod tests {
         calls.close(4);
         calls.close(3);
         calls.proc.shm.retire().unwrap();
+    }
+
+    /// The same shared table that lets the writer open a FIFO must
+    /// keep its waiting reader private until that call returns.
+    #[test]
+    fn fos_8sgz_sibling_cannot_steal_a_fifo_open_in_progress() {
+        use LinuxSyscall::{Close, CloseRange, Dup3, Fcntl, Mknodat, Openat};
+        use linux_abi::common::errno::EBUSY;
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let make = [here, WINDOW.base, LINUX_S_IFIFO | 0o600, 0, 0, 0];
+        let open = |flags| [here, WINDOW.base, flags, 0, 0, 0];
+        let copy = [1, LINUX_F_DUPFD, 3, 0, 0, 0];
+        let flags = [3, LINUX_F_GETFD, 0, 0, 0, 0];
+        for abandoned in [false, true] {
+            let io = &mut SimLoadedIo::new(b"");
+            let budget = &mut AllocBudget::unlimited();
+            let proc = &mut lone_linux_proc(io, budget)[0];
+            let mut calls = PairCalls {
+                proc,
+                memory: [0; 128],
+            };
+            calls.memory[..8].copy_from_slice(b"/data/p\0");
+            assert_eq!(calls.returns(io, Mknodat, make), 0);
+            let reader = open(LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+            let LinuxTurn::Wait(wake @ LinuxWake::Files(..)) = calls.turn(io, Openat, reader, None)
+            else {
+                panic!("expected the reader to wait for a writer");
+            };
+            let child = calls.proc.task.descriptors.inherited();
+            assert_eq!(child.file(3), None);
+            assert!(!child.reserved(3));
+            assert!(!child.closes(3));
+            assert_eq!(calls.returns(io, Fcntl, copy), 4);
+            calls.close(4);
+            assert_eq!(calls.returns(io, Fcntl, flags), -LINUX_EBADF);
+            assert_eq!(calls.returns(io, Close, [3, 0, 0, 0, 0, 0]), -LINUX_EBADF);
+            assert_eq!(calls.returns(io, Dup3, [1, 3, 0, 0, 0, 0]), -EBUSY);
+            assert_eq!(calls.returns(io, CloseRange, [3, 3, 0, 0, 0, 0]), 0);
+            assert_eq!(calls.proc.free_number(0), Ok(4));
+            let write = open(LINUX_O_WRONLY | LINUX_O_NONBLOCK);
+            if abandoned {
+                let task = &calls.proc.task;
+                calls.proc.siblings.push(LinuxSibling {
+                    pid: task.pid,
+                    slot: 0,
+                    thread: task.settings.thread,
+                    peer: task.peer,
+                    signals: task.signals.sibling(),
+                    moved: 0,
+                    fs_base: task.fs_base,
+                    gs_base: task.gs_base,
+                    wake,
+                });
+                calls.proc.retire_siblings();
+                assert_eq!(calls.returns(io, Openat, write), -LINUX_ENXIO);
+            } else {
+                assert_eq!(calls.returns(io, Openat, write), 4);
+                calls.close(4);
+                assert_eq!(calls.returns(io, Fcntl, flags), -LINUX_EBADF);
+                let mut enter = |step: LoadedStep<'_>| match step {
+                    LoadedStep::CpuClock => Ok(LoadedStop::CpuClock { now: 1, user: 0 }),
+                    LoadedStep::Context(_) => Ok(LoadedStop::MemoryOk(0)),
+                    LoadedStep::AfterLinuxSyscall(3) => Ok(LoadedStop::Tick),
+                    _ => panic!("unexpected resumption of reader"),
+                };
+                let resumed = linux_go_on(&mut enter, calls.proc, wake, false, budget).unwrap();
+                assert!(matches!(resumed, (LoadedStop::Tick, None)));
+                assert_eq!(calls.returns(io, Fcntl, flags), 1);
+                calls.close(3);
+            }
+            assert_eq!(calls.returns(io, Fcntl, copy), 3);
+            calls.close(3);
+            assert!(calls.proc.pipes.iter().all(Option::is_none));
+            assert!(calls.proc.files.iter().all(Option::is_none));
+        }
     }
 
     /// A sleeping open counts as an end. If interrupted, it must leave
@@ -32980,6 +33718,81 @@ mod tests {
                     std::format!("kind=linux_gap dec=DENY out={LINUX_EOPNOTSUPP} target={target}")
                 });
                 assert_eq!(said(io), want);
+            }
+        }
+    }
+
+    /// On Linux a descriptor is checked before the mode. Both arguments
+    /// use the low word even when the register contains other bits.
+    #[test]
+    fn fos_75pq_shutdown_checks_the_descriptor_then_the_mode() {
+        use LinuxSyscall::{Pipe2, Shutdown, Socket};
+        use linux_abi::common::shutdown::SHUT_WR;
+
+        let io = SimLoadedIo::new(b"");
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let proc = &mut lone_linux_proc(&io, &mut AllocBudget::unlimited())[0];
+            proc.isa = isa;
+            let mut pair = PairCalls {
+                proc,
+                memory: [0; 96],
+            };
+            let address = WINDOW.base;
+            assert_eq!(pair.call(Pipe2, [address, 0, 0, 0, 0, 0]), 0);
+            let pipe = u64::from(u32::from_le_bytes(pair.memory[..4].try_into().unwrap()));
+            let args = [u64::from(LINUX_AF_INET), LINUX_SOCK_STREAM, 0, 0, 0, 0];
+            let socket = u64::try_from(pair.call(Socket, args)).unwrap();
+            for high in [0, 1 << 32] {
+                let how = high | SHUT_WR as u64;
+                for arg in [u64::MAX, how] {
+                    let shut = |fd: u64| [high | fd, arg, 0, 0, 0, 0];
+                    assert_eq!(pair.call(Shutdown, shut(u64::MAX)), -LINUX_EBADF);
+                    assert_eq!(pair.call(Shutdown, shut(pipe)), -LINUX_ENOTSOCK);
+                    let want = if arg == how {
+                        -LINUX_ENOTCONN
+                    } else {
+                        -LINUX_EINVAL
+                    };
+                    assert_eq!(pair.call(Shutdown, shut(socket)), want);
+                }
+            }
+        }
+    }
+
+    /// Same payload, short reads, poll interests and FIN order as our
+    /// loopback TCP and Unix socketpair observations on Linux.
+    #[test]
+    fn fos_75pq_shutdown_keeps_pollout_and_drains_both_dispatchers() {
+        use LinuxSyscall::{Read, Shutdown};
+        use linux_abi::common::shutdown::SHUT_WR;
+
+        let io = SimLoadedIo::new(b"");
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            for (family, high) in [("unix", 0), ("tcp", 0), ("unix", 1 << 32), ("tcp", 1 << 32)] {
+                let proc = &mut lone_linux_proc(&io, &mut AllocBudget::unlimited())[0];
+                proc.isa = isa;
+                let mut pair = PairCalls {
+                    proc,
+                    memory: [0; 96],
+                };
+                let (caller, peer) = pair.open(family);
+                assert_eq!(pair.send(peer, b"UNREAD_PAYLOAD"), 14);
+                let ready = (LINUX_POLLIN | LINUX_POLLOUT) as u16;
+                let done = ready | (LINUX_POLLRDHUP | LINUX_POLLHUP) as u16;
+                let request = |fd: u64| [fd | high, high | SHUT_WR as u64, 0, 0, 0, 0];
+                assert_eq!(pair.events(caller), ready);
+                assert_eq!(pair.call(Shutdown, request(caller)), 0, "{family} {high}");
+                assert_eq!(pair.send(caller, b"NOPE"), -LINUX_EPIPE);
+                assert_eq!(pair.events(caller), ready);
+                assert_eq!(pair.read(peer, Read, 4), 0);
+                assert_eq!(pair.call(Shutdown, request(peer)), 0);
+                assert_eq!(pair.events(caller), done);
+                assert_eq!(pair.read(caller, Read, 3), 3);
+                assert_eq!(&pair.memory[..3], b"UNR");
+                assert_eq!(pair.read(caller, Read, 32), 11);
+                assert_eq!(&pair.memory[..11], b"EAD_PAYLOAD");
+                assert_eq!(pair.read(caller, Read, 32), 0);
+                assert_eq!(pair.events(caller), done);
             }
         }
     }
@@ -33416,13 +34229,7 @@ mod tests {
                     panic!("WAITALL did not wait");
                 };
                 assert!(!pair.proc.is_ready(&pair.proc.task, &wake));
-                let mut interrupted = |step: LoadedStep<'_>| match step {
-                    LoadedStep::AfterLinuxSyscall(ret) => Ok(LoadedStop::Time(ret)),
-                    _ => Err("unexpected delivery"),
-                };
-                let stopped = signal::linux_interrupt(&mut interrupted, pair.proc, &wake);
-                assert_eq!(stopped, Ok(LoadedStop::Time(n as u64)));
-                assert_eq!(pair.proc.task.moved, 0);
+                pair.interrupt(wake, n);
                 let expected = if n == 3 { b"abc.." } else { b"....." };
                 assert_eq!(&pair.memory[..5], expected);
             }
@@ -33966,6 +34773,58 @@ mod tests {
         assert!(proc.closing.is_empty() && io.sockets.tcp.is_empty());
     }
 
+    #[test]
+    fn fos_p3cu_bad_clock_cannot_ring_a_linux_timer() {
+        let budget = &mut AllocBudget::unlimited();
+        let io = SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(&io, budget)[0];
+        let start = 1_000_000;
+        proc.read_clock(&mut |_| Ok(LoadedStop::Time(start)), 0)
+            .unwrap();
+
+        let mut calls = PairCalls {
+            proc,
+            memory: [0; 96],
+        };
+        let args = [LINUX_CLOCK_MONOTONIC, 0, 0, 0, 0, 0];
+        let timer = calls.call(LinuxSyscall::TimerfdCreate, args) as u64;
+        let set = calls.watch(timer);
+        let delay = 500_000;
+        calls.memory[..itimerspec::STRIDE].copy_from_slice(&timer_bytes(0, delay));
+        let arm = [timer, 0, WINDOW.base, 0, 0, 0];
+        assert_eq!(calls.call(LinuxSyscall::TimerfdSettime, arm), 0);
+        let wait = LinuxWait {
+            set: Some(proc.file_of(set).unwrap() as u64),
+            ..LinuxWait::default()
+        };
+        let due = start + delay;
+        assert_eq!(proc.next_time(None), Some(due));
+        assert!(!proc.has_found(&wait, 0));
+
+        // Even a sample that would fire this timer must first satisfy the request.
+        for (until, stop, reason) in [
+            (due + 1, LoadedStop::Time(due), "reason=clock_early"),
+            (0, LoadedStop::Time(start - 1), "reason=clock_back"),
+            (0, LoadedStop::Tick, "reason=clock_stop"),
+        ] {
+            let mut clock = |step: LoadedStep<'_>| {
+                assert!(matches!(step, LoadedStep::Clock { until: t } if t == until));
+                Ok(stop)
+            };
+            assert_eq!(proc.read_clock(&mut clock, until), Err(reason));
+            assert_eq!(proc.now, start);
+            assert_eq!(proc.next_time(None), Some(due));
+            assert!(!proc.has_found(&wait, 0));
+        }
+        proc.read_clock(&mut |_| Ok(LoadedStop::Time(start)), start)
+            .unwrap();
+        assert!(!proc.has_found(&wait, 0));
+        proc.read_clock(&mut |_| Ok(LoadedStop::Time(due)), due)
+            .unwrap();
+        assert_eq!(proc.now, due);
+        assert!(proc.has_found(&wait, 0));
+    }
+
     /// A timer that rings once may do so after the call has looked and before it sleeps. Nothing
     /// else ends the wait then.
     #[test]
@@ -34401,6 +35260,206 @@ mod tests {
             }
             assert!(proc.closing.is_empty());
             assert!(io.sockets.tcp.is_empty());
+        }
+    }
+
+    /// Every turn of the unanswered connect shares its original effect.
+    /// EINTR ends the syscall. Only the last close retires the handshake.
+    #[test]
+    fn fos_p3cu_an_interrupted_connect_leaves_one_unsettled_handshake() {
+        use LinuxSyscall::{Close, Connect};
+        use linux_abi::common::errno::EINTR;
+
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let budget = &mut AllocBudget::unlimited();
+            let policy = b"FOS_WARDEN_NET_SINKS=10.0.2.2:7005\nFOS_WARDEN_NET_USES=1\n";
+            let mut io = SimLoadedIo::new(policy);
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            proc.isa = isa;
+            let (fd, file) = lone_socket(proc, 0);
+            let mut pair = PairCalls {
+                proc,
+                memory: [0; 16],
+            };
+            pair.memory[..2].copy_from_slice(&LINUX_AF_INET.to_le_bytes());
+            pair.memory[2..4].copy_from_slice(&PORT_SILENT.to_be_bytes());
+            pair.memory[4..8].copy_from_slice(&LAB_GATEWAY);
+            let args = [fd, WINDOW.base, 16, 0, 0, 0];
+            let receipt = |proc: &LinuxProcState| {
+                let engine = &proc.warden.engine;
+                let n = engine.totals();
+                assert_eq!((n.permits, n.intents, n.receipts), (1, 1, 1));
+                assert_eq!(proc.warden.receiver.total(), 1);
+                assert_eq!(proc.warden.sinks.uses_left(), 0);
+                assert_eq!(engine.receipts().len(), 1);
+                engine.receipts()[0].outcome
+            };
+            for turn in 0..3 {
+                let again = (turn > 0).then_some(false);
+                let LinuxTurn::Wait(wake) = pair.turn(&mut io, Connect, args, again) else {
+                    panic!("silent connect ended on turn {turn}");
+                };
+                assert!(pair.proc.listens(&wake));
+                assert_eq!(receipt(pair.proc), ReceiptOutcome::Unknown);
+                if turn == 2 {
+                    pair.interrupt(wake, -EINTR);
+                }
+            }
+            assert_eq!(receipt(pair.proc), ReceiptOutcome::Unknown);
+            assert_eq!(io.peers.len(), 1);
+            assert_eq!(
+                io.tcp_sent
+                    .iter()
+                    .filter(|(_, h)| h.flags & TCP_SYN != 0)
+                    .count(),
+                1
+            );
+            assert!(!io.sockets.tcp.is_empty());
+            let close = [fd, 0, 0, 0, 0, 0];
+            assert_eq!(pair.returns(&mut io, Close, close), 0);
+            assert_eq!(pair.returns(&mut io, Close, close), -LINUX_EBADF);
+            assert!(pair.proc.fds[file].is_none());
+            assert!(io.sockets.tcp.is_empty() && pair.proc.closing.is_empty());
+            assert_eq!(receipt(pair.proc), ReceiptOutcome::IrrecoverablyUnknown);
+            assert_eq!(
+                said(&mut io),
+                ["kind=net_connect dec=ALLOW out=0 target=10.0.2.2:7005"]
+            );
+        }
+    }
+
+    /// Interrupt the same thirteen-byte write as the zero-window guest.
+    /// Lose the first transmission. The saved TCP segment must survive the
+    /// caller changing its buffer, with no second debit on retransmission.
+    #[test]
+    fn fos_p3cu_an_interrupted_write_keeps_only_the_paid_prefix() {
+        use LinuxSyscall::{Close, Write};
+
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let budget = &mut AllocBudget::unlimited();
+            let policy = b"FOS_WARDEN_NET_SINKS=10.0.2.2:7008\nFOS_WARDEN_NET_USES=1\n";
+            let mut io = SimLoadedIo::new(policy);
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            proc.isa = isa;
+            let mut rest = proc.warden.sinks;
+            let fd = card_connection(proc, &mut io, PORT_WAITS, budget);
+            rest.take(1, 0).unwrap();
+            assert_eq!(proc.warden.sinks, rest);
+            let totals = proc.warden.engine.totals();
+            assert_eq!((totals.permits, totals.intents, totals.receipts), (1, 1, 1));
+
+            let peer = &mut io.peers[0];
+            let link = sim_link(LAB_GATEWAY, peer.ep.remote_port, PORT_WAITS, 0);
+            let update = TcpHeader {
+                src_port: PORT_WAITS,
+                dst_port: peer.ep.remote_port,
+                seq: peer.ep.snd_nxt,
+                ack: peer.ep.rcv_nxt,
+                flags: TCP_ACK,
+                window: 5,
+            };
+            peer.put(&link, update, &[]);
+            assert!(socket_call(proc, &mut io, fd, StreamCall::Receive, budget).is_empty());
+            io.peers[0].silent = usize::MAX;
+            let mut pair = PairCalls {
+                proc,
+                memory: *b"hello-window\n",
+            };
+            let args = [fd, WINDOW.base, 13, 0, 0, 0];
+            let LinuxTurn::Wait(wake) = pair.turn(&mut io, Write, args, None) else {
+                panic!("short window did not stop the write");
+            };
+            assert_eq!(pair.proc.task.moved, 5);
+            assert!(io.peers[0].ep.delivered_bytes().is_empty());
+            pair.interrupt(wake, 5);
+            rest.take(0, 5).unwrap();
+            assert_eq!(pair.proc.warden.sinks, rest);
+            pair.memory[..5].fill(0xa5);
+            io.peers[0].silent = 0;
+            pair.proc.now += 1_000_000_000;
+            assert!(socket_call(pair.proc, &mut io, fd, StreamCall::Room, budget).is_empty());
+            assert_eq!(io.peers[0].ep.delivered_bytes(), b"hello");
+            assert_eq!(pair.proc.warden.sinks, rest);
+
+            let tail = [fd, WINDOW.base + 5, 8, 0, 0, 0];
+            assert_eq!(pair.returns(&mut io, Write, tail), 8);
+            rest.take(0, 8).unwrap();
+            assert_eq!(pair.proc.warden.sinks, rest);
+            assert_eq!(io.peers[0].ep.delivered_bytes(), b"hello-window\n");
+            assert_eq!(pair.returns(&mut io, Close, [fd, 0, 0, 0, 0, 0]), 0);
+            pair.proc.abandon_ends(&mut io, budget);
+            assert!(io.sockets.tcp.is_empty());
+            assert_eq!(pair.proc.warden.engine.totals(), totals);
+            assert_eq!(pair.proc.warden.receiver.total(), 1);
+            assert_eq!(
+                said(&mut io),
+                ["kind=net_connect dec=ALLOW out=0 target=10.0.2.2:7008"]
+            );
+        }
+    }
+
+    /// Distinct from loopback, which uses two local queues. This caller
+    /// crosses the simulated card, including both rounds of ACKs.
+    #[test]
+    fn fos_75pq_a_card_caller_can_ask_twice_through_the_same_accept() {
+        use LinuxSyscall::{Accept4, Close, Read, Shutdown, Write};
+        use fos_nucleus_region::graft_sockets::SHUT_WR;
+
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let budget = &mut AllocBudget::unlimited();
+            let mut io = SimLoadedIo::new(b"FOS_WARDEN_NET_SINKS=:8080\n");
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            proc.isa = isa;
+            let (listen, _) = lone_socket(proc, 8080);
+            assert_eq!(linux_listen(proc, Some(&mut io), listen, budget), 0);
+            let mut calls = PairCalls {
+                proc,
+                memory: [0; 96],
+            };
+            io.callers.push(SimCaller::new(8080, 51_234, b"first"));
+            let accepted = calls.returns(&mut io, Accept4, [listen, 0, 0, 0, 0, 0]);
+            let peer = u64::try_from(accepted).unwrap();
+            assert_ne!(peer, listen);
+            // A successful handshake settles the intent. The label check
+            // on the next read may already retire this live receipt.
+            let receipts = calls.proc.warden.engine.receipts();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].outcome, ReceiptOutcome::Confirmed);
+            assert_eq!(calls.returns(&mut io, Close, [listen, 0, 0, 0, 0, 0]), 0);
+            let read = [peer, WINDOW.base, 16, 0, 0, 0];
+            for (request, reply, total) in [
+                (&b"first"[..], b"one", &b"one"[..]),
+                (&b"second"[..], b"two", &b"onetwo"[..]),
+            ] {
+                if request == b"second" {
+                    on_wire(&mut io.peers[0], request, budget);
+                }
+                calls.memory.fill(0xa5);
+                assert_eq!(calls.returns(&mut io, Read, read), request.len() as i64);
+                assert_eq!(&calls.memory[..request.len()], request);
+                assert_eq!(calls.memory[request.len()], 0xa5);
+                calls.memory[..reply.len()].copy_from_slice(reply);
+                let write = [peer, WINDOW.base, reply.len() as u64, 0, 0, 0];
+                assert_eq!(calls.returns(&mut io, Write, write), reply.len() as i64);
+                assert_eq!(io.peers[0].ep.delivered_bytes(), total);
+                assert_eq!(io.peers[0].ep.state, TcpState::Established);
+            }
+            let shut = [peer, SHUT_WR as u64, 0, 0, 0, 0];
+            assert_eq!(calls.returns(&mut io, Shutdown, shut), 0);
+            assert_eq!(calls.returns(&mut io, Read, read), 0);
+            assert_eq!(calls.returns(&mut io, Close, [peer, 0, 0, 0, 0, 0]), 0);
+            assert!(!io.peers[0].lost);
+            assert_eq!(io.peers.len(), 1);
+            let totals = calls.proc.warden.engine.totals();
+            assert_eq!((totals.permits, totals.intents, totals.receipts), (1, 1, 1));
+            assert_eq!(calls.proc.warden.receiver.total(), 1);
+            assert_eq!(
+                said(&mut io),
+                [
+                    "kind=net_serve dec=ALLOW out=0 target=accept:8080",
+                    "kind=label_raise dec=ALLOW out=0 target=taint=net_raw",
+                ]
+            );
         }
     }
 
@@ -35669,6 +36728,19 @@ mod tests {
             // The programs outside the window, and whether each is a child.
             type Spare = (LoadedImage, Vec<u8>, bool, LoadedContext);
             let mut spares: [Option<Spare>; LOADED_SPARES] = [const { None }; LOADED_SPARES];
+            // Keep an independent owner for each saved register file. Only
+            // a process switch may move the RAM or change the active owner.
+            let mut owner = 0usize;
+            let mut serial = 0usize;
+            let mut parked = [0; LOADED_SPARES];
+            let mut peers: [Option<(usize, LoadedContext)>; LOADED_SPARES] = [None; LOADED_SPARES];
+            let retire = |peers: &mut [Option<(usize, LoadedContext)>], who| {
+                for saved in peers {
+                    if saved.as_ref().is_some_and(|(id, _)| *id == who) {
+                        *saved = None;
+                    }
+                }
+            };
             let mut child = false;
             let arm = isa == TargetIsa::Aarch64;
             let mut regs = LoadedContext::ZERO;
@@ -35786,9 +36858,35 @@ mod tests {
                         assert_eq!(regs.flags, flags);
                         seen.push(Seen::GoesOn);
                     }
+                    LoadedStep::Thread { slot, stack, .. } => {
+                        assert!(live_image.is_some());
+                        assert!(spares[slot].is_none() && peers[slot].is_none());
+                        peers[slot] = Some((owner, LoadedContext { sp: stack, ..regs }));
+                        seen.push(Seen::Thread(slot, stack));
+                        return Ok(LoadedStop::MemoryOk(0));
+                    }
+                    LoadedStep::SwitchThread { slot, ending } => {
+                        assert!(live_image.is_some() && spares[slot].is_none());
+                        let (who, next) = peers[slot].take().ok_or("reason=loaded_order")?;
+                        assert_eq!(who, owner);
+                        if !ending {
+                            peers[slot] = Some((owner, regs));
+                        }
+                        regs = next;
+                        seen.push(Seen::SwitchThread(slot, ending));
+                        return Ok(LoadedStop::MemoryOk(0));
+                    }
+                    LoadedStep::EndThreads => {
+                        assert!(peers.iter().flatten().any(|(id, _)| *id == owner));
+                        retire(&mut peers, owner);
+                        seen.push(Seen::EndThreads);
+                        return Ok(LoadedStop::MemoryOk(0));
+                    }
                     LoadedStep::Fork { slot, stack } => {
                         let img = live_image.ok_or("reason=loaded_order")?;
-                        assert!(spares[slot].is_none());
+                        assert!(spares[slot].is_none() && peers[slot].is_none());
+                        serial += 1;
+                        parked[slot] = serial;
                         let sp = if stack == 0 { regs.sp } else { stack };
                         let forked = LoadedContext { sp, ..regs };
                         spares[slot] = Some((img, ram.clone(), true, forked));
@@ -35830,6 +36928,8 @@ mod tests {
                         return Ok(LoadedStop::MemoryOk(0));
                     }
                     LoadedStep::Swap { slot } => {
+                        assert!(peers[slot].is_none());
+                        core::mem::swap(&mut owner, &mut parked[slot]);
                         let leaving = live_image.take();
                         let leaving = leaving.map(|img| (img, core::mem::take(ram), child, regs));
                         assert!(leaving.is_some() || spares[slot].is_some());
@@ -35845,6 +36945,8 @@ mod tests {
                     }
                     LoadedStep::Replace { slot } => {
                         assert!(live_image.is_none() && staged);
+                        owner = parked[slot];
+                        retire(&mut peers, owner);
                         child = spares[slot].take().ok_or("reason=loaded_order")?.2;
                         seen.push(Seen::Replace(slot));
                         return Ok(LoadedStop::MemoryOk(0));
@@ -35867,23 +36969,27 @@ mod tests {
                     LoadedStep::Discard { slot } => {
                         let old = spares[slot].take().ok_or("reason=loaded_order")?;
                         assert!(old.2);
+                        retire(&mut peers, parked[slot]);
                         seen.push(Seen::Discard(slot));
                         return Ok(LoadedStop::MemoryOk(0));
                     }
                     LoadedStep::Reap => {
                         assert!(live_image.take().is_some() && core::mem::take(&mut child));
+                        retire(&mut peers, owner);
                         ram.clear();
                         seen.push(Seen::Reap);
                         return Ok(LoadedStop::Retired);
                     }
                     LoadedStep::Retire => {
                         assert!(!child && spares.iter().all(Option::is_none));
+                        assert!(peers.iter().all(Option::is_none));
                         (live_image, kept) = (None, None);
                         seen.push(Seen::Retire);
                         return Ok(LoadedStop::Retired);
                     }
                     LoadedStep::Kill => {
                         assert!(!child && spares.iter().all(Option::is_none));
+                        assert!(peers.iter().all(Option::is_none));
                         (live_image, kept) = (None, None);
                         seen.push(Seen::Kill);
                         return Ok(LoadedStop::Retired);
@@ -40936,6 +42042,116 @@ mod tests {
             );
             assert_eq!(&p_ram[at(b_in)..at(b_in) + 5], b"hello");
             assert_eq!(p_ram[at(b_st)..at(b_st) + 4], [0, 7, 0, 0]);
+
+            // The child leader exits first. Its sibling keeps the window,
+            // reports the same PID and a different TID, and only the end of
+            // the whole group satisfies the parent's wait. On Linux x86_64
+            // the last task's 23 reaches wait4 for either spelling of exit.
+            for (isa, elf) in [(TargetIsa::X86_64, &p_elf), (TargetIsa::Aarch64, &arm_elf)] {
+                use LinuxSyscall::{Clone, Exit, ExitGroup, Getpid, Gettid, Wait4};
+                use linux_abi::common::clone::{
+                    CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SIGHAND,
+                    CLONE_THREAD, CLONE_VM,
+                };
+                let nr = |call| linux_calls::number(isa, call);
+                let flags = CLONE_VM | CLONE_FILES | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
+                // Both requested TID writes target the unmapped zero page.
+                // The Linux probe still created the peer in all four combinations.
+                let flags = flags | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+                let stack = rw_va + 0x780;
+                let thread = sys(nr(Clone), [flags, stack, 0, 0, 0, 0]);
+                let wait = sys(nr(Wait4), [any, b_st, 0, 0, 0, 0]);
+                for last in [Exit, ExitGroup] {
+                    let script = [
+                        sys(nr(Clone), [LINUX_SIGCHLD, 0, 0, 0, 0, 0]),
+                        wait,
+                        thread,
+                        exit(nr(Exit), 17),
+                        sys(nr(Gettid), [0; 6]),
+                        sys(nr(Getpid), [0; 6]),
+                        exit(nr(last), 23),
+                        wait,
+                        exit(nr(Exit), 0),
+                    ];
+                    let mut ram = Vec::new();
+                    let (res, seen, _) = boot_linux(elf, isa, &script, false, None, Some(&mut ram));
+                    assert_eq!(res, Ok(()), "{isa:?}: {seen:?}");
+                    assert_eq!(
+                        seen,
+                        [
+                            Seen::Start,
+                            Seen::Fork(0, 0),
+                            Seen::Linux(5),
+                            Seen::Swap(0),
+                            Seen::Linux(0),
+                            Seen::Thread(1, stack),
+                            Seen::Linux(6),
+                            Seen::SwitchThread(1, true),
+                            Seen::Linux(0),
+                            Seen::Linux(6),
+                            Seen::Linux(5),
+                            Seen::Reap,
+                            Seen::Swap(0),
+                            Seen::Linux(5),
+                            errno(LINUX_ECHILD),
+                            Seen::Retire,
+                        ]
+                    );
+                    assert_eq!(&ram[at(b_st)..at(b_st) + 4], &[0, 23, 0, 0]);
+                }
+                // fos-15sxg. The child runs first, yields to the caller's
+                // peer and resumes. Its exit must wake the caller in a thread
+                // slot, without sharing a page or giving the peer its result.
+                let first = sys(
+                    nr(Clone),
+                    [LINUX_SIGCHLD | LINUX_CLONE_VFORK, 0, 0, 0, 0, 0],
+                );
+                let give_way = lsys(nr(LinuxSyscall::SchedYield), [0; 6], None, true);
+                let script = [
+                    thread,
+                    first,
+                    give_way,
+                    give_way,
+                    exit(nr(ExitGroup), 0),
+                    sys(nr(Gettid), [0; 6]),
+                    exit(nr(ExitGroup), 0),
+                ];
+                let (res, seen, _) = boot_linux(elf, isa, &script, false, None, None);
+                assert_eq!(res, Ok(()), "{isa:?}: {seen:?}");
+                assert!(!seen.contains(&Seen::Share(1)));
+                assert!(
+                    seen.ends_with(&[
+                        Seen::Reap,
+                        Seen::Swap(1),
+                        Seen::SwitchThread(0, false),
+                        Seen::Linux(6),
+                        Seen::Linux(4),
+                        Seen::EndThreads,
+                        Seen::Retire,
+                    ]),
+                    "{isa:?}: {seen:?}"
+                );
+                // A group exit also drops a sibling which never ran.
+                let (res, seen, _) = boot_linux(
+                    elf,
+                    isa,
+                    &[thread, exit(nr(ExitGroup), 0)],
+                    false,
+                    None,
+                    None,
+                );
+                assert_eq!(res, Ok(()), "{isa:?}: {seen:?}");
+                assert_eq!(
+                    seen,
+                    [
+                        Seen::Start,
+                        Seen::Thread(0, stack),
+                        Seen::Linux(5),
+                        Seen::EndThreads,
+                        Seen::Retire
+                    ]
+                );
+            }
 
             // A file that has every name it can have (`fos-4l01l`). These are the answers of
             // Linux 6.12 (probed): a name that is taken comes first.

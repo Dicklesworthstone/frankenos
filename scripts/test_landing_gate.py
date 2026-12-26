@@ -1,6 +1,7 @@
 """Run with python3 -B scripts/test_landing_gate.py."""
 import argparse
 import ast
+from collections import Counter
 import copy
 import hashlib
 import io
@@ -952,7 +953,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(len(builds), 2)
 
     def test_registry_cli_requires_current_complete_events(self):
-        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 52)
+        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 54)
         base = "9" * 40
         run = "00000000-1111-2222-3333-444444444444"
         common = dict(tree=base, run=run, embedding="Static",
@@ -966,7 +967,7 @@ class Landing(unittest.TestCase):
                  diagnostic=gate.gov02_diagnostic(code, fields))
             for i, (case, code, fields) in enumerate(gate.GOV02_CASES, 1)
         ]
-        summary = dict(common, attempt="fos-gov02-e2e-fixture", expected=52, passed=52,
+        summary = dict(common, attempt="fos-gov02-e2e-fixture", expected=54, passed=54,
                        failed=[], unrun=[], duplicates=[], foreign=[], events="events.jsonl")
 
         def judge(rows, terminal=summary):
@@ -975,6 +976,11 @@ class Landing(unittest.TestCase):
             return gate.gov02_vectors(log, base, False)
 
         self.assertEqual(judge(events), gate.PASS)
+        for name in ("wct-implemented-no-run", "wct-partial-no-run"):
+            index = next(i for i, event in enumerate(events) if event["case"] == name)
+            self.assertEqual(judge(events[:index] + events[index + 1:]), gate.MISSING)
+            wrong = dict(events[index], diagnostic=events[1]["diagnostic"], observed=0)
+            self.assertEqual(judge(events[:index] + [wrong] + events[index + 1:]), gate.FAIL)
         preview = dict(self.expected, base=base, mode="staged", subjects=gate.subjects(True),
                        commands={"cargo-test": ["rch", "exec", "--no-overlay", "--", "cargo", "test"]},
                        fixtures={"gov02_e2e": dict(cases=["refuse"])},
@@ -2316,6 +2322,21 @@ class Landing(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "worker"):
                 self.evaluate(gate.record(self.expected, "cargo-test", 0, log))
 
+    def test_gft03_worker_gets_the_sealed_source_identity_only_on_its_test_lane(self):
+        manifest = dict(self.expected, tree="7" * 40, run="test-32")
+        ambient = dict(FOS_SOURCE_TREE="9" * 40, FOS_FRAME_RUN="ambient", RCH_ENV_ALLOWLIST="CARGO_TARGET_DIR")
+        with mock.patch.dict(os.environ, ambient):
+            env = gate.build_environment("fos-nucleus-region-test", manifest)
+            self.assertEqual((env["FOS_SOURCE_TREE"], env["FOS_FRAME_RUN"]), ("7" * 40, "test-32"))
+            self.assertEqual(set(env["RCH_ENV_ALLOWLIST"].split(",")),
+                             {"FOS_SOURCE_TREE", "FOS_FRAME_RUN", "CARGO_TARGET_DIR"})
+            for name in ("fos-nucleus-region-clippy", "cargo-test"):
+                other = gate.build_environment(name, manifest)
+                self.assertNotIn("FOS_SOURCE_TREE", other)
+                self.assertNotIn("FOS_FRAME_RUN", other)
+                self.assertEqual(other["RCH_ENV_ALLOWLIST"], "CARGO_TARGET_DIR")
+            self.assertEqual({key: os.environ[key] for key in ambient}, ambient)
+
     def test_worker_bytes_must_match_and_command_cannot_be_reused(self):
         # RCH includes inherited profile settings in the receipt's command.
         # The dispatcher does not get a vote on the build of this tree.
@@ -2549,7 +2570,7 @@ class Landing(unittest.TestCase):
     def test_gov02_attempt_inputs_overlay_and_incomplete_evidence(self):
         run = "cf38b934-d853-44c9-8390-baea7f455184"
         inputs = gate.gov02_fixtures.fixture_digests(run)
-        self.assertEqual(len(inputs), 52)
+        self.assertEqual(len(inputs), 54)
         self.assertEqual(inputs, gate.gov02_fixtures.fixture_digests(run))
         self.assertNotEqual(
             inputs["fn3-omitted-compiled-unsafe-site"],
@@ -2650,8 +2671,8 @@ class Landing(unittest.TestCase):
             attempt=attempt,
             tree=base,
             embedding="Static",
-            expected=52,
-            passed=52,
+            expected=54,
+            passed=54,
             failed=[],
             unrun=[],
             duplicates=[],
@@ -3383,12 +3404,8 @@ class Landing(unittest.TestCase):
             (source, [outputs, outputs], True),
         ):
             # Unit controls for dispatch only. No simulated verdict is issued.
-            calls = []
-
             def invoke(command, **options):
-                calls.append(command)
                 if command[:3] == ["rch", "exec", "--json"]:
-                    calls[-1] = command[:2] + command[3:]
                     self.assertEqual(Path(options["env"]["CARGO_TARGET_DIR"]), gate.ROOT / gate.LAB02_DIR)
                     return subprocess.CompletedProcess(command, 0, receipt("completed"), log.encode())
                 script = options["cwd"] / command[2]
@@ -3397,10 +3414,12 @@ class Landing(unittest.TestCase):
 
             with mock.patch.object(gate, "LAB02_DIR", f"target-lab02-test-{uuid.uuid4().hex}"), \
                     mock.patch.object(gate, "lab02_products", side_effect=products), \
-                    mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                    mock.patch.object(gate.subprocess, "run", side_effect=invoke) as run, \
                     mock.patch("builtins.print"):
                 report = gate.execute(manifest, [])
-            self.assertEqual(calls, [build, lane] if launched else [build])
+            calls = [call.args[0] for call in run.call_args_list]
+            requested = [*build[:2], "--json", *build[2:]]
+            self.assertEqual(calls, [requested, lane] if launched else [requested])
             self.assertEqual(gate.judge(manifest, report)[gate.LAB02_LANE], gate.MISSING)
 
     def test_only_a_refused_lane_is_offloaded_again(self):
@@ -4092,7 +4111,10 @@ class Landing(unittest.TestCase):
         self.assertEqual(set(gate.frame.TIER0_LANES.values()), {"x86_64", "aarch64"})
 
         def passing(arch):
-            return dict(gate.tier0.planned(arch), arch=arch, run="tier0-" + uuid.UUID(manifest["run"]).hex,
+            plan = gate.tier0.planned(arch)
+            run = "tier0-" + uuid.UUID(manifest["run"]).hex
+            marker = f"FOS_GRAFT:calls arch={arch} attempt={run}-{arch}-bb total=270 outside=0 words="
+            return dict(plan, arch=arch, run=run, applet_lines=[marker + plan["applet"]["words"] + " ok"],
                         tree="a", embedding="Native", status="passed", changed=[], efi_sha256=efi,
                         builder_sha256=builder,
                         child_usages=dict(sleep=[1_001_000_000, 12, 120], compute=[502_000_000, 499_999, 500],
@@ -4112,10 +4134,16 @@ class Landing(unittest.TestCase):
                                          (safe, 0, efi, "d" * 64), (safe + "\n" + safe, 0, efi, builder)):
                 self.assertEqual(gate.tier0_verdict(log, rc, manifest, arch, image, tool), gate.FAIL)
             other = "aarch64" if arch == "x86_64" else "x86_64"
+            marker, = row["applet_lines"]
+            applet = row["applet"]
             for damaged, judged_as, context in (
                 (row | dict(tree="old"), arch, manifest), (row | dict(status="failed"), arch, manifest),
                 (row | dict(embedding="Simulated"), arch, manifest), (row | dict(calls=row["calls"] - 1), arch, manifest),
                 (row | dict(calls_as_linux=row["calls_as_linux"] + 1), arch, manifest),
+                (row | dict(call_table=row["call_table"] | {"getpid": "did-not-run"}), arch, manifest),
+                (row | dict(probe_table=row["probe_table"] | {"ioctl:FIONREAD": "failed"}), arch, manifest),
+                (row | dict(probe_table={k: v for k, v in row["probe_table"].items() if k != "path:/dev/shm"}),
+                 arch, manifest),
                 (row | dict(rows_as_linux=row["rows_as_linux"] - 1), arch, manifest),
                 (row | dict(program_sha256="e" * 64), arch, manifest), (row | dict(linux="7.0"), arch, manifest),
                 (row | dict(console_sha256=passing(other)["console_sha256"]), arch, manifest),
@@ -4124,6 +4152,21 @@ class Landing(unittest.TestCase):
                 (row | dict(child_clock="shift=auto"), arch, manifest),
                 (row | dict(child_hz=row["child_hz"] + 1), arch, manifest),
                 ({k: v for k, v in row.items() if k != "child_usages"}, arch, manifest),
+                ({k: v for k, v in row.items() if k != "applet"}, arch, manifest),
+                (row | dict(applet=passing(other)["applet"]), arch, manifest),
+                (row | dict(applet=applet | {"program_sha256": "e" * 64}), arch, manifest),
+                (row | dict(applet=applet | {"argv_sha256": "d" * 64}), arch, manifest),
+                (row | dict(applet=applet | {"launch": applet["launch"] | {"env": {"PWD": "/"}}}), arch, manifest),
+                (row | dict(applet=applet | {"volume_sha256": "f" * 64}), arch, manifest),
+                (row | dict(applet=applet | {"file_sha256": "a" * 64}), arch, manifest),
+                (row | dict(applet=applet | {"outside_tier0": []}), arch, manifest),
+                (row | dict(applet=applet | {"unseen_tier0": []}), arch, manifest),
+                (row | dict(applet_lines=[]), arch, manifest),
+                (row | dict(applet_lines=[marker, marker]), arch, manifest),
+                (row | dict(applet_lines=[marker.replace("-bb ", "-cpu ")]), arch, manifest),
+                (row | dict(applet_lines=[marker.replace("total=270", "total=1")]), arch, manifest),
+                (row | dict(applet_lines=[marker.replace("outside=0", "outside=1")]), arch, manifest),
+                (row | dict(applet_lines=[marker.replace(applet["words"], "f" * 128)]), arch, manifest),
                 (row | dict(efi_sha256="0" * 64), arch, manifest), (row | dict(extra=1), arch, manifest),
                 (row, other, manifest), (row, arch, stale),
             ):
@@ -4207,15 +4250,265 @@ class Landing(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     gate.frame.child_cpu(changed, t.CLK_TCK)
 
+    def test_tier0_keeps_the_first_failure_across_the_three_disks(self):
+        tier0 = gate.tier0
+        rows = tier0.registry(gate.ROOT)
+        # The table, wait4 probe and BusyBox workload are independently
+        # evaluated. A successful last disk must never clear earlier evidence.
+        arch = "x86_64"
+        for prior, cpu, app, outcome in (
+            ("failed", None, None, "failed"),
+            ("passed", ValueError("bad clock"), FileNotFoundError("no ELF"), "failed"),
+            ("passed", FileNotFoundError("no image"), ValueError("bad output"), "failed"),
+            ("passed", FileNotFoundError("no image"), None, "did-not-run"),
+            ("passed", None, FileNotFoundError("no ELF"), "did-not-run"),
+            ("passed", None, None, "passed"),
+        ):
+            event = dict(arch=arch, attempt="bound", status=prior, problems=["wrong read"] if prior == "failed" else [],
+                         detail="wrong read" if prior == "failed" else "ok", applet={}, efi_sha256="e" * 64)
+
+            def applet(_tool, _efi, sample, _elf, _timeout, **options):
+                self.assertEqual(sample["attempt"], "bound-bb")
+                self.assertEqual(options, {"applet": {}})
+                if app is not None:
+                    raise app
+                sample.update(efi_sha256=event["efi_sha256"], applet_lines=["serial"])
+                return b"data"
+
+            with mock.patch.object(tier0, "check_child", side_effect=cpu) as child, \
+                    mock.patch.object(tier0, "applet_program", return_value=b"elf"), \
+                    mock.patch.object(tier0, "boot", side_effect=applet) as shell:
+                tier0.check_programs(None, None, 1, rows, event)
+            self.assertEqual((child.call_count, shell.call_count), (1, 1))
+            self.assertEqual(event["status"], outcome)
+            if prior == "failed":
+                self.assertEqual(event["detail"], "wrong read")
+            if isinstance(cpu, ValueError):
+                self.assertEqual(event["detail"], "wait4 usage: bad clock")
+            if isinstance(app, ValueError):
+                self.assertEqual(event["detail"], "BusyBox: bad output")
+
+    def test_tier0_observations_belong_to_the_launch(self):
+        import test_frm02_e2e as frame
+        tier = gate.tier0
+        builder, image = Path(frame.__file__), Path(tier.__file__)
+        image_id = hashlib.sha256(image.read_bytes()).hexdigest()
+        for change, want in ((None, "passed"), ("unbound", "did-not-run"), ("source", "failed"),
+                             ("builder", "failed"), ("efi", "failed")):
+            started = False
+
+            def source(*paths):
+                if change == "unbound":
+                    return "unbound"
+                return "b" * 40 if started and change == "source" else "a" * 40
+
+            def observe(tool, efi, timeout, rows, program, entry, event):
+                nonlocal started
+                started = True
+                event.update(status="passed", detail="ok", efi_sha256=image_id, problems=[])
+                if change in ("builder", "efi"):
+                    event[change + "_sha256"] = "b" * 64
+
+            with (self.subTest(change=change),
+                  mock.patch.object(frame, "current_git_tree", side_effect=source),
+                  mock.patch.object(tier, "check_table", side_effect=observe)):
+                report = tier.run(builder, {"x86_64": image}, 1)
+                self.assertEqual(started, change != "unbound")
+                self.assertEqual(report["status"], want)
+                self.assertEqual(report["events"][0]["status"], want)
+
+        for problem, want in ((FileNotFoundError("PRIVATE"), "did-not-run"), (ValueError("PRIVATE"), "failed")):
+            with (self.subTest(problem=type(problem)),
+                  mock.patch.object(frame, "current_git_tree", return_value="a" * 40),
+                  mock.patch.object(tier, "reference", side_effect=problem),
+                  mock.patch.object(tier, "check_table") as launch):
+                report = tier.run(builder, {"x86_64": image, "aarch64": image}, 1)
+                launch.assert_not_called()
+                self.assertEqual(report["status"], want)
+                self.assertNotIn("PRIVATE", json.dumps(report))
+                self.assertEqual([event["status"] for event in report["events"]], [want, want])
+                for event in report["events"]:
+                    self.assertGreater(event["counts"]["calls"], 0)
+                    self.assertEqual(event["counts"]["rows_as_linux"], 0)
+
+
+    def test_linux_observation_files_reject_ambiguous_fields(self):
+        import test_gft07_e2e as net
+        tier = gate.tier0
+        # Repeating a field with the right value last used to let one
+        # observation replace another without changing any comparison.
+        inputs = (
+            (tier.REFERENCE, tier.reference, '"kernel"', '"other"'),
+            ("registries/linux_abi_layouts.json", lambda: tier.serial_buffers("x86_64"), '"console"', '""'),
+            ("registries/linux_abi_constants.json", lambda: net.model_inputs("half", "fos-75pq"), '"POLLIN"', "0"),
+        )
+        for path, read, name, earlier in inputs:
+            text = (gate.ROOT / path).read_text()
+            self.assertIn(name + ":", text)
+            expected = read()
+            for problem, bad in (
+                ("duplicate field", text.replace(name + ":", name + ":" + earlier + "," + name + ":", 1)),
+                ("duplicate arch", text.replace("{", '{"aarch64":{},', 1)),
+                ("extra arch", text.replace("{", '{"unknown":{},', 1)),
+                ("NaN", text.replace(name + ":", '"unobserved":NaN,' + name + ":", 1)),
+                ("float", text.replace(name + ":", '"unobserved":1.0,' + name + ":", 1)),
+            ):
+                with (self.subTest(path=path, problem=problem),
+                      mock.patch.object(Path, "read_text", return_value=bad),
+                      mock.patch.object(Path, "read_bytes", return_value=bad.encode()),
+                      self.assertRaises(ValueError)):
+                    read()
+            self.assertEqual(read(), expected)
+
+        # POLLIN happens to compare equal to True. It is an integer on both targets.
+        bits = json.loads((gate.ROOT / "registries/linux_abi_constants.json").read_bytes())
+        bits["aarch64"]["poll"]["POLLIN"] = True
+        with mock.patch.object(Path, "read_bytes", return_value=json.dumps(bits).encode()), self.assertRaises(ValueError):
+            net.model_inputs("half", "fos-75pq")
+
+    def test_tier0_relations_compare_raw_words_before_normalizing(self):
+        tier = gate.tier0
+        for arch, entry in tier.reference().items():
+            program = tier.build(arch, tier.registry())
+            for name in ("getpid", "getppid", "gettid", "set_tid_address", "wait4", "brk"):
+                calls, buffers = program.table.rows[name]
+                memory = bytearray(program.end - tier.TABLE_AT)
+                results, outputs = entry["rows"][name]
+                for call, value in zip(calls, results, strict=True):
+                    struct.pack_into("<q", memory, call.at + tier.RESULT - tier.TABLE_AT, value)
+                for blob, data in zip(buffers, outputs, strict=True):
+                    at = blob.at - tier.TABLE_AT
+                    memory[at:at + len(data) // 2] = bytes.fromhex(data)
+
+                # 1 is the recorded success token. A mismatching PID or address
+                # with that value must still fail, including the PID in the pipe.
+                if name == "getppid":
+                    original, repeated = calls[0], buffers[-1].at
+                elif name == "wait4":
+                    original, repeated = calls[1], calls[2].at + tier.RESULT
+                else:
+                    original, repeated = calls[0], calls[-1].at + tier.RESULT
+                with self.subTest(arch=arch, name=name):
+                    for value in (1, 73):
+                        struct.pack_into("<q", memory, original.at + tier.RESULT - tier.TABLE_AT, value)
+                        if name == "brk":
+                            struct.pack_into("<q", memory, calls[1].at + tier.RESULT - tier.TABLE_AT, value)
+                        struct.pack_into("<q", memory, repeated - tier.TABLE_AT, value)
+                        self.assertIsNone(tier.compare_guest(program, memory, entry)[0][name])
+                    struct.pack_into("<q", memory, repeated - tier.TABLE_AT, 1)
+                    self.assertIsNotNone(tier.compare_guest(program, memory, entry)[0][name])
+
+    def test_tier0_reference_rejects_malformed_returns_and_buffers(self):
+        tier = gate.tier0
+        rows = tier.registry()
+        for arch, entry in tier.reference().items():
+            program = tier.build(arch, rows)
+            table = entry["rows"]
+            results, buffers = table["getppid"]
+            for name, value in (("getpid", [[True, 1], []]), ("getpid", [[1, False], []]),
+                                ("getpid", [[1, 2], []]), ("getpid", [[1, 1], [], []]),
+                                ("getpid", []), ("getpid", [[1 << 63, 1], []]),
+                                ("getppid", [results, buffers[:-1]]),
+                                *(("getppid", [results, buffers[:-1] + [bad]])
+                                  for bad in (True, "", "02", "0", "01ff", "0100", "xx"))):
+                with self.subTest(arch=arch, name=name, value=value):
+                    changed = entry | {"rows": table | {name: value}}
+                    self.assertIsNotNone(tier.record_defect(arch, program, changed, rows))
+            for change in (dict(kernel=True), dict(kernel=""), dict(open=""), dict(open=["getpid", "getpid"])):
+                with self.subTest(arch=arch, change=change):
+                    self.assertIsNotNone(tier.record_defect(arch, program, entry | change, rows))
+
     def test_tier0_table_and_its_rule(self):
         """fos-pi7oj: the frozen list is the denominator, a row that breaks and an open one that starts to
         work both fail, and probes that changed no longer fit the Linux record."""
         tier0 = gate.tier0
+        self.assertEqual(tier0.argv_sha256(("/data/bin/tier0", "", "x")),
+                         hashlib.sha256(b"/data/bin/tier0\0\0x\0").hexdigest())
+        for argv in ((), ("", "x"), ("bin", "a\0b")):
+            with self.subTest(argv=argv), self.assertRaises(ValueError):
+                tier0.argv_sha256(argv)
         rows = tier0.registry(gate.ROOT)
         self.assertEqual(tier0.verdict({}, []), ["no rows"])
         self.assertEqual(tier0.verdict({"a": None, "b": "wrong"}, ["b"]), [])
         self.assertEqual(len(tier0.verdict({"a": "wrong", "b": "wrong"}, ["b"])), 1)
         self.assertEqual(len(tier0.verdict({"a": None, "b": None}, ["b"])), 1)
+        # Re-recording the static table must leave the independent Linux
+        # traces readable by both architecture lanes.
+        self.assertEqual(tier0.reference_text(tier0.reference()), (gate.ROOT / tier0.REFERENCE).read_text())
+        for arch in tier0.ARCHES:
+            entry = tier0.reference()[arch]
+            ref = entry["busybox"]
+            plan = tier0.applet_plan(arch, entry, rows)
+            self.assertEqual(plan["outside_tier0"], ["sendfile", "setgid", "setuid"])
+            self.assertIn("getcwd", plan["calls"])
+            self.assertEqual(len(plan["calls"]), {"x86_64": 33, "aarch64": 31}[arch])
+            self.assertEqual(plan["unseen_tier0"], sorted(set(tier0.tier0_calls(arch, rows)) - set(ref["calls"])))
+            self.assertEqual(len(plan["unseen_tier0"]), {"x86_64": 118, "aarch64": 91}[arch])
+            with mock.patch.dict(os.environ, FOS_BUSYBOX_DIR="fixtures"), mock.patch.object(Path, "is_file", return_value=True):
+                size = tier0.BUSYBOX[arch][0]
+                for length in (size - 1, size, size + 1):
+                    with mock.patch.object(Path, "open", return_value=io.BytesIO(bytes(length))):
+                        with self.assertRaisesRegex(ValueError, "wrong BusyBox fixture"):
+                            tier0.applet_program(arch)
+            # Even a consistent trace and histogram from a shell which
+            # inherited PWD describe a different launch.
+            no_cwd = dict(calls={k: v for k, v in ref["calls"].items() if k != "getcwd"},
+                          trace=[line.replace("getcwd", "").strip() for line in ref["trace"]])
+            for change in (dict(program_sha256="0" * 64), dict(argv_sha256="1" * 64),
+                           dict(launch=ref["launch"] | {"env": {"PWD": "/"}}), no_cwd,
+                           dict(launch=ref["launch"] | {"cwd": "/data"}),
+                           dict(launch=ref["launch"] | {"uid": 0}), dict(launch=ref["launch"] | {"gid": 0}),
+                           dict(volume_sha256="0" * 64), dict(volume_sha256="short"),
+                           dict(argv=ref["argv"][:-1]), dict(trace=ref["trace"][:-1]),
+                           dict(calls={}), dict(calls=ref["calls"] | {"execve": False}),
+                           dict(calls=ref["calls"] | {"not_a_call": 1}, trace=[*ref["trace"], "not_a_call"])):
+                with self.assertRaises(ValueError):
+                    tier0.applet_plan(arch, entry | dict(busybox=ref | change), rows)
+
+            # A real ELF's pages are derived by REL.01. Give Frame fixed
+            # facts here, then spoil one input at a time, even when the
+            # line from the shell and the signed slot are both still there.
+            stamp = f"arch={arch} attempt=a-bb"
+            facts = "pages=370 yields=0 status=0 personality=linux ok"
+            data = ref["file"].encode("ascii")
+            header = f"FOS_CONSOLE:line {stamp} ok\n".encode()
+            event = dict(arch=arch, attempt="a-bb", stop="exit", returncode=0, program_sha256=ref["program_sha256"],
+                         volume_sha256=ref["volume_sha256"])
+            marker = f'FOS_GRAFT:calls {stamp} total=263 outside=0 words={plan["words"]} ok'
+            result = dict(slot_lines=[f"FOS_SLOT:verified {stamp} slot=1 generation=1 bootfs=1 file=1 "
+                                      "authority=execute init=pinned ok",
+                                      f'FOS_SLOT:program {stamp} path=bin/busybox sha256={ref["program_sha256"]} ok'],
+                          proc_lines=[f"FOS_PROC:exit {stamp} {facts}"], graft_lines=[marker],
+                          console=header + data + tier0.DONE)
+            tier0.applet_observation(event.copy(), result, facts, data, plan)
+            # EDK2 can print before the guest, including terminal controls.
+            firmware = b"\x1b[2JBdsDxe: starting Boot0001\r\n"
+            tier0.applet_observation(event.copy(), result | dict(console=firmware + result["console"]),
+                                     facts, data, plan)
+            for prefix in (header.replace(b"a-bb", b"old"), b"FOS_CONSOLE:truncated\n", b"FOS_BOOT:ready fail\n"):
+                with self.subTest(arch=arch, prefix=prefix), self.assertRaises(ValueError):
+                    tier0.applet_observation(event.copy(), result | dict(console=prefix + result["console"]),
+                                             facts, data, plan)
+            for code in (False, 0.0):
+                with self.subTest(arch=arch, code=code), self.assertRaises(ValueError):
+                    tier0.applet_observation(event | dict(returncode=code), result, facts, data, plan)
+            with self.assertRaises(ValueError):
+                tier0.applet_observation(event | dict(volume_sha256="c" * 64), result, facts, data, plan)
+            bit = next(row[arch + "_nr"] for row in rows["syscalls"] if row["name"] == "execve")
+            words = bytearray.fromhex(plan["words"])
+            words[bit // 64 * 8 + 7 - bit % 64 // 8] ^= 1 << (bit % 8)
+            for change in (dict(slot_lines=result["slot_lines"][:1]), dict(proc_lines=[]),
+                           dict(proc_lines=[result["proc_lines"][0].replace("status=0", "status=1")]),
+                           dict(graft_lines=[marker.replace(plan["words"], words.hex())]),
+                           dict(console=header + result["console"]), dict(console=result["console"] + b"!"),
+                           dict(console=header + tier0.DONE)):
+                with self.assertRaises(ValueError):
+                    tier0.applet_observation(event.copy(), result | change, facts, data, plan)
+            with self.assertRaises(ValueError):
+                tier0.applet_observation(event.copy(), result, facts, data[:-1], plan)
+            with self.assertRaises(ValueError):
+                tier0.applet_observation(event | dict(stop="deadline"), result, facts, data, plan)
+
         for arch in tier0.ARCHES:
             entry = tier0.reference(gate.ROOT)[arch]
             program = tier0.build(arch, rows)
@@ -4224,6 +4517,25 @@ class Landing(unittest.TestCase):
             self.assertEqual(len(calls), {"x86_64": 148, "aarch64": 119}[arch])
             whole = {name: None for name in entry["rows"]}
             self.assertEqual(tier0.counts(arch, whole, rows)["calls_as_linux"], len(calls))
+            absent = tier0.counts(arch, {}, rows)
+            self.assertEqual((absent["calls_as_linux"], absent["rows_as_linux"]), (0, 0))
+            self.assertEqual(set(absent["call_table"]), set(calls))
+            self.assertEqual(set(absent["probe_table"]), set(whole))
+            self.assertEqual(set(absent["call_table"].values()), {"did-not-run"})
+            for missing in ("getpid", "mmap:file", "ioctl:FIONREAD", "prctl"):
+                partial = {name: value for name, value in whole.items() if name != missing}
+                report = tier0.counts(arch, partial, rows)
+                self.assertEqual(report["calls_as_linux"], len(calls) - 1)
+                self.assertEqual(report["call_table"][missing.partition(":")[0]], "did-not-run")
+                self.assertEqual(report["probe_table"][missing], "did-not-run")
+            partial = {"mmap:file": "wrong", "path:/dev/null": "wrong"}
+            self.assertEqual(tier0.counts(arch, partial, rows)["call_table"]["mmap"], "failed")
+            # Replace a call on both ISAs without changing the denominator.
+            swapped = [row | {"target_tier": 1} if row["name"] == "getpid" else
+                       row | {"target_tier": 0} if row["name"] == "sendfile" else row for row in rows["syscalls"]]
+            candidate = rows | {"syscalls": swapped}
+            self.assertEqual(len(tier0.tier0_calls(arch, candidate)), len(calls))
+            self.assertEqual(tier0.record_defect(arch, program, entry, candidate), f"changed Tier 0 list on {arch}")
             # A call counts only if all of its rows are right, and a path is not a call.
             for name, lost in (("mmap:file", 1), ("ioctl:FIONREAD", 1), ("path:/dev/null", 0)):
                 found = tier0.counts(arch, whole | {name: "wrong"}, rows)
@@ -4376,6 +4688,902 @@ class Landing(unittest.TestCase):
                 if status == "passed":
                     self.assertEqual(rel.guest_verdict(rows + rows[:1], arches)["status"], "failed")
                     self.assertEqual(rel.guest_verdict(rows[:-1], arches)["status"], "failed")
+
+    def lifetime_table(self, program, expected, pid):
+        import test_tier0_e2e as tier
+
+        raw = bytearray(program.elf[-(program.end - tier.TABLE_AT):])
+
+        def put(at, value):
+            start = at - tier.TABLE_AT
+            raw[start:start + len(value)] = value
+
+        for name, (calls, buffers) in program.table.rows.items():
+            returns, fields = expected[name]
+            for rec, value in zip(calls, returns, strict=True):
+                if rec.name in ("clone", "wait4"):
+                    value = pid
+                put(rec.at + tier.RESULT, struct.pack("<q", value))
+            for blob, value in zip(buffers, fields, strict=True):
+                put(blob.at, bytes.fromhex(value).ljust(blob.size, b"\0"))
+        pipes = [rec for rec in program.table.main if rec.name == "pipe2"]
+        for rec, pair in zip(pipes, [(3, 4), (5, 6)], strict=True):
+            put(rec.args[0].target.at, struct.pack("<II", *pair))
+        output, = (rec for rec in program.table.main if rec.name == "openat")
+        put(output.at + tier.RESULT, struct.pack("<q", 3))
+        return raw
+
+    def test_gft03_lifetime_checks_every_observation_and_the_rest_of_the_table(self):
+        import test_gft03_e2e as graft
+        import test_tier0_e2e as tier
+
+        for arch in ("x86_64", "aarch64"):
+            program, expected, _ = graft.lifetime_inputs(arch)
+            with self.subTest(arch=arch):
+                raw = self.lifetime_table(program, expected, 73)
+                verified = graft.check_lifetime_answers(program, expected, raw)
+                self.assertEqual((verified["returns"], verified["buffers"], verified["file_bytes"]),
+                                 (64, 56, 21824))
+                self.assertEqual(verified["table_sha256"], graft.LINUX_LIFETIME[arch][5])
+                self.assertEqual(verified["answers_sha256"], graft.LINUX_LIFETIME[arch][4])
+                bad = self.lifetime_table(program, expected, 1)
+                with self.assertRaisesRegex(graft.LifetimeMismatch, "PID"):
+                    graft.check_lifetime_answers(program, expected, bad)
+                with self.assertRaises(ValueError):
+                    graft.check_lifetime_answers(program, expected, raw[:-1])
+                for name, (calls, buffers) in program.table.rows.items():
+                    for index, at in enumerate([r.at + tier.RESULT for r in calls] + [b.at for b in buffers]):
+                        with self.subTest(row=name, field=index):
+                            bad = raw.copy()
+                            bad[at - tier.TABLE_AT] ^= 0x10
+                            with self.assertRaises(graft.LifetimeMismatch):
+                                graft.check_lifetime_answers(program, expected, bad)
+                # A changed syscall number does not change the decoder's
+                # projected answers. The full Linux table must still catch it.
+                raw[0] ^= 1
+                self.assertEqual(tier.answers(program, raw), expected)
+                with self.assertRaisesRegex(graft.LifetimeMismatch, "table"):
+                    graft.check_lifetime_answers(program, expected, raw)
+
+    def test_gft03_native_refuses_missing_boot_evidence_and_redacts_failures(self):
+        import test_frm02_e2e as frame
+        import test_gft03_e2e as graft
+
+        def exercise(fault, tree="2" * 40):
+            said = io.StringIO()
+            with (mock.patch.object(frame, "current_git_tree", return_value=tree),
+                  mock.patch.object(graft, "run_lifetime", side_effect=fault, return_value=None) as ran,
+                  mock.patch.object(sys, "stdout", said)):
+                code = graft.native(Path("/private/token"), {"x86_64": None, "aarch64": None}, 300)
+            self.assertNotIn("/private", said.getvalue())
+            self.assertEqual(ran.call_count, 0 if tree == "unbound" else 2)
+            report = json.loads(said.getvalue())
+            self.assertEqual((report["cases_passed"], report["cases_total"], report["evidence_class"]),
+                             (0, 2, "Native"))
+            self.assertTrue(all(e["first_divergence"] for e in report["events"]))
+            return code, report["cases_failed"], report["cases_missing"]
+
+        self.assertEqual(exercise(None, "unbound"), (2, 0, 2))
+        self.assertEqual(exercise(None), (1, 2, 0))
+        self.assertEqual(exercise(FileNotFoundError("/private/file")), (2, 0, 2))
+        self.assertEqual(exercise([ValueError("/private/marker"), subprocess.TimeoutExpired("/private", 1)]),
+                         (1, 1, 1))
+
+    def test_gft03_lifetime_needs_receipts_from_the_same_architecture(self):
+        import test_gft03_e2e as graft
+        import test_tier0_e2e as tier
+
+        for arch, (elf, volume, a, b, answers, table) in graft.LINUX_LIFETIME.items():
+            row = dict(arch=arch, launch="bin/tier0", program_sha256=elf, volume_sha256=volume,
+                       host_checks=["reject-missing-pin", "repeat-build", "verify", "reject-wrong-pin",
+                                    "reject-changed-esp", "verify-after-shutdown"],
+                       stop="exit", returncode=0, console_sha256=hashlib.sha256(tier.DONE).hexdigest(),
+                       linux_raw_sha256=[a, b], linux_answers_sha256=answers, answers_sha256=answers,
+                       linux_table_sha256=table, table_sha256=table,
+                       file_bytes=21824, audit_count=1, returns=64, buffers=56)
+            for name in ("efi", "builder", "firmware", "vars_template", "selector", "before", "after", "file"):
+                row[name + "_sha256"] = hashlib.sha256(name.encode()).hexdigest()
+            row["expected_disk_sha256"] = row["after_sha256"]
+            graft.check_lifetime_terminal(arch, row)
+
+            # A replacement between the inventory and this boot can
+            # agree with its own terminal and still be the wrong input.
+            for changed in (None, "builder", "efi"):
+                started = False
+
+                def observe(tool, efi, event, timeout):
+                    nonlocal started
+                    started = True
+                    event.update(row)
+
+                def binary(path):
+                    if path.name == changed and not started:
+                        return "e" * 64
+                    return row[path.name + "_sha256"]
+
+                out = io.StringIO()
+                with (self.subTest(arch=arch, changed=changed),
+                      mock.patch.object(tier, "source_tree", return_value="a" * 40),
+                      mock.patch.object(tier, "binary_digest", side_effect=binary),
+                      mock.patch.object(graft, "run_lifetime", side_effect=observe),
+                      mock.patch.object(sys, "stdout", out)):
+                    status = graft.native(Path("builder"), {arch: Path("efi")}, 1)
+                    self.assertEqual(status, int(changed is not None))
+                    self.assertEqual(json.loads(out.getvalue())["cases_failed"], status)
+
+            for key in row:
+                bad = row.copy()
+                del bad[key]
+                with self.subTest(arch=arch, key=key), self.assertRaises(graft.LifetimeMismatch):
+                    graft.check_lifetime_terminal(arch, bad)
+            for wrong in ({"audit_count": True}, {"returncode": False}, {"table_sha256": "a" * 64},
+                          {"console_sha256": "d" * 64}, {"host_checks": list(reversed(row["host_checks"]))}):
+                with self.assertRaises(graft.LifetimeMismatch):
+                    graft.check_lifetime_terminal(arch, row | wrong)
+            with self.assertRaises(graft.LifetimeMismatch):
+                graft.check_lifetime_terminal("x86_64" if arch == "aarch64" else "aarch64", row)
+
+    def gft03_model(self, fault="", tree="2" * 40):
+        import test_frm02_e2e as frame
+        import test_gft03_e2e as graft
+
+        answers = {
+            "fos-kbxa": dict(enosys_returned=True, gap_recorded_x86=True, gap_recorded_arm=True),
+            "fos-6nzp": dict(surviving_children=1, pipe_usable_after_leader_exit=True, eof_after_final_close=True),
+            "fos-8sgz": dict(fd_reused_exact=True, stale_readiness_blocked=True),
+            "fos-onbj": dict(discarded_refaulted_zero=True, neighbor_untouched=True),
+            "fos-tak1": dict(stage1_reaped_once=True, stage2_reaped_once=True, second_wait_echild=True),
+            "fos-m9w0": dict(eintr_returned=True, remaining_ms=380, frame_restored=True),
+            "fos-pi9y": dict(tcgets_ok=True, winsize_ok=True, non_tty_enotty=True,
+                            pure_linux_refused=True, hybrid_admitted=True),
+            "fos-0wt7": dict(posix_dropped_on_dup_close=True, ofd_survived_dup_close=True,
+                            ofd_dropped_on_final_close=True, nested_hup_propagated=True),
+        }
+        calls = Counter()
+
+        def child(cmd, **kwargs):
+            self.assertEqual(cmd[1], "gft03")
+            case = cmd[-1]
+            unit = "-".join(case.split("-")[:2])
+            calls[unit] += 1
+            row = dict(case=case, unit=unit, status="passed", **answers[unit])
+            err = b""
+            if unit == "fos-6nzp" and fault == "bool":
+                row["surviving_children"] = True
+            if unit == "fos-0wt7":
+                if fault == "int":
+                    row["nested_hup_propagated"] = 1
+                if fault == "extra":
+                    row["unknown"] = "/private/child"
+                if fault == "missing":
+                    del row["ofd_survived_dup_close"]
+                if calls[unit] == 2:
+                    if fault == "stderr":
+                        err = b"/private/child"
+                    if fault == "masked":
+                        row["ofd_dropped_on_final_close"] = False
+                    if fault == "leak":
+                        err = kwargs["env"]["FOS_GFT03_CANARY"].encode()
+                    if fault == "timeout":
+                        raise subprocess.TimeoutExpired(cmd, 1, output=b"/private/child")
+            data = json.dumps(row).encode()
+            if unit == "fos-m9w0" and fault == "duplicate":
+                data = b'{"remaining_ms":0,' + data[1:]
+            return subprocess.CompletedProcess(cmd, 0, data, err)
+
+        output = io.StringIO()
+        with (mock.patch.object(frame, "current_git_tree", return_value=tree),
+              mock.patch.object(graft.subprocess, "run", side_effect=child),
+              mock.patch.object(sys, "argv", ["gft03", "--bin", sys.executable]),
+              mock.patch.object(sys, "stdout", output)):
+            code = graft.main()
+        self.assertNotIn("CANARY_GFT03", output.getvalue())
+        self.assertNotIn("/private/child", output.getvalue())
+        return code, json.loads(output.getvalue()), calls
+
+    def test_gft03_simulated_needs_all_eight_typed_results_twice(self):
+        code, report, calls = self.gft03_model()
+        self.assertEqual((code, report["cases_passed"], len(calls)), (0, 8, 8))
+        self.assertEqual(set(calls.values()), {2})
+        self.assertEqual(report["tree"], "2" * 40)
+        for i, row in enumerate(report["events"], 1):
+            self.assertEqual((row["step"], row["status"], row["evidence_class"]), (i, "passed", "Simulated"))
+            self.assertEqual([a["attempt"] for a in row["attempts"]], [1, 2])
+            self.assertEqual(row["verified"], row["expected"])
+        for bad in ("missing", "masked", "leak"):
+            with self.subTest(bad=bad):
+                code, report, _ = self.gft03_model(bad)
+                self.assertEqual((code, report["cases_passed"], report["cases_failed"]), (1, 7, 1))
+
+    def test_gft03_simulated_rejects_self_consistent_corruptions(self):
+        for fault in ("bool", "int", "duplicate", "extra", "stderr"):
+            with self.subTest(fault=fault):
+                code, _, _ = self.gft03_model(fault)
+                self.assertEqual(code, 1)
+
+    def test_gft03_simulated_missing_is_distinct_from_a_mismatch(self):
+        code, report, calls = self.gft03_model(tree="unbound")
+        self.assertEqual((code, calls, report["cases_missing"]), (2, {}, 8))
+        code, report, _ = self.gft03_model("timeout")
+        self.assertEqual((code, report["cases_passed"], report["cases_missing"]), (2, 7, 1))
+        self.assertEqual(report["events"][-1]["first_divergence"], "timeout")
+
+    def gft07_model(self, mutation=None, missing=False, tree="2" * 40):
+        import test_frm02_e2e as frame
+        import test_gft07_e2e as net
+
+        # Expectations from the live Linux loopback fixture, independent
+        # of the region binary and of the decoder under test.
+        rows = (
+            dict(status="passed", case="fos-75pq-half-close-unread-bytes-byte-order-eof-and-readiness",
+                 unit="fos-75pq", network_byte_order_exact=True, epipe_after_shut_wr=True,
+                 unread_drained_then_eof=True, poll_readiness_exact=True,
+                 poll_masks=[5, 5, 8213, 8213], reads=[3, 11, 0]),
+            dict(status="passed", case="fos-p3cu-fragmented-tcp-echo-and-http-fetch-complete-busybox-output",
+                 unit="fos-p3cu", echo_exact=True, http_200_exact=True, truncated_http_rejected=True,
+                 exit_status=0, http_exit_status=0, echo_bytes=26, body_bytes=16,
+                 echo_fragments=6, http_fragments=7),
+        )
+        calls = Counter()
+
+        def child(cmd, **kwargs):
+            row = next(r for r in rows if r["case"] == cmd[-1])
+            calls[cmd[-1]] += 1
+            reply = (0, json.dumps(row).encode(), b"")
+            if mutation:
+                reply = mutation(reply, row["unit"], calls[cmd[-1]], kwargs["env"]["FOS_GFT07_CANARY"])
+            return subprocess.CompletedProcess(cmd, *reply)
+
+        output = io.StringIO()
+        binary = "/private/child-does-not-exist" if missing else sys.executable
+        with (mock.patch.object(frame, "current_git_tree", return_value=tree),
+              mock.patch.object(net.subprocess, "run", side_effect=child),
+              mock.patch.object(sys, "argv", ["gft07", "--bin", binary]),
+              mock.patch.object(sys, "stdout", output)):
+            code = net.main()
+        self.assertNotIn("CANARY_GFT07", output.getvalue())
+        self.assertNotIn("private/child", output.getvalue())
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["evidence_class"], "Simulated")
+        self.assertEqual(report["cases_total"], 2)
+        self.assertEqual([e["case"] for e in report["events"]], [r["case"] for r in rows])
+        if not missing and tree != "unbound":
+            self.assertEqual(calls, {r["case"]: 2 for r in rows})
+        else:
+            self.assertEqual(calls, {})
+        return code, report
+
+    def test_gft07_simulated_requires_typed_results_on_both_runs(self):
+        code, report = self.gft07_model()
+        self.assertEqual((code, report["cases_passed"]), (0, 2))
+        self.assertEqual(report["tree"], "2" * 40)
+        self.assertEqual(report["binary_sha256"], hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest())
+        for unit, key, value in (
+                ("fos-75pq", "network_byte_order_exact", "false"),
+                ("fos-75pq", "poll_readiness_exact", 1),
+                ("fos-75pq", "poll_masks", [5, 1, 8209, 8209]),
+                ("fos-75pq", "reads", [3, 11, False]),
+                ("fos-p3cu", "http_200_exact", [True]),
+                ("fos-p3cu", "body_bytes", 15),
+                ("fos-p3cu", "http_exit_status", 1),
+                ("fos-p3cu", "echo_fragments", 0),
+                ("fos-p3cu", "exit_status", False),
+                ("fos-p3cu", "unknown", True)):
+            def alter(reply, current, attempt, canary):
+                if current != unit:
+                    return reply
+                # A false zero paired with a correct integer on the first
+                # run also defeats a loose equality check between runs.
+                if key == "exit_status" and attempt == 1:
+                    return reply
+                parsed = json.loads(reply[1])
+                parsed[key] = value
+                return 0, json.dumps(parsed).encode(), b""
+
+            code, report = self.gft07_model(alter)
+            self.assertEqual((code, report["cases_failed"]), (1, 1), key)
+            failed = [e["unit"] for e in report["events"] if e["first_divergence"]]
+            self.assertEqual(failed, [unit], key)
+
+    def test_gft07_simulated_rejects_duplicate_keys_and_redacts_child_errors(self):
+        for variant in ("duplicate", "stderr", "malformed", "canary", "untyped", "exit"):
+            def alter(reply, unit, attempt, canary):
+                if unit == "fos-p3cu":
+                    return reply
+                raw = reply[1]
+                return {
+                    "duplicate": (0, b'{"epipe_after_shut_wr":false,' + raw[1:], b""),
+                    "stderr": (0, raw, b"/private/child"),
+                    "malformed": (0, b"/private/child", b""),
+                    "canary": (0, raw, canary.encode()),
+                    "untyped": (0, b"[]", b""),
+                    "exit": (7, raw, b"/private/child"),
+                }[variant]
+
+            code, report = self.gft07_model(alter)
+            self.assertEqual((code, report["cases_failed"]), (1, 1), variant)
+            self.assertEqual(report["events"][0]["leaked_canary"], variant == "canary")
+
+    def test_gft07_simulated_preserves_missing_and_failed_cases(self):
+        code, report = self.gft07_model(missing=True)
+        self.assertEqual((code, report["cases_missing"], report["cases_passed"]), (2, 2, 0))
+        code, report = self.gft07_model(tree="unbound")
+        self.assertEqual((code, report["cases_missing"], report["cases_passed"]), (2, 2, 0))
+        for variant in ("timeout", "launch", "both", "leak"):
+            def incomplete(reply, unit, attempt, canary):
+                if attempt == 1:
+                    return (17, b"", b"") if variant == "both" else reply
+                if unit == "fos-p3cu":
+                    return reply
+                if variant == "launch":
+                    raise PermissionError("/private/child")
+                partial = canary.encode() if variant == "leak" else b"/private/child"
+                raise subprocess.TimeoutExpired("/private/child", 1, output=partial)
+
+            code, report = self.gft07_model(incomplete)
+            if variant == "both":
+                self.assertEqual((code, report["cases_missing"], report["cases_failed"]), (1, 0, 2))
+            elif variant == "leak":
+                self.assertEqual((code, report["cases_failed"], report["cases_passed"]), (1, 1, 1))
+                self.assertTrue(report["events"][0]["leaked_canary"])
+            else:
+                self.assertEqual((code, report["cases_missing"], report["cases_passed"]), (2, 1, 1))
+
+    def test_gft07_peer_waits_for_the_entire_upload_and_splits_the_response(self):
+        import test_gft07_e2e as net
+
+        def exchange(case, request, code):
+            chunks = []
+            def send(piece):
+                self.assertGreater(len(piece), 0)
+                chunks.append(piece)
+
+            self.assertEqual(net.peer(case, io.BytesIO(request).read, send, lambda _: None), code)
+            if code:
+                self.assertEqual(chunks, [])
+            return chunks
+
+        echo = bytes(n % 256 for n in range(70001))
+        pieces = exchange("echo", echo, 0)
+        self.assertEqual(b"".join(pieces), echo)
+        self.assertGreater(len(pieces), 1)
+        for wrong in (echo[:-1], echo + b"x"):
+            exchange("echo", wrong, 1)
+        request = b"GET /chunks HTTP/1.1\r\nHost: 10.0.2.2:7\r\nUser-Agent: Wget\r\nConnection: close\r\n\r\n"
+        exchange("fetch", request.replace(b"chunks", b"broken"), 1)
+        exchange("short", request[:-1], 1)
+        for case, size in (("fetch", 65665), ("short", 65536)):
+            chunks = exchange(case, request, 0)
+            self.assertFalse(any(b"Content-Length" in chunk for chunk in chunks))
+            header, data = b"".join(chunks).split(b"\r\n\r\n", 1)
+            self.assertIn(b"Content-Length: 65665", header.split(b"\r\n"))
+            self.assertEqual(data, bytes(n % 251 for n in range(size)))
+
+    def test_gft07_accounts_for_each_stream_across_wrap_and_before_half_close(self):
+        import test_frm02_e2e as frame
+        import test_gft07_e2e as net
+        import test_rel01_e2e as rel
+
+        attempt = "gft07-wrap"
+        mac = bytes.fromhex(frame.nic_mac(attempt).replace(":", ""))
+        peer = bytes.fromhex("52550a000202")
+        arp = b"\xff" * 6 + mac + b"\x08\x06" + bytes(24) + b"\x0a\0\x02\x02"
+
+        def segment(guest, seq, flags, data=b"", port=7, ack=0):
+            ip, gateway = b"\x0a\0\x02\x0f", b"\x0a\0\x02\x02"
+            ends = (49000, port) if guest else (port, 49000)
+            number = (seq + (2**32 - 3 if guest else 100)) % 2**32
+            tcp = struct.pack(">HHIIBBH", *ends, number, ack, 0x50, flags, 1024) + bytes(4) + data
+            addresses = ip + gateway if guest else gateway + ip
+            checksum = rel.internet_sum(addresses + struct.pack(">BBH", 0, 6, len(tcp)) + tcp)
+            header = b"\x45\0" + struct.pack(">H", 20 + len(tcp)) + bytes(5) + b"\x06\0\0" + addresses
+            packet = header[:10] + rel.internet_sum(header) + addresses + tcp[:16] + checksum + tcp[18:]
+            return (peer + mac if guest else mac + peer) + b"\x08\0" + packet
+
+        def observe(case, *packets):
+            capture = bytearray(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 262144, 1))
+            for packet in (arp, *packets):
+                capture.extend(struct.pack("<4I", 0, 0, len(packet), len(packet)) + packet)
+            event = dict(attempt=attempt)
+            net.check_wire(case, event, bytes(capture), b"hello-window\n" if case == "window" else b"abcd")
+            return event
+
+        # The guest SYN is at 0xfffffffd, so the byte after its FIN wraps
+        # to 3 for this four-byte exchange. The peer SYN is at 100.
+        first = segment(True, 0, 2)
+        second = segment(False, 0, 18, ack=0xfffffffe)
+        a = segment(True, 1, 24, b"ab", ack=101)
+        b = segment(True, 3, 24, b"cd", ack=101)
+        end = segment(True, 5, 17, ack=101)
+        reply = segment(False, 1, 24, b"abc", ack=3)
+        tail = segment(False, 4, 17, b"d", ack=3)
+        confirm = segment(True, 6, 16, ack=106)
+        good = observe("echo", first, second, a, a, b, end, reply, tail, confirm)
+        self.assertEqual(good["response_segments"], 2)
+        self.assertEqual(observe("deny")["destinations"], ["arp"])
+        with self.assertRaises(net.NetworkDivergence):
+            observe("deny", first)
+        for bad in ((a, a, end, reply, tail), (a, b, reply, end, tail), (a, b, end, reply),
+                    (a, b, end, segment(False, 1, 24, b"axc", ack=3), tail), (a, b, end, reply, tail[:-1]),
+                    (a, b, end, reply, tail, segment(True, 6, 4)),
+                    (a, b, end, reply, tail, segment(True, 0, 2, port=8))):
+            with self.assertRaises(net.NetworkDivergence):
+                observe("echo", first, second, *bad, confirm)
+
+        # An exact retransmission can follow a lost ACK. It cannot turn
+        # one full reply into a fragmented reply, even across a wrap.
+        observe("echo", first, second, a, b, end, reply, reply, tail, confirm)
+        # Duplicate and delayed ACKs need not advance the stream. A hole
+        # disappears when the missing bytes arrive, even out of order.
+        duplicate = segment(False, 1, 16, ack=0xfffffffe)
+        observe("echo", first, second, b, duplicate, a, end, reply, tail, confirm, confirm)
+        entire = segment(False, 1, 24, b"abcd", ack=3)
+        fin = segment(False, 5, 17, ack=3)
+        for label, packets in (
+                ("retransmitted whole reply", (first, second, a, b, end, entire, entire, fin)),
+                ("overlap after full reply", (first, second, a, b, end, entire, reply, fin)),
+                ("peer SYN without ACK", (first, segment(False, 0, 2), a, b, end, reply, tail)),
+                ("payload before SYN-ACK", (first, a, second, b, end, reply, tail)),
+                ("no ACK on payload", (first, second, a, b, end, segment(False, 1, 8, b"abc"), tail))):
+            with self.subTest(fault=label), self.assertRaises(net.NetworkDivergence):
+                observe("echo", *packets, confirm)
+        for start in (14 + 10, 14 + 20 + 16):
+            damaged = bytearray(tail)
+            damaged[start] ^= 1
+            with self.subTest(checksum=start), self.assertRaises(net.NetworkDivergence):
+                observe("echo", first, second, a, b, end, reply, bytes(damaged), confirm)
+
+        for label, packets in (
+                ("wrong SYN-ACK", (segment(False, 0, 18, ack=0xffffffff), a, b, end, reply, tail, confirm)),
+                ("ACK before first byte", (second, segment(True, 1, 16, ack=100), a, b, end, reply, tail, confirm)),
+                ("ACK across a gap", (second, b, segment(False, 1, 16, ack=2), a, end, reply, tail, confirm)),
+                ("ACK of unsent FIN", (second, a, b, segment(False, 1, 16, ack=3), end, reply, tail, confirm)),
+                ("echo without seeing EOF", (second, a, b, end, segment(False, 1, 24, b"abc", ack=2), tail, confirm)),
+                ("ACK past FIN", (second, a, b, end, reply, tail, segment(True, 6, 16, ack=107))),
+                ("ACK of data alone", (second, a, b, end, reply, tail, segment(True, 6, 16, ack=105))),
+                ("missing final ACK", (second, a, b, end, reply, tail))):
+            with self.subTest(fault=label), self.assertRaises(net.NetworkDivergence):
+                observe("echo", first, *packets)
+
+        request = segment(True, 1, 24, net.HTTP[:-1], ack=101)
+        final = segment(True, len(net.HTTP), 24, net.HTTP[-1:], ack=101)
+        header = b"HTTP/1.1 200 OK\r\nContent-Length: 65665\r\nConnection: close\r\n\r\n"
+        received = (0xfffffffe + len(net.HTTP)) % 2**32
+        head = segment(False, 1, 24, header, ack=received)
+        body = segment(False, len(header) + 1, 17, b"abcd", ack=received)
+        finished = segment(True, len(net.HTTP) + 1, 17, ack=101 + len(header) + 5)
+        # Last close need not wait for the peer to acknowledge the guest FIN.
+        observe("fetch", first, second, request, final, head, body, finished)
+        with self.assertRaises(net.NetworkDivergence):
+            observe("fetch", first, second, request, head, final, body, finished)
+        with self.assertRaises(net.NetworkDivergence):
+            early = segment(False, 1, 24, header, ack=received - 1)
+            observe("fetch", first, second, request, final, early, body, finished)
+
+        # The actual guest sees one small window. The peer must keep the
+        # suffix out until it hears a probe with the previous sequence.
+        network = rel.WholeNetwork()
+        network.pair = net.WindowEcho(writing=False)
+        packets = ()
+
+        def let_peer_see(relative, flags, data=b"", ack=7301):
+            nonlocal packets
+            item = segment(True, relative, flags, data, ack=ack)
+            answers = network.answers(item)
+            packets = (*packets, item, *answers)
+            return answers
+
+        [opened] = let_peer_see(0, 2, ack=0)
+        self.assertEqual(struct.unpack_from(">IIBBH", opened, 38), (7300, 0xfffffffe, 80, 18, 5))
+        self.assertEqual(let_peer_see(0, 2, ack=0), [opened])
+        with self.assertRaises(net.NetworkDivergence):
+            let_peer_see(1, 2, ack=0)
+        with self.assertRaises(net.NetworkDivergence):
+            network.answers(segment(True, 0, 2, port=8))
+        [closed] = let_peer_see(1, 24, b"hello")
+        self.assertEqual(struct.unpack_from(">IBBH", closed, 42), (3, 80, 16, 0))
+        with self.assertRaises(net.NetworkDivergence):
+            let_peer_see(6, 24, b"-")
+        self.assertEqual(let_peer_see(6, 16), [])
+        [resume] = let_peer_see(5, 16)
+        self.assertEqual(struct.unpack_from(">IBBH", resume, 42), (3, 80, 16, 4096))
+        [accepted] = let_peer_see(6, 24, b"-window\n")
+        self.assertEqual(int.from_bytes(accepted[42:46], "big"), 11)
+        [head] = let_peer_see(14, 17)
+        self.assertEqual(head[54:59], b"hello")
+        self.assertEqual(let_peer_see(15, 16, ack=7305), [])
+        [last] = let_peer_see(15, 16, ack=7306)
+        self.assertEqual((last[47], last[54:62]), (25, b"-window\n"))
+        self.assertEqual(let_peer_see(15, 16, ack=7315), [])
+        self.assertTrue(observe("window", *packets)["reopened_after_probe"])
+        without_reopening = [packet for packet in packets if packet != resume]
+        with self.assertRaises(net.NetworkDivergence):
+            observe("window", *without_reopening)
+
+        # A blocked send, unlike the readiness poll above, probes with
+        # one byte. A duplicate ACK must not advance the upload.
+        network.pair = net.WindowEcho(writing=True)
+        packets = ()
+        let_peer_see(0, 2, ack=0)
+        let_peer_see(1, 24, b"hello")
+        for wrong in (b"_", b"-w"):
+            with self.assertRaises(net.NetworkDivergence):
+                let_peer_see(6, 24, wrong)
+        [held] = let_peer_see(6, 24, b"-")
+        self.assertEqual(struct.unpack_from(">IBBH", held, 42), (3, 80, 16, 0))
+        self.assertEqual(network.pair.heard, b"hello")
+        [continued] = let_peer_see(6, 24, b"-")
+        self.assertEqual(struct.unpack_from(">IBBH", continued, 42), (4, 80, 16, 4096))
+        self.assertEqual(network.pair.heard, b"hello-")
+        self.assertEqual(network.answers(segment(True, 6, 24, b"-", ack=7301)), [continued])
+        self.assertEqual(network.pair.heard, b"hello-")
+        let_peer_see(7, 24, b"window\n")
+        let_peer_see(14, 17)
+        let_peer_see(15, 16, ack=7306)
+        let_peer_see(15, 16, ack=7315)
+        self.assertEqual(observe("window", *packets)["write_probes"], 2)
+        for missing in (4, 5, 6, 7):
+            # Remove either copy, the refusal, or the reopening.
+            with self.assertRaises(net.NetworkDivergence):
+                observe("window", *packets[:missing], *packets[missing + 1:])
+
+    def test_gft07_refusal_requires_one_eacces_and_no_other_writes(self):
+        import test_gft07_e2e as net
+        import test_rel01_e2e as rel
+
+        # A GPT with just the Witness volume. Generate the expected denial
+        # independently from the record builder and try each wrong field.
+        image = bytearray(64 * 512)
+        image[512:520] = b"EFI PART"
+        struct.pack_into("<QII", image, 512 + 72, 2, 1, 128)
+        struct.pack_into("<QQ", image, 1024 + 32, 40, 63)
+        image[1080:1094] = "WITNESS".encode("utf-16-le")
+        before = bytes(image)
+        at = 41 * 512
+        body = struct.pack("<8sIHBB16s", b"FOSWIT01", 1, 7, 2, 13, b"10.0.2.99:7")
+        image[at:at + 64] = struct.pack("<8sI52x", b"FOSWITS1", 1)
+        image[at + 64:at + 128] = body + hashlib.sha256(bytes(32) + body).digest()
+        event = {}
+        net.check_network_disk("deny", event, before, bytes(image), b"")
+        self.assertEqual(event["audit_count"], 1)
+        denial = (7, 2, 13, b"10.0.2.99:7")
+        for records in ((), (denial, denial), ((7, 2, 1, b"10.0.2.99:7"),),
+                        ((7, 2, 13, b"10.0.2.2:7"),), ((5, 1, 0, b"10.0.2.99:7"),)):
+            with self.assertRaises(net.NetworkDivergence):
+                net.check_network_disk("deny", {}, before, rel.audited(before, records), b"")
+        for offset in (0, at + 97, len(image) - 1):
+            altered = image.copy()
+            altered[offset] ^= 1
+            with self.assertRaises(net.NetworkDivergence):
+                net.check_network_disk("deny", {}, before, bytes(altered), b"")
+
+    def test_gft07_half_close_requires_the_linux_observation_on_both_isas(self):
+        import test_gft07_e2e as net
+        import test_rel01_e2e as rel
+        import test_tier0_e2e as tier
+
+        for arch in ("x86_64", "aarch64"):
+            event = dict(arch=arch)
+            program, expected, plan = net.half_close_inputs(event)
+            self.assertEqual(plan["program_sha256"], hashlib.sha256(program.elf).hexdigest())
+            volume = rel.ext4_volume(2210, tier.PROGRAM_PATH, program.elf)
+            self.assertEqual(plan["volume_sha256"], hashlib.sha256(volume).hexdigest())
+            self.assertEqual(list(expected), ["descriptor", "accepted", "read", "both"])
+            self.assertEqual(expected["descriptor"][0], [0, -88, 0, -9, 0])
+            self.assertEqual(expected["accepted"][1][0], "020046a07f000001")
+            self.assertIn("554e52", expected["accepted"][1])  # UNR
+            # Exercise the real table decoder. The pinned, independently
+            # observed Linux digest must still match even when the two
+            # in-memory copies of a wrong expectation agree.
+            data = bytearray(program.elf[tier.TABLE_AT - program.end:])
+            (opened,) = (call for call in program.table.main if call.name == "openat")
+            struct.pack_into("<q", data, opened.at + tier.RESULT - tier.TABLE_AT, 3)
+            for name, (calls, buffers) in program.table.rows.items():
+                returns, contents = expected[name]
+                for call, value in zip(calls, returns, strict=True):
+                    struct.pack_into("<q", data, call.at + tier.RESULT - tier.TABLE_AT, value)
+                for target, value in zip(buffers, contents, strict=True):
+                    pos = target.at - tier.TABLE_AT
+                    data[pos:pos + target.size] = bytes.fromhex(value).ljust(target.size, b"\0")
+            net.check_half_close_answers(event, program, expected, bytes(data))
+            self.assertEqual((event["returns"], event["buffers"]), (66, 33))
+            (timer,) = (call.args[2].target for call in program.table.main
+                        if call.name == "ppoll" and call.args[2].target.parts == (struct.pack("<QQ", 2, 0),))
+            at = timer.at - tier.TABLE_AT
+            for seconds, nanos in ((0, 0), (1, 999_999_999)):
+                struct.pack_into("<qq", data, at, seconds, nanos)
+                net.check_half_close_answers({}, program, expected, bytes(data))
+            for seconds, nanos in ((-1, 0), (2, 1), (1, -1), (0, 1_000_000_000)):
+                bad = data.copy()
+                struct.pack_into("<qq", bad, at, seconds, nanos)
+                with self.assertRaisesRegex(net.NetworkDivergence, "ppoll"):
+                    net.check_half_close_answers({}, program, expected, bytes(bad))
+            bad = data.copy()
+            bad[-1] ^= 1
+            with self.assertRaisesRegex(net.NetworkDivergence, "syscall table"):
+                net.check_half_close_answers({}, program, expected, bytes(bad))
+            for name, (calls, buffers) in program.table.rows.items():
+                for at in [calls[0].at + tier.RESULT, calls[-1].at + tier.RESULT,
+                           buffers[0].at, buffers[-1].at + buffers[-1].size - 1]:
+                    bad = data.copy()
+                    bad[at - tier.TABLE_AT] ^= 1
+                    with self.assertRaisesRegex(net.NetworkDivergence, name):
+                        net.check_half_close_answers({}, program, expected, bytes(bad))
+            with self.assertRaises(ValueError):
+                net.check_half_close_answers({}, program, expected, bytes(data[:-1]))
+            data[program.table.rows["descriptor"][0][1].at + tier.RESULT - tier.TABLE_AT] ^= 1
+            expected["descriptor"][0][1] ^= 1
+            with self.assertRaises(net.NetworkDivergence):
+                net.check_half_close_answers({}, program, expected, bytes(data))
+
+    def test_gft07_half_close_never_uses_a_forward_or_external_tcp_peer(self):
+        import test_frm02_e2e as frame
+        import test_gft07_e2e as net
+
+        wire = Path("disk/wire.pcap")
+        attempt = "gft07-half-close"
+        common = [*frame.nic_args(attempt), *frame.console_args(Path("disk/program.img"))]
+        local = net.network_args("half-close", wire)
+        self.assertEqual(local, ["-object", f"filter-dump,id=wire,netdev=n0,file={wire}"])
+        net.check_network_args("half-close", attempt, common + local, wire)
+        with self.assertRaises(net.NetworkDivergence):
+            net.check_network_args("half-close", attempt, common + net.network_args("echo", wire), wire)
+
+    def test_gft07_rejects_extra_network_and_incomplete_runs(self):
+        import test_frm02_e2e as frame
+        import test_gft07_e2e as net
+
+        attempt = "gft07-refuse"
+        wire = Path("disk/wire.pcap")
+        common = [*frame.nic_args(attempt), *frame.console_args(Path("disk/program.img"))]
+        peer = net.network_args("echo", wire)
+        net.check_network_args("echo", attempt, common + peer, wire)
+        for change in (["-nic", "user"], ["-net", "user"], ["-netdev", "user,id=n1"],
+                       ["-device", "virtio-net-pci,netdev=n0"], ["-set", "netdev.n0.restrict=off"]):
+            with self.assertRaises(net.NetworkDivergence):
+                net.check_network_args("echo", attempt, common + change + peer, wire)
+        with self.assertRaises(net.NetworkDivergence):
+            net.check_network_args("deny", attempt, common + peer, wire)
+        for tree, reason, code, counts in (
+                ("unbound", None, 2, (0, 0, 6)),
+                ("2" * 40, FileNotFoundError("private path"), 2, (0, 0, 6)),
+                ("2" * 40, ValueError("private path"), 1, (0, 1, 5))):
+            output = io.StringIO()
+            with (mock.patch.object(frame, "current_git_tree", return_value=tree),
+                  mock.patch.object(net, "client_case", side_effect=[reason] + [FileNotFoundError()] * 5),
+                  mock.patch.object(sys, "stdout", output)):
+                status = net.native(Path("tool"), {"x86_64": Path("efi")}, 1.0)
+            self.assertEqual(status, code)
+            self.assertNotIn("private path", output.getvalue())
+            report = json.loads(output.getvalue())
+            self.assertEqual((report["cases_passed"], report["cases_failed"], report["cases_missing"]), counts)
+            self.assertEqual({item["case"] for item in report["events"]},
+                             {"echo", "fetch", "short", "deny", "window", "half-close"})
+            self.assertEqual([item["step"] for item in report["events"]], list(range(1, 7)))
+            for item in report["events"]:
+                self.assertEqual(item["unit"], "fos-75pq" if item["case"] == "half-close" else "fos-p3cu")
+                self.assertEqual(item["run"], report["run"])
+                self.assertGreaterEqual(item["elapsed_ms"], 0)
+
+    def test_gft07_rejects_a_missing_terminal_even_after_normal_return(self):
+        import test_frm02_e2e as frame
+        import test_gft07_e2e as net
+
+        output = io.StringIO()
+        with (mock.patch.object(frame, "current_git_tree", return_value="3" * 40),
+              mock.patch.object(net, "client_case", return_value=None),
+              mock.patch.object(sys, "stdout", output)):
+            status = net.native(Path("tool"), {"x86_64": Path("efi"), "aarch64": Path("efi")}, 1.0)
+        report = json.loads(output.getvalue())
+        self.assertEqual((status, report["cases_passed"], report["cases_failed"]), (1, 0, 12))
+        self.assertTrue(all(event["first_divergence"] for event in report["events"]))
+
+    def test_gft07_early_stop_keeps_evidence_separate_from_terminal_checks(self):
+        import test_frm02_e2e as frame
+        import test_gft07_e2e as net
+        import test_rel01_e2e as rel
+        import test_tier0_e2e as tier
+
+        # The observed echo stopped after its first volume sync. Neither
+        # QEMU's successful exit nor a matching prefix completes the case.
+        elf = bytes(i % 251 for i in range(net.UPLOAD))
+        plan = dict(launch={}, volume_sha256=net.digest(elf), program_sha256=net.digest(elf))
+        header = bytearray(64 * 512)
+        struct.pack_into("<QQ", header, 1024 + 32, 40, 63)
+        header[1080:1094] = "WITNESS".encode("utf-16-le")
+        header = rel.audited(bytes(header), ((1, 1, 0, b"t0.out"),) + rel.TCP_AUDIT[:2] + ((1, 1, 0, b"t0.out"),))
+        packet = b"PRIVATE PACKET"
+        capture = struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+        capture += struct.pack("<IIII", 0, 0, len(packet), len(packet)) + packet
+        for complete, data, reason in (
+                (False, elf[:15841], "missing client completion"),
+                (True, elf[:903] + b"!", "missing successful boot marker")):
+            with self.subTest(complete=complete), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                image = root / "program.img"
+                image.write_bytes(header + rel.ext4_volume(64, "t0.out", data))
+                guest = rel.PreparedGuest("qemu", "fw", "virt", "max", (), image, None,
+                                          header + elf, elf, mock.Mock())
+                event = dict(arch="aarch64", attempt="gft07-interrupted")
+
+                def stop(*args, **kwargs):
+                    wire = Path(args[6][-1].split("file=")[-1])
+                    wire.write_bytes(capture)
+                    return dict(argv=["PRIVATE ARGV"], returncode=0, timed_out=False,
+                                marker_lines=["FOS_BOOT:ready reason=PRIVATE fail"],
+                                console=b"PRIVATE CONSOLE" + (tier.DONE if complete else b""))
+
+                with (mock.patch.object(tier, "applet_program", return_value=elf),
+                      mock.patch.object(tier, "planned", return_value={"applet": plan}),
+                      mock.patch.object(rel, "ext4_place", return_value=slice(len(header), None)),
+                      mock.patch.object(rel, "prepare_guest", return_value=guest),
+                      mock.patch.object(frame, "run_qemu_case", side_effect=stop),
+                      self.assertRaisesRegex(net.NetworkDivergence, reason)):
+                    net.client_case("echo", image, image, 2, event)
+                guest.verify_after.assert_not_called()
+                self.assertEqual((root / "wire.pcap").read_bytes(), capture)
+                detail = event["interrupted"]
+                self.assertEqual((detail["file_bytes"], detail["prefix_bytes"], detail["audit_count"]),
+                                 (len(data), 903 if complete else 15841, 4))
+                self.assertEqual((detail["wire_packets"], detail["wire_sha256"]), (1, net.digest(capture)))
+                self.assertEqual(detail["file_sha256"], net.digest(data))
+                self.assertNotIn("PRIVATE", json.dumps(event))
+                self.assertNotIn(folder, json.dumps(event))
+                self.assertNotIn("wire_sha256", event)
+                with self.assertRaises(net.NetworkDivergence):
+                    net.check_terminal("aarch64", "echo", event)
+
+        # A real stopped echo left an empty file and five records. Two
+        # report discarded bytes. A count of five alone could look complete.
+        def stopped(records, marker="clock", corrupt=False):
+            disk = rel.audited(header, records)
+            if corrupt:
+                # Flip only the last link, preserving the readable records.
+                at = rel.partition_start(disk, "WITNESS") + 512 + 64 * len(records) + 32
+                disk = disk[:at] + bytes([disk[at] ^ 1]) + disk[at + 1:]
+            failure = tier.GuestStopped("interrupted", disk, {
+                "marker_lines": [f"FOS_BOOT:ready arch=aarch64 reason={marker} fail"],
+            })
+            return net.interrupted("echo", elf, failure, None)
+
+        before = ((1, 1, 0, b"t0.out"),) + rel.TCP_AUDIT[:2]
+        lost = (*before, (17, 2, 0, b"t0.out"), (17, 2, 0, b"0+15841"))
+        detail = stopped(lost)
+        self.assertEqual(detail["boot_reason"], "clock")
+        self.assertEqual(detail["audit_count"], 5)
+        self.assertEqual(detail["write_lost"], {"offset": 0, "bytes": 15841, "last_sync_errno": 0})
+        for reason in ("clock_raw_back", "clock_range", "clock_source", "clock_entry_back",
+                       "clock_stop", "clock_back", "clock_early", "clock_user_ahead",
+                       "clock_user_back", "clock_turn_back", "clock_overcharge"):
+            with self.subTest(reason=reason):
+                partial = stopped(lost, reason)
+                self.assertEqual(partial["boot_reason"], reason)
+                self.assertEqual(partial["write_lost"], detail["write_lost"])
+                with self.assertRaises(net.NetworkDivergence):
+                    net.check_terminal("aarch64", "echo", partial)
+        for marker in ("clock_raw_back_PRIVATE", "clock_early reason=clock_back"):
+            hidden = stopped(lost, marker)
+            self.assertEqual(hidden["boot_reason"], "other")
+            self.assertNotIn("PRIVATE", json.dumps(hidden))
+        self.assertNotIn("write_lost", stopped(lost, corrupt=True))
+        self.assertNotIn("write_lost", stopped((*before, (1, 1, 0, b"t0.out"), (1, 1, 0, b"t0.out"))))
+        self.assertNotIn("write_lost", stopped((*lost[:-1], (17, 2, 0, b"0+70002"))))
+        self.assertNotIn("write_lost", stopped((*lost[:-1], (17, 2, 5, b"0+15841"))))
+        private = stopped((*before, (17, 2, 0, b"PRIVATE"), lost[-1]), "clock reason=PRIVATE")
+        self.assertEqual(private["boot_reason"], "other")
+        self.assertNotIn("PRIVATE", json.dumps(private))
+        self.assertNotIn("write_lost", private)
+
+    def test_gft07_denial_needs_a_complete_terminal(self):
+        import test_gft07_e2e as net
+
+        # A refusal has no output file or TCP traffic to catch a
+        # skipped disk or network check. Every other observer still runs.
+        def argv(case):
+            script = net.shell(case)[-1].encode("ascii")
+            return hashlib.sha256(b"/data/bin/busybox\0sh\0-ec\0" + script + b"\0").hexdigest()
+
+        ref = gate.tier0.reference()["aarch64"]["busybox"]
+        denial = {key + "_sha256": "b" * 64 for key in (
+            "efi", "builder", "firmware", "vars_template", "selector",
+            "before", "after", "expected_disk", "wire", "console", "expected_console")}
+        denial.update(arch="aarch64", case="deny", launch=ref["launch"], argv_sha256=argv("deny"),
+                      program_sha256=ref["program_sha256"], volume_sha256=ref["volume_sha256"],
+                      linux_trace_sha256=net.LINUX_TRACES["aarch64"]["deny"],
+                      host_checks=["reject-missing-pin", "repeat-build", "verify", "reject-wrong-pin",
+                                   "reject-changed-esp", "verify-after-shutdown"],
+                      stop="exit", returncode=0, audit_count=1, destinations=["arp"])
+        net.check_terminal("aarch64", "deny", denial)
+
+        import test_tier0_e2e as tier
+        for changed in (None, "source", "builder", "efi"):
+            started = False
+
+            def observe(case, tool, efi, timeout, event):
+                nonlocal started
+                if case != "deny":
+                    raise FileNotFoundError
+                started = True
+                event.update(denial)
+
+            def source(*paths):
+                return "a" * 40 if changed == "source" and started else "b" * 40
+
+            def binary(path):
+                return "a" * 64 if path.name == changed and not started else "b" * 64
+
+            out = io.StringIO()
+            with (self.subTest(changed=changed),
+                  mock.patch.object(tier, "source_tree", side_effect=source),
+                  mock.patch.object(tier, "binary_digest", side_effect=binary),
+                  mock.patch.object(net, "client_case", side_effect=observe),
+                  mock.patch.object(sys, "stdout", out)):
+                status = net.native(Path("builder"), {"aarch64": Path("efi")}, 1)
+                report = json.loads(out.getvalue())
+                self.assertEqual((status, report["cases_passed"], report["cases_failed"], report["cases_missing"]),
+                                 (1, 0, 1, 5) if changed else (2, 1, 0, 5))
+
+        for key in denial:
+            bad = denial.copy()
+            del bad[key]
+            with self.subTest(removed=key), self.assertRaises(net.NetworkDivergence):
+                net.check_terminal("aarch64", "deny", bad)
+        for bad in (dict(efi_sha256=""), dict(returncode=False), dict(stop="host"), dict(audit_count=True),
+                    dict(host_checks=denial["host_checks"][:-1]), dict(destinations=["arp", "tcp 10.0.2.2:7"]),
+                    dict(arch="x86_64"), dict(case="window"), dict(argv_sha256=argv("window")),
+                    dict(program_sha256="a" * 64), dict(volume_sha256="a" * 64),
+                    dict(launch=ref["launch"] | {"uid": 0}), dict(launch=ref["launch"] | {"gid": 1000.0}),
+                    dict(linux_trace_sha256=net.LINUX_TRACES["x86_64"]["deny"]),
+                    dict(after_sha256="a" * 64), dict(console_sha256="a" * 64)):
+            with self.subTest(replaced=bad), self.assertRaises(net.NetworkDivergence):
+                net.check_terminal("aarch64", "deny", denial | bad)
+
+        # A change to the launcher changes the locally predicted bytes too.
+        # It still cannot stand in for the command observed on Linux.
+        with mock.patch.dict(net.CLIENTS, {"deny": net.CLIENTS["window"]}):
+            switched = denial | dict(argv_sha256=argv("deny"))
+            with self.assertRaises(net.NetworkDivergence):
+                net.check_terminal("aarch64", "deny", switched)
+
+        window = denial | dict(case="window", argv_sha256=argv("window"), audit_count=2,
+                               linux_trace_sha256=net.LINUX_TRACES["aarch64"]["window"],
+                               destinations=["arp", "tcp 10.0.2.2:7"], request_sha256="c" * 64,
+                               response_sha256="c" * 64, response_fragments=2, request_segments=3,
+                               response_segments=2, reopened_after_probe=True, write_probes=2,
+                               request_fin_acked=True, response_fin_acked=True)
+        net.check_terminal("aarch64", "window", window)
+        for key in ("request_fin_acked", "response_fin_acked"):
+            for value in (None, False, 1):
+                with self.subTest(key=key, value=value), self.assertRaises(net.NetworkDivergence):
+                    net.check_terminal("aarch64", "window", window | {key: value})
+
+        elf, volume, raw, table = net.LINUX_HALF_CLOSE["aarch64"]
+        half = denial | dict(case="half-close", launch="bin/tier0", program_sha256=elf, volume_sha256=volume,
+                             argv_sha256=hashlib.sha256(b"/data/bin/tier0\0").hexdigest(), linux_raw_sha256=raw,
+                             linux_table_sha256=table, table_sha256=table, file_sha256="d" * 64, file_bytes=11488,
+                             linux_answers_sha256=net.LINUX_HALF_CLOSE_ANSWERS,
+                             answers_sha256=net.LINUX_HALF_CLOSE_ANSWERS, returns=66, buffers=33)
+        del half["linux_trace_sha256"]
+        net.check_terminal("aarch64", "half-close", half)
+        for bad in (dict(launch="bin/busybox"), dict(argv_sha256=argv("deny"))):
+            with self.subTest(replaced=bad), self.assertRaises(net.NetworkDivergence):
+                net.check_terminal("aarch64", "half-close", half | bad)
+
+    def test_gft07_zero_window_must_hold_bytes_until_the_probe(self):
+        import test_gft07_e2e as net
+
+        # Capture order, direction, relative sequence, bytes, window, relative ACK, flags.
+        first = (True, 0, 5, 16384, 0, 24)
+        hold = (False, 0, 0, 0, 5, 16)
+        probe = (True, 4, 0, 0, 0, 16)
+        reopen = (False, 0, 0, 4096, 5, 16)
+        tail = (True, 5, 8, 16384, 0, 24)
+        net.check_window([first, hold, probe, reopen, tail])
+        for wrong in ([first, probe, reopen, tail], [first, hold, reopen, tail], [first, hold, probe, tail],
+                      [first, hold, tail, probe, reopen], [first, hold, probe, reopen],
+                      [hold, probe, reopen, first, tail], [first, hold, probe, (False, 0, 0, 4096, 4, 16), tail]):
+            with self.assertRaises(net.NetworkDivergence):
+                net.check_window(wrong)
 
     def test_rel01_reads_where_each_frame_of_the_guest_went(self):
         import test_rel01_e2e
@@ -5466,7 +6674,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(lanes["GOV.09 G2 GenMC verification"]["checker"], "gov09-g2")
         self.assertEqual(len(lanes["GOV.09 G2 GenMC verification"]["cases"]), 16)
         self.assertEqual(lanes["GOV.02 registries and unsafe ledger"]["checker"], "gov02")
-        self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 52)
+        self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 54)
         self.assertEqual(lanes["AGT.01 Nerve surfaces"]["checker"], "agt01")
         self.assertEqual(lanes["AGT.01 Nerve surfaces"]["embedding"], "Hosted+Contract")
         self.assertEqual(len(lanes["AGT.01 Nerve surfaces"]["cases"]), 23)
