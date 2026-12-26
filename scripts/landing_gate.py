@@ -1295,6 +1295,7 @@ ISOLATED = {
                 "nucleus::zone_files::tests::fos_9xdjs_2_affinity_is_the_grant",
                 "nucleus::zone_files::tests::fos_pi9y_the_console_writes_to_the_same_limit_as_linux",
                 "nucleus::zone_files::tests::fos_kz7jx_sysinfo_says_what_proc_says",
+                "nucleus::zone_files::tests::fos_kz7jx_sysinfo_writes_all_of_it_or_nothing",
                 "nucleus::tests::fos_axctx_boot_cfg_probe_overrides_refused_for_granted_executables",
                 "nucleus::pair::tests::a_client_is_served_through_the_route_by_the_ready_run",
                 "nucleus::pair::tests::a_run_stopped_before_the_console_is_told_as_not_performed_and_the_next_serves",

@@ -3906,4 +3906,58 @@ pub(super) mod tests {
             assert_eq!(same(proc, 1), alone);
         }
     }
+
+    /// All 112 bytes or none: a struct that ends at the last byte the program
+    /// may write is answered in place, and one that ends a byte later, starts
+    /// at 0 or runs past the end of the address space is EFAULT with nothing
+    /// written.
+    #[test]
+    fn fos_kz7jx_sysinfo_writes_all_of_it_or_nothing() {
+        const PAGE_BYTES: usize = 0x1000;
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut instance = instance_of(isa);
+            let proc = &mut instance[0];
+            let base = proc.window_base() + 0x2000;
+            let end = base + PAGE_BYTES as u64;
+            let ask = |proc: &mut LinuxProcState, at: u64| {
+                let mut memory = [0xA5_u8; PAGE_BYTES];
+                let mut enter = |step: LoadedStep<'_>| match step {
+                    LoadedStep::Clock { until: 0 } => Ok(LoadedStop::Time(907_460_000_000)),
+                    LoadedStep::Machine(out) => {
+                        *out = machine(isa);
+                        Ok(LoadedStop::MemoryOk(0))
+                    }
+                    LoadedStep::WriteUser { va, src }
+                        if va >= base
+                            && va.checked_add(src.len() as u64).is_some_and(|to| to <= end) =>
+                    {
+                        let from = (va - base) as usize;
+                        memory[from..from + src.len()].copy_from_slice(src);
+                        Ok(LoadedStop::MemoryOk(src.len()))
+                    }
+                    LoadedStep::WriteUser { .. } => Ok(LoadedStop::MemoryDenied),
+                    _ => Err("reason=loaded_order"),
+                };
+                let answer = sysinfo(&mut enter, proc, at).unwrap();
+                (answer, memory)
+            };
+            let want = sysinfo_at(proc, 907_460_000_000);
+            let (answer, memory) = ask(proc, end - 112);
+            assert_eq!(answer, 0);
+            let (before, info) = memory.split_at(PAGE_BYTES - 112);
+            assert!(before.iter().all(|&byte| byte == 0xA5));
+            let words: Vec<u64> = info
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|word| u64::from_le_bytes(*word))
+                .collect();
+            assert_eq!(words, want);
+            for at in [end - 111, end, 0, u64::MAX - 50] {
+                let (answer, memory) = ask(proc, at);
+                assert_eq!(answer, -LINUX_EFAULT, "{at:#x}");
+                assert!(memory.iter().all(|&byte| byte == 0xA5), "{at:#x}");
+            }
+        }
+    }
 }
