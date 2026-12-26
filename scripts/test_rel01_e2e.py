@@ -50,7 +50,7 @@ import tempfile
 import threading
 import time
 import uuid
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -257,18 +257,25 @@ SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"], "dev-linux-kil
 HELD = b"held"
 
 
-def guest_frames(dump: bytes, mac: bytes) -> list[bytes]:
-    """The frames in this capture that come from `mac`, in order. The firmware makes itself known to IPv6
-    neighbours before the kernel runs, whose first frame is an ARP request. Those are left out."""
+def captured_frames(dump: bytes) -> Iterator[bytes]:
+    """Both directions from QEMU in capture order. Reject a truncated header, record or frame."""
     order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(dump[:4])
     if order is None or len(dump) < 24 or struct.unpack_from(f"{order}I", dump, 20) != (1,):
         raise ValueError("QEMU's capture of the guest's network is not one of Ethernet frames")
-    at, sent = 24, []
+    at = 24
     while at < len(dump):
         kept, length = struct.unpack_from(f"{order}2I", dump, at + 8) if at + 16 <= len(dump) else (0, 0)
         frame, at = dump[at + 16:at + 16 + kept], at + 16 + kept
         if len(frame) != length or length < 14:
             raise ValueError("QEMU's capture of the guest's network is cut short")
+        yield frame
+
+
+def guest_frames(dump: bytes, mac: bytes) -> list[bytes]:
+    """The frames in this capture that come from `mac`, in order. The firmware makes itself known to IPv6
+    neighbours before the kernel runs, whose first frame is an ARP request. Those are left out."""
+    sent = []
+    for frame in captured_frames(dump):
         if frame[6:12] == mac and (sent or frame[12:14] != b"\x86\xdd"):
             sent.append(frame)
     return sent
@@ -331,6 +338,18 @@ def internet_sum(data: bytes) -> bytes:
     return (~total & 0xFFFF).to_bytes(2, "big")
 
 
+def tcp_reply(frame: bytes, number: int, ack: int, flags: int, window: int, payload: bytes = b"") -> bytes:
+    """One Ethernet reply on a checked TCP connection, with a fresh IPv4 and TCP checksum."""
+    packet = frame[14:]
+    ip, target = packet[12:16], packet[16:20]
+    client, port = struct.unpack_from(">HH", packet, (packet[0] & 15) * 4)
+    body = struct.pack(">HHIIBBHHH", port, client, number, ack, 0x50, flags, window, 0, 0) + payload
+    checksum = internet_sum(target + ip + struct.pack(">BBH", 0, 6, len(body)) + body)
+    header = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(body), 0, 0, 64, 6, 0) + target + ip
+    header = header[:10] + internet_sum(header) + header[12:]
+    return (frame[6:12] + frame[:6] + b"\x08\0" + header + body[:16] + checksum + body[18:]).ljust(60, b"\0")
+
+
 class PairedTcp:
     """Two connections on one card. Hold the reply from port 9 until port 8 is waiting for its own."""
 
@@ -372,12 +391,7 @@ class PairedTcp:
         first = port * 1000 + 1
 
         def reply(number: int, bits: int, payload: bytes = b"") -> bytes:
-            body = struct.pack(">HHIIBBHHH", port, client, number, self.next_byte[port],
-                               0x50, bits, 4096, 0, 0) + payload
-            checksum = internet_sum(target + ip + struct.pack(">BBH", 0, 6, len(body)) + body)
-            header = struct.pack(">BBHHHBBH", 0x45, 0, 20 + len(body), 0, 0, 64, 6, 0) + target + ip
-            header = header[:10] + internet_sum(header) + header[12:]
-            return (frame[6:12] + gateway[1] + b"\x08\0" + header + body[:16] + checksum + body[18:]).ljust(60, b"\0")
+            return tcp_reply(frame, number, self.next_byte[port], bits, 4096, payload)
 
         if flags == 2:
             if port in self.clients or client in self.clients.values() or data or ack or self.closed:

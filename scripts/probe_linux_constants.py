@@ -43,6 +43,9 @@ independent witness agrees:
   page 0 ends a child with. The trace recorder names the flags the C library's posix_spawn passes
   to clone(); a child made with the one must hold its parent back until it ends, and a child made
   with both must write the parent's own memory.
+  THREAD needs both VM and SIGHAND. Trace it with one other bit at a time, then observe the
+  flags of a real thread, the two stores of a TID in shared memory, and the namespace names
+  Python gives those bits.
 - signals: the trace recorder names the numbers, flags and codes that raw calls pass, and says which
   word of a structure is which. Every signal sent to a child with the default actions must ignore, stop
   or end it as signal(7) says. The frame a handler finds is learned from a fault taken with a known
@@ -68,6 +71,8 @@ independent witness agrees:
   is how far the kernel writes over two different fills, or how much it has to be able to read.
 - CPU time: the trace recorder names each getrusage selector. Compare the four fields of times and its return with
   the C library's readings on either side, in the ticks that sysconf names, as the caller and its children work.
+- shutdown modes are identified by EOF after draining queued bytes and by EPIPE on send. Check the
+  descriptor and mode widths, poll readiness, unaffected direction and the C library names.
 - socket options: the trace recorder names the numbers that the C library's names stand for. The type is
   what the socket was made with, the pending error is told once, two sockets share an address only when
   both allow it, and a TCP option means nothing to a UDP socket.
@@ -194,6 +199,7 @@ IOCTL_ANY = ("FIONREAD", "FIONBIO", "FIONCLEX", "FIOCLEX")
 IOCTL = (*IOCTL_TTY, *IOCTL_ANY)
 AF = ("AF_UNSPEC", "AF_UNIX", "AF_INET")
 SOCK = ("SOCK_STREAM", "SOCK_DGRAM", "SOCK_SEQPACKET", "SOCK_RAW", "SOCK_PACKET", "SOCK_TYPE_MASK")
+SHUTDOWN = ("SHUT_RD", "SHUT_WR", "SHUT_RDWR")
 SOCKOPT_LEVEL = ("SOL_SOCKET", "IPPROTO_TCP")
 SOCKOPT = ("SO_REUSEADDR", "SO_TYPE", "SO_ERROR")
 TCPOPT = ("TCP_NODELAY",)
@@ -234,7 +240,13 @@ WAIT = ("WNOHANG", "WUNTRACED", "WCONTINUED", *WAIT_KINDS)
 MSG_RECEIVE = ("MSG_OOB", "MSG_PEEK", "MSG_TRUNC", "MSG_WAITALL", "MSG_CMSG_CLOEXEC", "MSG_ERRQUEUE", "MSG_MORE")
 MSG = ("MSG_DONTWAIT", "MSG_NOSIGNAL", *MSG_RECEIVE)
 ITIMER = ("ITIMER_REAL", "ITIMER_VIRTUAL", "ITIMER_PROF")
-CLONE = ("CLONE_VM", "CLONE_VFORK")
+CLONE_PROCESS = ("CLONE_VM", "CLONE_VFORK")
+CLONE_NAMESPACES = ("CLONE_NEWNS", "CLONE_NEWCGROUP", "CLONE_NEWUTS", "CLONE_NEWIPC",
+                    "CLONE_NEWUSER", "CLONE_NEWPID", "CLONE_NEWNET")
+CLONE_THREAD_FLAGS = ("CLONE_FS", "CLONE_FILES", "CLONE_SIGHAND", "CLONE_THREAD", "CLONE_SYSVSEM",
+                      "CLONE_SETTLS", "CLONE_PARENT_SETTID", "CLONE_CHILD_CLEARTID", "CLONE_CHILD_SETTID",
+                      "CLONE_LIBC_EXTRA", *CLONE_NAMESPACES)
+CLONE = (*CLONE_PROCESS, *CLONE_THREAD_FLAGS)
 # Each limit and its line in /proc/<pid>/limits (getrlimit(2), proc(5)).
 RLIMIT_LINES = {
     "RLIMIT_CPU": "Max cpu time", "RLIMIT_FSIZE": "Max file size", "RLIMIT_DATA": "Max data size",
@@ -1488,6 +1500,57 @@ def observe_socket_constants(lib, table, errnos):
              "SOCK_RAW": raw, "SOCK_PACKET": packet, "SOCK_TYPE_MASK": width - 1})
 
 
+def shutdown_effect(lib, number, errnos, how, upper):
+    """End each direction with data already in flight. Invalid requests leave both open."""
+    near, far = socket.socketpair()
+    with near, far:
+        near.setblocking(False)
+        far.setblocking(False)
+        far.sendall(b"queued")
+        word = ctypes.c_long
+        rc = lib.syscall(word(number), word(near.fileno() | upper), word(how | upper))
+        if rc:
+            require(raw_failure(rc) == errnos["EINVAL"], "shutdown_error")
+        flags = select.POLLIN | select.POLLOUT | select.POLLRDHUP
+        ready = revents(near, flags)
+        require(near.recv(2) == b"qu" and near.recv(8) == b"eued", "shutdown_drain")
+        try:
+            require(near.recv(1) == b"", "shutdown_eof")
+            reads = True
+        except BlockingIOError as error:
+            require(error.errno == errnos["EAGAIN"], "shutdown_read")
+            reads = False
+        try:
+            require(near.send(b"w", socket.MSG_NOSIGNAL) == 1 and far.recv(1) == b"w", "shutdown_send")
+            writes = False
+        except BrokenPipeError as error:
+            require(error.errno == errnos["EPIPE"] and far.recv(1) == b"", "shutdown_write")
+            writes = True
+        expected = select.POLLOUT
+        if reads:
+            expected |= select.POLLRDHUP | select.POLLIN
+        if reads and writes:
+            expected |= select.POLLHUP
+        require(ready == (expected | select.POLLIN) and revents(near, flags) == expected, "shutdown_poll")
+        require((reads or writes) == (rc == 0), "shutdown_effect")
+        return reads, writes
+
+
+def observe_shutdown(lib, table, errnos):
+    names = {(True, False): "SHUT_RD", (False, True): "SHUT_WR", (True, True): "SHUT_RDWR"}
+    found = {}
+    for how in (*range(8), 1 << 31, (1 << 32) - 1):
+        effect = shutdown_effect(lib, table["shutdown"], errnos, how, 0)
+        require(effect == shutdown_effect(lib, table["shutdown"], errnos, how, 1 << 32), "shutdown_width")
+        if effect != (False, False):
+            name = names[effect]
+            require(name not in found and how == getattr(socket, name), "shutdown_witness")
+            found[name] = how
+    require(set(found) == set(SHUTDOWN), "shutdown_missing")
+    return {name: found[name] for name in SHUTDOWN}
+
+
+
 def observe_socket_options(lib, table, errnos, sock_vals):
     code = (
         "import socket\n"
@@ -2411,7 +2474,7 @@ def observe_process(lib, table, fcntl_vals, signals):
     _, numbers = strace_run("clone", spawn, raw_expr="clone")
     names = re.findall(r"flags=([A-Z_|]+)", named)
     calls = [m for m in map(TRACE.fullmatch, numbers.splitlines()) if m and m[2] == "clone"]
-    require(len(calls) == 1 and [set(n.split("|")) for n in names] == [{*CLONE, "SIGCHLD"}], "clone_names")
+    require(len(calls) == 1 and [set(n.split("|")) for n in names] == [{*CLONE_PROCESS, "SIGCHLD"}], "clone_names")
     rest = integer(calls[0][3].split(",")[0]) & ~signals["SIGCHLD"]
     require(rest & os.CLONE_VM == os.CLONE_VM and rest.bit_count() == 2, "clone_flags")
     clone = dict(CLONE_VM=os.CLONE_VM, CLONE_VFORK=rest & ~os.CLONE_VM)
@@ -2444,7 +2507,94 @@ def observe_process(lib, table, fcntl_vals, signals):
     require(child(0, 120) == (False, False), "clone_control")
     require(child(clone["CLONE_VFORK"], 0.3) == (True, False), "clone_vfork")
     require(child(clone["CLONE_VFORK"] | clone["CLONE_VM"], 0.3) == (True, True), "clone_vm")
+    clone.update(observe_thread_flags(lib, table, signals["SIGCHLD"]))
     return dict(FD_CLOEXEC=int(flag)), dict(WNOHANG=nohang, **options), clone
+
+
+def observe_thread_flags(lib, table, sigchld):
+    """Learn the bits without starting any child on an unknown combination.
+    THREAD without both SIGHAND and VM is invalid (clone(2)). Adding one bit
+    cannot supply both. The C library's real thread is a separate witness.
+    """
+    python = ("CLONE_VM", "CLONE_FS", "CLONE_FILES", "CLONE_SIGHAND", "CLONE_THREAD", "CLONE_SYSVSEM")
+    bits = [1 << i for i in range(8, 32)]
+    code = f"""
+import ctypes, os
+call = ctypes.CDLL(None).syscall
+for bit in {bits}:
+    flags = ctypes.c_long(os.CLONE_THREAD | bit)
+    if call({table["clone"]}, flags, None, None, None, None) != -1:
+        os._exit(1)
+"""
+    _, trace = strace_run("clone", code)
+    calls = [m for m in map(TRACE.fullmatch, trace.splitlines()) if m and m[2] == "clone"]
+    require(len(calls) == len(bits), "clone_bit_count")
+    seen = {}
+    for bit, call in zip(bits, calls):
+        require(integer(call[1]) == table["clone"] and call[4] == "-1", "clone_bit_call")
+        names = re.search(r"\bflags=([^,) ]+)", call[3])
+        require(names is not None, "clone_bit_name")
+        flags = set(names[1].split("|"))
+        require("CLONE_THREAD" in flags, "clone_bit_thread")
+        if bit != os.CLONE_THREAD:
+            flags.remove("CLONE_THREAD")
+        require(len(flags) == 1, "clone_bit_alias")
+        seen[bit] = flags.pop()
+    for name in (*python, *CLONE_NAMESPACES):
+        require(seen.get(getattr(os, name)) == name, f"clone_witness_{name}")
+
+    thread = """
+import os, threading
+ids = []
+t = threading.Thread(target=lambda: ids.append((os.getpid(), threading.get_native_id())))
+t.start()
+t.join()
+assert len(ids) == 1 and ids[0][0] == os.getpid() and ids[0][1] != threading.get_native_id()
+print(ids[0][1])
+"""
+    def created(raw):
+        tid, trace = strace_run("clone", thread, raw_expr="clone" if raw else None)
+        calls = [m for m in map(TRACE.fullmatch, trace.splitlines()) if m and m[2] == "clone"]
+        require(len(calls) == 1 and integer(calls[0][1]) == table["clone"]
+                and integer(calls[0][4]) == integer(tid), "clone_thread_child")
+        return calls[0][3]
+
+    mask = integer(created(True).split(",")[0])
+    named = created(False)
+    names = re.search(r"\bflags=([^,) ]+)", named)
+    used = {seen[bit] for bit in bits if mask & bit}
+    require(names is not None and set(names[1].split("|")) == used and mask == sum(
+        bit for bit in bits if mask & bit), "clone_thread_mask")
+    # This C library also supplies an unnamed historical bit. Keep only the
+    # exact bit it sets on a successful thread, and test it separately below.
+    known = set(python) | {"CLONE_SETTLS", "CLONE_PARENT_SETTID", "CLONE_CHILD_CLEARTID"}
+    extra = used - known
+    require(known <= used and len(extra) == 1, "clone_thread_missing")
+    spare = extra.pop()
+    require(spare.startswith("0x") and seen.get(integer(spare)) == spare, "clone_thread_extra")
+    require(all(re.search(rf"\b{field}=0x[1-9a-f]", named) for field in ("child_tidptr", "tls")),
+            "clone_thread_addresses")
+    values = {name: bit for bit, name in seen.items() if name in CLONE_THREAD_FLAGS}
+    values["CLONE_LIBC_EXTRA"] = integer(spare)
+    require(set(values) == set(CLONE_THREAD_FLAGS), "clone_incomplete")
+
+    # Give children of the libc wrapper a private stack but our memory.
+    # sched_yield runs directly in the child; no Python callback shares TLS.
+    def stores(*options):
+        parent, child = ctypes.c_int(-1), ctypes.c_int(-1)
+        stack = ctypes.create_string_buffer(1 << 20)
+        top = ctypes.c_void_p((ctypes.addressof(stack) + len(stack)) & ~15)
+        mask = os.CLONE_VM | sigchld | sum(values[name] for name in options)
+        pid = lib.clone(lib.sched_yield, top, ctypes.c_int(mask), None,
+                        ctypes.byref(parent), None, ctypes.byref(child))
+        require(pid > 0 and os.waitpid(pid, 0) == (pid, 0), "clone_tid_child")
+        return tuple("tid" if n == pid else n for n in (parent.value, child.value))
+
+    require(stores() == (-1, -1), "clone_tid_control")
+    require(stores("CLONE_PARENT_SETTID") == ("tid", -1), "clone_parent_tid")
+    require(stores("CLONE_CHILD_SETTID") == (-1, "tid"), "clone_child_tid")
+    require(stores("CLONE_LIBC_EXTRA") == (-1, -1), "clone_extra_control")
+    return {name: values[name] for name in CLONE_THREAD_FLAGS}
 
 
 def in_child(body):
@@ -3217,7 +3367,8 @@ def observe_wait_kinds(lib, table):
             os._exit(0)
         return pid
 
-    taken = [bit for bit in (1 << b for b in range(32)) if wait(os.getpid(), bit) != -errno.EINVAL]
+    options = [1 << b for b in range(32)]
+    taken = [bit for bit in options if wait(os.getpid(), bit) != -errno.EINVAL]
     told = named("wait4", r"\d+, NULL, (\w+), NULL\)", f"for bit in {taken}: call({table['wait4']}, os.getpid(), 0, bit, 0)\n")
     require(len(told) == len(taken), "wait_kinds")
     found = dict(zip(told, taken))
@@ -3229,11 +3380,17 @@ def observe_wait_kinds(lib, table):
             pid = child(sent)
             require(wait(pid, option) == (pid if expected else -errno.ECHILD), "wait_kind")
             require(expected or wait(pid, every) == pid, "wait_all")
-    pid, answers = child(signal.SIGCHLD), []
-    thread = threading.Thread(target=lambda: answers.extend((wait(pid, own), wait(pid, 0))))
+    pid = child(signal.SIGCHLD)
+    answers = None
+
+    def wait_from_sibling():
+        nonlocal answers
+        answers = wait(pid, own), wait(pid, 0)
+
+    thread = threading.Thread(target=wait_from_sibling)
     thread.start()
     thread.join()
-    require(answers == [-errno.ECHILD, pid], "wait_own")
+    require(answers == (-errno.ECHILD, pid), "wait_own")
     return {name: found[name] for name in WAIT_KINDS}
 
 
@@ -3512,16 +3669,29 @@ def observe_stat_places(lib, table, at_fdcwd, known):
             for name, value in zip(STAT_WIDTHS, told, strict=True):
                 samples[name].append((old, value))
     basic = known["STATX_BASIC_STATS"]
-    mask = [at for at in range(0, 256, 4) if all(
-        (value := int.from_bytes(answer[at:at + 4], "little")) & basic == basic and value & ~every == 0 for answer in masks)]
+
+    def is_mask(at):
+        for answer in masks:
+            value = int.from_bytes(answer[at:at + 4], "little")
+            if value & basic != basic or value & ~every:
+                return False
+        return True
+
+    mask = [at for at in range(0, 256, 4) if is_mask(at)]
     require(len(mask) == 1 and len(lengths) == 1, "statx_mask")
     length = lengths.pop()
 
     def moment(answer, seconds, nanos):
         return int.from_bytes(answer[seconds:seconds + 8], "little") * 1_000_000_000 + int.from_bytes(answer[nanos:nanos + 4], "little")
 
+    def is_birth_time(at, nanos):
+        for answer, before, after in births:
+            if not before <= moment(answer, at, nanos) <= after:
+                return False
+        return True
+
     born = [(at, nanos) for at in range(0, length - 7, 8) for nanos in range(0, length - 3, 4)
-            if all(before <= moment(answer, at, nanos) <= after for answer, before, after in births)]
+            if is_birth_time(at, nanos)]
     require(len(births) == 2 and len(born) == 1, f"statx_birth_place_{len(born)}")
     found = {name: place(samples[name], width, name) for name, width in (STAT_WIDTHS | STX_WIDTHS).items()}
     return ({name: found[name] for name in STAT},
@@ -4021,7 +4191,8 @@ def observe_statx(lib, table, at_fdcwd):
     require(ask(0, basic) == 0 and answer[0] == basic | mount, "statx_mount")
     require(ask(0, basic | birth) == 0 and answer[0] == basic | mount | birth, "statx_birth")
     # One bit is refused, whatever the kernel knows of the others. The trace recorder has no name for it and shows the refusal.
-    refused = [bit for bit in (1 << b for b in range(32)) if ask(0, bit) == -1 and ctypes.get_errno() == errno.EINVAL]
+    flags = [1 << b for b in range(32)]
+    refused = [bit for bit in flags if ask(0, bit) == -1 and ctypes.get_errno() == errno.EINVAL]
     told = named("statx", r'AT_FDCWD, "\.", AT_STATX_SYNC_AS_STAT, (0x\w+)[^,]*, 0x\w+\) += -1 EINVAL', "for bit in range(32): "
                  f"call({table['statx']}, {at_fdcwd}, b'.', 0, 1 << bit, (ctypes.c_uint32 * 64)())\n")
     require(len(refused) == 1 and [int(mask, 16) for mask in told] == refused, "statx_reserved")
@@ -4034,7 +4205,8 @@ def observe_getrandom(lib, table):
     def ask(flags):
         return lib.syscall(ctypes.c_long(table["getrandom"]), ctypes.create_string_buffer(8), ctypes.c_long(0), ctypes.c_long(flags))
 
-    bits = [bit for bit in (1 << b for b in range(32)) if ask(bit) == 0]
+    flags = [1 << b for b in range(32)]
+    bits = [bit for bit in flags if ask(bit) == 0]
     told = named("getrandom", r'[^,]+, 0, (\w+)\)', f"for bit in {bits}: call({table['getrandom']}, b'', 0, bit)\n")
     found = dict(zip(told, bits))
     require(len(told) == len(bits) and set(found) == set(GRND), "getrandom_flags")
@@ -4260,6 +4432,7 @@ def observe():
         ioctl=requests,
         af=af_vals,
         sock=sock_vals,
+        shutdown=observe_shutdown(lib, table, errnos),
         sockopt_level=sockopt_level_vals,
         sockopt=sockopt_vals,
         tcpopt=tcpopt_vals,

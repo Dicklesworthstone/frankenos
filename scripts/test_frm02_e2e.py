@@ -1005,6 +1005,8 @@ def run_qemu_case(
         "acpi_lines": acpi_lines,
         "topology_lines": topology_lines,
         "proc_lines": proc_lines,
+        "graft_lines": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                        if ln.lstrip(" \t").startswith("FOS_GRAFT:")],
         "svc_lines": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                       if ln.lstrip(" \t").startswith("FOS_SVC:")],
         "route_lines": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")

@@ -58,7 +58,7 @@ CASES = {
     "wct-swapped": (1, ("group=Invariants", "row=3", "key=FOS-INV-03", "reason=WrongChecker")),
     "wct-promoted": (1, ("group=Invariants", "row=2", "key=FOS-INV-02", "reason=EmbeddingMismatch")),
     "wct-wrong-probe": (1, ("group=LinuxAbi", "key=status:x86_64", "reason=UnsupportedAbiSource")),
-    "wct-unsupported-fact": (1, ("group=LinuxAbi", "row=468", "key=flags:x86_64", "reason=MissingAbiSource")),
+    "wct-unsupported-fact": (1, ("group=LinuxAbi", "row=488", "key=flags:x86_64", "reason=MissingAbiSource")),
     "fn3-unreviewed-boundary": (1, ("group=UnsafeCrates", "reason=ForbiddenAllowlistEntry")),
     "fn3-sibling-admission": (1, ("group=UnsafeCrates", "reason=ForbiddenAllowlistEntry")),
     "7nn-removed-model-link": (1, ("group=ProofManifest", "key=M1:FOS-INV-06", "reason=MissingInvariantRef")),
@@ -68,6 +68,8 @@ CASES = {
         1,
         ("status=failed", "group=LinuxAbi", "key=statm:aarch64", "reason=UnsupportedAbiSource"),
     ),
+    "wct-implemented-no-run": (1, ("group=LinuxAbi", "row=1", "key=syscalls", "reason=MissingGateResult")),
+    "wct-partial-no-run": (1, ("group=LinuxAbi", "row=1", "key=syscalls", "reason=MissingGateResult")),
     "fn3-admitted-boundary-control": (0, ("status=passed", "ledger_sites=1", "unsafe_sites=1")),
     "fn3-disallowed-target": (
         1,
@@ -484,6 +486,15 @@ def prepare_case(
         "7nn-removed-model-link": ("proof_manifest", ', "FOS-INV-06"', ''),
         "7nn-forged-proof": ("proof_manifest", 'receipt_status = "pending"', 'receipt_status = "passed"'),
     }
+    if case in ("wct-implemented-no-run", "wct-partial-no-run"):
+        status = "implemented" if case == "wct-implemented-no-run" else "partial"
+        # Real numbers on both ISAs and an observed Linux call. Neither the
+        # host trace nor the candidate's own probe labels are a guest run.
+        changes[case] = (
+            "linux_abi", 'name = "getpid"\nstatus = "absent"',
+            f'name = "getpid"\nstatus = "{status}"\ntier = 0\nhandler = "graft::getpid"\n'
+            'x86_64_probe = "probe:getpid-x86_64"\naarch64_probe = "probe:getpid-aarch64"',
+        )
     if case in changes:
         name, old, new = changes[case]
         path = reg / f"{name}.toml"

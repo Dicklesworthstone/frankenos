@@ -49,6 +49,7 @@ def constant_flags(isa):
         "ioctl": constant_probe.IOCTL,
         "af": constant_probe.AF,
         "sock": constant_probe.SOCK,
+        "shutdown": constant_probe.SHUTDOWN,
         "sockopt_level": constant_probe.SOCKOPT_LEVEL,
         "sockopt": constant_probe.SOCKOPT,
         "tcpopt": constant_probe.TCPOPT,
@@ -135,6 +136,7 @@ CONSTANT_TYPES = {
     "ioctl": "u64",
     "af": "u16",
     "sock": "u64",
+    "shutdown": "i32",
     "sockopt_level": "u64",
     "sockopt": "u64",
     "tcpopt": "u64",
@@ -217,7 +219,7 @@ ABI_NAME = re.compile(
     r"HOSTUNREACH|ALREADY|INPROGRESS)|O_\w+|SEEK_\w+|POLL\w+|IOCTL_\w+|SYS_\w+|AT_\w+|"
     r"(?:TIMES?|NUMBER|SIGNALS?|TIMEVAL|TIMESPEC|ITIMER(?:VAL|SPEC)|KERNEL_SIGSET|PSELECT6_SIGARG|"
     r"FDSET_WORD|COUNTER|RLIMIT64|CAP_HEADER|CAP_DATA(?:_LEGACY)?|TIMEZONE|ROBUST_LIST_HEAD)_(?:BYTES|SIZE|STRIDE)|LOCKS_HEAD|"
-    r"TC(?:GET|SET)\w+|TIOC\w+|AF_(?:UNIX|LOCAL|INET\w*)|SOCK_\w+|EPOLL\w+|EFD_\w+|"
+    r"TC(?:GET|SET)\w+|TIOC\w+|AF_(?:UNIX|LOCAL|INET\w*)|SOCK_\w+|SHUT_\w+|EPOLL\w+|EFD_\w+|"
     r"RUSAGE_\w+|TMS_\w+|CLK_TCK|TFD_TIMER_CANCEL_ON_SET|"
     r"SOL_\w+|SO_\w+|IPPROTO_\w+|TCP_NODELAY|"
     r"CLOCK_\w+|PR_(?:GET|SET)_\w+|SECCOMP_(?:MODE|SET|FILTER)\w*|AUDIT_ARCH\w*|"
@@ -356,6 +358,13 @@ def check_constant_rows(rows, observed, section, groups):
                     or any(not 0 < v < packet for k, v in kinds.items()
                            if k not in ("SOCK_PACKET", "SOCK_TYPE_MASK"))):
                 raise ValueError("wrong socket type field")
+    if "shutdown" in groups:
+        for isa in ARCHES:
+            modes = observed[isa]["shutdown"]
+            if (set(modes) != {"SHUT_RD", "SHUT_WR", "SHUT_RDWR"}
+                    or any(type(v) is not int or not 0 <= v < 2**31 for v in modes.values())
+                    or len(set(modes.values())) != 3):
+                raise ValueError("wrong shutdown modes")
     key = "nr" if section == "syscalls" else "value"
     for group, name in wanted:
         expected = {"name": name, **({"status": "absent"} if section == "syscalls" else {"group": group})}
@@ -1499,6 +1508,11 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d["aarch64"]["sock"].update(SOCK_RAW=d["aarch64"]["sock"]["SOCK_DGRAM"])),
             corrupt(lambda d: d["aarch64"]["sock"].update(SOCK_TYPE_MASK=0)),
             corrupt(lambda d: d["aarch64"]["sock"].update(SOCK_PACKET=1 << 31)),
+            corrupt(lambda d: d["aarch64"]["shutdown"].pop("SHUT_RD")),
+            corrupt(lambda d: d["aarch64"]["shutdown"].update(SHUT_RDWR=d["aarch64"]["shutdown"]["SHUT_WR"])),
+            corrupt(lambda d: d["aarch64"]["shutdown"].update(SHUT_RD=-1)),
+            corrupt(lambda d: d["aarch64"]["shutdown"].update(SHUT_WR=1 << 31)),
+            corrupt(lambda d: d["aarch64"]["shutdown"].update(SHUT_WR=True)),
             corrupt(lambda d: d["aarch64"]["dirent"].update(DT_SOCK=d["aarch64"]["dirent"]["DT_LNK"])),
             corrupt(lambda d: d["aarch64"]["dirent"].update(DT_FIFO=d["aarch64"]["dirent"]["DT_SOCK"])),
             corrupt(lambda d: d["aarch64"]["dirent"].update(DT_SOCK=0)),
@@ -1531,8 +1545,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 463)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 462)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 483)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 482)
                 # An invalid type field cannot become valid by changing
                 # the transcript and the registry together.
                 for isa in ARCHES:
@@ -1628,13 +1642,16 @@ class GraftSpec(unittest.TestCase):
             check_consumer(wrong, self.rows)
 
     def test_tier0_consumes_only_generated_tables(self):
+        sockets = (TIER0.with_name("graft_sockets.rs"), TIER0.with_suffix("") / "stream_calls.rs",
+                   TIER0.with_suffix("") / "stream_calls/local.rs", TIER0.with_suffix("") / "socket_pairs.rs",
+                   TIER0.with_suffix("") / "datagram_calls.rs")
         for path in (CALLS, CONSOLE, WAIT_CALLS, SIGNAL_CALLS, BOOT_NUCLEUS,
-                     BOOT_SRC / "nucleus/signal.rs"):
+                     BOOT_SRC / "nucleus/signal.rs", *sockets):
             source = path.read_text()
             label = path.relative_to(BOOT_SRC).as_posix() if path.is_relative_to(BOOT_SRC) else path.name
             self.assertEqual(boot_file_bypasses(label, source), [])
             for constant, width in (("TIME_BYTES", 16), ("TIMES_BYTES", 32), ("NUMBER_BYTES", 8),
-                                    ("SIGNALS_BYTES", 8), ("POLLED_BYTES", 8)):
+                                    ("SIGNALS_BYTES", 8), ("POLLED_BYTES", 8), ("SHUT_WR", 1)):
                 edited = source + f"\nconst {constant}: usize = {width};\n"
                 self.assertTrue(any(constant in item for item in boot_file_bypasses(label, edited)), (label, constant))
         for literal in ("const EACH: usize = size_of::<Polled>();", "let mut wire = [0u8; 16];"):

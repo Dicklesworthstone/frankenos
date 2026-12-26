@@ -392,6 +392,27 @@ def child_cpu(times, hz):
         raise ValueError("missing parent kernel time")
 
 
+def applet_calls(lines, arch, attempt, expected):
+    """Read only Frame's serial record, bound to this applet invocation.
+    Repetitions can vary with scheduling. Every distinct call has to be
+    in the measured set. Any entry beyond the bitmap fails the comparison."""
+    if not isinstance(lines, list) or len(lines) != 1 or not isinstance(lines[0], str):
+        raise ValueError("applet call records")
+    prefix = f"FOS_GRAFT:calls arch={arch} attempt={attempt} "
+    match = re.fullmatch(re.escape(prefix) + r"total=([1-9][0-9]{0,19}) outside=0 words=([0-9a-f]{128}) ok", lines[0])
+    if not match:
+        raise ValueError("applet call record")
+    total, words = int(match[1]), match[2]
+    if not int(words, 16).bit_count() <= total < 1 << 64 or not int(words, 16):
+        raise ValueError("applet entry count")
+    if words != expected:
+        def numbers(value):
+            return {n for n in range(512) if int(value[n // 64 * 16:][:16], 16) & (1 << (n % 64))}
+
+        wanted, seen = numbers(expected), numbers(words)
+        raise ValueError(f"applet calls missing {sorted(wanted - seen)} unexpected {sorted(seen - wanted)}")
+
+
 def tier0_observation(row, manifest, arch, planned):
     """One closing row for this run. `planned` is what the committed Linux record and its list of open
     rows leave: a call that breaks and an open one that starts to work both miss it."""
@@ -400,9 +421,10 @@ def tier0_observation(row, manifest, arch, planned):
     expected = dict(planned, arch=arch, run="tier0-" + uuid.UUID(manifest["run"]).hex, tree=manifest["tree"],
                     embedding="Native", status="passed", changed=[])
     digests = {"efi_sha256", "builder_sha256"}
-    if set(row) != expected.keys() | digests | {"child_usages"}:
+    if set(row) != expected.keys() | digests | {"child_usages", "applet_lines"}:
         raise ValueError("row schema")
     child_cpu(row["child_usages"], planned["child_hz"])
+    applet_calls(row["applet_lines"], arch, f"{expected['run']}-{arch}-bb", planned["applet"]["words"])
     for key, value in expected.items():
         if type(row[key]) is not type(value) or row[key] != value:
             raise ValueError(key)
@@ -1363,6 +1385,11 @@ def thread_stack(efi, names):
         return found
 
     roots = {begin, enter}.union(*hooks.values())
+    # The guest launchers can themselves be called through pointers. They install the
+    # hooks before a thread starts. Scan them too so their references name the start of
+    # the trait object's table. Only a thread or its interrupt contributes to reach.
+    launcher = re.compile(r"_RNvNtNtCs[0-9a-zA-Z_]+_8fos_boot(?:7threads|8programs)5guest3run(?:\.llvm\.\d+)?")
+    roots.update(f for f in named if any(launcher.fullmatch(name) for name in names[f]))
     while True:
         _, frames, calls, odd, jumps, takes = scan(efi, roots)
         # The tables of trait objects that some code or data names: behind the function that drops the value lie

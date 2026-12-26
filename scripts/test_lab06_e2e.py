@@ -876,6 +876,26 @@ class Lab06UnitTests(unittest.TestCase):
                                               (3, [("take", "table+16")], 5008 + 2 * call)):
                     table = ["pick", 4, "pick", 16, align, "far"]
                     self.assertEqual(need(table=table, sleep=sleep, entry=entry, **far)["pointer"], pointed)
+                # The boot code installs the hooks even when it runs through a pointer of its
+                # own. Only that code names the table. A thread takes a string whose first byte
+                # lies 24 bytes before the table. The drop pointer is the first relocation.
+                hooks = [0, 0, 0, "drop", 1936, 16, "part", "arrived", "look", "main", "ended"]
+                callback = [("frame", 304), ("call", "act"), ("take", "table"), "pointer"]
+                bodies = {"drop": [], "part": [("frame", 15008)]}
+                for module in ("7threads", "8programs"):
+                    launcher = f"_RNvNtNtCs123_8fos_boot{module}5guest3run"
+                    installer = (launcher, [("take", "table+24")])
+                    with self.subTest(launcher=launcher):
+                        found = need(table=hooks, sleep=callback, install=installer, **bodies)
+                        self.assertEqual((found["pointer"], found["need"]), (0, on + interrupt))
+                        # No boundary without the independent reference, or with invalid
+                        # alignment. Taking the table itself always counts every callback.
+                        over("can need", table=hooks, sleep=callback, **bodies)
+                        over("can need", table=hooks, sleep=callback, install=(launcher, []), **bodies)
+                        over("can need", table=hooks[:5] + [3] + hooks[6:], sleep=callback, install=installer, **bodies)
+                        over("can need", table=hooks, sleep=[*callback, ("take", "table+24")], install=installer, **bodies)
+                        # An expensive pointer in the first record still counts.
+                        over("can need", table=["part", *hooks[1:]], sleep=callback, install=installer, **bodies)
                 # What is called through a pointer calls through one itself.
                 sleep = [("frame", 304), ("call", "act"), ("take", "far"), ("take", "farther"), "pointer"]
                 self.assertEqual(need(sleep=sleep, **(far | {"far": [("frame", 2000), "pointer"]}))["pointer"], 5008 + 2 * call)

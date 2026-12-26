@@ -193,7 +193,7 @@ SINGLE_BIT_GROUPS = frozenset({
     "rename_flag",
     "grnd",
 })
-SIGNED_FLAG_GROUPS = frozenset({"dirfd", "si_code", "rlim", "rusage_who"})
+SIGNED_FLAG_GROUPS = frozenset({"dirfd", "shutdown", "si_code", "rlim", "rusage_who"})
 OPTIONAL_ISA_FLAGS = frozenset({("aarch64", "arch_prctl"), ("x86_64", "signal_fp")})
 
 
@@ -210,6 +210,7 @@ def constant_groups(target: str) -> dict[str, tuple[str, ...]]:
         "ioctl": constant_probe.IOCTL,
         "af": constant_probe.AF,
         "sock": constant_probe.SOCK,
+        "shutdown": constant_probe.SHUTDOWN,
         "sockopt_level": constant_probe.SOCKOPT_LEVEL,
         "sockopt": constant_probe.SOCKOPT,
         "tcpopt": constant_probe.TCPOPT,
@@ -294,6 +295,7 @@ CONSUMER_TYPES = {
     "poll": "u32",
     "epoll_flag": "u32",
     "af": "u16",
+    "shutdown": "i32",
     "audit": "u32",
     "dirent": "u8",
     "si_code": "i32",
@@ -644,6 +646,8 @@ def reference_constants(target: str) -> dict[tuple[str, str], int]:
                     raise ValueError(f"wrong group {group}")
             if group == "dirent" and any(not 0 < v < 256 for v in values.values()):
                 raise ValueError("missing or out-of-range directory type")
+            if group == "shutdown" and any(v < 0 for v in values.values()):
+                raise ValueError("negative shutdown mode")
             if group == "sock":
                 packet, mask = values["SOCK_PACKET"], values["SOCK_TYPE_MASK"]
                 kinds = ("SOCK_STREAM", "SOCK_DGRAM", "SOCK_RAW", "SOCK_SEQPACKET")
