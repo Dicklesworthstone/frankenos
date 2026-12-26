@@ -30,6 +30,14 @@ still go through the normal segmentation path.
 `TcpStream` (`fos-75pq`, `fos-zqnn7`, `fos-82bch`) can complete the handshake,
 have bytes acknowledged, receive, wait for room, or finish.
 
+* On an established stream check the segment's sequence space before
+  applying its ACK or advertised window (RFC 9293 §3.10.7.4, table 6).
+  For an empty segment the next expected sequence is acceptable even
+  with no room. Otherwise require the first or last sequence number
+  inside the receive window, counting FIN. Answer an out-of-window
+  segment with the current ACK. It cannot complete a write or a FIN,
+  reset a retry timer or wake an edge-triggered reader. RST has its
+  own checks.
 * A shared card takes a monotone time in milliseconds from the caller. The
   simulator supplies virtual time and the guest supplies the instance clock.
   Polling again at the same time spends no time. Reject a backwards clock.
