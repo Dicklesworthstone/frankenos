@@ -706,6 +706,11 @@ ISOLATED = {
                 "fos_gmu0o_7_each_netd_listener_has_its_own_number",
                 "fos_gmu0o_7_a_replay_shows_a_prompt_to_a_caller_cleared_for_its_label",
                 "fos_gmu0o_7_recv_on_an_empty_open_stream_says_eagain_until_the_peer_ends_it",
+                "fos_gmu0o_7_pressure_takes_the_oldest_pages_first_after_frames_are_reused",
+                "fos_gmu0o_7_a_tcp_l2_request_pays_for_its_buffers_before_the_first_frame",
+                "fos_gmu0o_7_a_name_that_exists_is_no_longer_a_cached_miss",
+                "fos_gmu0o_7_a_truncation_is_durable_only_after_its_own_write_back",
+                "fos_gmu0o_7_a_region_settles_only_at_home_and_a_closing_one_enters_no_guest",
             ],
             "nuc02_e2e": [
                 "nuc02_e2e_harness_passes_controls",

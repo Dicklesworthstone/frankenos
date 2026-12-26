@@ -256,6 +256,23 @@ fn a_stop_tells_each_client_what_was_done_and_the_next_run_starts_clean() {
         ]
         .map(|(id, end)| Ended { id, client, end })
     );
+    // The events say that this run stopped, then how each request ended.
+    let told = &route.events()[route.events().len() - 4..];
+    assert_eq!(
+        told.iter()
+            .map(|event| (event.kind, event.request))
+            .collect::<Vec<_>>(),
+        [
+            (RouteEventKind::Stop, None),
+            (RouteEventKind::End(RequestEnd::Uncertain), Some(sent)),
+            (RouteEventKind::End(RequestEnd::NotPerformed), Some(taken)),
+            (RouteEventKind::End(RequestEnd::NotPerformed), Some(queued)),
+        ]
+    );
+    assert_eq!(
+        (told[0].generation, told[0].region),
+        (first.generation, first.region)
+    );
     assert_eq!((route.open_requests(), route.serving()), (0, None));
     assert_eq!(route.stop(first), Err(RouteError::NotReady), "once");
     // It can finish nothing, and nobody can ask yet.

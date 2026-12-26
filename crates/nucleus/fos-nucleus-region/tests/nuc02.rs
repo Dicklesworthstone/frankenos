@@ -11737,7 +11737,9 @@ fn fos_gmu0o_7_a_replay_shows_a_prompt_to_a_caller_cleared_for_its_label() {
     use fos_nucleus_region::sessiond::{JournalEventKind, SessionRuntime};
     let mut alloc = AllocBudget::unlimited();
     let mut rt = SessionRuntime::new();
-    let s = rt.register_session(1, 0x3333, 1, 1, 10, &mut alloc).unwrap();
+    let s = rt
+        .register_session(1, 0x3333, 1, 1, 10, &mut alloc)
+        .unwrap();
     let prompt = rt
         .store_labelled_prompt(2, b"LABELLED_PROMPT", &mut alloc)
         .unwrap();
@@ -11788,4 +11790,229 @@ fn fos_gmu0o_7_recv_on_an_empty_open_stream_says_eagain_until_the_peer_ends_it()
     s.peer_send_fin().unwrap();
     assert_eq!(s.sys_recv(&mut out), Ok(0));
     s.verify_invariants().unwrap();
+}
+
+/// Memory pressure takes the oldest clean pages first, also once the frames that it freed
+/// hold new pages: a freed frame leaves the queue it was in, so that the new page in it
+/// is queued behind the old ones (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_pressure_takes_the_oldest_pages_first_after_frames_are_reused() {
+    use fos_nucleus_region::page_cache::{CacheError, PageCacheRuntime, VmoKind, WritebackOutcome};
+    let mut alloc = AllocBudget::unlimited();
+    let mut pc = PageCacheRuntime::try_new(4, 1, &mut alloc).unwrap();
+    pc.register_zone(1, 4, 4, &mut alloc).unwrap();
+    let kind = VmoKind::PagerBacked {
+        mount_id: 1,
+        mount_gen: pc.register_mount(1, 4, &mut alloc).unwrap(),
+        inode_id: 10,
+    };
+    let file = pc.create_vmo(kind, 10, 8, 1, 1, false, &mut alloc).unwrap();
+    let writer = pc
+        .open_handle(file, true, false, false, &mut alloc)
+        .unwrap();
+    // A clean page, written once, which pressure may take.
+    let put = |pc: &mut PageCacheRuntime, page: u64, alloc: &mut AllocBudget| {
+        pc.write_via_handle(writer, page, 0, b"page", alloc)
+            .unwrap();
+        let write = pc.begin_writeback(file, page, alloc).unwrap();
+        assert_eq!(
+            pc.complete_writeback(write, true),
+            Ok(WritebackOutcome::Cleaned)
+        );
+    };
+    for page in 0..4 {
+        put(&mut pc, page, &mut alloc);
+    }
+    let report = pc.reclaim_under_pressure_zero_alloc(2, &mut alloc).unwrap();
+    assert_eq!(report.frames_reclaimed, 2);
+    // Pages 4 and 5 take the frames of pages 0 and 1.
+    for page in 4..6 {
+        put(&mut pc, page, &mut alloc);
+    }
+    assert_eq!(pc.free_frame_count(), 0);
+    let report = pc.reclaim_under_pressure_zero_alloc(2, &mut alloc).unwrap();
+    assert_eq!(report.frames_reclaimed, 2);
+    for (page, kept) in [
+        (0, false),
+        (1, false),
+        (2, false),
+        (3, false),
+        (4, true),
+        (5, true),
+    ] {
+        let read = pc
+            .read_via_handle(writer, page)
+            .map(|(_, bytes)| bytes[..4] == *b"page");
+        let want = if kept {
+            Ok(true)
+        } else {
+            Err(CacheError::PageNotPresent)
+        };
+        assert_eq!(read, want, "page {page}");
+    }
+    pc.verify_invariants().unwrap();
+}
+
+/// An L2 TCP request pays for its frame buffers, and for the first segment it queues,
+/// before its first frame: when one of them cannot be paid for, it says so and nothing
+/// was sent (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_a_tcp_l2_request_pays_for_its_buffers_before_the_first_frame() {
+    use fos_nucleus_region::net_proto::{L2LinkConfig, NetError, tcp_l2_request_response};
+    type Exchange<'a> = &'a dyn Fn(&mut AllocBudget, &mut bool) -> Result<(), NetError>;
+    // The charges an exchange makes before it calls the transport. With the n-th of
+    // them refused, it refuses and nothing has gone out.
+    let paid_before_the_wire = |exchange: Exchange<'_>| {
+        for n in 1..32 {
+            let (mut budget, mut sent) = (AllocBudget::fail_on(n), false);
+            let result = exchange(&mut budget, &mut sent);
+            if sent {
+                return n - 1;
+            }
+            assert_eq!(result, Err(NetError::OutOfMemory), "charge {n}");
+        }
+        panic!("no frame after 31 charges");
+    };
+    let cfg = L2LinkConfig {
+        local_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+        gateway_mac: [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02],
+        local_ip: [10, 0, 2, 15],
+        remote_ip: [10, 0, 2, 2],
+        local_port: 49152,
+        remote_port: 8080,
+        seed: 0xF050_0001,
+    };
+    // The wire: it notes that a frame came, or that one was asked for, and ends the exchange.
+    fn wire(
+        sent: &mut bool,
+    ) -> impl FnMut(Option<&[u8]>, &mut [u8]) -> Result<Option<usize>, NetError> + '_ {
+        move |_, _| {
+            *sent = true;
+            Err(NetError::BufferFull)
+        }
+    }
+    // Two frame buffers and the queued SYN.
+    let request = |budget: &mut AllocBudget, sent: &mut bool| {
+        tcp_l2_request_response(cfg, b"GET", 1, 8, wire(sent), budget).map(drop)
+    };
+    assert_eq!(paid_before_the_wire(&request), 3);
+}
+
+/// A name that exists is no cached miss: seeding it, or a batch that makes it, takes
+/// back the miss seen before (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_a_name_that_exists_is_no_longer_a_cached_miss() {
+    use fos_nucleus_region::fs_proto::{FsProtoMount, MutationKind, StagingRef};
+    let mut alloc = AllocBudget::unlimited();
+    let mut m = FsProtoMount::try_new(7, 4, &mut alloc).unwrap();
+    let cached =
+        |m: &FsProtoMount, name: u64| m.negative_cache().iter().any(|miss| miss.name_hash == name);
+    // A miss, then the mount is told that it had the name all along.
+    assert_eq!(m.lookup_miss(0xA1, 0, &mut alloc), Ok(None));
+    assert!(cached(&m, 0xA1));
+    m.seed_namespace_entry(0xA1, 41, &mut alloc).unwrap();
+    assert!(!cached(&m, 0xA1));
+    m.verify_invariants().unwrap();
+    assert_eq!(m.lookup_miss(0xA1, 0, &mut alloc), Ok(Some(41)));
+
+    // A miss while a committed batch that makes the name waits for its shard.
+    let slot_gen = m.reserve_slot(0, 900, 0).unwrap();
+    let batch = MutationKind::MetaBatchAtomic {
+        ops_count: 3,
+        root_hash: 0xBA7C,
+    };
+    let version = m.namespace_version();
+    let staged = StagingRef::freeze(7, 1, 0, slot_gen, 900, version, batch, 0x7777, 0, 0xC900);
+    m.submit_prepared(staged).unwrap();
+    let (lsn, _) = m.commit_cas(0, slot_gen, 900, 0x7777, &mut alloc).unwrap();
+    assert_eq!(m.lookup_miss(0xBA7C, 0, &mut alloc), Ok(None));
+    assert!(cached(&m, 0xBA7C));
+    assert_eq!(m.deliver_shard_verdict(0, lsn, &mut alloc), Ok(lsn));
+    assert!(!cached(&m, 0xBA7C));
+    assert!(m.lookup_miss(0xBA7C, lsn, &mut alloc).unwrap().is_some());
+    m.verify_invariants().unwrap();
+}
+
+/// A truncation is a change of its own: until a write-back after it settles, the node
+/// is not durable, and that write-back makes it so (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_a_truncation_is_durable_only_after_its_own_write_back() {
+    use fos_nucleus_region::fs_proto::FsProtoMount;
+    let mut alloc = AllocBudget::unlimited();
+    let mut m = FsProtoMount::try_new(7, 4, &mut alloc).unwrap();
+    m.register_node(42, 1, &mut alloc).unwrap();
+    let epochs = |m: &FsProtoMount| {
+        let node = m.node_state(42).unwrap();
+        (node.staged_epoch, node.durable_epoch, node.dirty)
+    };
+    assert_eq!(m.stage_file_write(42), Ok(1));
+    let write = m.issue_write_ticket(42, 0, 4096, &mut alloc).unwrap();
+    m.complete_write_ticket(write.ticket_id, None).unwrap();
+    assert_eq!(epochs(&m), (1, 1, false));
+    m.truncate_node(42).unwrap();
+    assert_eq!(epochs(&m), (2, 1, true));
+    let write = m.issue_write_ticket(42, 0, 0, &mut alloc).unwrap();
+    m.complete_write_ticket(write.ticket_id, None).unwrap();
+    assert_eq!(epochs(&m), (2, 2, false));
+    m.verify_invariants().unwrap();
+}
+
+/// A region away in a guest settles nothing it reserved at home until it is back, and a
+/// region that is closing enters no guest, not even an open one (`fos-gmu0o.7`).
+#[test]
+fn fos_gmu0o_7_a_region_settles_only_at_home_and_a_closing_one_enters_no_guest() {
+    fn carve(rt: &mut RegionRuntime, alloc: &mut AllocBudget, grant: Budget) -> usize {
+        match rt.step(RegionOp::CarveBudget(ROOT_REGION, grant), alloc) {
+            Ok(RegionReply::Child(id)) => id,
+            other => panic!("no child: {other:?}"),
+        }
+    }
+    let mut alloc = AllocBudget::unlimited();
+    // A child takes its traffic from the parent's, so the root holds one share for each.
+    let grant = |cost, memory, shares: u64| Budget {
+        cost,
+        cpu: cost,
+        traffic: Traffic {
+            io_bytes: 100 * shares,
+            io_ops: 5 * shares,
+            network_bytes: 100 * shares,
+            audit_bytes: 50 * shares,
+        },
+        memory_guarantee: memory,
+        memory_limit: 8,
+        priority_ceiling: 8,
+        deadline: 100,
+    };
+    let mut rt = RegionRuntime::with_budget(grant(30, 8, 3), true, 4096, &mut alloc).unwrap();
+    let [home, visited, closing] = [(); 3].map(|()| carve(&mut rt, &mut alloc, grant(8, 0, 1)));
+    let ticket = match rt.step(RegionOp::Reserve(home, 1), &mut alloc) {
+        Ok(RegionReply::Permit(ticket)) => ticket,
+        other => panic!("no permit: {other:?}"),
+    };
+    let enter = |home, region| RegionOp::EnterGuest { home, region };
+    let guest = match rt.step(enter(home, visited), &mut alloc) {
+        Ok(RegionReply::Entered(guest)) => guest,
+        other => panic!("no guest: {other:?}"),
+    };
+    for op in [RegionOp::Commit(ticket), RegionOp::Abort(ticket)] {
+        assert_eq!(rt.step(op, &mut alloc), Err(RegionError::Busy), "{op:?}");
+    }
+    assert_eq!(
+        rt.obligations()[ticket].decision,
+        ObligationDecision::Reserved
+    );
+    rt.step(RegionOp::LeaveGuest(guest), &mut alloc).unwrap();
+    rt.step(RegionOp::Commit(ticket), &mut alloc).unwrap();
+    assert_eq!(
+        rt.obligations()[ticket].decision,
+        ObligationDecision::Committed
+    );
+
+    rt.step(RegionOp::Cancel(closing), &mut alloc).unwrap();
+    assert_eq!(
+        rt.step(enter(closing, visited), &mut alloc),
+        Err(RegionError::Closing)
+    );
+    assert_eq!(rt.census().active_guests, 0);
+    rt.verify_invariants().unwrap();
 }
