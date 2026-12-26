@@ -830,6 +830,8 @@ ISOLATED = {
                 "fos_8jmrg_of_two_cpus_that_cross_the_second_sees_the_first",
                 "fos_8jmrg_a_cpu_that_does_not_use_its_slot_passes_it_on",
                 "fos_8jmrg_two_cpus_that_want_the_last_slot_get_it_once",
+                "fos_62ijz_no_idle_cpu_beside_a_thread_that_it_may_take",
+                "fos_t1lof_a_full_group_keeps_nobody_awake",
                 "fos_8jmrg_a_thread_that_goes_hides_no_other",
                 "fos_8jmrg_a_cpu_leaves_a_blocked_thread_without_any_memory",
                 "fos_gmu0o_3_11_an_idle_cpu_and_a_free_thread_find_each_other",

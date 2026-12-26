@@ -322,6 +322,12 @@ impl MpscInbox {
         self.published_at(pos).map(|ticket| (pos, ticket))
     }
 
+    /// Whether nobody has claimed a cell that the consumer has not taken yet. A ticket on
+    /// its way counts: [`Self::front`] does not see it, nor any ticket behind it.
+    pub fn is_empty(&self) -> bool {
+        self.enqueue_pos.load(Ordering::Relaxed) == self.dequeue_pos.load(Ordering::Relaxed)
+    }
+
     /// Single-consumer pop. Returns `None` if no committed wake ticket is ready.
     pub fn pop(&self, hook: &dyn YieldHook) -> Option<u64> {
         let pos = self.dequeue_pos.load(Ordering::Relaxed);

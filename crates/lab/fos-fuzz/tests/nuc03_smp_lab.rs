@@ -315,7 +315,7 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
                 "region left half clean while its CPU sleeps",
             ]
         };
-        for class in ["switch", "thread that changes its CPU"]
+        for class in ["switch", "thread that changes its CPU", "no free slot"]
             .iter()
             .chain(changes)
         {

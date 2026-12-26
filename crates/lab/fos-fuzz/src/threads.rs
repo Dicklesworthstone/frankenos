@@ -294,6 +294,11 @@ impl Lab {
             }
             here.mask.save_and_mask();
             self.kernel().look(other);
+            // It wants to look again at once, so it waits for what another CPU does. With programs
+            // the scheduler's own steps are none, and that CPU would never come to do it.
+            if self.programs.is_some() && self.is_due() {
+                self.step(true);
+            }
             self.here().mask.restore(false);
         }
     }

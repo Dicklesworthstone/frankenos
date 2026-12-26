@@ -128,14 +128,25 @@ the two. A waker posts first and then reads what the CPU runs, with the same
 fence. One of the two sees the other. An idle CPU also enters itself in the set
 of idle CPUs and then tries once more to steal. Whoever leaves a thread ready
 that others may take looks into that set afterwards and has the nearest idle CPU
-interrupted (`CpuPort::take_kicks`). One that has left the set in the meantime has
+interrupted (`CpuPort::take_kicks`). What an idle CPU itself has ready lacks a slot, so it
+offers that to nobody: two of them would call each other for as long as the group is full.
+Nobody is called for a thread on a leased CPU either, because nobody may take it.
+One that has left the set in the meantime has
 found something else to do, and then the next one is called. Whoever calls a CPU takes it
 out of the set, so that nobody else counts on it. A CPU can have been woken for something
 of its own before the call reaches it. So it remembers at its next dispatch that it was
 called. If it then gets a thread or a slice of cleanup, and something still waits anywhere
-that others may do, it calls the CPU without a thread that is nearest to that. A CPU that
+that others may do, it calls the CPU without a thread that is nearest to that. The called
+CPU looks everywhere, so one is enough for all that it may take. For a thread that waits
+alone on a CPU of another node, a CPU near to that one is called as well. A CPU that
 finds the queue of another one locked does not know what waits there. It does not sleep but
-looks again.
+looks again. If it has no memory either, it reports that (**After an error**), and the
+caller dispatches again after one time slice at the latest.
+
+A waker claims its place in the inbox before it publishes the ticket there. In between, the
+CPU sees neither that ticket nor those behind it, which can be more urgent. Their wakers
+have interrupted it for nothing then. So a claimed place counts as work in the inbox, and
+the CPU looks again at once.
 
 **No forgotten waiter for a slot, and no unfair one.** A CPU that leaves a ready
 thread aside because the group has no free slot enters itself at the group, then
@@ -149,8 +160,9 @@ An idle CPU enters itself at the group too, as a helper, when only the missing s
 keeps it from taking a thread that waits on another CPU. If a slot is free after a
 dispatch or after `ack_slot_relinquish` and no CPU waits for it, one helper is
 interrupted. Without this a slot that goes only round CPUs with something more
-urgent ends free, and nobody hears of it. The CPU that confirms a slot can itself be
-the one to look again.
+urgent ends free, and nobody hears of it. The helper is taken out of the set of idle CPUs
+as after any other call. So if it has got a thread of its own by then, it passes the call
+on. The CPU that confirms a slot can itself be the one to look again.
 
 **Balancing.** Each CPU publishes the service of a group as a count that only
 grows. One CPU at a time runs the pass, by `try_lock`. It notes the counts that it
@@ -160,7 +172,8 @@ did not change while it read. Service after the noted count stays in its local
 clock, so none is lost or counted twice.
 
 **After an error** the running thread keeps running. Tickets that could not be taken
-in for want of memory stay in the inbox, in their order. A CPU without a thread, or whose
+in for want of memory stay in the inbox, in their order. The threads that did come in are
+offered to others before the error goes back. A CPU without a thread, or whose
 thread has just blocked or ended, has nobody to go back to. Without memory it chooses among
 the threads that it already has and those that others have for it, and its next deadline is
 now. If it finds none, it idles. A CPU that had no thread before then reports the error, and

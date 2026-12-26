@@ -5708,6 +5708,24 @@ fn fos_8jmrg_a_cpu_that_does_not_use_its_slot_passes_it_on() {
     check_idle_without_memory();
 }
 
+/// What waits is offered to somebody who may take it, and only then does a CPU go to sleep.
+#[test]
+fn fos_62ijz_no_idle_cpu_beside_a_thread_that_it_may_take() {
+    check_two_nodes();
+    check_one_call_for_all();
+    check_leased_cpu();
+    check_offer_without_memory();
+    check_hidden_wake();
+}
+
+/// The CPUs of a group without a free slot leave one another alone, and a slot that becomes
+/// free leads to one call that somebody answers.
+#[test]
+fn fos_t1lof_a_full_group_keeps_nobody_awake() {
+    check_full_group();
+    check_busy_helper();
+}
+
 /// The thread on CPU 3 leaves the only slot of its group, at once or in two steps. Other
 /// CPUs with a thread of the group run something more urgent. An idle CPU has to use the
 /// slot, in whatever order the interrupts come.
@@ -5886,6 +5904,8 @@ fn check_held_queue() {
 struct TwoIdle {
     core: SchedCore,
     mask: AtomicIrqMask,
+    /// How many CPUs each node has.
+    per_node: usize,
 }
 
 impl TwoIdle {
@@ -5897,7 +5917,11 @@ impl TwoIdle {
         core.add_finalizer_places(2, &mut budget).unwrap();
         let mut ports = [0, 1, 2].map(|cpu| core.open_port(cpu, 0, &mut budget).unwrap());
         let mask = AtomicIrqMask::new(true);
-        let all = Self { core, mask };
+        let all = Self {
+            core,
+            mask,
+            per_node: 3,
+        };
         all.pin(10, 0);
         let runs = ports.each_mut().map(|port| all.tick(port, all.at(port)));
         assert_eq!(runs, [Some(10), None, None]);
@@ -5909,18 +5933,36 @@ impl TwoIdle {
     }
 
     fn tick(&self, port: &mut CpuPort, at: At<'_, AtomicIrqMask>) -> Option<u64> {
-        let action = self.core.tick(port, 1, &mut AllocBudget::unlimited(), at);
-        if matches!(action.unwrap().action, DispatchAction::Switch { .. }) {
+        let mut budget = AllocBudget::unlimited();
+        self.core.tick(port, 1, &mut budget, at).unwrap();
+        if port.is_switching() {
             self.core.switched(port, at).unwrap();
         }
         port.current().map(|t| t.id)
     }
 
-    /// What the CPU does now: a thread, or a slice for a region. And whom it calls.
+    /// What the CPU does now: a thread, or a slice for a region. And whom it calls. A test that
+    /// fails shows all these steps.
     fn goes_on(&self, port: &mut CpuPort) -> (Option<u64>, Option<usize>, CpuSet) {
         let thread = self.tick(port, self.at(port));
         let run = self.core.next_finalizer(port, self.at(port)).unwrap();
-        (thread, run.map(|run| run.region), port.take_kicks())
+        let (region, calls) = (run.map(|run| run.region), port.take_kicks());
+        let slots: Vec<_> = self.core.slots_of(1).map(|(thread, _)| thread).collect();
+        println!(
+            "CPU {} of node {}: thread {thread:?}, cleans region {region:?}, calls {:?}, idle {:?}, \
+             slots of group 1 {slots:?}",
+            port.cpu(),
+            port.cpu() / self.per_node,
+            self.places(calls),
+            self.places(self.core.idle_cpus()),
+        );
+        (thread, region, calls)
+    }
+
+    /// Each of these CPUs, with its node.
+    fn places(&self, cpus: CpuSet) -> Vec<(usize, usize)> {
+        let cpus = (0..64).filter(|cpu| cpus >> cpu & 1 != 0);
+        cpus.map(|cpu| (cpu, cpu / self.per_node)).collect()
     }
 
     /// A thread for this CPU alone.
@@ -5956,6 +5998,7 @@ impl TwoIdle {
         let ticket = self.core.reserve_finalizer(work, cpu, 1, at);
         let closed = self.core.close_finalizer(ticket.unwrap(), 0, 1, at);
         assert_eq!(closed, Ok(1 << cpu));
+        println!("region {region} waits for its cleanup on CPU {cpu}");
     }
 }
 
@@ -6065,6 +6108,221 @@ fn check_idle_without_memory() {
         panic!("CPU 1 does not take the thread that it was called for");
     };
     assert_eq!(to, 10);
+}
+
+/// CPUs with two groups, of which the first one may have a limit of one slot.
+fn some_cpus<const N: usize>(per_node: usize, cap: Option<usize>) -> (TwoIdle, [CpuPort; N]) {
+    let mut budget = AllocBudget::unlimited();
+    let topologies: [_; N] =
+        std::array::from_fn(|cpu| CpuTopology::uniform(cpu, cpu / per_node, cpu / per_node));
+    let mut core = SchedCore::try_new(&topologies, 32, 32, &mut budget).unwrap();
+    core.add_group(1, 100, cap, &mut budget).unwrap();
+    core.add_group(2, 100, None, &mut budget).unwrap();
+    core.add_finalizer_places(2, &mut budget).unwrap();
+    let ports = std::array::from_fn(|cpu| core.open_port(cpu, 0, &mut budget).unwrap());
+    let mask = AtomicIrqMask::new(true);
+    let all = TwoIdle {
+        core,
+        mask,
+        per_node,
+    };
+    (all, ports)
+}
+
+impl TwoIdle {
+    fn comes(&self, id: u64, group: u64, prio: u8, cpu: usize, pinned: bool) {
+        let new = ThreadSpec {
+            pinned,
+            ..spec(id, group, prio, LaneKind::Ready, cpu, None)
+        };
+        self.core.spawn(&new, quiet(cpu, &self.mask)).unwrap();
+        println!("thread {id} of group {group} waits on CPU {cpu}, for it alone: {pinned}");
+    }
+}
+
+/// Threads wait on CPU 0 and on CPU 3, which are on different nodes. CPU 4 passes on a call. CPU 2
+/// may take the thread of CPU 0. The one of CPU 3 may go there only if it is not alone.
+fn check_two_nodes() {
+    for alone in [true, false] {
+        let (all, mut ports) = some_cpus::<6>(3, None);
+        for (cpu, port) in ports.iter_mut().enumerate() {
+            if cpu % 3 == 0 {
+                all.comes(10 + cpu as u64, 2, 5, cpu, true);
+            }
+            assert_eq!(all.tick(port, all.at(port)).is_some(), cpu % 3 == 0);
+            assert_eq!(port.take_kicks(), 0);
+        }
+        all.comes(1, 1, 4, 0, false);
+        all.comes(2, 1, 4, 3, false);
+        if !alone {
+            all.comes(3, 1, 4, 3, false);
+        }
+        assert_eq!(all.goes_on(&mut ports[0]), (Some(10), None, 1 << 1));
+        assert_eq!(all.goes_on(&mut ports[3]), (Some(13), None, 1 << 4));
+        all.comes(14, 2, 5, 4, true);
+        let calls = 1 << 2 | CpuSet::from(alone) << 5;
+        assert_eq!(
+            all.goes_on(&mut ports[4]),
+            (Some(14), None, calls),
+            "alone on its node: {alone}"
+        );
+        if alone {
+            assert_eq!(all.goes_on(&mut ports[5]), (Some(2), None, 0));
+        }
+    }
+}
+
+/// A thread waits on CPU 0 and a cleanup on CPU 1, or the other way round. CPU 2 passes on a
+/// call. One CPU is enough, because it looks everywhere.
+fn check_one_call_for_all() {
+    for cleans in [0, 1] {
+        let (all, mut ports) = some_cpus::<6>(6, None);
+        all.comes(10, 2, 5, 0, true);
+        all.comes(11, 2, 5, 1, true);
+        for port in &mut ports {
+            assert_eq!(all.goes_on(port).2, 0);
+        }
+        all.close(1, cleans);
+        all.close(2, cleans);
+        all.comes(1, 1, 4, 1 - cleans, false);
+        for (cpu, called) in [(0, 2), (1, 3)] {
+            assert_eq!(all.goes_on(&mut ports[cpu]).2, 1 << called);
+        }
+        all.comes(12, 2, 5, 2, true);
+        assert_eq!(
+            all.goes_on(&mut ports[2]),
+            (Some(12), None, 1 << 4),
+            "cleanup on CPU {cleans}"
+        );
+    }
+}
+
+/// CPU 0 is leased to the group of its two threads. CPU 1 may not take the second one and is
+/// not woken for it.
+fn check_leased_cpu() {
+    let mut budget = AllocBudget::unlimited();
+    let mut topologies = [0, 1].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+    topologies[0].leased_to = Some(1);
+    let mut core = SchedCore::try_new(&topologies, 8, 4, &mut budget).unwrap();
+    core.add_group(1, 100, None, &mut budget).unwrap();
+    let [mut busy, mut free] = [0, 1].map(|cpu| core.open_port(cpu, 0, &mut budget).unwrap());
+    let mask = AtomicIrqMask::new(true);
+    let all = TwoIdle {
+        core,
+        mask,
+        per_node: 2,
+    };
+    assert_eq!(all.goes_on(&mut free), (None, None, 0));
+    all.comes(1, 1, 5, 0, false);
+    all.comes(2, 1, 4, 0, false);
+    assert_eq!(all.goes_on(&mut busy), (Some(1), None, 0));
+    assert_eq!(all.goes_on(&mut free), (None, None, 0));
+}
+
+/// CPU 0 has memory for some of the threads that come. CPU 1 gets one of those at once.
+fn check_offer_without_memory() {
+    let (all, [mut busy, mut free]) = some_cpus(2, None);
+    all.comes(10, 2, 5, 0, true);
+    assert_eq!(all.goes_on(&mut busy), (Some(10), None, 0));
+    assert_eq!(all.goes_on(&mut free), (None, None, 0));
+    for id in 1..=9 {
+        all.comes(id, 1, 4, 0, false);
+    }
+    let mut none = AllocBudget::fail_from(1);
+    let refused = all.core.tick(&mut busy, 1, &mut none, quiet(0, &all.mask));
+    assert_eq!(refused, Err(SchedError::OutOfMemory));
+    assert_eq!(busy.current().map(|t| t.id), Some(10));
+    assert_eq!(busy.take_kicks(), 1 << 1, "nobody hears of who has come in");
+    assert_eq!(all.goes_on(&mut free).0, Some(1));
+}
+
+/// The waker of thread 1 has claimed its place in the inbox of CPU 0 and not published it. An
+/// urgent wake comes behind it. CPU 0 does not see that one, so it has to look again at once.
+fn check_hidden_wake() {
+    let (all, [busy, _waker, _urgent]) = some_cpus(3, None);
+    let busy = std::cell::RefCell::new(busy);
+    all.comes(10, 2, 5, 0, true);
+    assert_eq!(all.goes_on(&mut busy.borrow_mut()), (Some(10), None, 0));
+    let looked = std::cell::Cell::new(None);
+    let meanwhile = |point: &'static str| {
+        if point == "inbox_push_commit" {
+            let new = spec(2, 1, 6, LaneKind::Ready, 0, None);
+            assert_eq!(all.core.spawn(&new, quiet(2, &all.mask)), Ok(Some(0)));
+            let mut budget = AllocBudget::unlimited();
+            let got = all
+                .core
+                .tick(&mut busy.borrow_mut(), 1, &mut budget, quiet(0, &all.mask));
+            looked.set(Some(got.unwrap().action));
+        }
+    };
+    let own_mask = AtomicIrqMask::new(true);
+    let at = At {
+        cpu: 1,
+        mask: &own_mask,
+        hook: &Meanwhile(&meanwhile),
+    };
+    let new = spec(1, 1, 4, LaneKind::Ready, 0, None);
+    assert_eq!(all.core.spawn(&new, at), Ok(None), "CPU 0 runs more urgent");
+    let Some(DispatchAction::Continue {
+        thread: 10,
+        next_deadline_ns,
+        ..
+    }) = looked.take()
+    else {
+        panic!("the thread behind the unpublished place cannot run yet");
+    };
+    assert_eq!(next_deadline_ns, Some(1), "CPU 0 has to look again at once");
+    assert_eq!(all.goes_on(&mut busy.borrow_mut()).0, Some(2));
+}
+
+/// CPU 2 has the only slot. CPUs 0 and 1 are idle, and each has a ready thread of that group.
+/// They must not call each other. When the slot is free, one of them gets it.
+fn check_full_group() {
+    let (all, mut ports) = some_cpus::<3>(3, Some(1));
+    all.comes(5, 1, 4, 2, true);
+    assert_eq!(all.goes_on(&mut ports[2]), (Some(5), None, 0));
+    all.comes(1, 1, 4, 0, false);
+    all.comes(2, 1, 4, 1, false);
+    let mut calls = 0;
+    for _ in 0..8 {
+        for port in &mut ports[..2] {
+            let (thread, _, kicks) = all.goes_on(port);
+            assert_eq!(thread, None, "there is no slot");
+            calls += kicks.count_ones();
+        }
+    }
+    assert!(
+        calls <= 2,
+        "two idle CPUs have called each other {calls} times"
+    );
+    let at = all.at(&ports[2]);
+    all.core.exit(&mut ports[2], 1, at).unwrap();
+    let (thread, _, kicks) = all.goes_on(&mut ports[2]);
+    assert_eq!((thread, kicks.count_ones()), (None, 1));
+    let next = kicks.trailing_zeros() as usize;
+    assert_eq!(all.goes_on(&mut ports[next]).0, Some(next as u64 + 1));
+}
+
+/// Thread 1 waits on CPU 0 for the only slot, which CPU 3 has. CPU 1 has looked for it, CPU 2 is
+/// idle since before. When the slot is free, CPU 1 is called and has a thread of its own by then.
+/// So CPU 2 has to come.
+fn check_busy_helper() {
+    let (all, mut ports) = some_cpus::<4>(4, Some(1));
+    all.comes(10, 2, 5, 0, true);
+    all.comes(5, 1, 5, 3, true);
+    let runs = ports.each_mut().map(|port| all.goes_on(port).0);
+    assert_eq!(runs, [Some(10), None, None, Some(5)]);
+    all.comes(1, 1, 4, 0, false);
+    assert_eq!(all.goes_on(&mut ports[0]), (Some(10), None, 1 << 1));
+    assert_eq!(all.goes_on(&mut ports[1]), (None, None, 0), "no slot");
+
+    all.comes(31, 2, 4, 3, true);
+    let at = all.at(&ports[3]);
+    all.core.exit(&mut ports[3], 1, at).unwrap();
+    all.comes(11, 2, 5, 1, true);
+    assert_eq!(all.goes_on(&mut ports[3]), (Some(31), None, 1 << 1));
+    assert_eq!(all.goes_on(&mut ports[1]), (Some(11), None, 1 << 2));
+    assert_eq!(all.goes_on(&mut ports[2]).0, Some(1));
 }
 
 /// CPU 0 has a second thread or a second cleanup and calls CPU 1, which has just got a thread of

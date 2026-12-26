@@ -418,7 +418,7 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
         if name == "roam":
             due.extend(("thread sent where its group runs", "thread sent where its group has none"))
     if test == LAB[5]:
-        due.append("thread that changes its CPU")
+        due.extend(("thread that changes its CPU", "no free slot"))
         if name == "race, crowd false":
             due.extend((
                 "wake before the block", "slot left in two steps", "slot left after the next dispatch",

@@ -3028,14 +3028,22 @@ impl Racer<'_> {
                 let mut seen = self.race.account();
                 seen.cpus[me].dispatches += 1;
                 let limit = self.race.patience;
-                let mut late = None;
+                let (mut late, mut refused) = (None, false);
+                let taken = |group| {
+                    let mut slots = self.race.core.slots_of(group).peekable();
+                    slots.peek().is_some() && slots.all(|(thread, _)| thread.is_some())
+                };
                 for (id, t) in &mut seen.runners {
                     if Some(*id) != running && t.ready.is_some() {
                         t.waited += 1;
+                        refused |= !refused && taken(t.group);
                         if self.race.crowd && t.waited > limit {
                             late = Some(*id);
                         }
                     }
+                }
+                if refused {
+                    seen.tally.hit("no free slot");
                 }
                 let waits = seen.runners.values().map(|t| t.waited).max().unwrap_or(0);
                 seen.tally.longest_wait = seen.tally.longest_wait.max(waits);

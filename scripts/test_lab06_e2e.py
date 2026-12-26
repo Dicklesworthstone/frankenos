@@ -2270,6 +2270,10 @@ class Lab06UnitTests(unittest.TestCase):
                                          f"threads {name}={flat}, not {sides}")
         good = threads_good("x86_64", 4)
         self.assertEqual(x86.threads_lines(f"noise {good}\n {good}\r\nFOS_SCHED:smp x\n"), [good])
+        # A processor that hears no calls can also keep every thread where it is.
+        deaf = good.replace("moved=7", "moved=0").replace("reached=5,1,30,34", "reached=5,1,30,0")
+        self.assertEqual(x86.threads_divergence([deaf], "x86_64", "one", 4),
+                         "threads reached=5,1,30,0 with 4 of 4 processors")
         for old, new, problem in (
             ("arch=x86_64", "arch=aarch64", "threads arch=aarch64, not x86_64"),
             ("attempt=one", "attempt=old", "threads attempt=old, not one"),

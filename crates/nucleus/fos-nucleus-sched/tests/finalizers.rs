@@ -7,7 +7,7 @@
 //! Evidence class: Simulated.
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
@@ -22,8 +22,9 @@ use fos_nucleus_sched::finalizers::{
 use fos_nucleus_sched::shared::{At, SchedCore};
 use fos_nucleus_sched::threads::{self, KernelThreads, Turn};
 use fos_nucleus_sched::{
-    BudgetMode, CpuTopology, DispatchAction, ExhaustionPolicy, GroupId, LaneKind, SchedError,
-    Scheduler, SchedulerOracle, ThreadId, ThreadRecord, ThreadSpec, TickOutcome,
+    BudgetMode, CpuTopology, DEFAULT_TIMESLICE_NS, DispatchAction, ExhaustionPolicy, GroupId,
+    LaneKind, SchedError, Scheduler, SchedulerOracle, ThreadId, ThreadRecord, ThreadSpec,
+    TickOutcome,
 };
 
 struct Rng(u64);
@@ -1744,12 +1745,17 @@ enum Event {
     Wakes(ThreadId),
 }
 
-/// A CPU that notes whom it calls.
+/// A CPU that notes whom it calls and when it looks again.
 struct Caller<'m> {
     mask: &'m AtomicIrqMask,
     cpu: usize,
     now_ns: u64,
+    /// Its dispatches get no memory.
+    short: bool,
     called: RefCell<Vec<usize>>,
+    looks_ns: Cell<Option<u64>>,
+    /// A dispatch had an outcome.
+    told: Cell<bool>,
 }
 
 impl threads::Machine for Caller<'_> {
@@ -1768,23 +1774,32 @@ impl threads::Machine for Caller<'_> {
     }
 
     fn budget(&self) -> AllocBudget {
-        AllocBudget::unlimited()
+        if self.short {
+            AllocBudget::fail_from(1)
+        } else {
+            AllocBudget::unlimited()
+        }
     }
 
     fn interrupt(&self, cpu: usize) {
         self.called.borrow_mut().push(cpu);
     }
 
-    fn look_at(&self, _deadline_ns: Option<u64>) {}
+    fn look_at(&self, deadline_ns: Option<u64>) {
+        self.looks_ns.set(deadline_ns);
+    }
 
-    fn told(&self, _outcome: &TickOutcome) {}
+    fn told(&self, _outcome: &TickOutcome) {
+        self.told.set(true);
+    }
 
     fn gone(&self, _thread: ThreadRecord) {}
 }
 
 /// CPU 0 gets a thread of a higher priority and in the same moment a cleanup that it may not do
-/// yet. It goes to the thread and calls CPU 1, which has none, for the cleanup.
-fn check_call_after_a_switch() {
+/// yet. It goes to the thread and calls CPU 1, which has none, for the cleanup. Without memory for
+/// the threads that come next, it looks for the cleanup as early as with memory.
+fn check_steps_beside_a_cleanup() {
     let b = &mut AllocBudget::unlimited();
     let topology = [0, 1].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
     let mut core = SchedCore::try_new(&topology, 8, 8, b).unwrap();
@@ -1796,7 +1811,10 @@ fn check_call_after_a_switch() {
         mask: &mask,
         cpu,
         now_ns,
+        short: false,
         called: RefCell::default(),
+        looks_ns: Cell::default(),
+        told: Cell::default(),
     };
     let spawn = |here: &Caller<'_>, id, base_priority| {
         let spec = ThreadSpec {
@@ -1853,11 +1871,28 @@ fn check_call_after_a_switch() {
     now.called.borrow_mut().clear();
     goes(&now, threads.look(&now), Turn::Thread(2));
     assert_eq!(*now.called.borrow(), [1], "CPU 1 could do the cleanup");
+
+    // With these there are seven in the queue, and one more needs a larger one.
+    (3..=8).for_each(|id| spawn(&now, id, 1));
+    assert_eq!(threads.look(&now), Ok(Turn::Stay));
+    let cleans_ns = now.looks_ns.get();
+    assert!(cleans_ns.is_some_and(|ns| ns < now.now_ns + DEFAULT_TIMESLICE_NS));
+    let short = Caller {
+        short: true,
+        ..caller(0, 100_002)
+    };
+    assert_eq!(threads.look(&short), Ok(Turn::Stay));
+    assert!(!short.told.get(), "the dispatch got memory");
+    assert_eq!(
+        short.looks_ns.get(),
+        cleans_ns,
+        "a cleanup waits for a whole slice"
+    );
 }
 
 #[test]
 fn fos_gmu0o_3_11_the_loop_cleans_in_the_idle_threads() {
-    check_call_after_a_switch();
+    check_steps_beside_a_cleanup();
     for cpus in [1, 4] {
         let mut all = Seen::default();
         for seed in 0..80 {

@@ -1297,12 +1297,12 @@ impl SchedCore {
         owner: &CpuShared,
         lane: IrqSpinMutexGuard<'_, FinalizerLane, M>,
         at: At<'_, M>,
-    ) -> bool {
+    ) -> CpuSet {
         owner.unclean.store(lane.waiting(), Ordering::Relaxed);
         let more = lane.has_work_for_others();
         drop(lane);
         if !more {
-            return false;
+            return 0;
         }
         at.hook.yield_at("sched_unclean");
         self.call_idle(port, at, owner, |_| true)
@@ -1467,6 +1467,7 @@ impl SchedCore {
                 // The caller goes on with its thread as before. Without one this CPU goes on
                 // with who is here.
                 if port.current.is_some() {
+                    self.leave_rest(port, me, at);
                     return Err(err);
                 }
                 port.again = true;
@@ -1566,12 +1567,13 @@ impl SchedCore {
 
     /// Say what this CPU runs from now on, then look whether something has come
     /// in. A waker posts first and then reads what runs. With a full fence
-    /// between the two steps on each side, one of the two sees the other.
+    /// between the two steps on each side, one of the two sees the other. A place
+    /// that is not published yet counts, because it hides those behind it.
     fn says<M: IrqMask>(&self, me: &CpuShared, runs: u64, at: At<'_, M>) -> bool {
         me.runs.store(runs, Ordering::Relaxed);
         at.hook.yield_at("sched_says");
         fence(Ordering::SeqCst);
-        me.inbox.front().is_none()
+        me.inbox.is_empty()
     }
 
     /// Take in the woken threads and the requests that have arrived. Without
@@ -1905,7 +1907,12 @@ impl SchedCore {
                     port.kicks |= group.give_back(slot, port.cpu);
                 }
             }
-            port.kicks |= group.call_helper(port.cpu);
+            let helper = group.call_helper(port.cpu);
+            if helper != 0 {
+                // It is out of the set, as after any other call, and by that it knows of this one.
+                self.idle.take(helper);
+                port.kicks |= helper;
+            }
         }
     }
 
@@ -2207,16 +2214,21 @@ impl SchedCore {
     }
 
     /// A ready thread may wait in the queue of `owner`. Call an idle CPU for it. The answer is
-    /// whether one comes.
-    fn offer<M: IrqMask>(&self, port: &mut CpuPort, owner: &CpuShared, at: At<'_, M>) -> bool {
-        owner.count.has_some_for(0)
-            && self.call_idle(port, at, owner, |far| owner.count.has_some_for(far))
+    /// who comes. Nobody takes a thread from a leased CPU (§8.9).
+    fn offer<M: IrqMask>(&self, port: &mut CpuPort, owner: &CpuShared, at: At<'_, M>) -> CpuSet {
+        if owner.topology.leased_to.is_some() || !owner.count.has_some_for(0) {
+            return 0;
+        }
+        self.call_idle(port, at, owner, |far| owner.count.has_some_for(far))
     }
 
     /// This CPU has what it does now. Others may have the rest, and if it has a thread, somebody
     /// else has to see to what it was called for.
     fn leave_rest<M: IrqMask>(&self, port: &mut CpuPort, me: &CpuShared, at: At<'_, M>) {
-        self.offer(port, me, at);
+        // What this CPU leaves although it is idle has no slot. Then nobody else has one for it.
+        if port.current.is_some() {
+            self.offer(port, me, at);
+        }
         if port.current.is_some() && mem::take(&mut port.called) {
             self.call_another(port, at);
         }
@@ -2224,14 +2236,14 @@ impl SchedCore {
 
     /// Call the CPU without a thread that is nearest to `owner` and may help at that distance.
     /// One that has found something else to do since it was read is passed over. The answer is
-    /// whether one comes.
+    /// who comes.
     fn call_idle<M: IrqMask>(
         &self,
         port: &mut CpuPort,
         at: At<'_, M>,
         owner: &CpuShared,
         helps: impl Fn(u8) -> bool,
-    ) -> bool {
+    ) -> CpuSet {
         // A CPU that becomes idle says so and then looks for work.
         fence(Ordering::SeqCst);
         let mut idle = self.idle.read() & !(1 << port.cpu | 1 << owner.topology.cpu);
@@ -2240,35 +2252,39 @@ impl SchedCore {
             let free = cpus.filter(|cpu| idle >> cpu.topology.cpu & 1 != 0);
             let near = free.map(|cpu| (distance(&owner.topology, &cpu.topology), cpu.topology.cpu));
             let Some((_, cpu)) = near.filter(|(far, _)| helps(*far)).min() else {
-                return false;
+                return 0;
             };
             at.hook.yield_at("sched_call");
             let called = self.idle.take(1 << cpu);
             if called != 0 {
                 port.kicks |= called;
-                return true;
+                return called;
             }
             idle &= !(1 << cpu);
         }
     }
 
     /// This CPU does not see to what it was called for. If something waits anywhere, a CPU
-    /// without a thread looks instead. One is enough, because it looks everywhere.
+    /// without a thread looks instead. It looks everywhere, so nobody else has to come for what
+    /// it may take. The only thread that waits on a CPU of another node is not among that (§8.5).
     fn call_another<M: IrqMask>(&self, port: &mut CpuPort, at: At<'_, M>) {
         // Whoever called this CPU had written down before that what waits.
         fence(Ordering::SeqCst);
         if self.idle.read() & !(1 << port.cpu) == 0 {
             return;
         }
+        let mut come: CpuSet = 0;
         for owner in self.cpus.as_slice() {
-            if self.offer(port, owner, at) {
-                return;
+            let takes = |cpu: &CpuShared| {
+                let far = distance(&owner.topology, &cpu.topology);
+                come >> cpu.topology.cpu & 1 != 0 && owner.count.has_some_for(far)
+            };
+            if come == 0 || !self.cpus.as_slice().iter().any(takes) {
+                come |= self.offer(port, owner, at);
             }
-            if owner.unclean.load(Ordering::Relaxed) != 0 {
+            if come == 0 && owner.unclean.load(Ordering::Relaxed) != 0 {
                 let lane = locked(&owner.finalizers, at);
-                if self.leave_cleanup(port, owner, lane, at) {
-                    return;
-                }
+                come = self.leave_cleanup(port, owner, lane, at);
             }
         }
     }
@@ -2482,6 +2498,11 @@ impl SchedCore {
             on: state.on,
             announced_to: ticket,
         })
+    }
+
+    /// The CPUs that say that they have no thread and may be called.
+    pub fn idle_cpus(&self) -> CpuSet {
+        self.idle.read()
     }
 
     /// The thread and the generation of each slot of a group.
