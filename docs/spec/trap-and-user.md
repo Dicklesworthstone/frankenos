@@ -142,9 +142,11 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
 * `mprotect` gives pages of that memory any access but that to execute, or
   none at all (`fos-m9w0`). The program's own pages keep some access, and the
   stack the one it has. Nucleus composes the new spans and Frame maps them
-  (`LoadedStep::Remap`) only if the image passes every check above, differs in
+  (`LoadedStep::Remap`) only if the layout passes every check above, differs in
   nothing but its spans and has no executable page that was not one before
-  (`LoadedImage::becomes`). The bytes stay. Asking for an executable page is
+  (`LoadedImage::becomes`). The page of the entry only counts at the start: a
+  running program may give it up, and all its other code (`fos-2fzdm`). The
+  bytes stay. Asking for an executable page is
   refused with `EACCES` and recorded in the Witness, and a program in more
   than `LOADED_SPANS` pieces with `ENOMEM`. `munmap` zeroes a page and then
   maps it nowhere, so a page that `mmap` gives out is all zero: a run comes
@@ -424,7 +426,9 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   all zero. A `vfork` child runs first,
   in a copy, while its parent waits. When the child starts a program or ends,
   Frame writes its memory over the parent's (`Share`), so the parent finds
-  what it would have if they had shared it.
+  what it would have if they had shared it. With `CLONE_VFORK` and without
+  `CLONE_VM` the parent waits as well, but nothing is written back: the child
+  has a copy, and its parent sees nothing of what it does there (`clone(2)`).
 * A process runs until a call has to wait: a read of an empty pipe, a write to
   a full one, `poll` or `epoll_wait` with nothing ready, `wait4`, a sleep. Then
   the one that has waited longest, of those that can go on, takes its turn. So
@@ -612,10 +616,17 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   zero. On x86, `SYSCALL` and `SYSRET` own RCX and R11. The selector that
   `SYSRET` starts from has privilege 3, because AMD processors do not add it
   to SS and the next interrupt could not return to the program (`fos-dvffv`).
-  The resume uses the trapped SP, checked like any user context. `SYSRET`
-  and `ERET` still resume only at a sealed site; the program's own return
-  address is used only by that `RET`, in user mode. `thread_exit` takes the
-  status from RAX or X0, and the boot requires zero.
+  The resume uses the trapped SP. If no return to user mode takes that one, the
+  call is a refused stop: it ends the program, not the boot (`fos-2fzdm`).
+  `thread_exit` never returns, so it takes any SP. `SYSRET` and `ERET` still
+  resume only at a sealed site; the program's own return address is used only
+  by that `RET`, in user mode. `thread_exit` takes the status from RAX or X0,
+  and the boot requires zero.
+* What a trap was is decided once, when the program stops, with the image that it
+  had then (`fos-2fzdm`). A Linux program can change its image in the call:
+  `mprotect` can take the right to execute from the page of the call, and `munmap`
+  the page itself. The call returns to the instruction after it all the same. The
+  processor cannot fetch that one, and the program ends as by any other fault.
 * A channel that a program makes has two ends, with one handle each. An end
   closes when no handle names it any more (`fos-7jp8h`). The messages that
   wait there go, with the handles that they carry, and that can close the

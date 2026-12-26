@@ -464,8 +464,8 @@ pub(super) const fn owner_of(ino: u32) -> u32 {
 enum State {
     Running,
     Sleeping,
-    /// Its memory is with a child (`vfork`).
-    Lent,
+    /// It waits until its child starts a program or ends (`vfork`).
+    Vfork,
     Zombie,
 }
 
@@ -474,7 +474,7 @@ impl State {
         match self {
             Self::Running => b"R (running)",
             Self::Sleeping => b"S (sleeping)",
-            Self::Lent => b"D (disk sleep)",
+            Self::Vfork => b"D (disk sleep)",
             Self::Zombie => b"Z (zombie)",
         }
     }
@@ -499,7 +499,7 @@ impl LinuxProcState {
                 LinuxWake::Files(..) | LinuxWake::Child(..) | LinuxWake::Lock(..) => {
                     State::Sleeping
                 }
-                LinuxWake::Lent(_) => State::Lent,
+                LinuxWake::Vfork { .. } => State::Vfork,
             });
         }
         let mut ended = self.ended.iter().flatten();
@@ -3712,7 +3712,8 @@ pub(super) mod tests {
                 LoadedStep::Fork { .. } => Ok(LoadedStop::MemoryOk(0)),
                 _ => Err("reason=loaded_order"),
             };
-            let Ok(LinuxTurn::Return(child)) = linux_fork(&mut enter, proc, 0, false, budget)
+            let Ok(LinuxTurn::Return(child)) =
+                linux_fork(&mut enter, proc, 0, LinuxFork::Copy, budget)
             else {
                 panic!("no child");
             };

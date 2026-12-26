@@ -1799,6 +1799,17 @@ fn fos_m9w0_a_running_program_gains_no_executable_page() {
         assert!(image.becomes(&to(list)), "{list:?}");
         assert!(LoadedWindow::FIXED.takes(&to(list)), "{list:?}");
     }
+    // `fos-2fzdm`: it may give up the page that it started in, or all its code. Nothing can start so.
+    for list in [
+        &[span(0, 2, Read), span(2, 2, ReadExecute)][..],
+        &[span(2, 1, ReadExecute)],
+        &[span(1, 3, Read)],
+        &[span(4, 4, ReadWrite)],
+    ] {
+        assert!(image.becomes(&to(list)), "{list:?}");
+        assert!(LoadedWindow::FIXED.holds(&to(list)), "{list:?}");
+        assert!(!LoadedWindow::FIXED.takes(&to(list)), "{list:?}");
+    }
     // One page more of code, on either side, elsewhere or without end.
     for code in [
         span(0, 4, ReadExecute),

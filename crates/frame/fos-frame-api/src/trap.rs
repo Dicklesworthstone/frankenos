@@ -605,14 +605,21 @@ impl LoadedWindow {
         }
     }
 
-    /// Whether `image` is valid in its window of the two.
-    /// `LoadedWindow::FIXED` (`0x40_0000`) is exclusively for `Personality::Linux`.
+    /// Whether a program can start as `image` in its window of the two.
     pub fn takes(self, image: &LoadedImage) -> bool {
+        self.holds(image) && image.exec_contains(image.entry)
+    }
+
+    /// Whether a program can run on as `image` in its window of the two. It may have given up the
+    /// page that it started in (`fos-2fzdm`).
+    /// `LoadedWindow::FIXED` (`0x40_0000`) is exclusively for `Personality::Linux`.
+    pub fn holds(self, image: &LoadedImage) -> bool {
         let window = self.at(image.entry);
         if window == Self::FIXED && !image.is_linux() {
             return false;
         }
-        image.validate(window.range(), window.gateway).is_ok()
+        let layout = image.validate_layout(window.range(), window.gateway);
+        layout.is_ok()
     }
 
     pub fn range(self) -> core::ops::Range<u64> {
@@ -860,7 +867,7 @@ impl LoadedImage {
 
     /// Whether a running Linux program may go on as `next` (`fos-m9w0`): the
     /// same one but for its spans, and no page executable that was not. The
-    /// new layout has yet to pass [`Self::validate`].
+    /// new layout has yet to pass [`Self::validate_layout`].
     pub fn becomes(&self, next: &Self) -> bool {
         let same = Self {
             spans: self.spans,
@@ -916,12 +923,25 @@ impl LoadedImage {
             .map(|span| span.access)
     }
 
-    /// Check the layout before anything is mapped: the image and stack spans
-    /// page-aligned, disjoint and inside `window`, the gateway exactly
-    /// `gateway` for `Native` or strictly `0` (unmapped, `FOS-INV-11`) for
-    /// `Linux`, the entry in an executable page and the initial SP 16-byte
-    /// aligned inside the stack, its top included.
+    /// Check a program before anything of it is mapped: its layout, and the
+    /// entry in an executable page.
     pub fn validate(&self, window: core::ops::Range<u64>, gateway: u64) -> Result<(), LoadedError> {
+        self.validate_layout(window, gateway)?;
+        if !self.exec_contains(self.entry) {
+            return Err(LoadedError::Entry(self.entry));
+        }
+        Ok(())
+    }
+
+    /// Check the layout: the image and stack spans page-aligned, disjoint and
+    /// inside `window`, the gateway exactly `gateway` for `Native` or strictly
+    /// `0` (unmapped, `FOS-INV-11`) for `Linux`, and the initial SP 16-byte
+    /// aligned inside the stack, its top included.
+    pub fn validate_layout(
+        &self,
+        window: core::ops::Range<u64>,
+        gateway: u64,
+    ) -> Result<(), LoadedError> {
         if self.image_spans().next().is_none() {
             return Err(LoadedError::Empty);
         }
@@ -960,9 +980,6 @@ impl LoadedImage {
                 }
             }
             Personality::Hybrid => return Err(LoadedError::Gateway(self.gateway)),
-        }
-        if !self.exec_contains(self.entry) {
-            return Err(LoadedError::Entry(self.entry));
         }
         let top = self.stack + self.stack_pages as u64 * PAGE;
         if !self.sp.is_multiple_of(16) || !(self.stack + 16..=top).contains(&self.sp) {

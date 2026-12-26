@@ -688,7 +688,7 @@ impl EarlyPageTables {
             || self.leaf(root, frames.gateway).map(|leaf| leaf & !hw)
                 == Some(frames.gateway | PTE_PRESENT);
         if !gateway
-            || !LOADED.takes(image)
+            || !LOADED.holds(image)
             || !self.can_show(root, frames, image)
             || !self.program.lower().all(|table| has_links(table, |_| 0))
         {
@@ -743,7 +743,7 @@ impl EarlyPageTables {
         for (block, _, _) in Self::loaded_leaves(frames, image) {
             want[block] += 1;
         }
-        LOADED.takes(image)
+        LOADED.holds(image)
             && frames.backs(image.blocks(LOADED))
             && (self.pml4.entries.iter()).all(|&entry| entry & PTE_USER == 0)
             && hidden

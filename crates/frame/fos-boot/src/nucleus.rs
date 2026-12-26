@@ -14419,8 +14419,9 @@ enum LinuxWake {
     Child(LoadedStop, i32),
     /// This call returns once nothing is in the way of the lock, which it then has.
     Lock(LoadedStop, Lock),
-    /// This child uses its memory until it starts a program or ends (`vfork`).
-    Lent(u64),
+    /// Its call made this child and returns once that starts a program or ends.
+    /// If it `lends` its memory, the child uses that until then (`vfork`).
+    Vfork { child: u64, lends: bool },
 }
 
 /// A process outside the window, in Frame's spare `slot`.
@@ -15259,7 +15260,7 @@ impl LinuxProcState {
     /// Whether `task` can go on as `wake` says, or has to look at a signal.
     fn is_ready(&self, task: &LinuxTask, wake: &LinuxWake) -> bool {
         match wake {
-            LinuxWake::Lent(_) => false,
+            LinuxWake::Vfork { .. } => false,
             _ if self.is_signalled(task) => true,
             LinuxWake::Return(_) | LinuxWake::Tick => true,
             LinuxWake::Files(_, wait) => {
@@ -23736,7 +23737,7 @@ fn linux_go_on(
             };
             Ok((signal::linux_deliver(enter, proc, ret as u64, false)?, None))
         }
-        LinuxWake::Lent(_) => Err("reason=loaded_process"),
+        LinuxWake::Vfork { .. } => Err("reason=loaded_process"),
     }
 }
 
@@ -23851,16 +23852,26 @@ fn linux_await<I: LoadedIo>(
     next.map(|next| (Some(next), true)).ok_or(ERR)
 }
 
-/// `fork`, `vfork` and the two `clone` forms that make a process. The child
-/// gets a copy of the memory. If the parent `lends` its own instead, the
-/// child runs first, and what it leaves is copied back when the parent goes
-/// on, so neither can tell the difference.
+/// What a new process has for memory, and whether its parent waits for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinuxFork {
+    /// A copy, and both run on (`fork`).
+    Copy,
+    /// A copy, and the parent waits until the child starts a program or ends.
+    CopyFirst,
+    /// The parent's own, for as long as the parent waits (`vfork`).
+    Lend,
+}
+
+/// `fork`, `vfork` and the `clone` forms that make a process. Frame copies the
+/// memory each time. What a child leaves in memory that its parent lends is
+/// copied back when the parent goes on, so neither can tell the difference.
 #[inline(never)]
 fn linux_fork(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     stack: u64,
-    lends: bool,
+    how: LinuxFork,
     budget: &mut AllocBudget,
 ) -> Result<LinuxTurn, &'static str> {
     let ended = proc.ended.iter().flatten().count();
@@ -23904,30 +23915,32 @@ fn linux_fork(
         slot,
         wake: LinuxWake::Return(0),
     });
-    if !lends {
+    if how == LinuxFork::Copy {
         return Ok(LinuxTurn::Return(pid as i64));
     }
-    let child = proc.parked.len() - 1;
-    linux_switch(enter, proc, child, Some(LinuxWake::Lent(pid))).map(LinuxTurn::Woke)
+    let next = proc.parked.len() - 1;
+    let lends = how == LinuxFork::Lend;
+    let wake = LinuxWake::Vfork { child: pid, lends };
+    linux_switch(enter, proc, next, Some(wake)).map(LinuxTurn::Woke)
 }
 
-/// Whether the `clone` that `flags` ask for lends the parent's memory, if it
-/// makes a process at all. Threads are not supported.
-fn linux_clone_lends(flags: u64) -> Option<bool> {
+/// Which process the `clone` with `flags` makes, if it makes one at all. Threads
+/// are not supported.
+fn linux_clone_makes(flags: u64) -> Option<LinuxFork> {
     match flags {
-        LINUX_SIGCHLD => Some(false),
-        _ if flags == LINUX_SIGCHLD | LINUX_CLONE_VFORK => Some(true),
-        _ if flags == LINUX_SIGCHLD | LINUX_CLONE_VFORK | LINUX_CLONE_VM => Some(true),
+        LINUX_SIGCHLD => Some(LinuxFork::Copy),
+        _ if flags == LINUX_SIGCHLD | LINUX_CLONE_VFORK => Some(LinuxFork::CopyFirst),
+        _ if flags == LINUX_SIGCHLD | LINUX_CLONE_VFORK | LINUX_CLONE_VM => Some(LinuxFork::Lend),
         _ => None,
     }
 }
 
 /// Where the process is parked that lent the one in the window its memory.
 fn linux_lender(proc: &LinuxProcState) -> Option<usize> {
-    let child = proc.task.pid;
-    proc.parked
-        .iter()
-        .position(|parked| matches!(parked.wake, LinuxWake::Lent(to) if to == child))
+    let pid = proc.task.pid;
+    proc.parked.iter().position(
+        |parked| matches!(parked.wake, LinuxWake::Vfork { child, lends: true } if child == pid),
+    )
 }
 
 /// Write the memory back to the process that lent it, if one did.
@@ -23953,10 +23966,14 @@ fn linux_share_back(
     Ok(true)
 }
 
-/// Let the process that lent its memory go on: its call returns the child.
+/// Let the process go on that waits for the one in the window, whether or not it
+/// lent its memory: its call returns the child.
 fn linux_release_lender(proc: &mut LinuxProcState) {
-    if let Some(lender) = linux_lender(proc) {
-        proc.parked[lender].wake = LinuxWake::Return(proc.task.pid);
+    let pid = proc.task.pid;
+    for parked in &mut proc.parked {
+        if matches!(parked.wake, LinuxWake::Vfork { child, .. } if child == pid) {
+            parked.wake = LinuxWake::Return(pid);
+        }
     }
 }
 
@@ -24745,10 +24762,10 @@ fn run_linux_instance<I: LoadedIo>(
         }
         proc.audit_degraded = evidence.audit_degraded();
         let turn = match decode_linux_syscall(isa, nr) {
-            Some(LinuxSyscall::Fork) => linux_fork(enter, proc, 0, false, budget),
-            Some(LinuxSyscall::Vfork) => linux_fork(enter, proc, 0, true, budget),
-            Some(LinuxSyscall::Clone) => match linux_clone_lends(args[0]) {
-                Some(lends) => linux_fork(enter, proc, args[1], lends, budget),
+            Some(LinuxSyscall::Fork) => linux_fork(enter, proc, 0, LinuxFork::Copy, budget),
+            Some(LinuxSyscall::Vfork) => linux_fork(enter, proc, 0, LinuxFork::Lend, budget),
+            Some(LinuxSyscall::Clone) => match linux_clone_makes(args[0]) {
+                Some(how) => linux_fork(enter, proc, args[1], how, budget),
                 None => Ok(LinuxTurn::Return(-LINUX_ENOSYS)),
             },
             Some(LinuxSyscall::Wait4) => linux_wait4(enter, proc, &args, stop),
@@ -31406,7 +31423,8 @@ mod tests {
         show_fork_parent(proc, budget);
         run.set(200_000_000);
         linux_go_on(&mut enter, proc, LinuxWake::Tick, false, budget).unwrap();
-        let Ok(LinuxTurn::Return(child)) = linux_fork(&mut enter, proc, 0, false, budget) else {
+        let Ok(LinuxTurn::Return(child)) = linux_fork(&mut enter, proc, 0, LinuxFork::Copy, budget)
+        else {
             panic!("fork");
         };
         assert!(child > 0, "fork returned {child}");
@@ -31722,7 +31740,7 @@ mod tests {
     fn runnable_child(proc: &mut LinuxProcState, budget: &mut AllocBudget) {
         show_fork_parent(proc, budget);
         assert!(matches!(
-            linux_fork(&mut socket_turn, proc, 0, false, budget),
+            linux_fork(&mut socket_turn, proc, 0, LinuxFork::Copy, budget),
             Ok(LinuxTurn::Return(pid)) if pid > 0
         ));
         assert_eq!(proc.next_ready(), Some(0));
@@ -35711,7 +35729,7 @@ mod tests {
                     }
                     LoadedStep::Remap(image) => {
                         let img = live_image.ok_or("reason=loaded_order")?;
-                        if !img.becomes(image) || !WINDOW.takes(image) {
+                        if !img.becomes(image) || !WINDOW.holds(image) {
                             return Ok(LoadedStop::MemoryDenied);
                         }
                         live_image = Some(*image);
@@ -41141,6 +41159,84 @@ mod tests {
                     errno(LINUX_EFAULT),
                     Seen::Linux(there + page),
                     Seen::Linux(2),
+                    Seen::Retire,
+                ]
+            );
+
+            // With `CLONE_VFORK` alone the parent waits as well, but the child has
+            // memory of its own, and its parent sees nothing of what it does there,
+            // whether the child ends or starts a program (`fos-15sxg`).
+            let clone_first = sys(56, [LINUX_CLONE_VFORK | LINUX_SIGCHLD, 0, 0, 0, 0, 0]);
+            let mut ram = Vec::new();
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    clone_first,
+                    sys(12, [pool + 8, 0, 0, 0, 0, 0]),
+                    anonymous(there),
+                    sys(79, [b_own, 32, 0, 0, 0, 0]),
+                    exit(60, 0),
+                    sys(12, [0; 6]),
+                    sys(79, [there, 32, 0, 0, 0, 0]),
+                    exit(231, 0),
+                ],
+                false,
+                None,
+                Some(&mut ram),
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(ram[at(b_own)], 0, "the parent has what its child wrote");
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    Seen::Fork(0, 0),
+                    Seen::Swap(0),
+                    Seen::Linux(0),
+                    Seen::Linux(pool + 8),
+                    Seen::Linux(there),
+                    Seen::Linux(2),
+                    Seen::Reap,
+                    Seen::Swap(0),
+                    Seen::Linux(5),
+                    Seen::Linux(pool),
+                    errno(LINUX_EFAULT),
+                    Seen::Retire,
+                ]
+            );
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    clone_first,
+                    sys(79, [b_own, 32, 0, 0, 0, 0]),
+                    exec(p_prog),
+                    exit(60, 0),
+                    sys(61, [any, 0, LINUX_WNOHANG, 0, 0, 0]),
+                    exit(231, 0),
+                ],
+                false,
+                Some(&mut p_io),
+                Some(&mut ram),
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(ram[at(b_own)], 0, "the parent has what its child wrote");
+            assert_eq!(
+                seen,
+                [
+                    Seen::Start,
+                    Seen::Fork(0, 0),
+                    Seen::Swap(0),
+                    Seen::Linux(0),
+                    Seen::Linux(2),
+                    Seen::Swap(1),
+                    Seen::Replace(1),
+                    Seen::Start,
+                    Seen::Reap,
+                    Seen::Swap(0),
+                    Seen::Linux(5),
+                    Seen::Linux(5),
                     Seen::Retire,
                 ]
             );

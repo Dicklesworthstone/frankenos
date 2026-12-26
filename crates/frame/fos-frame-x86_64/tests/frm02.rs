@@ -6179,6 +6179,15 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
     assert_eq!(tables.program.pd.entries[7], 0);
     assert_eq!(tables.retire_loaded(root, first, &linux_img), Ok(()));
     assert!(snapshot(&tables) == pristine);
+    // `fos-2fzdm`: one that runs may have given up its code, the page of its entry too.
+    let mut given_up = linux_img;
+    given_up.spans[1] = span(1, 2, PageAccess::Read);
+    assert!(!LOADED.takes(&given_up));
+    assert_eq!(tables.install_loaded(root, first, &given_up), Ok(()));
+    assert!(tables.maps_loaded(root, first, &given_up));
+    assert!(!tables.maps_loaded(root, first, &linux_img));
+    assert_eq!(tables.retire_loaded(root, first, &given_up), Ok(()));
+    assert!(snapshot(&tables) == pristine);
 }
 
 /// `fos-gmu0o.3.3`: a program has the lower half of a root of its own, so one
@@ -6640,6 +6649,15 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
     );
     assert_eq!(user::loaded_resume(&image, &exited), None);
     assert_eq!(user::loaded_resume_call(&image, &exited, 0, 0), None);
+    // An exit needs no stack.
+    let lost = UserTrap { sp: 8, ..exited };
+    let kernels = UserTrap { sp: !7, ..exited };
+    for trap in [lost, kernels] {
+        assert_eq!(
+            user::loaded_stop(&image, &trap, root),
+            user::loaded_stop(&image, &exited, root)
+        );
+    }
     let refused = |trap: UserTrap| LoadedStop::Refused {
         pc: trap.pc,
         syndrome: trap.syndrome,
@@ -6659,6 +6677,17 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             ..yielded
         },
         UserTrap { pc: 1, ..yielded },
+        // A stack pointer that no return takes, after a yield and after another call.
+        UserTrap {
+            sp: 1 << 47,
+            ..yielded
+        },
+        UserTrap { sp: !7, ..yielded },
+        UserTrap {
+            pc: gateway + 2,
+            sp: !7,
+            ..yielded
+        },
         // A fault, a nonzero fault address, foreign flags.
         UserTrap {
             syndrome: user::USER_READ_PROTECTION,
@@ -6709,7 +6738,8 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             is_yield: false,
         }
     );
-    let (lplan, lret) = user::loaded_resume_linux(&linux_img, &ltrap, 12).unwrap();
+    let stopped = |trap: &UserTrap| user::loaded_stop(&linux_img, trap, root);
+    let (lplan, lret) = user::loaded_resume_linux(&stopped(&ltrap), &ltrap, 12).unwrap();
     assert_eq!(lplan.transfer, UserReturnPlan::Sysret);
     assert_eq!(lplan.pc, base + 0x1022);
     assert_eq!(lret[RAX], 12);
@@ -6741,7 +6771,9 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             ..
         }
     ));
-    assert_eq!(user::loaded_resume_linux(&linux_img, &lexit, 0), None);
+    for trap in [lexit, bad_site] {
+        assert_eq!(user::loaded_resume_linux(&stopped(&trap), &trap, 0), None);
+    }
 }
 
 /// `fos-3k4gv`: a tick finds a Linux program at any instruction, and it goes on
@@ -6828,7 +6860,8 @@ fn fos_3k4gv_x86_tick_goes_on_where_it_was() {
         ..tick
     };
     assert_eq!(user::loaded_after_tick(&linux, &call), None);
-    assert_eq!(user::loaded_resume_linux(&linux, &tick, 0), None);
+    let stop = user::loaded_stop(&linux, &tick, 0);
+    assert_eq!(user::loaded_resume_linux(&stop, &tick, 0), None);
 
     // Where a handler returns to, the flags come back by the same rule.
     let mut thread = ThreadState::FRESH;

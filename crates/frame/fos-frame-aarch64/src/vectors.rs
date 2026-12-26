@@ -692,20 +692,21 @@ pub fn loaded_resume_call(
 
 /// The return from an accepted `Personality::Linux` `SVC #0`: `ERET` to the
 /// instruction after `SVC #0` with `ret` in `X0` and `X1..X30` preserved.
+/// `stop` is what [`loaded_stop`] said of `trap` then. The call itself can
+/// have taken its own page away since, and it returns all the same
+/// (`fos-2fzdm`).
 pub fn loaded_resume_linux(
-    image: &LoadedImage,
+    stop: &LoadedStop,
     trap: &UserTrap,
     ret: u64,
 ) -> Option<(EntryPlan, [u64; 31])> {
-    if !image.is_linux()
-        || !matches!(
-            loaded_stop(image, trap, 0),
-            LoadedStop::LinuxSyscall {
-                exit_status: None,
-                ..
-            }
-        )
-    {
+    if !matches!(
+        stop,
+        LoadedStop::LinuxSyscall {
+            exit_status: None,
+            ..
+        }
+    ) {
         return None;
     }
     let mut regs = trap.regs;
@@ -800,7 +801,10 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
     let call = valid_svc
         .then(|| trap.pc.checked_sub(INSN))
         .flatten()
-        .and_then(|site| image.call_at(site).map(|id| (site, id)));
+        .and_then(|site| image.call_at(site).map(|id| (site, id)))
+        .filter(|&(_, id)| {
+            !loaded_call_resumes(id) || eret_plan(trap.pc, trap.sp, &trap.regs).is_some()
+        });
     match call {
         Some((instruction, id)) => LoadedStop::Call {
             root,

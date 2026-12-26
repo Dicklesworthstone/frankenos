@@ -2621,15 +2621,15 @@ impl LoadedRun {
         let image = self.image.ok_or(Self::ORDER)?;
         let Some((
             trap,
-            LoadedStop::LinuxSyscall {
+            stop @ LoadedStop::LinuxSyscall {
                 exit_status: None, ..
             },
         )) = self.last
         else {
             return Err(Self::ORDER);
         };
-        let (plan, regs) = crate::vectors::loaded_resume_linux(&image, &trap, ret)
-            .ok_or("reason=loaded_resume")?;
+        let (plan, regs) =
+            crate::vectors::loaded_resume_linux(&stop, &trap, ret).ok_or("reason=loaded_resume")?;
         self.enter(&image, plan, regs)
     }
 
@@ -3213,7 +3213,7 @@ impl LoadedRun {
         // A block the new layout names takes a run while nothing is mapped,
         // and keeps it until the program ends (`fos-1njuo`). It holds no code.
         let blocks = to.blocks(LOADED);
-        if !image.becomes(to) || !LOADED.takes(to) || !self.can_back(blocks, &self.runs) {
+        if !image.becomes(to) || !LOADED.holds(to) || !self.can_back(blocks, &self.runs) {
             self.image = Some(image);
             return Ok(LoadedStop::MemoryDenied);
         }

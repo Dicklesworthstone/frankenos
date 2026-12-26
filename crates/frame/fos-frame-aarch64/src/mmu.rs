@@ -659,7 +659,7 @@ impl EarlyArmTables {
         let text = make_el1_page_4k(frames.gateway, false, true, false, true)?;
         if (image.gateway != 0
             && self.ram_entry(root, frames.gateway) != Some((text, PAGE_SIZE_4K)))
-            || !LOADED.takes(image)
+            || !LOADED.holds(image)
             || !self.can_show(root, frames, image)
             || !self.program.lower().all(|table| has(table, |_| 0))
         {
@@ -706,7 +706,7 @@ impl EarlyArmTables {
         for (block, _, _) in Self::loaded_leaves(frames, image) {
             want[block] += 1;
         }
-        LOADED.takes(image)
+        LOADED.holds(image)
             && frames.backs(image.blocks(LOADED))
             && hidden
             && links

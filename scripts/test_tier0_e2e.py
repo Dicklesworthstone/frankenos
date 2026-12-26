@@ -87,7 +87,10 @@ CODE = {
         0xD2801088, 0xD4000001,                          # sigaltstack
         0xD2A00801, 0xF29FE701, 0xF9000020, 0xD65F03C0),  # x1 = 0x40ff38 ; str x0, [x1] ; ret
 }
-ENTRY = 0xF0
+# The program starts in its first page and goes to the loop in the second, so that it can take away the
+# one without the other.
+ENTRY, LOOP = 0xF0, 0x1000
+START = {"x86_64": bytes.fromhex("e90b0f0000"), "aarch64": struct.pack("<I", 0x140003C4)}  # jmp LOOP ; b LOOP
 HANDLER = {"x86_64": 0x8A, "aarch64": 0x84}
 RESTORER = {"x86_64": 0x93, "aarch64": 0x98}
 STACKS = {"x86_64": 0x9A, "aarch64": 0xA0}
@@ -781,6 +784,21 @@ def _(t: Table) -> None:
     t.close(*pipe)
 
 
+@probe("clone:vfork")
+def _(t: Table) -> None:
+    # The parent goes on only when the child has ended, and what the child wrote stays the child's.
+    pipe, word = t.pipe(), t.out(8, fill=b"parent")
+    t.call("write", pipe[1], t.data(b"child"), 5)
+
+    def body() -> None:
+        t.call("read", pipe[0], word, 8)
+        t.call("write", pipe[1], t.data(b"ended"), 5)
+    child = t.child(body, "clone", t.CLONE_VFORK | t.SIGCHLD, 0, 0, 0, 0)
+    t.call("read", pipe[0], t.out(8), 8)
+    t.reap(child)
+    t.close(*pipe)
+
+
 @probe("execve")
 def _(t: Table) -> None:
     path, none = t.text(f"/data/{PROGRAM_PATH}"), t.data(bytes(8))
@@ -879,6 +897,21 @@ def _(t: Table) -> None:
     t.close(*pipe)
 
 
+@probe("mprotect:code", "mprotect:start", "munmap:code")
+def _(t: Table, name: str) -> None:
+    # The child takes away the page that it runs in, or both of its pages. The call returns, but nothing
+    # comes after it. Without the page that it started in it goes on, and ends with the call's answer.
+    def child() -> None:
+        if name == "munmap:code":
+            t.call("munmap", CODE_AT, 2 * 4096)
+        elif name == "mprotect:code":
+            t.call("mprotect", CODE_AT + LOOP, 4096, t.PROT_READ)
+        else:
+            t.call("exit_group", t.call("mprotect", CODE_AT, 4096, t.PROT_READ))
+
+    t.reap(t.child(child))
+
+
 @probe("brk")
 def _(t: Table) -> None:
     end = t.call("brk", 0, rule="set")
@@ -889,7 +922,7 @@ def _(t: Table) -> None:
 # Signals.
 def handled(t: Table, how: Callable[[], Any], extra: int = 0, signal: int = EXTRA["SIGUSR1"][0]) -> None:
     """A handler for `signal` around `how`, and what it counted."""
-    base = CODE_AT + ENTRY
+    base = CODE_AT + LOOP
     action = t.data(struct.pack("<QQQQ", base + HANDLER[t.arch], t.SA_RESTORER | extra, base + RESTORER[t.arch], 0))
     t.call("rt_sigaction", signal, action, t.out(32), 8)
     how()
@@ -965,7 +998,7 @@ def _(t: Table) -> None:
     for stub in native_stubs(t.arch):
         def body(stub: int = stub) -> None:
             t.call("rt_sigaction", t.SIGUSR1,
-                   t.data(struct.pack("<QQQQ", stub, t.SA_RESTORER, CODE_AT + ENTRY + RESTORER[t.arch], 0)), 0, 8)
+                   t.data(struct.pack("<QQQQ", stub, t.SA_RESTORER, CODE_AT + LOOP + RESTORER[t.arch], 0)), 0, 8)
             t.call("kill", t.call("getpid"), t.SIGUSR1)
         t.reap(t.child(body))
 
@@ -1001,7 +1034,7 @@ def _(t: Table) -> None:
     # `fos-guanf`: a handler that runs on the other stack cannot set another one, unless the one it runs on was
     # to go away for it. Then it finds none, and after its return the first one is back.
     pid, first, second = t.call("getpid", rule="set"), t.spare(16384), t.spare(16384)
-    base, pipe = CODE_AT + ENTRY, t.pipe()
+    base, pipe = CODE_AT + LOOP, t.pipe()
     t.call("write", pipe[1], t.data(second, struct.pack("<QQ", 0, 16384)), 24)
     t.call("read", pipe[0], SETS_AT, 24)
     t.call("rt_sigaction", t.SIGUSR1, t.data(struct.pack(
@@ -1354,7 +1387,7 @@ def build(arch: str, registry: dict[str, Any], leave_out: str | None = None) -> 
         t.call("write", 1, t.data(line), len(line))
         t.row = t.rows[name] = ([], [])
         make(t)
-    return emit(t, CODE[arch])
+    return emit(t, START[arch].ljust(LOOP - ENTRY, b"\0") + CODE[arch])
 
 
 def emit(t: Table, code: bytes) -> Program:
@@ -1403,10 +1436,11 @@ def emit(t: Table, code: bytes) -> Program:
     head = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\2\1\1", 2, 62 if t.x86 else 183, 1, CODE_AT + ENTRY, 64, 0, 0,
                        64, 56, 3, 64, 0, 0)
     size = ENTRY + len(code)
+    room = -(-size // 4096) * 4096
     head += struct.pack("<IIQQQQQQ", 1, 5, 0, CODE_AT, CODE_AT, size, size, 4096)
-    head += struct.pack("<IIQQQQQQ", 1, 6, 4096, DATA_AT, DATA_AT, len(memory), len(memory), 4096)
+    head += struct.pack("<IIQQQQQQ", 1, 6, room, DATA_AT, DATA_AT, len(memory), len(memory), 4096)
     head += struct.pack("<IIQQQQQQ", 0x6474E551, 6, 0, 0, 0, 0, 0, 16)
-    return Program(t, (head.ljust(ENTRY, b"\0") + code).ljust(4096, b"\0") + bytes(memory), end)
+    return Program(t, (head.ljust(ENTRY, b"\0") + code).ljust(room, b"\0") + bytes(memory), end)
 
 
 def child_program(arch: str, rows: dict[str, Any]) -> Program:

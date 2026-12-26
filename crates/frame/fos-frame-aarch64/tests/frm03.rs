@@ -4831,6 +4831,15 @@ fn fos_jotdz_arm_loaded_leaves_install_recheck_and_retire_exactly() {
     assert_eq!(tables.program.l2.entries[7], 0);
     assert_eq!(tables.retire_loaded(root, first, &linux_img), Ok(()));
     assert!(snapshot(&tables) == pristine);
+    // `fos-2fzdm`: one that runs may have given up its code, the page of its entry too.
+    let mut given_up = linux_img;
+    given_up.spans[1] = span(1, 2, PageAccess::Read);
+    assert!(!LOADED.takes(&given_up));
+    assert_eq!(tables.install_loaded(root, first, &given_up), Ok(()));
+    assert!(tables.maps_loaded(root, first, &given_up));
+    assert!(!tables.maps_loaded(root, first, &linux_img));
+    assert_eq!(tables.retire_loaded(root, first, &given_up), Ok(()));
+    assert!(snapshot(&tables) == pristine);
 }
 
 /// `fos-gmu0o.3.3`: a program has the lower half of a root of its own, so one
@@ -5428,6 +5437,13 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
     );
     assert_eq!(loaded_resume(&image, &exited), None);
     assert_eq!(loaded_resume_call(&image, &exited, 0, 0), None);
+    // An exit needs no stack.
+    for sp in [8, !15] {
+        assert_eq!(
+            loaded_stop(&image, &UserTrap { sp, ..exited }, root),
+            loaded_stop(&image, &exited, root)
+        );
+    }
     // `BLR` to a stub on a BTI processor leaves BTYPE in SPSR: still a call,
     // and the resume clears it.
     let branched = UserTrap {
@@ -5457,6 +5473,17 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
             ..yielded
         },
         UserTrap { pc: 2, ..yielded },
+        // A stack pointer that no return takes, after a yield and after another call.
+        UserTrap {
+            sp: image.sp + 8,
+            ..yielded
+        },
+        UserTrap { sp: !15, ..yielded },
+        UserTrap {
+            pc: gateway + 4,
+            sp: image.sp + 8,
+            ..yielded
+        },
         // A data abort, an SVC with an immediate, a masked or EL1 state.
         UserTrap {
             syndrome: 0x9200_000f,
@@ -5498,17 +5525,6 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
         );
         assert_eq!(loaded_resume(&image, &trap), None, "{trap:?}");
     }
-    // A resume at a misaligned SP is refused even at an exact stub.
-    assert_eq!(
-        loaded_resume(
-            &image,
-            &UserTrap {
-                sp: image.sp + 8,
-                ..yielded
-            }
-        ),
-        None
-    );
 
     // FOS-INV-11 + AArch64 Linux SVC #0 syscall trap decoding & resume.
     let linux_img = LoadedImage {
@@ -5536,7 +5552,8 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
             is_yield: false,
         }
     );
-    let (lplan, lres_regs) = loaded_resume_linux(&linux_img, &ltrap, 22).unwrap();
+    let stopped = |trap: &UserTrap| loaded_stop(&linux_img, trap, root);
+    let (lplan, lres_regs) = loaded_resume_linux(&stopped(&ltrap), &ltrap, 22).unwrap();
     assert_eq!(
         lplan,
         EntryPlan {
@@ -5574,7 +5591,9 @@ fn fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact() {
             is_yield: false,
         }
     );
-    assert_eq!(loaded_resume_linux(&linux_img, &etrap, 0), None);
+    for trap in [etrap, yielded] {
+        assert_eq!(loaded_resume_linux(&stopped(&trap), &trap, 0), None);
+    }
 }
 
 /// `fos-3k4gv`: a tick finds a Linux program at any instruction, and it goes on
@@ -5653,7 +5672,8 @@ fn fos_3k4gv_arm_tick_goes_on_where_it_was() {
         ..tick
     };
     assert_eq!(loaded_after_tick(&linux, &call), None);
-    assert_eq!(loaded_resume_linux(&linux, &tick, 0), None);
+    let stop = loaded_stop(&linux, &tick, 0);
+    assert_eq!(loaded_resume_linux(&stop, &tick, 0), None);
 
     // Where a handler returns to, the flags come back by the same rule.
     let mut thread = ThreadState::FRESH;
