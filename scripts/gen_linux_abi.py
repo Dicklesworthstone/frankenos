@@ -12,6 +12,7 @@ Exit codes:
   2  unavailable / missing input file or invalid CLI arguments
 """
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -390,8 +391,12 @@ class ValidationError(Exception):
 
 
 def is_permitted_source(source: object, *, is_layout: bool = False) -> bool:
-    if not isinstance(source, str):
-        return False
+    return isinstance(source, str) and is_permitted_text(source, is_layout)
+
+
+# A thousand rows name a few dozen sources, and the tests check all rows thousands of times.
+@functools.lru_cache(maxsize=4096)
+def is_permitted_text(source: str, is_layout: bool) -> bool:
     if not source or not source.isascii() or not source.isprintable() or " " in source or "\\" in source or ".." in source:
         return False
     if source.startswith(PROC_SOURCE):

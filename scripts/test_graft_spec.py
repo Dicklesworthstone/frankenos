@@ -366,6 +366,9 @@ def check_constant_rows(rows, observed, section, groups):
                     or len(set(modes.values())) != 3):
                 raise ValueError("wrong shutdown modes")
     key = "nr" if section == "syscalls" else "value"
+    named = {}
+    for row in rows:
+        named.setdefault(row.get("name"), []).append(row)
     for group, name in wanted:
         expected = {"name": name, **({"status": "absent"} if section == "syscalls" else {"group": group})}
         for isa in ARCHES:
@@ -381,7 +384,7 @@ def check_constant_rows(rows, observed, section, groups):
                 expected[f"{isa}_source"] = ABSENT_FLAG_SOURCES[isa, group]
             else:
                 raise ValueError(f"wrong constant {group}.{name}")
-        if sum(row == expected for row in rows) != 1:
+        if sum(row == expected for row in named.get(name, ())) != 1:
             raise ValueError(f"wrong constant {group}.{name}")
 
 
