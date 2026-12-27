@@ -24,7 +24,7 @@ use fos_image::bootfs::{
 use fos_image::candidate::{
     Arch, DEFAULT_PAYLOAD_OFFSET, DEFAULT_SIDECAR_OFFSET, ENVELOPE_BODY_BYTES,
     ENVELOPE_TOTAL_BYTES, ImageBuildSpec, Installation, VerifiedCandidate, VerifyError,
-    build_guest_image, build_minimal_elf64, build_qemu_image, build_update,
+    build_guest_image, build_qemu_image, build_unexecuted_slot_placeholder_elf64, build_update,
     validate_elf64_for_arch, verify_candidate_image, verify_candidate_slot,
 };
 use fos_image::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
@@ -715,8 +715,8 @@ fn fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads() {
     ));
 
     // Negative control 2: direct ELF64 machine validation catches swapped kernel binary even with valid ELF structure!
-    let x86_elf = build_minimal_elf64(Arch::X86_64, "0.1.0");
-    let arm_elf = build_minimal_elf64(Arch::Aarch64, "0.1.0");
+    let x86_elf = build_unexecuted_slot_placeholder_elf64(Arch::X86_64, "0.1.0");
+    let arm_elf = build_unexecuted_slot_placeholder_elf64(Arch::Aarch64, "0.1.0");
     validate_elf64_for_arch(&x86_elf, Arch::X86_64).unwrap();
     validate_elf64_for_arch(&arm_elf, Arch::Aarch64).unwrap();
     for (offset, byte) in [
@@ -1092,7 +1092,7 @@ fn check_qemu_authority(arch: Arch, esp: &[u8], pin: [u8; 32]) {
     let release_seed = [0x37; 32];
     let release = public_key_from_seed(&release_seed);
     let fixture = public_key_from_seed(&TEST_SEED);
-    let init = build_minimal_elf64(arch, "init");
+    let init = build_unexecuted_slot_placeholder_elf64(arch, "init");
     // The owner signs exactly these bytes with openssl, from the REL.01 harness's own copy.
     let statement = |isa: u8| [&b"FOS-QEMU-DEV-RELEASE-V1\0"[..], &[isa, 0], &release].concat();
     assert_eq!(
@@ -2044,8 +2044,8 @@ fn check_ab_boot_trial_and_rollback(arch: Arch) {
     let root_pub = public_key_from_seed(&root_seed);
     let release_seed = [0x62; 32];
     let release_pub = public_key_from_seed(&release_seed);
-    let init_a = build_minimal_elf64(arch, "init-slot-a");
-    let init_b = build_minimal_elf64(arch, "init-slot-b");
+    let init_a = build_unexecuted_slot_placeholder_elf64(arch, "init-slot-a");
+    let init_b = build_unexecuted_slot_placeholder_elf64(arch, "init-slot-b");
     assert_ne!(init_a, init_b);
 
     let mut ex_spec_a = sample_spec(arch, 0x7b);
@@ -3302,8 +3302,8 @@ fn fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archi
         let root_pub = public_key_from_seed(&root_seed);
         let release_seed = [0x41; 32];
         let release_pub = public_key_from_seed(&release_seed);
-        let init_elf = build_minimal_elf64(arch, "axctx-init");
-        let other_elf = build_minimal_elf64(other_arch, "axctx-other");
+        let init_elf = build_unexecuted_slot_placeholder_elf64(arch, "axctx-init");
+        let other_elf = build_unexecuted_slot_placeholder_elf64(other_arch, "axctx-other");
 
         // Build a valid baseline disk with `/sbin/init` signed by `release_seed`.
         let mut base_spec = sample_spec(arch, 0x2d);
@@ -3785,7 +3785,7 @@ fn fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archi
 
         // 14. `fos-nfxov`: a console service sealed beside its init runs only as its own
         // descriptor describes it. Two programs of four pages also move the sidecar along.
-        let service_elf = build_minimal_elf64(arch, "nfxov-service");
+        let service_elf = build_unexecuted_slot_placeholder_elf64(arch, "nfxov-service");
         let mut large = service_elf.clone();
         large.resize(4 * 4096, 0);
         let mut long_init = init_elf.clone();
@@ -3962,4 +3962,214 @@ fn fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archi
             Err("reason=loaded_probe")
         );
     }
+}
+
+#[test]
+fn gpt_signature_covers_entry_order_unique_guid_attributes_and_rejects_unsigned_slack() {
+    use fos_image::gpt::{GPT_ARRAY_SECTORS, GPT_ENTRY_SIZE, GPT_NUM_ENTRIES, SECTOR_SIZE};
+
+    let spec = ImageBuildSpec {
+        arch: Arch::X86_64,
+        init_elf: None,
+        service_elf: None,
+        program: None,
+        limits: SlotLimits::default(),
+        version: "1.0.0".into(),
+        build_id: "gpt-cov".into(),
+        slot_generation: 1,
+        rollback_counter: 1,
+        security_release: false,
+        constellation_lock_sha256: sha256(b"gpt-cov-lock"),
+        format_table_sha256: sha256(b"gpt-cov-fmt"),
+        signing_seed: [0x71; 32],
+        journal_key: [0x72; 32],
+        disk_guid: [0x73; 16],
+    };
+    let built = build_guest_image(&spec).expect("build image");
+    let pub_key = public_key_from_seed(&spec.signing_seed);
+    let gpt = validate_gpt_image(&built.image_bytes).expect("valid gpt");
+
+    // Positive control: untouched image verifies cleanly.
+    verify_candidate_image(
+        &built.image_bytes,
+        Arch::X86_64,
+        None,
+        &[pub_key],
+        1,
+        &spec.journal_key,
+    )
+    .expect("untouched image verifies");
+
+    // Helper: recompute primary + backup GPT entry array and header CRCs after raw array edits.
+    let rehash_gpt = |img: &mut [u8]| {
+        let total_sectors = (img.len() / SECTOR_SIZE) as u64;
+        let last_lba = total_sectors - 1;
+        let p_arr_off = 2 * SECTOR_SIZE;
+        let b_arr_off = ((last_lba - GPT_ARRAY_SECTORS) as usize) * SECTOR_SIZE;
+        let arr_len = GPT_NUM_ENTRIES * GPT_ENTRY_SIZE;
+        let array_copy = img[p_arr_off..p_arr_off + arr_len].to_vec();
+        img[b_arr_off..b_arr_off + arr_len].copy_from_slice(&array_copy);
+        let arr_crc = crc32(&array_copy);
+        for hdr_off in [SECTOR_SIZE, (last_lba as usize) * SECTOR_SIZE] {
+            img[hdr_off + 88..hdr_off + 92].copy_from_slice(&arr_crc.to_le_bytes());
+            img[hdr_off + 16..hdr_off + 20].fill(0);
+            let hdr_crc = crc32(&img[hdr_off..hdr_off + 92]);
+            img[hdr_off + 16..hdr_off + 20].copy_from_slice(&hdr_crc.to_le_bytes());
+        }
+    };
+
+    // 1. Swapping GPT partition entry order (SLOT-A <-> SLOT-B) MUST break signed layout_identity.
+    let mut reordered = built.image_bytes.clone();
+    let mut parts_swapped = gpt.partitions.clone();
+    parts_swapped.swap(2, 3);
+    write_gpt_tables(&mut reordered, gpt.disk_guid, &parts_swapped).expect("write swapped gpt");
+    assert!(matches!(
+        verify_candidate_image(
+            &reordered,
+            Arch::X86_64,
+            None,
+            &[pub_key],
+            1,
+            &spec.journal_key
+        ),
+        Err(VerifyError::EnvelopeLayoutMismatch { .. })
+    ));
+
+    // 2. Mutating a partition's unique_guid MUST break signed layout_identity.
+    let mut guid_mut = built.image_bytes.clone();
+    let mut parts_guid = gpt.partitions.clone();
+    parts_guid[9].unique_guid[0] ^= 0x01;
+    write_gpt_tables(&mut guid_mut, gpt.disk_guid, &parts_guid).expect("write guid gpt");
+    assert!(matches!(
+        verify_candidate_image(
+            &guid_mut,
+            Arch::X86_64,
+            None,
+            &[pub_key],
+            1,
+            &spec.journal_key
+        ),
+        Err(VerifyError::EnvelopeLayoutMismatch { .. })
+    ));
+
+    // 3. Setting UEFI attributes bits MUST break signed layout_identity.
+    let mut attr_mut = built.image_bytes.clone();
+    let mut parts_attr = gpt.partitions.clone();
+    parts_attr[2].attributes = 1u64 << 2;
+    write_gpt_tables(&mut attr_mut, gpt.disk_guid, &parts_attr).expect("write attr gpt");
+    assert!(matches!(
+        verify_candidate_image(
+            &attr_mut,
+            Arch::X86_64,
+            None,
+            &[pub_key],
+            1,
+            &spec.journal_key
+        ),
+        Err(VerifyError::EnvelopeLayoutMismatch { .. })
+    ));
+
+    // 4. Unsigned Protective MBR bytes (boot code at 0..446 and CHS bytes at 447..450, 451..454).
+    for (label, off, val) in [
+        ("mbr_boot_code", 0usize, 0x90u8),
+        ("mbr_chs_start", 447usize, 0x01u8),
+        ("mbr_chs_end", 451usize, 0xffu8),
+    ] {
+        let mut mbr_bad = built.image_bytes.clone();
+        mbr_bad[off] = val;
+        assert_eq!(
+            validate_gpt_image(&mbr_bad),
+            Err(LayoutError::InvalidProtectiveMbr),
+            "{label} was accepted"
+        );
+    }
+
+    // 5. Non-zero bytes inside an unused GPT entry (slot 10) must fail closed.
+    let mut unused_dirty = built.image_bytes.clone();
+    let slot10 = 2 * SECTOR_SIZE + 10 * GPT_ENTRY_SIZE;
+    unused_dirty[slot10 + 16] = 0x42;
+    rehash_gpt(&mut unused_dirty);
+    assert_eq!(
+        validate_gpt_image(&unused_dirty),
+        Err(LayoutError::BadHeaderGeometry { backup: false })
+    );
+
+    // 6. Sparse GPT entry array (gap at slot 9, DATA moved to slot 10) must fail closed.
+    let mut sparse = built.image_bytes.clone();
+    let slot9 = 2 * SECTOR_SIZE + 9 * GPT_ENTRY_SIZE;
+    let data_entry = sparse[slot9..slot9 + GPT_ENTRY_SIZE].to_vec();
+    sparse[slot9..slot9 + GPT_ENTRY_SIZE].fill(0);
+    sparse[slot10..slot10 + GPT_ENTRY_SIZE].copy_from_slice(&data_entry);
+    rehash_gpt(&mut sparse);
+    assert_eq!(
+        validate_gpt_image(&sparse),
+        Err(LayoutError::BadHeaderGeometry { backup: false })
+    );
+
+    // 7. Trailing non-zero UTF-16 bytes after NUL in partition name must fail closed.
+    let mut trailing_name = built.image_bytes.clone();
+    let slot0_name_end = 2 * SECTOR_SIZE + 126;
+    trailing_name[slot0_name_end] = b'X';
+    rehash_gpt(&mut trailing_name);
+    assert_eq!(
+        validate_gpt_image(&trailing_name),
+        Err(LayoutError::BadHeaderGeometry { backup: false })
+    );
+}
+
+#[test]
+fn bootfs_rejects_control_char_injection_in_version_and_arch() {
+    use fos_image::bootfs::default_bootfs_entries;
+
+    let lock = sha256(b"lock");
+    let pk = [0x11; 32];
+    let limits = SlotLimits::default();
+
+    // Positive control: normal printable version & arch succeed.
+    assert!(default_bootfs_entries("x86_64", "1.2.3-rc1", &lock, &pk, None, &limits).is_ok());
+
+    // Refusals: newline/CR/NUL injection in version (e.g. injecting Warden policy lines into
+    // /etc/os-release) or quotes/newlines in arch_name MUST fail closed.
+    for bad_ver in [
+        "",
+        "1.0.0\nFOS_WARDEN_NET_SINKS=0.0.0.0:80",
+        "1.0.0\rEXTRA=1",
+        "1.0.0\0tail",
+    ] {
+        assert_eq!(
+            default_bootfs_entries("x86_64", bad_ver, &lock, &pk, None, &limits),
+            Err(BootfsError::InvalidArguments),
+            "bad version {bad_ver:?} was accepted"
+        );
+    }
+    for bad_arch in ["", "x86_64\"\nsealed = false", "x86_64\n", "x86 64"] {
+        assert_eq!(
+            default_bootfs_entries(bad_arch, "1.0.0", &lock, &pk, None, &limits),
+            Err(BootfsError::InvalidArguments),
+            "bad arch {bad_arch:?} was accepted"
+        );
+    }
+
+    // End-to-end through build_guest_image: newline in spec.version fails closed.
+    let spec = ImageBuildSpec {
+        arch: Arch::X86_64,
+        init_elf: None,
+        service_elf: None,
+        program: None,
+        limits,
+        version: "1.0.0\nFOS_WARDEN_NET_SINKS=127.0.0.1:8080".into(),
+        build_id: "inject-test".into(),
+        slot_generation: 1,
+        rollback_counter: 1,
+        security_release: false,
+        constellation_lock_sha256: lock,
+        format_table_sha256: sha256(b"fmt"),
+        signing_seed: [0x75; 32],
+        journal_key: [0x76; 32],
+        disk_guid: [0x77; 16],
+    };
+    assert!(matches!(
+        build_guest_image(&spec),
+        Err(VerifyError::BuildError(_))
+    ));
 }

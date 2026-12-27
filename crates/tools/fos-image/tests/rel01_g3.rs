@@ -345,3 +345,209 @@ fn fos_c3vp_python_e2e_harness_passes() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn disposable_guardrails_atomic_writes_and_slot_b_protection() {
+    use fos_image::installer::{
+        read_disposable_file, validate_disposable_target, write_disposable_file_atomic,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let root = env::temp_dir().join(format!(
+        "fos-rel01-g3-guardrail-atomic-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("mkdir root");
+
+    // 1. Case-folded host device/system roots must fail closed before canonicalization.
+    for bad in [
+        "/DEV/disk0.img",
+        "/Private/Dev/disk0.img",
+        "/ETC/hosts.img",
+        "/VAR/db/disk.img",
+        "/System/Library/disk.img",
+    ] {
+        assert!(
+            matches!(
+                validate_disposable_target(Path::new(bad)),
+                Err(InstallerError::RealDeviceTargetForbidden(_))
+            ),
+            "case-folded forbidden path {bad} was accepted"
+        );
+    }
+
+    // 2. Non-directory existing ancestor (ENOTDIR / regular file parent) must fail closed.
+    let plain_file = root.join("not-a-dir");
+    fs::write(&plain_file, b"regular").expect("write plain_file");
+    assert!(
+        matches!(
+            validate_disposable_target(&plain_file.join("nested.img")),
+            Err(InstallerError::RealDeviceTargetForbidden(_))
+        ),
+        "regular-file ancestor was accepted"
+    );
+
+    // 3. Symlink leaf must fail closed for read and atomic write without touching symlink target.
+    let victim = root.join("victim.img");
+    fs::write(&victim, b"do-not-touch").expect("write victim");
+    let link = root.join("link.img");
+    symlink(&victim, &link).expect("symlink leaf");
+    assert!(matches!(
+        read_disposable_file(&link),
+        Err(InstallerError::RealDeviceTargetForbidden(_))
+    ));
+    assert!(matches!(
+        write_disposable_file_atomic(&link, &["img"], b"overwrite"),
+        Err(InstallerError::RealDeviceTargetForbidden(_))
+    ));
+    assert_eq!(fs::read(&victim).expect("read victim"), b"do-not-touch");
+
+    // 4. Pre-planted predictable `.staging` symlinks cannot redirect unique staging files.
+    let spec = ImageBuildSpec {
+        arch: Arch::X86_64,
+        init_elf: None,
+        service_elf: None,
+        program: None,
+        limits: SlotLimits::default(),
+        version: "1.0.0".into(),
+        build_id: "atomic-check".into(),
+        slot_generation: 1,
+        rollback_counter: 1,
+        security_release: false,
+        constellation_lock_sha256: sha256(b"lock-atomic"),
+        format_table_sha256: sha256(b"fmt-atomic"),
+        signing_seed: [0x51; 32],
+        journal_key: [0x62; 32],
+        disk_guid: [0x44; 16],
+    };
+    let built = build_guest_image(&spec).expect("build guest image");
+    let prov =
+        HostProvisioningBundle::generate("host-atomic", &[0x11; 32], &[0x22; 32], &[0x33; 16]);
+    let target_img = root.join("guest.img");
+    let target_prov = root.join("guest.json");
+    symlink(&victim, target_img.with_extension("img.staging")).expect("plant img.staging symlink");
+    symlink(&victim, target_prov.with_extension("json.staging"))
+        .expect("plant json.staging symlink");
+    install_to_disposable_image(
+        &target_img,
+        &target_prov,
+        &built,
+        &prov,
+        InstallCutStage::Complete,
+    )
+    .expect("unique staging ignores predictable symlink");
+    assert_eq!(fs::read(&victim).expect("victim intact"), b"do-not-touch");
+    assert_eq!(
+        fs::read(&target_img).expect("target_img"),
+        built.image_bytes
+    );
+
+    // 5. CLI `build` and `stage-trial`:
+    //    - `build` refuses existing target without clobbering and leaves no staging files.
+    //    - `stage-trial --commit` replaces atomically (new inode, not in-place O_TRUNC) and
+    //      refuses a symlink image target.
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
+    let cli_img = root.join("cli-atomic.img");
+    let build_ok = Command::new(&bin)
+        .args([
+            "build",
+            "--arch",
+            "x86_64",
+            "--out",
+            &cli_img.display().to_string(),
+        ])
+        .output()
+        .expect("run build");
+    assert!(
+        build_ok.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build_ok.stderr)
+    );
+    let initial_bytes = fs::read(&cli_img).expect("read initial cli_img");
+    let build_dup = Command::new(&bin)
+        .args([
+            "build",
+            "--arch",
+            "x86_64",
+            "--out",
+            &cli_img.display().to_string(),
+        ])
+        .output()
+        .expect("run duplicate build");
+    assert!(!build_dup.status.success(), "duplicate build must refuse");
+    assert_eq!(
+        fs::read(&cli_img).expect("read preserved cli_img"),
+        initial_bytes
+    );
+
+    let ino_before = fs::symlink_metadata(&cli_img).expect("meta before").ino();
+    let stage_ok = Command::new(&bin)
+        .args([
+            "stage-trial",
+            "--image",
+            &cli_img.display().to_string(),
+            "--arch",
+            "x86_64",
+            "--commit",
+        ])
+        .output()
+        .expect("run stage-trial --commit");
+    assert!(
+        stage_ok.status.success(),
+        "stage-trial --commit failed: {}",
+        String::from_utf8_lossy(&stage_ok.stderr)
+    );
+    let ino_after = fs::symlink_metadata(&cli_img).expect("meta after").ino();
+    assert_ne!(
+        ino_before, ino_after,
+        "stage-trial must atomically replace via rename rather than truncating in place"
+    );
+    let stage_sym = Command::new(&bin)
+        .args([
+            "stage-trial",
+            "--image",
+            &link.display().to_string(),
+            "--arch",
+            "x86_64",
+        ])
+        .output()
+        .expect("run stage-trial on symlink");
+    assert!(!stage_sym.status.success(), "stage-trial accepted symlink");
+    assert_eq!(
+        fs::read(&victim).expect("victim after stage-trial"),
+        b"do-not-touch"
+    );
+
+    // 6. AfterSlotBWrite MUST refuse to tear SLOT-B when COLD-JOURNAL shows SLOT-B is committed!
+    let committed_b_bytes = fs::read(&cli_img).expect("read committed SLOT-B image");
+    let cut_res = install_to_disposable_image(
+        &cli_img,
+        &target_prov,
+        &built,
+        &prov,
+        InstallCutStage::AfterSlotBWrite,
+    );
+    assert!(
+        matches!(cut_res, Err(InstallerError::VerificationFailed(_))),
+        "AfterSlotBWrite must refuse tearing committed SLOT-B: {cut_res:?}"
+    );
+    assert_eq!(
+        fs::read(&cli_img).expect("committed SLOT-B bytes preserved"),
+        committed_b_bytes
+    );
+
+    // No leftover `.fos-staging.` files in root.
+    let leftovers: Vec<_> = fs::read_dir(&root)
+        .expect("read_dir root")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".fos-staging."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging files: {leftovers:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

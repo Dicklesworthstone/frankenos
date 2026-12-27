@@ -12,9 +12,9 @@ use crate::bootfs::{
 };
 use crate::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use crate::gpt::{
-    DEFAULT_IMAGE_SECTORS, LayoutError, QEMU_IMAGE_SECTORS, SECTOR_SIZE, ValidatedGpt,
-    default_partition_specs, format_minimal_esp, qemu_loader, qemu_partition_specs,
-    validate_gpt_image, write_gpt_tables,
+    DEFAULT_IMAGE_SECTORS, LayoutError, MAX_RELEASE_EFI_BYTES, QEMU_IMAGE_SECTORS, SECTOR_SIZE,
+    ValidatedGpt, default_partition_specs, format_minimal_esp, format_release_esp, qemu_loader,
+    qemu_partition_specs, read_release_esp_loader, validate_gpt_image, write_gpt_tables,
 };
 use crate::journal::{
     ColdUpdateJournal, JOURNAL_SEGMENT_BYTES, JournalError, JournalState, SlotId,
@@ -34,6 +34,11 @@ pub const SIDECAR_VERSION: u32 = 2;
 pub const WITNESS_GENESIS_MAGIC: [u8; 8] = *b"FOSWITG1";
 pub const WITNESS_GENESIS_BYTES: usize = 160;
 pub const SIGNER_ROLE_CHANNEL_RELEASE: u8 = 1;
+/// Public REL.01 validation channel seed; strictly refused by release mode.
+pub const DEFAULT_CHANNEL_SEED: [u8; 32] = [
+    0x46, 0x4f, 0x53, 0x2d, 0x52, 0x45, 0x4c, 0x30, 0x31, 0x2d, 0x43, 0x48, 0x41, 0x4e, 0x4e, 0x45,
+    0x4c, 0x2d, 0x53, 0x45, 0x45, 0x44, 0x2d, 0x56, 0x31, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -72,6 +77,34 @@ impl Arch {
             Self::Aarch64 => 183, // EM_AARCH64
         }
     }
+
+    pub fn pe_machine(self) -> u16 {
+        match self {
+            Self::X86_64 => 0x8664,
+            Self::Aarch64 => 0xaa64,
+        }
+    }
+
+    pub fn uefi_target(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-unknown-uefi",
+            Self::Aarch64 => "aarch64-unknown-uefi",
+        }
+    }
+
+    pub fn efi_boot_filename_83(self) -> &'static [u8; 11] {
+        match self {
+            Self::X86_64 => b"BOOTX64 EFI",
+            Self::Aarch64 => b"BOOTAA64EFI",
+        }
+    }
+
+    pub fn efi_boot_path(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EFI/BOOT/BOOTX64.EFI",
+            Self::Aarch64 => "EFI/BOOT/BOOTAA64.EFI",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +140,12 @@ pub struct BuiltImage {
     pub envelope_sha256: [u8; 32],
     pub image_sha256: [u8; 32],
     pub public_key: [u8; 32],
+    /// SHA-256 of the unexecuted slot-framing placeholder ELF packed in `SLOT-A`.
+    pub slot_elf_sha256: [u8; 32],
+    /// SHA-256 of the real UEFI PE32+ EFI kernel written to `ESP-A` and `ESP-B` in release mode.
+    pub release_efi_sha256: Option<[u8; 32]>,
+    pub esp_a_sha256: Option<[u8; 32]>,
+    pub esp_b_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +184,7 @@ pub struct VerifiedCandidate {
     pub service: Option<InitArtifact>,
     pub program: Option<ProgramPin>,
     pub qemu_esp_sha256: Option<[u8; 32]>,
+    pub release_efi_sha256: Option<[u8; 32]>,
     pub sidecar: DetachedSidecar,
 }
 
@@ -289,8 +329,11 @@ impl std::fmt::Display for VerifyError {
     }
 }
 
-/// Build a position-independent layout fixture for the Frame stager.
-pub fn build_minimal_elf64(arch: Arch, version: &str) -> Vec<u8> {
+/// Build the unexecuted slot-framing placeholder ELF64 (`ET_DYN`) required by
+/// the current slot parser (`cold.rs`). `fos-boot` never stages or starts this
+/// payload; in release mode the real kernel is `fos-boot.efi` on the ESP, and
+/// this placeholder is strictly for unit tests and slot framing.
+pub fn build_unexecuted_slot_placeholder_elf64(arch: Arch, version: &str) -> Vec<u8> {
     let mut code = Vec::new();
     match arch {
         Arch::X86_64 => {
@@ -339,6 +382,17 @@ pub fn build_minimal_elf64(arch: Arch, version: &str) -> Vec<u8> {
     elf
 }
 
+/// Detect the synthetic slot placeholder ELF64 so release mode never accepts it
+/// as `--efi`, `--init`, or `--service`.
+pub fn is_slot_placeholder_elf(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = b"FRANKENOS-KERNEL-";
+    if bytes.len() < 128 + 4 + MARKER.len() || &bytes[0..4] != b"\x7fELF" {
+        return false;
+    }
+    let prefix = &bytes[128..bytes.len().min(256)];
+    prefix.windows(MARKER.len()).any(|w| w == MARKER)
+}
+
 #[derive(Clone, Copy)]
 enum ElfRole {
     Kernel,
@@ -348,6 +402,11 @@ enum ElfRole {
 /// Strictly validate an ELF64 kernel payload and verify its `e_machine` matches `expected`.
 pub fn validate_elf64_for_arch(bytes: &[u8], expected: Arch) -> Result<(), VerifyError> {
     validate_static_pie(bytes, expected, ElfRole::Kernel)
+}
+
+/// Strictly validate a static-PIE userspace init or service ELF64 for `expected`.
+pub fn validate_init_elf_for_arch(bytes: &[u8], expected: Arch) -> Result<(), VerifyError> {
+    validate_static_pie(bytes, expected, ElfRole::Init)
 }
 
 fn validate_static_pie(bytes: &[u8], expected: Arch, role: ElfRole) -> Result<(), VerifyError> {
@@ -741,39 +800,113 @@ fn verify_witness_genesis(
 
 /// Assemble a complete, deterministic disposable guest disk image (`REL.01 G1+G2`).
 pub fn build_guest_image(spec: &ImageBuildSpec) -> Result<BuiltImage, VerifyError> {
-    assemble_guest_image(spec, None).map(|(built, _)| built)
+    assemble_guest_image(spec, EspPayload::Minimal).map(|(built, _)| built)
 }
 
 const ESP_BINDING: &str = "boot/qemu-esp.sha256";
+const RELEASE_EFI_BINDING: &str = "boot/release-efi.sha256";
+
+enum EspPayload<'a> {
+    Minimal,
+    QemuEsp { esp: &'a [u8], expected: [u8; 32] },
+    ReleaseEfi { efi: &'a [u8], expected: [u8; 32] },
+}
+
+/// Inspect a UEFI PE32+ application binary (`fos-boot.efi`) for `arch`.
+pub fn validate_efi_pe32_plus(file: &[u8], arch: Arch) -> Result<(), String> {
+    if file.is_empty() || file.len() > MAX_RELEASE_EFI_BYTES {
+        return Err(format!(
+            "EFI length {} outside 1..={MAX_RELEASE_EFI_BYTES} bytes",
+            file.len()
+        ));
+    }
+    if file.len() >= 4 && &file[0..4] == b"\x7fELF" {
+        return Err(format!(
+            "input is an ELF binary (placeholder or userspace image), expected UEFI PE32+ binary for {}",
+            arch.as_str()
+        ));
+    }
+    let dos = file
+        .first_chunk::<64>()
+        .ok_or_else(|| "truncated DOS header in EFI binary".to_string())?;
+    if &dos[..2] != b"MZ" {
+        return Err("missing MZ signature in EFI binary".to_string());
+    }
+    let at = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as usize;
+    if at < dos.len() {
+        return Err("invalid e_lfanew offset in EFI binary".to_string());
+    }
+    let pe = file
+        .get(at..)
+        .and_then(|bytes| bytes.first_chunk::<94>())
+        .ok_or_else(|| "truncated PE header in EFI binary".to_string())?;
+    if &pe[..4] != b"PE\0\0" {
+        return Err("missing PE signature in EFI binary".to_string());
+    }
+    let observed_machine = u16::from_le_bytes([pe[4], pe[5]]);
+    let expected_machine = arch.pe_machine();
+    if observed_machine != expected_machine {
+        return Err(format!(
+            "PE machine 0x{observed_machine:04x} does not match expected {} (0x{expected_machine:04x})",
+            arch.as_str()
+        ));
+    }
+    let sections = usize::from(u16::from_le_bytes([pe[6], pe[7]]));
+    let opt_size = usize::from(u16::from_le_bytes([pe[20], pe[21]]));
+    if sections == 0 || opt_size < 112 {
+        return Err("invalid COFF section count or PE32+ optional header size".to_string());
+    }
+    let headers_end = at
+        .checked_add(24)
+        .and_then(|v| v.checked_add(opt_size))
+        .and_then(|v| v.checked_add(sections.checked_mul(40)?))
+        .ok_or_else(|| "PE section table offset overflow".to_string())?;
+    if headers_end > file.len() {
+        return Err("PE section headers extend past end of EFI binary".to_string());
+    }
+    let opt_magic = u16::from_le_bytes([pe[24], pe[25]]);
+    if opt_magic != 0x20b {
+        return Err(format!(
+            "unsupported PE optional header magic 0x{opt_magic:04x} (expected PE32+ 0x020b)"
+        ));
+    }
+    let subsystem = u16::from_le_bytes([pe[92], pe[93]]);
+    if subsystem != 10 {
+        return Err(format!(
+            "unsupported PE subsystem {subsystem} (expected 10 UEFI application)"
+        ));
+    }
+    let sec_start = at + 24 + opt_size;
+    for idx in 0..sections {
+        let off = sec_start + idx * 40;
+        let raw_size = u32::from_le_bytes([
+            file[off + 16],
+            file[off + 17],
+            file[off + 18],
+            file[off + 19],
+        ]) as usize;
+        let raw_ptr = u32::from_le_bytes([
+            file[off + 20],
+            file[off + 21],
+            file[off + 22],
+            file[off + 23],
+        ]) as usize;
+        if raw_size > 0
+            && raw_ptr
+                .checked_add(raw_size)
+                .is_none_or(|end| end > file.len())
+        {
+            return Err("PE section raw data extends past end of EFI binary".to_string());
+        }
+    }
+    Ok(())
+}
 
 /// The firmware application is a pinned build input. Inspect its PE machine,
 /// format and subsystem before assembly. The guest checks the probe signatures.
 fn check_loader(esp: &[u8], arch: Arch) -> Result<(), VerifyError> {
-    let (name, machine) = match arch {
-        Arch::X86_64 => (b"BOOTX64 EFI", 0x8664u16),
-        Arch::Aarch64 => (b"BOOTAA64EFI", 0xaa64u16),
-    };
-    let file = qemu_loader(esp, name).ok_or(VerifyError::EspMismatch)?;
-    let dos = file.first_chunk::<64>().ok_or(VerifyError::EspMismatch)?;
-    let at = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as usize;
-    let pe = file
-        .get(at..)
-        .and_then(|bytes| bytes.first_chunk::<94>())
-        .ok_or(VerifyError::EspMismatch)?;
-    let sections = usize::from(u16::from_le_bytes([pe[6], pe[7]]));
-    if &dos[..2] != b"MZ"
-        || at < dos.len()
-        || &pe[..4] != b"PE\0\0"
-        || pe[4..6] != machine.to_le_bytes()
-        || sections == 0
-        || pe[20..22] != 240u16.to_le_bytes()
-        || file.len() - at < 24 + 240 + sections * 40
-        || pe[24..26] != 0x20bu16.to_le_bytes()
-        || pe[92..94] != 10u16.to_le_bytes()
-    {
-        return Err(VerifyError::EspMismatch);
-    }
-    Ok(())
+    let file = qemu_loader(esp, arch.efi_boot_filename_83()).ok_or(VerifyError::EspMismatch)?;
+    validate_efi_pe32_plus(file, arch).map_err(|_| VerifyError::EspMismatch)
 }
 
 /// Build the G1 validation guest. The public probe cannot launch an external init.
@@ -782,12 +915,47 @@ pub fn build_qemu_image(
     esp: &[u8],
     expected: [u8; 32],
 ) -> Result<BuiltImage, VerifyError> {
-    assemble_guest_image(spec, Some((esp, expected))).map(|(built, _)| built)
+    assemble_guest_image(spec, EspPayload::QemuEsp { esp, expected }).map(|(built, _)| built)
+}
+
+/// Build a release disk image containing the real monolithic UEFI PE32+ kernel
+/// (`fos-boot.efi`) formatted onto both `ESP-A` and `ESP-B` and verified by
+/// read-back from the finished image bytes.
+pub fn build_release_image(
+    spec: &ImageBuildSpec,
+    efi_bytes: &[u8],
+    expected_efi: [u8; 32],
+) -> Result<BuiltImage, VerifyError> {
+    let (built, _) = assemble_guest_image(
+        spec,
+        EspPayload::ReleaseEfi {
+            efi: efi_bytes,
+            expected: expected_efi,
+        },
+    )?;
+    // Read back the EFI loader from BOTH ESP-A and ESP-B of the finished image.
+    let gpt = validate_gpt_image(&built.image_bytes).map_err(VerifyError::Layout)?;
+    for part_name in ["ESP-A", "ESP-B"] {
+        let part = gpt.partition(part_name).ok_or(VerifyError::Layout(
+            LayoutError::MissingRequiredPartition(part_name),
+        ))?;
+        let slice = &built.image_bytes[part.byte_offset()..part.byte_offset() + part.byte_len()];
+        let extracted = read_release_esp_loader(
+            slice,
+            part.first_lba as u32,
+            spec.arch.efi_boot_filename_83(),
+        )
+        .ok_or(VerifyError::EspMismatch)?;
+        if !ct_eq(&sha256(extracted), &expected_efi) || extracted != efi_bytes {
+            return Err(VerifyError::EspMismatch);
+        }
+    }
+    Ok(built)
 }
 
 fn assemble_guest_image(
     spec: &ImageBuildSpec,
-    qemu_esp: Option<(&[u8], [u8; 32])>,
+    esp_payload: EspPayload<'_>,
 ) -> Result<(BuiltImage, Vec<u8>), VerifyError> {
     if spec.version.len() > u16::MAX as usize || spec.build_id.len() > u16::MAX as usize {
         return Err(VerifyError::BuildError(
@@ -800,22 +968,33 @@ fn assemble_guest_image(
     }
 
     // 1. Establish the final geometry before signing the slot.
-    let (sectors, partitions) = if let Some((esp, pin)) = qemu_esp {
-        if esp.len() != crate::gpt::QEMU_ESP_BYTES || sha256(esp) != pin {
-            return Err(VerifyError::EspMismatch);
-        }
-        check_loader(esp, spec.arch)?;
-        (QEMU_IMAGE_SECTORS, qemu_partition_specs(spec.disk_guid))
-    } else {
-        (
+    let (sectors, partitions) = match esp_payload {
+        EspPayload::Minimal => (
             DEFAULT_IMAGE_SECTORS,
             default_partition_specs(spec.disk_guid),
-        )
+        ),
+        EspPayload::QemuEsp { esp, expected } => {
+            if esp.len() != crate::gpt::QEMU_ESP_BYTES || !ct_eq(&sha256(esp), &expected) {
+                return Err(VerifyError::EspMismatch);
+            }
+            check_loader(esp, spec.arch)?;
+            (QEMU_IMAGE_SECTORS, qemu_partition_specs(spec.disk_guid))
+        }
+        EspPayload::ReleaseEfi { efi, expected } => {
+            if !ct_eq(&sha256(efi), &expected) {
+                return Err(VerifyError::EspMismatch);
+            }
+            validate_efi_pe32_plus(efi, spec.arch).map_err(|_| VerifyError::EspMismatch)?;
+            (QEMU_IMAGE_SECTORS, qemu_partition_specs(spec.disk_guid))
+        }
     };
     let mut image = vec![0u8; sectors as usize * SECTOR_SIZE];
     write_gpt_tables(&mut image, spec.disk_guid, &partitions).map_err(VerifyError::Layout)?;
 
     let mut esp_digests = Vec::new();
+    let mut esp_a_sha256 = None;
+    let mut esp_b_sha256 = None;
+    let mut release_efi_sha256 = None;
     for (name, label) in [("ESP-A", "FOS_ESPA"), ("ESP-B", "FOS_ESPB")] {
         let p = partitions
             .iter()
@@ -826,21 +1005,46 @@ fn assemble_guest_image(
         let off = p.byte_offset();
         let len = p.byte_len();
         let volume = &mut image[off..off + len];
-        if let Some((esp, _)) = qemu_esp {
-            volume.copy_from_slice(esp);
-            volume[28..32].copy_from_slice(&(p.first_lba as u32).to_le_bytes());
-            esp_digests.extend_from_slice(&sha256(volume));
-        } else {
-            format_minimal_esp(volume, label);
+        match esp_payload {
+            EspPayload::Minimal => format_minimal_esp(volume, label),
+            EspPayload::QemuEsp { esp, .. } => {
+                volume.copy_from_slice(esp);
+                volume[28..32].copy_from_slice(&(p.first_lba as u32).to_le_bytes());
+                let vol_sha = sha256(volume);
+                esp_digests.extend_from_slice(&vol_sha);
+                if name == "ESP-A" {
+                    esp_a_sha256 = Some(vol_sha);
+                } else {
+                    esp_b_sha256 = Some(vol_sha);
+                }
+            }
+            EspPayload::ReleaseEfi { efi, expected } => {
+                format_release_esp(
+                    volume,
+                    p.first_lba as u32,
+                    spec.arch.efi_boot_filename_83(),
+                    efi,
+                )
+                .map_err(VerifyError::Layout)?;
+                let vol_sha = sha256(volume);
+                if name == "ESP-A" {
+                    esp_digests.extend_from_slice(&expected);
+                    esp_a_sha256 = Some(vol_sha);
+                    release_efi_sha256 = Some(expected);
+                } else {
+                    esp_b_sha256 = Some(vol_sha);
+                }
+                esp_digests.extend_from_slice(&vol_sha);
+            }
         }
     }
 
     let validated = validate_gpt_image(&image).map_err(VerifyError::Layout)?;
     let layout_identity = validated.layout_identity;
 
-    // 2. Build deterministic ELF64 kernel payload + sorted timestamp-free bootfs archive.
-    let kernel_elf = build_minimal_elf64(spec.arch, &spec.version);
-    let kernel_sha256 = sha256(&kernel_elf);
+    // 2. Pack the unexecuted slot-framing placeholder ELF64 + sorted timestamp-free bootfs archive.
+    let slot_placeholder_elf = build_unexecuted_slot_placeholder_elf64(spec.arch, &spec.version);
+    let slot_elf_sha256 = sha256(&slot_placeholder_elf);
     if let Some(init) = &spec.init_elf {
         validate_static_pie(init, spec.arch, ElfRole::Init)?;
         if spec.program.is_some() {
@@ -869,12 +1073,22 @@ fn assemble_guest_image(
                 .map_err(|e| VerifyError::BuildError(e.to_string()))?,
         );
     }
-    if qemu_esp.is_some() {
-        bootfs_entries.push(BootfsEntry {
-            path: ESP_BINDING.into(),
-            mode: 0o444,
-            bytes: esp_digests,
-        });
+    match esp_payload {
+        EspPayload::Minimal => {}
+        EspPayload::QemuEsp { .. } => {
+            bootfs_entries.push(BootfsEntry {
+                path: ESP_BINDING.into(),
+                mode: 0o444,
+                bytes: esp_digests,
+            });
+        }
+        EspPayload::ReleaseEfi { .. } => {
+            bootfs_entries.push(BootfsEntry {
+                path: RELEASE_EFI_BINDING.into(),
+                mode: 0o444,
+                bytes: esp_digests,
+            });
+        }
     }
     let bootfs_bytes =
         encode_bootfs(&bootfs_entries).map_err(|e| VerifyError::BuildError(e.to_string()))?;
@@ -882,14 +1096,14 @@ fn assemble_guest_image(
     let bootfs_root_blake3 =
         metadata_root(&bootfs_bytes).map_err(|e| VerifyError::BuildError(e.to_string()))?;
 
-    // Pack slot raw payload: [kernel_len: u32 | kernel_elf | bootfs_len: u32 | bootfs_bytes].
-    let k_u32 = u32::try_from(kernel_elf.len())
-        .map_err(|_| VerifyError::BuildError("kernel_elf exceeds u32 length".into()))?;
+    // Pack slot raw payload: [slot_elf_len: u32 | slot_placeholder_elf | bootfs_len: u32 | bootfs_bytes].
+    let k_u32 = u32::try_from(slot_placeholder_elf.len())
+        .map_err(|_| VerifyError::BuildError("slot_placeholder_elf exceeds u32 length".into()))?;
     let b_u32 = u32::try_from(bootfs_bytes.len())
         .map_err(|_| VerifyError::BuildError("bootfs_bytes exceeds u32 length".into()))?;
-    let mut payload = Vec::with_capacity(8 + kernel_elf.len() + bootfs_bytes.len());
+    let mut payload = Vec::with_capacity(8 + slot_placeholder_elf.len() + bootfs_bytes.len());
     payload.extend_from_slice(&k_u32.to_le_bytes());
-    payload.extend_from_slice(&kernel_elf);
+    payload.extend_from_slice(&slot_placeholder_elf);
     payload.extend_from_slice(&b_u32.to_le_bytes());
     payload.extend_from_slice(&bootfs_bytes);
     let payload_sha256 = sha256(&payload);
@@ -897,7 +1111,7 @@ fn assemble_guest_image(
     // 3. Build detached sidecar strictly OUTSIDE measured payload digest (`§32.9`).
     let mut dag_h = Sha256::new();
     dag_h.update(b"FOS-BUILD-WITNESS-DAG-V1\0");
-    dag_h.update(&kernel_sha256);
+    dag_h.update(&slot_elf_sha256);
     dag_h.update(&bootfs_sha256);
     dag_h.update(&spec.constellation_lock_sha256);
     dag_h.update(&spec.format_table_sha256);
@@ -908,7 +1122,7 @@ fn assemble_guest_image(
         security_release: spec.security_release,
         rollback_counter: spec.rollback_counter,
         build_witness_dag_root,
-        kernel_sha256,
+        kernel_sha256: slot_elf_sha256,
         bootfs_sha256,
         bootfs_root_blake3,
         constellation_lock_sha256: spec.constellation_lock_sha256,
@@ -1004,6 +1218,10 @@ fn assemble_guest_image(
         envelope_sha256,
         image_sha256,
         public_key: pub_key,
+        slot_elf_sha256,
+        release_efi_sha256,
+        esp_a_sha256,
+        esp_b_sha256,
     };
     Ok((built, payload))
 }
@@ -1385,34 +1603,83 @@ fn verify_signed_slot(
     let binding = bootfs_entries
         .iter()
         .find(|entry| entry.path == ESP_BINDING);
-    let qemu_esp_sha256 = if let Some(binding) = binding {
-        if binding.mode != 0o444
-            || gpt.total_sectors != QEMU_IMAGE_SECTORS
-            || gpt.partitions != qemu_partition_specs(gpt.disk_guid)
-        {
-            return Err(VerifyError::EspMismatch);
+    let release_binding = bootfs_entries
+        .iter()
+        .find(|entry| entry.path == RELEASE_EFI_BINDING);
+    let (qemu_esp_sha256, release_efi_sha256) = match (binding, release_binding) {
+        (Some(_), Some(_)) => return Err(VerifyError::EspMismatch),
+        (Some(binding), None) => {
+            if binding.mode != 0o444
+                || gpt.total_sectors != QEMU_IMAGE_SECTORS
+                || gpt.partitions != qemu_partition_specs(gpt.disk_guid)
+            {
+                return Err(VerifyError::EspMismatch);
+            }
+            let first = &image[partition_range(gpt, "ESP-A")?];
+            let place = partition_range(gpt, "ESP-B")?;
+            // The second volume differs from the first only in the sector where it begins.
+            let begins = (place.start / SECTOR_SIZE) as u32;
+            let second = &image[place];
+            let pin = sha256(first);
+            if binding.bytes.get(..32) != Some(pin.as_slice())
+                || binding.bytes.get(32..) != Some(sha256(second).as_slice())
+                || first[..28] != second[..28]
+                || second[28..32] != begins.to_le_bytes()
+                || first[32..] != second[32..]
+            {
+                return Err(VerifyError::EspMismatch);
+            }
+            check_loader(first, expected_arch)?;
+            (Some(pin), None)
         }
-        let first = &image[partition_range(gpt, "ESP-A")?];
-        let place = partition_range(gpt, "ESP-B")?;
-        // The second volume differs from the first only in the sector where it begins.
-        let begins = (place.start / SECTOR_SIZE) as u32;
-        let second = &image[place];
-        let pin = sha256(first);
-        if binding.bytes.get(..32) != Some(pin.as_slice())
-            || binding.bytes.get(32..) != Some(sha256(second).as_slice())
-            || first[..28] != second[..28]
-            || second[28..32] != begins.to_le_bytes()
-            || first[32..] != second[32..]
-        {
-            return Err(VerifyError::EspMismatch);
+        (None, Some(binding)) => {
+            if binding.mode != 0o444
+                || binding.bytes.len() != 96
+                || gpt.total_sectors != QEMU_IMAGE_SECTORS
+                || gpt.partitions != qemu_partition_specs(gpt.disk_guid)
+            {
+                return Err(VerifyError::EspMismatch);
+            }
+            let place_a = partition_range(gpt, "ESP-A")?;
+            let place_b = partition_range(gpt, "ESP-B")?;
+            let lba_a = (place_a.start / SECTOR_SIZE) as u32;
+            let lba_b = (place_b.start / SECTOR_SIZE) as u32;
+            let first = &image[place_a];
+            let second = &image[place_b];
+            if first[..28] != second[..28]
+                || first[28..32] != lba_a.to_le_bytes()
+                || second[28..32] != lba_b.to_le_bytes()
+                || first[32..] != second[32..]
+            {
+                return Err(VerifyError::EspMismatch);
+            }
+            let name = expected_arch.efi_boot_filename_83();
+            let loader_a =
+                read_release_esp_loader(first, lba_a, name).ok_or(VerifyError::EspMismatch)?;
+            let loader_b =
+                read_release_esp_loader(second, lba_b, name).ok_or(VerifyError::EspMismatch)?;
+            if loader_a != loader_b {
+                return Err(VerifyError::EspMismatch);
+            }
+            validate_efi_pe32_plus(loader_a, expected_arch)
+                .map_err(|_| VerifyError::EspMismatch)?;
+            let efi_pin = sha256(loader_a);
+            let esp_a_pin = sha256(first);
+            let esp_b_pin = sha256(second);
+            if !ct_eq(&efi_pin, &binding.bytes[0..32])
+                || !ct_eq(&esp_a_pin, &binding.bytes[32..64])
+                || !ct_eq(&esp_b_pin, &binding.bytes[64..96])
+            {
+                return Err(VerifyError::EspMismatch);
+            }
+            (None, Some(efi_pin))
         }
-        check_loader(first, expected_arch)?;
-        Some(pin)
-    } else {
-        if gpt.partitions == qemu_partition_specs(gpt.disk_guid) {
-            return Err(VerifyError::EspMismatch);
+        (None, None) => {
+            if gpt.partitions == qemu_partition_specs(gpt.disk_guid) {
+                return Err(VerifyError::EspMismatch);
+            }
+            (None, None)
         }
-        None
     };
 
     Ok(VerifiedCandidate {
@@ -1435,6 +1702,7 @@ fn verify_signed_slot(
         service,
         program,
         qemu_esp_sha256,
+        release_efi_sha256,
         sidecar,
     })
 }
@@ -1495,7 +1763,11 @@ pub fn build_update(
     if sha256(&formats.encode()) != spec.format_table_sha256 {
         return Err(VerifyError::InstalledSelectionMismatch);
     }
-    let (built, payload) = assemble_guest_image(spec, qemu_esp)?;
+    let esp_payload = match qemu_esp {
+        Some((esp, expected)) => EspPayload::QemuEsp { esp, expected },
+        None => EspPayload::Minimal,
+    };
+    let (built, payload) = assemble_guest_image(spec, esp_payload)?;
     let manifest = SignedSlotManifest::create_signed(
         &spec.version,
         &spec.build_id,
@@ -1619,7 +1891,9 @@ impl Installation {
         )?;
         check_release(&candidate, &staged.manifest, expected_envelope)?;
         // The slot copy cannot change the installed firmware volumes.
-        if candidate.qemu_esp_sha256 != active.qemu_esp_sha256 {
+        if candidate.qemu_esp_sha256 != active.qemu_esp_sha256
+            || candidate.release_efi_sha256 != active.release_efi_sha256
+        {
             return Err(VerifyError::EspMismatch);
         }
         let gpt = validate_gpt_image(image).map_err(VerifyError::Layout)?;

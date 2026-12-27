@@ -1009,3 +1009,179 @@ fn fos_jtrdg_python_e2e_harness_passes() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn step_floor_pending_recovers_from_crash_after_cold_publish_and_refuses_premature_cold_floor() {
+    let root_seed = [0x41u8; 32];
+    let admin_seed = [0x42u8; 32];
+    let pay_v1 = b"FLOOR-CRASH-V1".to_vec();
+    let man_v1 = SignedSlotManifest::create_signed(
+        "1.0.0",
+        "fc-v1",
+        &pay_v1,
+        1,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let mut eng = UpdateEngine::bootstrap(
+        "host-floor-crash",
+        public_key_from_seed(&root_seed),
+        public_key_from_seed(&admin_seed),
+        [0x43; 32],
+        [0x44; 32],
+        man_v1,
+        pay_v1,
+    )
+    .expect("bootstrap");
+
+    let pay_v2 = b"FLOOR-CRASH-V2".to_vec();
+    let man_v2 = SignedSlotManifest::create_signed(
+        "2.0.0",
+        "fc-v2",
+        &pay_v2,
+        2,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let idx_v2 = SignedChannelIndex::create_signed("stable", &man_v2, 100, 2000, &root_seed);
+    eng.stage_inactive_slot(&idx_v2, man_v2.clone(), &pay_v2, 200, 1, None)
+        .expect("stage v2");
+    eng.arm_trial(7, 1, BTreeMap::new(), None, 200)
+        .expect("arm v2");
+    let BootResult::LaunchedTrial { boot_id, .. } = eng.loader_select_and_boot(300, false).unwrap()
+    else {
+        panic!("expected trial boot");
+    };
+    let decl = WarmHealthDeclaration::create(
+        &eng.warm_key,
+        7,
+        boot_id,
+        SlotId::SlotB,
+        man_v2.payload_digest,
+        250,
+    );
+    assert_eq!(
+        eng.submit_health_declaration(decl, None),
+        Ok(HealthCreditOutcome::Committed {
+            slot: SlotId::SlotB,
+            floor_pending: false,
+        })
+    );
+
+    let auth = FloorTransitionAuth::create_signed(
+        901,
+        "host-floor-crash",
+        1,
+        2,
+        &man_v2,
+        None,
+        FallbackPolicy::AllowLoss,
+        2000,
+        &admin_seed,
+    );
+    eng.initiate_floor_raise(auth, 400)
+        .expect("initiate floor raise");
+
+    // Refusal control: cold claiming target floor (2) BEFORE hardware NV counter reaches 2
+    // MUST still fail closed with SlotSelectionMismatch.
+    let mut premature = eng.clone();
+    assert_eq!(premature.nv_floor.read(), 1);
+    let mut cold_pre = premature.recover_cold().expect("recover pre");
+    cold_pre.anti_rollback_floor = 2;
+    cold_pre.generation += 1;
+    cold_pre
+        .write_to_partition(&mut premature.cold_partition, &premature.cold_key)
+        .expect("write premature cold");
+    premature.cold_selector_generation = cold_pre.generation;
+    premature.cold_selector_digest = cold_pre.sector_digest(&premature.cold_key);
+    assert_eq!(
+        premature.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
+        Err(UpdateError::SlotSelectionMismatch)
+    );
+    assert!(premature.floor_pending().is_some());
+
+    // Capture the cold sector while nv_floor == 1, then advance hardware NV counter to target=2
+    // (with lost reply) and simulate power cut immediately AFTER publish_cold landed
+    // (cold.anti_rollback_floor == 2) and BEFORE floor_pending cleared or SlotA retired.
+    let base_cold = eng.recover_cold().expect("recover base cold");
+    let lost = eng.step_floor_pending(ExecutionPhase::PreSeparatorLoader, true);
+    assert!(matches!(lost, Err(UpdateError::LostCounterReply)));
+    assert_eq!(eng.nv_floor.read(), 2);
+    assert!(eng.floor_pending().is_some());
+
+    let mut crashed_after_cold = eng.clone();
+    let mut cold_after = base_cold.clone();
+    cold_after.anti_rollback_floor = 2;
+    cold_after.generation += 1;
+    cold_after
+        .write_to_partition(
+            &mut crashed_after_cold.cold_partition,
+            &crashed_after_cold.cold_key,
+        )
+        .expect("write raised cold");
+    crashed_after_cold.cold_selector_generation = cold_after.generation;
+    crashed_after_cold.cold_selector_digest =
+        cold_after.sector_digest(&crashed_after_cold.cold_key);
+    let sel_before = crashed_after_cold.cold_selector();
+    let pubs_before = crashed_after_cold.cold_publications;
+
+    // Also test crash at cold.generation == u64::MAX so retry must not fail GenerationExhausted.
+    let mut crashed_at_max = eng.clone();
+    let mut cold_max = base_cold;
+    cold_max.anti_rollback_floor = 2;
+    cold_max.generation = u64::MAX;
+    cold_max
+        .write_to_partition(&mut crashed_at_max.cold_partition, &crashed_at_max.cold_key)
+        .expect("write max-gen raised cold");
+    crashed_at_max.cold_selector_generation = u64::MAX;
+    crashed_at_max.cold_selector_digest = cold_max.sector_digest(&crashed_at_max.cold_key);
+
+    // Booting is blocked while floor_pending is set, then step_floor_pending recovers cleanly!
+    assert_eq!(
+        crashed_after_cold.loader_select_and_boot(500, false),
+        Err(UpdateError::FloorPendingBlocksOperation)
+    );
+    assert_eq!(
+        crashed_after_cold.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
+        Ok(true)
+    );
+    assert!(crashed_after_cold.floor_pending().is_none());
+    assert_eq!(crashed_after_cold.cold_selector(), sel_before);
+    assert_eq!(crashed_after_cold.cold_publications, pubs_before);
+    assert_eq!(
+        crashed_after_cold.slot(SlotId::SlotA).unwrap().status,
+        SlotStatus::Retired
+    );
+    assert_eq!(
+        crashed_after_cold
+            .witness_records
+            .iter()
+            .filter(|r| r.kind == "StateChange.FloorAdvanced" && r.trial_id == 901)
+            .count(),
+        1
+    );
+    assert!(matches!(
+        crashed_after_cold.loader_select_and_boot(600, false),
+        Ok(BootResult::LaunchedCommitted {
+            slot: SlotId::SlotB,
+            ..
+        })
+    ));
+
+    // Max-generation crash also recovers cleanly without GenerationExhausted!
+    assert_eq!(
+        crashed_at_max.step_floor_pending(ExecutionPhase::PreSeparatorLoader, false),
+        Ok(true)
+    );
+    assert!(crashed_at_max.floor_pending().is_none());
+    assert_eq!(crashed_at_max.cold_selector().0, u64::MAX);
+    assert!(matches!(
+        crashed_at_max.loader_select_and_boot(600, false),
+        Ok(BootResult::LaunchedCommitted {
+            slot: SlotId::SlotB,
+            ..
+        })
+    ));
+}

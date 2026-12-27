@@ -11,4 +11,5 @@ pub mod ed25519_sign;
 pub mod gpt;
 pub mod installer;
 pub mod journal;
+pub mod release;
 pub mod update;

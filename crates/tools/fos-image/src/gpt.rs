@@ -10,6 +10,12 @@ pub const GPT_ARRAY_SECTORS: u64 = ((GPT_ENTRY_SIZE * GPT_NUM_ENTRIES) / SECTOR_
 pub const DEFAULT_IMAGE_SECTORS: u64 = 1024; // 512 KiB disposable loop image
 /// 8 MiB, as `scripts/check_lab06.py` formats it.
 pub const QEMU_ESP_BYTES: usize = 16384 * SECTOR_SIZE;
+pub const ESP_FAT_SECTORS: usize = 64;
+pub const ESP_ROOT_SECTORS: usize = 32;
+pub const ESP_DATA_START_SECTOR: usize = 1 + 2 * ESP_FAT_SECTORS + ESP_ROOT_SECTORS; // 161
+pub const ESP_DATA_SECTORS: usize = (QEMU_ESP_BYTES / SECTOR_SIZE) - ESP_DATA_START_SECTOR; // 16223
+/// Maximum EFI binary size that fits beside the `\EFI` and `\EFI\BOOT` directory clusters.
+pub const MAX_RELEASE_EFI_BYTES: usize = (ESP_DATA_SECTORS - 2) * SECTOR_SIZE;
 /// 26 MiB. DATA takes what the other areas leave, 8.6 MiB, so its volume
 /// holds the largest program the guest loads.
 pub const QEMU_IMAGE_SECTORS: u64 = 53248;
@@ -420,6 +426,234 @@ pub(crate) fn qemu_loader<'a>(esp: &'a [u8], name: &[u8; 11]) -> Option<&'a [u8]
     lookup(boot, name, false)
 }
 
+/// Format an 8 MiB deterministic FAT16 ESP volume holding only `\EFI\BOOT\<name>`.
+/// Zero timestamps keep identical inputs byte-for-byte reproducible across hosts.
+pub fn format_release_esp(
+    esp_slice: &mut [u8],
+    first_lba: u32,
+    loader_name_83: &[u8; 11],
+    efi_bytes: &[u8],
+) -> Result<(), LayoutError> {
+    if esp_slice.len() != QEMU_ESP_BYTES {
+        return Err(LayoutError::ImageTooSmall(esp_slice.len()));
+    }
+    if efi_bytes.is_empty() || efi_bytes.len() > MAX_RELEASE_EFI_BYTES {
+        return Err(LayoutError::InvalidEspFatHeader("ESP"));
+    }
+    if loader_name_83 != b"BOOTX64 EFI" && loader_name_83 != b"BOOTAA64EFI" {
+        return Err(LayoutError::InvalidEspFatHeader("ESP"));
+    }
+
+    esp_slice.fill(0);
+
+    // 1. FAT16 BIOS Parameter Block (exact 8 MiB geometry accepted by UEFI & `read_release_esp_loader`).
+    esp_slice[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
+    esp_slice[3..11].copy_from_slice(b"FRANKEN ");
+    esp_slice[11..13].copy_from_slice(&(SECTOR_SIZE as u16).to_le_bytes());
+    esp_slice[13] = 1; // sectors per cluster
+    esp_slice[14..16].copy_from_slice(&1u16.to_le_bytes()); // reserved sectors
+    esp_slice[16] = 2; // FAT copies
+    esp_slice[17..19].copy_from_slice(&512u16.to_le_bytes()); // root directory entries
+    esp_slice[19..21].copy_from_slice(&((QEMU_ESP_BYTES / SECTOR_SIZE) as u16).to_le_bytes());
+    esp_slice[21] = 0xf8; // fixed disk media descriptor
+    esp_slice[22..24].copy_from_slice(&(ESP_FAT_SECTORS as u16).to_le_bytes());
+    esp_slice[24..26].copy_from_slice(&63u16.to_le_bytes()); // sectors per track
+    esp_slice[26..28].copy_from_slice(&255u16.to_le_bytes()); // heads
+    esp_slice[28..32].copy_from_slice(&first_lba.to_le_bytes()); // hidden sectors
+    esp_slice[32..36].copy_from_slice(&0u32.to_le_bytes()); // tot32 = 0
+    esp_slice[36] = 0x80; // drive number
+    esp_slice[38] = 0x29; // extended boot signature
+    esp_slice[39..43].copy_from_slice(&0x464f_5301u32.to_le_bytes()); // deterministic serial
+    esp_slice[43..54].copy_from_slice(b"FRANKENOS  ");
+    esp_slice[54..62].copy_from_slice(b"FAT16   ");
+    esp_slice[510] = 0x55;
+    esp_slice[511] = 0xaa;
+
+    // 2. FAT16 table: cluster 2 = \EFI, cluster 3 = \EFI\BOOT, clusters 4.. = loader file.
+    let efi_clusters = efi_bytes.len().div_ceil(SECTOR_SIZE);
+    let mut fat = vec![0u16; (ESP_FAT_SECTORS * SECTOR_SIZE) / 2];
+    fat[0] = 0xfff8;
+    fat[1] = 0xffff;
+    fat[2] = 0xffff; // \EFI
+    fat[3] = 0xffff; // \EFI\BOOT
+    let efi_first_cluster = 4usize;
+    for idx in 0..efi_clusters {
+        let c = efi_first_cluster + idx;
+        fat[c] = if idx + 1 == efi_clusters {
+            0xffff
+        } else {
+            (c + 1) as u16
+        };
+    }
+
+    let mut fat_bytes = vec![0u8; ESP_FAT_SECTORS * SECTOR_SIZE];
+    for (idx, &entry) in fat.iter().enumerate() {
+        fat_bytes[idx * 2..idx * 2 + 2].copy_from_slice(&entry.to_le_bytes());
+    }
+    let fat1_off = SECTOR_SIZE;
+    let fat2_off = (1 + ESP_FAT_SECTORS) * SECTOR_SIZE;
+    esp_slice[fat1_off..fat1_off + fat_bytes.len()].copy_from_slice(&fat_bytes);
+    esp_slice[fat2_off..fat2_off + fat_bytes.len()].copy_from_slice(&fat_bytes);
+
+    let dir_entry = |name83: &[u8; 11], attr: u8, first_cluster: u16, size: u32| -> [u8; 32] {
+        let mut entry = [0u8; 32];
+        entry[0..11].copy_from_slice(name83);
+        entry[11] = attr;
+        entry[26..28].copy_from_slice(&first_cluster.to_le_bytes());
+        entry[28..32].copy_from_slice(&size.to_le_bytes());
+        entry
+    };
+
+    // 3. Root directory: only `EFI`.
+    let root_off = (1 + 2 * ESP_FAT_SECTORS) * SECTOR_SIZE;
+    esp_slice[root_off..root_off + 32].copy_from_slice(&dir_entry(b"EFI        ", 0x10, 2, 0));
+
+    // 4. Cluster 2 (`\EFI`): `.`, `..`, `BOOT`.
+    let data_off = ESP_DATA_START_SECTOR * SECTOR_SIZE;
+    let efi_dir_off = data_off;
+    esp_slice[efi_dir_off..efi_dir_off + 32].copy_from_slice(&dir_entry(
+        b".          ",
+        0x10,
+        2,
+        0,
+    ));
+    esp_slice[efi_dir_off + 32..efi_dir_off + 64].copy_from_slice(&dir_entry(
+        b"..         ",
+        0x10,
+        0,
+        0,
+    ));
+    esp_slice[efi_dir_off + 64..efi_dir_off + 96].copy_from_slice(&dir_entry(
+        b"BOOT       ",
+        0x10,
+        3,
+        0,
+    ));
+
+    // 5. Cluster 3 (`\EFI\BOOT`): `.`, `..`, `BOOT{X64,AA64}.EFI`.
+    let boot_dir_off = data_off + SECTOR_SIZE;
+    esp_slice[boot_dir_off..boot_dir_off + 32].copy_from_slice(&dir_entry(
+        b".          ",
+        0x10,
+        3,
+        0,
+    ));
+    esp_slice[boot_dir_off + 32..boot_dir_off + 64].copy_from_slice(&dir_entry(
+        b"..         ",
+        0x10,
+        2,
+        0,
+    ));
+    esp_slice[boot_dir_off + 64..boot_dir_off + 96].copy_from_slice(&dir_entry(
+        loader_name_83,
+        0x20,
+        efi_first_cluster as u16,
+        efi_bytes.len() as u32,
+    ));
+
+    // 6. Clusters 4..: contiguous EFI file payload.
+    let file_off = data_off + (efi_first_cluster - 2) * SECTOR_SIZE;
+    esp_slice[file_off..file_off + efi_bytes.len()].copy_from_slice(efi_bytes);
+    Ok(())
+}
+
+/// Strictly parse a release FAT16 ESP volume and return the exact bytes of `\EFI\BOOT\<name>`.
+/// Rejects unexpected files/directories, LFN or deleted entries, divergent FAT copies,
+/// non-contiguous or aliased chains, and wrong hidden-sector geometry.
+pub fn read_release_esp_loader<'a>(
+    esp: &'a [u8],
+    expected_first_lba: u32,
+    name: &[u8; 11],
+) -> Option<&'a [u8]> {
+    const FAT_END: usize = (1 + ESP_FAT_SECTORS) * SECTOR_SIZE;
+    const ROOT: usize = (1 + 2 * ESP_FAT_SECTORS) * SECTOR_SIZE;
+    const DATA: usize = ESP_DATA_START_SECTOR * SECTOR_SIZE;
+    if esp.len() != QEMU_ESP_BYTES
+        || esp[11..24] != [0, 2, 1, 1, 0, 2, 0, 2, 0, 64, 0xf8, 64, 0]
+        || esp[28..32] != expected_first_lba.to_le_bytes()
+        || esp[32..36] != [0; 4]
+        || &esp[54..62] != b"FAT16   "
+        || esp[510..512] != [0x55, 0xaa]
+    {
+        return None;
+    }
+    let fat = &esp[SECTOR_SIZE..FAT_END];
+    if fat[..4] != [0xf8, 0xff, 0xff, 0xff] || fat != &esp[FAT_END..ROOT] {
+        return None;
+    }
+    let check_dir = |directory: &[u8], allowed: &[&[u8; 11]]| -> Option<()> {
+        let (records, []) = directory.as_chunks::<32>() else {
+            return None;
+        };
+        let mut ended = false;
+        for entry in records {
+            if entry[0] == 0 {
+                ended = true;
+                continue;
+            }
+            if ended
+                || entry[0] == 0xe5
+                || (entry[11] & 0x0f) == 0x0f
+                || !allowed.iter().any(|ok| &entry[..11] == *ok)
+            {
+                return None;
+            }
+        }
+        Some(())
+    };
+    let mut used = [false; ESP_DATA_SECTORS];
+    let mut lookup = |directory: &[u8], path: &[u8; 11], is_dir: bool| {
+        let (records, []) = directory.as_chunks::<32>() else {
+            return None;
+        };
+        let mut entries = records
+            .iter()
+            .take_while(|entry| entry[0] != 0)
+            .filter(|entry| &entry[..11] == path);
+        let entry = entries.next()?;
+        if entries.next().is_some()
+            || entry[11] != if is_dir { 0x10 } else { 0x20 }
+            || entry[20..22] != [0; 2]
+        {
+            return None;
+        }
+        let first = u16::from_le_bytes(entry[26..28].try_into().ok()?) as usize;
+        let size = u32::from_le_bytes(entry[28..32].try_into().ok()?) as usize;
+        if is_dir != (size == 0) {
+            return None;
+        }
+        let bytes = if is_dir { SECTOR_SIZE } else { size };
+        let count = bytes.div_ceil(SECTOR_SIZE);
+        let start = first.checked_sub(2)?;
+        let clusters = used.get_mut(start..start + count)?;
+        for (idx, seen) in clusters.iter_mut().enumerate() {
+            let c = first + idx;
+            let next = u16::from_le_bytes([fat[c * 2], fat[c * 2 + 1]]);
+            let expected = if idx + 1 == count {
+                0xffff
+            } else {
+                (c + 1) as u16
+            };
+            if *seen || next != expected {
+                return None;
+            }
+            *seen = true;
+        }
+        let offset = DATA + start * SECTOR_SIZE;
+        let padded_end = offset + count * SECTOR_SIZE;
+        if !is_dir && esp.get(offset + bytes..padded_end)?.iter().any(|&b| b != 0) {
+            return None;
+        }
+        esp.get(offset..offset + bytes)
+    };
+    check_dir(&esp[ROOT..DATA], &[b"EFI        "])?;
+    let efi = lookup(&esp[ROOT..DATA], b"EFI        ", true)?;
+    check_dir(efi, &[b".          ", b"..         ", b"BOOT       "])?;
+    let boot = lookup(efi, b"BOOT       ", true)?;
+    check_dir(boot, &[b".          ", b"..         ", name])?;
+    lookup(boot, name, false)
+}
+
 /// Write a minimal deterministic FAT16/FAT32 boot sector (with `0x55AA` signature
 /// and Stage-0 stub marker) to an ESP partition extent.
 pub fn format_minimal_esp(esp_slice: &mut [u8], label: &str) {
@@ -464,16 +698,24 @@ fn encode_utf16le_name(name: &str) -> [u8; 72] {
     out
 }
 
-fn decode_utf16le_name(raw: &[u8]) -> String {
+fn decode_utf16le_name(raw: &[u8]) -> Result<String, LayoutError> {
     let mut units = Vec::new();
+    let mut ended = false;
     for &[lo, hi] in raw.as_chunks::<2>().0 {
         let u = u16::from_le_bytes([lo, hi]);
+        if ended {
+            if u != 0 {
+                return Err(LayoutError::BadHeaderGeometry { backup: false });
+            }
+            continue;
+        }
         if u == 0 {
-            break;
+            ended = true;
+            continue;
         }
         units.push(u);
     }
-    String::from_utf16_lossy(&units)
+    String::from_utf16(&units).map_err(|_| LayoutError::BadHeaderGeometry { backup: false })
 }
 
 /// Write Protective MBR, Primary GPT Header + Array, and Backup Array + GPT Header.
@@ -624,23 +866,19 @@ pub fn compute_layout_identity(
     disk_guid: &[u8; 16],
     partitions: &[PartitionSpec],
 ) -> [u8; 32] {
-    let mut sorted: Vec<&PartitionSpec> = partitions.iter().collect();
-    sorted.sort_by(|a, b| {
-        a.first_lba
-            .cmp(&b.first_lba)
-            .then_with(|| a.name.cmp(&b.name))
-    });
     let mut h = Sha256::new();
-    h.update(b"FOS-LAYOUT-ID-V1\0");
+    h.update(b"FOS-LAYOUT-ID-V2\0");
     h.update(&total_sectors.to_le_bytes());
     h.update(disk_guid);
-    h.update(&(sorted.len() as u32).to_le_bytes());
-    for p in sorted {
+    h.update(&(partitions.len() as u32).to_le_bytes());
+    for p in partitions {
         h.update(&(p.name.len() as u16).to_le_bytes());
         h.update(p.name.as_bytes());
         h.update(&p.type_guid);
+        h.update(&p.unique_guid);
         h.update(&p.first_lba.to_le_bytes());
         h.update(&p.last_lba.to_le_bytes());
+        h.update(&p.attributes.to_le_bytes());
     }
     h.finalize()
 }
@@ -658,14 +896,18 @@ pub fn validate_gpt_image(image: &[u8]) -> Result<ValidatedGpt, LayoutError> {
         return Err(LayoutError::ImageTooSmall(image.len()));
     }
 
-    // 1. Protective MBR check (strict UEFI protective MBR; reject hybrid MBR entries 2..4).
+    // 1. Protective MBR check (strict UEFI protective MBR; reject boot code, CHS slack,
+    //    and hybrid MBR entries 2..4 so LBA 0 carries zero unsigned bytes).
     let mbr_start = u32::from_le_bytes([image[454], image[455], image[456], image[457]]);
     let mbr_size = u32::from_le_bytes([image[458], image[459], image[460], image[461]]);
     let expected_mbr_size = (total_sectors - 1).min(u32::MAX as u64) as u32;
     if image[510] != 0x55
         || image[511] != 0xaa
+        || image[..446].iter().any(|&b| b != 0)
         || image[446] != 0x00
+        || image[447..450].iter().any(|&b| b != 0)
         || image[446 + 4] != 0xee
+        || image[451..454].iter().any(|&b| b != 0)
         || mbr_start != 1
         || mbr_size != expected_mbr_size
         || image[462..510].iter().any(|&b| b != 0)
@@ -729,22 +971,31 @@ pub fn validate_gpt_image(image: &[u8]) -> Result<ValidatedGpt, LayoutError> {
         return Err(LayoutError::BackupMismatch("partition_entries"));
     }
 
-    // 4. Parse active partitions and enforce bounds, uniqueness, and non-overlap (`fos-4877`).
+    // 4. Parse active partitions contiguously from slot 0 and enforce bounds,
+    //    uniqueness, zeroed unused entries, strict UTF-16LE names, and non-overlap (`fos-4877`).
     let mut partitions = Vec::new();
+    let mut saw_empty = false;
     for idx in 0..GPT_NUM_ENTRIES {
         let off = idx * GPT_ENTRY_SIZE;
         let entry = &p_arr[off..off + GPT_ENTRY_SIZE];
         let mut type_guid = [0u8; 16];
         type_guid.copy_from_slice(&entry[0..16]);
         if type_guid == [0u8; 16] {
+            if entry.iter().any(|&b| b != 0) {
+                return Err(LayoutError::BadHeaderGeometry { backup: false });
+            }
+            saw_empty = true;
             continue;
+        }
+        if saw_empty {
+            return Err(LayoutError::BadHeaderGeometry { backup: false });
         }
         let mut unique_guid = [0u8; 16];
         unique_guid.copy_from_slice(&entry[16..32]);
         let first_lba = u64::from_le_bytes(entry[32..40].try_into().unwrap_or([0; 8]));
         let last_lba = u64::from_le_bytes(entry[40..48].try_into().unwrap_or([0; 8]));
         let attributes = u64::from_le_bytes(entry[48..56].try_into().unwrap_or([0; 8]));
-        let name = decode_utf16le_name(&entry[56..128]);
+        let name = decode_utf16le_name(&entry[56..128])?;
         if unique_guid == [0u8; 16] {
             return Err(LayoutError::ZeroUniqueGuid(name));
         }

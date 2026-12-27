@@ -1615,7 +1615,9 @@ impl UpdateEngine {
             });
         }
         // Check the selected bytes before every irreversible increment, even
-        // when resuming a lost reply. Cold still carries the old floor.
+        // when resuming a lost reply. Cold carries `old` until the final cold
+        // publication raises it to `target` (which may already have landed
+        // before a crash prior to clearing `floor_pending`).
         let mut cold = ColdUpdateJournal::recover_selected_from_partition(
             &self.cold_partition,
             &self.cold_key,
@@ -1624,10 +1626,11 @@ impl UpdateEngine {
             old,
         )?
         .journal;
+        let cold_already_raised = cold.anti_rollback_floor == target && observed == target;
         if cold.state != JournalState::Idle
             || cold.committed_slot != fence.committed_slot
             || !ct_eq(&cold.committed_digest, &auth.release_digest)
-            || cold.anti_rollback_floor != old
+            || (cold.anti_rollback_floor != old && !cold_already_raised)
         {
             return Err(UpdateError::SlotSelectionMismatch);
         }
@@ -1642,12 +1645,14 @@ impl UpdateEngine {
                 floor: target,
             });
         }
-        let next = cold.next_generation()?;
         self.reconcile_commit_witness(&cold)?;
         if observed == target {
-            cold.anti_rollback_floor = target;
-            cold.generation = next;
-            self.publish_cold(&cold)?;
+            if !cold_already_raised {
+                let next = cold.next_generation()?;
+                cold.anti_rollback_floor = target;
+                cold.generation = next;
+                self.publish_cold(&cold)?;
+            }
             // Retire any alternate slot below the new floor.
             let alt = fence.committed_slot.other();
             let mut retired_digest: Option<[u8; 32]> = None;
@@ -1661,20 +1666,30 @@ impl UpdateEngine {
             if let Some(dig) = retired_digest {
                 self.retired_digests.insert(dig);
             }
-            self.floor_pending = None;
-            self.append_witness_record(
-                self.writer_generation(),
-                self.migration_fence.active.witness_write_ver,
-                "StateChange.FloorAdvanced",
-                auth.auth_id,
-                self.active_boot_id.unwrap_or(0),
-                auth.release_digest,
-            )?;
+            let already_recorded = self.witness_records.iter().any(|rec| {
+                rec.kind == "StateChange.FloorAdvanced"
+                    && rec.trial_id == auth.auth_id
+                    && ct_eq(&rec.payload_digest, &auth.release_digest)
+            });
+            if !already_recorded {
+                let rec = self.next_witness_record(
+                    self.migration_fence.active.witness_write_ver,
+                    "StateChange.FloorAdvanced",
+                    auth.auth_id,
+                    self.active_boot_id.unwrap_or(0),
+                    auth.release_digest,
+                );
+                self.witness_records.push(rec);
+            }
             self.migration_fence.finalized_floor = Some(fence.authorization);
+            self.floor_pending = None;
             return Ok(true);
         }
-        // observed < target_floor: increment once; if reply is dropped, caller
-        // restarts and rereads `observed` without double-incrementing!
+        // observed < target_floor: verify a generation slot exists for the final
+        // cold publication before performing an irreversible NV counter increment.
+        let _ = cold.next_generation()?;
+        // Increment once; if reply is dropped, caller restarts and rereads
+        // `observed` without double-incrementing!
         let _new_val = self.nv_floor.increment_once(drop_counter_reply)?;
         if self.nv_floor.read() == target {
             return self.step_floor_pending(phase, false);

@@ -8,7 +8,11 @@
 
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fos_kernel_crypto::sha256::sha256;
 
@@ -18,6 +22,9 @@ use crate::candidate::{
 };
 use crate::ed25519_sign::public_key_from_seed;
 use crate::gpt::validate_gpt_image;
+use crate::journal::{
+    JOURNAL_MAGIC, JOURNAL_SEG0_OFFSET, JOURNAL_SEG1_OFFSET, JOURNAL_SEGMENT_BYTES, SlotId,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildEnvContext {
@@ -168,18 +175,18 @@ impl fmt::Display for InstallerError {
 }
 
 fn is_forbidden_absolute_components(normals: &[String]) -> bool {
-    let first = normals.first().map(String::as_str);
-    let second = normals.get(1).map(String::as_str);
-    let third = normals.get(2).map(String::as_str);
+    let first = normals.first().map(|s| s.to_ascii_lowercase());
+    let second = normals.get(1).map(|s| s.to_ascii_lowercase());
+    let third = normals.get(2).map(|s| s.to_ascii_lowercase());
     let forbidden_root = matches!(
-        first,
+        first.as_deref(),
         Some(
             "dev"
-                | "System"
+                | "system"
                 | "usr"
                 | "etc"
                 | "boot"
-                | "Library"
+                | "library"
                 | "proc"
                 | "sys"
                 | "sbin"
@@ -189,12 +196,15 @@ fn is_forbidden_absolute_components(normals: &[String]) -> bool {
                 | "root"
                 | "run"
         )
-    ) || (first == Some("var") && second != Some("folders"))
-        || (first == Some("private") && matches!(second, Some("etc" | "dev" | "var")));
+    ) || (first.as_deref() == Some("var")
+        && second.as_deref() != Some("folders"))
+        || (first.as_deref() == Some("private")
+            && matches!(second.as_deref(), Some("etc" | "dev" | "var")));
     // Allow macOS `/private/var/folders/...` temporary directories (from `std::env::temp_dir()`)
     // while refusing `/private/etc`, `/private/dev`, `/var/db`, and `/private/var/db`.
-    let is_macos_temp =
-        first == Some("private") && second == Some("var") && third == Some("folders");
+    let is_macos_temp = first.as_deref() == Some("private")
+        && second.as_deref() == Some("var")
+        && third.as_deref() == Some("folders");
     forbidden_root && !is_macos_temp
 }
 
@@ -216,7 +226,7 @@ fn validate_path_components(path: &Path, raw: &str) -> Result<(), InstallerError
             Component::CurDir | Component::Prefix(_) => {}
         }
     }
-    if is_abs && is_forbidden_absolute_components(&normals) {
+    if normals.is_empty() || (is_abs && is_forbidden_absolute_components(&normals)) {
         return Err(InstallerError::RealDeviceTargetForbidden(raw.to_string()));
     }
     Ok(())
@@ -257,47 +267,282 @@ fn validate_disposable_path_in(
         joined
     };
 
-    // Reject symlinks or non-regular files at the leaf path itself.
-    if let Ok(meta) = fs::symlink_metadata(&resolved)
-        && (!meta.file_type().is_file() || meta.file_type().is_symlink())
-    {
-        return Err(InstallerError::RealDeviceTargetForbidden(raw));
+    // Reject symlinks, non-regular files, or unreadable/unstatable leaf paths (fail closed).
+    match fs::symlink_metadata(&resolved) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Err(InstallerError::RealDeviceTargetForbidden(raw));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(InstallerError::RealDeviceTargetForbidden(raw)),
     }
 
     // Walk ancestors up to the deepest existing real directory:
-    // - Reject dangling intermediate symlinks (where `canonicalize` fails even
-    //   though the symlink entry exists and may point into `/dev` or `/etc`).
-    // - Canonicalize the deepest existing ancestor directory and verify it does
-    //   not resolve into a forbidden device or system directory via a symlink.
+    // - Fail closed on non-NotFound metadata errors (e.g., EACCES, ELOOP, ENOTDIR).
+    // - Reject non-directory existing ancestors and dangling intermediate symlinks.
+    // - Canonicalize the deepest existing ancestor and verify it does not resolve
+    //   into a forbidden device or system directory via a symlink.
     let mut ancestor = resolved.parent();
     while let Some(dir) = ancestor {
         if dir.as_os_str().is_empty() {
             break;
         }
-        if let Ok(meta) = fs::symlink_metadata(dir)
-            && meta.file_type().is_symlink()
-            && fs::canonicalize(dir).is_err()
-        {
-            return Err(InstallerError::RealDeviceTargetForbidden(raw));
-        }
-        if let Ok(canon) = fs::canonicalize(dir) {
-            validate_path_components(&canon, &raw)?;
-            break;
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if !ft.is_dir() && !ft.is_symlink() {
+                    return Err(InstallerError::RealDeviceTargetForbidden(raw));
+                }
+                let canon = fs::canonicalize(dir)
+                    .map_err(|_| InstallerError::RealDeviceTargetForbidden(raw.clone()))?;
+                validate_path_components(&canon, &raw)?;
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(InstallerError::RealDeviceTargetForbidden(raw)),
         }
         ancestor = dir.parent();
     }
     Ok(())
 }
 
-fn reject_non_regular_staging(path: &Path) -> Result<(), InstallerError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (!meta.file_type().is_file() || meta.file_type().is_symlink())
-    {
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sync_parent_dir(path: &Path) -> Result<(), InstallerError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = fs::File::open(parent).map_err(|e| InstallerError::Io(e.to_string()))?;
+    dir.sync_all()
+        .map_err(|e| InstallerError::Io(e.to_string()))
+}
+
+fn create_unique_staging_file(target: &Path) -> Result<(PathBuf, fs::File), InstallerError> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| InstallerError::RealDeviceTargetForbidden(target.display().to_string()))?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_path = parent.join(format!(".{base}.fos-staging.{pid}.{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage_path)
+        {
+            Ok(file) => {
+                let meta = file.metadata().map_err(|e| {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup of staging file after metadata failure"
+                    )]
+                    let _ = fs::remove_file(&stage_path);
+                    InstallerError::Io(e.to_string())
+                })?;
+                if !meta.file_type().is_file() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup of non-regular staging path"
+                    )]
+                    let _ = fs::remove_file(&stage_path);
+                    return Err(InstallerError::RealDeviceTargetForbidden(
+                        stage_path.to_string_lossy().into_owned(),
+                    ));
+                }
+                return Ok((stage_path, file));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(InstallerError::Io(err.to_string())),
+        }
+    }
+    Err(InstallerError::Io(format!(
+        "could not allocate unique staging file beside {}",
+        target.display()
+    )))
+}
+
+fn write_synced_staging(target: &Path, bytes: &[u8]) -> Result<PathBuf, InstallerError> {
+    let (stage_path, mut file) = create_unique_staging_file(target)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of failed staging write"
+        )]
+        let _ = fs::remove_file(&stage_path);
+        return Err(InstallerError::Io(err.to_string()));
+    }
+    drop(file);
+    Ok(stage_path)
+}
+
+/// Read a disposable image only after confirming the target and opened descriptor
+/// refer to the same regular file (never a symlink, FIFO, or block/char device).
+pub fn read_disposable_file(path: &Path) -> Result<Vec<u8>, InstallerError> {
+    validate_disposable_target(path)?;
+    let path_meta = fs::symlink_metadata(path).map_err(|e| InstallerError::Io(e.to_string()))?;
+    if !path_meta.file_type().is_file() || path_meta.file_type().is_symlink() {
         return Err(InstallerError::RealDeviceTargetForbidden(
             path.to_string_lossy().into_owned(),
         ));
     }
-    Ok(())
+    let mut file = fs::File::open(path).map_err(|e| InstallerError::Io(e.to_string()))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| InstallerError::Io(e.to_string()))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(InstallerError::RealDeviceTargetForbidden(
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+        return Err(InstallerError::RealDeviceTargetForbidden(
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(fd_meta.len()).unwrap_or(0));
+    file.read_to_end(&mut buf)
+        .map_err(|e| InstallerError::Io(e.to_string()))?;
+    Ok(buf)
+}
+
+/// Atomically and durably replace a disposable regular file via an exclusive
+/// sibling staging file, `sync_all`, pre-rename regular-target verification,
+/// `rename`, and parent-directory sync.
+pub fn write_disposable_file_atomic(
+    target: &Path,
+    allowed_exts: &[&str],
+    bytes: &[u8],
+) -> Result<(), InstallerError> {
+    validate_disposable_path(target, allowed_exts)?;
+    let stage_path = write_synced_staging(target, bytes)?;
+    if let Err(err) = validate_disposable_path(target, allowed_exts) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of staging file after target refusal"
+        )]
+        let _ = fs::remove_file(&stage_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&stage_path, target) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of staging file after rename failure"
+        )]
+        let _ = fs::remove_file(&stage_path);
+        return Err(InstallerError::Io(err.to_string()));
+    }
+    sync_parent_dir(target)
+}
+
+/// Validate a disposable JSON record output path (same forbidden-root, symlink,
+/// and non-device guards as `validate_disposable_target`, requiring `.json`).
+pub fn validate_disposable_json_target(path: &Path) -> Result<(), InstallerError> {
+    validate_disposable_path(path, &["json"])
+}
+
+/// Atomically and durably create a brand-new disposable image without ever
+/// overwriting an existing file or exposing a partial image on crash.
+pub fn write_new_disposable_file(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
+    validate_disposable_target(target)?;
+    write_new_disposable_validated(target, bytes)
+}
+
+/// Atomically and durably create a brand-new disposable `.json` record file
+/// without ever overwriting an existing file.
+pub fn write_new_disposable_json_file(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
+    validate_disposable_json_target(target)?;
+    write_new_disposable_validated(target, bytes)
+}
+
+fn write_new_disposable_validated(target: &Path, bytes: &[u8]) -> Result<(), InstallerError> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Err(InstallerError::RealDeviceTargetForbidden(
+                    target.to_string_lossy().into_owned(),
+                ));
+            }
+            return Err(InstallerError::Io(format!(
+                "refusing to overwrite existing output {}",
+                target.display()
+            )));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(InstallerError::RealDeviceTargetForbidden(
+                target.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    let stage_path = write_synced_staging(target, bytes)?;
+    let link_res = fs::hard_link(&stage_path, target);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "remove temporary staging link after atomic hard_link attempt"
+    )]
+    let _ = fs::remove_file(&stage_path);
+    link_res.map_err(|e| {
+        if matches!(
+            e.kind(),
+            ErrorKind::Unsupported | ErrorKind::PermissionDenied
+        ) || matches!(e.raw_os_error(), Some(1 | 45 | 95))
+        {
+            InstallerError::Io(format!(
+                "atomic create-new image publish requires filesystem hard-link support for {} ({e})",
+                target.display()
+            ))
+        } else {
+            InstallerError::Io(format!("publish {}: {e}", target.display()))
+        }
+    })?;
+    sync_parent_dir(target)
+}
+
+fn committed_slot_from_cold_journal(
+    image: &[u8],
+    cold_offset: usize,
+    cold_len: usize,
+) -> Result<SlotId, InstallerError> {
+    let min_len = JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES;
+    if cold_len < min_len || cold_offset.saturating_add(cold_len) > image.len() {
+        return Err(InstallerError::VerificationFailed(
+            "existing image COLD-JOURNAL partition is truncated".into(),
+        ));
+    }
+    let part = &image[cold_offset..cold_offset + cold_len];
+    let mut best: Option<(u64, SlotId)> = None;
+    for off in [JOURNAL_SEG0_OFFSET, JOURNAL_SEG1_OFFSET] {
+        let seg = &part[off..off + JOURNAL_SEGMENT_BYTES];
+        if seg[0..8] != JOURNAL_MAGIC {
+            continue;
+        }
+        let generation = u64::from_le_bytes(seg[8..16].try_into().unwrap_or([0; 8]));
+        let slot = SlotId::from_u8(seg[24])
+            .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
+        match best {
+            Some((best_gen, best_slot)) if generation == best_gen && slot != best_slot => {
+                return Err(InstallerError::VerificationFailed(
+                    "conflicting COLD-JOURNAL segments at highest generation".into(),
+                ));
+            }
+            Some((best_gen, _)) if generation < best_gen => {}
+            _ => best = Some((generation, slot)),
+        }
+    }
+    best.map(|(_, slot)| slot).ok_or_else(|| {
+        InstallerError::VerificationFailed(
+            "existing image has no readable COLD-JOURNAL segment".into(),
+        )
+    })
 }
 
 /// Hard safety guardrail (`AGENTS.md`, `fos-dv1w`): strictly refuse ANY real
@@ -470,12 +715,10 @@ pub fn install_to_disposable_image(
         return Err(InstallerError::InstallInterrupted(cut));
     }
 
-    let tmp_path = target_img.with_extension("img.staging");
-    reject_non_regular_staging(&tmp_path)?;
-
     if cut == InstallCutStage::AfterSlotAWrite {
-        // Power cut immediately after writing GPT + ESP + SLOT-A into staging, before SLOT-B
-        // or atomic swap: discard torn staging; prior target_img stays 100% intact!
+        // Power cut immediately after writing GPT + ESP + SLOT-A into an exclusive
+        // staging file, before SLOT-B or atomic swap: discard torn staging; prior
+        // target_img stays 100% intact!
         let gpt = validate_gpt_image(&built.image_bytes)
             .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
         let slot_a_end = gpt
@@ -483,11 +726,10 @@ pub fn install_to_disposable_image(
             .map(|p| p.byte_offset().saturating_add(p.byte_len()))
             .unwrap_or(built.image_bytes.len() / 2)
             .min(built.image_bytes.len());
-        fs::write(&tmp_path, &built.image_bytes[..slot_a_end])
-            .map_err(|e| InstallerError::Io(e.to_string()))?;
+        let tmp_path = write_synced_staging(target_img, &built.image_bytes[..slot_a_end])?;
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "a real power cut leaves this file too, and the next install writes over it"
+            reason = "a real power cut leaves this file too, and unique staging names prevent reuse"
         )]
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::InstallInterrupted(cut));
@@ -495,62 +737,127 @@ pub fn install_to_disposable_image(
 
     if cut == InstallCutStage::AfterSlotBWrite {
         // Power cut after writing candidate bytes into inactive SLOT-B of the existing disposable
-        // image (before flipping COLD-JOURNAL away from SLOT-A): active SLOT-A remains committed
-        // and verifiable, while a half-written inactive SLOT-B never corrupts the active slot!
-        if target_img.exists() {
-            let mut existing =
-                fs::read(target_img).map_err(|e| InstallerError::Io(e.to_string()))?;
-            let dst_gpt = validate_gpt_image(&existing)
-                .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
-            let src_gpt = validate_gpt_image(&built.image_bytes)
-                .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
-            if let (Some(dst_b), Some(src_a)) =
-                (dst_gpt.partition("SLOT-B"), src_gpt.partition("SLOT-A"))
-            {
-                let dst_start = dst_b.byte_offset();
-                let src_start = src_a.byte_offset();
-                // Write a torn prefix (half of SLOT-B) into the inactive slot only.
-                let half_len = (dst_b.byte_len().min(src_a.byte_len())) / 2;
-                existing[dst_start..dst_start + half_len]
-                    .copy_from_slice(&built.image_bytes[src_start..src_start + half_len]);
-                fs::write(&tmp_path, &existing).map_err(|e| InstallerError::Io(e.to_string()))?;
-                fs::rename(&tmp_path, target_img).map_err(|e| InstallerError::Io(e.to_string()))?;
+        // image (before flipping COLD-JOURNAL away from SLOT-A): verify COLD-JOURNAL still commits
+        // SLOT-A so an active SLOT-B is NEVER torn, then atomically replace via synced staging!
+        match fs::symlink_metadata(target_img) {
+            Ok(_) => {
+                let mut existing = read_disposable_file(target_img)?;
+                let dst_gpt = validate_gpt_image(&existing)
+                    .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
+                let cold = dst_gpt.partition("COLD-JOURNAL").ok_or_else(|| {
+                    InstallerError::VerificationFailed("existing image missing COLD-JOURNAL".into())
+                })?;
+                if committed_slot_from_cold_journal(&existing, cold.byte_offset(), cold.byte_len())?
+                    != SlotId::SlotA
+                {
+                    return Err(InstallerError::VerificationFailed(
+                        "refusing to tear SLOT-B while SLOT-B is the committed active slot".into(),
+                    ));
+                }
+                let src_gpt = validate_gpt_image(&built.image_bytes)
+                    .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
+                if let (Some(dst_b), Some(src_a)) =
+                    (dst_gpt.partition("SLOT-B"), src_gpt.partition("SLOT-A"))
+                {
+                    let dst_start = dst_b.byte_offset();
+                    let src_start = src_a.byte_offset();
+                    // Write a torn prefix (half of SLOT-B) into the inactive slot only.
+                    let half_len = (dst_b.byte_len().min(src_a.byte_len())) / 2;
+                    existing[dst_start..dst_start + half_len]
+                        .copy_from_slice(&built.image_bytes[src_start..src_start + half_len]);
+                    write_disposable_file_atomic(target_img, &["img", "raw"], &existing)?;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(InstallerError::RealDeviceTargetForbidden(
+                    target_img.to_string_lossy().into_owned(),
+                ));
             }
         }
         return Err(InstallerError::InstallInterrupted(cut));
     }
 
-    fs::write(&tmp_path, &built.image_bytes).map_err(|e| InstallerError::Io(e.to_string()))?;
+    let tmp_path = write_synced_staging(target_img, &built.image_bytes)?;
 
     if cut == InstallCutStage::AfterTempStagingBeforeSwap {
         // Power cut while staging: prior target_img stays 100% intact!
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "a real power cut leaves this file too, and the next install writes over it"
+            reason = "a real power cut leaves this file too, and unique staging names prevent reuse"
         )]
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::InstallInterrupted(cut));
     }
 
-    let sidecar_tmp = provisioning_sidecar.with_extension("json.staging");
-    reject_non_regular_staging(&sidecar_tmp)?;
-    fs::write(&sidecar_tmp, provisioning.to_canonical_json())
-        .map_err(|e| InstallerError::Io(e.to_string()))?;
+    let sidecar_bytes = provisioning.to_canonical_json();
+    let sidecar_tmp = match write_synced_staging(provisioning_sidecar, sidecar_bytes.as_bytes()) {
+        Ok(path) => path,
+        Err(err) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of image staging after sidecar staging failure"
+            )]
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
 
-    fs::rename(&tmp_path, target_img).map_err(|e| InstallerError::Io(e.to_string()))?;
+    if let Err(err) = validate_disposable_target(target_img) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of staging files after target refusal"
+        )]
+        let _ = fs::remove_file(&tmp_path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of sidecar staging file after target refusal"
+        )]
+        let _ = fs::remove_file(&sidecar_tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, target_img) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of staging files after rename failure"
+        )]
+        let _ = fs::remove_file(&tmp_path);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of sidecar staging file after rename failure"
+        )]
+        let _ = fs::remove_file(&sidecar_tmp);
+        return Err(InstallerError::Io(err.to_string()));
+    }
+    sync_parent_dir(target_img)?;
     if cut == InstallCutStage::AfterImageSwapBeforeProvisioning {
         // Power cut after atomic image swap but before external provisioning sidecar rename:
         // the complete new image layout is already intact and verifiable!
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "a real power cut leaves this file too, and the next install writes over it"
+            reason = "a real power cut leaves this file too, and unique staging names prevent reuse"
         )]
         let _ = fs::remove_file(&sidecar_tmp);
         return Err(InstallerError::InstallInterrupted(cut));
     }
+    if let Err(err) = validate_disposable_path(provisioning_sidecar, &["json"]) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of sidecar staging file after sidecar target refusal"
+        )]
+        let _ = fs::remove_file(&sidecar_tmp);
+        return Err(err);
+    }
     // Write host-specific provisioning strictly OUTSIDE the reproducible image!
-    fs::rename(&sidecar_tmp, provisioning_sidecar)
-        .map_err(|e| InstallerError::Io(e.to_string()))?;
+    if let Err(err) = fs::rename(&sidecar_tmp, provisioning_sidecar) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of sidecar staging file after rename failure"
+        )]
+        let _ = fs::remove_file(&sidecar_tmp);
+        return Err(InstallerError::Io(err.to_string()));
+    }
+    sync_parent_dir(provisioning_sidecar)?;
     Ok(())
 }
 

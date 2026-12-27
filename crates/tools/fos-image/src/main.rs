@@ -3,9 +3,14 @@
 //! Commands:
 //!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>] [--init <path> [--service <path>]]
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --qemu-esp <path> --expected-esp <hex>
+//!   fos-image build --release --arch <x86_64|aarch64> --out <path> --efi <path> --expected-efi <hex> --init <path> --expected-init <hex> [--service <path> --expected-service <hex>] --lock <path> --expected-lock <hex> --release-seed <path> --source <dir> --build-log <path> [--record-out <path>]
+//!     Release EFI builds pass `-Clink-arg=/DEBUG:NONE` (with a fixed absolute source folder and
+//!     matching toolchain path) so the PDB hash does not vary across runs. Without a PDB,
+//!     `frame_evidence.pdb_names` cannot name the functions of a panic, so the QEMU lanes keep
+//!     their normal build and only the release build gets `/DEBUG:NONE`.
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --program <path on the data volume>=<static ELF file> [--program-arg <text>]...
 //!   Any build also takes what the slot lets its programs do: [--net-sink <ip:port|:port>]... [--net-uses <u64>] [--fs-uses <u64>]
-//!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>] [--expected-service <hex>] [--expected-esp <hex>]
+//!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>] [--expected-service <hex>] [--expected-esp <hex>] [--expected-efi <hex>]
 //!   fos-image stage-trial --image <path> --arch <x86_64|aarch64> [--trial-id <u64>] [--required-boots <1..=3>] [--remaining-attempts <0..=3>] [--version <str>] [--init <path>] [--release-seed <path>] [--corrupt-candidate] [--commit]
 //!   fos-image inspect-journal --image <path> [--expected-gen <u64>] [--expected-slot <1|2>] [--expected-state <idle|staged|trial>] [--expected-remaining <u8>] [--expected-excluded <u64>]
 //!   fos-image rel01 <case-id>
@@ -18,35 +23,39 @@
 
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fos_image::bootfs::{MAX_INIT_BYTES, ProgramPin, SlotLimits, hex_encode};
 use fos_image::candidate::{
-    Arch, DEFAULT_PAYLOAD_OFFSET, ENVELOPE_TOTAL_BYTES, ImageBuildSpec, Installation, VerifyError,
-    build_guest_image, build_qemu_image, build_update, verify_candidate_image,
-    verify_candidate_slot, verify_signed_slot_in_image,
+    Arch, DEFAULT_CHANNEL_SEED, DEFAULT_PAYLOAD_OFFSET, ENVELOPE_TOTAL_BYTES, ImageBuildSpec,
+    Installation, VerifyError, build_guest_image, build_qemu_image, build_update,
+    verify_candidate_image, verify_candidate_slot, verify_signed_slot_in_image,
 };
 use fos_image::ed25519_sign::public_key_from_seed;
 use fos_image::gpt::{
-    LayoutError, QEMU_ESP_BYTES, QEMU_IMAGE_SECTORS, SECTOR_SIZE, default_partition_specs,
-    validate_gpt_image, write_gpt_tables,
+    LayoutError, MAX_RELEASE_EFI_BYTES, QEMU_ESP_BYTES, QEMU_IMAGE_SECTORS, SECTOR_SIZE,
+    default_partition_specs, validate_gpt_image, write_gpt_tables,
 };
-use fos_image::installer::{compare_image_files, validate_disposable_target};
+use fos_image::installer::{
+    compare_image_files, read_disposable_file, validate_disposable_json_target,
+    validate_disposable_target, write_disposable_file_atomic, write_new_disposable_file,
+    write_new_disposable_json_file,
+};
 use fos_image::journal::{
     ColdUpdateJournal, DebitOutcome, JOURNAL_SEG1_OFFSET, JOURNAL_SEGMENT_BYTES, JournalError,
     JournalState, SlotId,
+};
+use fos_image::release::{
+    ReleaseBuildInputs, ReleaseError, build_release_bundle, inspect_clean_git_source,
+    parse_cargo_build_log, verify_written_release_image_readback,
 };
 use fos_image::update::{
     BootResult, FormatTable, SignedChannelIndex, UpdateEngine, WarmHealthDeclaration,
 };
 use fos_kernel_crypto::sha256::{Sha256, sha256};
 
-const DEFAULT_CHANNEL_SEED: [u8; 32] = [
-    0x46, 0x4f, 0x53, 0x2d, 0x52, 0x45, 0x4c, 0x30, 0x31, 0x2d, 0x43, 0x48, 0x41, 0x4e, 0x4e, 0x45,
-    0x4c, 0x2d, 0x53, 0x45, 0x45, 0x44, 0x2d, 0x56, 0x31, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
-];
 const DEFAULT_JOURNAL_KEY: [u8; 32] = [
     0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7, 0xe8, 0x19, 0x2a, 0x3b, 0x4c, 0x5d, 0x6e, 0x7f, 0x80,
     0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0,
@@ -189,21 +198,57 @@ fn program_json(pin: Option<&ProgramPin>) -> String {
     }
 }
 
-fn cmd_build(args: &[String]) -> Result<(), String> {
+const MAX_LOCK_BYTES: usize = 4 << 20;
+const MAX_BUILD_LOG_BYTES: usize = 16 << 20;
+
+fn release_fail(err: ReleaseError) -> (u8, String) {
+    let status = if err.is_did_not_run() {
+        "did not run"
+    } else {
+        "failed"
+    };
+    let msg = err.to_string();
+    println!(
+        "{{\"status\":\"{status}\",\"command\":\"build\",\"mode\":\"release\",\"reason\":\"{}\"}}",
+        json_escape(&msg)
+    );
+    (err.exit_code(), msg)
+}
+
+fn cmd_build(args: &[String]) -> Result<(), (u8, String)> {
+    let mut release_mode = false;
     let mut arch_s: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut record_out_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
+    let mut expected_lock: Option<[u8; 32]> = None;
+    let mut efi_path: Option<PathBuf> = None;
+    let mut expected_efi: Option<[u8; 32]> = None;
     let mut init_path: Option<PathBuf> = None;
+    let mut expected_init: Option<[u8; 32]> = None;
     let mut service_path: Option<PathBuf> = None;
+    let mut expected_service: Option<[u8; 32]> = None;
     let mut program = None;
     let mut program_args = Vec::new();
     let mut esp_path = None;
     let mut esp_pin = None;
     let mut seed_path: Option<PathBuf> = None;
+    let mut source_dir: Option<PathBuf> = None;
+    let mut build_log_path: Option<PathBuf> = None;
+    let mut version_override: Option<String> = None;
+    let mut build_id_override: Option<String> = None;
+    let mut slot_generation_override: Option<u64> = None;
+    let mut rollback_counter_override: Option<u64> = None;
+    let mut security_release = false;
     let mut limits = SlotLimits::default();
     let mut i = 0usize;
+    let fail = |msg: String| (1u8, msg);
     while i < args.len() {
         match args[i].as_str() {
+            "--release" => {
+                release_mode = true;
+                i += 1;
+            }
             "--arch" if i + 1 < args.len() => {
                 arch_s = Some(args[i + 1].clone());
                 i += 2;
@@ -212,108 +257,394 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 limits.net_sinks.push(args[i + 1].clone());
                 i += 2;
             }
-            "--net-sink" => return Err("--net-sink needs ip:port or :port".into()),
+            "--net-sink" => return Err(fail("--net-sink needs ip:port or :port".into())),
             "--net-uses" if i + 1 < args.len() && limits.net_uses.is_none() => {
                 let uses = args[i + 1].parse::<u64>();
-                limits.net_uses = Some(uses.map_err(|e| format!("--net-uses: {e}"))?);
+                limits.net_uses = Some(uses.map_err(|e| fail(format!("--net-uses: {e}")))?);
                 i += 2;
             }
-            "--net-uses" => return Err("provide --net-uses once with a number".into()),
+            "--net-uses" => return Err(fail("provide --net-uses once with a number".into())),
             "--fs-uses" if i + 1 < args.len() && limits.fs_uses.is_none() => {
                 let uses = args[i + 1].parse::<u64>();
-                limits.fs_uses = Some(uses.map_err(|e| format!("--fs-uses: {e}"))?);
+                limits.fs_uses = Some(uses.map_err(|e| fail(format!("--fs-uses: {e}")))?);
                 i += 2;
             }
-            "--fs-uses" => return Err("provide --fs-uses once with a number".into()),
+            "--fs-uses" => return Err(fail("provide --fs-uses once with a number".into())),
             "--release-seed" if i + 1 < args.len() && seed_path.is_none() => {
                 seed_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--release-seed" => {
-                return Err("provide --release-seed once with a 32-byte seed file".into());
+                return Err(fail(
+                    "provide --release-seed once with a 32-byte seed file".into(),
+                ));
             }
             "--out" if i + 1 < args.len() => {
                 out_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--lock" if i + 1 < args.len() => {
+            "--record-out" if i + 1 < args.len() && record_out_path.is_none() => {
+                record_out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--record-out" => {
+                return Err(fail("provide --record-out once with a file path".into()));
+            }
+            "--lock" if i + 1 < args.len() && lock_path.is_none() => {
                 lock_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--lock" => return Err(fail("provide --lock once with a file path".into())),
+            "--expected-lock" if i + 1 < args.len() && expected_lock.is_none() => {
+                expected_lock = Some(
+                    parse_hex32(&args[i + 1]).map_err(|e| fail(format!("--expected-lock: {e}")))?,
+                );
+                i += 2;
+            }
+            "--expected-lock" => {
+                return Err(fail(
+                    "provide --expected-lock once with a 64-hex SHA-256".into(),
+                ));
+            }
+            "--efi" if i + 1 < args.len() && efi_path.is_none() => {
+                efi_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--efi" => return Err(fail("provide --efi once with a PE32+ EFI path".into())),
+            "--expected-efi" if i + 1 < args.len() && expected_efi.is_none() => {
+                expected_efi = Some(
+                    parse_hex32(&args[i + 1]).map_err(|e| fail(format!("--expected-efi: {e}")))?,
+                );
+                i += 2;
+            }
+            "--expected-efi" => {
+                return Err(fail(
+                    "provide --expected-efi once with a 64-hex SHA-256".into(),
+                ));
             }
             "--init" if i + 1 < args.len() && init_path.is_none() => {
                 init_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--init" => return Err("provide --init once with an ELF path".into()),
+            "--init" => return Err(fail("provide --init once with an ELF path".into())),
+            "--expected-init" if i + 1 < args.len() && expected_init.is_none() => {
+                expected_init = Some(
+                    parse_hex32(&args[i + 1]).map_err(|e| fail(format!("--expected-init: {e}")))?,
+                );
+                i += 2;
+            }
+            "--expected-init" => {
+                return Err(fail(
+                    "provide --expected-init once with a 64-hex SHA-256".into(),
+                ));
+            }
             "--service" if i + 1 < args.len() && service_path.is_none() => {
                 service_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--service" => return Err("provide --service once with an ELF path".into()),
+            "--service" => return Err(fail("provide --service once with an ELF path".into())),
+            "--expected-service" if i + 1 < args.len() && expected_service.is_none() => {
+                expected_service = Some(
+                    parse_hex32(&args[i + 1])
+                        .map_err(|e| fail(format!("--expected-service: {e}")))?,
+                );
+                i += 2;
+            }
+            "--expected-service" => {
+                return Err(fail(
+                    "provide --expected-service once with a 64-hex SHA-256".into(),
+                ));
+            }
+            "--source" if i + 1 < args.len() && source_dir.is_none() => {
+                source_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--source" => return Err(fail("provide --source once with a directory".into())),
+            "--build-log" if i + 1 < args.len() && build_log_path.is_none() => {
+                build_log_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--build-log" => return Err(fail("provide --build-log once with a file path".into())),
+            "--version" if i + 1 < args.len() && version_override.is_none() => {
+                version_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--build-id" if i + 1 < args.len() && build_id_override.is_none() => {
+                build_id_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--slot-generation" if i + 1 < args.len() && slot_generation_override.is_none() => {
+                let g = args[i + 1]
+                    .parse::<u64>()
+                    .map_err(|e| fail(format!("--slot-generation: {e}")))?;
+                slot_generation_override = Some(g);
+                i += 2;
+            }
+            "--rollback-counter" if i + 1 < args.len() && rollback_counter_override.is_none() => {
+                let r = args[i + 1]
+                    .parse::<u64>()
+                    .map_err(|e| fail(format!("--rollback-counter: {e}")))?;
+                rollback_counter_override = Some(r);
+                i += 2;
+            }
+            "--security-release" => {
+                security_release = true;
+                i += 1;
+            }
             "--program" if i + 1 < args.len() && program.is_none() => {
                 program = Some(args[i + 1].as_str());
                 i += 2;
             }
-            "--program" => return Err("provide --program once".into()),
+            "--program" => return Err(fail("provide --program once".into())),
             "--program-arg" if i + 1 < args.len() && program.is_some() => {
                 program_args.push(args[i + 1].clone());
                 i += 2;
             }
-            "--program-arg" => return Err("--program-arg follows --program".into()),
+            "--program-arg" => return Err(fail("--program-arg follows --program".into())),
             "--qemu-esp" if i + 1 < args.len() && esp_path.is_none() => {
                 esp_path = Some(Path::new(&args[i + 1]));
                 i += 2;
             }
             "--expected-esp" if i + 1 < args.len() && esp_pin.is_none() => {
-                esp_pin = Some(parse_hex32(&args[i + 1])?);
+                esp_pin = Some(parse_hex32(&args[i + 1]).map_err(fail)?);
                 i += 2;
             }
-            other => return Err(format!("unknown argument: {other}")),
+            other => return Err(fail(format!("unknown argument: {other}"))),
         }
     }
-    let arch = Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?)
-        .ok_or("invalid --arch (expected x86_64 or aarch64)")?;
-    let out = out_path.ok_or("missing --out")?;
-    validate_disposable_target(&out).map_err(|e| e.to_string())?;
+
+    if release_mode {
+        if esp_path.is_some() || esp_pin.is_some() {
+            return Err(release_fail(ReleaseError::InvalidArgument(
+                "--qemu-esp/--expected-esp cannot be used in --release mode; pass --efi and --expected-efi".into(),
+            )));
+        }
+        if program.is_some() || !program_args.is_empty() {
+            return Err(release_fail(ReleaseError::InvalidArgument(
+                "--program cannot be used in --release mode; pass --init and --expected-init"
+                    .into(),
+            )));
+        }
+        let arch = match arch_s.as_deref() {
+            Some(s) => Arch::from_name(s).ok_or_else(|| {
+                release_fail(ReleaseError::InvalidArgument(
+                    "invalid --arch (expected x86_64 or aarch64)".into(),
+                ))
+            })?,
+            None => return Err(release_fail(ReleaseError::MissingInput("--arch"))),
+        };
+        let out = out_path.ok_or_else(|| release_fail(ReleaseError::MissingInput("--out")))?;
+        validate_disposable_target(&out)
+            .map_err(|e| release_fail(ReleaseError::InvalidArgument(e.to_string())))?;
+        if let Some(rec_path) = record_out_path.as_deref() {
+            validate_disposable_json_target(rec_path)
+                .map_err(|e| release_fail(ReleaseError::InvalidArgument(e.to_string())))?;
+        }
+        let efi_p = efi_path.ok_or_else(|| release_fail(ReleaseError::MissingInput("--efi")))?;
+        let efi_pin = expected_efi
+            .ok_or_else(|| release_fail(ReleaseError::MissingInput("--expected-efi")))?;
+        let init_p = init_path.ok_or_else(|| release_fail(ReleaseError::MissingInput("--init")))?;
+        let init_pin = expected_init
+            .ok_or_else(|| release_fail(ReleaseError::MissingInput("--expected-init")))?;
+        let service = match (service_path, expected_service) {
+            (None, None) => None,
+            (Some(p), Some(pin)) => {
+                let bytes = read_artifact(&p, "--service", MAX_INIT_BYTES)
+                    .map_err(|e| release_fail(ReleaseError::InvalidArgument(e)))?;
+                Some((bytes, pin))
+            }
+            (Some(_), None) => {
+                return Err(release_fail(ReleaseError::MissingInput(
+                    "--expected-service",
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(release_fail(ReleaseError::MissingInput("--service")));
+            }
+        };
+        let lock_p = lock_path.ok_or_else(|| release_fail(ReleaseError::MissingInput("--lock")))?;
+        let lock_pin = expected_lock
+            .ok_or_else(|| release_fail(ReleaseError::MissingInput("--expected-lock")))?;
+        let seed_p =
+            seed_path.ok_or_else(|| release_fail(ReleaseError::MissingInput("--release-seed")))?;
+        let src_p =
+            source_dir.ok_or_else(|| release_fail(ReleaseError::MissingInput("--source")))?;
+        let log_p = build_log_path
+            .ok_or_else(|| release_fail(ReleaseError::MissingInput("--build-log")))?;
+
+        let signing_seed: [u8; 32] = read_artifact(&seed_p, "--release-seed", 32)
+            .map_err(|e| release_fail(ReleaseError::InvalidArgument(e)))?
+            .try_into()
+            .map_err(|_| {
+                release_fail(ReleaseError::InvalidArgument(
+                    "--release-seed requires exactly 32 bytes".into(),
+                ))
+            })?;
+        let lock_bytes = read_artifact(&lock_p, "--lock", MAX_LOCK_BYTES)
+            .map_err(|e| release_fail(ReleaseError::InvalidArgument(e)))?;
+        let efi_bytes = read_artifact(&efi_p, "--efi", MAX_RELEASE_EFI_BYTES)
+            .map_err(|e| release_fail(ReleaseError::InvalidArgument(e)))?;
+        let init_bytes = read_artifact(&init_p, "--init", MAX_INIT_BYTES)
+            .map_err(|e| release_fail(ReleaseError::InvalidArgument(e)))?;
+        let log_bytes = read_artifact(&log_p, "--build-log", MAX_BUILD_LOG_BYTES)
+            .map_err(|e| release_fail(ReleaseError::InvalidArgument(e)))?;
+
+        let source = inspect_clean_git_source(&src_p).map_err(release_fail)?;
+        let compiler_settings = parse_cargo_build_log(&log_bytes, arch).map_err(release_fail)?;
+
+        let mut base = default_spec(arch, lock_pin, 0x10);
+        if let Some(v) = version_override {
+            base.version = v;
+        }
+        if let Some(b) = build_id_override {
+            base.build_id = b;
+        } else {
+            base.build_id = format!("rel03-{}-release", arch.as_str());
+        }
+        if let Some(g) = slot_generation_override {
+            base.slot_generation = g;
+        }
+        if let Some(r) = rollback_counter_override {
+            base.rollback_counter = r;
+        }
+        let inputs = ReleaseBuildInputs {
+            arch,
+            efi_bytes,
+            expected_efi: efi_pin,
+            init_bytes,
+            expected_init: init_pin,
+            service,
+            lock_bytes,
+            expected_lock: lock_pin,
+            signing_seed,
+            source,
+            compiler_settings,
+            version: base.version,
+            build_id: base.build_id,
+            slot_generation: base.slot_generation,
+            rollback_counter: base.rollback_counter,
+            security_release,
+            limits,
+            journal_key: base.journal_key,
+            disk_guid: base.disk_guid,
+        };
+        let output = build_release_bundle(inputs).map_err(release_fail)?;
+        write_new_disposable_file(&out, &output.built.image_bytes).map_err(|e| {
+            release_fail(ReleaseError::BuildVerifyFailed(format!(
+                "write {}: {e}",
+                out.display()
+            )))
+        })?;
+        // Read back the finished disk image from `--out` and compare the EFI digest on ESP-A & ESP-B.
+        let on_disk = read_disposable_file(&out).map_err(|e| {
+            release_fail(ReleaseError::ReadbackMismatch(format!(
+                "read back {}: {e}",
+                out.display()
+            )))
+        })?;
+        verify_written_release_image_readback(
+            &on_disk,
+            arch,
+            output.record.kernel_efi_sha256,
+            output.record.image_sha256,
+        )
+        .map_err(release_fail)?;
+        let record_json = output.record.to_canonical_json();
+        if let Some(rec_path) = record_out_path.as_deref() {
+            let mut body = record_json.clone();
+            body.push('\n');
+            write_new_disposable_json_file(rec_path, body.as_bytes()).map_err(|e| {
+                release_fail(ReleaseError::BuildVerifyFailed(format!(
+                    "write {}: {e}",
+                    rec_path.display()
+                )))
+            })?;
+        }
+        println!("{record_json}");
+        return Ok(());
+    }
+
+    if efi_path.is_some()
+        || expected_efi.is_some()
+        || expected_init.is_some()
+        || expected_service.is_some()
+        || expected_lock.is_some()
+        || source_dir.is_some()
+        || build_log_path.is_some()
+        || record_out_path.is_some()
+    {
+        return Err(fail(
+            "release inputs (--efi/--expected-*/--source/--build-log/--record-out) require --release".into(),
+        ));
+    }
+
+    let arch = Arch::from_name(
+        arch_s
+            .as_deref()
+            .ok_or_else(|| fail("missing --arch".into()))?,
+    )
+    .ok_or_else(|| fail("invalid --arch (expected x86_64 or aarch64)".into()))?;
+    let out = out_path.ok_or_else(|| fail("missing --out".into()))?;
+    validate_disposable_target(&out).map_err(|e| fail(e.to_string()))?;
     let lock_hash = match lock_path {
-        Some(p) => sha256(&fs::read(&p).map_err(|e| format!("read lock {}: {e}", p.display()))?),
+        Some(p) => {
+            sha256(&fs::read(&p).map_err(|e| fail(format!("read lock {}: {e}", p.display())))?)
+        }
         None => sha256(include_bytes!("../../../../constellation.lock")),
     };
     let mut spec = default_spec(arch, lock_hash, 0x10);
+    if let Some(v) = version_override {
+        spec.version = v;
+    }
+    if let Some(b) = build_id_override {
+        spec.build_id = b;
+    }
+    if let Some(g) = slot_generation_override {
+        spec.slot_generation = g;
+    }
+    if let Some(r) = rollback_counter_override {
+        spec.rollback_counter = r;
+    }
+    spec.security_release = security_release;
     spec.limits = limits;
     // A throwaway release key for one run, which the dev root certifies
     // outside this tool. The default is the public REL.01 fixture.
     if let Some(path) = seed_path.as_deref() {
-        spec.signing_seed = read_artifact(path, "--release-seed", 32)?
+        spec.signing_seed = read_artifact(path, "--release-seed", 32)
+            .map_err(fail)?
             .try_into()
-            .map_err(|_| "--release-seed requires exactly 32 bytes".to_string())?;
+            .map_err(|_| fail("--release-seed requires exactly 32 bytes".to_string()))?;
         if spec.signing_seed == DEFAULT_CHANNEL_SEED {
-            return Err("--release-seed must not be the public fixture seed".into());
+            return Err(fail(
+                "--release-seed must not be the public fixture seed".into(),
+            ));
         }
     }
     spec.init_elf = init_path
         .as_deref()
         .map(|path| read_artifact(path, "--init", MAX_INIT_BYTES))
-        .transpose()?;
+        .transpose()
+        .map_err(fail)?;
     spec.service_elf = service_path
         .as_deref()
         .map(|path| read_artifact(path, "--service", MAX_INIT_BYTES))
-        .transpose()?;
+        .transpose()
+        .map_err(fail)?;
     spec.program = program
         .map(|arg| pin_program(arg, &program_args, arch))
-        .transpose()?;
+        .transpose()
+        .map_err(fail)?;
     let built = match (esp_path, esp_pin) {
         (None, None) => build_guest_image(&spec),
         (Some(path), Some(pin)) => {
-            let esp = read_artifact(path, "--qemu-esp", QEMU_ESP_BYTES)?;
+            let esp = read_artifact(path, "--qemu-esp", QEMU_ESP_BYTES).map_err(fail)?;
             build_qemu_image(&spec, &esp, pin)
         }
-        _ => return Err("use --qemu-esp with --expected-esp".into()),
+        _ => return Err(fail("use --qemu-esp with --expected-esp".into())),
     }
-    .map_err(|e| e.to_string())?;
-    fs::File::create_new(&out)
-        .and_then(|mut file| file.write_all(&built.image_bytes))
-        .map_err(|e| format!("write {}: {e}", out.display()))?;
+    .map_err(|e| fail(e.to_string()))?;
+    write_new_disposable_file(&out, &built.image_bytes)
+        .map_err(|e| fail(format!("write {}: {e}", out.display())))?;
     println!(
         "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"release_public_key\":\"{}\",\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{},\"service_sha256\":{},\"program\":{}}}",
         arch.as_str(),
@@ -339,6 +670,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut expected_init = None;
     let mut expected_service = None;
     let mut expected_esp = None;
+    let mut expected_efi = None;
     let mut min_floor = 1u64;
     let mut release_key = None;
     let mut i = 0usize;
@@ -377,6 +709,11 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 expected_esp = Some(parse_hex32(&args[i + 1])?);
                 i += 2;
             }
+            "--expected-efi" if i + 1 < args.len() && expected_efi.is_none() => {
+                expected_efi = Some(parse_hex32(&args[i + 1])?);
+                i += 2;
+            }
+            "--expected-efi" => return Err("provide --expected-efi once with a SHA-256".into()),
             "--min-floor" if i + 1 < args.len() => {
                 min_floor = args[i + 1]
                     .parse::<u64>()
@@ -410,12 +747,15 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         if expected_esp.is_some_and(|pin| v.qemu_esp_sha256 != Some(pin)) {
             return Err(VerifyError::EspMismatch);
         }
+        if expected_efi.is_some_and(|pin| v.release_efi_sha256 != Some(pin)) {
+            return Err(VerifyError::EspMismatch);
+        }
         Ok(v)
     });
     match verified {
         Ok(v) => {
             println!(
-                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{},\"service_sha256\":{},\"program\":{}}}",
+                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\",\"kernel_efi_sha256\":{},\"init_sha256\":{},\"service_sha256\":{},\"program\":{}}}",
                 v.arch.as_str(),
                 hex_encode(&v.layout_identity),
                 hex_encode(&v.payload_sha256),
@@ -423,6 +763,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 v.rollback_counter,
                 v.bootfs_entry_count,
                 hex_encode(&v.sidecar.bootfs_root_blake3),
+                init_json(v.release_efi_sha256),
                 init_json(v.init.map(|init| init.sha256)),
                 init_json(v.service.map(|service| service.sha256)),
                 program_json(v.program.as_ref()),
@@ -887,7 +1228,8 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
     };
     let pub_key = public_key_from_seed(&signing_seed);
 
-    let mut disk = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut disk =
+        read_disposable_file(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let gpt = validate_gpt_image(&disk).map_err(|e| e.to_string())?;
     let slot_a = verify_candidate_image(
         &disk,
@@ -1025,7 +1367,8 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
         disk[bad_off] ^= 0x01;
     }
 
-    fs::write(&path, &disk).map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_disposable_file_atomic(&path, &["img", "raw"], &disk)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     let sector_digest = journal.sector_digest(&DEFAULT_JOURNAL_KEY);
     let partition_map = partition_map_digest(&disk)?;
     let (committed_env, candidate_env) = if commit_slot_b {
@@ -1283,8 +1626,16 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args[1] == "build" {
+        return match cmd_build(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((code, msg)) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(code)
+            }
+        };
+    }
     let res = match args[1].as_str() {
-        "build" => cmd_build(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
         "stage-trial" => cmd_stage_trial(&args[2..]),
         "inspect-journal" => cmd_inspect_journal(&args[2..]),

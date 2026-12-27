@@ -52,17 +52,109 @@ class Rel03UnitTests(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def _make_release_record(
+        self,
+        arch: str,
+        *,
+        opt_level: str = "3",
+        codegen_units: str = "1",
+        remap_path_prefix: str = "/src=/fos",
+        lto: str = "fat",
+        link_args: str = "/DEBUG:NONE",
+        source_dir: str = "/work/crates/frame/fos-boot",
+        efi_bytes: bytes | None = None,
+    ) -> dict[str, Any]:
+        target = f"{arch}-unknown-uefi"
+        esp_path = "EFI/BOOT/BOOTX64.EFI" if arch == "x86_64" else "EFI/BOOT/BOOTAA64.EFI"
+        efi_sha = (
+            rel03.sha256_bytes(efi_bytes)
+            if efi_bytes is not None
+            else rel03.sha256_bytes(f"efi-kernel-{arch}".encode("utf-8"))
+        )
+        efi_len = len(efi_bytes) if efi_bytes is not None else 4096
+        return {
+            "schema": 1,
+            "status": "passed",
+            "command": "build",
+            "mode": "release",
+            "arch": arch,
+            "target": target,
+            "kernel": {
+                "role": "efi_kernel",
+                "esp_path": esp_path,
+                "sha256": efi_sha,
+                "bytes": efi_len,
+                "esp_a_sha256": rel03.sha256_bytes(f"esp-a-{arch}".encode("utf-8")),
+                "esp_b_sha256": rel03.sha256_bytes(f"esp-b-{arch}".encode("utf-8")),
+                "readback_verified": True,
+            },
+            "slot_elf": {
+                "sha256": rel03.sha256_bytes(f"slot-placeholder-{arch}".encode("utf-8")),
+                "executed": False,
+                "status": "placeholder_not_started",
+            },
+            "compiler_settings": {
+                "source": "cargo_build_verbose_rustc",
+                "build_log_sha256": rel03.sha256_bytes(
+                    f"{target}:{opt_level}:{codegen_units}:{remap_path_prefix}:{lto}:{link_args}:{source_dir}".encode("utf-8")
+                ),
+                "crate_name": "fos_boot",
+                "rustc_lines_total": 3,
+                "fos_boot_rustc_lines": 2,
+                "target": target,
+                "opt_level": opt_level,
+                "codegen_units": codegen_units,
+                "remap_path_prefix": remap_path_prefix,
+                "lto": lto,
+                "link_args": link_args,
+                "source_dir": source_dir,
+            },
+        }
+
+    def _make_test_pe32_plus_efi(self, arch: str, rdata_payload: bytes) -> bytes:
+        machine = 0x8664 if arch == "x86_64" else 0xAA64
+        pe_off = 0x80
+        opt_size = 240
+        sec_off = pe_off + 24 + opt_size
+        text_off, text_size = 0x200, 0x200
+        rdata_off, rdata_size = 0x400, 0x200
+        buf = bytearray(rdata_off + rdata_size)
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, pe_off)
+        buf[pe_off:pe_off + 4] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", buf, pe_off + 4, machine, 2, 0, 0, 0, opt_size, 0x0022)
+        struct.pack_into("<H", buf, pe_off + 24, 0x020B)
+        struct.pack_into("<H", buf, pe_off + 24 + 68, 10)
+        buf[sec_off:sec_off + 8] = b".text\0\0\0"
+        struct.pack_into("<IIII", buf, sec_off + 8, text_size, 0x1000, text_size, text_off)
+        buf[sec_off + 40:sec_off + 48] = b".rdata\0\0"
+        struct.pack_into("<IIII", buf, sec_off + 48, rdata_size, 0x2000, rdata_size, rdata_off)
+        buf[text_off:text_off + 8] = b"TEXTBODY"
+        buf[rdata_off:rdata_off + len(rdata_payload)] = rdata_payload
+        return bytes(buf)
+
+    def _default_release_records(self, **overrides: Any) -> dict[str, dict[str, Any]]:
+        return {
+            "guest-x86_64.img": self._make_release_record("x86_64", **overrides),
+            "guest-aarch64.img": self._make_release_record("aarch64", **overrides),
+        }
+
     def test_clean_dsr_release_assembles_and_verifies(self) -> None:
         bundle = self.tmp / "clean"
-        asm = rel03.assemble_dsr_release(bundle, build_id="dsr-2026-001", source_commit="abc123")
+        recs = self._default_release_records()
+        asm = rel03.assemble_dsr_release(
+            bundle, build_id="dsr-2026-001", source_commit="abc123", release_records=recs
+        )
         self.assertEqual(asm["status"], "passed")
         self.assertTrue(asm["fixture_complete"])
         self.assertFalse(asm["published"])
         self.assertFalse(asm["qualified_g2"])
-        ver = rel03.verify_dsr_release(bundle)
+        ver = rel03.verify_dsr_release(bundle, release_records=recs)
         self.assertEqual(ver["status"], "passed")
         self.assertEqual(ver["missing_artifacts"], [])
         self.assertEqual(ver["verified_artifacts"], list(rel03.REQUIRED_ARTIFACTS))
+        self.assertEqual(ver["compiler_settings"]["guest-x86_64.img"]["codegen_units"], "1")
+        self.assertEqual(ver["compiler_settings"]["guest-aarch64.img"]["remap_path_prefix"], "/src=/fos")
         self.assertTrue(ver["fixture_complete"])
         self.assertFalse(ver["published"])
         self.assertFalse(ver["qualified_g2"])
@@ -80,6 +172,7 @@ class Rel03UnitTests(unittest.TestCase):
             build_id="dsr-2026-002",
             source_commit="abc123",
             omit_artifacts=("installer.img",),
+            release_records=self._default_release_records(),
         )
         self.assertEqual(asm["status"], "failed")
         self.assertFalse(asm["published"])
@@ -94,8 +187,9 @@ class Rel03UnitTests(unittest.TestCase):
     def test_fos_xbbp_valid_checksum_paired_with_other_build_signature_rejected(self) -> None:
         b1 = self.tmp / "build1"
         b2 = self.tmp / "build2"
-        rel03.assemble_dsr_release(b1, build_id="dsr-build-A", source_commit="abc123")
-        rel03.assemble_dsr_release(b2, build_id="dsr-build-B", source_commit="abc123")
+        recs = self._default_release_records()
+        rel03.assemble_dsr_release(b1, build_id="dsr-build-A", source_commit="abc123", release_records=recs)
+        rel03.assemble_dsr_release(b2, build_id="dsr-build-B", source_commit="abc123", release_records=recs)
         # Keep build A's valid artifact AND valid .sha256 checksum intact, and pair it
         # with a cryptographically valid signature minted under build B!
         sig_b = json.loads((b2 / "fos-sdk.tar.sig.json").read_text(encoding="utf-8"))
@@ -122,6 +216,7 @@ class Rel03UnitTests(unittest.TestCase):
             build_id="dsr-gha",
             source_commit="abc123",
             provenance_tool="github-actions-ubuntu-latest",
+            release_records=self._default_release_records(),
         )
         self.assertEqual(asm["status"], "failed")
         self.assertFalse(asm["published"])
@@ -131,7 +226,9 @@ class Rel03UnitTests(unittest.TestCase):
 
     def test_tampered_build_witness_provenance_and_leaves_rejected(self) -> None:
         bundle = self.tmp / "bw-tamper"
-        rel03.assemble_dsr_release(bundle, build_id="dsr-bw", source_commit="abc123")
+        rel03.assemble_dsr_release(
+            bundle, build_id="dsr-bw", source_commit="abc123", release_records=self._default_release_records()
+        )
         bw_path = bundle / "build_witness.json"
         bw_doc = json.loads(bw_path.read_text(encoding="utf-8"))
         bw_doc["provenance_tool"] = "github-actions"
@@ -149,14 +246,15 @@ class Rel03UnitTests(unittest.TestCase):
 
     def test_tampered_evidence_and_empty_qualification_table_rejected(self) -> None:
         bundle = self.tmp / "ev-tamper"
-        rel03.assemble_dsr_release(bundle, build_id="dsr-ev", source_commit="abc123")
+        recs = self._default_release_records()
+        rel03.assemble_dsr_release(bundle, build_id="dsr-ev", source_commit="abc123", release_records=recs)
         (bundle / "constellation.lock").write_bytes(b"tampered-lock\n")
         ver = rel03.verify_dsr_release(bundle)
         self.assertEqual(ver["status"], "failed")
         self.assertEqual(ver["error_code"], "EvidenceFileDigestMismatch")
 
         bundle2 = self.tmp / "qual-empty"
-        rel03.assemble_dsr_release(bundle2, build_id="dsr-q", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle2, build_id="dsr-q", source_commit="abc123", release_records=recs)
         qpath = bundle2 / "qualification_table.json"
         qdoc = json.loads(qpath.read_text(encoding="utf-8"))
         qdoc["rows"] = []
@@ -173,8 +271,9 @@ class Rel03UnitTests(unittest.TestCase):
         self.assertEqual(ver2["error_code"], "IncompleteQualificationTable")
 
     def test_malformed_json_fails_closed(self) -> None:
+        recs = self._default_release_records()
         bundle = self.tmp / "bad-json"
-        rel03.assemble_dsr_release(bundle, build_id="dsr-j", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle, build_id="dsr-j", source_commit="abc123", release_records=recs)
         (bundle / "release_manifest.json").write_text("{truncated", encoding="utf-8")
         ver = rel03.verify_dsr_release(bundle)
         self.assertEqual(ver["status"], "failed")
@@ -182,7 +281,7 @@ class Rel03UnitTests(unittest.TestCase):
 
         # Missing required manifest fields fail closed instead of raising KeyError.
         bundle_missing = self.tmp / "missing-field"
-        rel03.assemble_dsr_release(bundle_missing, build_id="dsr-mf", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_missing, build_id="dsr-mf", source_commit="abc123", release_records=recs)
         mpath = bundle_missing / "release_manifest.json"
         mdoc = json.loads(mpath.read_text(encoding="utf-8"))
         del mdoc["envelope"]["build_id"]
@@ -194,7 +293,7 @@ class Rel03UnitTests(unittest.TestCase):
 
         # Extra unverified artifact entries in manifest fail closed.
         bundle_extra = self.tmp / "extra-art"
-        rel03.assemble_dsr_release(bundle_extra, build_id="dsr-ex", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_extra, build_id="dsr-ex", source_commit="abc123", release_records=recs)
         epath = bundle_extra / "release_manifest.json"
         edoc = json.loads(epath.read_text(encoding="utf-8"))
         edoc["envelope"]["artifacts"]["rogue.bin"] = "0" * 64
@@ -206,7 +305,7 @@ class Rel03UnitTests(unittest.TestCase):
 
         # Trailing garbage in .sha256 sidecar fails closed.
         bundle_sha = self.tmp / "bad-sha"
-        rel03.assemble_dsr_release(bundle_sha, build_id="dsr-sha", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_sha, build_id="dsr-sha", source_commit="abc123", release_records=recs)
         spath = bundle_sha / "fos-sdk.tar.sha256"
         spath.write_text(spath.read_text(encoding="utf-8").strip() + " extra\n", encoding="utf-8")
         ver_sha = rel03.verify_dsr_release(bundle_sha)
@@ -215,7 +314,7 @@ class Rel03UnitTests(unittest.TestCase):
 
         # Non-ASCII signature fails closed instead of crashing hmac.compare_digest.
         bundle_uni = self.tmp / "uni-sig"
-        rel03.assemble_dsr_release(bundle_uni, build_id="dsr-uni", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_uni, build_id="dsr-uni", source_commit="abc123", release_records=recs)
         upath = bundle_uni / "release_manifest.json"
         udoc = json.loads(upath.read_text(encoding="utf-8"))
         udoc["signature"] = "é" * 64
@@ -224,7 +323,7 @@ class Rel03UnitTests(unittest.TestCase):
 
         # Null provenance_tool fails closed as PolicyViolation instead of coercing to "none".
         bundle_np = self.tmp / "null-prov"
-        rel03.assemble_dsr_release(bundle_np, build_id="dsr-np", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_np, build_id="dsr-np", source_commit="abc123", release_records=recs)
         npath = bundle_np / "release_manifest.json"
         ndoc = json.loads(npath.read_text(encoding="utf-8"))
         ndoc["envelope"]["provenance_tool"] = None
@@ -234,7 +333,7 @@ class Rel03UnitTests(unittest.TestCase):
 
         # Duplicate qualification criteria cannot shadow an earlier did-not-run row.
         bundle_dup = self.tmp / "dup-qual"
-        rel03.assemble_dsr_release(bundle_dup, build_id="dsr-dup", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_dup, build_id="dsr-dup", source_commit="abc123", release_records=recs)
         dqpath = bundle_dup / "qualification_table.json"
         dqdoc = json.loads(dqpath.read_text(encoding="utf-8"))
         dqdoc["rows"].insert(0, {"criterion": "artifact:fos-sdk.tar", "verdict": "did not run"})
@@ -250,12 +349,12 @@ class Rel03UnitTests(unittest.TestCase):
         # Duplicate JSON keys, symlinked artifacts, rogue evidence_files, multi-line .sha256,
         # and fixture-signed qualifies_production_release=True must all fail closed.
         bundle_dupkey = self.tmp / "dup-json-key"
-        rel03.assemble_dsr_release(bundle_dupkey, build_id="dsr-dk", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_dupkey, build_id="dsr-dk", source_commit="abc123", release_records=recs)
         (bundle_dupkey / "release_manifest.json").write_text('{"envelope":{},"envelope":{},"signature":"x"}', encoding="utf-8")
         self.assertEqual(rel03.verify_dsr_release(bundle_dupkey)["error_code"], "MalformedManifest")
 
         bundle_sym = self.tmp / "sym-art"
-        rel03.assemble_dsr_release(bundle_sym, build_id="dsr-sym", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_sym, build_id="dsr-sym", source_commit="abc123", release_records=recs)
         ext_target = self.tmp / "external-payload"
         ext_target.write_bytes((bundle_sym / "fos-sdk.tar").read_bytes())
         (bundle_sym / "fos-sdk.tar").unlink()
@@ -263,13 +362,13 @@ class Rel03UnitTests(unittest.TestCase):
         self.assertEqual(rel03.verify_dsr_release(bundle_sym)["error_code"], "SymlinkNotPermitted")
 
         bundle_ml = self.tmp / "multiline-sha"
-        rel03.assemble_dsr_release(bundle_ml, build_id="dsr-ml", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_ml, build_id="dsr-ml", source_commit="abc123", release_records=recs)
         sha_hex = rel03.sha256_file(bundle_ml / "fos-sdk.tar")
         (bundle_ml / "fos-sdk.tar.sha256").write_text(f"{sha_hex}\nfos-sdk.tar\n", encoding="utf-8")
         self.assertEqual(rel03.verify_dsr_release(bundle_ml)["error_code"], "ChecksumMismatch")
 
         bundle_ev = self.tmp / "extra-ev"
-        rel03.assemble_dsr_release(bundle_ev, build_id="dsr-eev", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_ev, build_id="dsr-eev", source_commit="abc123", release_records=recs)
         evpath = bundle_ev / "release_manifest.json"
         evdoc = json.loads(evpath.read_text(encoding="utf-8"))
         evdoc["envelope"]["evidence_files"]["rogue.toml"] = "0" * 64
@@ -278,13 +377,210 @@ class Rel03UnitTests(unittest.TestCase):
         self.assertEqual(rel03.verify_dsr_release(bundle_ev)["error_code"], "UnexpectedEvidenceEntry")
 
         bundle_prod = self.tmp / "dishonest-prod"
-        rel03.assemble_dsr_release(bundle_prod, build_id="dsr-prod", source_commit="abc123")
+        rel03.assemble_dsr_release(bundle_prod, build_id="dsr-prod", source_commit="abc123", release_records=recs)
         ppath = bundle_prod / "release_manifest.json"
         pdoc = json.loads(ppath.read_text(encoding="utf-8"))
         pdoc["envelope"]["qualifies_production_release"] = True
         pdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, pdoc["envelope"])
         ppath.write_text(json.dumps(pdoc), encoding="utf-8")
         self.assertEqual(rel03.verify_dsr_release(bundle_prod)["error_code"], "DishonestReleaseQualification")
+
+    def test_fos_xfzvr_compiler_settings_from_release_record_fail_when_missing_unset_or_changed(self) -> None:
+        # 1. Hardcoded EXPECTED_BUILD_WITNESS_ENV constant must no longer exist.
+        self.assertFalse(hasattr(rel03, "EXPECTED_BUILD_WITNESS_ENV"))
+
+        # 2. Omitting release_records fails closed in both fixture and candidate assembly.
+        asm_no_rec = rel03.assemble_dsr_release(
+            self.tmp / "no-rec", build_id="dsr-norec", source_commit="abc123", release_records=None
+        )
+        self.assertEqual(asm_no_rec["status"], "failed")
+        self.assertEqual(asm_no_rec["error_code"], "MissingCompilerSettings")
+
+        commit, tree, dsr_inv, inputs, ledgers = self._candidate_fixture_inputs()
+        tc = {"rustc": "rustc 1.90.0-nightly", "host": "aarch64-apple-darwin"}
+        targets = ["x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+        cand_no_rec = rel03.assemble_candidate_release(
+            self.tmp / "cand-no-rec", build_id="dsr-cnorec", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers, release_records=None,
+        )
+        self.assertEqual(cand_no_rec["status"], "failed")
+        self.assertEqual(cand_no_rec["error_code"], "MissingCompilerSettings")
+
+        # 3. Record with empty/missing compiler_settings fails closed.
+        bad_empty = self._default_release_records()
+        del bad_empty["guest-x86_64.img"]["compiler_settings"]
+        asm_empty = rel03.assemble_dsr_release(
+            self.tmp / "empty-cs", build_id="dsr-ecs", source_commit="abc123", release_records=bad_empty
+        )
+        self.assertEqual(asm_empty["status"], "failed")
+        self.assertEqual(asm_empty["error_code"], "MissingCompilerSettings")
+
+        # 4. Release record with an unset required setting ("not set") or wrong codegen_units fails
+        #    and reports the exact observed settings found.
+        for label, overrides, bad_field in (
+            ("cgu-not-set", {"codegen_units": "not set"}, "codegen_units"),
+            ("cgu-16", {"codegen_units": "16"}, "codegen_units"),
+            ("remap-not-set", {"remap_path_prefix": "not set"}, "remap_path_prefix"),
+            ("opt-not-set", {"opt_level": "not set"}, "opt_level"),
+            ("debug-none-missing", {"link_args": "not set"}, "link_args"),
+            ("debug-none-wrong", {"link_args": "/BREPRO"}, "link_args"),
+        ):
+            recs_bad = self._default_release_records(**overrides)
+            bdir = self.tmp / f"noncompliant-{label}"
+            asm_nc = rel03.assemble_dsr_release(
+                bdir, build_id=f"dsr-{label}", source_commit="abc123", release_records=recs_bad
+            )
+            self.assertEqual(asm_nc["status"], "failed", label)
+            self.assertEqual(asm_nc["error_code"], "CompilerSettingsNonCompliant", label)
+            self.assertEqual(
+                asm_nc["compiler_settings"]["guest-x86_64.img"][bad_field],
+                overrides[bad_field],
+            )
+            self.assertTrue(any(f["field"] == bad_field for f in asm_nc["compiler_settings_findings"]))
+
+            cdir = self.tmp / f"cand-noncompliant-{label}"
+            cand_nc = rel03.assemble_candidate_release(
+                cdir, build_id=f"cand-{label}", source_commit=commit, source_tree=tree,
+                dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+                artifact_inputs=inputs, ledger_paths=ledgers, release_records=recs_bad,
+            )
+            self.assertEqual(cand_nc["status"], "failed", label)
+            self.assertTrue(any(f["error_code"] == "CompilerSettingsNonCompliant" for f in cand_nc["failures"]))
+            ver_nc = rel03.verify_candidate_release(cdir)
+            self.assertEqual(ver_nc["status"], "failed", label)
+            self.assertEqual(ver_nc["error_code"], "CompilerSettingsNonCompliant", label)
+            self.assertEqual(
+                ver_nc["compiler_settings"]["guest-x86_64.img"][bad_field],
+                overrides[bad_field],
+            )
+
+        # 5. Changing ANY setting between assembly and verification fails closed!
+        good_recs = self._default_release_records()
+        clean_b = self.tmp / "clean-cs-diff"
+        rel03.assemble_dsr_release(clean_b, build_id="dsr-diff", source_commit="abc123", release_records=good_recs)
+        ver_with_rec = rel03.verify_dsr_release(clean_b, release_records=good_recs)
+        self.assertEqual(ver_with_rec["status"], "passed")
+        self.assertEqual(ver_with_rec["compiler_settings_compared_with"], "release_record")
+        self.assertIn("release_record", ver_with_rec["reason"])
+        ver_without_rec = rel03.verify_dsr_release(clean_b)
+        self.assertEqual(ver_without_rec["status"], "passed")
+        self.assertEqual(ver_without_rec["compiler_settings_compared_with"], "nothing")
+        self.assertIn("nothing", ver_without_rec["reason"])
+        for field, new_val in (
+            ("lto", "thin"),
+            ("opt_level", "s"),
+            ("remap_path_prefix", "/other=/fos"),
+            ("codegen_units", "4"),
+            ("link_args", "/DEBUG:NONE; /BREPRO"),
+            ("source_dir", "/other/crates/frame/fos-boot"),
+        ):
+            changed_recs = self._default_release_records(**{field: new_val})
+            ver_diff = rel03.verify_dsr_release(clean_b, release_records=changed_recs)
+            self.assertEqual(ver_diff["status"], "failed", field)
+            self.assertEqual(ver_diff["error_code"], "CompilerSettingsMismatch", field)
+            self.assertEqual(ver_diff["compiler_settings_compared_with"], "release_record", field)
+            self.assertIn("release_record", ver_diff["reason"], field)
+
+        # Mutating a single setting directly inside build_witness.json breaks Merkle leaf verification!
+        bw_p = clean_b / "build_witness.json"
+        bw_orig = bw_p.read_text(encoding="utf-8")
+        bw_mut = json.loads(bw_orig)
+        bw_mut["compiler_settings"]["guest-x86_64.img"]["lto"] = "thin"
+        bw_p.write_text(json.dumps(bw_mut), encoding="utf-8")
+        ver_mut = rel03.verify_dsr_release(clean_b)
+        self.assertEqual(ver_mut["status"], "failed")
+        self.assertEqual(ver_mut["error_code"], "BuildWitnessLeavesMismatch")
+
+        # Replacing compiler_settings with legacy hardcoded env constant fails closed!
+        bw_legacy = json.loads(bw_orig)
+        del bw_legacy["compiler_settings"]
+        bw_legacy["env"] = {"CARGO_INCREMENTAL": "0", "SOURCE_DATE_EPOCH": "0", "remap_path_prefix": True, "codegen_units": 1}
+        bw_p.write_text(json.dumps(bw_legacy), encoding="utf-8")
+        self.assertEqual(rel03.verify_dsr_release(clean_b)["error_code"], "ConstantBuildWitnessEnvRejected")
+
+        # Removing compiler_settings entirely fails closed!
+        del bw_legacy["env"]
+        bw_p.write_text(json.dumps(bw_legacy), encoding="utf-8")
+        self.assertEqual(rel03.verify_dsr_release(clean_b)["error_code"], "MissingCompilerSettings")
+
+        # Same check on candidate bundle: verdict reports compared_with (release_record vs nothing)
+        # and changing a setting in payload_commitment vs build_witness or record fails!
+        clean_c = self.tmp / "cand-cs-diff"
+        rel03.assemble_candidate_release(
+            clean_c, build_id="cand-diff", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers, release_records=good_recs,
+        )
+        ver_c_rec = rel03.verify_candidate_release(clean_c, release_records=good_recs)
+        self.assertEqual(ver_c_rec["status"], "passed")
+        self.assertEqual(ver_c_rec["compiler_settings_compared_with"], "release_record")
+        self.assertIn("release_record", ver_c_rec["reason"])
+        ver_c_none = rel03.verify_candidate_release(clean_c)
+        self.assertEqual(ver_c_none["status"], "passed")
+        self.assertEqual(ver_c_none["compiler_settings_compared_with"], "nothing")
+        self.assertIn("nothing", ver_c_none["reason"])
+        ver_c_diff = rel03.verify_candidate_release(
+            clean_c, release_records=self._default_release_records(lto="thin")
+        )
+        self.assertEqual(ver_c_diff["status"], "failed")
+        self.assertEqual(ver_c_diff["error_code"], "CompilerSettingsMismatch")
+        self.assertEqual(ver_c_diff["compiler_settings_compared_with"], "release_record")
+        self.assertIn("release_record", ver_c_diff["reason"])
+
+        # 6. Release record claiming slot_elf == kernel or executed=True is rejected.
+        conflated = self._default_release_records()
+        conflated["guest-x86_64.img"]["slot_elf"]["sha256"] = conflated["guest-x86_64.img"]["kernel"]["sha256"]
+        asm_conf = rel03.assemble_dsr_release(
+            self.tmp / "conflated-slot", build_id="dsr-conf", source_commit="abc123", release_records=conflated
+        )
+        self.assertEqual(asm_conf["status"], "failed")
+        self.assertEqual(asm_conf["error_code"], "MissingCompilerSettings")
+
+        # 7. Comparing two release records:
+        #    - Different source_dir -> named finding "different source folder", never unexplained "not reproducible".
+        efi_a = self._make_test_pe32_plus_efi("x86_64", b"PDBHASH_AAAAAAAA")
+        efi_b = self._make_test_pe32_plus_efi("x86_64", b"PDBHASH_BBBBBBBB")
+        rec_dir_a = self._make_release_record("x86_64", source_dir="/tree-a/crates/frame/fos-boot", efi_bytes=efi_a)
+        rec_dir_b = self._make_release_record("x86_64", source_dir="/tree-b/crates/frame/fos-boot", efi_bytes=efi_b)
+        cmp_diff_dir = rel03.compare_release_records(rec_dir_a, rec_dir_b, efi_a=efi_a, efi_b=efi_b)
+        self.assertEqual(cmp_diff_dir["status"], "failed")
+        self.assertEqual(cmp_diff_dir["error_code"], "DifferentSourceFolder")
+        self.assertEqual(cmp_diff_dir["finding"], "different source folder")
+        self.assertIsNone(cmp_diff_dir["reproducible"])
+
+        #    - Missing source_dir ("not set") -> named finding "missing source folder".
+        rec_no_dir = self._make_release_record("x86_64", source_dir="not set", efi_bytes=efi_a)
+        cmp_no_dir = rel03.compare_release_records(rec_dir_a, rec_no_dir, efi_a=efi_a, efi_b=efi_a)
+        self.assertEqual(cmp_no_dir["status"], "failed")
+        self.assertEqual(cmp_no_dir["error_code"], "MissingSourceFolder")
+        self.assertEqual(cmp_no_dir["finding"], "missing source folder")
+
+        #    - Same source_dir + 8 differing bytes in .rdata -> names ".rdata" and exact file offset!
+        rec_same_a = self._make_release_record("x86_64", source_dir="/fixed/crates/frame/fos-boot", efi_bytes=efi_a)
+        rec_same_b = self._make_release_record("x86_64", source_dir="/fixed/crates/frame/fos-boot", efi_bytes=efi_b)
+        cmp_rdata = rel03.compare_release_records(rec_same_a, rec_same_b, efi_a=efi_a, efi_b=efi_b)
+        self.assertEqual(cmp_rdata["status"], "failed")
+        self.assertEqual(cmp_rdata["error_code"], "EfiBytesDiffer")
+        self.assertEqual(cmp_rdata["first_diff_section"], ".rdata")
+        self.assertEqual(cmp_rdata["first_diff_offset"], 0x400 + 8)
+        rdata_sec = next(s for s in cmp_rdata["pe_diff"]["sections"] if s["name"] == ".rdata")
+        self.assertEqual(rdata_sec["differing_bytes"], 8)
+        self.assertEqual(rdata_sec["first_file_offset"], 0x400 + 8)
+
+        #    - Same source_dir + identical EFI + compliant flags (/DEBUG:NONE, cgu=1, remap) -> passes!
+        cmp_ok = rel03.compare_release_records(rec_same_a, rec_same_a, efi_a=efi_a, efi_b=efi_a)
+        self.assertEqual(cmp_ok["status"], "passed")
+        self.assertTrue(cmp_ok["identical"])
+
+        #    - Same source_dir + identical EFI WITHOUT /DEBUG:NONE -> fails CompilerSettingsNonCompliant!
+        rec_no_dbg = self._make_release_record(
+            "x86_64", source_dir="/fixed/crates/frame/fos-boot", link_args="not set", efi_bytes=efi_a
+        )
+        cmp_no_dbg = rel03.compare_release_records(rec_no_dbg, rec_no_dbg, efi_a=efi_a, efi_b=efi_a)
+        self.assertEqual(cmp_no_dbg["status"], "failed")
+        self.assertEqual(cmp_no_dbg["error_code"], "CompilerSettingsNonCompliant")
+        self.assertTrue(any(f["field"] == "link_args" for f in cmp_no_dbg["compiler_settings_findings"]))
 
     def _make_valid_gpt(self, path: Path, salt: bytes) -> Path:
         buf = bytearray(524_288)
@@ -405,11 +701,13 @@ class Rel03UnitTests(unittest.TestCase):
 
         # 1. All 6 real payloads with unavailable signing boundary -> verifies cleanly with
         #    local=True, signed=False, published=False, qualified_g2=False, qualified_production_release=False!
+        recs = self._default_release_records()
         out_u = self.tmp / "cand-unsigned"
         asm_u = rel03.assemble_candidate_release(
             out_u, build_id="dsr-cand-unsigned", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
             artifact_inputs=inputs, ledger_paths=ledgers, signing_boundary="unavailable",
+            release_records=recs,
         )
         self.assertEqual(asm_u["status"], "passed")
         self.assertTrue(asm_u["local"])
@@ -418,7 +716,7 @@ class Rel03UnitTests(unittest.TestCase):
         self.assertFalse(asm_u["published"])
         self.assertFalse(asm_u["qualified_g2"])
         self.assertFalse(asm_u["qualified_production_release"])
-        ver_u = rel03.verify_candidate_release(out_u)
+        ver_u = rel03.verify_candidate_release(out_u, release_records=recs)
         self.assertEqual(ver_u["status"], "passed")
         self.assertFalse(ver_u["signed"])
         self.assertFalse(ver_u["published"])
@@ -432,13 +730,14 @@ class Rel03UnitTests(unittest.TestCase):
             out_s, build_id="dsr-cand-signed", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
             artifact_inputs=inputs, ledger_paths=ledgers, signing_boundary="authorized", signing_key=auth_key,
+            release_records=recs,
         )
         self.assertEqual(asm_s["status"], "passed")
         self.assertTrue(asm_s["signed"])
         self.assertFalse(asm_s["qualified_g2"])
         self.assertFalse(asm_s["published"])
         self.assertFalse(asm_s["qualified_production_release"])
-        ver_s = rel03.verify_candidate_release(out_s, signing_key=auth_key)
+        ver_s = rel03.verify_candidate_release(out_s, signing_key=auth_key, release_records=recs)
         self.assertEqual(ver_s["status"], "passed")
         self.assertTrue(ver_s["signed"])
         self.assertFalse(ver_s["qualified_g2"])
@@ -452,6 +751,7 @@ class Rel03UnitTests(unittest.TestCase):
             out_p, build_id="dsr-cand-partial", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
             artifact_inputs=partial_inputs, ledger_paths=ledgers, signing_boundary="unavailable",
+            release_records=recs,
         )
         self.assertEqual(asm_p["status"], "did-not-run")
         self.assertEqual(asm_p["unrun_producers"], ["hosted-plane-linux"])
@@ -577,11 +877,14 @@ class Rel03UnitTests(unittest.TestCase):
         mf.write_text(json.dumps(manifest))
         manifest_sha = rel03.sha256_file(mf)
         ledger_hashes = {name: rel03.sha256_file(path) for name, path in ledgers.items()}
+        recs = self._default_release_records()
+        ok_cs, observed_cs, err_cs = rel03.extract_compiler_settings_from_records(recs)
+        self.assertTrue(ok_cs, err_cs)
         producers = []
         for output in outputs:
             role = output["name"]
-            subject = {**opts, "ledgers": ledger_hashes, "role": role,
-                       **rel03.CANDIDATE_CONSUMER_SPECS[role], "env": rel03.EXPECTED_BUILD_WITNESS_ENV}
+            subject = {**opts, "compiler_settings": observed_cs, "ledgers": ledger_hashes, "role": role,
+                       **rel03.CANDIDATE_CONSUMER_SPECS[role]}
             producer = {
                 "role": role, "build_id": "test-run", "target": target_map[role], "exit": 0,
                 "output_name": role, "output_sha256": output["sha256"], "dsr_manifest_sha256": manifest_sha,
@@ -592,7 +895,9 @@ class Rel03UnitTests(unittest.TestCase):
                 json.dumps(producer, sort_keys=True, separators=(",", ":")).encode()
             )
         bundle = self.tmp / "package"
-        base = rel03.assemble_candidate_release(bundle, **opts, artifact_inputs=inputs, ledger_paths=ledgers)
+        base = rel03.assemble_candidate_release(
+            bundle, **opts, artifact_inputs=inputs, ledger_paths=ledgers, release_records=recs
+        )
         self.assertEqual(base["status"], "passed", base)
         run = {
             **{k: base[k] for k in ("build_id", "candidate_digest", "source_commit", "source_tree",
@@ -653,8 +958,14 @@ class Rel03UnitTests(unittest.TestCase):
         census = self.tmp / "measured.toml"
         census.write_text(f'measured = true\nsource_tree = "{source}"\nlinked_c_units = []\n')
         config = self.tmp / "inputs.json"
+        rec_files = {}
+        for rname, rdoc in recs.items():
+            rp = self.tmp / f"rec-{rname}.json"
+            rp.write_text(json.dumps(rdoc), encoding="utf-8")
+            rec_files[rname] = str(rp)
         config.write_text(json.dumps(dict(source_commit=head, dsr_invocation=inv,
-                                          toolchain=tc, features=["default"], outputs={r: r for r in inputs})))
+                                          toolchain=tc, features=["default"], outputs={r: r for r in inputs},
+                                          release_records=rec_files)))
 
         def command(mode, out, expected, *args):
             result = subprocess.run(
@@ -706,6 +1017,7 @@ class Rel03UnitTests(unittest.TestCase):
             targets=["x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
             features=["default"], artifact_inputs=inputs, ledger_paths=ledgers,
             signing_boundary="authorized", signing_key=key,
+            release_records=self._default_release_records(),
         )
         for integrity in (asm, rel03.verify_candidate_release(out, signing_key=key)):
             self.assertEqual(integrity["status"], "passed", integrity)
@@ -746,6 +1058,7 @@ class Rel03UnitTests(unittest.TestCase):
 
     def test_fos_mirt9_rejects_text_fixtures_swaps_links_permissions_extra_files_and_placeholders(self) -> None:
         commit, tree, dsr_inv, inputs, ledgers = self._candidate_fixture_inputs()
+        recs = self._default_release_records()
         tc = {"rustc": "rustc 1.90.0-nightly", "host": "aarch64-apple-darwin"}
         targets = ["x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 
@@ -758,7 +1071,7 @@ class Rel03UnitTests(unittest.TestCase):
         res_txt = rel03.assemble_candidate_release(
             self.tmp / "bad-txt", build_id="dsr-b1", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
-            artifact_inputs=inp_txt, ledger_paths=ledgers,
+            artifact_inputs=inp_txt, ledger_paths=ledgers, release_records=recs,
         )
         self.assertEqual(res_txt["status"], "failed")
         self.assertEqual(res_txt["failures"][0]["error_code"], "InvalidArtifactFormat")
@@ -772,7 +1085,7 @@ class Rel03UnitTests(unittest.TestCase):
         res_swap = rel03.assemble_candidate_release(
             self.tmp / "bad-swap", build_id="dsr-b2", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
-            artifact_inputs=inp_swap, ledger_paths=ledgers,
+            artifact_inputs=inp_swap, ledger_paths=ledgers, release_records=recs,
         )
         self.assertEqual(res_swap["status"], "failed")
         self.assertEqual(res_swap["failures"][0]["error_code"], "InvalidArtifactFormat")
@@ -785,7 +1098,7 @@ class Rel03UnitTests(unittest.TestCase):
         res_dup = rel03.assemble_candidate_release(
             self.tmp / "bad-dup", build_id="dsr-b3", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
-            artifact_inputs=inp_dup, ledger_paths=ledgers,
+            artifact_inputs=inp_dup, ledger_paths=ledgers, release_records=recs,
         )
         self.assertEqual(res_dup["status"], "failed")
         self.assertEqual(res_dup["failures"][0]["error_code"], "DuplicateArtifactDigest")
@@ -797,7 +1110,7 @@ class Rel03UnitTests(unittest.TestCase):
         res_perm = rel03.assemble_candidate_release(
             self.tmp / "bad-perm", build_id="dsr-b4", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
-            artifact_inputs=inp_perm, ledger_paths=ledgers,
+            artifact_inputs=inp_perm, ledger_paths=ledgers, release_records=recs,
         )
         self.assertEqual(res_perm["status"], "failed")
         self.assertEqual(res_perm["failures"][0]["error_code"], "InvalidArtifactFormat")
@@ -808,7 +1121,7 @@ class Rel03UnitTests(unittest.TestCase):
         res_tar = rel03.assemble_candidate_release(
             self.tmp / "bad-tar", build_id="dsr-b5", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
-            artifact_inputs=inp_tar, ledger_paths=ledgers,
+            artifact_inputs=inp_tar, ledger_paths=ledgers, release_records=recs,
         )
         self.assertEqual(res_tar["status"], "failed")
         self.assertEqual(res_tar["failures"][0]["error_code"], "InvalidArtifactFormat")
@@ -819,7 +1132,7 @@ class Rel03UnitTests(unittest.TestCase):
         res_mix = rel03.assemble_candidate_release(
             self.tmp / "bad-mix", build_id="dsr-b6", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
-            artifact_inputs=inp_mix, ledger_paths=ledgers,
+            artifact_inputs=inp_mix, ledger_paths=ledgers, release_records=recs,
         )
         self.assertEqual(res_mix["status"], "failed")
         self.assertEqual(res_mix["failures"][0]["error_code"], "MixedBuildSourceMismatch")
@@ -831,6 +1144,7 @@ class Rel03UnitTests(unittest.TestCase):
             self.tmp / "bad-cen", build_id="dsr-b7", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
             artifact_inputs=inputs, ledger_paths=dict(ledgers, **{"c_census.toml": bad_census}),
+            release_records=recs,
         )
         self.assertEqual(res_cen["status"], "failed")
         self.assertEqual(res_cen["error_code"], "InvalidOrPlaceholderLedger")
@@ -841,6 +1155,7 @@ class Rel03UnitTests(unittest.TestCase):
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
             artifact_inputs=inputs, ledger_paths=ledgers,
             signing_boundary="fixture", signing_key=rel03.FIXTURE_DSR_SIGNING_KEY,
+            release_records=recs,
         )
         self.assertEqual(res_fix["status"], "failed")
         self.assertEqual(res_fix["error_code"], "FixtureSignerForbiddenForCandidate")
@@ -850,6 +1165,7 @@ class Rel03UnitTests(unittest.TestCase):
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
             artifact_inputs=inputs, ledger_paths=ledgers,
             signing_boundary="authorized", signing_key=rel03.FIXTURE_DSR_SIGNING_KEY,
+            release_records=recs,
         )
         self.assertEqual(fake["error_code"], "FixtureSignerForbiddenForCandidate")
 
@@ -857,7 +1173,7 @@ class Rel03UnitTests(unittest.TestCase):
         rel03.assemble_candidate_release(
             out_extra, build_id="dsr-b9", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
-            artifact_inputs=inputs, ledger_paths=ledgers,
+            artifact_inputs=inputs, ledger_paths=ledgers, release_records=recs,
         )
         (out_extra / "rogue-extra.bin").write_bytes(b"rogue")
         ver_extra = rel03.verify_candidate_release(out_extra)
@@ -869,7 +1185,7 @@ class Rel03UnitTests(unittest.TestCase):
         res_gha = rel03.assemble_candidate_release(
             self.tmp / "bad-gha", build_id="dsr-b10", source_commit=commit, source_tree=tree,
             dsr_invocation=bad_inv, toolchain=tc, targets=targets, features=["default"],
-            artifact_inputs=inputs, ledger_paths=ledgers,
+            artifact_inputs=inputs, ledger_paths=ledgers, release_records=recs,
         )
         self.assertEqual(res_gha["status"], "failed")
         self.assertEqual(res_gha["error_code"], "PolicyViolation")
@@ -879,7 +1195,7 @@ class Rel03UnitTests(unittest.TestCase):
         rel03.assemble_candidate_release(
             out_conf, build_id="dsr-b11", source_commit=commit, source_tree=tree,
             dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
-            artifact_inputs=inputs, ledger_paths=ledgers,
+            artifact_inputs=inputs, ledger_paths=ledgers, release_records=recs,
         )
         rc_ok, _, _, _, _ = run_cli(["verify-candidate", "--bundle", str(out_conf)], "CANARY")
         self.assertEqual(rc_ok, 0)
@@ -910,6 +1226,7 @@ class Rel03UnitTests(unittest.TestCase):
             artifact_inputs=artifacts,
             ledger_paths=ledgers,
             signing_boundary="unavailable",
+            release_records=self._default_release_records(),
         )
         self.assertEqual(asm["status"], "passed", asm)
 
@@ -1043,6 +1360,51 @@ def run_e2e(fos_image_bin: Path | None) -> int:
         attempt = f"attempt-{attempt_idx}"
         tmp = Path(tempfile.mkdtemp(prefix=f"fos-rel03-e2e-{attempt_idx}-"))
         try:
+            rec_args: list[str] = []
+            for role, arch in rel03.RELEASE_IMAGE_ROLES.items():
+                esp_path = "EFI/BOOT/BOOTX64.EFI" if arch == "x86_64" else "EFI/BOOT/BOOTAA64.EFI"
+                rec_path = tmp / f"record-{arch}.json"
+                rec_path.write_text(
+                    json.dumps({
+                        "schema": 1,
+                        "status": "passed",
+                        "command": "build",
+                        "mode": "release",
+                        "arch": arch,
+                        "target": f"{arch}-unknown-uefi",
+                        "kernel": {
+                            "role": "efi_kernel",
+                            "esp_path": esp_path,
+                            "sha256": rel03.sha256_bytes(f"e2e-efi-{arch}".encode("utf-8")),
+                            "bytes": 4096,
+                            "esp_a_sha256": rel03.sha256_bytes(f"e2e-espa-{arch}".encode("utf-8")),
+                            "esp_b_sha256": rel03.sha256_bytes(f"e2e-espb-{arch}".encode("utf-8")),
+                            "readback_verified": True,
+                        },
+                        "slot_elf": {
+                            "sha256": rel03.sha256_bytes(f"e2e-slot-{arch}".encode("utf-8")),
+                            "executed": False,
+                            "status": "placeholder_not_started",
+                        },
+                        "compiler_settings": {
+                            "source": "cargo_build_verbose_rustc",
+                            "build_log_sha256": rel03.sha256_bytes(f"e2e-log-{arch}".encode("utf-8")),
+                            "crate_name": "fos_boot",
+                            "rustc_lines_total": 3,
+                            "fos_boot_rustc_lines": 2,
+                            "target": f"{arch}-unknown-uefi",
+                            "opt_level": "3",
+                            "codegen_units": "1",
+                            "remap_path_prefix": "/src=/fos",
+                            "lto": "fat",
+                            "link_args": "/DEBUG:NONE",
+                            "source_dir": "/work/crates/frame/fos-boot",
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                rec_args.extend(["--release-record", f"{role}={rec_path}"])
+
             for case_id, unit in FROZEN_CASES:
                 step += 1
                 ok = False
@@ -1054,10 +1416,10 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                 if case_id == "fos-fyhu-clean-local-dsr-release-and-verify":
                     bdir = tmp / "clean"
                     rc1, out1, err1, m1, l1 = run_cli(
-                        ["assemble", "--out", str(bdir), "--build-id", "dsr-clean-1", *img_args], canary
+                        ["assemble", "--out", str(bdir), "--build-id", "dsr-clean-1", *rec_args, *img_args], canary
                     )
                     rc2, out2, err2, m2, l2 = run_cli(
-                        ["verify", "--bundle", str(bdir), *img_args], canary
+                        ["verify", "--bundle", str(bdir), *rec_args, *img_args], canary
                     )
                     ms = m1 + m2
                     leaked = l1 or l2
@@ -1074,7 +1436,7 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                 elif case_id == "fos-fyhu-omitted-required-artifact-blocks-publication":
                     bdir = tmp / "omit"
                     rc1, out1, _, m1, l1 = run_cli(
-                        ["assemble", "--out", str(bdir), "--build-id", "dsr-omit-1", "--omit", "hosted-plane-linux"],
+                        ["assemble", "--out", str(bdir), "--build-id", "dsr-omit-1", "--omit", "hosted-plane-linux", *rec_args],
                         canary,
                     )
                     rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
@@ -1096,8 +1458,8 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                 elif case_id == "fos-xbbp-cross-build-signature-paired-with-valid-checksum-rejected":
                     ba = tmp / "ba"
                     bb = tmp / "bb"
-                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(ba), "--build-id", "dsr-A"], canary)
-                    rc2, _, _, m2, l2 = run_cli(["assemble", "--out", str(bb), "--build-id", "dsr-B"], canary)
+                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(ba), "--build-id", "dsr-A", *rec_args], canary)
+                    rc2, _, _, m2, l2 = run_cli(["assemble", "--out", str(bb), "--build-id", "dsr-B", *rec_args], canary)
                     # Transplant build B's signature with build A's valid artifact checksum!
                     a_sha = rel03.sha256_file(ba / "fos-sdk.tar")
                     bw_b = json.loads((bb / "build_witness.json").read_text(encoding="utf-8"))
@@ -1123,7 +1485,7 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                 elif case_id == "fos-xbbp-github-actions-provenance-rejected":
                     bdir = tmp / "gha"
                     rc1, out1, _, m1, l1 = run_cli(
-                        ["assemble", "--out", str(bdir), "--build-id", "dsr-gha", "--provenance", "github-actions"],
+                        ["assemble", "--out", str(bdir), "--build-id", "dsr-gha", "--provenance", "github-actions", *rec_args],
                         canary,
                     )
                     rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
@@ -1136,7 +1498,7 @@ def run_e2e(fos_image_bin: Path | None) -> int:
 
                 elif case_id == "fos-xbbp-tampered-build-witness-provenance-rejected":
                     bdir = tmp / "bw-prov"
-                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-bw"], canary)
+                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-bw", *rec_args], canary)
                     bw_path = bdir / "build_witness.json"
                     bw_doc = json.loads(bw_path.read_text(encoding="utf-8"))
                     bw_doc["provenance_tool"] = "github-actions"
@@ -1151,7 +1513,7 @@ def run_e2e(fos_image_bin: Path | None) -> int:
 
                 elif case_id == "fos-xbbp-empty-qualification-table-rejected":
                     bdir = tmp / "qual-empty"
-                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-qe"], canary)
+                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-qe", *rec_args], canary)
                     qpath = bdir / "qualification_table.json"
                     qdoc = json.loads(qpath.read_text(encoding="utf-8"))
                     qdoc["rows"] = []

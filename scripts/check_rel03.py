@@ -88,12 +88,489 @@ FORBIDDEN_PROVENANCE_TOKENS = (
     "workflow",
     ".github/workflows",
 )
-EXPECTED_BUILD_WITNESS_ENV: dict[str, Any] = {
-    "CARGO_INCREMENTAL": "0",
-    "SOURCE_DATE_EPOCH": "0",
-    "remap_path_prefix": True,
-    "codegen_units": 1,
+NOT_SET = "not set"
+COMPILER_SETTING_KEYS: tuple[str, ...] = (
+    "target",
+    "opt_level",
+    "codegen_units",
+    "remap_path_prefix",
+    "lto",
+    "link_args",
+    "source_dir",
+)
+RELEASE_IMAGE_ROLES: dict[str, str] = {
+    "guest-x86_64.img": "x86_64",
+    "guest-aarch64.img": "aarch64",
 }
+
+
+def validate_release_record(
+    record: Any,
+    *,
+    expected_arch: str | None = None,
+) -> tuple[bool, dict[str, Any], str]:
+    """Validate a Step 2a `fos-image build --release` record and extract its observed
+    `compiler_settings` from `cargo build -v` `rustc` lines (never from constants)."""
+    if not isinstance(record, dict):
+        return False, {}, "release record must be a JSON object"
+    if type(record.get("schema")) is not int or record["schema"] != 1:
+        return False, {}, f"unsupported release record schema {record.get('schema')!r}"
+    if record.get("status") != "passed" or record.get("mode") != "release" or record.get("command") != "build":
+        return False, {}, "release record must be a passing fos-image build --release output"
+    arch = record.get("arch")
+    if arch not in ("x86_64", "aarch64"):
+        return False, {}, f"invalid release record arch {arch!r}"
+    if expected_arch is not None and arch != expected_arch:
+        return False, {}, f"release record arch {arch!r} != expected {expected_arch!r}"
+    expected_target = f"{arch}-unknown-uefi"
+    if record.get("target") != expected_target:
+        return False, {}, f"release record target {record.get('target')!r} != {expected_target!r}"
+
+    kernel = record.get("kernel")
+    expected_esp_path = "EFI/BOOT/BOOTX64.EFI" if arch == "x86_64" else "EFI/BOOT/BOOTAA64.EFI"
+    if (
+        not isinstance(kernel, dict)
+        or kernel.get("role") != "efi_kernel"
+        or kernel.get("esp_path") != expected_esp_path
+        or kernel.get("readback_verified") is not True
+        or type(kernel.get("bytes")) is not int
+        or kernel["bytes"] <= 0
+        or not all(
+            isinstance(kernel.get(k), str) and HEX64_RE.fullmatch(kernel[k])
+            for k in ("sha256", "esp_a_sha256", "esp_b_sha256")
+        )
+    ):
+        return False, {}, "release record missing verified efi_kernel binding"
+
+    slot_elf = record.get("slot_elf")
+    if (
+        not isinstance(slot_elf, dict)
+        or slot_elf.get("executed") is not False
+        or slot_elf.get("status") != "placeholder_not_started"
+        or not isinstance(slot_elf.get("sha256"), str)
+        or not HEX64_RE.fullmatch(slot_elf["sha256"])
+        or slot_elf["sha256"] == kernel["sha256"]
+    ):
+        return False, {}, "release record slot_elf must be explicitly unexecuted and distinct from kernel"
+
+    cs = record.get("compiler_settings")
+    if not isinstance(cs, dict):
+        return False, {}, "release record missing compiler_settings"
+    if cs.get("source") != "cargo_build_verbose_rustc":
+        return False, {}, f"compiler_settings.source={cs.get('source')!r} must be 'cargo_build_verbose_rustc'"
+    if cs.get("crate_name") != "fos_boot":
+        return False, {}, f"compiler_settings.crate_name={cs.get('crate_name')!r} must be 'fos_boot'"
+    log_sha = cs.get("build_log_sha256")
+    if not isinstance(log_sha, str) or not HEX64_RE.fullmatch(log_sha):
+        return False, {}, "compiler_settings missing 64-hex build_log_sha256"
+    total_lines = cs.get("rustc_lines_total")
+    boot_lines = cs.get("fos_boot_rustc_lines")
+    if (
+        type(total_lines) is not int
+        or type(boot_lines) is not int
+        or boot_lines < 1
+        or total_lines < boot_lines
+    ):
+        return False, {}, "compiler_settings missing positive rustc line counts"
+
+    observed: dict[str, Any] = {
+        "source": "cargo_build_verbose_rustc",
+        "crate_name": "fos_boot",
+        "build_log_sha256": log_sha,
+        "rustc_lines_total": total_lines,
+        "fos_boot_rustc_lines": boot_lines,
+        "kernel_efi_sha256": kernel["sha256"],
+        "slot_elf_sha256": slot_elf["sha256"],
+        "slot_elf_executed": False,
+    }
+    for key in COMPILER_SETTING_KEYS:
+        val = cs.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return False, {}, f"compiler_settings missing observed string for {key!r}"
+        observed[key] = val
+    if observed["target"] != expected_target:
+        return False, {}, f"compiler_settings.target={observed['target']!r} != {expected_target!r}"
+    return True, observed, "ok"
+
+
+def validate_observed_compiler_settings_map(
+    observed: Any,
+) -> tuple[bool, dict[str, dict[str, Any]], str]:
+    """Validate a role -> observed compiler_settings mapping (rejects empty/constant dicts)."""
+    if not isinstance(observed, dict) or not observed:
+        return False, {}, "missing or empty compiler_settings (no observed build records)"
+    bad_roles = sorted(set(observed.keys()) - set(RELEASE_IMAGE_ROLES.keys()))
+    if bad_roles:
+        return False, {}, f"unexpected compiler_settings roles: {bad_roles}"
+    out: dict[str, dict[str, Any]] = {}
+    for role, entry in sorted(observed.items()):
+        arch = RELEASE_IMAGE_ROLES[role]
+        expected_target = f"{arch}-unknown-uefi"
+        if not isinstance(entry, dict):
+            return False, {}, f"compiler_settings[{role}] must be an object"
+        if entry.get("source") != "cargo_build_verbose_rustc" or entry.get("crate_name") != "fos_boot":
+            return False, {}, f"compiler_settings[{role}] must come from cargo_build_verbose_rustc for fos_boot"
+        log_sha = entry.get("build_log_sha256")
+        if not isinstance(log_sha, str) or not HEX64_RE.fullmatch(log_sha):
+            return False, {}, f"compiler_settings[{role}] missing 64-hex build_log_sha256"
+        total_lines = entry.get("rustc_lines_total")
+        boot_lines = entry.get("fos_boot_rustc_lines")
+        if (
+            type(total_lines) is not int
+            or type(boot_lines) is not int
+            or boot_lines < 1
+            or total_lines < boot_lines
+        ):
+            return False, {}, f"compiler_settings[{role}] invalid rustc line counts"
+        for k in ("kernel_efi_sha256", "slot_elf_sha256"):
+            if not isinstance(entry.get(k), str) or not HEX64_RE.fullmatch(entry[k]):
+                return False, {}, f"compiler_settings[{role}] missing 64-hex {k}"
+        if entry.get("slot_elf_executed") is not False or entry["slot_elf_sha256"] == entry["kernel_efi_sha256"]:
+            return False, {}, f"compiler_settings[{role}] conflates unexecuted slot_elf with kernel"
+        clean: dict[str, Any] = {
+            "source": "cargo_build_verbose_rustc",
+            "crate_name": "fos_boot",
+            "build_log_sha256": log_sha,
+            "rustc_lines_total": total_lines,
+            "fos_boot_rustc_lines": boot_lines,
+            "kernel_efi_sha256": entry["kernel_efi_sha256"],
+            "slot_elf_sha256": entry["slot_elf_sha256"],
+            "slot_elf_executed": False,
+        }
+        for key in COMPILER_SETTING_KEYS:
+            val = entry.get(key)
+            if not isinstance(val, str) or not val.strip():
+                return False, {}, f"compiler_settings[{role}] missing {key!r}"
+            clean[key] = val
+        if clean["target"] != expected_target:
+            return False, {}, f"compiler_settings[{role}].target={clean['target']!r} != {expected_target!r}"
+        extra = set(entry.keys()) - set(clean.keys())
+        if extra:
+            return False, {}, f"compiler_settings[{role}] has unexpected keys: {sorted(extra)}"
+        out[role] = clean
+    return True, out, "ok"
+
+
+def extract_compiler_settings_from_records(
+    release_records: dict[str, Any] | None,
+) -> tuple[bool, dict[str, dict[str, Any]], str]:
+    """Read observed compiler_settings from Step 2a release record files or dicts."""
+    if not isinstance(release_records, dict) or not release_records:
+        return False, {}, "no Step 2a release records supplied; compiler settings cannot be fabricated"
+    bad_roles = sorted(set(release_records.keys()) - set(RELEASE_IMAGE_ROLES.keys()))
+    if bad_roles:
+        return False, {}, f"unknown release record roles: {bad_roles}"
+    out: dict[str, dict[str, Any]] = {}
+    for role, item in sorted(release_records.items()):
+        arch = RELEASE_IMAGE_ROLES[role]
+        if isinstance(item, (str, Path)):
+            doc, err = _load_json_object(Path(item))
+            if doc is None:
+                return False, {}, f"release record {role}: {err or 'invalid json'}"
+        elif isinstance(item, dict):
+            doc = item
+        else:
+            return False, {}, f"release record {role}: expected file path or JSON object"
+        ok, entry, err = validate_release_record(doc, expected_arch=arch)
+        if not ok:
+            return False, {}, f"release record {role}: {err}"
+        out[role] = entry
+    return validate_observed_compiler_settings_map(out)
+
+
+def _has_debug_none_link_arg(link_args: str) -> bool:
+    if link_args == NOT_SET:
+        return False
+    return any(tok.strip().upper() == "/DEBUG:NONE" for tok in link_args.split(";"))
+
+
+def check_reproducible_compiler_settings(
+    observed_map: dict[str, dict[str, Any]],
+) -> tuple[bool, list[dict[str, str]]]:
+    """Enforce REL.03 reproducibility requirements against observed `rustc` settings.
+    Never weakens the check: unset or non-matching required flags fail explicitly."""
+    findings: list[dict[str, str]] = []
+    for role, entry in sorted(observed_map.items()):
+        arch = RELEASE_IMAGE_ROLES[role]
+        expected_target = f"{arch}-unknown-uefi"
+        if entry["target"] != expected_target:
+            findings.append({
+                "role": role,
+                "field": "target",
+                "observed": entry["target"],
+                "expected": expected_target,
+            })
+        if entry["codegen_units"] != "1":
+            findings.append({
+                "role": role,
+                "field": "codegen_units",
+                "observed": entry["codegen_units"],
+                "expected": "1",
+            })
+        if entry["remap_path_prefix"] == NOT_SET:
+            findings.append({
+                "role": role,
+                "field": "remap_path_prefix",
+                "observed": entry["remap_path_prefix"],
+                "expected": "explicit --remap-path-prefix",
+            })
+        if entry["opt_level"] == NOT_SET:
+            findings.append({
+                "role": role,
+                "field": "opt_level",
+                "observed": entry["opt_level"],
+                "expected": "explicit -C opt-level",
+            })
+        if not _has_debug_none_link_arg(entry["link_args"]):
+            findings.append({
+                "role": role,
+                "field": "link_args",
+                "observed": entry["link_args"],
+                "expected": "includes /DEBUG:NONE (-Clink-arg=/DEBUG:NONE)",
+            })
+    return (len(findings) == 0), findings
+
+
+def _parse_pe32_plus_sections(data: bytes) -> tuple[int, int, list[tuple[str, int, int, int, int]]]:
+    """Parse PE32+ header and section table (adapted from `orders/pe_diff.py`)."""
+    if len(data) < 0x40 or data[0:2] != b"MZ":
+        raise ValueError("missing DOS MZ header")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe < 0x40 or pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
+        raise ValueError("missing PE signature")
+    _machine, count, stamp, _, _, optional, _ = struct.unpack_from("<HHIIIHH", data, pe + 4)
+    sec_table = pe + 24 + optional
+    if count == 0 or sec_table + 40 * count > len(data):
+        raise ValueError("truncated PE section table")
+    sections: list[tuple[str, int, int, int, int]] = []
+    for idx in range(count):
+        at = sec_table + 40 * idx
+        name = data[at:at + 8].rstrip(b"\0").decode("ascii", errors="replace")
+        vsize, vaddr, raw_size, raw_start = struct.unpack_from("<IIII", data, at + 8)
+        if raw_start + raw_size > len(data):
+            raise ValueError(f"PE section {name!r} out of bounds")
+        sections.append((name, raw_start, raw_size, vsize, vaddr))
+    return pe, stamp, sections
+
+
+def diff_pe32_plus_sections(bytes_a: bytes, bytes_b: bytes) -> dict[str, Any]:
+    """Compare two PE32+ EFI files section by section, naming every differing section
+    and the first differing file offset (adapted from `orders/pe_diff.py`)."""
+    pe_a, stamp_a, secs_a = _parse_pe32_plus_sections(bytes_a)
+    pe_b, stamp_b, secs_b = _parse_pe32_plus_sections(bytes_b)
+    identical = bytes_a == bytes_b
+
+    first_diff_offset: int | None = None
+    first_diff_section: str | None = None
+    min_len = min(len(bytes_a), len(bytes_b))
+    for off in range(min_len):
+        if bytes_a[off] != bytes_b[off]:
+            first_diff_offset = off
+            break
+    if first_diff_offset is None and len(bytes_a) != len(bytes_b):
+        first_diff_offset = min_len
+
+    section_diffs: list[dict[str, Any]] = []
+    if first_diff_offset is not None:
+        for name, start, size, _vsize, _vaddr in secs_a:
+            if start <= first_diff_offset < start + size:
+                first_diff_section = name
+                break
+        if first_diff_section is None:
+            first_diff_section = "<pe-header>" if first_diff_offset < (secs_a[0][1] if secs_a else len(bytes_a)) else "<trailing-or-unmapped>"
+
+    for idx in range(max(len(secs_a), len(secs_b))):
+        if idx >= len(secs_a) or idx >= len(secs_b):
+            sa = secs_a[idx] if idx < len(secs_a) else None
+            sb = secs_b[idx] if idx < len(secs_b) else None
+            section_diffs.append({
+                "name_a": sa[0] if sa else None,
+                "name_b": sb[0] if sb else None,
+                "structure_mismatch": True,
+            })
+            continue
+        name_a, start_a, size_a, vsize_a, vaddr_a = secs_a[idx]
+        name_b, start_b, size_b, vsize_b, _vaddr_b = secs_b[idx]
+        x = bytes_a[start_a:start_a + size_a]
+        y = bytes_b[start_b:start_b + size_b]
+        common = min(len(x), len(y))
+        diff_positions = [n for n in range(common) if x[n] != y[n]]
+        diff_count = len(diff_positions) + abs(len(x) - len(y))
+        sec_first = None
+        if diff_positions:
+            sec_first = start_a + diff_positions[0]
+        elif len(x) != len(y):
+            sec_first = start_a + common
+        section_diffs.append({
+            "name": name_a,
+            "name_b": name_b,
+            "vsize_a": vsize_a,
+            "vsize_b": vsize_b,
+            "raw_size_a": size_a,
+            "raw_size_b": size_b,
+            "vaddr": vaddr_a,
+            "differing_bytes": diff_count,
+            "first_file_offset": sec_first,
+        })
+
+    return {
+        "identical": identical,
+        "size_a": len(bytes_a),
+        "size_b": len(bytes_b),
+        "pe_stamp_a": stamp_a,
+        "pe_stamp_b": stamp_b,
+        "pe_stamp_offset_a": pe_a + 8,
+        "pe_stamp_offset_b": pe_b + 8,
+        "first_diff_section": first_diff_section,
+        "first_diff_offset": first_diff_offset,
+        "sections": section_diffs,
+    }
+
+
+def compare_release_records(
+    record_a: Any,
+    record_b: Any,
+    *,
+    efi_a: Path | bytes | None = None,
+    efi_b: Path | bytes | None = None,
+) -> dict[str, Any]:
+    """Compare two Step 2a release records for EFI reproducibility.
+
+    Two release records can only be compared when both record an absolute `source_dir`
+    and those folders are equal; otherwise returns a named finding (`different source folder`
+    or `missing source folder`) rather than an unexplained `not reproducible` verdict.
+    When two EFI binaries differ, names every differing PE32+ section and first offset.
+    """
+    ok_a, cs_a, err_a = validate_release_record(record_a)
+    if not ok_a:
+        return {"status": "failed", "error_code": "InvalidReleaseRecord", "detail": f"record_a: {err_a}"}
+    ok_b, cs_b, err_b = validate_release_record(record_b)
+    if not ok_b:
+        return {"status": "failed", "error_code": "InvalidReleaseRecord", "detail": f"record_b: {err_b}"}
+
+    arch_a = record_a["arch"]
+    arch_b = record_b["arch"]
+    if arch_a != arch_b:
+        return {
+            "status": "failed",
+            "error_code": "ArchMismatch",
+            "detail": f"record_a arch={arch_a} != record_b arch={arch_b}",
+        }
+    role = f"guest-{arch_a}.img"
+
+    # Two release records can only be compared if their source folders are equal.
+    src_a = cs_a["source_dir"]
+    src_b = cs_b["source_dir"]
+    if src_a == NOT_SET or src_b == NOT_SET:
+        return {
+            "status": "failed",
+            "error_code": "MissingSourceFolder",
+            "finding": "missing source folder",
+            "reproducible": None,
+            "source_dir_a": src_a,
+            "source_dir_b": src_b,
+            "compiler_settings_a": cs_a,
+            "compiler_settings_b": cs_b,
+        }
+    if src_a != src_b:
+        return {
+            "status": "failed",
+            "error_code": "DifferentSourceFolder",
+            "finding": "different source folder",
+            "reproducible": None,
+            "source_dir_a": src_a,
+            "source_dir_b": src_b,
+            "compiler_settings_a": cs_a,
+            "compiler_settings_b": cs_b,
+        }
+
+    ok_flags_a, findings_a = check_reproducible_compiler_settings({role: cs_a})
+    ok_flags_b, findings_b = check_reproducible_compiler_settings({role: cs_b})
+    all_findings = [
+        *[dict(f, side="a") for f in findings_a],
+        *[dict(f, side="b") for f in findings_b],
+    ]
+
+    efi_diff: dict[str, Any] | None = None
+    if efi_a is not None or efi_b is not None:
+        if efi_a is None or efi_b is None:
+            return {"status": "failed", "error_code": "IncompleteEfiPair", "detail": "provide both efi_a and efi_b"}
+        bytes_a = efi_a.read_bytes() if isinstance(efi_a, Path) else efi_a
+        bytes_b = efi_b.read_bytes() if isinstance(efi_b, Path) else efi_b
+        if sha256_bytes(bytes_a) != cs_a["kernel_efi_sha256"]:
+            return {"status": "failed", "error_code": "EfiDigestMismatch", "detail": "efi_a bytes do not match record_a kernel.sha256"}
+        if sha256_bytes(bytes_b) != cs_b["kernel_efi_sha256"]:
+            return {"status": "failed", "error_code": "EfiDigestMismatch", "detail": "efi_b bytes do not match record_b kernel.sha256"}
+        efi_diff = diff_pe32_plus_sections(bytes_a, bytes_b)
+
+    digests_equal = cs_a["kernel_efi_sha256"] == cs_b["kernel_efi_sha256"]
+    if efi_diff is not None and efi_diff["identical"] != digests_equal:
+        return {"status": "failed", "error_code": "EfiDigestMismatch", "detail": "digest equality disagrees with raw bytes"}
+
+    if not digests_equal:
+        return {
+            "status": "failed",
+            "error_code": "EfiBytesDiffer",
+            "identical": False,
+            "source_dir": src_a,
+            "kernel_efi_sha256_a": cs_a["kernel_efi_sha256"],
+            "kernel_efi_sha256_b": cs_b["kernel_efi_sha256"],
+            "compiler_settings_a": cs_a,
+            "compiler_settings_b": cs_b,
+            "compiler_settings_findings": all_findings,
+            "pe_diff": efi_diff,
+            "first_diff_section": efi_diff["first_diff_section"] if efi_diff else None,
+            "first_diff_offset": efi_diff["first_diff_offset"] if efi_diff else None,
+        }
+
+    if not (ok_flags_a and ok_flags_b):
+        return {
+            "status": "failed",
+            "error_code": "CompilerSettingsNonCompliant",
+            "identical": True,
+            "source_dir": src_a,
+            "kernel_efi_sha256_a": cs_a["kernel_efi_sha256"],
+            "kernel_efi_sha256_b": cs_b["kernel_efi_sha256"],
+            "compiler_settings_a": cs_a,
+            "compiler_settings_b": cs_b,
+            "compiler_settings_findings": all_findings,
+            "pe_diff": efi_diff,
+        }
+
+    return {
+        "status": "passed",
+        "identical": True,
+        "source_dir": src_a,
+        "kernel_efi_sha256_a": cs_a["kernel_efi_sha256"],
+        "kernel_efi_sha256_b": cs_b["kernel_efi_sha256"],
+        "compiler_settings_a": cs_a,
+        "compiler_settings_b": cs_b,
+        "compiler_settings_findings": [],
+        "pe_diff": efi_diff,
+    }
+
+
+def diff_compiler_settings(
+    committed: dict[str, dict[str, Any]],
+    observed: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return every role/field where observed compiler settings differ from committed settings."""
+    diffs: list[dict[str, Any]] = []
+    for role in sorted(set(committed.keys()) | set(observed.keys())):
+        c_entry = committed.get(role)
+        o_entry = observed.get(role)
+        if c_entry is None or o_entry is None:
+            diffs.append({"role": role, "field": "*", "committed": c_entry, "observed": o_entry})
+            continue
+        for key in sorted(set(c_entry.keys()) | set(o_entry.keys())):
+            if c_entry.get(key) != o_entry.get(key):
+                diffs.append({
+                    "role": role,
+                    "field": key,
+                    "committed": c_entry.get(key),
+                    "observed": o_entry.get(key),
+                })
+    return diffs
 
 
 def is_allowed_dsr_provenance(tool: Any) -> bool:
@@ -197,13 +674,33 @@ def assemble_dsr_release(
     omit_artifacts: tuple[str, ...] = (),
     provenance_tool: str = "dsr-local",
     signing_key: bytes = FIXTURE_DSR_SIGNING_KEY,
+    release_records: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble a local DSR release bundle into `out_dir`.
 
-    Never invokes GitHub Actions. When `omit_artifacts` is non-empty, blocks
-    publication (`published: false`) and records each omitted artifact's exact
-    missing status in `qualification_table.json` (`fos-fyhu`).
+    Never invokes GitHub Actions and never fabricates compiler settings from constants:
+    `release_records` from `fos-image build --release` must supply the observed `rustc`
+    settings. When `omit_artifacts` is non-empty, blocks publication (`published: false`)
+    and records each omitted artifact's exact missing status in `qualification_table.json` (`fos-fyhu`).
     """
+    cs_valid, compiler_settings, cs_err = extract_compiler_settings_from_records(release_records)
+    if not cs_valid:
+        return {
+            "status": "failed",
+            "error_code": "MissingCompilerSettings",
+            "detail": cs_err,
+            "fixture_complete": False,
+            "evidence_class": "Hosted",
+            "qualified_g2": False,
+            "qualifies_production_release": False,
+            "published": False,
+            "build_id": build_id,
+            "missing_artifacts": list(omit_artifacts),
+            "compiler_settings": None,
+            "reason": f"MissingCompilerSettings:{cs_err}",
+        }
+    cs_ok, cs_findings = check_reproducible_compiler_settings(compiler_settings)
+
     out_dir.mkdir(parents=True, exist_ok=True)
     omit_set = set(omit_artifacts)
 
@@ -282,6 +779,15 @@ def assemble_dsr_release(
                 "decision": provenance_tool,
             },
             {
+                "criterion": "compiler_settings:observed_from_release_record",
+                "verdict": "passed" if cs_ok else "failed",
+                "decision": (
+                    "observed_compliant"
+                    if cs_ok
+                    else f"non_compliant:{cs_findings[0]['role']}:{cs_findings[0]['field']}={cs_findings[0]['observed']}"
+                ),
+            },
+            {
                 "criterion": "reproducibility:double_build_g3",
                 "verdict": "did not run",
                 "decision": "deferred_to_g3_cross_host_check",
@@ -298,13 +804,14 @@ def assemble_dsr_release(
     qual_bytes = (json.dumps(qual_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
     (out_dir / "qualification_table.json").write_bytes(qual_bytes)
 
-    # 4. Build Witness Merkle DAG (commits payload & ledgers BEFORE signing; never self-hashes!).
+    # 4. Build Witness Merkle DAG (commits payload, observed compiler settings & ledgers BEFORE signing!).
     dag_leaves: list[tuple[str, str]] = [
         ("source_commit", sha256_bytes(source_commit.encode("utf-8"))),
         ("constellation.lock", sha256_bytes(lock_bytes)),
         ("unsafe_ledger.toml", sha256_bytes(unsafe_bytes)),
         ("c_census.toml", sha256_bytes(c_census_bytes)),
         ("qualification_table.json", sha256_bytes(qual_bytes)),
+        ("compiler_settings", _digest_record(compiler_settings)),
     ]
     for name, digest in sorted(present_artifacts.items()):
         dag_leaves.append((f"artifact:{name}", digest))
@@ -317,12 +824,7 @@ def assemble_dsr_release(
     build_witness = {
         "schema": 1,
         "provenance_tool": provenance_tool,
-        "env": {
-            "CARGO_INCREMENTAL": "0",
-            "SOURCE_DATE_EPOCH": "0",
-            "remap_path_prefix": True,
-            "codegen_units": 1,
-        },
+        "compiler_settings": compiler_settings,
         "build_id": build_id,
         "source_commit": source_commit,
         "candidate_digest": candidate_digest,
@@ -358,9 +860,10 @@ def assemble_dsr_release(
             json.dumps(sig_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
 
-    # 6. Publication gate: block publication if ANY required artifact is missing or provenance violates DSR-only!
+    # 6. Publication gate: block publication if ANY required artifact is missing,
+    #    provenance violates DSR-only, or observed compiler settings fail reproducibility!
     provenance_bad = not is_allowed_dsr_provenance(provenance_tool)
-    complete = not missing_artifacts and not provenance_bad
+    complete = not missing_artifacts and not provenance_bad and cs_ok
 
     manifest_body = {
         "schema": 1,
@@ -394,6 +897,15 @@ def assemble_dsr_release(
     )
     return {
         "status": "passed" if complete else "failed",
+        "error_code": (
+            None
+            if complete
+            else (
+                "PolicyViolation"
+                if provenance_bad
+                else ("CompilerSettingsNonCompliant" if not cs_ok else "MissingRequiredArtifact")
+            )
+        ),
         "fixture_complete": complete,
         "evidence_class": "Hosted",
         "qualified_g2": False,
@@ -403,12 +915,18 @@ def assemble_dsr_release(
         "candidate_digest": candidate_digest,
         "build_witness_root": build_witness_root,
         "missing_artifacts": missing_artifacts,
+        "compiler_settings": compiler_settings,
+        "compiler_settings_findings": cs_findings,
         "reason": "ok"
         if complete
         else (
             "PolicyViolation:GitHubActionsForbidden"
             if provenance_bad
-            else f"MissingRequiredArtifacts:{','.join(missing_artifacts)}"
+            else (
+                f"CompilerSettingsNonCompliant:{cs_findings[0]['role']}:{cs_findings[0]['field']}={cs_findings[0]['observed']}"
+                if not cs_ok
+                else f"MissingRequiredArtifacts:{','.join(missing_artifacts)}"
+            )
         ),
     }
 
@@ -454,25 +972,57 @@ def _load_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     return parsed, None
 
 
+def _compiler_settings_comparison_fields(compared_with_records: bool) -> dict[str, str]:
+    if compared_with_records:
+        return {
+            "compiler_settings_compared_with": "release_record",
+            "reason": "bundle compiler_settings compared with supplied release_record inputs",
+        }
+    return {
+        "compiler_settings_compared_with": "nothing",
+        "reason": "bundle compiler_settings compared with nothing (no release_record supplied; internal bundle consistency only)",
+    }
+
+
 def verify_dsr_release(
     bundle_dir: Path,
     *,
     fos_image_bin: Path | None = None,
     signing_key: bytes = FIXTURE_DSR_SIGNING_KEY,
+    release_records: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Independently verify a local DSR release bundle (checksums, cross-build
-    signatures, Build Witness Merkle DAG, DSR-only provenance, and required artifacts)."""
-    def fail(code: str, detail: str, stage: str, missing: list[str] | None = None) -> dict[str, Any]:
-        return {
+    signatures, Build Witness Merkle DAG, observed compiler settings from 2a
+    release records, DSR-only provenance, and required artifacts)."""
+    compared_with_records = False
+
+    def fail(
+        code: str,
+        detail: str,
+        stage: str,
+        missing: list[str] | None = None,
+        *,
+        compiler_settings: dict[str, Any] | None = None,
+        findings: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        compared = "release_record" if compared_with_records else "nothing"
+        out: dict[str, Any] = {
             "status": "failed",
             "published": False,
             "error_code": code,
             "stage": stage,
             "detail": detail,
+            "reason": f"{detail} (compiler_settings compared with {compared})",
+            "compiler_settings_compared_with": compared,
             "missing_artifacts": missing or [],
             "evidence_class": "Hosted",
             "qualifies_production_release": False,
         }
+        if compiler_settings is not None:
+            out["compiler_settings"] = compiler_settings
+        if findings is not None:
+            out["compiler_settings_findings"] = findings
+        return out
 
     manifest_path = bundle_dir / "release_manifest.json"
     if manifest_path.is_symlink():
@@ -484,6 +1034,8 @@ def verify_dsr_release(
             "error_code": "MissingManifest",
             "stage": "preflight",
             "detail": f"missing {manifest_path}",
+            "reason": f"missing {manifest_path} (compiler_settings compared with nothing)",
+            "compiler_settings_compared_with": "nothing",
             "missing_artifacts": list(REQUIRED_ARTIFACTS),
             "evidence_class": "Hosted",
             "qualifies_production_release": False,
@@ -670,14 +1222,45 @@ def verify_dsr_release(
             f"build_witness provenance_tool={raw_bw_prov!r} violates DSR-only or disagrees with manifest",
             "witness",
         )
-    bw_env = bw_doc.get("env")
-    if not isinstance(bw_env, dict) or bw_env != EXPECTED_BUILD_WITNESS_ENV or any(
-        type(bw_env.get(k)) is not type(v) for k, v in EXPECTED_BUILD_WITNESS_ENV.items()
-    ):
+    if "env" in bw_doc:
         return fail(
-            "BuildWitnessEnvMismatch",
-            f"build_witness env tampered or non-deterministic: {bw_env!r}",
+            "ConstantBuildWitnessEnvRejected",
+            "build_witness.json carries legacy hardcoded 'env' instead of observed compiler_settings",
             "witness",
+        )
+    bw_cs_ok, bw_cs, bw_cs_err = validate_observed_compiler_settings_map(bw_doc.get("compiler_settings"))
+    if not bw_cs_ok:
+        return fail("MissingCompilerSettings", bw_cs_err, "witness")
+    if release_records is not None:
+        compared_with_records = True
+        rec_ok, rec_cs, rec_err = extract_compiler_settings_from_records(release_records)
+        if not rec_ok:
+            return fail("MissingCompilerSettings", rec_err, "witness", compiler_settings=bw_cs)
+        diffs = diff_compiler_settings(bw_cs, rec_cs)
+        if diffs:
+            return fail(
+                "CompilerSettingsMismatch",
+                f"build_witness compiler_settings differs from release record: {diffs[0]}",
+                "witness",
+                compiler_settings=bw_cs,
+                findings=diffs,
+            )
+    cs_ok, cs_findings = check_reproducible_compiler_settings(bw_cs)
+    if not cs_ok:
+        return fail(
+            "CompilerSettingsNonCompliant",
+            f"observed compiler_settings failed reproducibility requirements: {cs_findings[0]}",
+            "witness",
+            compiler_settings=bw_cs,
+            findings=cs_findings,
+        )
+    cs_row = rows_by_criterion.get("compiler_settings:observed_from_release_record")
+    if not cs_row or cs_row.get("verdict") != "passed":
+        return fail(
+            "IncompleteQualificationTable",
+            "qualification_table missing passing compiler_settings:observed_from_release_record row",
+            "qualification",
+            compiler_settings=bw_cs,
         )
     if (
         bw_doc.get("build_id") != build_id
@@ -693,6 +1276,7 @@ def verify_dsr_release(
         ("unsafe_ledger.toml", sha256_file(bundle_dir / "unsafe_ledger.toml")),
         ("c_census.toml", sha256_file(bundle_dir / "c_census.toml")),
         ("qualification_table.json", sha256_file(bundle_dir / "qualification_table.json")),
+        ("compiler_settings", _digest_record(bw_cs)),
     ]
 
     # 6. Independently verify every artifact's file SHA-256, `.sha256` sidecar, qualification row,
@@ -794,6 +1378,8 @@ def verify_dsr_release(
         "source_commit": source_commit,
         "candidate_digest": candidate_digest,
         "build_witness_root": recomputed_root,
+        "compiler_settings": bw_cs,
+        **_compiler_settings_comparison_fields(compared_with_records),
         "verified_artifacts": list(REQUIRED_ARTIFACTS),
         "missing_artifacts": [],
         "evidence_class": "Hosted",
@@ -1271,9 +1857,20 @@ def _valid_configuration(targets: Any, features: Any) -> bool:
     )
 
 
-def _inspection_rows(tool: str, boundary: str, signed: bool) -> list[dict[str, str]]:
+def _inspection_rows(
+    tool: str,
+    boundary: str,
+    signed: bool,
+    *,
+    compiler_settings_ok: bool = True,
+) -> list[dict[str, str]]:
     return [
         {"criterion": "provenance:dsr_only_no_github_actions", "verdict": "passed", "decision": tool},
+        {
+            "criterion": "compiler_settings:observed_from_release_record",
+            "verdict": "passed" if compiler_settings_ok else "failed",
+            "decision": "from_release_record" if compiler_settings_ok else "non_compliant",
+        },
         {"criterion": "ledgers:non_placeholder_and_measured_c_census", "verdict": "passed", "decision": "verified"},
         {"criterion": "signing:authorized_release_boundary", "verdict": "passed" if signed else "did not run", "decision": boundary},
         {"criterion": "reproducibility:double_build_g3", "verdict": "did not run", "decision": "independent_g3_obligation"},
@@ -1318,6 +1915,7 @@ def assemble_candidate_release(
     signing_boundary: str = "unavailable",
     signing_key: bytes | None = None,
     fos_image_bin: Path | None = None,
+    release_records: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble an isolated REL.03 G2 local DSR candidate bundle from real built payloads (`fos-mirt9`).
 
@@ -1399,6 +1997,20 @@ def assemble_candidate_release(
             "qualified_g2": False,
             "qualified_production_release": False,
         }
+
+    cs_valid, compiler_settings, cs_err = extract_compiler_settings_from_records(release_records)
+    if not cs_valid:
+        return {
+            "status": "failed",
+            "error_code": "MissingCompilerSettings",
+            "detail": cs_err,
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+    cs_ok, cs_findings = check_reproducible_compiler_settings(compiler_settings)
 
     if out_dir.is_symlink() or (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))):
         return {
@@ -1482,6 +2094,17 @@ def assemble_candidate_release(
             **meta,
         }
 
+    if not cs_ok:
+        for finding in cs_findings:
+            failures.append({
+                "artifact": finding["role"],
+                "error_code": "CompilerSettingsNonCompliant",
+                "detail": (
+                    f"{finding['role']} {finding['field']} observed={finding['observed']!r} "
+                    f"(expected {finding['expected']})"
+                ),
+            })
+
     # Three-state qualification table (§31.8): independent failures dominate incomplete observations!
     qual_rows: list[dict[str, Any]] = []
     failed_by_name = {f["artifact"]: f for f in failures}
@@ -1494,13 +2117,13 @@ def assemble_candidate_release(
             qual_rows.append({"criterion": f"artifact:{name}", "verdict": "did not run", "sha256": None, "decision": "unavailable_producer"})
 
     signed = bool(signing_boundary == "authorized" and signing_key and not failures and not unrun_producers)
-    qual_rows.extend(_inspection_rows(dsr_invocation["tool"], signing_boundary, signed))
+    qual_rows.extend(_inspection_rows(dsr_invocation["tool"], signing_boundary, signed, compiler_settings_ok=cs_ok))
     qual_doc = {
         "schema": CANDIDATE_SCHEMA,
         "build_id": build_id,
         "source_commit": source_commit,
         "source_tree": source_tree,
-        "missing_artifacts": sorted(set(unrun_producers) | set(f["artifact"] for f in failures if f["artifact"] in REQUIRED_ARTIFACTS)),
+        "missing_artifacts": sorted(set(unrun_producers) | set(f["artifact"] for f in failures if f["artifact"] in REQUIRED_ARTIFACTS and f["artifact"] not in committed_artifacts)),
         "unrun_producers": sorted(unrun_producers),
         "failed_checks": failures,
         "rows": qual_rows,
@@ -1519,6 +2142,7 @@ def assemble_candidate_release(
         "toolchain": toolchain,
         "targets": sorted(targets),
         "features": sorted(features),
+        "compiler_settings": compiler_settings,
         "ledgers": ledger_digests,
         "artifacts": committed_artifacts,
     }
@@ -1526,7 +2150,7 @@ def assemble_candidate_release(
     (out_dir / "payload_commitment.json").write_bytes(commitment_bytes)
     payload_commitment_sha256 = sha256_bytes(commitment_bytes)
 
-    # Detached Build Witness Merkle DAG (commits source, DSR invocation, toolchain, ledgers, commitment, payloads).
+    # Detached Build Witness Merkle DAG (commits source, DSR invocation, toolchain, observed compiler settings, ledgers, commitment, payloads).
     dag_leaves: list[tuple[str, str]] = [
         ("source_commit", sha256_bytes(source_commit.encode("utf-8"))),
         ("source_tree", sha256_bytes(source_tree.encode("utf-8"))),
@@ -1534,6 +2158,7 @@ def assemble_candidate_release(
         ("toolchain", sha256_bytes(json.dumps(toolchain, sort_keys=True, separators=(",", ":")).encode("utf-8"))),
         ("targets", sha256_bytes(json.dumps(sorted(targets), separators=(",", ":")).encode("utf-8"))),
         ("features", sha256_bytes(json.dumps(sorted(features), separators=(",", ":")).encode("utf-8"))),
+        ("compiler_settings", _digest_record(compiler_settings)),
         ("qualification_table.json", sha256_bytes(qual_bytes)),
         ("payload_commitment.json", payload_commitment_sha256),
     ]
@@ -1550,7 +2175,7 @@ def assemble_candidate_release(
         "schema": CANDIDATE_SCHEMA,
         "provenance_tool": dsr_invocation["tool"],
         "dsr_invocation": dsr_invocation,
-        "env": dict(EXPECTED_BUILD_WITNESS_ENV),
+        "compiler_settings": compiler_settings,
         "build_id": build_id,
         "source_commit": source_commit,
         "source_tree": source_tree,
@@ -1635,6 +2260,8 @@ def assemble_candidate_release(
         "payload_commitment_sha256": payload_commitment_sha256,
         "candidate_digest": candidate_digest,
         "build_witness_root": build_witness_root,
+        "compiler_settings": compiler_settings,
+        "compiler_settings_findings": cs_findings,
         "verified_artifacts": sorted(committed_artifacts.keys()),
         "unrun_producers": sorted(unrun_producers),
         "failures": failures,
@@ -1649,21 +2276,40 @@ def verify_candidate_release(
     *,
     signing_key: bytes | None = None,
     fos_image_bin: Path | None = None,
+    release_records: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Independently verify a G2 candidate bundle (`fos-mirt9`): formats, targets, permissions,
-    ledgers, commitment/attestation separation, Merkle DAG, and unexpected files."""
-    def fail(code: str, detail: str, stage: str) -> dict[str, Any]:
-        return {
+    ledgers, observed compiler settings from 2a release records, commitment/attestation
+    separation, Merkle DAG, and unexpected files."""
+    compared_with_records = False
+
+    def fail(
+        code: str,
+        detail: str,
+        stage: str,
+        *,
+        compiler_settings: dict[str, Any] | None = None,
+        findings: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        compared = "release_record" if compared_with_records else "nothing"
+        out: dict[str, Any] = {
             "status": "failed",
             "error_code": code,
             "stage": stage,
             "detail": detail,
+            "reason": f"{detail} (compiler_settings compared with {compared})",
+            "compiler_settings_compared_with": compared,
             "local": True,
             "signed": False,
             "published": False,
             "qualified_g2": False,
             "qualified_production_release": False,
         }
+        if compiler_settings is not None:
+            out["compiler_settings"] = compiler_settings
+        if findings is not None:
+            out["compiler_settings_findings"] = findings
+        return out
 
     if bundle_dir.is_symlink():
         return fail("SymlinkNotPermitted", "candidate directory is a symlink", "preflight")
@@ -1673,6 +2319,8 @@ def verify_candidate_release(
             "error_code": "MissingBundleDir",
             "stage": "preflight",
             "detail": f"missing {bundle_dir}",
+            "reason": f"missing {bundle_dir} (compiler_settings compared with nothing)",
+            "compiler_settings_compared_with": "nothing",
             "local": True,
             "signed": False,
             "published": False,
@@ -1687,6 +2335,8 @@ def verify_candidate_release(
             "error_code": "MissingCandidateManifest",
             "stage": "preflight",
             "detail": f"missing {manifest_path}",
+            "reason": f"missing {manifest_path} (compiler_settings compared with nothing)",
+            "compiler_settings_compared_with": "nothing",
             "local": True,
             "signed": False,
             "published": False,
@@ -1803,17 +2453,56 @@ def verify_candidate_release(
         if sha_path.read_bytes() != f"{actual_sha}  {name}\n".encode():
             return fail("ChecksumMismatch", f"{name}.sha256 mismatch", "checksum")
 
-    # Verify Build Witness Merkle DAG, env, leaves, and ensure attestation never leaks into commitment or witness.
+    # Verify Build Witness Merkle DAG, observed compiler_settings, leaves, and ensure attestation never leaks.
     pc_text = (bundle_dir / "payload_commitment.json").read_text(encoding="utf-8")
     bw_text = (bundle_dir / "build_witness.json").read_text(encoding="utf-8")
     env_sig_val = att_doc.get("envelope_signature")
     if isinstance(env_sig_val, str) and env_sig_val and (env_sig_val in pc_text or env_sig_val in bw_text):
         return fail("SelfReferentialBuildWitness", "attestation signature leaked into payload_commitment or build_witness", "witness")
-    bw_env = bw_doc.get("env")
-    if not isinstance(bw_env, dict) or bw_env != EXPECTED_BUILD_WITNESS_ENV or any(
-        type(bw_env.get(k)) is not type(v) for k, v in EXPECTED_BUILD_WITNESS_ENV.items()
-    ):
-        return fail("BuildWitnessEnvMismatch", f"build_witness env tampered: {bw_env!r}", "witness")
+    if "env" in bw_doc:
+        return fail(
+            "ConstantBuildWitnessEnvRejected",
+            "build_witness.json carries legacy hardcoded 'env' instead of observed compiler_settings",
+            "witness",
+        )
+    pc_cs_ok, pc_cs, pc_cs_err = validate_observed_compiler_settings_map(pc_doc.get("compiler_settings"))
+    if not pc_cs_ok:
+        return fail("MissingCompilerSettings", f"payload_commitment: {pc_cs_err}", "commitment")
+    bw_cs_ok, bw_cs, bw_cs_err = validate_observed_compiler_settings_map(bw_doc.get("compiler_settings"))
+    if not bw_cs_ok:
+        return fail("MissingCompilerSettings", f"build_witness: {bw_cs_err}", "witness", compiler_settings=pc_cs)
+    if not _same_json(bw_cs, pc_cs):
+        diffs = diff_compiler_settings(pc_cs, bw_cs)
+        return fail(
+            "CompilerSettingsMismatch",
+            f"build_witness compiler_settings differs from payload_commitment: {diffs[0]}",
+            "witness",
+            compiler_settings=bw_cs,
+            findings=diffs,
+        )
+    if release_records is not None:
+        compared_with_records = True
+        rec_ok, rec_cs, rec_err = extract_compiler_settings_from_records(release_records)
+        if not rec_ok:
+            return fail("MissingCompilerSettings", rec_err, "witness", compiler_settings=pc_cs)
+        diffs = diff_compiler_settings(pc_cs, rec_cs)
+        if diffs:
+            return fail(
+                "CompilerSettingsMismatch",
+                f"bundle compiler_settings differs from release record: {diffs[0]}",
+                "witness",
+                compiler_settings=pc_cs,
+                findings=diffs,
+            )
+    cs_ok, cs_findings = check_reproducible_compiler_settings(pc_cs)
+    if not cs_ok:
+        return fail(
+            "CompilerSettingsNonCompliant",
+            f"observed compiler_settings failed reproducibility requirements: {cs_findings[0]}",
+            "witness",
+            compiler_settings=pc_cs,
+            findings=cs_findings,
+        )
     pc_sha = sha256_file(bundle_dir / "payload_commitment.json")
     if not _const_eq(bw_doc.get("payload_commitment_sha256"), pc_sha):
         return fail("CommitmentDigestMismatch", "build_witness payload_commitment_sha256 disagrees with disk bytes", "witness")
@@ -1825,6 +2514,7 @@ def verify_candidate_release(
         ("toolchain", sha256_bytes(json.dumps(pc_doc["toolchain"], sort_keys=True, separators=(",", ":")).encode("utf-8"))),
         ("targets", sha256_bytes(json.dumps(sorted(pc_doc["targets"]), separators=(",", ":")).encode("utf-8"))),
         ("features", sha256_bytes(json.dumps(sorted(pc_doc["features"]), separators=(",", ":")).encode("utf-8"))),
+        ("compiler_settings", _digest_record(pc_cs)),
         ("qualification_table.json", qual_sha),
         ("payload_commitment.json", pc_sha),
     ]
@@ -1907,6 +2597,7 @@ def verify_candidate_release(
     manifest_fields = {
         **identity, "status": status, "verified_artifacts": sorted(committed),
         "unrun_producers": sorted(unrun_producers), "failures": [], "local": True, "embedding": "Hosted",
+        "compiler_settings": pc_cs, "compiler_settings_findings": [],
     }
     if any(not _same_json(c_doc.get(k), v) for k, v in manifest_fields.items()):
         return fail("CandidateManifestMismatch", "summary differs from inspected artifacts", "manifest")
@@ -1945,6 +2636,8 @@ def verify_candidate_release(
         "payload_commitment_sha256": pc_sha,
         "candidate_digest": expected_cand,
         "build_witness_root": recomputed_root,
+        "compiler_settings": pc_cs,
+        **_compiler_settings_comparison_fields(compared_with_records),
         "verified_artifacts": sorted(committed.keys()),
         "unrun_producers": sorted(unrun_producers),
         "embedding": "Hosted",
@@ -2020,8 +2713,8 @@ def _producer_inputs(pc: dict[str, Any], role: str) -> str:
     # comes later and is bound independently in the signed execution record.
     return _digest_record({
         **{k: pc[k] for k in ("build_id", "source_commit", "source_tree", "dsr_invocation",
-                               "toolchain", "targets", "features", "ledgers")},
-        "env": EXPECTED_BUILD_WITNESS_ENV, "role": role, **CANDIDATE_CONSUMER_SPECS[role],
+                               "toolchain", "targets", "features", "compiler_settings", "ledgers")},
+        "role": role, **CANDIDATE_CONSUMER_SPECS[role],
     })
 
 
@@ -2098,8 +2791,22 @@ def assemble_from_dsr(manifest: Path, inputs: Path, artifacts: Path, census: Pat
     valid, digests, error = validate_candidate_ledgers(paths, tree)
     if not valid:
         raise ValueError(error)
+    raw_records = config.get("release_records")
+    if not isinstance(raw_records, dict) or not raw_records:
+        raise ValueError("MissingCompilerSettings: inputs config missing release_records")
+    resolved_records: dict[str, Any] = {}
+    for role, val in raw_records.items():
+        if isinstance(val, str):
+            p = Path(val)
+            resolved_records[role] = p if p.is_absolute() else (inputs.parent / p)
+        else:
+            resolved_records[role] = val
+    cs_valid, compiler_settings, cs_err = extract_compiler_settings_from_records(resolved_records)
+    if not cs_valid:
+        raise ValueError(f"MissingCompilerSettings: {cs_err}")
+
     files, committed = {}, {}
-    subject = dict(params, ledgers=digests, artifacts=committed)
+    subject = dict(params, compiler_settings=compiler_settings, ledgers=digests, artifacts=committed)
     for role, name in names.items():
         path = artifacts / name
         if path.is_symlink():
@@ -2111,13 +2818,15 @@ def assemble_from_dsr(manifest: Path, inputs: Path, artifacts: Path, census: Pat
         files[role] = dict(path=path, source_commit=commit, source_tree=tree, producer_receipt_sha256=digest)
         committed[role] = dict(sha256=sha256_file(path), size_bytes=path.stat().st_size, producer_receipt_sha256=digest)
         _verify_producer(subject, sha256_bytes(raw), outputs, role, producer)
-    result = assemble_candidate_release(out, **params, artifact_inputs=files, ledger_paths=paths)
+    result = assemble_candidate_release(
+        out, **params, artifact_inputs=files, ledger_paths=paths, release_records=resolved_records
+    )
     if result["status"] == "passed":
         packed, _ = _candidate_input(out / "payload_commitment.json")
-        _require_fields(packed, {**params, "ledgers": digests})
+        _require_fields(packed, {**params, "compiler_settings": compiler_settings, "ledgers": digests})
         for role, info in committed.items():
             _require_fields(packed["artifacts"][role], info)
-        return verify_candidate_release(out)
+        return verify_candidate_release(out, release_records=resolved_records)
     return result
 
 
@@ -2639,6 +3348,20 @@ def verify_candidate_consumers(
     }
 
 
+def _parse_release_record_args(pairs: list[str]) -> dict[str, Path] | None:
+    if not pairs:
+        return None
+    out: dict[str, Path] = {}
+    for raw in pairs:
+        if "=" not in raw:
+            raise ValueError(f"--release-record expects ROLE=PATH, got {raw!r}")
+        role, path_str = raw.split("=", 1)
+        if not role or not path_str or role in out:
+            raise ValueError(f"invalid or duplicate --release-record {raw!r}")
+        out[role] = Path(path_str)
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="REL.03 G2 local DSR release assembler and verifier")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2650,10 +3373,12 @@ def main() -> int:
     p_asm.add_argument("--fos-image-bin", default=None)
     p_asm.add_argument("--omit", action="append", default=[])
     p_asm.add_argument("--provenance", default="dsr-local")
+    p_asm.add_argument("--release-record", action="append", default=[], help="ROLE=PATH to fos-image build --release record")
 
     p_ver = sub.add_parser("verify")
     p_ver.add_argument("--bundle", required=True)
     p_ver.add_argument("--fos-image-bin", default=None)
+    p_ver.add_argument("--release-record", action="append", default=[], help="ROLE=PATH to verify against")
 
     sdk = sub.add_parser("pack-sdk", help="Package the Hosted seam and a locked sample from a commit")
     sdk.add_argument("--out", required=True, type=Path)
@@ -2677,8 +3402,24 @@ def main() -> int:
     mode.add_argument("--evidence", type=Path, help="Replay retained DSR producers and consumer observations")
     p_vc.add_argument("--trusted-public-key", type=Path, help="Independent operator-approved DSR G2 verification key")
     p_vc.add_argument("--fos-image-bin", default=None)
+    p_vc.add_argument("--release-record", action="append", default=[], help="ROLE=PATH to verify against")
+
+    p_cmp = sub.add_parser("compare-release-records", help="Compare two Step 2a release records and optional EFI files")
+    p_cmp.add_argument("--record-a", required=True, type=Path)
+    p_cmp.add_argument("--record-b", required=True, type=Path)
+    p_cmp.add_argument("--efi-a", default=None, type=Path)
+    p_cmp.add_argument("--efi-b", default=None, type=Path)
 
     args = parser.parse_args()
+    if args.cmd == "compare-release-records":
+        rec_a, err_a = _load_json_object(args.record_a)
+        rec_b, err_b = _load_json_object(args.record_b)
+        if rec_a is None or rec_b is None:
+            res = {"status": "failed", "error_code": "InvalidReleaseRecord", "detail": err_a or err_b or "invalid json"}
+        else:
+            res = compare_release_records(rec_a, rec_b, efi_a=args.efi_a, efi_b=args.efi_b)
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["status"] == "passed" else 1
     if args.cmd in ("assemble-candidate", "collect-candidate"):
         try:
             if args.cmd == "assemble-candidate":
@@ -2704,6 +3445,11 @@ def main() -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
         return {"passed": 0, "failed": 1, "did-not-run": 2}[result["status"]]
     if args.cmd == "assemble":
+        try:
+            rel_records = _parse_release_record_args(args.release_record)
+        except ValueError as exc:
+            print(json.dumps({"status": "failed", "error_code": "InvalidReleaseRecordArg", "detail": str(exc)}, indent=2, sort_keys=True))
+            return 1
         res = assemble_dsr_release(
             Path(args.out),
             build_id=args.build_id,
@@ -2711,11 +3457,17 @@ def main() -> int:
             fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
             omit_artifacts=tuple(args.omit),
             provenance_tool=args.provenance,
+            release_records=rel_records,
         )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res["status"] == "passed" else 1
 
     if args.cmd == "verify-candidate":
+        try:
+            rel_records = _parse_release_record_args(args.release_record)
+        except ValueError as exc:
+            print(json.dumps({"status": "failed", "error_code": "InvalidReleaseRecordArg", "detail": str(exc)}, indent=2, sort_keys=True))
+            return 1
         if args.evidence is not None:
             if args.fos_image_bin:
                 parser.error("portable replay cannot invoke a supplied image tool")
@@ -2747,13 +3499,20 @@ def main() -> int:
             res = verify_candidate_release(
                 Path(args.bundle),
                 fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+                release_records=rel_records,
             )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
 
+    try:
+        rel_records = _parse_release_record_args(args.release_record)
+    except ValueError as exc:
+        print(json.dumps({"status": "failed", "error_code": "InvalidReleaseRecordArg", "detail": str(exc)}, indent=2, sort_keys=True))
+        return 1
     res = verify_dsr_release(
         Path(args.bundle),
         fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+        release_records=rel_records,
     )
     print(json.dumps(res, indent=2, sort_keys=True))
     if res["status"] == "passed":

@@ -274,7 +274,7 @@ Before writing a credit, recheck the selected context and its exact
 persisted debit on disk. A different authentic debit at the same
 generation, a missing debit or an already spent boot cannot earn credit.
 
-* **`GptDiskImage` (`src/gpt.rs`):** 512-byte sector disposable loop image carrying Protective MBR (LBA 0), Primary GPT Header (LBA 1) + 128-entry Partition Array (LBAs 2..34), all 10 §21.3 partitions (`ESP-A`, `ESP-B`, `SLOT-A`, `SLOT-B`, `COLD-JOURNAL`, `WARM-JOURNAL`, `WITNESS`, `PRE-ROOT-VAULT`, `RECOVERY-LOG`, `DATA`), and Backup Partition Array + Backup GPT Header at `last_lba`. `layout_identity` is the SHA-256 digest of the canonical sorted GPT partition geometry table.
+* **`GptDiskImage` (`src/gpt.rs`):** 512-byte sector disposable loop image carrying Protective MBR (LBA 0), Primary GPT Header (LBA 1) + 128-entry Partition Array (LBAs 2..34), all 10 §21.3 partitions (`ESP-A`, `ESP-B`, `SLOT-A`, `SLOT-B`, `COLD-JOURNAL`, `WARM-JOURNAL`, `WITNESS`, `PRE-ROOT-VAULT`, `RECOVERY-LOG`, `DATA`), and Backup Partition Array + Backup GPT Header at `last_lba`. `layout_identity` (`FOS-LAYOUT-ID-V2`) is the SHA-256 digest of the disk geometry and GPT partition entries in on-disk entry order, covering name, type GUID, unique GUID, first and last LBA, and attributes; non-empty unused entries, sparse entry gaps, trailing non-zero UTF-16 name bytes, and boot code or CHS bytes in the protective MBR are refused.
 * **`BootfsArchive` (`src/bootfs.rs`):** Deterministic read-only `FOSBFS01` archive of sorted entries with zero timestamps, embedding `/etc/os-release`, `/boot/constellation.lock.sha256`, `/boot/trust-roots.bin`, and early service manifests (`init`, `devd`, `blockd`, `witnessd`, `secretd`, `ffsd`).
 * **`DetachedSidecar` & `SignedSlotEnvelope` (`src/candidate.rs`):** Stored inside a raw slot at non-overlapping bounded offsets `[envelope | payload | sidecar]`. The sidecar is excluded from the measured payload digest and MUST NOT contain its enclosing envelope digest. The outer envelope is signed with RFC 8032 Ed25519 (`src/ed25519_sign.rs`) by a role-scoped channel key and verified independently by `fos_kernel_crypto::ed25519::verify`.
 * **`ColdUpdateJournal` (`src/journal.rs`):** Two-segment old-or-new authenticated journal (`HmacSha256` domain-separated MAC, monotonic `generation`, `anti_rollback_floor`). Transitions: `Idle` → `arm_trial(k in 1..=3, attempts=3, credits=0)` → `debit_attempt_before_launch()` → `credit_healthy_boot()` → `Committed` (only when `credits == k`) or automatic fallback to `previous_slot` with `failed_trial` exclusion when `remaining_attempts == 0`.
@@ -303,6 +303,15 @@ It cannot attest to a later execution. A name, path, matching checksum and
 caller-supplied success flag can establish a binding but carry no execution
 credit. Treat unresolved evidence as unrun and contradictory evidence as
 failed, preserving the first mismatch even if another platform is unavailable.
+
+In `fos-image build --release`, the clean `--source` tree is checked when the
+image is assembled rather than while the kernel is compiled, so the record does
+not show that the kernel came from the supplied build log; a second build with
+the same EFI digest shows that. A release image also uses the public fixed slot
+journal key (`DEFAULT_JOURNAL_KEY`, recorded as `"slot_journal_key":"public_image_key"`)
+and fixed disk GUID from `default_spec`, because a downloadable image cannot
+carry a per-machine secret and installation must give each machine its own
+(`fos-qd6y`, `fos-bnkob`).
 
 For each of the six roles, resolve the committed producer digest to the
 retained result from the same nonpublishing local DSR run. Check the exact

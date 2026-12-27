@@ -541,6 +541,15 @@ pub fn default_bootfs_entries(
     init_elf: Option<&[u8]>,
     limits: &SlotLimits,
 ) -> Result<Vec<BootfsEntry>, BootfsError> {
+    if arch_name.is_empty()
+        || !arch_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || version.is_empty()
+        || !version.bytes().all(|b| matches!(b, b' '..=b'~'))
+    {
+        return Err(BootfsError::InvalidArguments);
+    }
     let limits = limits.lines()?;
     let lock_hex = hex_encode(constellation_lock_sha256);
     let pk_hex = hex_encode(trust_root_pubkey);
