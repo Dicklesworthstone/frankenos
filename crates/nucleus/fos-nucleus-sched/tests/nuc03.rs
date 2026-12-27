@@ -2883,6 +2883,15 @@ fn check_refused_calls() {
     let spent = calls(&mut s, 0, 2, now);
     assert_eq!(spent, Err(SchedError::BudgetExhausted));
     assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    // That wake is forgotten, and new time alone does not wake it. It may wait for something else.
+    let at = quiet(0, &s.mask);
+    let forgotten = s.core.wake(2, at);
+    assert_eq!(forgotten, Err(SchedError::BudgetExhausted));
+    assert_eq!(s.core.refill(2, 1_000, at), Ok(None));
+    assert_eq!(sleeps(&mut s, 0), 1);
+    assert_eq!(looks(&mut s, 0), (None, 0));
+    s.core.wake(2, quiet(0, &s.mask)).unwrap();
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
 
     // A wake for the caller has come. Thread 2 is awake all the same.
     let mut s = caller_and_server(1, Some(1), server());
@@ -4106,16 +4115,24 @@ fn turns_of(given: &[Waits], slots: Option<usize>) -> Vec<u64> {
     shared
 }
 
-/// The first step at which the schedulers do not do what the rules want for `judged`: the step,
-/// whose turn it was, and who had it.
+/// The first turn that went to the wrong thread: its number, whose turn it was, and who had it.
+fn first_wrong_turn(expected: &[u64], ran: &[u64]) -> Option<(usize, u64, u64)> {
+    let mut turns = expected.iter().zip(ran).enumerate();
+    turns.find_map(|(turn, (id, ran))| (id != ran).then_some((turn, *id, *ran)))
+}
+
+/// The same for each of the two schedulers.
+fn wrong_turns(expected: &[u64], ran: &[Vec<u64>; 2]) -> [Option<(usize, u64, u64)>; 2] {
+    ran.each_ref().map(|ran| first_wrong_turn(expected, ran))
+}
+
+/// The first turn at which the schedulers do not do what the rules want for `judged`.
 fn first_fault(
     given: &[Waits],
     judged: &[Waits],
     slots: Option<usize>,
 ) -> Option<(usize, u64, u64)> {
-    let expected = order_by_rules(judged);
-    let mut steps = expected.into_iter().zip(turns_of(given, slots)).enumerate();
-    steps.find_map(|(step, (id, ran))| (id != ran).then_some((step, id, ran)))
+    first_wrong_turn(&order_by_rules(judged), &turns_of(given, slots))
 }
 
 /// Who runs next, for every rule of the order at once. The order is written down by hand as well.
@@ -5741,35 +5758,68 @@ fn check_claim_and_seat() {
     }
 }
 
-/// One slot, three cancellations, and the holder of a lock on a lower level that one of them waits
-/// for. After each turn a more severe cancellation comes. The first five turns.
-fn storm(s: &mut Box<dyn Turns>, boost: Option<u8>) -> Vec<u64> {
+/// Three cancellations wait before turn 0, and before each later turn a more severe one comes.
+const STORM: [(u64, usize); 7] = [
+    (10, 0),
+    (11, 0),
+    (12, 0),
+    (20, 1),
+    (21, 2),
+    (22, 3),
+    (23, 4),
+];
+
+/// One slot, and the holder of a lock on a lower level that a cancellation may wait for. Each of
+/// `came` comes right before its turn. The first five turns.
+fn storm(s: &mut Box<dyn Turns>, boost: Option<u8>, came: &[(u64, usize)]) -> Vec<u64> {
     s.arrives(ThreadSpec {
         base_priority: 3,
         ..waiting(1, LaneKind::Ready, 0, false)
     });
     s.boosts(1, boost);
-    for id in 10..=12 {
-        s.comes(id, LaneKind::Cancel, 1, false);
+    let mut turns = Vec::new();
+    for turn in 0..5 {
+        for (id, _) in came.iter().filter(|(_, before)| *before == turn) {
+            let severity = if *id < 20 { 1 } else { 9 };
+            s.comes(*id, LaneKind::Cancel, severity, false);
+        }
+        turns.push(s.next(0));
     }
-    let turn = |id| {
-        let ran = s.next(0);
-        s.comes(id, LaneKind::Cancel, 9, false);
-        ran
-    };
-    (20..=24).map(turn).collect()
+    turns
 }
 
 /// The holder runs first, and those who waited when the sweep began run before all who came later.
 fn check_storm() {
     // The holder has gone when thread 20 comes, so that one belongs to the sweep and leads it.
-    let boosted = one_cpu(Some(1)).map(|mut s| storm(&mut s, Some(4)));
+    let boosted = one_cpu(Some(1)).map(|mut s| storm(&mut s, Some(4), &STORM));
+    let holder_first = [1, 20, 10, 11, 12];
+    let wrong = wrong_turns(&holder_first, &boosted);
+    observed("storm-wrong-turn", format!("{wrong:?}"));
     observed("storm", format!("{boosted:?}"));
-    assert_eq!(boosted, [[1, 20, 10, 11, 12]; 2]);
+    assert_eq!(boosted, [holder_first; 2]);
     // Without the boost the holder waits below the storm, and thread 20 comes within the sweep.
-    let below = one_cpu(Some(1)).map(|mut s| storm(&mut s, None));
+    let below = one_cpu(Some(1)).map(|mut s| storm(&mut s, None, &STORM));
+    let cohort_first = [10, 11, 12, 20, 21];
+    let wrong = wrong_turns(&cohort_first, &below);
+    observed("storm-without-boost-wrong-turn", format!("{wrong:?}"));
     observed("storm-without-boost", format!("{below:?}"));
-    assert_eq!(below, [[10, 11, 12, 20, 21]; 2]);
+    assert_eq!(below, [cohort_first; 2]);
+
+    // The schedulers are told something else than the judge, who has to name the first wrong turn.
+    // When threads 11 and 12 come together with 20, the turns are those of a scheduler that lets 20
+    // into the running sweep.
+    let mut late = STORM;
+    late[1].1 = 1;
+    late[2].1 = 1;
+    let joins = one_cpu(Some(1)).map(|mut s| storm(&mut s, None, &late));
+    assert_eq!(joins, [[10, 20, 11, 12, 21]; 2]);
+    let joins = wrong_turns(&cohort_first, &joins);
+    observed("joins-the-sweep", format!("{joins:?}"));
+    assert_eq!(joins, [Some((1, 11, 20)); 2]);
+    // Nobody tells them that the holder has got the level of the one who waits for it.
+    let holder = wrong_turns(&holder_first, &below);
+    observed("holder-below", format!("{holder:?}"));
+    assert_eq!(holder, [Some((0, 1, 10)); 2]);
 }
 
 /// A sweep belongs to one level. Below it nobody's place is fixed yet, so the most severe
@@ -8565,10 +8615,11 @@ impl YieldHook for Meanwhile<'_> {
     }
 }
 
-/// CPU 0 takes a thread of its own through its whole life. At each lock that it holds meanwhile,
-/// CPU 1 wakes a thread of its own, runs it and lets it sleep, and never waits for a lock. So no
-/// two run queues have one in common.
-fn check_own_locks() {
+/// CPU 0 takes a thread of its own from spawn to exit. At each lock that it holds meanwhile,
+/// CPU 1 wakes a thread of its own, runs it and lets it sleep. The answer is how often CPU 1 has
+/// done that after each step of CPU 0, and the first step in which it had to wait for a lock.
+/// With `common` it also asks for the lock of the other thread, as if both CPUs needed it.
+fn own_locks(common: bool) -> (Vec<(&'static str, u32)>, Option<&'static str>) {
     let mut s = shared_turns(2, &[100], None);
     let pinned = |id, cpu| ThreadSpec {
         pinned: true,
@@ -8597,19 +8648,41 @@ fn check_own_locks() {
     let second = std::cell::RefCell::new((ports.pop().unwrap(), 0));
     let first = &mut ports[0];
     let masks = [0, 1].map(|_| AtomicIrqMask::new(false));
-    let never = |point: &'static str| assert_ne!(point, "irq_spin_wait", "CPU 1 waits");
+    let waits = std::cell::Cell::new(false);
+    // CPU 0 stands still while CPU 1 goes on, so a wait for its lock would never end.
+    let gives_up = |point: &'static str| {
+        if point == "irq_spin_wait" {
+            waits.set(true);
+            std::panic::resume_unwind(Box::new("CPU 1 waits"));
+        }
+    };
     let theirs = At {
         cpu: 1,
         mask: &masks[1],
-        hook: &Meanwhile(&never),
+        hook: &Meanwhile(&gives_up),
     };
     core.wake(2, theirs).unwrap();
     let meanwhile = |point: &'static str| {
-        if point == "sched_held" {
+        if point != "sched_held" || waits.get() {
+            return;
+        }
+        let turn = std::panic::AssertUnwindSafe(|| {
             let (port, turns) = &mut *second.borrow_mut();
+            if common {
+                let got = core.set_pi_boost(1, None, theirs);
+                assert!(
+                    matches!(got, Ok(_) | Err(SchedError::InvalidThread)),
+                    "{got:?}"
+                );
+            }
             assert_eq!(tick(port, theirs), Some(2));
             sleeps(port, theirs);
             *turns += 1;
+        });
+        if let Err(why) = std::panic::catch_unwind(turn)
+            && !waits.get()
+        {
+            std::panic::resume_unwind(why);
         }
     };
     let own = At {
@@ -8618,7 +8691,13 @@ fn check_own_locks() {
         hook: &Meanwhile(&meanwhile),
     };
     let mut held = Vec::new();
-    let mut steps = |done: &str| held.push((done.to_owned(), second.borrow().1));
+    let mut waited = None;
+    let mut steps = |done: &'static str| {
+        held.push((done, second.borrow().1));
+        if waits.get() {
+            waited = waited.or(Some(done));
+        }
+    };
     core.spawn(&pinned(1, 0), own).unwrap();
     steps("spawn");
     assert_eq!(tick(first, own), Some(1));
@@ -8629,11 +8708,20 @@ fn check_own_locks() {
     steps("tick again");
     assert_eq!(core.exit(first, 1, own), Ok(1));
     steps("exit");
-    let counts: Vec<u32> = held.iter().map(|(_, turns)| *turns).collect();
-    assert!(
-        counts[0] > 0 && counts.is_sorted_by(|a, b| a < b),
-        "{held:?}"
-    );
+    (held, waited)
+}
+
+/// No two run queues have a lock in common: CPU 1 never waits while CPU 0 holds one.
+fn check_own_locks() {
+    let (held, waited) = own_locks(false);
+    observed("own-locks", format!("{held:?} {waited:?}"));
+    assert_eq!(waited, None, "{held:?}");
+    let grows = held.is_sorted_by(|(_, before), (_, after)| before < after);
+    assert!(held[0].1 > 0 && grows, "{held:?}");
+    // With a lock in common it has to wait, and that has to be seen.
+    let (held, waited) = own_locks(true);
+    observed("lock-in-common", format!("{waited:?}"));
+    assert_eq!(waited, Some("spawn"), "{held:?}");
 }
 
 /// CPU 2 is called for a thread. CPU 1 has the queue just then, and takes nothing because

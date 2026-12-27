@@ -15,7 +15,8 @@
 //!
 //! [`race`] lets several virtual CPUs into one [`SchedCore`] at the same time. An observer checks
 //! that no thread, wake, register, slot, ns or cleanup of a region gets lost. With a [`Slip`]
-//! the caller of the scheduler makes a mistake that the observer has to find.
+//! the caller of the scheduler makes a mistake, or the observer reads a wrong value, and the
+//! observer has to find it.
 //!
 //! The rules of one finalizer lane have their own tests in `fos-nucleus-sched`. All evidence from
 //! here is Simulated.
@@ -2681,7 +2682,7 @@ pub fn nap(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Result<
 
 // Several virtual CPUs inside one `SchedCore` at the same time.
 
-/// What the caller of the scheduler does wrong on purpose in a race.
+/// What the caller of the scheduler, or the observer, does wrong on purpose in a race.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Slip {
     None,
@@ -2705,6 +2706,10 @@ pub enum Slip {
     Rest,
     /// Nobody hears that a CPU wants help with cleanup.
     Help,
+    /// A CPU leaves a slot and does not say so, though it believes that it did.
+    Unsaid,
+    /// The observer reads a generation that is one too low for a new thread in a slot.
+    Kept,
 }
 
 /// What the threads of a race do.
@@ -4069,9 +4074,11 @@ impl Racer<'_> {
         let Some(token) = self.leaves.take() else {
             return;
         };
-        match self.race.core.ack_slot_relinquish(token, self.at.cpu) {
-            Ok(cpus) => self.kick(cpus),
-            Err(error) => self.blame(|| format!("{how}: {error:?}")),
+        if self.race.slip != Slip::Unsaid {
+            match self.race.core.ack_slot_relinquish(token, self.at.cpu) {
+                Ok(cpus) => self.kick(cpus),
+                Err(error) => self.blame(|| format!("{how}: {error:?}")),
+            }
         }
         self.left = Some(token);
         self.race.account().tally.hit(how);
@@ -4097,13 +4104,20 @@ impl Racer<'_> {
             return;
         };
         let ThreadState::Running {
-            slot: Some((slot, generation)),
+            slot: Some((slot, mut generation)),
             ..
         } = t.state
         else {
             return;
         };
         let mut seen = self.race.account();
+        if self.race.slip == Slip::Kept
+            && let Some(&(last, thread)) = seen.tenures.get(&(t.group, slot))
+            && thread != t.id
+        {
+            // One less than the rule wants. A direct switch that keeps the generation gives this.
+            generation = last + 1;
+        }
         let before = seen.tenures.insert((t.group, slot), (generation, t.id));
         let Some((last, thread)) = before.filter(|before| *before != (generation, t.id)) else {
             return;

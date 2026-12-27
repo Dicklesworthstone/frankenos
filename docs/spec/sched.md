@@ -588,7 +588,11 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   caller grant draws grace and records debt. With no funds, relinquish
   the slot. Apply `Throttled` only for an own-budget throttle. Park a
   failed operation, unfunded cleanup or spent server activation in
-  `Blocked` until funded. Reject an unfunded spawn or wake.
+  `Blocked`. It may wait for something else as well, so new budget alone
+  does not make it ready. Reject an unfunded spawn or wake, and forget the
+  wake: who funds the thread wakes it afterwards. One case differs in
+  `SchedCore`. If the thread's own policy is `Throttle`, the wake makes it
+  `Throttled`, and the refill makes it ready.
   `refill_thread` adds to an own budget. A throttled thread then becomes ready
   through the wake inbox, with a fresh position in its lane, like any other
   wake. If the post is refused the thread stays throttled and the grant is
@@ -793,12 +797,17 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   CPU sleeps or while another one sleeps that may help, and that no CPU asks for two locks
   at once. It makes no claim about a thread of a one-slot group while another one waits
   there that has to stay on its CPU (dispatch order, step 6). Each rule
-  except the two about the generations of a slot
-  must catch a planted mistake of the caller: a lost interrupt, one that is lost only while
+  must catch a planted mistake: a lost interrupt, one that is lost only while
   the CPU runs a thread, a switch reported before
   the save, a wake count read too late, a slot left too early, a lost grant, a call under
   another lock, a region left half clean without a word to its CPU, a call for help that
-  nobody hears, a clock that stands still.
+  nobody hears, a slot left without saying so, a generation read one too low for a new
+  thread in a slot, a clock that stands still.
+* `fos-8jmrg`: at each lock that one CPU holds while it starts a thread, runs it, lets it
+  sleep, wakes it, runs it again and ends it, another CPU wakes a thread of its own, runs it
+  and lets it sleep, and never waits for a lock. When it also asks for the lock of the other
+  thread, it has to wait, and the test must see that. Balancing and reaping are not in this
+  test.
 * `fos-lwt2`: groups open and close regions at random, all at once and one by one,
   beside threads that never stop. An observer keeps its own account of time and checks
   that each accepted cleanup ends in its window, that a refusal hits only the group that
@@ -857,7 +866,9 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   a debt can be used up.
 * `fos-2pri`: flood a one-slot group with cancels behind a PI-boosted lock holder;
   verify holder progress and bounded service of the original frozen cancel cohort. A sweep
-  at one level fixes nobody's place at another one.
+  at one level fixes nobody's place at another one. The judge must name the first wrong turn
+  when a late cancellation gets into the running sweep, and when the holder lacks the level
+  of the thread that waits for it.
 * `FOS-INV-34`: exhaust a donated caller budget; verify call cancellation and
   caller debt without throttling the server, catching a seeded server throttle.
 

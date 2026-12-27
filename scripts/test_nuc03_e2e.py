@@ -159,6 +159,8 @@ RACES = {
     "Rest": r"region [0-9]+ is not clean while its CPU [0-9]+ sleeps\..*",
     "Help": r"region [0-9]+ of CPU [0-9]+ is not clean, and no CPU that sleeps is called\..*",
     "Clock": r"[0-9]+ waited [1-9][0-9]* dispatches",
+    "Unsaid": r"slot \([0-9]+, [0-9]+, [0-9]+\) is left a second time: Ok\([0-9]+\)",
+    "Kept": r"[0-9]+ has generation ([0-9]+) of slot [0-9]+, after ([0-9]+) of [0-9]+",
 }
 CONTROLS = {
     FINALIZERS[1]: set(STORMS), LAB[4]: JUDGES, LAB[6]: set(RACES),
@@ -167,7 +169,8 @@ CONTROLS = {
 
 # Frozen fos-4r2k row table mapping every NUC.03 work unit and invariant contract
 # to its focused integration tests and negative controls. Each row belongs to one binary.
-# `seeded_controls` names them for a reader. What must be observed is in OBSERVATIONS, G1 and CONTROLS.
+# `seeded_controls` names what a row plants or has refused. The self-test looks for each name among what must
+# be observed (OBSERVATIONS, G1 and CONTROLS) or in the tests themselves.
 FROZEN_ROWS: tuple[dict[str, Any], ...] = (
     {
         "case": "fos-7dr8-remote-wake-queue-removal-idle-race-and-duplicate-oracle",
@@ -185,14 +188,14 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
         "case": "fos-dej1-effective-priority-pi-boost-cancel-timed-edf-ready",
         "unit": "fos-dej1",
         "tests": ("fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order",),
-        "seeded_controls": ("CANCEL_STREAK_LIMIT_break", "FIFO_return_order"),
+        "seeded_controls": ("wrong-lane",),
         "expected": "PI-boosted effective priority first, then Cancel -> Timed EDF -> Ready, with streak break after CANCEL_STREAK_LIMIT",
     },
     {
         "case": "fos-htx4-capped-demand-weight-division-fairness-skewed-groups",
         "unit": "fos-htx4",
         "tests": ("fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads",),
-        "seeded_controls": ("SchedError::OutOfMemory",),
+        "seeded_controls": ("wrong-weight", "SchedError::OutOfMemory"),
         "expected": "equal-weight groups with skewed (97,1,1,1) vs (1,1,1,1) threads maintain bounded machine-wide service lag",
     },
     {
@@ -222,7 +225,7 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
         "case": "fos-2pri-one-slot-cancel-storm-holder-progress-and-frozen-cohort",
         "unit": "fos-2pri",
         "tests": ("fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort",),
-        "seeded_controls": ("occupied_slot_storm_refusal",),
+        "seeded_controls": ("joins-the-sweep", "holder-below"),
         "expected": "PI-boosted lock holder runs first on 1-slot queue and frozen original cancel cohort drains before new storm arrivals",
     },
     {
@@ -244,6 +247,7 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
             "fallible_allocation_failure_and_double_runqueue_lock_order_refusals",
         ),
         "seeded_controls": (
+            "lock-in-common",
             "SchedError::LockOrder",
             "SchedError::OutOfMemory",
             "TimerError::StaleHandle",
@@ -360,6 +364,7 @@ DEJ1, HTX4, GRU5, PRI2 = (
     next(test for test in FROZEN_NUC03_TESTS if test.startswith(unit))
     for unit in ("fos_dej1_", "fos_htx4_", "fos_5gru_", "fos_2pri_")
 )
+OWN_LOCKS = "fallible_allocation_failure_and_double_runqueue_lock_order_refusals"
 HOLDER_TURNS = re.escape(str([*range(10, 26), 2, 26, 1]))
 OBSERVATIONS |= {
     DEJ1: {
@@ -414,9 +419,21 @@ OBSERVATIONS |= {
     PRI2: {
         "sweep": re.escape("[Some(1), Some(10), Some(11), Some(12), Some(20)]"),
         # The holder first. Thread 20 is there when the sweep begins and is the most severe.
+        "storm-wrong-turn": re.escape("[None, None]"),
         "storm": re.escape(str([[1, 20, 10, 11, 12]] * 2)),
+        "storm-without-boost-wrong-turn": re.escape("[None, None]"),
         "storm-without-boost": re.escape(str([[10, 11, 12, 20, 21]] * 2)),
         "levels": re.escape(str([[1, 3, 2]] * 2)),
+        # The first wrong turn, whose it was and who had it: thread 20 in the running sweep, and a holder without
+        # the level of the one who waits for it.
+        "joins-the-sweep": re.escape("[Some((1, 11, 20)), Some((1, 11, 20))]"),
+        "holder-below": re.escape("[Some((0, 1, 10)), Some((0, 1, 10))]"),
+    },
+    OWN_LOCKS: {
+        # At every step of CPU 0 the other CPU took turns, and it never had to wait for a lock.
+        "own-locks": r"\[{0}\] None".format(", ".join(
+            rf'\("{step}", [1-9][0-9]*\)' for step in ("spawn", "tick", "sleep and wake", "tick again", "exit"))),
+        "lock-in-common": re.escape('Some("spawn")'),
     },
 }
 # Reuse the independent Appendix C expectations for the same test subjects.
@@ -494,6 +511,8 @@ def planted(test: str, line: str) -> tuple[str, str] | None:
     if name == "Slot" and int(fault[1]) <= int(fault[2]):
         return None
     if name == "Switched" and int(fault[1]) == int(fault[2]):
+        return None
+    if name == "Kept" and int(fault[1]) != int(fault[2]) + 1:
         return None
     return name, f"seed {seed}"
 
@@ -588,6 +607,16 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
     return name, f"{seeds} seeds " + " ".join(f"{key}={counts[key]}" for key in due)
 
 
+def difference(pattern: str, value: str) -> str:
+    """What was expected and what came. For a fixed value also the first place where they differ."""
+    literal, seen = re.sub(r"\\(.)", r"\1", pattern), value[:400]
+    if re.search(r"\\\w|(?<!\\)[][.^$*+?{}|()]", pattern):
+        return f"expected the pattern {pattern}, saw {seen}"
+    shorter = min(len(literal), len(value))
+    at = next((n for n in range(shorter) if literal[n] != value[n]), shorter)
+    return f"expected {literal}, saw {seen}, first different at character {at}"
+
+
 def observations(output: str, test: str, run: str) -> tuple[dict[str, str], str | None]:
     rows = {}
     in_test = False
@@ -602,14 +631,14 @@ def observations(output: str, test: str, run: str) -> tuple[dict[str, str], str 
                 return rows, "unbound observation"
             name, value = fields[2:]
             if not re.fullmatch(patterns[name], value):
-                return rows, f"wrong observation {name}"
+                return rows, f"wrong observation {name}: {difference(patterns[name], value)}"
         elif line.lstrip().startswith("Simulated control"):
             try:
                 found = planted(test, line)
             except ValueError:
                 found = None
             if not found:
-                return rows, "wrong planted fault or seed"
+                return rows, "wrong planted fault or seed in " + line.lstrip().partition(":")[0][:80]
             name, value = found
         elif line.lstrip().startswith("Simulated ") or (line.lstrip().startswith("Simulated:") and test in FINALIZERS):
             try:
@@ -617,7 +646,7 @@ def observations(output: str, test: str, run: str) -> tuple[dict[str, str], str 
             except ValueError:
                 found = None
             if not found:
-                return rows, "wrong campaign or incomplete coverage"
+                return rows, "wrong campaign or incomplete coverage in " + line.lstrip().partition(":")[0][:80]
             name, value = found
         else:
             continue
@@ -984,7 +1013,6 @@ def evaluate(
     passed = sum(1 for ev in events if ev["status"] == "passed")
     failed = sum(1 for ev in events if ev["status"] == "failed")
     unrun = sum(1 for ev in events if ev["status"] == "did-not-run")
-    negative_controls = sum(len(r["seeded_controls"]) for r in FROZEN_ROWS)
     missing_tests = sorted(t for c in checks.values() for t in c["missing"])
     duplicate_tests = sorted(t for c in checks.values() for t in c["duplicates"])
     unexpected_tests = sum(c["unexpected"] for c in checks.values())
@@ -1032,7 +1060,6 @@ def evaluate(
         "missing_tests": missing_tests,
         "unexpected_tests": unexpected_tests,
         "duplicate_tests": duplicate_tests,
-        "declared_negative_controls": negative_controls,
         "observations_expected_per_run": sum(len(expected_samples(t)) for t in owners),
         "planted_faults_expected_per_run": sum(map(len, CONTROLS.values())),
         "planted_faults_replayed": sum(
@@ -1043,7 +1070,6 @@ def evaluate(
         "hygiene_errors": hygiene_errors,
         "lib_target_inventory": lib_inventory,
         "gaps": gaps,
-        "qualifies_simulated_nuc03_g1": False,
         "qualifies_native_qemu": False,
         "status": status,
         "events": events,
@@ -1082,8 +1108,14 @@ SAID = {
     ],
     PRI2: [
         "sweep [Some(1), Some(10), Some(11), Some(12), Some(20)]",
-        "storm [[1, 20, 10, 11, 12], [1, 20, 10, 11, 12]]",
+        "storm-wrong-turn [None, None]", "storm [[1, 20, 10, 11, 12], [1, 20, 10, 11, 12]]",
+        "storm-without-boost-wrong-turn [None, None]",
         "storm-without-boost [[10, 11, 12, 20, 21], [10, 11, 12, 20, 21]]", "levels [[1, 3, 2], [1, 3, 2]]",
+        "joins-the-sweep [Some((1, 11, 20)), Some((1, 11, 20))]", "holder-below [Some((0, 1, 10)), Some((0, 1, 10))]",
+    ],
+    OWN_LOCKS: [
+        'own-locks [("spawn", 3), ("tick", 7), ("sleep and wake", 12), ("tick again", 16), ("exit", 20)] None',
+        'lock-in-common Some("spawn")',
     ],
 }
 
@@ -1209,6 +1241,13 @@ print(len(tests), "tests, 0 benchmarks")
         assert not planted(LAB[6], "Simulated control Grant: seed 0, 12 is ready while CPU 1 sleeps")
         assert not planted(LAB[6], "Simulated control Slot: seed 4, 2 threads of group 2 run, cap Some(2)")
         assert not planted(LAB[6], "Simulated control Mask: seed 3, CPU 0 went for 1 locks at once")
+        unsaid = "Simulated control Unsaid: seed 0, slot (2, 1, 7) is left a second time: Ok(0)"
+        assert planted(LAB[6], unsaid) == ("Unsaid", "seed 0")
+        assert not planted(LAB[6], unsaid.replace("Ok(0)", "Err(StaleSlotHandoff)"))
+        kept = "Simulated control Kept: seed 0, 12 has generation 6 of slot 1, after 5 of 9"
+        assert planted(LAB[6], kept) == ("Kept", "seed 0")
+        assert not planted(LAB[6], kept.replace("generation 6", "generation 7"))
+        assert not planted(LAB[6], kept.replace("generation 6", "generation 5"))
         assert not planted(LAB[6], "Simulated control Switched: seed 1, CPU 2 loads 1 while CPU 2 has its registers")
         assert not planted(LAB[6], "Simulated control Help: seed 2, region 4 is not clean while its CPU 2 sleeps. {}")
         assert not planted(FINALIZERS[1], "Simulated control Long: seed 0, above the ceiling by 5000000 tenths of a ns")
@@ -1264,14 +1303,27 @@ print(len(tests), "tests, 0 benchmarks")
             (GRU5, "debts-after-a-call", ("16, 48]", "17, 48]")),
             (PRI2, "sweep", ("Some(12), Some(20)", "Some(20), Some(12)")), (PRI2, "storm", ("[1, 20,", "[20, 1,")),
             (PRI2, "storm-without-boost", ("12, 20, 21]]", "20, 12, 21]]")), (PRI2, "levels", ("3, 2]]", "2, 3]]")),
+            (PRI2, "storm-wrong-turn", ("[None, ", "[Some((1, 20, 10)), ")),
+            (PRI2, "storm-without-boost-wrong-turn", (", None]", ", Some((1, 11, 20))]")),
+            (PRI2, "joins-the-sweep", ("Some((1, 11, 20)), ", "None, ")),
+            (PRI2, "holder-below", ("(0, 1, 10))]", "(1, 1, 10))]")),
+            (OWN_LOCKS, "own-locks", ('("spawn", 3)', '("spawn", 0)')), (OWN_LOCKS, "own-locks", ("] None", '] Some("tick")')),
+            (OWN_LOCKS, "lock-in-common", ('Some("spawn")', "None")),
         ):
             said = "".join(f"wake r {row}\n" for row in SAID[test])
             seen, error = observations(f"---- {test} stdout ----\n{said}", test, "r")
             assert error is None and seen.keys() == expected_samples(test), (test, error)
             row = next(row for row in SAID[test] if row.startswith(name + " "))
             assert wrong[0] in row, row
-            bad = f"wake r {row.replace(*wrong)}\n"
-            assert observations(f"---- {test} stdout ----\n{bad}", test, "r")[1] == f"wrong observation {name}"
+            bad = row.replace(*wrong)
+            error = observations(f"---- {test} stdout ----\nwake r {bad}\n", test, "r")[1]
+            assert error.startswith(f"wrong observation {name}: expected "), error
+            assert f", saw {bad.removeprefix(name + ' ')}" in error, error
+        assert difference(re.escape("[1, 20, 10]"), "[1, 10, 20]") == (
+            "expected [1, 20, 10], saw [1, 10, 20], first different at character 4")
+        assert difference(r"Some\(0\) None 2", "Some(1) None 2") == (
+            "expected Some(0) None 2, saw Some(1) None 2, first different at character 5")
+        assert difference(r"[0-9]+ of \d", "x of 3") == r"expected the pattern [0-9]+ of \d, saw x of 3"
         held = ('Simulated race, Holders: 192 seeds, Tally { counts: {"lock holder waits for a slot": 3, '
                 '"no free slot": 5, "switch": 7}, longest_window_ns: 0, trace: 0 }')
         assert campaign(LAB[7], held)
@@ -1319,7 +1371,10 @@ report(t, omit=second and {mode == 'omitted'}, wrong=second and {mode == 'undete
             assert s["cases_unrun"] == (7 if mode == "omitted" else 6), (mode, s)
             outcome = {"clean": "passed", "omitted": "did-not-run", "undetected": "failed"}[mode]
             assert s["events"][0]["attempts"][WAKE] == ["passed", outcome]
-            assert not s["qualifies_simulated_nuc03_g1"]
+            # A wrong value goes into the report, with the one that was expected.
+            first = s["events"][0]["first_divergence"]
+            assert mode != "undetected" or all(
+                part in first for part in ("wrong observation lost: ", "LostRunnableInstance", ", saw 2 Ok(())")), s
         for tree, bound in ((None, False), ("a" * 40, True)):
             with mock.patch(f"{__name__}.source_tree", return_value=tree):
                 rc, s = evaluate(binary)
@@ -1416,8 +1471,15 @@ report(t)
         rc, s = evaluate(list_crash)
         assert rc == 1 and s["status"] == "failed", s
 
-    rejected = sum(expected != "passed" for _, _, expected in controls)
-    print(json.dumps({"self_test": "passed", "negative_controls_verified": 56 + rejected}, indent=2))
+    # A row names nothing that is neither checked nor in the tests.
+    tests = "".join(re.sub(r"//.*", "", (ROOT / path).read_text(encoding="utf-8")) for path in (
+        "crates/nucleus/fos-nucleus-sched/tests/nuc03.rs", "crates/nucleus/fos-nucleus-sched/tests/finalizers.rs",
+        "crates/lab/fos-fuzz/tests/nuc03_smp_lab.rs"))
+    for row in FROZEN_ROWS:
+        checked = set().union(*map(expected_samples, row["tests"]))
+        for name in row["seeded_controls"]:
+            assert name in checked or name in tests, (row["case"], name)
+    print(json.dumps({"self_test": "passed"}, indent=2))
     return 0
 
 

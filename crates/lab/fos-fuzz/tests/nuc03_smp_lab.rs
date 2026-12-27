@@ -378,8 +378,8 @@ fn fos_dej1_lab_holders_of_locks_do_not_wait_for_weaker_threads() {
     assert!(waits.is_some_and(|waits| waits > 100), "{waits:?}");
 }
 
-/// Each rule of the observer has to find, by its own words, the mistake of the caller that was
-/// planted for it. In other seeds another rule can come first.
+/// Each rule of the observer has to find, by its own words, the mistake that was planted for it. In
+/// other seeds another rule can come first.
 #[test]
 fn fos_8jmrg_lab_race_catches_each_planted_mistake() {
     let planted = [
@@ -392,6 +392,8 @@ fn fos_8jmrg_lab_race_catches_each_planted_mistake() {
         (Scene::Mixed, Slip::Mask, "locks at once"),
         (Scene::Mixed, Slip::Rest, "is not clean"),
         (Scene::Mixed, Slip::Help, "is not clean"),
+        (Scene::Mixed, Slip::Unsaid, "left a second time"),
+        (Scene::Mixed, Slip::Kept, "has generation"),
         (Scene::Crowd, Slip::Clock, "waited"),
     ];
     for (scene, slip, words) in planted {
