@@ -1374,7 +1374,7 @@ def requests_that_wait(binary, root, seed, steps):
 
 def settings_across_kills(binary, root, seed, steps):
     """Kill the server during changes of the settings and the provider budget. The next one has what was confirmed,
-    and a change without a reply is there whole or not at all (fos-zckc7.15)."""
+    and a change without a reply is there whole or not at all (fos-zckc7.15, fos-zckc7.17)."""
     rng = random.Random(f"{seed}-settings")
     (root / "gw").mkdir()
     plane = Plane(binary, root / "gp", root / "gw")
@@ -1409,8 +1409,11 @@ def settings_across_kills(binary, root, seed, steps):
         """A request that is allowed now, and what the server shows once it is done."""
         after = {**now, "values": dict(now["values"])}
         kinds = ["reserve", "reconcile"] + (["confirm", "revert"] * 2 if now["trial"] else ["commit", "rollback", "trial"])
-        kind = rng.choice([k for k in kinds if held or k != "reconcile"])
+        kind = "grant" if n % 6 == 3 else rng.choice([k for k in kinds if held or k != "reconcile"])
         value = f"10.0.{n}.{rng.randint(1, 200)}"
+        if kind == "grant":
+            after["free"] += 100 + n
+            return after, ("op", "exposure.grant", {"amount": 100 + n})
         if kind == "reserve":
             after["free"] -= 20
             return after, ("op", "exposure.reserve", {"res_id": f"r{n}", "max_exposure": 20})
@@ -1469,6 +1472,7 @@ def settings_across_kills(binary, root, seed, steps):
                 reply = ask(who, method, **fields)
             except (OSError, ValueError):
                 reply = None  # Killed. The next server has to know.
+            name = f"s{asked}"
             whole = whole or time.monotonic() - start
             if killer:
                 killer.join()
@@ -1480,6 +1484,16 @@ def settings_across_kills(binary, root, seed, steps):
             check(f"{n} {method}: whole or not at all", found in allowed, {"found": found, "allowed": allowed})
             done = found == after
             outcome = "confirmed" if reply else "no reply, done" if done else "no reply, not done"
+            if method == "exposure.grant":
+                # Asked again under the same name, it counts once (fos-zckc7.17). What was confirmed is said again.
+                # After a kill the approval may be used up, or the operation open: then nothing changes any more.
+                outcome, before = f"grant {outcome}", found
+                again, found = plane.request(who, name, method, **fields), shown()
+                open_now = not reply and code(again) == ("UNRESOLVED_OP_REQUIRES_RECONCILE" if done else
+                                                         "APPROVAL_ALREADY_CONSUMED")
+                check(f"{n} {method}: asked again, it counts once",
+                      found == (before if open_now else after) and (open_now or again.get("ok")),
+                      {"reply": again, "found": found, "before": before, "asked for": after})
             seen[outcome] = seen.get(outcome, 0) + 1
             if done:
                 if after["revision"] > now["revision"]:
