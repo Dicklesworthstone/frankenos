@@ -10,7 +10,7 @@ This specification fixes the first `FRM.07` increment (`fos-w4qs`) under [the pl
 * On both, a processor that misses its window never joins, and one `FOS_SMP:start` line reports the count.
 * **Supported increment (`FRM.07`, G1, shared safe Frame API):** `fos_frame_api::smp` exports `PerCpu<T, N>`, `PreemptState`, `!Send` `PreemptGuard` (blocking migratable access to per-CPU slots), and typed `IpiKind` / `IpiBus` with `WatchdogProbe` / `WatchdogRoute` verifying non-maskable watchdog delivery (x86_64 x2APIC NMI or Arm GICv3.3 FEAT_NMI / distinct Group-0 SGI; an ordinary maskable Arm SGI alone explicitly fails closed with `WatchdogNotNonMaskable`, plan §§6.2, 7.9).
 * **Supported increment (`fos-gmu0o.3.2`, G1, both architectures):** kernel threads with stacks of their own run on every online processor, move between processors, and are preempted there ([Kernel threads](#kernel-threads)).
-* **Exclusions:** the kernel threads run in the kernel. Programs still run on the BSP alone. Online-capable processors (x86_64 MADT flags bit 1, GICC flags bit 3, without the enabled bit) are not started: they are hot-add slots.
+* **Exclusions:** the boot's user program and programs that are loaded from a file still run on the BSP alone. The [boot's programs](#the-boots-programs) run on every processor. Online-capable processors (x86_64 MADT flags bit 1, GICC flags bit 3, without the enabled bit) are not started: they are hot-add slots.
 
 ## Objects and transitions
 
@@ -243,6 +243,7 @@ None at this increment: the result is a boot marker. Online state reaches Nucleu
   * The q35 NUMA case (`-smp 12,sockets=2,cores=3,threads=2`) prints `listed=12 started=11 online=12 ok`.
   * `virt` with `-smp 4`, described by ACPI and, with `acpi=off`, by the Device Tree, prints `listed=4 started=3 online=4 ok`.
 * **Native (`test_nuc03_smp_e2e`):** the Device Tree of `virt` with `-smp 4` gives the third processor an address that none has. PSCI refuses that one. The line says `listed=4 started=2 online=3 missing=1 first_missing=258 fail`, and the boot's threads do all their work on processors 0, 1 and 3 (`listed=4 cpus=4 online=0xb … ok`).
+* **Native (`test_nuc03_smp_e2e`, `fos-gmu0o.3.2`):** `FOS_SCHED:smp` counts what the processors did with the records of `SmpScheduler`. The kernel gives each online processor two threads of four units, or three threads if it is the only one, and each dispatch does one unit. The harness computes that number from QEMU's arguments. `dispatches`, both numbers of `work` and `counter` have to equal it, so a line that only agrees with itself does not pass.
 * **Native (`test_nuc03_smp_e2e`, `fos-gmu0o.3.3`):** every guest of the matrix also runs the programs, each with another seed, and its line must have the counts of the lab and `ok`. One guest per architecture and planted mistake must fail with the answer that the mistake makes wrong. After `flush` and `clear` a program can never use its page, and one of the two limits above ends the run. FRM.02 and FRM.03 compare the default seed's digest with the one of the lab.
 
 ## Open questions

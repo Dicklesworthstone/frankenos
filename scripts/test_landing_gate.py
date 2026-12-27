@@ -4396,11 +4396,32 @@ class Landing(unittest.TestCase):
 
     def test_threads_lane_binds_the_verified_efi_run_and_every_case(self):
         """fos-gmu0o.3.2: neither an unrelated image that boots, nor an export without its tree, nor a run
-        with one case less may pass, whatever its guests did."""
+        with one case less may pass, whatever its guests did. Nor may guests of a build whose worker does
+        not say which source it had."""
         manifest = dict(self.expected, run=str(uuid.uuid4()))
         stale = dict(manifest, run=str(uuid.uuid4()))
         digest = "c" * 64
+        finished = "    Finished `release` profile [optimized] target(s) in 1.0s\n"
         import test_nuc03_smp_e2e as harness
+
+        def executed(expected, name, line, *, signs):
+            """The receipts of one build and its guests, and whether the guests were started."""
+            started = []
+
+            def invoke(command, **options):
+                if command[0] != "rch":
+                    started.append(command)
+                    return subprocess.CompletedProcess(command, 0, line.encode())
+                log = signed(command, finished) if signs else finished
+                return subprocess.CompletedProcess(command, 0, receipt("completed"), log.encode())
+
+            with mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                    mock.patch.object(gate, "matching_overlay", return_value=True), \
+                    mock.patch.object(gate, "efi_product", return_value=digest), \
+                    mock.patch("builtins.print"), mock.patch.object(gate.sys, "stderr", io.StringIO()):
+                report = gate.execute(expected, [])
+            return gate.judge(expected, report), bool(started)
+
         for name, arch in gate.frame.THREADS_LANES.items():
             # The frozen names are written out in the gate. The harness must run exactly those.
             self.assertEqual(sorted(gate.frame.THREADS_CASES[arch]),
@@ -4444,14 +4465,19 @@ class Landing(unittest.TestCase):
             build = ["rch", "exec", "--require-remote", "--", "cargo", "build", "--target", arch + "-unknown-uefi"]
             expected = dict(manifest, fixtures={}, subjects={},
                             commands={"efi-" + arch: build, name: ["python3", "-IB", gate.frame.THREADS_SCRIPT]})
-            built = gate.record(expected, "efi-" + arch, 0, signed(
-                build, "    Finished `release` profile [optimized] target(s) in 1.0s\n") + "row=efi " + digest)
+            built = gate.record(expected, "efi-" + arch, 0, signed(build, finished) + "row=efi " + digest)
+            unsigned = gate.record(expected, "efi-" + arch, 0, finished + "row=efi " + digest)
             booted = gate.record(expected, name, 0, line)
             unrelated = gate.record(expected, name, 0, "row=threads " + json.dumps(row | dict(efi_sha256="d" * 64)))
             for receipts, lane_verdict in (([built, booted], gate.PASS), ([booted], gate.MISSING),
+                                           ([unsigned, booted], gate.MISSING),
                                            ([built], gate.MISSING), ([built, unrelated], gate.FAIL)):
                 results = gate.judge(expected, dict(manifest=expected, receipts=receipts))
                 self.assertEqual(results[name], lane_verdict)
+            # Without that receipt the gate does not even start the guests.
+            for signs, verdict in ((True, gate.PASS), (False, gate.MISSING)):
+                results, started = executed(expected, name, line, signs=signs)
+                self.assertEqual((results["efi-" + arch], results[name], started), (verdict, verdict, signs))
 
     def test_tier0_lane_binds_the_verified_inputs_and_the_committed_record(self):
         """fos-pi7oj: the closing row has to be this run's, from its EFI and fos-image, and say what the

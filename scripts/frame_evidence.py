@@ -322,7 +322,7 @@ THREADS_CASES = {
         "x86-planted-named",
         "x86-programs-flush", "x86-programs-write", "x86-programs-clear", "x86-programs-copy", "x86-programs-root",
         "neg-dropped-wake-detected", "neg-unlocked-counter-detected", "neg-reg-corruption-detected",
-        "neg-idle-secondary-detected", "neg-missing-efi-did-not-run"),
+        "neg-idle-secondary-detected", "neg-no-dispatch-detected", "neg-missing-efi-did-not-run"),
     "aarch64": (
         "aarch64-1cpu-live", "aarch64-2cpu-live", "aarch64-4cpu-live", "aarch64-4cpu-gicv2-live",
         "aarch64-8cpu-numa-live", "aarch64-4cpu-gap-live",
@@ -333,7 +333,7 @@ THREADS_CASES = {
         "aarch64-programs-flush", "aarch64-programs-write", "aarch64-programs-clear", "aarch64-programs-copy",
         "aarch64-programs-root",
         "neg-double-queued-detected", "neg-shared-queue-lock-detected", "neg-linearizability-break-detected",
-        "neg-missing-efi-did-not-run"),
+        "neg-less-work-detected", "neg-missing-efi-did-not-run"),
 }
 
 

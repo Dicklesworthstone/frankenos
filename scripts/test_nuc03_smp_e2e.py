@@ -25,15 +25,16 @@ Exercises the real booted `fos-boot.efi` images on BOTH `x86_64` (`q35`) and
   - Requires `FOS_SCHED:smp ... ok` (the records of the lock-sharded per-CPU `SmpScheduler`):
       * Every online CPU dispatches scheduled threads (`active_cpus == online`, `min_disp >= 1`)
       * Zero shared run-queue locks (`unique_locks == cpus`)
-      * Total completed work equals submitted work (`work=W/W`, `counter=W`)
+      * The work is what the kernel gives to that many CPUs (`smp_work`), whatever the line says was
+        submitted, and each dispatch did one unit (`dispatches=W`, `work=W/W`, `counter=W`)
       * Forced cross-CPU migration succeeds on multi-CPU boots (`migrations >= 1`, `wakes >= 1`)
       * The register fields of a record survive its migration (`reg_err=0`). Real registers are
         what `FOS_SCHED:threads` checks.
       * Single-queue membership preserved (`dq_err=0`, `drop_wake=0`)
       * Per-object linearizability holds for Channel, Port, and HandleSlot (`lin_objs=3/3`)
-  - Exercises live-captured negative controls (dropped wake, double-queued thread,
-    unlocked shared counter, shared run-queue lock, register corruption, broken
-    linearizability, idle secondary CPU) and real subprocess missing-EFI exit 2.
+  - Changes the captured line of a sound guest in one place for each rule of the judge (`DAMAGED`).
+    These cases test the judge and boot nothing, so their records say `Static`.
+  - Starts itself with an image that does not exist and requires exit 2.
 
 This script reports what the images it was given did. It cannot know which source they were built
 from, so it calls no result qualifying. The landing gate does: it builds both images itself and
@@ -92,6 +93,8 @@ ALL_CASES: tuple[str, ...] = (
     "fos-gmu0o.3.2-neg-reg-corruption-detected",
     "fos-gmu0o.3.2-neg-linearizability-break-detected",
     "fos-gmu0o.3.2-neg-idle-secondary-detected",
+    "fos-gmu0o.3.2-neg-no-dispatch-detected",
+    "fos-gmu0o.3.2-neg-less-work-detected",
     "fos-gmu0o.3.2-neg-missing-efi-did-not-run",
     "fos-gmu0o.3.2-x86-12cpu-numa-memory",
     "fos-gmu0o.3.2-x86-planted-call",
@@ -172,6 +175,10 @@ DAMAGED = (
     ("neg-reg-corruption-detected", "x86_64", "reg_err=0", "reg_err=1", "reg_corruption_detected"),
     ("neg-linearizability-break-detected", "aarch64", "lin_objs=3/3", "lin_objs=2/3", "linearizability_failed"),
     ("neg-idle-secondary-detected", "x86_64", "active_cpus=4", "active_cpus=3", "idle_secondary_cpu"),
+    # Work without a dispatch, and a line that agrees with itself about far too little work.
+    ("neg-no-dispatch-detected", "x86_64", "dispatches=32", "dispatches=0", "dispatches_mismatch"),
+    ("neg-less-work-detected", "aarch64", "dispatches=32 work=32/32 counter=32", "dispatches=1 work=1/1 counter=1",
+     "work_incomplete"),
 )
 PREFIX = "fos-gmu0o.3.2-"
 
@@ -247,6 +254,12 @@ def parse_sched_smp_lines(serial: str) -> list[dict[str, str]]:
     return out
 
 
+def smp_work(cpus: int) -> int:
+    """The units that the kernel gives to so many CPUs: four for each thread, and two threads for each
+    CPU, or three if there is only one."""
+    return cpus * (3 if cpus == 1 else 2) * 4
+
+
 def judge_sched_smp(serial: str, arch: str, attempt: str, expected_cpus: int) -> tuple[bool, str, dict[str, str]]:
     clk_ok, clk_reason, _ = xcpu.judge_cross_cpu_marker(serial, arch, attempt, expected_cpus)
     if not clk_ok:
@@ -281,6 +294,7 @@ def judge_sched_smp(serial: str, arch: str, attempt: str, expected_cpus: int) ->
     unique_locks = _int("unique_locks")
     active_cpus = _int("active_cpus")
     min_disp = _int("min_disp")
+    dispatches = _int("dispatches")
     counter = _int("counter")
     migrations = _int("migrations")
     wakes = _int("wakes")
@@ -298,6 +312,7 @@ def judge_sched_smp(serial: str, arch: str, attempt: str, expected_cpus: int) ->
             unique_locks,
             active_cpus,
             min_disp,
+            dispatches,
             counter,
             migrations,
             wakes,
@@ -317,6 +332,7 @@ def judge_sched_smp(serial: str, arch: str, attempt: str, expected_cpus: int) ->
 
     work_done, work_sub = work
     lin_ok, lin_total = lin_objs
+    want = smp_work(expected_cpus)
 
     if drop_wake != 0:
         return False, f"dropped_wake_detected:drop_wake={drop_wake}", kv
@@ -328,10 +344,12 @@ def judge_sched_smp(serial: str, arch: str, attempt: str, expected_cpus: int) ->
         return False, f"shared_queue_lock_or_cpu_mismatch:locks={unique_locks},cpus={cpus},online={online},want={expected_cpus}", kv
     if active_cpus != online or min_disp < 1:
         return False, f"idle_secondary_cpu:active={active_cpus}/{online},min_disp={min_disp}", kv
-    if work_sub <= 0 or work_done != work_sub:
-        return False, f"work_incomplete:{work_done}/{work_sub}", kv
-    if counter != work_sub:
-        return False, f"unlocked_shared_counter_mismatch:counter={counter},want={work_sub}", kv
+    if work != (want, want):
+        return False, f"work_incomplete:{work_done}/{work_sub},want={want}", kv
+    if dispatches != want:
+        return False, f"dispatches_mismatch:dispatches={dispatches},want={want}", kv
+    if counter != want:
+        return False, f"unlocked_shared_counter_mismatch:counter={counter},want={want}", kv
     if lin_total != 3 or lin_ok != lin_total:
         return False, f"linearizability_failed:{lin_ok}/{lin_total}", kv
     if expected_cpus >= 2 and (migrations < 1 or wakes < 1):
@@ -515,6 +533,8 @@ def main(argv: list[str] | None = None) -> int:
         gap = f"FOS_SMP:start arch={arch} attempt={attempt} listed=4 started=2 online=3 missing=1 first_missing={ABSENT} fail"
         if slip == "gap" and gap not in (line.strip() for line in serial.splitlines()):
             ok, reason = False, "no processor is missing"
+        if ok and not ready:
+            ok, reason = False, "the guest did not become ready"
         if ok and rc != 0:
             ok, reason = False, f"qemu_exit:{rc}"
         if ok and cid.endswith("-4cpu-live"):
@@ -527,8 +547,8 @@ def main(argv: list[str] | None = None) -> int:
             step=step,
             embedding="Native",
             isa=arch,
-            expected=f"cpus={here},unique_locks={here},active={here},lin=3/3",
-            observed=f"cpus={kv.get('cpus')},locks={kv.get('unique_locks')},active={kv.get('active_cpus')},work={kv.get('work')},mig={kv.get('migrations')},steals={kv.get('steals')}",
+            expected=f"cpus={here},unique_locks={here},active={here},dispatches={smp_work(here)},work={smp_work(here)},lin=3/3",
+            observed=f"cpus={kv.get('cpus')},locks={kv.get('unique_locks')},active={kv.get('active_cpus')},dispatches={kv.get('dispatches')},work={kv.get('work')},mig={kv.get('migrations')},steals={kv.get('steals')}",
             status="pass" if ok else "fail",
             reason=reason,
             elapsed_ms=elapsed_ms,
@@ -553,7 +573,7 @@ def main(argv: list[str] | None = None) -> int:
             attempt=f"neg-s{step}",
             case_id=cid,
             step=step,
-            embedding="Native",
+            embedding="Static",
             isa=arch,
             expected=f"refused:{expect_sub}",
             observed=reason_m,
@@ -621,14 +641,15 @@ def main(argv: list[str] | None = None) -> int:
 
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in events:
-            line = json.dumps(ev, sort_keys=True)
+            line = json.dumps({**ev, "tree": tree}, sort_keys=True)
             assert canary not in line, "canary leaked into event log"
             fh.write(line + "\n")
 
+    # Which images they were is in `efi_sha256`. Where they lay concerns only this host.
+    images = {"x86_64": '--x86-efi "$X86_EFI" ', "aarch64": '--arm-efi "$ARM_EFI" '}
     replay_cmd = (
-        f"python3 -IB scripts/test_nuc03_smp_e2e.py --x86-efi {args.x86_efi} "
-        f"--arm-efi {args.arm_efi} --timeout {args.timeout} --workload {args.workload}"
-        + (f" --arch {args.arch}" if args.arch else "")
+        f"python3 -IB scripts/test_nuc03_smp_e2e.py {''.join(images[isa] for isa in efi_sha)}"
+        f"--timeout {args.timeout} --workload {args.workload}" + (f" --arch {args.arch}" if args.arch else "")
     )
     assert canary not in replay_cmd
 
