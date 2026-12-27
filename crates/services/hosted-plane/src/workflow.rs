@@ -20,7 +20,7 @@ use crate::approvals::Effect;
 use crate::atlas::{HostedAtlas, Lease, LeaseTable, lease_end, workspace_path};
 use crate::bus::host_os_name;
 use crate::config::trial_op_id;
-use crate::confinement::{ProbeOverrides, probe_host_confinement};
+use crate::confinement::{ConfinementReport, WorkerTargets, probe_live_host_confinement};
 use crate::durable::{self, Failure, GoOn};
 use crate::json::JsonValue;
 use crate::reply;
@@ -1719,7 +1719,9 @@ pub(crate) fn is_server_operation(op_id: &str) -> bool {
             .filter_map(|own| name.strip_prefix(own));
         rests.any(|rest| rest.is_empty() || rest.starts_with('-'))
     };
-    op_id.starts_with(&trial_op_id("")) || numbered.is_some_and(|(name, _)| own(name))
+    op_id.starts_with(&trial_op_id(""))
+        || op_id.starts_with(&crate::config::trial_revert_op_id(""))
+        || numbered.is_some_and(|(name, _)| own(name))
 }
 
 fn ensure_disjoint_roots(jail: &ProfileJail, ws: &WorkspaceJail) -> Result<(), WorkflowError> {
@@ -1778,6 +1780,14 @@ pub(crate) fn lock_stores(jail: &ProfileJail) -> Result<WorkspaceLock, PlaneErro
             "another workspace operation is active. Check its status before retrying".into(),
         )
     })
+}
+
+/// Non-blocking directory lock (`flock`) returning `Ok(None)` when another plane
+/// holds it. Used to coordinate workspace `zones/` staging and leftover cleanup
+/// across independent profiles on the same workspace.
+pub(crate) fn try_lock_dir(dir: &Path) -> Result<Option<WorkspaceLock>, PlaneError> {
+    let file = File::open(dir).map_err(|e| PlaneError::Io(e.to_string()))?;
+    WorkspaceLock::take(file)
 }
 
 /// Start-up has no caller to send back, so it outlasts a command that is still
@@ -2235,11 +2245,7 @@ pub fn workspace_init(
         )
         .map_err(WorkflowError::from_plane)?;
     let atlas = view_after_change(profile, &jail, &witness)?;
-    let confinement = probe_host_confinement(&ProbeOverrides {
-        participating_tools: true,
-        broker_active: false,
-        hidden_features: BTreeSet::new(),
-    });
+    let confinement = probe_live_host_confinement(true, WorkerTargets::Running(&[]), None);
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -4172,6 +4178,14 @@ pub fn workspace_situation<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
 ) -> Result<JsonValue, WorkflowError> {
+    workspace_situation_with_confinement(profile, workspace_root, None)
+}
+
+pub(crate) fn workspace_situation_with_confinement<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
+    workspace_root: &Path,
+    confinement: Option<ConfinementReport>,
+) -> Result<JsonValue, WorkflowError> {
     let ws = WorkspaceJail::open(workspace_root)?;
     let profile = profile.into();
     let (_jail, records, _guard) = read_profile(profile)?;
@@ -4180,11 +4194,8 @@ pub fn workspace_situation<'a>(
     proj.verify_all_budgets_conserved()?;
     let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
     let (tree_digest, file_count) = profile.tree_digest(&ws)?;
-    let confinement = probe_host_confinement(&ProbeOverrides {
-        participating_tools: true,
-        broker_active: false,
-        hidden_features: BTreeSet::new(),
-    });
+    let confinement = confinement
+        .unwrap_or_else(|| probe_live_host_confinement(true, WorkerTargets::Running(&[]), None));
     let root_budget = proj
         .root_budget
         .as_ref()

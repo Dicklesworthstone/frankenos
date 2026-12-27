@@ -129,6 +129,32 @@ impl ModelIdentity {
     }
 }
 
+fn is_normalized_name(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+const MAX_REFUSAL_DETAIL_VALUE_BYTES: usize = 128;
+const SYSTEM_UNKNOWN_KEY_ACTOR: &str = "system/unknown-key";
+const SYSTEM_REMOTE_PASSWORD_ACTOR: &str = "system/remote-password";
+
+/// Bound caller-controlled values written into refusal `detail` fields to at most
+/// 128 bytes at a UTF-8 character boundary, preserving the full input's BLAKE3 digest.
+fn bound_detail_value(s: &str) -> String {
+    if s.len() <= MAX_REFUSAL_DETAIL_VALUE_BYTES {
+        return s.to_string();
+    }
+    let mut end = MAX_REFUSAL_DETAIL_VALUE_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}...[len={},digest={}]",
+        &s[..end],
+        s.len(),
+        blake3_hex(s.as_bytes())
+    )
+}
+
 /// Independent contract check (`fos-tlkc3`): guarantees NO interface returns a
 /// declared model identity (or broker/artifact claim) without its explicit
 /// epistemic tag, and rejects any stray top-level untagged `"declared_model"`
@@ -390,25 +416,70 @@ impl IdentityAuthority {
         Ok(())
     }
 
+    fn require_settled(&self) -> Result<(), IdentityError> {
+        if let Some(reason) = self.witness.unsettled() {
+            return Err(IdentityError::AuthorityUnavailable(format!(
+                "the end of the log is not certain, so authority state may have changed: {reason}"
+            )));
+        }
+        Ok(())
+    }
+
     fn replay_from_witness(&mut self) -> Result<(), IdentityError> {
         let records: Vec<_> = self.witness.records().to_vec();
+        let mut last_seq = 0_u64;
         for rec in &records {
+            if last_seq > 0 && rec.seq <= last_seq {
+                return Err(IdentityError::AuthorityUnavailable(format!(
+                    "corrupt Witness replay: record seq {} is not after {}",
+                    rec.seq, last_seq
+                )));
+            }
+            last_seq = rec.seq;
             if let Some(num_str) = rec.op_id.strip_prefix("sec08-")
                 && let Ok(n) = num_str.parse::<u64>()
                 && n >= self.next_op_seq
             {
-                self.next_op_seq = n.saturating_add(1);
+                self.next_op_seq = n.checked_add(1).ok_or_else(|| {
+                    IdentityError::AuthorityUnavailable("corrupt Witness op_seq overflow".into())
+                })?;
             }
             let Some(method) = rec.payload.get("method").and_then(JsonValue::as_str) else {
                 continue;
             };
-            if let Some(ep) = rec.payload.get("epoch").and_then(JsonValue::as_u64)
-                && ep > self.auth_epoch
+            if matches!(
+                method,
+                "identity.enroll_first_authority"
+                    | "identity.register_delegated_key"
+                    | "identity.revoke_key"
+                    | "identity.authenticate"
+                    | "identity.bind_delegated_session"
+            ) && rec.kind != WitnessKind::OpCommit
             {
-                self.auth_epoch = ep;
+                return Err(IdentityError::AuthorityUnavailable(format!(
+                    "corrupt Witness replay: `{method}` record at seq {} must be OpCommit, got {:?}",
+                    rec.seq, rec.kind
+                )));
             }
+            let req_epoch = || -> Result<u64, IdentityError> {
+                rec.payload
+                    .get("epoch")
+                    .and_then(JsonValue::as_u64)
+                    .filter(|&e| e > 0)
+                    .ok_or_else(|| {
+                        IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness `{method}` record missing valid positive `epoch`"
+                        ))
+                    })
+            };
             match method {
                 "identity.enroll_first_authority" => {
+                    if rec.principal != "system/init" {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness enroll record: unauthorized principal `{}`",
+                            rec.principal
+                        )));
+                    }
                     let req = |k: &str| -> Result<String, IdentityError> {
                         rec.payload
                             .get(k)
@@ -451,11 +522,8 @@ impl IdentityAuthority {
                             "corrupt Witness enroll record reuses key id or fingerprint".into(),
                         ));
                     }
-                    let ep = rec
-                        .payload
-                        .get("epoch")
-                        .and_then(JsonValue::as_u64)
-                        .unwrap_or(1);
+                    let ep = req_epoch()?;
+                    self.auth_epoch = ep;
                     self.consumed_enrollments.insert(enrollment_id);
                     self.enrolled = true;
                     self.keys.insert(
@@ -539,6 +607,12 @@ impl IdentityAuthority {
                             "corrupt Witness replay: console recovery key `{delegator_key_id}` cannot delegate"
                         )));
                     }
+                    if rec.principal != delegator.principal_id {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness delegate record: principal `{}` does not match delegator `{}`",
+                            rec.principal, delegator.principal_id
+                        )));
+                    }
                     if self.keys.contains_key(&key_id)
                         || self
                             .keys
@@ -565,11 +639,13 @@ impl IdentityAuthority {
                             "corrupt Witness replay: forged delegator_chain for `{key_id}`"
                         )));
                     }
-                    let ep = rec
-                        .payload
-                        .get("epoch")
-                        .and_then(JsonValue::as_u64)
-                        .unwrap_or(self.auth_epoch);
+                    let ep = req_epoch()?;
+                    if ep != self.auth_epoch {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness delegate record epoch mismatch: expected {}, got {ep}",
+                            self.auth_epoch
+                        )));
+                    }
                     self.keys.insert(
                         key_id.clone(),
                         EnrolledKey {
@@ -601,6 +677,11 @@ impl IdentityAuthority {
                             "corrupt Witness revoke record for unknown key `{key_id}`"
                         ))
                     })?;
+                    if rec.principal.is_empty() {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness revoke record: empty principal for key `{key_id}`"
+                        )));
+                    }
                     if existing.revoked {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness revoke record: key `{key_id}` already revoked"
@@ -621,6 +702,17 @@ impl IdentityAuthority {
                             }
                         }
                     }
+                    let ep = req_epoch()?;
+                    let expected_next = self.auth_epoch.checked_add(1).ok_or_else(|| {
+                        IdentityError::AuthorityUnavailable(
+                            "corrupt Witness revoke record epoch overflow".into(),
+                        )
+                    })?;
+                    if ep != expected_next {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness revoke record epoch mismatch: expected {expected_next}, got {ep}"
+                        )));
+                    }
                     if let Some(k) = self.keys.get_mut(key_id) {
                         k.revoked = true;
                     }
@@ -629,6 +721,7 @@ impl IdentityAuthority {
                             ck.revoked = true;
                         }
                     }
+                    self.auth_epoch = ep;
                 }
                 "identity.authenticate" => {
                     let req = |k: &str| -> Result<String, IdentityError> {
@@ -678,6 +771,7 @@ impl IdentityAuthority {
                         )));
                     }
                     if principal_id != key.principal_id
+                        || rec.principal != key.principal_id
                         || kind != key.kind
                         || chain != key.delegator_chain
                     {
@@ -685,11 +779,18 @@ impl IdentityAuthority {
                             "corrupt Witness authenticate record metadata mismatch for `{key_id}`"
                         )));
                     }
-                    let ep = rec
-                        .payload
-                        .get("epoch")
-                        .and_then(JsonValue::as_u64)
-                        .unwrap_or(self.auth_epoch);
+                    let ep = req_epoch()?;
+                    if ep != self.auth_epoch {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness authenticate record epoch mismatch: expected {}, got {ep}",
+                            self.auth_epoch
+                        )));
+                    }
+                    if self.sessions.contains_key(&session_id) {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness replay: duplicate session_id `{session_id}`"
+                        )));
+                    }
                     let attr = AttributionRecord {
                         session_id: session_id.clone(),
                         principal_id,
@@ -746,26 +847,37 @@ impl IdentityAuthority {
                             "corrupt Witness bind record with non-delegated key `{key_id}`"
                         )));
                     }
-                    if principal_id != key.principal_id || chain != key.delegator_chain {
+                    if principal_id != key.principal_id
+                        || rec.principal != key.principal_id
+                        || chain != key.delegator_chain
+                    {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness bind record metadata mismatch for `{key_id}`"
                         )));
                     }
-                    let ep = rec
-                        .payload
-                        .get("epoch")
-                        .and_then(JsonValue::as_u64)
-                        .unwrap_or(self.auth_epoch);
-                    let req_broker = rec
-                        .payload
-                        .get("requested_at_broker")
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_string);
-                    let local_sha = rec
-                        .payload
-                        .get("local_verified_artifact_digest")
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_string);
+                    let ep = req_epoch()?;
+                    if ep != self.auth_epoch {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness bind record epoch mismatch: expected {}, got {ep}",
+                            self.auth_epoch
+                        )));
+                    }
+                    if self.sessions.contains_key(&session_id) {
+                        return Err(IdentityError::AuthorityUnavailable(format!(
+                            "corrupt Witness replay: duplicate session_id `{session_id}`"
+                        )));
+                    }
+                    let opt_str = |k: &str| -> Result<Option<String>, IdentityError> {
+                        match rec.payload.get(k) {
+                            None | Some(JsonValue::Null) => Ok(None),
+                            Some(JsonValue::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
+                            Some(_) => Err(IdentityError::AuthorityUnavailable(format!(
+                                "corrupt Witness bind record has invalid `{k}`"
+                            ))),
+                        }
+                    };
+                    let req_broker = opt_str("requested_at_broker")?;
+                    let local_sha = opt_str("local_verified_artifact_digest")?;
                     let attr = AttributionRecord {
                         session_id: session_id.clone(),
                         principal_id,
@@ -815,7 +927,7 @@ impl IdentityAuthority {
             enrolled_keys: self.keys.len(),
             revoked_keys,
             auth_epoch: self.auth_epoch,
-            authority_healthy: self.authority_healthy,
+            authority_healthy: self.authority_healthy && self.witness.unsettled().is_none(),
             witness_len: self.witness.records().len(),
             witness_head_hash: self.witness.head_hash().to_string(),
         }
@@ -875,17 +987,20 @@ impl IdentityAuthority {
         mut extra: Vec<(&str, JsonValue)>,
     ) -> Result<String, IdentityError> {
         let op_id = format!("sec08-{}", self.next_op_seq);
+        let next_seq = self.next_op_seq.checked_add(1).ok_or_else(|| {
+            IdentityError::AuthorityUnavailable("identity op_seq overflow".into())
+        })?;
         let mut fields = vec![
             ("method", JsonValue::str_val(method)),
             ("detail", JsonValue::str_val(detail)),
-            ("epoch", JsonValue::Int(epoch_override as i64)),
+            ("epoch", JsonValue::from(epoch_override)),
         ];
         fields.append(&mut extra);
         let rec = self
             .witness
             .append(&op_id, actor, WitnessKind::OpCommit, JsonValue::obj(fields))
             .map_err(IdentityError::not_recorded)?;
-        self.next_op_seq = self.next_op_seq.saturating_add(1);
+        self.next_op_seq = next_seq;
         Ok(rec.record_hash)
     }
 
@@ -895,7 +1010,7 @@ impl IdentityAuthority {
         let payload = JsonValue::obj(vec![
             ("method", JsonValue::str_val(method)),
             ("detail", JsonValue::str_val(detail)),
-            ("epoch", JsonValue::Int(self.auth_epoch as i64)),
+            ("epoch", JsonValue::from(self.auth_epoch)),
         ]);
         if self.witness.append_refusal(&op_id, actor, payload) {
             self.next_op_seq = self.next_op_seq.saturating_add(1);
@@ -911,24 +1026,37 @@ impl IdentityAuthority {
     ) -> Result<String, IdentityError> {
         self.require_healthy()?;
         if self.enrolled || self.consumed_enrollments.contains(&manifest.enrollment_id) {
+            self.record_refusal(
+                "system/init",
+                "identity.enroll_denied",
+                &format!(
+                    "enrollment_already_consumed:{}",
+                    bound_detail_value(&manifest.enrollment_id)
+                ),
+            );
             return Err(IdentityError::EnrollmentAlreadyConsumed(
                 manifest.enrollment_id.clone(),
             ));
         }
-        if manifest.enrollment_id.is_empty()
-            || manifest.measured_image_digest.is_empty()
+        if !is_normalized_name(&manifest.enrollment_id)
+            || !is_normalized_name(&manifest.measured_image_digest)
             || manifest.host_id != self.host_id
             || manifest.host_challenge != self.expected_challenge
         {
+            self.record_refusal(
+                "system/init",
+                "identity.enroll_denied",
+                "enrollment_host_mismatch",
+            );
             return Err(IdentityError::EnrollmentHostMismatch);
         }
-        // Login, approval, and offline recovery MUST be distinct keys (both IDs and fingerprints)!
+        // Login, approval, and offline recovery MUST be distinct, normalized keys (IDs and fingerprints)!
         let key_ids = [
             &manifest.login_key_id,
             &manifest.approval_key_id,
             &manifest.recovery_key_id,
         ];
-        if key_ids.iter().any(|k| k.is_empty())
+        if key_ids.iter().any(|k| !is_normalized_name(k))
             || key_ids[0] == key_ids[1]
             || key_ids[0] == key_ids[2]
             || key_ids[1] == key_ids[2]
@@ -940,7 +1068,7 @@ impl IdentityAuthority {
             &manifest.approval_pubkey_fp,
             &manifest.recovery_pubkey_fp,
         ];
-        if fps.iter().any(|f| f.is_empty())
+        if fps.iter().any(|f| !is_normalized_name(f))
             || fps[0] == fps[1]
             || fps[0] == fps[2]
             || fps[1] == fps[2]
@@ -1046,21 +1174,20 @@ impl IdentityAuthority {
     /// (`fos-a593e`).
     pub fn may_approve(&mut self, key_id: &str) -> Result<(), IdentityError> {
         self.require_healthy()?;
-        if let Some(reason) = self.witness.unsettled() {
-            return Err(IdentityError::AuthorityUnavailable(format!(
-                "the end of the log is not certain, so this key may have changed: {reason}"
-            )));
-        }
-        let key = self
-            .keys
-            .get(key_id)
-            .ok_or_else(|| IdentityError::UnknownKey(key_id.to_string()))?
-            .clone();
+        self.require_settled()?;
+        let Some(key) = self.keys.get(key_id).cloned() else {
+            self.record_refusal(
+                SYSTEM_UNKNOWN_KEY_ACTOR,
+                "identity.approval_denied",
+                &format!("unknown_key:key={}", bound_detail_value(key_id)),
+            );
+            return Err(IdentityError::UnknownKey(key_id.to_string()));
+        };
         if key.revoked || self.key_or_ancestor_revoked(key_id) {
             self.record_refusal(
                 &key.principal_id,
                 "identity.approval_denied",
-                &format!("revoked_authoritatively:key={key_id}"),
+                &format!("revoked_authoritatively:key={}", bound_detail_value(key_id)),
             );
             return Err(IdentityError::KeyRevokedAuthoritatively(key_id.to_string()));
         }
@@ -1068,7 +1195,7 @@ impl IdentityAuthority {
             self.record_refusal(
                 &key.principal_id,
                 "identity.approval_denied",
-                &format!("self_approval_forbidden:key={key_id}"),
+                &format!("self_approval_forbidden:key={}", bound_detail_value(key_id)),
             );
             return Err(IdentityError::SelfApprovalForbidden);
         }
@@ -1086,7 +1213,11 @@ impl IdentityAuthority {
         pubkey_fp: &str,
     ) -> Result<String, IdentityError> {
         self.require_healthy()?;
-        if new_key_id.is_empty() || agent_principal_id.is_empty() || pubkey_fp.is_empty() {
+        if !is_normalized_name(new_key_id)
+            || !is_normalized_name(agent_principal_id)
+            || agent_principal_id.starts_with("system/")
+            || !is_normalized_name(pubkey_fp)
+        {
             return Err(IdentityError::DistinctKeysRequired);
         }
         let delegator = self
@@ -1095,6 +1226,14 @@ impl IdentityAuthority {
             .ok_or_else(|| IdentityError::UnknownKey(delegator_key_id.to_string()))?
             .clone();
         if delegator.revoked || self.key_or_ancestor_revoked(delegator_key_id) {
+            self.record_refusal(
+                &delegator.principal_id,
+                "identity.delegate_denied",
+                &format!(
+                    "revoked_delegator:key={}",
+                    bound_detail_value(delegator_key_id)
+                ),
+            );
             return Err(IdentityError::KeyRevokedAuthoritatively(
                 delegator_key_id.to_string(),
             ));
@@ -1103,7 +1242,10 @@ impl IdentityAuthority {
             self.record_refusal(
                 &delegator.principal_id,
                 "identity.delegate_denied",
-                &format!("console_recovery_cannot_delegate:key={delegator_key_id}"),
+                &format!(
+                    "console_recovery_cannot_delegate:key={}",
+                    bound_detail_value(delegator_key_id)
+                ),
             );
             return Err(IdentityError::KeyRoleForbidden(
                 "console recovery keys cannot delegate agent keys".into(),
@@ -1164,6 +1306,11 @@ impl IdentityAuthority {
     /// NOT updated automatically so callers can prove login ignores Atlas (`fos-nffg`).
     pub fn revoke_key(&mut self, actor: &str, key_id: &str) -> Result<String, IdentityError> {
         self.require_healthy()?;
+        if !is_normalized_name(actor) {
+            return Err(IdentityError::IncompleteAttribution(
+                "revoke actor must be non-empty, trimmed, and control-char free".into(),
+            ));
+        }
         let existing = self
             .keys
             .get(key_id)
@@ -1172,7 +1319,10 @@ impl IdentityAuthority {
             return Err(IdentityError::KeyRevokedAuthoritatively(key_id.to_string()));
         }
         let cascaded = self.collect_descendant_keys(key_id);
-        let next_epoch = self.auth_epoch.saturating_add(1);
+        let next_epoch = self
+            .auth_epoch
+            .checked_add(1)
+            .ok_or_else(|| IdentityError::AuthorityUnavailable("auth_epoch overflow".into()))?;
         let anchor = self.append_audit_fields(
             actor,
             "identity.revoke_key",
@@ -1202,9 +1352,12 @@ impl IdentityAuthority {
     pub fn authenticate_password_remote(&mut self, username: &str) -> Result<(), IdentityError> {
         self.require_healthy()?;
         self.record_refusal(
-            username,
+            SYSTEM_REMOTE_PASSWORD_ACTOR,
             "identity.login_denied",
-            "remote_password_auth_forbidden",
+            &format!(
+                "remote_password_auth_forbidden:user={}",
+                bound_detail_value(username)
+            ),
         );
         Err(IdentityError::RemotePasswordAuthForbidden)
     }
@@ -1219,16 +1372,19 @@ impl IdentityAuthority {
         _stale_atlas_ignored: &StaleAtlasIdentityCache,
     ) -> Result<AttributionRecord, IdentityError> {
         self.require_healthy()?;
-        let key = self
-            .keys
-            .get(key_id)
-            .ok_or_else(|| IdentityError::UnknownKey(key_id.to_string()))?
-            .clone();
+        let Some(key) = self.keys.get(key_id).cloned() else {
+            self.record_refusal(
+                SYSTEM_UNKNOWN_KEY_ACTOR,
+                "identity.login_denied",
+                &format!("unknown_key:{}", bound_detail_value(key_id)),
+            );
+            return Err(IdentityError::UnknownKey(key_id.to_string()));
+        };
         if key.revoked || self.key_or_ancestor_revoked(key_id) {
             self.record_refusal(
                 &key.principal_id,
                 "identity.login_denied",
-                &format!("revoked_authoritatively:{key_id}"),
+                &format!("revoked_authoritatively:{}", bound_detail_value(key_id)),
             );
             return Err(IdentityError::KeyRevokedAuthoritatively(key_id.to_string()));
         }
@@ -1236,7 +1392,10 @@ impl IdentityAuthority {
             self.record_refusal(
                 &key.principal_id,
                 "identity.login_denied",
-                &format!("delegated_agent_key_requires_session_bind:{key_id}"),
+                &format!(
+                    "delegated_agent_key_requires_session_bind:{}",
+                    bound_detail_value(key_id)
+                ),
             );
             return Err(IdentityError::IncompleteAttribution(
                 "delegated agent keys must authenticate via bind_delegated_session".into(),
@@ -1246,7 +1405,7 @@ impl IdentityAuthority {
             self.record_refusal(
                 &key.principal_id,
                 "identity.login_denied",
-                &format!("approval_key_cannot_login:{key_id}"),
+                &format!("approval_key_cannot_login:{}", bound_detail_value(key_id)),
             );
             return Err(IdentityError::KeyRoleForbidden(
                 "approval keys cannot authenticate interactive login sessions".into(),
@@ -1257,7 +1416,10 @@ impl IdentityAuthority {
                 self.record_refusal(
                     &key.principal_id,
                     "identity.login_denied",
-                    &format!("console_recovery_remote_forbidden:{key_id}"),
+                    &format!(
+                        "console_recovery_remote_forbidden:{}",
+                        bound_detail_value(key_id)
+                    ),
                 );
                 return Err(IdentityError::ConsoleRecoveryKeyForbiddenRemotely);
             }
@@ -1281,6 +1443,11 @@ impl IdentityAuthority {
             blake3_hex(format!("{key_id}:{}:{}", self.auth_epoch, self.next_op_seq).as_bytes());
         let hex_only = full_hash.strip_prefix("blake3:").unwrap_or(&full_hash);
         let session_id = format!("sess-{}", &hex_only[..12.min(hex_only.len())]);
+        if self.sessions.contains_key(&session_id) {
+            return Err(IdentityError::AuthorityUnavailable(format!(
+                "session_id collision `{session_id}`"
+            )));
+        }
         let ep = self.auth_epoch;
         let anchor = self.append_audit_fields(
             &key.principal_id,
@@ -1324,16 +1491,22 @@ impl IdentityAuthority {
         model_identity: ModelIdentity,
     ) -> Result<AttributionRecord, IdentityError> {
         self.require_healthy()?;
-        let key = self
-            .keys
-            .get(delegated_key_id)
-            .ok_or_else(|| IdentityError::UnknownKey(delegated_key_id.to_string()))?
-            .clone();
+        let Some(key) = self.keys.get(delegated_key_id).cloned() else {
+            self.record_refusal(
+                SYSTEM_UNKNOWN_KEY_ACTOR,
+                "identity.delegated_bind_denied",
+                &format!("unknown_key:{}", bound_detail_value(delegated_key_id)),
+            );
+            return Err(IdentityError::UnknownKey(delegated_key_id.to_string()));
+        };
         if key.revoked || self.key_or_ancestor_revoked(delegated_key_id) {
             self.record_refusal(
                 &key.principal_id,
                 "identity.delegated_bind_denied",
-                &format!("delegated_key_revoked_before_bind:{delegated_key_id}"),
+                &format!(
+                    "delegated_key_revoked_before_bind:{}",
+                    bound_detail_value(delegated_key_id)
+                ),
             );
             return Err(IdentityError::DelegatedKeyRevokedBeforeBind(
                 delegated_key_id.to_string(),
@@ -1343,7 +1516,10 @@ impl IdentityAuthority {
             self.record_refusal(
                 &key.principal_id,
                 "identity.delegated_bind_denied",
-                &format!("non_delegated_key_role:{delegated_key_id}"),
+                &format!(
+                    "non_delegated_key_role:{}",
+                    bound_detail_value(delegated_key_id)
+                ),
             );
             return Err(IdentityError::IncompleteAttribution(
                 "only DelegatedAgent keys may bind delegated sessions".into(),
@@ -1351,9 +1527,23 @@ impl IdentityAuthority {
         }
         // Validate attribution completeness BEFORE appending an `identity.bind_delegated_session`
         // audit entry so rejected binds never record a forged binding in Witness!
-        if execution_manifest_digest.is_empty() {
+        if !is_normalized_name(execution_manifest_digest) {
             return Err(IdentityError::IncompleteAttribution(
-                "agent lacks execution manifest digest".into(),
+                "agent lacks valid execution manifest digest".into(),
+            ));
+        }
+        if !is_normalized_name(&model_identity.declared_model)
+            || model_identity
+                .requested_at_broker
+                .as_deref()
+                .is_some_and(|s| !is_normalized_name(s))
+            || model_identity
+                .local_verified_artifact_digest
+                .as_deref()
+                .is_some_and(|s| !is_normalized_name(s))
+        {
+            return Err(IdentityError::UntaggedDeclaredModel(
+                "model identity fields must be non-empty, trimmed, and control-char free".into(),
             ));
         }
         let wrapped_model =
@@ -1373,6 +1563,11 @@ impl IdentityAuthority {
         );
         let hex_only = full_hash.strip_prefix("blake3:").unwrap_or(&full_hash);
         let session_id = format!("asess-{}", &hex_only[..12.min(hex_only.len())]);
+        if self.sessions.contains_key(&session_id) {
+            return Err(IdentityError::AuthorityUnavailable(format!(
+                "session_id collision `{session_id}`"
+            )));
+        }
         let ep = self.auth_epoch;
         let mut extra = vec![
             ("session_id", JsonValue::str_val(&session_id)),
@@ -1429,6 +1624,7 @@ impl IdentityAuthority {
         session_id: &str,
     ) -> Result<&AttributionRecord, IdentityError> {
         self.require_healthy()?;
+        self.require_settled()?;
         let rec = self
             .sessions
             .get(session_id)
@@ -1442,6 +1638,7 @@ impl IdentityAuthority {
 
     pub fn describe_session_json(&self, session_id: &str) -> Result<JsonValue, IdentityError> {
         self.require_healthy()?;
+        self.require_settled()?;
         let rec = self
             .sessions
             .get(session_id)
@@ -1454,7 +1651,7 @@ impl IdentityAuthority {
             ("principal_id", JsonValue::str_val(&rec.principal_id)),
             ("kind", JsonValue::str_val(rec.kind.as_str())),
             ("key_id", JsonValue::str_val(&rec.key_id)),
-            ("auth_epoch", JsonValue::Int(rec.auth_epoch as i64)),
+            ("auth_epoch", JsonValue::from(rec.auth_epoch)),
             ("witness_anchor", JsonValue::str_val(&rec.witness_anchor)),
             (
                 "delegator_chain",
@@ -1791,7 +1988,7 @@ pub fn run_sec08_integrated(
     Ok(JsonValue::obj(vec![
         ("suite", JsonValue::str_val("sec08")),
         ("run", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        ("attempt", JsonValue::from(attempt)),
         ("evidence_class", JsonValue::str_val("Hosted")),
         ("fos_nffg", JsonValue::Bool(fos_nffg_ok)),
         ("fos_6165", JsonValue::Bool(fos_6165_ok)),
@@ -1815,16 +2012,744 @@ pub fn run_sec08_integrated(
         ("witness_verified", JsonValue::Bool(witness_verified)),
         (
             "sink_active_sessions",
-            JsonValue::Int(post_restart_sink.active_sessions as i64),
+            JsonValue::from(post_restart_sink.active_sessions as u64),
         ),
         (
             "sink_revoked_keys",
-            JsonValue::Int(post_restart_sink.revoked_keys as i64),
+            JsonValue::from(post_restart_sink.revoked_keys as u64),
         ),
-        (
-            "final_auth_epoch",
-            JsonValue::Int(reopened.auth_epoch() as i64),
-        ),
+        ("final_auth_epoch", JsonValue::from(reopened.auth_epoch())),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
+}
+
+#[cfg(test)]
+mod part_d_tests {
+    use super::*;
+    use crate::witness::DiskStep::{Cut, Sync};
+    use crate::witness::settle_tests::{fail, profile};
+    use std::fs;
+
+    fn sample_manifest() -> FirstAuthorityManifest {
+        FirstAuthorityManifest {
+            enrollment_id: "e1".into(),
+            host_id: "h1".into(),
+            host_challenge: "ch1".into(),
+            measured_image_digest: "img1".into(),
+            login_key_id: "k-login".into(),
+            login_pubkey_fp: "fp-login".into(),
+            approval_key_id: "k-appr".into(),
+            approval_pubkey_fp: "fp-appr".into(),
+            recovery_key_id: "k-rec".into(),
+            recovery_pubkey_fp: "fp-rec".into(),
+        }
+    }
+
+    fn seed_enroll_record(log: &mut HostedWitness, epoch: JsonValue) {
+        log.append(
+            "sec08-1",
+            "system/init",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                (
+                    "method",
+                    JsonValue::str_val("identity.enroll_first_authority"),
+                ),
+                ("epoch", epoch),
+                ("enrollment_id", JsonValue::str_val("e1")),
+                ("host_id", JsonValue::str_val("h1")),
+                ("login_key_id", JsonValue::str_val("k-login")),
+                ("login_pubkey_fp", JsonValue::str_val("fp-1")),
+                ("approval_key_id", JsonValue::str_val("k-appr")),
+                ("approval_pubkey_fp", JsonValue::str_val("fp-2")),
+                ("recovery_key_id", JsonValue::str_val("k-rec")),
+                ("recovery_pubkey_fp", JsonValue::str_val("fp-3")),
+            ]),
+        )
+        .unwrap();
+    }
+
+    /// Part D ID-1 (concerns `lane7/identity.rs:881,898,1457,1794,1818,1822,1826`):
+    /// catches `as i64` wrapping wide `u64` epoch / attempt values negative.
+    #[test]
+    fn part_d_id_1_wide_u64_epoch_and_attempt_never_wrap_negative() {
+        let wide = (i64::MAX as u64) + 1;
+        let (root, jail) = profile("id-partd-wide");
+        let mut log = HostedWitness::open(&jail, "w.log").unwrap();
+        seed_enroll_record(&mut log, JsonValue::from(wide));
+        let mut auth = IdentityAuthority::try_open("h1", "ch1", log).unwrap();
+        assert_eq!(auth.auth_epoch(), wide);
+
+        let stale = StaleAtlasIdentityCache::default();
+        let sess = auth
+            .authenticate_key("k-login", LoginTransport::RemoteNetwork, None, &stale)
+            .unwrap();
+        let desc = auth.describe_session_json(&sess.session_id).unwrap();
+        assert_eq!(
+            desc.get("auth_epoch").and_then(JsonValue::as_u64),
+            Some(wide),
+            "describe_session_json must not wrap wide auth_epoch negative: {desc:?}"
+        );
+        let last_rec = auth.witness().records().last().unwrap();
+        assert_eq!(
+            last_rec.payload.get("epoch").and_then(JsonValue::as_u64),
+            Some(wide),
+            "append_audit_fields must not wrap wide epoch negative: {last_rec:?}"
+        );
+
+        let run_dir = root.join("sec08-wide");
+        fs::create_dir_all(&run_dir).unwrap();
+        let rep = run_sec08_integrated(&run_dir, "wide", wide).unwrap();
+        assert_eq!(
+            rep.get("attempt").and_then(JsonValue::as_u64),
+            Some(wide),
+            "run_sec08_integrated must not wrap wide attempt negative: {rep:?}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Part D ID-2 (concerns `lane7/identity.rs:402-406,454-458,568-572,585-626,688-692,754-769`):
+    /// catches `unwrap_or` masking missing/negative/non-integer `epoch`, `revoke_key` replaying
+    /// without advancing `auth_epoch`, non-revoke records bumping `auth_epoch`, and damaged
+    /// optional string fields in `bind_delegated_session` silently dropping to `None`.
+    #[test]
+    fn part_d_id_2_damaged_epoch_and_optional_fields_fail_closed_on_replay() {
+        let (root, jail) = profile("id-partd-damage");
+
+        // (a) Enroll with negative epoch must fail closed, not fall back to 1.
+        let mut w1 = HostedWitness::open(&jail, "neg-enroll.log").unwrap();
+        seed_enroll_record(&mut w1, JsonValue::Int(-5));
+        assert!(
+            matches!(
+                IdentityAuthority::try_open("h1", "ch1", w1),
+                Err(IdentityError::AuthorityUnavailable(_))
+            ),
+            "negative epoch in enroll record must fail closed"
+        );
+
+        // (b) Revoke without valid epoch must fail closed instead of leaving auth_epoch at 1.
+        let mut w2 = HostedWitness::open(&jail, "bad-revoke.log").unwrap();
+        seed_enroll_record(&mut w2, JsonValue::Int(1));
+        w2.append(
+            "sec08-2",
+            "human/admin",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("identity.revoke_key")),
+                ("epoch", JsonValue::str_val("corrupt")),
+                ("key_id", JsonValue::str_val("k-login")),
+            ]),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                IdentityAuthority::try_open("h1", "ch1", w2),
+                Err(IdentityError::AuthorityUnavailable(_))
+            ),
+            "corrupt epoch in revoke_key must fail closed"
+        );
+
+        // (c) Non-revoke refusal record with forged epoch must not bump auth_epoch.
+        let mut w3 = HostedWitness::open(&jail, "forged-refusal-ep.log").unwrap();
+        seed_enroll_record(&mut w3, JsonValue::Int(1));
+        w3.append(
+            "sec08-2",
+            "eve",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("identity.login_denied")),
+                ("epoch", JsonValue::Int(999)),
+                (
+                    "detail",
+                    JsonValue::str_val("remote_password_auth_forbidden"),
+                ),
+            ]),
+        )
+        .unwrap();
+        let auth3 = IdentityAuthority::try_open("h1", "ch1", w3).unwrap();
+        assert_eq!(
+            auth3.auth_epoch(),
+            1,
+            "refusal record must not advance auth_epoch on replay"
+        );
+
+        // (d) bind_delegated_session with non-string `requested_at_broker` must fail closed.
+        let mut w4 = HostedWitness::open(&jail, "bad-opt.log").unwrap();
+        seed_enroll_record(&mut w4, JsonValue::Int(1));
+        w4.append(
+            "sec08-2",
+            "human/admin",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                (
+                    "method",
+                    JsonValue::str_val("identity.register_delegated_key"),
+                ),
+                ("epoch", JsonValue::Int(1)),
+                ("delegator_key_id", JsonValue::str_val("k-appr")),
+                ("key_id", JsonValue::str_val("k-ag")),
+                ("principal_id", JsonValue::str_val("agent/1")),
+                ("pubkey_fp", JsonValue::str_val("fp-ag")),
+                (
+                    "delegator_chain",
+                    JsonValue::Array(vec![
+                        JsonValue::str_val("human/admin"),
+                        JsonValue::str_val("agent/1"),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap();
+        w4.append(
+            "sec08-3",
+            "agent/1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                (
+                    "method",
+                    JsonValue::str_val("identity.bind_delegated_session"),
+                ),
+                ("epoch", JsonValue::Int(1)),
+                ("session_id", JsonValue::str_val("asess-1")),
+                ("key_id", JsonValue::str_val("k-ag")),
+                ("principal_id", JsonValue::str_val("agent/1")),
+                (
+                    "delegator_chain",
+                    JsonValue::Array(vec![
+                        JsonValue::str_val("human/admin"),
+                        JsonValue::str_val("agent/1"),
+                    ]),
+                ),
+                ("manifest_digest", JsonValue::str_val("sha256:m1")),
+                ("declared_model", JsonValue::str_val("m1")),
+                ("requested_at_broker", JsonValue::Int(123)),
+            ]),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                IdentityAuthority::try_open("h1", "ch1", w4),
+                Err(IdentityError::AuthorityUnavailable(_))
+            ),
+            "non-string requested_at_broker in Witness record must fail closed"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Part D ID-3 (concerns `lane7/identity.rs:150-173,197-225,918-950,1089,1203-1211,1354`):
+    /// catches unnormalized whitespace/control/NUL identifiers and `authenticate_password_remote`
+    /// poisoning `witness.lost` on empty or NUL-containing usernames.
+    #[test]
+    fn part_d_id_3_unnormalized_names_and_nul_refusal_poisoning() {
+        let (root, jail) = profile("id-partd-names");
+        let w = HostedWitness::open(&jail, "w.log").unwrap();
+        let mut auth = IdentityAuthority::try_open("h1", "ch1", w).unwrap();
+
+        // Whitespace-padded key_id colliding logically with another key must be refused.
+        let mut bad_m = sample_manifest();
+        bad_m.approval_key_id = " k-login ".into();
+        assert!(
+            auth.enroll_first_authority(&bad_m).is_err(),
+            "whitespace-padded key_id must be refused"
+        );
+
+        auth.enroll_first_authority(&sample_manifest()).unwrap();
+
+        // Delegated key with NUL in agent_principal_id or padded key_id/fp must be refused.
+        assert!(
+            auth.register_delegated_key("k-login", "k-nul", "agent/bad\0x", "fp-nul")
+                .is_err(),
+            "NUL in agent_principal_id must be refused"
+        );
+        assert!(
+            auth.register_delegated_key("k-login", " k-login ", "agent/a", "fp-a")
+                .is_err(),
+            "whitespace-padded key_id must be refused"
+        );
+        assert!(
+            auth.register_delegated_key("k-login", "k-padfp", "agent/a", " fp-login ")
+                .is_err(),
+            "whitespace-padded pubkey_fp must be refused"
+        );
+
+        // Empty or NUL-containing username on password login must record refusal without poisoning `lost`.
+        for bad_user in ["", "root\0evil"] {
+            assert_eq!(
+                auth.authenticate_password_remote(bad_user),
+                Err(IdentityError::RemotePasswordAuthForbidden)
+            );
+        }
+        assert!(
+            auth.witness().lost().is_empty(),
+            "bad username must not poison witness.lost: {:?}",
+            auth.witness().lost()
+        );
+
+        // Whitespace-only manifest digest or declared_model must be refused.
+        auth.register_delegated_key("k-login", "k-ok", "agent/ok", "fp-ok")
+            .unwrap();
+        assert!(
+            auth.bind_delegated_session(
+                "k-ok",
+                "   ",
+                ModelIdentity {
+                    declared_model: "m1".into(),
+                    requested_at_broker: None,
+                    local_verified_artifact_digest: None,
+                },
+            )
+            .is_err(),
+            "whitespace-only manifest digest must be refused"
+        );
+        assert!(
+            auth.bind_delegated_session(
+                "k-ok",
+                "sha256:m1",
+                ModelIdentity {
+                    declared_model: "   ".into(),
+                    requested_at_broker: None,
+                    local_verified_artifact_digest: None,
+                },
+            )
+            .is_err(),
+            "whitespace-only declared_model must be refused"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Part D ID-4 (concerns `lane7/identity.rs:705,785,1313,1422`):
+    /// catches a second session record with the same `session_id` silently overwriting
+    /// the first session without a trace.
+    #[test]
+    fn part_d_id_4_duplicate_session_id_never_silently_overwrites() {
+        let (root, jail) = profile("id-partd-dupsess");
+        let mut w = HostedWitness::open(&jail, "w.log").unwrap();
+        seed_enroll_record(&mut w, JsonValue::Int(1));
+        for (op, key, princ) in [
+            ("sec08-2", "k-login", "human/admin"),
+            ("sec08-3", "k-rec", "human/recovery-console"),
+        ] {
+            w.append(
+                op,
+                princ,
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("identity.authenticate")),
+                    ("epoch", JsonValue::Int(1)),
+                    ("session_id", JsonValue::str_val("sess-same")),
+                    ("key_id", JsonValue::str_val(key)),
+                    ("principal_id", JsonValue::str_val(princ)),
+                    ("kind", JsonValue::str_val("human")),
+                    (
+                        "delegator_chain",
+                        JsonValue::Array(vec![JsonValue::str_val(princ)]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        }
+        assert!(
+            matches!(
+                IdentityAuthority::try_open("h1", "ch1", w),
+                Err(IdentityError::AuthorityUnavailable(_))
+            ),
+            "duplicate session_id on replay must fail closed, not silently overwrite the first session"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Part D ID-5 (concerns `lane7/identity.rs:1426-1467` vs `1049-1053`):
+    /// catches `verify_session_active` and `describe_session_json` returning `Ok` when
+    /// `self.witness.unsettled()` is `Some` after a failed `revoke_key`.
+    #[test]
+    fn part_d_id_5_unsettled_log_blocks_verify_and_describe_session() {
+        let (root, jail) = profile("id-partd-unsettled");
+        let w = HostedWitness::open(&jail, "w.log").unwrap();
+        let mut auth = IdentityAuthority::try_open("h1", "ch1", w).unwrap();
+        auth.enroll_first_authority(&sample_manifest()).unwrap();
+        let stale = StaleAtlasIdentityCache::default();
+        let sess = auth
+            .authenticate_key("k-login", LoginTransport::RemoteNetwork, None, &stale)
+            .unwrap();
+
+        fail(&[Sync, Cut]);
+        let revoke_err = auth.revoke_key("human/admin", "k-login").unwrap_err();
+        fail(&[]);
+        assert!(auth.witness().unsettled().is_some(), "got {revoke_err:?}");
+
+        assert!(
+            matches!(
+                auth.verify_session_active(&sess.session_id),
+                Err(IdentityError::AuthorityUnavailable(_))
+            ),
+            "verify_session_active must fail closed while identity log end is unsettled"
+        );
+        assert!(
+            matches!(
+                auth.describe_session_json(&sess.session_id),
+                Err(IdentityError::AuthorityUnavailable(_))
+            ),
+            "describe_session_json must fail closed while identity log end is unsettled"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Part D ID-6 (concerns `lane7/identity.rs:912-950,1055,1096,1226,1329`):
+    /// catches security refusals (enrollment replay/mismatch, revoked-delegator delegation,
+    /// unknown-key login/approval/bind) leaving zero audit record in `identity-witness.log`.
+    #[test]
+    fn part_d_id_6_security_refusals_are_recorded_in_witness() {
+        let (root, jail) = profile("id-partd-refusals");
+        let w = HostedWitness::open(&jail, "w.log").unwrap();
+        let mut auth = IdentityAuthority::try_open("h1", "ch1", w).unwrap();
+        let m = sample_manifest();
+
+        // 1. Enrollment host/challenge mismatch.
+        let mut bad_host = m.clone();
+        bad_host.host_challenge = "wrong".into();
+        let before = auth.witness().records().len();
+        assert_eq!(
+            auth.enroll_first_authority(&bad_host),
+            Err(IdentityError::EnrollmentHostMismatch)
+        );
+        assert_eq!(
+            auth.witness().records().len(),
+            before + 1,
+            "enrollment host mismatch must be recorded"
+        );
+
+        // 2. Enrollment replay after first enrollment.
+        auth.enroll_first_authority(&m).unwrap();
+        let before = auth.witness().records().len();
+        assert!(matches!(
+            auth.enroll_first_authority(&m),
+            Err(IdentityError::EnrollmentAlreadyConsumed(_))
+        ));
+        assert_eq!(
+            auth.witness().records().len(),
+            before + 1,
+            "enrollment replay must be recorded"
+        );
+
+        // 3. Delegating under a revoked delegator key.
+        auth.revoke_key("human/admin", "k-login").unwrap();
+        let before = auth.witness().records().len();
+        assert!(matches!(
+            auth.register_delegated_key("k-login", "k-child", "agent/c", "fp-c"),
+            Err(IdentityError::KeyRevokedAuthoritatively(_))
+        ));
+        assert_eq!(
+            auth.witness().records().len(),
+            before + 1,
+            "delegation under revoked key must be recorded"
+        );
+
+        // 4. Unknown key on authenticate_key, may_approve, bind_delegated_session.
+        let stale = StaleAtlasIdentityCache::default();
+        let before = auth.witness().records().len();
+        assert!(matches!(
+            auth.authenticate_key("no-such-key", LoginTransport::RemoteNetwork, None, &stale),
+            Err(IdentityError::UnknownKey(_))
+        ));
+        assert_eq!(
+            auth.witness().records().len(),
+            before + 1,
+            "unknown-key login attempt must be recorded"
+        );
+
+        let before = auth.witness().records().len();
+        assert!(matches!(
+            auth.may_approve("no-such-key"),
+            Err(IdentityError::UnknownKey(_))
+        ));
+        assert_eq!(
+            auth.witness().records().len(),
+            before + 1,
+            "unknown-key approval check must be recorded"
+        );
+
+        let before = auth.witness().records().len();
+        assert!(matches!(
+            auth.bind_delegated_session(
+                "no-such-key",
+                "sha256:m1",
+                ModelIdentity {
+                    declared_model: "m1".into(),
+                    requested_at_broker: None,
+                    local_verified_artifact_digest: None,
+                },
+            ),
+            Err(IdentityError::UnknownKey(_))
+        ));
+        assert_eq!(
+            auth.witness().records().len(),
+            before + 1,
+            "unknown-key delegated bind must be recorded"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #58896 point 1: old logs written under main's `!is_empty()` rule (such as
+    /// whitespace-padded delegated key IDs, principals, or broker/artifact fields) must
+    /// still open and work cleanly on replay, while new write calls refuse those names.
+    #[test]
+    fn part_d_58896_1_legacy_padded_names_replay_and_work_while_new_writes_refuse() {
+        let (root, jail) = profile("id-58896-legacy");
+        let mut log = HostedWitness::open(&jail, "w.log").unwrap();
+        seed_enroll_record(&mut log, JsonValue::Int(1));
+        // Seed a legacy delegated key with trailing space (valid on main) and a legacy bound session.
+        log.append(
+            "sec08-2",
+            "human/admin",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                (
+                    "method",
+                    JsonValue::str_val("identity.register_delegated_key"),
+                ),
+                ("epoch", JsonValue::Int(1)),
+                ("key_id", JsonValue::str_val("key one ")),
+                ("principal_id", JsonValue::str_val("agent one ")),
+                ("pubkey_fp", JsonValue::str_val("fp one ")),
+                ("delegator_key_id", JsonValue::str_val("k-login")),
+                (
+                    "delegator_chain",
+                    JsonValue::Array(vec![
+                        JsonValue::str_val("human/admin"),
+                        JsonValue::str_val("agent one "),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap();
+        log.append(
+            "sec08-3",
+            "agent one ",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                (
+                    "method",
+                    JsonValue::str_val("identity.bind_delegated_session"),
+                ),
+                ("epoch", JsonValue::Int(1)),
+                ("session_id", JsonValue::str_val("asess-legacy1")),
+                ("key_id", JsonValue::str_val("key one ")),
+                ("principal_id", JsonValue::str_val("agent one ")),
+                (
+                    "delegator_chain",
+                    JsonValue::Array(vec![
+                        JsonValue::str_val("human/admin"),
+                        JsonValue::str_val("agent one "),
+                    ]),
+                ),
+                ("manifest_digest", JsonValue::str_val(" sha256:old ")),
+                ("declared_model", JsonValue::str_val(" model-old ")),
+                ("requested_at_broker", JsonValue::str_val(" broker-old ")),
+                (
+                    "local_verified_artifact_digest",
+                    JsonValue::str_val(" sha256:art "),
+                ),
+            ]),
+        )
+        .unwrap();
+
+        // Opening the legacy log must succeed and the existing key + session must work.
+        let mut auth = IdentityAuthority::try_open("h1", "ch1", log)
+            .expect("legacy log with whitespace-padded names must still open");
+        assert!(auth.verify_session_active("asess-legacy1").is_ok());
+        assert!(auth.describe_session_json("asess-legacy1").is_ok());
+        let bound = auth
+            .bind_delegated_session(
+                "key one ",
+                "sha256:m-new",
+                ModelIdentity {
+                    declared_model: "model-new".into(),
+                    requested_at_broker: Some("broker-new".into()),
+                    local_verified_artifact_digest: Some("sha256:art-new".into()),
+                },
+            )
+            .expect("already-delegated legacy key must still bind new sessions");
+        assert_eq!(bound.key_id, "key one ");
+        assert!(auth.describe_session_json(&bound.session_id).is_ok());
+
+        // New write calls with those same padded names must still be refused.
+        assert!(
+            auth.register_delegated_key("k-login", "key two ", "agent/two", "fp-two")
+                .is_err(),
+            "new register_delegated_key must refuse whitespace-padded key_id"
+        );
+        assert!(
+            auth.bind_delegated_session(
+                "key one ",
+                "sha256:m-new2",
+                ModelIdentity {
+                    declared_model: " padded ".into(),
+                    requested_at_broker: None,
+                    local_verified_artifact_digest: None,
+                },
+            )
+            .is_err(),
+            "new bind_delegated_session must refuse whitespace-padded declared_model"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #58896 point 2: caller-controlled strings written into refusal details (60 KiB,
+    /// including multi-byte UTF-8 across byte 128) must be cut to <= 128 bytes at a UTF-8
+    /// char boundary and carry the full input's blake3 digest.
+    #[test]
+    fn part_d_58896_2_refusal_detail_bounds_60kib_caller_input_at_char_boundary() {
+        let (root, jail) = profile("id-58896-bound");
+        let w = HostedWitness::open(&jail, "w.log").unwrap();
+        let mut auth = IdentityAuthority::try_open("h1", "ch1", w).unwrap();
+        auth.enroll_first_authority(&sample_manifest()).unwrap();
+
+        // 127 ASCII bytes + 2-byte 'é' (spans bytes 127..129) + ~60 KiB padding.
+        let mut huge = "a".repeat(127);
+        huge.push('é');
+        huge.push_str(&"b".repeat(60 * 1024));
+        let digest = blake3_hex(huge.as_bytes());
+        let stale = StaleAtlasIdentityCache::default();
+
+        // Trigger unknown-key refusals and replay-enrollment refusal with 60 KiB inputs.
+        assert!(auth.may_approve(&huge).is_err());
+        assert!(
+            auth.authenticate_key(&huge, LoginTransport::RemoteNetwork, None, &stale)
+                .is_err()
+        );
+        assert!(
+            auth.bind_delegated_session(
+                &huge,
+                "sha256:m1",
+                ModelIdentity {
+                    declared_model: "m1".into(),
+                    requested_at_broker: None,
+                    local_verified_artifact_digest: None,
+                },
+            )
+            .is_err()
+        );
+        let mut dup_m = sample_manifest();
+        dup_m.enrollment_id = huge.clone();
+        assert!(auth.enroll_first_authority(&dup_m).is_err());
+        assert!(auth.authenticate_password_remote(&huge).is_err());
+
+        let recs = auth.witness().records();
+        let recent = &recs[recs.len() - 5..];
+        for rec in recent {
+            let line = rec.to_json().to_canonical_string();
+            assert!(
+                line.len() < 1024,
+                "refusal witness line must be bounded (got {} bytes): {}",
+                line.len(),
+                &line[..line.len().min(200)]
+            );
+            let detail = rec
+                .payload
+                .get("detail")
+                .and_then(JsonValue::as_str)
+                .unwrap();
+            assert!(
+                detail.contains(&digest),
+                "truncated refusal detail must include full input blake3 digest ({digest}), got: {detail}"
+            );
+            assert!(
+                !detail.contains(&huge),
+                "refusal detail must not contain raw 60 KiB caller string"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Stranger audit Part 3 (Finding 5): `replay_from_witness` must refuse (and never
+    /// grant authority from) an invented `OpIntent` record carrying an identity mutation
+    /// or an `OpCommit` record written by a principal other than the delegator/key owner.
+    #[test]
+    fn stranger_p3_replay_must_refuse_wrong_kind_and_wrong_principal() {
+        let (root, jail) = profile("id-stranger-p3");
+
+        // (a) OpIntent (uncommitted) with method `identity.register_delegated_key` must not grant a key.
+        let mut w1 = HostedWitness::open(&jail, "wrong-kind.log").unwrap();
+        seed_enroll_record(&mut w1, JsonValue::Int(1));
+        w1.append(
+            "sec08-2",
+            "human/admin",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                (
+                    "method",
+                    JsonValue::str_val("identity.register_delegated_key"),
+                ),
+                ("epoch", JsonValue::Int(1)),
+                ("delegator_key_id", JsonValue::str_val("k-login")),
+                ("key_id", JsonValue::str_val("k-intent-only")),
+                ("principal_id", JsonValue::str_val("agent/rogue")),
+                ("pubkey_fp", JsonValue::str_val("fp-rogue")),
+                (
+                    "delegator_chain",
+                    JsonValue::Array(vec![
+                        JsonValue::str_val("human/admin"),
+                        JsonValue::str_val("agent/rogue"),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap();
+        match IdentityAuthority::try_open("h1", "ch1", w1) {
+            Err(_) => {}
+            Ok(mut auth) => {
+                let bound = auth.bind_delegated_session(
+                    "k-intent-only",
+                    "sha256:m",
+                    ModelIdentity {
+                        declared_model: "m".into(),
+                        requested_at_broker: None,
+                        local_verified_artifact_digest: None,
+                    },
+                );
+                assert!(
+                    bound.is_err(),
+                    "uncommitted OpIntent granted usable delegated key `k-intent-only`: {bound:?}"
+                );
+            }
+        }
+
+        // (b) OpCommit written by wrong principal `eve` claiming delegator `k-login` (owned by `human/admin`)
+        //     must be refused on replay and never grant a delegated key!
+        let mut w2 = HostedWitness::open(&jail, "wrong-princ.log").unwrap();
+        seed_enroll_record(&mut w2, JsonValue::Int(1));
+        w2.append(
+            "sec08-2",
+            "eve",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                (
+                    "method",
+                    JsonValue::str_val("identity.register_delegated_key"),
+                ),
+                ("epoch", JsonValue::Int(1)),
+                ("delegator_key_id", JsonValue::str_val("k-login")),
+                ("key_id", JsonValue::str_val("k-eve")),
+                ("principal_id", JsonValue::str_val("agent/eve")),
+                ("pubkey_fp", JsonValue::str_val("fp-eve")),
+                (
+                    "delegator_chain",
+                    JsonValue::Array(vec![
+                        JsonValue::str_val("human/admin"),
+                        JsonValue::str_val("agent/eve"),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap();
+        let res = IdentityAuthority::try_open("h1", "ch1", w2);
+        assert!(
+            matches!(res, Err(IdentityError::AuthorityUnavailable(_))),
+            "forged register_delegated_key written by wrong principal `eve` must be refused, got Ok"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

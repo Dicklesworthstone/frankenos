@@ -177,7 +177,8 @@ fn fos_ckj7_config_trial_withheld_health_reverts_advancing_history_and_retaining
     let mut tx = ConfigTransactor::new(ConfigTransactor::default_system_schema());
 
     // Freeze shared early config during an image trial!
-    tx.set_image_trial_active(true);
+    tx.set_image_trial_active(&mut witness, "op-img-on", "admin:sys", true)
+        .unwrap();
     let h0 = tx.authority_head().to_string();
     let mut early = BTreeMap::new();
     early.insert("boot.early.serial_baud".into(), ConfigValue::Uint(230_400));
@@ -185,7 +186,8 @@ fn fos_ckj7_config_trial_withheld_health_reverts_advancing_history_and_retaining
         tx.commit_batch(&mut witness, "op-early", "admin:sys", &h0, early),
         Err(ConfigError::SharedEarlyConfigFrozenDuringImageTrial(_))
     ));
-    tx.set_image_trial_active(false);
+    tx.set_image_trial_active(&mut witness, "op-img-off", "admin:sys", false)
+        .unwrap();
 
     // Commit baseline DNS, spend authority, start trial, spend MORE authority, withhold health!
     let mut good = BTreeMap::new();
@@ -205,7 +207,15 @@ fn fos_ckj7_config_trial_withheld_health_reverts_advancing_history_and_retaining
         ConfigValue::Text("10.250.0.53".into()),
     );
     let trial = tx
-        .start_config_trial(&mut witness, "t-1", "admin:net", &r1.new_head, risky, 100)
+        .start_config_trial(
+            &mut witness,
+            "t-1",
+            "admin:net",
+            &r1.new_head,
+            risky,
+            10_000,
+            5_000,
+        )
         .unwrap();
     assert_eq!(tx.revision(), 2);
     // Regression: concurrent commit_batch or rollback_to_revision during an active Pending
@@ -234,7 +244,7 @@ fn fos_ckj7_config_trial_withheld_health_reverts_advancing_history_and_retaining
 
     // Cut BEFORE health credit (withhold health) -> automatic guarded revert!
     let res = tx
-        .evaluate_trial_cut(&mut witness, "op-t1-cut", "admin:net", 101, false)
+        .evaluate_trial_cut(&mut witness, "op-t1-cut", "admin:net", 16_000, false)
         .unwrap();
     assert_eq!(res, TrialOutcome::Reverted);
     assert_eq!(tx.revision(), 3, "revert must advance history");
@@ -265,10 +275,10 @@ fn fos_ckj7_config_trial_withheld_health_reverts_advancing_history_and_retaining
         "net.dns.nameserver".into(),
         ConfigValue::Text("10.7.0.53".into()),
     );
-    tx.start_config_trial(&mut witness, "t-2", "admin:net", &h3, good2, 200)
+    tx.start_config_trial(&mut witness, "t-2", "admin:net", &h3, good2, 20_000, 5_000)
         .unwrap();
     let res2 = tx
-        .evaluate_trial_cut(&mut witness, "op-t2-cut", "admin:net", 150, true)
+        .evaluate_trial_cut(&mut witness, "op-t2-cut", "admin:net", 22_000, true)
         .unwrap();
     assert_eq!(res2, TrialOutcome::Confirmed);
     assert_eq!(
@@ -308,4 +318,169 @@ fn fos_a2p2_python_e2e_harness_passes() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Part A (`fos-ckj7`): verifies a real-clock expired trial is automatically reverted
+/// by principal `hosted-plane` both (a) when reopening a profile after the window elapsed
+/// and (b) from `workspace-serve`'s idle loop while zero requests arrive.
+#[test]
+fn fos_ckj7_expired_trial_reverts_on_reopen_and_in_idle_server_loop() {
+    use hosted_plane::bus::HostedState;
+    use hosted_plane::json::{JsonValue, parse_json};
+    use hosted_plane::witness::HostedWitness;
+    use hosted_plane::workflow::workspace_init;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct Guard {
+        dir: PathBuf,
+        child: Option<std::process::Child>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let wall_now_ms = || -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_millis() as u64
+    };
+
+    // (a) Reopen after real wall-clock window elapses -> `HostedState::open` reverts as `hosted-plane`.
+    let reopen_dir = temp_profile("sta07-reopen");
+    {
+        let jail = ProfileJail::open(&reopen_dir).unwrap();
+        let mut w = HostedWitness::open(&jail, "witness.log").unwrap();
+        let mut tx = ConfigTransactor::new(ConfigTransactor::default_system_schema());
+        let head = tx.authority_head().to_string();
+        let mut changes = BTreeMap::new();
+        changes.insert(
+            "net.dns.nameserver".into(),
+            ConfigValue::Text("10.44.44.44".into()),
+        );
+        tx.start_config_trial(
+            &mut w,
+            "reopen-t",
+            "admin:net",
+            &head,
+            changes,
+            wall_now_ms(),
+            1_000,
+        )
+        .unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(1_100));
+    {
+        let jail = ProfileJail::open(&reopen_dir).unwrap();
+        let _st = HostedState::open(jail.clone()).unwrap();
+        let records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+        let last = records.last().expect("revert record");
+        assert_eq!(last.principal, "hosted-plane");
+        assert_eq!(
+            last.payload.get("batch_kind").and_then(JsonValue::as_str),
+            Some("guarded_trial_revert")
+        );
+        let cfg =
+            ConfigTransactor::from_records(ConfigTransactor::default_system_schema(), &records)
+                .unwrap();
+        assert_eq!(
+            cfg.effective("net.dns.nameserver"),
+            Some(&ConfigValue::Text("10.0.0.53".into()))
+        );
+    }
+    let _ = fs::remove_dir_all(&reopen_dir);
+
+    // (b) `workspace-serve` idle loop reverts an expired trial without receiving any request.
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let base = temp_profile("sta07-idle");
+    let mut guard = Guard {
+        dir: base.clone(),
+        child: None,
+    };
+    let profile = base.join("p");
+    let ws = base.join("w");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("seed.txt"), b"ok\n").unwrap();
+    workspace_init(&profile, &ws, 200, 40, 40).unwrap();
+
+    // Record an active trial with a 1.5s window right before starting `workspace-serve`.
+    let jail = ProfileJail::open(&profile).unwrap();
+    {
+        let mut w = HostedWitness::open(&jail, "witness.log").unwrap();
+        let mut tx =
+            ConfigTransactor::from_records(ConfigTransactor::default_system_schema(), w.records())
+                .unwrap();
+        let head = tx.authority_head().to_string();
+        let mut changes = BTreeMap::new();
+        changes.insert(
+            "net.dns.nameserver".into(),
+            ConfigValue::Text("10.33.33.33".into()),
+        );
+        tx.start_config_trial(
+            &mut w,
+            "idle-t",
+            "admin:net",
+            &head,
+            changes,
+            wall_now_ms(),
+            1_500,
+        )
+        .unwrap();
+    }
+
+    let mut srv = Command::new(&bin)
+        .args(["workspace-serve", "--timeout-secs", "30", "--profile"])
+        .arg(&profile)
+        .arg("--workspace")
+        .arg(&ws)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn workspace-serve");
+    let stdout = srv.stdout.take().expect("stdout");
+    guard.child = Some(srv);
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read ready line");
+    let ready = parse_json(line.trim()).expect("parse ready");
+    assert_eq!(ready.get("ok"), Some(&JsonValue::Bool(true)), "{ready:?}");
+
+    // Send ZERO requests; poll the Witness log on disk until the idle loop writes the revert.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_revert = false;
+    while Instant::now() < deadline {
+        if let Ok(records) = HostedWitness::verify_and_read_all(&jail, "witness.log")
+            && records.iter().any(|r| {
+                r.principal == "hosted-plane"
+                    && r.payload.get("batch_kind").and_then(JsonValue::as_str)
+                        == Some("guarded_trial_revert")
+            })
+        {
+            let cfg =
+                ConfigTransactor::from_records(ConfigTransactor::default_system_schema(), &records)
+                    .unwrap();
+            assert_eq!(
+                cfg.effective("net.dns.nameserver"),
+                Some(&ConfigValue::Text("10.0.0.53".into()))
+            );
+            saw_revert = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_revert,
+        "workspace-serve idle loop must append guarded_trial_revert as hosted-plane with zero requests"
+    );
+    drop(reader);
+    drop(guard);
 }

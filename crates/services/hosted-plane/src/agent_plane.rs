@@ -5,7 +5,7 @@
 //! capsules, and four strictly distinct epistemic states.
 
 use crate::json::{JsonValue, parse_json};
-use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
+use crate::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -20,11 +20,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     black_box(diff) == 0
-}
-
-fn u64_to_json_i64(val: u64, field: &str) -> Result<i64, PlaneError> {
-    i64::try_from(val)
-        .map_err(|_| PlaneError::InvalidInput(format!("{field} exceeds i64::MAX: {val}")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +155,17 @@ impl BudgetLedger {
             )));
         }
         Ok(())
+    }
+
+    /// Add owner-granted units to the total budget while preserving conservation
+    /// (`fos-zckc7.17`, `FOS-INV-07`). Refuses arithmetic overflow without mutating state.
+    pub fn add_grant(&mut self, amount: u64) -> Result<u64, BudgetError> {
+        let next_total = self.total_grant.checked_add(amount).ok_or_else(|| {
+            BudgetError::ConservationViolation("grant arithmetic overflow".into())
+        })?;
+        self.total_grant = next_total;
+        self.verify_conservation()?;
+        Ok(self.total_grant)
     }
 
     /// Carve a bounded child grant strictly from `available()` (`fos-ocvk`).
@@ -401,11 +407,17 @@ pub struct SituationCapsuleReceipt {
     pub receipt_digest: String,
 }
 
-/// Assemble a clearance-scoped situation capsule from ONE verified Witness cut plus a
-/// fresh live capture (`fos-gy2p`, `fos-iqra`). Refuses stale live captures after an
-/// off-Witness budget spend (`FreshLiveCaptureRequired`).
-pub fn assemble_situation_capsule(
+/// Assemble a clearance-scoped situation capsule at one verified Witness cut
+/// (`cut_seq`) plus a fresh live capture (`fos-gy2p`, `fos-iqra`). Refuses stale
+/// live captures after an off-Witness budget spend (`FreshLiveCaptureRequired`)
+/// and refuses future cuts (`cut_seq > witness.head_seq()`).
+///
+/// Any field observed after `cut_seq` is never shown as current (`Unknown`).
+/// Any field above `caller_clearance` emits a constant-size `Withheld` marker
+/// independent of value, length, presence, or cut (`FOS-INV-38`).
+pub fn assemble_situation_capsule_at_cut(
     witness: &HostedWitness,
+    cut_seq: u64,
     caller_clearance: Clearance,
     live_state: &LiveBudgetCapture,
     expected_live_capture_seq: u64,
@@ -417,13 +429,27 @@ pub fn assemble_situation_capsule(
             live_state.capture_seq
         )));
     }
-    let current_cut = witness.head_seq();
-    let current_cut_i64 = u64_to_json_i64(current_cut, "witness_seq")?;
-    let live_capture_seq_i64 = u64_to_json_i64(live_state.capture_seq, "live_capture_seq")?;
-    let live_budget_spent_i64 = u64_to_json_i64(live_state.budget_spent, "live_budget_spent")?;
-    let live_budget_available_i64 =
-        u64_to_json_i64(live_state.budget_available, "live_budget_available")?;
-    let witness_hash = witness.head_hash().to_string();
+    let head_seq = witness.head_seq();
+    if cut_seq > head_seq {
+        return Err(PlaneError::InvalidInput(format!(
+            "requested cut_seq={cut_seq} exceeds witness head_seq={head_seq}"
+        )));
+    }
+    let witness_hash = if cut_seq == 0 {
+        GENESIS_HASH.to_string()
+    } else {
+        let idx = usize::try_from(cut_seq - 1)
+            .map_err(|_| PlaneError::InvalidInput(format!("cut_seq index overflow: {cut_seq}")))?;
+        let rec = witness
+            .records()
+            .get(idx)
+            .filter(|r| r.seq == cut_seq)
+            .ok_or_else(|| {
+                PlaneError::ChainTampered(format!("witness record missing at cut_seq={cut_seq}"))
+            })?;
+        rec.record_hash.clone()
+    };
+    let current_cut = cut_seq;
     let mut fields = BTreeMap::new();
     let mut json_fields = Vec::new();
 
@@ -443,14 +469,21 @@ pub fn assemble_situation_capsule(
             EpistemicValue::Unknown {
                 reason: "live_capture_lost".into(),
             }
-        } else if spec.observed_cut < current_cut {
-            EpistemicValue::Stale {
-                value: JsonValue::str_val(&spec.value),
-                as_of: log_place(spec.observed_cut),
-            }
         } else if spec.observed_cut > current_cut {
             EpistemicValue::Unknown {
                 reason: "observed_cut_ahead_of_witness".into(),
+            }
+        } else if spec.observed_cut < current_cut {
+            if !spec.present {
+                EpistemicValue::Stale {
+                    value: JsonValue::Null,
+                    as_of: log_place(spec.observed_cut),
+                }
+            } else {
+                EpistemicValue::Stale {
+                    value: JsonValue::str_val(&spec.value),
+                    as_of: log_place(spec.observed_cut),
+                }
             }
         } else if !spec.present {
             EpistemicValue::Absent
@@ -463,13 +496,16 @@ pub fn assemble_situation_capsule(
 
     let doc = JsonValue::obj(vec![
         ("schema", JsonValue::Int(2)),
-        ("witness_seq", JsonValue::Int(current_cut_i64)),
+        ("witness_seq", JsonValue::from(current_cut)),
         ("witness_hash", JsonValue::str_val(&witness_hash)),
-        ("live_capture_seq", JsonValue::Int(live_capture_seq_i64)),
-        ("live_budget_spent", JsonValue::Int(live_budget_spent_i64)),
+        ("live_capture_seq", JsonValue::from(live_state.capture_seq)),
+        (
+            "live_budget_spent",
+            JsonValue::from(live_state.budget_spent),
+        ),
         (
             "live_budget_available",
-            JsonValue::Int(live_budget_available_i64),
+            JsonValue::from(live_state.budget_available),
         ),
         ("fields", JsonValue::obj(json_fields)),
     ]);
@@ -484,6 +520,25 @@ pub fn assemble_situation_capsule(
         canonical_bytes,
         receipt_digest,
     })
+}
+
+/// Assemble a clearance-scoped situation capsule at the current Witness head plus a
+/// fresh live capture (`fos-gy2p`, `fos-iqra`).
+pub fn assemble_situation_capsule(
+    witness: &HostedWitness,
+    caller_clearance: Clearance,
+    live_state: &LiveBudgetCapture,
+    expected_live_capture_seq: u64,
+    specs: &[CapsuleFieldSpec],
+) -> Result<SituationCapsuleReceipt, PlaneError> {
+    assemble_situation_capsule_at_cut(
+        witness,
+        witness.head_seq(),
+        caller_clearance,
+        live_state,
+        expected_live_capture_seq,
+        specs,
+    )
 }
 
 pub fn verify_capsule_receipt(receipt: &SituationCapsuleReceipt) -> bool {
@@ -683,13 +738,12 @@ pub fn run_agt08_agt09_integrated(
         && verify_capsule_receipt(&cap1)
         && verify_capsule_receipt(&cap2);
 
-    let attempt_i64 = u64_to_json_i64(attempt, "attempt")?;
     let all_passed = ocvk_ok && dbon_ok && gy2p_ok && iqra_ok;
     Ok(JsonValue::obj(vec![
         ("target", JsonValue::str_val("hosted-plane/agt08-agt09")),
         ("embedding", JsonValue::str_val("Hosted")),
         ("run_id", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt_i64)),
+        ("attempt", JsonValue::from(attempt)),
         ("fos_ocvk", JsonValue::Bool(ocvk_ok)),
         ("fos_dbon", JsonValue::Bool(dbon_ok)),
         ("fos_gy2p", JsonValue::Bool(gy2p_ok)),
@@ -698,4 +752,38 @@ pub fn run_agt08_agt09_integrated(
         ("cap2_digest", JsonValue::str_val(&cap2.receipt_digest)),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
+}
+
+#[cfg(test)]
+mod stranger_tests {
+    use super::*;
+    use std::{env, fs};
+
+    /// Stranger audit Part 4 (Finding 11): `BudgetLedger::add_grant` (exposed via
+    /// `exposure.grant`) accepts wide `u64` totals above `i64::MAX`, so
+    /// `assemble_situation_capsule_at_cut` must serialize wide budget counters
+    /// losslessly instead of failing closed permanently.
+    #[test]
+    fn stranger_p4_wide_u64_budget_must_not_break_capsule_assembly() {
+        let dir = env::temp_dir().join(format!("fos-stranger-cap-wide-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        let jail = ProfileJail::open(&dir).unwrap();
+        let witness = HostedWitness::open(&jail, "witness.log").unwrap();
+
+        let mut ledger = BudgetLedger::new(100, 10, 10).unwrap();
+        let wide_grant = (i64::MAX as u64) + 1;
+        ledger.add_grant(wide_grant).unwrap();
+        let live = LiveBudgetCapture {
+            capture_seq: 1,
+            budget_spent: ledger.spent(),
+            budget_available: ledger.available(),
+        };
+        let res = assemble_situation_capsule_at_cut(&witness, 0, Clearance::Public, &live, 1, &[]);
+        drop(fs::remove_dir_all(&dir));
+        assert!(
+            res.is_ok(),
+            "wide u64 budget from add_grant permanently broke capsule assembly: {res:?}"
+        );
+    }
 }

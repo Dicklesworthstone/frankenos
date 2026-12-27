@@ -403,6 +403,14 @@ impl SystemGraph {
                     )));
                 }
             }
+            for (scope, &scope_gen) in &saved_scopes {
+                if scope_gen > g.cut_generation {
+                    return Err(PlaneError::InvalidInput(format!(
+                        "graph snapshot scope generation {scope_gen} exceeds cut_generation {} for `{scope}`",
+                        g.cut_generation
+                    )));
+                }
+            }
             g.scoped_generations = saved_scopes;
         }
         Ok(g)
@@ -749,6 +757,51 @@ mod tests {
             Some(&JsonValue::Wide(wide_attempt)),
             "attempt > i64::MAX must not wrap to negative i64: {report:?}"
         );
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    /// Stranger audit Part 4 (Finding 8): `rebuild_from_snapshot` must refuse contradictory
+    /// snapshots where a scope generation (`G`) exceeds global `cut_generation` (`C`), or
+    /// where `G` appears without `C` and exceeds the replayed `cut_generation`.
+    #[test]
+    fn stranger_p4_snapshot_refuses_scope_generation_exceeding_cut_generation() {
+        let dir = env::temp_dir().join(format!("fos-graph-stranger-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let bad_gt = dir.join("bad_g_gt_c.snap");
+        fs::write(&bad_gt, "N\ta\tvis\tok\nC\t1\nG\tvis\t999\n").unwrap();
+        assert!(
+            SystemGraph::rebuild_from_snapshot(&bad_gt).is_err(),
+            "snapshot with scope_generation 999 > cut_generation 1 must fail closed"
+        );
+
+        let bad_no_c = dir.join("bad_g_no_c.snap");
+        fs::write(&bad_no_c, "N\ta\tvis\tok\nG\tvis\t5\n").unwrap();
+        assert!(
+            SystemGraph::rebuild_from_snapshot(&bad_no_c).is_err(),
+            "snapshot with G=5 without C (replayed cut_generation=1) must fail closed"
+        );
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    /// #59286 missing behavioral test 4 (`graph.rs:398`): a snapshot whose `G` scope
+    /// generation lies below the replayed entries for that scope must be refused.
+    #[test]
+    fn behavior_59286_4_snapshot_refuses_scope_generation_below_replayed_entries() {
+        let dir = env::temp_dir().join(format!("fos-graph-59286-4-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let below = dir.join("below_replayed.snap");
+        fs::write(&below, "N\ta\tvis\tok\nN\tb\tvis\tok\nC\t2\nG\tvis\t1\n")
+            .expect("write below_replayed");
+        assert!(
+            SystemGraph::rebuild_from_snapshot(&below).is_err(),
+            "snapshot with G vis=1 below 2 replayed entries in scope vis must fail closed"
+        );
+
         drop(fs::remove_dir_all(&dir));
     }
 }

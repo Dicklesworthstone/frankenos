@@ -477,7 +477,7 @@ impl WitnessRecord {
 
     pub fn to_json(&self) -> JsonValue {
         JsonValue::obj(vec![
-            ("seq", JsonValue::Int(self.seq as i64)),
+            ("seq", JsonValue::from(self.seq)),
             ("prev_hash", JsonValue::str_val(&self.prev_hash)),
             ("op_id", JsonValue::str_val(&self.op_id)),
             ("principal", JsonValue::str_val(&self.principal)),
@@ -625,27 +625,21 @@ impl HostedWitnessBenchReport {
                 "linux_ratio_claimed",
                 JsonValue::Bool(self.linux_ratio_claimed),
             ),
-            ("samples", JsonValue::Int(self.samples as i64)),
-            ("batch_size", JsonValue::Int(self.batch_size as i64)),
-            (
-                "flush_interval_ms",
-                JsonValue::Int(self.flush_interval_ms as i64),
-            ),
+            ("samples", JsonValue::from(self.samples)),
+            ("batch_size", JsonValue::from(self.batch_size)),
+            ("flush_interval_ms", JsonValue::from(self.flush_interval_ms)),
             (
                 "durability_barriers",
-                JsonValue::Int(self.durability_barriers as i64),
+                JsonValue::from(self.durability_barriers),
             ),
-            ("elapsed_us", JsonValue::Int(self.elapsed_us as i64)),
-            ("p50_us", JsonValue::Int(self.p50_us as i64)),
-            ("p95_us", JsonValue::Int(self.p95_us as i64)),
-            ("p99_us", JsonValue::Int(self.p99_us as i64)),
-            ("max_us", JsonValue::Int(self.max_us as i64)),
-            (
-                "throughput_ops_s",
-                JsonValue::Int(self.throughput_ops_s as i64),
-            ),
-            ("leaf_count", JsonValue::Int(self.leaf_count as i64)),
-            ("slot_bytes", JsonValue::Int(self.slot_bytes as i64)),
+            ("elapsed_us", JsonValue::from(self.elapsed_us)),
+            ("p50_us", JsonValue::from(self.p50_us)),
+            ("p95_us", JsonValue::from(self.p95_us)),
+            ("p99_us", JsonValue::from(self.p99_us)),
+            ("max_us", JsonValue::from(self.max_us)),
+            ("throughput_ops_s", JsonValue::from(self.throughput_ops_s)),
+            ("leaf_count", JsonValue::from(self.leaf_count)),
+            ("slot_bytes", JsonValue::from(self.slot_bytes as u64)),
             ("mmr_root", JsonValue::str_val(&self.mmr_root)),
             ("frontier_hash", JsonValue::str_val(&self.frontier_hash)),
             ("os", JsonValue::str_val(std::env::consts::OS)),
@@ -907,8 +901,8 @@ impl HostedMmrFrontier {
             .collect();
         JsonValue::obj(vec![
             ("schema", JsonValue::Int(i64::from(self.schema_version))),
-            ("stream_id", JsonValue::Int(self.stream_id as i64)),
-            ("leaf_count", JsonValue::Int(self.leaf_count as i64)),
+            ("stream_id", JsonValue::from(self.stream_id)),
+            ("leaf_count", JsonValue::from(self.leaf_count)),
             ("peaks", JsonValue::Array(peaks_json)),
             (
                 "frontier_hash",
@@ -1399,7 +1393,7 @@ impl CutLine {
         let blake3 = blake3_hex(line);
         let hex: String = line.iter().map(|b| format!("{b:02x}")).collect();
         let entry = JsonValue::obj(vec![
-            ("offset", JsonValue::Int(offset as i64)),
+            ("offset", JsonValue::from(offset as u64)),
             ("blake3", JsonValue::str_val(&blake3)),
             ("hex", JsonValue::str_val(&hex)),
         ]);
@@ -1430,8 +1424,8 @@ impl CutLine {
         JsonValue::obj(vec![
             ("event", JsonValue::str_val("log.cut")),
             ("log", JsonValue::str_val(&self.log)),
-            ("offset", JsonValue::Int(self.offset as i64)),
-            ("bytes", JsonValue::Int(self.bytes as i64)),
+            ("offset", JsonValue::from(self.offset)),
+            ("bytes", JsonValue::from(self.bytes)),
             ("blake3", JsonValue::str_val(&self.blake3)),
             ("copied", JsonValue::Bool(self.copied)),
         ])
@@ -1486,7 +1480,7 @@ impl HostedRecoveryEvent {
     fn to_json(&self) -> JsonValue {
         JsonValue::obj(vec![
             ("event", JsonValue::str_val(&self.kind)),
-            ("at_seq", JsonValue::Int(self.at_seq as i64)),
+            ("at_seq", JsonValue::from(self.at_seq)),
             ("detail", JsonValue::str_val(&self.detail)),
         ])
     }
@@ -1574,7 +1568,8 @@ impl HostedWitness {
         let has_frontier = present(&frontier_path)?;
         let has_slot0 = present(&slot0_path)?;
         let has_slot1 = present(&slot1_path)?;
-        let any_sidecar = has_frontier || has_slot0 || has_slot1 || present(&recovery_path)?;
+        let has_recovery = present(&recovery_path)?;
+        let any_sidecar = has_frontier || has_slot0 || has_slot1 || has_recovery;
 
         if !any_sidecar {
             // Damage is refused before anything is written.
@@ -1638,6 +1633,91 @@ impl HostedWitness {
                 durable::sync_dir_of(&slot1_path).map_err(Failure::Unsettled)?;
             }
             return Ok(log);
+        }
+
+        // If initial genesis MMR sidecar creation crashed partway through on an empty
+        // 0-byte log with no recovery log, recover cleanly on writable `open_with_mmr`
+        // provided no existing sidecar claims committed records or a different stream_id.
+        if writable && let Some(req_sid) = requested_stream {
+            let raw_empty = !log_path.exists() || read_log(&log_path)?.is_empty();
+            let all_three = has_frontier && has_slot0 && has_slot1;
+            if raw_empty && !has_recovery {
+                let frontier_ok = if has_frontier {
+                    let bytes =
+                        fs::read(&frontier_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+                    if bytes.is_empty() {
+                        !has_slot0 && !has_slot1
+                    } else {
+                        match HostedMmrFrontier::from_bytes(&bytes) {
+                            Ok((f, None)) => f.leaf_count == 0 && f.stream_id == req_sid,
+                            Ok(_) => false,
+                            Err(_) => !has_slot0 && !has_slot1,
+                        }
+                    }
+                } else {
+                    true
+                };
+                let slot_ok = |path: &Path,
+                               exists: bool,
+                               allow_incomplete: bool|
+                 -> Result<bool, PlaneError> {
+                    if !exists {
+                        return Ok(true);
+                    }
+                    let bytes = fs::read(path).map_err(|e| PlaneError::Io(e.to_string()))?;
+                    match HostedCommitSlot::decode(&bytes) {
+                        Ok(slot) => Ok(slot.slot_gen == 0
+                            && slot.leaf_count == 0
+                            && slot.stream_id == req_sid),
+                        Err(_) => Ok(allow_incomplete),
+                    }
+                };
+                let slot0_ok = slot_ok(&slot0_path, has_slot0, !has_slot1)?;
+                let slot1_ok = slot_ok(&slot1_path, has_slot1, true)?;
+                let slot1_torn = has_slot1
+                    && HostedCommitSlot::decode(
+                        &fs::read(&slot1_path).map_err(|e| PlaneError::Io(e.to_string()))?,
+                    )
+                    .is_err();
+                if (!all_three || slot1_torn) && frontier_ok && slot0_ok && slot1_ok {
+                    let frontier = HostedMmrFrontier::empty(req_sid);
+                    let genesis = HostedCommitSlot::new(req_sid, 0, 0, [0; 32], &frontier);
+                    let encoded = genesis.encode();
+                    let line = format!("{}\n", frontier.to_json().to_canonical_string());
+                    for (path, bytes) in [
+                        (&frontier_path, line.as_bytes()),
+                        (&slot0_path, encoded.as_slice()),
+                        (&slot1_path, encoded.as_slice()),
+                    ] {
+                        durable::replace(path, bytes, Some(0o600))
+                            .map_err(|e| PlaneError::OutcomeUnknown(e.to_string()))?;
+                    }
+                    let mut log = Self {
+                        log_path,
+                        head_seq: 0,
+                        head_hash: GENESIS_HASH.to_string(),
+                        operations: BTreeMap::new(),
+                        requests: BTreeMap::new(),
+                        serving: None,
+                        records: Vec::new(),
+                        log_bytes: 0,
+                        unsettled: Some("not settled yet".into()),
+                        cut: None,
+                        stream_id: req_sid,
+                        mmr_enabled: true,
+                        mmr_frontier: Some(frontier),
+                        commit_slot_gen: 0,
+                        commit_slot_index: 0,
+                        recovery_events: Vec::new(),
+                        recovered_torn_tail_bytes: 0,
+                        lost: BTreeMap::new(),
+                        doubtful_refusals: 0,
+                    };
+                    log.settle_lines();
+                    log.require_settled()?;
+                    return Ok(log);
+                }
+            }
         }
 
         // MMR sidecars exist: BOTH alternating commitment slots AND the frontier sidecar MUST exist.
@@ -1813,29 +1893,39 @@ impl HostedWitness {
             };
             Self::append_recovery_event(&recovery_path, &ev)?;
             recovery_events.push(ev);
-        } else if writable && torn_tail_bytes > 0 {
-            let evidence = CutLine::copy(jail, filename, end, &raw[end..]);
-            if !evidence.copied {
-                return Err(PlaneError::Io(
-                    "cannot preserve unfinished MMR group".into(),
-                ));
+        } else if writable {
+            if torn_tail_bytes > 0 {
+                let evidence = CutLine::copy(jail, filename, end, &raw[end..]);
+                if !evidence.copied {
+                    return Err(PlaneError::Io(
+                        "cannot preserve unfinished MMR group".into(),
+                    ));
+                }
+                settle_end(&log_path, log_bytes, last_line(&whole[..end]))
+                    .map_err(Failure::Unsettled)?;
+                let ev = HostedRecoveryEvent {
+                    kind: String::from("torn_tail_discarded"),
+                    at_seq: head_seq,
+                    detail: format!(
+                        "discarded_bytes={torn_tail_bytes} digest={}",
+                        evidence.blake3
+                    ),
+                };
+                Self::append_recovery_event(&recovery_path, &ev)?;
+                recovery_events.push(ev);
+                cut = Some(evidence);
+            } else {
+                // Even when no torn tail remains (e.g. a prior reopen failed between
+                // `cut_back` and rewriting `last_line`), rewrite and re-sync the last
+                // committed line so its block is certain before any new write.
+                settle_end(&log_path, log_bytes, last_line(&whole[..end]))
+                    .map_err(Failure::Unsettled)?;
             }
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&log_path)
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            cut_back(&file, log_bytes).map_err(Failure::Unsettled)?;
-            let ev = HostedRecoveryEvent {
-                kind: String::from("torn_tail_discarded"),
-                at_seq: head_seq,
-                detail: format!(
-                    "discarded_bytes={torn_tail_bytes} digest={}",
-                    evidence.blake3
-                ),
-            };
-            Self::append_recovery_event(&recovery_path, &ev)?;
-            recovery_events.push(ev);
-            cut = Some(evidence);
+            // Re-persist and re-sync the active commit slot atomically so a prior failed
+            // `HostedCommitSlot::persist` Sync (whose bytes remained in page cache) is
+            // durable on disk before any subsequent append writes to the peer slot.
+            durable::replace(slot_paths[current_slot], &best.encode(), Some(0o600))
+                .map_err(|e| PlaneError::OutcomeUnknown(e.to_string()))?;
         }
 
         Ok(Self {
@@ -2220,8 +2310,8 @@ impl HostedWitness {
             )));
         }
         ready(&rec)?;
-        if let Err(e) = write_line(&mut file, line.as_bytes()).and_then(|()| sync_file(&file)) {
-            // Callers stop at an error, so it has to mean "not recorded".
+        if let Err(e) = write_line(&mut file, line.as_bytes()) {
+            // No sync has failed yet, so cutting back the torn write and syncing suffices.
             return Err(match cut_back(&file, self.log_bytes) {
                 Ok(()) => not_recorded(e),
                 Err(cut) => {
@@ -2230,6 +2320,27 @@ impl HostedWitness {
                     PlaneError::OutcomeUnknown(reason)
                 }
             });
+        }
+        if let Err(e) = sync_file(&file) {
+            // A failed sync can clear the dirty bit on a block shared with the previous
+            // committed line; cut back and rewrite + re-sync `last_line` via `settle_end`.
+            drop(file);
+            let mut last = String::new();
+            if let Some(prev) = self.records.last() {
+                last = prev.to_json().to_canonical_string();
+                last.push('\n');
+            }
+            return Err(
+                match settle_end(&self.log_path, self.log_bytes, last.as_bytes()) {
+                    Ok(()) => not_recorded(e),
+                    Err(cut) => {
+                        let reason =
+                            format!("{e}. Settling the end after sync failure failed too: {cut}");
+                        self.unsettled = Some(reason.clone());
+                        PlaneError::OutcomeUnknown(reason)
+                    }
+                },
+            );
         }
         self.head_seq = seq;
         self.head_hash = rec.record_hash.clone();
@@ -2552,8 +2663,8 @@ pub fn bench_hosted_witness_sync(
             let op_id = format!("pl-effect-s{sample_idx}-i{item_idx}");
             let payload = JsonValue::obj(vec![
                 ("bench", JsonValue::str_val("PL-effect")),
-                ("sample", JsonValue::Int(sample_idx as i64)),
-                ("item", JsonValue::Int(item_idx as i64)),
+                ("sample", JsonValue::from(sample_idx as u64)),
+                ("item", JsonValue::from(item_idx as u64)),
             ]);
             batch.push((
                 op_id,
@@ -2876,5 +2987,411 @@ pub(crate) mod settle_tests {
         let read = HostedWitness::verify_and_read_all(&jail, "w.log").unwrap();
         assert_eq!(read, log.records());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Part C.1: catches `append_after` only calling `cut_back` after a failed `sync_file`
+    /// without rewriting and re-syncing the previous committed `last_line` (which can share
+    /// a block with the failed append whose dirty page bit was cleared by the failed fsync).
+    #[test]
+    fn part_c_append_after_failed_sync_rewrites_and_syncs_previous_last_line() {
+        use DiskStep::{Cut, Sync, Write};
+        use std::sync::{Arc, Mutex};
+
+        let (root, jail) = profile("partc-sync-rewrite");
+        let open = || HostedWitness::open(&jail, "partc.log").unwrap();
+        let mut log = open();
+        assert_eq!(add(&mut log, "first").unwrap(), 1);
+
+        // 1. After a failed `Sync`, recovery must cut back AND rewrite + re-sync `last_line`.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let mut res = None;
+        watch(
+            move |step| seen_c.lock().unwrap().push(step),
+            || {
+                fail(&[Sync]);
+                res = Some(add(&mut log, "second"));
+                fail(&[]);
+            },
+        );
+        assert!(matches!(res.unwrap(), Err(PlaneError::Io(_))));
+        assert!(all_failed());
+        let steps = seen.lock().unwrap().clone();
+        assert_eq!(
+            steps,
+            vec![Write, Sync, Cut, Sync, Write, Sync],
+            "failed sync in append_after must rewrite and re-sync the previous last_line"
+        );
+        assert_eq!(log.unsettled(), None);
+        assert_eq!(log.head_seq(), 1);
+
+        // 2. If rewriting `last_line` fails after a failed `Sync`, `append_after` must fence
+        //    the writer with `OutcomeUnknown` until settled.
+        fail(&[Sync, Write]);
+        let err = add(&mut log, "third").unwrap_err();
+        let hit_both = all_failed();
+        fail(&[]);
+        assert!(
+            hit_both,
+            "failed sync recovery must invoke DiskStep::Write for last_line"
+        );
+        assert!(
+            matches!(err, PlaneError::OutcomeUnknown(_)),
+            "failed last_line rewrite after failed sync must return OutcomeUnknown, got {err:?}"
+        );
+        assert!(log.unsettled().is_some());
+        assert!(matches!(
+            add(&mut log, "blocked"),
+            Err(PlaneError::ChangesRefused(_))
+        ));
+        log.settle();
+        assert_eq!(log.unsettled(), None);
+
+        // 3. A write-only failure (full disk, no failed fsync) cuts back without writing again.
+        fail(&[Write; 8]);
+        let full_err = add(&mut log, "full-disk").unwrap_err();
+        fail(&[]);
+        assert!(matches!(full_err, PlaneError::Io(_)), "got {full_err:?}");
+        assert_eq!(log.unsettled(), None);
+
+        assert_eq!(add(&mut log, "fourth").unwrap(), 2);
+        assert_eq!(open().records(), log.records());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #58875 follow-up: catches the MMR reopen torn-tail branch only calling `cut_back`
+    /// without rewriting and re-syncing the previous committed line after a process died
+    /// on a failed fsync (including when a first reopen crashes between cut and rewrite).
+    #[test]
+    fn part_c_58875_mmr_torn_tail_reopen_rewrites_and_syncs_last_line() {
+        use DiskStep::{Cut, Sync, Write};
+        use std::sync::{Arc, Mutex};
+
+        let (root, jail) = profile("mmr-sync-rewrite");
+        let open = || HostedWitness::open_with_mmr(&jail, "mmr.log", 77);
+        let mut log = open().unwrap();
+        assert_eq!(add(&mut log, "base-1").unwrap(), 1);
+
+        // (a) Fail sync during MMR append and drop writer: reopen must Cut -> Sync -> Write -> Sync.
+        fail(&[Sync]);
+        assert!(matches!(
+            add(&mut log, "uncommitted-1"),
+            Err(PlaneError::OutcomeUnknown(_))
+        ));
+        assert!(all_failed());
+        fail(&[]);
+        drop(log);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let mut recovered = None;
+        watch(
+            move |step| seen_c.lock().unwrap().push(step),
+            || {
+                recovered = Some(open().unwrap());
+            },
+        );
+        let mut recovered = recovered.unwrap();
+        let steps = seen.lock().unwrap().clone();
+        let cut_pos = steps
+            .iter()
+            .position(|s| *s == Cut)
+            .expect("MMR torn-tail reopen must cut the torn tail");
+        assert!(
+            steps[cut_pos..].starts_with(&[Cut, Sync, Write, Sync]),
+            "MMR torn-tail reopen must Cut -> Sync -> Write -> Sync last line, got {:?}",
+            &steps[cut_pos..]
+        );
+        assert_eq!(recovered.head_seq(), 1);
+
+        // (b) Fail sync again; if first reopen fails on the last-line rewrite AFTER cutting,
+        //     first reopen returns OutcomeUnknown and the NEXT reopen (now torn_tail_bytes == 0)
+        //     must STILL rewrite and sync the last committed line.
+        fail(&[Sync]);
+        assert!(matches!(
+            add(&mut recovered, "uncommitted-2"),
+            Err(PlaneError::OutcomeUnknown(_))
+        ));
+        assert!(all_failed());
+        fail(&[]);
+        drop(recovered);
+
+        fail_after(1, &[Write]);
+        let err = open().unwrap_err();
+        let hit_rewrite = all_failed();
+        fail(&[]);
+        assert!(
+            hit_rewrite,
+            "MMR torn-tail reopen must invoke DiskStep::Write to rewrite the last committed line"
+        );
+        assert!(
+            matches!(err, PlaneError::OutcomeUnknown(_)),
+            "failed last-line rewrite on MMR reopen must return OutcomeUnknown, got {err:?}"
+        );
+
+        let seen2 = Arc::new(Mutex::new(Vec::new()));
+        let seen2_c = Arc::clone(&seen2);
+        let mut recovered2 = None;
+        watch(
+            move |step| seen2_c.lock().unwrap().push(step),
+            || {
+                recovered2 = Some(open().unwrap());
+            },
+        );
+        let mut recovered2 = recovered2.unwrap();
+        let steps2 = seen2.lock().unwrap().clone();
+        assert_eq!(
+            steps2,
+            vec![
+                Write,
+                Sync,
+                Write,
+                Sync,
+                DiskStep::Rename,
+                DiskStep::SyncDir
+            ],
+            "reopen after crash between cut and rewrite must re-sync last line and active commit slot, got {steps2:?}"
+        );
+        assert_eq!(recovered2.head_seq(), 1);
+        assert_eq!(add(&mut recovered2, "after").unwrap(), 2);
+        assert_eq!(open().unwrap().records(), recovered2.records());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Mail 58993: catches `u64 as i64` / `usize as i64` wrapping wide values (`> i64::MAX`)
+    /// negative in `witness.rs` JSON encoders (`WitnessRecord`, `HostedMmrFrontier`,
+    /// `HostedRecoveryEvent`, `CutLine`, `HostedWitnessBenchReport`).
+    #[test]
+    fn part_58993_wide_u64_fields_never_wrap_negative() {
+        let wide = (i64::MAX as u64) + 1;
+
+        // 1. WitnessRecord::to_json + from_json round-trip
+        let payload = JsonValue::obj(vec![("method", JsonValue::str_val("workspace.edit"))]);
+        let rec_hash = WitnessRecord::compute_hash(
+            wide,
+            "0",
+            "op-wide-58993",
+            "agent/a",
+            WitnessKind::OpCommit,
+            &payload,
+        );
+        let rec = WitnessRecord {
+            seq: wide,
+            prev_hash: "0".into(),
+            op_id: "op-wide-58993".into(),
+            principal: "agent/a".into(),
+            kind: WitnessKind::OpCommit,
+            payload,
+            record_hash: rec_hash,
+        };
+        let rec_json = rec.to_json();
+        assert_eq!(
+            rec_json.get("seq").and_then(JsonValue::as_u64),
+            Some(wide),
+            "WitnessRecord seq must not wrap negative: {rec_json:?}"
+        );
+        let parsed_rec = WitnessRecord::from_json(&rec_json).unwrap();
+        assert_eq!(parsed_rec.seq, wide);
+
+        // 2. HostedMmrFrontier::to_json + from_bytes round-trip (stream_id & leaf_count)
+        let frontier_empty = HostedMmrFrontier::empty(wide);
+        let frontier_raw = format!("{}\n", frontier_empty.to_json().to_canonical_string());
+        let (parsed_frontier, pub_digest) =
+            HostedMmrFrontier::from_bytes(frontier_raw.as_bytes()).unwrap();
+        assert_eq!(parsed_frontier.stream_id, wide);
+        assert_eq!(pub_digest, None);
+
+        let mut frontier_wide_leaf = frontier_empty;
+        frontier_wide_leaf.leaf_count = wide + 5;
+        let frontier_json = frontier_wide_leaf.to_json();
+        assert_eq!(
+            frontier_json.get("stream_id").and_then(JsonValue::as_u64),
+            Some(wide)
+        );
+        assert_eq!(
+            frontier_json.get("leaf_count").and_then(JsonValue::as_u64),
+            Some(wide + 5)
+        );
+
+        // 3. HostedRecoveryEvent::to_json
+        let ev = HostedRecoveryEvent {
+            kind: "torn_tail_cut".into(),
+            at_seq: wide,
+            detail: "wide".into(),
+        };
+        assert_eq!(
+            ev.to_json().get("at_seq").and_then(JsonValue::as_u64),
+            Some(wide)
+        );
+
+        // 4. CutLine::to_json and CutLine::copy sidecar JSON
+        let cut = CutLine {
+            log: "witness.log".into(),
+            offset: wide,
+            bytes: wide + 7,
+            blake3: "blake3:00".into(),
+            copied: true,
+            recorded: false,
+        };
+        let cut_json = cut.to_json();
+        assert_eq!(
+            cut_json.get("offset").and_then(JsonValue::as_u64),
+            Some(wide)
+        );
+        assert_eq!(
+            cut_json.get("bytes").and_then(JsonValue::as_u64),
+            Some(wide + 7)
+        );
+
+        if let Ok(wide_usize) = usize::try_from(wide) {
+            let root = std::env::temp_dir().join(format!(
+                "fos-witness-58993-{}-{}",
+                std::process::id(),
+                wide
+            ));
+            if root.exists() {
+                fs::remove_dir_all(&root).unwrap();
+            }
+            let jail = ProfileJail::open(&root).unwrap();
+            let copied = CutLine::copy(&jail, "witness.log", wide_usize, b"torn");
+            assert!(copied.copied);
+            let side_raw =
+                fs::read_to_string(jail.resolve_rel("witness.log.cut").unwrap()).unwrap();
+            let last_line = side_raw
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap();
+            let parsed_cut = parse_json(last_line).unwrap();
+            assert_eq!(
+                parsed_cut.get("offset").and_then(JsonValue::as_u64),
+                Some(wide),
+                "CutLine::copy sidecar offset must not wrap negative: {parsed_cut:?}"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        // 5. HostedWitnessBenchReport::to_json
+        let wide_slot = usize::try_from(wide + 11).unwrap_or(172);
+        let bench = HostedWitnessBenchReport {
+            samples: wide,
+            batch_size: wide + 1,
+            flush_interval_ms: wide + 2,
+            durability_barriers: wide + 3,
+            elapsed_us: wide + 4,
+            p50_us: wide + 5,
+            p95_us: wide + 6,
+            p99_us: wide + 7,
+            max_us: wide + 8,
+            throughput_ops_s: wide + 9,
+            leaf_count: wide + 10,
+            slot_bytes: wide_slot,
+            mmr_root: "blake3:00".into(),
+            frontier_hash: "blake3:00".into(),
+            embedding: "Hosted",
+            linux_ratio_claimed: false,
+        };
+        let bench_json = bench.to_json();
+        for (field, expected) in [
+            ("samples", wide),
+            ("batch_size", wide + 1),
+            ("flush_interval_ms", wide + 2),
+            ("durability_barriers", wide + 3),
+            ("elapsed_us", wide + 4),
+            ("p50_us", wide + 5),
+            ("p95_us", wide + 6),
+            ("p99_us", wide + 7),
+            ("max_us", wide + 8),
+            ("throughput_ops_s", wide + 9),
+            ("leaf_count", wide + 10),
+            ("slot_bytes", wide_slot as u64),
+        ] {
+            assert_eq!(
+                bench_json.get(field).and_then(JsonValue::as_u64),
+                Some(expected),
+                "HostedWitnessBenchReport::{field} must not wrap negative"
+            );
+        }
+    }
+
+    /// Stranger audit Part 2 (Finding 9): after a failed `HostedCommitSlot::persist` Sync
+    /// (which may clear the dirty bit on `slot1`, leaving old `gen=0` on disk after a power cut),
+    /// reopening `open_with_mmr` must rewrite and re-sync the active commit slot so a
+    /// subsequent append tearing `slot0` cannot brick the log with `ChainTampered`.
+    #[test]
+    fn stranger_p2_mmr_failed_slot_sync_reopen_must_resync_active_slot() {
+        use DiskStep::{Sync, Write};
+        use std::sync::{Arc, Mutex};
+
+        let (root, jail) = profile("stranger-p2-slotsync");
+        let open = || HostedWitness::open_with_mmr(&jail, "mmr.log", 77);
+        let mut log = open().unwrap();
+        let slot1_path = log.commit_slot_path(1);
+        let slot1_genesis = fs::read(&slot1_path).unwrap();
+
+        // Fail the 3rd Sync in append_batch_sync_with_mmr (Sync #1 = log, Sync #2 = frontier,
+        // Sync #3 = slot1.persist). Write succeeds in page cache, Sync fails -> OutcomeUnknown.
+        fail_after(2, &[Sync]);
+        let err = add(&mut log, "first-unflushed-slot").unwrap_err();
+        let hit = all_failed();
+        fail(&[]);
+        assert!(hit, "expected to hit Sync #3 in HostedCommitSlot::persist");
+        assert!(matches!(err, PlaneError::OutcomeUnknown(_)), "got {err:?}");
+        drop(log);
+
+        // Reopen must rewrite + re-sync BOTH log tail AND active commit slot (at least 2 Syncs).
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let mut reopened = None;
+        watch(
+            move |step| seen_c.lock().unwrap().push(step),
+            || {
+                reopened = Some(open().unwrap());
+            },
+        );
+        let mut reopened = reopened.unwrap();
+        let steps = seen.lock().unwrap().clone();
+        let sync_count = steps.iter().filter(|s| **s == Sync).count();
+        if sync_count < 2 {
+            // Reopen never re-synced slot1! Next append sees gen=1 in page cache and writes
+            // to slot0 (tearing slot0 on power cut), while the power cut loses the unflushed
+            // slot1 page (reverting slot1 to genesis bytes on disk).
+            fail_after(2, &[Write]);
+            drop(add(&mut reopened, "second-tears-slot0"));
+            fail(&[]);
+            drop(reopened);
+            fs::write(&slot1_path, &slot1_genesis).unwrap();
+            let after_cut = open();
+            fs::remove_dir_all(&root).unwrap();
+            panic!(
+                "reopen after failed slot Sync only did {steps:?} (never re-synced slot1); losing unflushed slot1 + tearing slot0 bricked log: {after_cut:?}"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Stranger audit Part 2 (Finding 10): a crash/write failure while `open_with_mmr` is
+    /// creating initial genesis sidecars (`.mmr.frontier`, `.mmr.commit.0`, `.mmr.commit.1`)
+    /// on a brand-new empty log must not permanently brick subsequent opens with `ChainTampered`.
+    #[test]
+    fn stranger_p2_mmr_genesis_init_crash_must_not_brick_empty_log() {
+        use DiskStep::Write;
+
+        let (root, jail) = profile("stranger-p2-genesis-crash");
+        // Write #0 = settle_end(mmr.log), Write #1 = .mmr.frontier, Write #2 = .mmr.commit.0.
+        // Fail during Write #2 so .mmr.frontier exists and .mmr.commit.1 was never created.
+        fail_after(2, &[Write]);
+        let err = HostedWitness::open_with_mmr(&jail, "mmr.log", 77).unwrap_err();
+        let hit = all_failed();
+        fail(&[]);
+        assert!(hit, "expected failure while writing .mmr.commit.0");
+        assert!(matches!(err, PlaneError::OutcomeUnknown(_)), "got {err:?}");
+
+        let reopen = HostedWitness::open_with_mmr(&jail, "mmr.log", 77);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(
+            reopen.is_ok(),
+            "crash during genesis MMR sidecar creation permanently bricked empty log: {reopen:?}"
+        );
     }
 }

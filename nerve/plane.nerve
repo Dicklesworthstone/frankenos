@@ -398,7 +398,8 @@ record TrialReport {
   trial_id: Name,
   trial_revision: u64,
   lkg_revision: u64,
-  deadline_tick: u64,
+  started_ms: Option<u64>,
+  deadline_ms: Option<u64>,
   outcome: Name,
 }
 
@@ -421,7 +422,8 @@ record TrialReceipt {
   trial_head: Hash,
   lkg_revision: u64,
   lkg_head: Hash,
-  deadline_tick: u64,
+  started_ms: u64,
+  deadline_ms: u64,
 }
 
 record TrialOutcome {
@@ -578,6 +580,14 @@ record ExposureReport {
   unsettled_exposure_total: u64,
   cleanup_reserve: u64,
   final_turn_reserve: u64,
+  available: u64,
+  conserved: bool,
+  live_capture_seq: u64,
+}
+
+record ExposureGrantReceipt {
+  amount: u64,
+  total_grant: u64,
   available: u64,
   conserved: bool,
   live_capture_seq: u64,
@@ -865,13 +875,13 @@ service Config {
     tier extended;
   }
 
-  /// Use changes until the deadline. Without a good report about health the old settings come back.
+  /// Use changes until the window ends. Without a good report about health the old settings come back.
   method trial_start(
     trial_id: Name,
     expected_head: Hash,
     changes: Map<Scalar>,
     coerce_strings: bool = false,
-    deadline_tick: u64 = 100,
+    window_ms: u64 = 60000,
     approval_op_id: Option<Name>
   ) -> TrialReceipt {
     effect R2;
@@ -882,8 +892,8 @@ service Config {
     wire "config.trial.start";
   }
 
-  /// Decide a trial: keep the changes after a good report about health, undo them at the deadline without one.
-  method trial_eval(now_tick: u64, health_credited: bool = false, approval_op_id: Option<Name>) -> TrialOutcome {
+  /// Decide a trial: keep the changes after a good report about health before the window ends, or revert them now.
+  method trial_eval(health_credited: bool = false, approval_op_id: Option<Name>) -> TrialOutcome {
     effect R2;
     requires approval_op_id: approval(others);
     dry_run;
@@ -1070,6 +1080,16 @@ service Exposure {
   /// The budget for outside effects: granted, reserved, spent and not settled.
   method status() -> ExposureReport {
     effect R0;
+    tier extended;
+  }
+
+  /// Add to the provider budget of this profile. Only the owner may grant; an agent cannot.
+  method grant(amount: u64, approval_op_id: Option<Name>) -> ExposureGrantReceipt {
+    effect R2;
+    requires approval_op_id: approval(always);
+    idempotency key;
+    dry_run;
+    errors BudgetExhausted, PermissionDenied, InvalidArgument, IdempotencyConflict;
     tier extended;
   }
 

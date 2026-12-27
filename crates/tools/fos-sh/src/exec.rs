@@ -6574,7 +6574,7 @@ impl ShellState {
                     "trial-start" => {
                         if cargs.len() < 3 {
                             stderr.push_str(
-                                "usage: fos config trial-start <trial_id> <key> <val> --expected-head <head> [--deadline-tick <tick>] [--actor <p>] [--json]\n",
+                                "usage: fos config trial-start <trial_id> <key> <val> --expected-head <head> [--window-ms <ms>] [--actor <p>] [--json]\n",
                             );
                             return 2;
                         }
@@ -6582,7 +6582,7 @@ impl ShellState {
                         let key = &cargs[1];
                         let val = &cargs[2];
                         let mut expected_head: Option<String> = None;
-                        let mut deadline: u64 = 100;
+                        let mut window_ms: u64 = 60_000;
                         let mut actor = String::from("operator");
                         let mut i = 3;
                         while i < cargs.len() {
@@ -6595,16 +6595,16 @@ impl ShellState {
                                     };
                                     expected_head = Some(v.clone());
                                 }
-                                "--deadline-tick" => {
+                                "--window-ms" => {
                                     i += 1;
                                     let Some(v) = cargs.get(i).and_then(|s| s.parse::<u64>().ok())
                                     else {
                                         stderr.push_str(
-                                            "fos config trial-start: --deadline-tick requires integer\n",
+                                            "fos config trial-start: --window-ms requires integer\n",
                                         );
                                         return 2;
                                     };
-                                    deadline = v;
+                                    window_ms = v;
                                 }
                                 "--actor" => {
                                     i += 1;
@@ -6638,7 +6638,7 @@ impl ShellState {
                             JsonVal::obj(vec![
                                 ("trial_id", JsonVal::s(trial_id)),
                                 ("expected_head", JsonVal::s(&exp_head)),
-                                ("deadline_tick", JsonVal::wide(deadline)),
+                                ("window_ms", JsonVal::wide(window_ms)),
                                 ("coerce_strings", JsonVal::Bool(true)),
                                 ("changes", changes_obj),
                             ]),
@@ -6654,7 +6654,7 @@ impl ShellState {
                                         .and_then(JsonVal::as_i64)
                                         .unwrap_or(0);
                                     stdout.push_str(&format!(
-                                        "config trial started id={trial_id} revision={rev} deadline={deadline}\n"
+                                        "config trial started id={trial_id} revision={rev} window_ms={window_ms}\n"
                                     ));
                                 }
                                 0
@@ -6663,19 +6663,9 @@ impl ShellState {
                         }
                     }
                     "trial-eval" => {
-                        let Some(tick_s) = cargs.first() else {
-                            stderr.push_str(
-                                "usage: fos config trial-eval <now_tick> [--confirm|--withhold] [--actor <p>] [--json]\n",
-                            );
-                            return 2;
-                        };
-                        let Ok(now_tick) = tick_s.parse::<u64>() else {
-                            stderr.push_str("fos config trial-eval: now_tick must be integer\n");
-                            return 2;
-                        };
                         let mut health = false;
                         let mut actor = String::from("operator");
-                        let mut i = 1;
+                        let mut i = 0;
                         while i < cargs.len() {
                             match cargs[i].as_str() {
                                 "--confirm" => health = true,
@@ -6692,7 +6682,7 @@ impl ShellState {
                                 }
                                 other => {
                                     stderr.push_str(&format!(
-                                        "fos config trial-eval: unknown option `{other}`\n"
+                                        "fos config trial-eval: unknown option `{other}` (usage: fos config trial-eval [--confirm|--withhold] [--actor <p>] [--json])\n"
                                     ));
                                     return 2;
                                 }
@@ -6702,10 +6692,7 @@ impl ShellState {
                         match self.call_hosted_plane(
                             &actor,
                             "config.trial.eval",
-                            JsonVal::obj(vec![
-                                ("now_tick", JsonVal::wide(now_tick)),
-                                ("health_credited", JsonVal::Bool(health)),
-                            ]),
+                            JsonVal::obj(vec![("health_credited", JsonVal::Bool(health))]),
                             want_json,
                             stdout,
                             stderr,

@@ -4,8 +4,9 @@
 
 use hosted_plane::agent_plane::{
     BudgetError, BudgetLedger, CapsuleFieldSpec, Clearance, EpistemicValue, LiveBudgetCapture,
-    assemble_situation_capsule, verify_capsule_receipt,
+    assemble_situation_capsule, assemble_situation_capsule_at_cut, verify_capsule_receipt,
 };
+use hosted_plane::bus::{FosUnixClient, HostedServer};
 use hosted_plane::json::JsonValue;
 use hosted_plane::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use std::env;
@@ -316,6 +317,696 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
     bad_stale_cap.receipt_digest = depotd::blake3_hex(&bad_stale_cap.canonical_bytes);
     assert!(!verify_capsule_receipt(&bad_stale_cap));
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn short_socket_profile(label: &str) -> PathBuf {
+    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    // Keep path short so Unix-domain socket `sun_path` stays well under 104 bytes on macOS.
+    let dir = PathBuf::from(format!("/tmp/fos-a9-{}-{n}-{label}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create short socket dir");
+    dir
+}
+
+struct CleanupDir(PathBuf);
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Catches the old `handle_capsule_assemble` bug that served hardcoded test constants
+/// (`prior-cut-value`, `missing_zone`, `lost_telemetry`, `CAPSULE_SECRET_CANARY_777`)
+/// and verifies an honest empty slice for callers without any sessions.
+#[test]
+fn fos_iqra_live_capsule_from_state_and_empty_sessions_slice() {
+    let root = CleanupDir(short_socket_profile("live"));
+    let jail = ProfileJail::open(&root.0).expect("jail");
+    let srv = HostedServer::start(jail).expect("start server");
+    let mut cli = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+
+    // Live `capsule.assemble` for `"alice"` (introduced by FosUnixClient) builds real fields.
+    let rep = cli
+        .call(
+            "alice",
+            true,
+            "op-cap-live-1",
+            "capsule.assemble",
+            JsonValue::obj(vec![("clearance", JsonValue::str_val("public"))]),
+        )
+        .expect("capsule.assemble");
+    assert_eq!(rep.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let raw = rep.to_canonical_string();
+    for forbidden in [
+        "prior-cut-value",
+        "missing_zone",
+        "lost_telemetry",
+        "stale_metric",
+        "secret_custody_note",
+        "CAPSULE_SECRET_CANARY_777",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "live capsule must not serve test constant `{forbidden}`: {raw}"
+        );
+    }
+    let data = rep.get("data").expect("data");
+    assert_eq!(
+        data.get("receipt_verified").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let fields = data.get("fields").expect("fields");
+    assert_eq!(
+        fields
+            .get("witness_head")
+            .and_then(|f| f.get("state"))
+            .and_then(JsonValue::as_str),
+        Some("Known")
+    );
+    assert_eq!(
+        fields
+            .get("atlas_cut_digest")
+            .and_then(|f| f.get("state"))
+            .and_then(JsonValue::as_str),
+        Some("Known")
+    );
+    assert_eq!(
+        fields
+            .get("caller_sessions")
+            .and_then(|f| f.get("state"))
+            .and_then(JsonValue::as_str),
+        Some("Known")
+    );
+    let alice_sessions = fields
+        .get("caller_sessions")
+        .and_then(|f| f.get("value"))
+        .and_then(JsonValue::as_str)
+        .expect("alice sessions string");
+    assert!(
+        alice_sessions.starts_with("[\"sess_"),
+        "alice should see her own live session: {alice_sessions}"
+    );
+    assert_eq!(
+        fields
+            .get("vault_custody")
+            .and_then(|f| f.get("state"))
+            .and_then(JsonValue::as_str),
+        Some("Withheld")
+    );
+
+    // Caller with NO sessions gets an honest empty slice `[]` and `Absent` zone.
+    {
+        let st = srv.state().lock().expect("state lock");
+        let head = st.witness().head_seq();
+        let empty_cap = st
+            .assemble_capsule_at_cut(head, "caller-without-sessions", Clearance::Public, None)
+            .expect("assemble for caller without sessions");
+        assert!(verify_capsule_receipt(&empty_cap));
+        assert_eq!(
+            empty_cap.fields.get("caller_sessions"),
+            Some(&EpistemicValue::Known(JsonValue::str_val("[]")))
+        );
+        assert_eq!(
+            empty_cap.fields.get("caller_zone"),
+            Some(&EpistemicValue::Absent)
+        );
+        // Secret clearance at live cut reports real vault state (`locked`), never a canary.
+        let sec_cap = st
+            .assemble_capsule_at_cut(head, "caller-without-sessions", Clearance::Secret, None)
+            .expect("secret clearance live capsule");
+        assert!(verify_capsule_receipt(&sec_cap));
+        assert_eq!(
+            sec_cap.fields.get("vault_custody"),
+            Some(&EpistemicValue::Known(JsonValue::str_val("locked")))
+        );
+        assert!(
+            !String::from_utf8(sec_cap.canonical_bytes)
+                .expect("utf8")
+                .contains("CAPSULE_SECRET_CANARY_777")
+        );
+        // Refusal: future cut_seq > head_seq fails closed.
+        assert!(
+            st.assemble_capsule_at_cut(head + 1, "alice", Clearance::Public, None)
+                .is_err()
+        );
+    }
+
+    // Refusal: unapproved agent requesting `secret` clearance over nerve.sock is refused.
+    let unapproved_secret = cli
+        .call(
+            "alice",
+            true,
+            "op-cap-secret-denied",
+            "capsule.assemble",
+            JsonValue::obj(vec![("clearance", JsonValue::str_val("secret"))]),
+        )
+        .expect("secret refusal reply");
+    assert_eq!(
+        unapproved_secret
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("APPROVAL_REQUIRED")
+    );
+
+    // End alice's session -> alice now also receives an honest empty slice `[]`.
+    let ended = cli
+        .call(
+            "alice",
+            true,
+            "op-end-alice",
+            "session.end",
+            JsonValue::obj(vec![]),
+        )
+        .expect("session.end");
+    assert_eq!(ended.get("ok").and_then(JsonValue::as_bool), Some(true));
+    {
+        let st = srv.state().lock().expect("state lock");
+        let head = st.witness().head_seq();
+        let after_end = st
+            .assemble_capsule_at_cut(head, "alice", Clearance::Public, None)
+            .expect("assemble after session end");
+        assert_eq!(
+            after_end.fields.get("caller_sessions"),
+            Some(&EpistemicValue::Known(JsonValue::str_val("[]")))
+        );
+        assert_eq!(
+            after_end.fields.get("caller_zone"),
+            Some(&EpistemicValue::Absent)
+        );
+    }
+
+    assert!(srv.shutdown().expect("shutdown"));
+}
+
+/// Catches any implementation that reads current live state instead of the state at the
+/// requested cut, or displays values observed after the cut as `Known`.
+#[test]
+fn fos_iqra_value_changed_after_cut_is_not_shown_as_current() {
+    // 1. Direct `assemble_situation_capsule_at_cut` test on Witness with 2 cuts.
+    let root = temp_profile("iqra-cut");
+    let jail = ProfileJail::open(&root).expect("jail");
+    let mut witness = HostedWitness::open(&jail, "witness.jsonl").expect("witness");
+    let rec1 = witness
+        .append(
+            "op-cut-1",
+            "agent:a",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![("v", JsonValue::str_val("v1"))]),
+        )
+        .expect("rec1");
+    let rec2 = witness
+        .append(
+            "op-cut-2",
+            "agent:a",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![("v", JsonValue::str_val("v2-post-cut"))]),
+        )
+        .expect("rec2");
+    assert_ne!(rec1.record_hash, rec2.record_hash);
+
+    let live = LiveBudgetCapture {
+        capture_seq: 1,
+        budget_spent: 0,
+        budget_available: 100,
+    };
+    let specs = vec![
+        CapsuleFieldSpec {
+            key: "at_cut_val".into(),
+            required_clearance: Clearance::Public,
+            present: true,
+            value: "v1".into(),
+            observed_cut: 1,
+            capture_lost: false,
+        },
+        CapsuleFieldSpec {
+            key: "changed_after_cut".into(),
+            required_clearance: Clearance::Public,
+            present: true,
+            value: "v2-post-cut".into(),
+            observed_cut: 2,
+            capture_lost: false,
+        },
+    ];
+    let at_cut1 =
+        assemble_situation_capsule_at_cut(&witness, 1, Clearance::Public, &live, 1, &specs)
+            .expect("assemble at cut 1");
+    assert!(verify_capsule_receipt(&at_cut1));
+    assert_eq!(at_cut1.witness_seq, 1);
+    assert_eq!(at_cut1.witness_hash, rec1.record_hash);
+    assert_eq!(
+        at_cut1.fields.get("at_cut_val"),
+        Some(&EpistemicValue::Known(JsonValue::str_val("v1")))
+    );
+    assert_eq!(
+        at_cut1
+            .fields
+            .get("changed_after_cut")
+            .map(EpistemicValue::tag),
+        Some("Unknown")
+    );
+    assert!(
+        !String::from_utf8(at_cut1.canonical_bytes)
+            .expect("utf8")
+            .contains("v2-post-cut"),
+        "post-cut value must not leak into cut-1 capsule"
+    );
+    // Refusal: cut ahead of witness head fails closed.
+    assert!(
+        assemble_situation_capsule_at_cut(&witness, 3, Clearance::Public, &live, 1, &specs)
+            .is_err()
+    );
+
+    // 2. End-to-end live `HostedServer`: budget & session change AFTER cut are NOT shown at earlier cut.
+    let srv_root = CleanupDir(short_socket_profile("cut"));
+    let srv_jail = ProfileJail::open(&srv_root.0).expect("srv jail");
+    let srv = HostedServer::start(srv_jail).expect("start srv");
+    let mut cli = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+    cli.introduce("alice").expect("introduce alice");
+
+    let (cut_before, cut_before_hash) = {
+        let st = srv.state().lock().expect("lock");
+        (
+            st.witness().head_seq(),
+            st.witness().head_hash().to_string(),
+        )
+    };
+    // Mutate state AFTER `cut_before`: spend 200 budget and register `"bob"`.
+    let r_res = cli
+        .call(
+            "alice",
+            true,
+            "op-exp-res",
+            "exposure.reserve",
+            JsonValue::obj(vec![
+                ("res_id", JsonValue::str_val("post-cut-res")),
+                ("max_exposure", JsonValue::Int(200)),
+            ]),
+        )
+        .expect("reserve");
+    assert_eq!(r_res.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let r_rec = cli
+        .call(
+            "alice",
+            true,
+            "op-exp-rec",
+            "exposure.reconcile",
+            JsonValue::obj(vec![
+                ("res_id", JsonValue::str_val("post-cut-res")),
+                ("actual_usage", JsonValue::Int(200)),
+            ]),
+        )
+        .expect("reconcile");
+    assert_eq!(r_rec.get("ok").and_then(JsonValue::as_bool), Some(true));
+    cli.introduce("bob").expect("introduce bob after cut");
+
+    {
+        let st = srv.state().lock().expect("lock");
+        let head = st.witness().head_seq();
+        assert!(head > cut_before);
+
+        // At `cut_before`: budget_available is still 850 (1000 - 100 - 50) and bob had no session yet!
+        let cap_before = st
+            .assemble_capsule_at_cut(cut_before, "bob", Clearance::Public, None)
+            .expect("capsule at cut_before");
+        assert!(verify_capsule_receipt(&cap_before));
+        assert_eq!(cap_before.witness_seq, cut_before);
+        assert_eq!(cap_before.witness_hash, cut_before_hash);
+        assert_eq!(
+            cap_before.fields.get("budget_available"),
+            Some(&EpistemicValue::Known(JsonValue::str_val("850")))
+        );
+        assert_eq!(
+            cap_before.fields.get("caller_sessions"),
+            Some(&EpistemicValue::Known(JsonValue::str_val("[]")))
+        );
+        assert_eq!(
+            cap_before.fields.get("caller_zone"),
+            Some(&EpistemicValue::Absent)
+        );
+        // Secret clearance at prior cut: vault has no historical snapshot -> Unknown, not current value.
+        let cap_before_sec = st
+            .assemble_capsule_at_cut(cut_before, "bob", Clearance::Secret, None)
+            .expect("secret capsule at cut_before");
+        assert_eq!(
+            cap_before_sec
+                .fields
+                .get("vault_custody")
+                .map(EpistemicValue::tag),
+            Some("Unknown")
+        );
+
+        // At current `head`: budget_available is 650 and bob's session is now visible.
+        let cap_now = st
+            .assemble_capsule_at_cut(head, "bob", Clearance::Public, None)
+            .expect("capsule at head");
+        assert_eq!(
+            cap_now.fields.get("budget_available"),
+            Some(&EpistemicValue::Known(JsonValue::str_val("650")))
+        );
+        let Some(EpistemicValue::Known(JsonValue::Str(bob_sess))) =
+            cap_now.fields.get("caller_sessions")
+        else {
+            panic!("expected Known bob sessions at head");
+        };
+        assert!(
+            bob_sess.starts_with("[\"sess_"),
+            "bob session at head: {bob_sess}"
+        );
+    }
+
+    assert!(srv.shutdown().expect("shutdown srv"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Catches any clearance leak (value, existence, length, or cut oracle) where a field
+/// above the caller's clearance alters either the answer or its serialized byte size.
+#[test]
+fn fos_iqra_field_above_clearance_changes_neither_answer_nor_size() {
+    let root = temp_profile("iqra-clearance-ni");
+    let jail = ProfileJail::open(&root).expect("jail");
+    let mut witness = HostedWitness::open(&jail, "witness.jsonl").expect("witness");
+    witness
+        .append(
+            "op-ni-1",
+            "agent:a",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![("n", JsonValue::Int(1))]),
+        )
+        .expect("rec1");
+    witness
+        .append(
+            "op-ni-2",
+            "agent:a",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![("n", JsonValue::Int(2))]),
+        )
+        .expect("rec2");
+
+    let live = LiveBudgetCapture {
+        capture_seq: 1,
+        budget_spent: 5,
+        budget_available: 95,
+    };
+    let variants = [
+        CapsuleFieldSpec {
+            key: "secret_field".into(),
+            required_clearance: Clearance::Secret,
+            present: false,
+            value: String::new(),
+            observed_cut: 1,
+            capture_lost: false,
+        },
+        CapsuleFieldSpec {
+            key: "secret_field".into(),
+            required_clearance: Clearance::Secret,
+            present: true,
+            value: "tiny".into(),
+            observed_cut: 2,
+            capture_lost: false,
+        },
+        CapsuleFieldSpec {
+            key: "secret_field".into(),
+            required_clearance: Clearance::Secret,
+            present: true,
+            value: "S".repeat(4096),
+            observed_cut: 2,
+            capture_lost: false,
+        },
+        CapsuleFieldSpec {
+            key: "secret_field".into(),
+            required_clearance: Clearance::Secret,
+            present: true,
+            value: "X".repeat(8192),
+            observed_cut: u64::MAX,
+            capture_lost: true,
+        },
+    ];
+
+    let public_base_spec = CapsuleFieldSpec {
+        key: "public_field".into(),
+        required_clearance: Clearance::Public,
+        present: true,
+        value: "visible".into(),
+        observed_cut: 2,
+        capture_lost: false,
+    };
+
+    for caller_clearance in [Clearance::Public, Clearance::Internal] {
+        let mut baseline_bytes: Option<Vec<u8>> = None;
+        let mut baseline_digest: Option<String> = None;
+        for secret_spec in &variants {
+            let specs = vec![public_base_spec.clone(), secret_spec.clone()];
+            let cap =
+                assemble_situation_capsule_at_cut(&witness, 2, caller_clearance, &live, 1, &specs)
+                    .expect("assemble for lower clearance");
+            assert!(verify_capsule_receipt(&cap));
+            if let Some(ref expected_bytes) = baseline_bytes {
+                assert_eq!(
+                    cap.canonical_bytes.len(),
+                    expected_bytes.len(),
+                    "field above {caller_clearance:?} must not change response size"
+                );
+                assert_eq!(
+                    &cap.canonical_bytes, expected_bytes,
+                    "field above {caller_clearance:?} must not change response bytes"
+                );
+                assert_eq!(
+                    Some(&cap.receipt_digest),
+                    baseline_digest.as_ref(),
+                    "field above {caller_clearance:?} must not change receipt digest"
+                );
+            } else {
+                baseline_bytes = Some(cap.canonical_bytes);
+                baseline_digest = Some(cap.receipt_digest);
+            }
+        }
+    }
+
+    // Sanity check: an authorized `Secret` caller DOES observe the distinct sizes/values.
+    let sec_small = assemble_situation_capsule_at_cut(
+        &witness,
+        2,
+        Clearance::Secret,
+        &live,
+        1,
+        &[public_base_spec.clone(), variants[1].clone()],
+    )
+    .expect("secret small");
+    let sec_large = assemble_situation_capsule_at_cut(
+        &witness,
+        2,
+        Clearance::Secret,
+        &live,
+        1,
+        &[public_base_spec, variants[2].clone()],
+    )
+    .expect("secret large");
+    assert!(sec_large.canonical_bytes.len() > sec_small.canonical_bytes.len() + 4000);
+    assert_ne!(sec_large.receipt_digest, sec_small.receipt_digest);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Catches `assemble_capsule_at_cut` building `LiveBudgetCapture` from `self.recorded` at `head`
+/// instead of from the reconstructed `Recorded` state at `cut_seq`, leaking post-cut spend into a
+/// historical cut receipt.
+#[test]
+fn fos_iqra_historical_cut_does_not_leak_post_cut_live_budget() {
+    use hosted_plane::json::parse_json;
+
+    let srv_root = CleanupDir(short_socket_profile("cut-torn"));
+    let srv_jail = ProfileJail::open(&srv_root.0).expect("srv jail");
+    let srv = HostedServer::start(srv_jail).expect("start srv");
+    let mut cli = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+    cli.introduce("alice").expect("introduce alice");
+
+    let cut_before = {
+        let st = srv.state().lock().expect("lock");
+        st.witness().head_seq()
+    };
+
+    let _ = cli
+        .call(
+            "alice",
+            true,
+            "op-torn-res",
+            "exposure.reserve",
+            JsonValue::obj(vec![
+                ("res_id", JsonValue::str_val("post-cut")),
+                ("max_exposure", JsonValue::Int(200)),
+            ]),
+        )
+        .expect("reserve");
+    let _ = cli
+        .call(
+            "alice",
+            true,
+            "op-torn-rec",
+            "exposure.reconcile",
+            JsonValue::obj(vec![
+                ("res_id", JsonValue::str_val("post-cut")),
+                ("actual_usage", JsonValue::Int(200)),
+            ]),
+        )
+        .expect("reconcile");
+
+    {
+        let st = srv.state().lock().expect("lock");
+        let cap = st
+            .assemble_capsule_at_cut(cut_before, "alice", Clearance::Public, Some(1))
+            .expect("cut_before had capture_seq=1");
+        assert!(verify_capsule_receipt(&cap));
+        assert_eq!(
+            cap.live_budget_spent, 0,
+            "post-cut spend must not appear in pre-cut receipt"
+        );
+        let doc = parse_json(std::str::from_utf8(&cap.canonical_bytes).expect("utf8"))
+            .expect("parse canonical");
+        assert_eq!(
+            doc.get("live_budget_available").and_then(JsonValue::as_u64),
+            Some(850),
+            "live_budget_available must agree with fields.budget_available at cut_before"
+        );
+        // Refusal: passing the post-cut capture_seq (3) for cut_before (capture_seq=1) fails closed.
+        assert!(
+            st.assemble_capsule_at_cut(cut_before, "alice", Clearance::Public, Some(3))
+                .is_err(),
+            "mismatched expected_capture_seq at historical cut must fail closed"
+        );
+    }
+    assert!(srv.shutdown().expect("shutdown"));
+}
+
+/// Catches `assemble_capsule_at_cut` reporting `Absent` instead of `Unknown` when a bound
+/// workspace's projection failed to replay (`self.workspace_root.is_some()` and
+/// `self.workspace.is_none()`), and reporting `Known("bound")` when never initialized.
+#[test]
+fn fos_iqra_failed_workspace_projection_reports_unknown_not_absent() {
+    use hosted_plane::bus::HostedState;
+    use hosted_plane::workflow::workspace_init;
+
+    let root = CleanupDir(short_socket_profile("ws-unk"));
+    let ws_dir = root.0.join("ws");
+    fs::create_dir_all(&ws_dir).expect("ws dir");
+    let jail = ProfileJail::open(&root.0).expect("jail");
+    {
+        let mut w = HostedWitness::open(&jail, "witness.log").expect("witness");
+        // Malformed workspace.edit intent (missing `cost`) causes WorkspaceProjection::replay -> Err,
+        // leaving `self.workspace_root = Some(...)` and `self.workspace = None`.
+        w.append(
+            "op-bad-ws",
+            "alice",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![("method", JsonValue::str_val("workspace.edit"))]),
+        )
+        .expect("append");
+    }
+    let st = HostedState::open_with_workspace(jail, ws_dir).expect("open");
+    let head = st.witness().head_seq();
+    let cap = st
+        .assemble_capsule_at_cut(head, "alice", Clearance::Public, None)
+        .expect("assemble");
+    assert_eq!(
+        cap.fields.get("workspace_status").map(EpistemicValue::tag),
+        Some("Unknown"),
+        "bound workspace whose projection failed to replay must be Unknown, not Absent: {:?}",
+        cap.fields.get("workspace_status")
+    );
+
+    // Uninitialized directory with open_with_workspace must report Absent, not Known("bound").
+    let uninit_root = CleanupDir(short_socket_profile("ws-uninit"));
+    let uninit_ws = uninit_root.0.join("ws");
+    fs::create_dir_all(&uninit_ws).expect("uninit ws");
+    let uninit_jail = ProfileJail::open(&uninit_root.0).expect("uninit jail");
+    let st_uninit = HostedState::open_with_workspace(uninit_jail, uninit_ws).expect("open uninit");
+    let cap_uninit = st_uninit
+        .assemble_capsule_at_cut(
+            st_uninit.witness().head_seq(),
+            "alice",
+            Clearance::Public,
+            None,
+        )
+        .expect("assemble uninit");
+    assert_eq!(
+        cap_uninit.fields.get("workspace_status"),
+        Some(&EpistemicValue::Absent),
+        "uninitialized workspace must not claim Known(\"bound\")"
+    );
+
+    // Properly initialized workspace reports Known("bound") at live head.
+    let init_root = CleanupDir(short_socket_profile("ws-init"));
+    let init_prof = init_root.0.join("p");
+    let init_ws = init_root.0.join("w");
+    fs::create_dir_all(&init_ws).expect("init ws");
+    fs::write(init_ws.join("f.txt"), b"ok\n").expect("seed");
+    workspace_init(&init_prof, &init_ws, 200, 20, 20).expect("workspace_init");
+    let init_jail = ProfileJail::open(&init_prof).expect("init jail");
+    let st_init = HostedState::open_with_workspace(init_jail, init_ws).expect("open init");
+    let cap_init = st_init
+        .assemble_capsule_at_cut(
+            st_init.witness().head_seq(),
+            "alice",
+            Clearance::Public,
+            None,
+        )
+        .expect("assemble init");
+    assert_eq!(
+        cap_init.fields.get("workspace_status"),
+        Some(&EpistemicValue::Known(JsonValue::str_val("bound")))
+    );
+}
+
+/// Catches `assemble_situation_capsule_at_cut` checking `observed_cut < current_cut` before
+/// `!spec.present`, fabricating `Stale { value: "", .. }` for an absent lagging field.
+#[test]
+fn fos_gy2p_absent_lagging_field_must_not_emit_stale_empty_string() {
+    let root = temp_profile("gy2p-absent-lag");
+    let jail = ProfileJail::open(&root).expect("jail");
+    let mut witness = HostedWitness::open(&jail, "witness.jsonl").expect("witness");
+    for seq in 1..=2 {
+        witness
+            .append(
+                &format!("op-{seq}"),
+                "agent:a",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![("n", JsonValue::Int(seq))]),
+            )
+            .expect("append");
+    }
+    let live = LiveBudgetCapture {
+        capture_seq: 1,
+        budget_spent: 0,
+        budget_available: 100,
+    };
+    let spec = CapsuleFieldSpec {
+        key: "absent_lag".into(),
+        required_clearance: Clearance::Public,
+        present: false,
+        value: String::new(),
+        observed_cut: 1,
+        capture_lost: false,
+    };
+    let cap = assemble_situation_capsule_at_cut(&witness, 2, Clearance::Public, &live, 1, &[spec])
+        .expect("assemble");
+    assert!(
+        !matches!(
+            cap.fields.get("absent_lag"),
+            Some(EpistemicValue::Stale { value: JsonValue::Str(s), .. }) if s.is_empty()
+        ),
+        "absent lagging field must not fabricate Stale(\"\"): {:?}",
+        cap.fields.get("absent_lag")
+    );
+    assert_eq!(
+        cap.fields.get("absent_lag"),
+        Some(&EpistemicValue::Stale {
+            value: JsonValue::Null,
+            as_of: "witness_seq:1".into(),
+        }),
+        "absent lagging field must record a stale null observation, not a fabricated string"
+    );
+    assert!(verify_capsule_receipt(&cap));
     let _ = fs::remove_dir_all(&root);
 }
 

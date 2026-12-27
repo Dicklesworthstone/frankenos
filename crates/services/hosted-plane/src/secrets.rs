@@ -146,6 +146,13 @@ struct SecretEntry {
     all_historical_materials: Vec<SecretBytes>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultCustodySummary {
+    Locked,
+    SealDenied,
+    Unlocked { total: usize, active: usize },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretMetadataView {
     pub secret_id: String,
@@ -624,6 +631,24 @@ impl SecretsVault {
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         self.require_unlocked_and_unsealed().is_ok()
+    }
+
+    /// Read-only custody summary for capsules and diagnostics: returns only the
+    /// lock/seal state or total/active counts, with no secret names or material.
+    pub fn custody_summary(&self) -> VaultCustodySummary {
+        if self.unlocked_by.is_none() {
+            return VaultCustodySummary::Locked;
+        }
+        if !self.sealed_available {
+            return if self.seal_denial_reason.is_some() {
+                VaultCustodySummary::SealDenied
+            } else {
+                VaultCustodySummary::Locked
+            };
+        }
+        let total = self.secrets.len();
+        let active = self.secrets.values().filter(|e| !e.revoked).count();
+        VaultCustodySummary::Unlocked { total, active }
     }
 
     fn require_unlocked_and_unsealed(&self) -> Result<(), SecretError> {

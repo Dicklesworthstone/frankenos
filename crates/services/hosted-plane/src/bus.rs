@@ -5,7 +5,7 @@
 
 use crate::agent_plane::{
     BudgetError, BudgetLedger, CapsuleFieldSpec, Clearance, EpistemicValue, LiveBudgetCapture,
-    assemble_situation_capsule, verify_capsule_receipt,
+    SituationCapsuleReceipt, assemble_situation_capsule_at_cut, verify_capsule_receipt,
 };
 use crate::anchors::{
     AsOfOutcome, EvidenceAnchor, UnknownReason, capture_anchor, export_checkpoint_closure,
@@ -18,16 +18,18 @@ use crate::atlas::{
     HostedAtlas, OpLifecycle, OpProjection, SessionProjection, lease_end, workspace_path,
 };
 use crate::audit::{
-    AuditCheckpoint, AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict,
+    AuditCheckpoint, AuditEffectKind, AuditGap, AuditVerifier, AuditWitness, CertificateVerdict,
     WitnessAuditVerifier, normalize_absolute_subtree,
 };
-use crate::config::{ConfigError, ConfigTransactor, ConfigValue, TrialOutcome, trial_op_id};
-use crate::confinement::{ProbeOverrides, probe_host_confinement};
+use crate::config::{
+    ConfigError, ConfigTransactor, ConfigValue, TrialOutcome, trial_op_id, trial_revert_op_id,
+};
+use crate::confinement::{ConfinementReport, WorkerTargets, probe_live_host_confinement};
 use crate::crash::{
     BootSlot, ClearanceLevel, CrashError, CrashKind, CrashOrigin, CrashRecord, LocalCrashStore,
     SealedCrashBlob,
 };
-use crate::doctor::diagnose_profile_readonly;
+use crate::doctor::{CheckFinding, CheckStatus, compute_overall_status, diagnose_profile_readonly};
 use crate::durable::{self, GoOn};
 use crate::graph::{EdgeKind, SystemGraph};
 use crate::identity::{
@@ -39,7 +41,7 @@ use crate::methods::{Authority, CONTRACTS, Contract, Method, Way, schema_name};
 use crate::reply;
 use crate::secrets::{
     BrokerSignRequest, CUSTODY_FILE, CredentialRef, CustodyOp, ObservedBootProfile, SecretError,
-    SecretsVault, SimulatedSealPolicy, VaultRole,
+    SecretsVault, SimulatedSealPolicy, VaultCustodySummary, VaultRole,
 };
 use crate::session::{self, Caller, Introduced, MAX_APPROVAL_TTL_MS, Peer, Sessions};
 use crate::witness::{
@@ -51,11 +53,11 @@ use crate::workflow::{
     WorkspaceLock, WorkspaceProfile, WorkspaceProjection, depot_error, depot_not_writable,
     discard_copies, is_protected, is_server_operation, lease_conflict, live_swarm, lock_server,
     lock_stores, open_depot, promotion_effect, query_workspace_records, record_cut, swarm_receipt,
-    undo_effect, wait_for_stores, workspace_budget_carve, workspace_compare, workspace_discard,
-    workspace_edit_scoped, workspace_edit_status_scoped, workspace_epoch_advance,
-    workspace_fork_edit, workspace_fork_from, workspace_idem_compact, workspace_lease_acquire,
-    workspace_lease_list, workspace_lease_release, workspace_lease_renew, workspace_promote,
-    workspace_situation, workspace_undo,
+    try_lock_dir, undo_effect, wait_for_stores, workspace_budget_carve, workspace_compare,
+    workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
+    workspace_epoch_advance, workspace_fork_edit, workspace_fork_from, workspace_idem_compact,
+    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_lease_renew,
+    workspace_promote, workspace_situation, workspace_situation_with_confinement, workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -282,6 +284,10 @@ impl Recorded {
         };
         let method = field("method").and_then(JsonValue::as_str);
         let changed = match method.filter(|_| rec.kind == WitnessKind::OpCommit) {
+            Some("exposure.grant") => {
+                let amount = number("amount")?;
+                self.budget.add_grant(amount).map(|_| true)
+            }
             Some("exposure.reserve") => {
                 let (id, most) = (text("res_id")?, number("max_exposure")?);
                 self.budget.reserve_max_exposure(&id, most).map(|_| true)
@@ -357,6 +363,8 @@ pub struct HostedState {
     depot_refused: Option<String>,
     // Why the last try to save the view failed. The next request tries again.
     view_unsaved: Option<String>,
+    // Why settling leftover zone replacement dirs failed on startup or materialize.
+    zones_unsettled: Option<String>,
     // The unfinished lines that were cut from the logs.
     cuts: Vec<CutLine>,
     // What the request of this turn found out before it. The owner of this process
@@ -411,6 +419,17 @@ impl HostedState {
         let vault_witness = open_log("secrets-witness.log")?;
         let id_witness = open_log("identity-witness.log")?;
         let (depot, depot_refused) = open_depot(&jail, &mut cuts)?;
+        // Settle any `.old-*` / `.stage-*` zone replacement leftovers strictly by what is on disk.
+        // Missing or non-directory `zones` has nothing to clean up; any other error is recorded
+        // so the plane still starts and `oci.materialize` retries before staging.
+        let mut zones_unsettled = None;
+        if let Some(ws_root) = &workspace_root
+            && let Ok(ws_jail) = WorkspaceJail::open(ws_root)
+            && let Ok((_, zones_dir)) = ws_jail.resolve_rel("zones")
+            && let Err(e) = durable::settle_zone_leftovers(&zones_dir)
+        {
+            zones_unsettled = Some(e.to_string());
+        }
         // Before the view and the counters are read from the log.
         for cut in &mut cuts {
             cut.recorded = record_cut(&mut witness, cut).is_ok();
@@ -475,15 +494,43 @@ impl HostedState {
             serving: None,
             depot_refused,
             view_unsaved: None,
+            zones_unsettled,
             cuts,
             ready: None,
             touched: RefCell::default(),
         };
         state.advance_counters();
+        // Revert an expired wall-clock trial on profile open; if the disk refuses
+        // the write now, leave the pending trial intact so the next request retries.
+        match state.expire_due_trial() {
+            Ok(_) | Err(PlaneError::Io(_) | PlaneError::OutcomeUnknown(_)) => {}
+            Err(e) => return Err(e),
+        }
         // A full disk can refuse the save. The view in memory is complete.
         match state.save_view() {
             Ok(()) | Err(PlaneError::Io(_)) => Ok(state),
             Err(e) => Err(e),
+        }
+    }
+
+    fn clock_now_ms(&self) -> u64 {
+        self.faults.lease_clock_ms.unwrap_or_else(now_ms)
+    }
+
+    /// Revert any pending wall-clock configuration trial whose window has ended
+    /// (past `deadline_ms` or clock stepped backward before `started_ms`), appending
+    /// a `guarded_trial_revert` batch as principal `hosted-plane` (`fos-ckj7`).
+    /// On disk failure, nothing is half-committed and the next request retries.
+    fn expire_due_trial(&mut self) -> Result<bool, PlaneError> {
+        let now = self.clock_now_ms();
+        match self.config.revert_expired_trial(&mut self.witness, now) {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                self.catch_up()?;
+                Ok(true)
+            }
+            Err(ConfigError::Plane(e)) => Err(e),
+            Err(e) => Err(PlaneError::InvalidInput(e.to_string())),
         }
     }
 
@@ -702,6 +749,7 @@ impl HostedState {
             ("identity-witness.log", self.identity.witness().unsettled()),
             ("depot", self.depot_refused.as_deref()),
             (ATLAS_FILE, self.view_unsaved.as_deref()),
+            ("zones", self.zones_unsettled.as_deref()),
         ];
         let refusals = refusals.into_iter().filter_map(|(store, reason)| {
             Some(JsonValue::obj(vec![
@@ -1243,6 +1291,9 @@ impl HostedState {
                 self.catch_up()?;
             } else {
                 self.refresh()?;
+                if method != Method::PlaneDoctor {
+                    self.expire_due_trial()?;
+                }
             }
             Ok(lock)
         });
@@ -2341,12 +2392,16 @@ impl HostedState {
                 self.handle_config_import_view(request_id, posture, surface, args)
             }
             Method::AuditRecord => {
-                self.handle_audit_record(request_id, posture, surface, op_id, principal, args)
+                self.handle_audit_record(request_id, posture, surface, op_id, caller, args)
             }
-            Method::AuditCheckpoint => self.handle_audit_checkpoint(request_id, posture, surface),
-            Method::AuditCertUse => self.handle_audit_cert_use(request_id, posture, surface, args),
+            Method::AuditCheckpoint => {
+                self.handle_audit_checkpoint(request_id, posture, surface, caller)
+            }
+            Method::AuditCertUse => {
+                self.handle_audit_cert_use(request_id, posture, surface, caller, args)
+            }
             Method::AuditCertNonUse => {
-                self.handle_audit_cert_non_use(request_id, posture, surface, args)
+                self.handle_audit_cert_non_use(request_id, posture, surface, caller, args)
             }
             Method::CrashList => self.handle_crash_list(request_id, posture, surface),
             Method::CrashView => {
@@ -2393,6 +2448,9 @@ impl HostedState {
                 self.handle_anchor_export_verify(request_id, posture, surface, args)
             }
             Method::ExposureStatus => self.handle_exposure_status(request_id, posture, surface),
+            Method::ExposureGrant => {
+                self.handle_exposure_grant(request_id, posture, surface, op_id, principal, args)
+            }
             Method::ExposureReserve => {
                 self.handle_exposure_reserve(request_id, posture, surface, op_id, principal, args)
             }
@@ -2403,7 +2461,7 @@ impl HostedState {
                 self.handle_exposure_reconcile(request_id, posture, surface, op_id, principal, args)
             }
             Method::CapsuleAssemble => {
-                self.handle_capsule_assemble(request_id, posture, surface, args)
+                self.handle_capsule_assemble(request_id, posture, surface, principal, args)
             }
             Method::WorkspaceSituation
             | Method::WorkspaceAtlas
@@ -2446,6 +2504,8 @@ impl HostedState {
                         .err()
                 };
                 let copy = self.ready.as_mut().and_then(|ready| ready.copy.take());
+                let situation_confinement = (method == Method::WorkspaceSituation)
+                    .then(|| self.live_confinement_report(participating));
                 let files = turn::known_files(&self.touched, self.ready.as_ref());
                 let (log, depot, view, ws_proj) = (
                     &mut self.witness,
@@ -2463,7 +2523,11 @@ impl HostedState {
                     files: Some(files),
                 };
                 let res: Result<JsonValue, WorkflowError> = match method {
-                    Method::WorkspaceSituation => workspace_situation(profile, &ws_root),
+                    Method::WorkspaceSituation => workspace_situation_with_confinement(
+                        profile,
+                        &ws_root,
+                        situation_confinement,
+                    ),
                     Method::WorkspaceAtlas => {
                         let kind = args.get("kind").and_then(JsonValue::as_str);
                         let agent = args.get("agent").and_then(JsonValue::as_str);
@@ -3395,6 +3459,103 @@ impl HostedState {
             }
         }
 
+        let Some(zones_parent) = zone_dir.parent() else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "IO_ERROR",
+                "zone_dir missing parent directory",
+                JsonValue::Null,
+            ));
+        };
+        // If `zones/` already exists, lock it and retry leftover cleanup BEFORE checking
+        // `zone_dir`, recording `OpIntent`, or creating any `.stage-*` directory.
+        let mut zones_lock = match fs::symlink_metadata(zones_parent) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                self.zones_unsettled = Some(e.to_string());
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "IO_ERROR",
+                    &format!("stat zones parent dir: {e}"),
+                    JsonValue::Null,
+                ));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "WORKSPACE_ESCAPE_REFUSED",
+                    "zones parent path is not a real directory",
+                    JsonValue::Null,
+                ));
+            }
+            Ok(_) => match try_lock_dir(zones_parent) {
+                Ok(Some(lock)) => {
+                    match durable::settle_zone_leftovers_locked(zones_parent, &lock) {
+                        Ok(ambiguous) => {
+                            if ambiguous.is_empty() {
+                                self.zones_unsettled = None;
+                            } else {
+                                self.zones_unsettled =
+                                    Some(durable::format_ambiguous_zones(&ambiguous));
+                            }
+                            if let Some(candidates) = ambiguous.get(zone_name) {
+                                return DispatchOutcome::Reply(Self::err_envelope(
+                                    request_id,
+                                    posture,
+                                    surface,
+                                    "OUTCOME_UNKNOWN",
+                                    &format!(
+                                        "settle zone leftovers: {}",
+                                        durable::format_ambiguous_zone(zone_name, candidates)
+                                    ),
+                                    JsonValue::Null,
+                                ));
+                            }
+                            Some(lock)
+                        }
+                        Err(e) => {
+                            self.zones_unsettled = Some(e.to_string());
+                            return DispatchOutcome::Reply(Self::err_envelope(
+                                request_id,
+                                posture,
+                                surface,
+                                e.code(),
+                                &format!("settle zone leftovers: {e}"),
+                                JsonValue::Null,
+                            ));
+                        }
+                    }
+                }
+                Ok(None) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "WORKSPACE_BUSY",
+                        "another plane is materializing a zone in this workspace",
+                        JsonValue::Null,
+                    ));
+                }
+                Err(e) => {
+                    self.zones_unsettled = Some(e.to_string());
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "IO_ERROR",
+                        &format!("lock zones parent dir: {e}"),
+                        JsonValue::Null,
+                    ));
+                }
+            },
+        };
+
         match fs::symlink_metadata(&zone_dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -3449,26 +3610,76 @@ impl HostedState {
         }
 
         // Stage into a fresh sibling directory first and atomically swap into `zone_dir`
-        // so failures never leave half-materialized state or clobber a prior zone.
-        let Some(zones_parent) = zone_dir.parent() else {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "IO_ERROR",
-                "zone_dir missing parent directory",
-                JsonValue::Null,
-            ));
-        };
-        if let Err(e) = durable::create_dirs(zones_parent) {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                e.code(),
-                &format!("create zones parent dir: {e}"),
-                JsonValue::Null,
-            ));
+        // while holding `zones_lock` so concurrent profiles never discard in-flight stages.
+        if zones_lock.is_none() {
+            if let Err(e) = durable::create_dirs(zones_parent) {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    e.code(),
+                    &format!("create zones parent dir: {e}"),
+                    JsonValue::Null,
+                ));
+            }
+            let lock = match try_lock_dir(zones_parent) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "WORKSPACE_BUSY",
+                        "another plane is materializing a zone in this workspace",
+                        JsonValue::Null,
+                    ));
+                }
+                Err(e) => {
+                    self.zones_unsettled = Some(e.to_string());
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "IO_ERROR",
+                        &format!("lock zones parent dir: {e}"),
+                        JsonValue::Null,
+                    ));
+                }
+            };
+            match durable::settle_zone_leftovers_locked(zones_parent, &lock) {
+                Ok(ambiguous) => {
+                    if ambiguous.is_empty() {
+                        self.zones_unsettled = None;
+                    } else {
+                        self.zones_unsettled = Some(durable::format_ambiguous_zones(&ambiguous));
+                    }
+                    if let Some(candidates) = ambiguous.get(zone_name) {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "OUTCOME_UNKNOWN",
+                            &format!(
+                                "settle zone leftovers: {}",
+                                durable::format_ambiguous_zone(zone_name, candidates)
+                            ),
+                            JsonValue::Null,
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.zones_unsettled = Some(e.to_string());
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        e.code(),
+                        &format!("settle zone leftovers: {e}"),
+                        JsonValue::Null,
+                    ));
+                }
+            }
+            zones_lock = Some(lock);
         }
         let stage_seq = NEXT_BUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir = zones_parent.join(format!(
@@ -3614,6 +3825,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         }
+        drop(zones_lock);
 
         let tree_digest = blake3_hex(digest_transcript.as_bytes());
         let zone_root_str = zone_dir.to_string_lossy().to_string();
@@ -5379,8 +5591,21 @@ impl HostedState {
                 let mut details = vec![("changes", self.config_changes_json(&changes))];
                 let mut target = head;
                 if let Some(trial) = text("trial_id") {
-                    let deadline = args.get("deadline_tick").cloned();
-                    details.push(("deadline_tick", deadline.unwrap_or(JsonValue::Null)));
+                    for used in [trial_op_id(trial), trial_revert_op_id(trial)] {
+                        if self.atlas.operations.contains_key(&used)
+                            || self.witness.begun(&used).is_some()
+                        {
+                            return Err(refused(
+                                "OP_ID_CONFLICT",
+                                "trial_id already exists in Witness operation ledger".into(),
+                            ));
+                        }
+                    }
+                    let window_ms = Self::parse_opt_u64(args, "window_ms")
+                        .map_err(|msg| invalid(&msg))?
+                        .unwrap_or(crate::config::DEFAULT_TRIAL_WINDOW_MS);
+                    crate::config::validate_trial_window_ms(window_ms).map_err(config_refused)?;
+                    details.push(("window_ms", JsonValue::from(window_ms)));
                     details.push(("expected_head", JsonValue::str_val(head)));
                     target = trial;
                 }
@@ -5389,10 +5614,13 @@ impl HostedState {
             Method::ConfigTrialEval => {
                 let trial = self.config.pending_trial();
                 let trial = trial.ok_or_else(|| config_refused(ConfigError::NoActiveTrial))?;
+                let health_credited = args.get("health_credited") == Some(&JsonValue::Bool(true));
+                if health_credited && trial.is_ended(self.clock_now_ms()) {
+                    return Err(config_refused(ConfigError::NoActiveTrial));
+                }
                 let given = |key| args.get(key).cloned().unwrap_or(JsonValue::Null);
                 let details = vec![
                     ("trial_head", JsonValue::str_val(&trial.trial_head)),
-                    ("now_tick", given("now_tick")),
                     ("health_credited", given("health_credited")),
                 ];
                 (trial.trial_id.clone(), JsonValue::obj(details))
@@ -5408,6 +5636,21 @@ impl HostedState {
                 let changes = self.config_changes_json(&changes);
                 let details = vec![("authority_head", head), ("changes", changes)];
                 (format!("revision {revision}"), JsonValue::obj(details))
+            }
+            Method::ExposureGrant => {
+                let amount = args
+                    .get("amount")
+                    .and_then(JsonValue::as_u64)
+                    .ok_or_else(|| invalid("missing integer `amount`"))?;
+                let mut after = self.recorded.budget.clone();
+                after.add_grant(amount).map_err(|err| {
+                    let (code, msg) = Self::map_budget_err(err);
+                    refused(code, msg)
+                })?;
+                (
+                    contract.subject(args),
+                    contract.shown(args, ("by", principal)),
+                )
             }
             Method::SecretIssueRef => {
                 // The name of the client can be another agent's by the time of the call.
@@ -7076,12 +7319,12 @@ impl HostedState {
     /// Pure-R0 demonstrably read-only health check (`REL.05` / `fos-v8ia7`).
     /// Never writes to Witness, Atlas, Depot, or any service socket!
     fn handle_plane_doctor(
-        &self,
+        &mut self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
     ) -> DispatchOutcome {
-        let report = match diagnose_profile_readonly(self.jail.root(), false) {
+        let mut report = match diagnose_profile_readonly(self.jail.root(), false) {
             Ok(r) => r,
             Err(e) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
@@ -7095,11 +7338,113 @@ impl HostedState {
             }
         };
         let services_total = self.services.len();
-        let services_ready = self
-            .services
-            .values()
-            .filter(|s| s.state == "ready" && s.pid.is_some())
-            .count();
+        let mut services_ready = 0usize;
+        let mut dead_services: Vec<String> = Vec::new();
+        let mut unverified_services: Vec<String> = Vec::new();
+        let crash_records = self.crashes.local_records();
+        let crash_id_for = |name: &str, region_id: u64| -> Option<&str> {
+            let component = format!("service.{name}");
+            crash_records
+                .values()
+                .filter(|rec| rec.component == component && rec.region_id == region_id)
+                .map(|rec| rec.crash_id.as_str())
+                .max()
+        };
+        for svc in self.services.values_mut() {
+            match svc.state.as_str() {
+                "ready" => {
+                    // Non-blocking `try_wait()` checks OS process liveness without mutating
+                    // any file on disk (unlike `reap_if_exited`, which unlinks sockets).
+                    match (svc.pid, svc.child.as_mut()) {
+                        (Some(pid), Some(child)) => match child.try_wait() {
+                            Ok(None) => services_ready += 1,
+                            Ok(Some(status)) => {
+                                dead_services
+                                    .push(format!("{}(pid={pid},status={status})", svc.name));
+                            }
+                            Err(err) => {
+                                unverified_services
+                                    .push(format!("{}(pid={pid},err={err})", svc.name));
+                            }
+                        },
+                        _ => {
+                            unverified_services.push(format!("{}(no child handle)", svc.name));
+                        }
+                    }
+                }
+                "crashed" => match crash_id_for(&svc.name, svc.region_id) {
+                    Some(id) => {
+                        dead_services.push(format!("{}(crashed,crash_id={id})", svc.name));
+                    }
+                    None => {
+                        dead_services.push(format!("{}(crashed)", svc.name));
+                    }
+                },
+                "closed" => {
+                    if let Some(id) = crash_id_for(&svc.name, svc.region_id) {
+                        dead_services.push(format!("{}(closed,crash_id={id})", svc.name));
+                    }
+                }
+                "stopped" => {}
+                "restarting" => {
+                    unverified_services.push(format!("{}(restarting)", svc.name));
+                }
+                "wait_unconfirmed" => {
+                    unverified_services.push(format!("{}(wait_unconfirmed)", svc.name));
+                }
+                other => {
+                    unverified_services.push(format!("{}({other})", svc.name));
+                }
+            }
+        }
+        let liveness_finding = if !dead_services.is_empty() {
+            let mut detail = format!(
+                "service process(es) crashed or exited: {}",
+                dead_services.join(", ")
+            );
+            if !unverified_services.is_empty() {
+                detail.push_str(&format!("; unverified: {}", unverified_services.join(", ")));
+            }
+            detail.push_str(
+                "; checked via supervision state and child try_wait (service socket ping not run)",
+            );
+            CheckFinding {
+                check_id: "service_process_liveness".into(),
+                invariant: "REL.05".into(),
+                status: CheckStatus::Failed,
+                severity: "critical".into(),
+                detail,
+                repair_action: Some("reconcile_or_restart_exited_services".into()),
+                missing_prerequisites: Vec::new(),
+            }
+        } else if !unverified_services.is_empty() {
+            CheckFinding {
+                check_id: "service_process_liveness".into(),
+                invariant: "REL.05".into(),
+                status: CheckStatus::DidNotRun,
+                severity: "warning".into(),
+                detail: format!(
+                    "could not verify process liveness for service(s): {}; checked via child try_wait (service socket ping not run)",
+                    unverified_services.join(", ")
+                ),
+                repair_action: None,
+                missing_prerequisites: vec!["service_child_handle".into()],
+            }
+        } else {
+            CheckFinding {
+                check_id: "service_process_liveness".into(),
+                invariant: "REL.05".into(),
+                status: CheckStatus::Passed,
+                severity: "info".into(),
+                detail: format!(
+                    "verified {services_ready}/{services_total} service process(es) alive via child try_wait (service socket ping not run)"
+                ),
+                repair_action: None,
+                missing_prerequisites: Vec::new(),
+            }
+        };
+        report.findings.push(liveness_finding);
+        report.overall_status = compute_overall_status(&report.findings);
         let findings: Vec<JsonValue> = report
             .findings
             .into_iter()
@@ -7332,7 +7677,14 @@ impl HostedState {
                 ("trial_id", JsonValue::str_val(&t.trial_id)),
                 ("trial_revision", JsonValue::from(t.trial_revision)),
                 ("lkg_revision", JsonValue::from(t.lkg_revision)),
-                ("deadline_tick", JsonValue::from(t.deadline_tick)),
+                (
+                    "started_ms",
+                    t.started_ms().map_or(JsonValue::Null, JsonValue::from),
+                ),
+                (
+                    "deadline_ms",
+                    t.deadline_ms().map_or(JsonValue::Null, JsonValue::from),
+                ),
                 ("outcome", JsonValue::str_val(outcome)),
             ])
         });
@@ -7533,8 +7885,8 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let deadline_tick = match Self::parse_opt_u64(args, "deadline_tick") {
-            Ok(opt) => opt.unwrap_or(100),
+        let window_ms = match Self::parse_opt_u64(args, "window_ms") {
+            Ok(opt) => opt.unwrap_or(crate::config::DEFAULT_TRIAL_WINDOW_MS),
             Err(msg) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -7562,24 +7914,27 @@ impl HostedState {
         if let Err(e) = self.refuse_protected([trial_id]) {
             return Self::refusal(request_id, posture, surface, &e);
         }
-        let trial_op_id = trial_op_id(trial_id);
-        if self.atlas.operations.contains_key(&trial_op_id) {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "OP_ID_CONFLICT",
-                "trial_id already exists in Witness operation ledger",
-                JsonValue::obj(vec![("op_id", JsonValue::str_val(&trial_op_id))]),
-            ));
+        for used in [trial_op_id(trial_id), trial_revert_op_id(trial_id)] {
+            if self.atlas.operations.contains_key(&used) || self.witness.begun(&used).is_some() {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "OP_ID_CONFLICT",
+                    "trial_id already exists in Witness operation ledger",
+                    JsonValue::obj(vec![("op_id", JsonValue::str_val(&used))]),
+                ));
+            }
         }
+        let started_ms = self.clock_now_ms();
         let trial = match self.config.start_config_trial(
             &mut self.witness,
             trial_id,
             principal,
             expected_head,
             changes,
-            deadline_tick,
+            started_ms,
+            window_ms,
         ) {
             Ok(t) => t,
             Err(err) => {
@@ -7602,7 +7957,14 @@ impl HostedState {
                 ("trial_head", JsonValue::str_val(&trial.trial_head)),
                 ("lkg_revision", JsonValue::from(trial.lkg_revision)),
                 ("lkg_head", JsonValue::str_val(&trial.lkg_head)),
-                ("deadline_tick", JsonValue::from(trial.deadline_tick)),
+                (
+                    "started_ms",
+                    trial.started_ms().map_or(JsonValue::Null, JsonValue::from),
+                ),
+                (
+                    "deadline_ms",
+                    trial.deadline_ms().map_or(JsonValue::Null, JsonValue::from),
+                ),
                 ("outcome", JsonValue::str_val("pending")),
             ]),
         ))
@@ -7618,16 +7980,6 @@ impl HostedState {
         principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
-        let Some(now_tick) = args.get("now_tick").and_then(JsonValue::as_u64) else {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "INVALID_ARGUMENT",
-                "missing unsigned integer `now_tick`",
-                JsonValue::Null,
-            ));
-        };
         let health_credited = match Self::parse_opt_bool(args, "health_credited") {
             Ok(opt) => opt.unwrap_or(false),
             Err(msg) => {
@@ -7641,11 +7993,12 @@ impl HostedState {
                 ));
             }
         };
+        let now = self.clock_now_ms();
         let outcome = match self.config.evaluate_trial_cut(
             &mut self.witness,
             op_id,
             principal,
-            now_tick,
+            now,
             health_credited,
         ) {
             Ok(o) => o,
@@ -7951,14 +8304,43 @@ impl HostedState {
         }
     }
 
+    /// Probe host confinement over the live supervised workers currently owned by this
+    /// `HostedState`, without spawning processes or trusting unowned `broker.sock` files.
+    fn live_confinement_report(&mut self, participating: bool) -> ConfinementReport {
+        let mut worker_pids = Vec::new();
+        let mut unverified = None;
+        for svc in self.services.values_mut() {
+            if let Some(child) = svc.child.as_mut() {
+                match child.try_wait() {
+                    Ok(None) => worker_pids.push(child.id()),
+                    Ok(Some(_)) => {}
+                    Err(e) => {
+                        unverified = Some(format!("worker `{}` try_wait failed: {e}", svc.name));
+                        break;
+                    }
+                }
+            } else if svc.state == "ready" {
+                unverified = Some(format!("worker `{}` has no child handle", svc.name));
+                break;
+            }
+        }
+        let targets = match unverified {
+            Some(reason) => WorkerTargets::Unverified(reason),
+            None => WorkerTargets::Running(&worker_pids),
+        };
+        // The hosted plane starts no egress broker; never probe an untrusted socket path.
+        probe_live_host_confinement(participating, targets, None)
+    }
+
     /// Pure-R0 truthful host confinement probe (`HST.03` / `fos-9is0m`).
     fn handle_plane_confinement(
-        &self,
+        &mut self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
     ) -> DispatchOutcome {
-        let report = probe_host_confinement(&ProbeOverrides::active_broker());
+        let participating = posture == MediationPosture::CooperativeGate;
+        let report = self.live_confinement_report(participating);
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
@@ -7981,6 +8363,26 @@ impl HostedState {
         }
     }
 
+    /// Audit view scoped to what `caller` may observe (`fos-3a9uy`, mail 59004).
+    /// The local profile owner keeps the full log. Socket callers see only mail admitted
+    /// under their own session and carry an unconditional `/mail` scope gap so non-use
+    /// under `/mail` is withheld rather than inferred from redaction (plan §22.12).
+    fn audit_for(&self, caller: &Caller) -> Cow<'_, AuditWitness> {
+        if caller.is_local() {
+            return Cow::Borrowed(&self.audit);
+        }
+        let scope_gaps = vec![AuditGap {
+            principal: None,
+            subtree: "/mail".into(),
+            why: "mail_not_visible_across_sessions".into(),
+        }];
+        Cow::Owned(AuditWitness::from_records_for(
+            self.witness.records(),
+            |rec| self.atlas.can_read_record(caller, rec),
+            scope_gaps,
+        ))
+    }
+
     /// What a certificate speaks about, and what it says nothing about.
     fn audit_coverage(checkpoint: &AuditCheckpoint) -> JsonValue {
         let places = checkpoint.coverage.places.iter();
@@ -8001,7 +8403,7 @@ impl HostedState {
         posture: MediationPosture,
         surface: &str,
         op_id: &str,
-        caller: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let delegated_from = args
@@ -8064,10 +8466,12 @@ impl HostedState {
         for (key, value) in optional {
             fields.extend(value.map(|value| (key, JsonValue::str_val(value))));
         }
-        if let Err(e) = self.record_change(op_id, caller, "audit.record", fields) {
+        let principal = caller.principal.as_str();
+        if let Err(e) = self.record_change(op_id, principal, "audit.record", fields) {
             return Self::refusal(request_id, posture, surface, &e);
         }
-        let Some(rec) = self.audit.last() else {
+        let audit = self.audit_for(caller);
+        let Some(rec) = audit.last() else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
@@ -8078,7 +8482,7 @@ impl HostedState {
             ));
         };
         let leaf_digest = rec.leaf_digest();
-        let merkle_root = self.audit.merkle_root();
+        let merkle_root = audit.merkle_root();
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
@@ -8112,8 +8516,10 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        caller: &Caller,
     ) -> DispatchOutcome {
-        let ckpt = self.audit.create_checkpoint();
+        let audit = self.audit_for(caller);
+        let ckpt = audit.create_checkpoint();
         let scope_counts: BTreeMap<String, JsonValue> = ckpt
             .scope_counts
             .iter()
@@ -8158,6 +8564,7 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(root_principal) = args
@@ -8189,10 +8596,9 @@ impl HostedState {
                     ));
                 }
             };
-        let ckpt = self.audit.create_checkpoint();
-        let cert = self
-            .audit
-            .build_use_certificate(root_principal, allowed_sinks);
+        let audit = self.audit_for(caller);
+        let ckpt = audit.create_checkpoint();
+        let cert = audit.build_use_certificate(root_principal, allowed_sinks);
         let verdict = WitnessAuditVerifier.verify_use(&cert, &ckpt);
         let (v_str, reason) = match verdict {
             CertificateVerdict::Verified => ("Verified", JsonValue::Null),
@@ -8221,6 +8627,7 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(root_principal) = args
@@ -8251,9 +8658,10 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let ckpt = self.audit.create_checkpoint();
+        let audit = self.audit_for(caller);
+        let ckpt = audit.create_checkpoint();
         let place = self.audited_place(protected_subtree);
-        let cert = self.audit.build_non_use_certificate(root_principal, &place);
+        let cert = audit.build_non_use_certificate(root_principal, &place);
         let verdict = WitnessAuditVerifier.verify_non_use(&cert, &ckpt);
         let (v_str, reason) = match verdict {
             CertificateVerdict::Verified => ("Verified", JsonValue::Null),
@@ -10115,6 +10523,71 @@ impl HostedState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn handle_exposure_grant(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let Some(amount) = args.get("amount").and_then(JsonValue::as_u64) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing integer `amount`",
+                JsonValue::Null,
+            ));
+        };
+        // Tried on a copy first so an overflowing grant is refused before anything is recorded.
+        let mut after = self.recorded.budget.clone();
+        match after.add_grant(amount) {
+            Ok(_) => {
+                let change = vec![("amount", JsonValue::from(amount))];
+                if let Err(e) = self.record_change(op_id, principal, "exposure.grant", change) {
+                    return Self::refusal(request_id, posture, surface, &e);
+                }
+                let conserved = self.recorded.budget.verify_conservation().is_ok();
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("amount", JsonValue::from(amount)),
+                        (
+                            "total_grant",
+                            JsonValue::from(self.recorded.budget.total_grant()),
+                        ),
+                        (
+                            "available",
+                            JsonValue::from(self.recorded.budget.available()),
+                        ),
+                        ("conserved", JsonValue::Bool(conserved)),
+                        (
+                            "live_capture_seq",
+                            JsonValue::from(self.recorded.capture_seq),
+                        ),
+                    ]),
+                ))
+            }
+            Err(err) => {
+                let (code, msg) = Self::map_budget_err(err);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_exposure_reserve(
         &mut self,
         request_id: &str,
@@ -10347,11 +10820,201 @@ impl HostedState {
         }
     }
 
+    /// Assemble a clearance-scoped situation capsule from `HostedState` at one verified
+    /// Witness cut (`cut_seq`). Every budget number in the receipt (`live_capture_seq`,
+    /// `live_budget_spent`, `live_budget_available`, and `fields["budget_available"]`)
+    /// comes from the `Recorded` state at `cut_seq`. `expected_capture_seq` is the
+    /// caller's expected budget `capture_seq` at `cut_seq` (`None` uses the cut's own
+    /// `capture_seq`; a mismatched `Some(s)` fails closed with `FreshLiveCaptureRequired`).
+    /// Values that changed after `cut_seq` are never shown as current; fields above
+    /// `clearance` yield a constant-size `Withheld` tag.
+    pub fn assemble_capsule_at_cut(
+        &self,
+        cut_seq: u64,
+        principal: &str,
+        clearance: Clearance,
+        expected_capture_seq: Option<u64>,
+    ) -> Result<SituationCapsuleReceipt, PlaneError> {
+        let head = self.witness.head_seq();
+        if cut_seq > head {
+            return Err(PlaneError::InvalidInput(format!(
+                "requested cut_seq={cut_seq} exceeds witness head_seq={head}"
+            )));
+        }
+
+        let (cut_hash, atlas_owned, sessions_owned, config_owned, recorded_owned);
+        let (atlas, sessions, config, recorded): (
+            &HostedAtlas,
+            &Sessions,
+            &ConfigTransactor,
+            &Recorded,
+        ) = if cut_seq == head {
+            cut_hash = self.witness.head_hash().to_string();
+            (&self.atlas, &self.sessions, &self.config, &self.recorded)
+        } else {
+            let cut_len = usize::try_from(cut_seq).map_err(|_| {
+                PlaneError::InvalidInput(format!("cut_seq index overflow: {cut_seq}"))
+            })?;
+            let prefix = self.witness.records().get(..cut_len).ok_or_else(|| {
+                PlaneError::ChainTampered(format!(
+                    "witness missing prefix through cut_seq={cut_seq}"
+                ))
+            })?;
+            cut_hash = prefix.last().map_or_else(
+                || crate::witness::GENESIS_HASH.to_string(),
+                |r| r.record_hash.clone(),
+            );
+            atlas_owned = HostedAtlas::rebuild_from_records(prefix)?;
+            sessions_owned = Sessions::from_records(prefix)?;
+            config_owned = config_from(prefix)?;
+            recorded_owned = Recorded::from_records(prefix)?;
+            (
+                &atlas_owned,
+                &sessions_owned,
+                &config_owned,
+                &recorded_owned,
+            )
+        };
+
+        let expected_seq = expected_capture_seq.unwrap_or(recorded.capture_seq);
+        let live = LiveBudgetCapture {
+            capture_seq: recorded.capture_seq,
+            budget_spent: recorded.budget.spent(),
+            budget_available: recorded.budget.available(),
+        };
+
+        let caller_sessions: Vec<&SessionProjection> = atlas
+            .sessions
+            .values()
+            .filter(|s| {
+                s.principal == principal
+                    && !sessions.get(&s.session_id).is_some_and(|live| live.ended)
+            })
+            .collect();
+        let caller_sessions_json = JsonValue::Array(
+            caller_sessions
+                .iter()
+                .map(|s| JsonValue::str_val(&s.session_id))
+                .collect(),
+        )
+        .to_canonical_string();
+        let caller_zone = caller_sessions.last().map(|s| s.zone_id.clone());
+        let sessions_cut = atlas.applied_seq.min(sessions.applied_seq());
+
+        let (workspace_present, workspace_value, workspace_lost) = if self.workspace_root.is_none()
+        {
+            (false, String::new(), false)
+        } else if cut_seq < head {
+            (false, String::new(), true)
+        } else {
+            match &self.workspace {
+                Some(ws) if ws.initialized => (true, "bound".to_string(), false),
+                Some(_) => (false, String::new(), false),
+                None => (false, String::new(), true),
+            }
+        };
+
+        let (vault_present, vault_value, vault_lost) = if clearance >= Clearance::Secret {
+            if cut_seq < head {
+                // Vault custody lives on secrets-witness.log and has no snapshot at a prior witness.log cut.
+                (false, String::new(), true)
+            } else {
+                match self.vault.custody_summary() {
+                    VaultCustodySummary::Unlocked { total, active } => (
+                        true,
+                        format!("unlocked:total={total}:active={active}"),
+                        false,
+                    ),
+                    VaultCustodySummary::Locked => (true, "locked".into(), false),
+                    VaultCustodySummary::SealDenied => (false, String::new(), true),
+                }
+            }
+        } else {
+            (false, String::new(), false)
+        };
+
+        let specs = vec![
+            CapsuleFieldSpec {
+                key: "witness_head".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: cut_hash,
+                observed_cut: cut_seq,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "atlas_cut_digest".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: atlas.cut_digest(),
+                observed_cut: atlas.applied_seq,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "config_authority_head".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: config.authority_head().to_string(),
+                observed_cut: config.applied_seq(),
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "budget_available".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: recorded.budget.available().to_string(),
+                observed_cut: recorded.applied_seq,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "caller_sessions".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: caller_sessions_json,
+                observed_cut: sessions_cut,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "caller_zone".into(),
+                required_clearance: Clearance::Public,
+                present: caller_zone.is_some(),
+                value: caller_zone.unwrap_or_default(),
+                observed_cut: sessions_cut,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "workspace_status".into(),
+                required_clearance: Clearance::Public,
+                present: workspace_present,
+                value: workspace_value,
+                observed_cut: cut_seq,
+                capture_lost: workspace_lost,
+            },
+            CapsuleFieldSpec {
+                key: "vault_custody".into(),
+                required_clearance: Clearance::Secret,
+                present: vault_present,
+                value: vault_value,
+                observed_cut: cut_seq,
+                capture_lost: vault_lost,
+            },
+        ];
+        assemble_situation_capsule_at_cut(
+            &self.witness,
+            cut_seq,
+            clearance,
+            &live,
+            expected_seq,
+            &specs,
+        )
+    }
+
     fn handle_capsule_assemble(
         &self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let clearance = match args.get("clearance") {
@@ -10386,7 +11049,7 @@ impl HostedState {
             }
         };
         let expected_seq = match Self::parse_opt_u64(args, "expected_capture_seq") {
-            Ok(opt) => opt.unwrap_or(self.recorded.capture_seq),
+            Ok(opt) => opt,
             Err(msg) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -10398,55 +11061,12 @@ impl HostedState {
                 ));
             }
         };
-        let live = LiveBudgetCapture {
-            capture_seq: self.recorded.capture_seq,
-            budget_spent: self.recorded.budget.spent(),
-            budget_available: self.recorded.budget.available(),
-        };
-        let head = self.witness.head_seq();
-        let specs = vec![
-            CapsuleFieldSpec {
-                key: "witness_head".into(),
-                required_clearance: Clearance::Public,
-                present: true,
-                value: self.witness.head_hash().to_string(),
-                observed_cut: head,
-                capture_lost: false,
-            },
-            CapsuleFieldSpec {
-                key: "stale_metric".into(),
-                required_clearance: Clearance::Public,
-                present: true,
-                value: "prior-cut-value".into(),
-                observed_cut: head.saturating_sub(1),
-                capture_lost: false,
-            },
-            CapsuleFieldSpec {
-                key: "missing_zone".into(),
-                required_clearance: Clearance::Public,
-                present: false,
-                value: String::new(),
-                observed_cut: head,
-                capture_lost: false,
-            },
-            CapsuleFieldSpec {
-                key: "lost_telemetry".into(),
-                required_clearance: Clearance::Public,
-                present: true,
-                value: "unobserved".into(),
-                observed_cut: head,
-                capture_lost: true,
-            },
-            CapsuleFieldSpec {
-                key: "secret_custody_note".into(),
-                required_clearance: Clearance::Secret,
-                present: true,
-                value: "CAPSULE_SECRET_CANARY_777".into(),
-                observed_cut: head,
-                capture_lost: false,
-            },
-        ];
-        match assemble_situation_capsule(&self.witness, clearance, &live, expected_seq, &specs) {
+        match self.assemble_capsule_at_cut(
+            self.witness.head_seq(),
+            principal,
+            clearance,
+            expected_seq,
+        ) {
             Ok(receipt) => {
                 let verified = verify_capsule_receipt(&receipt);
                 let fields_map: BTreeMap<String, JsonValue> = receipt
@@ -10793,7 +11413,7 @@ impl HostedServer {
         Ok((serving, wait_for_stores(jail, STORES_WAIT)?))
     }
 
-    fn bind_private_unix_socket(
+    pub(crate) fn bind_private_unix_socket(
         jail: &ProfileJail,
         sock_name: &str,
     ) -> Result<(UnixListener, PathBuf), PlaneError> {
@@ -10829,7 +11449,7 @@ impl HostedServer {
                 .create(&stage_dir)
                 .map_err(|e| PlaneError::Io(format!("create socket staging dir: {e}")))?,
         }
-        let stage_sock = stage_dir.join("s");
+        let stage_sock = stage_dir.join(if sock_name == "broker.sock" { "b" } else { "s" });
         // A server that was killed here left it behind. Only one server at a
         // time gets this far, so it is not in use.
         durable::discard(&stage_sock);
@@ -10986,6 +11606,37 @@ impl HostedServer {
         ]
     }
 
+    /// Check whether a pending guarded configuration trial has passed its server
+    /// deadline (or experienced a backward clock step) and append its revert batch
+    /// without waiting for a client request (`fos-ckj7`). Uses no extra thread.
+    pub fn tick_expired_trial(&self) {
+        if self.lines.is_broken() {
+            return;
+        }
+        let Ok(mut guard) = self.state.try_lock() else {
+            return;
+        };
+        let now = guard.clock_now_ms();
+        if !guard
+            .config
+            .pending_trial()
+            .is_some_and(|t| t.is_ended(now))
+        {
+            return;
+        }
+        let Ok(_lock) = lock_stores(&guard.jail) else {
+            return;
+        };
+        if guard.refresh().is_ok()
+            && let Ok(true) = guard.expire_due_trial()
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "view_unsaved keeps any save error and the next request retries"
+            )]
+            let _ = guard.save_view();
+        }
+    }
     /// Cleanly stop the Unix listeners, join threads, unlink sockets, and verify teardown.
     pub fn shutdown(mut self) -> Result<bool, PlaneError> {
         self.teardown()
@@ -11204,7 +11855,6 @@ fn listener_wake(listener: &UnixListener) -> Result<UnixStream, PlaneError> {
         .map_err(|e| PlaneError::Io(format!("clone listener for shutdown wake: {e}")))?;
     Ok(UnixStream::from(OwnedFd::from(dup)))
 }
-
 fn spawn_listener(
     listener: UnixListener,
     operator: bool,
@@ -14158,7 +14808,7 @@ mod approval_tests {
             let mut args = nameserver(&head(plane), "10.0.0.54");
             args.extend([
                 ("trial_id", word("t")),
-                ("deadline_tick", JsonValue::Int(9)),
+                ("window_ms", JsonValue::Int(60_000)),
             ]);
             args
         };
@@ -14173,7 +14823,7 @@ mod approval_tests {
                     "passphrase" | "value" => word(SECRET),
                     // A reference is for a client that has a session.
                     "client_id" => word("eve"),
-                    "epoch" | "compact_through_seq" | "now_tick" | "expected_version" => {
+                    "amount" | "epoch" | "compact_through_seq" | "expected_version" => {
                         JsonValue::Int(1)
                     }
                     "target_revision" => JsonValue::Int(0),
@@ -15044,6 +15694,7 @@ mod recorded_tests {
         /// What each reservation holds, and nothing once it is settled.
         held: BTreeMap<String, Option<i64>>,
         cancelled: BTreeSet<String>,
+        granted: i64,
         used: i64,
         budget_changes: i64,
         /// The place in the log that each anchor names.
@@ -15065,6 +15716,7 @@ mod recorded_tests {
                 trials: BTreeSet::new(),
                 held: BTreeMap::new(),
                 cancelled: BTreeSet::new(),
+                granted: 1000,
                 used: 0,
                 budget_changes: 1,
                 anchors: BTreeMap::new(),
@@ -15072,7 +15724,7 @@ mod recorded_tests {
         }
 
         fn free(&self) -> i64 {
-            1000 - 100 - 50 - self.used - self.held.values().flatten().sum::<i64>()
+            self.granted - 100 - 50 - self.used - self.held.values().flatten().sum::<i64>()
         }
     }
 
@@ -15116,7 +15768,7 @@ mod recorded_tests {
         } else {
             "ok"
         };
-        let kind = pick(0, 13);
+        let kind = pick(0, 14);
         let open = notes.held.iter().filter(|(_, held)| held.is_some());
         let open: Vec<&String> = open.map(|(name, _)| name).collect();
         // Cancelled or settled is mostly one that still can be.
@@ -15159,33 +15811,30 @@ mod recorded_tests {
                 } else {
                     of_change
                 };
-                let until = number(12, 20);
+                let window = 1_000 * (10 + number(12, 50));
                 let args = vec![
                     ("trial_id", text(&id)),
                     expected_head,
                     change(key, value),
-                    ("deadline_tick", JsonValue::Int(until)),
+                    ("window_ms", JsonValue::Int(window)),
                 ];
                 after.pages.push(changed);
                 after.trials.insert(id.clone());
-                after.trial = Some((id, last, until));
+                after.trial = Some((id, last, window));
                 ("config.trial.start", args, expected)
             }
             6 | 7 => {
-                let (tick, healthy) = (number(10, 20), pick(12, 3) != 0);
+                let healthy = pick(12, 2) != 0;
                 let expected = match after.trial.take() {
                     None => "NO_ACTIVE_TRIAL",
-                    Some((_, back, until)) => {
-                        if !healthy || tick > until {
+                    Some((_, back, _)) => {
+                        if !healthy {
                             after.pages.push(notes.pages[back].clone());
                         }
                         "ok"
                     }
                 };
-                let args = vec![
-                    ("now_tick", JsonValue::Int(tick)),
-                    ("health_credited", JsonValue::Bool(healthy)),
-                ];
+                let args = vec![("health_credited", JsonValue::Bool(healthy))];
                 ("config.trial.eval", args, expected)
             }
             8 | 9 => {
@@ -15229,6 +15878,18 @@ mod recorded_tests {
                 let mut args = vec![res_id];
                 args.extend(used.map(|used| ("actual_usage", JsonValue::Int(used))));
                 ("exposure.reconcile", args, expected)
+            }
+            12 => {
+                let amount = 10 * (1 + number(12, 20));
+                let overflow = pick(14, 6) == 0;
+                let (sent, expected) = if overflow {
+                    (JsonValue::from(u64::MAX), "CONSERVATION_VIOLATION")
+                } else {
+                    after.granted += amount;
+                    after.budget_changes += 1;
+                    (JsonValue::Int(amount), "ok")
+                };
+                ("exposure.grant", vec![("amount", sent)], expected)
             }
             _ => {
                 let cut = 1 + number(12, plane.state.witness.records().len().min(200));
@@ -15275,13 +15936,25 @@ mod recorded_tests {
         let running = pending.then(|| {
             let id = trial.get("trial_id").and_then(JsonValue::as_str).unwrap();
             let back = int(trial, "lkg_revision") as usize;
-            (id.to_owned(), back, int(trial, "deadline_tick"))
+            let span = int(trial, "deadline_ms") - int(trial, "started_ms");
+            (id.to_owned(), back, span)
         });
         assert_eq!(running, notes.trial, "{at}");
 
-        let budget = data(&plane.call(SYS, "exposure.status", vec![]));
-        let budget = ["available", "spent", "live_capture_seq"].map(|key| int(&budget, key));
-        let expected = [notes.free(), notes.used, notes.budget_changes];
+        let budget_data = data(&plane.call(SYS, "exposure.status", vec![]));
+        assert_eq!(
+            budget_data.get("conserved"),
+            Some(&JsonValue::Bool(true)),
+            "{at}"
+        );
+        let budget = ["total_grant", "available", "spent", "live_capture_seq"]
+            .map(|key| int(&budget_data, key));
+        let expected = [
+            notes.granted,
+            notes.free(),
+            notes.used,
+            notes.budget_changes,
+        ];
         assert_eq!(budget, expected, "{at}");
         for (id, cut) in &notes.anchors {
             let found = data(&plane.call(SYS, "anchor.verify", vec![("anchor_id", text(id))]));
@@ -15342,6 +16015,7 @@ mod recorded_tests {
             "config.rollback",
             "config.trial.start",
             "config.trial.eval",
+            "exposure.grant",
             "exposure.reserve",
             "exposure.cancel",
             "exposure.reconcile",
@@ -15353,6 +16027,1286 @@ mod recorded_tests {
                 assert!(counts.contains_key(&name), "did not occur: {name}");
             }
         }
+    }
+
+    /// `fos-zckc7.17`: after 850 units are spent, the owner adds 200 and a
+    /// reservation of 150 succeeds; after a restart the numbers are the same.
+    #[test]
+    fn fos_zckc7_17_owner_grant_raises_provider_budget_across_restart() {
+        let mut plane = Plane::new("grant-restart");
+        data(&plane.call(
+            "ann",
+            "exposure.reserve",
+            vec![
+                ("res_id", text("r1")),
+                ("max_exposure", JsonValue::Int(850)),
+            ],
+        ));
+        data(&plane.call(
+            "ann",
+            "exposure.reconcile",
+            vec![
+                ("res_id", text("r1")),
+                ("actual_usage", JsonValue::Int(850)),
+            ],
+        ));
+        let exhausted = plane.call(
+            "ann",
+            "exposure.reserve",
+            vec![
+                ("res_id", text("r-before")),
+                ("max_exposure", JsonValue::Int(1)),
+            ],
+        );
+        assert_eq!(code(&exhausted), "INSUFFICIENT_AVAILABLE_BUDGET");
+
+        let granted = plane.call(
+            "op",
+            "exposure.grant",
+            vec![("amount", JsonValue::Int(200))],
+        );
+        assert_eq!(code(&granted), "ok", "{granted:?}");
+        let g = data(&granted);
+        assert_eq!(int(&g, "amount"), 200);
+        assert_eq!(int(&g, "total_grant"), 1200);
+        assert_eq!(int(&g, "available"), 200);
+        assert_eq!(g.get("conserved"), Some(&JsonValue::Bool(true)));
+
+        let reserved = plane.call(
+            "ann",
+            "exposure.reserve",
+            vec![
+                ("res_id", text("r2")),
+                ("max_exposure", JsonValue::Int(150)),
+            ],
+        );
+        assert_eq!(code(&reserved), "ok", "{reserved:?}");
+
+        let check_status = |plane: &mut Plane| {
+            let st = data(&plane.call("ann", "exposure.status", vec![]));
+            assert_eq!(int(&st, "total_grant"), 1200);
+            assert_eq!(int(&st, "spent"), 850);
+            assert_eq!(int(&st, "unsettled_exposure_total"), 150);
+            assert_eq!(int(&st, "available"), 50);
+            assert_eq!(st.get("conserved"), Some(&JsonValue::Bool(true)));
+            assert_eq!(int(&st, "live_capture_seq"), 5);
+        };
+        check_status(&mut plane);
+        plane.restart();
+        check_status(&mut plane);
+        plane.remove();
+    }
+
+    /// `fos-zckc7.17`: a caller other than the owner is refused and nothing is
+    /// recorded; an owner-approved call via `approval.challenge` + `approval.vote`
+    /// succeeds and survives restart, while self-approval and approval theft fail closed.
+    #[test]
+    fn fos_zckc7_17_non_owner_refused_and_approved_grant_succeeds() {
+        let mut plane = Plane::new("grant-auth");
+        let before_records = plane.state.witness.records().len();
+
+        // Agent without owner approval is refused; nothing is recorded or added.
+        let refused = plane.agent(
+            "ann",
+            "exposure.grant",
+            &JsonValue::obj(vec![("amount", JsonValue::Int(200))]),
+        );
+        assert_eq!(code(&refused), "APPROVAL_REQUIRED", "{refused:?}");
+        assert_eq!(plane.state.witness.records().len(), before_records);
+        let st = data(&plane.call("ann", "exposure.status", vec![]));
+        assert_eq!(int(&st, "total_grant"), 1000);
+        assert_eq!(int(&st, "available"), 850);
+        assert_eq!(int(&st, "live_capture_seq"), 1);
+
+        // Agent asks for approval; cannot self-approve; person approves; another agent
+        // cannot steal the approval; proposer completes the grant and it survives restart.
+        let asked = data(&plane.agent(
+            "ann",
+            "approval.challenge",
+            &JsonValue::obj(vec![
+                ("operation_id", text("grant-200")),
+                ("effect_method", text("exposure.grant")),
+                ("effect_args", text(r#"{"amount":"200"}"#)),
+                ("compensation_summary", text("none")),
+                ("presence_nonce", text("nonce-grant")),
+                ("ttl_ms", JsonValue::Int(3_600_000)),
+            ]),
+        ));
+        let digest = asked.get("canonical_digest").unwrap().clone();
+        let vote_args = vec![
+            ("operation_id", text("grant-200")),
+            ("presence_nonce", text("nonce-grant")),
+            ("signed_challenge_digest", digest),
+            ("presented_compensation_summary", text("none")),
+            ("approved", JsonValue::Bool(true)),
+        ];
+        let self_vote = plane.call("ann", "approval.vote", vote_args.clone());
+        assert_eq!(
+            code(&self_vote),
+            "DEPENDENT_REVIEWER_REFUSED",
+            "{self_vote:?}"
+        );
+
+        let approved = plane.call("bob", "approval.vote", vote_args);
+        assert_eq!(code(&approved), "ok", "{approved:?}");
+
+        // Another agent cannot steal ann's approved grant.
+        let stolen = plane.agent(
+            "eve",
+            "exposure.grant",
+            &JsonValue::obj(vec![
+                ("amount", JsonValue::Int(200)),
+                ("approval_op_id", text("grant-200")),
+            ]),
+        );
+        assert_eq!(code(&stolen), "APPROVAL_EFFECT_MISMATCH", "{stolen:?}");
+
+        // Proposer uses the owner's approval and the grant is recorded.
+        let done = plane.agent(
+            "ann",
+            "exposure.grant",
+            &JsonValue::obj(vec![
+                ("amount", JsonValue::Int(200)),
+                ("approval_op_id", text("grant-200")),
+            ]),
+        );
+        assert_eq!(code(&done), "ok", "{done:?}");
+        assert_eq!(int(&data(&done), "total_grant"), 1200);
+        plane.restart();
+        let st_after = data(&plane.call("ann", "exposure.status", vec![]));
+        assert_eq!(int(&st_after, "total_grant"), 1200);
+        assert_eq!(int(&st_after, "available"), 1050);
+        assert_eq!(st_after.get("conserved"), Some(&JsonValue::Bool(true)));
+        plane.remove();
+    }
+
+    /// `fos-zckc7.17`: an overflowing grant is refused before anything is recorded
+    /// (never wrapping negative), and a damaged grant record is refused as damage, not zero.
+    #[test]
+    fn fos_zckc7_17_overflow_refused_before_record_and_damaged_grant_refused() {
+        let mut plane = Plane::new("grant-overflow");
+        let before_records = plane.state.witness.records().len();
+
+        // Immediate overflow from 1000 + u64::MAX is refused before recording for both owner and agent.
+        let owner_ov = plane.call(
+            "op",
+            "exposure.grant",
+            vec![("amount", JsonValue::from(u64::MAX))],
+        );
+        assert_eq!(code(&owner_ov), "CONSERVATION_VIOLATION", "{owner_ov:?}");
+        assert_eq!(plane.state.witness.records().len(), before_records);
+
+        let agent_ov = plane.agent(
+            "ann",
+            "exposure.grant",
+            &JsonValue::obj(vec![("amount", JsonValue::from(u64::MAX))]),
+        );
+        assert_eq!(code(&agent_ov), "CONSERVATION_VIOLATION", "{agent_ov:?}");
+        assert_eq!(plane.state.witness.records().len(), before_records);
+
+        // Granting up to exact u64::MAX succeeds without negative wrapping and survives restart.
+        let to_max = u64::MAX - 1000;
+        let max_reply = plane.call(
+            "op",
+            "exposure.grant",
+            vec![("amount", JsonValue::from(to_max))],
+        );
+        assert_eq!(code(&max_reply), "ok", "{max_reply:?}");
+        assert_eq!(
+            data(&max_reply)
+                .get("total_grant")
+                .and_then(JsonValue::as_u64),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            data(&max_reply)
+                .get("available")
+                .and_then(JsonValue::as_u64),
+            Some(u64::MAX - 150)
+        );
+        plane.restart();
+        let st = data(&plane.call("op", "exposure.status", vec![]));
+        assert_eq!(
+            st.get("total_grant").and_then(JsonValue::as_u64),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            st.get("available").and_then(JsonValue::as_u64),
+            Some(u64::MAX - 150)
+        );
+        assert_eq!(st.get("conserved"), Some(&JsonValue::Bool(true)));
+
+        // Adding 1 more now overflows and is refused before recording.
+        let before_plus_one = plane.state.witness.records().len();
+        let plus_one = plane.call("op", "exposure.grant", vec![("amount", JsonValue::Int(1))]);
+        assert_eq!(code(&plus_one), "CONSERVATION_VIOLATION", "{plus_one:?}");
+        assert_eq!(plane.state.witness.records().len(), before_plus_one);
+        plane.remove();
+
+        // Damaged grant records in Witness must be refused as ChainTampered, never treated as 0.
+        let damaged_payloads = [
+            JsonValue::obj(vec![("method", text("exposure.grant"))]),
+            JsonValue::obj(vec![
+                ("method", text("exposure.grant")),
+                ("amount", JsonValue::Null),
+            ]),
+            JsonValue::obj(vec![
+                ("method", text("exposure.grant")),
+                ("amount", text("200")),
+            ]),
+            JsonValue::obj(vec![
+                ("method", text("exposure.grant")),
+                ("amount", JsonValue::Int(-5)),
+            ]),
+            JsonValue::obj(vec![
+                ("method", text("exposure.grant")),
+                ("amount", JsonValue::from(u64::MAX)),
+            ]),
+        ];
+        for (idx, payload) in damaged_payloads.into_iter().enumerate() {
+            let mut bad_plane = Plane::new(&format!("grant-dmg-{idx}"));
+            bad_plane
+                .state
+                .witness
+                .append("op-dmg", "op", WitnessKind::OpCommit, payload)
+                .unwrap();
+            let err = Recorded::from_records(bad_plane.state.witness.records());
+            assert!(
+                matches!(err, Err(PlaneError::ChainTampered(_))),
+                "damaged payload #{idx} must fail as ChainTampered, got {err:?}"
+            );
+            let reopened = HostedState::open(bad_plane.state.jail.clone()).map(|_| ());
+            assert!(
+                matches!(reopened, Err(PlaneError::ChainTampered(_))),
+                "reopening profile with damaged grant #{idx} must fail as ChainTampered, got {reopened:?}"
+            );
+            bad_plane.remove();
+        }
+    }
+
+    /// `fos-zckc7.17` + `orders/lane1-sixth.md` Part 1: repeating `exposure.grant`
+    /// with the same `op_id` and `amount` replays the stored receipt live and across
+    /// restart without double-granting, while a different `amount` refuses
+    /// `IDEMPOTENCY_CONFLICT`.
+    #[test]
+    fn fos_zckc7_17_repeat_grant_replays_receipt_without_double_granting() {
+        let mut plane = Plane::new("grant-idem");
+        let first = send(
+            &mut plane,
+            "op",
+            "op-grant-idem-1",
+            "exposure.grant",
+            vec![("amount", JsonValue::Int(200))],
+        );
+        assert_eq!(code(&first), "ok", "{first:?}");
+        let first_data = data(&first);
+        assert_eq!(int(&first_data, "total_grant"), 1200);
+        let ends_after_first = plane.state.log_ends();
+
+        let repeat_live = send(
+            &mut plane,
+            "op",
+            "op-grant-idem-1",
+            "exposure.grant",
+            vec![("amount", JsonValue::Int(200))],
+        );
+        assert_eq!(code(&repeat_live), "ok", "{repeat_live:?}");
+        let live_data = data(&repeat_live);
+        assert_eq!(live_data.get("replayed"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            live_data.get("request_compared"),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(live_data.get("receipt"), Some(&first_data));
+        assert_eq!(plane.state.log_ends(), ends_after_first);
+
+        let conflict = send(
+            &mut plane,
+            "op",
+            "op-grant-idem-1",
+            "exposure.grant",
+            vec![("amount", JsonValue::Int(250))],
+        );
+        assert_eq!(code(&conflict), "IDEMPOTENCY_CONFLICT", "{conflict:?}");
+
+        plane.restart();
+        let repeat_after = send(
+            &mut plane,
+            "op",
+            "op-grant-idem-1",
+            "exposure.grant",
+            vec![("amount", JsonValue::Int(200))],
+        );
+        assert_eq!(code(&repeat_after), "ok", "{repeat_after:?}");
+        let after_data = data(&repeat_after);
+        assert_eq!(after_data.get("replayed"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            after_data.get("request_compared"),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(after_data.get("receipt"), Some(&first_data));
+
+        let st = data(&plane.call("op", "exposure.status", vec![]));
+        assert_eq!(int(&st, "total_grant"), 1200);
+        assert_eq!(st.get("conserved"), Some(&JsonValue::Bool(true)));
+        plane.remove();
+    }
+
+    /// Catches `handle_plane_doctor` silently skipping unknown service states or
+    /// skipping `crashed` services; verifies `stopped` stays `"passed"`, `crashed`
+    /// fails with name (and crash_id when present), and unknown states yield `"did-not-run"`.
+    #[test]
+    fn fos_rel05_plane_doctor_service_state_matrix() {
+        let mut plane = Plane::new("doctor-states");
+        let liveness = |plane: &mut Plane| -> (String, String, String) {
+            let doc = data(&plane.call("op", "plane.doctor", vec![]));
+            let overall = doc
+                .get("overall_status")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_string();
+            let finding = doc
+                .get("findings")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .find(|f| {
+                    f.get("check_id").and_then(JsonValue::as_str)
+                        == Some("service_process_liveness")
+                })
+                .unwrap();
+            (
+                overall,
+                finding
+                    .get("status")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string(),
+                finding
+                    .get("detail")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string(),
+            )
+        };
+
+        let insert_svc = |plane: &mut Plane, name: &str, state: &str, region_id: u64| {
+            plane.state.services.insert(
+                name.into(),
+                LiveService {
+                    name: name.into(),
+                    started_by: "op".into(),
+                    state: state.into(),
+                    region_id,
+                    generation: 1,
+                    restarts: 0,
+                    pid: None,
+                    svc_sock: None,
+                    active_token: None,
+                    child: None,
+                },
+            );
+        };
+
+        // Stopped service -> passed.
+        insert_svc(&mut plane, "svc-stopped", "stopped", 1);
+        let (overall, status, _) = liveness(&mut plane);
+        assert_eq!((overall.as_str(), status.as_str()), ("passed", "passed"));
+
+        // Unknown state -> never silently skipped, must report did-not-run.
+        insert_svc(&mut plane, "svc-unknown", "mystery_state", 2);
+        let (overall, status, detail) = liveness(&mut plane);
+        assert_eq!(
+            (overall.as_str(), status.as_str()),
+            ("did-not-run", "did-not-run"),
+            "unknown state must be did-not-run: {detail}"
+        );
+        assert!(detail.contains("svc-unknown") && detail.contains("mystery_state"));
+
+        // Crashed service without crash record -> failed with service name.
+        plane.state.services.remove("svc-unknown");
+        insert_svc(&mut plane, "svc-crashed", "crashed", 3);
+        let (overall, status, detail) = liveness(&mut plane);
+        assert_eq!(
+            (overall.as_str(), status.as_str()),
+            ("failed", "failed"),
+            "crashed state must fail: {detail}"
+        );
+        assert!(detail.contains("svc-crashed"));
+        plane.remove();
+    }
+
+    /// Catches `handle_plane_doctor` misclassifying `closed` services: without a crash
+    /// record of that region `closed` behaves like `stopped` (`passed`), with a crash
+    /// record of that region (after `service.fault`) it reports `failed` naming the
+    /// service and crash record ID, while `restarting` reports `did-not-run`.
+    #[test]
+    fn fos_rel05_plane_doctor_closed_and_restarting_states() {
+        let mut plane = Plane::new("doctor-closed");
+        let liveness = |plane: &mut Plane| -> (String, String, String) {
+            let doc = data(&plane.call("op", "plane.doctor", vec![]));
+            let overall = doc
+                .get("overall_status")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_string();
+            let finding = doc
+                .get("findings")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .find(|f| {
+                    f.get("check_id").and_then(JsonValue::as_str)
+                        == Some("service_process_liveness")
+                })
+                .unwrap();
+            (
+                overall,
+                finding
+                    .get("status")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string(),
+                finding
+                    .get("detail")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string(),
+            )
+        };
+        let insert_svc = |plane: &mut Plane, name: &str, state: &str, region_id: u64| {
+            plane.state.services.insert(
+                name.into(),
+                LiveService {
+                    name: name.into(),
+                    started_by: "op".into(),
+                    state: state.into(),
+                    region_id,
+                    generation: 1,
+                    restarts: 0,
+                    pid: None,
+                    svc_sock: None,
+                    active_token: None,
+                    child: None,
+                },
+            );
+        };
+
+        // `restarting` -> `did-not-run`.
+        insert_svc(&mut plane, "svc-restart", "restarting", 10);
+        let (overall, status, detail) = liveness(&mut plane);
+        assert_eq!(
+            (overall.as_str(), status.as_str()),
+            ("did-not-run", "did-not-run"),
+            "restarting must be did-not-run: {detail}"
+        );
+        plane.state.services.remove("svc-restart");
+
+        // `closed` without a crash record for that region -> same as `stopped` (`passed`).
+        insert_svc(&mut plane, "svc-closed", "closed", 20);
+        let (overall, status, detail) = liveness(&mut plane);
+        assert_eq!(
+            (overall.as_str(), status.as_str()),
+            ("passed", "passed"),
+            "closed without crash record must stay passed: {detail}"
+        );
+
+        // A crash record from a *different* region does not fail region 20.
+        use std::os::unix::process::ExitStatusExt;
+        plane.state.crashes.store_local_crash(CrashRecord::worker(
+            "crash-fault-0001",
+            CrashKind::ComponentFault,
+            "service.svc-closed",
+            std::process::ExitStatus::from_raw(9),
+            19,
+            1,
+            "old-region",
+        ));
+        let (overall, status, detail) = liveness(&mut plane);
+        assert_eq!(
+            (overall.as_str(), status.as_str()),
+            ("passed", "passed"),
+            "crash record from earlier region must not fail region 20: {detail}"
+        );
+
+        // `closed` WITH a crash record for region 20 -> `failed`, naming service and crash_id.
+        plane.state.crashes.store_local_crash(CrashRecord::worker(
+            "crash-fault-0002",
+            CrashKind::ComponentFault,
+            "service.svc-closed",
+            std::process::ExitStatus::from_raw(9),
+            20,
+            2,
+            "faulted-region",
+        ));
+        let (overall, status, detail) = liveness(&mut plane);
+        assert_eq!(
+            (overall.as_str(), status.as_str()),
+            ("failed", "failed"),
+            "closed with crash record for same region must fail: {detail}"
+        );
+        assert!(
+            detail.contains("svc-closed") && detail.contains("crash-fault-0002"),
+            "detail must name service and crash_id: {detail}"
+        );
+        plane.remove();
+    }
+
+    /// Part A (`fos-ckj7`, `fos-a2p2`, `fos-qbvtt`): catches caller-supplied `now_tick`
+    /// letting a caller confirm a guarded trial after its server wall-clock window has ended,
+    /// instead of the server refusing confirmation and appending `guarded_trial_revert` as
+    /// principal `hosted-plane`.
+    #[test]
+    fn fos_ckj7_trial_uses_server_clock_not_caller_now_tick() {
+        let mut plane = Plane::new("trial-clock");
+        plane.state.faults.lease_clock_ms = Some(100_000);
+        let started = plane.call(
+            NET,
+            "config.trial.start",
+            vec![
+                ("trial_id", text("t-clock")),
+                head(&plane),
+                change(DNS, text("10.9.9.9")),
+                ("window_ms", JsonValue::Int(5_000)),
+            ],
+        );
+        assert_eq!(code(&started), "ok", "{started:?}");
+        let sdata = data(&started);
+        assert_eq!(int(&sdata, "started_ms"), 100_000);
+        assert_eq!(int(&sdata, "deadline_ms"), 105_000);
+
+        // Advance server clock past deadline_ms -> confirmation MUST be refused and the
+        // server itself appends `guarded_trial_revert` as principal `hosted-plane`.
+        plane.state.faults.lease_clock_ms = Some(105_001);
+        let late_confirm = plane.call(
+            NET,
+            "config.trial.eval",
+            vec![("health_credited", JsonValue::Bool(true))],
+        );
+        assert_eq!(code(&late_confirm), "NO_ACTIVE_TRIAL", "{late_confirm:?}");
+        let rev = plane
+            .state
+            .config
+            .history()
+            .last()
+            .expect("revert revision");
+        assert_eq!(rev.kind, crate::config::BatchKind::GuardedTrialRevert);
+        assert_eq!(rev.principal, "hosted-plane");
+        // Bounds check: window_ms outside 1_000..=86_400_000 is refused before recording.
+        let before_bounds = plane.state.witness.records().len();
+        for bad_window in [0_i64, 999, 86_400_001] {
+            let refused = plane.call(
+                NET,
+                "config.trial.start",
+                vec![
+                    ("trial_id", text(&format!("bad-{bad_window}"))),
+                    head(&plane),
+                    change(DNS, text("10.9.9.8")),
+                    ("window_ms", JsonValue::Int(bad_window)),
+                ],
+            );
+            assert_eq!(
+                code(&refused),
+                "SCHEMA_VIOLATION",
+                "{bad_window}: {refused:?}"
+            );
+        }
+        assert_eq!(plane.state.witness.records().len(), before_bounds);
+
+        // Confirmation at exact deadline_ms still succeeds.
+        plane.state.faults.lease_clock_ms = Some(200_000);
+        let started_ok = plane.call(
+            NET,
+            "config.trial.start",
+            vec![
+                ("trial_id", text("t-exact")),
+                head(&plane),
+                change(DNS, text("10.8.8.8")),
+                ("window_ms", JsonValue::Int(1_000)),
+            ],
+        );
+        assert_eq!(code(&started_ok), "ok", "{started_ok:?}");
+        plane.state.faults.lease_clock_ms = Some(201_000);
+        let exact_confirm = plane.call(
+            NET,
+            "config.trial.eval",
+            vec![("health_credited", JsonValue::Bool(true))],
+        );
+        assert_eq!(code(&exact_confirm), "ok", "{exact_confirm:?}");
+        assert_eq!(
+            plane.state.config.effective(DNS),
+            Some(&ConfigValue::Text("10.8.8.8".into()))
+        );
+        plane.remove();
+    }
+
+    /// Part A.3: clock step backward (`now < started_ms`) and forward jump (`now > deadline_ms`)
+    /// both treat the trial as ended and append `guarded_trial_revert` as `hosted-plane`.
+    #[test]
+    fn fos_ckj7_clock_step_back_and_jump_ahead_revert_trial() {
+        for (tag, jump_to) in [("step-back", 99_999_u64), ("jump-ahead", 500_000_u64)] {
+            let mut plane = Plane::new(&format!("trial-{tag}"));
+            plane.state.faults.lease_clock_ms = Some(100_000);
+            data(&plane.call(
+                NET,
+                "config.trial.start",
+                vec![
+                    ("trial_id", text(tag)),
+                    head(&plane),
+                    change(DNS, text("10.77.77.77")),
+                    ("window_ms", JsonValue::Int(10_000)),
+                ],
+            ));
+            plane.state.faults.lease_clock_ms = Some(jump_to);
+            let confirm = plane.call(
+                NET,
+                "config.trial.eval",
+                vec![("health_credited", JsonValue::Bool(true))],
+            );
+            assert_eq!(code(&confirm), "NO_ACTIVE_TRIAL", "{tag}: {confirm:?}");
+            let rev = plane.state.config.history().last().expect("revert");
+            assert_eq!(
+                rev.kind,
+                crate::config::BatchKind::GuardedTrialRevert,
+                "{tag}"
+            );
+            assert_eq!(rev.principal, "hosted-plane", "{tag}");
+            assert_eq!(
+                plane.state.config.effective(DNS),
+                Some(&ConfigValue::Text("10.0.0.53".into())),
+                "{tag}"
+            );
+            plane.remove();
+        }
+    }
+
+    /// Part A.4: logs from older `main` carrying only `deadline_tick` still open and
+    /// never expire on the clock; they end only via explicit `config.trial.eval` using
+    /// `health_credited` alone.
+    #[test]
+    fn fos_ckj7_legacy_deadline_tick_log_opens_and_ends_only_by_eval() {
+        for (tag, confirm_it) in [("legacy-confirm", true), ("legacy-revert", false)] {
+            let mut plane = Plane::new(tag);
+            let prev = plane.state.config.authority_head().to_owned();
+            let changes =
+                BTreeMap::from([(DNS.to_owned(), ConfigValue::Text("10.66.66.66".into()))]);
+            // Append an exact legacy `deadline_tick`-only guarded_trial record directly.
+            let revision = plane.state.config.revision() + 1;
+            let mut input = format!("FOS-CFG-V1\0{prev}\0{revision}\0{NET}\0guarded_trial\0");
+            for (k, v) in &changes {
+                input.push_str(k);
+                input.push('=');
+                input.push_str(&v.canonical_repr());
+                input.push('\n');
+            }
+            let new_head = blake3_hex(input.as_bytes());
+            let legacy_payload = JsonValue::obj(vec![
+                ("method", text("config.commit")),
+                ("batch_kind", text("guarded_trial")),
+                ("revision", JsonValue::Int(revision as i64)),
+                ("prev_head", text(&prev)),
+                ("new_head", text(&new_head)),
+                ("changes", JsonValue::obj(vec![(DNS, text("10.66.66.66"))])),
+                ("trial_id", text("legacy-t")),
+                ("deadline_tick", JsonValue::Int(5)),
+            ]);
+            plane
+                .state
+                .witness
+                .append(
+                    "trial-start:legacy-t",
+                    NET,
+                    WitnessKind::OpCommit,
+                    legacy_payload,
+                )
+                .unwrap();
+
+            // Reopen with wall clock far in the future -> legacy trial stays Pending!
+            plane.restart();
+            let shown = data(&plane.call(SYS, "config.get", vec![]));
+            let active = shown.get("active_trial").expect("active_trial");
+            assert_eq!(active.get("outcome"), Some(&text("pending")), "{tag}");
+            assert_eq!(active.get("started_ms"), Some(&JsonValue::Null), "{tag}");
+            assert_eq!(active.get("deadline_ms"), Some(&JsonValue::Null), "{tag}");
+            assert_eq!(
+                plane.state.config.effective(DNS),
+                Some(&ConfigValue::Text("10.66.66.66".into())),
+                "{tag}"
+            );
+
+            // Ends only on explicit `config.trial.eval` with `health_credited`.
+            let eval = data(&plane.call(
+                NET,
+                "config.trial.eval",
+                vec![("health_credited", JsonValue::Bool(confirm_it))],
+            ));
+            let expected_outcome = if confirm_it { "confirmed" } else { "reverted" };
+            let expected_dns = if confirm_it {
+                "10.66.66.66"
+            } else {
+                "10.0.0.53"
+            };
+            assert_eq!(eval.get("outcome"), Some(&text(expected_outcome)), "{tag}");
+            assert_eq!(
+                plane.state.config.effective(DNS),
+                Some(&ConfigValue::Text(expected_dns.into())),
+                "{tag}"
+            );
+            plane.remove();
+        }
+    }
+
+    /// Part A.5: a failing disk while writing the automatic `guarded_trial_revert`
+    /// leaves nothing half-done, and the next request retries cleanly.
+    #[test]
+    fn fos_ckj7_failing_disk_during_auto_revert_leaves_nothing_half_done_and_retries() {
+        for (tag, steps, expected_code) in [
+            ("write-fail", &[Write][..], "IO_ERROR"),
+            ("sync-cut", &[Sync, Cut][..], "OUTCOME_UNKNOWN"),
+        ] {
+            let mut plane = Plane::new(&format!("trial-disk-{tag}"));
+            plane.state.faults.lease_clock_ms = Some(100_000);
+            data(&plane.call(
+                NET,
+                "config.trial.start",
+                vec![
+                    ("trial_id", text("t-disk")),
+                    head(&plane),
+                    change(DNS, text("10.55.55.55")),
+                    ("window_ms", JsonValue::Int(2_000)),
+                ],
+            ));
+            let seq_before = plane.state.witness.head_seq();
+            plane.state.faults.lease_clock_ms = Some(103_000);
+
+            fail(steps);
+            let failed = plane.call(
+                NET,
+                "config.trial.eval",
+                vec![("health_credited", JsonValue::Bool(true))],
+            );
+            fail(&[]);
+            assert_eq!(code(&failed), expected_code, "{tag}: {failed:?}");
+            if expected_code == "IO_ERROR" {
+                assert_eq!(
+                    failed.get("error").and_then(|e| e.get("wrote")),
+                    Some(&text("none")),
+                    "{tag}"
+                );
+                assert_eq!(plane.state.witness.head_seq(), seq_before, "{tag}");
+                assert!(plane.state.config.pending_trial().is_some(), "{tag}");
+            }
+
+            // Next request retries cleanly, reverts as `hosted-plane`, and matches log replay.
+            let after = data(&plane.call(SYS, "config.get", vec![]));
+            assert_eq!(
+                after
+                    .get("active_trial")
+                    .and_then(|t| t.get("outcome"))
+                    .and_then(JsonValue::as_str),
+                Some("reverted"),
+                "{tag}: {after:?}"
+            );
+            assert_eq!(
+                plane.state.config.effective(DNS),
+                Some(&ConfigValue::Text("10.0.0.53".into())),
+                "{tag}"
+            );
+            let rev = plane.state.config.history().last().expect("revert rev");
+            assert_eq!(rev.principal, "hosted-plane", "{tag}");
+            assert_eq!(
+                plane.state.config,
+                config_from(plane.state.witness.records()).unwrap(),
+                "{tag}"
+            );
+            plane.remove();
+        }
+    }
+
+    /// Catches `config.trial.start` accepting a `trial_id` whose `trial-revert:<id>`
+    /// op_id was already used by a client in an older log (before `trial-revert:` was
+    /// reserved), which would later make automatic revert fail with `OperationTaken`
+    /// on every request and on profile reopen.
+    #[test]
+    fn fos_ckj7_trial_start_refuses_preexisting_trial_revert_op_id() {
+        let mut plane = Plane::new("trial-revert-taken");
+        // Seed a pre-Part-A client operation occupying `trial-revert:taken`.
+        plane
+            .state
+            .witness
+            .append(
+                "trial-revert:taken",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![("method", text("zone.register"))]),
+            )
+            .unwrap();
+        plane.restart();
+
+        let dry = plane.call(
+            NET,
+            "config.trial.start",
+            vec![
+                ("trial_id", text("taken")),
+                head(&plane),
+                change(DNS, text("10.77.77.77")),
+                ("window_ms", JsonValue::Int(2_000)),
+                ("dry_run", JsonValue::Bool(true)),
+            ],
+        );
+        assert_eq!(code(&dry), "OP_ID_CONFLICT", "{dry:?}");
+
+        let real = plane.call(
+            NET,
+            "config.trial.start",
+            vec![
+                ("trial_id", text("taken")),
+                head(&plane),
+                change(DNS, text("10.77.77.77")),
+                ("window_ms", JsonValue::Int(2_000)),
+            ],
+        );
+        assert_eq!(code(&real), "OP_ID_CONFLICT", "{real:?}");
+        assert_eq!(
+            real.get("error")
+                .and_then(|e| e.get("evidence"))
+                .and_then(|d| d.get("op_id"))
+                .and_then(JsonValue::as_str),
+            Some("trial-revert:taken")
+        );
+        assert!(plane.state.config.pending_trial().is_none());
+        plane.restart();
+        plane.remove();
+    }
+
+    /// Part B: catches opening a profile ignoring `.old-<zone>-<pid>-<n>` and
+    /// `.stage-<zone>-<pid>-<n>` leftovers under `<workspace>/zones/` after a power cut
+    /// during zone replacement (losing the zone when `dest` is missing, or leaving stray dirs).
+    #[test]
+    fn part_b_reopen_settles_zone_replace_leftovers_across_every_cut() {
+        let mut plane = Plane::new("zone-cuts");
+        let zones = plane.ws.join("zones");
+        fs::create_dir_all(&zones).unwrap();
+
+        // Cut 1a: staging leftover beside existing zone -> keep zone, discard stage.
+        fs::create_dir_all(zones.join("zone-a")).unwrap();
+        fs::write(zones.join("zone-a/v"), "v1").unwrap();
+        fs::create_dir_all(zones.join(".stage-zone-a-999-1")).unwrap();
+        fs::write(zones.join(".stage-zone-a-999-1/v"), "partial").unwrap();
+
+        // Cut 1b: staging leftover with no prior zone -> discard stage, zone stays absent.
+        fs::create_dir_all(zones.join(".stage-zone-b-999-2")).unwrap();
+        fs::write(zones.join(".stage-zone-b-999-2/v"), "partial").unwrap();
+
+        // Cut 2: cut between `dest -> old` and `stage -> dest` (hyphenated zone name `zone-0`) ->
+        // no `zone-0`, `.old-zone-0-999-3` has "v1", `.stage-zone-0-999-3` has "v2" ->
+        // must put `.old-*` back at `zone-0` and discard `.stage-*`!
+        fs::create_dir_all(zones.join(".old-zone-0-999-3")).unwrap();
+        fs::write(zones.join(".old-zone-0-999-3/v"), "v1").unwrap();
+        fs::create_dir_all(zones.join(".stage-zone-0-999-3")).unwrap();
+        fs::write(zones.join(".stage-zone-0-999-3/v"), "v2").unwrap();
+
+        // Cut 3: cut after `stage -> dest`, before discarding `.old-*` ->
+        // `zone-c` has "v2", `.old-zone-c-999-4` has "v1" -> keep "v2", discard `.old-*`!
+        fs::create_dir_all(zones.join("zone-c")).unwrap();
+        fs::write(zones.join("zone-c/v"), "v2").unwrap();
+        fs::create_dir_all(zones.join(".old-zone-c-999-4")).unwrap();
+        fs::write(zones.join(".old-zone-c-999-4/v"), "v1").unwrap();
+
+        plane.restart();
+
+        assert_eq!(
+            fs::read_to_string(zones.join("zone-a/v")).unwrap(),
+            "v1",
+            "cut 1a: existing zone-a must stay intact"
+        );
+        assert!(
+            !zones.join("zone-b").exists(),
+            "cut 1b: staged-only zone-b must stay absent"
+        );
+        assert_eq!(
+            fs::read_to_string(zones.join("zone-0/v"))
+                .expect("cut 2: missing zone-0 must be restored from .old-zone-0-999-3"),
+            "v1"
+        );
+        assert_eq!(
+            fs::read_to_string(zones.join("zone-c/v")).unwrap(),
+            "v2",
+            "cut 3: present zone-c must keep v2"
+        );
+        let mut remaining: Vec<String> = fs::read_dir(&zones)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            vec!["zone-0", "zone-a", "zone-c"],
+            "all .old-* and .stage-* leftovers must be settled"
+        );
+        plane.remove();
+    }
+
+    /// Part B review #2: catches a second plane (with its own profile on the same workspace)
+    /// deleting `.stage-*` while the first plane holds the lock on `zones/` during staging.
+    #[test]
+    fn part_b_review_2_locked_zones_dir_skips_cleanup() {
+        let plane1 = Plane::new("zone-lock-1");
+        let zones = plane1.ws.join("zones");
+        fs::create_dir_all(zones.join(".stage-zone-a-999-1")).unwrap();
+        fs::write(zones.join(".stage-zone-a-999-1/f"), "in-progress").unwrap();
+
+        // Hold the flock on `zones/` as plane 1 would while materializing.
+        let lock_file = fs::File::open(&zones).unwrap();
+        lock_file.try_lock().unwrap();
+
+        // Open a SECOND profile on the SAME workspace while the lock is held.
+        let profile2 = std::env::temp_dir().join(format!(
+            "fos-zone-lock-p2-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&profile2).unwrap();
+        let jail2 = ProfileJail::open(&profile2).unwrap();
+        let _state2 = HostedState::open_with_workspace(jail2, plane1.ws.clone())
+            .expect("second profile must open cleanly while zones/ is locked");
+
+        assert_eq!(
+            fs::read_to_string(zones.join(".stage-zone-a-999-1/f"))
+                .expect("held lock must prevent second profile from deleting in-flight .stage-*"),
+            "in-progress"
+        );
+        drop(lock_file);
+
+        // Once the lock is released, opening settles the abandoned stage cleanly.
+        let jail2b = ProfileJail::open(&profile2).unwrap();
+        let _state2b = HostedState::open_with_workspace(jail2b, plane1.ws.clone()).unwrap();
+        assert!(!zones.join(".stage-zone-a-999-1").exists());
+        fs::remove_dir_all(&profile2).unwrap();
+        plane1.remove();
+    }
+
+    /// Part B review #3: catches `open_internal` failing to start when `zones` in the
+    /// user's workspace is a regular file or has an ambiguous/unsettled cleanup error,
+    /// and verifies `oci.materialize` retries cleanup and refuses before creating `.stage-*`.
+    #[test]
+    fn part_b_review_3_zones_file_or_error_never_blocks_startup_and_materialize_retries() {
+        // (a) `zones` is a regular file in the user's workspace -> plane starts cleanly, file untouched.
+        let mut plane = Plane::new("zone-user-file");
+        fs::write(plane.ws.join("zones"), "my-project-file").unwrap();
+        plane.restart();
+        assert_eq!(
+            fs::read_to_string(plane.ws.join("zones")).unwrap(),
+            "my-project-file"
+        );
+        let doc = data(&plane.call("ann", "plane.doctor", vec![]));
+        let not_writable = doc
+            .get("logs")
+            .and_then(|l| l.get("not_writable"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            !not_writable
+                .iter()
+                .any(|e| e.get("store").and_then(JsonValue::as_str) == Some("zones")),
+            "regular file named zones needs no cleanup and should not report error: {not_writable:?}"
+        );
+        plane.remove();
+
+        // (b) Cleanup error (ambiguous multi-PID `.old-*`) -> plane STILL starts and reports it,
+        //     and `oci.materialize` retries cleanup before staging and refuses without creating `.stage-*`.
+        let mut plane = Plane::new("zone-ambig-open");
+        let zones = plane.ws.join("zones");
+        fs::create_dir_all(zones.join(".old-z1-100-1")).unwrap();
+        fs::write(zones.join(".old-z1-100-1/v"), "a").unwrap();
+        fs::create_dir_all(zones.join(".old-z1-200-2")).unwrap();
+        fs::write(zones.join(".old-z1-200-2/v"), "b").unwrap();
+
+        // Publish a minimal OCI image (two 512-byte zero tar blocks) so `oci.materialize` reaches staging/cleanup.
+        let tar = [0u8; 1024];
+        let layer = OciLayer {
+            sha256: fos_kernel_crypto::sha256::sha256(&tar),
+            archive: &tar,
+        };
+        let offer = plane
+            .state
+            .depot
+            .import_oci_layers(DEFAULT_OCI_DOMAIN, &[layer], "op-oci-seed", "ann")
+            .unwrap();
+        plane
+            .state
+            .depot
+            .publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false)
+            .unwrap();
+
+        plane.restart();
+        let doc = data(&plane.call("ann", "plane.doctor", vec![]));
+        let not_writable = doc
+            .get("logs")
+            .and_then(|l| l.get("not_writable"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            not_writable
+                .iter()
+                .any(|e| e.get("store").and_then(JsonValue::as_str) == Some("zones")),
+            "plane.doctor must report unsettled zones cleanup error: {not_writable:?}"
+        );
+
+        let mat = plane.call(
+            "ann",
+            "oci.materialize",
+            vec![("image", text("app")), ("zone", text("z1"))],
+        );
+        assert_ne!(
+            code(&mat),
+            "ok",
+            "oci.materialize must refuse ambiguous zone z1: {mat:?}"
+        );
+        assert!(
+            !fs::read_dir(&zones).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".stage-")),
+            "oci.materialize must refuse before creating any .stage-* dir"
+        );
+        assert!(zones.join(".old-z1-100-1").is_dir() && zones.join(".old-z1-200-2").is_dir());
+        assert!(!zones.join("z1").exists());
+        plane.remove();
+    }
+
+    /// #58875: ambiguous `.old-*` leftovers for `zone-x` must refuse `oci.materialize`
+    /// only for `zone-x` (with actionable remediation text), let unrelated `zone-y`
+    /// proceed, leave both `zone-x` leftovers intact, and keep `plane.doctor` naming them.
+    #[test]
+    fn part_b_58875_ambiguous_zone_only_refuses_that_zone_with_remediation() {
+        let mut plane = Plane::new("zone-ambig-scoped");
+        let zones = plane.ws.join("zones");
+        fs::create_dir_all(zones.join(".old-zone-x-100-1")).unwrap();
+        fs::write(zones.join(".old-zone-x-100-1/v"), "from-100").unwrap();
+        fs::create_dir_all(zones.join(".old-zone-x-200-2")).unwrap();
+        fs::write(zones.join(".old-zone-x-200-2/v"), "from-200").unwrap();
+
+        let tar = [0u8; 1024];
+        let layer = OciLayer {
+            sha256: fos_kernel_crypto::sha256::sha256(&tar),
+            archive: &tar,
+        };
+        let offer = plane
+            .state
+            .depot
+            .import_oci_layers(DEFAULT_OCI_DOMAIN, &[layer], "op-oci-58875", "ann")
+            .unwrap();
+        plane
+            .state
+            .depot
+            .publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false)
+            .unwrap();
+
+        plane.restart();
+
+        // Unrelated `zone-y` must materialize cleanly while leaving `zone-x`'s leftovers intact.
+        let mat_y = plane.call(
+            "ann",
+            "oci.materialize",
+            vec![("image", text("app")), ("zone", text("zone-y"))],
+        );
+        assert_eq!(
+            mat_y.get("ok").and_then(JsonValue::as_bool),
+            Some(true),
+            "oci.materialize of unrelated zone-y must succeed: {mat_y:?}"
+        );
+        assert!(zones.join("zone-y").is_dir());
+
+        // Ambiguous `zone-x` must be refused with clear instructions.
+        let mat_x = plane.call(
+            "ann",
+            "oci.materialize",
+            vec![("image", text("app")), ("zone", text("zone-x"))],
+        );
+        assert_eq!(
+            mat_x.get("ok").and_then(JsonValue::as_bool),
+            Some(false),
+            "oci.materialize of ambiguous zone-x must be refused: {mat_x:?}"
+        );
+        let msg = mat_x
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(
+            msg.contains(
+                "rename the copy that you want to zone-x, and move the others out of zones/"
+            ),
+            "refusal for zone-x must state remediation clearly, got: {msg:?}"
+        );
+
+        // Both leftovers of `zone-x` remain untouched, no `.stage-*`, no `zone-x`.
+        assert!(!zones.join("zone-x").exists());
+        assert_eq!(
+            fs::read_to_string(zones.join(".old-zone-x-100-1/v")).unwrap(),
+            "from-100"
+        );
+        assert_eq!(
+            fs::read_to_string(zones.join(".old-zone-x-200-2/v")).unwrap(),
+            "from-200"
+        );
+        assert!(
+            !fs::read_dir(&zones).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".stage-")),
+            "no .stage-* directory may be left behind"
+        );
+
+        // `plane.doctor` still names `zone-x` and both leftovers even after `zone-y` succeeded.
+        let doc = data(&plane.call("ann", "plane.doctor", vec![]));
+        let zones_entry = doc
+            .get("logs")
+            .and_then(|l| l.get("not_writable"))
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .find(|e| e.get("store").and_then(JsonValue::as_str) == Some("zones"))
+            .expect("plane.doctor must keep reporting unsettled zones entry");
+        let reason = zones_entry
+            .get("reason")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(
+            reason.contains("zone-x")
+                && reason.contains(".old-zone-x-100-1")
+                && reason.contains(".old-zone-x-200-2"),
+            "plane.doctor must name zone-x and both leftovers, got: {reason:?}"
+        );
+
+        plane.remove();
+    }
+
+    /// #58896 point 3: refusal records for unknown keys and remote password attempts must
+    /// use reserved `system/...` principals that no client session (and no delegated key)
+    /// can ever register, and `system/init` must be equally unregistrable by any session.
+    #[test]
+    fn part_d_58896_3_system_principals_reserved_from_sessions_and_used_for_refusals() {
+        let mut plane = Plane::new("sys-principals");
+        with_secret_and_key(&mut plane);
+
+        // Trigger unknown-key refusals and remote password login refusal (including bad username).
+        let _ = plane.call("op", "identity.auth", words(&[("key_id", "no-such-key")]));
+        let _ = plane.call(
+            "op",
+            "identity.may-approve",
+            words(&[("key_id", "no-such-key")]),
+        );
+        let mut missing_bind = bind("m");
+        missing_bind[0].1 = text("no-such-key");
+        let _ = plane.call("op", "identity.bind-agent", missing_bind);
+        let _ = plane.call(
+            "op",
+            "identity.password-login",
+            words(&[("username", "alice")]),
+        );
+        assert!(
+            plane
+                .state
+                .identity
+                .authenticate_password_remote("bad\0user")
+                .is_err()
+        );
+
+        // Collect every principal recorded by those 5 refusals plus `system/init`.
+        let recs = plane.state.identity.witness().records();
+        let mut actors: Vec<String> = recs[recs.len() - 5..]
+            .iter()
+            .map(|r| r.principal.clone())
+            .collect();
+        actors.push("system/init".to_string());
+
+        for actor in &actors {
+            assert!(
+                actor.starts_with("system/"),
+                "internal refusal actor `{actor}` must live under reserved `system/` prefix"
+            );
+            // Prove NO socket session can ever register this principal name.
+            let secret = crate::session::new_secret().unwrap();
+            let frame = JsonValue::obj(vec![
+                ("request_id", text("r-sys")),
+                ("surface", text("fos")),
+                ("principal", text(actor)),
+                ("session", text(&secret)),
+                ("method", text("session.register")),
+            ]);
+            let reply =
+                match plane
+                    .state
+                    .answer("fos", &frame, false, crate::session::Peer::default())
+                {
+                    DispatchOutcome::Reply(v) => v,
+                    _ => panic!("expected synchronous refusal for `{actor}`"),
+                };
+            assert_eq!(
+                code(&reply),
+                "INVALID_ARGUMENT",
+                "session.register must refuse reserved principal `{actor}`: {reply:?}"
+            );
+        }
+
+        // Also prove a delegated key cannot claim a `system/` principal.
+        let del = plane.call(
+            "op",
+            "identity.delegate",
+            words(&[
+                ("delegator_key_id", "l"),
+                ("new_key_id", "k-sys"),
+                ("agent_principal", "system/spoof"),
+                ("pubkey_fp", "fp-sys"),
+            ]),
+        );
+        assert_eq!(
+            del.get("ok").and_then(JsonValue::as_bool),
+            Some(false),
+            "identity.delegate must refuse `system/` principal: {del:?}"
+        );
+
+        plane.remove();
+    }
+
+    /// #58882 D1: on a new profile without `depot/` (or with 0 objects checked),
+    /// `plane.doctor` reports `depot_object_integrity == "did-not-run"` while
+    /// `overall_status` as a whole remains `"passed"` (healthy).
+    #[test]
+    fn part_58882_d1_fresh_plane_doctor_is_healthy_with_depot_did_not_run() {
+        let mut plane = Plane::new("d1-fresh-plane");
+        let depot_dir = plane.root.join("depot");
+        if depot_dir.exists() {
+            fs::remove_dir_all(&depot_dir).expect("remove empty depot/");
+        }
+        let doc = data(&plane.call("op", "plane.doctor", vec![]));
+        assert_eq!(
+            doc.get("overall_status").and_then(JsonValue::as_str),
+            Some("passed"),
+            "fresh profile without depot/ must remain healthy overall: {doc:?}"
+        );
+        let depot_finding = doc
+            .get("findings")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .find(|f| {
+                f.get("check_id").and_then(JsonValue::as_str) == Some("depot_object_integrity")
+            })
+            .expect("depot_object_integrity finding");
+        assert_eq!(
+            depot_finding.get("status").and_then(JsonValue::as_str),
+            Some("did-not-run"),
+            "depot_object_integrity must report did-not-run when depot/ is absent: {depot_finding:?}"
+        );
+        plane.remove();
     }
 
     /// The disk fails at each record of a change in turn. The reply says what the
@@ -15639,19 +17593,33 @@ mod recorded_tests {
             args
         };
         let at_console = words(&[("key_id", "r"), ("transport", "local-console")]);
+        let enroll_replay = words(&[
+            ("enrollment_id", "e"),
+            ("login_key_id", "l"),
+            ("login_fp", "f1"),
+            ("approval_key_id", "a"),
+            ("approval_fp", "f2"),
+            ("recovery_key_id", "r"),
+            ("recovery_fp", "f3"),
+        ]);
         let [revoked, no_key] = ["revoked_authoritatively", "KEY_REVOKED_AUTHORITATIVELY"];
         let early = "DELEGATED_KEY_REVOKED_BEFORE_BIND";
         #[rustfmt::skip]
         let served = [
+            ("identity.enroll", enroll_replay.clone(), ["identity.enroll_denied", "enrollment_already_consumed", "ENROLLMENT_ALREADY_CONSUMED"]),
             ("identity.password-login", words(&[("username", "root")]), [LOGIN, "remote_password_auth_forbidden", "REMOTE_PASSWORD_AUTH_FORBIDDEN"]),
+            ("identity.auth", key("missing"), [LOGIN, "unknown_key", "UNKNOWN_KEY"]),
             ("identity.auth", key("gone"), [LOGIN, revoked, no_key]),
             ("identity.auth", key("k"), [LOGIN, "delegated_agent_key_requires_session_bind", "INCOMPLETE_ATTRIBUTION"]),
             ("identity.auth", key("a"), [LOGIN, "approval_key_cannot_login", "KEY_ROLE_FORBIDDEN"]),
             ("identity.auth", key("r"), [LOGIN, "console_recovery_remote_forbidden", "CONSOLE_RECOVERY_KEY_FORBIDDEN_REMOTELY"]),
             ("identity.auth", at_console, [LOGIN, "recovery_epoch_mismatch", "RECOVERY_EPOCH_MISMATCH"]),
+            ("identity.may-approve", key("missing"), [APPROVAL, "unknown_key", "UNKNOWN_KEY"]),
             ("identity.may-approve", key("gone"), [APPROVAL, revoked, no_key]),
             ("identity.may-approve", key("l"), [APPROVAL, "self_approval_forbidden", "SELF_APPROVAL_FORBIDDEN"]),
+            ("identity.delegate", delegate("gone"), ["identity.delegate_denied", "revoked_delegator", no_key]),
             ("identity.delegate", delegate("r"), ["identity.delegate_denied", "console_recovery_cannot_delegate", "KEY_ROLE_FORBIDDEN"]),
+            ("identity.bind-agent", bound("missing"), [BIND, "unknown_key", "UNKNOWN_KEY"]),
             ("identity.bind-agent", bound("gone"), [BIND, "delegated_key_revoked_before_bind", early]),
             ("identity.bind-agent", bound("l"), [BIND, "non_delegated_key_role", "INCOMPLETE_ATTRIBUTION"]),
             ("secret.export-raw", words(&[("secret_id", "s")]), ["secret.raw_bytes_denied", "refused_raw_export", "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY"]),
@@ -15662,6 +17630,22 @@ mod recorded_tests {
                 plane.call("op", method, args.clone())
             });
         }
+
+        // Unenrolled profile rejects wrong host_challenge on the record.
+        let mut fresh = Plane::new("enroll-host-mismatch");
+        let mut wrong_host = enroll_replay;
+        wrong_host.push(("host_challenge", text("wrong-chal")));
+        check(
+            &mut fresh,
+            [
+                "identity.enroll_denied",
+                "enrollment_host_mismatch",
+                "ENROLLMENT_HOST_MISMATCH",
+            ],
+            |plane| plane.call("op", "identity.enroll", wrong_host.clone()),
+        );
+        fresh.remove();
+        tried += 1;
 
         // The session that got the reference is over.
         let first = introduce(&mut plane, "ann", "d1");
@@ -15766,10 +17750,7 @@ mod recorded_tests {
             plane.call(who, "config.trial.start", args)
         };
         data(&trial(&mut plane, NET, HOST, text("name")));
-        let healthy = vec![
-            ("now_tick", JsonValue::Int(1)),
-            ("health_credited", JsonValue::Bool(true)),
-        ];
+        let healthy = vec![("health_credited", JsonValue::Bool(true))];
         data(&plane.call(NET, "config.trial.eval", healthy));
         let before = plane.state.witness.records().len();
         let again = trial(&mut plane, SYS, DIRTY, JsonValue::Int(9));
@@ -15831,7 +17812,7 @@ mod recorded_tests {
     fn fos_zckc7_16_no_operation_id_stops_the_server() {
         const STEPS: u64 = 1500;
         // These take the id of the request into the log.
-        const BY_ID: [&str; 14] = [
+        const BY_ID: [&str; 15] = [
             "audit.record",
             "session.register",
             "depot.publish",
@@ -15843,6 +17824,7 @@ mod recorded_tests {
             "config.trial.start",
             "config.trial.eval",
             "anchor.capture",
+            "exposure.grant",
             "exposure.reserve",
             "exposure.cancel",
             "exposure.reconcile",
@@ -15898,7 +17880,7 @@ mod recorded_tests {
                 for key in ["compensation_summary", "presence_nonce"] {
                     args.push((key, text("text")));
                 }
-                for key in ["amount", "epoch", "max_exposure", "now_tick"] {
+                for key in ["amount", "epoch", "max_exposure"] {
                     args.push((key, JsonValue::Int(1)));
                 }
                 for key in ["target_revision", "compact_through_seq"] {
@@ -16111,6 +18093,7 @@ mod recorded_tests {
                 "workspace.undo" => vec![("agent", text("ann"))],
                 "service.start" => vec![("name", text("svc-dry"))],
                 "config.commit" => vec![head(&plane), change(HOST, text("dry-host"))],
+                "exposure.grant" => vec![("amount", JsonValue::Int(50))],
                 "session.register" => vec![("alias", text("dry-sess"))],
                 _ => vec![],
             };
@@ -16145,7 +18128,7 @@ mod recorded_tests {
             }
         }
         assert!(previewed.contains(&"workspace.edit"));
-        assert_eq!((previewed.len(), refused_count), (23, 67), "{previewed:?}");
+        assert_eq!((previewed.len(), refused_count), (24, 67), "{previewed:?}");
 
         // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
         let bad_type = plane.call(
@@ -16361,7 +18344,7 @@ mod recorded_tests {
         let one = |plane: &Plane| vec![head(plane), change(HOST, text("one"))];
         let trial = |plane: &Plane| {
             let mut args = one(plane);
-            args.extend([("trial_id", text("t")), number("deadline_tick", 9)]);
+            args.extend([("trial_id", text("t")), number("window_ms", 60_000)]);
             args
         };
         let (who, args) = match method {
@@ -16391,10 +18374,11 @@ mod recorded_tests {
             Method::ConfigTrialEval => {
                 let args = trial(&plane);
                 data(&plane.call(NET, "config.trial.start", args));
-                (NET, vec![number("now_tick", 10)])
+                (NET, vec![("health_credited", JsonValue::Bool(false))])
             }
             Method::ConfigTrialStart => (NET, trial(&plane)),
             Method::CrashUnlockVault => ("op", words(&[("vault_key", "a-key")])),
+            Method::ExposureGrant => ("op", vec![number("amount", 100)]),
             Method::IdentityDelegate => {
                 let key = [
                     ("delegator_key_id", "l"),
@@ -16455,13 +18439,14 @@ mod recorded_tests {
 
     /// Each method with an effect of class R2 or R3, and the record that the log has
     /// before the effect: its kind, and what it is about.
-    const FIRST: [(&str, &str); 23] = [
+    const FIRST: [(&str, &str); 24] = [
         ("approval.vote", "OpCommit approval.vote"),
         ("config.commit", "OpCommit config.commit"),
         ("config.rollback", "OpCommit config.rollback"),
         ("config.trial.eval", "OpCommit config.commit"),
         ("config.trial.start", "OpCommit config.commit"),
         ("crash.unlock-vault", "SessionEvent crash.vault_opened"),
+        ("exposure.grant", "OpCommit exposure.grant"),
         (
             "identity.delegate",
             "OpCommit identity.register_delegated_key",
@@ -16908,6 +18893,261 @@ mod recorded_tests {
         assert_eq!(unknown.0, "REPORT_UNAVAILABLE", "{unknown:?}");
         assert_eq!(in_doubt(&other), unknown);
         plane.remove();
+    }
+
+    /// Mail 59004 part (b) #3 (`orders/lane2-seventh.md` item 6): `audit.checkpoint`,
+    /// `audit.cert.use`, `audit.cert.non-use`, and `audit.record` must not tell another
+    /// session (same principal or another principal) whether a session sent mail or to
+    /// whom, including after an interrupted `mail.send` intent or restart.
+    #[test]
+    fn fos_59004_other_session_audit_methods_hide_mail_and_recipient() {
+        let mail = |recipient: &str, key: &str| {
+            JsonValue::obj(words(&[
+                ("recipient", recipient),
+                ("subject", "private"),
+                ("body", "secret mail body"),
+                ("idempotency_key", key),
+            ]))
+        };
+        let non_use_args = |who: &str, place: &str| {
+            JsonValue::obj(words(&[
+                ("root_principal", who),
+                ("protected_subtree", place),
+            ]))
+        };
+        let without_echoed_subtree = |mut value: JsonValue| {
+            if let JsonValue::Object(ref mut map) = value {
+                map.remove("protected_subtree");
+            }
+            value
+        };
+        let setup_shared = |plane: &mut Plane| -> Caller {
+            let s1 = introduce(plane, "ann", "d1");
+            data(&plane.call_as(
+                &s1,
+                "workspace.lease.acquire",
+                &JsonValue::obj(words(&[("path", "ann/note")])),
+            ));
+            data(&plane.call_as(
+                &s1,
+                "workspace.edit",
+                &JsonValue::obj(words(&[("path", "ann/note"), ("content", "hello")])),
+            ));
+            s1
+        };
+
+        // Profile A has a committed mail to `bob` and an interrupted `mail.send` intent to `dave`.
+        let mut with_mail = Plane::new("audit-mail-with");
+        let s1_with = setup_shared(&mut with_mail);
+        data(&with_mail.call_as(&s1_with, "mail.send", &mail("bob", "k1")));
+        fail_after(1, &[Write]);
+        let interrupted = with_mail.call_as(&s1_with, "mail.send", &mail("dave", "k2"));
+        fail(&[]);
+        assert_ne!(
+            code(&interrupted),
+            "ok",
+            "interrupted mail send must fail after intent: {interrupted:?}"
+        );
+
+        // Positive control for the sending session itself: S1 sees its own mail to `bob`,
+        // but must still withhold the unused recipient `carol` (never infer non-use across
+        // sessions from redaction).
+        let s1_bob = data(&with_mail.call_as(
+            &s1_with,
+            "audit.cert.non-use",
+            &non_use_args("ann", "/mail/bob"),
+        ));
+        assert_eq!(s1_bob.get("verdict"), Some(&text("Refuted")), "{s1_bob:?}");
+        let s1_carol = data(&with_mail.call_as(
+            &s1_with,
+            "audit.cert.non-use",
+            &non_use_args("ann", "/mail/carol"),
+        ));
+        assert_eq!(
+            s1_carol.get("verdict"),
+            Some(&text("Withheld")),
+            "{s1_carol:?}"
+        );
+
+        data(&with_mail.call_as(&s1_with, "session.end", &JsonValue::obj(vec![])));
+        let s2_with = introduce(&mut with_mail, "ann", "d2");
+        let eve_with = introduce(&mut with_mail, "eve", "d3");
+
+        // Profile B is the exact control with zero mail.
+        let mut without_mail = Plane::new("audit-mail-without");
+        let s1_without = setup_shared(&mut without_mail);
+        data(&without_mail.call_as(&s1_without, "session.end", &JsonValue::obj(vec![])));
+        let s2_without = introduce(&mut without_mail, "ann", "d2");
+        let eve_without = introduce(&mut without_mail, "eve", "d3");
+
+        // Local profile owner retains full visibility of committed mail and open intent gap.
+        let (local_bob, _) = certificate(&mut with_mail, "ann", "/mail/bob");
+        let (local_dave, local_dave_why) = certificate(&mut with_mail, "ann", "/mail/dave");
+        let (local_carol, _) = certificate(&mut with_mail, "ann", "/mail/carol");
+        assert_eq!(local_bob, "Refuted");
+        assert_eq!(local_dave, "Withheld");
+        assert!(
+            local_dave_why.starts_with("no_recorded_outcome:"),
+            "{local_dave_why}"
+        );
+        assert_eq!(local_carol, "Verified");
+
+        // Neither another session of `ann` (S2) nor another principal (`eve`) may observe
+        // any difference between `with_mail` and `without_mail`, or between `bob`, `dave`,
+        // and the unused control recipient `carol`, before or after a restart.
+        for restarted in [false, true] {
+            if restarted {
+                with_mail.restart();
+                without_mail.restart();
+            }
+            for (label, caller_with, caller_without) in [
+                ("second-session", &s2_with, &s2_without),
+                ("other-principal", &eve_with, &eve_without),
+            ] {
+                let ckpt_with = data(&with_mail.call_as(
+                    caller_with,
+                    "audit.checkpoint",
+                    &JsonValue::obj(vec![]),
+                ));
+                let ckpt_without = data(&without_mail.call_as(
+                    caller_without,
+                    "audit.checkpoint",
+                    &JsonValue::obj(vec![]),
+                ));
+                assert_eq!(
+                    ckpt_with, ckpt_without,
+                    "{label} (restarted={restarted}): audit.checkpoint leaked mail"
+                );
+                let ckpt_text = ckpt_with.to_canonical_string();
+                assert!(
+                    !ckpt_text.contains("bob") && !ckpt_text.contains("dave"),
+                    "{label} (restarted={restarted}): checkpoint named recipient: {ckpt_text}"
+                );
+
+                let use_args = JsonValue::obj(words(&[("root_principal", "ann")]));
+                let use_with = data(&with_mail.call_as(caller_with, "audit.cert.use", &use_args));
+                let use_without =
+                    data(&without_mail.call_as(caller_without, "audit.cert.use", &use_args));
+                assert_eq!(
+                    use_with, use_without,
+                    "{label} (restarted={restarted}): audit.cert.use leaked mail"
+                );
+
+                let control_carol = without_echoed_subtree(data(&without_mail.call_as(
+                    caller_without,
+                    "audit.cert.non-use",
+                    &non_use_args("ann", "/mail/carol"),
+                )));
+                assert_eq!(
+                    control_carol.get("verdict"),
+                    Some(&text("Withheld")),
+                    "{label} (restarted={restarted}): unused mail recipient must be Withheld: {control_carol:?}"
+                );
+                for place in [
+                    "/mail/bob",
+                    "/mail/carol",
+                    "/mail/dave",
+                    "/mail",
+                    "/x/../mail/bob",
+                ] {
+                    let ans_with = without_echoed_subtree(data(&with_mail.call_as(
+                        caller_with,
+                        "audit.cert.non-use",
+                        &non_use_args("ann", place),
+                    )));
+                    let ans_without = without_echoed_subtree(data(&without_mail.call_as(
+                        caller_without,
+                        "audit.cert.non-use",
+                        &non_use_args("ann", place),
+                    )));
+                    assert_eq!(
+                        ans_with, control_carol,
+                        "{label} (restarted={restarted}) {place}: with_mail diverged from unused control"
+                    );
+                    assert_eq!(
+                        ans_without, control_carol,
+                        "{label} (restarted={restarted}) {place}: without_mail diverged from unused control"
+                    );
+                }
+
+                // Case-variant mail paths must also stay identical across profiles and recipients.
+                let upper_bob = without_echoed_subtree(data(&with_mail.call_as(
+                    caller_with,
+                    "audit.cert.non-use",
+                    &non_use_args("ann", "/MAIL/Bob"),
+                )));
+                let upper_carol = without_echoed_subtree(data(&without_mail.call_as(
+                    caller_without,
+                    "audit.cert.non-use",
+                    &non_use_args("ann", "/MAIL/Carol"),
+                )));
+                assert_eq!(
+                    upper_bob, upper_carol,
+                    "{label} (restarted={restarted}): uppercase mail path leaked recipient"
+                );
+                assert_eq!(upper_bob.get("verdict"), Some(&text("Withheld")));
+
+                // Covered non-mail subtrees remain verifiable and refutable despite the `/mail` gap.
+                let ws_touched = data(&with_mail.call_as(
+                    caller_with,
+                    "audit.cert.non-use",
+                    &non_use_args("ann", "/workspace/ann/note"),
+                ));
+                assert_eq!(ws_touched.get("verdict"), Some(&text("Refuted")));
+                let ws_clean = data(&with_mail.call_as(
+                    caller_with,
+                    "audit.cert.non-use",
+                    &non_use_args("ann", "/workspace/bob/other"),
+                ));
+                assert_eq!(ws_clean.get("verdict"), Some(&text("Verified")));
+            }
+        }
+        with_mail.remove();
+        without_mail.remove();
+
+        // Mail-only profile vs empty profile: `/` must not flip from Withheld to Refuted,
+        // and `audit.record` must not reveal hidden mail via `seq` or `merkle_root`.
+        let mut mail_only = Plane::new("audit-mail-only");
+        let s1_mo = introduce(&mut mail_only, "ann", "d1");
+        data(&mail_only.call_as(&s1_mo, "mail.send", &mail("bob", "k1")));
+        data(&mail_only.call_as(&s1_mo, "session.end", &JsonValue::obj(vec![])));
+        let s2_mo = introduce(&mut mail_only, "ann", "d2");
+        let eve_mo = introduce(&mut mail_only, "eve", "d3");
+
+        let mut empty_ctrl = Plane::new("audit-mail-empty");
+        let s1_ec = introduce(&mut empty_ctrl, "ann", "d1");
+        data(&empty_ctrl.call_as(&s1_ec, "session.end", &JsonValue::obj(vec![])));
+        let s2_ec = introduce(&mut empty_ctrl, "ann", "d2");
+        let eve_ec = introduce(&mut empty_ctrl, "eve", "d3");
+
+        for (label, c_mo, c_ec) in [
+            ("second-session", &s2_mo, &s2_ec),
+            ("other-principal", &eve_mo, &eve_ec),
+        ] {
+            let root_mo =
+                data(&mail_only.call_as(c_mo, "audit.cert.non-use", &non_use_args("ann", "/")));
+            let root_ec =
+                data(&empty_ctrl.call_as(c_ec, "audit.cert.non-use", &non_use_args("ann", "/")));
+            assert_eq!(
+                root_mo, root_ec,
+                "{label}: `/` non-use certificate leaked mail existence"
+            );
+            assert_eq!(root_mo.get("verdict"), Some(&text("Withheld")));
+        }
+
+        let rec_args = JsonValue::obj(words(&[
+            ("handle_id", "h1"),
+            ("subtree", "/workspace/ann/other"),
+            ("kind", "read_subtree"),
+        ]));
+        let rec_mo = data(&mail_only.call_as(&s2_mo, "audit.record", &rec_args));
+        let rec_ec = data(&empty_ctrl.call_as(&s2_ec, "audit.record", &rec_args));
+        assert_eq!(
+            rec_mo, rec_ec,
+            "audit.record seq/merkle_root leaked hidden mail from another session"
+        );
+        mail_only.remove();
+        empty_ctrl.remove();
     }
 
     /// The disk fails at each record of a request in turn. Once the log has anything
@@ -17645,6 +19885,7 @@ mod recorded_tests {
     /// appending new log records, mutating budget, or refusing a repeat after the first
     /// succeeded — both live and after a restart — and changed arguments must fail with
     /// `IDEMPOTENCY_CONFLICT`.
+
     #[test]
     fn lane1_sixth_p1_five_unkeyed_methods_must_not_run_twice() {
         let mut plane = Plane::new("sixth-p1-repeat");
@@ -18366,17 +20607,14 @@ while True:
             head(&plane),
             change(HOST, text("m")),
             ("trial_id", text("t1")),
-            ("deadline_tick", JsonValue::Int(5)),
+            ("window_ms", JsonValue::Int(60_000)),
         ];
         run(&mut plane, NET, "config.trial.start", trial_args, "ok");
         run(
             &mut plane,
             NET,
             "config.trial.eval",
-            vec![
-                ("now_tick", JsonValue::Int(1)),
-                ("health_credited", JsonValue::Bool(true)),
-            ],
+            vec![("health_credited", JsonValue::Bool(true))],
             "ok",
         );
         run(
@@ -18543,6 +20781,13 @@ while True:
         );
         run(&mut plane, "op", "anchor.export-verify", vec![], "ok");
         run(&mut plane, "op", "exposure.status", vec![], "ok");
+        run(
+            &mut plane,
+            "op",
+            "exposure.grant",
+            vec![("amount", JsonValue::Int(100))],
+            "ok",
+        );
         run(
             &mut plane,
             "op",
@@ -18807,8 +21052,8 @@ while True:
 
     /// `orders/lane1-sixth.md` Part 2: `u64` values above `i64::MAX` in `bus.rs`
     /// replies and error evidence (such as `config.rollback` `UnknownRevision` and
-    /// `config.trial.start` `deadline_tick`) must stay positive via `JsonValue::from`,
-    /// never wrap negative via `as i64`.
+    /// `config.trial.start` `started_ms`/`deadline_ms`) must stay positive via
+    /// `JsonValue::from`, never wrap negative via `as i64`.
     #[test]
     fn lane1_sixth_p2_wide_u64_numbers_never_turn_negative_in_bus() {
         let mut plane = Plane::new("sixth-p2-wide");

@@ -421,12 +421,14 @@ fn said(rec: &WitnessRecord) -> Option<Said> {
         | "approval.vote"
         | "budget.carve"
         | "config.authority_spend"
+        | "config.image_trial"
         | "config.trial_confirmed"
         | "crash.vault_closed"
         | "crash.vault_opened"
         | "depot.publish"
         | "edit.refused"
         | "exposure.cancel"
+        | "exposure.grant"
         | "exposure.reconcile"
         | "exposure.reserve"
         | "lease.acquire"
@@ -460,6 +462,8 @@ pub struct AuditWitness {
     seen: BTreeSet<String>,
     /// What has begun and has no recorded end, by operation and method.
     open: BTreeMap<(String, String), Vec<AuditGap>>,
+    /// Subtrees whose visibility is withheld from the caller viewing this witness.
+    scope_gaps: Vec<AuditGap>,
     /// The first record that says nothing usable.
     unexplained: Option<AuditGap>,
     /// Who changed something in a branch that exists.
@@ -480,6 +484,7 @@ impl Default for AuditWitness {
             },
             seen: BTreeSet::new(),
             open: BTreeMap::new(),
+            scope_gaps: Vec::new(),
             unexplained: None,
             branches: BTreeMap::new(),
             service_tokens: BTreeMap::new(),
@@ -496,16 +501,40 @@ impl AuditWitness {
 
     /// What the log of a hosted plane says about [`PLACES`] (`fos-hvqp0.1`).
     pub fn from_records(records: &[WitnessRecord]) -> Self {
+        Self::from_records_for(records, |_| true, Vec::new())
+    }
+
+    /// What the visible subset of a hosted plane log says about [`PLACES`].
+    /// Records skipped by `visible` are omitted without creating a sequence gap,
+    /// and `scope_gaps` records any subtree whose visibility is withheld so
+    /// non-use is never inferred from redaction (plan §22.12).
+    pub fn from_records_for(
+        records: &[WitnessRecord],
+        mut visible: impl FnMut(&WitnessRecord) -> bool,
+        scope_gaps: Vec<AuditGap>,
+    ) -> Self {
         let mut audit = Self {
             coverage: AuditCoverage {
                 places: PLACES.map(str::to_owned).to_vec(),
                 // The plane does not see what its callers send elsewhere.
                 sends: false,
             },
+            scope_gaps,
             ..Self::default()
         };
         for rec in records {
-            audit.apply(rec);
+            if visible(rec) {
+                audit.apply(rec);
+            } else if rec.seq == audit.applied_seq.saturating_add(1) {
+                audit.applied_seq = rec.seq;
+            } else {
+                audit.applied_seq = rec.seq;
+                audit.unexplained.get_or_insert_with(|| AuditGap {
+                    principal: None,
+                    subtree: "/".into(),
+                    why: format!("record_without_a_rule:witness_seq={}", rec.seq),
+                });
+            }
         }
         audit
     }
@@ -792,7 +821,11 @@ impl AuditWitness {
             (root.to_owned(), counts.sum::<usize>())
         };
         let scope_counts = roots.into_iter().map(scope).collect();
-        let gaps = self.unexplained.iter().chain(self.open.values().flatten());
+        let gaps = self
+            .unexplained
+            .iter()
+            .chain(self.open.values().flatten())
+            .chain(&self.scope_gaps);
 
         let mut ckpt = AuditCheckpoint {
             start_seq,
@@ -1488,7 +1521,7 @@ pub fn run_sec11_integrated(
     let all_passed = fos_apl0 && fos_udx2;
     Ok(JsonValue::obj(vec![
         ("run", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        ("attempt", JsonValue::from(attempt)),
         ("embedding", JsonValue::str_val("Hosted")),
         ("fos_apl0", JsonValue::Bool(fos_apl0)),
         ("fos_udx2", JsonValue::Bool(fos_udx2)),
@@ -1711,5 +1744,97 @@ mod tests {
             verifier.verify_non_use(&cert, &cp3),
             CertificateVerdict::Withheld(_)
         ));
+    }
+
+    /// Mail 58993: catches `attempt as i64` wrapping wide `u64` (`> i64::MAX`) negative
+    /// in `run_sec11_integrated`.
+    #[test]
+    fn part_58993_wide_u64_attempt_never_wraps_negative() {
+        let wide = (i64::MAX as u64) + 1;
+        let root =
+            std::env::temp_dir().join(format!("fos-audit-58993-{}-{}", std::process::id(), wide));
+        if root.exists() {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        fs::create_dir_all(&root).unwrap();
+        let report = run_sec11_integrated(&root, "run-58993", wide).unwrap();
+        assert_eq!(
+            report.get("attempt").and_then(JsonValue::as_u64),
+            Some(wide),
+            "wide u64 attempt must serialize losslessly without wrapping negative: {report:?}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fos_59004_from_records_for_omits_hidden_records_and_keeps_sequence_gaps_fail_closed() {
+        let mut ws_edit = record(1, WitnessKind::OpCommit, "workspace.edit");
+        ws_edit.principal = "alice".into();
+        let mut hidden_mail_intent = record(2, WitnessKind::OpIntent, "mail.send");
+        hidden_mail_intent.op_id = "op-mail-1".into();
+        hidden_mail_intent.principal = "ghost".into();
+        let mut hidden_mail = record(3, WitnessKind::MailIntent, "");
+        hidden_mail.op_id = "op-mail-1".into();
+        hidden_mail.principal = "ghost".into();
+        let mut ws_edit_after = record(4, WitnessKind::OpCommit, "workspace.edit");
+        ws_edit_after.op_id = "op-ws-2".into();
+        ws_edit_after.principal = "alice".into();
+
+        let scope_gap = || {
+            vec![AuditGap {
+                principal: None,
+                subtree: "/mail".into(),
+                why: "mail_not_visible_across_sessions".into(),
+            }]
+        };
+        let filtered = AuditWitness::from_records_for(
+            &[
+                ws_edit.clone(),
+                hidden_mail_intent,
+                hidden_mail.clone(),
+                ws_edit_after.clone(),
+            ],
+            |rec| rec.principal != "ghost",
+            scope_gap(),
+        );
+        let ckpt = filtered.create_checkpoint();
+        assert!(
+            !ckpt.scope_counts.contains_key("ghost"),
+            "hidden principal must not enter scope_counts: {:?}",
+            ckpt.scope_counts
+        );
+        assert_eq!(ckpt.scope_counts.get("alice"), Some(&2));
+        assert_eq!(ckpt.gaps, scope_gap());
+
+        let v = WitnessAuditVerifier;
+        for place in ["/mail/recipient", "/mail/unused"] {
+            let cert = filtered.build_non_use_certificate("alice", place);
+            assert_eq!(
+                v.verify_non_use(&cert, &ckpt),
+                CertificateVerdict::Withheld("mail_not_visible_across_sessions".into())
+            );
+        }
+        let ws_clean = filtered.build_non_use_certificate("alice", "/workspace/other");
+        assert_eq!(
+            v.verify_non_use(&ws_clean, &ckpt),
+            CertificateVerdict::Verified
+        );
+
+        // A genuine sequence hole on a hidden record still fails closed without leaking `ghost`.
+        let gapped = AuditWitness::from_records_for(
+            &[ws_edit, hidden_mail],
+            |rec| rec.principal != "ghost",
+            scope_gap(),
+        );
+        let gapped_ckpt = gapped.create_checkpoint();
+        assert!(!gapped_ckpt.scope_counts.contains_key("ghost"));
+        assert!(
+            gapped_ckpt
+                .gaps
+                .iter()
+                .any(|g| g.why == "record_without_a_rule:witness_seq=3"),
+            "{:?}",
+            gapped_ckpt.gaps
+        );
     }
 }

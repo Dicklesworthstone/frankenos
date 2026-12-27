@@ -439,6 +439,12 @@ impl Sessions {
     }
 
     pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        if self.applied_seq > 0 && rec.seq <= self.applied_seq {
+            return Err(PlaneError::ChainTampered(format!(
+                "session record seq {} is not after applied_seq {}",
+                rec.seq, self.applied_seq
+            )));
+        }
         #[cfg(test)]
         self.replay_steps.bump();
         let damaged = |what: &str| {
@@ -446,160 +452,193 @@ impl Sessions {
         };
         let text = |key: &str| rec.payload.get(key).and_then(JsonValue::as_str);
         // A record without a digest only names an agent. Nobody can use it.
-        if let (WitnessKind::SessionRegister, Some(digest)) = (rec.kind, text("secret_digest")) {
-            let id = text("session_id").ok_or_else(|| damaged("number"))?;
-            if self.by_digest.contains_key(digest) {
-                return Err(PlaneError::ChainTampered(format!(
-                    "duplicate session secret digest at seq {}",
-                    rec.seq
-                )));
-            }
-            // Look up `spawner` before entering the new session: on older `main`
-            // servers `next_session_seq` could reuse the spawner's own `session_id`
-            // after a failed write and restart, in which case the parent is the
-            // earlier holder of `id` in `self.by_id`.
-            let mut spawner = text("spawner").map(String::from);
-            if let Some(parent) = spawner.as_deref()
-                && !self.by_id.contains_key(parent)
-            {
-                return Err(PlaneError::ChainTampered(format!(
-                    "unknown or cyclic spawner `{parent}` for session `{id}` at seq {}",
-                    rec.seq
-                )));
-            }
-            let operator = text("channel") == Some("operator");
-            let mut expires_ms = rec
-                .payload
-                .get("expires_ms")
-                .and_then(JsonValue::as_u64)
-                .ok_or_else(|| damaged("end"))?;
-            // Only read `issued_at_ms` when the record states it; never compute it
-            // from `expires_ms` (which would use a parent's start for a clamped child).
-            let issued_ms = match rec.payload.get("issued_at_ms") {
-                None | Some(JsonValue::Null) => None,
-                Some(val) => {
-                    let start = val.as_u64().ok_or_else(|| damaged("start"))?;
-                    if start > expires_ms {
+        if rec.kind == WitnessKind::SessionRegister {
+            match rec.payload.get("secret_digest") {
+                None | Some(JsonValue::Null) => {
+                    if let Some(proven_ms) = proven_time_ms(rec) {
+                        self.expire_through(proven_ms);
+                    }
+                }
+                Some(JsonValue::Str(digest)) if !digest.is_empty() => {
+                    let id = text("session_id").ok_or_else(|| damaged("number"))?;
+                    if self.by_digest.contains_key(digest) {
                         return Err(PlaneError::ChainTampered(format!(
-                            "session `{id}` starts after its end at seq {}",
+                            "duplicate session secret digest at seq {}",
                             rec.seq
                         )));
                     }
-                    Some(start)
-                }
-            };
-            if let Some(proven_ms) = issued_ms {
-                self.expire_through(proven_ms);
-            }
-            let peer = rec.payload.get("peer");
-            let processes = peer.and_then(|peer| peer.get("processes")?.as_array());
-            let processes = processes.into_iter().flatten();
-            // Older `main` servers sized `next_session_seq` from `atlas.sessions.len() + 1`,
-            // which could reuse a `session_id` after a failed write and restart. Archive the
-            // earlier holder under a private key, drop its secret so old credentials cannot
-            // hijack the new session, end its pre-existing children, and if the new session
-            // was spawned by the earlier holder, link it to that archived parent.
-            if let Some(old) = self.by_id.remove(id) {
-                let archived_key = format!("\0reused:{id}:{}", rec.seq);
-                if let Some(old_digest) = self.digest_by_id.remove(id) {
-                    self.by_digest.remove(&old_digest);
-                }
-                if !old.expired_for_good {
-                    self.unexpired_by_end
-                        .remove(&(old.expires_ms, id.to_owned()));
-                    self.unexpired_by_end
-                        .insert((old.expires_ms, archived_key.clone()));
-                }
-                if !old.ended
-                    && let Some(set) = self
-                        .unended_by_principal
-                        .get_mut(&(old.principal.clone(), old.operator))
-                    && set.remove(id)
-                {
-                    set.insert(archived_key.clone());
-                }
-                if let Some(ref old_parent) = old.spawner
-                    && let Some(sibs) = self.children_of.get_mut(old_parent)
-                {
-                    for sib in sibs {
-                        if sib == id {
-                            *sib = archived_key.clone();
+                    // Look up `spawner` before entering the new session: on older `main`
+                    // servers `next_session_seq` could reuse the spawner's own `session_id`
+                    // after a failed write and restart, in which case the parent is the
+                    // earlier holder of `id` in `self.by_id`.
+                    let mut spawner = match rec.payload.get("spawner") {
+                        None | Some(JsonValue::Null) => None,
+                        Some(JsonValue::Str(parent)) if !parent.is_empty() => Some(parent.clone()),
+                        Some(_) => {
+                            return Err(PlaneError::ChainTampered(format!(
+                                "invalid `spawner` for session `{id}` at seq {}",
+                                rec.seq
+                            )));
                         }
+                    };
+                    if let Some(parent) = spawner.as_deref()
+                        && !self.by_id.contains_key(parent)
+                    {
+                        return Err(PlaneError::ChainTampered(format!(
+                            "unknown or cyclic spawner `{parent}` for session `{id}` at seq {}",
+                            rec.seq
+                        )));
                     }
-                }
-                if let Some(children) = self.children_of.remove(id) {
-                    for child_key in &children {
-                        #[cfg(test)]
-                        self.replay_steps.bump();
-                        let end_info = if let Some(child) = self.lookup_mut(child_key) {
-                            child.spawner = Some(archived_key.clone());
-                            if !child.ended {
-                                child.ended = true;
-                                Some((child.principal.clone(), child.operator))
-                            } else {
-                                None
+                    let operator = match rec.payload.get("channel") {
+                        Some(JsonValue::Str(c)) if c == "operator" => true,
+                        Some(JsonValue::Str(c)) if c == "agent" => false,
+                        _ => {
+                            return Err(PlaneError::ChainTampered(format!(
+                                "invalid or missing `channel` for session `{id}` at seq {}",
+                                rec.seq
+                            )));
+                        }
+                    };
+                    let mut expires_ms = rec
+                        .payload
+                        .get("expires_ms")
+                        .and_then(JsonValue::as_u64)
+                        .ok_or_else(|| damaged("end"))?;
+                    // Only read `issued_at_ms` when the record states it; never compute it
+                    // from `expires_ms` (which would use a parent's start for a clamped child).
+                    let issued_ms = match rec.payload.get("issued_at_ms") {
+                        None | Some(JsonValue::Null) => None,
+                        Some(val) => {
+                            let start = val.as_u64().ok_or_else(|| damaged("start"))?;
+                            if start > expires_ms {
+                                return Err(PlaneError::ChainTampered(format!(
+                                    "session `{id}` starts after its end at seq {}",
+                                    rec.seq
+                                )));
                             }
-                        } else {
-                            None
-                        };
-                        if let Some((p, op)) = end_info {
-                            self.remove_unended_index(&p, op, child_key);
+                            Some(start)
+                        }
+                    };
+                    if let Some(proven_ms) = issued_ms {
+                        self.expire_through(proven_ms);
+                    }
+                    let peer = rec.payload.get("peer");
+                    let processes = peer.and_then(|peer| peer.get("processes")?.as_array());
+                    let processes = processes.into_iter().flatten();
+                    // Older `main` servers sized `next_session_seq` from `atlas.sessions.len() + 1`,
+                    // which could reuse a `session_id` after a failed write and restart. Archive the
+                    // earlier holder under a private key, drop its secret so old credentials cannot
+                    // hijack the new session, end its pre-existing children, and if the new session
+                    // was spawned by the earlier holder, link it to that archived parent.
+                    if let Some(old) = self.by_id.remove(id) {
+                        let archived_key = format!("\0reused:{id}:{}", rec.seq);
+                        if let Some(old_digest) = self.digest_by_id.remove(id) {
+                            self.by_digest.remove(&old_digest);
+                        }
+                        if !old.expired_for_good {
+                            self.unexpired_by_end
+                                .remove(&(old.expires_ms, id.to_owned()));
+                            self.unexpired_by_end
+                                .insert((old.expires_ms, archived_key.clone()));
+                        }
+                        if !old.ended
+                            && let Some(set) = self
+                                .unended_by_principal
+                                .get_mut(&(old.principal.clone(), old.operator))
+                            && set.remove(id)
+                        {
+                            set.insert(archived_key.clone());
+                        }
+                        if let Some(ref old_parent) = old.spawner
+                            && let Some(sibs) = self.children_of.get_mut(old_parent)
+                        {
+                            for sib in sibs {
+                                if sib == id {
+                                    *sib = archived_key.clone();
+                                }
+                            }
+                        }
+                        if let Some(children) = self.children_of.remove(id) {
+                            for child_key in &children {
+                                #[cfg(test)]
+                                self.replay_steps.bump();
+                                let end_info = if let Some(child) = self.lookup_mut(child_key) {
+                                    child.spawner = Some(archived_key.clone());
+                                    if !child.ended {
+                                        child.ended = true;
+                                        Some((child.principal.clone(), child.operator))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((p, op)) = end_info {
+                                    self.remove_unended_index(&p, op, child_key);
+                                }
+                            }
+                            self.children_of.insert(archived_key.clone(), children);
+                        }
+                        self.archived.insert(archived_key.clone(), old);
+                        if spawner.as_deref() == Some(id) {
+                            spawner = Some(archived_key);
                         }
                     }
-                    self.children_of.insert(archived_key.clone(), children);
-                }
-                self.archived.insert(archived_key.clone(), old);
-                if spawner.as_deref() == Some(id) {
-                    spawner = Some(archived_key);
-                }
-            }
-            let mut ancestor_expired = false;
-            if let Some(parent) = spawner.as_deref() {
-                for ancestor in self.line(parent) {
-                    expires_ms = expires_ms.min(ancestor.expires_ms);
-                    ancestor_expired |= ancestor.expired_for_good;
-                }
-            }
-            // A name has at most one live session per channel, so any earlier
-            // session of the same principal and channel is superseded for good.
-            if let Some(priors) = self
-                .unended_by_principal
-                .remove(&(rec.principal.clone(), operator))
-            {
-                for prior_key in priors {
-                    #[cfg(test)]
-                    self.replay_steps.bump();
-                    if let Some(prior) = self.lookup_mut(&prior_key) {
-                        prior.ended = true;
+                    let mut ancestor_expired = false;
+                    if let Some(parent) = spawner.as_deref() {
+                        for ancestor in self.line(parent) {
+                            expires_ms = expires_ms.min(ancestor.expires_ms);
+                            ancestor_expired |= ancestor.expired_for_good;
+                        }
                     }
+                    // A name has at most one live session per channel, so any earlier
+                    // session of the same principal and channel is superseded for good.
+                    if let Some(priors) = self
+                        .unended_by_principal
+                        .remove(&(rec.principal.clone(), operator))
+                    {
+                        for prior_key in priors {
+                            #[cfg(test)]
+                            self.replay_steps.bump();
+                            if let Some(prior) = self.lookup_mut(&prior_key) {
+                                prior.ended = true;
+                            }
+                        }
+                    }
+                    let session = Session {
+                        principal: rec.principal.clone(),
+                        spawner: spawner.clone(),
+                        operator,
+                        issued_ms,
+                        expires_ms,
+                        processes: processes.filter_map(Process::from_json).collect(),
+                        ended: false,
+                        expired_for_good: ancestor_expired,
+                    };
+                    if !ancestor_expired {
+                        self.unexpired_by_end.insert((expires_ms, id.to_owned()));
+                    }
+                    self.unended_by_principal
+                        .entry((rec.principal.clone(), operator))
+                        .or_default()
+                        .insert(id.to_owned());
+                    if let Some(parent) = spawner {
+                        self.children_of
+                            .entry(parent)
+                            .or_default()
+                            .push(id.to_owned());
+                    }
+                    self.by_digest.insert(digest.clone(), id.to_owned());
+                    self.digest_by_id.insert(id.to_owned(), digest.clone());
+                    self.by_id.insert(id.to_owned(), session);
+                }
+                Some(_) => {
+                    return Err(PlaneError::ChainTampered(format!(
+                        "invalid `secret_digest` in session record at seq {}",
+                        rec.seq
+                    )));
                 }
             }
-            let session = Session {
-                principal: rec.principal.clone(),
-                spawner: spawner.clone(),
-                operator,
-                issued_ms,
-                expires_ms,
-                processes: processes.filter_map(Process::from_json).collect(),
-                ended: false,
-                expired_for_good: ancestor_expired,
-            };
-            if !ancestor_expired {
-                self.unexpired_by_end.insert((expires_ms, id.to_owned()));
-            }
-            self.unended_by_principal
-                .entry((rec.principal.clone(), operator))
-                .or_default()
-                .insert(id.to_owned());
-            if let Some(parent) = spawner {
-                self.children_of
-                    .entry(parent)
-                    .or_default()
-                    .push(id.to_owned());
-            }
-            self.by_digest.insert(digest.to_owned(), id.to_owned());
-            self.digest_by_id.insert(id.to_owned(), digest.to_owned());
-            self.by_id.insert(id.to_owned(), session);
         } else if let Some(proven_ms) = proven_time_ms(rec) {
             self.expire_through(proven_ms);
         }
@@ -955,8 +994,14 @@ pub(crate) fn newcomer(
             )),
         },
     };
-    if !reply::is_name(principal) {
+    if principal.is_empty() || !reply::is_name(principal) {
         return Err(refuse("INVALID_ARGUMENT", "`principal` is not a name"));
+    }
+    if principal.starts_with("system/") {
+        return Err(refuse(
+            "INVALID_ARGUMENT",
+            "`principal` prefix `system/` is reserved for internal plane records",
+        ));
     }
     let Some(own) = secret("session")? else {
         return Err(refuse(
@@ -1967,6 +2012,115 @@ mod tests {
             sessions.replay_steps() <= 120_000,
             "replay step count must stay linear (got {})",
             sessions.replay_steps()
+        );
+    }
+
+    /// Stranger audit Part 3 (Finding 6): wrong-type `spawner`, missing/invalid `channel`,
+    /// wrong-type `secret_digest`, and backwards `rec.seq` must be refused with
+    /// `ChainTampered`, never silently dropping `spawner` or accepting damaged session records.
+    #[test]
+    fn stranger_p3_damaged_spawner_channel_digest_and_backwards_seq_refused() {
+        let mk_reg = |seq: u64, payload: JsonValue| WitnessRecord {
+            seq,
+            prev_hash: String::new(),
+            op_id: format!("op-{seq}"),
+            principal: "bob".into(),
+            kind: WitnessKind::SessionRegister,
+            payload,
+            record_hash: String::new(),
+        };
+
+        // (a) Wrong-type `spawner` (Int instead of null/string) must be refused, not dropped to None.
+        let bad_spawner = mk_reg(
+            1,
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_1")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(1)))),
+                ("spawner", JsonValue::Int(123)),
+                ("channel", JsonValue::str_val("agent")),
+                ("issued_at_ms", JsonValue::Int(NOW as i64)),
+                ("expires_ms", JsonValue::Int((NOW + LIFETIME_MS) as i64)),
+            ]),
+        );
+        assert!(
+            matches!(
+                Sessions::from_records(&[bad_spawner]),
+                Err(PlaneError::ChainTampered(_))
+            ),
+            "non-string non-null `spawner` must fail closed instead of becoming a root session"
+        );
+
+        // (b) Missing or invalid `channel` must be refused, not silently defaulted to agent.
+        for bad_chan in [
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_1")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(1)))),
+                ("issued_at_ms", JsonValue::Int(NOW as i64)),
+                ("expires_ms", JsonValue::Int((NOW + LIFETIME_MS) as i64)),
+            ]),
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_1")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(1)))),
+                ("channel", JsonValue::str_val("bogus")),
+                ("issued_at_ms", JsonValue::Int(NOW as i64)),
+                ("expires_ms", JsonValue::Int((NOW + LIFETIME_MS) as i64)),
+            ]),
+        ] {
+            let rec = mk_reg(1, bad_chan);
+            assert!(
+                matches!(
+                    Sessions::from_records(&[rec]),
+                    Err(PlaneError::ChainTampered(_))
+                ),
+                "missing or unknown `channel` must fail closed"
+            );
+        }
+
+        // (c) Non-string `secret_digest` must be refused, not silently ignored.
+        let bad_digest = mk_reg(
+            1,
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_1")),
+                ("secret_digest", JsonValue::Int(999)),
+                ("channel", JsonValue::str_val("agent")),
+                ("expires_ms", JsonValue::Int((NOW + LIFETIME_MS) as i64)),
+            ]),
+        );
+        assert!(
+            matches!(
+                Sessions::from_records(&[bad_digest]),
+                Err(PlaneError::ChainTampered(_))
+            ),
+            "non-string `secret_digest` must fail closed"
+        );
+
+        // (d) Backwards `rec.seq` must be refused instead of rewinding `applied_seq`.
+        let r5 = mk_reg(
+            5,
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_5")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(5)))),
+                ("channel", JsonValue::str_val("agent")),
+                ("issued_at_ms", JsonValue::Int(NOW as i64)),
+                ("expires_ms", JsonValue::Int((NOW + LIFETIME_MS) as i64)),
+            ]),
+        );
+        let r2 = mk_reg(
+            2,
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_2")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(2)))),
+                ("channel", JsonValue::str_val("agent")),
+                ("issued_at_ms", JsonValue::Int(NOW as i64)),
+                ("expires_ms", JsonValue::Int((NOW + LIFETIME_MS) as i64)),
+            ]),
+        );
+        assert!(
+            matches!(
+                Sessions::from_records(&[r5, r2]),
+                Err(PlaneError::ChainTampered(_))
+            ),
+            "backwards Witness seq must be refused"
         );
     }
 }

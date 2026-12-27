@@ -426,7 +426,7 @@ impl CrashRecord {
             }
         }
         if let Some(rid) = view.region_id {
-            fields.push(("region_id", JsonValue::Int(rid as i64)));
+            fields.push(("region_id", JsonValue::from(rid)));
         }
         if let Some(ref frames) = view.symbolized_frames {
             fields.push((
@@ -435,7 +435,7 @@ impl CrashRecord {
             ));
         }
         if let Some(seq) = view.witness_seq {
-            fields.push(("witness_seq", JsonValue::Int(seq as i64)));
+            fields.push(("witness_seq", JsonValue::from(seq)));
         }
         if let Some(ref priv_data) = view.private_payload {
             fields.push(("private_payload", JsonValue::str_val(priv_data)));
@@ -2611,24 +2611,15 @@ pub fn run_rel06_integrated(
     let all_passed = fos_644h7 && fos_qzqix;
     Ok(JsonValue::obj(vec![
         ("run", JsonValue::str_val(run_id)),
-        (
-            "attempt",
-            JsonValue::Int(
-                i64::try_from(attempt)
-                    .map_err(|_| PlaneError::InvalidInput("attempt overflow".into()))?,
-            ),
-        ),
+        ("attempt", JsonValue::from(attempt)),
         ("embedding", JsonValue::str_val("Hosted")),
         ("fos_644h7", JsonValue::Bool(fos_644h7)),
         ("fos_qzqix", JsonValue::Bool(fos_qzqix)),
         ("nested_harvest", CrashRecord::view_to_json(&nested_view)),
-        (
-            "egress_bytes",
-            JsonValue::Int(store.external_egress_bytes as i64),
-        ),
+        ("egress_bytes", JsonValue::from(store.external_egress_bytes)),
         (
             "harvested_count",
-            JsonValue::Int(store.harvested_count() as i64),
+            JsonValue::from(store.harvested_count() as u64),
         ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
@@ -2869,5 +2860,70 @@ mod unsettled_sync_tests {
             "full prefix table must return HarvestHistoryFull with recovery steps, got {err:?}"
         );
         fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    /// Stranger audit Part 4 (Finding 13): wide `u64` `region_id` / `witness_seq` (`> i64::MAX`)
+    /// must not wrap negative via `as i64` in `CrashRecord::view_to_json`.
+    #[test]
+    fn stranger_p4_wide_u64_region_and_seq_must_not_wrap_negative_in_crash_view() {
+        let wide_rid = (i64::MAX as u64) + 5;
+        let rec = sample_rec("crash-wide-0001", wide_rid);
+        let view = rec.view_for(ClearanceLevel::Operator);
+        let json = CrashRecord::view_to_json(&view);
+        assert_eq!(
+            json.get("region_id").and_then(JsonValue::as_u64),
+            Some(wide_rid),
+            "CrashRecord::view_to_json wrapped wide u64 region_id negative: {json:?}"
+        );
+        assert_eq!(
+            json.get("witness_seq").and_then(JsonValue::as_u64),
+            Some(wide_rid),
+            "CrashRecord::view_to_json wrapped wide u64 witness_seq negative: {json:?}"
+        );
+    }
+
+    /// #59286 missing behavioral test 2 (`crash.rs:1265`): after eviction,
+    /// `crash-svc-0001` and `crash-svc-1` must remain distinct names rather than
+    /// aliasing under the same evicted-harvest range key.
+    #[test]
+    fn behavior_59286_2_evicted_padded_and_unpadded_crash_ids_stay_distinct() {
+        let (dir, jail) = scratch_jail("59286-width");
+        let mut store = LocalCrashStore::open(&jail).unwrap();
+
+        let padded = sample_rec("crash-svc-0001", 1);
+        let unpadded = sample_rec("crash-svc-1", 2);
+        let blob_padded = SealedCrashBlob::seal(&padded, 0, "vault-key-1", "seed-pad");
+        store
+            .harvest_explicit_blob(BootSlot::SlotA, blob_padded.clone())
+            .unwrap();
+
+        // Evict `crash-svc-0001` out of the 256-entry hot window into evicted ranges.
+        for i in 1..=(MAX_RETAINED_CRASH_RECORDS + 1) {
+            let id = format!("crash-core-{i:04}");
+            let rec = sample_rec(&id, (i as u64) + 10);
+            let blob = SealedCrashBlob::seal(&rec, 0, "vault-key-1", &format!("seed-c-{i}"));
+            store.harvest_explicit_blob(BootSlot::SlotA, blob).unwrap();
+        }
+
+        assert!(store.is_harvested("crash-svc-0001"));
+        assert!(
+            !store.is_harvested("crash-svc-1"),
+            "evicted crash-svc-0001 aliased unharvested crash-svc-1"
+        );
+        let blob_unpadded = SealedCrashBlob::seal(&unpadded, 0, "vault-key-1", "seed-unpad");
+        let res = store.harvest_explicit_blob(BootSlot::SlotA, blob_unpadded.clone());
+        assert!(
+            res.is_ok(),
+            "crash-svc-1 must still harvest after crash-svc-0001 was evicted: {res:?}"
+        );
+        assert_eq!(
+            store.harvest_explicit_blob(BootSlot::SlotA, blob_padded),
+            Err(CrashError::AlreadyHarvested("crash-svc-0001".into()))
+        );
+        assert_eq!(
+            store.harvest_explicit_blob(BootSlot::SlotA, blob_unpadded),
+            Err(CrashError::AlreadyHarvested("crash-svc-1".into()))
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

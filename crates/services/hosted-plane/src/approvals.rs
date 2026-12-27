@@ -136,8 +136,8 @@ impl ApprovalChallenge {
                 JsonValue::str_val(&self.compensation_summary),
             ),
             ("presence_nonce", JsonValue::str_val(&self.presence_nonce)),
-            ("issued_at_ms", JsonValue::Int(self.issued_at_ms as i64)),
-            ("expires_at_ms", JsonValue::Int(self.expires_at_ms as i64)),
+            ("issued_at_ms", JsonValue::from(self.issued_at_ms)),
+            ("expires_at_ms", JsonValue::from(self.expires_at_ms)),
             (
                 "canonical_digest",
                 JsonValue::str_val(&self.canonical_digest),
@@ -155,7 +155,7 @@ pub fn receipt_of_vote(rec: &WitnessRecord) -> Option<JsonValue> {
     if rec.kind != WitnessKind::OpCommit || method != Some(VOTE) {
         return None;
     }
-    let mut receipt = vec![("witness_seq", JsonValue::Int(rec.seq as i64))];
+    let mut receipt = vec![("witness_seq", JsonValue::from(rec.seq))];
     for key in ["operation_id", "reviewer_id", "approved", "admitted_count"] {
         receipt.push((key, rec.payload.get(key)?.clone()));
     }
@@ -169,7 +169,7 @@ pub fn receipt_of_request(rec: &WitnessRecord) -> Option<JsonValue> {
     if rec.kind != WitnessKind::OpIntent || method != Some(CHALLENGE) {
         return None;
     }
-    let mut receipt = vec![("witness_seq", JsonValue::Int(rec.seq as i64))];
+    let mut receipt = vec![("witness_seq", JsonValue::from(rec.seq))];
     for key in [
         "operation_id",
         "proposer_id",
@@ -262,8 +262,8 @@ impl ApprovalVote {
             ),
             ("presence_nonce", JsonValue::str_val(&self.presence_nonce)),
             ("approved", JsonValue::Bool(self.approved)),
-            ("cast_at_ms", JsonValue::Int(self.cast_at_ms as i64)),
-            ("admitted_count", JsonValue::Int(admitted_count as i64)),
+            ("cast_at_ms", JsonValue::from(self.cast_at_ms)),
+            ("admitted_count", JsonValue::from(admitted_count as u64)),
         ])
     }
 }
@@ -390,6 +390,12 @@ impl ApprovalBroker {
     /// Take in one record. A vote is judged again in full, so a record that no
     /// version could have written is refused and never becomes an approval.
     pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        if self.applied_seq > 0 && rec.seq <= self.applied_seq {
+            return Err(PlaneError::ChainTampered(format!(
+                "approval record seq {} is not after applied_seq {}",
+                rec.seq, self.applied_seq
+            )));
+        }
         #[cfg(test)]
         self.replay_steps.bump();
         self.take_in(rec)?;
@@ -534,6 +540,28 @@ impl ApprovalBroker {
                     voters.insert(p.as_str());
                 }
             }
+        }
+        voters.len()
+    }
+
+    fn main_vote_count_with(&self, operation_id: &str, at_ms: u64, vote: &ApprovalVote) -> usize {
+        let mut voters = BTreeSet::new();
+        if let Some(votes) = self.admitted_votes.get(operation_id) {
+            for (p, exp) in votes {
+                if *exp >= at_ms {
+                    voters.insert(p.as_str());
+                }
+            }
+        }
+        if let Some(legacy) = self.legacy_votes.get(operation_id) {
+            for (p, exp) in legacy {
+                if *exp >= at_ms {
+                    voters.insert(p.as_str());
+                }
+            }
+        }
+        if vote.approved {
+            voters.insert(vote.reviewer.principal_id.as_str());
         }
         voters.len()
     }
@@ -695,7 +723,9 @@ impl ApprovalBroker {
                 };
                 let recorded_count = number("admitted_count")?;
                 if vote.reviewer.principal_id != rec.principal {
-                    return Err(damaged("the vote does not lead to its count".into()));
+                    return Err(damaged(
+                        "the vote principal does not match reviewer_id".into(),
+                    ));
                 }
                 let asked_by = self.challenge(&vote.operation_id).map(|ch| &ch.proposer_id);
                 if field("asked_by").is_some() && text("asked_by").ok().as_ref() != asked_by {
@@ -706,15 +736,17 @@ impl ApprovalBroker {
                         .map_err(|e| damaged(e.to_string()))?;
                 } else {
                     let had_legacy = self.legacy_votes.contains_key(&vote.operation_id);
-                    let admitted = self
-                        .submit_vote(&vote)
-                        .map_err(|e| damaged(e.to_string()))?;
-                    let main_count = self.main_vote_count(&vote.operation_id, vote.cast_at_ms);
+                    let (vote_expires_at_ms, admitted) =
+                        self.check_vote(&vote).map_err(|e| damaged(e.to_string()))?;
                     let count_ok = admitted as u64 == recorded_count
-                        || (had_legacy && main_count as u64 == recorded_count);
+                        || (had_legacy
+                            && self.main_vote_count_with(&vote.operation_id, vote.cast_at_ms, &vote)
+                                as u64
+                                == recorded_count);
                     if !count_ok {
                         return Err(damaged("the vote does not lead to its count".into()));
                     }
+                    self.insert_vote(&vote, vote_expires_at_ms);
                 }
             }
             (WitnessKind::SessionEvent, Some(SPEND)) => {
@@ -855,12 +887,9 @@ impl ApprovalBroker {
         self.challenges.insert(ch.operation_id.clone(), ch);
     }
 
-    /// Submit a presence-signed review vote:
-    /// - Rejects any change to the compensation summary or canonical challenge digest (`fos-2hpa`)!
-    /// - Rejects stale/replayed presence nonces (`fos-x5o8`)!
-    /// - Rejects self-review or proposer-controlled reviewers, while admitting an independent
-    ///   reviewer sharing only a neutral spawner (`fos-x5o8`)!
-    pub fn submit_vote(&mut self, vote: &ApprovalVote) -> Result<usize, ApprovalError> {
+    /// Validate a vote without mutating the broker and compute the resulting
+    /// `(challenge_expires_at_ms, admitted_count)`.
+    fn check_vote(&self, vote: &ApprovalVote) -> Result<(u64, usize), ApprovalError> {
         let ch = self.validate_vote_core(vote)?;
         if self.expired.contains(&vote.operation_id) {
             return Err(ApprovalError::ChallengeExpired {
@@ -868,22 +897,28 @@ impl ApprovalBroker {
                 now_ms: vote.cast_at_ms,
             });
         }
-        if self
-            .admitted_votes
-            .get(&vote.operation_id)
-            .is_some_and(|voters| {
-                voters
-                    .iter()
-                    .any(|(p, exp)| p == &vote.reviewer.principal_id && *exp >= vote.cast_at_ms)
-            })
-        {
+        let existing = self.admitted_votes.get(&vote.operation_id);
+        if existing.is_some_and(|voters| {
+            voters
+                .iter()
+                .any(|(p, exp)| p == &vote.reviewer.principal_id && *exp >= vote.cast_at_ms)
+        }) {
             return Err(ApprovalError::DependentReviewerRefused {
                 reviewer: vote.reviewer.principal_id.clone(),
                 reason: "reviewer already cast an admitted vote for this operation".into(),
             });
         }
+        let surviving = existing.map_or(0, |voters| {
+            voters
+                .iter()
+                .filter(|(_, exp)| *exp >= vote.cast_at_ms)
+                .count()
+        });
+        Ok((ch.expires_at_ms, surviving + usize::from(vote.approved)))
+    }
 
-        let vote_expires_at_ms = ch.expires_at_ms;
+    /// Commit a vote already validated by `check_vote`.
+    fn insert_vote(&mut self, vote: &ApprovalVote, vote_expires_at_ms: u64) -> usize {
         // Spend the presence nonce atomically so replay is impossible!
         self.spent_nonces.insert(vote.presence_nonce.clone());
         let count = {
@@ -904,7 +939,17 @@ impl ApprovalBroker {
             }
         }
         self.expire_through(vote.cast_at_ms);
-        Ok(count)
+        count
+    }
+
+    /// Submit a presence-signed review vote:
+    /// - Rejects any change to the compensation summary or canonical challenge digest (`fos-2hpa`)!
+    /// - Rejects stale/replayed presence nonces (`fos-x5o8`)!
+    /// - Rejects self-review or proposer-controlled reviewers, while admitting an independent
+    ///   reviewer sharing only a neutral spawner (`fos-x5o8`)!
+    pub fn submit_vote(&mut self, vote: &ApprovalVote) -> Result<usize, ApprovalError> {
+        let (vote_expires_at_ms, _) = self.check_vote(vote)?;
+        Ok(self.insert_vote(vote, vote_expires_at_ms))
     }
 
     /// The request for an approval, if it is known.
@@ -1066,19 +1111,17 @@ pub fn run_sec06_integrated(
     )
     .map_err(|e| PlaneError::Io(e.to_string()))?;
 
-    let attempt_i64 = i64::try_from(attempt)
-        .map_err(|_| PlaneError::InvalidInput("attempt exceeds i64::MAX".into()))?;
     let fos_x5o8 = puppet_refused && stale_refused && valid_admitted && replay_refused;
     let all_passed = fos_2hpa && fos_x5o8;
     Ok(JsonValue::obj(vec![
         ("run", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt_i64)),
+        ("attempt", JsonValue::from(attempt)),
         ("embedding", JsonValue::str_val("Hosted")),
         ("fos_2hpa", JsonValue::Bool(fos_2hpa)),
         ("fos_x5o8", JsonValue::Bool(fos_x5o8)),
         (
             "admitted_votes",
-            JsonValue::Int(broker.admitted_count("op-sec06-1") as i64),
+            JsonValue::from(broker.admitted_count("op-sec06-1") as u64),
         ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
@@ -1854,5 +1897,164 @@ mod tests {
             "replay step count must stay linear (got {})",
             broker.replay_steps()
         );
+    }
+
+    /// Stranger audit Part 3 (Finding 4): a refused `approval.vote` record must never
+    /// mutate `ApprovalBroker` before returning `Err(ChainTampered)` — it must never
+    /// grant an approval or burn the nonce! Also a backwards `rec.seq` must be refused
+    /// instead of rewinding `applied_seq`.
+    #[test]
+    fn stranger_p3_refused_vote_must_never_mutate_broker_or_grant_approval() {
+        let mut broker = ApprovalBroker::new();
+        broker.register_neutral_spawner("init.supervisor");
+        let eff = effect("config.commit");
+        let ch = broker.issue_challenge("op-1", "alice", &eff, "comp", "nonce-1", 10_000, 60_000);
+
+        // Damaged vote record: reviewer_id is "bob", but rec.principal is "eve" (wrong principal).
+        let bad_vote = record(
+            5,
+            "op-vote-bad",
+            "eve",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("approval.vote")),
+                ("operation_id", JsonValue::str_val("op-1")),
+                ("presented_compensation_summary", JsonValue::str_val("comp")),
+                (
+                    "signed_challenge_digest",
+                    JsonValue::str_val(&ch.canonical_digest),
+                ),
+                ("presence_nonce", JsonValue::str_val("nonce-1")),
+                ("reviewer_id", JsonValue::str_val("bob")),
+                (
+                    "controller_chain",
+                    JsonValue::Array(vec![JsonValue::str_val("console")]),
+                ),
+                ("spawner_id", JsonValue::str_val("init.supervisor")),
+                ("approved", JsonValue::Bool(true)),
+                ("cast_at_ms", JsonValue::Int(12_000)),
+                ("admitted_count", JsonValue::Int(1)),
+                ("asked_by", JsonValue::str_val("alice")),
+            ]),
+        );
+        assert!(
+            matches!(broker.apply(&bad_vote), Err(PlaneError::ChainTampered(_))),
+            "wrong rec.principal on approval.vote must fail with ChainTampered"
+        );
+        assert_eq!(
+            broker.admitted_count_at("op-1", 12_000),
+            0,
+            "refused approval.vote record mutated ApprovalBroker and granted an approval!"
+        );
+
+        // Genuine vote with nonce-1 must still succeed (nonce must not have been burned by refused record).
+        let good_vote = ApprovalVote {
+            operation_id: "op-1".into(),
+            presented_compensation_summary: "comp".into(),
+            signed_challenge_digest: ch.canonical_digest,
+            presence_nonce: "nonce-1".into(),
+            reviewer: ReviewerIdentity {
+                principal_id: "bob".into(),
+                controller_chain: vec!["console".into()],
+                spawner_id: "init.supervisor".into(),
+            },
+            approved: true,
+            cast_at_ms: 12_500,
+        };
+        assert_eq!(
+            broker.submit_vote(&good_vote),
+            Ok(1),
+            "refused vote record burned presence_nonce"
+        );
+
+        // Backwards Witness sequence number must be refused instead of rewinding applied_seq.
+        let r_hi = record(
+            10,
+            "op-hi",
+            "alice",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![]),
+        );
+        let r_lo = record(
+            3,
+            "op-lo",
+            "alice",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![]),
+        );
+        broker.apply(&r_hi).unwrap();
+        assert!(
+            matches!(broker.apply(&r_lo), Err(PlaneError::ChainTampered(_))),
+            "backwards rec.seq must be refused (applied_seq={})",
+            broker.applied_seq()
+        );
+    }
+
+    /// Stranger audit Part 4: wide `u64` approval timestamps (`> i64::MAX`) must serialize
+    /// losslessly in `to_record()` instead of wrapping negative via `as i64` and bricking replay.
+    #[test]
+    fn stranger_p4_wide_u64_approval_timestamps_must_not_wrap_negative_or_brick_replay() {
+        let wide_issued = (i64::MAX as u64) + 10;
+        let wide_expires = (i64::MAX as u64) + 20;
+        let mut broker = ApprovalBroker::new();
+        let eff = effect("config.commit");
+        let ch = broker.issue_challenge(
+            "op-wide",
+            "alice",
+            &eff,
+            "comp",
+            "nonce-wide",
+            wide_issued,
+            wide_expires,
+        );
+        let ch_json = ch.to_record();
+        assert_eq!(
+            ch_json.get("issued_at_ms").and_then(JsonValue::as_u64),
+            Some(wide_issued),
+            "issued_at_ms > i64::MAX wrapped negative in to_record(): {ch_json:?}"
+        );
+        let mut replayed = ApprovalBroker::new();
+        let rec = record(1, "op-wide", "alice", WitnessKind::OpIntent, ch_json);
+        assert!(
+            replayed.apply(&rec).is_ok(),
+            "wide u64 challenge timestamp bricked replay"
+        );
+    }
+
+    #[test]
+    fn refused_vote_with_wrong_admitted_count_never_mutates_broker() {
+        let mut broker = ApprovalBroker::new();
+        broker.register_neutral_spawner("init.supervisor");
+        let eff = effect("config.commit");
+        let ch = broker.issue_challenge("op-c", "alice", &eff, "comp", "nonce-c", 10_000, 60_000);
+        let vote = ApprovalVote {
+            operation_id: "op-c".into(),
+            presented_compensation_summary: "comp".into(),
+            signed_challenge_digest: ch.canonical_digest,
+            presence_nonce: "nonce-c".into(),
+            reviewer: ReviewerIdentity {
+                principal_id: "bob".into(),
+                controller_chain: vec!["console".into()],
+                spawner_id: "init.supervisor".into(),
+            },
+            approved: true,
+            cast_at_ms: 12_000,
+        };
+        // Valid vote, valid principal, valid asked_by, but tampered admitted_count=2 (real is 1).
+        let tampered = record(
+            5,
+            "op-vote-bad-count",
+            "bob",
+            WitnessKind::OpCommit,
+            vote.to_record("alice", 2),
+        );
+        assert!(
+            matches!(broker.apply(&tampered), Err(PlaneError::ChainTampered(_))),
+            "tampered admitted_count must fail closed"
+        );
+        assert_eq!(broker.admitted_count_at("op-c", 12_000), 0);
+        assert_eq!(broker.applied_seq(), 0);
+        // Nonce was not burned; genuine vote still succeeds.
+        assert_eq!(broker.submit_vote(&vote), Ok(1));
     }
 }

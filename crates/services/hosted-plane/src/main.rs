@@ -424,6 +424,7 @@ fn main() -> ExitCode {
                 {
                     break;
                 }
+                server.tick_expired_trial();
                 thread::sleep(Duration::from_millis(10));
             }
             let check_broken = server.broken_after_shutdown();

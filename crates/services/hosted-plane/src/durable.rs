@@ -53,10 +53,8 @@ impl From<Failure> for PlaneError {
     }
 }
 
-/// Make the names in the directory of `path` durable.
-pub(crate) fn sync_dir_of(path: &Path) -> io::Result<()> {
+fn sync_dir(dir: &Path) -> io::Result<()> {
     disk(DiskStep::SyncDir)?;
-    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     // The parent of a bare file name is empty and means the current directory.
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
@@ -64,6 +62,12 @@ pub(crate) fn sync_dir_of(path: &Path) -> io::Result<()> {
         dir
     };
     File::open(dir)?.sync_all()
+}
+
+/// Make the names in the directory of `path` durable.
+pub(crate) fn sync_dir_of(path: &Path) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    sync_dir(dir)
 }
 
 /// Remove what this process made for itself, such as a temporary file. It is not
@@ -200,23 +204,238 @@ pub(crate) fn sync_tree(dir: &Path, go_on: GoOn<'_>) -> io::Result<()> {
 /// three names are in one directory.
 pub(crate) fn replace_dir(stage: &Path, dest: &Path, old: &Path) -> Result<(), Failure> {
     sync_tree(stage, &|| Ok(())).map_err(Failure::Unchanged)?;
-    let replaces = fs::symlink_metadata(dest).is_ok();
+    let replaces = match fs::symlink_metadata(dest) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(Failure::Unchanged(e)),
+    };
     if replaces {
-        fs::rename(dest, old).map_err(Failure::Unchanged)?;
+        disk(DiskStep::Rename)
+            .and_then(|()| fs::rename(dest, old))
+            .map_err(Failure::Unchanged)?;
     }
     if let Err(e) = disk(DiskStep::Rename).and_then(|()| fs::rename(stage, dest)) {
-        return Err(match replaces.then(|| fs::rename(old, dest)) {
-            Some(Err(back)) => Failure::Unsettled(io::Error::other(format!(
+        if !replaces {
+            return Err(Failure::Unchanged(e));
+        }
+        if let Err(back) = disk(DiskStep::Rename).and_then(|()| fs::rename(old, dest)) {
+            return Err(Failure::Unsettled(io::Error::other(format!(
                 "{e}, and what was there before could not be put back: {back}"
-            ))),
-            _ => Failure::Unchanged(e),
-        });
+            ))));
+        }
+        if let Err(sync_err) = sync_dir_of(dest) {
+            return Err(Failure::Unsettled(io::Error::other(format!(
+                "{e}, and syncing the restored directory failed: {sync_err}"
+            ))));
+        }
+        return Err(Failure::Unchanged(e));
     }
     sync_dir_of(dest).map_err(Failure::Unsettled)?;
     if replaces {
         discard(old);
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoneLeftover {
+    Old,
+    Stage,
+}
+
+struct ParsedLeftover<'a> {
+    kind: ZoneLeftover,
+    zone: &'a str,
+    pid: u64,
+    seq: u64,
+}
+
+/// Parse `.old-<zone>-<pid>-<seq>` or `.stage-<zone>-<pid>-<seq>`, splitting `<pid>` and `<seq>`
+/// from the right so hyphenated zone names (such as `zone-0`) recover cleanly.
+fn parse_zone_leftover(name: &str) -> Option<ParsedLeftover<'_>> {
+    let (kind, rest) = name
+        .strip_prefix(".old-")
+        .map(|rest| (ZoneLeftover::Old, rest))
+        .or_else(|| {
+            name.strip_prefix(".stage-")
+                .map(|rest| (ZoneLeftover::Stage, rest))
+        })?;
+    let (rest, seq_str) = rest.rsplit_once('-')?;
+    let (zone, pid_str) = rest.rsplit_once('-')?;
+    if seq_str.is_empty()
+        || pid_str.is_empty()
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let seq = seq_str.parse::<u64>().ok()?;
+    let pid = pid_str.parse::<u64>().ok()?;
+    if zone.is_empty()
+        || zone.starts_with('.')
+        || zone.contains('/')
+        || zone.contains('\\')
+        || zone.contains('\0')
+    {
+        return None;
+    }
+    Some(ParsedLeftover {
+        kind,
+        zone,
+        pid,
+        seq,
+    })
+}
+
+pub(crate) fn format_ambiguous_zone(zone: &str, candidates: &[String]) -> String {
+    format!(
+        "zone `{zone}` is missing with .old leftovers from multiple processes ({}); rename the copy that you want to {zone}, and move the others out of zones/",
+        candidates.join(", ")
+    )
+}
+
+pub(crate) fn format_ambiguous_zones(
+    ambiguous: &std::collections::BTreeMap<String, Vec<String>>,
+) -> String {
+    ambiguous
+        .iter()
+        .map(|(zone, candidates)| format_ambiguous_zone(zone, candidates))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Settle `.old-<zone>-<pid>-<seq>` and `.stage-<zone>-<pid>-<seq>` leftover directories
+/// in `zones_dir` while the caller holds the `WorkspaceLock` on `zones_dir`.
+///
+/// Decides strictly by what is on disk (never by directory mtime or log state):
+/// - Non-directory entries (regular files or symlinks) are never leftovers and stay untouched.
+/// - No `<zone>` present and `.old-<zone>-*` all share one PID: move the highest numeric `<seq>`
+///   back to `<zone>` and discard any lower-seq leftovers for that zone.
+/// - No `<zone>` present and `.old-<zone>-*` come from different PIDs: leave every leftover of
+///   that zone in place, restore none, and report that zone in the returned map so callers refuse
+///   only that zone while letting unrelated zones proceed.
+/// - `<zone>` present: discard all `.old-<zone>-*` directories.
+/// - Discard `.stage-<zone>-*` directories for all non-ambiguous zones.
+pub(crate) fn settle_zone_leftovers_locked(
+    zones_dir: &Path,
+    _lock: &crate::workflow::WorkspaceLock,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, Failure> {
+    struct OldCandidate {
+        pid: u64,
+        seq: u64,
+        path: PathBuf,
+        name: String,
+    }
+
+    let mut old_by_zone: std::collections::BTreeMap<String, Vec<OldCandidate>> =
+        std::collections::BTreeMap::new();
+    let mut stages: Vec<(String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(zones_dir).map_err(Failure::Unchanged)?;
+    for entry in entries {
+        let entry = entry.map_err(Failure::Unchanged)?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(parsed) = parse_zone_leftover(name) else {
+            continue;
+        };
+        let path = entry.path();
+        let is_real_dir = match fs::symlink_metadata(&path) {
+            Ok(meta) => !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(Failure::Unchanged(e)),
+        };
+        if !is_real_dir {
+            continue;
+        }
+        match parsed.kind {
+            ZoneLeftover::Old => {
+                old_by_zone
+                    .entry(parsed.zone.to_owned())
+                    .or_default()
+                    .push(OldCandidate {
+                        pid: parsed.pid,
+                        seq: parsed.seq,
+                        path,
+                        name: name.to_owned(),
+                    });
+            }
+            ZoneLeftover::Stage => {
+                stages.push((parsed.zone.to_owned(), path));
+            }
+        }
+    }
+    if old_by_zone.is_empty() && stages.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut touched = false;
+    let mut ambiguous: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (zone, mut olds) in old_by_zone {
+        let dest = zones_dir.join(&zone);
+        let dest_exists = match fs::symlink_metadata(&dest) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(Failure::Unchanged(e)),
+        };
+        if !dest_exists {
+            let first_pid = olds[0].pid;
+            if olds.iter().any(|c| c.pid != first_pid) {
+                olds.sort_by_key(|c| (c.pid, c.seq));
+                let names: Vec<String> = olds.into_iter().map(|c| c.name).collect();
+                ambiguous.insert(zone, names);
+                continue;
+            }
+            olds.sort_by_key(|c| c.seq);
+            if let Some(restore) = olds.pop() {
+                rename(&restore.path, &dest)?;
+                touched = true;
+            }
+        }
+        for stale_old in olds {
+            discard(&stale_old.path);
+            touched = true;
+        }
+    }
+    for (zone, stage) in stages {
+        if ambiguous.contains_key(&zone) {
+            continue;
+        }
+        discard(&stage);
+        touched = true;
+    }
+    if touched {
+        sync_dir(zones_dir).map_err(Failure::Unsettled)?;
+    }
+    Ok(ambiguous)
+}
+
+/// Settle zone replacement leftovers in `zones_dir` if it is a real directory and no
+/// other plane holds the `WorkspaceLock` on `zones_dir`.
+/// - Missing or non-directory `zones_dir` (e.g. a regular file or symlink in the user's
+///   workspace): nothing to clean up, returns `Ok(())`.
+/// - Locked by another plane: cleans nothing up and returns `Ok(())`.
+pub(crate) fn settle_zone_leftovers(zones_dir: &Path) -> Result<(), Failure> {
+    match fs::symlink_metadata(zones_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Failure::Unchanged(e)),
+    }
+    match crate::workflow::try_lock_dir(zones_dir) {
+        Ok(None) => Ok(()),
+        Ok(Some(lock)) => {
+            let ambiguous = settle_zone_leftovers_locked(zones_dir, &lock)?;
+            if !ambiguous.is_empty() {
+                return Err(Failure::Unchanged(io::Error::other(
+                    format_ambiguous_zones(&ambiguous),
+                )));
+            }
+            Ok(())
+        }
+        Err(e) => Err(Failure::Unchanged(io::Error::other(e.to_string()))),
+    }
 }
 
 /// Create a directory and the missing ones above it, each durable in its parent.
@@ -358,6 +577,203 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Part B: catches `replace_dir` (1) returning `Unchanged` without syncing the
+    /// parent directory after rolling back `old -> dest`, (2) treating non-NotFound
+    /// `symlink_metadata(dest)` errors (such as `ENOTDIR`) as "dest does not exist",
+    /// and verifies every cut position settles cleanly via `settle_zone_leftovers`.
+    #[test]
+    fn part_b_replace_dir_syncs_rollback_and_propagates_metadata_errors() {
+        use crate::witness::settle_tests::all_failed;
+
+        let dir = place("partb-replace");
+        let (stage, dest, old) = (
+            dir.join(".stage-zone-0-42-1"),
+            dir.join("zone-0"),
+            dir.join(".old-zone-0-42-1"),
+        );
+
+        // (1a) Second rename fails, rollback `old -> dest` AND rollback `sync_dir_of` succeed ->
+        //      returns `Unchanged` with `dest` restored and durable.
+        create_dirs(&dest).unwrap();
+        fs::write(dest.join("f"), "old").unwrap();
+        create_dirs(&stage).unwrap();
+        fs::write(stage.join("f"), "new").unwrap();
+        fail_after(1, &[Rename]);
+        let failure = replace_dir(&stage, &dest, &old).unwrap_err();
+        fail(&[]);
+        assert!(!unsettled(failure));
+        assert_eq!(text(&dest.join("f")), "old");
+        discard(&stage);
+
+        // (1b) Second rename fails, rollback `old -> dest` succeeds, rollback `sync_dir_of` fails ->
+        //      must report `Unsettled` (a power cut could still leave `dest` away), never `Unchanged`.
+        create_dirs(&stage).unwrap();
+        fs::write(stage.join("f"), "new").unwrap();
+        fail_after(1, &[Rename, SyncDir]);
+        let failure = replace_dir(&stage, &dest, &old).unwrap_err();
+        fail(&[]);
+        assert!(
+            all_failed(),
+            "rollback must call sync_dir_of(dest) after restoring old -> dest"
+        );
+        assert!(
+            unsettled(failure),
+            "failed sync_dir_of after rollback must return Unsettled, not Unchanged"
+        );
+        assert_eq!(text(&dest.join("f")), "old");
+        discard(&stage);
+
+        // (1c) Cut between `dest -> old` and `stage -> dest` (both 2nd rename and rollback fail):
+        //      leaves `.old-zone-0-42-1` and `.stage-zone-0-42-1` with NO `zone-0`.
+        //      `settle_zone_leftovers` must put `.old-*` back at `zone-0` and discard `.stage-*`.
+        create_dirs(&stage).unwrap();
+        fs::write(stage.join("f"), "new").unwrap();
+        fail_after(1, &[Rename, Rename]);
+        let failure = replace_dir(&stage, &dest, &old).unwrap_err();
+        fail(&[]);
+        assert!(all_failed());
+        assert!(unsettled(failure));
+        assert!(!dest.exists() && old.is_dir() && stage.is_dir());
+        settle_zone_leftovers(&dir).unwrap();
+        assert_eq!(text(&dest.join("f")), "old");
+        assert_eq!(names(&dir), ["zone-0"]);
+
+        // (1d) Cut after `stage -> dest` before `discard(old)` (`sync_dir_of` fails):
+        //      leaves `zone-0` ("new") AND `.old-zone-0-42-1` ("old").
+        //      `settle_zone_leftovers` must keep `zone-0` ("new") and discard `.old-*`.
+        create_dirs(&stage).unwrap();
+        fs::write(stage.join("f"), "new").unwrap();
+        fail_after(1, &[SyncDir]);
+        let failure = replace_dir(&stage, &dest, &old).unwrap_err();
+        fail(&[]);
+        assert!(unsettled(failure));
+        assert!(dest.is_dir() && old.is_dir());
+        settle_zone_leftovers(&dir).unwrap();
+        assert_eq!(text(&dest.join("f")), "new");
+        assert_eq!(names(&dir), ["zone-0"]);
+
+        // (2) Non-NotFound metadata error (`ENOTDIR` because parent is a regular file) must fail
+        //     before attempting any rename, instead of being treated as `replaces = false`.
+        create_dirs(&stage).unwrap();
+        fs::write(stage.join("f"), "new").unwrap();
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "not-a-dir").unwrap();
+        let bad_dest = blocker.join("zone");
+        fail(&[Rename]);
+        let err = replace_dir(&stage, &bad_dest, &old).unwrap_err();
+        let hit_rename = all_failed();
+        fail(&[]);
+        assert!(
+            !hit_rename,
+            "non-NotFound symlink_metadata error must fail before rename: {err}"
+        );
+        assert!(!unsettled(err));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Part B review #1: catches `settle_zone_leftovers` deciding by directory mtime
+    /// (which restores a half-deleted older `.old-*` touched last by failed `discard`),
+    /// comparing sequence numbers lexicographically (`10 < 9`), or guessing across
+    /// different PIDs instead of leaving all candidates intact and reporting an error.
+    #[test]
+    fn part_b_review_1_numeric_seq_not_mtime_and_multi_pid_ambiguous() {
+        let dir = place("partb-rev1");
+
+        // (a) Same PID, older seq #3 half-deleted and touched LAST, newer seq #4 complete.
+        let old3 = dir.join(".old-zone-0-999-3");
+        let old4 = dir.join(".old-zone-0-999-4");
+        create_dirs(&old4).unwrap();
+        fs::write(old4.join("keep"), "complete-4").unwrap();
+        create_dirs(&old3).unwrap();
+        fs::write(old3.join("half"), "stale-3").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        // Simulate partial `discard` touching old3's mtime after old4.
+        fs::write(old3.join("tmp"), "x").unwrap();
+        fs::remove_file(old3.join("tmp")).unwrap();
+        settle_zone_leftovers(&dir).unwrap();
+        assert_eq!(
+            text(&dir.join("zone-0/keep")),
+            "complete-4",
+            "must restore highest numeric seq (4), never older half-deleted seq (3) by mtime"
+        );
+        assert_eq!(names(&dir), ["zone-0"]);
+
+        // (b) Same PID, numeric seq 10 > 9 even though "10" < "9" lexicographically and 9 touched last.
+        fs::remove_dir_all(dir.join("zone-0")).unwrap();
+        let old9 = dir.join(".old-zone-0-999-9");
+        let old10 = dir.join(".old-zone-0-999-10");
+        create_dirs(&old10).unwrap();
+        fs::write(old10.join("v"), "seq-10").unwrap();
+        create_dirs(&old9).unwrap();
+        fs::write(old9.join("v"), "seq-9").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(old9.join("touch"), "x").unwrap();
+        fs::remove_file(old9.join("touch")).unwrap();
+        settle_zone_leftovers(&dir).unwrap();
+        assert_eq!(text(&dir.join("zone-0/v")), "seq-10");
+        assert_eq!(names(&dir), ["zone-0"]);
+
+        // (c) Different PIDs with no `zone-x`: must refuse to guess, leave both in place, report error.
+        let p1 = dir.join(".old-zone-x-100-5");
+        let p2 = dir.join(".old-zone-x-200-6");
+        create_dirs(&p1).unwrap();
+        fs::write(p1.join("v"), "pid-100").unwrap();
+        create_dirs(&p2).unwrap();
+        fs::write(p2.join("v"), "pid-200").unwrap();
+        let err = settle_zone_leftovers(&dir).unwrap_err();
+        assert!(
+            !dir.join("zone-x").exists(),
+            "multi-PID leftovers must not restore any candidate: {err}"
+        );
+        assert!(
+            p1.is_dir() && p2.is_dir(),
+            "both multi-PID leftovers must stay"
+        );
+        assert_eq!(text(&p1.join("v")), "pid-100");
+        assert_eq!(text(&p2.join("v")), "pid-200");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Part B review #4: catches `settle_zone_leftovers` deleting or restoring regular
+    /// files or symlinks that happen to match `.stage-*` or `.old-*` naming.
+    #[test]
+    fn part_b_review_4_non_directory_entries_stay_untouched() {
+        let dir = place("partb-rev4");
+        let target = dir.join("precious-dir");
+        create_dirs(&target).unwrap();
+        fs::write(target.join("keep"), "mine").unwrap();
+
+        let stage_file = dir.join(".stage-a-1-2");
+        let stage_link = dir.join(".stage-a-1-3");
+        let old_file = dir.join(".old-b-1-2");
+        let old_link = dir.join(".old-b-1-3");
+        fs::write(&stage_file, "user-stage-file").unwrap();
+        std::os::unix::fs::symlink(&target, &stage_link).unwrap();
+        fs::write(&old_file, "user-old-file").unwrap();
+        std::os::unix::fs::symlink(&target, &old_link).unwrap();
+
+        settle_zone_leftovers(&dir).unwrap();
+
+        assert_eq!(text(&stage_file), "user-stage-file");
+        assert!(
+            fs::symlink_metadata(&stage_link)
+                .expect("stage symlink must stay")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(text(&old_file), "user-old-file");
+        assert!(
+            fs::symlink_metadata(&old_link)
+                .expect("old symlink must stay")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!dir.join("a").exists() && !dir.join("b").exists());
+        assert_eq!(text(&target.join("keep")), "mine");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn fos_zckc7_7_a_wrong_or_missing_place_changes_nothing() {
         let dir = place("wrong");
@@ -431,7 +847,7 @@ mod tests {
             // The working directory of one comparison, which must not exist before, and a lock.
             ("shadow", include_str!("shadow.rs"), 2),
             // The logs and their slots. Each place that can make one syncs its name.
-            ("witness", include_str!("witness.rs"), 9),
+            ("witness", include_str!("witness.rs"), 8),
             // The lock of a server.
             ("workflow", include_str!("workflow.rs"), 1),
         ];

@@ -42,6 +42,11 @@ anti-vacuity verifier controls (`crates/services/hosted-plane/src/audit.rs`).
 - Paths are compared without their case, because the disk of a Mac takes `A` and `a` for one file. An
   absolute path below the workspace of the server means the same file as its `/workspace` name.
 - A service is named by the digest of its token. No record or reply holds the token itself.
+- Mail is scoped to the `(principal, session_id)` that admitted it. Socket callers see only mail
+  admitted under their own session in `audit.checkpoint`, `audit.cert.use`, `audit.cert.non-use`,
+  and `audit.record`, and carry an explicit `/mail` scope gap (`mail_not_visible_across_sessions`)
+  so `/mail` non-use is withheld rather than inferred from redaction (`plan §22.12`). The local
+  profile owner retains the full log.
 - Every reply says what it covers under `covers`: no reads, and no changes made past this server.
 
 ## Invariants

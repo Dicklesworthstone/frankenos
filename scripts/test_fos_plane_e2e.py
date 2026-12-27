@@ -3339,7 +3339,7 @@ def main() -> int:
                     r_rev_imp = run_fos(fos_bin, nerve_sock, "fos config import-view resolv.conf 'nameserver 8.8.8.8'")
                     if r_rev_imp.returncode != 5 or "GENERATED_VIEW_READ_ONLY" not in r_rev_imp.stderr:
                         errors.append(f"config reverse import negative failed: {r_rev_imp.stderr!r}")
-                    r_tr = run_approved(fos_bin, nerve_sock, f"fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {head1} --deadline-tick 100 --actor admin:net && fos config trial-eval 101 --withhold --actor admin:net")
+                    r_tr = run_approved(fos_bin, nerve_sock, f"fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {head1} --window-ms 60000 --actor admin:net && fos config trial-eval --withhold --actor admin:net")
                     if r_tr.returncode != 0 or "outcome=reverted revision=3" not in r_tr.stdout:
                         errors.append(f"config trial revert failed: {r_tr.stdout!r} {r_tr.stderr!r}")
                     r_rb = run_approved(fos_bin, nerve_sock, "fos config rollback 0 --actor admin:sys")
