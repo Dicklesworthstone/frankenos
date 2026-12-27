@@ -416,8 +416,7 @@ OBSERVATIONS |= {
 G1 = {
     probe.case: {name: re.escape(f"{count} {step} {value}")
                  for name, (count, step, value) in probe.observations.items()}
-    for probe in (*g1.FINALIZER_PROBES, *g1.PROBES[34],
-                  *(p for p in g1.PROBES[25] if p.fixture == "nuc03_smp_lab"))
+    for invariant in (25, 34) for probe in g1.PROBES[invariant]
 }
 SEEDS = {
     LAB[2]: {f"{name} of {kind}": seeds for kind in ("Whole", "Shared")

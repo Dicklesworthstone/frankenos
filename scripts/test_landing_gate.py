@@ -461,6 +461,46 @@ class Landing(unittest.TestCase):
             self.assertEqual(judge(row, None), expected)
             self.assertEqual(judge(partial, None), expected)
 
+    def test_g1_finalizers_need_scheduler_service_and_separate_faults(self):
+        service, admission, credit, priority, faults = g1.FINALIZER_PROBES
+        self.assertEqual(g1.PROBES[25][-5:], list(g1.FINALIZER_PROBES))
+        self.assertEqual(sum(len(p.observations) for p in g1.PROBES[25]), 20)
+        values = {
+            **{f"cleanup-{cpu}-2": (10, 0, "45499990,5000000,40499990,10,FinalizerOvercommitted")
+               for cpu in ("Whole", "Shared")},
+            **{f"cleanup-{cpu}-{p}": (10, 0, "8000006,5000000,3000006,10,FinalizerOvercommitted")
+               for cpu in ("Whole", "Shared") for p in (6, 7)},
+            "cleanup-admission": (4, 0, "FinalizerOvercommitted,FinalizerOvercommitted,true,FinalizerOvercommitted"),
+            "cleanup-wide": (9, 0, "3"),
+            "cleanup-credit": (3, 0, "FinalizerOvercommitted,FinalizerOvercommitted,true,"
+                                     "FinalizerOvercommitted,FinalizerOvercommitted,true"),
+            "cleanup-priority": (4, 0, "false,InvalidPriority,false,true,90000"),
+            "storm-Sleepy": (1, 1, "late"), "storm-Early": (1, 1, "late"),
+            "storm-Lazy": (2, 2, "idle"), "storm-Long": (1, 1, "ceiling"),
+        }
+
+        def verdict(probe, samples, terminal=("ok",), binding="bound"):
+            return g1.check_probe(probe, samples, list(terminal), gate.PASS, binding)["verdict"]
+
+        for probe in (service, admission, credit, priority, faults):
+            self.assertEqual(verdict(probe, values), gate.PASS)
+            self.assertEqual(verdict(probe, values, ()), gate.MISSING)
+            self.assertEqual(verdict(probe, values, binding=None), gate.MISSING)
+            self.assertEqual(verdict(probe, values, ("ok", "ok")), gate.FAIL)
+            for name in probe.observations:
+                count, step, value = values[name]
+                self.assertEqual(verdict(probe, {name: (count, step, "wrong")}), gate.FAIL)
+                self.assertEqual(verdict(probe, dict(values, **{name: (0, 0, value)})), gate.MISSING)
+        for probe, key in ((admission, "cleanup-wide"), (credit, "cleanup-credit")):
+            count, step, value = values[key]
+            samples = values.copy()
+            del samples[key]
+            self.assertEqual(verdict(probe, samples), gate.MISSING)
+            self.assertEqual(verdict(probe, samples | {key: (count - 1, step, value)}), gate.FAIL)
+        self.assertEqual(verdict(faults, {"storm-Long": (1, 0, "ceiling")}), gate.FAIL)
+        self.assertEqual(verdict(service, {"cleanup-Shared-2": values["cleanup-Shared-6"]}), gate.FAIL)
+        self.assertEqual(verdict(faults, {"storm-Early": values["storm-Lazy"]}), gate.FAIL)
+
     def test_g1_observations_are_scoped_to_run_test_and_subject(self):
         probe = g1.PROBES[11][0]
         clean = "row=g1-observation r wx-sealed 3 0 clean"
@@ -557,7 +597,7 @@ class Landing(unittest.TestCase):
 
         # One cancel waiter can be bypassed twice. Either implementation
         # must detect the third turn, even if the other one never ran.
-        bound, campaigns = g1.PROBES[25]
+        bound, campaigns, *finalizers = g1.PROBES[25]
         def replay(probe, rows):
             return g1.check_probe(probe, rows, ["ok"], gate.PASS, "h")["verdict"]
 
@@ -655,7 +695,12 @@ class Landing(unittest.TestCase):
                 self.assertEqual(replay(bound, {label: wrong}), gate.FAIL)
             observed_turns[label] = (3, 3, "Starvation-0")
         self.assertEqual(replay(bound, observed_turns), gate.PASS)
-        self.assertIn(25, g1.REMAINING)  # The finalizer contract is separate.
+        # A clean cancellation campaign alone must still leave INV-25 unrun.
+        self.assertEqual(len(finalizers), 5)
+        lanes_only = observed_turns | lanes
+        self.assertEqual(g1.verdict([replay(p, lanes_only) for p in g1.PROBES[25]]), gate.MISSING)
+        self.assertTrue(all(replay(p, lanes_only) == gate.MISSING for p in finalizers))
+        self.assertNotIn(25, g1.REMAINING)
 
         donation = g1.PROBES[34][0]
         charge = {"donation-cost": (1, 0, "50,7,1500000,1500000"),

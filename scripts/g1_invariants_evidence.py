@@ -398,10 +398,13 @@ FINALIZER_PROBES = (
     Probe("fos-nucleus-sched-test", "finalizers",
           "fos_lwt2_only_the_group_that_asks_for_too_much_is_refused", {
         "cleanup-admission": (4, 0, "FinalizerOvercommitted,FinalizerOvercommitted,true,FinalizerOvercommitted"),
+        # Three weights, each with three oversized requests and an exact fill.
         "cleanup-wide": (9, 0, "3"),
     }),
     Probe("fos-nucleus-sched-test", "finalizers",
           "fos_lwt2_work_done_early_still_costs_the_part_of_its_group", {
+        # Three long repayments. A refused weight change preserves the old
+        # fraction. An accepted change starts at zero under the new divisor.
         "cleanup-credit": (
             3, 0, "FinalizerOvercommitted,FinalizerOvercommitted,true,FinalizerOvercommitted,FinalizerOvercommitted,true"
         ),
@@ -460,6 +463,7 @@ PROBES = {
             # scheduler's own inbox cases.
             "lanes-Whole": (152, 0, "29"), "lanes-Shared": (152, 0, "33"),
         }),
+        *FINALIZER_PROBES,
     ],
     27: [Probe("fos-frame-api-test", "frm05_frm17",
                "fos_b8s5_typed_transitions_and_retirement_tokens_4k_and_16k", {
@@ -522,7 +526,6 @@ REMAINING = {
     17: "STO.10 filesystem and STA.01 Witness protected crash profiles",
     21: "all served Nerve methods and preview mutation control",
     24: "NUC.19 guard and M19 descriptor control",
-    25: "NUC.03 finalizer priority, service floor, admission and contention cap",
     27: "M17 CPU retirement",
     28: "M3, NUC.07 and region close census",
     31: "NUC.09 sticky writeback faults on every holder, M4",
