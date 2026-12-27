@@ -213,7 +213,16 @@ impl Machine for Memory {
         if number < self.records.len() {
             self.base + number as u64 * PAGE_SIZE_4K
         } else {
-            code()[number - self.records.len()]
+            // No index: the core gets here through pointers, so a panic would count for the stack of every
+            // thread. No program gets a page with a number that does not exist, because `Spaces::install`
+            // asks for its record first, which stops there. The kernel can write to neither page.
+            debug_assert!(number - self.records.len() < CODE, "page {number}");
+            let [program, gateway] = code();
+            if number == self.records.len() {
+                program
+            } else {
+                gateway
+            }
         }
     }
 
