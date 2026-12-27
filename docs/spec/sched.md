@@ -713,13 +713,15 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   and independent expected waiter and packet sequences.
 * `fos-7dr8`: race remote `MpscInbox` wake against queue removal and idle entry;
   require exactly one runnable instance and eventual dispatch, and verify the
-  oracle catches a seeded duplicate instance.
+  oracle catches a seeded duplicate instance. A wake stays in the queue of the last CPU
+  if the only idle CPU is neither near that one nor on the home node.
 * `fos-dej1`: queue a PI-boosted holder, cancel-lane thread, and two timed
   deadlines; verify effective priority, then `Cancel` -> `Timed` (EDF) -> `Ready`,
   and reject a seeded out-of-order dispatch. Threads with a budget ceiling below their
   level, with and without a boost, take their turns by the same rules. For each pair of
   lanes at one level, only a cancellation takes the CPU before the slice is over, and only
-  from a `Ready` thread.
+  from a `Ready` thread. Time that a holder spends at a lent level costs its own budget and
+  counts for its own group, and nothing of it falls on the thread that waits for the lock.
 * `fos-htx4`: run skewed thread counts `(97, 1, 1, 1)` vs `(1, 1, 1, 1)` across
   four CPUs for two equal-weight groups; verify machine-wide share lag stays
   within bound under capped-demand weight division. Repeat with pinned groups on
@@ -743,6 +745,21 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   phases of changing and of constant demand. Judge every step. Each of the four
   history oracles must catch its own planted defect: the scheduler is given a
   different deadline, lane, weight or grant than the judge.
+  In phases of constant demand one CPU can have up to 24 threads of a group, and in one
+  seed the thread counts are those of `fos-htx4`. A scheduler for which a group counts once
+  for each of its threads must be caught by its share alone. The machine clocks repair the
+  totals of a division by runnable threads (§8.3), so the totals do not show that mistake.
+  Where all groups have work on the same CPUs, the judge therefore also compares what each
+  of these CPUs does for each group. It must catch a scheduler that gives every group its
+  whole share on the wrong CPUs.
+  One thread in six serves a call on the budget of a caller (`FOS-INV-34`). The judge keeps
+  the caller's time, the server's reserve and the debt. It must catch a scheduler that takes
+  the caller's time for the server's own and throttles the server.
+  With `Scheduler` one group may use one slot in half of the seeds and two in the others. For
+  a single slot the judge follows step 6 of the dispatch order: a thief takes the thread whose
+  turn it would be there, leaves the slot if that one has to stay, and its theft counts as a
+  turn of the owner. `SchedCore` hands slots round among the CPUs. The races judge its cap, the
+  generations of a slot, sleeping CPUs and the wait in a crowd, but not the order of the round.
   In campaign `nap` one thread goes first, sleeps after a moment and comes back soon, so
   that it cuts the turns of the others short. The judge counts there, as in every campaign,
   how many whole turns the others have while a thread waits for one. This count knows
@@ -768,11 +785,15 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   change over at each point that it names. An observer checks that no two CPUs hold the
   registers of one thread, that no thread with an unread letter sleeps, that nothing
   waits while a CPU that could run it sleeps, that no more threads of a group run than
-  its cap, that every granted ns is charged or left, that a ready thread waits a bounded
+  its cap, that whoever comes after another thread in a slot has a later generation of it than
+  the one with which that thread left,
+  that a slot which was left once cannot be left again with the same token, that every
+  granted ns is charged or left, that a ready thread waits a bounded
   number of dispatches in a crowd, that a closed region is not left waiting while its own
   CPU sleeps or while another one sleeps that may help, and that no CPU asks for two locks
   at once. It makes no claim about a thread of a one-slot group while another one waits
   there that has to stay on its CPU (dispatch order, step 6). Each rule
+  except the two about the generations of a slot
   must catch a planted mistake of the caller: a lost interrupt, one that is lost only while
   the CPU runs a thread, a switch reported before
   the save, a wake count read too late, a slot left too early, a lost grant, a call under
@@ -847,5 +868,5 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   rebalance interval or restate DEC-33 as per-CPU fairness with published lag.
 * `NUC.04` (G3) owns Linux `rseq` abort binding and real virtual-CPU slot
   enumeration. Until then G1 reports physical CPU counts, and `rseq` has the status
-  `absent` in `registries/linux_abi.toml`, which means `ENOSYS`. No test asks for it by
-  name yet (`fos-2pri`).
+  `absent` in `registries/linux_abi.toml`, which means `ENOSYS`. The Tier 0 test of
+  `fos-nucleus-region` asks for it by number on both architectures (`fos-2pri`).

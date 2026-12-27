@@ -110,7 +110,11 @@ fn fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets() {
             nap(kind, seed, Plant::None, None)
         }));
         let own: &[&str] = match kind {
-            Kind::Whole => &["repeated wake before the first arrived"],
+            Kind::Whole => &[
+                "repeated wake before the first arrived",
+                "theft of the only slot",
+                "slot left to a thread that has to stay",
+            ],
             Kind::Shared => &[
                 "spawn refused by a full inbox",
                 "request refused by a full inbox",
@@ -148,6 +152,8 @@ fn fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets() {
             "budget spent: cancel",
             "budget spent: fail",
             "refill of a throttled thread",
+            "caller without time",
+            "server without a reserve",
         ];
         for class in common.iter().chain(own) {
             let seen = total.counts.get(class).copied().unwrap_or(0);
@@ -174,6 +180,7 @@ fn fos_8jmrg_lab_groups_keep_their_weighted_share() {
         let name = format!("hold of {kind:?}");
         let total = sound(&name, 24, |seed| hold(kind, seed, Plant::None, None));
         assert!(total.longest_window_ns > 1_500_000_000, "{total:?}");
+        assert!(total.longest_split_ns > 1_500_000_000, "{total:?}");
         let overdue = total.counts.get("turn of an overdue group");
         assert!(overdue.is_some(), "{kind:?}: no group was overdue");
     }
@@ -276,6 +283,9 @@ fn fos_8jmrg_lab_judge_catches_each_planted_defect() {
         (Oracle::Starvation, Plant::Level, hold),
         (Oracle::Starvation, Plant::Urgent, nap),
         (Oracle::Share, Plant::Weight, hold),
+        (Oracle::Share, Plant::Crowd, hold),
+        (Oracle::Split, Plant::Split, hold),
+        (Oracle::Donation, Plant::Gift, churn),
         (Oracle::Conservation, Plant::Grant, churn),
         (Oracle::Conservation, Plant::Charge, churn),
         (Oracle::Placement, Plant::Node, churn),
@@ -324,6 +334,8 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
                 "call that waits for a dispatch",
                 "slot left in two steps",
                 "slot left after the next dispatch",
+                "slot left a second time",
+                "slot with a new thread",
                 "refused by a full inbox",
                 "budget spent",
                 "no memory",

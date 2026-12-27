@@ -136,8 +136,9 @@ JUDGES = {
     for kind in ("Whole", "Shared")
     for plant, oracle in (
         ("Lane", "Order"), ("Deadline", "Deadline"), ("Lane", "Starvation"),
-        ("Level", "Starvation"), ("Urgent", "Starvation"), ("Weight", "Share"), ("Grant", "Conservation"),
-        ("Node", "Placement"), ("Stop", "State"),
+        ("Level", "Starvation"), ("Urgent", "Starvation"), ("Weight", "Share"), ("Crowd", "Share"),
+        ("Split", "Split"),
+        ("Grant", "Conservation"), ("Gift", "Donation"), ("Node", "Placement"), ("Stop", "State"),
     )
 } | {"Charge in Whole/Conservation", "Pin in Shared/Placement"}
 STORMS = ("Sleepy", "Long", "Lazy", "Early")
@@ -327,6 +328,8 @@ OBSERVATIONS = {
         "cache": r"Some\(1\) Some\(1\) 2",
         "node": r"Some\(2\) Some\(2\) 2",
         "lease": r"Some\(2\) Some\(2\) 2",
+        # CPU 4 is idle, but near neither the last CPU nor the home node.
+        "far": r"Some\(0\) None 2",
         "last": r"Some\(0\) None 2",
         "pin": r"Some\(0\) None 2",
         "boost": r"Some\(0\) Some\(0\) 2",
@@ -364,6 +367,10 @@ OBSERVATIONS |= {
         "order": re.escape(str([[13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10]] * 2)),
         # Thread 6 is told to be Ready. The fifth turn was its own and goes to thread 7.
         "wrong-lane": re.escape("Some((4, 6, 7))"),
+        # What is left of a budget and what the group got: the holder after 1.5 ms at a lent level, a ready
+        # thread of the waiter's group then, the waiter after 0.5 ms of its own, and the holder again.
+        "lent-level": re.escape(str([[(8500000, 1500000), (10000000, 0), (9500000, 500000),
+                                      (8500000, 1500000)]] * 2)),
         # 16 turns of holders, one of the Cancel lane, the last holder, the Ready thread.
         "debt-Whole": HOLDER_TURNS,
         "debt-Shared": HOLDER_TURNS,
@@ -568,6 +575,7 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
             due.extend((
                 "wake before the block", "call that goes straight on", "call that waits for a dispatch",
                 "slot left in two steps", "slot left after the next dispatch",
+                "slot left a second time", "slot with a new thread",
                 "refused by a full inbox", "budget spent", "no memory", "goes on without memory", "region refused",
                 "region without a place", "region that takes its place along",
                 "region cleaned by its own CPU", "region cleaned by another CPU",
@@ -1048,6 +1056,8 @@ SAID = {
     DEJ1: [
         "order [[13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10], [13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10]]",
         "wrong-lane Some((4, 6, 7))",
+        "lent-level [[(8500000, 1500000), (10000000, 0), (9500000, 500000), (8500000, 1500000)], "
+        "[(8500000, 1500000), (10000000, 0), (9500000, 500000), (8500000, 1500000)]]",
         "debt-Whole [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 2, 26, 1]",
         "debt-Shared [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 2, 26, 1]",
         "cancel-steps [Some(1), Some(1), Some(4)]", "claims [0, 0, 0, 0, 1, 1, 0, 1, 1, 2]",
@@ -1089,7 +1099,7 @@ def report(t, omit=False, wrong=False):
         rows = [
             "idle Some(0) Some(0) 2", "preempt Some(0) Some(0) 2",
             "cache Some(1) Some(1) 2", "node Some(2) Some(2) 2",
-            "lease Some(2) Some(2) 2", "last Some(0) None 2",
+            "lease Some(2) Some(2) 2", "far Some(0) None 2", "last Some(0) None 2",
             "pin Some(0) None 2", "boost Some(0) Some(0) 2",
             "duplicate 1 Err(RunningThreadStillQueued(10))",
             "wrong-lease Err(LeaseMismatch(3, 2))",
@@ -1242,6 +1252,7 @@ print(len(tests), "tests, 0 benchmarks")
             (DEJ1, "order", ("[[13, 8,", "[[8, 13,")), (DEJ1, "wrong-lane", ("Some((4, 6, 7))", "None")),
             (DEJ1, "debt-Shared", ("25, 2, 26, 1", "25, 26, 2, 1")), (DEJ1, "debt-Whole", ("2, 26, 1", "26, 2, 1")),
             (DEJ1, "cancel-steps", ("Some(4)", "Some(5)")), (DEJ1, "claims", ("1, 1, 0, 1", "1, 0, 0, 1")),
+            (DEJ1, "lent-level", ("(8500000, 1500000)], [", "(10000000, 1500000)], [")),
             (HTX4, "parts", ("25600, 25600]]", "25600, 25599]]")), (HTX4, "service", ("80, 80", "77, 83")),
             (HTX4, "turns", ("90", "89")), (HTX4, "wrong-weight", ("160", "110")),
             (GRU5, "planted", ("SlotOwnershipMismatch", "SlotExclusivityViolation")),

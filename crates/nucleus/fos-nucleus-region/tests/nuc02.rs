@@ -6664,6 +6664,15 @@ fn verify_gft03_unit_suite() {
         rt.dispatch_raw_trap(pid, 172, &mut alloc).unwrap(),
         pid as i64
     );
+    // DEC-60: `rseq` answers ENOSYS until the scheduler gives a zone CPU numbers of its own (`NUC.04`),
+    // and C libraries go on without it. The table knows the call, so this is no unknown number.
+    for (isa, nr) in [(TargetIsa::X86_64, 334), (TargetIsa::Aarch64, 293)] {
+        assert_eq!(decode_probed_syscall(isa, nr), Some(Tier0Call::Rseq));
+        let caller = rt
+            .spawn_process(0, isa, ProcessPersona::PureLinux, 1, &mut alloc)
+            .unwrap();
+        assert_eq!(rt.dispatch_raw_trap(caller, nr, &mut alloc), Ok(-38));
+    }
     // Double close returns -EBADF!
     let (r, _w) = rt.sys_pipe2(pid, true, &mut alloc).unwrap();
     rt.sys_close(pid, r).unwrap();

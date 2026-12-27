@@ -17,8 +17,8 @@
 //! that no thread, wake, register, slot, ns or cleanup of a region gets lost. With a [`Slip`]
 //! the caller of the scheduler makes a mistake that the observer has to find.
 //!
-//! The rules of one finalizer lane, donated budgets and stale slot handoffs have their own
-//! tests in `fos-nucleus-sched`. All evidence from here is Simulated.
+//! The rules of one finalizer lane have their own tests in `fos-nucleus-sched`. All evidence from
+//! here is Simulated.
 #![forbid(unsafe_code)]
 
 use std::cell::Cell;
@@ -55,8 +55,14 @@ pub enum Oracle {
     Starvation,
     /// DEC-33: a group's service stays near its weighted max-min share.
     Share,
+    /// §8.3: where all groups have work on the same CPUs, each of these divides its time by their
+    /// weights, whatever the numbers of their threads.
+    Split,
     /// `FOS-INV-07`: every ns is charged once.
     Conservation,
+    /// `FOS-INV-34`: a thread that serves a call on the caller's budget is never throttled on it.
+    /// The call is over, and the caller owes what the server spends after that.
+    Donation,
     /// Wake placement (§8.5), and threads that go where their group runs (§8.3).
     Placement,
     /// One runnable instance, and the state that the history implies.
@@ -78,6 +84,8 @@ pub struct Tally {
     pub counts: BTreeMap<&'static str, u64>,
     /// The longest time with unchanged demand over which the share was judged.
     pub longest_window_ns: u64,
+    /// The longest of these in which all groups had work on the same CPUs.
+    pub longest_split_ns: u64,
     /// The longest time that a thread which may move was ready while its group had no turn there.
     pub longest_neglect_ns: u64,
     /// The most dispatches of all CPUs that a ready thread waited in a race.
@@ -96,6 +104,7 @@ impl Tally {
             *self.counts.entry(class).or_insert(0) += n;
         }
         self.longest_window_ns = self.longest_window_ns.max(other.longest_window_ns);
+        self.longest_split_ns = self.longest_split_ns.max(other.longest_split_ns);
         self.longest_neglect_ns = self.longest_neglect_ns.max(other.longest_neglect_ns);
         self.longest_wait = self.longest_wait.max(other.longest_wait);
     }
@@ -147,6 +156,19 @@ enum Want {
     Ready,
 }
 
+/// What a thread that serves a call has besides the time of the caller (§8.4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Lent {
+    /// The region of the caller.
+    region: usize,
+    /// What is left of the time that the server keeps back for the end of a call.
+    reserve: u64,
+    /// What the caller owes for that.
+    debt: u64,
+    /// The caller has run out of time, so the call is cancelled.
+    over: bool,
+}
+
 /// The judge's account of one thread.
 #[derive(Clone, Debug)]
 struct Seen {
@@ -163,8 +185,10 @@ struct Seen {
     ready_ns: u64,
     place: Place,
     policy: ExhaustionPolicy,
+    /// Its own time, or that of the caller whom it serves.
     granted: u64,
     charged: u64,
+    lent: Option<Lent>,
     /// Wall time times core capacity, never rounded.
     work: u128,
     slice_left: u64,
@@ -230,7 +254,38 @@ impl Seen {
     }
 
     fn left(&self) -> u64 {
-        self.granted.saturating_sub(self.charged)
+        match self.lent {
+            Some(lent) if lent.over => lent.reserve,
+            _ => self.granted.saturating_sub(self.charged),
+        }
+    }
+
+    /// `id` worked for a caller. First the caller pays, then the server from what it keeps back,
+    /// and that much the caller owes.
+    fn serve(&mut self, id: u64, units: u64) -> (u64, BudgetEvent) {
+        let had = self.granted - self.charged;
+        let paid = units.min(had);
+        self.charged += paid;
+        let Some(lent) = &mut self.lent else {
+            return (paid, BudgetEvent::None);
+        };
+        let late = (units - paid).min(lent.reserve);
+        lent.reserve -= late;
+        lent.debt += late;
+        let event = if !lent.over && paid == had {
+            lent.over = true;
+            BudgetEvent::DonatedCallCancelledCostBudget {
+                server_thread: id,
+                caller_region: lent.region,
+                grace_charged_ns: late,
+                debt_recorded_ns: late,
+            }
+        } else if lent.reserve == 0 {
+            BudgetEvent::ThreadBudgetExhausted { thread: id }
+        } else {
+            BudgetEvent::None
+        };
+        (paid + late, event)
     }
 
     fn units(&self) -> u64 {
@@ -294,12 +349,27 @@ struct Track {
     high: i128,
 }
 
+impl Track {
+    /// What it got and what was due, if these have moved apart by more than `limit`.
+    fn follow(&mut self, service: u64, elapsed: u64, limit: i128) -> Option<(u128, u128)> {
+        let served = u128::from(service - self.base) * self.per;
+        let due = u128::from(elapsed) * self.gain;
+        let off = served as i128 - due as i128;
+        self.low = self.low.min(off);
+        self.high = self.high.max(off);
+        let wide = self.high - self.low > limit * self.per as i128;
+        wide.then(|| (served / self.per, due / self.per))
+    }
+}
+
 /// A time in which every group has work on the same CPUs, at one level.
 #[derive(Clone, Debug)]
 struct Window {
     sets: BTreeMap<u64, BTreeSet<usize>>,
     start: u64,
     tracks: BTreeMap<u64, Track>,
+    /// The part of each group on each CPU, if all groups have work on the same CPUs.
+    parts: BTreeMap<(u64, usize), Track>,
 }
 
 /// How long a group waits for a turn of a CPU.
@@ -327,8 +397,8 @@ pub struct Judge {
     groups: BTreeMap<u64, GroupSeen>,
     threads: BTreeMap<u64, Seen>,
     /// Cancellations in a row for each group, level and queue: the turns of its CPU, and thefts.
-    /// No campaign gives a group a single slot, where a theft counts as a turn. Threads with a
-    /// lock that others wait for have a count of their own, told by the last part of the key.
+    /// If a group has a single slot, a theft counts as a turn. Threads with a lock that others
+    /// wait for have a count of their own, told by the last part of the key.
     streak: BTreeMap<(u64, u8, usize, bool, bool), u32>,
     /// In the same way, the turns of those with a lock since the others had one because of them.
     holders: BTreeMap<(u64, u8, usize, bool), u32>,
@@ -338,6 +408,8 @@ pub struct Judge {
     clocked: BTreeMap<(u8, usize), u32>,
     /// When each CPU last worked for each group.
     served: BTreeMap<(u64, usize), u64>,
+    /// How much each CPU has worked for each group.
+    parts: BTreeMap<(u64, usize), u64>,
     /// Since when a group that can spread out is compared with its share, and that share.
     reach: Option<(u64, Track)>,
     arrivals: u64,
@@ -364,6 +436,7 @@ impl Judge {
             waits: BTreeMap::new(),
             clocked: BTreeMap::new(),
             served: BTreeMap::new(),
+            parts: BTreeMap::new(),
             reach: None,
             arrivals: 0,
             step: 0,
@@ -423,13 +496,37 @@ impl Judge {
         })
     }
 
-    fn queued(&self, queue: usize, cur: Option<u64>, steal: bool) -> Vec<u64> {
+    fn queued(&self, queue: usize, cur: Option<u64>) -> Vec<u64> {
         self.ids(|t| {
-            t.place == Place::Queued(queue)
-                && t.left() != 0
-                && !(steal && t.pinned)
-                && self.has_slot(t.group, cur)
+            t.place == Place::Queued(queue) && t.left() != 0 && self.has_slot(t.group, cur)
         })
+    }
+
+    /// Whether a thief competes with the owner of a queue for the only slot of `group`.
+    fn single(&self, group: u64) -> bool {
+        self.groups[&group].cap == Some(1)
+    }
+
+    /// Who may be stolen from `queue`. Of a group with a single slot that is the thread whose turn
+    /// it is there, and nobody if that one has to stay.
+    fn prey(&self, queue: usize, cur: Option<u64>) -> Vec<u64> {
+        let here = self.queued(queue, cur);
+        let next = |group: u64| {
+            let mates = here.iter().filter(|id| self.threads[id].group == group);
+            let level = mates.map(|&id| self.level(id)).max()?;
+            self.due(queue, (group, level), false, &here, None).0
+        };
+        let singles: BTreeMap<u64, Option<u64>> = here
+            .iter()
+            .map(|id| self.threads[id].group)
+            .filter(|&group| self.single(group))
+            .map(|group| (group, next(group)))
+            .collect();
+        let fits = |id: &u64| {
+            let t = &self.threads[id];
+            !t.pinned && singles.get(&t.group).is_none_or(|next| *next == Some(*id))
+        };
+        here.iter().copied().filter(fits).collect()
     }
 
     /// The queues that an idle `cpu` must steal from, nearest first (§8.5).
@@ -448,7 +545,7 @@ impl Judge {
                     q != cpu
                         && away == distance
                         && (distance < 2 || length >= 2)
-                        && !self.queued(q, cur, true).is_empty()
+                        && !self.prey(q, cur).is_empty()
                 })
                 .collect();
             if !queues.is_empty() {
@@ -470,13 +567,27 @@ impl Judge {
     }
 
     pub fn spawned(&mut self, spec: &ThreadSpec) {
-        // The campaign gives every thread its own budget. The judge expects no other.
-        let (remaining_ns, exhaustion) = match spec.budget {
+        let (remaining_ns, exhaustion, lent) = match spec.budget {
             BudgetMode::Own {
                 remaining_ns,
                 exhaustion,
-            } => (remaining_ns, exhaustion),
-            BudgetMode::Donated { .. } => (0, ExhaustionPolicy::Fail),
+            } => (remaining_ns, exhaustion, None),
+            BudgetMode::Donated {
+                caller_region: region,
+                caller_remaining_ns,
+                server_grace_ns: reserve,
+                caller_debt_ns: debt,
+                call_cancelled: over,
+            } => {
+                let lent = Lent {
+                    region,
+                    reserve,
+                    debt,
+                    over,
+                };
+                // Without a reserve it stops. It is not throttled.
+                (caller_remaining_ns, ExhaustionPolicy::Fail, Some(lent))
+            }
         };
         let arrival = self.arrive();
         let place = match self.kind {
@@ -507,6 +618,7 @@ impl Judge {
                 policy: exhaustion,
                 granted: remaining_ns,
                 charged: 0,
+                lent,
                 work: 0,
                 slice_left: DEFAULT_TIMESLICE_NS,
                 sweep: None,
@@ -710,6 +822,7 @@ impl Judge {
         let elapsed = now - self.clock[cpu];
         self.clock[cpu] = now;
         let mut bill = (0, BudgetEvent::None);
+        let mut oracle = Oracle::Conservation;
         if let Some(id) = self.running(cpu) {
             self.busy[cpu] += elapsed;
             let capacity = self.cpus[cpu].capacity;
@@ -717,12 +830,26 @@ impl Judge {
             let before = t.units();
             t.work += u128::from(elapsed) * u128::from(capacity);
             let units = t.units() - before;
-            let left = t.left();
-            t.charged += units.min(left);
             t.slice_left = t.slice_left.saturating_sub(units);
-            bill.0 = units.min(left);
             let (group, region, policy) = (t.group, t.region, t.policy);
-            if left != 0 && units >= left {
+            let left = t.left();
+            if t.lent.is_some() {
+                oracle = Oracle::Donation;
+                bill = t.serve(id, units);
+                match bill.1 {
+                    BudgetEvent::DonatedCallCancelledCostBudget { .. } => {
+                        self.tally.hit("caller without time");
+                    }
+                    BudgetEvent::ThreadBudgetExhausted { .. } => {
+                        self.tally.hit("server without a reserve");
+                    }
+                    _ => {}
+                }
+            } else {
+                t.charged += units.min(left);
+                bill.0 = units.min(left);
+            }
+            if oracle == Oracle::Conservation && left != 0 && units >= left {
                 bill.1 = match policy {
                     ExhaustionPolicy::Throttle => {
                         BudgetEvent::ThreadThrottled { thread: id, group }
@@ -745,17 +872,14 @@ impl Judge {
             if let Some(g) = self.groups.get_mut(&group) {
                 g.service += units;
             }
+            *self.parts.entry((group, cpu)).or_insert(0) += units;
             if units != 0 {
                 self.served.insert((group, cpu), now);
             }
         }
         let got = (outcome.charged_ns, outcome.budget_event);
         if got != bill {
-            self.fault(
-                Oracle::Conservation,
-                cpu,
-                format!("billed {got:?}, due {bill:?}"),
-            );
+            self.fault(oracle, cpu, format!("billed {got:?}, due {bill:?}"));
         }
         self.turned(cpu, false, &outcome.action);
         self.weigh(cpu, now);
@@ -842,7 +966,7 @@ impl Judge {
         // A caller that gives up its slice competes again, behind its equals. One that has lost a
         // donated priority competes in its old place.
         let returning = fit.filter(|_| spent || fell);
-        let mut here = self.queued(cpu, cur, false);
+        let mut here = self.queued(cpu, cur);
         here.extend(returning);
         let top = here.iter().chain(&fit).map(|&id| self.level(id)).max();
         let action = match *action {
@@ -880,6 +1004,14 @@ impl Judge {
             DispatchAction::Idle { from, .. } => {
                 self.tally.hit("idle");
                 let loot = self.loot(cpu, cur);
+                let stays = |t: &Seen| {
+                    let elsewhere = matches!(t.place, Place::Queued(queue) if queue != cpu);
+                    let ready = elsewhere && t.left() != 0 && !t.pinned;
+                    ready && self.single(t.group) && self.has_slot(t.group, cur)
+                };
+                if loot.is_empty() && !self.ids(stays).is_empty() {
+                    self.tally.hit("slot left to a thread that has to stay");
+                }
                 if from != cur || !here.is_empty() || fit.is_some() || !loot.is_empty() {
                     let detail = format!(
                         "idle from {from:?} with {cur:?} current, {here:?} here and work on {loot:?}"
@@ -922,7 +1054,7 @@ impl Judge {
                         Place::Queued(q) => q,
                         _ => cpu,
                     };
-                    let prey = self.queued(source, cur, true);
+                    let prey = self.prey(source, cur);
                     let best = prey.iter().map(|&id| self.level(id)).max();
                     if !here.is_empty()
                         || fit.is_some()
@@ -936,6 +1068,9 @@ impl Judge {
                         self.fault(Oracle::Order, cpu, detail);
                     }
                     self.tally.hit("steal");
+                    if self.single(self.threads[&to].group) {
+                        self.tally.hit("theft of the only slot");
+                    }
                     queue = source;
                     here = prey;
                 }
@@ -976,8 +1111,36 @@ impl Judge {
         returning: Option<u64>,
     ) {
         let (group, level) = (self.threads[&to].group, self.level(to));
-        let sweeping = self.sweeping(queue, to);
-        let count = (group, level, queue, queue != cpu);
+        let theft = queue != cpu && !self.single(group);
+        let (due, [streak, run]) = self.due(queue, (group, level), theft, here, returning);
+        if due == Some(to) {
+            return;
+        }
+        let want = |id: u64| self.threads[&id].want;
+        let oracle = match (due.map(want), want(to)) {
+            (Some(Want::Timed(a)), Want::Timed(b)) if a != b => Oracle::Deadline,
+            _ => Oracle::Order,
+        };
+        let detail = format!(
+            "runs {to} ({:?}) before {due:?} ({:?}) after {streak} cancellations, {run} holders",
+            want(to),
+            due.map(want)
+        );
+        self.fault(oracle, cpu, detail);
+    }
+
+    /// Whose turn it is among the threads `here` of one group and level, after how many
+    /// cancellations and how many holders of locks in a row.
+    fn due(
+        &self,
+        queue: usize,
+        (group, level): (u64, u8),
+        theft: bool,
+        here: &[u64],
+        returning: Option<u64>,
+    ) -> (Option<u64>, [u32; 2]) {
+        let sweeping = self.sweeping(queue, group, level);
+        let count = (group, level, queue, theft);
         // The holders of locks go first, and after a long run of theirs the others.
         let peers = |id: &u64| {
             let t = &self.threads[id];
@@ -1015,7 +1178,7 @@ impl Judge {
                     }
                 })
         };
-        let streak = (group, level, queue, queue != cpu, holds);
+        let streak = (group, level, queue, theft, holds);
         let streak = self.streak.get(&streak).copied().unwrap_or(0);
         let (cancel, ordinary) = (first(true), first(false));
         let mut due = if streak >= CANCEL_STREAK_LIMIT {
@@ -1031,20 +1194,7 @@ impl Judge {
         {
             due = Some(id);
         }
-        if due == Some(to) {
-            return;
-        }
-        let want = |id: u64| self.threads[&id].want;
-        let oracle = match (due.map(want), want(to)) {
-            (Some(Want::Timed(a)), Want::Timed(b)) if a != b => Oracle::Deadline,
-            _ => Oracle::Order,
-        };
-        let detail = format!(
-            "runs {to} ({:?}) before {due:?} ({:?}) after {streak} cancellations, {run} holders",
-            want(to),
-            due.map(want)
-        );
-        self.fault(oracle, cpu, detail);
+        (due, [streak, run])
     }
 
     /// No group waits for ever (§8.3): `to` has a turn while the threads `here` are ready. A
@@ -1184,12 +1334,11 @@ impl Judge {
         }
     }
 
-    /// Whether members of the last sweep wait in `queue`, in the group and level of `to`.
-    fn sweeping(&self, queue: usize, to: u64) -> bool {
-        let to = &self.threads[&to];
+    /// Whether members of the last sweep of this group and level wait in `queue`.
+    fn sweeping(&self, queue: usize, group: u64, level: u8) -> bool {
         self.threads.values().any(|t| {
             let waits = t.in_sweep() && t.place == Place::Queued(queue);
-            waits && t.group == to.group && t.level() == to.level()
+            waits && t.group == group && t.level() == level
         })
     }
 
@@ -1197,13 +1346,14 @@ impl Judge {
     /// open. Everyone who waits there to cancel, and whom `cpu` could have taken, counts a turn
     /// that begins. Everyone there who has an open turn counts that somebody goes first.
     fn take(&mut self, cpu: usize, queue: usize, to: u64, overdue: bool) {
-        let theft = queue != cpu;
+        let moves = queue != cpu;
+        let theft = moves && !self.single(self.threads[&to].group);
         let t = &self.threads[&to];
         let (group, level, cancels) = (t.group, t.level(), t.cancels());
         // The holders of locks and the others take turns, by a rule of their own.
         let holds = t.boosted();
         let begins = t.open().is_none();
-        let beside = begins && cancels && !t.in_sweep() && self.sweeping(queue, to);
+        let beside = begins && cancels && !t.in_sweep() && self.sweeping(queue, group, level);
         let new_sweep = begins && cancels && !t.in_sweep() && !beside;
         let peers =
             self.ids(|t| t.place == Place::Queued(queue) && t.group == group && t.level() == level);
@@ -1271,7 +1421,7 @@ impl Judge {
             *run = if long { 1 } else { *run + 1 };
         }
         if !begins {
-            self.tally.hit(if theft {
+            self.tally.hit(if moves {
                 "turn that goes on on another CPU"
             } else {
                 "turn that goes on"
@@ -1296,6 +1446,14 @@ impl Judge {
             self.tally.hit("turn after a run of lock holders");
         }
         let (arrival, now) = (self.arrive(), self.clock[cpu]);
+        if moves && !theft && begins {
+            // The group had this turn in the queue that it came from.
+            let turn = Wait {
+                last_turn_ns: now,
+                ..Wait::default()
+            };
+            self.waits.insert((group, level, queue), turn);
+        }
         let t = self.seen(to);
         t.place = Place::Running(cpu);
         t.last = cpu;
@@ -1303,7 +1461,7 @@ impl Judge {
         t.turn = Some(turn);
         t.moves = 0;
         (t.waited, t.crowd) = (0, 0);
-        if theft {
+        if moves {
             // It has a new place among those of this CPU.
             (t.arrival, t.ready_ns) = (arrival, now);
         }
@@ -1329,37 +1487,66 @@ impl Judge {
         }
         let limit = i128::from(4 * (BALANCE_INTERVAL_NS + 2 * DEFAULT_TIMESLICE_NS))
             * self.cpus.len() as i128;
-        let mut wide = None;
+        let mut wide = Vec::new();
         match &mut self.window {
             Some(w) if w.sets == sets => {
                 let elapsed = now - w.start;
                 for (group, track) in &mut w.tracks {
-                    let served = u128::from(self.groups[group].service - track.base) * track.per;
-                    let due = u128::from(elapsed) * track.gain;
-                    let off = served as i128 - due as i128;
-                    track.low = track.low.min(off);
-                    track.high = track.high.max(off);
-                    if track.high - track.low > limit * track.per as i128 {
-                        wide = Some(format!(
-                            "group {group} got {} ns in {elapsed} ns, due {} ns, work on {sets:?}",
-                            served / track.per,
-                            due / track.per
-                        ));
+                    let service = self.groups[group].service;
+                    if let Some((got, due)) = track.follow(service, elapsed, limit) {
+                        let detail = format!(
+                            "group {group} got {got} ns in {elapsed} ns, due {due} ns, work on {sets:?}"
+                        );
+                        wide.push((Oracle::Share, cpu, detail));
+                    }
+                }
+                for (part, track) in &mut w.parts {
+                    let service = self.parts.get(part).copied().unwrap_or(0);
+                    let (group, on) = *part;
+                    if let Some((got, due)) = track.follow(service, elapsed, limit) {
+                        let detail = format!(
+                            "group {group} got {got} ns of CPU {on} in {elapsed} ns, due {due} ns"
+                        );
+                        wide.push((Oracle::Split, on, detail));
                     }
                 }
                 self.tally.longest_window_ns = self.tally.longest_window_ns.max(elapsed);
+                if !w.parts.is_empty() {
+                    self.tally.longest_split_ns = self.tally.longest_split_ns.max(elapsed);
+                }
             }
             window => {
                 let tracks = max_min(&sets, &self.groups, &self.cpus);
+                let all: u128 = sets.keys().map(|g| u128::from(self.groups[g].weight)).sum();
+                let mut parts = BTreeMap::new();
+                let first = sets.values().next().cloned().unwrap_or_default();
+                if sets.values().all(|set| *set == first) {
+                    for part in sets
+                        .keys()
+                        .flat_map(|&g| first.iter().map(move |&c| (g, c)))
+                    {
+                        let (group, on) = part;
+                        let capacity = u128::from(self.cpus[on].capacity);
+                        let track = Track {
+                            base: self.parts.get(&part).copied().unwrap_or(0),
+                            gain: capacity * u128::from(self.groups[&group].weight),
+                            per: all * u128::from(NOMINAL_CAPACITY),
+                            low: 0,
+                            high: 0,
+                        };
+                        parts.insert(part, track);
+                    }
+                }
                 *window = Some(Window {
                     sets,
                     start: now,
                     tracks,
+                    parts,
                 });
             }
         }
-        if let Some(detail) = wide {
-            self.fault(Oracle::Share, cpu, detail);
+        for (oracle, cpu, detail) in wide {
+            self.fault(oracle, cpu, detail);
         }
     }
 
@@ -1404,18 +1591,37 @@ impl Judge {
                 faults.push((Oracle::State, detail));
             }
             for (_, rec) in records {
-                let left = match rec.budget {
-                    BudgetMode::Own { remaining_ns, .. } => remaining_ns,
-                    BudgetMode::Donated { .. } => u64::MAX,
+                let (left, lent) = match rec.budget {
+                    // If the caller has lied about whose time that is, the bill will show it.
+                    BudgetMode::Own { remaining_ns, .. } => (remaining_ns, t.lent),
+                    BudgetMode::Donated {
+                        caller_region: region,
+                        caller_remaining_ns,
+                        server_grace_ns: reserve,
+                        caller_debt_ns: debt,
+                        call_cancelled: over,
+                    } => {
+                        let lent = Lent {
+                            region,
+                            reserve,
+                            debt,
+                            over,
+                        };
+                        (caller_remaining_ns, Some(lent))
+                    }
                 };
-                if (left, rec.total_runtime_ns) != (t.left(), t.units()) {
+                let due = t.granted - t.charged;
+                if (left, rec.total_runtime_ns) != (due, t.units()) {
                     let detail = format!(
-                        "{id} has {left} ns left after {} ns, history says {} after {}",
+                        "{id} has {left} ns left after {} ns, history says {due} after {}",
                         rec.total_runtime_ns,
-                        t.left(),
                         t.units()
                     );
                     faults.push((Oracle::Conservation, detail));
+                }
+                if lent != t.lent {
+                    let detail = format!("{id} serves with {lent:?}, history says {:?}", t.lent);
+                    faults.push((Oracle::Donation, detail));
                 }
             }
         }
@@ -1513,6 +1719,12 @@ pub enum Plant {
     Lane,
     /// Equal weights.
     Weight,
+    /// A group counts once for each of its threads.
+    Crowd,
+    /// Each group has its whole share, but too much of some CPUs and too little of others.
+    Split,
+    /// A thread that serves a call on the budget of the caller has it as its own.
+    Gift,
     /// One ns of budget too much.
     Grant,
     /// One interval of a running thread is charged twice.
@@ -1838,6 +2050,9 @@ impl Engine {
 /// Id, weight and number of virtual CPUs.
 type Group = (u64, u64, Option<usize>);
 
+/// Added to the group of a thread on a CPU with an odd number, for [`Plant::Split`].
+const ODD_CPUS: u64 = 100;
+
 struct Bench {
     engine: Engine,
     judge: Judge,
@@ -1896,6 +2111,19 @@ impl Bench {
             Plant::Node => given.home_node ^= 1,
             Plant::Level if told.group == 1 => given.base_priority -= 1,
             Plant::Pin => given.pinned = false,
+            Plant::Split if told.initial_cpu % 2 == 1 => given.group += ODD_CPUS,
+            Plant::Gift => {
+                if let BudgetMode::Donated {
+                    caller_remaining_ns,
+                    ..
+                } = told.budget
+                {
+                    given.budget = BudgetMode::Own {
+                        remaining_ns: caller_remaining_ns,
+                        exhaustion: ExhaustionPolicy::Throttle,
+                    };
+                }
+            }
             Plant::Grant => {
                 if let BudgetMode::Own { remaining_ns, .. } = &mut given.budget {
                     *remaining_ns += 1;
@@ -2002,6 +2230,8 @@ impl Bench {
     fn mix(&mut self, cpu: usize, now: u64) {
         self.tick(cpu, now);
         let live = |t: &Seen| t.place != Place::Gone;
+        // Nobody can add to the time of a caller.
+        let own = |t: &Seen| live(t) && t.lent.is_none();
         match self.below(16) {
             0 | 1 => self.stop(cpu, false),
             2 => self.yield_now(cpu),
@@ -2018,7 +2248,9 @@ impl Bench {
                 if insists && shared {
                     for id in self.judge.ids(live) {
                         self.wake(id);
-                        self.grant(id, 1);
+                        if own(&self.judge.threads[&id]) {
+                            self.grant(id, 1);
+                        }
                     }
                 } else if let Some(id) = self.pick(live) {
                     let times = if insists { self.judge.inbox + 1 } else { 1 };
@@ -2041,8 +2273,8 @@ impl Bench {
                 }
             }
             _ => {
-                let poor = self.pick(|t| live(t) && t.left() == 0);
-                if let Some(id) = poor.or_else(|| self.pick(live)) {
+                let poor = self.pick(|t| own(t) && t.left() == 0);
+                if let Some(id) = poor.or_else(|| self.pick(own)) {
                     let grant = 1 + self.below(8 * MS);
                     self.grant(id, grant);
                 }
@@ -2063,7 +2295,9 @@ impl Bench {
 
     fn spawn_any(&mut self, now: u64) {
         let cpus = self.judge.cpus.len() as u64;
-        if self.judge.ids(|t| t.place != Place::Gone).len() as u64 >= 6 * cpus {
+        // A server without a reserve is finished, and nothing wakes it again.
+        let live = |t: &Seen| t.place != Place::Gone && (t.lent.is_none() || t.left() != 0);
+        if self.judge.ids(live).len() as u64 >= 6 * cpus {
             return;
         }
         let lane = [LaneKind::Cancel, LaneKind::Timed, LaneKind::Ready][self.below(3) as usize];
@@ -2077,6 +2311,20 @@ impl Bench {
         } else {
             MS + self.below(12 * MS)
         };
+        let budget = if self.below(6) == 0 {
+            BudgetMode::Donated {
+                caller_region: 2,
+                caller_remaining_ns: 1 + self.below(8 * MS),
+                server_grace_ns: 1 + self.below(6 * MS),
+                caller_debt_ns: 0,
+                call_cancelled: false,
+            }
+        } else {
+            BudgetMode::Own {
+                remaining_ns,
+                exhaustion,
+            }
+        };
         let told = ThreadSpec {
             id: self.next_id,
             home_region: 1,
@@ -2089,10 +2337,7 @@ impl Bench {
             initial_cpu: self.below(cpus) as usize,
             home_node: self.below(2) as usize,
             pinned: self.below(3) == 0,
-            budget: BudgetMode::Own {
-                remaining_ns,
-                exhaustion,
-            },
+            budget,
         };
         self.next_id += 1;
         self.spawn(told);
@@ -2169,12 +2414,12 @@ fn busy_thread(id: u64, group: u64, lane: LaneKind, cpu: usize) -> ThreadSpec {
     }
 }
 
-/// Every operation in seeded order on two to four CPUs. Group 3 may use two slots of
+/// Every operation in seeded order on two to four CPUs. Group 3 may use one or two slots of
 /// [`Scheduler`]. [`SchedCore`] hands the slots round among the CPUs, which this judge does not
 /// know. [`race`] checks that.
 pub fn churn(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, String> {
     let cpus = 2 + (seed % 3) as usize;
-    let cap = (kind == Kind::Whole).then_some(2);
+    let cap = (kind == Kind::Whole).then_some(1 + (seed / 3 % 2) as usize);
     let groups = [(1, 100, None), (2, 300, None), (3, 200, cap)];
     let bench = Bench::new(kind, &machine(cpus), 4, &groups, (seed, plant), only);
     drive(bench, seed, 400 * MS, |bench, cpu, now| {
@@ -2183,28 +2428,41 @@ pub fn churn(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Resul
 }
 
 /// Pinned threads that never block, in phases of two seconds. Seed 0 confines the lighter
-/// group to one of two CPUs. Seed 1 confines it to one of four, then lets it spread out.
-/// Other seeds draw weights, CPUs and phases.
+/// group to one of two CPUs. Seed 1 confines it to one of four, then lets it spread out. In seed 2
+/// one group has 97 threads on one of four CPUs and one on each other CPU, beside four threads of an
+/// equal group (§8.3). Other seeds draw weights, CPUs and phases, and a CPU with up to 24 threads
+/// for each group. In their last phase all groups are busy everywhere.
 pub fn hold(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, String> {
     const PHASE: u64 = 2_000 * MS;
+    /// All threads arrive on their CPUs before the first turn.
+    const INBOX: usize = 128;
+    /// For each group a CPU, and how many threads it has there. On any other CPU it has one.
+    type Crowds = Vec<(usize, u64)>;
     /// The groups that are busy, each with a CPU where it is.
     type Busy = BTreeSet<(u64, usize)>;
     let everywhere = |g: u64, n: usize| (0..n).map(move |c| (g, c));
     let mut rng = DetRng::new(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
     let mut draw = |limit: u64| (rng.next_u64() >> 16) % limit;
-    let (topology, weights, phases): (Vec<_>, Vec<u64>, Vec<Busy>) = match seed {
+    let (topology, weights, phases, crowds): (Vec<_>, Vec<u64>, Vec<Busy>, Crowds) = match seed {
         0 => (
             vec![CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)],
             vec![100, 300],
             vec![BTreeSet::from([(1, 0), (2, 0), (2, 1)])],
+            vec![(0, 1); 2],
         ),
-        1 => {
+        1 | 2 => {
             let wide: BTreeSet<_> = everywhere(1, 4).chain(everywhere(2, 4)).collect();
             let narrow = everywhere(2, 4).chain([(1, 0)]).collect();
+            let (phases, crowd) = if seed == 1 {
+                (vec![narrow, wide], 1)
+            } else {
+                (vec![wide], 97)
+            };
             (
                 (0..4).map(|c| CpuTopology::uniform(c, 0, 0)).collect(),
                 vec![100, 100],
-                vec![narrow, wide],
+                phases,
+                vec![(0, crowd), (0, 1)],
             )
         }
         _ => {
@@ -2214,35 +2472,58 @@ pub fn hold(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Result
                 .map(|_| [50, 100, 200, 300, 700][draw(5) as usize])
                 .collect();
             let phases = (0..3)
-                .map(|_| {
+                .map(|phase| {
                     (1..=groups)
                         .flat_map(|g| everywhere(g, cpus))
-                        .filter(|_| draw(2) == 0)
+                        .filter(|_| draw(2) == 0 || phase == 2)
                         .collect()
                 })
                 .collect();
-            (machine(cpus), weights, phases)
+            let crowds = (0..groups)
+                .map(|_| (draw(cpus as u64) as usize, [1, 2, 8, 24][draw(4) as usize]))
+                .collect();
+            (machine(cpus), weights, phases, crowds)
         }
     };
     let groups: Vec<Group> = (1..).zip(weights).map(|(g, w)| (g, w, None)).collect();
-    let mut bench = Bench::new(kind, &topology, 8, &groups, (seed, plant), only);
-    for (g, ..) in groups {
+    let mut bench = Bench::new(kind, &topology, INBOX, &groups, (seed, plant), only);
+    let other: Vec<Group> = match plant {
+        Plant::Crowd => {
+            let threads = crowds.iter().map(|(_, n)| n + topology.len() as u64 - 1);
+            let counted = groups.iter().zip(threads);
+            counted.map(|(&(g, w, cap), n)| (g, w * n, cap)).collect()
+        }
+        Plant::Split => {
+            let halves = groups.iter().flat_map(|&(g, w, cap)| {
+                let (even, odd) = if g % 2 == 1 { (3 * w, w) } else { (w, 3 * w) };
+                [(g, even, cap), (g + ODD_CPUS, odd, cap)]
+            });
+            halves.collect()
+        }
+        _ => Vec::new(),
+    };
+    if !other.is_empty() {
+        bench.engine = Engine::new(kind, &topology, INBOX, &other);
+    }
+    for (&(g, ..), &(home, crowd)) in groups.iter().zip(&crowds) {
         for cpu in 0..topology.len() {
-            bench.spawn(busy_thread(g * 100 + cpu as u64, g, LaneKind::Ready, cpu));
+            let first = g * 1_000 + cpu as u64 * 100;
+            for id in first..first + if cpu == home { crowd } else { 1 } {
+                bench.spawn(busy_thread(id, g, LaneKind::Ready, cpu));
+            }
         }
     }
     let end = PHASE * phases.len() as u64;
     drive(bench, seed, end, |bench, cpu, now| {
         let phase = &phases[((now / PHASE) as usize).min(phases.len() - 1)];
-        for &(g, _) in phase.iter().filter(|&&(_, c)| c == cpu) {
-            let id = g * 100 + cpu as u64;
-            if bench.judge.threads[&id].place == Place::Parked {
-                bench.wake(id);
-            }
+        let back =
+            |t: &Seen| t.place == Place::Parked && t.last == cpu && phase.contains(&(t.group, cpu));
+        for id in bench.judge.ids(back) {
+            bench.wake(id);
         }
         bench.tick(cpu, now);
         while let Some(id) = bench.judge.running(cpu)
-            && !phase.contains(&(id / 100, cpu))
+            && !phase.contains(&(id / 1_000, cpu))
         {
             bench.stop(cpu, false);
             bench.dispatch(cpu);
@@ -2587,6 +2868,8 @@ struct Account {
     runners: BTreeMap<u64, Runner>,
     cpus: Vec<RacingCpu>,
     regions: BTreeMap<usize, Dirt>,
+    /// For each slot of a group, the last thread that ran in it and the generation that it had.
+    tenures: BTreeMap<(u64, usize), (u64, u64)>,
     next_region: usize,
     next_id: u64,
     /// Changes from outside that are still to come.
@@ -2855,6 +3138,8 @@ struct Racer<'a> {
     owed: Vec<(u64, u64)>,
     /// The slot of a thread that has blocked, until its CPU says that it has left it.
     leaves: Option<SlotRelinquishToken>,
+    /// The last slot of which this CPU has said so.
+    left: Option<SlotRelinquishToken>,
     /// A call has gone straight to the other thread, and this CPU has not loaded that yet.
     goes_on: Option<TickOutcome>,
 }
@@ -3387,6 +3672,7 @@ impl Racer<'_> {
                 cpu.again = false;
             });
             self.pay_debts();
+            self.leave_slot_again();
             if self.below(self.race.scene.pace().dispatches) == 0 {
                 self.meddle();
             }
@@ -3535,6 +3821,7 @@ impl Racer<'_> {
             if running != to {
                 return self.blame(|| format!("CPU {me} was given {to:?} and has {running:?}"));
             }
+            self.judge_tenure(port);
             {
                 let mut seen = self.race.account();
                 seen.cpus[me].dispatches += 1;
@@ -3786,7 +4073,48 @@ impl Racer<'_> {
             Ok(cpus) => self.kick(cpus),
             Err(error) => self.blame(|| format!("{how}: {error:?}")),
         }
+        self.left = Some(token);
         self.race.account().tally.hit(how);
+    }
+
+    /// The same is said once more, much later. Whoever has the slot by now, or is about to leave
+    /// it, does not lose it because of that.
+    fn leave_slot_again(&mut self) {
+        let Some(token) = self.left else {
+            return;
+        };
+        let got = self.race.core.ack_slot_relinquish(token, self.at.cpu);
+        if got != Err(SchedError::StaleSlotHandoff) {
+            self.blame(|| format!("slot {token:?} is left a second time: {got:?}"));
+        }
+        self.race.account().tally.hit("slot left a second time");
+    }
+
+    /// Whoever comes after another thread in a slot has a later generation of it than the one with
+    /// which that thread left. That one is later than its own.
+    fn judge_tenure(&self, port: &CpuPort) {
+        let Some(t) = port.current() else {
+            return;
+        };
+        let ThreadState::Running {
+            slot: Some((slot, generation)),
+            ..
+        } = t.state
+        else {
+            return;
+        };
+        let mut seen = self.race.account();
+        let before = seen.tenures.insert((t.group, slot), (generation, t.id));
+        let Some((last, thread)) = before.filter(|before| *before != (generation, t.id)) else {
+            return;
+        };
+        seen.tally.hit("slot with a new thread");
+        if generation < last + 2 {
+            seen.blame(|| {
+                let id = t.id;
+                format!("{id} has generation {generation} of slot {slot}, after {last} of {thread}")
+            });
+        }
     }
 
     fn reap(&mut self, id: u64) {
@@ -3946,6 +4274,7 @@ pub fn race(seed: u64, scene: Scene, slip: Slip) -> Result<RaceOutcome, String> 
             ),
             owed: Vec::new(),
             leaves: None,
+            left: None,
             goes_on: None,
         };
         if scene == Scene::Holders {

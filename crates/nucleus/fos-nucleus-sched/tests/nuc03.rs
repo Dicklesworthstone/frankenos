@@ -365,7 +365,8 @@ fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
 }
 
 /// Drive the actual inbox, not just the shared placement function. CPU 1
-/// shares the cache with 0. CPUs 2 and 3 are on the sleeper's home node.
+/// shares the cache with 0. CPUs 2 and 3 are on the sleeper's home node. CPU 4 is near neither, so
+/// no wake goes there, even if nobody else is idle.
 fn check_shared_placement() {
     // Name, occupied CPUs, their priority, pin, lease CPU 1 away, PI boost,
     // destination, interrupt. The last queue remains eligible even when busy.
@@ -375,17 +376,18 @@ fn check_shared_placement() {
         ("cache", 1, 4, false, false, None, 1, true),
         ("node", 2, 5, false, false, None, 2, true),
         ("lease", 1, 4, false, true, None, 2, true),
-        ("last", 4, 5, false, false, None, 0, false),
+        ("far", 4, 5, false, false, None, 0, false),
+        ("last", 5, 5, false, false, None, 0, false),
         ("pin", 1, 5, true, false, None, 0, false),
         ("boost", 1, 5, false, false, Some(6), 0, true),
     ] {
         let mut b = AllocBudget::unlimited();
-        let mut cpus = [0, 1, 2, 3].map(|i| CpuTopology::uniform(i, i / 2, i / 2));
+        let mut cpus = [0, 1, 2, 3, 4].map(|i| CpuTopology::uniform(i, i / 2, i / 2));
         cpus[1].leased_to = leased.then_some(2);
         let mut core = SchedCore::try_new(&cpus, 2, 8, &mut b).unwrap();
         core.add_group(1, 100, None, &mut b).unwrap();
         core.add_group(2, 100, None, &mut b).unwrap();
-        let ports = (0..4)
+        let ports = (0..cpus.len())
             .map(|i| core.open_port(i, 0, &mut b).unwrap())
             .collect();
         let mut s = SharedTurns {
@@ -432,22 +434,24 @@ fn check_shared_placement() {
         assert_eq!(s.ports[target].current().unwrap().id, 1, "{name}");
         let owner = s.core.cell_of(1).unwrap();
         assert_eq!((owner.on, owner.announced_to), (Some(target), None));
-        for cpu in 0..4 {
+        for cpu in 0..cpus.len() {
             assert!(!s.core.ready_on(cpu).iter().any(|t| t.id == 1));
         }
     }
 }
 
-/// §8.5: the last CPU, then an idle cache sibling, then an idle CPU of the home node.
+/// §8.5: the last CPU, then an idle cache sibling, then an idle CPU of the home node. CPU 4 is none
+/// of these, so the wake goes to the queue of the last CPU while it is idle.
 fn check_wake_placement() {
-    let cpus =
-        [(0, 0), (1, 0), (2, 1), (3, 1)].map(|(c, near)| CpuTopology::uniform(c, near, near));
+    let cpus = [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)]
+        .map(|(c, near)| CpuTopology::uniform(c, near, near));
     // CPUs with work, its level on CPU 0, and where the wake goes with or without a signal.
     for (busy, level, expected) in [
         (0..1, 3, (0, true)),
         (0..1, 4, (1, true)),
         (0..2, 4, (2, true)),
         (0..4, 4, (0, false)),
+        (0..5, 4, (0, false)),
     ] {
         let mut b = AllocBudget::unlimited();
         let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
@@ -740,6 +744,7 @@ fn check_full_inbox() {
 #[test]
 fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
     check_rule_order();
+    check_lent_level_costs_the_holder();
     check_holder_debt();
     check_turns_in_parts();
     check_slot_in_parts();
@@ -1228,6 +1233,16 @@ trait Load {
     }
     /// The part of a group's weight that each CPU has.
     fn parts(&self, group: u64) -> Vec<u64>;
+    /// What is left of the budget of a thread that runs or waits for a turn, and what its group got.
+    fn bill(&mut self, id: u64) -> (u64, u64);
+}
+
+/// What is left of a thread's own budget.
+fn left_of(budget: BudgetMode) -> u64 {
+    match budget {
+        BudgetMode::Own { remaining_ns, .. } => remaining_ns,
+        BudgetMode::Donated { .. } => panic!("a budget of somebody else: {budget:?}"),
+    }
 }
 
 impl Load for Scheduler<'_> {
@@ -1258,6 +1273,12 @@ impl Load for Scheduler<'_> {
 
     fn parts(&self, group: u64) -> Vec<u64> {
         self.group(group).unwrap().per_cpu_share.as_slice().to_vec()
+    }
+
+    fn bill(&mut self, id: u64) -> (u64, u64) {
+        let thread = self.thread(id).unwrap();
+        let group = self.group(thread.group).unwrap();
+        (left_of(thread.budget), group.total_service_ns)
     }
 }
 
@@ -1290,6 +1311,18 @@ impl Load for SharedTurns {
 
     fn parts(&self, group: u64) -> Vec<u64> {
         self.core.shares_of(group).collect()
+    }
+
+    fn bill(&mut self, id: u64) -> (u64, u64) {
+        let runs = self.ports.iter().filter_map(|port| port.current());
+        let runs = runs.map(|t| (t.id, t.group, t.budget)).collect::<Vec<_>>();
+        let waits = (0..self.ports.len()).flat_map(|cpu| {
+            let queue = self.core.ready_on(cpu).iter();
+            queue.map(|t| (t.id, t.group, t.budget)).collect::<Vec<_>>()
+        });
+        let mut all = runs.into_iter().chain(waits);
+        let (_, group, budget) = all.find(|(tid, ..)| *tid == id).unwrap();
+        (left_of(budget), self.core.total_service_ns(group).unwrap())
     }
 }
 
@@ -4171,6 +4204,48 @@ fn check_rule_order() {
         let fault = first_fault(&threads, &threads, slots);
         assert_eq!(fault, None, "round {round}, {threads:?}");
     }
+}
+
+/// Whoever waits for a lock lends its level and no time (§8.3). Thread 3 holds the lock that thread 1
+/// waits for. It runs before thread 2 only because of that, and its own budget and its own group pay.
+/// When it has given the lock back, thread 1 pays for itself.
+fn check_lent_level_costs_the_holder() {
+    const HAS: u64 = 10_000_000;
+    let mut bills = Vec::new();
+    for mut s in loads(1, &[100, 100]) {
+        let add = |s: &mut dyn Load, id, group, level| {
+            let mut t = spec(id, group, level, LaneKind::Ready, 0, None);
+            t.budget = BudgetMode::Own {
+                remaining_ns: HAS,
+                exhaustion: ExhaustionPolicy::Throttle,
+            };
+            s.add(t);
+        };
+        add(&mut *s, 1, 2, 5);
+        assert_eq!(s.turn(0, 0), 1);
+        assert_eq!(s.sleeps(), 1);
+        add(&mut *s, 2, 2, 4);
+        add(&mut *s, 3, 1, 3);
+        assert_eq!(s.turn(0, 0), 2);
+        s.lends(3, 5);
+        assert_eq!(s.turn(0, 0), 3);
+        assert_eq!(s.turn(0, 1_500_000), 3);
+        let lent = (s.bill(3), s.bill(2));
+        // Now nobody waits for it.
+        s.lends(3, 0);
+        s.wakes(1);
+        assert_eq!(s.turn(0, 1_500_000), 1);
+        assert_eq!(s.turn(0, 2_000_000), 1);
+        bills.push([lent.0, lent.1, s.bill(1), s.bill(3)]);
+    }
+    observed("lent-level", format!("{bills:?}"));
+    let due = [
+        (8_500_000, 1_500_000),
+        (HAS, 0),
+        (9_500_000, 500_000),
+        (8_500_000, 1_500_000),
+    ];
+    assert_eq!(bills, [due; 2]);
 }
 
 /// The holders of locks go first, but after a long run of theirs the others have a turn. That

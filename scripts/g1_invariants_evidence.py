@@ -461,7 +461,7 @@ PROBES = {
             # 96 churn seeds, 8 cancellation floods and 48 where turns are cut
             # short. A run must exercise every common class and each
             # scheduler's own inbox cases.
-            "lanes-Whole": (152, 0, "29"), "lanes-Shared": (152, 0, "33"),
+            "lanes-Whole": (152, 0, "33"), "lanes-Shared": (152, 0, "35"),
         }),
         *FINALIZER_PROBES,
     ],
