@@ -695,12 +695,14 @@ class Lab06UnitTests(unittest.TestCase):
                 "arrived": (hook + "7arrivedB7_", [("frame", 16), ret]),
                 "ended": (hook + "5endedB7_", [("frame", 32), ret]),
                 "main": (hook + "4mainB7_", [("frame", 400), ("call", "page"), ("call", "wide"), ("call", "work"), ret]),
-                "work": (None, [("frame", 1008), ("call", "switch_to"), ("call", "keep"), ("call", "stop"), ret]),
+                "work": (None, [("frame", 1008), ("call", "switch_to"), ("call", "hold"), ("call", "stop"), ret]),
                 "page": (f"_RINvNt{boot}4pageNCNvE", [("frame", 4000), ret]),
                 "wide": (f"_RNvNt{boot}4wide", [("frame", 16384), ret]),
                 "switch_to": (f"_RNvNtNt{hw}9switch_to", [("frame", 96), ("call", "switch"), "pointer", ret]),
                 "switch": (f"fos_{isa}_thread_switch", [("frame", 208), ret]),
+                "hold": (f"_RNvNtNt{hw}4keep", [("frame", 24), ("take", "between"), ("call", "keep"), ret]),
                 "keep": (f"fos_{isa}_keep", [("frame", 96), "pointer", ret]),
+                "between": (None, [("frame", 40), "pointer", ret]),
                 "slept": (f"_RNSNvYNCNvMsb_Nt{boot}INtB7_6KernelE5sleep0INtNt4core3ops9call_once", [("call", "sleep"), ret]),
                 "sleep": (f"_RNCNvMsb_Nt{boot}INtB7_6KernelE5sleep0B9_", [("frame", 304), ("call", "act"), ret]),
                 "act": ("_RINvMs_Nt17fos_nucleus_sched7threadsNtB5_13KernelThreads3act", [("frame", 3008), ("call", "pick"), ret]),
@@ -818,9 +820,9 @@ class Lab06UnitTests(unittest.TestCase):
                     self.assertRegex(found, problem)
                     self.assertEqual(record["thread_stack_budget"], 16384)
 
-                # Begin, main, work, keep and what it calls, which is a closure through its table. With
-                # interrupts off the scheduler comes on top, and so it does in an interrupt.
-                on = 48 + 400 + 1008 + 96 + 0 + 304 + 6 * call
+                # Begin, main, work, the way into `keep`, and what this calls: a function that calls a closure
+                # through its table. With interrupts off the scheduler comes on top, and so it does in an interrupt.
+                on = 48 + 400 + 1008 + 24 + 96 + 40 + 0 + 304 + 8 * call
                 act = 3008 + 496 + 2 * call
                 interrupt = (120 + 40 if isa == "x86" else 720 + 0 + 16) + 208 + 2 * call + act
                 good = need()
@@ -832,7 +834,15 @@ class Lab06UnitTests(unittest.TestCase):
                 self.assertEqual(record["thread_stack_need"], on + interrupt)
                 self.assertIn("KernelThreads", " ".join(record["thread_stack_chains"]["interrupt"]))
 
-                rest = [("call", "switch_to"), ("call", "keep"), ("call", "stop")]
+                def added(record: dict) -> dict:
+                    return {part: sum(int(one.split(":")[1].split()[0]) for one in chain)
+                            for part, chain in record["thread_stack_chains"].items()}
+
+                # Each chain of the record adds up to its figure, but for what the processor pushes itself.
+                pushed = 120 if isa == "x86" else 0
+                self.assertEqual(added(record), {"on": on, "off": on + act, "interrupt": interrupt - pushed, "pointer": 0})
+
+                rest = [("call", "switch_to"), ("call", "hold"), ("call", "stop")]
                 # One frame that is too large. The largest one that fits is accepted.
                 most = 1008 + 16384 - on - interrupt
                 self.assertEqual(need(work=[("frame", most), *rest])["need"], 16384)
@@ -852,7 +862,7 @@ class Lab06UnitTests(unittest.TestCase):
                 self.assertEqual({key: need(sleep=sleep, rests=rests)[key] for key in ("on", "interrupt")}, {"on": on, "interrupt": interrupt})
                 over(f"can need {on + 15008 + call} bytes", sleep=sleep, rests=rests)
                 # A name that is left out or counted in a way of its own is gone.
-                for name in ("page", "wide", "stop", "switch_to", "switch", "keep", "sleep", "main", "look", "arrived", "ended", "begin"):
+                for name in ("page", "wide", "stop", "switch_to", "switch", "hold", "keep", "sleep", "main", "look", "arrived", "ended", "begin"):
                     over("no function has the name", unnamed=(name,))
                 # On x86_64 the entry of an interrupt calls the handler, which need not have a public name.
                 if isa == "x86":
@@ -901,6 +911,33 @@ class Lab06UnitTests(unittest.TestCase):
                 # What is called through a pointer calls through one itself.
                 sleep = [("frame", 304), ("call", "act"), ("take", "far"), ("take", "farther"), "pointer"]
                 self.assertEqual(need(sleep=sleep, **(far | {"far": [("frame", 2000), "pointer"]}))["pointer"], 5008 + 2 * call)
+                # So may the next one, and nothing says in which order. Each counts, with a name or without one, itself
+                # or by what it calls. The deepest comes last. That is one that calls on too, but not on its deepest way.
+                for size, fits in ((304, True), (2200, False)):
+                    row = {"next0": [("frame", size), "pointer"], "next1": ("a_public_name", [("frame", size), "pointer"]),
+                           "next2": [("frame", size), "pointer"], "next3": [("frame", size), ("call", "below")],
+                           "next4": [("frame", size)], "next5": [("frame", 96), "pointer", ("call", "deep")]}
+                    several = [("frame", 304), ("call", "act"), *(("take", name) for name in row)]
+                    row |= {"below": [("frame", 104), "pointer"], "deep": [("frame", 3000)]}
+                    most = 4 * size + 104 + 96 + 3000 + 7 * call
+                    # A worker calls them with interrupts on, and the scheduler with interrupts off and in an interrupt.
+                    for ways, more in (({"sleep": [*several, "pointer"]}, {"on": most}),
+                                       ({"sleep": several, "pick": [("frame", 496), "pointer"]}, {"off": most, "interrupt": most})):
+                        record, found = frame.thread_stack_record(*threads(isa, **ways, **row))
+                        expected = {"on": on, "off": on + act, "interrupt": interrupt, "pointer": most}
+                        expected |= {part: expected[part] + size for part, size in more.items()}
+                        expected["off"] = max(expected["off"], expected["on"])
+                        # What stands behind `keep` calls through a pointer itself, and so does the handler, before the look.
+                        expected["on"] = max(expected["on"], on - 304 - 2 * call + most)
+                        expected["interrupt"] = max(expected["interrupt"], interrupt - 208 - call - act + most)
+                        self.assertEqual(record["thread_stack_parts"], expected)
+                        self.assertEqual(added(record)["pointer"], most)
+                        self.assertEqual(record["thread_stack_need"], max(expected["off"], expected["on"] + expected["interrupt"]))
+                        self.assertEqual(found is None, fits)
+                # Between `keep` and the closure stands a function that nobody else calls.
+                self.assertEqual(need(between=[("frame", 2000), "pointer"])["on"], on + 1960)
+                over("no function of its own", hold=[("frame", 24), ("call", "keep")])
+                over("no function of its own", work=[("frame", 1008), ("take", "between"), *rest])
                 # The scan has to know each function that is found this way.
                 scan = "_x86_code" if isa == "x86" else "_arm64_code"
                 known = getattr(frame, scan)

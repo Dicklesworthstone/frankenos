@@ -1296,7 +1296,8 @@ def thread_stack(efi, names):
     So the need is the deepest point with interrupts on, what the processor and the entry push, and the
     deepest way of the work, or else the deepest point with interrupts off. A call through a pointer can go
     to each function whose address the code of a thread takes, itself or in a table. It counts as the
-    deepest of these. Everything that is called or counted in another way has a name here.
+    deepest of these, after each other one that calls on through a pointer. Everything that is called or
+    counted in another way has a name here.
     Raises ValueError for what has no bound, and if one of the names is gone."""
     base, dirs, sections = _pe_parts(efi)
     arm = efi[struct.unpack_from("<I", efi, 0x3C)[0] + 4:][:2] == b"\x64\xaa"
@@ -1316,9 +1317,10 @@ def thread_stack(efi, names):
 
     boot = "8fos_boot7threads"
     main, look, arrived, ended = (find(rf"{boot}.*Kernel.*5Hooks{name}B") for name in ("4main", "4look", "7arrived", "5ended"))
-    # The closure in which a worker sleeps, and its entry in a table. `keep` calls nothing else.
+    # The closure in which a worker sleeps, and its entry in a table. Only a way through `keep` leads to it.
     sleep = find(rf"^_RNCNv.*{boot}.*Kernel.*5sleep0B") | find(rf"^_RNSNvYNCNv.*{boot}.*Kernel.*5sleep0.*9call_once")
-    [begin], [keep] = find(rf"\bfos_{isa}_thread_main\b"), find(rf"\bfos_{isa}_keep\b")
+    [begin], [keep], [hands] = (find(rf"\bfos_{isa}_thread_main\b"), find(rf"\bfos_{isa}_keep\b"),
+                                find(r"642hw7threads4keep(?!\d)"))
     # Frame's `stop` masks interrupts first, and the stack may end in it: then it runs once more on
     # another one. Whatever it calls does not count.
     stop = find("642hw7threads4stop")
@@ -1432,6 +1434,19 @@ def thread_stack(efi, names):
         roots |= taken
     if not arm and enter not in jumps:
         raise ValueError("the entry of an interrupt does not call the look")
+
+    def leads(f):
+        """The functions whose address `f` takes, itself or in a table."""
+        return set().union(*map(behind, takes.get(f, ())))
+
+    # Frame hands `keep` a small function of its own, and that one calls the closure. Like any other call
+    # through a pointer, both may also lead to what the code of a thread takes.
+    between = leads(hands)
+    if not between or any(between & leads(f) for f in reach - stop - eaters - leave - {hands}):
+        raise ValueError("`keep` gets no function of its own to call")
+    hooks[keep] = between
+    for f in between:
+        calls[f] = calls[f] | sleep
     for f in eaters | leave | stop:
         calls[f] = set()
         odd.pop(f, None)
@@ -1454,7 +1469,7 @@ def thread_stack(efi, names):
         return formats[f]
 
     # A thread hands functions that format to `stop` alone, so they do not count as long as nothing else formats.
-    others = {f for f in taken - sleep if not prints(f)}
+    others = {f for f in taken - sleep - between if not prints(f)}
     seen, todo = set(), [begin, enter, *others]
     while todo:
         f = todo.pop()
@@ -1470,9 +1485,17 @@ def thread_stack(efi, names):
         some |= dict.fromkeys(without, set())
         return _deepest(root, {**frames, **dict.fromkeys(without, 0), -1: pointed}, {**some, -1: set()}, odd)
 
-    # What is called through a pointer may call through another one, as the closure does that calls a hook.
-    once = max((deepest(f, 0)[0] for f in others - jumps), default=0)
-    pointed, through = max((deepest(f, once) for f in others), default=(0, []))
+    def held(f):
+        """What `f` and those below it hold of the stack at their deepest call through a pointer. 0 without one."""
+        far = 1 << 40
+        return max(deepest(f, far)[0] - far, 0)
+
+    # What is called through a pointer may call through another one, as the closure does that calls a hook, and
+    # nothing says which. So each that does counts once, with what it holds by then, and the deepest comes last.
+    again = {f: size for f in sorted(others) if (size := held(f))}
+    ways = [[one for one in again.items() if one[0] != f] + deepest(f, 0)[1] for f in sorted(others)]
+    through = max(ways, key=lambda way: sum(size for _, size in way), default=[])
+    pointed = sum(size for _, size in through)
     # `KernelThreads` refuses every call with interrupts on.
     masked = {f for f in seen if "13KernelThreads" in named.get(f, "")}
     off, on, work = deepest(begin, pointed), deepest(begin, pointed, masked), deepest(enter, pointed)
