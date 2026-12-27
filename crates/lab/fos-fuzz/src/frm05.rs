@@ -1,7 +1,7 @@
 //! `FRM.05` (`fos-gmu0o.3.3`): the pages and tables of [`Spaces`] under a caller that keeps no rule
 //! (`docs/spec/page-tables-and-seam.md`, lab scenario 9).
 //!
-//! Two to four virtual CPUs make any calls in any order, and programs read and write meanwhile. A
+//! Two to four virtual CPUs make calls in any order, and programs read and write meanwhile. A
 //! second campaign has two CPUs do one thing each and stops the first at every step. The machine is
 //! simulated: memory, the pool, and for each CPU its translations and the tables that it
 //! remembers. The judge is asked when a page goes to the pool. Then nothing may lead to it. It also
@@ -41,8 +41,10 @@ const OWN: usize = 256;
 const KERNEL: usize = usize::MAX;
 /// No CPU waits for the answer.
 const NOBODY: usize = usize::MAX;
+/// So many flushes have a number that fits into the lower part of a cleared entry.
+const LOWER_PART: u64 = 1 << 11;
 
-/// A mistake of the simulated machine that the judge has to find.
+/// A mistake that the judge has to find. The machine makes it, and [`Slip::LateInside`] the script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slip {
     None,
@@ -50,6 +52,8 @@ pub enum Slip {
     NoDrop,
     /// It leaves out one of those that it should ask.
     LeavesOutOne,
+    /// It asks them and does not wait.
+    LateFlush,
     /// CPUs drop their translations and keep the tables that they remember.
     KeepsTables,
     /// A CPU says that it is inside when it already has the root.
@@ -64,6 +68,12 @@ pub enum Slip {
     AnswersFirst,
     /// The kernel cannot write again to a page that was sealed.
     StaysSealed,
+    /// The record of a page loses the entry that has just been written.
+    LosesEntry,
+    /// A cleared entry has the number of the flush before.
+    OldNumber,
+    /// It has only the lower part of its number.
+    LosesUpperPart,
 }
 
 /// What a record says that a page is.
@@ -279,14 +289,14 @@ impl Ram {
         &self.words[page * ENTRIES + index]
     }
 
-    /// The table and the entry that names the page, if there is one: a valid one, or also a cleared one.
-    fn named(&self, page: PageNumber, valid: bool) -> Option<(usize, usize)> {
+    /// The table and the entry that names the page, if there is one. It can be a cleared one.
+    fn named(&self, page: PageNumber) -> Option<(usize, usize)> {
         let address = BASE + u64::from(page.0) * PAGE as u64;
         let tables = (0..PAGES).filter(|&at| parts_of(&self.records[at]).0 == Kind::Table);
         let mut entries = tables.flat_map(|table| (0..USED).map(move |index| (table, index)));
         entries.find(|&(table, index)| {
             let entry = self.words[table * ENTRIES + index].load(SeqCst);
-            names(entry, address) && (!valid || entry & VALID != 0)
+            names(entry, address)
         })
     }
 }
@@ -437,6 +447,13 @@ fn is_code(page: PageNumber) -> bool {
     page.0 as usize >= PAGES
 }
 
+/// A cleared entry with another number of its flush. The rest stays, so it still names its page.
+fn renumber(entry: u64, change: impl Fn(u64) -> u64) -> u64 {
+    let part = LOWER_PART - 1;
+    let number = change(entry >> 1 & part | (entry >> 52 & part) << 11);
+    entry & !(part << 1 | part << 52) | (number & part) << 1 | (number >> 11 & part) << 52
+}
+
 /// Whether an entry leads to the page, or did before it was cleared.
 fn names(entry: u64, address: u64) -> bool {
     entry != 0 && (if entry & VALID != 0 { entry } else { !entry }) & ADDRESS == address
@@ -491,7 +508,7 @@ impl Machine for &Port<'_> {
         if let Some(cpu) = world.cpus.iter().position(reaches) {
             world.blame(|| format!("{page:?} goes to the pool, and CPU {cpu} still reaches it"));
         }
-        if let Some((table, index)) = self.named(page, false) {
+        if let Some((table, index)) = self.named(page) {
             world.blame(|| {
                 format!("{page:?} goes to the pool, and entry {index} of table {table} names it")
             });
@@ -537,6 +554,13 @@ impl Machine for &Port<'_> {
 
     fn swap(&self, table: PageNumber, index: usize, entry: u64) -> u64 {
         self.step("swap");
+        let slip = self.world().slip;
+        let entry = match slip {
+            _ if entry == 0 || entry & VALID != 0 => entry,
+            Slip::OldNumber => renumber(entry, |number| number.wrapping_sub(1)),
+            Slip::LosesUpperPart => renumber(entry, |number| number % LOWER_PART),
+            _ => entry,
+        };
         let old = self.word(table, index).swap(entry, SeqCst);
         // Entries of upper tables lead to tables.
         let page = self.page_at(entry & ADDRESS);
@@ -553,6 +577,12 @@ impl Machine for &Port<'_> {
             if runs && !is_code(page) {
                 self.judge_code(page);
             }
+        }
+        if let Some(page) = page.filter(|_| old == 0 && entry & VALID != 0)
+            && slip == Slip::LosesEntry
+        {
+            // The lowest bits of a record count the entries.
+            self.records[page.0 as usize].fetch_sub(1, SeqCst);
         }
         if old != 0 && entry & VALID != 0 && !names(old, entry & ADDRESS) {
             self.world().blame(|| {
@@ -618,7 +648,7 @@ impl Machine for &Port<'_> {
 
     fn seal(&self, page: PageNumber) {
         self.step("seal");
-        if let Some((table, index)) = self.named(page, false) {
+        if let Some((table, index)) = self.named(page) {
             self.world().blame(|| {
                 format!("{page:?} is sealed, and entry {index} of table {table} names it")
             });
@@ -633,7 +663,7 @@ impl Machine for &Port<'_> {
 
     fn unseal(&self, page: PageNumber) {
         self.step("unseal");
-        let named = self.named(page, false).is_some();
+        let named = self.named(page).is_some();
         let mut world = self.world();
         let reaches = |cpu: &Processor| cpu.tlb.iter().any(|entry| entry.page == page);
         if named || world.cpus.iter().any(reaches) {
@@ -722,7 +752,12 @@ impl Machine for &Port<'_> {
                     world.count("flush that waits");
                     world.cpus[other].called = true;
                 };
-                Visit::end_all(visits, space, call, pause);
+                if self.world().slip == Slip::LateFlush {
+                    let inside = |&other: &usize| visits[other].is_inside(space);
+                    (0..visits.len()).filter(inside).for_each(call);
+                } else {
+                    Visit::end_all(visits, space, call, pause);
+                }
                 return self.step("dropped");
             }
             world.forget(cpu, space);
@@ -736,6 +771,10 @@ impl Machine for &Port<'_> {
                 world.count("flush that waits");
                 if self.cpu.is_none() {
                     world.forget(other, space);
+                    continue;
+                }
+                if world.slip == Slip::LateFlush {
+                    world.cpus[other].asked.push((NOBODY, space));
                     continue;
                 }
                 world.cpus[other].asked.push((cpu, space));
@@ -831,7 +870,8 @@ impl Script<'_, '_> {
 
     /// What a program does on this CPU.
     fn touch(&mut self, space: usize, address: u64, writes: bool) {
-        // Some go on until a call ends their turn. In a pair each step more would be one more run.
+        // Some go on until a call ends their turn, or for 64 accesses. In a pair each step more would be
+        // one more run.
         let pairs = self.ram.world().turns.is_some();
         let long = !pairs && self.one_in(4);
         let times = if long { 64 } else { 1 + self.below(6) };
@@ -1306,7 +1346,7 @@ impl Script<'_, '_> {
                 self.settle(0);
             }
             // Without a flush of its own. It has a translation, and only another CPU's flush can end that.
-            8 => {
+            ASKS_NUMBER => {
                 self.touch(0, mine, true);
                 self.clear(0);
                 self.settle(0);
@@ -1379,13 +1419,28 @@ impl Script<'_, '_> {
                     }
                 }
             }
-            _ => self.give(),
+            21 => self.give(),
+            // Another space has the place before the tables of the first one are back. Only the top
+            // table has to be empty for that.
+            _ => {
+                self.touch(0, mine, true);
+                if let Some(mut branch) = self.hand.branches.pop() {
+                    let upper = &mut branch.tables[0];
+                    self.spaces.unlink(Over::Top(0), branch.at[0], upper);
+                    self.hand.loose.extend(branch.tables);
+                }
+                self.close(0);
+                self.spaces.open(0);
+                self.touch(0, mine, false);
+            }
         }
     }
 }
 
 /// What a CPU does in [`Campaign::Pairs`], as numbers in [`Script::part`].
-const PARTS: u64 = 22;
+const PARTS: u64 = 23;
+/// The one that asks for the number in a cleared entry before a flush has come.
+const ASKS_NUMBER: u64 = 8;
 /// The pairs, each with a branch for both CPUs, for one of them or for none, and on three kinds of
 /// machine. On the first a flush calls the CPUs inside, and on the others it asks everybody. On the
 /// last one a CPU answers only when it waits.
@@ -1462,6 +1517,12 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
     let mut both = None;
     if !(0..PLACES).all(|place| alone.open(place)) {
         return Err("no top tables".to_owned());
+    }
+    if pairs && case % PARTS == ASKS_NUMBER {
+        // A cleared entry has the number of its flush in two parts. A run alone would only need the
+        // lower one, as it does where CPU 1 has this part.
+        (0..LOWER_PART).for_each(|_| alone.flush(0, 0, &mut || {}));
+        ram.world().tally.clear();
     }
     // Where a run begins.
     let hands: Vec<_> = (0..cpus)

@@ -119,11 +119,20 @@ fn fos_gmu0o_3_3_lab_a_refused_call_on_the_tables_changes_nothing() {
 /// Each mistake of the machine is found by the rule that it breaks.
 #[test]
 fn fos_gmu0o_3_3_lab_judge_of_the_tables_catches_each_planted_mistake() {
-    // The last one needs the end of the space between the root and the word that somebody is inside.
+    // This needs the end of the space between the root and the word that somebody is inside.
     let late = pair([0, 13], [false; 2], 0);
+    // The space ends while a CPU still has something of it, but no page and no table goes back.
+    let again = pair([22, 21], [true, false], 1);
+    // A CPU gives away a page that has an entry and that no program has touched.
+    let gives = pair([21, 21], [true; 2], 0);
+    // It clears an entry, asks at once whether the flush has come, and gives the page away. CPU 0 has
+    // a number for that which needs both parts of the entry.
+    let [asks, asks_low] = [[8, 21], [21, 8]].map(|parts| pair(parts, [true; 2], 1));
     for (slip, campaign, first, step, words) in [
         (Slip::NoDrop, Campaign::Any, 0, 1, "still reaches it"),
+        (Slip::NoDrop, Campaign::Pairs, again, PAIRS, "earlier space"),
         (Slip::LeavesOutOne, Campaign::Any, 0, 1, "still reaches it"),
+        (Slip::LateFlush, Campaign::Any, 0, 1, "still reaches it"),
         (Slip::KeepsTables, Campaign::Any, 0, 1, "still reaches it"),
         (Slip::KernelWrites, Campaign::Any, 0, 1, "becomes code"),
         (Slip::NoSealFlush, Campaign::Any, 0, 1, "becomes code"),
@@ -131,6 +140,27 @@ fn fos_gmu0o_3_3_lab_judge_of_the_tables_catches_each_planted_mistake() {
         // Here the entry that a CPU still has is the one of a page that was sealed before.
         (Slip::AnswersFirst, Campaign::Any, 0, 1, "for the kernel"),
         (Slip::StaysSealed, Campaign::Any, 0, 1, "for the kernel"),
+        (
+            Slip::LosesEntry,
+            Campaign::Pairs,
+            gives,
+            PAIRS,
+            "goes to the pool, and entry",
+        ),
+        (
+            Slip::OldNumber,
+            Campaign::Pairs,
+            asks_low,
+            PAIRS,
+            "still reaches it",
+        ),
+        (
+            Slip::LosesUpperPart,
+            Campaign::Pairs,
+            asks,
+            PAIRS,
+            "still reaches it",
+        ),
         (
             Slip::LateInside,
             Campaign::Pairs,
