@@ -4,7 +4,8 @@
 Every case runs `atlasd sta02 …`, a binary linked with the FrankenSQLite revision that
 `constellation.lock` pins, and judges its report here against stock SQLite (Python's `sqlite3`,
 an oracle that never ships), a model in plain Python, and hashes computed here. No case can pass
-without that binary: a missing one is `did_not_run`, exit 2.
+without that binary: a missing one is `did_not_run`, exit 2. No case runs at all while GOV.03 refuses
+what Cargo resolved for `atlasd`, for example a crate that needs a C compiler (`UCR-42`).
 
   fos-q8ii  the pin, the manifest and the lock file agree; every setting reads back; an unknown
             `PRAGMA` is refused (`UCR-31`).
@@ -42,6 +43,9 @@ ROOT = Path(__file__).resolve().parent.parent
 CONSTELLATION_LOCK = ROOT / "constellation.lock"
 ATLASD = ROOT / "crates" / "services" / "atlasd"
 ORACLE_VERSION = "sta02-frankensqlite-qual-v2"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+from check_constellation import check_linked_closure  # noqa: E402
 
 Record = dict[str, Any]
 Rows = list[tuple[Any, ...]]
@@ -173,6 +177,15 @@ def pin_agrees(pin: dict[str, Any], linked: dict[str, set[str]]) -> bool:
         and linked["resolved"] == {commit}
         and not verified_elsewhere(pin)
     )
+
+
+def admitted_closure() -> dict[str, Any]:
+    """What Cargo resolved for `atlasd`, as GOV.03 admits it (`fos-y2bn3`). Otherwise the error names the crates."""
+    lock = tomllib.loads(CONSTELLATION_LOCK.read_text(encoding="utf-8"))
+    errors, closure = check_linked_closure(ATLASD / "Cargo.toml", ROOT, lock)
+    if errors:
+        raise ValueError("; ".join(f"{error['code']}: {error['message']}" for error in errors))
+    return closure
 
 
 def durable_ucr_check_verdict(ucr_state: str, consumer_linked_passed: bool = False) -> str:
@@ -813,9 +826,10 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
     """A case matches if nothing is wrong and every planted fault was noticed."""
     if case_id not in CASES:
         raise UnknownCaseError(f"unknown STA.02 frozen case `{case_id}`")
+    closure = admitted_closure()
     result = CASES[case_id]()
     matched = result["problem"] is None and all(result["controls"].values()) and bool(result["controls"])
-    return {"case": case_id, "matched": matched, **result}
+    return {"case": case_id, "matched": matched, "closure": closure, **result}
 
 
 def main() -> int:

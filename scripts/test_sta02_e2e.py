@@ -26,9 +26,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -89,6 +91,65 @@ class Sta02UnitTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual((done.returncode, json.loads(done.stdout)["verdict"]), (2, "did_not_run"), (path, case))
+
+    def test_a_c_compiler_in_the_closure_withholds_every_case(self) -> None:
+        """`fos-y2bn3`: the checker itself, on a copy of the tree and on copies with one defect each."""
+        atlasd = Path("crates/services/atlasd")
+        inputs = ["constellation.lock", "scripts/check_sta02.py", "scripts/check_constellation.py",
+                  str(atlasd / "Cargo.toml"), str(atlasd / "Cargo.lock")]
+
+        def verdicts(file: Path, change: Callable[[str], str | None]) -> set[tuple[int, str, str]]:
+            """What the five cases say, without an engine, after `change` to one file of the copy."""
+            with tempfile.TemporaryDirectory(prefix="fos-sta02-") as td:
+                for name in inputs:
+                    (Path(td) / name).parent.mkdir(parents=True, exist_ok=True)
+                    text = (ROOT / name).read_text(encoding="utf-8")
+                    changed = change(text) if Path(name) == file else text
+                    if changed is not None:
+                        (Path(td) / name).write_text(changed, encoding="utf-8")
+
+                def verdict(case: str) -> tuple[int, str, str]:
+                    done = subprocess.run(
+                        [sys.executable, "-IB", str(Path(td) / "scripts/check_sta02.py"), "--case", case],
+                        env=dict(os.environ, FOS_ATLASD=""),
+                        capture_output=True,
+                        check=False,
+                        timeout=60,
+                    )
+                    report = json.loads(done.stdout)
+                    return done.returncode, report["verdict"], report["reason"]
+
+                with ThreadPoolExecutor(max_workers=5) as pool:
+                    return set(pool.map(verdict, UNITS))
+
+        def with_psm(lock: str) -> str:
+            """FrankenSQLite's core depends on `psm` again, whose build script calls a C compiler."""
+            before, core, after = lock.partition('name = "fsqlite-core"\n')
+            psm = '\n[[package]]\nname = "psm"\nversion = "0.1.28"\ndependencies = [\n "cc",\n]\n'
+            return before + core + after.replace("dependencies = [\n", 'dependencies = [\n "psm",\n', 1) + psm
+
+        lock_file, manifest = atlasd / "Cargo.lock", atlasd / "Cargo.toml"
+        # The good copy gets as far as the engine, which is missing here.
+        (good,) = verdicts(lock_file, lambda text: text)
+        self.assertEqual(good[:2], (2, "did_not_run"))
+        self.assertIn("FOS_ATLASD", good[2])
+
+        plants: dict[str, tuple[Path, Callable[[str], str | None]]] = {
+            "CBuildPath: crates/services/atlasd/Cargo.toml would need a C compiler: "
+            "atlasd -> fsqlite -> fsqlite-core -> psm -> cc": (lock_file, with_psm),
+            "atlasd -> blake3 -> cc": (manifest, lambda text: text.replace(', features = ["pure"]', "")),
+            "LinkedRevisionMismatch": (lock_file, lambda text: text.replace(f"#{self.pinned()}", "#" + "0" * 40)),
+            "UnresolvedLinkedClosure": (lock_file, lambda text: None),
+        }
+        for reason, (file, change) in plants.items():
+            with self.subTest(reason):
+                (seen,) = verdicts(file, change)
+                self.assertEqual(seen[:2], (1, "failed"))
+                self.assertIn(reason, seen[2])
+
+    @staticmethod
+    def pinned() -> str:
+        return sta02.load_frankensqlite_pin()["observed_commit"]
 
     def test_verified_producer_never_grants_consumer_durable_pass(self) -> None:
         self.assertEqual(sta02.durable_ucr_check_verdict("open", False), "blocked_upstream_ucr")

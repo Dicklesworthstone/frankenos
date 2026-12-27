@@ -68,7 +68,7 @@ Executed via `fos-nucleus-region sta03` and orchestrated by `scripts/test_sta03_
 * **Settings:** Strict `PRAGMA`s, foreign keys and temporary tables in memory are on, and FrankenSQLite's concurrent writers are off. Each is read back when a copy opens.
 * **Readers:** `Replicas` runs every copy on a thread of its own. A reader names the prefix it wants and gets the answer at exactly that prefix, or the error `NotHeld`.
 
-`scripts/test_sta02_e2e.py --unit --e2e --atlasd PATH` runs the qualification against a built `atlasd`. The binary reports what the engine did, and Python judges the report against stock SQLite, a model without SQL and hashes of its own. Without a binary the result is `did_not_run`.
+`scripts/test_sta02_e2e.py --unit --e2e --atlasd PATH` runs the qualification against a built `atlasd`. The binary reports what the engine did, and Python judges the report against stock SQLite, a model without SQL and hashes of its own. Without a binary the result is `did_not_run`. While `check_constellation.py` refuses what Cargo resolved for `atlasd`, no case runs and the result is `failed` with the chain of crates.
 
 | Case | What runs on FrankenSQLite | What must be noticed |
 |---|---|---|
