@@ -23,7 +23,7 @@
 
 ## Comparing leases
 
-**Sources.** The archive has a file for each reservation with its start, end and release. It has no refusals, and only the last end. Refusals and renewals come from the transcripts of Claude Code and Codex, which hold each call with its answer. Coverage counts what is missing: grants without a transcript (somebody asked whose transcripts were not read, so refusals may be missing too), ends that no transcript explains, refusals without a holder in the archive, and rows, answers and files that could not be read.
+**Sources.** The archive has a file (`id-<digits>.json` only) for each reservation with its start, end and release. It has no refusals, and only the last end. Refusals and renewals come from the transcripts of Claude Code and Codex, which hold each call with its answer. Renewals follow the service's `old_expires_ts -> new_expires_ts` chain order. The service renews only what is not released and has `expires_ts > now` in microseconds, and the plane counts milliseconds. So a renewal that was asked for in the millisecond of the old end is replayed one millisecond before that end. One that was asked for later, or after the release, is `order_unknown`. Coverage counts what is missing: grants without a transcript (somebody asked whose transcripts were not read, so refusals may be missing too), ends that no transcript explains, refusals without a holder in the archive, and rows, answers and files that could not be read.
 
 **Events.** Each event is one call to a real plane that has its own profile, with the clock at the time of the event. A grant must be granted with the same end. A refusal must be refused because of a holder that the service named. A renewal must give the same end. After a release the path must be free. A lease must be there one millisecond before its end, and be gone at its end; this is reported, and counts as an operation only if it disagrees.
 
@@ -33,16 +33,17 @@
 |---|---|
 | `shared` | The service has shared reservations. All leases of the plane are exclusive. |
 | `glob` | The service takes any pattern. The plane leases a path with all below it, so only `dir/*`, `dir/**` and `dir/**/*` have an equal. |
-| `subtree` | A lease on `src` covers `src/a` in the plane. The service compares the two with `fnmatch` and finds no conflict. |
+| `subtree` | A lease on `src` covers `src/a` in the plane (compared by whole path segments; a conflict on a disjoint path such as `src2` is a disagreement). The service compares the two with `fnmatch` and finds no conflict. |
 | `one_lease_per_path` | The service keeps a reservation for each request, the plane one lease for each holder and path. The release of one of several does not free the path. |
 | `forced_release` | The service lets another agent end a reservation. The plane has no such call. The holder's own release stands in for it. |
 | `path_outside` | The plane refuses absolute paths and paths that leave the workspace. |
 | `length` | Leases are 1 second to 24 hours long. |
 | `not_held` | The recording has a release or refusal, but not the reservation that it is about. |
 | `service_broke_its_rule` | By its own records the service granted a path that somebody held, or did not name a holder. This is the service's defect and is in the details. |
-| `after_a_disagreement` | The two sides already differ about this reservation. One defect counts once. |
+| `order_unknown` | The records contradict each other about the order of two events: two renewals with equal or overlapping `old_expires_ts -> new_expires_ts` ranges, `released_ts < created_ts`, or a renewal that was asked for after the old end or after the release. The lease is given up there, so its later renewals and its release count here too. |
+| `after_a_disagreement` | The two sides already differ about this reservation. One defect counts once; a disagreement from before a recording's start (at the start or after a gap) counts once on the first day the recording covers and is marked in the report (`disagreed_from_before`, detail `from_before: true`), so `after_a_disagreement` is never the only trace. |
 
-Anything else is a disagreement of the class `not_explained`. It counts against the plane until a person finds the cause. The details have the line in the recording, what was expected and what was observed.
+Anything else is a disagreement of the class `not_explained`. It counts against the plane until a person finds the cause. The details have the line in the recording, what was expected and what was observed, with separate detail room for `not_explained` so `theirs` entries cannot push it out.
 
 `check_file_reservation_conflicts` is not compared. The plane has no such call.
 
@@ -52,23 +53,23 @@ Anything else is a disagreement of the class `not_explained`. It counts against 
 |---|---|---|---|---|
 | Operations | 4,173 | 7,513 | 9,286 | 11,010 |
 
-Agreement also needs 14 days. A day with a gap or without an operation does not count, and its operations do not either. Its disagreements do. After a gap the comparison starts with new planes that get the reservations still held. The rule assumes that the rate does not change, so the report has each day.
+Agreement also needs 14 days. A day with a gap or without an operation does not count, and its operations do not either. Its disagreements do. After a gap the comparison starts with new planes that get the reservations still held. The rule assumes that the rate does not change, so the report has each day, and `compared_summary` reports the counts of compared refusals, renewals and releases.
 
-`shadow-compare` ends with 0 for agreement, 1 if something disagreed, and 2 if it is not enough yet or did not run.
+`shadow-compare` ends with 0 for agreement, 1 if something disagreed, and 2 if it is not enough yet or did not run. Host-state errors from the plane during replay (`IO_ERROR`, `OUTCOME_UNKNOWN`, `CHANGES_REFUSED`, `RECORDED_VIEW_NOT_UPDATED`, `WORKSPACE_BUSY`, `WITNESS_RELOAD_ERROR`) end the run as `did_not_run` with exit 2 without counting a day.
 
 ## A comparison every day
 
 `shadow-daily` is one job for each day on the host of the service (`fos-lfrzt.2`). It starts, works and ends. Nothing keeps running between two jobs, and nothing of the service is asked, only its files are read.
 
-**The clock.** The run has a start, a midnight UTC that does not change. A day is due ten minutes after its end if it has no recording yet. The job records every day that is due, oldest first, so after an outage of the job the next one catches up from the archive. Then it compares all recordings from the start on. A day in which the service did nothing does not count. After a repair in the plane the run gets a new start, and recordings from before it are left alone. A start more than 60 days ago is refused, because it is a mistake.
+**The clock.** The run has a start, a midnight UTC that does not change. A day is due ten minutes after its end if it has no recording yet. If a pre-existing partial recording overlaps the run from `--start` onward, `shadow-daily` leaves it untouched (never deleting or silently skipping it), names the file, and states how an operator can resolve it. The same holds for a recording that cannot be read, also for one from before the start. The job records every day that is due, oldest first, so after an outage of the job the next one catches up from the archive. Then it compares all recordings from the start on. A day in which the service did nothing does not count. After a repair in the plane the run gets a new start, and recordings from before it are left alone. A start more than 60 days ago is refused, because it is a mistake.
 
-**The stop rule.** The job looks at the host before it begins, and then every ten seconds while it reads and compares. It stops itself if the load over five minutes is above `--max-load`, if the disk of its profile has less than `--min-free-gib` free, or if the profile has more than 2 GiB. What it cannot read about the host also stops it. A recording appears whole or not at all, so the next job goes on with the day that was not finished. The report has the bounds, the worst that the job saw, and in `stopped` the bound that it crossed.
+**The stop rule.** The job looks at the host before it begins, and then every ten seconds while it reads and compares. It stops itself if the load over five minutes is above `--max-load`, if the disk of its profile has less than `--min-free-gib` free, if persistent files in the profile exceed 2 GiB (`own_disk`), or if temporary replay planes (`shadow-planes-*`) exceed their own 2 GiB bound (`planes_disk`). What it cannot read about the host also stops it. A recording appears whole or not at all, so the next job goes on with the day that was not finished. The report has the bounds, the worst that the job saw, and in `stopped` the bound that it crossed.
 
-**What the system holds it to.** The job does not measure what it takes. It refuses to start unless the system keeps it at two processors, 4 GiB of address space and the lowest priority, which it reads from `/proc/self`:
+**What the system holds it to.** The job does not measure what it takes. It refuses to start unless the system keeps it at two processors and 4 GiB of address space, which it reads from `/proc/self/status` and `/proc/self/limits`:
 
 `nice -n 39 ionice -c 3 taskset -c 0,1 sh -c 'ulimit -v 4194304 && exec hosted-plane shadow-daily …'`
 
-`nice` adds to the priority that it was started with, from -20 on, and stops at 19. The job cannot see the priority for the disk, so it does not claim it. `--limits off` is for a private copy of the archive. The report then has no limits in `process`, and such a run is no evidence about a live host.
+The priority is asked for and not guaranteed. A daemon on the host can reset it within a second, and it only counts against neighbours in the same control group. The hard CPU bound is two processors. The job records `nice` and scheduling `policy` from `/proc/self/stat` at the start and just before writing the report (`process.priority.start` and `process.priority.end`), reporting any unreadable or missing field as `null`. The job cannot see the priority for the disk, so it does not claim it. `--limits off` is for a private copy of the archive. The report then has no limits in `process`, and such a run is no evidence about a live host.
 
 **Still awake.** After the comparison the job replays its last day once more into planes of its own, and lets one of them give one wrong answer: the first new lease ends a millisecond early. `finds_a_wrong_answer` says whether that was found. If it was not, the verdict is `did_not_run`, whatever the comparison said. Without a new lease on that day it is null, and there is no agreement on that day.
 

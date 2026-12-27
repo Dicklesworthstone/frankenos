@@ -45,23 +45,49 @@ pub const DAYS: usize = 14;
 /// soon when nothing disagrees, small ones survive a disagreement.
 const BETS: [f64; 5] = [1.0, 0.75, 0.5, 0.25, 0.1];
 
+/// Log of the average stake across `BETS`, computed via log-sum-exp so very
+/// large counts never multiply `inf * 0.0 = NaN`.
+fn log_evidence(operations: u64, disagreed: u64, limit: f64) -> f64 {
+    let agreed = operations.saturating_sub(disagreed);
+    let logs = BETS.map(|bet| {
+        let grow = if agreed == 0 {
+            0.0
+        } else {
+            (bet * limit).ln_1p() * agreed as f64
+        };
+        let drop = if disagreed == 0 {
+            0.0
+        } else {
+            let kept = 1.0 - bet + bet * limit;
+            if kept <= 0.0 {
+                f64::NEG_INFINITY
+            } else {
+                kept.ln() * disagreed as f64
+            }
+        };
+        grow + drop
+    });
+    let max = logs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    if !max.is_finite() {
+        return max;
+    }
+    let sum: f64 = logs.into_iter().map(|x| (x - max).exp()).sum();
+    max + sum.ln() - (BETS.len() as f64).ln()
+}
+
 /// The stake after these results, averaged over the bets. It starts at 1, and if
 /// the true rate is `limit` or more it does not grow on average.
 pub fn evidence(operations: u64, disagreed: u64, limit: f64) -> f64 {
-    let agreed = operations.saturating_sub(disagreed) as f64;
-    let stake = |bet: f64| {
-        let kept = 1.0 - bet + bet * limit;
-        ((bet * limit).ln_1p() * agreed).exp() * kept.powf(disagreed as f64)
-    };
-    BETS.into_iter().map(stake).sum::<f64>() / BETS.len() as f64
+    log_evidence(operations, disagreed, limit).exp()
 }
 
 /// The lowest rate that these results rule out by the same rule.
 pub fn rate_below(operations: u64, disagreed: u64) -> f64 {
+    let target = STOP_AT.ln();
     let (mut low, mut high) = (0.0, 1.0);
     for _ in 0..60 {
         let middle = (low + high) / 2.0;
-        if evidence(operations, disagreed, middle) >= STOP_AT {
+        if log_evidence(operations, disagreed, middle) >= target {
             high = middle;
         } else {
             low = middle;
@@ -122,12 +148,13 @@ pub fn judge(days: &[Day]) -> Judgement {
         .map(|day| day.compared.saturating_sub(day.disagreed))
         .sum();
     let operations = agreed + disagreed;
-    let evidence = evidence(operations, disagreed, LIMIT);
+    let log_ev = log_evidence(operations, disagreed, LIMIT);
+    let evidence = log_ev.exp();
     let days_counted = counted().count();
     let ran = days.iter().any(|day| day.compared + day.disagreed > 0);
     let verdict = if !ran {
         Verdict::DidNotRun
-    } else if evidence >= STOP_AT && days_counted >= DAYS {
+    } else if log_ev >= STOP_AT.ln() && days_counted >= DAYS {
         Verdict::Agreement
     } else {
         Verdict::NotYet
@@ -176,6 +203,12 @@ pub enum Event {
         /// Somebody else than its holder ended it.
         forced: bool,
     },
+    /// An event whose order relative to its paired event cannot be told from the record.
+    OrderUnknown {
+        id: i64,
+        claim: Claim,
+        end_ms: Option<u64>,
+    },
 }
 
 impl Event {
@@ -185,6 +218,7 @@ impl Event {
             Self::Refusal { .. } => "refusal",
             Self::Renewal { .. } => "renewal",
             Self::Release { .. } => "release",
+            Self::OrderUnknown { .. } => "order_unknown",
         }
     }
 }
@@ -269,6 +303,12 @@ impl Row {
                 ("id", JsonValue::Int(*id)),
                 ("forced", JsonValue::Bool(*forced)),
             ]),
+            Event::OrderUnknown { id, claim, end_ms } => {
+                fields.extend([("id", JsonValue::Int(*id)), ("claim", claim_json(claim))]);
+                if let Some(end_ms) = end_ms {
+                    fields.push(("end_ms", int(*end_ms)));
+                }
+            }
         }
         JsonValue::obj(fields)
     }
@@ -300,6 +340,11 @@ impl Row {
             "release" => Event::Release {
                 id: id()?,
                 forced: flag("forced")?,
+            },
+            "order_unknown" => Event::OrderUnknown {
+                id: id()?,
+                claim: claim()?,
+                end_ms: number("end_ms"),
             },
             _ => return None,
         };
@@ -547,6 +592,13 @@ fn files_below(
     Ok(())
 }
 
+/// Exact reservation archive file names: `id-<digits>.json` only.
+fn is_archive_reservation_file(name: &str) -> bool {
+    name.strip_prefix("id-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl Sources {
     fn count(&mut self, what: &str, by: u64) {
         *self.coverage.entry(what.to_owned()).or_insert(0) += by;
@@ -560,7 +612,7 @@ impl Sources {
         go_on: GoOn<'_>,
     ) -> Result<BTreeMap<Key, Reservation>, PlaneError> {
         let mut files = Vec::new();
-        let wanted = |name: &str| name.starts_with("id-");
+        let wanted = is_archive_reservation_file;
         files_below(&archive.join("projects"), since_ms, &wanted, &mut files)?;
         let mut held = BTreeMap::new();
         for path in files {
@@ -782,14 +834,25 @@ impl Sources {
 
     /// Put both sources into one order of events, by the service's own times.
     fn events(&mut self, held: &BTreeMap<Key, Reservation>, from: u64, until: u64) -> Vec<Row> {
-        // At the same microsecond a path is first freed, then taken, then refused.
-        let mut events: Vec<(u64, u8, Row)> = Vec::new();
-        let mut add = |at: u64, order: u8, project: &str, event: Event| {
+        // Order at the exact same microsecond:
+        //   tier 0: release of a lease granted earlier (frees the path first)
+        //   tier 1: renewal / order_unknown of a lease granted earlier
+        //   tier 2: same-microsecond grant + renewals + release of one lease, kept contiguous
+        //   tier 3: surviving grant (+ any same-us renewal)
+        //   tier 4: refusal
+        let mut events: Vec<(u64, u8, i64, u32, usize, Row)> = Vec::new();
+        let mut seq = 0usize;
+        let mut add = |at: u64, tier: u8, lease_id: i64, step: u32, project: &str, event: Event| {
             let project = project.to_owned();
             let at_ms = at / 1000;
+            let order_seq = seq;
+            seq += 1;
             events.push((
                 at,
-                order,
+                tier,
+                lease_id,
+                step,
+                order_seq,
                 Row {
                     at_ms,
                     project,
@@ -800,46 +863,164 @@ impl Sources {
         let mut counts = [0; 5];
         for (key, lease) in held {
             let (project, id) = (key.0.as_str(), key.1);
+            // Reversed archive timestamps (`released_ts < created_ts`): the record
+            // contradicts causality and cannot tell the order of this grant/release pair.
+            if let Some(rel) = lease.released.filter(|rel| *rel < lease.from) {
+                let span_start = rel.min(lease.from);
+                let span_end = lease.end.max(lease.from);
+                if span_start >= until || span_end <= from {
+                    continue;
+                }
+                let told = self.heard.granted.get(key);
+                if lease.from >= from {
+                    counts[0] += 1;
+                    counts[1] += u64::from(told.is_none());
+                }
+                let first_at = rel.max(from);
+                let second_at = lease.from.max(first_at);
+                add(
+                    first_at,
+                    1,
+                    id,
+                    0,
+                    project,
+                    Event::OrderUnknown {
+                        id,
+                        claim: lease.claim.clone(),
+                        end_ms: None,
+                    },
+                );
+                add(
+                    second_at,
+                    1,
+                    id,
+                    1,
+                    project,
+                    Event::OrderUnknown {
+                        id,
+                        claim: lease.claim.clone(),
+                        end_ms: None,
+                    },
+                );
+                continue;
+            }
             if lease.from >= until || lease.over() <= from {
                 continue;
             }
             let mut renewed = self.heard.renewed.get(key).cloned().unwrap_or_default();
-            renewed.sort_unstable();
+            // Order renewals by the service's own `old_expires_ts -> new_expires_ts` chain
+            // rather than the caller's transcript clock.
+            renewed.sort_unstable_by_key(|&(asked, old, new)| (old, new, asked));
             let told = self.heard.granted.get(key);
             if lease.from >= from {
                 counts[0] += 1;
                 counts[1] += u64::from(told.is_none());
             }
+            let mut ambiguous = vec![false; renewed.len()];
+            for (i, &(_, old, new)) in renewed.iter().enumerate() {
+                if old >= new {
+                    ambiguous[i] = true;
+                }
+            }
+            for i in 0..renewed.len().saturating_sub(1) {
+                let (_, prev_old, prev_new) = renewed[i];
+                let (_, next_old, _) = renewed[i + 1];
+                if prev_old == next_old || prev_new > next_old {
+                    ambiguous[i] = true;
+                    ambiguous[i + 1] = true;
+                }
+            }
+            if let (Some(&grant_end), Some(&(_, first_old, _))) = (told, renewed.first())
+                && first_old < grant_end
+            {
+                ambiguous[0] = true;
+            }
+
             // The end at first, then after each renewal that a transcript has.
             let first = told.copied().or(renewed.first().map(|r| r.1));
-            let mut ends = vec![(lease.from, first.unwrap_or(lease.end))];
-            ends.extend(renewed.iter().map(|r| (r.0, r.2)));
-            if let Some(last) = ends.last_mut()
-                && last.1 != lease.end
-            {
+            let mut grant_end = first.unwrap_or(lease.end);
+            if let Some(last) = renewed.last_mut() {
+                if last.2 != lease.end {
+                    counts[2] += 1;
+                    last.2 = lease.end;
+                }
+            } else if grant_end != lease.end {
                 counts[2] += 1;
-                last.1 = lease.end;
+                grant_end = lease.end;
             }
-            let (_, end) = ends.remove(0);
+
+            let released_at = lease.released.filter(|at| *at < lease.end);
+            let same_us_release = released_at == Some(lease.from);
             let grant = Event::Grant {
                 id,
                 claim: lease.claim.clone(),
                 exclusive: lease.exclusive,
-                end_ms: end / 1000,
+                end_ms: grant_end / 1000,
             };
-            add(lease.from, 2, project, grant);
-            for (at, end) in ends {
-                let end_ms = end / 1000;
-                add(
-                    at.max(lease.from + 1),
-                    1,
-                    project,
-                    Event::Renewal { id, end_ms },
-                );
+            let grant_tier = if same_us_release { 2 } else { 3 };
+            add(lease.from, grant_tier, id, 0, project, grant);
+
+            let mut prev_at = lease.from;
+            for (i, &(asked, old_end, new_end)) in renewed.iter().enumerate() {
+                // The recorded service (`mcp-agent-mail`) renews only what is not
+                // released and has `expires_ts > now` in microseconds, and it acts
+                // after it was asked. So a renewal asked for after the release, or
+                // after the millisecond of the old end, contradicts the record or
+                // shows a real difference. Neither may count as an agreement.
+                let too_late = asked / 1000 > old_end / 1000
+                    || released_at.is_some_and(|released| asked > released);
+                // The plane counts milliseconds. A renewal in the millisecond of the
+                // old end goes one millisecond back, as refusals do. One that came
+                // too late gives the lease up while both sides still have it.
+                let latest_live = old_end.saturating_sub(1000);
+                let ceiling = released_at.map_or(latest_live, |rel| latest_live.min(rel));
+                let mut at = asked.max(prev_at);
+                if at / 1000 >= old_end / 1000 || released_at.is_some_and(|rel| at > rel) {
+                    at = ceiling.max(prev_at);
+                }
+                let step = u32::try_from(i).unwrap_or(u32::MAX - 2) + 1;
+                let tier = if same_us_release && at == lease.from {
+                    2
+                } else if at == lease.from {
+                    3
+                } else if released_at == Some(at) {
+                    // In the release's microsecond, `(lease_id, step)` sorts it
+                    // strictly before the release.
+                    0
+                } else {
+                    1
+                };
+                let end_ms = new_end / 1000;
+                let event = if ambiguous[i] || too_late {
+                    Event::OrderUnknown {
+                        id,
+                        claim: lease.claim.clone(),
+                        end_ms: Some(end_ms),
+                    }
+                } else {
+                    Event::Renewal { id, end_ms }
+                };
+                add(at, tier, id, step, project, event);
+                prev_at = at;
             }
-            if let Some(at) = lease.released.filter(|at| *at < lease.end) {
+            if let Some(at) = released_at {
                 let forced = self.heard.forced.contains(key);
-                add(at, 0, project, Event::Release { id, forced });
+                let rel_at = at.max(prev_at);
+                let rel_tier = if same_us_release && rel_at == lease.from {
+                    2
+                } else if rel_at == lease.from {
+                    3
+                } else {
+                    0
+                };
+                add(
+                    rel_at,
+                    rel_tier,
+                    id,
+                    u32::MAX,
+                    project,
+                    Event::Release { id, forced },
+                );
             }
         }
         let mut by_claim: BTreeMap<(&str, &Claim), Vec<&Reservation>> = BTreeMap::new();
@@ -879,7 +1060,7 @@ impl Sources {
                 ttl_ms: refused.ttl_ms,
                 holders: refused.holders.clone(),
             };
-            add(at, 3, &refused.project, event);
+            add(at, 4, 0, 0, &refused.project, event);
         }
         let names = [
             "grants",
@@ -892,7 +1073,9 @@ impl Sources {
             self.count(name, by);
         }
         events.retain(|(at, ..)| *at < until);
-        events.sort_by_key(|(at, order, _)| (*at, *order));
+        events.sort_by_key(|(at, tier, lease_id, step, order_seq, _)| {
+            (*at, *tier, *lease_id, *step, *order_seq)
+        });
         let mut rows: Vec<Row> = events.into_iter().map(|(.., row)| row).collect();
         for row in &mut rows {
             row.project = self.redact.name('p', &row.project);
@@ -976,6 +1159,22 @@ pub enum Answer {
 /// A plane to compare with. The tests put faults into one.
 pub type Plane<'p> = dyn FnMut(&Question<'_>) -> Result<Answer, PlaneError> + 'p;
 
+/// Error codes from the plane that name the state of the host (disk full,
+/// unsettled I/O, busy profile lock) rather than a defect of the plane's lease
+/// rules. Any of these ends the run as `did_not_run` (exit 2) without counting a day.
+const HOST_ERROR_CODES: [&str; 6] = [
+    "IO_ERROR",
+    "OUTCOME_UNKNOWN",
+    "CHANGES_REFUSED",
+    "RECORDED_VIEW_NOT_UPDATED",
+    "WORKSPACE_BUSY",
+    "WITNESS_RELOAD_ERROR",
+];
+
+fn is_host_error(code: &str) -> bool {
+    HOST_ERROR_CODES.contains(&code)
+}
+
 /// Real planes, one for each project, in a directory of their own.
 struct Planes {
     dir: PathBuf,
@@ -1046,6 +1245,13 @@ impl Planes {
             (Call::Acquire { .. }, Some("LEASE_CONFLICT")) => error
                 .and_then(|error| error.get("evidence"))
                 .and_then(|evidence| lease(evidence, "leased_path")),
+            (_, Some(code)) if is_host_error(code) => {
+                let msg = error
+                    .and_then(|error| error.get("message"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(code);
+                return Err(PlaneError::Io(format!("host error ({code}): {msg}")));
+            }
             (_, Some(code)) => Some(Answer::Failed(code.to_owned())),
             (Call::Release, None) => Some(Answer::Free),
             (Call::Show, None) => data
@@ -1102,6 +1308,23 @@ fn service_overlaps(a: &str, b: &str) -> bool {
     matches(a, b) || matches(b, a)
 }
 
+/// Whether two normalized plane paths overlap in the plane: equal (for instance
+/// `src/**` and `src` both map to `src`), or one lies below the other compared
+/// by whole path segments (`src` vs `src/a`, never `src` vs `src2`).
+fn plane_overlaps(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (mut a, mut b) = (a.split('/'), b.split('/'));
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (None, _) | (_, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Live {
     claim: Claim,
@@ -1128,19 +1351,30 @@ pub struct Tally {
     pub days: Vec<Day>,
     pub compared: BTreeMap<String, u64>,
     pub apart: BTreeMap<String, u64>,
-    /// With enough to find the row again. The first ones only.
+    /// With enough to find the row again. Up to `DETAILS` each for `theirs` and `not_explained`.
     pub details: Vec<JsonValue>,
+    /// Disagreements from rows before a recording's start (at start or after a gap).
+    pub disagreed_from_before: u64,
+    before_start_disagreed: Vec<u64>,
+    details_theirs: usize,
+    details_not_explained: usize,
     start_ms: u64,
 }
 
 const DETAILS: usize = 100;
 
 impl Tally {
-    fn day(&mut self, at_ms: u64) -> &mut Day {
+    fn day_index(&mut self, at_ms: u64) -> usize {
         let day = usize::try_from(at_ms.saturating_sub(self.start_ms) / DAY_MS).unwrap_or(0);
         if self.days.len() <= day {
             self.days.resize(day + 1, Day::default());
+            self.before_start_disagreed.resize(day + 1, 0);
         }
+        day
+    }
+
+    fn day(&mut self, at_ms: u64) -> &mut Day {
+        let day = self.day_index(at_ms);
         &mut self.days[day]
     }
 
@@ -1187,13 +1421,19 @@ impl Replay<'_, '_> {
         path: &str,
         call: Call,
     ) -> Result<Answer, PlaneError> {
-        (self.plane)(&Question {
+        let answer = (self.plane)(&Question {
             at_ms,
             project,
             agent,
             path,
             call,
-        })
+        })?;
+        if let Answer::Failed(code) = &answer
+            && is_host_error(code)
+        {
+            return Err(PlaneError::Io(format!("host error ({code})")));
+        }
+        Ok(answer)
     }
 
     /// The last end of the agent's leases on this path. The plane has one lease
@@ -1273,8 +1513,11 @@ impl Replay<'_, '_> {
     }
 
     fn count(&mut self, at_ms: u64, project: &str, what: &str, claim: &Claim, outcome: Outcome) {
-        // What was held before the start only prepares the planes.
-        if at_ms < self.from_ms {
+        let from_before = at_ms < self.from_ms;
+        // What was held before the start only prepares the planes, except a
+        // disagreement: it counts once on the first day the recording covers so
+        // `after_a_disagreement` is never the only trace.
+        if from_before && !matches!(outcome, Outcome::Differs { .. }) {
             return;
         }
         let (class, expected, observed) = match outcome {
@@ -1295,14 +1538,24 @@ impl Replay<'_, '_> {
             }
             Outcome::Differs { expected, observed } => {
                 *self.tally.compared.entry(what.to_owned()).or_insert(0) += 1;
-                let day = self.tally.day(at_ms);
-                day.compared += 1;
-                day.disagreed += 1;
+                let day_idx = self.tally.day_index(at_ms.max(self.from_ms));
+                self.tally.days[day_idx].disagreed += 1;
+                if from_before {
+                    self.tally.before_start_disagreed[day_idx] += 1;
+                    self.tally.disagreed_from_before += 1;
+                } else {
+                    self.tally.days[day_idx].compared += 1;
+                }
                 ("not_explained", expected, observed)
             }
         };
-        if self.tally.details.len() < DETAILS {
-            self.tally.details.push(JsonValue::obj(vec![
+        let room = match class {
+            "not_explained" => &mut self.tally.details_not_explained,
+            _ => &mut self.tally.details_theirs,
+        };
+        if *room < DETAILS {
+            *room += 1;
+            let mut detail = vec![
                 ("class", JsonValue::str_val(class)),
                 ("recording_from_ms", int(self.from_ms)),
                 ("line", int(self.line as u64)),
@@ -1312,7 +1565,11 @@ impl Replay<'_, '_> {
                 ("claim", claim_json(claim)),
                 ("expected", JsonValue::str_val(expected)),
                 ("observed", JsonValue::str_val(observed)),
-            ]));
+            ];
+            if from_before {
+                detail.push(("from_before", JsonValue::Bool(true)));
+            }
+            self.tally.details.push(JsonValue::obj(detail));
         }
     }
 
@@ -1377,6 +1634,21 @@ impl Replay<'_, '_> {
                     (live.claim, outcome)
                 }
             },
+            Event::OrderUnknown { id, claim, end_ms } => {
+                let key = (row.project.clone(), *id);
+                if let Some(live) = self.live.get_mut(&key) {
+                    if let Some(end_ms) = end_ms {
+                        live.end_ms = live.end_ms.max(*end_ms);
+                    }
+                    if let Ok(path) = live.path.clone() {
+                        let agent = live.claim.agent.clone();
+                        self.give_up(at_ms, project, &agent, &path, "order_unknown")?;
+                    } else {
+                        live.path = Err("order_unknown");
+                    }
+                }
+                (claim.clone(), Outcome::Apart("order_unknown"))
+            }
         };
         self.count(at_ms, project, row.event.name(), &claim, outcome);
         Ok(())
@@ -1410,15 +1682,18 @@ impl Replay<'_, '_> {
                     None => Outcome::Agreed,
                 }
             }
-            Answer::Held { holder, path, .. } if !mine => {
-                match self.holder(project, holder, path) {
-                    None => differs("granted, nobody holds it", &answer),
-                    Some(live) if service_overlaps(&live.claim.pattern, &claim.pattern) => {
-                        Outcome::Theirs(format!("granted over {holder} on {path}"))
-                    }
-                    Some(_) => Outcome::Apart("subtree"),
+            Answer::Held {
+                holder,
+                path: leased,
+                ..
+            } if !mine => match self.holder(project, holder, leased) {
+                None => differs("granted, nobody holds it", &answer),
+                Some(live) if service_overlaps(&live.claim.pattern, &claim.pattern) => {
+                    Outcome::Theirs(format!("granted over {holder} on {leased}"))
                 }
-            }
+                Some(_) if plane_overlaps(&path, leased) => Outcome::Apart("subtree"),
+                Some(_) => differs(format!("granted until {end_ms}"), &answer),
+            },
             _ => differs(format!("granted until {end_ms}"), &answer),
         };
         let path = match outcome {
@@ -1491,11 +1766,14 @@ impl Replay<'_, '_> {
         if holder != agent
             && let Some(other) = self.holder(project, holder, leased)
         {
-            return Ok(if service_overlaps(&other.claim.pattern, &claim.pattern) {
-                Outcome::Theirs(format!("refused without naming {holder} on {leased}"))
-            } else {
-                Outcome::Apart("subtree")
-            });
+            if service_overlaps(&other.claim.pattern, &claim.pattern) {
+                return Ok(Outcome::Theirs(format!(
+                    "refused without naming {holder} on {leased}"
+                )));
+            }
+            if plane_overlaps(&path, leased) {
+                return Ok(Outcome::Apart("subtree"));
+            }
         }
         Ok(differs(
             format!("refused, held by {}", first.claim.agent),
@@ -1625,6 +1903,14 @@ pub fn compare<'p>(
     if into > 0 {
         tally.missing(until_ms, until_ms + DAY_MS - into);
     }
+    // Fold pre-start disagreements into `day.compared` only on days that already
+    // have in-window operations so `agreed = compared - disagreed` stays exact
+    // without turning a zero-operation day into a counted day.
+    for (day, before) in tally.days.iter_mut().zip(&tally.before_start_disagreed) {
+        if day.compared > 0 {
+            day.compared += *before;
+        }
+    }
     Ok(tally)
 }
 
@@ -1639,6 +1925,9 @@ fn name_of(from_ms: u64) -> String {
 /// The start of the recording that has this name.
 fn start_in(name: &str) -> Option<u64> {
     let start = name.strip_prefix("leases-")?.strip_suffix(".jsonl")?;
+    if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     start.parse().ok()
 }
 
@@ -1762,6 +2051,20 @@ pub fn shadow_compare(profile: &Path) -> Result<(Verdict, JsonValue), PlaneError
     Ok((judgement.verdict, report))
 }
 
+/// One recording and its text. An error names the file, because a person has to look at it.
+fn read_recording(jail: &ProfileJail, name: &str) -> Result<(String, Recording), PlaneError> {
+    let path = jail.resolve_rel(name)?;
+    let text = fs::read_to_string(&path).map_err(|e| io(&path, &e))?;
+    let recording = Recording::from_text(&text).map_err(|e| match e {
+        PlaneError::InvalidInput(why) => PlaneError::InvalidInput(format!(
+            "`{name}` cannot be used and is left untouched: {why}. Move it out of this \
+             profile, or run in a separate profile"
+        )),
+        other => other,
+    })?;
+    Ok((text, recording))
+}
+
 /// The recordings that start then or later, and what the report says about each.
 fn recordings_since(
     jail: &ProfileJail,
@@ -1770,10 +2073,18 @@ fn recordings_since(
     let mut names = names_in(jail)?;
     names.retain(|name| start_in(name).is_some_and(|from_ms| from_ms >= start_ms));
     let (mut recordings, mut inputs) = (Vec::new(), Vec::new());
+    let mut prev: Option<(&str, u64)> = None;
     for name in &names {
-        let path = jail.resolve_rel(name)?;
-        let text = fs::read_to_string(&path).map_err(|e| io(&path, &e))?;
-        let recording = Recording::from_text(&text)?;
+        let (text, recording) = read_recording(jail, name)?;
+        if let Some((prev_name, prev_until)) = prev
+            && recording.from_ms < prev_until
+        {
+            return Err(PlaneError::InvalidInput(format!(
+                "recording `{name}` overlaps `{prev_name}` and is left untouched. Move the \
+                 overlapping file out of this profile, or run in a separate profile"
+            )));
+        }
+        prev = Some((name.as_str(), recording.until_ms));
         inputs.push(JsonValue::obj(vec![
             ("recording", JsonValue::str_val(name)),
             ("digest", JsonValue::str_val(blake3_hex(text.as_bytes()))),
@@ -1813,8 +2124,10 @@ fn compare_here(
 /// What the system must hold the job to. Fixed before the first live run.
 const MOST_MEMORY: u64 = 4 << 30;
 const MOST_PROCESSORS: u64 = 2;
-/// How much of the disk its profile may take.
+/// How much of the disk its persistent profile files may take.
 pub const MOST_DISK: u64 = 2 << 30;
+/// Separate bound for live temporary replay planes (`shadow-planes-*`) during a run.
+const MOST_PLANES_DISK: u64 = MOST_DISK;
 const LOOK_EVERY: Duration = Duration::from_secs(10);
 /// An older start is a mistake, and would record a day for each day since then.
 const OLDEST_START_DAYS: u64 = 60;
@@ -1857,10 +2170,12 @@ fn crossed(now: Host, bound: Host) -> Option<&'static str> {
 struct Watch<'a> {
     look: &'a dyn Fn() -> Result<Host, PlaneError>,
     bound: Host,
+    planes_bound: u64,
     every: Duration,
     last: Option<Instant>,
     /// The worst that it has seen.
     worst: Option<Host>,
+    worst_planes: Option<u64>,
     stopped: Option<&'static str>,
 }
 
@@ -1869,18 +2184,27 @@ impl<'a> Watch<'a> {
         Self {
             look,
             bound,
+            planes_bound: MOST_PLANES_DISK,
             every,
             last: None,
             worst: None,
+            worst_planes: None,
             stopped: None,
         }
     }
 
-    fn check(&mut self) -> Result<(), PlaneError> {
+    #[cfg(test)]
+    fn with_planes_bound(mut self, planes_bound: u64) -> Self {
+        self.planes_bound = planes_bound;
+        self
+    }
+
+    fn check(&mut self, planes_bytes: impl FnOnce() -> u64) -> Result<(), PlaneError> {
         if self.last.is_some_and(|last| last.elapsed() < self.every) {
             return Ok(());
         }
         let now = (self.look)()?;
+        let planes_bytes = planes_bytes();
         self.last = Some(Instant::now());
         let worst = self.worst.get_or_insert(now);
         *worst = Host {
@@ -1888,7 +2212,10 @@ impl<'a> Watch<'a> {
             free: worst.free.min(now.free),
             own: worst.own.max(now.own),
         };
-        self.stopped = crossed(now, self.bound);
+        let worst_planes = self.worst_planes.get_or_insert(planes_bytes);
+        *worst_planes = (*worst_planes).max(planes_bytes);
+        self.stopped = crossed(now, self.bound)
+            .or_else(|| (planes_bytes > self.planes_bound).then_some("planes_disk"));
         match self.stopped {
             None => Ok(()),
             Some(why) => Err(PlaneError::ChangesRefused(format!(
@@ -1987,8 +2314,29 @@ fn each_day(
     go_on()?;
     let jail = own_profile(profile, archive, transcripts)?;
     let _only = only_one(&jail)?;
-    let have = names_in(&jail)?;
-    let have = have.iter().filter_map(|name| start_in(name)).collect();
+    let existing = names_in(&jail)?;
+    for name in &existing {
+        let Some(file_from_ms) = start_in(name) else {
+            continue;
+        };
+        let (_, rec) = read_recording(&jail, name)?;
+        if rec.until_ms <= start_ms {
+            continue;
+        }
+        if !file_from_ms.is_multiple_of(DAY_MS)
+            || rec.from_ms != file_from_ms
+            || rec.until_ms != file_from_ms + DAY_MS
+        {
+            return Err(PlaneError::InvalidInput(format!(
+                "partial recording `{name}` ({}..{}) overlaps the daily run starting at \
+                 {start_ms} and is left untouched. Move `{name}` out of this profile, run \
+                 `shadow-daily` in a separate profile, or pass `--start` at a midnight UTC \
+                 at or after {}",
+                rec.from_ms, rec.until_ms, rec.until_ms
+            )));
+        }
+    }
+    let have = existing.iter().filter_map(|name| start_in(name)).collect();
     for from_ms in days_due(start_ms, now_ms, &have)? {
         let until_ms = from_ms + DAY_MS;
         let day = record(&jail, archive, transcripts, from_ms, until_ms, go_on)?;
@@ -2020,7 +2368,7 @@ fn daily(
 ) -> Result<(Verdict, JsonValue), PlaneError> {
     let (watch, mut recorded) = (RefCell::new(watch), Vec::new());
     let done = {
-        let go_on = || watch.borrow_mut().check();
+        let go_on = || watch.borrow_mut().check(|| planes_bytes_below(profile));
         let days = &mut recorded;
         each_day(
             profile,
@@ -2045,6 +2393,11 @@ fn daily(
     let host = JsonValue::obj(vec![
         ("bound", watch.bound.to_json()),
         ("worst", watch.worst.map_or(JsonValue::Null, Host::to_json)),
+        ("planes_bound_bytes", int(watch.planes_bound)),
+        (
+            "planes_worst_bytes",
+            watch.worst_planes.map_or(JsonValue::Null, int),
+        ),
     ]);
     if let JsonValue::Object(fields) = &mut report {
         let stopped = watch.stopped.map_or(JsonValue::Null, JsonValue::str_val);
@@ -2056,33 +2409,143 @@ fn daily(
     Ok((verdict, report))
 }
 
-/// What the system holds a process to, from its files in `/proc`. Nothing, if that
-/// is more than the job may take.
-fn held_to(limits: &str, status: &str, stat: &str) -> Option<JsonValue> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Priority {
+    nice: Option<i64>,
+    policy: Option<u64>,
+}
+
+impl Priority {
+    fn to_json(self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("nice", self.nice.map_or(JsonValue::Null, JsonValue::Int)),
+            ("policy", self.policy.map_or(JsonValue::Null, int)),
+        ])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessHeld {
+    memory_bytes: u64,
+    processors: u64,
+    start_priority: Priority,
+}
+
+fn process_json(held: ProcessHeld, end_priority: Priority) -> JsonValue {
+    JsonValue::obj(vec![
+        ("memory_bytes", int(held.memory_bytes)),
+        ("processors", int(held.processors)),
+        (
+            "priority",
+            JsonValue::obj(vec![
+                ("start", held.start_priority.to_json()),
+                ("end", end_priority.to_json()),
+            ]),
+        ),
+    ])
+}
+
+/// Read `nice` (`nth(16)` after the last `)`) and `policy` (`nth(38)` after the
+/// last `)`) from `/proc/self/stat` (fields 19 and 41 in proc(5)). Unreadable or
+/// missing fields stay `None` (`null`), never a guessed number.
+fn priority_in(stat: &str) -> Priority {
+    let Some((_, fields)) = stat.rsplit_once(')') else {
+        return Priority::default();
+    };
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    let nice = fields.get(16).and_then(|raw| raw.parse::<i64>().ok());
+    let policy = fields.get(38).and_then(|raw| raw.parse::<u64>().ok());
+    Priority { nice, policy }
+}
+
+fn read_priority() -> Priority {
+    fs::read_to_string("/proc/self/stat")
+        .ok()
+        .map_or_else(Priority::default, |stat| priority_in(&stat))
+}
+
+/// What the system holds a process to, from its files in `/proc`. Hard conditions
+/// are two processors and 4 GiB of address space; priority is observed from
+/// `/proc/self/stat` without refusing when a host daemon resets it.
+fn held_to(limits: &str, status: &str, stat: Option<&str>) -> Result<ProcessHeld, String> {
     let after = |text: &str, name: &str| {
         let mut lines = text.lines();
         lines.find_map(|line| Some(line.strip_prefix(name)?.trim().to_owned()))
     };
-    let memory = after(limits, "Max address space")?;
-    let memory: u64 = memory.split_whitespace().next()?.parse().ok()?;
+    let mut problems = Vec::new();
+    let memory = match after(limits, "Max address space") {
+        None => {
+            problems.push("limits: missing `Max address space`".to_owned());
+            None
+        }
+        Some(line) => {
+            let raw = line.split_whitespace().next().unwrap_or("");
+            match raw.parse::<u64>() {
+                Ok(bytes) if bytes <= MOST_MEMORY => Some(bytes),
+                Ok(bytes) => {
+                    problems.push(format!("memory_bytes={bytes} (need <= {MOST_MEMORY})"));
+                    None
+                }
+                Err(_) => {
+                    problems.push(format!("memory_bytes=`{raw}` (need <= {MOST_MEMORY})"));
+                    None
+                }
+            }
+        }
+    };
     let count = |part: &str| {
         let (first, last) = part.split_once('-').unwrap_or((part, part));
         let (first, last): (u64, u64) = (first.parse().ok()?, last.parse().ok()?);
         Some(last.checked_sub(first)? + 1)
     };
-    let processors = after(status, "Cpus_allowed_list:")?;
-    let processors: u64 = processors.split(',').map(count).sum::<Option<u64>>()?;
-    // The name of the program comes first, in parentheses, and can have any text.
-    let (_, fields) = stat.rsplit_once(')')?;
-    let nice: i64 = fields.split_whitespace().nth(16)?.parse().ok()?;
-    let held = memory <= MOST_MEMORY && processors <= MOST_PROCESSORS && nice == 19;
-    held.then(|| {
-        JsonValue::obj(vec![
-            ("memory_bytes", int(memory)),
-            ("processors", int(processors)),
-            ("nice", JsonValue::Int(nice)),
-        ])
-    })
+    let processors = match after(status, "Cpus_allowed_list:") {
+        None => {
+            problems.push("status: missing `Cpus_allowed_list:`".to_owned());
+            None
+        }
+        Some(raw) => match raw.split(',').map(count).sum::<Option<u64>>() {
+            Some(n) if n <= MOST_PROCESSORS => Some(n),
+            Some(n) => {
+                problems.push(format!(
+                    "processors={n} (`{raw}`, need <= {MOST_PROCESSORS})"
+                ));
+                None
+            }
+            None => {
+                problems.push(format!(
+                    "processors=`{raw}` (unparseable, need <= {MOST_PROCESSORS})"
+                ));
+                None
+            }
+        },
+    };
+    let start_priority = stat.map_or_else(Priority::default, priority_in);
+    match (memory, processors) {
+        (Some(memory_bytes), Some(processors)) if problems.is_empty() => Ok(ProcessHeld {
+            memory_bytes,
+            processors,
+            start_priority,
+        }),
+        _ => Err(problems.join("; ")),
+    }
+}
+
+fn read_process_limits() -> Result<ProcessHeld, String> {
+    let read_proc = |name: &str| {
+        let path = format!("/proc/self/{name}");
+        fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
+    };
+    let stat = fs::read_to_string("/proc/self/stat").ok();
+    match (read_proc("limits"), read_proc("status")) {
+        (Ok(limits), Ok(status)) => held_to(&limits, &status, stat.as_deref()),
+        (limits, status) => {
+            let errs: Vec<String> = [limits, status]
+                .into_iter()
+                .filter_map(Result::err)
+                .collect();
+            Err(errs.join("; "))
+        }
+    }
 }
 
 /// The second of the three loads, in hundredths.
@@ -2101,13 +2564,39 @@ fn free_in(text: &str) -> Option<u64> {
     free.checked_mul(1024)
 }
 
-fn bytes_below(dir: &Path) -> u64 {
+fn bytes_all_below(dir: &Path) -> u64 {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     let bytes = entries.map(|entry| match fs::symlink_metadata(entry.path()) {
-        Ok(meta) if meta.is_dir() => bytes_below(&entry.path()),
+        Ok(meta) if meta.is_dir() => bytes_all_below(&entry.path()),
         Ok(meta) => meta.len(),
         Err(_) => 0, // It has gone meanwhile.
     });
+    bytes.sum()
+}
+
+/// Persistent bytes in `dir`, excluding temporary live replay planes (`shadow-planes-*`).
+fn bytes_below(dir: &Path) -> u64 {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let bytes = entries
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with(PLANES))
+        .map(|entry| match fs::symlink_metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => bytes_all_below(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        });
+    bytes.sum()
+}
+
+/// Temporary bytes used right now by live replay planes (`shadow-planes-*`) in `dir`.
+fn planes_bytes_below(dir: &Path) -> u64 {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let bytes = entries
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(PLANES))
+        .map(|entry| match fs::symlink_metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => bytes_all_below(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        });
     bytes.sum()
 }
 
@@ -2138,6 +2627,40 @@ fn host_of(profile: &Path) -> Result<Host, PlaneError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn shadow_daily_with(
+    profile: &Path,
+    archive: &Path,
+    transcripts: &[PathBuf],
+    start_ms: u64,
+    now_ms: u64,
+    watch: Watch<'_>,
+    private_copy: bool,
+    read_limits: impl FnOnce() -> Result<ProcessHeld, String>,
+    read_end_priority: impl FnOnce() -> Priority,
+) -> Result<(Verdict, JsonValue), PlaneError> {
+    let held = read_limits();
+    if let Err(why) = &held
+        && !private_copy
+    {
+        return Err(PlaneError::InvalidInput(format!(
+            "nothing holds this process to 2 processors and 4 GiB of address space ({why}). \
+             Start it with `nice -n 39 ionice -c 3 taskset -c 0,1 sh -c \
+             'ulimit -v 4194304 && exec hosted-plane shadow-daily ...'`. For a private copy of \
+             the archive, use `--limits off`"
+        )));
+    }
+    let (verdict, mut report) = daily(profile, archive, transcripts, start_ms, now_ms, watch)?;
+    if let JsonValue::Object(fields) = &mut report {
+        let process = held
+            .ok()
+            .filter(|_| !private_copy)
+            .map(|h| process_json(h, read_end_priority()));
+        fields.insert("process".into(), process.unwrap_or(JsonValue::Null));
+    }
+    Ok((verdict, report))
+}
+
 /// `shadow-daily`: one job for each day beside the live service. On a private copy
 /// nothing has to hold it to its limits, and the report says so.
 pub fn shadow_daily(
@@ -2148,25 +2671,19 @@ pub fn shadow_daily(
     bound: Host,
     private_copy: bool,
 ) -> Result<(Verdict, JsonValue), PlaneError> {
-    let own = |name: &str| fs::read_to_string(format!("/proc/self/{name}")).unwrap_or_default();
-    let held = held_to(&own("limits"), &own("status"), &own("stat"));
-    if held.is_none() && !private_copy {
-        return Err(PlaneError::InvalidInput(
-            "nothing holds this process to 2 processors, 4 GiB of address space and the lowest \
-             priority. Start it with `nice -n 39 ionice -c 3 taskset -c 0,1 sh -c 'ulimit -v \
-             4194304 && exec hosted-plane shadow-daily ...'`. For a private copy of the archive, \
-             use `--limits off`"
-                .into(),
-        ));
-    }
     let look = || host_of(profile);
     let watch = Watch::new(&look, bound, LOOK_EVERY);
-    let (verdict, mut report) = daily(profile, archive, transcripts, start_ms, now_ms(), watch)?;
-    if let JsonValue::Object(fields) = &mut report {
-        let held = held.filter(|_| !private_copy);
-        fields.insert("process".into(), held.unwrap_or(JsonValue::Null));
-    }
-    Ok((verdict, report))
+    shadow_daily_with(
+        profile,
+        archive,
+        transcripts,
+        start_ms,
+        now_ms(),
+        watch,
+        private_copy,
+        read_process_limits,
+        read_priority,
+    )
 }
 
 fn report(
@@ -2198,6 +2715,12 @@ fn report(
             int((judgement.rate_below * 1e6).ceil() as u64),
         ),
     ]);
+    let compared_of = |what: &str| tally.compared.get(what).copied().unwrap_or(0);
+    let compared_summary = JsonValue::obj(vec![
+        ("refusals", int(compared_of("refusal"))),
+        ("renewals", int(compared_of("renewal"))),
+        ("releases", int(compared_of("release"))),
+    ]);
     JsonValue::obj(vec![
         ("format", JsonValue::str_val("fos-shadow-report-1")),
         ("function", JsonValue::str_val("leases")),
@@ -2205,11 +2728,13 @@ fn report(
         ("verdict", JsonValue::str_val(verdict.as_str())),
         ("operations", int(judgement.operations)),
         ("disagreed", int(judgement.disagreed)),
+        ("disagreed_from_before", int(tally.disagreed_from_before)),
         ("days_counted", int(judgement.days_counted as u64)),
         ("days_left_out", JsonValue::Array(left_out.collect())),
         ("rule", rule),
         ("days", JsonValue::Array(days.collect())),
         ("compared", counts_json(&tally.compared)),
+        ("compared_summary", compared_summary),
         ("apart", counts_json(&tally.apart)),
         ("details", JsonValue::Array(tally.details.clone())),
         ("inputs", JsonValue::Array(inputs)),
@@ -2605,7 +3130,7 @@ mod tests {
                 Event::Release { id, .. } => {
                     held.remove(id);
                 }
-                Event::Refusal { .. } => {}
+                Event::Refusal { .. } | Event::OrderUnknown { .. } => {}
             }
         }
         held.retain(|_, rows| match rows.last().map(|row| &row.event) {
@@ -2919,22 +3444,1985 @@ mod tests {
         };
         let status =
             |cpus: &str| format!("Name:\tx\nCpus_allowed:\t3\nCpus_allowed_list:\t{cpus}\n");
-        let stat = |nice: i64| {
-            format!("7 (a) b) S 1 7 7 0 -1 4194304 1 0 0 0 5 6 0 0 39 {nice} 1 0 99 1000 10")
+        let stat_with = |nice: &str, policy: Option<&str>| {
+            let mut fields = vec!["0"; 39];
+            fields[0] = "S";
+            fields[16] = nice;
+            if let Some(p) = policy {
+                fields[38] = p;
+            } else {
+                fields.truncate(38);
+            }
+            format!("7 (a) b) {}", fields.join(" "))
         };
-        let held = |memory, cpus, nice| held_to(&limits(memory), &status(cpus), &stat(nice));
-        let most = held("4294967296", "3,62", 19).unwrap();
-        assert_eq!(most.get("processors").and_then(JsonValue::as_u64), Some(2));
-        assert!(held("4294967296", "62-63", 19).is_some());
-        for (memory, cpus, nice) in [
-            ("4294967297", "0", 19),
-            ("unlimited", "0", 19),
-            ("4294967296", "0-2", 19),
-            ("4294967296", "0,2-3", 19),
-            ("4294967296", "0", 18),
+        let held = |memory, cpus, stat: Option<&str>| held_to(&limits(memory), &status(cpus), stat);
+        let full_stat = stat_with("19", Some("0"));
+        let most = held("4294967296", "3,62", Some(&full_stat)).unwrap();
+        assert_eq!(most.memory_bytes, 4_294_967_296);
+        assert_eq!(most.processors, 2);
+        assert_eq!(
+            most.start_priority,
+            Priority {
+                nice: Some(19),
+                policy: Some(0),
+            }
+        );
+        assert!(held("4294967296", "62-63", Some(&full_stat)).is_ok());
+        // A nice value other than 19 or a missing/unreadable stat does not refuse;
+        // unreadable or missing nice/policy fields stay None (reported as null).
+        let nice5 = held("4294967296", "0,1", Some(&stat_with("5", Some("5")))).unwrap();
+        assert_eq!(
+            nice5.start_priority,
+            Priority {
+                nice: Some(5),
+                policy: Some(5),
+            }
+        );
+        let no_policy = held("4294967296", "0", Some(&stat_with("19", None))).unwrap();
+        assert_eq!(
+            no_policy.start_priority,
+            Priority {
+                nice: Some(19),
+                policy: None,
+            }
+        );
+        let no_stat = held("4294967296", "0", None).unwrap();
+        assert_eq!(
+            no_stat.start_priority,
+            Priority {
+                nice: None,
+                policy: None,
+            }
+        );
+        for (memory, cpus, needle) in [
+            ("4294967297", "0", "memory_bytes=4294967297"),
+            ("unlimited", "0", "memory_bytes=`unlimited`"),
+            ("4294967296", "0-2", "processors=3"),
+            ("4294967296", "0,2-3", "processors=3"),
         ] {
-            assert!(held(memory, cpus, nice).is_none(), "{memory} {cpus} {nice}");
+            let err = held(memory, cpus, Some(&full_stat)).expect_err("must refuse");
+            assert!(
+                err.contains(needle),
+                "{memory} {cpus}: expected `{needle}` in `{err}`"
+            );
         }
-        assert!(held_to("", "", "").is_none());
+        let empty_err = held_to("", "", None).expect_err("empty proc must fail");
+        assert!(empty_err.contains("Max address space"));
+        assert!(empty_err.contains("Cpus_allowed_list:"));
+    }
+
+    /// Priority is asked for, not enforced: a job with nice 5 in its 2 processors
+    /// and 4 GiB starts; 3 processors or more memory are refused naming each value;
+    /// start and end priority values that differ are both reported, and missing
+    /// fields are null.
+    #[test]
+    fn fos_lfrzt_2_priority_is_reported_start_and_end_and_only_cpus_and_memory_refuse() {
+        let (root, _) = profile("shadow-priority-report");
+        let mail = archive(&root);
+        let limits = |memory: &str| {
+            format!(
+                "Limit   Soft   Hard   Units\nMax address space   {memory}   {memory}   bytes\n"
+            )
+        };
+        let status = |cpus: &str| format!("Name:\tx\nCpus_allowed_list:\t{cpus}\n");
+        let stat = |nice: &str, policy: &str| {
+            let mut fields = vec!["0"; 39];
+            fields[0] = "S";
+            fields[16] = nice;
+            fields[38] = policy;
+            format!("7 (comm) x) {}", fields.join(" "))
+        };
+        let look = || -> Result<Host, PlaneError> { Ok(ROOM) };
+        let now_ms = START + DAY_MS + SETTLE_MS;
+
+        // 1. nice=5 inside 2 processors and 4 GiB starts; start != end priority both appear.
+        let ok_dir = root.join("nice5");
+        let start_stat = stat("5", "5");
+        let end_stat = stat("5", "0");
+        let (verdict, rep) = shadow_daily_with(
+            &ok_dir,
+            &mail,
+            &[],
+            START,
+            now_ms,
+            Watch::new(&look, BOUND, Duration::ZERO),
+            false,
+            || held_to(&limits("4294967296"), &status("0,1"), Some(&start_stat)),
+            || priority_in(&end_stat),
+        )
+        .expect("nice=5 in 2 CPUs and 4 GiB must start");
+        assert_eq!(verdict, Verdict::NotYet);
+        let proc_obj = rep.get("process").expect("process object");
+        assert_eq!(
+            proc_obj.get("memory_bytes").and_then(JsonValue::as_u64),
+            Some(4_294_967_296)
+        );
+        assert_eq!(
+            proc_obj.get("processors").and_then(JsonValue::as_u64),
+            Some(2)
+        );
+        let prio = proc_obj.get("priority").expect("priority object");
+        let start = prio.get("start").expect("start priority");
+        let end = prio.get("end").expect("end priority");
+        assert_eq!(start.get("nice"), Some(&JsonValue::Int(5)));
+        assert_eq!(start.get("policy"), Some(&JsonValue::Int(5)));
+        assert_eq!(end.get("nice"), Some(&JsonValue::Int(5)));
+        assert_eq!(end.get("policy"), Some(&JsonValue::Int(0)));
+
+        // Start=19/0 -> end=5/0 (ananicy-cpp reset during run) reports both values.
+        let reset_dir = root.join("reset");
+        let s19 = stat("19", "0");
+        let s5 = stat("5", "0");
+        let (_, rep_reset) = shadow_daily_with(
+            &reset_dir,
+            &mail,
+            &[],
+            START,
+            now_ms,
+            Watch::new(&look, BOUND, Duration::ZERO),
+            false,
+            || held_to(&limits("4294967296"), &status("0,1"), Some(&s19)),
+            || priority_in(&s5),
+        )
+        .unwrap();
+        let p = rep_reset.get("process").unwrap().get("priority").unwrap();
+        assert_eq!(
+            p.get("start").unwrap().get("nice"),
+            Some(&JsonValue::Int(19))
+        );
+        assert_eq!(p.get("end").unwrap().get("nice"), Some(&JsonValue::Int(5)));
+
+        // Unreadable/missing nice or policy is reported as null, never guessed.
+        let null_dir = root.join("null-prio");
+        let (_, rep_null) = shadow_daily_with(
+            &null_dir,
+            &mail,
+            &[],
+            START,
+            now_ms,
+            Watch::new(&look, BOUND, Duration::ZERO),
+            false,
+            || held_to(&limits("4294967296"), &status("0"), None),
+            || priority_in("7 (comm) S short"),
+        )
+        .unwrap();
+        let pn = rep_null.get("process").unwrap().get("priority").unwrap();
+        assert_eq!(pn.get("start").unwrap().get("nice"), Some(&JsonValue::Null));
+        assert_eq!(
+            pn.get("start").unwrap().get("policy"),
+            Some(&JsonValue::Null)
+        );
+        assert_eq!(pn.get("end").unwrap().get("nice"), Some(&JsonValue::Null));
+        assert_eq!(pn.get("end").unwrap().get("policy"), Some(&JsonValue::Null));
+
+        // 2. Three processors or more than 4 GiB are still refused, each with its
+        // value in the text, asking for nice/ionice while naming only the two real bounds.
+        for (name, mem, cpus, needle) in [
+            ("three-cpus", "4294967296", "0-2", "processors=3"),
+            (
+                "too-much-mem",
+                "4294967297",
+                "0,1",
+                "memory_bytes=4294967297",
+            ),
+        ] {
+            let refused_dir = root.join(name);
+            let err = shadow_daily_with(
+                &refused_dir,
+                &mail,
+                &[],
+                START,
+                now_ms,
+                Watch::new(&look, BOUND, Duration::ZERO),
+                false,
+                || held_to(&limits(mem), &status(cpus), Some(&s19)),
+                || priority_in(&s19),
+            )
+            .expect_err("over-limit process must be refused");
+            let msg = err.to_string();
+            assert!(!refused_dir.exists(), "{name} must not create profile");
+            assert!(
+                msg.contains(needle),
+                "{name}: expected `{needle}` in `{msg}`"
+            );
+            assert!(
+                msg.contains("2 processors and 4 GiB of address space"),
+                "{name}: refusal must name only the two real bounds: `{msg}`"
+            );
+            assert!(
+                !msg.contains("and the lowest priority"),
+                "{name}: refusal must not claim priority as a hard condition: `{msg}`"
+            );
+            assert!(
+                msg.contains("nice -n 39 ionice -c 3"),
+                "{name}: start command must still ask for lowest priority: `{msg}`"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Both host stop rules (`load` and `free_disk`) stop the job both before it
+    /// starts (creating nothing) and in the middle of its work (resuming cleanly
+    /// to the exact same result).
+    #[test]
+    fn fos_lfrzt_2_load_and_free_disk_stop_before_start_and_mid_work() {
+        let (root, _) = profile("shadow-stop-rules");
+        let mail = archive(&root);
+        let now_ms = START + 3 * DAY_MS + SETTLE_MS;
+
+        let looks = Cell::new(0u32);
+        let look_ok = || -> Result<Host, PlaneError> {
+            looks.set(looks.get() + 1);
+            Ok(ROOM)
+        };
+        let (_, whole) = daily(
+            &root.join("whole"),
+            &mail,
+            &[],
+            START,
+            now_ms,
+            Watch::new(&look_ok, BOUND, Duration::ZERO),
+        )
+        .unwrap();
+        let total_looks = looks.get();
+        assert!(total_looks > 10);
+
+        for (rule, tripped) in [
+            (
+                "load",
+                Host {
+                    load: BOUND.load + 1,
+                    ..ROOM
+                },
+            ),
+            (
+                "free_disk",
+                Host {
+                    free: BOUND.free - 1,
+                    ..ROOM
+                },
+            ),
+        ] {
+            // Before start (look 1): stops before creating profile or recording anything.
+            let pre_dir = root.join(format!("{rule}-pre"));
+            looks.set(0);
+            let look_pre = || -> Result<Host, PlaneError> {
+                looks.set(looks.get() + 1);
+                Ok(tripped)
+            };
+            let (verdict, rep) = daily(
+                &pre_dir,
+                &mail,
+                &[],
+                START,
+                now_ms,
+                Watch::new(&look_pre, BOUND, Duration::ZERO),
+            )
+            .unwrap();
+            assert_eq!(verdict, Verdict::DidNotRun, "{rule} pre-start");
+            assert_eq!(
+                rep.get("stopped").and_then(JsonValue::as_str),
+                Some(rule),
+                "{rule} pre-start stopped"
+            );
+            assert_eq!(looks.get(), 1, "{rule} pre-start went past first check");
+            assert_eq!(days_in(&rep), 0, "{rule} pre-start recorded a day");
+            assert!(
+                !pre_dir.exists(),
+                "{rule} pre-start must not create profile directory"
+            );
+
+            // Mid-work (halfway through): stops at that check, then next run finishes identically.
+            let mid_dir = root.join(format!("{rule}-mid"));
+            let stop_at = total_looks / 2;
+            looks.set(0);
+            let look_mid = || -> Result<Host, PlaneError> {
+                looks.set(looks.get() + 1);
+                Ok(if looks.get() == stop_at {
+                    tripped
+                } else {
+                    ROOM
+                })
+            };
+            let (verdict_mid, rep_mid) = daily(
+                &mid_dir,
+                &mail,
+                &[],
+                START,
+                now_ms,
+                Watch::new(&look_mid, BOUND, Duration::ZERO),
+            )
+            .unwrap();
+            assert_eq!(verdict_mid, Verdict::DidNotRun, "{rule} mid-work");
+            assert_eq!(
+                rep_mid.get("stopped").and_then(JsonValue::as_str),
+                Some(rule),
+                "{rule} mid-work stopped"
+            );
+            assert_eq!(
+                looks.get(),
+                stop_at,
+                "{rule} mid-work continued past tripped check"
+            );
+            assert_eq!(
+                rep_mid.get("host").and_then(|h| h.get("worst")),
+                Some(&tripped.to_json()),
+                "{rule} mid-work worst"
+            );
+
+            // Resume under healthy host finishes all 3 days with the exact same comparison.
+            let look_resume = || -> Result<Host, PlaneError> { Ok(ROOM) };
+            let (_, rep_after) = daily(
+                &mid_dir,
+                &mail,
+                &[],
+                START,
+                now_ms,
+                Watch::new(&look_resume, BOUND, Duration::ZERO),
+            )
+            .unwrap();
+            assert_eq!(found(&rep_after), found(&whole), "{rule} mid-work resume");
+            assert_eq!(days_in(&rep_mid) + days_in(&rep_after), 3);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Build `DAYS` full days with `per_day` disjoint grants each (`DAYS * per_day > 4_173`).
+    fn fourteen_days_of_grants(per_day: u64) -> Vec<Recording> {
+        let mut recs = Vec::with_capacity(DAYS);
+        let mut next_id = 1i64;
+        for d in 0..DAYS as u64 {
+            let from_ms = START + d * DAY_MS;
+            let mut rows = Vec::with_capacity(per_day as usize);
+            for i in 0..per_day {
+                let at_ms = from_ms + 1_000 + i * 1_000;
+                rows.push(Row {
+                    at_ms,
+                    project: "p".into(),
+                    event: Event::Grant {
+                        id: next_id,
+                        claim: Claim {
+                            agent: "ann".into(),
+                            pattern: format!("d{d}/f{i}"),
+                        },
+                        exclusive: true,
+                        end_ms: at_ms + 60_000,
+                    },
+                });
+                next_id += 1;
+            }
+            recs.push(Recording {
+                from_ms,
+                until_ms: from_ms + DAY_MS,
+                rows,
+                coverage: BTreeMap::new(),
+            });
+        }
+        recs
+    }
+
+    /// Item 1: Pre-start disagreements (at the start and after a gap) must count once
+    /// on the first day the recording covers, be marked in the report as from before,
+    /// never turn an empty day into a counted day, and never leave `after_a_disagreement`
+    /// as the only trace.
+    #[test]
+    fn fos_lfrzt_2_pre_start_disagreement_counts_once_on_first_day_and_after_gap() {
+        let claim = Claim {
+            agent: "ann".into(),
+            pattern: "src/a.rs".into(),
+        };
+        let rec = Recording {
+            from_ms: START,
+            until_ms: START + DAY_MS,
+            rows: vec![
+                Row {
+                    at_ms: START - 60_000,
+                    project: "p".into(),
+                    event: Event::Grant {
+                        id: 1,
+                        claim: claim.clone(),
+                        exclusive: true,
+                        end_ms: START + 600_000,
+                    },
+                },
+                Row {
+                    at_ms: START + 60_000,
+                    project: "p".into(),
+                    event: Event::Renewal {
+                        id: 1,
+                        end_ms: START + 1_200_000,
+                    },
+                },
+                Row {
+                    at_ms: START + 120_000,
+                    project: "p".into(),
+                    event: Event::Release {
+                        id: 1,
+                        forced: false,
+                    },
+                },
+            ],
+            coverage: BTreeMap::new(),
+        };
+        let wrong_end_plane = || {
+            let plane = |q: &Question<'_>| match q.call {
+                Call::Acquire { ttl_ms } => Ok(Answer::Held {
+                    holder: q.agent.to_owned(),
+                    path: q.path.to_owned(),
+                    end_ms: q.at_ms + ttl_ms + 5_000,
+                    again: false,
+                }),
+                _ => Ok(Answer::Free),
+            };
+            Ok(Box::new(plane) as Box<Plane<'_>>)
+        };
+        let tally = compare(&[rec], wrong_end_plane).unwrap();
+        let judgement = judge(&tally.days);
+        let rep = report(&tally, &judgement, judgement.verdict, Vec::new());
+        assert_eq!(disagreed(&tally), 1, "details={:?}", tally.details);
+        assert_eq!(tally.days[0].disagreed, 1);
+        assert!(
+            !tally.days[0].counts(),
+            "a pre-start disagreement alone must not turn a zero-op day into a counted day"
+        );
+        assert_eq!(judgement.days_counted, 0);
+        assert_eq!(judgement.verdict, Verdict::NotYet);
+        assert_eq!(
+            rep.get("disagreed_from_before").and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(tally.details.len(), 1);
+        assert_eq!(
+            tally.details[0]
+                .get("from_before")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(tally.apart.get("after_a_disagreement"), Some(&2));
+
+        // After a gap (day 1 ok, day 2 missing, day 3 starts with a pre-start disagreement).
+        let day1 = Recording {
+            from_ms: START,
+            until_ms: START + DAY_MS,
+            rows: vec![Row {
+                at_ms: START + 1_000,
+                project: "p".into(),
+                event: Event::Grant {
+                    id: 1,
+                    claim: Claim {
+                        agent: "bob".into(),
+                        pattern: "docs/ok.md".into(),
+                    },
+                    exclusive: true,
+                    end_ms: START + 61_000,
+                },
+            }],
+            coverage: BTreeMap::new(),
+        };
+        let day3_start = START + 2 * DAY_MS;
+        let day3 = Recording {
+            from_ms: day3_start,
+            until_ms: day3_start + DAY_MS,
+            rows: vec![
+                Row {
+                    at_ms: day3_start - 30_000,
+                    project: "p".into(),
+                    event: Event::Grant {
+                        id: 2,
+                        claim,
+                        exclusive: true,
+                        end_ms: day3_start + 600_000,
+                    },
+                },
+                Row {
+                    at_ms: day3_start + 10_000,
+                    project: "p".into(),
+                    event: Event::Release {
+                        id: 2,
+                        forced: false,
+                    },
+                },
+            ],
+            coverage: BTreeMap::new(),
+        };
+        let gap_tally = compare(&[day1, day3], || {
+            let plane = |q: &Question<'_>| match q.call {
+                Call::Acquire { ttl_ms } if q.path == "src/a.rs" => Ok(Answer::Held {
+                    holder: q.agent.to_owned(),
+                    path: q.path.to_owned(),
+                    end_ms: q.at_ms + ttl_ms + 5_000,
+                    again: false,
+                }),
+                Call::Acquire { ttl_ms } => Ok(Answer::Held {
+                    holder: q.agent.to_owned(),
+                    path: q.path.to_owned(),
+                    end_ms: q.at_ms + ttl_ms,
+                    again: false,
+                }),
+                Call::Show if q.path == "docs/ok.md" && q.at_ms < START + 61_000 => {
+                    Ok(Answer::Held {
+                        holder: "bob".into(),
+                        path: "docs/ok.md".into(),
+                        end_ms: START + 61_000,
+                        again: false,
+                    })
+                }
+                _ => Ok(Answer::Free),
+            };
+            Ok(Box::new(plane) as Box<Plane<'_>>)
+        })
+        .unwrap();
+        assert_eq!(gap_tally.days[0].disagreed, 0);
+        assert_eq!(gap_tally.days[1].disagreed, 0);
+        assert_eq!(
+            gap_tally.days[2].disagreed, 1,
+            "pre-start disagreement after gap must count on day 3 (first day recording covers): {:?}",
+            gap_tally.days
+        );
+        assert_eq!(
+            gap_tally.details[0]
+                .get("from_before")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+    }
+
+    /// Item 1 planted wrong plane: a plane that gives a wrong answer from before day 1
+    /// (and one that gives a wrong answer on day 1) must not reach agreement over
+    /// 14 days with > 4,173 operations.
+    #[test]
+    fn fos_lfrzt_2_planted_wrong_plane_from_day_one_never_reaches_agreement() {
+        let mut recs = fourteen_days_of_grants(320); // 4,480 ops (> 4,173, < 7,513)
+        recs[0].rows.insert(
+            0,
+            Row {
+                at_ms: START - 60_000,
+                project: "p".into(),
+                event: Event::Grant {
+                    id: 999_999,
+                    claim: Claim {
+                        agent: "ann".into(),
+                        pattern: "pre/start".into(),
+                    },
+                    exclusive: true,
+                    end_ms: START + 600_000,
+                },
+            },
+        );
+        let tally = compare(&recs, || {
+            let mut held: BTreeMap<String, (String, u64)> = BTreeMap::new();
+            let plane = move |q: &Question<'_>| match q.call {
+                Call::Acquire { ttl_ms } => {
+                    let end = if q.path == "pre/start" {
+                        q.at_ms + ttl_ms + 5_000
+                    } else {
+                        q.at_ms + ttl_ms
+                    };
+                    held.insert(q.path.to_owned(), (q.agent.to_owned(), end));
+                    Ok(Answer::Held {
+                        holder: q.agent.to_owned(),
+                        path: q.path.to_owned(),
+                        end_ms: end,
+                        again: false,
+                    })
+                }
+                Call::Release => {
+                    held.remove(q.path);
+                    Ok(Answer::Free)
+                }
+                Call::Show => Ok(match held.get(q.path) {
+                    Some((holder, end)) if *end > q.at_ms => Answer::Held {
+                        holder: holder.clone(),
+                        path: q.path.to_owned(),
+                        end_ms: *end,
+                        again: false,
+                    },
+                    _ => Answer::Free,
+                }),
+                Call::Renew { ttl_ms } => {
+                    let end = q.at_ms + ttl_ms;
+                    held.insert(q.path.to_owned(), (q.agent.to_owned(), end));
+                    Ok(Answer::Held {
+                        holder: q.agent.to_owned(),
+                        path: q.path.to_owned(),
+                        end_ms: end,
+                        again: false,
+                    })
+                }
+            };
+            Ok(Box::new(plane) as Box<Plane<'_>>)
+        })
+        .unwrap();
+        let judgement = judge(&tally.days);
+        assert!(judgement.operations > 4_173);
+        assert_eq!(judgement.disagreed, 1);
+        assert_ne!(
+            judgement.verdict,
+            Verdict::Agreement,
+            "plane wrong from before day 1 must not reach agreement: {judgement:?}"
+        );
+    }
+
+    /// Item 2: `Apart("subtree")` applies only when normalized paths overlap by whole
+    /// path segments; refusing disjoint `src2` because of `src` is a disagreement in
+    /// both `Replay::grant` and `Replay::refusal`.
+    #[test]
+    fn fos_lfrzt_2_disjoint_conflict_in_plane_is_not_hidden_as_subtree() {
+        // Case A: Replay::grant refuses disjoint "src2" citing "bob" on "src".
+        let rec_grant = Recording {
+            from_ms: START,
+            until_ms: START + DAY_MS,
+            rows: vec![
+                Row {
+                    at_ms: START + 1_000,
+                    project: "p".into(),
+                    event: Event::Grant {
+                        id: 1,
+                        claim: Claim {
+                            agent: "bob".into(),
+                            pattern: "src".into(),
+                        },
+                        exclusive: true,
+                        end_ms: START + 600_000,
+                    },
+                },
+                Row {
+                    at_ms: START + 2_000,
+                    project: "p".into(),
+                    event: Event::Grant {
+                        id: 2,
+                        claim: Claim {
+                            agent: "ann".into(),
+                            pattern: "src2".into(),
+                        },
+                        exclusive: true,
+                        end_ms: START + 600_000,
+                    },
+                },
+            ],
+            coverage: BTreeMap::new(),
+        };
+        let tally = compare(&[rec_grant], || {
+            let plane = |q: &Question<'_>| match (q.call, q.path) {
+                (Call::Acquire { ttl_ms }, "src") => Ok(Answer::Held {
+                    holder: q.agent.to_owned(),
+                    path: "src".into(),
+                    end_ms: q.at_ms + ttl_ms,
+                    again: false,
+                }),
+                (Call::Acquire { .. }, "src2") => Ok(Answer::Held {
+                    holder: "bob".into(),
+                    path: "src".into(),
+                    end_ms: START + 600_000,
+                    again: false,
+                }),
+                (Call::Show, "src") => Ok(if q.at_ms < START + 600_000 {
+                    Answer::Held {
+                        holder: "bob".into(),
+                        path: "src".into(),
+                        end_ms: START + 600_000,
+                        again: false,
+                    }
+                } else {
+                    Answer::Free
+                }),
+                _ => Ok(Answer::Free),
+            };
+            Ok(Box::new(plane) as Box<Plane<'_>>)
+        })
+        .unwrap();
+        assert_eq!(
+            disagreed(&tally),
+            1,
+            "grant disjoint conflict src vs src2 hidden as apart={:?}",
+            tally.apart
+        );
+        assert_eq!(tally.apart.get("subtree"), None);
+
+        // Case B: Replay::refusal refuses "src2" citing unrelated "bob" on "src"
+        // instead of the named holder "carol" on "src2".
+        let rec_refusal = Recording {
+            from_ms: START,
+            until_ms: START + DAY_MS,
+            rows: vec![
+                Row {
+                    at_ms: START + 1_000,
+                    project: "p".into(),
+                    event: Event::Grant {
+                        id: 1,
+                        claim: Claim {
+                            agent: "bob".into(),
+                            pattern: "src".into(),
+                        },
+                        exclusive: true,
+                        end_ms: START + 600_000,
+                    },
+                },
+                Row {
+                    at_ms: START + 1_500,
+                    project: "p".into(),
+                    event: Event::Grant {
+                        id: 2,
+                        claim: Claim {
+                            agent: "carol".into(),
+                            pattern: "src2".into(),
+                        },
+                        exclusive: true,
+                        end_ms: START + 600_000,
+                    },
+                },
+                Row {
+                    at_ms: START + 2_000,
+                    project: "p".into(),
+                    event: Event::Refusal {
+                        claim: Claim {
+                            agent: "ann".into(),
+                            pattern: "src2".into(),
+                        },
+                        exclusive: true,
+                        ttl_ms: 60_000,
+                        holders: vec![Claim {
+                            agent: "carol".into(),
+                            pattern: "src2".into(),
+                        }],
+                    },
+                },
+            ],
+            coverage: BTreeMap::new(),
+        };
+        let tally_ref = compare(&[rec_refusal], || {
+            let plane = |q: &Question<'_>| match (q.call, q.agent, q.path) {
+                (Call::Acquire { ttl_ms }, "bob", "src") => Ok(Answer::Held {
+                    holder: "bob".into(),
+                    path: "src".into(),
+                    end_ms: q.at_ms + ttl_ms,
+                    again: false,
+                }),
+                (Call::Acquire { ttl_ms }, "carol", "src2") => Ok(Answer::Held {
+                    holder: "carol".into(),
+                    path: "src2".into(),
+                    end_ms: q.at_ms + ttl_ms,
+                    again: false,
+                }),
+                (Call::Acquire { .. }, "ann", "src2") => Ok(Answer::Held {
+                    holder: "bob".into(),
+                    path: "src".into(),
+                    end_ms: START + 600_000,
+                    again: false,
+                }),
+                (Call::Show, _, "src") => Ok(if q.at_ms < START + 600_000 {
+                    Answer::Held {
+                        holder: "bob".into(),
+                        path: "src".into(),
+                        end_ms: START + 600_000,
+                        again: false,
+                    }
+                } else {
+                    Answer::Free
+                }),
+                (Call::Show, _, "src2") => Ok(if q.at_ms < START + 600_000 {
+                    Answer::Held {
+                        holder: "carol".into(),
+                        path: "src2".into(),
+                        end_ms: START + 600_000,
+                        again: false,
+                    }
+                } else {
+                    Answer::Free
+                }),
+                _ => Ok(Answer::Free),
+            };
+            Ok(Box::new(plane) as Box<Plane<'_>>)
+        })
+        .unwrap();
+        assert_eq!(
+            disagreed(&tally_ref),
+            1,
+            "refusal disjoint conflict src vs src2 hidden as apart={:?}",
+            tally_ref.apart
+        );
+        assert_eq!(tally_ref.apart.get("subtree"), None);
+
+        // Whole-segment subtree checks directly.
+        assert!(plane_overlaps("src", "src/a"));
+        assert!(plane_overlaps("src/a", "src"));
+        assert!(plane_overlaps("src", "src"));
+        assert!(!plane_overlaps("src", "src2"));
+        assert!(!plane_overlaps("src", "src2/a"));
+        assert!(!plane_overlaps("src/a", "src/a2"));
+        assert!(!plane_overlaps("src/a", "src/b"));
+        assert!(!plane_overlaps("", "src"));
+    }
+
+    /// Item 2 planted wrong plane: a plane that refuses neighbor `src2` when `src`
+    /// is held must not reach agreement over 14 days with > 4,173 operations.
+    #[test]
+    fn fos_lfrzt_2_planted_wrong_plane_refusing_neighbor_src2_never_reaches_agreement() {
+        let mut recs = fourteen_days_of_grants(320); // 4,480 ops (> 4,173, < 7,513)
+        recs[0].rows.insert(
+            0,
+            Row {
+                at_ms: START + 100,
+                project: "p".into(),
+                event: Event::Grant {
+                    id: 900_001,
+                    claim: Claim {
+                        agent: "bob".into(),
+                        pattern: "src".into(),
+                    },
+                    exclusive: true,
+                    end_ms: START + 600_000,
+                },
+            },
+        );
+        recs[0].rows.insert(
+            1,
+            Row {
+                at_ms: START + 200,
+                project: "p".into(),
+                event: Event::Grant {
+                    id: 900_002,
+                    claim: Claim {
+                        agent: "ann".into(),
+                        pattern: "src2".into(),
+                    },
+                    exclusive: true,
+                    end_ms: START + 600_000,
+                },
+            },
+        );
+        let tally = compare(&recs, || {
+            let mut held: BTreeMap<String, (String, u64)> = BTreeMap::new();
+            let plane = move |q: &Question<'_>| match q.call {
+                Call::Acquire { ttl_ms } => {
+                    if let Some((path, (holder, end))) = held.iter().find(|(p, (h, end))| {
+                        h != q.agent
+                            && *end > q.at_ms
+                            && (q.path.starts_with(p.as_str()) || p.starts_with(q.path))
+                    }) {
+                        return Ok(Answer::Held {
+                            holder: holder.clone(),
+                            path: path.clone(),
+                            end_ms: *end,
+                            again: false,
+                        });
+                    }
+                    let end = q.at_ms + ttl_ms;
+                    held.insert(q.path.to_owned(), (q.agent.to_owned(), end));
+                    Ok(Answer::Held {
+                        holder: q.agent.to_owned(),
+                        path: q.path.to_owned(),
+                        end_ms: end,
+                        again: false,
+                    })
+                }
+                Call::Release => {
+                    held.remove(q.path);
+                    Ok(Answer::Free)
+                }
+                Call::Show => Ok(match held.get(q.path) {
+                    Some((holder, end)) if *end > q.at_ms => Answer::Held {
+                        holder: holder.clone(),
+                        path: q.path.to_owned(),
+                        end_ms: *end,
+                        again: false,
+                    },
+                    _ => Answer::Free,
+                }),
+                Call::Renew { ttl_ms } => {
+                    let end = q.at_ms + ttl_ms;
+                    held.insert(q.path.to_owned(), (q.agent.to_owned(), end));
+                    Ok(Answer::Held {
+                        holder: q.agent.to_owned(),
+                        path: q.path.to_owned(),
+                        end_ms: end,
+                        again: false,
+                    })
+                }
+            };
+            Ok(Box::new(plane) as Box<Plane<'_>>)
+        })
+        .unwrap();
+        let judgement = judge(&tally.days);
+        assert!(judgement.operations > 4_173);
+        assert_eq!(judgement.disagreed, 1);
+        assert_ne!(
+            judgement.verdict,
+            Verdict::Agreement,
+            "neighbor-refusing plane must not reach agreement: {judgement:?}"
+        );
+    }
+
+    /// Item 3: The stopping rule stays unchanged, and the report always includes
+    /// the numbers of compared refusals, renewals, and releases (even when zero).
+    #[test]
+    fn fos_lfrzt_2_report_includes_compared_refusals_renewals_and_releases() {
+        let recs = fourteen_days_of_grants(300); // 4,200 grant-only ops
+        let tally = compare(&recs, || {
+            let mut held: BTreeMap<String, (String, u64)> = BTreeMap::new();
+            let plane = move |q: &Question<'_>| match q.call {
+                Call::Acquire { ttl_ms } => {
+                    let end = q.at_ms + ttl_ms;
+                    held.insert(q.path.to_owned(), (q.agent.to_owned(), end));
+                    Ok(Answer::Held {
+                        holder: q.agent.to_owned(),
+                        path: q.path.to_owned(),
+                        end_ms: end,
+                        again: false,
+                    })
+                }
+                Call::Show => Ok(match held.get(q.path) {
+                    Some((holder, end)) if *end > q.at_ms => Answer::Held {
+                        holder: holder.clone(),
+                        path: q.path.to_owned(),
+                        end_ms: *end,
+                        again: false,
+                    },
+                    _ => Answer::Free,
+                }),
+                _ => Ok(Answer::Free),
+            };
+            Ok(Box::new(plane) as Box<Plane<'_>>)
+        })
+        .unwrap();
+        let judgement = judge(&tally.days);
+        assert_eq!(judgement.verdict, Verdict::Agreement);
+        let rep = report(&tally, &judgement, judgement.verdict, Vec::new());
+        let summary = rep
+            .get("compared_summary")
+            .expect("report must include compared_summary");
+        assert_eq!(summary.get("refusals").and_then(JsonValue::as_u64), Some(0));
+        assert_eq!(summary.get("renewals").and_then(JsonValue::as_u64), Some(0));
+        assert_eq!(summary.get("releases").and_then(JsonValue::as_u64), Some(0));
+
+        // Non-zero counts also flow into compared_summary.
+        let mixed = service(7, 260);
+        let (mixed_tally, _) = run(&[mixed], Fault::None);
+        let mixed_j = judge(&mixed_tally.days);
+        let mixed_rep = report(&mixed_tally, &mixed_j, mixed_j.verdict, Vec::new());
+        let mixed_summary = mixed_rep.get("compared_summary").unwrap();
+        assert_eq!(
+            mixed_summary.get("refusals").and_then(JsonValue::as_u64),
+            mixed_tally.compared.get("refusal").copied()
+        );
+        assert_eq!(
+            mixed_summary.get("renewals").and_then(JsonValue::as_u64),
+            mixed_tally.compared.get("renewal").copied()
+        );
+        assert_eq!(
+            mixed_summary.get("releases").and_then(JsonValue::as_u64),
+            mixed_tally.compared.get("release").copied()
+        );
+    }
+
+    /// Item 4: Host-state errors (e.g. disk full inside the replay) must end the run
+    /// with `Err(PlaneError::Io(_))` (`did_not_run`, exit 2), never count as a plane
+    /// disagreement or agreement.
+    #[test]
+    fn fos_lfrzt_2_disk_full_in_plane_ends_as_did_not_run_not_disagreement() {
+        use crate::witness::DiskStep;
+        use crate::witness::settle_tests::{fail, fail_after};
+
+        let (root, jail) = profile("shadow-disk-full");
+        let rec = Recording {
+            from_ms: START,
+            until_ms: START + DAY_MS,
+            rows: vec![
+                Row {
+                    at_ms: START + 1_000,
+                    project: "p".into(),
+                    event: Event::Grant {
+                        id: 1,
+                        claim: Claim {
+                            agent: "ann".into(),
+                            pattern: "src/a.rs".into(),
+                        },
+                        exclusive: true,
+                        end_ms: START + 600_000,
+                    },
+                },
+                Row {
+                    at_ms: START + 2_000,
+                    project: "p".into(),
+                    event: Event::Grant {
+                        id: 2,
+                        claim: Claim {
+                            agent: "bob".into(),
+                            pattern: "src/b.rs".into(),
+                        },
+                        exclusive: true,
+                        end_ms: START + 600_000,
+                    },
+                },
+            ],
+            coverage: BTreeMap::new(),
+        };
+        for steps in [
+            &[DiskStep::Write][..],
+            &[DiskStep::Sync][..],
+            &[DiskStep::Sync, DiskStep::Cut][..],
+        ] {
+            let calls = Cell::new(0u32);
+            let res = compare_here(
+                &jail,
+                std::slice::from_ref(&rec),
+                &|_, _| {
+                    let n = calls.get() + 1;
+                    calls.set(n);
+                    if n == 1 {
+                        fail_after(0, steps);
+                    }
+                },
+                &|| Ok(()),
+            );
+            fail(&[]);
+            assert!(
+                matches!(res, Err(PlaneError::Io(_))),
+                "disk fault {steps:?} must end run as Err(Io), got: {:?}",
+                res.map(|t| (disagreed(&t), t.details))
+            );
+        }
+
+        // Verify every code in HOST_ERROR_CODES aborts compare() as Err(Io).
+        for code in HOST_ERROR_CODES {
+            let res = compare(std::slice::from_ref(&rec), || {
+                let plane = move |_: &Question<'_>| Ok(Answer::Failed(code.to_owned()));
+                Ok(Box::new(plane) as Box<Plane<'_>>)
+            });
+            assert!(
+                matches!(res, Err(PlaneError::Io(_))),
+                "host error code {code} must abort compare() as Err(Io)"
+            );
+        }
+
+        // Verify HOST_ERROR_CODES matches the real codes emitted by the plane and
+        // never swallows lease-rule or integrity defects.
+        use crate::workflow::WorkflowError;
+        let from_plane = [
+            WorkflowError::from_plane(PlaneError::Io("disk".into())).code,
+            WorkflowError::from_plane(PlaneError::OutcomeUnknown("sync".into())).code,
+            WorkflowError::from_plane(PlaneError::ChangesRefused("unsettled".into())).code,
+            WorkflowError::from_plane(PlaneError::RecordedOnly {
+                seq: 1,
+                reason: "view".into(),
+            })
+            .code,
+            WorkflowError::from_plane(PlaneError::ProfileBusy("busy".into())).code,
+        ];
+        for code in from_plane {
+            assert!(
+                HOST_ERROR_CODES.contains(&code),
+                "plane host code {code} missing from HOST_ERROR_CODES"
+            );
+        }
+        let distinct: BTreeSet<&str> = HOST_ERROR_CODES.into_iter().collect();
+        assert_eq!(distinct.len(), HOST_ERROR_CODES.len());
+        for not_host in [
+            "LEASE_CONFLICT",
+            "LEASE_NOT_HELD",
+            "LEASE_HOLDER_MISMATCH",
+            "INVALID_ARGUMENT",
+            "WITNESS_CHAIN_TAMPERED",
+            "REPLY_NOT_UNDERSTOOD",
+        ] {
+            assert!(
+                !is_host_error(not_host),
+                "non-host code {not_host} must not be treated as host error"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Item 4 planted wrong plane: a plane that answers `IO_ERROR` to everything over
+    /// 14 days with > 4,173 operations must end as `did_not_run` (`Err(PlaneError::Io(_))`)
+    /// and never reach agreement.
+    #[test]
+    fn fos_lfrzt_2_planted_wrong_plane_answering_io_error_never_reaches_agreement() {
+        let recs = fourteen_days_of_grants(320); // 4,480 ops (> 4,173)
+        let res = compare(&recs, || {
+            let plane = |_: &Question<'_>| Ok(Answer::Failed("IO_ERROR".into()));
+            Ok(Box::new(plane) as Box<Plane<'_>>)
+        });
+        assert!(
+            matches!(res, Err(PlaneError::Io(_))),
+            "plane answering IO_ERROR to everything must abort as Err(Io), not produce a tally: {:?}",
+            res.map(|t| judge(&t.days))
+        );
+    }
+
+    fn write_archive_lease(dir: &Path, name: &str, row: JsonValue) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(name), row.to_canonical_string()).unwrap();
+    }
+
+    fn claude_pair(
+        id: &str,
+        tool: &str,
+        asked: &str,
+        answered: &str,
+        args: JsonValue,
+        ans: JsonValue,
+    ) -> String {
+        let u = JsonValue::obj(vec![
+            ("type", JsonValue::str_val("assistant")),
+            ("timestamp", JsonValue::str_val(asked)),
+            (
+                "message",
+                JsonValue::obj(vec![(
+                    "content",
+                    JsonValue::Array(vec![JsonValue::obj(vec![
+                        ("type", JsonValue::str_val("tool_use")),
+                        ("id", JsonValue::str_val(id)),
+                        ("name", JsonValue::str_val(format!("mcp__mail__{tool}"))),
+                        ("input", args),
+                    ])]),
+                )]),
+            ),
+        ]);
+        let r = JsonValue::obj(vec![
+            ("type", JsonValue::str_val("user")),
+            ("timestamp", JsonValue::str_val(answered)),
+            (
+                "message",
+                JsonValue::obj(vec![(
+                    "content",
+                    JsonValue::Array(vec![JsonValue::obj(vec![
+                        ("type", JsonValue::str_val("tool_result")),
+                        ("tool_use_id", JsonValue::str_val(id)),
+                        ("content", JsonValue::str_val(ans.to_canonical_string())),
+                    ])]),
+                )]),
+            ),
+        ]);
+        format!("{}\n{}\n", u.to_canonical_string(), r.to_canonical_string())
+    }
+
+    /// Item 5: A partial recording from `shadow-record` must not be deleted or
+    /// silently skipped; `shadow-daily` must refuse before creating a conflicting
+    /// day file, name the partial file, and explain what a person can do with it.
+    #[test]
+    fn fos_lfrzt_2_partial_recording_names_file_and_gives_actionable_error() {
+        let (root, _) = profile("shadow-partial-recording");
+        let (mail, own) = (archive(&root), root.join("profile"));
+        let partial_from = START + 3_600_000;
+        let partial_name = name_of(partial_from);
+        shadow_record(&own, &mail, &[], partial_from, START + 7_200_000).unwrap();
+        let partial_path = own.join(&partial_name);
+        assert!(partial_path.is_file());
+
+        let look = || -> Result<Host, PlaneError> { Ok(ROOM) };
+        let err = daily(
+            &own,
+            &mail,
+            &[],
+            START,
+            START + DAY_MS + SETTLE_MS,
+            Watch::new(&look, BOUND, Duration::ZERO),
+        )
+        .expect_err("partial recording must not be silently skipped");
+        let msg = err.to_string();
+        assert!(
+            partial_path.is_file(),
+            "partial recording must not be deleted"
+        );
+        assert!(
+            !own.join(name_of(START)).exists(),
+            "shadow-daily must fail before writing an overlapping day recording"
+        );
+        assert!(
+            msg.contains(&partial_name),
+            "error must name the partial file `{partial_name}`, got: {msg}"
+        );
+        assert!(
+            msg.contains("--start") || msg.contains("profile") || msg.contains("move"),
+            "error must explain what a person can do with the file, got: {msg}"
+        );
+
+        // Moving `--start` past the partial recording lets shadow-daily proceed cleanly
+        // while still leaving the earlier partial recording untouched on disk.
+        let (verdict, rep) = daily(
+            &own,
+            &mail,
+            &[],
+            START + DAY_MS,
+            START + 2 * DAY_MS + SETTLE_MS,
+            Watch::new(&look, BOUND, Duration::ZERO),
+        )
+        .unwrap();
+        assert_eq!(verdict, Verdict::NotYet);
+        assert_eq!(days_in(&rep), 1);
+        assert!(partial_path.is_file());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Item 6: Renewals follow the service's `old_expires_ts -> new_expires_ts` chain
+    /// order despite client clock skew, and renewals whose order the record cannot
+    /// tell are classified as `apart["order_unknown"]`.
+    #[test]
+    fn fos_lfrzt_2_renewals_follow_service_chain_order_and_mark_unorderable_pair_apart() {
+        let (root, _) = profile("shadow-renew-order");
+        let mail = root.join("mail");
+        let dir = mail.join("projects/p/file_reservations");
+        write_archive_lease(
+            &dir,
+            "id-1.json",
+            JsonValue::obj(vec![
+                ("id", JsonValue::Int(1)),
+                ("project", JsonValue::str_val("p")),
+                ("agent", JsonValue::str_val("ann")),
+                ("path_pattern", JsonValue::str_val("src/a.rs")),
+                ("exclusive", JsonValue::Bool(true)),
+                ("created_ts", JsonValue::str_val("2024-10-04T01:00:00Z")),
+                ("expires_ts", JsonValue::str_val("2024-10-04T01:40:00Z")),
+            ]),
+        );
+        let sess = root.join("sessions");
+        fs::create_dir_all(&sess).unwrap();
+        let grant_line = claude_pair(
+            "c0",
+            "file_reservation_paths",
+            "2024-10-04T01:00:00Z",
+            "2024-10-04T01:00:00.100Z",
+            JsonValue::obj(vec![
+                ("project_key", JsonValue::str_val("p")),
+                ("agent_name", JsonValue::str_val("ann")),
+            ]),
+            JsonValue::obj(vec![
+                (
+                    "granted",
+                    JsonValue::Array(vec![JsonValue::obj(vec![
+                        ("id", JsonValue::Int(1)),
+                        ("expires_ts", JsonValue::str_val("2024-10-04T01:10:00Z")),
+                    ])]),
+                ),
+                ("conflicts", JsonValue::Array(vec![])),
+            ]),
+        );
+        let renew = |id: &str, asked: &str, ans: &str, old: &str, new: &str| {
+            claude_pair(
+                id,
+                "renew_file_reservations",
+                asked,
+                ans,
+                JsonValue::obj(vec![("project_key", JsonValue::str_val("p"))]),
+                JsonValue::obj(vec![(
+                    "file_reservations",
+                    JsonValue::Array(vec![JsonValue::obj(vec![
+                        ("id", JsonValue::Int(1)),
+                        ("old_expires_ts", JsonValue::str_val(old)),
+                        ("new_expires_ts", JsonValue::str_val(new)),
+                    ])]),
+                )]),
+            )
+        };
+        let text = format!(
+            "{grant_line}{}{}{}",
+            renew(
+                "c1",
+                "2024-10-04T01:05:00Z",
+                "2024-10-04T01:05:01Z",
+                "2024-10-04T01:10:00Z",
+                "2024-10-04T01:20:00Z"
+            ),
+            renew(
+                "c2",
+                "2024-10-04T01:04:00Z",
+                "2024-10-04T01:04:01Z",
+                "2024-10-04T01:20:00Z",
+                "2024-10-04T01:30:00Z"
+            ),
+            renew(
+                "c3",
+                "2024-10-04T01:06:00Z",
+                "2024-10-04T01:06:01Z",
+                "2024-10-04T01:30:00Z",
+                "2024-10-04T01:40:00Z"
+            ),
+        );
+        fs::write(sess.join("s.jsonl"), text).unwrap();
+        let rec = read_sources(
+            "k".into(),
+            &mail,
+            &[sess],
+            START,
+            START + DAY_MS,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(Recording::from_text(&rec.to_text()).unwrap(), rec);
+        let (tally, _) = run(&[rec], Fault::None);
+        assert_eq!(
+            disagreed(&tally),
+            0,
+            "clock step-back between chained renewals caused false disagreement: {:?}",
+            tally.details
+        );
+        assert_eq!(tally.compared.get("renewal"), Some(&3));
+
+        // Ambiguous pair: two renewals share the exact same old_expires_ts with
+        // different new_expires_ts so the record cannot tell which ran first.
+        let sess_amb = root.join("sessions-amb");
+        fs::create_dir_all(&sess_amb).unwrap();
+        let amb_text = format!(
+            "{grant_line}{}{}",
+            renew(
+                "a1",
+                "2024-10-04T01:05:00Z",
+                "2024-10-04T01:05:01Z",
+                "2024-10-04T01:10:00Z",
+                "2024-10-04T01:20:00Z"
+            ),
+            renew(
+                "a2",
+                "2024-10-04T01:05:00Z",
+                "2024-10-04T01:05:01Z",
+                "2024-10-04T01:10:00Z",
+                "2024-10-04T01:40:00Z"
+            ),
+        );
+        fs::write(sess_amb.join("s.jsonl"), amb_text).unwrap();
+        let rec_amb = read_sources(
+            "k".into(),
+            &mail,
+            &[sess_amb],
+            START,
+            START + DAY_MS,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(Recording::from_text(&rec_amb.to_text()).unwrap(), rec_amb);
+        let (tally_amb, _) = run(&[rec_amb], Fault::None);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(disagreed(&tally_amb), 0, "details={:?}", tally_amb.details);
+        assert_eq!(
+            tally_amb.apart.get("order_unknown"),
+            Some(&2),
+            "unorderable renewal pair must be apart[\"order_unknown\"]: {:?}",
+            tally_amb.apart
+        );
+    }
+
+    /// Item 7: A release in the same microsecond as its grant sorts after the grant
+    /// (never leaving a zombie lease), and a reversed archive clock (`released_ts < created_ts`)
+    /// is classified as `apart["order_unknown"]`.
+    #[test]
+    fn fos_lfrzt_2_same_microsecond_release_sorts_after_grant_and_reversed_clock_is_order_unknown()
+    {
+        let (root, _) = profile("shadow-same-us-rel");
+        let mail = root.join("mail");
+        let dir = mail.join("projects/p/file_reservations");
+        write_archive_lease(
+            &dir,
+            "id-1.json",
+            JsonValue::obj(vec![
+                ("id", JsonValue::Int(1)),
+                ("project", JsonValue::str_val("p")),
+                ("agent", JsonValue::str_val("ann")),
+                ("path_pattern", JsonValue::str_val("src/a.rs")),
+                ("exclusive", JsonValue::Bool(true)),
+                (
+                    "created_ts",
+                    JsonValue::str_val("2024-10-04T01:00:00.500000Z"),
+                ),
+                (
+                    "expires_ts",
+                    JsonValue::str_val("2024-10-04T02:00:00.500000Z"),
+                ),
+                (
+                    "released_ts",
+                    JsonValue::str_val("2024-10-04T01:00:00.500000Z"),
+                ),
+            ]),
+        );
+        write_archive_lease(
+            &dir,
+            "id-2.json",
+            JsonValue::obj(vec![
+                ("id", JsonValue::Int(2)),
+                ("project", JsonValue::str_val("p")),
+                ("agent", JsonValue::str_val("bob")),
+                ("path_pattern", JsonValue::str_val("src/a.rs")),
+                ("exclusive", JsonValue::Bool(true)),
+                (
+                    "created_ts",
+                    JsonValue::str_val("2024-10-04T01:01:00.000000Z"),
+                ),
+                (
+                    "expires_ts",
+                    JsonValue::str_val("2024-10-04T01:11:00.000000Z"),
+                ),
+            ]),
+        );
+        let rec = read_sources("k".into(), &mail, &[], START, START + DAY_MS, &|| Ok(())).unwrap();
+        let (tally, _) = run(&[rec], Fault::None);
+        assert!(
+            tally.details.is_empty()
+                && tally.compared.get("grant") == Some(&2)
+                && tally.compared.get("release") == Some(&1),
+            "same-us release left zombie lease: compared={:?} apart={:?} details={:?}",
+            tally.compared,
+            tally.apart,
+            tally.details
+        );
+
+        // Reversed archive timestamps (`released_ts < created_ts`) cannot be ordered.
+        let mail_rev = root.join("mail-rev");
+        let dir_rev = mail_rev.join("projects/p/file_reservations");
+        write_archive_lease(
+            &dir_rev,
+            "id-1.json",
+            JsonValue::obj(vec![
+                ("id", JsonValue::Int(1)),
+                ("project", JsonValue::str_val("p")),
+                ("agent", JsonValue::str_val("ann")),
+                ("path_pattern", JsonValue::str_val("src/a.rs")),
+                ("exclusive", JsonValue::Bool(true)),
+                ("created_ts", JsonValue::str_val("2024-10-04T01:05:00Z")),
+                ("expires_ts", JsonValue::str_val("2024-10-04T02:05:00Z")),
+                ("released_ts", JsonValue::str_val("2024-10-04T01:04:00Z")),
+            ]),
+        );
+        let rec_rev = read_sources(
+            "k".into(),
+            &mail_rev,
+            &[],
+            START,
+            START + DAY_MS,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(Recording::from_text(&rec_rev.to_text()).unwrap(), rec_rev);
+        let (tally_rev, _) = run(&[rec_rev], Fault::None);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(disagreed(&tally_rev), 0, "details={:?}", tally_rev.details);
+        assert_eq!(
+            tally_rev.apart.get("order_unknown"),
+            Some(&2),
+            "reversed grant/release pair must be apart[\"order_unknown\"]: {:?}",
+            tally_rev.apart
+        );
+    }
+
+    /// Item 8: The recorded service (`mcp-agent-mail`) renews strictly when
+    /// `expires_ts > now` in microseconds. A valid renewal in the expiry millisecond
+    /// (e.g. 300 us before expiry) must stay live and be compared rather than evicted.
+    #[test]
+    fn fos_lfrzt_2_renewal_in_expiry_millisecond_follows_service_record() {
+        let (root, _) = profile("shadow-renew-exact-end");
+        let mail = root.join("mail");
+        let dir = mail.join("projects/p/file_reservations");
+        write_archive_lease(
+            &dir,
+            "id-1.json",
+            JsonValue::obj(vec![
+                ("id", JsonValue::Int(1)),
+                ("project", JsonValue::str_val("p")),
+                ("agent", JsonValue::str_val("ann")),
+                ("path_pattern", JsonValue::str_val("src/a.rs")),
+                ("exclusive", JsonValue::Bool(true)),
+                (
+                    "created_ts",
+                    JsonValue::str_val("2024-10-04T01:00:00.000500Z"),
+                ),
+                (
+                    "expires_ts",
+                    JsonValue::str_val("2024-10-04T01:20:00.000500Z"),
+                ),
+                (
+                    "released_ts",
+                    JsonValue::str_val("2024-10-04T01:15:00.000000Z"),
+                ),
+            ]),
+        );
+        let sess = root.join("sessions");
+        fs::create_dir_all(&sess).unwrap();
+        let text = claude_pair(
+            "r1",
+            "renew_file_reservations",
+            "2024-10-04T01:10:00.000200Z",
+            "2024-10-04T01:10:00.000400Z",
+            JsonValue::obj(vec![("project_key", JsonValue::str_val("p"))]),
+            JsonValue::obj(vec![(
+                "file_reservations",
+                JsonValue::Array(vec![JsonValue::obj(vec![
+                    ("id", JsonValue::Int(1)),
+                    (
+                        "old_expires_ts",
+                        JsonValue::str_val("2024-10-04T01:10:00.000500Z"),
+                    ),
+                    (
+                        "new_expires_ts",
+                        JsonValue::str_val("2024-10-04T01:20:00.000500Z"),
+                    ),
+                ])]),
+            )]),
+        );
+        fs::write(sess.join("s.jsonl"), text).unwrap();
+        let rec = read_sources(
+            "k".into(),
+            &mail,
+            &[sess],
+            START,
+            START + DAY_MS,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let (tally, _) = run(&[rec], Fault::None);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(disagreed(&tally), 0, "details={:?}", tally.details);
+        assert_eq!(
+            (
+                tally.compared.get("renewal"),
+                tally.compared.get("release"),
+                tally.apart.get("not_held")
+            ),
+            (Some(&1), Some(&1), None),
+            "renewal in expiry millisecond evicted live lease: compared={:?} apart={:?}",
+            tally.compared,
+            tally.apart
+        );
+    }
+
+    /// One lease of `ann` from 01:00 on, and one renewal of it. All times are of one day.
+    fn one_renewal(
+        name: &str,
+        released: Option<&str>,
+        asked: &str,
+        old_end: &str,
+        new_end: &str,
+    ) -> Recording {
+        let at = |time: &str| format!("2024-10-04T{time}Z");
+        let (root, _) = profile(name);
+        let (mail, sess) = (root.join("mail"), root.join("sessions"));
+        let mut lease = vec![
+            ("id", JsonValue::Int(1)),
+            ("project", JsonValue::str_val("p")),
+            ("agent", JsonValue::str_val("ann")),
+            ("path_pattern", JsonValue::str_val("src/a.rs")),
+            ("exclusive", JsonValue::Bool(true)),
+            ("created_ts", JsonValue::str_val(at("01:00:00"))),
+            ("expires_ts", JsonValue::str_val(at(new_end))),
+        ];
+        if let Some(released) = released {
+            lease.push(("released_ts", JsonValue::str_val(at(released))));
+        }
+        write_archive_lease(
+            &mail.join("projects/p/file_reservations"),
+            "id-1.json",
+            JsonValue::obj(lease),
+        );
+        fs::create_dir_all(&sess).unwrap();
+        let text = claude_pair(
+            "r1",
+            "renew_file_reservations",
+            &at(asked),
+            &at(asked),
+            JsonValue::obj(vec![("project_key", JsonValue::str_val("p"))]),
+            JsonValue::obj(vec![(
+                "file_reservations",
+                JsonValue::Array(vec![JsonValue::obj(vec![
+                    ("id", JsonValue::Int(1)),
+                    ("old_expires_ts", JsonValue::str_val(at(old_end))),
+                    ("new_expires_ts", JsonValue::str_val(at(new_end))),
+                ])]),
+            )]),
+        );
+        fs::write(sess.join("s.jsonl"), text).unwrap();
+        let recording = read_sources(
+            "k".into(),
+            &mail,
+            &[sess],
+            START,
+            START + DAY_MS,
+            &|| Ok(()),
+        )
+        .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        recording
+    }
+
+    /// The names of the events, and how many of each were compared or left out.
+    fn judged(recording: Recording) -> (Vec<&'static str>, [Option<u64>; 3], Option<u64>) {
+        let names = recording.rows.iter().map(|row| row.event.name()).collect();
+        let (tally, _) = run(&[recording], Fault::None);
+        assert_eq!(disagreed(&tally), 0, "details={:?}", tally.details);
+        let compared = ["grant", "renewal", "release"].map(|e| tally.compared.get(e).copied());
+        (names, compared, tally.apart.get("order_unknown").copied())
+    }
+
+    /// The service renews only while the lease lives, and it acts after it was asked.
+    /// A renewal asked for later than the millisecond of the old end is no agreement.
+    #[test]
+    fn fos_lfrzt_2_renewal_asked_after_the_end_is_order_unknown() {
+        let asked_at = |asked| {
+            let name = "shadow-renew-after-the-end";
+            judged(one_renewal(
+                name,
+                None,
+                asked,
+                "01:10:00.000500",
+                "01:20:00.000500",
+            ))
+        };
+        for same_millisecond in ["01:10:00.000400", "01:10:00.000999"] {
+            assert_eq!(
+                asked_at(same_millisecond),
+                (vec!["grant", "renewal"], [Some(1), Some(1), None], None),
+                "{same_millisecond}"
+            );
+        }
+        for later in ["01:10:00.001000", "01:15:00"] {
+            assert_eq!(
+                asked_at(later),
+                (
+                    vec!["grant", "order_unknown"],
+                    [Some(1), None, None],
+                    Some(1)
+                ),
+                "{later}"
+            );
+        }
+    }
+
+    /// The same for a release. The release itself cannot be judged then either.
+    #[test]
+    fn fos_lfrzt_2_renewal_asked_after_the_release_is_order_unknown() {
+        let asked_at = |asked| {
+            let name = "shadow-renew-after-the-release";
+            judged(one_renewal(
+                name,
+                Some("01:15:00"),
+                asked,
+                "01:30:00",
+                "01:40:00",
+            ))
+        };
+        assert_eq!(
+            asked_at("01:15:00"),
+            (
+                vec!["grant", "renewal", "release"],
+                [Some(1), Some(1), Some(1)],
+                None
+            ),
+            "in the microsecond of the release the renewal comes first"
+        );
+        for later in ["01:15:00.000001", "01:20:00", "01:35:00"] {
+            assert_eq!(
+                asked_at(later),
+                (
+                    vec!["grant", "order_unknown", "release"],
+                    [Some(1), None, None],
+                    Some(2)
+                ),
+                "{later}"
+            );
+        }
+    }
+
+    /// Somebody has to look at a recording that cannot be read, so the error names it.
+    /// That holds for a file from before the start too.
+    #[test]
+    fn fos_lfrzt_2_damaged_recording_is_named_in_the_error() {
+        let (root, _) = profile("shadow-damaged-recording");
+        let (mail, own) = (archive(&root), root.join("profile"));
+        shadow_record(&own, &mail, &[], START, START + DAY_MS).unwrap();
+        let name = name_of(START);
+        let whole = fs::read_to_string(own.join(&name)).unwrap();
+        let last_line = whole.trim_end().rfind('\n').unwrap();
+        let look = || -> Result<Host, PlaneError> { Ok(ROOM) };
+        for (text, why) in [
+            ("", "recording line 1"),
+            (&whole[..=last_line], "incomplete recording"),
+        ] {
+            fs::write(own.join(&name), text).unwrap();
+            let compared = shadow_compare(&own).unwrap_err();
+            let watch = Watch::new(&look, BOUND, Duration::ZERO);
+            let (start, now) = (START + DAY_MS, START + 2 * DAY_MS + SETTLE_MS);
+            let after = daily(&own, &mail, &[], start, now, watch).unwrap_err();
+            for said in [compared.to_string(), after.to_string()] {
+                assert!(
+                    said.contains(&format!("`{name}`")) && said.contains(why),
+                    "{why}: {said}"
+                );
+            }
+            let left = fs::read_to_string(own.join(&name)).unwrap();
+            assert_eq!(left, text, "the file is left as it was");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Item 9: `not_explained` has its own detail budget so 100+ `theirs` entries
+    /// cannot push it out or break `finds_a_wrong_answer`.
+    #[test]
+    fn fos_lfrzt_2_not_explained_has_separate_room_from_theirs_in_details() {
+        let (root, jail) = profile("shadow-details-cap");
+        let claim = |agent: &str, pattern: &str| Claim {
+            agent: agent.into(),
+            pattern: pattern.into(),
+        };
+        let mut rows = vec![Row {
+            at_ms: START - 60_000,
+            project: "p".into(),
+            event: Event::Grant {
+                id: 1,
+                claim: claim("ann", "src/a.rs"),
+                exclusive: true,
+                end_ms: START + 3_600_000,
+            },
+        }];
+        for i in 0..105i64 {
+            rows.push(Row {
+                at_ms: START + 1_000 + i as u64,
+                project: "p".into(),
+                event: Event::Grant {
+                    id: 2 + i,
+                    claim: claim("bob", "src/a.rs"),
+                    exclusive: true,
+                    end_ms: START + 600_000,
+                },
+            });
+        }
+        rows.push(Row {
+            at_ms: START + 5_000,
+            project: "p".into(),
+            event: Event::Grant {
+                id: 200,
+                claim: claim("carol", "docs/ok.md"),
+                exclusive: true,
+                end_ms: START + 600_000,
+            },
+        });
+        let rec = Recording {
+            from_ms: START,
+            until_ms: START + DAY_MS,
+            rows,
+            coverage: BTreeMap::new(),
+        };
+        let finds = finds_a_wrong_answer(&jail, &rec, &|| Ok(())).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            finds,
+            Some(true),
+            "100+ theirs entries must not push not_explained out of details"
+        );
+    }
+
+    /// Item 10: Only exact `id-<digits>.json` files are read from the archive
+    /// (backups like `id-1.json.bak` or `id-1.json.tmp` are ignored).
+    #[test]
+    fn fos_lfrzt_2_archive_reads_exact_id_json_filenames_only() {
+        let (root, _) = profile("shadow-id-bak");
+        let mail = root.join("mail");
+        let dir = mail.join("projects/p/file_reservations");
+        let mk = |end: &str| {
+            JsonValue::obj(vec![
+                ("id", JsonValue::Int(1)),
+                ("project", JsonValue::str_val("p")),
+                ("agent", JsonValue::str_val("ann")),
+                ("path_pattern", JsonValue::str_val("src/a.rs")),
+                ("exclusive", JsonValue::Bool(true)),
+                ("created_ts", JsonValue::str_val("2024-10-04T01:00:00Z")),
+                ("expires_ts", JsonValue::str_val(end)),
+            ])
+        };
+        write_archive_lease(&dir, "id-1.json", mk("2024-10-04T02:00:00Z"));
+        write_archive_lease(&dir, "id-1.json.bak", mk("2024-10-04T01:30:00Z"));
+        write_archive_lease(&dir, "id-1.json.tmp", mk("2024-10-04T01:20:00Z"));
+        fs::write(dir.join("id-abc.json"), "{not json").unwrap();
+        let rec = read_sources("k".into(), &mail, &[], START, START + DAY_MS, &|| Ok(())).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(rec.rows.len(), 1);
+        let end_ms = match &rec.rows[0].event {
+            Event::Grant { end_ms, .. } => *end_ms,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            (
+                rec.coverage.get("archive_ids_used_twice"),
+                rec.coverage.get("archive_files_unread"),
+                end_ms
+            ),
+            (None, None, START + 2 * 3_600_000),
+            "non-exact id-* files must be ignored: coverage={:?}",
+            rec.coverage
+        );
+    }
+
+    /// Item 11: `evidence` and `rate_below` work in log-space without `inf * 0 = NaN`,
+    /// preserve the 4 spec table numbers, and match independent 80-digit Decimal checks.
+    #[test]
+    fn fos_lfrzt_2_evidence_and_rate_below_use_logarithms_without_overflow() {
+        // Spec table boundaries remain exact.
+        for (disagreed, needed) in [4173, 7513, 9286, 11_010].into_iter().enumerate() {
+            let disagreed = disagreed as u64;
+            assert!(evidence(needed, disagreed, LIMIT) >= STOP_AT);
+            assert!(evidence(needed - 1, disagreed, LIMIT) < STOP_AT);
+            assert!(rate_below(needed, disagreed) <= LIMIT);
+            assert!(rate_below(needed - 1, disagreed) > LIMIT);
+        }
+
+        // Cross-checked against 80-digit Decimal reference calculation:
+        // (200_000, 150) -> ev(0.001) = 202.8166..., rate_below = 0.000949483963
+        let ev_a = evidence(200_000, 150, LIMIT);
+        let rb_a = rate_below(200_000, 150);
+        assert!(
+            (ev_a - 202.8166).abs() < 1e-2,
+            "ev(200k, 150) mismatch: {ev_a}"
+        );
+        assert!(
+            (rb_a - 0.000949483963).abs() < 1e-9,
+            "rate_below(200k, 150) mismatch: {rb_a} (expected ~0.000949484)"
+        );
+
+        // (711_000, 108) -> ev(0.001) = 7.666861e165 (previously NaN), rate_below = 0.000199665567
+        let ev_b = evidence(711_000, 108, LIMIT);
+        let rb_b = rate_below(711_000, 108);
+        assert!(
+            ev_b.is_finite() && ((ev_b / 7.666861e165) - 1.0).abs() < 1e-5,
+            "ev(711k, 108) mismatch: {ev_b}"
+        );
+        assert!(
+            (rb_b - 0.000199665567).abs() < 1e-9,
+            "rate_below(711k, 108) mismatch: {rb_b}"
+        );
+
+        // (1_000_000, 900) -> ev(0.001) = 35.55561..., rate_below = 0.000994246348
+        let ev_c = evidence(1_000_000, 900, LIMIT);
+        let rb_c = rate_below(1_000_000, 900);
+        assert!(
+            (ev_c - 35.55561).abs() < 1e-3,
+            "ev(1M, 900) mismatch: {ev_c}"
+        );
+        assert!(
+            (rb_c - 0.000994246348).abs() < 1e-9,
+            "rate_below(1M, 900) mismatch: {rb_c}"
+        );
+
+        let mut days = vec![
+            Day {
+                compared: 50_000,
+                disagreed: 0,
+                gap_ms: 0,
+            };
+            DAYS
+        ];
+        days[0] = Day {
+            compared: 61_000,
+            disagreed: 108,
+            gap_ms: 0,
+        };
+        let j_b = judge(&days);
+        assert_eq!(j_b.verdict, Verdict::Agreement);
+        assert!(!j_b.evidence.is_nan());
+    }
+
+    /// Item 12: Live `shadow-planes-*` temporary replay directories do not count
+    /// against `own_disk` (which guards persistent profile files); they are counted
+    /// separately under their own bound.
+    #[test]
+    fn fos_lfrzt_2_live_planes_are_counted_separately_from_saved_profile_disk() {
+        let (root, _) = profile("shadow-own-disk");
+        let (mail, own) = (archive(&root), root.join("profile"));
+        let tight = Host {
+            load: 5100,
+            free: 0,
+            own: 1024,
+        };
+        let look = || -> Result<Host, PlaneError> {
+            Ok(Host {
+                load: 100,
+                free: 2 << 30,
+                own: bytes_below(&own),
+            })
+        };
+        let (v1, r1) = daily(
+            &own,
+            &mail,
+            &[],
+            START,
+            START + DAY_MS + SETTLE_MS,
+            Watch::new(&look, tight, Duration::ZERO),
+        )
+        .unwrap();
+        let saved_after_r1 = bytes_below(&own);
+        assert!(
+            saved_after_r1 <= tight.own,
+            "saved={saved_after_r1} > {}",
+            tight.own
+        );
+        let (v2, r2) = daily(
+            &own,
+            &mail,
+            &[],
+            START,
+            START + DAY_MS + SETTLE_MS,
+            Watch::new(&look, tight, Duration::ZERO),
+        )
+        .unwrap();
+        assert_ne!(
+            v2,
+            Verdict::DidNotRun,
+            "live shadow-planes-* must not trip own_disk when saved profile is {saved_after_r1} B <= {} B: v1={v1:?} r1={} | v2={v2:?} r2={}",
+            tight.own,
+            r1.to_canonical_string(),
+            r2.to_canonical_string()
+        );
+        assert_eq!(r2.get("stopped"), Some(&JsonValue::Null));
+
+        // Live temporary planes still have their own separate bound (`planes_disk`).
+        let (v3, r3) = daily(
+            &own,
+            &mail,
+            &[],
+            START,
+            START + DAY_MS + SETTLE_MS,
+            Watch::new(&look, BOUND, Duration::ZERO).with_planes_bound(1024),
+        )
+        .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(v3, Verdict::DidNotRun);
+        assert_eq!(
+            r3.get("stopped").and_then(JsonValue::as_str),
+            Some("planes_disk")
+        );
+        let host3 = r3.get("host").unwrap();
+        assert_eq!(
+            host3.get("planes_bound_bytes").and_then(JsonValue::as_u64),
+            Some(1024)
+        );
+        assert!(
+            host3
+                .get("planes_worst_bytes")
+                .and_then(JsonValue::as_u64)
+                .is_some_and(|n| n > 1024),
+            "expected planes_worst_bytes > 1024, got {host3:?}"
+        );
+    }
+
+    /// Review point 2 (#58850): `Watch::check` evaluates both `look` and `planes_bytes`
+    /// lazily, only when `every` has elapsed, not on every question.
+    #[test]
+    fn fos_lfrzt_2_watch_measures_planes_only_when_due() {
+        let look_calls = Cell::new(0u32);
+        let planes_calls = Cell::new(0u32);
+        let look = || -> Result<Host, PlaneError> {
+            look_calls.set(look_calls.get() + 1);
+            Ok(ROOM)
+        };
+        let mut watch = Watch::new(&look, BOUND, Duration::from_secs(60));
+        for _ in 0..50 {
+            watch
+                .check(|| {
+                    planes_calls.set(planes_calls.get() + 1);
+                    123
+                })
+                .unwrap();
+        }
+        assert_eq!(look_calls.get(), 1, "look must run once within `every`");
+        assert_eq!(
+            planes_calls.get(),
+            1,
+            "planes_bytes must run once within `every`, not on every question"
+        );
     }
 }

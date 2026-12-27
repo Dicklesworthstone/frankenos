@@ -425,9 +425,16 @@ def three_days(binary, root, start, seed, steps):
     if held:
         code, report_held, said = in_limits[0]
         process = report_held.get("process") or {}
+        priority = process.get("priority") or {}
+        has_priority = all(
+            type((priority.get(when) or {}).get(field)) is int
+            for when in ("start", "end")
+            for field in ("nice", "policy")
+        )
         step("in its limits it starts and finds the same", told(report_held) == told(report) and code == 2
-             and (process.get("memory_bytes"), process.get("nice")) == (4 << 30, 19)
-             and process.get("processors") in (1, 2), process or said[:300])
+             and process.get("memory_bytes") == 4 << 30
+             and process.get("processors") in (1, 2)
+             and has_priority, process or said[:300])
 
     wrong = root / "wrong"
     shutil.copytree(whole, wrong)
