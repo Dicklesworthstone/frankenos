@@ -1262,7 +1262,7 @@ impl World {
                 sharing: Sharing::Shared,
                 region,
             };
-            self.model.vm_map(area, handle, request, alloc)?;
+            self.model.vm_map_copy(area, handle, request, &m, alloc)?;
         }
         for &(old, new) in &born {
             let same = |key: ObjectId| (key == old).then_some(new);
@@ -3782,13 +3782,26 @@ pub fn discards_across_borders() -> Result<Outcome, VmError> {
 /// for them: when parts differ in what they allow, when they are alike again, when a part reaches beyond the
 /// root slots of the call, and when the space has room for one more mapping but the call needs two.
 pub fn parts_of_mappings() -> Result<Outcome, VmError> {
-    let mask = Nest::default();
     let board = machine(1, false, true, Slip::None);
     let mut core = VmCore::try_new(board, PLACES, &mut unlimited())?;
     let slots = first_slots(&core, Campaign::OnePage, 1)?;
-    let (space, region) = (slots.spaces[0], slots.regions[1]);
-    let go = |what| call(&core, rest(&mask), what, &mut unlimited());
-    let object = new_object(&core, 0, 1 << 30, None)?;
+    let done = cut_and_join(&core, (slots.spaces[0], slots.regions[1]));
+    // After a first difference a later call can fail too. The first one is the reason.
+    if core.hardware().world().fault.is_none() {
+        done?;
+        clean_up(&mut core);
+    }
+    let outcome = core.hardware().world().outcome();
+    Ok(outcome)
+}
+
+fn cut_and_join(
+    core: &VmCore<Board>,
+    (space, region): (SpaceKey, RegionKey),
+) -> Result<(), VmError> {
+    let mask = Nest::default();
+    let go = |what| call(core, rest(&mask), what, &mut unlimited());
+    let object = new_object(core, 0, 1 << 30, None)?;
     let map = |start, len| {
         let request = Request {
             start,
@@ -3817,18 +3830,43 @@ pub fn parts_of_mappings() -> Result<Outcome, VmError> {
         );
         let protect = |span, perm| {
             go(What::Protect(space, span, perm))?;
-            compare(&core, &pages);
+            compare(core, &pages);
             Ok::<(), VmError>(())
         };
         map(start, end - start)?;
         go(What::Fault(space, to, Access::Write))?;
         protect(cut, Perm::R)?;
+        // In a copy of the space they are parts of one map too.
+        go(What::Fork(space, region))?;
+        let forked = core.hardware().world().cpus[0].forked.take();
+        let (child, copies) = forked.ok_or(VmError::Stale)?;
+        go(What::Protect(child, cut, Perm::RW))?;
+        compare(core, &pages);
+        // What the copy maps itself is none, also where it goes on with the next page of the object.
+        let border = (end - PAGE, end + PAGE);
+        for _ in 0..4 {
+            let request = Request {
+                start: end,
+                len: PAGE,
+                offset: end - start,
+                ..whole(object, region)
+            };
+            go(What::Map(child, request))?;
+            go(What::Protect(child, border, Perm::R))?;
+            compare(core, &pages);
+            go(What::Protect(child, border, Perm::RW))?;
+            go(What::Unmap(child, (end, end + PAGE)))?;
+        }
+        go(What::DestroySpace(child))?;
+        for copy in copies {
+            go(What::DestroyObject(copy))?;
+        }
         protect(cut, Perm::RW)?;
         protect((start, to), Perm::R)?;
         protect((from, end), Perm::R)?;
         protect((start, end), Perm::RW)?;
         go(What::Unmap(space, (start, end)))?;
-        compare(&core, &pages);
+        compare(core, &pages);
     }
 
     // One more mapping has room, and both cuts are in the last one.
@@ -3842,15 +3880,13 @@ pub fn parts_of_mappings() -> Result<Outcome, VmError> {
         return Err(VmError::Busy);
     }
     let pages = [last, both.0, both.1, last + 7 * PAGE];
-    compare(&core, &pages);
+    compare(core, &pages);
     go(What::Protect(space, (last, both.1), Perm::R))?;
-    compare(&core, &pages);
+    compare(core, &pages);
     if map(last + 8 * PAGE, PAGE) != Err(VmError::Limit) {
         return Err(VmError::Busy);
     }
-    clean_up(&mut core);
-    let outcome = core.hardware().world().outcome();
-    Ok(outcome)
+    Ok(())
 }
 
 /// Load a program that needs two nodes of the index, and run every page of it. As long as nobody has loaded

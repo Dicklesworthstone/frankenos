@@ -392,7 +392,7 @@ pub struct Mapping {
     /// The rights of the handle at map time.
     pub ceiling: Rights,
     /// All parts of what one map has made have the same number here, and nothing else in
-    /// the space has it.
+    /// the space has it. A fork copies it.
     origin: u64,
 }
 
@@ -3365,6 +3365,10 @@ impl<H: Hardware> VmCore<H> {
             space: self.space_create(region, facts.start, facts.end)?,
             objects: Vec::new(),
         });
+        // Each mapping keeps its number, so parts of one map can become one again there too. What
+        // the new space maps itself gets later ones.
+        let used = self.space(space)?.tickets.load(SeqCst);
+        self.space(forked.space)?.tickets.fetch_max(used, SeqCst);
         self.fill_fork(at, &mappings, region, forked, alloc)?;
         // Its contents are still those of the freeze, so this is the moment.
         if self.space(space)?.word.read().state() != LIVE {
@@ -3466,7 +3470,6 @@ impl<H: Hardware> VmCore<H> {
             let mapping = Mapping {
                 object,
                 region,
-                origin: self.space(space)?.tickets.fetch_add(1, SeqCst),
                 ..*m
             };
             let mut supply = Supply::new();

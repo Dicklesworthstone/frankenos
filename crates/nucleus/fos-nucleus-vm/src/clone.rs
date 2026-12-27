@@ -348,6 +348,8 @@ impl Vm {
         // Defer `begin_cow_freeze` until ALL fallible clone steps succeed so a mid-clone
         // refusal never freezes parent frames or invalidates parent translations.
         let mut cloned_objs: FallibleVec<(ObjectId, ObjectHandle)> = FallibleVec::default();
+        // An object can have mappings of both kinds, so what is wiped has a list of its own.
+        let mut wiped_objs: FallibleVec<(ObjectId, ObjectHandle)> = FallibleVec::default();
         let mut created_objs: FallibleVec<ObjectId> = FallibleVec::default();
         let mut frames_to_freeze: FallibleVec<FrameId> = FallibleVec::default();
         let cleanup_clone =
@@ -371,8 +373,17 @@ impl Vm {
                     return Err(VmError::Stale);
                 }
             };
-            let handle = if m.wipe_on_clone {
+            let handle = if m.wipe_on_clone
+                && let Some(&(_, fresh)) =
+                    wiped_objs.as_slice().iter().find(|&&(o, _)| o == m.object)
+            {
+                ObjectHandle {
+                    object: fresh.object,
+                    rights: m.ceiling.intersect(fresh.rights),
+                }
+            } else if m.wipe_on_clone {
                 // Plan §7.8 / §9.4: WIPE_ON_CLONE gets a fresh zero-filled object, preserving no_dump.
+                // The parts of one mapping get the same one, so they can become one mapping again.
                 let fresh = match self.vmo_create_granule(
                     child_home,
                     src_obj.pages,
@@ -389,6 +400,10 @@ impl Vm {
                 };
                 if let Err(e) = created_objs.try_push(fresh.object, alloc) {
                     self.destroy_unmapped_object(fresh.object);
+                    cleanup_clone(self, child_space, &created_objs);
+                    return Err(e.into());
+                }
+                if let Err(e) = wiped_objs.try_push((m.object, fresh), alloc) {
                     cleanup_clone(self, child_space, &created_objs);
                     return Err(e.into());
                 }
@@ -448,12 +463,7 @@ impl Vm {
                 sharing: m.sharing,
                 region: child_home,
             };
-            let mapped = if m.wipe_on_clone {
-                self.vm_map_wipe_on_clone(new_area, handle, req, alloc)
-            } else {
-                self.vm_map(new_area, handle, req, alloc)
-            };
-            if let Err(e) = mapped {
+            if let Err(e) = self.vm_map_copy(new_area, handle, req, &m, alloc) {
                 cleanup_clone(self, child_space, &created_objs);
                 return Err(e);
             }

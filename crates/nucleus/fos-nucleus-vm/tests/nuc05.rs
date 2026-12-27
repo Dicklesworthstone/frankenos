@@ -3446,6 +3446,10 @@ fn busy_world(spare: usize) -> World {
     let request = req(BASE + 8 * PAGE, 1, Perm::RW, w.owner);
     w.vm.vm_map_wipe_on_clone(root, wiped, request, &mut alloc())
         .unwrap();
+    // A second mapping of the same object shares the new one of the first in a copy.
+    let request = req(BASE + 10 * PAGE, 1, Perm::R, w.owner);
+    w.vm.vm_map_wipe_on_clone(root, wiped, request, &mut alloc())
+        .unwrap();
     for addr in [BASE, BASE + 4 * PAGE, BASE + 8 * PAGE, BASE + MIB + PAGE] {
         w.vm.fault(w.space, addr, Access::Write, &mut alloc())
             .unwrap();
@@ -4328,6 +4332,53 @@ fn fos_gmu0o_3_3_protect_splits_a_mapping_and_joins_its_parts() {
     }
     assert_eq!(protect(&mut w, MIB / PAGE, 8, R), Ok(2));
     assert_eq!(parts(&w, BASE).len(), 3);
+
+    // The parts of one map are that in a copy of the space too, and each space joins its own.
+    let mut w = world();
+    let root = w.root;
+    mapped(&mut w, root, BASE, 8, Sharing::Private);
+    assert_eq!(protect(&mut w, 2, 3, R), Ok(1));
+    let (copy, there) = w.vm.as_clone(w.space, w.home, &mut alloc()).unwrap();
+    let count = |w: &World| {
+        [w.space, copy].map(|space| w.vm.mappings().filter(|(_, m)| m.space == space).count())
+    };
+    assert_eq!(count(&w), [3, 3]);
+    let middle = (BASE + 2 * PAGE, 3 * PAGE);
+    let met = w.vm.vm_protect(there, middle.0, middle.1, RW, &mut alloc());
+    assert_eq!((met, count(&w)), (Ok(1), [3, 1]));
+    assert_eq!(protect(&mut w, 2, 3, RW), Ok(1));
+    assert_eq!(count(&w), [1, 1]);
+
+    // That holds for pages that begin with zeros in a copy as well.
+    let mut w = world();
+    let request = req(BASE, 8, RW, w.owner);
+    w.vm.vm_map_wipe_on_clone(w.root, w.anon, request, &mut alloc())
+        .unwrap();
+    written(&mut w, 1, BASE + 3 * PAGE);
+    assert_eq!(protect(&mut w, 2, 3, R), Ok(1));
+    let (copy, there) = w.vm.as_clone(w.space, w.home, &mut alloc()).unwrap();
+    let copies = |w: &World| {
+        let mut all: Vec<_> = w.vm.mappings().filter(|(_, m)| m.space == copy).collect();
+        all.dedup_by_key(|(_, m)| m.object);
+        (
+            w.vm.mappings().filter(|(_, m)| m.space == copy).count(),
+            all.len(),
+        )
+    };
+    assert_eq!(copies(&w), (3, 1));
+    let met = w.vm.vm_protect(there, middle.0, middle.1, RW, &mut alloc());
+    assert_eq!((met, copies(&w)), (Ok(1), (1, 1)));
+    // The page that was written in the parent is a new one here.
+    let first =
+        w.vm.fault(copy, BASE + 3 * PAGE, Access::Read, &mut alloc());
+    assert!(matches!(
+        first,
+        Ok(Resolved::Mapped {
+            committed: true,
+            ..
+        })
+    ));
+    assert_eq!(w.vm.census(), Ok(()));
 
     // The proof that a CPU can run a page names its mapping, and what joins another mapping
     // gets another name.

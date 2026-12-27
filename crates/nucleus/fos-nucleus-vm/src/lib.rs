@@ -1056,7 +1056,7 @@ impl Vm {
         req: MapRequest,
         alloc: &mut AllocBudget,
     ) -> Result<MappingId, VmError> {
-        self.vm_map_inner(area, handle, req, false, alloc)
+        self.vm_map_inner(area, handle, req, (false, None), alloc)
     }
 
     /// `vm_map` with `WIPE_ON_CLONE` enabled (`Plan §7.8, §9.4`, `fos-urkl`).
@@ -1067,7 +1067,21 @@ impl Vm {
         req: MapRequest,
         alloc: &mut AllocBudget,
     ) -> Result<MappingId, VmError> {
-        self.vm_map_inner(area, handle, req, true, alloc)
+        self.vm_map_inner(area, handle, req, (true, None), alloc)
+    }
+
+    /// `vm_map` for a copy of the mapping `of` in another space. Parts of one map stay parts of
+    /// one there, so they can become one mapping again.
+    pub fn vm_map_copy(
+        &mut self,
+        area: AreaId,
+        handle: ObjectHandle,
+        req: MapRequest,
+        of: &Mapping,
+        alloc: &mut AllocBudget,
+    ) -> Result<MappingId, VmError> {
+        let kept = (of.wipe_on_clone, Some(of.origin_gen));
+        self.vm_map_inner(area, handle, req, kept, alloc)
     }
 
     fn vm_map_inner(
@@ -1075,7 +1089,7 @@ impl Vm {
         area: AreaId,
         handle: ObjectHandle,
         req: MapRequest,
-        wipe_on_clone: bool,
+        (wipe_on_clone, origin): (bool, Option<u64>),
         alloc: &mut AllocBudget,
     ) -> Result<MappingId, VmError> {
         let a = *self.area(area).ok_or(VmError::Stale)?;
@@ -1124,6 +1138,7 @@ impl Vm {
             }
             let id = MappingId(self.mappings.len());
             let generation = self.next_mapping_gen.saturating_add(1);
+            let origin_gen = origin.unwrap_or(generation);
             if let Err(e) = self.mappings.try_push(
                 Some(Mapping {
                     space: a.space,
@@ -1137,7 +1152,7 @@ impl Vm {
                     sharing: req.sharing,
                     region: req.region,
                     generation,
-                    origin_gen: generation,
+                    origin_gen,
                     wipe_on_clone,
                 }),
                 alloc,
@@ -1157,7 +1172,7 @@ impl Vm {
                 end: range.1,
                 offset: req.offset,
                 generation,
-                origin_gen: generation,
+                origin_gen,
             };
             if let Err(e) = self.reverse_insert(handle.object, rev_entry, alloc) {
                 if let Ok(r) = self.region_mut(req.region) {
