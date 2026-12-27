@@ -26,6 +26,7 @@ Usage:
     python3 -IB scripts/test_gov05_e2e.py
     python3 -IB scripts/test_gov05_e2e.py --offload-ends    # only part 6
 """
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
 import json
@@ -670,16 +671,19 @@ def parse_invariant_join_lines(stdout: str):
     return rows, summary
 
 
+# The gate and its tests end each of their steps themselves. This limit only ends a run that hangs, also on a
+# machine that is so busy that the steps take many times longer than usual.
+HANGS = 4 * 3600
+
+
 def run_check_sh(args_list, *, cwd=ROOT, first_on_path=None):
     env = None if cwd == ROOT else gate.fixture_git_env()
     if first_on_path:
         env["PATH"] = f"{first_on_path}{os.pathsep}{env['PATH']}"
-    # The gate ends each of its lanes itself. This limit only ends a run that hangs: on a busy machine the
-    # static lanes, one after the other, took longer than the 600 s that stood here.
     proc = subprocess.run(
         ["bash", "scripts/check.sh", *args_list],
         env=env,
-        cwd=cwd, capture_output=True, text=True, timeout=3600,
+        cwd=cwd, capture_output=True, text=True, timeout=HANGS,
     )
     report_path = None
     for line in proc.stdout.splitlines():
@@ -1199,10 +1203,40 @@ def main(only_offload_ends=False):
             "python3 -IB scripts/test_gov05_e2e.py",
         )
 
+    # Also probe live repo HEAD honestly: if HEAD passes inventory, verify parity; if HEAD
+    # fails closed on unreviewed workspaces (e.g. before staged review is committed), record that refusal.
+    def live_probe(*flags):
+        """Run the live checkout, then verify its report offline.
+
+        Both steps judge whatever HEAD and the index are at the time, so a peer's commit between
+        them proves nothing about either: probe again, for that reason only."""
+        def subject():
+            # `git write-tree` would lock the index, and the other probe may need it just then.
+            return [subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True,
+                                   check=True, timeout=30).stdout
+                    for args in (["rev-parse", "HEAD"], ["ls-files", "--stage"])]
+        for _ in range(3):
+            before = subject()
+            live = run_check_sh([*flags, "--static-only"], cwd=ROOT)
+            report = live[3]
+            offline = None
+            if report is not None and report.is_file():
+                offline = run_check_sh([*flags, "--verify", str(report)], cwd=ROOT)
+            if subject() == before:
+                break
+        return live, offline
+
     # 5. Live committed + staged static-only runs and identical offline --verify parity.
-    # Run real committed check.sh + --verify on a controlled single-commit repo holding the exact candidate tree.
+    # Each of these runs, and the gate's own tests of part 6, has folders of its own. They go side by side, and
+    # each is judged in its place below.
     ctrl_repo, ctrl_commit, _ = make_controlled_committed_repo(scratch, staged_tree)
-    c_rc, c_out, c_err, c_report = run_check_sh(["--static-only"], cwd=ctrl_repo)
+    pool = ThreadPoolExecutor(4)
+    committed_run = pool.submit(run_check_sh, ["--static-only"], cwd=ctrl_repo)
+    head_run, staged_run = pool.submit(live_probe), pool.submit(live_probe, "--staged")
+    unit_run = pool.submit(subprocess.run, [sys.executable, "-B", "scripts/test_landing_gate.py", "-v"],
+                           cwd=ROOT, capture_output=True, text=True, timeout=HANGS)
+    # The real committed check.sh + --verify on a controlled single-commit repo holding the exact candidate tree.
+    c_rc, c_out, c_err, c_report = committed_run.result()
     c_verdicts = parse_verdict_lines(c_out)
     assert c_report is not None and c_report.is_file(), f"committed report missing: rc={c_rc} err={c_err}"
     cv_rc, cv_out, cv_err, _ = run_check_sh(["--verify", str(c_report)], cwd=ctrl_repo)
@@ -1414,29 +1448,7 @@ def main(only_offload_ends=False):
         "python3 -IB scripts/test_gov05_e2e.py",
     )
 
-    # Also probe live repo HEAD honestly: if HEAD passes inventory, verify parity; if HEAD
-    # fails closed on unreviewed workspaces (e.g. before staged review is committed), record that refusal.
-    def live_probe(*flags):
-        """Run the live checkout, then verify its report offline.
-
-        Both steps judge whatever HEAD and the index are at the time, so a peer's commit between
-        them proves nothing about either: probe again, for that reason only."""
-        def subject():
-            return [subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True,
-                                   check=True, timeout=30).stdout.strip()
-                    for args in (["rev-parse", "HEAD"], ["write-tree"])]
-        for _ in range(3):
-            before = subject()
-            live = run_check_sh([*flags, "--static-only"], cwd=ROOT)
-            report = live[3]
-            offline = None
-            if report is not None and report.is_file():
-                offline = run_check_sh([*flags, "--verify", str(report)], cwd=ROOT)
-            if subject() == before:
-                break
-        return live, offline
-
-    (h_rc, h_out, h_err, _), h_offline = live_probe()
+    (h_rc, h_out, h_err, _), h_offline = head_run.result()
     if h_offline is not None:
         hv_rc, hv_out = h_offline[:2]
         h_verdicts, hv_verdicts = parse_verdict_lines(h_out), parse_verdict_lines(hv_out)
@@ -1458,7 +1470,7 @@ def main(only_offload_ends=False):
     )
 
     # Live staged static-only + offline --staged --verify parity on ROOT.
-    (s_rc, s_out, s_err, s_report), s_offline = live_probe("--staged")
+    (s_rc, s_out, s_err, s_report), s_offline = staged_run.result()
     s_verdicts = parse_verdict_lines(s_out)
     assert s_offline is not None, f"staged report missing: rc={s_rc} err={s_err}"
     sv_rc, sv_out = s_offline[:2]
@@ -1500,10 +1512,7 @@ def main(only_offload_ends=False):
     )
 
     # 6. Pre-existing negative controls (full Landing unit suite).
-    unit_proc = subprocess.run(
-        [sys.executable, "-B", "scripts/test_landing_gate.py", "-v"],
-        cwd=ROOT, capture_output=True, text=True, timeout=120,
-    )
+    unit_proc = unit_run.result()
     ran_match = re.search(r"Ran (\d+) tests in", unit_proc.stderr)
     unit_count = int(ran_match.group(1)) if ran_match else 0
     unit_ok = unit_proc.returncode == 0 and unit_count >= 75

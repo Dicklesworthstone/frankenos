@@ -2,7 +2,7 @@
 import argparse
 import ast
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import hashlib
 import importlib.util
 import io
@@ -94,6 +94,8 @@ OFFLOAD_QUEUE = 4 * 3600
 # Lanes that this machine sends out at the same time. The workers are shared, and they run one build of a project at a time
 # each, so more lanes would only stand in the queue.
 OFFLOAD_AT_ONCE = 12
+# Python suites that this machine runs at the same time. Each has folders of its own, and none starts a guest.
+SUITES_AT_ONCE = 4
 # A guest suite may take so many times the limit of a lane. It gives each guest a limit of its own and stretches that on
 # a crowded host. With the plain limit, suites that had passed there counted as not run (fos-gmu0o.11).
 GUESTS_TAKE = 4
@@ -6008,21 +6010,32 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
             return "not executed in --static-only mode"
         return None
 
-    # The build workers take several lanes at once. This machine runs its own one after the other,
-    # each after the builds whose products it uses.
+    def run_here(name, command, cwd=ROOT, env=None):
+        print(f"running {name}", flush=True)
+        # unittest owns stderr. Diagnostic stdout, including a partial
+        # line at interruption, must never create or obscure a verdict.
+        stderr = subprocess.PIPE if name in PYTHON_SUITES else subprocess.STDOUT
+        limit = timeout * GUESTS_TAKE if name in guests else timeout
+        began = time.monotonic()
+        try:
+            return subprocess.run(command, cwd=cwd, timeout=limit, stdout=subprocess.PIPE, stderr=stderr, env=env)
+        finally:
+            tell_times(name, since, time.monotonic() - began)
+
+    # The build workers take several lanes at once. This machine runs a few Python suites side by side, and
+    # then its other lanes one after the other, each after the builds whose products it uses.
     since = time.monotonic()
-    pool = ThreadPoolExecutor(OFFLOAD_AT_ONCE)
+    pool, here = ThreadPoolExecutor(OFFLOAD_AT_ONCE), ThreadPoolExecutor(SUITES_AT_ONCE)
+    asked = [(name, command) for name, command in manifest["commands"].items() if not skipped(name)]
     offloaded = {name: pool.submit(offload, name, command, manifest, paths, timeout, since)
-                 for name, command in manifest["commands"].items() if not is_local(name) and not skipped(name)}
+                 for name, command in asked if not is_local(name)}
+    suites = {name: here.submit(run_here, name, command) for name, command in asked if name in PYTHON_SUITES}
     for name, command in manifest["commands"].items():
         if reason := skipped(name):
             records.append(record(manifest, name, None, reason))
             continue
         ended = None
         try:
-            # unittest owns stderr. Diagnostic stdout, including a partial
-            # line at interruption, must never create or obscure a verdict.
-            stderr = subprocess.PIPE if name in PYTHON_SUITES else subprocess.STDOUT
             env, cwd = None, ROOT
             arch = frame.BUILDS.get(name) or frame.PROGRAMS.get(name)
             if name in guests:
@@ -6055,14 +6068,9 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
             if name in offloaded:
                 log, rc, ended = offloaded[name].result()
             else:
-                print(f"running {name}", flush=True)
-                began = time.monotonic()
-                try:
-                    limit = timeout * GUESTS_TAKE if name in guests else timeout
-                    p = subprocess.run(command, cwd=cwd, timeout=limit,
-                                       stdout=subprocess.PIPE, stderr=stderr, env=env)
-                finally:
-                    tell_times(name, since, time.monotonic() - began)
+                if name not in suites:
+                    wait(suites.values())
+                p = suites[name].result() if name in suites else run_here(name, command, cwd, env)
                 output = p.stderr if name in PYTHON_SUITES else p.stdout
                 log, rc = output.decode(errors="replace"), p.returncode
             if name in frame.BUILDS and rc == 0:
@@ -6118,6 +6126,7 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
         if rc != 0:
             print(f"{name} exit={rc}", file=sys.stderr)
     pool.shutdown()
+    here.shutdown()
     return dict(manifest=manifest, receipts=records)
 
 

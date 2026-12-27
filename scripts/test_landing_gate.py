@@ -4050,6 +4050,39 @@ class Landing(unittest.TestCase):
         want[2] = (names[2], 101, names[2], done)
         self.assertEqual(receipts, want)
 
+    def test_python_suites_run_side_by_side_and_before_the_other_lanes_of_this_machine(self):
+        suites = list(gate.PYTHON_SUITES)[:gate.SUITES_AT_ONCE + 1]
+        manifest = dict(self.expected, commands={name: ["python3", name] for name in ["fmt", *suites]})
+        # All but the last suite wait until they run together. The last one has to wait for a free place.
+        together, begun = threading.Barrier(gate.SUITES_AT_ONCE, timeout=30), threading.Event()
+        ended = []
+
+        def invoke(command, **options):
+            name = command[-1]
+            if name == "fmt":
+                self.assertEqual(sorted(ended), sorted(suites))
+                return subprocess.CompletedProcess(command, 0, b"formatted")
+            self.assertEqual((options["cwd"], options["stderr"], options["timeout"]), (gate.ROOT, subprocess.PIPE, 100))
+            if name == suites[-1]:
+                place_was_free = bool(ended)
+                begun.set()
+                self.assertTrue(place_was_free)
+            else:
+                together.wait()
+                begun.wait(0.2)  # Time for the last one to come too early.
+            ended.append(name)
+            if name == suites[1]:
+                raise subprocess.TimeoutExpired(command, options["timeout"], output=b"noise", stderr=b"partial")
+            return subprocess.CompletedProcess(command, int(name == suites[2]), b"noise", name.encode())
+
+        with mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                mock.patch.object(gate, "record", side_effect=lambda manifest, *receipt: receipt), \
+                mock.patch("builtins.print"), mock.patch.object(gate.sys, "stderr", io.StringIO()):
+            receipts = gate.execute(manifest, [], timeout=100)["receipts"]
+        want = [(name, int(name == suites[2]), name, None) for name in suites]
+        want[1] = (suites[1], None, "partial\nrunner timeout", None)
+        self.assertEqual(receipts, [("fmt", 0, "formatted", None), *want])
+
     def test_a_guest_suite_may_take_longer_than_a_lane_and_still_ends(self):
         # fos-gmu0o.11: on a crowded host suites that passed took longer than a lane may take.
         manifest = dict(self.expected, run=str(uuid.uuid4()), commands={
