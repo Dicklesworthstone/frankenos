@@ -31,6 +31,13 @@ const PENDING_FILE: &str = "secrets-custody.pending";
 const CUSTODY_KDF_CONTEXT: &str = "FrankenOS hosted-plane SEC.05 sealed custody v1";
 /// Witness method that commits the profile's custody salt before the first seal.
 const CUSTODY_BIND: &str = "secret.custody_bind";
+/// Witness method of a change of the passphrase (`fos-phl4l.1`).
+const RESEAL: &str = "secret.reseal";
+const RESEALED: &str = "resealed:passphrase";
+/// The digest of the passphrase that older versions had built in. Everybody can read
+/// it there, so it opens no vault. `docs/spec/secrets-broker.md` has the words.
+const PUBLIC_PASSPHRASE: &str =
+    "blake3:f626da522f143bceba4793d91def2f7d487eb819e7e493b8ef46d13055ab6d7f";
 
 /// Key for the sealed state. Exists only while some unlock in this process
 /// either restored the state or found a profile that never held a credential.
@@ -205,6 +212,11 @@ pub enum SecretError {
     BrokerRoleRequired,
     InvalidOperatorPassphrase,
     PassphraseNotSet,
+    PassphraseIsPublic,
+    /// A new passphrase that changes nothing.
+    PassphraseNotNew,
+    /// There is nothing yet that has a passphrase.
+    NothingSealed,
     ReleaseProfileMismatch {
         expected: String,
         observed: String,
@@ -266,8 +278,27 @@ impl fmt::Display for SecretError {
                 f,
                 "the secret has version {current} and not {expected}. Nothing was replaced"
             ),
+            Self::VaultLocked => {
+                f.write_str("the vault is locked. Open it with `fos secret unlock`, after each start of the server")
+            }
+            Self::InvalidOperatorPassphrase => {
+                f.write_str("this is not the passphrase that the server got when it was started")
+            }
             Self::PassphraseNotSet => f.write_str(
-                "nobody gave this server a passphrase for its vault. Start it with one in FOS_VAULT_PASSPHRASE",
+                "nobody gave this server a passphrase for its vault. Start it with --vault-passphrase-file <file>",
+            ),
+            Self::PassphraseIsPublic => f.write_str(
+                "older versions had one passphrase built in, so everybody can know it. A server that was started with it opens no vault, and no vault gets it as its new one. Start the server with a passphrase of your own. If the vault is still sealed with the built-in one, stop the server and run `hosted-plane vault-reseal` first",
+            ),
+            Self::Witness(why) if why == "custody_unavailable:mismatched" => write!(
+                f,
+                "this passphrase does not open the vault, or its files are damaged or of another profile ({why}). If an older version sealed it with its built-in passphrase, which docs/spec/secrets-broker.md names, give it another one with `hosted-plane vault-reseal`"
+            ),
+            Self::PassphraseNotNew => {
+                f.write_str("the new passphrase is empty or the same as the old one. Nothing changed")
+            }
+            Self::NothingSealed => f.write_str(
+                "nothing is sealed here. Either this is not the directory of a profile, or its vault never held a credential. A new vault gets the passphrase of the server that adds the first one",
             ),
             Self::OutcomeUnknown(why) => write!(
                 f,
@@ -477,9 +508,68 @@ impl SecretsVault {
         let Some(expected) = &self.operator_passphrase_digest else {
             return Err(SecretError::PassphraseNotSet);
         };
+        if expected == PUBLIC_PASSPHRASE {
+            return Err(SecretError::PassphraseIsPublic);
+        }
         if !ct_eq_str(&blake3_hex(passphrase.as_bytes()), expected) {
             return Err(SecretError::InvalidOperatorPassphrase);
         }
+        self.open_custody(operator_id, passphrase)
+    }
+
+    /// Give the vault another passphrase (`fos-phl4l.1`). This is the way out for one
+    /// that was sealed with the passphrase of older versions. It is a change like any
+    /// other, so after a stop at any point the vault opens with one of the two.
+    ///
+    /// The salt stays, because the Witness names it once and for all. The new
+    /// passphrase gives another key with it.
+    pub(crate) fn reseal(
+        &mut self,
+        operator_id: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), SecretError> {
+        Self::validate_actor(operator_id)?;
+        if new.is_empty() || new == old {
+            return Err(SecretError::PassphraseNotNew);
+        }
+        if blake3_hex(new.as_bytes()) == PUBLIC_PASSPHRASE {
+            return Err(SecretError::PassphraseIsPublic);
+        }
+        // An unlock would open an empty vault with `old` and record that.
+        let never_sealed = matches!(witness_custody(self.witness.records()), Ok((_, None, _)));
+        if never_sealed && !self.custody_path().exists() {
+            return Err(SecretError::NothingSealed);
+        }
+        // Two records are written here, the unlock and the new passphrase. Whoever reads
+        // this cannot know which of them is in doubt, so they must not lose either one.
+        let keep_both = |error| match error {
+            SecretError::OutcomeUnknown(why) => SecretError::OutcomeUnknown(format!(
+                "keep both passphrases, because the next start opens the vault with one of them: {why}"
+            )),
+            known => known,
+        };
+        self.open_custody(operator_id, old).map_err(keep_both)?;
+        let Some(custody) = &mut self.custody else {
+            return Err(SecretError::NothingSealed);
+        };
+        // A vault that was open already did not look at `old`.
+        if CustodyKey::derive(old, custody.salt, true).key != custody.key {
+            return Err(SecretError::InvalidOperatorPassphrase);
+        }
+        let key = CustodyKey::derive(new, custody.salt, true);
+        let before = std::mem::replace(custody, key);
+        let (secrets, zones) = (self.secrets.clone(), self.tightened_egress_zones.clone());
+        let done = self.change_custody(operator_id, RESEAL, RESEALED, secrets, zones);
+        if done.is_err() {
+            // The file still needs the old one, and so does the next change.
+            self.custody = Some(before);
+        }
+        done.map_err(keep_both)
+    }
+
+    /// Restore what the files have, if nobody did that yet, and open the vault.
+    fn open_custody(&mut self, operator_id: &str, passphrase: &str) -> Result<(), SecretError> {
         match self.evaluate_seal() {
             Ok(()) => {
                 let restored = match self.prepare_restore_custody(passphrase) {
@@ -512,7 +602,7 @@ impl SecretsVault {
                         self.must_finish();
                     }
                 }
-                self.unlocked_by = Some(operator_id.clone());
+                self.unlocked_by = Some(operator_id.to_owned());
                 self.sealed_available = true;
                 self.seal_denial_reason = None;
                 Ok(())
@@ -523,7 +613,7 @@ impl SecretsVault {
                     "secret.unlock_denied",
                     &format!("seal_mismatch:{err:?}"),
                 );
-                self.unlocked_by = Some(operator_id.clone());
+                self.unlocked_by = Some(operator_id.to_owned());
                 self.sealed_available = false;
                 self.seal_denial_reason = Some(err.clone());
                 Err(err)
@@ -1570,6 +1660,7 @@ impl CachedWitnessCustody {
                     | "secret.revoke"
                     | "secret.r3_declassify"
                     | CUSTODY_BIND
+                    | RESEAL
             )
         {
             if record.kind != WitnessKind::OpCommit {
@@ -1619,6 +1710,11 @@ impl CachedWitnessCustody {
                     return Ok(());
                 }
                 CUSTODY_BIND => return Err("rebound"),
+                // The credentials stay as they are.
+                RESEAL if summary == RESEALED && self.salt_digest.is_some() => {
+                    self.applied_seq = self.applied_seq.saturating_add(1);
+                    return Ok(());
+                }
                 _ => return Err("witness_unreadable"),
             };
             let (id, version) = change
@@ -1666,6 +1762,7 @@ fn is_custody_record(record: &WitnessRecord) -> bool {
                 | "secret.revoke"
                 | "secret.r3_declassify"
                 | CUSTODY_BIND
+                | RESEAL
         )
     )
 }
@@ -1673,7 +1770,7 @@ fn is_custody_record(record: &WitnessRecord) -> bool {
 fn custody_change(record: &WitnessRecord) -> bool {
     matches!(
         record.payload.get("method").and_then(JsonValue::as_str),
-        Some("secret.add" | "secret.rotate" | "secret.revoke" | "secret.r3_declassify")
+        Some("secret.add" | "secret.rotate" | "secret.revoke" | "secret.r3_declassify" | RESEAL)
     )
 }
 
@@ -2076,6 +2173,7 @@ mod tests {
 
     const LOG: &str = "secrets-witness.log";
     const PASS: &str = "passphrase-of-the-tests";
+    const NEW_PASS: &str = "another-of-the-tests";
     /// The files that a change of the vault writes.
     const FILES: [&str; 3] = [LOG, CUSTODY_FILE, PENDING_FILE];
     const VALUES: [&str; 5] = [
@@ -2155,8 +2253,25 @@ mod tests {
         vault.add_secret(&me(), id, value.into()).map(drop)
     }
 
+    /// The passphrase that older versions had built in, from its parts, so that no
+    /// source has the whole text.
+    fn public() -> String {
+        ["frankenos", "operator", "unlock"].join("-")
+    }
+
     /// Start on this profile and unlock the vault.
     fn unlocked(root: &Path) -> Result<SecretsVault, SecretError> {
+        unlocked_with(root, PASS)
+    }
+
+    fn unlocked_with(root: &Path, passphrase: &str) -> Result<SecretsVault, SecretError> {
+        let mut vault = started(root, Some(passphrase));
+        vault.unlock_vault(&me(), passphrase)?;
+        Ok(vault)
+    }
+
+    /// Start on this profile. The vault stays locked.
+    fn started(root: &Path, passphrase: Option<&str>) -> SecretsVault {
         let log = HostedWitness::open(&ProfileJail::open(root).unwrap(), LOG).unwrap();
         let policy = SimulatedSealPolicy {
             expected_release_profile: "release".into(),
@@ -2169,9 +2284,7 @@ mod tests {
             host_config_digest: "config".into(),
             release_signed: true,
         };
-        let mut vault = SecretsVault::open(log, Some(PASS), policy, boot);
-        vault.unlock_vault(&me(), PASS)?;
-        Ok(vault)
+        SecretsVault::open(log, passphrase, policy, boot)
     }
 
     fn held(vault: &SecretsVault) -> State {
@@ -2212,10 +2325,12 @@ mod tests {
     }
 
     fn assert_no_secret(text: &str) {
-        for secret in VALUES.iter().chain([&PASS]) {
+        let public = public();
+        let words = VALUES.iter().chain([&PASS, &NEW_PASS]).copied();
+        for secret in words.chain([public.as_str()]) {
             let digest = blake3_hex(secret.as_bytes());
             let digest = digest.strip_prefix("blake3:").unwrap_or(&digest);
-            for form in [*secret, &hex_bytes(secret.as_bytes()), digest] {
+            for form in [secret, &hex_bytes(secret.as_bytes()), digest] {
                 assert!(!text.contains(form), "{form} is in {text}");
             }
         }
@@ -2750,6 +2865,162 @@ mod tests {
         assert_eq!(held(&vault), state);
         add(&mut vault, "later", VALUES[4]).unwrap();
         assert_eq!(held(&unlocked(&root).unwrap()), with_later(state));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// This passphrase opens the vault, and the other one does not.
+    fn opens_with(root: &Path, passphrase: &str, other: &str, place: &str) -> SecretsVault {
+        let mismatched = SecretError::Witness("custody_unavailable:mismatched".into());
+        let refused = unlocked_with(root, other).err();
+        assert_eq!(refused.as_ref(), Some(&mismatched), "{place}");
+        // It says what to do with a vault of an older version.
+        let told = refused.unwrap().to_string();
+        assert!(told.contains("hosted-plane vault-reseal"), "{told}");
+        assert_no_secret(&told);
+        unlocked_with(root, passphrase).unwrap_or_else(|e| panic!("{place}: {e}"))
+    }
+
+    /// A new passphrase is a change like the others. The log says which of the two
+    /// opens the vault after a stop at any point.
+    #[test]
+    fn fos_phl4l_1_a_stop_leaves_the_old_or_the_new_passphrase() {
+        let root = after("reseal", 5);
+        let begin = Stop::now(&root);
+        let mut vault = started(&root, None);
+        let work = || vault.reseal("operator", PASS, NEW_PASS).unwrap();
+        let (found, end, seen) = stops(&root, &begin, work);
+        // First comes the record of the unlock.
+        let steps = [[Write, Sync].as_slice(), &STEPS].concat();
+        assert_eq!(seen, steps);
+        assert!(end.iter().all(|stop| recorded(stop.log(), RESEALED)));
+        let (mut old, mut new) = (0, 0);
+        for (stop, place) in &found {
+            stop.put(&root);
+            let (passphrase, other) = if recorded(stop.log(), RESEALED) {
+                new += 1;
+                (NEW_PASS, PASS)
+            } else {
+                old += 1;
+                (PASS, NEW_PASS)
+            };
+            let mut vault = opens_with(&root, passphrase, other, place);
+            assert_eq!(held(&vault), state(5), "{place}");
+            add(&mut vault, "later", VALUES[4]).unwrap();
+            let vault = opens_with(&root, passphrase, other, place);
+            assert_eq!(held(&vault), with_later(state(5)), "{place}");
+        }
+        println!("VAULT_RESEAL|old={old}|new={new}");
+        assert!(old > 3 && new > 3);
+
+        // The disk refuses each step once, and the vault goes on.
+        for (n, step) in steps.iter().enumerate() {
+            let place = format!("step {n}, {step:?}");
+            begin.put(&root);
+            let mut vault = unlocked(&root).unwrap();
+            fail_after(steps[..n].iter().filter(|s| *s == step).count(), &[*step]);
+            let result = vault.reseal("operator", PASS, NEW_PASS);
+            assert!(all_failed(), "{place}");
+            // Two steps come after the record.
+            let real = n >= steps.len() - 2;
+            assert_eq!(result.is_ok(), real, "{place}: {result:?}");
+            let (passphrase, other) = match result {
+                Ok(()) => (NEW_PASS, PASS),
+                Err(error) => {
+                    assert_no_secret(&error.to_string());
+                    (PASS, NEW_PASS)
+                }
+            };
+            add(&mut vault, "later", VALUES[4]).unwrap();
+            let vault = opens_with(&root, passphrase, other, &place);
+            assert_eq!(held(&vault), with_later(state(5)), "{place}");
+        }
+
+        // The disk takes the record, does not say so, and does not let it be cut off.
+        // Who loses one of the passphrases now can lose every credential.
+        let doubt = |vault: &mut SecretsVault, syncs: usize| {
+            fail_after(syncs, &[Sync, Cut]);
+            let error = vault.reseal("operator", PASS, NEW_PASS).unwrap_err();
+            assert!(all_failed());
+            assert!(matches!(error, SecretError::OutcomeUnknown(_)), "{error}");
+            assert!(error.to_string().contains("keep both passphrases"));
+            assert_no_secret(&error.to_string());
+        };
+        // It is the record of the unlock.
+        begin.put(&root);
+        doubt(&mut started(&root, None), 0);
+        assert_eq!(held(&opens_with(&root, PASS, NEW_PASS, "unlock")), state(5));
+        // It is the record of the new passphrase.
+        begin.put(&root);
+        let (copy, _) = profile("reseal-doubt");
+        let mut vault = unlocked(&root).unwrap();
+        doubt(&mut vault, 2);
+        Stop::now(&root).put(&copy);
+        let vault_of_the_copy = opens_with(&copy, NEW_PASS, PASS, "recorded");
+        assert_eq!(held(&vault_of_the_copy), state(5));
+        vault.witness_mut().settle();
+        add(&mut vault, "later", VALUES[4]).unwrap();
+        let vault = opens_with(&root, PASS, NEW_PASS, "cut off");
+        assert_eq!(held(&vault), with_later(state(5)));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(copy).unwrap();
+    }
+
+    /// An older version sealed this vault with the passphrase that it had built in.
+    #[test]
+    fn fos_phl4l_1_the_public_passphrase_only_gives_way_to_another() {
+        let public = public();
+        let public = public.as_str();
+        assert_eq!(blake3_hex(public.as_bytes()), PUBLIC_PASSPHRASE);
+        let (root, _) = profile("public");
+        let mut vault = started(&root, None);
+        let nothing = Stop::now(&root);
+        let done = vault.reseal("operator", public, NEW_PASS);
+        assert_eq!(done, Err(SecretError::NothingSealed));
+        // It is not open now, and least of all with the old passphrase.
+        assert_eq!(add(&mut vault, "key", "x"), Err(SecretError::VaultLocked));
+        assert!(Stop::now(&root) == nothing, "a refusal wrote something");
+        // The older version went on here, without the question who knows it.
+        let mut vault = started(&root, Some(public));
+        vault.open_custody("operator", public).unwrap();
+        CHANGES[0].1(&mut vault).unwrap();
+        let begin = Stop::now(&root);
+
+        let refused = unlocked_with(&root, public).err().unwrap();
+        assert_eq!(refused, SecretError::PassphraseIsPublic);
+        assert!(refused.to_string().contains("hosted-plane vault-reseal"));
+        assert_no_secret(&refused.to_string());
+        // Whatever the person says, this server cannot open the vault.
+        let other = started(&root, Some(public)).unlock_vault(&me(), PASS);
+        assert_eq!(other, Err(SecretError::PassphraseIsPublic));
+        for (old, new, why) in [
+            (public, "", SecretError::PassphraseNotNew),
+            (public, public, SecretError::PassphraseNotNew),
+            (PASS, public, SecretError::PassphraseIsPublic),
+        ] {
+            let done = started(&root, None).reseal("operator", old, new);
+            assert_eq!(done, Err(why));
+        }
+        assert!(Stop::now(&root) == begin, "a refusal wrote something");
+        started(&root, None)
+            .reseal("operator", PASS, NEW_PASS)
+            .unwrap_err();
+        assert!(Stop::now(&root).files == begin.files);
+
+        let again = || started(&root, None).reseal("operator", public, NEW_PASS);
+        again().unwrap();
+        assert_eq!(held(&unlocked_with(&root, NEW_PASS).unwrap()), state(1));
+        // It works once.
+        let files = Stop::now(&root).files;
+        assert!(again().is_err());
+        assert!(Stop::now(&root).files == files);
+        // A vault that is open knows its passphrase as well.
+        let mut vault = unlocked_with(&root, NEW_PASS).unwrap();
+        assert_eq!(
+            vault.reseal("operator", public, PASS),
+            Err(SecretError::InvalidOperatorPassphrase)
+        );
+        assert!(Stop::now(&root).files == files);
+        assert_quiet(&root);
         fs::remove_dir_all(root).unwrap();
     }
 

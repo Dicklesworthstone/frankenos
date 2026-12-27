@@ -105,8 +105,10 @@ ready again. It is written only if the effect was refused and the log shows that
   - `approval(vote)`: the vote itself. `approval(never)`: the method refuses everybody.
   - `session(…)`: the session is enough. `mail.send` is R2 and has this clause.
 - `hosted-plane workspace-init` and `workspace-serve` need no approval: they start a profile and its
-  server. No other command of `hosted-plane` changes a workspace. Whoever can write the files of a
-  profile can still change them without the server; that is the posture, not a permission.
+  server. No other command of `hosted-plane` changes a workspace. `vault-reseal` changes the
+  passphrase of the vault ([secrets-broker.md](secrets-broker.md)). It needs no approval, because it
+  runs without a server and asks for the old passphrase. Whoever can write the files of a profile can
+  still change them without the server; that is the posture, not a permission.
 - An approval comes back after a refusal only if no log grew. It stays used up when the logs cannot
   tell: for the three service calls, `secret.unlock`, `crash.unlock-vault` and `crash.open-harvest`.
 - Structural safety (`C1`): `#![forbid(unsafe_code)]` and zero canary leakage in receipts or

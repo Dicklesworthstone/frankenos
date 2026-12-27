@@ -122,6 +122,17 @@ def code(reply):
 
 
 PASSPHRASE = "passphrase-of-the-tests"
+VAULT = ["--vault-passphrase-file", "/dev/stdin"]
+
+
+def passphrase(text=PASSPHRASE):
+    """The standard input of a server that is started with `VAULT`. No process that the server starts gets it."""
+    given = tempfile.TemporaryFile()
+    given.write(text.encode())
+    given.seek(0)
+    return given
+
+
 REPO, PLANE = Path(__file__).resolve().parents[1], "crates/services/hosted-plane"
 PLANE_SOURCE = REPO / PLANE / "src/bus.rs"
 # All that the socket for people serves.
@@ -313,12 +324,13 @@ class Plane:
                              capture_output=True, text=True, timeout=60, check=False).stdout
         return json.loads(out)
 
-    def serve(self, *more, largest_file=None):
+    def serve(self, *more, largest_file=None, vault=PASSPHRASE):
+        """Start a server that has this passphrase for its vault, or none."""
         under = [sys.executable, "-IBc", LIMITED, str(largest_file)] if largest_file else []
-        with self.errors.open("ab") as errors:
-            proc = subprocess.Popen([*under, self.binary, "workspace-serve", *self.bound, "--timeout-secs", "900", *more],
-                                    stdout=subprocess.PIPE, stderr=errors, text=True,
-                                    env={**os.environ, "FOS_VAULT_PASSPHRASE": PASSPHRASE})
+        named = [] if vault is None else VAULT
+        with self.errors.open("ab") as errors, passphrase(vault or "") as given:
+            proc = subprocess.Popen([*under, self.binary, "workspace-serve", *self.bound, "--timeout-secs", "900", *named, *more],
+                                    stdin=given, stdout=subprocess.PIPE, stderr=errors, text=True)
         self.servers.append(proc)
         return json.loads(proc.stdout.readline())
 
@@ -1039,17 +1051,18 @@ KILLED_WORKERS = 12
 MOST_KILLED_ENDS = 25
 
 
-def run_until(server, came, going):
+def run_until(server, came, going, finer=0):
     """Let the server run in short steps, and leave it stopped once `came()` is true or `going()` is not. It is only
-    looked at while it stands still. Otherwise a fast computer is past a moment before anybody has seen it."""
-    step = 0.00005
+    looked at while it stands still. Otherwise a fast computer is past a moment before anybody has seen it. After a
+    long wait one step can be longer than all that the server does then. Each `finer` halves how fast they grow."""
+    step, growth = 0.00005, 1 + 0.01 / 2**finer
     while True:
         server.send_signal(signal.SIGSTOP)
         if came() or not going():
             return
         server.send_signal(signal.SIGCONT)
         time.sleep(step)
-        step *= 1.01  # On a busy computer the server may not get to run in so short a time.
+        step *= growth  # On a busy computer the server may not get to run in so short a time.
 
 
 def services_of_killed_servers(binary, root, seed, steps):

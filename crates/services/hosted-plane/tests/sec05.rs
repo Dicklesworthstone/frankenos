@@ -639,7 +639,7 @@ impl Served {
     const PASSPHRASE: &str = "passphrase-of-the-tests";
 
     fn start(profile: &std::path::Path, ws: &std::path::Path, tag: &'static str) -> Self {
-        use std::io::BufRead;
+        use std::io::{BufRead, Write};
         let bin = env::var("FOS_TEST_BIN")
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
         let mut child = Command::new(bin)
@@ -649,11 +649,16 @@ impl Served {
             .arg("--workspace")
             .arg(ws)
             .args(["--timeout-secs", "300"])
-            .env("FOS_VAULT_PASSPHRASE", Self::PASSPHRASE)
+            .args(["--vault-passphrase-file", "/dev/stdin"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn workspace-serve");
+        // The server reads to the end of the file, so the pipe closes here.
+        let mut passphrase = child.stdin.take().expect("stdin");
+        writeln!(passphrase, "{}", Self::PASSPHRASE).expect("the passphrase");
+        drop(passphrase);
         let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
         let mut ready = String::new();
         stdout.read_line(&mut ready).expect("ready line");

@@ -1727,6 +1727,8 @@ ISOLATED = {
                 "reply::tests::fos_zckc7_5_each_path_of_a_conflict_has_its_own_writer",
                 "reply::tests::fos_zckc7_5_every_code_has_one_class_and_every_class_one_exit_code",
                 "reply::tests::fos_zckc7_5_only_an_unknown_outcome_names_the_status_query",
+                "secrets::tests::fos_phl4l_1_a_stop_leaves_the_old_or_the_new_passphrase",
+                "secrets::tests::fos_phl4l_1_the_public_passphrase_only_gives_way_to_another",
                 "secrets::tests::fos_phl4l_2_a_change_that_may_be_recorded_stops_the_vault",
                 "secrets::tests::fos_phl4l_2_a_failed_step_keeps_the_old_state_or_is_done_later",
                 "secrets::tests::fos_phl4l_2_a_failed_step_of_an_unlock_loses_nothing",

@@ -2971,12 +2971,12 @@ def main() -> int:
                 str(plane_bin), "workspace-serve",
                 "--profile", str(profile),
                 "--workspace", str(workspace),
-                "--timeout-secs", "900",
+                "--timeout-secs", "900", *hst02.VAULT,
             ],
+            stdin=hst02.passphrase(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env={**os.environ, "FOS_VAULT_PASSPHRASE": hst02.PASSPHRASE},
         )
         try:
             assert srv_proc.stdout is not None

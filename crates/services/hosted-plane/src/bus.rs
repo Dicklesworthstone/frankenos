@@ -3645,8 +3645,6 @@ impl HostedState {
             durable::discard(&svc_sock);
         }
         let mut child = Command::new(&exe)
-            // No service needs the words that open the vault.
-            .env_remove("FOS_VAULT_PASSPHRASE")
             .args(["service-worker", "--name", name, "--sock"])
             .arg(&svc_sock)
             .args([
@@ -4962,6 +4960,9 @@ impl HostedState {
             SecretError::BrokerRoleRequired => "BROKER_ROLE_REQUIRED",
             SecretError::InvalidOperatorPassphrase => "INVALID_OPERATOR_PASSPHRASE",
             SecretError::PassphraseNotSet => "PASSPHRASE_NOT_SET",
+            SecretError::PassphraseIsPublic => "PASSPHRASE_IS_PUBLIC",
+            SecretError::PassphraseNotNew => "PASSPHRASE_NOT_NEW",
+            SecretError::NothingSealed => "NOTHING_SEALED",
             SecretError::ReleaseProfileMismatch { .. } => "RELEASE_PROFILE_MISMATCH",
             SecretError::HostConfigDigestMismatch { .. } => "HOST_CONFIG_DIGEST_MISMATCH",
             SecretError::UnsignedReleaseRefused => "UNSIGNED_RELEASE_REFUSED",
@@ -9752,6 +9753,45 @@ impl HostedServer {
             .map_err(WorkflowError::from_plane)
     }
 
+    /// Give the vault of this profile another passphrase (`fos-phl4l.1`). For the owner
+    /// of the files, while no server runs. A person at this computer is the approval.
+    /// Says why the files are not all in place yet, if so. The next unlock finishes that,
+    /// with the new passphrase.
+    pub fn reseal_vault(
+        profile_root: &Path,
+        old: &str,
+        new: &str,
+    ) -> Result<Option<String>, WorkflowError> {
+        let refusal = |why| {
+            let (code, message) = HostedState::map_secret_err(why);
+            WorkflowError::new(code, message, JsonValue::Null)
+        };
+        let jail = ProfileJail::open_existing(profile_root).map_err(WorkflowError::from_plane)?;
+        // What comes next would make a profile of any other directory, and a new log
+        // where the one of a sealed file is missing.
+        let has = |file| {
+            let path = jail.resolve_rel(file).map_err(WorkflowError::from_plane);
+            path.map(|path| path.is_file())
+        };
+        if !has("secrets-witness.log")? {
+            return Err(if has(CUSTODY_FILE)? {
+                let why = format!(
+                    "`{CUSTODY_FILE}` is here, and `secrets-witness.log`, which belongs to it, is not. No passphrase opens the vault without it. Put back both files from the same copy. Nothing changed"
+                );
+                WorkflowError::new("WITNESS_ERROR", why, JsonValue::Null)
+            } else {
+                refusal(SecretError::NothingSealed)
+            });
+        }
+        // Before the stores are open, and until they are closed again.
+        let _alone = Self::claim(&jail).map_err(WorkflowError::from_plane)?;
+        let mut state =
+            HostedState::open_internal(jail, None, None).map_err(WorkflowError::from_plane)?;
+        let vault = &mut state.vault;
+        vault.reseal("operator", old, new).map_err(refusal)?;
+        Ok(vault.unfinished().map(str::to_owned))
+    }
+
     /// The right to serve this profile, and its stores while they are loaded.
     fn claim(jail: &ProfileJail) -> Result<(WorkspaceLock, WorkspaceLock), PlaneError> {
         let serving = lock_server(jail)?;
@@ -12824,8 +12864,9 @@ mod approval_tests {
     #[test]
     fn fos_zckc7_6_a_vault_without_a_passphrase_stays_locked() {
         let mut plane = Plane::new("nopass");
-        for guess in ["frankenos-operator-unlock", "x"] {
-            let given = vec![("passphrase", JsonValue::str_val(guess))];
+        // Older versions had the first one built in. No source has the whole text.
+        for guess in [["frankenos", "operator", "unlock"].join("-"), "x".into()] {
+            let given = vec![("passphrase", JsonValue::str_val(&*guess))];
             let reply = plane.call(OWNER, "secret.unlock", given);
             assert_eq!(code(&reply), "PASSPHRASE_NOT_SET", "{guess}: {reply:?}");
         }

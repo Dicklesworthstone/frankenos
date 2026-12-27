@@ -27,7 +27,7 @@ use hosted_plane::{run_hst02_integrated, run_hst02_negative_control, schema_name
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -39,12 +39,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-serve|mcp-stdio|shadow-record|shadow-compare|shadow-daily> --profile <dir> ..."
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-serve|vault-reseal|mcp-stdio|shadow-record|shadow-compare|shadow-daily> --profile <dir> ..."
         );
         return ExitCode::from(2);
     };
     match cmd.as_str() {
         "shadow-record" | "shadow-compare" | "shadow-daily" => shadow(cmd, rest),
+        "vault-reseal" => vault_reseal(rest),
         "mcp-stdio" => {
             if rest.len() != 2 || rest[0] != "--profile" {
                 eprintln!("usage: hosted-plane mcp-stdio --profile <running workspace profile>");
@@ -301,6 +302,7 @@ fn main() -> ExitCode {
         "workspace-serve" => {
             let mut profile: Option<PathBuf> = None;
             let mut workspace: Option<PathBuf> = None;
+            let mut passphrase_file: Option<String> = None;
             let mut max_requests: Option<u64> = None;
             let mut timeout_secs: u64 = 60;
             let mut i = 0;
@@ -334,6 +336,11 @@ fn main() -> ExitCode {
                             }
                         }
                     }
+                    "--vault-passphrase-file" => {
+                        i += 1;
+                        // Without a name it is the empty one, which is no file.
+                        passphrase_file = Some(rest.get(i).cloned().unwrap_or_default());
+                    }
                     other => {
                         eprintln!("unknown workspace-serve flag `{other}`");
                         return ExitCode::from(2);
@@ -343,13 +350,39 @@ fn main() -> ExitCode {
             }
             let (Some(p), Some(w)) = (profile, workspace) else {
                 eprintln!(
-                    "usage: hosted-plane workspace-serve --profile <dir> --workspace <dir> [--max-requests <n>] [--timeout-secs <n>]"
+                    "usage: hosted-plane workspace-serve --profile <dir> --workspace <dir> [--vault-passphrase-file <file>] [--max-requests <n>] [--timeout-secs <n>]"
                 );
                 return ExitCode::from(2);
             };
-            let passphrase = std::env::var("FOS_VAULT_PASSPHRASE").ok();
-            let passphrase = passphrase.as_deref().filter(|text| !text.is_empty());
-            let server = match HostedServer::serve_workspace(&p, &w, passphrase) {
+            if env::var_os("FOS_VAULT_PASSPHRASE").is_some() {
+                eprintln!(
+                    "FOS_VAULT_PASSPHRASE is not read any more, because every child process gets it. Unset it and name a file with --vault-passphrase-file"
+                );
+                return ExitCode::from(2);
+            }
+            // The standard input of a child process is its own. Every other descriptor that
+            // this server got goes to each of them, and they could read a file again.
+            let goes_on = passphrase_file.as_deref().filter(|file| {
+                let path = Path::new(file);
+                let named = path.starts_with("/dev/fd") || path.starts_with("/proc");
+                let other = named && !path.ends_with("fd/0");
+                other && fs::metadata(path).is_ok_and(|open| !open.file_type().is_fifo())
+            });
+            if let Some(file) = goes_on {
+                eprintln!(
+                    "--vault-passphrase-file: every process that the server starts could read `{file}` again. Name the file itself, or use a pipe or /dev/stdin"
+                );
+                return ExitCode::from(2);
+            }
+            let given = passphrase_file.map(|file| passphrase_in(&file, false));
+            let passphrase = match given.transpose() {
+                Ok(text) => text.filter(|text| !text.is_empty()),
+                Err(why) => {
+                    eprintln!("--vault-passphrase-file: {why}");
+                    return ExitCode::from(2);
+                }
+            };
+            let server = match HostedServer::serve_workspace(&p, &w, passphrase.as_deref()) {
                 Ok(s) => s,
                 Err(err) => {
                     let refusal = err.to_envelope();
@@ -676,6 +709,92 @@ fn shadow(cmd: &str, rest: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Give the vault of a profile that nobody serves another passphrase (`fos-phl4l.1`).
+fn vault_reseal(rest: &[String]) -> ExitCode {
+    let (pairs, odd) = rest.as_chunks::<2>();
+    let given: BTreeMap<&str, &str> = pairs
+        .iter()
+        .map(|[flag, value]| (flag.as_str(), value.as_str()))
+        .collect();
+    let named = |flag| given.get(flag).copied();
+    let (Some(profile), Some(old), Some(new), 3, []) = (
+        named("--profile"),
+        named("--old-passphrase-file"),
+        named("--new-passphrase-file"),
+        pairs.len(),
+        odd,
+    ) else {
+        eprintln!(
+            "usage: hosted-plane vault-reseal --profile <dir> --old-passphrase-file <file> --new-passphrase-file <file>"
+        );
+        return ExitCode::from(2);
+    };
+    let (old, new) = match (passphrase_in(old, true), passphrase_in(new, false)) {
+        (Ok(old), Ok(new)) => (old, new),
+        (Err(why), _) | (_, Err(why)) => {
+            eprintln!("{why}");
+            return ExitCode::from(2);
+        }
+    };
+    match HostedServer::reseal_vault(Path::new(profile), &old, &new) {
+        Ok(unfinished) => {
+            let unfinished = unfinished.as_deref();
+            let next = "copies of the old file still open with the old passphrase. If anybody can have one, rotate each credential";
+            let done = JsonValue::obj(vec![
+                ("ok", JsonValue::Bool(true)),
+                ("event", JsonValue::str_val("vault.resealed")),
+                (
+                    "unfinished",
+                    unfinished.map_or(JsonValue::Null, JsonValue::str_val),
+                ),
+                ("next", JsonValue::str_val(next)),
+            ]);
+            println!("{}", done.to_canonical_string());
+            ExitCode::SUCCESS
+        }
+        Err(refused) => {
+            let refusal = refused.to_envelope();
+            println!("{}", reply::to_wire(&refusal));
+            ExitCode::from(reply::exit_code(&refusal))
+        }
+    }
+}
+
+/// The passphrase in a file that an option names, `/dev/stdin` for example. It is never
+/// a word of the command or of the environment, because other processes can read those
+/// (`fos-zckc7.21`). Only an `old` one may have control characters, because the
+/// environment of older versions took any text.
+fn passphrase_in(path: &str, old: bool) -> Result<String, String> {
+    const MOST: u64 = 64 * 1024;
+    let not_read = |e: io::Error| format!("cannot read `{path}`: {e}");
+    let (input, shown): (Box<dyn Read>, bool) = if path == "/dev/stdin" {
+        // Linux opens no socket by a name, and some programs give one to their children.
+        let input = io::stdin();
+        let shown = input.is_terminal();
+        (Box::new(input), shown)
+    } else {
+        let input = fs::File::open(path).map_err(not_read)?;
+        let shown = input.is_terminal();
+        (Box::new(input), shown)
+    };
+    if shown {
+        return Err(format!(
+            "`{path}` is a terminal, which would show the passphrase. Use a file or a pipe"
+        ));
+    }
+    let mut text = String::new();
+    let mut input = input.take(MOST + 1);
+    input.read_to_string(&mut text).map_err(not_read)?;
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if text.len() as u64 > MOST || (!old && line.contains(char::is_control)) {
+        return Err(format!(
+            "a passphrase is one line of at most 64 KiB without control characters, and `{path}` is not"
+        ));
+    }
+    Ok(line.to_owned())
 }
 
 fn parse_u64_arg(flag: &str, raw: Option<&String>) -> Result<u64, String> {

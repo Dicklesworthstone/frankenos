@@ -687,11 +687,19 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             .arg("--workspace")
             .arg(&workspace)
             .args(["--timeout-secs", "600"])
-            .env("FOS_VAULT_PASSPHRASE", PASSPHRASE)
+            .args(["--vault-passphrase-file", "/dev/stdin"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("spawn workspace-serve: {e}"))?;
+        let mut passphrase = child
+            .stdin
+            .take()
+            .ok_or_else(|| "workspace-serve missing stdin pipe".to_string())?;
+        writeln!(passphrase, "{PASSPHRASE}").map_err(|e| format!("give the passphrase: {e}"))?;
+        // The server reads to the end of the file.
+        drop(passphrase);
         let child_stdout = child
             .stdout
             .take()

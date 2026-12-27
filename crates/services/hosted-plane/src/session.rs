@@ -731,7 +731,7 @@ fn process(pid: u32, until: Instant) -> Found {
     use std::process::Stdio;
     let mut asked = std::process::Command::new("/bin/ps")
         .args(["-o", "ppid=,tty=,lstart=", "-p", &pid.to_string()])
-        // The environment of the plane can hold the words that open its vault.
+        // The environment of the plane can hold secrets of whoever started it.
         .env_clear()
         .env("LC_ALL", "C")
         .env("TZ", "UTC")
