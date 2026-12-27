@@ -457,10 +457,23 @@ def build_threads_log(manifest, arch, efi_digest):
 
 
 def build_tier0_log(manifest, arch, efi_digest, builder):
-    row = dict(gate.tier0.planned(arch), arch=arch, run="tier0-" + uuid.UUID(manifest["run"]).hex,
-               tree=manifest["tree"], embedding="Native", status="passed", changed=[],
-               efi_sha256=efi_digest, builder_sha256=builder)
+    plan, run = gate.tier0.planned(arch), "tier0-" + uuid.UUID(manifest["run"]).hex
+    calls = f"FOS_GRAFT:calls arch={arch} attempt={run}-{arch}-bb total=270 outside=0 words={plan['applet']['words']} ok"
+    row = dict(plan, arch=arch, run=run, tree=manifest["tree"], embedding="Native", status="passed", changed=[],
+               efi_sha256=efi_digest, builder_sha256=builder, applet_lines=[calls],
+               # Two children, one that sleeps and one that computes (`frame_evidence.child_cpu`).
+               child_usages=dict(sleep=[1_001_000_000, 12, 120], compute=[502_000_000, 499_999, 500],
+                                 before=[10, 11_200], after=[20, 15_300], reaped=[500_011, 620], ticks=[0, 1, 50, 0]))
     return "row=tier0 " + json.dumps(row, sort_keys=True)
+
+
+def build_web_log(manifest):
+    """What `bun test` says when each frozen test of the website's kernel passed."""
+    lines = []
+    for name, row in manifest["web"].items():
+        lines += [f"{name}:", *(f"(pass) {case}" for case in row["cases"])]
+    count = sum(len(row["cases"]) for row in manifest["web"].values())
+    return "\n".join([*lines, f"Ran {count} tests across {len(manifest['web'])} files."])
 
 
 def build_lab02_log(manifest, binaries):
@@ -521,6 +534,12 @@ def build_complete_positive_receipts(manifest, verifiers, lab10_stdout):
             body = "    Finished `release` profile [optimized] target(s) in 0.2s\n"
             log = signed_rch_log(cmd, body, files) + f"row=efi {efi_digests[arch]}\n"
             receipts.append(gate.record(manifest, name, 0, log))
+        elif name == gate.WEB_BUILD:
+            body = "    Finished `release` profile [optimized] target(s) in 0.2s\n"
+            log = signed_rch_log(cmd, body, files) + f"row=web-build {'9' * 64} {'c' * 64}\n"
+            receipts.append(gate.record(manifest, name, 0, log))
+        elif name == gate.WEB_LANE:
+            receipts.append(gate.record(manifest, name, 0, build_web_log(manifest)))
         elif name in gate.frame.LANES:
             arch = gate.frame.LANES[name]
             receipts.append(gate.record(manifest, name, 0, build_frame_log(manifest, arch, efi_digests[arch])))
@@ -654,10 +673,12 @@ def run_check_sh(args_list, *, cwd=ROOT, first_on_path=None):
     env = None if cwd == ROOT else gate.fixture_git_env()
     if first_on_path:
         env["PATH"] = f"{first_on_path}{os.pathsep}{env['PATH']}"
+    # The gate ends each of its lanes itself. This limit only ends a run that hangs: on a busy machine the
+    # static lanes, one after the other, took longer than the 600 s that stood here.
     proc = subprocess.run(
         ["bash", "scripts/check.sh", *args_list],
         env=env,
-        cwd=cwd, capture_output=True, text=True, timeout=600,
+        cwd=cwd, capture_output=True, text=True, timeout=3600,
     )
     report_path = None
     for line in proc.stdout.splitlines():
