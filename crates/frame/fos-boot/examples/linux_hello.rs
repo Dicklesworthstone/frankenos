@@ -3,7 +3,7 @@
 //! ext4 volume (`fos-a5chj`). Nothing here knows about FrankenOS.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{PipeReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -511,6 +511,97 @@ fn killed() -> std::io::Result<String> {
     ))
 }
 
+const MIB: usize = 1 << 20;
+
+/// So many bytes are free on this machine.
+fn free() -> std::io::Result<usize> {
+    let text = std::fs::read_to_string("/proc/meminfo")?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("MemFree:")?.strip_suffix(" kB"))
+        .and_then(|amount| amount.trim().parse::<usize>().ok())
+        .map(|amount| amount * 1024)
+        .ok_or(std::io::ErrorKind::InvalidData.into())
+}
+
+/// Say that this program runs. Then write to `size` bytes, say so too, and keep
+/// them until the input ends. They still have to be the same then.
+fn fill(size: usize) -> std::io::Result<()> {
+    let mut out = std::io::stdout();
+    let mut say = |word: &[u8]| out.write_all(word).and_then(|()| out.flush());
+    say(b"runs")?;
+    // Not zero, and none of the children beside this one has the same.
+    let mark = (std::process::id() % 255) as u8 + 1;
+    let bytes = std::hint::black_box(vec![mark; size]);
+    say(b"full")?;
+    std::io::stdin().read_to_end(&mut Vec::new())?;
+    if std::hint::black_box(&bytes)
+        .iter()
+        .any(|&byte| byte != mark)
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+/// A child in [`fill`].
+fn filler(size: usize, input: &PipeReader, output: Stdio) -> std::io::Result<Child> {
+    let mut command = Command::new("/data/bin/hello");
+    command.args(["fill", &size.to_string()]);
+    command.stdin(input.try_clone()?).stdout(output).spawn()
+}
+
+/// Children take all memory that programs may have and keep it, but for less than
+/// one more of them needs. That one starts, gets no page at some point, and ends
+/// as if somebody had killed it. This program goes on, and the other children
+/// find all bytes as they wrote them (`fos-gmu0o.3.3`). Afterwards all of it is
+/// free again: the second time the same happens, and no less is left than after
+/// the first.
+fn exhaust() -> std::io::Result<String> {
+    const MOST: usize = 6 * MIB;
+    // A child starts with less than this, and with a little more than this it
+    // still fits a small address space.
+    const START: usize = 8 * MIB;
+    let round = || {
+        let (input, end) = std::io::pipe()?;
+        // They keep their output open for as long as they live, so they share it.
+        let (mut said, output) = std::io::pipe()?;
+        let mut children = Vec::new();
+        let mut full = true;
+        while let size @ MIB.. = free()?.saturating_sub(START).min(MOST) {
+            children.push(filler(size, &input, output.try_clone()?.into())?);
+            let mut words = [0; 8];
+            said.read_exact(&mut words)?;
+            full &= words == *b"runsfull";
+        }
+        // This one has an output of its own, which ends with it.
+        let mut last = filler(START + MIB, &input, Stdio::piped())?;
+        let mut words = String::new();
+        let output = last.stdout.take();
+        output
+            .ok_or(std::io::ErrorKind::BrokenPipe)?
+            .read_to_string(&mut words)?;
+        let signal = last.wait()?.signal();
+        // The others still wait for the end of their input.
+        for child in &mut children {
+            full &= child.try_wait()?.is_none();
+        }
+        drop(end);
+        for child in &mut children {
+            full &= child.wait()?.code() == Some(7);
+        }
+        Ok::<_, std::io::Error>(((children.len(), full, words, signal), free()?))
+    };
+    let (first, before) = round()?;
+    let (second, after) = round()?;
+    let (many, full, words, signal) = &first;
+    Ok(format!(
+        "many={} full={full} last={words} killed={signal:?} same={} free={}",
+        *many > 6,
+        second == first,
+        after >= before
+    ))
+}
+
 const LOCKED: &str = "/data/locked";
 
 /// This file again, as a child that does `what` with the locked file.
@@ -1000,6 +1091,14 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(!part("limited", limited())));
         }
         Some("hold") => return ExitCode::from(if hold().is_ok() { 7 } else { 8 }),
+        Some("fill") => {
+            let size = std::env::args().nth(2).and_then(|size| size.parse().ok());
+            let done = size.map(fill);
+            return ExitCode::from(if matches!(done, Some(Ok(()))) { 7 } else { 8 });
+        }
+        Some("exhaust") => {
+            return ExitCode::from(u8::from(!part("exhaust", exhaust())));
+        }
         Some("datagrams") => {
             return ExitCode::from(u8::from(!part("datagrams", datagrams())));
         }

@@ -263,8 +263,8 @@ The program always runs under the Linux personality. A second line,
 `FOS_SLOT:program arch=<isa> attempt=<attempt> path=<path> sha256=<digest>
 ok`, names the file that the verified slot pins; the `FOS_PROC:exit` line is
 what shows that it ran. REL.01 builds `examples/linux_hello.rs`, which uses
-only the standard library, for `<isa>-unknown-linux-musl` and plans six
-disks:
+only the standard library, for `<isa>-unknown-linux-musl` and runs it from
+these disks, among others:
 - a granted one that runs it to exit 0 with exactly the expected output. It
   also talks TCP to the one service that QEMU's closed network holds for this
   disk: 300,000 bytes to a reader that starts late, the end of its side, and
@@ -287,6 +287,9 @@ disks:
   what a power cut at the first failed write would leave has the three changes
   to the directory, and the one at the end has the audit records that name
   both files with the lost range;
+- a granted one whose children use up the memory of the machine
+  (`fos-gmu0o.3.3`): the child that finds none ends by `SIGKILL`, with an
+  audit record, and the others go on;
 - one with a byte of its code inverted;
 - one with half of the file;
 - an ungranted one, where the linked program runs instead.

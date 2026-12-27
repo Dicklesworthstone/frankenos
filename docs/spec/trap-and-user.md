@@ -423,6 +423,15 @@ Frame enter it. The contract is `LoadedImage`:
   the budget of the region. That budget guarantees 48 units and allows 100, three
   for each space. The root region guarantees the pages that the heap has from the
   start and allows those that it can grow to.
+* On the REL.01 disk named `dev-linux-memory`, the program's children write to
+  memory until less is free than one more of them needs (`fos-gmu0o.3.3`).
+  The next child starts and ends by `SIGKILL` at the write that finds no page.
+  The audit log then has one denial (kind 7, `no_memory`) with `ENOMEM`. The
+  others wait for the end of their input. Then each of them finds in all its
+  pages what it wrote there, and the program sees all of them exit. It does this
+  twice: the second time as many children fit, and no less memory is free at the
+  end. The limit that they reach is that of the programs' region. The pages that
+  the kernel's heap may still need lie beyond it.
 * `Thread` saves a child return on its own stack. `SwitchThread` exchanges
   registers with a peer of the same process, including the thread pointer
   and floating point state. The address space stays. A raw

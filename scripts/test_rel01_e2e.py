@@ -170,13 +170,15 @@ DEV_ROOT_CASES = ("dev-root", "dev-root-init", *SERVED_CASES)
 # The machine then starts again from the disk it has written. `dev-linux-killed` runs its `killed` part, which kills
 # a child that waits for an answer on the one connection that its slot allows.
 # fos-no9pa: `dev-linux-udp` runs its `datagrams` part. The guest's card ends at `WholeNetwork` then.
+# fos-gmu0o.3.3: `dev-linux-memory` runs its `exhaust` part, whose children use up the memory of the machine.
 PROGRAM_PATH = "bin/hello"
 PROGRAM_ARGS = ("two words",)
 VOLUME_FEATURES = {"dev-linux-recover": (0x3C, 0x46, 0x2), "dev-linux-64bit": (0x3C, 0x2C2, 0x46B)}
 PROGRAM_REFUSALS = {"dev-linux-code": "loaded_digest", "dev-linux-short": "loaded_elf",
                     "dev-linux-recover": "ext4_needs_recovery", "dev-linux-64bit": "ext4_64bit"}
 PROGRAM_CASES = ("dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", "dev-linux-tree",
-                 "dev-linux-limited", "dev-linux-killed", "dev-linux-udp", *PROGRAM_REFUSALS, "linux-withheld")
+                 "dev-linux-limited", "dev-linux-killed", "dev-linux-udp", "dev-linux-memory", *PROGRAM_REFUSALS,
+                 "linux-withheld")
 RESTARTED = ("dev-linux-limited",)
 GRANTED_CASES = (*DEV_ROOT_CASES, *PROGRAM_CASES[:-1])
 # fos-9xdjs.3: with `files`, the program lists a directory of three blocks and removes some files on the way.
@@ -694,6 +696,10 @@ DATAGRAMS_OUTPUT = (
     b'late=["late1@10.0.2.2:8", "late2@10.0.2.2:8", "late3@10.0.2.2:8"] '
     b'refused=Err(ConnectionRefused) again=Err(WouldBlock) denied=Err(PermissionDenied) '
     b'crossed=true peeked=true connects=true killed=Some(9)\n')
+# fos-gmu0o.3.3: twice, more than six children live at a time and have all the memory there is. The next one gets a
+# page too few and ends as by SIGKILL, which leaves a denial with ENOMEM. Nobody else ends, and no page is lost.
+EXHAUST_OUTPUT = b"exhaust: many=true full=true last=runs killed=Some(9) same=true free=true\n"
+EXHAUST_AUDIT = ((7, 2, 12, b"no_memory"),) * 2
 
 
 def datagram_audit(heard: list[tuple[int, str, int, bytes]], after: bytes) -> tuple[tuple[int, int, int, bytes], ...]:
@@ -733,6 +739,7 @@ PROGRAM_RUNS = {"dev-linux": ProgramRun(PROGRAM_ARGS, PROGRAM_OUTPUT, TCP_AUDIT)
                 "dev-linux-tree": ProgramRun(("tree",), TREE_OUTPUT, TREE_AUDIT),
                 "dev-linux-limited": ProgramRun(("limited",), LIMITED_OUTPUT, LIMITED_AUDIT),
                 "dev-linux-killed": ProgramRun(("killed",), KILLED_OUTPUT, KILLED_AUDIT),
+                "dev-linux-memory": ProgramRun(("exhaust",), EXHAUST_OUTPUT, EXHAUST_AUDIT),
                 # `datagram_audit` has its records.
                 "dev-linux-udp": ProgramRun(("datagrams",), DATAGRAMS_OUTPUT, ())}
 

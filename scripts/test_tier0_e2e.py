@@ -814,6 +814,25 @@ def _(t: Table, name: str) -> None:
     t.close(*pipe)
 
 
+@probe("clone:many")
+def _(t: Table) -> None:
+    # They are all alive at once: none ends before the last has begun.
+    ends = t.out(8)
+    t.call("pipe2", ends, 0)
+    first, second = t.halves(ends)
+
+    def waits(number: int) -> Callable[[], Any]:
+        def body() -> None:
+            t.call("read", first, t.spare(1), 1)
+            t.call("exit_group", number)
+        return body
+    children = [t.child(waits(number)) for number in range(24)]
+    t.call("write", second, t.data(bytes(24)), 24)
+    for child in children:
+        t.reap(child)
+    t.close(first, second)
+
+
 @probe("clone")
 def _(t: Table) -> None:
     tid, pipe = t.out(4, (0, 4, "set")), t.pipe()
