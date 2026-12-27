@@ -18,9 +18,13 @@ Appendix D `--json` robot envelopes with `--dry-run` and quarantine-by-default `
   targets to quarantine outside a workspace branch (`--branch`).
 - `ok_envelope` / `error_envelope` (`src/envelope.rs`): emits Appendix D JSON envelopes on
   stdout with bounded row counts and confines human diagnostics strictly to stderr.
-- `SshClientSession` (`src/ssh.rs`): models public-key-only sessions against `fos-sshd` and
-  pinned OpenSSH server profiles, enforcing `sk-*` presence checks, `ControlMaster`
-  multiplexing, and capability-gated local/remote/dynamic port forwarding.
+- `SshClientSession` (`src/ssh.rs`): in-memory policy and capability model for public-key-only
+  sessions against `fos-sshd` and pinned OpenSSH server profiles, enforcing `sk-*` presence
+  checks, `ControlMaster` multiplexing, and capability-gated local/remote/dynamic port
+  forwarding. It opens no network socket.
+- `cmd_ssh` (`src/utils.rs`): validates CLI options and refuses with `SSH_TRANSPORT_UNAVAILABLE`
+  (`exit 15`, Appendix D.2 `unsupported`) stating that no connection was made until live SSH
+  network transport (`fos-3l7v`) is implemented.
 
 ## Invariants
 
@@ -30,9 +34,12 @@ Appendix D `--json` robot envelopes with `--dry-run` and quarantine-by-default `
 - Robot contract honesty (`fos-rviv`, `C10`): malformed robot requests on every utility return
   exit code `2`, a parseable `{"ok":false,"schema_version":"1.0",...}` JSON envelope on stdout,
   and human diagnostics confined to stderr.
-- Capability-gated SSH forwarding (`fos-3l7v`, `B4`): logging into both `fos-sshd` and OpenSSH
-  reference profiles without forwarding authority succeeds for login/exec while refusing every
-  port-forward request with zero open listeners.
+- SSH transport honesty and capability model (`fos-3l7v`, `B4`, `C5`): until a real SSH
+  network transport is implemented, `fos-utils ssh` refuses every connection attempt with exit
+  `15` (`SSH_TRANSPORT_UNAVAILABLE`), stating that no connection was made and never emitting
+  `connected=`. The in-memory `SshClientSession` library continues to verify public-key-only
+  policy and port-forwarding capability denial against `fos-sshd` and OpenSSH profiles with zero
+  open listeners.
 - Structural safety (`C1`, `C2`): `#![forbid(unsafe_code)]`, `[lints.clippy] all = "deny"`, and
   zero external crates.
 
@@ -41,8 +48,11 @@ Appendix D `--json` robot envelopes with `--dry-run` and quarantine-by-default `
 - `USAGE_ERROR` (`exit 2`): unrecognized flags, missing option operands, or malformed robot
   requests.
 - `IO_ERROR` / `IS_DIRECTORY` (`exit 1`): missing paths or directory removal without `-r`.
-- `AUTH_REFUSED` / `FORWARDING_CAPABILITY_REQUIRED` (`exit 1`/`3`): password auth, missing
-  `sk-*` presence, revoked key generation, or ungranted `-L`/`-R`/`-D` port forwarding.
+- `SSH_TRANSPORT_UNAVAILABLE` (`exit 15`, `unsupported`): `fos-utils ssh` CLI invocation while
+  live network transport (`fos-3l7v`) is unimplemented; no connection is made.
+- `SshError::AuthRefused` / `ForwardingCapabilityRequired` (in-memory `SshClientSession` library):
+  password auth, missing `sk-*` presence, revoked key generation, or ungranted `-L`/`-R`/`-D`
+  port forwarding.
 
 ## Nerve interface
 
@@ -58,12 +68,14 @@ while preserving its POSIX strict mode when invoked without `--json`.
   `sha256sum`) differentially against pinned GNU coreutils (`scripts/test_run02_e2e.py`).
 - `fos-rviv`: feed every utility a malformed `--json` request and require a parseable failure
   envelope on stdout with diagnostics confined to stderr.
-- `fos-3l7v`: verify SSH login against both `fos-sshd` and OpenSSH profiles without forwarding
-  authority and verify forwarded ports are refused on each.
+- `fos-3l7v`: verify `SshClientSession` policy enforcement in memory against both `fos-sshd` and
+  OpenSSH profiles, and verify via CLI and `scripts/test_run02_e2e.py` that `fos-utils ssh`
+  refuses with exit `15` / `SSH_TRANSPORT_UNAVAILABLE` stating no connection was made (failing
+  if a connection banner is claimed).
 
 ## Open questions
 
 - Live TCP socket transport against an external OpenSSH daemon and BusyBox suite expansion stay
   staged behind `NET.08` (`UCR-22` `fgit-ssh` extensions) and native networking bring-up
   (default: verify the full multi-call POSIX/GNU differential corpus, Appendix D error envelopes,
-  and SSH capability enforcement now under `Hosted`).
+  in-memory SSH policy tests, and the typed `fos-utils ssh` refusal now under `Hosted`).

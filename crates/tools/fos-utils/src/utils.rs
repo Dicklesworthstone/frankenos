@@ -7,12 +7,11 @@
 
 use crate::envelope::{error_envelope, ok_envelope};
 use crate::sha256::sha256_hex;
-use crate::ssh::{ForwardRequest, SshCap, SshClientSession, SshKeyKind, SshServerKind};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 
 pub const ALL_UTILITIES: &[&str] = &[
@@ -171,24 +170,24 @@ pub fn run_utility(cmd: &str, args: &[String], stdin_override: Option<&str>) -> 
     match cmd {
         "ls" => cmd_ls(&filtered, json, limit),
         "cat" => cmd_cat(&filtered, stdin_override, json, limit),
-        "cp" => cmd_cp(&filtered, json, dry_run),
-        "mv" => cmd_mv(&filtered, json, dry_run),
-        "rm" => cmd_rm(&filtered, json, dry_run),
-        "mkdir" => cmd_mkdir(&filtered, json, dry_run),
-        "ln" => cmd_ln(&filtered, json, dry_run),
-        "stat" => cmd_stat(&filtered, json),
+        "cp" => cmd_cp(&filtered, json, dry_run, limit),
+        "mv" => cmd_mv(&filtered, json, dry_run, limit),
+        "rm" => cmd_rm(&filtered, json, dry_run, limit),
+        "mkdir" => cmd_mkdir(&filtered, json, dry_run, limit),
+        "ln" => cmd_ln(&filtered, json, dry_run, limit),
+        "stat" => cmd_stat(&filtered, json, limit),
         "head" => cmd_head(&filtered, stdin_override, json, limit),
         "tail" => cmd_tail(&filtered, stdin_override, json, limit),
-        "wc" => cmd_wc(&filtered, stdin_override, json),
+        "wc" => cmd_wc(&filtered, stdin_override, json, limit),
         "sort" => cmd_sort(&filtered, stdin_override, json, limit),
         "uniq" => cmd_uniq(&filtered, stdin_override, json, limit),
         "cut" => cmd_cut(&filtered, stdin_override, json, limit),
         "tr" => cmd_tr(&filtered, stdin_override, json),
         "find" => cmd_find(&filtered, json, limit),
         "grep" => cmd_grep(&filtered, stdin_override, json, limit),
-        "sha256sum" => cmd_sha256sum(&filtered, stdin_override, json),
+        "sha256sum" => cmd_sha256sum(&filtered, stdin_override, json, limit),
         "env" => cmd_env(&filtered, json, limit),
-        "du" => cmd_du(&filtered, json),
+        "du" => cmd_du(&filtered, json, limit),
         "ssh" => cmd_ssh(&filtered, json),
         _ => CmdOutput::err(cmd, json, 2, "UNKNOWN_UTILITY", &format!("unknown utility `{cmd}`")),
     }
@@ -249,11 +248,20 @@ fn format_rows(cmd: &str, json: bool, dry_run: bool, limit: Option<usize>, mut r
         CmdOutput::ok_text(format!("{}\n", ok_envelope(cmd, dry_run, total, truncated, &rows)))
     } else {
         let mut out = String::new();
+        let shown = rows.len();
         for r in rows {
             out.push_str(&r);
             out.push('\n');
         }
-        CmdOutput::ok_text(out)
+        if truncated {
+            CmdOutput {
+                exit_code: 0,
+                stdout: out,
+                stderr: format!("fos-utils {cmd}: output truncated to {shown} of {total} rows (--limit)\n"),
+            }
+        } else {
+            CmdOutput::ok_text(out)
+        }
     }
 }
 
@@ -379,7 +387,7 @@ fn cmd_cat(args: &[String], stdin_override: Option<&str>, json: bool, limit: Opt
 
 /// Recursive copy supporting `-R`/`-r`, `-P` (no-dereference symlinks), `-L` (dereference),
 /// matching POSIX/GNU `cp -RP` symlink tree identity (`fos-bzo5`).
-fn cmd_cp(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+fn cmd_cp(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -> CmdOutput {
     let mut recursive = false;
     let mut explicit_deref: Option<bool> = None;
     let mut end_of_opts = false;
@@ -435,7 +443,7 @@ fn cmd_cp(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
         return CmdOutput::err("cp", json, 1, "IO_ERROR", &e);
     }
     if json {
-        format_rows("cp", true, dry_run, None, ops)
+        format_rows("cp", true, dry_run, limit, ops)
     } else {
         CmdOutput::ok_text(String::new())
     }
@@ -681,7 +689,7 @@ fn copy_tree(
     Ok(())
 }
 
-fn cmd_mv(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+fn cmd_mv(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -> CmdOutput {
     let mut end_of_opts = false;
     let mut paths = Vec::new();
     for a in args {
@@ -839,7 +847,7 @@ fn cmd_mv(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
             "mv",
             true,
             dry_run,
-            None,
+            limit,
             vec![format!("{} -> {}", src.display(), effective_dst.display())],
         )
     } else {
@@ -861,7 +869,7 @@ enum PlannedRm {
 
 /// Safe `rm`: inside a workspace branch (`--branch`) unlinks directly (R1); outside a
 /// branch moves target to `--quarantine <dir>` instead of unlinking (`plan §26.4`).
-fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+fn cmd_rm(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -> CmdOutput {
     let mut recursive = false;
     let mut force = false;
     let mut in_branch = false;
@@ -1091,13 +1099,13 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
         }
     }
     if json {
-        format_rows("rm", true, dry_run, None, actions)
+        format_rows("rm", true, dry_run, limit, actions)
     } else {
         CmdOutput::ok_text(String::new())
     }
 }
 
-fn cmd_mkdir(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+fn cmd_mkdir(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -> CmdOutput {
     let mut parents = false;
     let mut end_of_opts = false;
     let mut dirs = Vec::new();
@@ -1117,8 +1125,88 @@ fn cmd_mkdir(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
     if dirs.is_empty() {
         return CmdOutput::err("mkdir", json, 2, "USAGE_ERROR", "mkdir requires a directory");
     }
+    // Phase 1: validate preconditions for both live and --dry-run modes before creating anything.
+    let mut planned_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for d in &dirs {
-        if !dry_run {
+        if d.is_empty() {
+            return CmdOutput::err("mkdir", json, 1, "IO_ERROR", "empty directory path");
+        }
+        let trimmed = d.trim_end_matches('/');
+        let norm_path = if trimmed.is_empty() {
+            Path::new("/")
+        } else {
+            Path::new(trimmed)
+        };
+        if parents {
+            let mut cur: Option<&Path> = Some(norm_path);
+            while let Some(anc) = cur {
+                if anc.as_os_str().is_empty() {
+                    break;
+                }
+                match fs::symlink_metadata(anc) {
+                    Ok(_) => {
+                        if !fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                            return CmdOutput::err(
+                                "mkdir",
+                                json,
+                                1,
+                                "IO_ERROR",
+                                &format!("{d}: ancestor `{}` is not a directory", anc.display()),
+                            );
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        cur = anc.parent();
+                    }
+                    Err(e) => {
+                        return CmdOutput::err("mkdir", json, 1, "IO_ERROR", &format!("{d}: {e}"));
+                    }
+                }
+            }
+            let mut cur: Option<&Path> = Some(norm_path);
+            while let Some(anc) = cur {
+                if anc.as_os_str().is_empty() {
+                    break;
+                }
+                planned_dirs.insert(anc.to_path_buf());
+                cur = anc.parent();
+            }
+        } else {
+            match fs::symlink_metadata(norm_path) {
+                Ok(_) => {
+                    return CmdOutput::err("mkdir", json, 1, "IO_ERROR", &format!("{d}: File exists"));
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return CmdOutput::err("mkdir", json, 1, "IO_ERROR", &format!("{d}: {e}"));
+                }
+                Err(_) => {}
+            }
+            if planned_dirs.contains(norm_path) {
+                return CmdOutput::err("mkdir", json, 1, "IO_ERROR", &format!("{d}: File exists"));
+            }
+            if let Some(parent) = norm_path.parent()
+                && !parent.as_os_str().is_empty()
+                && !planned_dirs.contains(parent)
+                && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
+            {
+                return CmdOutput::err(
+                    "mkdir",
+                    json,
+                    1,
+                    "IO_ERROR",
+                    &format!(
+                        "{d}: parent `{}` does not exist or is not a directory",
+                        parent.display()
+                    ),
+                );
+            }
+            planned_dirs.insert(norm_path.to_path_buf());
+        }
+    }
+    // Phase 2: apply validated plan when not in --dry-run mode.
+    if !dry_run {
+        for d in &dirs {
             let res = if parents {
                 fs::create_dir_all(d)
             } else {
@@ -1130,13 +1218,13 @@ fn cmd_mkdir(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
         }
     }
     if json {
-        format_rows("mkdir", true, dry_run, None, dirs)
+        format_rows("mkdir", true, dry_run, limit, dirs)
     } else {
         CmdOutput::ok_text(String::new())
     }
 }
 
-fn cmd_ln(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
+fn cmd_ln(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -> CmdOutput {
     let mut sym = false;
     let mut end_of_opts = false;
     let mut paths = Vec::new();
@@ -1156,24 +1244,78 @@ fn cmd_ln(args: &[String], json: bool, dry_run: bool) -> CmdOutput {
     if paths.len() != 2 {
         return CmdOutput::err("ln", json, 2, "USAGE_ERROR", "ln requires <target> <link_name>");
     }
+    let src = &paths[0];
+    let dst = &paths[1];
+    if src.is_empty() || dst.is_empty() {
+        return CmdOutput::err("ln", json, 1, "IO_ERROR", "ln paths cannot be empty");
+    }
+    if dst.ends_with('/') {
+        return CmdOutput::err(
+            "ln",
+            json,
+            1,
+            "IO_ERROR",
+            &format!("invalid link destination `{dst}`"),
+        );
+    }
+    let dst_path = Path::new(dst);
+    match fs::symlink_metadata(dst_path) {
+        Ok(_) => {
+            return CmdOutput::err("ln", json, 1, "IO_ERROR", &format!("{dst}: File exists"));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return CmdOutput::err("ln", json, 1, "IO_ERROR", &format!("{dst}: {e}"));
+        }
+        Err(_) => {}
+    }
+    if let Some(parent) = dst_path.parent()
+        && !parent.as_os_str().is_empty()
+        && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
+    {
+        return CmdOutput::err(
+            "ln",
+            json,
+            1,
+            "IO_ERROR",
+            &format!(
+                "destination parent `{}` does not exist or is not a directory",
+                parent.display()
+            ),
+        );
+    }
+    if !sym {
+        let src_meta = match fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(e) => return CmdOutput::err("ln", json, 1, "IO_ERROR", &format!("{src}: {e}")),
+        };
+        if src_meta.is_dir() {
+            return CmdOutput::err(
+                "ln",
+                json,
+                1,
+                "IO_ERROR",
+                &format!("{src}: cannot hard-link directory"),
+            );
+        }
+    }
     if !dry_run {
         let res = if sym {
-            symlink(&paths[0], &paths[1])
+            symlink(src, dst)
         } else {
-            fs::hard_link(&paths[0], &paths[1])
+            fs::hard_link(src, dst)
         };
         if let Err(e) = res {
             return CmdOutput::err("ln", json, 1, "IO_ERROR", &format!("{e}"));
         }
     }
     if json {
-        format_rows("ln", true, dry_run, None, vec![format!("{} -> {}", paths[1], paths[0])])
+        format_rows("ln", true, dry_run, limit, vec![format!("{dst} -> {src}")])
     } else {
         CmdOutput::ok_text(String::new())
     }
 }
 
-fn cmd_stat(args: &[String], json: bool) -> CmdOutput {
+fn cmd_stat(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
     let mut end_of_opts = false;
     let mut paths = Vec::new();
     for a in args {
@@ -1195,16 +1337,27 @@ fn cmd_stat(args: &[String], json: bool) -> CmdOutput {
             Ok(m) => m,
             Err(e) => return CmdOutput::err("stat", json, 1, "IO_ERROR", &format!("{p}: {e}")),
         };
-        let kind = if meta.file_type().is_symlink() {
+        let ft = meta.file_type();
+        let kind = if ft.is_symlink() {
             "symlink"
-        } else if meta.is_dir() {
+        } else if ft.is_dir() {
             "dir"
-        } else {
+        } else if ft.is_file() {
             "file"
+        } else if ft.is_fifo() {
+            "fifo"
+        } else if ft.is_socket() {
+            "socket"
+        } else if ft.is_char_device() {
+            "char_device"
+        } else if ft.is_block_device() {
+            "block_device"
+        } else {
+            "other"
         };
         rows.push(format!("{p} kind={kind} size={}", meta.len()));
     }
-    format_rows("stat", json, false, None, rows)
+    format_rows("stat", json, false, limit, rows)
 }
 
 fn cmd_head(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
@@ -1354,7 +1507,7 @@ fn count_wc_bytes(bytes: &[u8]) -> (usize, usize, usize) {
     (lines, words, bytes.len())
 }
 
-fn cmd_wc(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutput {
+fn cmd_wc(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
     let mut fl = false;
     let mut fw = false;
     let mut fc = false;
@@ -1403,7 +1556,7 @@ fn cmd_wc(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
             "wc",
             json,
             false,
-            None,
+            limit,
             vec![format_wc_row(fl, fw, fc, lines, words, bytes, label)],
         );
     }
@@ -1434,7 +1587,7 @@ fn cmd_wc(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutpu
         rows.push(format_wc_row(fl, fw, fc, lines, words, bytes, Some(f)));
     }
     rows.push(format_wc_row(fl, fw, fc, total_l, total_w, total_b, Some("total")));
-    format_rows("wc", json, false, None, rows)
+    format_rows("wc", json, false, limit, rows)
 }
 
 fn cmd_sort(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
@@ -1882,18 +2035,20 @@ fn walk_find(
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let ft = meta.file_type();
     let kind_ch = if ft.is_symlink() {
-        'l'
+        Some('l')
     } else if ft.is_dir() {
-        'd'
+        Some('d')
+    } else if ft.is_file() {
+        Some('f')
     } else {
-        'f'
+        None
     };
     let name_ok = name.is_none_or(|n| {
         path.file_name()
             .and_then(|s| s.to_str())
             .is_some_and(|fname| match_name_glob(n, fname))
     });
-    let type_ok = ty.is_none_or(|t| t == kind_ch);
+    let type_ok = ty.is_none_or(|t| kind_ch == Some(t));
     if name_ok && type_ok {
         out.push(path.display().to_string());
     }
@@ -2015,7 +2170,7 @@ fn cmd_grep(args: &[String], stdin_override: Option<&str>, json: bool, limit: Op
     res
 }
 
-fn cmd_sha256sum(args: &[String], stdin_override: Option<&str>, json: bool) -> CmdOutput {
+fn cmd_sha256sum(args: &[String], stdin_override: Option<&str>, json: bool, limit: Option<usize>) -> CmdOutput {
     let mut end_of_opts = false;
     let mut files = Vec::new();
     for a in args {
@@ -2058,7 +2213,7 @@ fn cmd_sha256sum(args: &[String], stdin_override: Option<&str>, json: bool) -> C
             rows.push(format!("{}  {p}", sha256_hex(&bytes)));
         }
     }
-    format_rows("sha256sum", json, false, None, rows)
+    format_rows("sha256sum", json, false, limit, rows)
 }
 
 fn cmd_env(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
@@ -2075,7 +2230,7 @@ fn cmd_env(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
     format_rows("env", json, false, limit, rows)
 }
 
-fn cmd_du(args: &[String], json: bool) -> CmdOutput {
+fn cmd_du(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
     let mut end_of_opts = false;
     let mut targets = Vec::new();
     for a in args {
@@ -2113,7 +2268,7 @@ fn cmd_du(args: &[String], json: bool) -> CmdOutput {
         }
         rows.push(format!("{total}\t{}", target.display()));
     }
-    format_rows("du", json, false, None, rows)
+    format_rows("du", json, false, limit, rows)
 }
 
 fn sum_bytes(path: &Path, total: &mut u64) -> Result<(), String> {
@@ -2129,20 +2284,16 @@ fn sum_bytes(path: &Path, total: &mut u64) -> Result<(), String> {
     Ok(())
 }
 
-/// `fos-utils ssh` subcommand exercising `fos-3l7v` capability-gated SSH login & port-forward refusal.
+/// `fos-utils ssh` subcommand: validates CLI options and refuses with a typed error
+/// because no live SSH network transport is implemented yet (`fos-3l7v`).
 fn cmd_ssh(args: &[String], json: bool) -> CmdOutput {
-    let mut server = SshServerKind::FosSshd;
-    let mut principal = String::from("operator");
-    let mut forward_local: Option<u16> = None;
-    let mut grant_forward = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--server" => {
                 i += 1;
                 match args.get(i).map(String::as_str) {
-                    Some("fos-sshd") => server = SshServerKind::FosSshd,
-                    Some("openssh") => server = SshServerKind::OpenSshReference,
+                    Some("fos-sshd" | "openssh") => {}
                     other => {
                         return CmdOutput::err(
                             "ssh",
@@ -2157,12 +2308,23 @@ fn cmd_ssh(args: &[String], json: bool) -> CmdOutput {
             "--principal" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
-                    return CmdOutput::err("ssh", json, 2, "USAGE_ERROR", "--principal requires a value");
+                    return CmdOutput::err(
+                        "ssh",
+                        json,
+                        2,
+                        "USAGE_ERROR",
+                        "--principal requires a value",
+                    );
                 };
                 if p.is_empty() {
-                    return CmdOutput::err("ssh", json, 2, "USAGE_ERROR", "--principal cannot be empty");
+                    return CmdOutput::err(
+                        "ssh",
+                        json,
+                        2,
+                        "USAGE_ERROR",
+                        "--principal cannot be empty",
+                    );
                 }
-                principal = p.clone();
             }
             "-L" => {
                 i += 1;
@@ -2172,48 +2334,26 @@ fn cmd_ssh(args: &[String], json: bool) -> CmdOutput {
                 if port == 0 {
                     return CmdOutput::err("ssh", json, 2, "USAGE_ERROR", "-L port must be > 0");
                 }
-                forward_local = Some(port);
             }
-            "--allow-forward" => grant_forward = true,
+            "--allow-forward" => {}
             other => {
-                return CmdOutput::err("ssh", json, 2, "USAGE_ERROR", &format!("unknown option `{other}`"));
+                return CmdOutput::err(
+                    "ssh",
+                    json,
+                    2,
+                    "USAGE_ERROR",
+                    &format!("unknown option `{other}`"),
+                );
             }
         }
         i += 1;
     }
 
-    let mut caps = BTreeSet::new();
-    caps.insert(SshCap::LoginShell);
-    caps.insert(SshCap::ExecTyped);
-    if grant_forward {
-        caps.insert(SshCap::LocalPortForward);
-    }
-
-    let key = SshKeyKind::Ed25519 {
-        fingerprint: "SHA256:fos-ed25519-operator".into(),
-    };
-    let mut sess = match SshClientSession::connect(server, &principal, &key, None, caps, true) {
-        Ok(s) => s,
-        Err(e) => return CmdOutput::err("ssh", json, 1, "AUTH_REFUSED", &e.to_string()),
-    };
-    if let Some(port) = forward_local {
-        let req = ForwardRequest::Local {
-            bind_port: port,
-            target_host: "127.0.0.1".into(),
-            target_port: 8080,
-        };
-        if let Err(e) = sess.request_forward(&req) {
-            return CmdOutput::err("ssh", json, 3, "FORWARDING_CAPABILITY_REQUIRED", &e.to_string());
-        }
-    }
-    format_rows(
+    CmdOutput::err(
         "ssh",
         json,
-        false,
-        None,
-        vec![format!(
-            "connected={} principal={} forwards={}",
-            sess.server_banner, sess.principal, sess.active_forwards
-        )],
+        15,
+        "SSH_TRANSPORT_UNAVAILABLE",
+        "SSH client transport is not implemented yet (tracked by fos-3l7v); no connection was made",
     )
 }

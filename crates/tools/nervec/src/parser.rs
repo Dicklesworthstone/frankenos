@@ -69,6 +69,8 @@ const BUILTIN_ERRORS: &[&str] = &[
     "DeadlineExceeded",
 ];
 
+pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOKENS: usize = 262_144;
 const MAX_TYPE_DEPTH: usize = 64;
 
 const FORBIDDEN_OPAQUE_TYPES: &[&str] = &["Opaque", "Any", "RawBytes", "UntypedChannel", "Blob"];
@@ -106,6 +108,25 @@ struct Token {
 }
 
 fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
+    if src.len() > MAX_SOURCE_BYTES {
+        return Err(Diagnostic {
+            code: "InputTooLarge",
+            span: Span { line: 1, col: 1 },
+            method: None,
+            message: format!(
+                "source size {} bytes exceeds maximum {MAX_SOURCE_BYTES} bytes",
+                src.len()
+            ),
+        });
+    }
+    if let Some(pos) = src.as_bytes().iter().position(|&b| b == 0) {
+        return Err(Diagnostic {
+            code: "NulByte",
+            span: Span { line: 1, col: 1 },
+            method: None,
+            message: format!("embedded NUL byte at offset {pos} is forbidden"),
+        });
+    }
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;
@@ -113,6 +134,14 @@ fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
     let mut tokens = Vec::new();
 
     while i < bytes.len() {
+        if tokens.len() >= MAX_TOKENS {
+            return Err(Diagnostic {
+                code: "InputTooLarge",
+                span: Span { line, col },
+                method: None,
+                message: format!("token count exceeds maximum {MAX_TOKENS}"),
+            });
+        }
         let b = bytes[i];
         if b == b' ' || b == b'\t' || b == b'\r' {
             i += 1;
@@ -182,26 +211,28 @@ fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                         b'n' => '\n',
                         b'r' => '\r',
                         b't' => '\t',
-                        other => {
+                        _ => {
+                            let bad = src[i..].chars().next().unwrap_or('\u{FFFD}');
                             return Err(Diagnostic {
                                 code: "InvalidStringEscape",
                                 span: Span { line, col },
                                 method: None,
-                                message: format!("unknown string escape \\{}", other as char),
+                                message: format!("unknown string escape \\{bad}"),
                             });
                         }
                     };
                     val.push(esc);
                     i += 1;
                     col += 1;
-                } else {
-                    let s = std::str::from_utf8(&bytes[i..]).map_err(|_| Diagnostic {
-                        code: "InvalidUtf8",
+                } else if c < 0x20 {
+                    return Err(Diagnostic {
+                        code: "ControlCharInString",
                         span: Span { line, col },
                         method: None,
-                        message: "invalid UTF-8 inside string literal".to_string(),
-                    })?;
-                    let Some(ch) = s.chars().next() else {
+                        message: format!("unescaped control byte 0x{c:02x} inside string literal"),
+                    });
+                } else {
+                    let Some(ch) = src[i..].chars().next() else {
                         break;
                     };
                     val.push(ch);
@@ -274,11 +305,12 @@ fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             col += 1;
             continue;
         }
+        let bad = src[i..].chars().next().unwrap_or('\u{FFFD}');
         return Err(Diagnostic {
             code: "UnexpectedChar",
             span,
             method: None,
-            message: format!("unexpected character {:?}", b as char),
+            message: format!("unexpected character {bad:?}"),
         });
     }
 
@@ -729,21 +761,22 @@ impl Parser {
         let major = match maj_tok.kind {
             TokKind::Number(n) => {
                 self.pos += 1;
-                let parsed = n.parse::<u32>().map_err(|_| Diagnostic {
-                    code: "InvalidMajorVersion",
-                    span: maj_tok.span,
-                    method: None,
-                    message: format!("invalid major version `{n}`"),
-                })?;
-                if parsed == 0 {
+                if !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') {
                     return Err(Diagnostic {
                         code: "InvalidMajorVersion",
                         span: maj_tok.span,
                         method: None,
-                        message: "interface major version must be >= 1".to_string(),
+                        message: format!(
+                            "invalid major version `{n}` (expected canonical positive integer)"
+                        ),
                     });
                 }
-                parsed
+                n.parse::<u32>().map_err(|_| Diagnostic {
+                    code: "InvalidMajorVersion",
+                    span: maj_tok.span,
+                    method: None,
+                    message: format!("invalid major version `{n}`"),
+                })?
             }
             _ => {
                 return Err(Diagnostic {
@@ -796,6 +829,31 @@ impl Parser {
             span,
         })
     }
+}
+
+/// Parse and semantically validate raw `.nerve` bytes (e.g., from a file or socket),
+/// rejecting oversized inputs, non-UTF-8 sequences, and embedded NUL bytes fail-closed.
+pub fn parse_and_validate_bytes(bytes: &[u8]) -> Result<InterfaceDef, Vec<Diagnostic>> {
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(vec![Diagnostic {
+            code: "InputTooLarge",
+            span: Span { line: 1, col: 1 },
+            method: None,
+            message: format!(
+                "source size {} bytes exceeds maximum {MAX_SOURCE_BYTES} bytes",
+                bytes.len()
+            ),
+        }]);
+    }
+    let src = std::str::from_utf8(bytes).map_err(|e| {
+        vec![Diagnostic {
+            code: "InvalidUtf8",
+            span: Span { line: 1, col: 1 },
+            method: None,
+            message: format!("invalid UTF-8 at byte {}", e.valid_up_to()),
+        }]
+    })?;
+    parse_and_validate(src)
 }
 
 /// Parse and semantically validate a `.nerve` interface source.
@@ -1023,6 +1081,11 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
         }
     }
 
+    let record_map: BTreeMap<&str, &RecordDef> = iface
+        .records
+        .iter()
+        .map(|r| (r.name.as_str(), r))
+        .collect();
     let mut seen_services = BTreeSet::new();
     let mut seen_wire_names = BTreeSet::new();
     for svc in &iface.services {
@@ -1086,6 +1149,16 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
                     });
                 }
                 check_type(&p.ty, p.span, Some(&m.name), &mut diags);
+                if let Some(ref def_val) = p.default_value
+                    && let Err(msg) = validate_default_value(&p.ty, def_val)
+                {
+                    diags.push(Diagnostic {
+                        code: "InvalidDefaultValue",
+                        span: p.span,
+                        method: Some(m.name.clone()),
+                        message: format!("parameter `{}`: {msg}", p.name),
+                    });
+                }
             }
             check_type(&m.ret, m.span, Some(&m.name), &mut diags);
 
@@ -1106,14 +1179,8 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
                 m.effect,
                 Some(EffectClass::R1 | EffectClass::R2 | EffectClass::R3)
             ) {
-                let record_map: BTreeMap<&str, &RecordDef> = iface
-                    .records
-                    .iter()
-                    .map(|r| (r.name.as_str(), r))
-                    .collect();
                 for p in &m.params {
-                    let mut visited = BTreeSet::new();
-                    if type_contains_capability_handle(&p.ty, &record_map, &mut visited)
+                    if type_contains_capability_handle(&p.ty, &record_map)
                         && !m.requires.iter().any(|r| r.param == p.name)
                     {
                         diags.push(Diagnostic {
@@ -1144,30 +1211,74 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
     diags
 }
 
+fn is_canonical_unsigned(s: &str) -> bool {
+    s == "0" || (!s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_canonical_signed(s: &str) -> bool {
+    if s == "-0" {
+        return false;
+    }
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    is_canonical_unsigned(digits)
+}
+
+fn validate_default_value(ty: &TypeExpr, val: &str) -> Result<(), String> {
+    let base = match ty {
+        TypeExpr::Option(inner) => inner.as_ref(),
+        other => other,
+    };
+    let TypeExpr::Named(name) = base else {
+        return Ok(());
+    };
+    let valid = match name.as_str() {
+        "u8" => is_canonical_unsigned(val) && val.parse::<u8>().is_ok(),
+        "u16" => is_canonical_unsigned(val) && val.parse::<u16>().is_ok(),
+        "u32" => is_canonical_unsigned(val) && val.parse::<u32>().is_ok(),
+        "u64" => is_canonical_unsigned(val) && val.parse::<u64>().is_ok(),
+        "u128" => is_canonical_unsigned(val) && val.parse::<u128>().is_ok(),
+        "i32" => is_canonical_signed(val) && val.parse::<i32>().is_ok(),
+        "i64" => is_canonical_signed(val) && val.parse::<i64>().is_ok(),
+        "i128" => is_canonical_signed(val) && val.parse::<i128>().is_ok(),
+        "bool" => matches!(val, "true" | "false"),
+        "Duration" => crate::codegen::is_valid_duration_str(val),
+        _ => true,
+    };
+    if !valid {
+        return Err(format!(
+            "default `{val}` is invalid or out of range for {name}"
+        ));
+    }
+    Ok(())
+}
+
 fn type_contains_capability_handle<'a>(
     ty: &'a TypeExpr,
     records: &BTreeMap<&'a str, &'a RecordDef>,
-    visited: &mut BTreeSet<&'a str>,
 ) -> bool {
-    match ty {
-        TypeExpr::Option(inner)
-        | TypeExpr::Page(inner)
-        | TypeExpr::List(inner)
-        | TypeExpr::Epistemic(inner)
-        | TypeExpr::Untrusted(inner)
-        | TypeExpr::Map(inner) => type_contains_capability_handle(inner, records, visited),
-        TypeExpr::Named(n) => {
-            if n.ends_with("Handle") {
-                return true;
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            TypeExpr::Option(inner)
+            | TypeExpr::Page(inner)
+            | TypeExpr::List(inner)
+            | TypeExpr::Epistemic(inner)
+            | TypeExpr::Untrusted(inner)
+            | TypeExpr::Map(inner) => stack.push(inner),
+            TypeExpr::Named(n) => {
+                if n.ends_with("Handle") {
+                    return true;
+                }
+                if visited.insert(n.as_str())
+                    && let Some(rec) = records.get(n.as_str())
+                {
+                    for field in &rec.fields {
+                        stack.push(&field.ty);
+                    }
+                }
             }
-            if !visited.insert(n.as_str()) {
-                return false;
-            }
-            records.get(n.as_str()).is_some_and(|r| {
-                r.fields
-                    .iter()
-                    .any(|f| type_contains_capability_handle(&f.ty, records, visited))
-            })
         }
     }
+    false
 }

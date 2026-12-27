@@ -20,7 +20,7 @@ use nervec::hosted::{
     sign_session_mac, start_cli_lease_sample, start_lease_sample_configured,
 };
 use nervec::json::{JsonValue, parse_canonical_u64_str, parse_json};
-use nervec::parser::parse_and_validate;
+use nervec::parser::{MAX_SOURCE_BYTES, parse_and_validate_bytes};
 use nervec::plane_session::PlaneSession;
 use nervec::secret_input;
 use nervec::validator::validate_binding_trace_json;
@@ -46,22 +46,83 @@ fn jobj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
     JsonValue::Object(map)
 }
 
-fn print_json(val: &JsonValue) {
-    println!("{}", val.to_canonical_string());
+fn write_stdout_all(text: &str) -> Result<(), ExitCode> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| {
+            let mut err = std::io::stderr().lock();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "cannot recover if diagnostic stderr is also closed"
+            )]
+            let _ = writeln!(err, "nervec: stdout write failed: {e}").and_then(|()| err.flush());
+            ExitCode::from(16)
+        })
+}
+
+fn finish_json(val: &JsonValue, code: ExitCode) -> ExitCode {
+    let mut line = val.to_canonical_string();
+    line.push('\n');
+    match write_stdout_all(&line) {
+        Ok(()) => code,
+        Err(rc) => rc,
+    }
 }
 
 fn read_text(path: &PathBuf) -> Result<String, ExitCode> {
     fs::read_to_string(path).map_err(|e| {
-        print_json(&jobj(vec![
-            ("status", jstr("unavailable")),
-            ("code", jstr("IO_ERROR")),
-            (
-                "message",
-                jstr(&format!("failed to read {}: {e}", path.display())),
-            ),
-        ]));
-        ExitCode::from(2)
+        finish_json(
+            &jobj(vec![
+                ("status", jstr("unavailable")),
+                ("code", jstr("IO_ERROR")),
+                (
+                    "message",
+                    jstr(&format!("failed to read {}: {e}", path.display())),
+                ),
+            ]),
+            ExitCode::from(2),
+        )
     })
+}
+
+fn read_nerve_bytes(path: &PathBuf) -> Result<Vec<u8>, ExitCode> {
+    let io_err = |e: std::io::Error| {
+        finish_json(
+            &jobj(vec![
+                ("status", jstr("unavailable")),
+                ("code", jstr("IO_ERROR")),
+                (
+                    "message",
+                    jstr(&format!("failed to read {}: {e}", path.display())),
+                ),
+            ]),
+            ExitCode::from(2),
+        )
+    };
+    let file = fs::File::open(path).map_err(io_err)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(io_err)?;
+    Ok(bytes)
+}
+
+fn read_nerve_bounded_text(path: &PathBuf) -> Result<String, String> {
+    let file =
+        fs::File::open(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_and_validate_bytes(&bytes).map_err(|diags| {
+        diags
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
+    String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))
 }
 
 fn cmd_parse(args: &[String]) -> ExitCode {
@@ -69,26 +130,28 @@ fn cmd_parse(args: &[String]) -> ExitCode {
         eprintln!("usage: nervec parse <file.nerve>");
         return ExitCode::from(2);
     };
-    let src = match read_text(&path) {
-        Ok(s) => s,
+    let bytes = match read_nerve_bytes(&path) {
+        Ok(b) => b,
         Err(rc) => return rc,
     };
-    match parse_and_validate(&src) {
+    match parse_and_validate_bytes(&bytes) {
         Ok(iface) => {
             let method_count: usize = iface.services.iter().map(|s| s.methods.len()).sum();
-            print_json(&jobj(vec![
-                ("status", jstr("passed")),
-                (
-                    "interface",
-                    jstr(&format!("{}@{}", iface.name, iface.major)),
-                ),
-                ("records", JsonValue::Int(iface.records.len() as i64)),
-                ("enums", JsonValue::Int(iface.enums.len() as i64)),
-                ("errors", JsonValue::Int(iface.errors.len() as i64)),
-                ("services", JsonValue::Int(iface.services.len() as i64)),
-                ("methods", JsonValue::Int(method_count as i64)),
-            ]));
-            ExitCode::SUCCESS
+            finish_json(
+                &jobj(vec![
+                    ("status", jstr("passed")),
+                    (
+                        "interface",
+                        jstr(&format!("{}@{}", iface.name, iface.major)),
+                    ),
+                    ("records", JsonValue::Int(iface.records.len() as i64)),
+                    ("enums", JsonValue::Int(iface.enums.len() as i64)),
+                    ("errors", JsonValue::Int(iface.errors.len() as i64)),
+                    ("services", JsonValue::Int(iface.services.len() as i64)),
+                    ("methods", JsonValue::Int(method_count as i64)),
+                ]),
+                ExitCode::SUCCESS,
+            )
         }
         Err(diags) => {
             let items: Vec<JsonValue> = diags
@@ -108,11 +171,13 @@ fn cmd_parse(args: &[String]) -> ExitCode {
                     ])
                 })
                 .collect();
-            print_json(&jobj(vec![
-                ("status", jstr("failed")),
-                ("diagnostics", JsonValue::Array(items)),
-            ]));
-            ExitCode::from(1)
+            finish_json(
+                &jobj(vec![
+                    ("status", jstr("failed")),
+                    ("diagnostics", JsonValue::Array(items)),
+                ]),
+                ExitCode::from(1),
+            )
         }
     }
 }
@@ -124,11 +189,11 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     }
     let path = PathBuf::from(&args[0]);
     let out_dir = PathBuf::from(&args[2]);
-    let src = match read_text(&path) {
-        Ok(s) => s,
+    let bytes = match read_nerve_bytes(&path) {
+        Ok(b) => b,
         Err(rc) => return rc,
     };
-    let iface = match parse_and_validate(&src) {
+    let iface = match parse_and_validate_bytes(&bytes) {
         Ok(i) => i,
         Err(diags) => {
             let items: Vec<JsonValue> = diags
@@ -141,35 +206,51 @@ fn cmd_generate(args: &[String]) -> ExitCode {
                     ])
                 })
                 .collect();
-            print_json(&jobj(vec![
-                ("status", jstr("failed")),
-                ("diagnostics", JsonValue::Array(items)),
-            ]));
-            return ExitCode::from(1);
+            return finish_json(
+                &jobj(vec![
+                    ("status", jstr("failed")),
+                    ("diagnostics", JsonValue::Array(items)),
+                ]),
+                ExitCode::from(1),
+            );
         }
+    };
+    let Ok(src) = String::from_utf8(bytes) else {
+        return finish_json(
+            &jobj(vec![
+                ("status", jstr("failed")),
+                ("code", jstr("InvalidUtf8")),
+                ("message", jstr("invalid UTF-8 in source")),
+            ]),
+            ExitCode::from(1),
+        );
     };
     let bundle = generate_bundle(&iface, &src);
     if let Err(e) = write_bundle(&bundle, &out_dir) {
-        print_json(&jobj(vec![
-            ("status", jstr("failed")),
-            ("code", jstr("WRITE_ERROR")),
-            ("message", jstr(&e)),
-        ]));
-        return ExitCode::from(1);
+        return finish_json(
+            &jobj(vec![
+                ("status", jstr("failed")),
+                ("code", jstr("WRITE_ERROR")),
+                ("message", jstr(&e)),
+            ]),
+            ExitCode::from(1),
+        );
     }
     let names: Vec<JsonValue> = bundle.files.keys().map(|k| jstr(k)).collect();
-    print_json(&jobj(vec![
-        ("status", jstr("passed")),
-        (
-            "interface",
-            jstr(&format!("{}@{}", iface.name, iface.major)),
-        ),
-        ("source_sha256", jstr(&bundle.source_sha256)),
-        ("manifest_sha256", jstr(&bundle.manifest_sha256)),
-        ("artifact_count", JsonValue::Int(bundle.files.len() as i64)),
-        ("artifacts", JsonValue::Array(names)),
-    ]));
-    ExitCode::SUCCESS
+    finish_json(
+        &jobj(vec![
+            ("status", jstr("passed")),
+            (
+                "interface",
+                jstr(&format!("{}@{}", iface.name, iface.major)),
+            ),
+            ("source_sha256", jstr(&bundle.source_sha256)),
+            ("manifest_sha256", jstr(&bundle.manifest_sha256)),
+            ("artifact_count", JsonValue::Int(bundle.files.len() as i64)),
+            ("artifacts", JsonValue::Array(names)),
+        ]),
+        ExitCode::SUCCESS,
+    )
 }
 
 /// Print the table of methods that the hosted plane is built from.
@@ -180,11 +261,11 @@ fn cmd_method_table(args: &[String]) -> ExitCode {
     }
     let mut ifaces = Vec::new();
     for path in args {
-        let src = match read_text(&PathBuf::from(path)) {
-            Ok(src) => src,
+        let bytes = match read_nerve_bytes(&PathBuf::from(path)) {
+            Ok(bytes) => bytes,
             Err(rc) => return rc,
         };
-        match parse_and_validate(&src) {
+        match parse_and_validate_bytes(&bytes) {
             Ok(iface) => ifaces.push(iface),
             Err(diags) => {
                 for diag in diags {
@@ -195,10 +276,10 @@ fn cmd_method_table(args: &[String]) -> ExitCode {
         }
     }
     match method_table(&ifaces) {
-        Ok(table) => {
-            print!("{table}");
-            ExitCode::SUCCESS
-        }
+        Ok(table) => match write_stdout_all(&table) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(rc) => rc,
+        },
         Err(why) => {
             eprintln!("{why}");
             ExitCode::from(1)
@@ -213,26 +294,15 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
     let old_path = PathBuf::from(&args[1]);
     let new_path = PathBuf::from(&args[2]);
-    let old_src = match read_text(&old_path) {
-        Ok(s) => s,
+    let old_bytes = match read_nerve_bytes(&old_path) {
+        Ok(b) => b,
         Err(rc) => return rc,
     };
-    let new_src = match read_text(&new_path) {
-        Ok(s) => s,
+    let new_bytes = match read_nerve_bytes(&new_path) {
+        Ok(b) => b,
         Err(rc) => return rc,
     };
-    let old_iface = match parse_and_validate(&old_src) {
-        Ok(i) => i,
-        Err(diags) => {
-            print_json(&jobj(vec![
-                ("status", jstr("failed")),
-                ("side", jstr("old")),
-                ("message", jstr(&diags[0].to_string())),
-            ]));
-            return ExitCode::from(1);
-        }
-    };
-    let new_iface = match parse_and_validate(&new_src) {
+    let old_iface = match parse_and_validate_bytes(&old_bytes) {
         Ok(i) => i,
         Err(diags) => {
             let items: Vec<JsonValue> = diags
@@ -245,21 +315,49 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     ])
                 })
                 .collect();
-            print_json(&jobj(vec![
-                ("status", jstr("failed")),
-                ("side", jstr("new")),
-                ("diagnostics", JsonValue::Array(items)),
-            ]));
-            return ExitCode::from(1);
+            return finish_json(
+                &jobj(vec![
+                    ("status", jstr("failed")),
+                    ("side", jstr("old")),
+                    ("message", jstr(&diags[0].to_string())),
+                    ("diagnostics", JsonValue::Array(items)),
+                ]),
+                ExitCode::from(1),
+            );
+        }
+    };
+    let new_iface = match parse_and_validate_bytes(&new_bytes) {
+        Ok(i) => i,
+        Err(diags) => {
+            let items: Vec<JsonValue> = diags
+                .iter()
+                .map(|d| {
+                    jobj(vec![
+                        ("code", jstr(d.code)),
+                        ("span", jstr(&d.span.to_string())),
+                        ("message", jstr(&d.message)),
+                    ])
+                })
+                .collect();
+            return finish_json(
+                &jobj(vec![
+                    ("status", jstr("failed")),
+                    ("side", jstr("new")),
+                    ("diagnostics", JsonValue::Array(items)),
+                ]),
+                ExitCode::from(1),
+            );
         }
     };
     let breaking = check_evolution(&old_iface, &new_iface);
     if breaking.is_empty() {
-        print_json(&jobj(vec![
-            ("status", jstr("passed")),
-            ("breaking_changes", JsonValue::Array(Vec::new())),
-        ]));
-        ExitCode::SUCCESS
+        finish_json(
+            &jobj(vec![
+                ("status", jstr("passed")),
+                ("breaking_changes", JsonValue::Array(Vec::new())),
+            ]),
+            ExitCode::SUCCESS,
+        )
     } else {
         let items: Vec<JsonValue> = breaking
             .iter()
@@ -271,11 +369,13 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 ])
             })
             .collect();
-        print_json(&jobj(vec![
-            ("status", jstr("failed")),
-            ("breaking_changes", JsonValue::Array(items)),
-        ]));
-        ExitCode::from(1)
+        finish_json(
+            &jobj(vec![
+                ("status", jstr("failed")),
+                ("breaking_changes", JsonValue::Array(items)),
+            ]),
+            ExitCode::from(1),
+        )
     }
 }
 
@@ -289,14 +389,14 @@ fn cmd_validate_binding(args: &[String]) -> ExitCode {
         Err(rc) => return rc,
     };
     match validate_binding_trace_json(&src) {
-        Ok(violations) if violations.is_empty() => {
-            print_json(&jobj(vec![
+        Ok(violations) if violations.is_empty() => finish_json(
+            &jobj(vec![
                 ("status", jstr("passed")),
                 ("validator", jstr("independent-fos-inv-57")),
                 ("violations", JsonValue::Array(Vec::new())),
-            ]));
-            ExitCode::SUCCESS
-        }
+            ]),
+            ExitCode::SUCCESS,
+        ),
         Ok(violations) => {
             let items: Vec<JsonValue> = violations
                 .iter()
@@ -309,21 +409,23 @@ fn cmd_validate_binding(args: &[String]) -> ExitCode {
                     ])
                 })
                 .collect();
-            print_json(&jobj(vec![
-                ("status", jstr("failed")),
-                ("validator", jstr("independent-fos-inv-57")),
-                ("violations", JsonValue::Array(items)),
-            ]));
-            ExitCode::from(1)
+            finish_json(
+                &jobj(vec![
+                    ("status", jstr("failed")),
+                    ("validator", jstr("independent-fos-inv-57")),
+                    ("violations", JsonValue::Array(items)),
+                ]),
+                ExitCode::from(1),
+            )
         }
-        Err(e) => {
-            print_json(&jobj(vec![
+        Err(e) => finish_json(
+            &jobj(vec![
                 ("status", jstr("unavailable")),
                 ("code", jstr("INVALID_TRACE")),
                 ("message", jstr(&e)),
-            ]));
-            ExitCode::from(2)
-        }
+            ]),
+            ExitCode::from(2),
+        ),
     }
 }
 
@@ -341,24 +443,24 @@ fn cmd_verify_wire(args: &[String]) -> ExitCode {
         Err(rc) => return rc,
     };
     match verify_wire_against_generated(&gen_dir, surface, method, &payload) {
-        Ok(()) => {
-            print_json(&jobj(vec![
+        Ok(()) => finish_json(
+            &jobj(vec![
                 ("status", jstr("passed")),
                 ("surface", jstr(surface)),
                 ("method", jstr(method)),
-            ]));
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            print_json(&jobj(vec![
+            ]),
+            ExitCode::SUCCESS,
+        ),
+        Err(e) => finish_json(
+            &jobj(vec![
                 ("status", jstr("failed")),
                 ("code", jstr("WIRE_TYPE_REJECTED")),
                 ("surface", jstr(surface)),
                 ("method", jstr(method)),
                 ("message", jstr(&e)),
-            ]));
-            ExitCode::from(1)
-        }
+            ]),
+            ExitCode::from(1),
+        ),
     }
 }
 
@@ -369,15 +471,17 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
     }
     let dir = PathBuf::from(&args[1]);
     if !dir.is_dir() {
-        print_json(&jobj(vec![
-            ("status", jstr("unavailable")),
-            ("code", jstr("IO_ERROR")),
-            (
-                "message",
-                jstr(&format!("bundle directory not found: {}", dir.display())),
-            ),
-        ]));
-        return ExitCode::from(2);
+        return finish_json(
+            &jobj(vec![
+                ("status", jstr("unavailable")),
+                ("code", jstr("IO_ERROR")),
+                (
+                    "message",
+                    jstr(&format!("bundle directory not found: {}", dir.display())),
+                ),
+            ]),
+            ExitCode::from(2),
+        );
     }
     let format_report = |status: &str, r: &nervec::codegen::BundleInventoryReport| {
         jobj(vec![
@@ -423,14 +527,8 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
         ])
     };
     match verify_bundle_inventory(&dir) {
-        Ok(report) => {
-            print_json(&format_report("passed", &report));
-            ExitCode::SUCCESS
-        }
-        Err(report) => {
-            print_json(&format_report("failed", &report));
-            ExitCode::from(1)
-        }
+        Ok(report) => finish_json(&format_report("passed", &report), ExitCode::SUCCESS),
+        Err(report) => finish_json(&format_report("failed", &report), ExitCode::from(1)),
     }
 }
 
@@ -441,8 +539,8 @@ fn cmd_verify_parity(args: &[String]) -> ExitCode {
     }
     let sock_path = PathBuf::from(&args[1]);
     match compare_lab_and_hosted_vectors(&sock_path) {
-        Ok(report) => {
-            print_json(&jobj(vec![
+        Ok(report) => finish_json(
+            &jobj(vec![
                 ("status", jstr("passed")),
                 (
                     "vectors_compared",
@@ -471,17 +569,17 @@ fn cmd_verify_parity(args: &[String]) -> ExitCode {
                     "lab_faults_verified",
                     JsonValue::Int(report.lab_faults_verified as i64),
                 ),
-            ]));
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            print_json(&jobj(vec![
+            ]),
+            ExitCode::SUCCESS,
+        ),
+        Err(e) => finish_json(
+            &jobj(vec![
                 ("status", jstr("failed")),
                 ("code", jstr("PARITY_DIVERGENCE")),
                 ("message", jstr(&e)),
-            ]));
-            ExitCode::from(1)
-        }
+            ]),
+            ExitCode::from(1),
+        ),
     }
 }
 
@@ -495,22 +593,24 @@ fn cmd_contract_kit(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     if !nerve_dir.is_dir() {
-        print_json(&jobj(vec![
-            ("status", jstr("unavailable")),
-            ("code", jstr("IO_ERROR")),
-            (
-                "message",
-                jstr(&format!(
-                    "nerve directory not found: {}",
-                    nerve_dir.display()
-                )),
-            ),
-        ]));
-        return ExitCode::from(2);
+        return finish_json(
+            &jobj(vec![
+                ("status", jstr("unavailable")),
+                ("code", jstr("IO_ERROR")),
+                (
+                    "message",
+                    jstr(&format!(
+                        "nerve directory not found: {}",
+                        nerve_dir.display()
+                    )),
+                ),
+            ]),
+            ExitCode::from(2),
+        );
     }
     match run_contract_kit(&nerve_dir) {
-        Ok(r) => {
-            print_json(&jobj(vec![
+        Ok(r) => finish_json(
+            &jobj(vec![
                 ("status", jstr("passed")),
                 ("evidence_class", jstr("Simulated")),
                 (
@@ -533,17 +633,17 @@ fn cmd_contract_kit(args: &[String]) -> ExitCode {
                     "interfaces_checked",
                     JsonValue::Int(r.interfaces_checked as i64),
                 ),
-            ]));
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            print_json(&jobj(vec![
+            ]),
+            ExitCode::SUCCESS,
+        ),
+        Err(e) => finish_json(
+            &jobj(vec![
                 ("status", jstr("failed")),
                 ("code", jstr("CONTRACT_KIT_ERROR")),
                 ("message", jstr(&e)),
-            ]));
-            ExitCode::from(1)
-        }
+            ]),
+            ExitCode::from(1),
+        ),
     }
 }
 
@@ -563,12 +663,14 @@ fn cmd_judge_replies(args: &[String]) -> ExitCode {
         }
     }
     let unavailable = |code: &str, message: &str| {
-        print_json(&jobj(vec![
-            ("status", jstr("unavailable")),
-            ("code", jstr(code)),
-            ("message", jstr(message)),
-        ]));
-        ExitCode::from(2)
+        finish_json(
+            &jobj(vec![
+                ("status", jstr("unavailable")),
+                ("code", jstr(code)),
+                ("message", jstr(message)),
+            ]),
+            ExitCode::from(2),
+        )
     };
     let text = match file {
         Some(path) => match read_text(&path) {
@@ -593,16 +695,18 @@ fn cmd_judge_replies(args: &[String]) -> ExitCode {
             ("detail", jstr(&why.detail)),
         ])
     });
-    print_json(&jobj(vec![
-        ("status", jstr(if passed { "passed" } else { "failed" })),
-        ("judged", JsonValue::Int(judged as i64)),
-        ("refused", JsonValue::Array(refused.collect())),
-    ]));
-    if passed {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
+    finish_json(
+        &jobj(vec![
+            ("status", jstr(if passed { "passed" } else { "failed" })),
+            ("judged", JsonValue::Int(judged as i64)),
+            ("refused", JsonValue::Array(refused.collect())),
+        ]),
+        if passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        },
+    )
 }
 
 fn cmd_retry_matrix(args: &[String]) -> ExitCode {
@@ -612,8 +716,8 @@ fn cmd_retry_matrix(args: &[String]) -> ExitCode {
     }
     let sock_path = PathBuf::from(&args[1]);
     match run_cross_transport_retry_matrix(&sock_path) {
-        Ok(r) => {
-            print_json(&jobj(vec![
+        Ok(r) => finish_json(
+            &jobj(vec![
                 ("status", jstr("passed")),
                 ("evidence_class", jstr("Simulated+Hosted")),
                 (
@@ -646,17 +750,17 @@ fn cmd_retry_matrix(args: &[String]) -> ExitCode {
                     "envelopes_validated",
                     JsonValue::Int(r.envelopes_validated as i64),
                 ),
-            ]));
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            print_json(&jobj(vec![
+            ]),
+            ExitCode::SUCCESS,
+        ),
+        Err(e) => finish_json(
+            &jobj(vec![
                 ("status", jstr("failed")),
                 ("code", jstr("RETRY_MATRIX_ERROR")),
                 ("message", jstr(&e)),
-            ]));
-            ExitCode::from(1)
-        }
+            ]),
+            ExitCode::from(1),
+        ),
     }
 }
 
@@ -830,18 +934,18 @@ fn cmd_hosted_sample(args: &[String]) -> ExitCode {
     }
     let sock_path = PathBuf::from(&args[1]);
     match run_hosted_sample(&sock_path) {
-        Ok(report) => {
-            print_json(&jobj(vec![("status", jstr("passed")), ("report", report)]));
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            print_json(&jobj(vec![
+        Ok(report) => finish_json(
+            &jobj(vec![("status", jstr("passed")), ("report", report)]),
+            ExitCode::SUCCESS,
+        ),
+        Err(e) => finish_json(
+            &jobj(vec![
                 ("status", jstr("failed")),
                 ("code", jstr("HOSTED_SAMPLE_ERROR")),
                 ("message", jstr(&e)),
-            ]));
-            ExitCode::from(1)
-        }
+            ]),
+            ExitCode::from(1),
+        ),
     }
 }
 
@@ -885,10 +989,13 @@ fn cmd_fos(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
-    let lease_src = nerve_path.as_ref().map(fs::read_to_string).transpose();
-    let Ok(lease_src) = lease_src else {
-        eprintln!("failed to read the selected Nerve interface");
-        return ExitCode::from(2);
+    let lease_src = nerve_path.as_ref().map(read_nerve_bounded_text).transpose();
+    let lease_src = match lease_src {
+        Ok(src) => src,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::from(2);
+        }
     };
     let source = lease_src
         .as_deref()
@@ -920,10 +1027,12 @@ fn cmd_fos(args: &[String]) -> ExitCode {
         None
     };
     let reply = rt.execute(&fos_args, stdin_buf.as_deref());
-    if reply.rendered.ends_with('\n') {
-        print!("{}", reply.rendered);
-    } else {
-        println!("{}", reply.rendered);
+    let mut rendered = reply.rendered;
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    if let Err(rc) = write_stdout_all(&rendered) {
+        return rc;
     }
     ExitCode::from(reply.exit_code)
 }
@@ -961,23 +1070,23 @@ fn cmd_fos_scenario(args: &[String]) -> ExitCode {
         eprintln!("usage: nervec fos-scenario --nerve <path> --socket <path.sock>");
         return ExitCode::from(2);
     };
-    let Ok(lease_src) = fs::read_to_string(&nerve_path) else {
-        eprintln!("failed to read nerve file: {}", nerve_path.display());
-        return ExitCode::from(2);
+    let lease_src = match read_nerve_bounded_text(&nerve_path) {
+        Ok(src) => src,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::from(2);
+        }
     };
     match run_fos_retry_scenario(&lease_src, &sock) {
-        Ok(report) => {
-            print_json(&report);
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            print_json(&jobj(vec![
+        Ok(report) => finish_json(&report, ExitCode::SUCCESS),
+        Err(e) => finish_json(
+            &jobj(vec![
                 ("status", jstr("failed")),
                 ("code", jstr("FOS_SCENARIO_ERROR")),
                 ("message", jstr(&e)),
-            ]));
-            ExitCode::from(1)
-        }
+            ]),
+            ExitCode::from(1),
+        ),
     }
 }
 
@@ -1038,21 +1147,18 @@ fn cmd_fos_verify_stream(args: &[String]) -> ExitCode {
             )
         });
     match checked {
-        Ok(()) => {
-            print_json(&jobj(vec![
+        Ok(()) => finish_json(
+            &jobj(vec![
                 ("status", jstr("passed")),
                 ("format", jstr(fmt.as_str())),
                 ("exit_code", JsonValue::Int(i64::from(exit_code))),
-            ]));
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            print_json(&jobj(vec![
-                ("status", jstr("failed")),
-                ("message", jstr(&e)),
-            ]));
-            ExitCode::from(1)
-        }
+            ]),
+            ExitCode::SUCCESS,
+        ),
+        Err(e) => finish_json(
+            &jobj(vec![("status", jstr("failed")), ("message", jstr(&e))]),
+            ExitCode::from(1),
+        ),
     }
 }
 
@@ -1111,18 +1217,20 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     if verify_bundle_inventory(&bundle_dir).is_err() {
-        print_json(&jobj(vec![
-            ("jsonrpc", jstr("2.0")),
-            ("id", JsonValue::Null),
-            (
-                "error",
-                jobj(vec![
-                    ("code", JsonValue::Int(-32002)),
-                    ("message", jstr("invalid generated Nerve bundle")),
-                ]),
-            ),
-        ]));
-        return ExitCode::from(2);
+        return finish_json(
+            &jobj(vec![
+                ("jsonrpc", jstr("2.0")),
+                ("id", JsonValue::Null),
+                (
+                    "error",
+                    jobj(vec![
+                        ("code", JsonValue::Int(-32002)),
+                        ("message", jstr("invalid generated Nerve bundle")),
+                    ]),
+                ),
+            ]),
+            ExitCode::from(2),
+        );
     }
     let mcp_tools_raw = match read_text(&bundle_dir.join("mcp_tools.json")) {
         Ok(s) => s,
@@ -1138,36 +1246,40 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
     let rpc = match parse_json(stdin_buf.trim()) {
         Ok(v) => v,
         Err(e) => {
-            print_json(&jobj(vec![
-                ("jsonrpc", jstr("2.0")),
-                ("id", JsonValue::Null),
-                (
-                    "error",
-                    jobj(vec![
-                        ("code", JsonValue::Int(-32700)),
-                        ("message", jstr(&format!("malformed MCP JSON-RPC: {e}"))),
-                    ]),
-                ),
-            ]));
-            return ExitCode::from(2);
+            return finish_json(
+                &jobj(vec![
+                    ("jsonrpc", jstr("2.0")),
+                    ("id", JsonValue::Null),
+                    (
+                        "error",
+                        jobj(vec![
+                            ("code", JsonValue::Int(-32700)),
+                            ("message", jstr(&format!("malformed MCP JSON-RPC: {e}"))),
+                        ]),
+                    ),
+                ]),
+                ExitCode::from(2),
+            );
         }
     };
     let rpc_id = rpc.get("id").cloned().unwrap_or(JsonValue::Null);
     if rpc.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0")
         || rpc.get("method").and_then(JsonValue::as_str) != Some("tools/call")
     {
-        print_json(&jobj(vec![
-            ("jsonrpc", jstr("2.0")),
-            ("id", rpc_id),
-            (
-                "error",
-                jobj(vec![
-                    ("code", JsonValue::Int(-32601)),
-                    ("message", jstr("expected JSON-RPC 2.0 tools/call")),
-                ]),
-            ),
-        ]));
-        return ExitCode::from(2);
+        return finish_json(
+            &jobj(vec![
+                ("jsonrpc", jstr("2.0")),
+                ("id", rpc_id),
+                (
+                    "error",
+                    jobj(vec![
+                        ("code", JsonValue::Int(-32601)),
+                        ("message", jstr("expected JSON-RPC 2.0 tools/call")),
+                    ]),
+                ),
+            ]),
+            ExitCode::from(2),
+        );
     }
     let Some(params) = rpc.get("params").and_then(JsonValue::as_object) else {
         return ExitCode::from(2);
@@ -1178,19 +1290,39 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
     let Some(arguments) = params.get("arguments").and_then(JsonValue::as_object) else {
         return ExitCode::from(2);
     };
-    let ctx = params
-        .get("context")
-        .and_then(JsonValue::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let ctx = match params.get("context") {
+        None | Some(JsonValue::Null) => BTreeMap::new(),
+        Some(JsonValue::Object(map)) => map.clone(),
+        Some(_) => {
+            return finish_json(
+                &jobj(vec![
+                    ("jsonrpc", jstr("2.0")),
+                    ("id", rpc_id),
+                    (
+                        "error",
+                        jobj(vec![
+                            ("code", JsonValue::Int(-32602)),
+                            ("message", jstr("params.context must be a JSON object")),
+                        ]),
+                    ),
+                ]),
+                ExitCode::from(2),
+            );
+        }
+    };
 
     let mut method_name: Option<String> = None;
+    let mut declared_effect: Option<String> = None;
     let mut is_declared_nerve_method = false;
     if let Some(tools) = mcp_tools_doc.get("tools").and_then(JsonValue::as_array) {
         for tool in tools {
             if tool.get("name").and_then(JsonValue::as_str) == Some(tool_name) {
                 method_name = tool
                     .get("method")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                declared_effect = tool
+                    .get("effect")
                     .and_then(JsonValue::as_str)
                     .map(str::to_string);
                 is_declared_nerve_method = true;
@@ -1208,18 +1340,20 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
             "fos_lease_check_write" => "check_write",
             "fos_lease_complete_sync" => "complete_sync",
             _ => {
-                print_json(&jobj(vec![
-                    ("jsonrpc", jstr("2.0")),
-                    ("id", rpc_id),
-                    (
-                        "error",
-                        jobj(vec![
-                            ("code", JsonValue::Int(-32602)),
-                            ("message", jstr("unknown MCP tool name")),
-                        ]),
-                    ),
-                ]));
-                return ExitCode::from(2);
+                return finish_json(
+                    &jobj(vec![
+                        ("jsonrpc", jstr("2.0")),
+                        ("id", rpc_id),
+                        (
+                            "error",
+                            jobj(vec![
+                                ("code", JsonValue::Int(-32602)),
+                                ("message", jstr("unknown MCP tool name")),
+                            ]),
+                        ),
+                    ]),
+                    ExitCode::from(2),
+                );
             }
         },
     };
@@ -1255,18 +1389,20 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
                     ]),
                 ),
             ]);
-            print_json(&jobj(vec![
-                ("jsonrpc", jstr("2.0")),
-                ("id", rpc_id),
-                (
-                    "result",
-                    jobj(vec![
-                        ("isError", JsonValue::Bool(true)),
-                        ("structuredContent", structured),
-                    ]),
-                ),
-            ]));
-            return ExitCode::from(2);
+            return finish_json(
+                &jobj(vec![
+                    ("jsonrpc", jstr("2.0")),
+                    ("id", rpc_id),
+                    (
+                        "result",
+                        jobj(vec![
+                            ("isError", JsonValue::Bool(true)),
+                            ("structuredContent", structured),
+                        ]),
+                    ),
+                ]),
+                ExitCode::from(2),
+            );
         }
     }
 
@@ -1315,25 +1451,35 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
             frame_pairs.push((k, v.clone()));
         }
     }
-    let is_mutation = matches!(method, "acquire" | "revoke")
-        && arguments.get("dry_run").and_then(JsonValue::as_bool) != Some(true);
+    let method_mutates = match declared_effect.as_deref() {
+        Some("R0") => false,
+        Some(_) => true,
+        None => matches!(
+            method,
+            "acquire" | "revoke" | "approve_challenge" | "batch" | "compact" | "complete_sync"
+        ),
+    };
+    let is_mutation =
+        method_mutates && arguments.get("dry_run").and_then(JsonValue::as_bool) != Some(true);
     let frame = jobj(frame_pairs);
 
     let emit_mcp = |rpc_id: JsonValue, env: JsonValue| -> ExitCode {
         let exit = reply_exit(&env).unwrap_or(16);
         let is_err = env.get("ok").and_then(JsonValue::as_bool) != Some(true);
-        print_json(&jobj(vec![
-            ("jsonrpc", jstr("2.0")),
-            ("id", rpc_id),
-            (
-                "result",
-                jobj(vec![
-                    ("isError", JsonValue::Bool(is_err)),
-                    ("structuredContent", env),
-                ]),
-            ),
-        ]));
-        ExitCode::from(exit)
+        finish_json(
+            &jobj(vec![
+                ("jsonrpc", jstr("2.0")),
+                ("id", rpc_id),
+                (
+                    "result",
+                    jobj(vec![
+                        ("isError", JsonValue::Bool(is_err)),
+                        ("structuredContent", env),
+                    ]),
+                ),
+            ]),
+            ExitCode::from(exit),
+        )
     };
 
     let ask_status = jobj(vec![
@@ -1493,35 +1639,63 @@ fn cmd_approve_challenge(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--socket" => {
                 i += 1;
-                sock_path = args.get(i).map(PathBuf::from);
+                let Some(p) = args.get(i) else {
+                    eprintln!("approve-challenge: --socket requires a path");
+                    return ExitCode::from(2);
+                };
+                sock_path = Some(PathBuf::from(p));
             }
             "--challenge-id" => {
                 i += 1;
-                challenge_id = args.get(i).cloned();
+                let Some(id) = args.get(i) else {
+                    eprintln!("approve-challenge: --challenge-id requires a value");
+                    return ExitCode::from(2);
+                };
+                challenge_id = Some(id.clone());
             }
             "--decision" => {
                 i += 1;
-                decision = args.get(i).cloned();
+                let Some(d) = args.get(i) else {
+                    eprintln!("approve-challenge: --decision requires approve or deny");
+                    return ExitCode::from(2);
+                };
+                decision = Some(d.clone());
             }
             "--approver" => {
                 i += 1;
-                if let Some(a) = args.get(i) {
-                    approver = a.clone();
-                }
+                let Some(a) = args.get(i) else {
+                    eprintln!("approve-challenge: --approver requires a value");
+                    return ExitCode::from(2);
+                };
+                approver = a.clone();
             }
             "--surface" => {
                 i += 1;
-                if let Some(s) = args.get(i) {
-                    surface = s.clone();
-                }
+                let Some(s) = args.get(i) else {
+                    eprintln!("approve-challenge: --surface requires a value");
+                    return ExitCode::from(2);
+                };
+                surface = s.clone();
             }
             "--session" => {
                 i += 1;
-                session = args.get(i).cloned();
+                let Some(s) = args.get(i) else {
+                    eprintln!("approve-challenge: --session requires a value");
+                    return ExitCode::from(2);
+                };
+                session = Some(s.clone());
             }
             "--epoch" => {
                 i += 1;
-                epoch = args.get(i).and_then(|s| parse_canonical_u64_str(s).ok());
+                let Some(ep) = args
+                    .get(i)
+                    .and_then(|s| parse_canonical_u64_str(s).ok())
+                    .filter(|&v| v >= 1)
+                else {
+                    eprintln!("approve-challenge: --epoch requires a positive integer");
+                    return ExitCode::from(2);
+                };
+                epoch = Some(ep);
             }
             option @ ("--session-mac-file" | "--session-secret-file") => {
                 i += 1;
@@ -1578,14 +1752,74 @@ fn cmd_approve_challenge(args: &[String]) -> ExitCode {
             jstr(&sign_session_mac(&sec, &approver, eff_sess, eff_epoch)),
         ));
     }
-    match send_unix_line(&sock_path, &jobj(pairs)) {
-        Ok(Ok(reply)) => {
-            print_json(&reply);
-            ExitCode::from(reply_exit(&reply).unwrap_or(16))
-        }
-        _ => {
-            eprintln!("approve-challenge transport failed");
+    let frame = jobj(pairs);
+    let make_unknown_env = |code: &str, msg: &str| {
+        jobj(vec![
+            ("ok", JsonValue::Bool(false)),
+            ("tool_version", jstr(FOS_TOOL_VERSION)),
+            ("data", JsonValue::Null),
+            (
+                "meta",
+                jobj(vec![
+                    ("schema", jstr("fos.lease.approve_challenge.v1")),
+                    ("anchor", jstr("hosted-live-cut-1")),
+                    ("surface", jstr(&surface)),
+                    ("embedding", jstr("Hosted")),
+                    ("principal", jstr(&approver)),
+                ]),
+            ),
+            ("warnings", JsonValue::Array(Vec::new())),
+            ("commands", JsonValue::Array(Vec::new())),
+            (
+                "error",
+                jobj(vec![
+                    ("code", jstr(code)),
+                    ("class", jstr("unknown_outcome")),
+                    ("message", jstr(msg)),
+                    ("wrote", jstr("unknown")),
+                    ("retryable", JsonValue::Bool(false)),
+                    ("fix", JsonValue::Array(Vec::new())),
+                ]),
+            ),
+        ])
+    };
+    match send_unix_line(&sock_path, &frame) {
+        Err(_) => {
+            eprintln!("approve-challenge: transport connect failed before admission");
             ExitCode::from(7)
+        }
+        Ok(Err(_)) => {
+            eprintln!("approve-challenge: reply lost after dispatch; outcome unknown");
+            finish_json(
+                &make_unknown_env(
+                    "REPLY_LOST_UNKNOWN",
+                    "approve_challenge reply lost after possible mutation dispatch; inspect challenge state before acting",
+                ),
+                ExitCode::from(11),
+            )
+        }
+        Ok(Ok(reply)) => {
+            let emb_ok = reply
+                .get("meta")
+                .and_then(|m| m.get("embedding"))
+                .and_then(JsonValue::as_str)
+                == Some("Hosted");
+            let digest_ok = reply
+                .get("meta")
+                .and_then(|m| m.get("request_digest"))
+                .and_then(JsonValue::as_str)
+                == Some(&request_digest(&frame));
+            if validate_agent_envelope(&reply, &[]).is_err() || !emb_ok || !digest_ok {
+                eprintln!("approve-challenge: unverified reply after dispatch; outcome unknown");
+                return finish_json(
+                    &make_unknown_env(
+                        "UNVERIFIED_MUTATION_REPLY",
+                        "untrusted or mismatched reply after possible approve_challenge mutation; inspect challenge state",
+                    ),
+                    ExitCode::from(11),
+                );
+            }
+            finish_json(&reply, ExitCode::from(reply_exit(&reply).unwrap_or(16)))
         }
     }
 }
@@ -1610,7 +1844,11 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
             }
             "--timeout-ms" => {
                 i += 1;
-                timeout_ms = args.get(i).and_then(|s| parse_canonical_u64_str(s).ok());
+                let Some(ms) = args.get(i).and_then(|s| parse_canonical_u64_str(s).ok()) else {
+                    eprintln!("wait-child: --timeout-ms requires a canonical non-negative integer");
+                    return ExitCode::from(2);
+                };
+                timeout_ms = Some(ms);
             }
             "--simulate-lost-launch" => simulate_lost_launch = true,
             "--kill-sigkill" => kill_sigkill = true,
@@ -1633,11 +1871,12 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
     };
 
     let emit_env = |exit_code: u8, env: JsonValue| -> ExitCode {
-        let rendered = render_envelope(&env, format);
-        if rendered.ends_with('\n') {
-            print!("{rendered}");
-        } else {
-            println!("{rendered}");
+        let mut rendered = render_envelope(&env, format);
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        if let Err(rc) = write_stdout_all(&rendered) {
+            return rc;
         }
         ExitCode::from(exit_code)
     };
@@ -3051,18 +3290,15 @@ fn cmd_fos_workspace_self_test(args: &[String]) -> ExitCode {
         i += 1;
     }
     match run_fos_workspace_self_test(hosted_plane_override, with_agt03) {
-        Ok(report) => {
-            print_json(&report);
-            ExitCode::SUCCESS
-        }
-        Err(msg) => {
-            print_json(&jobj(vec![
+        Ok(report) => finish_json(&report, ExitCode::SUCCESS),
+        Err(msg) => finish_json(
+            &jobj(vec![
                 ("status", jstr("failed")),
                 ("code", jstr("FOS_WORKSPACE_SELF_TEST_FAILED")),
                 ("message", jstr(&msg)),
-            ]));
-            ExitCode::from(1)
-        }
+            ]),
+            ExitCode::from(1),
+        ),
     }
 }
 

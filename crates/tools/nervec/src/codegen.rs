@@ -138,32 +138,27 @@ fn type_contains_untrusted(
     records: &BTreeMap<&str, &crate::ast::RecordDef>,
 ) -> bool {
     let mut visited = BTreeSet::new();
-    type_contains_untrusted_inner(ty, records, &mut visited)
-}
-
-fn type_contains_untrusted_inner<'a>(
-    ty: &'a TypeExpr,
-    records: &BTreeMap<&'a str, &'a crate::ast::RecordDef>,
-    visited: &mut BTreeSet<&'a str>,
-) -> bool {
-    match ty {
-        TypeExpr::Untrusted(_) => true,
-        TypeExpr::Option(inner)
-        | TypeExpr::Page(inner)
-        | TypeExpr::List(inner)
-        | TypeExpr::Map(inner)
-        | TypeExpr::Epistemic(inner) => type_contains_untrusted_inner(inner, records, visited),
-        TypeExpr::Named(n) => {
-            if !visited.insert(n.as_str()) {
-                return false;
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            TypeExpr::Untrusted(_) => return true,
+            TypeExpr::Option(inner)
+            | TypeExpr::Page(inner)
+            | TypeExpr::List(inner)
+            | TypeExpr::Map(inner)
+            | TypeExpr::Epistemic(inner) => stack.push(inner),
+            TypeExpr::Named(n) => {
+                if visited.insert(n.as_str())
+                    && let Some(rec) = records.get(n.as_str())
+                {
+                    for field in &rec.fields {
+                        stack.push(&field.ty);
+                    }
+                }
             }
-            records.get(n.as_str()).is_some_and(|r| {
-                r.fields
-                    .iter()
-                    .any(|f| type_contains_untrusted_inner(&f.ty, records, visited))
-            })
         }
     }
+    false
 }
 
 fn to_pascal_case(name: &str) -> String {
@@ -1079,9 +1074,15 @@ pub fn write_bundle(bundle: &GeneratedBundle, out_dir: &Path) -> Result<(), Stri
     for name in REQUIRED_EIGHT_ARTIFACTS {
         let dest = out_dir.join(name);
         fs::File::create_new(&dest)
-            .and_then(|mut file| file.write_all(bundle.files[name].as_bytes()))
+            .and_then(|mut file| {
+                file.write_all(bundle.files[name].as_bytes())?;
+                file.sync_all()
+            })
             .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
     }
+    fs::File::open(out_dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("failed to sync output directory {}: {e}", out_dir.display()))?;
     Ok(())
 }
 

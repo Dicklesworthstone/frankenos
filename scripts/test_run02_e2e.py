@@ -4,8 +4,9 @@
 Differentially compares compiled `fos-utils` against live GNU coreutils (`gnu_reference`; a host
 without them did not run the suite) (symlink-tree
 copy identity, head/tail/sort/uniq/cut/wc/sha256sum boundaries), verifies Appendix D failure
-envelopes on malformed robot requests for all 21 utilities, and verifies SSH forwarding refusal
-on both `fos-sshd` and `openssh` reference profiles.
+envelopes on malformed robot requests for all 21 utilities, and verifies that `fos-utils ssh`
+refuses with `SSH_TRANSPORT_UNAVAILABLE` (exit 15) stating no connection was made while live
+transport (`fos-3l7v`) is unimplemented.
 
 Invocation:
   python3 -IB scripts/test_run02_e2e.py --bin <path-to-fos-utils>
@@ -187,41 +188,68 @@ def main(argv: list[str] | None = None) -> int:
             "replay_cmd": "fos-utils <util> --json --malformed-robot-request",
         })
 
-        # 4. fos-3l7v: SSH login succeeds on both reference servers; ungranted -L port forward refused on each
+        # 4. fos-3l7v: `fos-utils ssh` has no live transport yet and must refuse (exit 15) without claiming a connection
         for srv in ("fos-sshd", "openssh"):
             step += 1
             t0 = time.monotonic()
-            p_ok = run_cmd([str(bin_path), "ssh", "--json", "--server", srv, "--principal", "alice"])
-            p_deny = run_cmd([str(bin_path), "ssh", "--json", "--server", srv, "--principal", "alice", "-L", "9000"])
+            p_plain = run_cmd([str(bin_path), "ssh", "--server", srv, "--principal", "alice"])
+            p_json = run_cmd([str(bin_path), "ssh", "--json", "--server", srv, "--principal", "alice"])
+            p_fwd = run_cmd([
+                str(bin_path), "ssh", "--json", "--server", srv, "--principal", "alice",
+                "-L", "9000", "--allow-forward",
+            ])
             div = None
-            try:
-                ok_env = json.loads(p_ok.stdout.decode("utf-8", "replace"))
-                deny_env = json.loads(p_deny.stdout.decode("utf-8", "replace"))
-            except ValueError:
-                ok_env, deny_env = None, None
-                div = "unparseable ssh json"
-            if div is None:
-                deny_err = deny_env.get("error") if isinstance(deny_env, dict) else None
-                if not isinstance(ok_env, dict) or p_ok.returncode != 0 or ok_env.get("ok") is not True:
-                    div = f"ssh login failed on {srv}"
-                elif (
-                    not isinstance(deny_env, dict)
-                    or not isinstance(deny_err, dict)
-                    or p_deny.returncode != 3
-                    or deny_err.get("code") != "FORWARDING_CAPABILITY_REQUIRED"
-                ):
-                    div = f"ssh ungranted forward not refused on {srv}"
+            plain_out = p_plain.stdout.decode("utf-8", "replace")
+            plain_err = p_plain.stderr.decode("utf-8", "replace")
+            json_out = p_json.stdout.decode("utf-8", "replace")
+            json_err = p_json.stderr.decode("utf-8", "replace")
+            fwd_out = p_fwd.stdout.decode("utf-8", "replace")
+            fwd_err = p_fwd.stderr.decode("utf-8", "replace")
+            if "connected=" in plain_out or "connected=" in json_out or "connected=" in fwd_out:
+                div = f"ssh falsely claimed a connection on {srv}"
+            elif p_plain.returncode != 15 or plain_out != "" or "no connection was made" not in plain_err:
+                div = f"ssh plain refusal mismatch on {srv}: rc={p_plain.returncode} out={plain_out!r} err={plain_err!r}"
+            else:
+                try:
+                    json_env = json.loads(json_out)
+                    fwd_env = json.loads(fwd_out)
+                except ValueError:
+                    json_env, fwd_env = None, None
+                    div = f"unparseable ssh json on {srv}"
+                if div is None:
+                    for label, proc, env_obj, err_s in (
+                        ("login", p_json, json_env, json_err),
+                        ("forward", p_fwd, fwd_env, fwd_err),
+                    ):
+                        err_obj = env_obj.get("error") if isinstance(env_obj, dict) else None
+                        msg = err_obj.get("message") if isinstance(err_obj, dict) else ""
+                        if (
+                            not isinstance(env_obj, dict)
+                            or proc.returncode != 15
+                            or env_obj.get("ok") is not False
+                            or not isinstance(err_obj, dict)
+                            or err_obj.get("code") != "SSH_TRANSPORT_UNAVAILABLE"
+                            or "no connection was made" not in str(msg)
+                            or "no connection was made" not in err_s
+                        ):
+                            div = f"ssh {label} did not return typed refusal on {srv}: rc={proc.returncode} env={env_obj!r}"
+                            break
             events.append({
                 "run": run_id,
                 "attempt": "attempt-1",
                 "step": step,
-                "case": f"fos-3l7v:ssh-{srv}",
+                "case": f"fos-3l7v:ssh-{srv}-refusal",
                 "evidence_class": "Hosted",
-                "expected": {"login_ok": True, "forward_refused": True},
-                "observed": {"login_rc": p_ok.returncode, "forward_rc": p_deny.returncode},
+                "expected": {"plain_rc": 15, "json_rc": 15, "forward_rc": 15, "claimed_connection": False},
+                "observed": {
+                    "plain_rc": p_plain.returncode,
+                    "json_rc": p_json.returncode,
+                    "forward_rc": p_fwd.returncode,
+                    "claimed_connection": ("connected=" in plain_out) or ("connected=" in json_out) or ("connected=" in fwd_out),
+                },
                 "first_divergence": div,
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
-                "replay_cmd": f"fos-utils ssh --json --server {srv} -L 9000",
+                "replay_cmd": f"fos-utils ssh --json --server {srv} --principal alice",
             })
 
     failed = sum(1 for e in events if e["first_divergence"] is not None)

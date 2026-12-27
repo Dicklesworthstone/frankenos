@@ -1,8 +1,9 @@
-//! Pure-Rust native `fos-ssh-client` policy & capability engine (`RUN.02 G3`, `fos-3l7v`, `plan §13.9`).
+//! Pure-Rust in-memory `fos-ssh-client` policy & capability model (`RUN.02 G3`, `fos-3l7v`, `plan §13.9`).
 //!
-//! Enforces public-key-only authentication (including `sk-*` presence verification),
+//! Models public-key-only authentication (including `sk-*` presence verification),
 //! `ControlMaster` channel multiplexing, request cancellation, and capability-gated
-//! port forwarding against both `fos-sshd` and pinned OpenSSH server profiles.
+//! port forwarding against `fos-sshd` and pinned OpenSSH server profiles without
+//! opening a network socket.
 #![forbid(unsafe_code)]
 
 use crate::sha256::sha256_hex;

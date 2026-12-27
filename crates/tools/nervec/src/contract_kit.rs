@@ -7,7 +7,7 @@
 
 use crate::hosted::{LabFault, LabTransport, start_lease_sample};
 use crate::json::{JsonValue, decode_strict_u64, parse_json};
-use crate::parser::parse_and_validate;
+use crate::parser::{MAX_SOURCE_BYTES, parse_and_validate_bytes};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1123,9 +1123,13 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
     for entry in entries {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.extension().and_then(|e| e.to_str()) == Some("nerve") {
-            let src = fs::read_to_string(&path)
+            let file = fs::File::open(&path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            let iface = parse_and_validate(&src).map_err(|e| {
+            let mut bytes = Vec::new();
+            file.take((MAX_SOURCE_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let iface = parse_and_validate_bytes(&bytes).map_err(|e| {
                 format!(
                     "interface {} failed FOS-INV-21 check: {e:?}",
                     path.display()

@@ -878,6 +878,369 @@ fn fos_3l7v_ssh_client_logs_into_both_servers_and_refuses_ungranted_port_forward
 }
 
 #[test]
+fn fos_utils_ssh_cli_refuses_without_claiming_connection() {
+    for server in ["fos-sshd", "openssh"] {
+        // Plain mode must refuse (exit 15 = unsupported) and never print `connected=`.
+        let text = run_utility(
+            "ssh",
+            &[
+                "--server".into(),
+                server.into(),
+                "--principal".into(),
+                "alice".into(),
+            ],
+            None,
+        );
+        assert_eq!(
+            text.exit_code, 15,
+            "ssh ({server}) must refuse with exit 15 (unsupported)"
+        );
+        assert!(
+            text.stdout.is_empty() && !text.stdout.contains("connected="),
+            "ssh ({server}) must not print a fake connection banner: {:?}",
+            text.stdout
+        );
+        assert!(
+            text.stderr.contains("no connection was made"),
+            "ssh ({server}) stderr must state that no connection was made: {:?}",
+            text.stderr
+        );
+
+        // JSON robot mode must emit a parseable Appendix D refusal envelope with ok:false.
+        let robot = run_utility(
+            "ssh",
+            &[
+                "--json".into(),
+                "--server".into(),
+                server.into(),
+                "--principal".into(),
+                "alice".into(),
+            ],
+            None,
+        );
+        assert_eq!(robot.exit_code, 15);
+        assert!(
+            robot.stdout.starts_with('{')
+                && robot.stdout.contains("\"ok\":false")
+                && robot
+                    .stdout
+                    .contains("\"code\":\"SSH_TRANSPORT_UNAVAILABLE\"")
+                && robot.stdout.contains("no connection was made")
+                && !robot.stdout.contains("connected="),
+            "ssh --json ({server}) must return typed refusal envelope: {:?}",
+            robot.stdout
+        );
+        assert!(robot.stderr.contains("no connection was made"));
+
+        // Port-forwarding flags (with or without --allow-forward) must also refuse as
+        // unimplemented transport rather than claiming a login or open forward.
+        let fwd = run_utility(
+            "ssh",
+            &[
+                "--json".into(),
+                "--server".into(),
+                server.into(),
+                "--principal".into(),
+                "alice".into(),
+                "-L".into(),
+                "9000".into(),
+                "--allow-forward".into(),
+            ],
+            None,
+        );
+        assert_eq!(fwd.exit_code, 15);
+        assert!(
+            fwd.stdout.contains("\"ok\":false")
+                && fwd
+                    .stdout
+                    .contains("\"code\":\"SSH_TRANSPORT_UNAVAILABLE\"")
+                && !fwd.stdout.contains("connected="),
+            "ssh -L --allow-forward ({server}) must refuse without claiming a connection: {:?}",
+            fwd.stdout
+        );
+    }
+
+    // Usage errors still fail closed with exit 2 / USAGE_ERROR before transport refusal.
+    let bad_server = run_utility(
+        "ssh",
+        &["--json".into(), "--server".into(), "bogus".into()],
+        None,
+    );
+    assert_eq!(bad_server.exit_code, 2);
+    assert!(
+        bad_server.stdout.contains("\"ok\":false")
+            && bad_server.stdout.contains("\"code\":\"USAGE_ERROR\"")
+    );
+}
+
+#[test]
+fn fos_utils_item2_honesty_truncation_dry_run_stat_and_stdout_write_failure() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+
+    let root = env::temp_dir().join(format!("fos-run02-item2-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("mkdir item2 root");
+
+    // 1. Plain-mode `--limit` truncation must disclose truncation on stderr instead of cutting silently.
+    let ls_dir = root.join("ls_dir");
+    fs::create_dir_all(&ls_dir).expect("mkdir ls_dir");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(ls_dir.join(name), format!("{name}\n")).expect("write file");
+    }
+    let cut_ls = run_utility(
+        "ls",
+        &["--limit".into(), "1".into(), ls_dir.display().to_string()],
+        None,
+    );
+    assert_eq!(cut_ls.exit_code, 0);
+    assert_eq!(cut_ls.stdout, "a.txt\n");
+    assert!(
+        cut_ls
+            .stderr
+            .contains("output truncated to 1 of 3 rows (--limit)"),
+        "plain --limit must disclose truncation on stderr, got: {:?}",
+        cut_ls.stderr
+    );
+
+    // Untruncated `--limit` must leave stderr empty.
+    let full_ls = run_utility(
+        "ls",
+        &["--limit".into(), "5".into(), ls_dir.display().to_string()],
+        None,
+    );
+    assert_eq!(full_ls.exit_code, 0);
+    assert!(full_ls.stderr.is_empty());
+
+    // Utilities that previously ignored `--limit` (`stat`, `wc`, `sha256sum`, `du`) must honor it.
+    let f1 = ls_dir.join("a.txt").display().to_string();
+    let f2 = ls_dir.join("b.txt").display().to_string();
+    let limit_cases: &[(&str, &[&str])] = &[
+        ("stat", &[f1.as_str(), f2.as_str()]),
+        ("wc", &["-l", f1.as_str(), f2.as_str()]),
+        ("sha256sum", &[f1.as_str(), f2.as_str()]),
+        ("du", &[f1.as_str(), f2.as_str()]),
+    ];
+    for &(util, extra) in limit_cases {
+        let mut args = vec!["--json".to_string(), "--limit".to_string(), "1".to_string()];
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        let r = run_utility(util, &args, None);
+        assert_eq!(r.exit_code, 0, "{util} failed: {}", r.stderr);
+        assert!(
+            r.stdout.contains("\"truncated\":true"),
+            "{util} must honor --limit and mark truncated:true: {}",
+            r.stdout
+        );
+    }
+
+    // 2. `mkdir --dry-run` must validate missing parent, existing path, and non-dir ancestor.
+    let missing_parent_sub = root.join("no_such_parent/sub");
+    let mk_bad_parent = run_utility(
+        "mkdir",
+        &["--dry-run".into(), missing_parent_sub.display().to_string()],
+        None,
+    );
+    assert_eq!(
+        mk_bad_parent.exit_code, 1,
+        "mkdir --dry-run with missing parent must fail"
+    );
+
+    let mk_exists = run_utility(
+        "mkdir",
+        &["--dry-run".into(), ls_dir.display().to_string()],
+        None,
+    );
+    assert_eq!(
+        mk_exists.exit_code, 1,
+        "mkdir --dry-run on existing dir without -p must fail"
+    );
+
+    let file_ancestor_sub = ls_dir.join("a.txt/sub");
+    let mk_file_anc = run_utility(
+        "mkdir",
+        &[
+            "-p".into(),
+            "--dry-run".into(),
+            file_ancestor_sub.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(
+        mk_file_anc.exit_code, 1,
+        "mkdir -p --dry-run under regular file must fail"
+    );
+
+    let valid_new_dir = root.join("planned_dir");
+    let mk_ok = run_utility(
+        "mkdir",
+        &["--dry-run".into(), valid_new_dir.display().to_string()],
+        None,
+    );
+    assert_eq!(mk_ok.exit_code, 0);
+    assert!(
+        !valid_new_dir.exists(),
+        "mkdir --dry-run must not create dir"
+    );
+
+    // 3. `ln --dry-run` must validate missing hard-link source, dir hard-link, existing dst, missing parent.
+    let missing_src = root.join("does_not_exist");
+    let link_dst = root.join("new_link");
+    assert_eq!(
+        run_utility(
+            "ln",
+            &[
+                "--dry-run".into(),
+                missing_src.display().to_string(),
+                link_dst.display().to_string(),
+            ],
+            None,
+        )
+        .exit_code,
+        1,
+        "hard-link ln --dry-run on missing source must fail"
+    );
+    assert_eq!(
+        run_utility(
+            "ln",
+            &[
+                "--dry-run".into(),
+                ls_dir.display().to_string(),
+                link_dst.display().to_string(),
+            ],
+            None,
+        )
+        .exit_code,
+        1,
+        "hard-link ln --dry-run on directory must fail"
+    );
+    assert_eq!(
+        run_utility(
+            "ln",
+            &["-s".into(), "--dry-run".into(), "target".into(), f1.clone(),],
+            None,
+        )
+        .exit_code,
+        1,
+        "ln -s --dry-run onto existing destination must fail"
+    );
+    assert_eq!(
+        run_utility(
+            "ln",
+            &[
+                "-s".into(),
+                "--dry-run".into(),
+                "target".into(),
+                missing_parent_sub.display().to_string(),
+            ],
+            None,
+        )
+        .exit_code,
+        1,
+        "ln -s --dry-run with missing parent must fail"
+    );
+    let ln_ok = run_utility(
+        "ln",
+        &[
+            "-s".into(),
+            "--dry-run".into(),
+            "target".into(),
+            link_dst.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(ln_ok.exit_code, 0);
+    assert!(!link_dst.exists(), "ln --dry-run must not create link");
+
+    // 4. `stat` and `find -type f` must not misclassify Unix domain sockets as regular files.
+    let sock_dir = PathBuf::from(format!("/tmp/fos-u-sock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sock_dir);
+    fs::create_dir_all(&sock_dir).expect("mkdir sock_dir");
+    let sock_path = sock_dir.join("s.sock");
+    let _listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let stat_sock = run_utility("stat", &[sock_path.display().to_string()], None);
+    assert_eq!(stat_sock.exit_code, 0);
+    assert!(
+        stat_sock.stdout.contains("kind=socket") && !stat_sock.stdout.contains("kind=file"),
+        "stat must classify Unix socket accurately, got: {:?}",
+        stat_sock.stdout
+    );
+    let find_files = run_utility(
+        "find",
+        &[sock_dir.display().to_string(), "-type".into(), "f".into()],
+        None,
+    );
+    assert_eq!(find_files.exit_code, 0);
+    assert!(
+        !find_files.stdout.contains("s.sock"),
+        "find -type f must not list Unix sockets as regular files: {:?}",
+        find_files.stdout
+    );
+    let _ = fs::remove_dir_all(&sock_dir);
+
+    // 5. Failed stdout write/flush must exit non-zero cleanly (never silent exit 0 or panic 101).
+    let bin = env!("CARGO_BIN_EXE_fos-utils");
+    for payload in [b"a".as_slice(), b"a\n".as_slice()] {
+        let (pipe_r, pipe_w) = std::io::pipe().expect("create pipe");
+        drop(pipe_r);
+        let mut child = Command::new(bin)
+            .args(["tr", "a", "b"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(pipe_w))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fos-utils with closed stdout pipe");
+        child
+            .stdin
+            .as_mut()
+            .expect("child stdin")
+            .write_all(payload)
+            .expect("write stdin");
+        drop(child.stdin.take());
+        let out = child.wait_with_output().expect("wait fos-utils");
+        let err_text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "broken stdout pipe must exit 1 (not 0 or panic 101), stderr={err_text:?}"
+        );
+        assert!(
+            err_text.contains("stdout write failed"),
+            "expected stdout write failure diagnostic, got: {err_text:?}"
+        );
+    }
+    if let Ok(full_dev) = fs::OpenOptions::new().write(true).open("/dev/full") {
+        let mut child = Command::new(bin)
+            .args(["tr", "a", "b"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(full_dev))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fos-utils with /dev/full stdout");
+        child
+            .stdin
+            .as_mut()
+            .expect("child stdin")
+            .write_all(b"a")
+            .expect("write stdin");
+        drop(child.stdin.take());
+        let out = child.wait_with_output().expect("wait fos-utils /dev/full");
+        let err_text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "/dev/full stdout must exit 1 (not 0 or panic 101), stderr={err_text:?}"
+        );
+        assert!(
+            err_text.contains("stdout write failed"),
+            "expected /dev/full stdout write failure diagnostic, got: {err_text:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn fos_lhhz_python_e2e_harness_passes() {
     let bin = env::var("FOS_TEST_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-utils").to_string());

@@ -430,6 +430,8 @@ ISOLATED = {
                 "fos_zckc7_25_the_warnings_of_the_plane_reach_the_caller",
                 "fos_zckc7_4_every_command_can_name_a_deadline",
                 "fos_zckc7_6_the_plane_is_built_from_these_definitions",
+                "nervec_item2_lost_mutation_reply_invalid_flags_and_stdout_failure",
+                "nervec_item3_parser_hostile_inputs_linear_bounded_and_fail_closed",
             ],
             "agt01_e2e": ["agt01_e2e_harness_passes_all_23_cases"],
             "agt14": [
@@ -2121,6 +2123,8 @@ ISOLATED = {
                 "fos_rviv_malformed_robot_request_returns_parseable_envelope_with_stderr_diagnostics",
                 "fos_3l7v_ssh_client_logs_into_both_servers_and_refuses_ungranted_port_forwarding",
                 "fos_lhhz_python_e2e_harness_passes",
+                "fos_utils_ssh_cli_refuses_without_claiming_connection",
+                "fos_utils_item2_honesty_truncation_dry_run_stat_and_stdout_write_failure",
             ],
         },
     ),

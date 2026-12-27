@@ -5238,3 +5238,508 @@ fn fos_zckc7_6_the_plane_is_built_from_these_definitions() {
         }
     }
 }
+
+#[test]
+fn nervec_item2_lost_mutation_reply_invalid_flags_and_stdout_failure() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_nervec");
+    let iface = parse_and_validate(LEASE_NERVE).expect("parse lease.nerve");
+    let bundle = generate_bundle(&iface, LEASE_NERVE);
+    let bundle_dir = temp_dir("item2-mcp-bundle");
+    write_bundle(&bundle, &bundle_dir).expect("write bundle");
+
+    // 1. Real Unix socket peer that reads a dispatched mutation frame and closes without replying.
+    let drop_sock = socket_dir("item2-drop").join("drop.sock");
+    let drop_listener = UnixListener::bind(&drop_sock).expect("bind drop listener");
+    let drop_server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (stream, _) = drop_listener.accept().expect("accept client");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read dispatched frame");
+        }
+    });
+
+    // (a) `approve-challenge` lost reply after dispatch must exit 11 (unknown_outcome), never 7.
+    let app_drop = Command::new(bin)
+        .args([
+            "approve-challenge",
+            "--socket",
+            drop_sock.to_str().expect("sock utf8"),
+            "--challenge-id",
+            "chg-0001",
+            "--decision",
+            "approve",
+        ])
+        .output()
+        .expect("run approve-challenge on drop sock");
+    assert_eq!(
+        app_drop.status.code(),
+        Some(11),
+        "approve-challenge lost reply must exit 11 (unknown_outcome), stderr={}",
+        String::from_utf8_lossy(&app_drop.stderr)
+    );
+    let app_drop_env =
+        parse_json(String::from_utf8_lossy(&app_drop.stdout).trim()).expect("parse drop env");
+    validate_agent_envelope(&app_drop_env, &[]).expect("valid Appendix D unknown_outcome");
+    assert_eq!(app_drop_env.get("ok"), Some(&JsonValue::Bool(false)));
+    assert_eq!(
+        app_drop_env
+            .get("error")
+            .and_then(|e| e.get("class"))
+            .and_then(JsonValue::as_str),
+        Some("unknown_outcome")
+    );
+    assert_eq!(
+        app_drop_env
+            .get("error")
+            .and_then(|e| e.get("wrote"))
+            .and_then(JsonValue::as_str),
+        Some("unknown")
+    );
+    assert_eq!(
+        app_drop_env
+            .get("error")
+            .and_then(|e| e.get("retryable"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // (b) `mcp-call` lost reply on non-acquire/revoke mutating tools (`fos_lease_approve_challenge`,
+    //     `fos_lease_compact`) must exit 11 (`wrote=unknown`, `retryable=false`), never 7 (`wrote=none`).
+    for (tool_name, arguments_json) in [
+        (
+            "fos_lease_approve_challenge",
+            r#"{"challenge_id":"chg-0001","decision":"approve"}"#,
+        ),
+        ("fos_lease_compact", r#"{}"#),
+    ] {
+        let mut child = Command::new(bin)
+            .args([
+                "mcp-call",
+                "--bundle",
+                bundle_dir.to_str().expect("bundle utf8"),
+                "--socket",
+                drop_sock.to_str().expect("sock utf8"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp-call");
+        let rpc = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool_name}","arguments":{arguments_json},"context":{{"principal":"warden/HumanReviewer","grants":["warden(approve)","warden(compact)"]}}}}}}"#
+        );
+        child
+            .stdin
+            .as_mut()
+            .expect("mcp stdin")
+            .write_all(rpc.as_bytes())
+            .expect("write rpc");
+        drop(child.stdin.take());
+        let out = child.wait_with_output().expect("wait mcp-call");
+        assert_eq!(
+            out.status.code(),
+            Some(11),
+            "mcp-call {tool_name} lost reply must exit 11, stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rpc_resp =
+            parse_json(String::from_utf8_lossy(&out.stdout).trim()).expect("parse mcp json");
+        let structured = rpc_resp
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .expect("structuredContent");
+        validate_agent_envelope(structured, &[]).expect("valid MCP unknown_outcome envelope");
+        assert_eq!(
+            structured
+                .get("error")
+                .and_then(|e| e.get("wrote"))
+                .and_then(JsonValue::as_str),
+            Some("unknown")
+        );
+        assert_eq!(
+            structured
+                .get("error")
+                .and_then(|e| e.get("retryable"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+    }
+    drop_server.join().expect("join drop server");
+
+    // 2. `approve-challenge` must refuse an unverified/mismatched-digest reply with exit 11.
+    let forge_sock = socket_dir("item2-forge").join("forge.sock");
+    let forge_listener = UnixListener::bind(&forge_sock).expect("bind forge listener");
+    let forge_server = std::thread::spawn(move || {
+        let (mut stream, _) = forge_listener.accept().expect("accept forged");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read forged request");
+        let forged = r#"{"commands":[],"data":{"challenge_id":"chg-0001","decision":"approve","expires_ms":"60000"},"meta":{"anchor":"hosted-live-cut-1","embedding":"Hosted","principal":"warden/HumanReviewer","request_digest":"forged-digest","request_id":"req-000001","schema":"fos.lease.approve_challenge.v1","surface":"cli"},"ok":true,"tool_version":"nervec-hosted-sample/0.1.0","warnings":[]}"#;
+        stream
+            .write_all(format!("{forged}\n").as_bytes())
+            .expect("write forged reply");
+    });
+    let app_forged = Command::new(bin)
+        .args([
+            "approve-challenge",
+            "--socket",
+            forge_sock.to_str().expect("forge utf8"),
+            "--challenge-id",
+            "chg-0001",
+            "--decision",
+            "approve",
+        ])
+        .output()
+        .expect("run approve-challenge against forged peer");
+    assert_eq!(
+        app_forged.status.code(),
+        Some(11),
+        "approve-challenge must refuse mismatched-digest reply with exit 11"
+    );
+    let forged_env =
+        parse_json(String::from_utf8_lossy(&app_forged.stdout).trim()).expect("parse forged env");
+    assert_eq!(
+        forged_env
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("UNVERIFIED_MUTATION_REPLY")
+    );
+    forge_server.join().expect("join forge server");
+
+    // 3. Invalid or missing flag values in `approve-challenge` and `wait-child` must exit 2
+    //    instead of silently falling back to defaults.
+    let bad_flag_cases: &[&[&str]] = &[
+        &[
+            "approve-challenge",
+            "--socket",
+            "/tmp/nonexistent-nervec-item2.sock",
+            "--challenge-id",
+            "chg-1",
+            "--decision",
+            "approve",
+            "--epoch",
+            "bogus",
+        ],
+        &[
+            "approve-challenge",
+            "--socket",
+            "/tmp/nonexistent-nervec-item2.sock",
+            "--challenge-id",
+            "chg-1",
+            "--decision",
+            "approve",
+            "--epoch",
+            "0",
+        ],
+        &[
+            "approve-challenge",
+            "--socket",
+            "/tmp/nonexistent-nervec-item2.sock",
+            "--challenge-id",
+            "chg-1",
+            "--decision",
+            "approve",
+            "--approver",
+        ],
+        &["wait-child", "--timeout-ms", "bogus", "--", "/bin/true"],
+    ];
+    for &bad_args in bad_flag_cases {
+        let out = Command::new(bin)
+            .args(bad_args)
+            .output()
+            .expect("run bad flag check");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "invalid flags {bad_args:?} must exit 2, got {:?} stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 4. Unwritable stdout (closed pipe) must exit 16 cleanly (never 0 and never panic 101).
+    let parse_dir = temp_dir("item2-ro-stdout");
+    let nerve_file = parse_dir.join("lease.nerve");
+    fs::write(&nerve_file, LEASE_NERVE).expect("write lease.nerve");
+    let (pipe_r, pipe_w) = std::io::pipe().expect("create pipe");
+    drop(pipe_r);
+    let ro_out = Command::new(bin)
+        .args(["parse", nerve_file.to_str().expect("nerve utf8")])
+        .stdout(Stdio::from(pipe_w))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run nervec parse with closed stdout pipe");
+    let ro_err = String::from_utf8_lossy(&ro_out.stderr);
+    assert_eq!(
+        ro_out.status.code(),
+        Some(16),
+        "broken stdout pipe must exit 16 cleanly, stderr={ro_err:?}"
+    );
+    assert!(
+        ro_err.contains("stdout write failed"),
+        "expected stdout write failure diagnostic, got: {ro_err:?}"
+    );
+}
+
+#[test]
+fn nervec_item3_parser_hostile_inputs_linear_bounded_and_fail_closed() {
+    use nervec::parser::{MAX_SOURCE_BYTES, parse_and_validate_bytes};
+
+    // 1. Long string literal (150 KiB) must lex in linear O(N) time (formerly O(N^2) tail UTF-8 rescan).
+    let long_lit = "a".repeat(150_000);
+    let long_str_src = format!(
+        "interface fos.longstr@1;\nservice S {{\n  method echo(msg: Text = \"{long_lit}\") -> Text {{\n    effect R0;\n  }}\n}}\n"
+    );
+    let t0 = std::time::Instant::now();
+    let long_iface =
+        parse_and_validate(&long_str_src).expect("150 KiB string default must parse cleanly");
+    assert_eq!(
+        long_iface.services[0].methods[0].params[0]
+            .default_value
+            .as_deref(),
+        Some(long_lit.as_str())
+    );
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "150 KiB string literal took {:?} (quadratic regression?)",
+        t0.elapsed()
+    );
+
+    // 2. Deep chain of 5,000 records must traverse iteratively without stack overflow
+    //    in both `validate_interface` (capability handles) and `generate_bundle` (untrusted fields).
+    let mut chain_src = String::from("interface fos.chain@1;\n");
+    for idx in 0..4_999 {
+        chain_src.push_str(&format!("record R{idx} {{ next: R{} }}\n", idx + 1));
+    }
+    chain_src.push_str("record R4999 { h: DirHandle, u: Untrusted<Text> }\n");
+    let missing_cap_src = format!(
+        "{chain_src}service S {{\n  method mutate(arg: R0) -> R0 {{\n    effect R1;\n  }}\n}}\n"
+    );
+    let diags = parse_and_validate(&missing_cap_src)
+        .expect_err("deep capability handle without requires must be detected");
+    assert!(
+        diags.iter().any(|d| d.code == "MissingCapabilityRight"),
+        "expected MissingCapabilityRight across 5,000-record chain, got {diags:?}"
+    );
+    let ok_chain_src = format!(
+        "{chain_src}service S {{\n  method mutate(arg: R0) -> R0 {{\n    effect R1;\n    requires arg: dir(write);\n  }}\n}}\n"
+    );
+    let chain_iface =
+        parse_and_validate(&ok_chain_src).expect("5,000-record chain with requires must validate");
+    let chain_bundle = generate_bundle(&chain_iface, &ok_chain_src);
+    assert!(
+        chain_bundle.files["confused_deputy.json"].contains("FOS-INV-38"),
+        "iterative untrusted traversal must find Untrusted<Text> across 5,000-record chain"
+    );
+
+    // 3. Deep type nesting (> 64) fails closed cleanly with TypeNestingLimit.
+    let deep_opt = format!(
+        "interface fos.deep@1;\nservice S {{\n  method m(x: {}Text{}) -> Text {{ effect R0; }}\n}}\n",
+        "Option<".repeat(70),
+        ">".repeat(70)
+    );
+    let deep_err = parse_and_validate(&deep_opt).expect_err("70-deep Option<> must fail");
+    assert!(deep_err.iter().any(|d| d.code == "TypeNestingLimit"));
+    let deep_list = format!(
+        "interface fos.deep@1;\nservice S {{\n  method m(x: {}Text{}) -> Text {{ effect R0; }}\n}}\n",
+        "[".repeat(70),
+        "]".repeat(70)
+    );
+    let list_err = parse_and_validate(&deep_list).expect_err("70-deep [] must fail");
+    assert!(list_err.iter().any(|d| d.code == "TypeNestingLimit"));
+
+    // 4. Numbers at limits: major versions and typed parameter defaults.
+    for bad_major in [
+        "interface fos.lim@0;\nservice S { method m() -> bool { effect R0; } }\n",
+        "interface fos.lim@01;\nservice S { method m() -> bool { effect R0; } }\n",
+        "interface fos.lim@4294967296;\nservice S { method m() -> bool { effect R0; } }\n",
+        "interface fos.lim@1abc;\nservice S { method m() -> bool { effect R0; } }\n",
+    ] {
+        let errs = parse_and_validate(bad_major)
+            .expect_err(&format!("invalid major must fail: {bad_major}"));
+        assert!(
+            errs.iter().any(|d| d.code == "InvalidMajorVersion"),
+            "expected InvalidMajorVersion for `{bad_major}`, got {errs:?}"
+        );
+    }
+    let max_major = parse_and_validate(
+        "interface fos.lim@4294967295;\nservice S { method m() -> bool { effect R0; } }\n",
+    )
+    .expect("u32::MAX major version should be accepted");
+    assert_eq!(max_major.major, u32::MAX);
+
+    for bad_param in [
+        "x: u8 = 256",
+        "x: u32 = 4294967296",
+        "x: u64 = 18446744073709551616",
+        "x: u64 = 01",
+        "x: u64 = 1abc",
+        "x: bool = 123",
+        "x: Duration = 0s",
+        "x: Duration = 99999999999999999999999d",
+    ] {
+        let src = format!(
+            "interface fos.def@1;\nservice S {{ method m({bad_param}) -> bool {{ effect R0; }} }}\n"
+        );
+        let errs = parse_and_validate(&src)
+            .expect_err(&format!("invalid default `{bad_param}` must fail"));
+        assert!(
+            errs.iter().any(|d| d.code == "InvalidDefaultValue"),
+            "expected InvalidDefaultValue for `{bad_param}`, got {errs:?}"
+        );
+    }
+    let ok_limits = parse_and_validate(
+        "interface fos.def@1;\nservice S { method m(a: u8 = 255, b: u32 = 4294967295, c: u64 = 18446744073709551615, d: bool = true, e: Duration = 1ms) -> bool { effect R0; } }\n",
+    )
+    .expect("valid boundary defaults must pass");
+    assert_eq!(ok_limits.services[0].methods[0].params.len(), 5);
+
+    // 5. Non-UTF-8 bytes, oversized inputs, embedded NUL, raw control chars, and non-ASCII chars.
+    let bad_utf8 = parse_and_validate_bytes(b"interface fos.x@1;\xff\xfe")
+        .expect_err("invalid UTF-8 must fail closed");
+    assert!(bad_utf8.iter().any(|d| d.code == "InvalidUtf8"));
+
+    let oversized = vec![b' '; MAX_SOURCE_BYTES + 1];
+    let over_err =
+        parse_and_validate_bytes(&oversized).expect_err("oversized source must fail closed");
+    assert!(over_err.iter().any(|d| d.code == "InputTooLarge"));
+
+    let nul_err =
+        parse_and_validate("interface fos.x@1;\0").expect_err("embedded NUL must fail closed");
+    assert!(nul_err.iter().any(|d| d.code == "NulByte"));
+
+    let ctrl_err = parse_and_validate(
+        "interface fos.x@1;\nservice S { method m(x: Text = \"a\x07b\") -> Text { effect R0; } }\n",
+    )
+    .expect_err("raw control byte in string literal must fail closed");
+    assert!(ctrl_err.iter().any(|d| d.code == "ControlCharInString"));
+
+    let non_ascii_err =
+        parse_and_validate("interface fos.x@1; é").expect_err("non-ASCII token must fail cleanly");
+    assert!(
+        non_ascii_err
+            .iter()
+            .any(|d| d.code == "UnexpectedChar" && d.message.contains('é'))
+    );
+
+    // 6. CLI commands (`parse`, `generate`, `check`, `method-table`) must read `.nerve` files
+    //    through bounded bytes + `parse_and_validate_bytes`, reporting `status: failed` with the
+    //    exact diagnostic code and exit 1 on invalid UTF-8 and files one byte over MAX_SOURCE_BYTES.
+    let cli_dir = temp_dir("nervec-item3-cli-bytes");
+    let bad_utf8_path = cli_dir.join("bad_utf8.nerve");
+    let over_path = cli_dir.join("over_limit.nerve");
+    let good_path = cli_dir.join("good.nerve");
+    let gen_out = cli_dir.join("gen_out");
+    fs::write(&bad_utf8_path, b"interface fos.x@1;\xff\xfe").expect("write bad utf8");
+    fs::write(&over_path, &oversized).expect("write oversized");
+    fs::write(
+        &good_path,
+        "interface fos.ok@1;\nservice S {\n  method ping() -> bool {\n    effect R0;\n  }\n}\n",
+    )
+    .expect("write good nerve");
+
+    let run_nervec = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
+            .args(args)
+            .output()
+            .expect("run nervec")
+    };
+    let assert_cli_diag = |label: &str, out: &std::process::Output, want_code: &str| {
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: expected exit 1, got {:?}\nstdout={}\nstderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = parse_json(String::from_utf8_lossy(&out.stdout).trim()).unwrap_or_else(|e| {
+            panic!(
+                "{label}: stdout not JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(
+            parsed.get("status").and_then(JsonValue::as_str),
+            Some("failed"),
+            "{label}: expected status=failed, got {parsed:?}"
+        );
+        let diags = parsed
+            .get("diagnostics")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_else(|| panic!("{label}: missing diagnostics array: {parsed:?}"));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.get("code").and_then(JsonValue::as_str) == Some(want_code)),
+            "{label}: expected diagnostic `{want_code}`, got {diags:?}"
+        );
+    };
+
+    let bad_s = bad_utf8_path.to_string_lossy().to_string();
+    let over_s = over_path.to_string_lossy().to_string();
+    let good_s = good_path.to_string_lossy().to_string();
+    let out_s = gen_out.to_string_lossy().to_string();
+
+    for (tag, path_s, want) in [
+        ("invalid-utf8", bad_s.as_str(), "InvalidUtf8"),
+        ("oversized", over_s.as_str(), "InputTooLarge"),
+    ] {
+        assert_cli_diag(
+            &format!("parse {tag}"),
+            &run_nervec(&["parse", path_s]),
+            want,
+        );
+        assert_cli_diag(
+            &format!("generate {tag}"),
+            &run_nervec(&["generate", path_s, "--out", &out_s]),
+            want,
+        );
+        assert_cli_diag(
+            &format!("check-new {tag}"),
+            &run_nervec(&["check", "--against", &good_s, path_s]),
+            want,
+        );
+        assert_cli_diag(
+            &format!("check-old {tag}"),
+            &run_nervec(&["check", "--against", path_s, &good_s]),
+            want,
+        );
+        let mt = run_nervec(&["method-table", path_s]);
+        assert_eq!(mt.status.code(), Some(1), "method-table {tag} must exit 1");
+        let mt_err = String::from_utf8_lossy(&mt.stderr);
+        assert!(
+            mt_err.contains(want),
+            "method-table {tag} stderr must name `{want}`, got: {mt_err}"
+        );
+    }
+
+    // Missing file still yields IO_ERROR / exit 2 (not confused with InvalidUtf8/InputTooLarge).
+    let missing_s = cli_dir
+        .join("does_not_exist.nerve")
+        .to_string_lossy()
+        .to_string();
+    let miss_out = run_nervec(&["parse", &missing_s]);
+    assert_eq!(miss_out.status.code(), Some(2));
+    let miss_json =
+        parse_json(String::from_utf8_lossy(&miss_out.stdout).trim()).expect("missing json");
+    assert_eq!(
+        miss_json.get("status").and_then(JsonValue::as_str),
+        Some("unavailable")
+    );
+    assert_eq!(
+        miss_json.get("code").and_then(JsonValue::as_str),
+        Some("IO_ERROR")
+    );
+
+    let _ = fs::remove_dir_all(&cli_dir);
+}
