@@ -5,6 +5,7 @@
 
 pub mod cx;
 pub mod kernel_profile;
+pub mod several;
 pub mod timer;
 
 use std::collections::BTreeMap;
@@ -503,9 +504,10 @@ pub struct Handle {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rights(u8);
+pub struct Rights(u16);
 
 impl Rights {
+    pub const NONE: Self = Self(0);
     pub const READ: Self = Self(1);
     pub const WRITE: Self = Self(2);
     pub const DUPLICATE: Self = Self(4);
@@ -514,8 +516,9 @@ impl Rights {
     pub const REHOME: Self = Self(32);
     pub const ALL: Self = Self(63);
 
+    /// Those that the steps in [`Op`] know.
     pub const fn bits(self) -> u8 {
-        self.0
+        (self.0 & Self::ALL.0) as u8
     }
 
     pub const fn with(self, extra: Self) -> Self {
@@ -549,6 +552,7 @@ pub struct State {
     pub entries: BTreeMap<usize, Entry>,
     pub generations: Vec<u64>,
     pub objects: Vec<Object>,
+    pub several: several::Several,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -635,10 +639,17 @@ pub enum Refusal {
     Stale,
     Revoked,
     Denied,
+    /// These four come only from the steps in [`several`].
+    NoTable,
+    NoSlot,
+    WrongKind,
+    TooDeep,
 }
 
 #[derive(Clone, Debug)]
 pub struct Model(State);
+
+use several::Member;
 
 impl Model {
     pub fn new(grant: u64) -> Self {
@@ -665,6 +676,7 @@ impl Model {
             entries: BTreeMap::new(),
             generations: Vec::new(),
             objects: Vec::new(),
+            several: several::Several::default(),
         })
     }
 
@@ -682,7 +694,9 @@ impl Model {
     }
 
     fn account(&self, id: Region) -> Result<&Account, Refusal> {
-        self.0.accounts.get(id).ok_or(Refusal::NoRegion)
+        let account = self.0.accounts.get(id);
+        let account = account.filter(|_| !self.0.several.gone.contains(&id));
+        account.ok_or(Refusal::NoRegion)
     }
 
     fn open(&self, id: Region) -> Result<(), Refusal> {
@@ -699,10 +713,13 @@ impl Model {
     }
 
     fn top(&self, home: Region) -> Option<usize> {
-        self.0
-            .guests
-            .iter()
-            .rposition(|g| g.active && g.home == home)
+        self.top_of(Member::first(home))
+    }
+
+    fn top_of(&self, who: Member) -> Option<usize> {
+        self.0.guests.iter().enumerate().rposition(|(id, g)| {
+            g.active && g.home == who.region && self.0.several.guest(id) == who.index
+        })
     }
 
     fn at_home(&self, id: Region) -> Result<(), Refusal> {
@@ -712,14 +729,19 @@ impl Model {
         Ok(())
     }
 
-    fn enter_guest(&mut self, home: Region, region: Region) -> Result<Reply, Refusal> {
+    fn enter_guest(
+        &mut self,
+        home: Region,
+        region: Region,
+        outer: Option<usize>,
+    ) -> Result<Reply, Refusal> {
         self.open(home)?;
         self.open(region)?;
         let target = self.account(region)?;
         if region == home || target.cpu_protected.is_none() {
             return Err(Refusal::Denied);
         }
-        if let Some(index) = self.top(home) {
+        if let Some(index) = outer {
             let outer = self.0.guests[index].region;
             self.open(outer)?;
             if target.parent != Some(outer) {
@@ -743,7 +765,11 @@ impl Model {
             .get(id.0)
             .filter(|g| g.active)
             .ok_or(Refusal::Stale)?;
-        if self.top(g.home) != Some(id.0) {
+        let who = Member {
+            region: g.home,
+            index: self.0.several.guest(id.0),
+        };
+        if self.top_of(who) != Some(id.0) {
             return Err(Refusal::Busy);
         }
         Ok(*g)
@@ -777,34 +803,28 @@ impl Model {
         }
     }
 
-    /// Project a new local charge or child guarantee before publishing it.
+    /// Project new local charges or child guarantees before publishing them.
     /// Transfer removes the source charge in the same projection. Only the
     /// part above a child's guarantee increases its parent's existing load.
-    fn check_memory(
-        &self,
-        dest: Region,
-        units: u64,
-        source: Option<Region>,
-    ) -> Result<(), Refusal> {
+    fn check_memory(&self, changes: &[(Region, i128)]) -> Result<(), Refusal> {
         let accounts = &self.0.accounts;
-        let mut load: Vec<u128> = accounts
+        let mut load: Vec<i128> = accounts
             .iter()
-            .map(|a| u128::from(a.memory_local))
+            .map(|a| i128::from(a.memory_local))
             .collect();
-        if let Some(owner) = source {
-            load[owner] -= 1;
+        for &(region, units) in changes {
+            load[region] += units;
         }
-        load[dest] += u128::from(units);
         // Children are always allocated after their parents.
         for (id, account) in accounts.iter().enumerate().rev() {
             if account.phase == Phase::Closed {
                 continue;
             }
-            if load[id] > u128::from(account.grant.memory_limit) {
+            if load[id] > i128::from(account.grant.memory_limit) {
                 return Err(Refusal::Exhausted);
             }
             if let Some(parent) = account.parent {
-                load[parent] += load[id].max(u128::from(account.grant.memory_guarantee));
+                load[parent] += load[id].max(i128::from(account.grant.memory_guarantee));
             }
         }
         Ok(())
@@ -813,12 +833,23 @@ impl Model {
     fn carve(
         &mut self,
         parent: Region,
-        mut grant: Budget,
+        grant: Budget,
         grace: Option<u64>,
     ) -> Result<Reply, Refusal> {
-        let now = self.0.now;
         self.open(parent)?;
         self.at_home(parent)?;
+        self.carve_named(parent, grant, grace, 0)
+    }
+
+    /// The parent also pays `units` of memory for the name of the child.
+    fn carve_named(
+        &mut self,
+        parent: Region,
+        mut grant: Budget,
+        grace: Option<u64>,
+        units: u64,
+    ) -> Result<Reply, Refusal> {
+        let now = self.0.now;
         let payer = self.account(parent)?;
         // kp.budget.meet_attributes (K3): the minimum ceiling, unlike asupersync's `combine`.
         let (priority_ceiling, deadline) = grant.meet_attributes(payer.grant);
@@ -833,8 +864,9 @@ impl Model {
         {
             return Err(Refusal::Exhausted);
         }
-        if grant.memory_guarantee != 0 {
-            self.check_memory(parent, grant.memory_guarantee, None)?;
+        let units_now = i128::from(grant.memory_guarantee) + i128::from(units);
+        if units_now != 0 {
+            self.check_memory(&[(parent, units_now)])?;
         }
         let mut child = Account::new(Some(parent), grant);
         if payer.cpu_protected.is_some() {
@@ -853,6 +885,7 @@ impl Model {
         payer.debit(grant.cost, grant.cpu)?;
         payer.traffic_free = traffic;
         payer.memory_unassigned -= grant.memory_guarantee;
+        payer.memory_local += units;
         let id = self.0.accounts.len();
         self.0.accounts.push(child);
         Ok(Reply::Child(id))
@@ -972,7 +1005,10 @@ impl Model {
         if account.user_fenced() || (commit && account.phase != Phase::Open) {
             return Err(Refusal::Closing);
         }
-        self.at_home(ticket.owner)?;
+        self.here(Member {
+            region: ticket.owner,
+            index: self.0.several.permit(id),
+        })?;
         let ticket = &mut self.0.tickets[id];
         let account = &mut self.0.accounts[ticket.owner];
         account.escrow -= ticket.amount;
@@ -996,6 +1032,11 @@ impl Model {
             }
             Payer::Guest(id) => self.guest_region(id)?,
         };
+        self.add_turn(owner, payer).map(Reply::Queued)
+    }
+
+    /// The payer may act.
+    fn add_turn(&mut self, owner: Region, payer: Payer) -> Result<Ticket, Refusal> {
         let account = &mut self.0.accounts[owner];
         if account.cpu_protected.is_none() {
             return Err(Refusal::Denied);
@@ -1009,7 +1050,22 @@ impl Model {
             amount: 0,
             decision: Decision::Reserved,
         });
-        Ok(Reply::Queued(id))
+        Ok(id)
+    }
+
+    /// Whoever spends it may act.
+    fn spend_grace(&mut self, id: Region, amount: u64) -> Result<(), Refusal> {
+        let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
+        if !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
+            return Err(Refusal::WrongPhase);
+        }
+        let grace = a.cpu_grace.as_mut().ok_or(Refusal::WrongPhase)?;
+        *grace = grace.checked_sub(amount).ok_or(Refusal::Exhausted)?;
+        a.cpu_spent += amount;
+        if *grace == 0 {
+            a.cleanup = Cleanup::Expired;
+        }
+        Ok(())
     }
 
     fn retire_service(&mut self, id: Ticket, abandoned: bool) -> Result<(), Refusal> {
@@ -1227,18 +1283,11 @@ impl Model {
             // kp.close.drain_expiry (K8): exhausting the grace expires the drain for good.
             Op::SpendCleanup(id, amount) => {
                 self.at_home(id)?;
-                let a = self.0.accounts.get_mut(id).ok_or(Refusal::NoRegion)?;
-                if !matches!(a.cleanup, Cleanup::PendingUntil(_)) {
-                    return Err(Refusal::WrongPhase);
-                }
-                let grace = a.cpu_grace.as_mut().ok_or(Refusal::WrongPhase)?;
-                *grace = grace.checked_sub(amount).ok_or(Refusal::Exhausted)?;
-                a.cpu_spent += amount;
-                if *grace == 0 {
-                    a.cleanup = Cleanup::Expired;
-                }
+                self.spend_grace(id, amount)?;
             }
-            Op::EnterGuest { home, region } => return self.enter_guest(home, region),
+            Op::EnterGuest { home, region } => {
+                return self.enter_guest(home, region, self.top(home));
+            }
             Op::SpendGuestCpu(id, units) => {
                 let payer = self.guest_payer(id)?;
                 payer.debit(0, units)?;
@@ -1275,7 +1324,7 @@ impl Model {
             Op::Create(home, value) => {
                 self.open(home)?;
                 self.at_home(home)?;
-                self.check_memory(home, 2, None)?;
+                self.check_memory(&[(home, 2)])?;
                 self.0.accounts[home].admit(0, 2)?;
                 self.0.accounts[home].memory_local += 2;
                 let object = self.0.objects.len();
@@ -1288,7 +1337,7 @@ impl Model {
             }
             Op::Duplicate(h, mask) => {
                 let e = self.authorize(h, Rights::DUPLICATE)?;
-                self.check_memory(e.owner, 1, None)?;
+                self.check_memory(&[(e.owner, 1)])?;
                 self.0.accounts[e.owner].admit(0, 1)?;
                 self.0.accounts[e.owner].memory_local += 1;
                 return Ok(self.allocate(e.owner, e.object, Rights(e.rights.0 & mask.0)));
@@ -1298,7 +1347,7 @@ impl Model {
                 if entry.owner != target {
                     // Receiving an entry does not execute the destination member.
                     self.open(target)?;
-                    self.check_memory(target, 1, Some(entry.owner))?;
+                    self.check_memory(&[(target, 1), (entry.owner, -1)])?;
                     self.0.accounts[target].admit(0, 1)?;
                     self.0.accounts[target].memory_local += 1;
                     self.0.accounts[entry.owner].memory_local -= 1;
@@ -1313,7 +1362,7 @@ impl Model {
                 let entry = self.authorize(h, Rights::REHOME)?;
                 let home = self.0.objects[entry.object].home;
                 if entry.owner != home {
-                    self.check_memory(entry.owner, 1, Some(home))?;
+                    self.check_memory(&[(entry.owner, 1), (home, -1)])?;
                     self.0.accounts[entry.owner].admit(0, 1)?;
                     self.0.accounts[entry.owner].memory_local += 1;
                     self.0.accounts[home].memory_local -= 1;

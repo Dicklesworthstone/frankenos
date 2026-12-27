@@ -2367,8 +2367,9 @@ fallback = "The boot probe names a task whose keys were not all its own and fail
 no_claim = "The strength of the processor's algorithm is not shown; QEMU execution is separate from C1 proof"
 
 # ============================================================================
-# fos-frame-sync / lib / fos_frame_sync (crates/frame/fos-frame-sync/src/lib.rs) — 3 sites
-# The lock that owns plain data (`IrqSpinMutex`, fos-8jmrg). Portable, no target of its own.
+# fos-frame-sync / lib / fos_frame_sync (crates/frame/fos-frame-sync/src/lib.rs) — 7 sites
+# The lock that owns plain data (`IrqSpinMutex`, fos-8jmrg) and the cell that is filled once
+# (`OnceSlot`, fos-twuo4). Portable, no target of its own.
 # ============================================================================
 
 [[sites]]
@@ -2408,6 +2409,58 @@ invariant = "FOS-INV-01"
 safety_invariant = "The guard holds the lock for its whole life, so no other guard exists, and the exclusive borrow of the guard makes this its only reference"
 evidence = "miri:scripts/test_frm18_e2e.py --lane miri;unit:fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time"
 fallback = "IrqSpinLock around a state of atomics"
+no_claim = "Miri runs chosen seeds on a model of the memory order, not every interleaving"
+
+[[sites]]
+id = "SITE-SYNC-004"
+package = "fos-frame-sync"
+target_kind = "lib"
+target_name = "fos_frame_sync"
+path = "crates/frame/fos-frame-sync/src/lib.rs"
+item = "OnceSlot.Sync"
+invariant = "FOS-INV-01"
+safety_invariant = "One CPU claims the empty cell and writes it, and every other one reads it only after the Acquire load has seen the Release store that follows the write. T: Send lets the value come from any CPU, T: Sync lets all of them borrow it"
+evidence = "miri:scripts/test_frm18_e2e.py --lane miri;unit:fos_twuo4_a_slot_is_filled_once_and_read_by_all"
+fallback = "IrqSpinMutex around an Option, which every reader has to lock"
+no_claim = "Miri runs chosen seeds on a model of the memory order, not every interleaving"
+
+[[sites]]
+id = "SITE-SYNC-005"
+package = "fos-frame-sync"
+target_kind = "lib"
+target_name = "fos_frame_sync"
+path = "crates/frame/fos-frame-sync/src/lib.rs"
+item = "OnceSlot::get"
+invariant = "FOS-INV-01"
+safety_invariant = "A cell that is ready stays ready and is never written again, so shared references to its value may live as long as the cell"
+evidence = "miri:scripts/test_frm18_e2e.py --lane miri;unit:fos_twuo4_a_slot_is_filled_once_and_read_by_all"
+fallback = "IrqSpinMutex around an Option, which every reader has to lock"
+no_claim = "Miri runs chosen seeds on a model of the memory order, not every interleaving"
+
+[[sites]]
+id = "SITE-SYNC-006"
+package = "fos-frame-sync"
+target_kind = "lib"
+target_name = "fos_frame_sync"
+path = "crates/frame/fos-frame-sync/src/lib.rs"
+item = "OnceSlot::set"
+invariant = "FOS-INV-01"
+safety_invariant = "The compare-and-exchange lets one CPU claim the cell once, and nobody reads it before it is ready, so the write has the only reference"
+evidence = "miri:scripts/test_frm18_e2e.py --lane miri;unit:fos_twuo4_a_slot_is_filled_once_and_read_by_all"
+fallback = "IrqSpinMutex around an Option, which every reader has to lock"
+no_claim = "Miri runs chosen seeds on a model of the memory order, not every interleaving"
+
+[[sites]]
+id = "SITE-SYNC-007"
+package = "fos-frame-sync"
+target_kind = "lib"
+target_name = "fos_frame_sync"
+path = "crates/frame/fos-frame-sync/src/lib.rs"
+item = "IrqSpinMutexSet::value"
+invariant = "FOS-INV-01"
+safety_invariant = "A mutex is in the set from when the set took its lock until just before the set frees it, and an exclusive borrow of the set gives the only reference to its value"
+evidence = "miri:scripts/test_frm18_e2e.py --lane miri;unit:fos_twuo4_a_set_lends_what_its_locks_protect_until_it_frees_them"
+fallback = "One IrqSpinMutexGuard for each lock, 40 bytes instead of 8"
 no_claim = "Miri runs chosen seeds on a model of the memory order, not every interleaving"
 
 [[sites]]

@@ -25,7 +25,10 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
+use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 
 /// Architectural 4 KiB translation granule exported by Frame (Plan §6.9, DEC-28).
@@ -861,6 +864,10 @@ pub enum LockClass {
     PageTable(u64),
     Mappings(u64),
     RunQueue(usize),
+    /// The record of an object, by its place. A CPU holds two at most (`fos-twuo4`).
+    Object(u64),
+    /// The record of a region, by its place. The deepest regions have the lowest places.
+    Region(u64),
     IrqShared(u64),
     Preempt,
     MaskIrq,
@@ -959,11 +966,12 @@ impl CpuLockState {
     }
 
     pub fn effective_irq_masked(&self) -> bool {
+        use LockClass::*;
         self.explicit_irq_masked
             || self
                 .holds
                 .iter()
-                .any(|h| matches!(h.guard, LockClass::MaskIrq | LockClass::IrqShared(_)))
+                .any(|h| matches!(h.guard, MaskIrq | IrqShared(_) | Object(_) | Region(_)))
     }
 
     pub fn set_explicit_irq_mask(&mut self, masked: bool) {
@@ -1130,6 +1138,7 @@ impl CpuLockState {
         let allowed = match requested {
             MaskIrq | Preempt => frame != ExecFrame::Nmi,
             IrqShared(_) => frame != ExecFrame::Nmi && self.effective_irq_masked(),
+            Object(_) | Region(_) => frame == ExecFrame::Normal && self.effective_irq_masked(),
             Sleeping(_) => {
                 frame == ExecFrame::Normal && !self.effective_irq_masked() && self.holds.is_empty()
             }
@@ -1145,6 +1154,7 @@ impl CpuLockState {
         let mut reverse_leaf = false;
         if !matches!(requested, MaskIrq | Preempt) {
             let mut held_cursor = false;
+            let mut held_object = false;
             for hold in &self.holds {
                 let held = hold.guard;
                 let valid = match (held, requested) {
@@ -1159,7 +1169,13 @@ impl CpuLockState {
                         reverse_leaf = true;
                         true
                     }
-                    (_, IrqShared(_)) => !matches!(held, IrqShared(_) | RunQueue(_)),
+                    (Object(a), Object(b)) => a < b && !core::mem::replace(&mut held_object, true),
+                    (Object(_), Region(_)) => true,
+                    (Region(a), Region(b)) => a < b,
+                    (Object(_) | Region(_), _) => false,
+                    (_, IrqShared(_) | Object(_) | Region(_)) => {
+                        !matches!(held, IrqShared(_) | RunQueue(_))
+                    }
                     _ => false,
                 };
                 if hold.reverse_leaf || !valid {
@@ -1993,6 +2009,104 @@ impl<T, M: IrqMask> DerefMut for IrqSpinMutexGuard<'_, T, M> {
     }
 }
 
+/// Several [`IrqSpinMutex`]es that one CPU takes one after the other and frees again, the last
+/// one first. A guard for each would repeat the CPU and the mask, and a kernel thread that
+/// holds dozens of locks has only a few pages of stack.
+pub struct IrqSpinMutexSet<'a, T, M: IrqMask, const N: usize> {
+    taken: [Option<&'a IrqSpinMutex<T>>; N],
+    len: usize,
+    cpu_id: usize,
+    mask: &'a M,
+    /// How the first lock found the mask. The others found it closed.
+    prev_masked: bool,
+    /// Like a guard, it stays on the CPU that took the locks.
+    stays: PhantomData<&'a UnsafeCell<T>>,
+}
+
+impl<'a, T, M: IrqMask, const N: usize> IrqSpinMutexSet<'a, T, M, N> {
+    pub const fn new(cpu_id: usize, mask: &'a M) -> Self {
+        Self {
+            taken: [None; N],
+            len: 0,
+            cpu_id,
+            mask,
+            prev_masked: false,
+            stays: PhantomData,
+        }
+    }
+
+    /// Take one more, see [`IrqSpinLock::lock`]. `false` says that the set is full and has
+    /// not taken it.
+    #[must_use]
+    pub fn lock(&mut self, mutex: &'a IrqSpinMutex<T>, hook: &dyn YieldHook) -> bool {
+        let Some(slot) = self.taken.get_mut(self.len) else {
+            return false;
+        };
+        let guard = ManuallyDrop::new(mutex.lock.lock(self.cpu_id, self.mask, hook));
+        if self.len == 0 {
+            self.prev_masked = guard.prev_masked;
+        }
+        *slot = Some(mutex);
+        self.len += 1;
+        true
+    }
+
+    /// The data of `mutex`, if the set has taken it.
+    pub fn get_mut(&mut self, mutex: &IrqSpinMutex<T>) -> Option<&mut T> {
+        let own = |one: &Option<&IrqSpinMutex<T>>| one.is_some_and(|one| ptr::eq(one, mutex));
+        let at = self.taken.iter().take(self.len).position(own)?;
+        self.value(at)
+    }
+
+    /// Work on the data of all that the set has taken, the first one first.
+    pub fn for_each_mut(&mut self, mut work: impl FnMut(&mut T)) {
+        for at in 0..self.len {
+            if let Some(value) = self.value(at) {
+                work(value);
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn value(&mut self, at: usize) -> Option<&mut T> {
+        let mutex = self.taken.get(at).copied().flatten()?;
+        // SAFETY: SITE-SYNC-007: a mutex is in `taken` from when the set took its lock until just before the
+        // set frees it, so nobody else has a reference to its value, and `&mut self` makes
+        // this the only one out of the set.
+        Some(unsafe { &mut *mutex.value.get() })
+    }
+
+    /// Free the lock that was taken last. `before` sees it while it is still held. `false`
+    /// says that the set has none.
+    pub fn unlock_last(&mut self, before: impl FnOnce(&IrqSpinLock)) -> bool {
+        let Some(last) = self.len.checked_sub(1) else {
+            return false;
+        };
+        let Some(slot) = self.taken.get_mut(last) else {
+            return false;
+        };
+        let Some(mutex) = *slot else {
+            return false;
+        };
+        before(&mutex.lock);
+        *slot = None;
+        self.len = last;
+        drop(IrqSpinGuard {
+            lock: &mutex.lock,
+            mask: self.mask,
+            prev_masked: last != 0 || self.prev_masked,
+            cpu_id: self.cpu_id,
+        });
+        true
+    }
+}
+
+impl<T, M: IrqMask, const N: usize> Drop for IrqSpinMutexSet<'_, T, M, N> {
+    fn drop(&mut self) {
+        while self.unlock_last(|_| {}) {}
+    }
+}
+
 /// How long one processor waits for others.
 ///
 /// The turns of a loop say nothing about the others: on a crowded host they can
@@ -2038,6 +2152,65 @@ impl Patience {
             core::hint::spin_loop();
         }
         true
+    }
+}
+
+/// A value that is put in once and then stays for as long as the cell.
+///
+/// Nobody takes a lock to read it, so all CPUs can read the directory of a pool
+/// that still grows (`fos-twuo4`).
+pub struct OnceSlot<T> {
+    state: AtomicU8,
+    value: UnsafeCell<Option<T>>,
+}
+
+// SAFETY: SITE-SYNC-004: `set` moves a value in from any CPU, which needs `T: Send`, and `get`
+// lends it to all of them, which needs `T: Sync`. The value is written by the one
+// CPU that claimed the empty cell and read only after its Release store.
+#[allow(unsafe_code)]
+unsafe impl<T: Send + Sync> Sync for OnceSlot<T> {}
+
+impl<T> Default for OnceSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> OnceSlot<T> {
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(PUB_EMPTY),
+            value: UnsafeCell::new(None),
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn get(&self) -> Option<&T> {
+        if self.state.load(Ordering::Acquire) != PUB_READY {
+            return None;
+        }
+        // SAFETY: SITE-SYNC-005: the cell is ready, which happens once and for good. Nobody writes
+        // to it any more, and the Acquire load has seen the whole value.
+        unsafe { (*self.value.get()).as_ref() }
+    }
+
+    /// Put the value in. Whoever comes second gets its own back, maybe before the
+    /// first one can be read.
+    #[allow(unsafe_code)]
+    pub fn set(&self, value: T) -> Result<(), T> {
+        if self
+            .state
+            .compare_exchange(PUB_EMPTY, PUB_CLAIMING, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(value);
+        }
+        // SAFETY: SITE-SYNC-006: only one CPU ever claims the cell, and nobody reads it before it
+        // is ready, so this is the only reference. What it overwrites is `None`.
+        unsafe { *self.value.get() = Some(value) };
+        self.state.store(PUB_READY, Ordering::Release);
+        Ok(())
     }
 }
 

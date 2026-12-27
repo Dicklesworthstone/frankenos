@@ -419,19 +419,21 @@ def run_e2e(events_path: Path | None, lane: str, guests: dict[str, list[str] | N
 # did in eight rounds, and every processor's part. Written by hand, so that it checks the judge's sums.
 THREADS_GOOD = {
     1: "listed=1 cpus=1 online=0x1 workers=2 rounds=8 seed=1 done=16/16 count=16 moved=0 timed=0 "
-       "objects=3 calls=128 first=none regions=3/3 sliced=7 late=0 dirty=0 unpaid=0 helped=0 reached=0 dispatched=9 worked=18 "
+       "objects=3 calls=128 first=none regions=3/3 sliced=7 late=0 dirty=0 unpaid=0 helped=0 "
+       "lives=16/16 left=0 reached=0 dispatched=9 worked=34 "
        "cleaned=24 domains=0 nodes=0 spare=50 ok",
     4: "listed=4 cpus=4 online=0xf workers=8 rounds=8 seed=1 done=64/64 count=64 moved=7 timed=9 "
-       "objects=6 calls=530 first=none regions=3/3 sliced=5 late=0 dirty=0 unpaid=0 helped=6 reached=5,1,30,34 "
-       "dispatched=20,18,1,15 worked=30,20,1,25 cleaned=9,3,0,8 domains=0,0,0,0 nodes=0,0,0,0 spare=40 ok",
+       "objects=6 calls=530 first=none regions=3/3 sliced=5 late=0 dirty=0 unpaid=0 helped=6 "
+       "lives=64/64 left=0 reached=5,1,30,34 dispatched=20,18,1,15 worked=70,40,1,30 cleaned=9,3,0,8 domains=0,0,0,0 nodes=0,0,0,0 spare=40 ok",
     8: "listed=8 cpus=8 online=0xff workers=12 rounds=8 seed=1 done=96/96 count=96 moved=11 timed=20 "
-       "objects=8 calls=800 first=none regions=3/3 sliced=2 late=0 dirty=0 unpaid=0 helped=1 reached=5,1,30,34,20,20,20,20 "
-       "dispatched=20,18,1,15,9,9,9,9 worked=60,20,1,25,20,20,20,20 cleaned=5,0,0,0,0,1,0,0 "
+       "objects=8 calls=800 first=none regions=3/3 sliced=2 late=0 dirty=0 unpaid=0 helped=1 "
+       "lives=96/96 left=0 reached=5,1,30,34,20,20,20,20 "
+       "dispatched=20,18,1,15,9,9,9,9 worked=60,50,1,25,20,20,20,20 cleaned=5,0,0,0,0,1,0,0 "
        "domains=0,0,0,0,4,4,4,4 nodes=0,0,0,0,4,4,4,4 spare=25 ok",
     12: "listed=12 cpus=12 online=0xfff workers=16 rounds=8 seed=1 done=128/128 count=128 moved=15 timed=30 "
         "objects=10 calls=1000 first=none regions=3/3 sliced=2 late=0 dirty=0 unpaid=0 helped=4 "
-        "reached=5,1,30,34,20,20,20,20,20,20,20,20 dispatched=20,18,1,15,9,9,9,9,9,9,9,9 "
-        "worked=60,20,1,25,20,20,20,20,20,20,20,20 cleaned=3,4,0,0,0,0,0,0,0,0,0,0 "
+        "lives=128/128 left=0 reached=5,1,30,34,20,20,20,20,20,20,20,20 dispatched=20,18,1,15,9,9,9,9,9,9,9,9 "
+        "worked=60,30,1,25,20,20,20,20,20,20,20,20 cleaned=3,4,0,0,0,0,0,0,0,0,0,0 "
         "domains=0,0,0,0,0,0,6,6,6,6,6,6 nodes=0,0,0,0,0,0,6,6,6,6,6,6 spare=9 ok",
 }
 
@@ -2468,8 +2470,8 @@ class Lab06UnitTests(unittest.TestCase):
             ("first=none", "first=0/1/0x1/0x2/late", "threads object differs from its model at 0/1/0x1/0x2/late"),
             ("dispatched=20,18,1,15", "dispatched=20,18,0,15", "threads dispatched=20,18,0,15 with 4 of 4 processors"),
             ("dispatched=20,18,1,15", "dispatched=20,18,1", "threads dispatched=20,18,1 with 4 of 4 processors"),
-            ("worked=30,20,1,25", "worked=30,20,26,0", "threads worked=30,20,26,0 with 4 of 4 processors"),
-            ("worked=30,20,1,25", "worked=30,20,1,20", "threads worked=30,20,1,20 for 8 workers and 8 rounds"),
+            ("worked=70,40,1,30", "worked=70,40,31,0", "threads worked=70,40,31,0 with 4 of 4 processors"),
+            ("worked=70,40,1,30", "worked=70,40,1,20", "threads worked=70,40,1,20 for 8 workers and 8 rounds"),
             ("regions=3/3", "regions=2/3", "threads regions=2/3, not 3"),
             ("regions=3/3", "regions=2/2", "threads regions=2/2, not 3"),
             ("sliced=5", "sliced=1", "threads sliced=1 cleaned=9,3,0,8 with 4 of 4 processors"),
@@ -2477,6 +2479,9 @@ class Lab06UnitTests(unittest.TestCase):
             ("cleaned=9,3,0,8", "cleaned=9,3,0,2", "threads sliced=5 cleaned=9,3,0,2 with 4 of 4 processors"),
             ("late=0", "late=4", "threads late=4"),
             ("dirty=0", "dirty=1", "threads dirty=1"),
+            ("left=0", "left=1", "threads left=1"),
+            ("lives=64/64", "lives=63/64", "threads lives=63/64, not 64"),
+            ("lives=64/64", "lives=63/63", "threads lives=63/63, not 64"),
             ("unpaid=0", "unpaid=2", "threads unpaid=2"),
             ("helped=6", "helped=0", "threads helped=0 on 4 processors"),
             ("helped=6", "helped=21", "threads helped=21 on 4 processors"),
@@ -2504,7 +2509,7 @@ class Lab06UnitTests(unittest.TestCase):
         self.assertEqual(x86.threads_divergence([alone], "aarch64", "one", 1, plan=(9, 8)), "threads seed=1, not 9")
         # Two of four listed processors never started: the others do the work, and the line says so.
         two = (good.replace("online=0xf", "online=0x3").replace("dispatched=20,18,1,15", "dispatched=30,28,0,0")
-               .replace("worked=30,20,1,25", "worked=40,36,0,0").replace("reached=5,1,30,34", "reached=6,2,0,0")
+               .replace("worked=70,40,1,30", "worked=100,41,0,0").replace("reached=5,1,30,34", "reached=6,2,0,0")
                .replace("cleaned=9,3,0,8", "cleaned=12,8,0,0"))
         self.assertIsNone(x86.threads_divergence([two], "x86_64", "one", 4, 0b11))
         self.assertEqual(x86.threads_divergence([two], "x86_64", "one", 4), "threads online=0x3, not 0xf")
@@ -2513,11 +2518,11 @@ class Lab06UnitTests(unittest.TestCase):
                          "threads dispatched=30,27,1,0 with 2 of 4 processors")
         # One in the middle is missing, and the others keep their numbers.
         gap = (good.replace("online=0xf", "online=0xb").replace("dispatched=20,18,1,15", "dispatched=20,18,0,16")
-               .replace("worked=30,20,1,25", "worked=30,20,0,26").replace("reached=5,1,30,34", "reached=5,1,0,34"))
+               .replace("worked=70,40,1,30", "worked=70,40,0,31").replace("reached=5,1,30,34", "reached=5,1,0,34"))
         self.assertIsNone(x86.threads_divergence([gap], "x86_64", "one", 4, 0b1011))
         for line, problem in (
             (gap.replace("5,1,0,34", "5,1,34,0"), "threads reached=5,1,34,0 with 3 of 4 processors"),
-            (gap.replace("30,20,0,26", "30,20,26,0"), "threads worked=30,20,26,0 with 3 of 4 processors"),
+            (gap.replace("70,40,0,31", "70,40,31,0"), "threads worked=70,40,31,0 with 3 of 4 processors"),
             (gap.replace("cleaned=9,3,0,8", "cleaned=9,3,8,0"), "threads sliced=5 cleaned=9,3,8,0 with 3 of 4 processors"),
             (gap.replace("online=0xb", "online=0x7"), "threads online=0x7, not 0xb"),
         ):

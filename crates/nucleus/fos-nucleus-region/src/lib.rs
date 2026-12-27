@@ -47,6 +47,7 @@ pub mod ring;
 pub mod seccomp_landlock;
 pub mod service_route;
 pub mod sessiond;
+pub mod shared;
 pub mod socket_obj;
 pub mod vfs;
 pub mod virtio_pci;
@@ -582,20 +583,25 @@ impl RegionAccount {
         self.first_cancel = Some(merged.kind);
         self.cancel_sub_reason = merged.sub_reason;
 
-        // Shorten remaining user cleanup grace to match severity; never lengthen it,
-        // never reduce `cpu_protected` (finalizer reserve), and conserve trimmed CPU in `cpu_free`.
-        if let (Some(initial), Some(rem)) = (self.initial_cpu_grace, self.cpu_grace) {
-            let cap = grace_cap(initial, req);
-            if cap < rem {
-                let trimmed = rem - cap;
-                self.cpu_grace = Some(cap);
-                self.cpu_free = self.cpu_free.saturating_add(trimmed);
-                if cap == 0
-                    && self.phase == RegionPhase::Draining
-                    && matches!(self.cleanup, CleanupState::PendingUntil(_))
-                {
-                    self.cleanup = CleanupState::Expired;
-                }
+        // Shorten remaining user cleanup grace to match severity.
+        if let Some(initial) = self.initial_cpu_grace {
+            self.trim_grace(grace_cap(initial, req));
+        }
+    }
+
+    /// Never lengthen the grace, never reduce `cpu_protected` (finalizer reserve), and
+    /// conserve trimmed CPU in `cpu_free`.
+    fn trim_grace(&mut self, cap: u64) {
+        if let Some(rem) = self.cpu_grace
+            && cap < rem
+        {
+            self.cpu_grace = Some(cap);
+            self.cpu_free = self.cpu_free.saturating_add(rem - cap);
+            if cap == 0
+                && self.phase == RegionPhase::Draining
+                && matches!(self.cleanup, CleanupState::PendingUntil(_))
+            {
+                self.cleanup = CleanupState::Expired;
             }
         }
     }
@@ -615,11 +621,103 @@ impl RegionAccount {
         Ok(())
     }
 
-    fn charge_traffic(&mut self, amount: Traffic) -> Result<(), RegionError> {
-        let free = self.traffic_free.checked_sub(amount)?;
-        let spent = self.traffic_spent.checked_add(amount)?;
-        self.traffic_free = free;
-        self.traffic_spent = spent;
+    /// Spend all of it or nothing.
+    fn spend(&mut self, cost: u64, cpu: u64, traffic: Traffic) -> Result<(), RegionError> {
+        let traffic_free = self.traffic_free.checked_sub(traffic)?;
+        let traffic_spent = self.traffic_spent.checked_add(traffic)?;
+        self.debit(cost, cpu)?;
+        self.spent += cost;
+        self.cpu_spent += cpu;
+        self.traffic_free = traffic_free;
+        self.traffic_spent = traffic_spent;
+        Ok(())
+    }
+
+    fn spend_grace(&mut self, cpu: u64) -> Result<(), RegionError> {
+        if !matches!(self.cleanup, CleanupState::PendingUntil(_)) {
+            return Err(RegionError::WrongPhase);
+        }
+        let grace = self.cpu_grace.as_mut().ok_or(RegionError::WrongPhase)?;
+        *grace = grace.checked_sub(cpu).ok_or(RegionError::Exhausted)?;
+        self.cpu_spent += cpu;
+        if *grace == 0 {
+            self.cleanup = CleanupState::Expired;
+        }
+        Ok(())
+    }
+
+    /// Take this grant out of these books and make the books of the child that gets it. After a
+    /// refusal both are of no use, so the caller gives a copy of its own. `fits` asks all regions
+    /// above for the memory that the grant guarantees.
+    fn grant_to_child(
+        &mut self,
+        child: &mut Self,
+        mut grant: Budget,
+        grace: Option<u64>,
+        now: u64,
+        fits: impl FnOnce() -> Result<(), RegionError>,
+    ) -> Result<(), RegionError> {
+        grant.priority_ceiling = grant.priority_ceiling.min(self.grant.priority_ceiling);
+        grant.deadline = grant.deadline.min(self.grant.deadline);
+        grant.memory_limit = grant.memory_limit.min(self.grant.memory_limit);
+        if grant.deadline <= now {
+            return Err(RegionError::DeadlineElapsed);
+        }
+        if grant.memory_guarantee > grant.memory_limit
+            || grant.memory_guarantee > self.memory_unassigned.saturating_sub(self.memory_local)
+        {
+            return Err(RegionError::Exhausted);
+        }
+        fits()?;
+        *child = Self::new(None, self.process_id, grant);
+        if self.cpu_protected.is_some() {
+            child.cpu_protected = Some(0);
+            child.admit(0, 1)?;
+        }
+        if let Some(units) = grace {
+            child.debit(0, units)?;
+            child.initial_cpu_grace = grace;
+            child.cpu_grace = grace;
+        }
+        self.traffic_free = self.traffic_free.checked_sub(grant.traffic)?;
+        self.debit(grant.cost, grant.cpu)?;
+        self.memory_unassigned -= grant.memory_guarantee;
+        Ok(())
+    }
+
+    /// Close the books. What is left goes back to the parent, and what is protected for
+    /// the teardown has been spent.
+    fn end(&mut self) -> Returned {
+        self.charge_teardown(self.cpu_protected.unwrap_or(0));
+        let returned = Returned {
+            free: self.free,
+            spent: self.spent,
+            cpu: self.cpu_free + self.cpu_grace.unwrap_or(0),
+            cpu_spent: self.cpu_spent,
+            guarantee: self.grant.memory_guarantee,
+        };
+        self.traffic_free = Traffic::ZERO;
+        self.memory_local = 0;
+        self.memory_unassigned = 0;
+        self.free = 0;
+        self.cpu_free = 0;
+        self.cpu_grace = None;
+        returned
+    }
+
+    fn take_back(&mut self, returned: Returned) {
+        self.free += returned.free;
+        self.spent += returned.spent;
+        self.cpu_free += returned.cpu;
+        self.cpu_spent += returned.cpu_spent;
+        self.memory_unassigned += returned.guarantee;
+    }
+
+    fn can_admit(&self, cost: u64, items: u64) -> Result<(), RegionError> {
+        let short = self.cpu_protected.is_some() && self.cpu_free < items;
+        if short || self.free < cost {
+            return Err(RegionError::Exhausted);
+        }
         Ok(())
     }
 
@@ -650,6 +748,16 @@ impl RegionAccount {
     }
 }
 
+/// What a region hands back to its parent when it closes.
+#[derive(Clone, Copy)]
+struct Returned {
+    free: u64,
+    spent: u64,
+    cpu: u64,
+    cpu_spent: u64,
+    guarantee: u64,
+}
+
 /// Typed fail-closed errors aligning directly with `fos-reference::Refusal` and `ObjectError`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionError {
@@ -669,6 +777,14 @@ pub enum RegionError {
     OutOfMemory,
     InvalidPageSize,
     LockOrderViolation,
+    /// No region can lie that deep.
+    TooDeep,
+    /// The region has no such handle table.
+    NoTable,
+    /// Every slot of the handle table is taken or used up.
+    NoSlot,
+    /// The object is of another kind.
+    WrongKind,
 }
 
 impl RegionError {
@@ -691,6 +807,10 @@ impl RegionError {
             Self::OutOfMemory => "OutOfMemory",
             Self::InvalidPageSize => "InvalidPageSize",
             Self::LockOrderViolation => "LockOrderViolation",
+            Self::TooDeep => "TooDeep",
+            Self::NoTable => "NoTable",
+            Self::NoSlot => "NoSlot",
+            Self::WrongKind => "WrongKind",
         }
     }
 }
@@ -1451,7 +1571,7 @@ impl RegionRuntime {
     fn carve(
         &mut self,
         parent: RegionId,
-        mut grant: Budget,
+        grant: Budget,
         grace: Option<u64>,
         process_table: Option<(usize, u64)>,
         budget: &mut AllocBudget,
@@ -1459,48 +1579,21 @@ impl RegionRuntime {
         let now = self.core.now;
         self.core.open(parent)?;
         self.core.at_home(parent)?;
-        let payer = self.core.account(parent)?.clone();
-        grant.priority_ceiling = grant.priority_ceiling.min(payer.grant.priority_ceiling);
-        grant.deadline = grant.deadline.min(payer.grant.deadline);
-        grant.memory_limit = grant.memory_limit.min(payer.grant.memory_limit);
-        if grant.deadline <= now {
-            return Err(RegionError::DeadlineElapsed);
-        }
-        if grant.memory_guarantee > grant.memory_limit
-            || grant.memory_guarantee > payer.memory_unassigned.saturating_sub(payer.memory_local)
-        {
-            return Err(RegionError::Exhausted);
-        }
-        if grant.memory_guarantee != 0 {
+        let mut left = self.core.account(parent)?.clone();
+        let mut child = RegionAccount::new(Some(parent), left.process_id, grant);
+        left.grant_to_child(&mut child, grant, grace, now, || {
+            if grant.memory_guarantee == 0 {
+                return Ok(());
+            }
             self.core
-                .project_memory(parent, grant.memory_guarantee, None, 0)?;
-        }
+                .project_memory(parent, grant.memory_guarantee, None, 0)
+        })?;
         let id = self.core.accounts.len();
-        let process_id = if process_table.is_some() {
-            u64::try_from(id).map_err(|_| RegionError::Exhausted)?
-        } else {
-            payer.process_id
-        };
-        let mut child = RegionAccount::new(Some(parent), process_id, grant);
-        if payer.cpu_protected.is_some() {
-            child.cpu_protected = Some(0);
-            child.admit(0, 1)?;
+        if process_table.is_some() {
+            child.process_id = u64::try_from(id).map_err(|_| RegionError::Exhausted)?;
         }
-        if let Some(units) = grace {
-            child.debit(0, units)?;
-            child.initial_cpu_grace = grace;
-            child.cpu_grace = grace;
-        }
-        let traffic = payer.traffic_free.checked_sub(grant.traffic)?;
-        // Validate parent debit BEFORE allocating or mutating parent.
-        let new_parent_free = payer
-            .free
-            .checked_sub(grant.cost)
-            .ok_or(RegionError::Exhausted)?;
-        let new_parent_cpu = payer
-            .cpu_free
-            .checked_sub(grant.cpu)
-            .ok_or(RegionError::Exhausted)?;
+        child.parent = Some(parent);
+        let process_id = child.process_id;
 
         // Closing must not need memory (plan §7.5, "Paying for close"): the two records
         // of every close still to come, this region's included, get their room now. All
@@ -1530,11 +1623,7 @@ impl RegionRuntime {
             None
         };
 
-        let parent_mut = self.core.accounts.get_mut(parent).expect("parent checked");
-        parent_mut.free = new_parent_free;
-        parent_mut.cpu_free = new_parent_cpu;
-        parent_mut.traffic_free = traffic;
-        parent_mut.memory_unassigned -= grant.memory_guarantee;
+        *self.core.accounts.get_mut(parent).expect("parent checked") = left;
         Ok((id, table))
     }
 
@@ -2007,52 +2096,33 @@ impl RegionRuntime {
 
                 // Re-read LIVE post-teardown balances so any teardown CPU spent by the cleanup
                 // (e.g. foreign consumer teardown) is reflected exactly.
-                let (free, spent, cpu_return, cpu_spent_final, guarantee) = {
-                    let retiring = self.core.accounts.get_mut(id).expect("region checked");
-                    let free = retiring.free;
-                    let spent = retiring.spent;
-                    let guarantee = retiring.grant.memory_guarantee;
-                    let cpu_return = retiring.cpu_free + retiring.cpu_grace.unwrap_or(0);
-                    let remaining_protected = retiring.cpu_protected.unwrap_or(0);
-                    retiring.traffic_free = Traffic::ZERO;
-                    retiring.memory_local = 0;
-                    retiring.memory_unassigned = 0;
-                    retiring.charge_teardown(remaining_protected);
-                    let cs = retiring.cpu_spent;
-                    retiring.free = 0;
-                    retiring.cpu_free = 0;
-                    retiring.cpu_grace = None;
-                    retiring.tombstone = Some(RegionTombstone {
-                        region: id,
-                        parent: Some(parent),
-                        outcome,
-                        first_cancel: retiring.first_cancel,
-                        cancel_sub_reason: retiring.cancel_sub_reason,
-                        historical_grant: retiring.grant,
-                        final_cost_spent: spent,
-                        final_cpu_spent: cs,
-                        final_traffic_spent: retiring.traffic_spent,
-                        leaked_obligations: leaked_here,
-                    });
-                    (free, spent, cpu_return, cs, guarantee)
-                };
+                let retiring = self.core.accounts.get_mut(id).expect("region checked");
+                let returned = retiring.end();
+                retiring.tombstone = Some(RegionTombstone {
+                    region: id,
+                    parent: Some(parent),
+                    outcome,
+                    first_cancel: retiring.first_cancel,
+                    cancel_sub_reason: retiring.cancel_sub_reason,
+                    historical_grant: retiring.grant,
+                    final_cost_spent: returned.spent,
+                    final_cpu_spent: returned.cpu_spent,
+                    final_traffic_spent: retiring.traffic_spent,
+                    leaked_obligations: leaked_here,
+                });
 
                 if let Some(ev) = self.closed_events.get_mut(event_idx) {
-                    ev.returned_cost = free;
-                    ev.returned_cpu = cpu_return;
-                    ev.returned_memory_guarantee = guarantee;
-                    ev.charged_cost_spent = spent;
-                    ev.charged_cpu_spent = cpu_spent_final;
+                    ev.returned_cost = returned.free;
+                    ev.returned_cpu = returned.cpu;
+                    ev.returned_memory_guarantee = returned.guarantee;
+                    ev.charged_cost_spent = returned.spent;
+                    ev.charged_cpu_spent = returned.cpu_spent;
                 }
 
                 let p_mut = self.core.accounts.get_mut(parent).expect("parent checked");
                 p_mut.traffic_free = available_traffic;
                 p_mut.traffic_spent = spent_traffic;
-                p_mut.free += free;
-                p_mut.memory_unassigned += guarantee;
-                p_mut.spent += spent;
-                p_mut.cpu_free += cpu_return;
-                p_mut.cpu_spent += cpu_spent_final;
+                p_mut.take_back(returned);
                 RegionPhase::Closed
             }
             _ => return Err(RegionError::WrongPhase),
@@ -2099,18 +2169,16 @@ impl RegionRuntime {
                 .map(|(id, _)| RegionReply::Child(id)),
             RegionOp::Spend(id, amount) => {
                 let payer = self.core.payer_mut(id)?;
-                payer.debit(amount, 0)?;
-                payer.spent += amount;
+                payer.spend(amount, 0, Traffic::ZERO)?;
                 Ok(RegionReply::Done)
             }
             RegionOp::SpendCpu(id, amount) => {
                 let payer = self.core.payer_mut(id)?;
-                payer.debit(0, amount)?;
-                payer.cpu_spent += amount;
+                payer.spend(0, amount, Traffic::ZERO)?;
                 Ok(RegionReply::Done)
             }
             RegionOp::Charge(id, amount) => {
-                self.core.payer_mut(id)?.charge_traffic(amount)?;
+                self.core.payer_mut(id)?.spend(0, 0, amount)?;
                 Ok(RegionReply::Done)
             }
             RegionOp::SpendCleanup(id, amount) => {
@@ -2120,26 +2188,17 @@ impl RegionRuntime {
                     .accounts
                     .get_mut(id)
                     .ok_or(RegionError::NoRegion)?;
-                if !matches!(acc.cleanup, CleanupState::PendingUntil(_)) {
-                    return Err(RegionError::WrongPhase);
-                }
-                let grace = acc.cpu_grace.as_mut().ok_or(RegionError::WrongPhase)?;
-                *grace = grace.checked_sub(amount).ok_or(RegionError::Exhausted)?;
-                acc.cpu_spent += amount;
-                if *grace == 0 {
-                    acc.cleanup = CleanupState::Expired;
-                }
+                acc.spend_grace(amount)?;
                 Ok(RegionReply::Done)
             }
             RegionOp::EnterGuest { home, region } => self.enter_guest(home, region, budget),
             RegionOp::SpendGuestCpu(gid, units) => {
                 let payer = self.core.guest_payer_mut(gid)?;
-                payer.debit(0, units)?;
-                payer.cpu_spent += units;
+                payer.spend(0, units, Traffic::ZERO)?;
                 Ok(RegionReply::Done)
             }
             RegionOp::ChargeGuest(gid, amount) => {
-                self.core.guest_payer_mut(gid)?.charge_traffic(amount)?;
+                self.core.guest_payer_mut(gid)?.spend(0, 0, amount)?;
                 Ok(RegionReply::Done)
             }
             RegionOp::LeaveGuest(gid) => {

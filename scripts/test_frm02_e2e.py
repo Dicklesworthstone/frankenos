@@ -1747,7 +1747,7 @@ THREADS_LINE = re.compile(
     r"FOS_SCHED:threads arch=(\S+) attempt=(\S+) listed=(\d+) cpus=(\d+) online=(0x[0-9a-f]+) "
     r"workers=(\d+) rounds=(\d+) seed=(\d+) done=(\d+)/(\d+) count=(\d+) moved=(\d+) timed=(\d+) "
     r"objects=(\d+) calls=(\d+) first=(\S+) regions=(\d+/\d+) sliced=(\d+) late=(\d+) dirty=(\d+) unpaid=(\d+) "
-    r"helped=(\d+) reached=(\d+(?:,\d+)*) dispatched=(\d+(?:,\d+)*) worked=(\d+(?:,\d+)*) cleaned=(\d+(?:,\d+)*) "
+    r"helped=(\d+) lives=(\d+/\d+) left=(\d+) reached=(\d+(?:,\d+)*) dispatched=(\d+(?:,\d+)*) worked=(\d+(?:,\d+)*) cleaned=(\d+(?:,\d+)*) "
     r"domains=(\d+(?:,\d+)*) nodes=(\d+(?:,\d+)*) spare=(\d+) (ok|fail)")
 
 
@@ -1761,7 +1761,8 @@ def threads_divergence(lines: list[str], arch: str, attempt: str, listed: int, o
     """Kernel threads ran on each processor of `online`, all if that is not said, of a machine that
     lists `listed`. Calls of others reached each one, all their work was done once, registers went to
     another processor in the middle of computing, and each object answered like its model. The regions
-    that closed were cleaned in slices, and others helped (`fos-gmu0o.3.11`). The scheduler knew which
+    that closed were cleaned in slices, and others helped (`fos-gmu0o.3.11`). Every worker opened and
+    closed a region in each round, beside the others, and nothing is left (`fos-twuo4`). The scheduler knew which
     of the equal `sockets`, each a node of its own, every processor is in."""
     if len(lines) != 1:
         return f"{len(lines)} threads lines"
@@ -1790,19 +1791,21 @@ def threads_divergence(lines: list[str], arch: str, attempt: str, listed: int, o
     # are in vain.
     if objects != 2 + (workers + 1) // 2 or not 6 * asked + 2 <= calls <= 10 * asked:
         return f"threads objects={objects} calls={calls} for {workers} workers and {rounds} rounds"
-    for name, group in (("late", 19), ("dirty", 20), ("unpaid", 21)):
+    for name, group in (("late", 19), ("dirty", 20), ("unpaid", 21), ("left", 24)):
         if match[group] != "0":
             return f"threads {name}={match[group]}"
     if match[17] != f"{THREADS_REGIONS}/{THREADS_REGIONS}":
         return f"threads regions={match[17]}, not {THREADS_REGIONS}"
+    if match[23] != f"{asked}/{asked}":
+        return f"threads lives={match[23]}, not {asked}"
     sliced, helped = int(match[18]), int(match[22])
-    cleaned = [int(count) for count in match[26].split(",")]
+    cleaned = [int(count) for count in match[28].split(",")]
     if (sliced < 2 or len(cleaned) != cpus or sum(cleaned) < THREADS_REGIONS * sliced
             or any(count and not there >> cpu & 1 for cpu, count in enumerate(cleaned))):
-        return f"threads sliced={sliced} cleaned={match[26]} with {here} of {cpus} processors"
+        return f"threads sliced={sliced} cleaned={match[28]} with {here} of {cpus} processors"
     if (helped > 0) != (here > 1) or helped > sum(cleaned):
         return f"threads helped={helped} on {here} processors"
-    for name, group in (("reached", 23), ("dispatched", 24), ("worked", 25)):
+    for name, group in (("reached", 25), ("dispatched", 26), ("worked", 27)):
         counts = [int(count) for count in match[group].split(",")]
         # Nobody calls the only processor.
         busy = 0 if here == 1 and name == "reached" else there
@@ -1813,17 +1816,17 @@ def threads_divergence(lines: list[str], arch: str, attempt: str, listed: int, o
         return f"threads moved={moved} timed={timed} on {here} processors"
     if here == 1 and moved:
         return f"threads moved={moved} on one processor"
-    # Each worker computes once before its rounds and once in each of them.
-    if sum(int(count) for count in match[25].split(",")) < asked + workers:
-        return f"threads worked={match[25]} for {workers} workers and {rounds} rounds"
+    # Each worker computes once before its rounds and twice in each of them.
+    if sum(int(count) for count in match[27].split(",")) < 2 * asked + workers:
+        return f"threads worked={match[27]} for {workers} workers and {rounds} rounds"
     side = listed // sockets
     sides = ",".join(str(cpu - cpu % side) for cpu in range(cpus))
-    for name, group in (("domains", 27), ("nodes", 28)):
+    for name, group in (("domains", 29), ("nodes", 30)):
         if match[group] != sides:
             return f"threads {name}={match[group]}, not {sides}"
-    if int(match[29]) < THREADS_SPARE:
-        return f"threads spare={match[29]}, fewer than {THREADS_SPARE} pages of the boot heap"
-    return None if match[30] == "ok" else "threads line ends in fail"
+    if int(match[31]) < THREADS_SPARE:
+        return f"threads spare={match[31]}, fewer than {THREADS_SPARE} pages of the boot heap"
+    return None if match[32] == "ok" else "threads line ends in fail"
 
 
 # The programs that these threads run then, in address spaces of their own (`fos-gmu0o.3.3`). For each

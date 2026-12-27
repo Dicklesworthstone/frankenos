@@ -44,7 +44,7 @@ REGISTRIES = (
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)
 CASES = {
-    "clean-live-workspace-scan": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4", "ledger_sites=258", "unsafe_sites=258")),
+    "clean-live-workspace-scan": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4", "ledger_sites=262", "unsafe_sites=262")),
     "clean-workspace": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4")),
     "wct-duplicate-id": (1, ("group=Invariants", "row=58", "key=FOS-INV-01", "reason=DuplicateId")),
     "wct-missing-referenced-invariant": (
@@ -132,7 +132,7 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=215",
+            "row=219",
             "key=SITE-X86-028:crates/frame/fos-frame-x86_64/src/hw.rs",
             "reason=UnledgeredUnsafeSite",
         ),
@@ -142,18 +142,18 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=259",
+            "row=263",
             "key=SITE-ARM-ORPHAN",
             "reason=StaleLedgerRow",
         ),
     ),
-    "fn3-freestanding-inserted-line": (0, ("status=passed", "ledger_sites=258", "unsafe_sites=258")),
+    "fn3-freestanding-inserted-line": (0, ("status=passed", "ledger_sites=262", "unsafe_sites=262")),
     "fn3-freestanding-moved-site": (
         1,
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=258",
+            "row=262",
             "key=SITE-X86-028:moved_here",
             "reason=MovedUnsafeSite",
         ),

@@ -12,12 +12,15 @@ use fos_frame_api::smp::CpuPlace;
 use fos_frame_api::threads::{Hooks, Next, SwitchError};
 use fos_frame_sync::{AllocBudget, IrqMask, IrqSpinMutex};
 use fos_nucleus_object::{
-    CreateOptions, HandleValue, ObjectError, ObjectManager, RegionId, Rights, SimpleRegionLedger,
+    CreateOptions, HandleValue, ObjectError, ObjectManager, Rights, SimpleRegionLedger,
     SlotGeneration, TableId,
 };
 use fos_nucleus_region::channel::{ChannelError, EndpointRef, IpcRuntime, ThreadConfig};
 use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
-use fos_nucleus_region::{Budget, ROOT_REGION, RegionError, RegionOp, RegionReply, RegionRuntime};
+use fos_nucleus_region::shared::{
+    self as regions, Census, Cleaned, Evidence, Host, MemberKey, RegionKey, RegionTree,
+};
+use fos_nucleus_region::{Budget, CancelKind, CancelRequest, ROOT_REGION, RegionError, Traffic};
 use fos_nucleus_sched::finalizers::{
     FINALIZER_SLICE_NS, FINALIZER_WINDOWS_NS, FinalizerRun, FinalizerTicket, FinalizerWork,
 };
@@ -137,6 +140,8 @@ pub enum Slip {
     Unhanded,
     /// Regions close after their first slice.
     Early,
+    /// A worker does not give up the name of its first region.
+    Named,
 }
 
 /// The work of a run.
@@ -186,6 +191,7 @@ impl Plan {
             Some("unpaid") => Slip::Unpaid,
             Some("unhanded") => Slip::Unhanded,
             Some("early") => Slip::Early,
+            Some("named") => Slip::Named,
             Some(_) => return None,
         };
         words.next().is_none().then_some(Self {
@@ -219,7 +225,6 @@ const LINK_LOCK_BASE: u64 = 0x4E55_4330_3314_0000;
 const COUNT_LOCK: u64 = 0x4E55_4330_3313_0000;
 const PORT_LOCK: u64 = 0x4E55_4330_3313_0001;
 const HANDLE_LOCK: u64 = 0x4E55_4330_3313_0002;
-const REGION_LOCK: u64 = 0x4E55_4330_3313_0003;
 /// Makes a pattern for the registers out of small numbers.
 const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 /// How long the workers compute at the start until another CPU has come for them.
@@ -337,12 +342,12 @@ const DUPLICATE: u64 = 6 << 56;
 const RELEASE: u64 = 7 << 56;
 const ARGUMENT: u64 = (1 << 56) - 1;
 
-/// How many regions a run opens and closes.
+/// How many regions the first worker opens for the lane to clean.
 const REGIONS: usize = 3;
 /// How many cleanups each CPU can accept at a time.
 const LANE_PLACES: usize = 4;
-/// The least that cleanup takes for one place of the tables, as if there were a page to wipe.
-const PLACE_NS: u64 = FINALIZER_SLICE_NS / 4;
+/// The least that a step of cleanup takes, as if there were a page to wipe.
+const STEP_NS: u64 = FINALIZER_SLICE_NS / 4;
 
 /// How many letters a channel holds. A worker waits only for the one before it, so
 /// with more workers than this it can get that far ahead of the next one.
@@ -364,17 +369,23 @@ struct Shared {
     slots: Object<Slots>,
 }
 
-/// The regions that the first worker opens and closes, and what their cleanup has shown.
+/// The regions that the workers open and close, and what their cleanup has shown.
 struct Regions {
-    tree: IrqSpinMutex<RegionRuntime>,
-    /// Objects of each region. Each has two handles.
-    members: usize,
+    /// Everybody uses it at any time. Each record has a lock of its own.
+    tree: RegionTree,
+    /// How many more workers may have a region now, and the regions that have closed.
+    seats: AtomicUsize,
+    ended: AtomicU64,
+    /// The regions that the lane cleans, by their number.
+    keys: [AtomicU64; REGIONS],
+    /// Objects of each of them. Each has two handles.
+    objects: usize,
     closed: AtomicUsize,
     slices: [AtomicU64; REGIONS],
-    places: AtomicU64,
-    /// Places that a slice has begun although its time was over.
+    steps: AtomicU64,
+    /// Steps that a slice has begun although its time was over.
     late: AtomicU64,
-    /// Regions that closed with something left.
+    /// Regions that should close although something was left.
     dirty: AtomicU64,
     /// Slices on another CPU than the one that has the ticket. The first region is not done
     /// before there is one, or before this time.
@@ -429,13 +440,16 @@ pub struct Report {
     /// Regions that have closed, and the fewest slices that one of them took.
     pub regions: usize,
     pub sliced: u64,
-    /// Places begun after the end of a slice, regions that closed with something left, and CPUs
-    /// on which the scheduler has booked less than the slices took.
+    /// Steps begun after the end of a slice, regions that should close with something left, and
+    /// CPUs on which the scheduler has booked less than the slices took.
     pub late: u64,
     pub dirty: u64,
     pub unpaid: usize,
     /// Slices for the lane of another CPU.
     pub helped: u64,
+    /// Regions of the workers that have closed, and what is left beside the root at the end.
+    pub lives: u64,
+    pub left: usize,
 }
 
 impl Report {
@@ -447,6 +461,7 @@ impl Report {
             && self.least_worked != 0
             && (self.regions, self.late, self.dirty, self.unpaid) == (REGIONS, 0, 0, 0)
             && self.sliced >= 2
+            && (self.lives, self.left) == (self.asked, 0)
             && (self.cpus == 1
                 || self.moved != 0
                     && self.least_reached != 0
@@ -549,6 +564,27 @@ impl<P: Platform> Machine for Here<'_, P> {
 
     fn gone(&self, _thread: ThreadRecord) {
         self.0.one_less();
+    }
+}
+
+impl<P: Platform> Host for Here<'_, P> {
+    type Mask = P::Mask;
+
+    fn now(&self, _cpu: CpuId) -> u64 {
+        self.0.platform.now_ns()
+    }
+
+    fn wake(&self, _cpu: CpuId, thread: u64) {
+        self.0.wake(thread as usize);
+    }
+
+    fn record(&self, _cpu: CpuId, evidence: &Evidence) {
+        match evidence {
+            Evidence::Closed { result, .. } if (result.leaked, result.leaked_below) == (0, 0) => {
+                self.0.regions().ended.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => self.0.platform.stop(Stop::Work("a leak")),
+        }
     }
 }
 
@@ -814,19 +850,29 @@ fn link_model() -> impl FnMut(u64) -> u64 {
 }
 
 impl Regions {
-    fn try_new(cpus: usize, budget: &mut AllocBudget) -> Option<Self> {
+    fn try_new(plan: &Plan, cpus: usize, budget: &mut AllocBudget) -> Option<Self> {
         // The more CPUs there are, the less of the boot heap is left.
-        let members = (48 / cpus).clamp(4, 16);
-        let mut grant = Self::grant(members, REGIONS as u64);
-        // The root keeps this for its own end.
-        grant.cpu += 1;
-        let tree = RegionRuntime::with_budget(grant, true, 4096, budget).ok()?;
+        let objects = (48 / cpus).clamp(4, 16);
+        let seats = (32 / cpus).clamp(2, 8);
+        let lives = plan.rounds.checked_mul(plan.workers as u64)?;
+        let (lane, own, count) = (Self::grant(objects), Self::grant(1), REGIONS as u64);
+        // The root pays for the name of each region that is there, and for its own end.
+        let memory = count * (lane.memory_limit + 1) + seats as u64 * (own.memory_limit + 1);
+        let grant = Budget {
+            cpu: count * lane.cpu + lives.checked_mul(own.cpu)? + 1,
+            memory_guarantee: memory,
+            memory_limit: memory,
+            ..Budget::cost(count * lane.cost + lives * own.cost)
+        };
         Some(Self {
-            tree: IrqSpinMutex::new(REGION_LOCK, tree),
-            members,
+            tree: RegionTree::try_new(0, grant, true, budget).ok()?,
+            seats: AtomicUsize::new(seats),
+            ended: AtomicU64::new(0),
+            keys: Default::default(),
+            objects,
             closed: AtomicUsize::new(0),
             slices: Default::default(),
-            places: AtomicU64::new(0),
+            steps: AtomicU64::new(0),
             late: AtomicU64::new(0),
             dirty: AtomicU64::new(0),
             helped: AtomicU64::new(0),
@@ -836,15 +882,16 @@ impl Regions {
         })
     }
 
-    /// What so many regions need. An object costs one unit of memory, and so does each of its two
-    /// handles. All of them and the region itself pay for their cleanup in advance.
-    fn grant(members: usize, regions: u64) -> Budget {
-        let units = 3 * members as u64;
+    /// What a region needs. An object costs one unit of memory, and so does each of its two
+    /// handles. All of them and the region itself pay for their cleanup in advance. One unit of
+    /// cost is there to be spent.
+    fn grant(objects: usize) -> Budget {
+        let units = 3 * objects as u64;
         Budget {
-            cpu: regions * (units + 1),
-            memory_guarantee: regions * units,
-            memory_limit: regions * units,
-            ..Budget::cost(regions)
+            cpu: units + 1,
+            memory_guarantee: units,
+            memory_limit: units,
+            ..Budget::cost(1)
         }
     }
 }
@@ -883,7 +930,7 @@ impl Work {
             0 => (None, None),
             _ => (
                 Some(Shared::try_new(&plan, budget)?),
-                Some(Regions::try_new(cpus, budget)?),
+                Some(Regions::try_new(&plan, cpus, budget)?),
             ),
         };
         Some(Self {
@@ -1279,24 +1326,33 @@ impl<P: Platform> Kernel<P> {
         }
     }
 
-    /// Do something with the tree, which has one user at a time.
-    fn in_tree<T>(&self, what: impl FnOnce(&mut RegionRuntime) -> T) -> T {
-        let tree = &self.regions().tree;
-        self.masked(|| {
-            let at = self.platform.at();
-            what(&mut tree.lock(at.cpu, at.mask, at.hook))
-        })
+    /// Ask something of the regions. Others do so at the same time.
+    fn ask_tree<T>(
+        &self,
+        what: impl FnOnce(&RegionTree, &regions::At<'_, Here<'_, P>>) -> Result<T, RegionError>,
+    ) -> Result<T, RegionError> {
+        let (here, at) = (Here(self), self.platform.at());
+        let at = regions::At {
+            cpu: at.cpu,
+            host: &here,
+            mask: at.mask,
+            hook: at.hook,
+        };
+        what(&self.regions().tree, &at)
     }
 
-    fn step(&self, op: RegionOp) -> RegionReply {
-        let reply = self.in_tree(|tree| tree.step(op, &mut AllocBudget::unlimited()));
-        self.sure(reply.map_err(SchedError::from))
+    /// The same where a refusal is a mistake.
+    fn in_tree<T>(
+        &self,
+        what: impl FnOnce(&RegionTree, &regions::At<'_, Here<'_, P>>) -> Result<T, RegionError>,
+    ) -> T {
+        self.sure(self.ask_tree(what).map_err(SchedError::from))
     }
 
     /// Room for the cleanup of a region in the lane of `home`, or only there if it is pinned.
     fn reserve(
         &self,
-        (region, work_ns, window): (RegionId, u64, usize),
+        (region, work_ns, window): (usize, u64, usize),
         (home, pinned): (CpuId, bool),
     ) -> Result<FinalizerTicket, SchedError> {
         let work = FinalizerWork {
@@ -1309,11 +1365,8 @@ impl<P: Platform> Kernel<P> {
         self.masked(|| self.threads.reserve_cleanup(&Here(self), work, home))
     }
 
-    /// Ask one CPU for more cleanup than it has time for, and the tree for a region that it
-    /// cannot pay for. Nothing may be left of either.
+    /// Ask one CPU for more cleanup than it has time for. Nothing may be left of that.
     fn ask_too_much(&self) {
-        let books = || self.in_tree(|tree| (tree.accounts().first().cloned(), tree.census()));
-        let before = books();
         let home = self.masked(|| self.platform.at().cpu);
         let fill = || {
             let mut held = [None; LANE_PLACES];
@@ -1333,49 +1386,47 @@ impl<P: Platform> Kernel<P> {
             (held.iter().flatten().count(), refused)
         };
         let (first, again) = (fill(), fill());
-        let dear = Budget {
-            cost: u64::MAX,
-            ..Regions::grant(self.regions().members, 1)
-        };
-        let carve = RegionOp::CarveBudget(ROOT_REGION, dear);
-        let refused = self.in_tree(|tree| tree.step(carve, &mut AllocBudget::unlimited()));
         let no_time = Some(SchedError::FinalizerOvercommitted);
-        if first.0 == 0
-            || first.1 != no_time
-            || again != first
-            || refused != Err(RegionError::Exhausted)
-            || books() != before
-        {
+        if first.0 == 0 || first.1 != no_time || again != first {
             self.platform.stop(Stop::Work("asked too much"));
         }
     }
 
-    /// Open a region once its cleanup has a place, and fill it.
-    fn open_region(&self) -> (RegionId, FinalizerTicket) {
+    /// Open region `number` once its cleanup has a place, and fill it. The first worker works in it.
+    fn open_region(&self, who: MemberKey, number: usize) -> (usize, FinalizerTicket) {
         let regions = self.regions();
-        let region = self.in_tree(|tree| tree.accounts().len());
         let home = self.masked(|| self.platform.at().cpu);
         let widest = FINALIZER_WINDOWS_NS.len() - 1;
-        let ticket = self.reserve((region, 100 * PLACE_NS, widest), (home, false));
+        let ticket = self.reserve((number, 100 * STEP_NS, widest), (home, false));
         let ticket = self.sure(ticket);
-        let grant = Regions::grant(regions.members, 1);
-        let opened = self.step(RegionOp::CarveBudget(ROOT_REGION, grant));
-        if opened != RegionReply::Child(region) {
-            self.platform.stop(Stop::Work("another region"));
+        let (thread, grant) = (self.cpus as u64, Regions::grant(regions.objects));
+        let alloc = &mut AllocBudget::unlimited();
+        let region = self.in_tree(|tree, at| tree.open(at, who, thread, grant, None, alloc));
+        let mine = MemberKey::first(region);
+        let slots = 2 * regions.objects as u32;
+        let table = self.in_tree(|tree, at| tree.make_table(at, region, slots, u32::MAX, alloc));
+        for value in 0..regions.objects {
+            let cell = CreateOptions::value_cell(value as u64);
+            let one = self.in_tree(|tree, at| tree.create(at, mine, table, region, &cell, alloc));
+            self.in_tree(|tree, at| tree.duplicate(at, mine, table, one, Rights::READ, alloc));
         }
-        for value in 0..regions.members {
-            if let RegionReply::Handle(handle) = self.step(RegionOp::Create(region, value as u64)) {
-                self.step(RegionOp::Duplicate(handle, Rights::READ));
-            }
+        if let Some(key) = regions.keys.get(number - 1) {
+            key.store(region.pack(), Ordering::Release);
         }
-        (region, ticket)
+        (number, ticket)
     }
 
-    fn close_region(&self, (region, ticket): (RegionId, FinalizerTicket), priority: u8) {
-        self.step(RegionOp::Cancel(region));
-        self.step(RegionOp::Drain(region));
-        self.step(RegionOp::Finalize(region));
-        if self.work.plan.slip == Slip::Unhanded && region == REGIONS {
+    fn key_of(&self, number: usize) -> RegionKey {
+        let key = self.regions().keys.get(number - 1);
+        RegionKey::unpack(key.map_or(u64::MAX, |key| key.load(Ordering::Acquire)))
+    }
+
+    fn close_region(&self, (number, ticket): (usize, FinalizerTicket), priority: u8) {
+        let (region, cancel) = (self.key_of(number), CancelRequest::of(CancelKind::User));
+        self.in_tree(|tree, at| tree.cancel(at, region, cancel));
+        self.in_tree(|tree, at| tree.drain(at, region, None));
+        self.in_tree(|tree, at| tree.finalize(at, region));
+        if self.work.plan.slip == Slip::Unhanded && number == REGIONS {
             return;
         }
         self.sure(self.masked(|| self.threads.start_cleanup(&Here(self), ticket, priority)));
@@ -1386,11 +1437,11 @@ impl<P: Platform> Kernel<P> {
     /// for it. Before that it sleeps until all workers have spread: some of them wait for a CPU
     /// with nothing to do as well, and this one would keep it from them.
     #[inline(never)]
-    fn use_regions(&self, pattern: u64) {
+    fn use_regions(&self, who: MemberKey, pattern: u64) {
         self.sleep_until(0, || self.is_spread());
         let regions = self.regions();
         self.ask_too_much();
-        let first = self.open_region();
+        let first = self.open_region(who, 1);
         let until_ns = self.platform.now_ns().saturating_add(MOVE_WAIT_NS);
         regions.until_ns.store(until_ns, Ordering::Release);
         self.close_region(first, 0);
@@ -1398,43 +1449,112 @@ impl<P: Platform> Kernel<P> {
             self.hold(pattern);
             self.masked(|| self.platform.at().hook.yield_at("irq_spin_wait"));
         }
-        let [second, third] = [(); 2].map(|()| self.open_region());
+        let [second, third] = [2, 3].map(|number| self.open_region(who, number));
         self.close_region(second, MAX_PRIORITY);
         self.close_region(third, 4);
     }
 
-    /// One place of the tables after the other until the slice is over. The answer is whether the
-    /// region has closed.
+    /// One step of the cleanup. The answer is whether the region is clean.
+    fn clean_one(&self, region: RegionKey) -> bool {
+        match self.in_tree(|tree, at| tree.clean(at, region, 1)) {
+            Cleaned::All => true,
+            Cleaned::More => false,
+            Cleaned::InUse | Cleaned::Claimed(_) => {
+                self.platform.stop(Stop::Work("objects in use"))
+            }
+        }
+    }
+
+    /// The life of a region from its beginning to its end, beside those of the other workers.
+    fn live(&self, who: MemberKey, me: usize, round: u64) {
+        let regions = self.regions();
+        let take = |seats: usize| seats.checked_sub(1);
+        let seat = || {
+            let seats = &regions.seats;
+            seats.try_update(Ordering::AcqRel, Ordering::Acquire, take)
+        };
+        while seat().is_err() {
+            self.pause();
+        }
+        let alloc = &mut AllocBudget::unlimited();
+        let (thread, grant) = ((self.cpus + me) as u64, Regions::grant(1));
+        let region = self.in_tree(|tree, at| tree.open(at, who, thread, grant, None, alloc));
+        let mine = MemberKey::first(region);
+
+        let books = || self.in_tree(|tree, at| tree.look(at, region));
+        let before = books();
+        let dear = Budget::cost(grant.cost + 1);
+        let child = self.ask_tree(|tree, at| tree.open(at, mine, thread, dear, None, alloc));
+        if child != Err(RegionError::Exhausted) || books() != before {
+            self.platform.stop(Stop::Work("a child for nothing"));
+        }
+
+        let table = self.in_tree(|tree, at| tree.make_table(at, region, 2, u32::MAX, alloc));
+        let cell = CreateOptions::value_cell(0);
+        let one = self.in_tree(|tree, at| tree.create(at, mine, table, region, &cell, alloc));
+        let two =
+            self.in_tree(|tree, at| tree.duplicate(at, mine, table, one, Rights::READ, alloc));
+        let pattern = self.pattern(me, round);
+        self.in_tree(|tree, at| tree.write(at, mine, table, one, pattern));
+        self.hold(pattern);
+        if self.in_tree(|tree, at| tree.release(at, mine, table, one)) {
+            self.platform.stop(Stop::Work("object ended too early"));
+        }
+        let find = |handle| {
+            let found =
+                self.ask_tree(|tree, at| tree.find(at, mine, table, handle, None, Rights::READ));
+            found.map(|found| found.value)
+        };
+        if find(two) != Ok(pattern) || find(one).is_ok() {
+            self.platform.stop(Stop::Work("another object"));
+        }
+        self.in_tree(|tree, at| tree.spend(at, mine, 1, 0, Traffic::ZERO));
+
+        let cancel = CancelRequest::of(CancelKind::User);
+        self.in_tree(|tree, at| tree.cancel(at, region, cancel));
+        self.in_tree(|tree, at| tree.drain(at, region, Some(u64::MAX)));
+        self.in_tree(|tree, at| tree.finish(at, mine));
+        self.in_tree(|tree, at| tree.finalize(at, region));
+        while !self.clean_one(region) {}
+        self.in_tree(|tree, at| tree.close(at, region));
+        if self.work.plan.slip == Slip::Named && (me, round) == (0, 0) {
+            // The root pays for the name, so nobody else gets this place.
+            return;
+        }
+        self.in_tree(|tree, at| tree.give_up(at, region));
+        regions.seats.fetch_add(1, Ordering::Release);
+    }
+
+    /// One step after the other until the slice is over. The answer is whether the region has
+    /// closed.
     fn clean(&self, run: FinalizerRun) -> bool {
         let (regions, slip) = (self.regions(), self.work.plan.slip);
+        let region = self.key_of(run.region);
         let end_ns = run.began_ns.saturating_add(run.run_ns);
-        let mut places = 0;
+        let mut steps = 0;
         let ends = loop {
             let now = self.platform.now_ns();
-            if places != 0 && now >= end_ns {
+            if steps != 0 && now >= end_ns {
                 if slip != Slip::Whole {
                     break slip == Slip::Early;
                 }
                 regions.late.fetch_add(1, Ordering::Relaxed);
             }
-            // Opening the region has paid for this.
-            let mut nothing = AllocBudget::fail_from(1);
-            let clean = self.in_tree(|tree| tree.clean(run.region, 1, &mut nothing));
-            let clean = self.sure(clean.map_err(SchedError::from));
+            let clean = self.clean_one(region);
             loop {
                 self.compute(now.wrapping_mul(MIX));
-                if self.platform.now_ns().saturating_sub(now) >= PLACE_NS {
+                if self.platform.now_ns().saturating_sub(now) >= STEP_NS {
                     break;
                 }
             }
-            places += 1;
-            regions.places.fetch_add(1, Ordering::Relaxed);
+            steps += 1;
+            regions.steps.fetch_add(1, Ordering::Relaxed);
             if clean && !self.wants_help(run) {
                 break true;
             }
         };
         if ends {
-            self.end_region(run.region);
+            self.end_region(region);
         }
         ends
     }
@@ -1449,22 +1569,48 @@ impl<P: Platform> Kernel<P> {
             && self.platform.now_ns() < regions.until_ns.load(Ordering::Acquire)
     }
 
-    /// The region closes. Only the records of its objects may be left, and it no longer pays for
-    /// any of them.
-    fn end_region(&self, region: RegionId) {
+    /// The region closes, unless something is left of it.
+    fn end_region(&self, region: RegionKey) {
         let regions = self.regions();
-        let (left, closed) = self.in_tree(|tree| {
-            let mut objects = tree.objects.objects().iter();
-            let alive = objects.any(|object| object.home == region && !object.revoked);
-            let account = tree.accounts().get(region);
-            let charged = account.map(|account| account.memory_local);
-            let left = alive || charged != Some(0);
-            let close = tree.step(RegionOp::Close(region), &mut AllocBudget::fail_from(1));
-            (left, close)
-        });
-        self.sure(closed.map_err(SchedError::from));
-        regions.dirty.fetch_add(u64::from(left), Ordering::Relaxed);
+        match self.ask_tree(|tree, at| tree.close(at, region)) {
+            Err(RegionError::Busy) => {
+                regions.dirty.fetch_add(1, Ordering::Relaxed);
+            }
+            closed => {
+                self.sure(closed.map_err(SchedError::from));
+                self.in_tree(|tree, at| tree.give_up(at, region));
+            }
+        }
         regions.closed.fetch_add(1, Ordering::Release);
+    }
+
+    /// What is left beside the root when everybody is back, or 1 if the records contradict each
+    /// other or its books are wrong.
+    fn left_over(&self) -> usize {
+        let root = RegionKey::ROOT;
+        let counted = self.ask_tree(|tree, at| {
+            let census = tree.recount(at, &mut AllocBudget::unlimited()).ok();
+            Ok((census, tree.look(at, root)?))
+        });
+        let Ok((Some(census), books)) = counted else {
+            return 1;
+        };
+        let alone = Census {
+            live: 1,
+            members: 1,
+            ..Census::default()
+        };
+        let spent = self.work.plan.rounds * self.work.plan.workers as u64;
+        // The root keeps one unit for its own end.
+        let cpu = books.cpu_free + books.cpu_spent + 1;
+        if census != alone {
+            let regions = census.live + census.closed + census.members;
+            (regions + census.entries + census.objects).max(3) - 2
+        } else {
+            let cost = (books.spent, books.free + books.spent) == (spent, books.grant.cost);
+            let right = cost && cpu == books.grant.cpu && books.memory_local == 0;
+            usize::from(!right)
+        }
     }
 
     /// The body of a worker. Each phase is a call of its own, so that the stack of one is free
@@ -1501,12 +1647,15 @@ impl<P: Platform> Kernel<P> {
         let (workers, plan) = (work.plan.workers, work.plan);
         let (next, before) = ((me + 1) % workers, (me + workers - 1) % workers);
         let Shared { links, bell, slots } = shared;
+        let (thread, alloc) = ((self.cpus + me) as u64, &mut AllocBudget::unlimited());
+        let who = self.in_tree(|tree, at| tree.join(at, RegionKey::ROOT, thread, alloc));
         if me == 0 {
-            self.use_regions(self.pattern(me, u64::MAX));
+            self.use_regions(who, self.pattern(me, u64::MAX));
         }
         for round in 0..plan.rounds {
             self.hold(self.pattern(me, round));
             self.count(me, round);
+            self.live(who, me, round);
             self.send_letter(links, work.letter(me, round), me);
             self.wake(self.cpus + next);
 
@@ -1533,6 +1682,7 @@ impl<P: Platform> Kernel<P> {
             }
             work.done.fetch_add(1, Ordering::Relaxed);
         }
+        self.in_tree(|tree, at| tree.finish(at, who));
     }
 
     /// Whether only the first CPU takes part.
@@ -1700,7 +1850,7 @@ impl<P: Platform> Kernel<P> {
             .iter()
             .map(|one| one.load(Ordering::Relaxed));
         let regions = self.work.regions.as_ref();
-        let cleaned = regions.map_or(0, |regions| regions.places.load(Ordering::Relaxed));
+        let cleaned = regions.map_or(0, |regions| regions.steps.load(Ordering::Relaxed));
         self.work.stamps.load(Ordering::Relaxed) + computed.sum::<u64>() + cleaned
     }
 
@@ -1739,6 +1889,8 @@ impl<P: Platform> Kernel<P> {
             " regions={}/{REGIONS} sliced={} late={} dirty={} unpaid={} helped={}",
             report.regions, report.sliced, report.late, report.dirty, report.unpaid, report.helped,
         )?;
+        let (lives, asked, left) = (report.lives, report.asked, report.left);
+        write!(out, " lives={lives}/{asked} left={left}")?;
         let regions = self.work.regions.as_ref();
         let lists: [(&str, &[AtomicU64]); 4] = [
             ("reached", &self.reached),
@@ -1800,6 +1952,8 @@ impl<P: Platform> Kernel<P> {
             dirty: 0,
             unpaid: 0,
             helped: 0,
+            lives: 0,
+            left: 0,
         };
         if let Some(regions) = &work.regions {
             let count = |one: &AtomicU64| one.load(Ordering::Relaxed);
@@ -1814,6 +1968,9 @@ impl<P: Platform> Kernel<P> {
             report.late = count(&regions.late);
             report.dirty = count(&regions.dirty);
             report.helped = count(&regions.helped);
+            let ended = count(&regions.ended);
+            report.lives = ended.saturating_sub(report.regions as u64);
+            report.left = self.left_over();
         }
         report
     }

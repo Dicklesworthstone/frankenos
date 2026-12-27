@@ -7,10 +7,56 @@ use std::sync::Arc;
 use std::thread;
 
 use fos_frame_sync::{
-    AcquireOutcome, AllocBudget, AlreadyMaskedIrq, CountingYield, CpuLockState, EpochDomain,
-    IrqSpinMutex, IrqSpinMutexGuard, LockClass, MpscInbox, NoopYield, PubCell, ReclaimQueue,
-    SleepingLock, SyncError, TURNS_PER_PLACE, WaitKind,
+    AcquireOutcome, AllocBudget, AlreadyMaskedIrq, AtomicIrqMask, CountingYield, CpuLockState,
+    EpochDomain, IrqMask, IrqSpinMutex, IrqSpinMutexGuard, IrqSpinMutexSet, LockClass, MpscInbox,
+    NoopYield, OnceSlot, PubCell, ReclaimQueue, SleepingLock, SyncError, TURNS_PER_PLACE, WaitKind,
 };
+
+/// Everybody offers a value, one gets in, and nobody sees a part of it. Under Miri
+/// an order too weak to hand the value on is a data race and ends the test.
+#[test]
+fn fos_twuo4_a_slot_is_filled_once_and_read_by_all() {
+    // Compiles only while a slot of something that must not be shared, or not be
+    // moved, cannot be shared either: a second implementation would make `_` ambiguous.
+    trait NotShared<A> {
+        const YES: bool = true;
+    }
+    struct Shared;
+    impl<T: ?Sized> NotShared<()> for T {}
+    impl<T: ?Sized + Sync> NotShared<Shared> for T {}
+    const { assert!(<OnceSlot<std::cell::Cell<u8>> as NotShared<_>>::YES) };
+    const { assert!(<OnceSlot<std::sync::MutexGuard<'static, u8>> as NotShared<_>>::YES) };
+
+    const CPUS: usize = 3;
+    for round in 0..16 {
+        let slot = OnceSlot::new();
+        let kept = Arc::new(());
+        let filled: usize = thread::scope(|scope| {
+            let all: [_; CPUS] = std::array::from_fn(|cpu| {
+                let (slot, kept) = (&slot, kept.clone());
+                scope.spawn(move || {
+                    let mine = vec![cpu + round; 8];
+                    let first = slot.set((mine, kept)).is_ok();
+                    while slot.get().is_none() {
+                        thread::yield_now();
+                    }
+                    let (seen, _) = slot.get().expect("it stays");
+                    assert_eq!(seen.len(), 8);
+                    assert!(seen.iter().all(|&one| one == seen[0]));
+                    assert!(!first || seen[0] == cpu + round);
+                    usize::from(first)
+                })
+            });
+            all.map(|one| one.join().unwrap()).iter().sum()
+        });
+        assert_eq!(filled, 1);
+        // The refused values are gone, and the kept one goes with the slot.
+        assert_eq!(Arc::strong_count(&kept), 2);
+        drop(slot);
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+    assert!(OnceSlot::<u8>::default().get().is_none());
+}
 
 /// Plain data behind the owning lock. Under Miri a second one inside, or an
 /// order too weak to hand the data on, is a data race and ends the test.
@@ -73,6 +119,73 @@ fn fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time() {
             assert!(own.map(|entry| entry.1).eq(0..ROUNDS));
         }
     }
+}
+
+/// A set takes several locks, lends what they protect and frees them, the last one first.
+/// Under Miri a lock that is free too early is a data race or a second borrow.
+#[test]
+fn fos_twuo4_a_set_lends_what_its_locks_protect_until_it_frees_them() {
+    // As with a guard: it can neither move to another CPU nor be shared with one.
+    trait StaysHere<A> {
+        const YES: bool = true;
+    }
+    struct Moves;
+    struct Shared;
+    impl<T: ?Sized> StaysHere<()> for T {}
+    impl<T: ?Sized + Send> StaysHere<Moves> for T {}
+    impl<T: ?Sized + Sync> StaysHere<Shared> for T {}
+    type Set = IrqSpinMutexSet<'static, u64, AlreadyMaskedIrq, 2>;
+    const { assert!(<Set as StaysHere<_>>::YES) };
+
+    const CPUS: usize = 3;
+    const ROUNDS: usize = 12;
+    let mutexes: [_; 4] = std::array::from_fn(|id| IrqSpinMutex::new(id as u64, Vec::new()));
+    let work = |cpu: usize, round: usize| {
+        let found = round.is_multiple_of(3);
+        let mask = AtomicIrqMask::new(found);
+        let mut set = IrqSpinMutexSet::<_, _, 3>::new(cpu, &mask);
+        let left_out = (cpu + round) % 4;
+        for (id, mutex) in mutexes.iter().enumerate() {
+            assert!(id == left_out || set.lock(mutex, &NoopYield));
+        }
+        let left_out = &mutexes[left_out];
+        assert!(
+            !set.lock(left_out, &NoopYield),
+            "there is no room for a fourth"
+        );
+        assert!(set.get_mut(left_out).is_none(), "nobody has taken this one");
+        set.for_each_mut(|value| value.push(cpu));
+        if round.is_multiple_of(2) {
+            let mut before = u64::MAX;
+            for left in (0..3).rev() {
+                assert!(mask.is_masked());
+                let mut last = 0;
+                assert!(set.unlock_last(|lock| {
+                    assert_eq!(lock.holder_cpu(), Some(cpu));
+                    last = lock.lock_id();
+                }));
+                assert!(last < before, "{last} came before {before}");
+                assert!(set.get_mut(&mutexes[last as usize]).is_none());
+                assert_eq!(mask.is_masked(), left != 0 || found);
+                before = last;
+            }
+            assert!(!set.unlock_last(|_| unreachable!("the set is empty")));
+        }
+        drop(set);
+        assert_eq!(mask.is_masked(), found);
+    };
+    thread::scope(|scope| {
+        for cpu in 0..CPUS {
+            scope.spawn(move || (0..ROUNDS).for_each(|round| work(cpu, round)));
+        }
+    });
+    let mut values = 0;
+    for mutex in mutexes {
+        assert!(!mutex.raw().is_locked());
+        assert_eq!(mutex.raw().stats().irq_violations, 0);
+        values += mutex.into_inner().len();
+    }
+    assert_eq!(values, 3 * CPUS * ROUNDS);
 }
 
 #[test]
@@ -843,6 +956,91 @@ fn fos_d00_lab_lock_graph_edges_hold_on_frame_sync() {
     cpu.release(Sleeping(3), &NoopYield)
         .expect("sleeping release");
     assert_eq!(cpu.check_thread_exit(), Ok(()));
+}
+
+/// `docs/spec/nucleus-objects.md`: two objects at most, then regions from the deepest up, and
+/// nothing else beneath them. `locking.rs` in `fos-lab` checks the same pairs.
+#[test]
+fn fos_twuo4_objects_come_before_regions_and_each_by_ascending_place() {
+    use LockClass::{IrqShared, MaskIrq, Object, PageTable, Region, RunQueue};
+    let mut cpu = CpuLockState::try_new(0, 8, 4).expect("cpu");
+    let budget = &mut AllocBudget::unlimited();
+    let start = [MaskIrq, Object(3), Object(4), Region(1), Region(7)];
+    for guard in start.into_iter().chain([Region(9)]) {
+        cpu.acquire(guard, budget, &NoopYield).expect("in order");
+    }
+    cpu.release(Region(9), &NoopYield).expect("the last one");
+    let before = cpu.clone();
+    for requested in [
+        Object(4),
+        Object(5),
+        IrqShared(1),
+        RunQueue(0),
+        PageTable(1),
+        Region(7),
+        Region(5),
+    ] {
+        let refused = cpu.acquire(requested, budget, &NoopYield);
+        let Err(SyncError::LockOrderViolation { held, .. }) = refused else {
+            panic!("{requested:?}: {refused:?}");
+        };
+        assert!(start.contains(&held));
+        assert_eq!(cpu, before);
+    }
+    for guard in start.into_iter().rev() {
+        cpu.release(guard, &NoopYield).expect("in reverse");
+    }
+    for guard in [MaskIrq, Object(3), Object(4)] {
+        cpu.acquire(guard, budget, &NoopYield).expect("in order");
+    }
+    let third = SyncError::LockOrderViolation {
+        held: Object(4),
+        requested: Object(5),
+    };
+    assert_eq!(cpu.acquire(Object(5), budget, &NoopYield), Err(third));
+    for guard in [Object(4), Object(3), MaskIrq] {
+        cpu.release(guard, &NoopYield).expect("in reverse");
+    }
+    for (held, requested) in [
+        (Object(4), Object(4)),
+        (Object(4), Object(3)),
+        (Region(7), Object(8)),
+        (Region(7), Region(6)),
+        (Region(7), IrqShared(1)),
+        (IrqShared(1), Region(7)),
+        (IrqShared(1), Object(1)),
+    ] {
+        cpu.acquire(MaskIrq, budget, &NoopYield).expect("mask");
+        cpu.acquire(held, budget, &NoopYield).expect("the first");
+        assert_eq!(
+            cpu.acquire(requested, budget, &NoopYield),
+            Err(SyncError::LockOrderViolation { held, requested })
+        );
+        cpu.release(held, &NoopYield).expect("the first");
+        cpu.release(MaskIrq, &NoopYield).expect("mask");
+    }
+    // Interrupts must be off, and no handler takes one.
+    for guard in [Object(1), Region(1)] {
+        let refused = Err(SyncError::LockContextRefused(guard));
+        assert_eq!(cpu.acquire(guard, budget, &NoopYield), refused);
+        cpu.enter_irq().expect("interrupt");
+        cpu.acquire(MaskIrq, budget, &NoopYield).expect("mask");
+        assert_eq!(cpu.acquire(guard, budget, &NoopYield), refused);
+        cpu.release(MaskIrq, &NoopYield).expect("mask");
+        cpu.exit_irq().expect("return");
+        cpu.acquire(MaskIrq, budget, &NoopYield).expect("mask");
+        cpu.acquire(guard, budget, &NoopYield).expect("in order");
+        assert_eq!(
+            cpu.check_wait(WaitKind::Ipi),
+            Err(SyncError::WouldBlock {
+                wait: WaitKind::Ipi,
+                blocker: Some(guard)
+            })
+        );
+        assert_eq!(cpu.enter_irq(), Err(SyncError::IrqMasked));
+        cpu.release(guard, &NoopYield).expect("in reverse");
+        cpu.release(MaskIrq, &NoopYield).expect("mask");
+    }
 }
 
 /// `fos-e4g`: same-CPU interrupt delivery injected on each side of preempt, mask,

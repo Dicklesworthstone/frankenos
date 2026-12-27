@@ -367,8 +367,12 @@ pub fn to_ref_result(
         Err(RegionError::Stale) => Ok(Err(Refusal::Stale)),
         Err(RegionError::Revoked) => Ok(Err(Refusal::Revoked)),
         Err(RegionError::Denied) => Ok(Err(Refusal::Denied)),
+        Err(RegionError::NoTable) => Ok(Err(Refusal::NoTable)),
+        Err(RegionError::NoSlot) => Ok(Err(Refusal::NoSlot)),
+        Err(RegionError::WrongKind) => Ok(Err(Refusal::WrongKind)),
         Err(
             fatal @ (RegionError::OutOfMemory
+            | RegionError::TooDeep
             | RegionError::InvalidPageSize
             | RegionError::LockOrderViolation),
         ) => Err(fatal),
@@ -545,6 +549,7 @@ pub fn try_project_state(rt: &RegionRuntime) -> Result<RefState, String> {
         entries,
         generations,
         objects,
+        several: Default::default(),
     })
 }
 
@@ -880,6 +885,10 @@ fn hash_outcome(h: &mut Sha256, res: Result<RefReply, Refusal>) {
                 Refusal::Stale => 11,
                 Refusal::Revoked => 12,
                 Refusal::Denied => 13,
+                Refusal::NoTable => 14,
+                Refusal::NoSlot => 15,
+                Refusal::WrongKind => 16,
+                Refusal::TooDeep => 17,
             });
         }
     }

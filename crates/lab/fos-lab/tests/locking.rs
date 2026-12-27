@@ -187,6 +187,82 @@ fn check_deferred_return() {
     assert_eq!(replay(), replay());
 }
 
+/// `docs/spec/nucleus-objects.md`: two objects at most, then regions from the deepest up, and
+/// nothing else beneath them. `frm18.rs` in `fos-frame-sync` checks the same pairs.
+#[test]
+fn fos_twuo4_objects_come_before_regions_and_each_by_ascending_place() {
+    run(1, &[0], |cpu| {
+        let start = [MaskIrq, Object(3), Object(4), Region(1), Region(7)];
+        for guard in start {
+            cpu.enter(guard)?;
+        }
+        cpu.enter(Region(9))?;
+        cpu.leave(Region(9))?;
+        for requested in [
+            Object(4),
+            Object(5),
+            IrqShared(1),
+            RunQueue(0),
+            PageTable(1),
+            Region(7),
+            Region(5),
+        ] {
+            // The first hold that forbids it is named.
+            let stop = cpu.enter(requested);
+            let Err(Lock(Order { held: named, .. })) = stop else {
+                panic!("{requested:?}: {stop:?}");
+            };
+            assert!(start.contains(&named));
+        }
+        for guard in start.into_iter().rev() {
+            cpu.leave(guard)?;
+        }
+        for guard in [MaskIrq, Object(3), Object(4)] {
+            cpu.enter(guard)?;
+        }
+        let third = Order {
+            held: Object(4),
+            requested: Object(5),
+        };
+        assert_eq!(cpu.enter(Object(5)), Err(Lock(third)));
+        for guard in [Object(4), Object(3), MaskIrq] {
+            cpu.leave(guard)?;
+        }
+        for (held, requested) in [
+            (Object(4), Object(4)),
+            (Object(4), Object(3)),
+            (Region(7), Object(8)),
+            (Region(7), Region(6)),
+            (Region(7), IrqShared(1)),
+            (IrqShared(1), Region(7)),
+            (IrqShared(1), Object(1)),
+        ] {
+            cpu.enter(MaskIrq)?;
+            cpu.enter(held)?;
+            assert_eq!(cpu.enter(requested), Err(Lock(Order { held, requested })));
+            cpu.leave(held)?;
+            cpu.leave(MaskIrq)?;
+        }
+        // Interrupts must be off, and no handler takes one.
+        for guard in [Object(1), Region(1)] {
+            assert_eq!(cpu.enter(guard), Err(Lock(Context(guard))));
+            assert!(cpu.inject(Irq(1), |cpu| {
+                cpu.enter(MaskIrq)?;
+                assert_eq!(cpu.enter(guard), Err(Lock(Context(guard))));
+                cpu.leave(MaskIrq)
+            })?);
+            cpu.enter(MaskIrq)?;
+            cpu.enter(guard)?;
+            assert_eq!(cpu.check_wait(Ipi), Err(Lock(WouldBlock(Ipi, Some(guard)))));
+            assert!(!cpu.inject(Irq(1), |_| unreachable!())?);
+            cpu.leave(guard)?;
+            cpu.leave(MaskIrq)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn nested_masks_and_interrupt_frames_protect_interrupted_guards() {
     check_deferred_return();

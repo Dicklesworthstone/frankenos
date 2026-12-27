@@ -331,6 +331,35 @@ impl CreateOptions {
         }
     }
 
+    /// The rights of the first handle, if the kind and the marks of the object allow them
+    /// (§A.3, DEC-25, FOS-INV-03).
+    pub fn checked_rights(&self) -> Result<Rights, ObjectError> {
+        let rights = self.initial_rights;
+        if self.sealed_executable
+            && (!self.kind.allows_sealed_execute()
+                || rights.intersect(Rights::WRITE_ANY) != Rights::NONE)
+        {
+            return Err(ObjectError::ExecuteDenied);
+        }
+        if rights.contains(Rights::EXECUTE)
+            && !(self.sealed_executable && self.kind.allows_sealed_execute())
+        {
+            return Err(ObjectError::ExecuteDenied);
+        }
+        if rights.contains(Rights::REHOME)
+            && (!self.kind.is_rehome_allowlisted() || self.pinned || self.custody_bound)
+        {
+            return Err(ObjectError::NotRehomeable);
+        }
+        if (rights.contains(Rights::DUPLICATE) && !self.kind.allows_duplicate())
+            || (rights.contains(Rights::TRANSFER) && !self.kind.allows_transfer())
+            || (rights.contains(Rights::DERIVE_REVOCABLE) && !self.kind.allows_derive_revocable())
+        {
+            return Err(ObjectError::RightsDenied);
+        }
+        Ok(rights)
+    }
+
     /// Rehomeable memory object with explicit page charge and default rights.
     pub const fn memory_object(initial_value: u64, page_charge: u64) -> Self {
         Self {
@@ -1651,37 +1680,6 @@ impl ObjectManager {
         }
     }
 
-    /// Validate creation rights against §A.3, DEC-25 (W^X), and FOS-INV-03.
-    fn sanitize_creation_rights(opts: &CreateOptions) -> Result<Rights, ObjectError> {
-        let rights = opts.initial_rights;
-        if opts.sealed_executable
-            && (!opts.kind.allows_sealed_execute()
-                || rights.intersect(Rights::WRITE_ANY) != Rights::NONE)
-        {
-            return Err(ObjectError::ExecuteDenied);
-        }
-        if rights.contains(Rights::EXECUTE)
-            && !(opts.sealed_executable && opts.kind.allows_sealed_execute())
-        {
-            return Err(ObjectError::ExecuteDenied);
-        }
-        if rights.contains(Rights::REHOME)
-            && (!opts.kind.is_rehome_allowlisted() || opts.pinned || opts.custody_bound)
-        {
-            return Err(ObjectError::NotRehomeable);
-        }
-        if rights.contains(Rights::DUPLICATE) && !opts.kind.allows_duplicate() {
-            return Err(ObjectError::RightsDenied);
-        }
-        if rights.contains(Rights::TRANSFER) && !opts.kind.allows_transfer() {
-            return Err(ObjectError::RightsDenied);
-        }
-        if rights.contains(Rights::DERIVE_REVOCABLE) && !opts.kind.allows_derive_revocable() {
-            return Err(ObjectError::RightsDenied);
-        }
-        Ok(rights)
-    }
-
     /// Create a new kernel object owned by `home` and publish its initial handle in `table_id`.
     /// Pre-reserves storage and rolls back cleanly on either OOM or `BudgetExhausted`.
     pub fn create_object<A: RegionAccounting>(
@@ -1699,7 +1697,7 @@ impl ObjectManager {
         if !accounting.is_member_at_home(home)? {
             return Err(ObjectError::Busy);
         }
-        let rights = Self::sanitize_creation_rights(&opts)?;
+        let rights = opts.checked_rights()?;
         if opts.kind == ObjectKind::Region {
             let target = region_target.ok_or(ObjectError::NoRegion)?;
             let _ = accounting.region_phase(target)?;

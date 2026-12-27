@@ -10,9 +10,152 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use fos_frame_sync::{AllocBudget, CountingYield, NoopYield};
+use fos_nucleus_collections::slots::{
+    Chain, ChainRoom, MAX_CHUNKS, Room, Slots, chunk_len, chunk_of,
+};
 use fos_nucleus_collections::{
     CollectionError, FallibleMap, FallibleVec, RadixDirectory, RadixWriter,
 };
+
+fn next(state: &mut u64) -> usize {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (*state >> 33) as usize
+}
+
+#[test]
+fn fos_twuo4_slots_hand_out_the_lowest_and_never_move() {
+    // The chunks follow one another without a gap, up to the last slot that has a number.
+    let mut base = 0;
+    for chunk in 0..MAX_CHUNKS {
+        for at in [0, 1, chunk_len(chunk) / 2, chunk_len(chunk) - 1] {
+            assert_eq!(chunk_of(base + at), (chunk, at));
+        }
+        base += chunk_len(chunk);
+    }
+    assert_eq!(chunk_of(base), (MAX_CHUNKS, 0));
+    assert!(base < u32::MAX as usize);
+
+    let budget = &mut AllocBudget::unlimited();
+    let (mut slots, mut state) = (Slots::<u64>::new(), 7);
+    let mut model = std::collections::BTreeSet::new();
+    let (mut chunks, mut written) = (0, BTreeMap::new());
+    // Up to the last chunk, then nearly empty, then up again, in random order each time.
+    let (full, all) = if cfg!(miri) { (22, 3) } else { (90, 4) };
+    for (round, target) in [full, 3, full, 0, 15].into_iter().enumerate() {
+        while model.len() != target {
+            let up = model.len() < target;
+            if up == (next(&mut state) % 4 != 0) {
+                if let Some(number) = slots.wants(1) {
+                    assert_eq!((number, model.len()), (chunks, slots.len()));
+                    let mut room = Room::try_new(number, budget).unwrap();
+                    // Another CPU was faster: the second room changes nothing.
+                    let mut late = Room::try_new(number, budget).unwrap();
+                    slots.grow(&mut room);
+                    slots.grow(&mut late);
+                    chunks += 1;
+                }
+                let free = (0..).find(|slot| !model.contains(slot)).unwrap();
+                let slot = slots.take().unwrap();
+                assert_eq!(slot, free);
+                assert!(model.insert(slot));
+                // What lay there before is still there.
+                let value = slots.get_mut(slot).unwrap();
+                assert_eq!(*value, written.get(&slot).copied().unwrap_or(0));
+                *value = (round * 1000 + slot) as u64;
+                written.insert(slot, *value);
+            } else if let Some(&slot) = model.iter().nth(next(&mut state) % model.len().max(1)) {
+                model.remove(&slot);
+                slots.give(slot);
+                slots.give(slot);
+            }
+            assert_eq!(slots.len(), model.len());
+            let free = (0..chunks).map(chunk_len).sum::<usize>() - model.len();
+            for wanted in [0, 1, 2, free, free + 1] {
+                let missing = (wanted > free).then_some(chunks);
+                assert_eq!(slots.wants(wanted), missing);
+            }
+        }
+        let seen: Vec<_> = slots.iter().map(|(slot, &value)| (slot, value)).collect();
+        let want: Vec<_> = model.iter().map(|slot| (*slot, written[slot])).collect();
+        assert_eq!(seen, want);
+        assert!((0..400).all(|slot| slots.is_taken(slot) == model.contains(&slot)));
+    }
+    assert_eq!(chunks, all);
+    slots.give(100_000);
+    assert!(
+        slots
+            .get(chunk_len(0) + chunk_len(1) + chunk_len(2) + chunk_len(3))
+            .is_none()
+    );
+
+    // Every refused allocation leaves the slots as they are.
+    for nth in 1..=4 {
+        let room = Room::<u64>::try_new(1, &mut AllocBudget::fail_on(nth));
+        assert_eq!(
+            room.err(),
+            (nth < 4).then_some(CollectionError::AllocFailed)
+        );
+    }
+    let beyond = Room::<u64>::try_new(MAX_CHUNKS, budget);
+    assert_eq!(beyond.err(), Some(CollectionError::SlotsExhausted));
+}
+
+#[test]
+fn fos_twuo4_a_chain_keeps_order_and_numbers() {
+    let budget = &mut AllocBudget::unlimited();
+    let (mut chain, mut state) = (Chain::<usize>::new(), 11);
+    let mut model: Vec<(usize, usize)> = Vec::new();
+    assert_eq!(chain.push_front(1), Err(1));
+    for step in 0..if cfg!(miri) { 400 } else { 20_000 } {
+        let pick = next(&mut state);
+        let at = pick / 8 % model.len().max(1);
+        match pick % 8 {
+            0..=2 if model.len() < 60 => {
+                if let Some(number) = chain.wants(1) {
+                    chain.grow(&mut ChainRoom::try_new(number, budget).unwrap());
+                }
+                let slot = chain.push_front(step).unwrap();
+                assert!(model.iter().all(|&(other, _)| other != slot));
+                model.insert(0, (slot, step));
+            }
+            3 | 4 if !model.is_empty() => {
+                let (slot, value) = model.remove(at);
+                assert_eq!(chain.remove(slot), Some(value));
+                assert_eq!(chain.remove(slot), None);
+                assert_eq!(chain.get(slot), None);
+                chain.move_to_back(slot);
+                chain.move_to_front(slot);
+            }
+            5 if !model.is_empty() => {
+                let moved = model.remove(at);
+                model.push(moved);
+                chain.move_to_back(moved.0);
+            }
+            6 if !model.is_empty() => {
+                let moved = model.remove(at);
+                model.insert(0, moved);
+                chain.move_to_front(moved.0);
+            }
+            7 if !model.is_empty() => {
+                model[at].1 += 1;
+                *chain.get_mut(model[at].0).unwrap() += 1;
+            }
+            _ => {}
+        }
+        assert_eq!(chain.len(), model.len());
+        assert_eq!(
+            chain.front().map(|(slot, &value)| (slot, value)),
+            model.first().copied()
+        );
+        if step % 16 == 0 {
+            let seen: Vec<_> = chain.iter().map(|(slot, &value)| (slot, value)).collect();
+            assert_eq!(seen, model);
+        }
+    }
+    assert!(!chain.is_empty());
+}
 
 #[test]
 fn fos_c6l_fallible_vec_and_map_match_std_models_and_rollback_on_alloc_failure() {

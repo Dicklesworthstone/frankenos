@@ -17,6 +17,64 @@ fn handle(result: Result<Reply, Refusal>) -> Handle {
 }
 
 #[test]
+fn fos_twuo4_a_member_that_is_away_does_not_hold_up_the_others() {
+    use fos_reference::several::Member;
+
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    let mut m = Model::with_funded_close(grant(40)).unwrap();
+    let mut carve = || match m.step(CarveWithGrace(ROOT, grant(10), 2)) {
+        Ok(Reply::Child(region)) => region,
+        other => panic!("expected a region, got {other:?}"),
+    };
+    let (home, other) = (carve(), carve());
+    let away = Member::first(home);
+    let here = m.join(home).unwrap();
+    m.enter(away, other).unwrap();
+
+    assert_eq!(m.queue_turn(away), Err(Refusal::Busy));
+    m.queue_turn(here).unwrap();
+    assert_eq!(m.spend_cleanup(away, 1), Err(Refusal::Busy));
+    assert_eq!(m.spend_cleanup(here, 1), Err(Refusal::WrongPhase));
+    m.step(Cancel(home)).unwrap();
+    m.drain(home, Some(9)).unwrap();
+    assert_eq!(m.spend_cleanup(away, 1), Err(Refusal::Busy));
+    m.spend_cleanup(here, 1).unwrap();
+    assert_eq!(m.state().accounts[home].cpu_spent, 1);
+}
+
+#[test]
+fn fos_twuo4_a_member_that_exits_does_not_count_as_one_that_stays() {
+    use fos_reference::several::Member;
+
+    let grant = |cpu| Budget {
+        cpu,
+        ..Budget::cost(0)
+    };
+    let mut m = Model::with_funded_close(grant(40)).unwrap();
+    let home = match m.step(CarveBudget(ROOT, grant(10))) {
+        Ok(Reply::Child(region)) => region,
+        other => panic!("expected a region, got {other:?}"),
+    };
+    let one = Member::first(home);
+    let two = m.join(home).unwrap();
+    let three = m.join(home).unwrap();
+    m.exit(one).unwrap();
+    m.exit(two).unwrap();
+    // Both are still on the list, but nobody would stay.
+    assert_eq!(m.exit(three), Err(Refusal::WrongPhase));
+    assert_eq!(m.finish(three), Err(Refusal::WrongPhase));
+    m.exited(one).unwrap();
+    m.step(Cancel(home)).unwrap();
+    m.drain(home, None).unwrap();
+    assert_eq!(m.finalize(home), Err(Refusal::Busy));
+    m.exited(two).unwrap();
+    m.finalize(home).unwrap();
+}
+
+#[test]
 fn traffic_shortfalls_never_publish_partial_carves_or_charges() {
     let units = Traffic {
         io_bytes: 7,

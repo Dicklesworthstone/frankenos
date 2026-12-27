@@ -46,16 +46,18 @@ Use stable object keys for identity, never host pointer order.
   everybody waits, so keep the work under the lock short. The lock records
   acquisition, contention and spin counts so locked cost can be audited
   directly. No handler takes VM, queue or sleeping locks. NMI takes no locks and
-  never waits. Except for the address spaces below, never nest a second
-  `IrqSpinLock`. Never take one beneath `RunQueue`, and never deliver an
-  unmasked interrupt while an `IrqSpinLock` is held.
+  never waits. Except for the address spaces and the records of regions and
+  objects below, never nest a second `IrqSpinLock`. Never take one beneath
+  `RunQueue`, and never deliver an unmasked interrupt while an `IrqSpinLock` is
+  held.
   The physical frame allocator (`fos-frame-mm::BootFrames`) places its shared
   free-frame bitmap and frame-state tables behind one dedicated leaf
   `IrqSpinLock` (`FRAME_ALLOC_LOCK_ID`) until per-CPU caches pass the census
   and publishes the locked cost via `IrqSpinLock::stats()`.
   `IrqSpinLock` lends its state shared, so the state consists of atomics.
   `IrqSpinMutex` is the same lock around plain data and lends it exclusively
-  (`fos-8jmrg`). Its guard stays on the CPU that took it.
+  (`fos-8jmrg`). Its guard stays on the CPU that took it. An `IrqSpinMutexSet`
+  holds several of them, frees the last one first and takes 8 bytes for each.
   The cross-CPU monotonic clock check (`fos-i1e28`, [time-and-irq.md](time-and-irq.md))
   serializes clock read + watermark comparison behind one dedicated leaf
   `IrqSpinLock` (`CLOCK_AUDIT_LOCK_ID`, `LockClass::IrqShared`) with IRQs masked
@@ -78,7 +80,7 @@ Use stable object keys for identity, never host pointer order.
   of threads and one for the balance pass. No CPU ever holds two of them. The
   race campaign of [sched.md](sched.md) checks that on every path that it takes.
   The address spaces that several CPUs change (`fos-nucleus-vm::shared::VmCore`,
-  `fos-i2be`, [vm.md](vm.md)) are the one place where a CPU holds several of
+  `fos-i2be`, [vm.md](vm.md)) are one of two places where a CPU holds several of
   these locks. There is one for each root slot of a space
   (`ROOT_LOCK_BASE + 256 * place + slot`) and one for each object
   (`OBJECT_LOCK_BASE + place`). A CPU takes the root slots of one space in
@@ -86,6 +88,21 @@ Use stable object keys for identity, never host pointer order.
   back in the opposite order, because each guard restores the mask that it
   found. They are leaves for everything else: nothing is allocated or freed
   below them, the frame allocator's lock included, and no other lock is taken.
+
+  Regions and objects that several CPUs use (`fos-twuo4`,
+  [nucleus-objects.md](nucleus-objects.md)) are the other place. Each record of
+  these two kinds has an `IrqSpinMutex` of its own, and a handle table lies in the
+  record of its region. A CPU takes at most two objects (`RECORD_LOCK_BASE + place`)
+  by ascending place, then regions (`REGION_LOCK_BASE + place`) by ascending place,
+  at most 66. The upper bits of a region's place hold 31 minus its depth, so this
+  means the deepest first, and each lock has a fixed position. The CPU gives them
+  back in the opposite order. No handler takes one of them. For everything else
+  these locks are leaves, as above. The order check has a class for each of the two
+  kinds, `Object(place)` and `Region(place)`, and the lab gives it every lock that
+  the campaign really takes. Each pool of records has one more lock for its free
+  places (`POOL_LOCK_BASE + pool`), and there is a pool of regions for each depth.
+  It is held for a few words, and never together with another lock. A list of free
+  places for each CPU can come behind it when a measurement asks for one.
 
   Real kernel threads (`fos-gmu0o.3.2`) add two locks. Each CPU's own part of
   the scheduler (`CpuPort`) lies behind a lock (`PORT_LOCK_BASE + cpu`) that only this CPU takes, with
@@ -100,11 +117,12 @@ Use stable object keys for identity, never host pointer order.
   takes the frame allocator's, and gives that one back before it takes the
   heap's again. So the frame allocator's lock may also be taken beneath any
   lock beneath which memory is allocated, and its holder allocates nothing.
-  Apart from these two and the address spaces, no `IrqSpinLock` may be taken
-  beneath another. The scheduler allocates only while it holds no lock but its
-  port. The objects that the boot's threads share (`docs/spec/smp.md`), their
-  tree of regions included, lie behind one `IrqSpinMutex` each and allocate
-  while it is held. No two of them are ever held together.
+  Apart from these two, the address spaces and the records of regions and
+  objects, no `IrqSpinLock` may be taken beneath another. The scheduler
+  allocates only while it holds no lock but its port. The objects that the
+  boot's threads share (`docs/spec/smp.md`) lie behind one `IrqSpinMutex` each
+  and allocate while it is held. No two of them are ever held together. Their
+  tree of regions has a lock for each record, as above.
   To transfer a ready thread, the destination CPU may try the source
   queue, reserve its own next hold and detach the entry. It releases the
   source before taking the local queue. An unavailable source or a failed

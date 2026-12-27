@@ -675,8 +675,8 @@ mod gov02_tests {
         .expect("live workspace + freestanding registries must pass");
         assert_eq!(report.invariants, 57);
         assert_eq!(report.allowlist, 16);
-        assert_eq!(report.ledger_sites, 258);
-        assert_eq!(report.unsafe_sites, 258);
+        assert_eq!(report.ledger_sites, 262);
+        assert_eq!(report.unsafe_sites, 262);
         assert_eq!(report.models, 22);
         assert_eq!(report.abi_paths, 4);
 

@@ -10,11 +10,14 @@
 //!   - `RadixTree`: sparse atomic 2-level radix directory with lock-free, zero-allocation
 //!     generation-checked lookup backed by `fos_frame_sync::{EpochDomain, ReadGuard, ReclaimQueue}`
 //!     (`fos-e6n`).
+//!   - `Slots<T>`, `Chain<T>`: slots that never move, and lists in them (`fos-twuo4`).
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(clippy::let_underscore_must_use)]
 
 extern crate alloc;
+
+pub mod slots;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -233,6 +236,15 @@ impl<T> FallibleVec<T> {
         }
         drop(self.inner.drain(range));
         Ok(())
+    }
+
+    /// Move all of `other` to the end, if there is room for it already.
+    pub fn take_all(&mut self, other: &mut Self) -> bool {
+        let fits = other.len() <= self.capacity() - self.len();
+        if fits {
+            self.inner.append(&mut other.inner);
+        }
+        fits
     }
 
     pub fn clear(&mut self) {

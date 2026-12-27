@@ -125,12 +125,13 @@ fn fos_gmu0o_3_11_lab_each_mistake_of_a_cleanup_shows() {
         run(seed, cpus, all(cpus), plan(seed, cpus, slip), Kind::Strict).unwrap()
     };
     each(0..16, |seed| {
-        for slip in [Slip::Whole, Slip::Unpaid, Slip::Early] {
+        for slip in [Slip::Whole, Slip::Unpaid, Slip::Early, Slip::Named] {
             let got = go(seed, slip);
             let shows = got.report.as_ref().is_some_and(|report| match slip {
                 Slip::Whole => report.late != 0,
                 Slip::Unpaid => report.unpaid != 0,
-                _ => report.dirty != 0,
+                Slip::Early => report.dirty != 0,
+                _ => report.left != 0,
             });
             assert!(shows && !got.passed(), "{slip:?}, seed {seed}: {got:?}");
         }

@@ -1,14 +1,14 @@
 # `fos-nucleus-collections` Contract (`NUC.21` G0 / `fos-4sup2`)
 
-Fallible `#![no_std]` + `alloc` kernel collections (`FallibleVec`, `FallibleMap`, concurrent epoch-reclaimed `RadixTree`) enforcing strict pre-operation rollback under allocation failure (`§9.11`, `NUC.21`).
+Fallible `#![no_std]` + `alloc` kernel collections (`FallibleVec`, `FallibleMap`, concurrent epoch-reclaimed `RadixTree`, and `slots` that never move) enforcing strict pre-operation rollback under allocation failure (`§9.11`, `NUC.21`).
 
 ## Contract metadata
 
 - **Package:** `fos-nucleus-collections`
-- **Purpose:** Provide fallible, budget-checked kernel data structures (`FallibleVec`, `FallibleMap`, sparse 2-level `RadixTree`) that never panic on OOM and roll back cleanly to the exact pre-operation state when `AllocBudget` refuses growth.
+- **Purpose:** Provide fallible, budget-checked kernel data structures (`FallibleVec`, `FallibleMap`, sparse 2-level `RadixTree`, and `Slots` and `Chain` for records behind a lock, where no call allocates or frees and each takes a fixed number of steps) that never panic on OOM and roll back cleanly to the exact pre-operation state when `AllocBudget` refuses growth.
 - **Layer:** nucleus
 - **Principal:** Caller-owned library (Nucleus crates and lab tests supply explicit `AllocBudget` and `EpochDomain` instances).
-- **Provided Interfaces:** `FallibleVec`, `FallibleMap`, `RadixTree`, `CollectionError`, `Refused` (`src/lib.rs`, `src/main.rs`).
+- **Provided Interfaces:** `FallibleVec`, `FallibleMap`, `RadixTree`, `CollectionError`, `Refused` (`src/lib.rs`, `src/main.rs`), `Slots`, `Room`, `Chain`, `ChainRoom`, `Own` (`src/slots.rs`).
 - **Consumed Interfaces:** `fos-frame-sync`.
 - **Grants:** none (caller-supplied — operates strictly on caller-owned memory budgets and epoch domains; zero ambient authority).
 - **Effects:** R0 (lock-free radix lookups, sorted map/vector reads), R1 (bounded, fallible in-memory insertions, removals, and epoch-deferred node retirement).

@@ -10,6 +10,7 @@ pub mod frm05;
 pub mod g1_abi;
 pub mod handle_ops;
 pub mod minimize;
+pub mod nuc02_smp;
 pub mod nuc03;
 pub mod nuc03_smp;
 pub mod nuc05;

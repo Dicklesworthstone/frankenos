@@ -8,6 +8,10 @@ pub enum Guard {
     PageTable(u64),
     Mappings(u64),
     RunQueue(usize),
+    /// The record of an object, by its place. A CPU holds two at most (`fos-twuo4`).
+    Object(u64),
+    /// The record of a region, by its place. The deepest regions have the lowest places.
+    Region(u64),
     IrqShared(u64),
     Preempt,
     MaskIrq,
@@ -57,11 +61,12 @@ impl Cpu {
     }
 
     pub(super) fn irq_masked(&self) -> bool {
+        use Guard::*;
         self.masked
             || self
                 .holds
                 .iter()
-                .any(|h| matches!(h.guard, Guard::MaskIrq | Guard::IrqShared(_)))
+                .any(|h| matches!(h.guard, MaskIrq | IrqShared(_) | Object(_) | Region(_)))
     }
 
     /// Observe a normal acquisition, including nesting-only guards.
@@ -80,6 +85,7 @@ impl Cpu {
         let allowed = match requested {
             MaskIrq | Preempt => self.active != Some(Interrupt::Nmi),
             IrqShared(_) => self.active != Some(Interrupt::Nmi) && self.irq_masked(),
+            Object(_) | Region(_) => self.active.is_none() && self.irq_masked(),
             Sleeping(_) => self.active.is_none() && !self.irq_masked() && self.holds.is_empty(),
             RunQueue(owner) => self.active.is_none() && (owner == self.id || attempt.is_some()),
             PageTable(_) | Mappings(_) => self.active.is_none(),
@@ -92,6 +98,7 @@ impl Cpu {
             // Check all ancestors. In particular, a try must never re-enter
             // a table already held below the mapping list.
             let mut cursor = false;
+            let mut object = false;
             for hold in &self.holds {
                 let held = hold.guard;
                 let valid = match (held, requested) {
@@ -106,7 +113,13 @@ impl Cpu {
                         reverse = true;
                         true
                     }
-                    (_, IrqShared(_)) => !matches!(held, IrqShared(_) | RunQueue(_)),
+                    (Object(a), Object(b)) => a < b && !std::mem::replace(&mut object, true),
+                    (Object(_), Region(_)) => true,
+                    (Region(a), Region(b)) => a < b,
+                    (Object(_) | Region(_), _) => false,
+                    (_, IrqShared(_) | Object(_) | Region(_)) => {
+                        !matches!(held, IrqShared(_) | RunQueue(_))
+                    }
                     _ => false,
                 };
                 if hold.reverse || !valid {

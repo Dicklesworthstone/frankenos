@@ -107,6 +107,7 @@ ALL_CASES: tuple[str, ...] = (
     "fos-gmu0o.3.2-x86-planted-unpaid",
     "fos-gmu0o.3.2-x86-planted-unhanded",
     "fos-gmu0o.3.2-x86-planted-early",
+    "fos-gmu0o.3.2-x86-planted-named",
     "fos-gmu0o.3.2-aarch64-planted-call",
     "fos-gmu0o.3.2-aarch64-planted-deaf",
     "fos-gmu0o.3.2-aarch64-planted-count",
@@ -120,6 +121,7 @@ ALL_CASES: tuple[str, ...] = (
     "fos-gmu0o.3.2-aarch64-planted-unpaid",
     "fos-gmu0o.3.2-aarch64-planted-unhanded",
     "fos-gmu0o.3.2-aarch64-planted-early",
+    "fos-gmu0o.3.2-aarch64-planted-named",
     "fos-gmu0o.3.3-x86-programs-flush",
     "fos-gmu0o.3.3-x86-programs-write",
     "fos-gmu0o.3.3-x86-programs-clear",
@@ -147,6 +149,7 @@ PLANTED = {
     "unpaid": "threads unpaid=",
     "unhanded": 'reason=Work("stands still")',
     "early": "threads dirty=",
+    "named": "threads left=",
 }
 # The same for the programs: the step at which an answer is wrong, or why the machine had to stop. The
 # threads have done their own work by then, and their line is sound.

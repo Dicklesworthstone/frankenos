@@ -182,12 +182,14 @@ def miri_tmpdir() -> str:
 MIRI_TIMEOUT_S = 180
 MIRI_SEEDS = (42, 1337)
 # The frozen `tests/frm18.rs` inventory (`CASES["frm18"]` in scripts/landing_gate.py).
-FRM18_TESTS = 10
+FRM18_TESTS = 13
 
 # fos-8jmrg: one defect each in a copy of the crate, and how Miri must end the
 # test in it. Two inside at once are a race, or a borrow of what the other one
 # has borrowed exclusively, whichever comes first.
 OWNER_TEST = "fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time"
+SLOT_TEST = "fos_twuo4_a_slot_is_filled_once_and_read_by_all"
+SET_TEST = "fos_twuo4_a_set_lends_what_its_locks_protect_until_it_frees_them"
 OWNER_DEFECTS = {
     "freed-relaxed": (
         "self.lock.held.store(false, Ordering::Release);",
@@ -202,6 +204,23 @@ OWNER_DEFECTS = {
     "two-inside": (
         "        !self.held.load(Ordering::Relaxed)\n",
         "        true || !self.held.load(Ordering::Relaxed)\n",
+        ("data-race", "second-borrow"),
+    ),
+    # fos-twuo4: the cell that is filled once, without one half of its order.
+    "slot-filled-relaxed": (
+        "unsafe { *self.value.get() = Some(value) };\n        self.state.store(PUB_READY, Ordering::Release);",
+        "unsafe { *self.value.get() = Some(value) };\n        self.state.store(PUB_READY, Ordering::Relaxed);",
+        ("data-race",),
+    ),
+    "slot-read-relaxed": (
+        "if self.state.load(Ordering::Acquire) != PUB_READY {\n            return None;\n        }\n        // SAFETY: the cell is ready",
+        "if self.state.load(Ordering::Relaxed) != PUB_READY {\n            return None;\n        }\n        // SAFETY: the cell is ready",
+        ("data-race",),
+    ),
+    # fos-twuo4: the set of locks whose guard frees each one at once.
+    "set-free-at-once": (
+        "let guard = ManuallyDrop::new(mutex.lock.lock(self.cpu_id, self.mask, hook));",
+        "let guard = mutex.lock.lock(self.cpu_id, self.mask, hook);",
         ("data-race", "second-borrow"),
     ),
 }
@@ -378,7 +397,8 @@ def run_miri_pubcell_seed(
 def run_miri_owner_defect(
     seed: int, defect: str, scratch: Path, target_dir: Path
 ) -> tuple[str | None, int | None, str]:
-    """What ends the owner's test in a copy with this defect: a diagnosis, passed or other."""
+    """What ends the test of the owner, the slot or the set in a copy with this defect: a diagnosis, passed or other."""
+    test = {"slot": SLOT_TEST, "set": SET_TEST}.get(defect.split("-")[0], OWNER_TEST)
     crate_dir = scratch / f"miri-owner-{defect}"
     if not crate_dir.exists():
         old, new, _ = OWNER_DEFECTS[defect]
@@ -395,7 +415,8 @@ def run_miri_owner_defect(
     try:
         proc = subprocess.run(
             ["cargo", "miri", "test", "--manifest-path", "Cargo.toml", "--test", "frm18",
-             "--offline", "-j", "1", "--", "--exact", OWNER_TEST],
+             "--offline", "-j", "1", "--", "--exact",
+             test],
             cwd=str(crate_dir),
             env=env,
             capture_output=True,
@@ -666,7 +687,8 @@ def main(argv: list[str] | None = None) -> int:
                         observed = {"exit": rc}
                         div = None if ok else f"miri seed {seed} failed (rc={rc}): {tail}"
                     elif kind in OWNER_DEFECTS:
-                        case_id = f"fos-8jmrg-miri-owner-{kind}-seed-{seed}"
+                        of = "fos-twuo4-miri" if kind.startswith(("slot-", "set-")) else "fos-8jmrg-miri-owner"
+                        case_id = f"{of}-{kind}-seed-{seed}"
                         accepted = OWNER_DEFECTS[kind][2]
                         expected = {"outcome": " or ".join(accepted)}
                         if miri_timed_out:

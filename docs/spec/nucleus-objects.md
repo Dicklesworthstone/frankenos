@@ -38,8 +38,8 @@ Exact linearization points:
 1. **Object creation (`ObjectCreated`)**: verify home region is `Open`, reserve home object and entry memory plus teardown liabilities, allocate object at `ObjectGeneration = 1` with `refcount = 1`, and publish the initial slot. Refusal mutates no balance, slot, or generation.
 2. **Entry publication (`HandlePublished`)**: on `duplicate`, `replace`, `derive_revocable`, or persistent consumer registration, acquire the object transition guard, revalidate object generation, full revocation-cell ancestry, and region phases immediately before publishing the slot or reverse-index entry (`fos-heu`). If revocation linearized first, fail with `Revoked` without installing any entry or consumer.
 3. **Transfer (`HandleTransferred`)**: validate source handle and regions before destination; reserve destination slot and entry liability before publishing; install the destination entry with preserved object identity, object home (`DEC-52`), attenuated/preserved rights, and full revocation chain; atomically retire the source slot and refund the source entry liability.
-4. **Entry promotion (`HandleRehomed`)**: separate from `object_rehome`; requires a surviving `Open` same-process ancestor holding `ACCEPT_ENTRY`, sufficient ancestor entry/teardown reserves, and a transferable, unbound, non-borrowed, non-per-activation, non-one-shot, non-registered, non-custody-bound entry. Moves only slot liability, leaving object home and all generations intact. Memory is charged by subtree, so a move from a descendant never changes the ancestor's load. Only the ancestor's free teardown reserve can refuse the move: `BudgetExhausted`, with no state change.
-5. **Object rehome (`ObjectRehomed`)**: requires `REHOME`, an eligible unpinned non-custody object, and an empty revocation chain. Locks old and new home regions in strict ascending `RegionId` order, revalidates both regions `Open`, object generation, pin/custody status, and destination memory plus teardown reserves, then moves home ownership and object/page charges atomically (`fos-574`). Unfunded destination fails synchronously with `BudgetExhausted`. Foreign consumer teardown tickets stay charged to their creators.
+4. **Entry promotion (`HandleRehomed`)**: separate from `object_rehome`; requires a surviving `Open` same-process ancestor holding `ACCEPT_ENTRY`, sufficient ancestor entry/teardown reserves, and a transferable, unbound, non-borrowed, non-per-activation, non-one-shot, non-registered, non-custody-bound entry. Moves only slot liability, leaving object home and all generations intact. Memory is charged by subtree. A move from a descendant leaves the ancestor's load as it was, except when the descendant uses less than its guarantee: its share stays the same, and the ancestor's load rises by the entry. The ancestor's free teardown reserve and the memory limits from there upwards can refuse the move: `BudgetExhausted`, with no state change.
+5. **Object rehome (`ObjectRehomed`)**: requires `REHOME`, an eligible unpinned non-custody object, and an empty revocation chain. Locks old and new home regions in the order of [locking.md](locking.md), revalidates both regions `Open`, object generation, pin/custody status, and destination memory plus teardown reserves, then moves home ownership and object/page charges atomically (`fos-574`). Unfunded destination fails synchronously with `BudgetExhausted`. Foreign consumer teardown tickets stay charged to their creators.
 6. **Whole-object revocation (`ObjectRevoked`)**: under the object transition guard, increments `ObjectGeneration` in O(1), marks the object revoked, and walks registered foreign consumers in bounded preemption slices, claiming each consumer's unique prepaid teardown ticket once so no mapping survives in the census (`fos-heu`).
 7. **Selective revocation (`CellRevoked`)**: requires `DUPLICATE | DERIVE_REVOCABLE` at derivation, strips `REHOME`, bounds nesting at `MAX_REVOCATION_CHAIN_DEPTH = 4` (refusing deeper derivation with `RevocationDepthExceeded`), and requires `UNMAPS` on every cell in a handle's chain before authorizing persistent mappings or I/O/DMA registrations (`fos-58i`). `handle_revoke` atomically fences admission under the transition guard and returns `Retired` or `Draining` with a sticky `RETIRED` signal; bounded teardown steps claim each consumer's unique prepaid teardown ticket once, racing safely with home close and consumer close.
 8. **Final retirement (`FinalReferenceRetired`)**: occurs once all handle references and registered consumers have drained. Nobody can reach the object again, and at that moment its home stops paying for it (`fos-1zh46`). If the home has closed already, its close has settled the charge.
@@ -106,6 +106,183 @@ In a funded world the trusted driver can report an already authorized entry by a
 * While away, the member cannot use ordinary home operations, handles, settlement or cleanup. Only the top frame may spend guest CPU or traffic, charged to its entered region. Closing either endpoint blocks new work. Return in stack order, including during cancellation. Reject a repeated return as stale. A foreign guest can leave after the entered region expires, but an expired home cannot resume its member.
 * Keep both the home and entered region out of Finalizing until departure. A completed local member cannot remove inbound guests. Cooperative leave returns its one unit. On an observed home member exit, retire only its own active frames and spend one protected unit per frame in the entered region. Existing home permits follow the leak rule independently. No timeout invents a departure.
 * When the local member finishes or exits during a timed drain with inbound guests, retain the original cutoff as `GuestsUntil`. Fence further local cleanup. Only the last departure before the cutoff completes this wait, whether by return or home exit. A child alone cannot keep the guest timer alive. Sampling at or past the cutoff with a guest present latches `Expired`, as does external exhaustion in an unmetered drain. A later departure settles its frame once and leaves `ForcedFinalizationRequired` in force.
+
+## Several processors (`fos-twuo4`, `fos-nljx8`)
+
+Any processor may use any region, object or handle table at any time. No lock covers all of them. The kernel, the lab and `fos-refine` run the same code. The runtime for one user at a time is replaced, not kept beside it.
+
+### Two records, two locks
+
+* There are two kinds of records, **objects** and **regions**, and each record has one lock. Everything else is plain data in one of them. No word of a record is read without its lock.
+
+| Record | What lies in it |
+|---|---|
+| Region | its budgets, load, deadline and phase, its cause and cleanup state, its handle tables, its permits, its threads with their guest frames, what is left of it when it is Closed, and lists of its children, home objects, consumers, guests, timers and of the entries that it owns |
+| Object | its kind, home, rights to move, value and marks, the number of its entries, its revocation cells and its consumers |
+
+* The records live in pools of chunks that never move and are never given back. The list of a pool's chunks has a fixed size and is made with the first of them. A record holds a lock, a generation and what is in the object. The content of a region is larger, so it has memory of its own, which goes back when the place does. An identifier is a place and a generation, 32 bits each. The generation rises when the place is given back, and only then. Whoever takes a lock by an old identifier finds another generation and is refused. A place that has used up its generations is not used again. The `ObjectGeneration` that a revocation raises (point 6 above) is a different number, and an entry carries both.
+* Regions have a pool for each depth, and the upper five bits of the place hold 31 minus the depth. So the depth of a region is known before anything is locked, and ascending places have the deepest regions first. The root has depth 0. `MAX_REGION_DEPTH` is 32 levels, and opening a region below that is refused with `TooDeep`. Linux processes lie side by side under a launch region (§14.3), so a chain of forks does not get deeper.
+* A list belongs to one region and lies in its record. What it names remembers its position in the list, so it is taken out without a search. New things go to the front.
+* A handle table belongs to a region and is protected by that region's lock. The owner of an entry is that region or one beneath it, and a call that asks for something else is refused. A region can have several tables. They go with it. It has fewer than 2^32 slots with fewer than 2^32 generations each, so every handle fits into the 64 bits that a program gets. The slots come in chunks, and levels of 64-bit words say which are free, so the lowest free slot is found without a search. A table that grows gets a chunk, and nothing is copied.
+
+### One step
+
+A call is one step or a fixed row of steps. A step does this:
+
+1. It takes the memory and the free places that it may need. Without them it is refused.
+2. It takes its locks: first at most two objects by ascending place, then regions by ascending place, which means the deepest first. It waits for each lock in turn and tells the kernel about it, so that the lab can check the order (`Host::locked`).
+3. It reads the clock and brings each region that it holds up to date: a deadline that has passed cancels the region with cause Deadline, and a cutoff that has passed ends its cleanup.
+4. It checks everything in the fixed order of the rules above.
+5. It writes everything or nothing.
+6. It gives the locks back in the opposite order, and what is left of step 1 after that. Records of evidence, wake-ups and shootdowns come after the last lock.
+
+**Why this is right.** At the moment when a step holds all its locks, nobody else can see or change what it has read, and it takes effect at that moment. So the steps on each record have an order, and it agrees with real time. Everybody takes the locks in the same order, so nobody waits in a circle. Nothing is allocated, freed or awaited beneath a lock.
+
+**Finding the locks.** The place alone gives each lock its position in the order. A call by handle first reads the entry beneath the lock of the table's region, lets go, and then takes its locks: the object, whose record names the home, and the regions. If the entry has changed by then, it begins again. Somebody else has changed that entry in the meantime, so the calls together get on.
+
+**How long.** A step touches a fixed number of entries and at most two objects and 66 regions: two ways up that end in the same root, and three more regions whose phase counts. Two of them are the owner and the home of a second entry. That does not depend on the size of anything. How long a processor waits for a lock depends on the others, which are served in the order of arrival. Interrupts are off while it waits. No handler takes one of these locks. What a handler finds to do, it leaves to a thread.
+
+**On the stack.** What a step locks, reads and compares needs a few kilobytes. A kernel thread has 16 KiB, and an interrupt takes about half of that from the same stack. So each try of steps 2 to 6 has a frame of its own, and interrupts are off from before it begins until after it has gone. The memory of step 1 comes between two tries. A try that finds a list full ends, fetches one more chunk for that list and begins again. The list keeps the chunk, so a step never holds memory for more than one list.
+
+**How far a charge goes up.** Each region keeps its load: its own charges, plus for each child the larger of the child's guarantee and load. A charge locks the region that pays. If that changes what the region counts for at its parent, it locks the parent too, and so on. It keeps all of these locks until every limit has been checked. Then it writes all the new loads, or none. If a step concerns two regions, it goes up level by level and takes both regions of a level before the next one, so a common ancestor sees the sum of both changes. A refund goes up the same way and cannot be refused. The other budgets do not go up: opening a region moves them from the parent, and its close returns the rest.
+
+**Why the deepest first.** Only the payer's own numbers show whether its parent is concerned. *Rejected:* by ascending region number, as in an earlier version of plan §7.3. Every charge would have to lock the root first, whether it concerns it or not. *Rejected:* one region at a time, with the charge taken back if an ancestor refuses. Meanwhile another processor would see a charge that never happened and could refuse its own because of it.
+
+*Rejected for now:* lookups that take no lock, and a cancel that is one mark which every call reads up to the root. They need versions, a second reading, marks that others wait for and a proof about memory order for each kind of call. The answers are the same. If a measurement shows that these locks are what limits a real workload, a lookup without a lock can come behind the same interface.
+
+### Which locks a step takes
+
+"And up" means the way up of a charge, as far as it goes.
+
+| Step | Objects | Regions |
+|---|---|---|
+| use a handle: look up, read or write a value, seal | the object, for a revoker also the object behind it | table, owner, home |
+| resume a device's use | the object | table, owner, home, the consumer's region, which must be Open |
+| create an object | the new one, which nobody knows yet | table, owner and up |
+| duplicate, replace | the object | table, owner and up, home |
+| derive | the object, the new revoker | table, owner and up, home |
+| transfer, duplicate into another table | the object | both tables, both owners and up, home |
+| promote an entry (`handle_rehome`) | the object, the Region object | table, owner and new owner and up, home, owner and home of the entry for the Region object |
+| release an entry | the object, for a revoker also the object behind it | table, owner and up, for the last one also the home and up, and the region that a Region object names |
+| re-home an object | the object | table, owner, both homes and up |
+| revoke an object | the object | table, owner, home |
+| revoke through a revoker, ask it | the revoker, the object behind it | table, owner, home of the revoker |
+| register a consumer | the object | table, owner, home, the consumer's region and up |
+| consumer: installed, device done, claim | the object | its region |
+| consumer: end | the object | its region and up, for the last one also the home and up |
+| open a region | its Region object, if the caller wants a handle | the new region, the parent and up, with a handle also table, owner and up |
+| make a table, add or tell a thread, timers, spend, reserve, commit, abort, read the result | none | the region |
+| cancel a region or read its result by a handle | the Region object | table, owner, home, the region |
+| enter or leave as a guest | none | home, entered region, the one it comes from |
+| spend as a guest, queue a turn as a guest | none | home, entered region |
+| cancel or change the phase of a region | none | the region |
+| cancel or tell a child | none | the child, then the child and its parent |
+| cleanup of an entry, a home object or a consumer | the object | as for release, revoke or end, and the region that is cleaned. To give back a Region object also the region that it names |
+| publish Closed | none | the region, its parent and up |
+| give up a name of a region | none | the region, for the last one also the parent |
+
+Whoever releases a handle is told whether the object went with it, because nobody else names or uses it. Looking for the object afterwards could not tell: its place may be another one's by then.
+
+Neither a Region object nor a revoker can be re-homed. Snapshot and restore of a table need the region stopped and are not part of this.
+
+### Handles to regions
+
+* **Opening.** Whoever opens a region can ask for a handle to it. One step then makes the region, its Region object and the first entry, or none of them. The parent is the region of the caller. The object's home is the owner of the entry, which pays for the object and the entry as for any other object. The parent pays for no name of its own here, because the object is the name.
+* **What the object names.** A Region object names its region for as long as the object has its place. When the last entry goes or the cleanup of the home gives the object back, the same step takes the name from the region. If the region is Closed and nobody else names it, its place is free. If it is still open, it stays, and its parent closes it like any other child.
+* **Cancel by handle.** The step that marks the region also checks the handle, so a handle that was revoked before it cancels nothing. The right is `WRITE`. The walk below the region goes on by its identifier, because the request is then already made.
+* **Result by handle.** The right is `READ`, and it needs the phase Closed as before.
+* **Promotion (`handle_rehome`).** The caller names an entry that has `TRANSFER` and a handle to a region with `ACCEPT_ENTRY`, both in the same table. The entry then belongs to that region. The region has to be Open and above the present owner, and it must be one that can own entries of this table, so it is the table's region or lies below it. It pays for the entry and its teardown, and the old owner gets back what it paid. The handle keeps its value, generation, rights and restrictions, and the home of the object stays. An entry that is borrowed, per activation, one-shot, registered, custody-bound or nondelegable is refused.
+
+The plan asks for an ancestor "of the same process". The table stands for the process: a process has one table, which belongs to its root region, so an ancestor that can own entries of the table is in the process. *Rejected:* a process number in each region. It says the same twice, and the two could differ.
+
+### Threads
+
+A region has its threads in a list. The first one comes with the region, and others join while it is Open. A thread leaves in a step of its own, after it has booked the processor time that it used. Any thread may go while another one stays. The last one may go only in a drain with a cutoff and before that time, and then the drain waits for nobody but guests. After a drain without a cutoff the last one stays on the list, as the one member did before. Finalizing accepts that one and no other. A thread that is still exiting does not count as one that stays, or two threads that exit at once would each count the other and leave the region without any. What the rules above say about the one member of a region holds for each of its threads. Each guest frame and each permit names the thread that holds it, and a call says which thread makes it. A thread that is away as a guest cannot use the handles of its own region, but the others there can.
+
+When a thread exits, its rights end in the first step. Then its guest frames are given back from the top and its permits one after the other, each as a leak of its own. That is one step for each, and a last one takes the thread off the list. The permits of the other threads stay as they are.
+
+The kernel ends threads only at points that it chooses. In a call of several steps there are two such points: between two regions in the walk of a cancel, and between two consumers when the thread has claimed none.
+
+### Cancel and deadline
+
+* The effective deadline of a region is the earlier one of its own and its parent's, fixed when the region is opened. Each step compares it with the clock, so nobody walks over regions when time passes. Three things make sure that somebody looks: a thread that sleeps sets its timer to the deadline or the cutoff of its region if that comes first, a time slice ends there at the latest, and a region in Draining has a timer in the finalizer lane. All three ask the region (`next_look`): it names its deadline while it is Open, its cutoff while it drains, and nothing otherwise.
+* A region keeps two requests, its own and the one for those below it. Each cancel strengthens the first with its request and the second with `for_descendant` of it. A `ComponentFault` is kept as a mark of its own beside both, because it ends all grace and a stronger request must not hide it. The region's own deadline adds nothing to the second: each child has its own.
+* A cancel does this at the region that it names, in one step. Then it goes down: each child gets the request for those below in a step of its own, and so does everything below it. **The call returns only when all that lies below has been told.** After that, nothing in there can happen any more that the cancel forbids. While the call goes on, a child can still work for a moment after its parent was cancelled. Nothing can be opened below a cancelled region, so the walk ends.
+* The walk needs no memory of its own. For each child, thread, guest and timer the list keeps the request that it was last told. The walk takes the first one that was not told the present request, lets go, tells it and everything below it, and only then writes that down and moves it to the end of the list. It writes that only if the request is still the same. So the ones that have been told are always at the end, and when the first one has been told, all have. Several walks at once share the work, and a stronger cancel begins again at the front. A walk that no longer finds the region where it stands goes back to the one above.
+* A thread is told by waking it. A thread that goes to sleep first says so to the scheduler and then looks at its region. A cancel first changes the region and then wakes. So one of the two sees the other. Waking twice does no harm.
+* A wide region takes long, so a thread may be ended in the middle of the walk. For that case the kernel puts the region into the finalizer lane (`fos-gmu0o.3.11`) before the first step and takes it out after the walk. The lane goes on with the walk in slices. A slice begins at the top and ends when it has told a given number of threads, guests and children, so it has at most two steps more for each level. It counts what it has told and not its steps, because a slice that ends on the way down leaves nothing behind for the next one.
+* A region enters Draining when it is cancelled and the first one of each of these lists has been told. The call that drains it does what is left of the walk before. A cancel that began further down in the meantime has a walk of its own, and the drain does not wait for that one. Finalizing needs that no child, guest and permit is left, and no thread but the one that may not leave.
+
+In the history a cancel is one step for each region, from the top down, as plan §7.3 describes it. `fos-reference` takes the same steps.
+
+### Consumers
+
+The work of a consumer, a mapping or a registration with a device, cannot be done beneath a lock. So a consumer has states, which change only beneath the locks of its object and its region:
+
+| State | Meaning |
+|---|---|
+| Installing | registered and paid for, the work is not done yet |
+| Installed | in use |
+| Claimed | somebody takes it down |
+
+The consumer's region pays, and it need not be the region of the caller. Before the step the kernel has checked that the caller may use it for this, for example because the address space of the mapping belongs to it.
+
+Beside the state there is a mark that a device is working. Registering or resuming a device's use sets it, and the driver's `done` takes it away in any state. `done` names the consumer by its identifier, needs no handle and is allowed in any phase of the region.
+
+* **Installing.** After its work the registering call takes a second step. If neither the object nor a cell above the consumer has been revoked in between, the consumer is Installed. Otherwise the call takes its own work back, ends the consumer and answers `Revoked`. Everybody else treats a consumer that is Installing like one whose device still works. A cancel in between changes nothing here: the consumer was registered before it, and the close takes it down.
+* **Taking down.** One step claims the consumer. The work follows, with its own shootdown up to the last answer. The last step ends the consumer: its teardown ticket is spent, its charge goes back, its record is free. Only who has claimed it does this work, so an unmap by the holder claims it too. Everybody else finds `Claimed` and answers `Busy`. In the code a claim is a value that cannot be copied, and the last step takes it. It holds the value of the object, so it says what has to go even when no handle leads there any more. The work can take as many slices as it needs, and the claim is kept from one to the next. No thread is ended while it has one, so each claim comes to its end.
+* **What can be claimed comes first.** A consumer lies in the list of its object, in that of each cell above it and in that of its region. In all of them those that can be claimed come before the others: they are Installed, and no device works. Each step that changes this moves the consumer. So the first one of a list says whether any of them can be claimed.
+* **A consumer whose device works** cannot be claimed. A device's use can be resumed only while the consumer is Installed, its region is Open and neither its cells nor its object are revoked.
+* **One consumer stands for one mapping call.** If a part of the range is unmapped, the consumer stays. It ends with the last part.
+* **A Region object has no consumers.** There is nothing in it that a mapping or a device could use, so `register` refuses it with `WrongKind`. The end of a consumer therefore never takes a name from a region.
+* **Revoking through a revoker** changes the state of one cell. It is the same call as revoking an object: with the handle of a revoker it revokes the cell, with any other handle the object. Every use through a cell derived from it checks the cells above too, at most four. The step that does this answers `Retired` or `Draining`. After that the caller takes the consumers below the cell down one at a time, as many as it likes. If some are left and none of them can be claimed, it hears `InUse` and asks again later. Revoking the whole object works the same way with the list of the object, and the close of its home takes down what the caller leaves. The revoker says `Retired` when the cell, one above it or the object is revoked and no consumer is left below the cell, and also when the object has been given back. It never says so earlier, because a buffer is used again on the strength of it (§7.2). A cell is free when no entry, consumer, revoker or derived cell names it.
+
+### Close
+
+In Finalizing nothing is added to a region any more. The cleanup goes through its lists, a fixed number of steps in each slice:
+
+1. It releases the entries that the region owns.
+2. It revokes all home objects before anything else happens to them. A revoked one goes to the end of the list.
+3. It claims the consumers of the region and those of its home objects, one after the other. With each claim the slice ends, and whoever cleans takes the consumer down before they go on. The cleanup does not do that work itself. The end of an address space can take longer than a slice, waits for other processors and has no room on the same stack. An object whose consumers cannot be claimed now goes to the end of the list. The region counts how many it has found like that in a row, from one slice to the next, so a slice that is shorter than the list gets to its end too. When a whole round has found only such objects and consumers, the answer is `InUse`, and the next slice begins another round. Something can have become free in the meantime, so the caller asks again after a while and does not wait for a message.
+4. It gives back the objects. An entry that still names one is refused with `Revoked` and can be released.
+
+This replaces the cleanup that looks at all lists (Funded close above). `RegionAccounting`, the interface between objects and budgets, goes with the old runtime, and with it the zone table's and the simple ledger's own forms of it. Both use the new core. A region becomes Closed in one step together with its parent: the lists are empty, the grant goes back, the parent has the number of its leaks, and it is no longer among the children.
+
+**When places are free again.** An object's place is free when its last entry and consumer are gone or the cleanup of its home has given it back. A region's place is free when it is Closed and nobody names it. A region counts its names. Opening a region makes its Region object in the same step, and each Region object is a name. When the kernel opens one without a handle, the parent holds the name, pays one unit of memory for it and nothing else, and gives it up when the kernel has read the result or in its own close at the latest. So the result, the balances and the leaked permits stay for as long as somebody can ask for them (§7.3), and one that never asks runs out of its own budget and of nobody else's. A permit that is settled gives its record back. Its identifier carries the kind, so a second commit or abort still gets `Denied` for the wrong kind and `Settled` otherwise.
+
+### Evidence
+
+A step that breaks a promise or closes a region leaves a record. The kernel gets it once, after the last lock of the step (`Host::record`).
+
+| Record | When | What it says | Class (plan §7.10) |
+|---|---|---|---|
+| Leaked | a thread exits with this permit, or the scheduler gives up this turn | the permit with its kind, holder and region, and the amount | Audit, from the reserve for teardown |
+| Closed | a region becomes Closed | the region, its parent and the result with cause, outcome and leaks | Telemetry |
+
+* Each leak has a record of its own. A step that is refused or begins again has none.
+* A record holds all that the reader needs, because the region that it names can be gone by then. It needs no memory in the core. The kernel writes it into a ring that got its room at the start. If the ring is full, the kernel counts what it drops and goes on.
+* The core keeps the number of leaks in the books of the region and hands it to the parent at the close, so a record that was dropped can be missed. Every result says how many leaks there were.
+* No thread is ended between the last lock and the record. Records of two processors can come in another order than their steps. The number of leaks in Closed tells the reader whether one of them is still on its way.
+
+*Rejected:* lists of leaks, closes and causes in the core, as the runtime for one user keeps them. They grow with each region that ever was, and every permit and every opening has to find memory for them first.
+
+A revocation is an Audit record too (plan §7.10), but not part of this. The one who revokes has to pay for it, or a loop that makes and revokes objects fills the reserve for teardown, and then the kernel refuses all R2 and R3 permits.
+
+### What the lab has to show
+
+Two to four processors open, fund, use, share, revoke, cancel and close regions at random. The steps on each record are linearizable, refusals included. At quiet points a recount from the records gives the stored loads, counts and lists. The steps in the order in which they took effect end in the same state on `fos-reference`. While one processor holds the locks of one region, another one opens, uses and closes a region beside it.
+
+Each of these mistakes is found:
+
+* a lock given back before the last write, regions locked from the root down, a region pool with mixed depths, an entry that is not read again after the locks were taken,
+* a charge written before a later limit is checked, a common ancestor that sees one of two changes, a handle published before it is paid for,
+* a generation that does not rise, a place given back while somebody names it, an entry in the table of a region that is not above its owner,
+* a child told before what lies below it, `told` written although the request has changed, a cancel that returns after the first step, a fault that a stronger cancel hides, a deadline handed down as a cancel, a deadline that is not compared, a region that does not name its deadline or cutoff, a thread that looks at its region before it says that it sleeps, a walk that nobody finishes, a slice of it that ends on the way down or says too early that all is done,
+* a consumer Installed after its object was revoked, a ticket spent twice, a claim while a device works, a device resumed for a closing region, `Retired` while a consumer is left, a cleanup that stops at the first one that it cannot claim, short slices that never get past what is in use,
+* a thread that joins a region that is not Open, two threads that exit at once and leave an Open region without one, a region finalized while a thread still exits, Closed published while a thread or a consumer is left, a leak that nobody counts,
+* a name that stays when its Region object ends or is taken away twice, a parent that pays for a name that it does not hold, a failed opening that leaves a place behind, a cancel or a result by a handle without the right, a consumer on a Region object,
+* an entry promoted without `ACCEPT_ENTRY`, to a region that is not above its owner, that is not Open or that cannot own entries of the table, one that nobody pays for or that stays on the old owner's list, and one that was replaced while the call looked for the way up,
+* a leak or a close without a record, a record handed over beneath a lock, twice, only after the next step or with another kind, amount or result.
 
 ## Invariants
 
