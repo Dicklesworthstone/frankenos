@@ -42,10 +42,14 @@ well-formed version text (such as `2025-03-26` or a newer draft) receives a
 result naming the newest supported handshake version (`2025-11-25`) so the
 client can decide whether to proceed; a missing, empty, non-text, or malformed
 `protocolVersion` stays `-32602`. MCP `2026-07-28` is stateless: clients carry
-`_meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28"` (and optional
-`_meta["fos/session"]`) on every request and MAY call `server/discover` first
+`_meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28"` and object
+`_meta["io.modelcontextprotocol/clientCapabilities"]` (optional `clientInfo`,
+optional `_meta["fos/session"]`) on every request (`-32602` if required `_meta`
+fields are missing or invalid) and MAY call `server/discover` first
 but are not required to—any valid `2026-07-28` request is served directly as
 the first line on a channel with the same session checks as `server/discover`.
+Removed legacy methods carrying `2026-07-28` `_meta` (including `initialize`
+and `ping`) return `-32601` (`Method not found`).
 `server/discover` (`supportedVersions`) and unsupported-version errors
 (`-32022` `UnsupportedProtocolVersionError` with
 `data: {"supported": ["2026-07-28"], "requested": "<ver>"}`) list only
@@ -160,7 +164,8 @@ as `text` (`application/json`):
   expansion; malformed escapes and non-canonical spellings return not-found so
   each journal has one canonical URI. Only advertised on channels with an
   active session. Asking for another principal's journal yields the exact same
-  not-found error (`-32002`, or `-32602` on `2026-07-28`) as asking for a
+  not-found error (`-32002`, or `-32602` on `2026-07-28`, carrying
+  `data: {"uri": "<requested>"}`) as asking for a
   missing URI, without disclosing whether that principal exists. After
   `session.end` or expiry, all resource methods fail closed with `-32600`.
 * **Mail threads are intentionally omitted** from resources and templates: the

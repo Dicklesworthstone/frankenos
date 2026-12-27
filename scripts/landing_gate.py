@@ -1903,6 +1903,7 @@ ISOLATED = {
                 "bus::mcp::tests::fos_vcejd_transport_loss_and_cancel_table",
                 "bus::mcp::tests::p1_bridge_cancel_write_does_not_hold_shared_lock",
                 "bus::mcp::tests::p1_shutdown_does_not_stall_on_non_reading_mcp_client",
+                "bus::mcp::tests::audit_59338_mcp_2026_07_28_conformance_rules",
                 "graph::tests::cycles_dangling_edges_overwrites_and_restart_order_stay_consistent",
                 "graph::tests::snapshot_restart_preserves_cut_generation_and_scoped_generations",
                 "graph::tests::sta09_integrated_preserves_attempt_above_i64_max",

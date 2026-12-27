@@ -31,6 +31,7 @@ const SUPPORTED_INIT: &[&str] = &[LEGACY, V2025_06_18, V2025_11_25];
 const NEWEST_INIT: &str = V2025_11_25;
 const MODERN: &str = "2026-07-28";
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const SITUATION: &str = "fos_workspace_situation";
@@ -638,9 +639,9 @@ impl Inbox {
     }
 }
 
-/// Answer a valid `ping` on an already-established session without waiting in
-/// the state turn queue, so a post-cancel barrier ping resolves even while
-/// another request holds the turn lock.
+/// Answer a valid legacy `ping` (or reject a removed `2026-07-28` `ping` with
+/// `-32601`) without waiting in the state turn queue, so a post-cancel barrier
+/// resolves even while another request holds the turn lock.
 fn fast_ping(
     session: &Session,
     request: &J,
@@ -669,6 +670,7 @@ fn fast_ping(
         || meta.as_object().is_none()
         || meta.get(SESSION_KEY).is_some()
         || string(meta, VERSION_KEY) != modern.then_some(MODERN)
+        || (modern && !has_client_capabilities(meta))
         || turn::limit_of(meta.get(DEADLINE_KEY)).is_err()
     {
         return None;
@@ -685,7 +687,18 @@ fn fast_ping(
         let e = turn::Ended::Stopping.refusal()?;
         return refused_early(session, request, None, &e);
     }
-    Some(success(id, modern, vec![]))
+    if modern {
+        // Per MCP 2026-07-28 (SEP-2575), `ping` was removed.
+        Some(error(id, -32601, "unsupported method"))
+    } else {
+        Some(success(id, false, vec![]))
+    }
+}
+
+fn has_client_capabilities(meta: &J) -> bool {
+    meta.get(CLIENT_CAPABILITIES_KEY)
+        .and_then(J::as_object)
+        .is_some()
 }
 
 fn serve(
@@ -1199,7 +1212,7 @@ fn dispatch(
         who.as_ref().map_or(Ok(()), |who| who.check(host, from))?;
         Ok(who)
     };
-    if method == Some("initialize") && matches!(session, Session::New) {
+    if method == Some("initialize") && matches!(session, Session::New) && version.is_none() {
         let Some(negotiated) = negotiate_version(params.get("protocolVersion")) else {
             return Some(bad());
         };
@@ -1210,7 +1223,6 @@ fn dispatch(
             || !params.get("clientInfo").is_some_and(|info| {
                 string(info, "name").is_some() && string(info, "version").is_some()
             })
-            || version.is_some()
         {
             return Some(bad());
         }
@@ -1234,7 +1246,7 @@ fn dispatch(
             Some(other) => return Some(unsupported_version(id, other)),
             None => return Some(bad()),
         }
-        if !only(params, &["_meta"]) {
+        if !only(params, &["_meta"]) || !has_client_capabilities(meta) {
             return Some(bad());
         }
         *session = match introduced(host) {
@@ -1256,6 +1268,9 @@ fn dispatch(
     if matches!(session, Session::New) {
         match version {
             Some(MODERN) => {
+                if !has_client_capabilities(meta) {
+                    return Some(bad());
+                }
                 *session = match introduced(host) {
                     Ok(who) => Session::Modern(who),
                     Err(why) => return Some(error(id, -32600, &why)),
@@ -1267,14 +1282,14 @@ fn dispatch(
         }
     }
     let modern = matches!(session, Session::Modern(_));
-    if method == Some("initialize") || method == Some("server/discover") {
-        return Some(invalid_state());
-    }
     if modern {
         match version {
             Some(MODERN) => {}
             Some(other) => return Some(unsupported_version(id, other)),
             None => return Some(invalid_state()),
+        }
+        if !has_client_capabilities(meta) {
+            return Some(bad());
         }
         if !checked_session && meta.get(SESSION_KEY).is_some() {
             *session = match introduced(host) {
@@ -1282,18 +1297,19 @@ fn dispatch(
                 Err(why) => return Some(error(id, -32600, &why)),
             };
         }
-    } else if version.is_some() {
+    } else if version.is_some() || method == Some("initialize") || method == Some("server/discover")
+    {
         return Some(invalid_state());
     }
     let who = match session {
         Session::Ready(who) | Session::Modern(who) => who.clone(),
         Session::New | Session::Initializing(_) => return Some(invalid_state()),
     };
-    if method == Some("ping") {
+    if method == Some("ping") && !modern {
         if !only(params, &["_meta"]) {
             return Some(bad());
         }
-        return Some(success(id, modern, vec![]));
+        return Some(success(id, false, vec![]));
     }
     let reply_id = host.faults.mismatch_next_mcp_req_id.take().map(J::str_val);
     let reply_id = reply_id.as_ref().unwrap_or(id);
@@ -1375,7 +1391,18 @@ fn dispatch(
         }
         let not_found = || {
             let code = if modern { -32602 } else { -32002 };
-            error(reply_id, code, "resource not found")
+            DispatchOutcome::Reply(J::obj(vec![
+                ("jsonrpc", J::str_val("2.0")),
+                ("id", reply_id.clone()),
+                (
+                    "error",
+                    J::obj(vec![
+                        ("code", J::Int(code)),
+                        ("message", J::str_val("resource not found")),
+                        ("data", J::obj(vec![("uri", J::str_val(uri))])),
+                    ]),
+                ),
+            ]))
         };
         let Some(target_method) = resource_method(uri, who.as_ref()) else {
             return Some(not_found());
@@ -1907,7 +1934,10 @@ fn send_cancel_and_ping(
             "params",
             J::obj(vec![(
                 "_meta",
-                J::obj(vec![(VERSION_KEY, J::str_val(MODERN))]),
+                J::obj(vec![
+                    (VERSION_KEY, J::str_val(MODERN)),
+                    (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                ]),
             )]),
         ));
     }
@@ -2969,7 +2999,13 @@ mod tests {
                     ("method", text("server/discover")),
                     (
                         "params",
-                        J::obj(vec![("_meta", J::obj(vec![(VERSION_KEY, text(MODERN))]))]),
+                        J::obj(vec![(
+                            "_meta",
+                            J::obj(vec![
+                                (VERSION_KEY, text(MODERN)),
+                                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                            ]),
+                        )]),
                     ),
                 ]);
                 this.write_json(&disc);
@@ -3028,6 +3064,7 @@ mod tests {
         let mut meta = vec![(OP_ID_KEY, text(op_id))];
         if modern {
             meta.push((VERSION_KEY, text(MODERN)));
+            meta.push((CLIENT_CAPABILITIES_KEY, J::obj(vec![])));
         }
         let params = if mutates {
             J::obj(vec![
@@ -3071,7 +3108,34 @@ mod tests {
         if modern {
             fields.push((
                 "params",
-                J::obj(vec![("_meta", J::obj(vec![(VERSION_KEY, text(MODERN))]))]),
+                J::obj(vec![(
+                    "_meta",
+                    J::obj(vec![
+                        (VERSION_KEY, text(MODERN)),
+                        (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                    ]),
+                )]),
+            ));
+        }
+        J::obj(fields)
+    }
+
+    fn tools_list_msg(id: i64, modern: bool) -> J {
+        let mut fields = vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(id)),
+            ("method", text("tools/list")),
+        ];
+        if modern {
+            fields.push((
+                "params",
+                J::obj(vec![(
+                    "_meta",
+                    J::obj(vec![
+                        (VERSION_KEY, text(MODERN)),
+                        (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                    ]),
+                )]),
             ));
         }
         J::obj(fields)
@@ -3219,7 +3283,11 @@ mod tests {
                 if let Some(b) = blocker.take() {
                     assert_eq!(b.join().unwrap().get("ok"), Some(&J::Bool(true)));
                 }
-                bridge.write_json(&ping_msg(11, modern));
+                if modern {
+                    bridge.write_json(&tools_list_msg(11, true));
+                } else {
+                    bridge.write_json(&ping_msg(11, false));
+                }
                 let first_reply = bridge.read_json();
                 assert_eq!(
                     first_reply.get("id"),
@@ -4592,7 +4660,7 @@ mod tests {
             );
         }
 
-        // 2026-07-28 `server/discover` remains intact and rejects `initialize`.
+        // 2026-07-28 `server/discover` remains intact and rejects legacy `initialize`.
         let mut modern_peer = opened(&sock, &[]).unwrap();
         let disc = mcp_rpc(
             &mut modern_peer,
@@ -4602,7 +4670,13 @@ mod tests {
                 ("method", text("server/discover")),
                 (
                     "params",
-                    J::obj(vec![("_meta", J::obj(vec![(VERSION_KEY, text(MODERN))]))]),
+                    J::obj(vec![(
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(MODERN)),
+                            (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                        ]),
+                    )]),
                 ),
             ]),
         );
@@ -5200,7 +5274,25 @@ mod tests {
                 ]),
             );
             assert_eq!(jsonrpc_error_code(&deny_ann), Some(-32002));
-            assert_eq!(deny_ann.get("error"), deny_missing.get("error"));
+            assert_eq!(
+                deny_ann.get("error").and_then(|e| e.get("code")),
+                deny_missing.get("error").and_then(|e| e.get("code"))
+            );
+            assert_eq!(
+                deny_ann.get("error").and_then(|e| e.get("message")),
+                deny_missing.get("error").and_then(|e| e.get("message"))
+            );
+            assert_eq!(
+                deny_ann.get("error").and_then(|e| e.get("data")),
+                Some(&J::obj(vec![("uri", text("fos://session/ann/journal"))]))
+            );
+            assert_eq!(
+                deny_missing.get("error").and_then(|e| e.get("data")),
+                Some(&J::obj(vec![(
+                    "uri",
+                    text("fos://session/missing/journal")
+                )]))
+            );
         }
 
         // 3. 2026-07-28 (`server/discover`) includes CacheableResult fields and -32602 not-found.
@@ -5218,6 +5310,7 @@ mod tests {
                             "_meta",
                             J::obj(vec![
                                 (VERSION_KEY, text(MODERN)),
+                                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
                                 (SESSION_KEY, session_of("ann", &secret, true)),
                             ]),
                         )]),
@@ -5238,7 +5331,13 @@ mod tests {
                     ("method", text("resources/list")),
                     (
                         "params",
-                        J::obj(vec![("_meta", J::obj(vec![(VERSION_KEY, text(MODERN))]))]),
+                        J::obj(vec![(
+                            "_meta",
+                            J::obj(vec![
+                                (VERSION_KEY, text(MODERN)),
+                                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                            ]),
+                        )]),
                     ),
                 ]),
             );
@@ -5257,7 +5356,13 @@ mod tests {
                         "params",
                         J::obj(vec![
                             ("uri", text("fos://session/ann/journal")),
-                            ("_meta", J::obj(vec![(VERSION_KEY, text(MODERN))])),
+                            (
+                                "_meta",
+                                J::obj(vec![
+                                    (VERSION_KEY, text(MODERN)),
+                                    (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                                ]),
+                            ),
                         ]),
                     ),
                 ]),
@@ -5277,7 +5382,13 @@ mod tests {
                         "params",
                         J::obj(vec![
                             ("uri", text("fos://session/bob/journal")),
-                            ("_meta", J::obj(vec![(VERSION_KEY, text(MODERN))])),
+                            (
+                                "_meta",
+                                J::obj(vec![
+                                    (VERSION_KEY, text(MODERN)),
+                                    (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                                ]),
+                            ),
                         ]),
                     ),
                 ]),
@@ -5479,12 +5590,21 @@ mod tests {
             ]),
         );
         assert_eq!(jsonrpc_error_code(&ask_bob), Some(-32002), "{ask_bob:?}");
-        assert_eq!(
-            ask_bob.get("error"),
-            ask_ghost.get("error"),
-            "foreign session journal must be indistinguishable from a missing one"
-        );
-        assert_eq!(ask_bob.get("error"), ask_mail.get("error"));
+        for (reply, requested_uri) in [
+            (&ask_bob, "fos://session/bob/journal"),
+            (&ask_ghost, "fos://session/ghost/journal"),
+            (&ask_mail, "fos://mail/threads"),
+        ] {
+            assert_eq!(
+                reply.get("error"),
+                Some(&J::obj(vec![
+                    ("code", J::Int(-32002)),
+                    ("message", text("resource not found")),
+                    ("data", J::obj(vec![("uri", text(requested_uri))])),
+                ])),
+                "foreign session journal must be indistinguishable from a missing one (beyond echoing requested uri)"
+            );
+        }
 
         // Malformed resources/read parameters stay -32602.
         for bad_params in [
@@ -5585,7 +5705,10 @@ mod tests {
         let nerve_sock = guard.server.as_ref().unwrap().nerve_socket().to_owned();
 
         let modern_meta = |session: Option<(&str, &str)>| -> J {
-            let mut fields = vec![(VERSION_KEY, text(MODERN))];
+            let mut fields = vec![
+                (VERSION_KEY, text(MODERN)),
+                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+            ];
             if let Some((principal, secret)) = session {
                 fields.push((SESSION_KEY, session_of(principal, secret, true)));
             }
@@ -6983,8 +7106,8 @@ mod tests {
             let rep1 = parse_json(line1.trim_end()).unwrap();
 
             drop(held_slots);
-            let ping_43 = ping_msg(43, true);
-            let wrote_43 = writeln!(harness, "{}", ping_43.to_canonical_string())
+            let list_43 = tools_list_msg(43, true);
+            let wrote_43 = writeln!(harness, "{}", list_43.to_canonical_string())
                 .and_then(|()| harness.flush());
             let mut line2 = String::new();
             let n2 = if wrote_43.is_ok() {
@@ -7105,7 +7228,12 @@ mod tests {
                 )
             });
 
-            writeln!(harness, "{}", ping_msg(44, true).to_canonical_string()).unwrap();
+            writeln!(
+                harness,
+                "{}",
+                tools_list_msg(44, true).to_canonical_string()
+            )
+            .unwrap();
             harness.flush().unwrap();
             let mut l1 = String::new();
             assert!(replies.read_line(&mut l1).unwrap() > 0);
@@ -7119,7 +7247,12 @@ mod tests {
                 "{r1:?}"
             );
 
-            writeln!(harness, "{}", ping_msg(45, true).to_canonical_string()).unwrap();
+            writeln!(
+                harness,
+                "{}",
+                tools_list_msg(45, true).to_canonical_string()
+            )
+            .unwrap();
             harness.flush().unwrap();
             let mut l2 = String::new();
             assert!(replies.read_line(&mut l2).unwrap() > 0);
@@ -7133,5 +7266,254 @@ mod tests {
             server_thread.join().unwrap();
             drop(fs::remove_dir_all(&dir));
         }
+    }
+
+    /// Mail #59338 (`@modelcontextprotocol/conformance@0.2.0-alpha.10` findings against
+    /// published MCP `2026-07-28` specification):
+    /// 1. `io.modelcontextprotocol/clientCapabilities` (JSON object) is required in `_meta`
+    ///    on every `2026-07-28` request (`-32602` when missing or non-object); `clientInfo`
+    ///    remains optional (`SHOULD`).
+    /// 2. `ping` was removed in `2026-07-28` -> `-32601` (Method not found) on both fresh
+    ///    and discovered `2026-07-28` channels, while legacy `2025-11-25` `ping` stays `{}`.
+    /// 3. `initialize` carrying `2026-07-28` `_meta` is a removed method -> `-32601`
+    ///    (Method not found), while legacy `initialize` without modern `_meta` stays working.
+    /// 4. `resources/read` not-found carries `error.data.uri` equal to the requested URI
+    ///    (SEP-2164 `-32602` on `2026-07-28`, `-32002` on `2025-11-25`).
+    #[test]
+    fn audit_59338_mcp_2026_07_28_conformance_rules() {
+        let (root, ws, server, _secret) = start_workspace_plane("audit-59338-conf");
+        let mut guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(server),
+        };
+        let sock = guard.server.as_ref().unwrap().mcp_socket().to_path_buf();
+        let modern_meta = J::obj(vec![
+            (VERSION_KEY, text(MODERN)),
+            ("io.modelcontextprotocol/clientCapabilities", J::obj(vec![])),
+        ]);
+        let mut failures = Vec::new();
+
+        // 1a. Missing `io.modelcontextprotocol/clientCapabilities` -> -32602 on discover and tools/list.
+        for (id, method) in [(101, "server/discover"), (102, "tools/list")] {
+            let mut peer = opened(&sock, &[]).unwrap();
+            let req = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(id)),
+                ("method", text(method)),
+                (
+                    "params",
+                    J::obj(vec![("_meta", J::obj(vec![(VERSION_KEY, text(MODERN))]))]),
+                ),
+            ]);
+            let rep = mcp_rpc(&mut peer, &req);
+            if jsonrpc_error_code(&rep) != Some(-32602) {
+                failures.push(format!(
+                    "1a({method} missing clientCapabilities): expected -32602, got {rep:?}"
+                ));
+            }
+        }
+        // 1b. Non-object `io.modelcontextprotocol/clientCapabilities` -> -32602.
+        {
+            let mut peer = opened(&sock, &[]).unwrap();
+            let req = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(103)),
+                ("method", text("server/discover")),
+                (
+                    "params",
+                    J::obj(vec![(
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(MODERN)),
+                            (
+                                "io.modelcontextprotocol/clientCapabilities",
+                                J::Array(vec![]),
+                            ),
+                        ]),
+                    )]),
+                ),
+            ]);
+            let rep = mcp_rpc(&mut peer, &req);
+            if jsonrpc_error_code(&rep) != Some(-32602) {
+                failures.push(format!(
+                    "1b(non-object clientCapabilities): expected -32602, got {rep:?}"
+                ));
+            }
+        }
+        // 1c. Omitting `clientInfo` while providing `clientCapabilities: {}` MUST succeed.
+        {
+            let mut peer = opened(&sock, &[]).unwrap();
+            let req = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(104)),
+                ("method", text("server/discover")),
+                ("params", J::obj(vec![("_meta", modern_meta.clone())])),
+            ]);
+            let rep = mcp_rpc(&mut peer, &req);
+            if rep.get("result").is_none() {
+                failures.push(format!(
+                    "1c(clientInfo omitted): expected result, got {rep:?}"
+                ));
+            }
+        }
+
+        // 2. `ping` in 2026-07-28 -> -32601 (both fresh channel and after `server/discover`).
+        {
+            let mut peer = opened(&sock, &[]).unwrap();
+            let req = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(201)),
+                ("method", text("ping")),
+                ("params", J::obj(vec![("_meta", modern_meta.clone())])),
+            ]);
+            let rep = mcp_rpc(&mut peer, &req);
+            if jsonrpc_error_code(&rep) != Some(-32601) {
+                failures.push(format!("2a(fresh 2026 ping): expected -32601, got {rep:?}"));
+            }
+        }
+        {
+            let mut peer = opened(&sock, &[]).unwrap();
+            let disc = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(202)),
+                    ("method", text("server/discover")),
+                    ("params", J::obj(vec![("_meta", modern_meta.clone())])),
+                ]),
+            );
+            assert!(disc.get("result").is_some(), "{disc:?}");
+            let rep = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(203)),
+                    ("method", text("ping")),
+                    ("params", J::obj(vec![("_meta", modern_meta.clone())])),
+                ]),
+            );
+            if jsonrpc_error_code(&rep) != Some(-32601) {
+                failures.push(format!(
+                    "2b(post-discover 2026 ping): expected -32601, got {rep:?}"
+                ));
+            }
+        }
+
+        // 3. `initialize` carrying 2026-07-28 `_meta` -> -32601 (fresh and post-discover).
+        {
+            let mut peer = opened(&sock, &[]).unwrap();
+            let req = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(301)),
+                ("method", text("initialize")),
+                ("params", J::obj(vec![("_meta", modern_meta.clone())])),
+            ]);
+            let rep = mcp_rpc(&mut peer, &req);
+            if jsonrpc_error_code(&rep) != Some(-32601) {
+                failures.push(format!(
+                    "3a(fresh 2026 initialize): expected -32601, got {rep:?}"
+                ));
+            }
+        }
+        {
+            let mut peer = opened(&sock, &[]).unwrap();
+            let disc = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(302)),
+                    ("method", text("server/discover")),
+                    ("params", J::obj(vec![("_meta", modern_meta.clone())])),
+                ]),
+            );
+            assert!(disc.get("result").is_some(), "{disc:?}");
+            let rep = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(303)),
+                    ("method", text("initialize")),
+                    ("params", J::obj(vec![("_meta", modern_meta.clone())])),
+                ]),
+            );
+            if jsonrpc_error_code(&rep) != Some(-32601) {
+                failures.push(format!(
+                    "3b(post-discover 2026 initialize): expected -32601, got {rep:?}"
+                ));
+            }
+        }
+
+        // 4. `resources/read` not-found includes `error.data.uri` (SEP-2164).
+        let missing_uri = "test://nonexistent-resource-for-conformance-testing";
+        {
+            let mut peer = opened(&sock, &[]).unwrap();
+            let rep = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(401)),
+                    ("method", text("resources/read")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("uri", text(missing_uri)),
+                            ("_meta", modern_meta.clone()),
+                        ]),
+                    ),
+                ]),
+            );
+            let data_uri = rep
+                .get("error")
+                .and_then(|e| e.get("data"))
+                .and_then(|d| string(d, "uri"));
+            if jsonrpc_error_code(&rep) != Some(-32602) || data_uri != Some(missing_uri) {
+                failures.push(format!(
+                    "4a(2026 resource not-found data.uri): expected -32602 + uri={missing_uri}, got {rep:?}"
+                ));
+            }
+        }
+        {
+            let mut peer = opened(&sock, &[]).unwrap();
+            let init = mcp_rpc(
+                &mut peer,
+                &init_with_version(402, Some(text("2025-11-25")), None),
+            );
+            assert!(init.get("result").is_some(), "{init:?}");
+            send(
+                peer.get_mut(),
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("method", text("notifications/initialized")),
+                ]),
+                MAX_FRAME_BYTES,
+            )
+            .unwrap();
+            let rep = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(403)),
+                    ("method", text("resources/read")),
+                    ("params", J::obj(vec![("uri", text(missing_uri))])),
+                ]),
+            );
+            let data_uri = rep
+                .get("error")
+                .and_then(|e| e.get("data"))
+                .and_then(|d| string(d, "uri"));
+            if jsonrpc_error_code(&rep) != Some(-32002) || data_uri != Some(missing_uri) {
+                failures.push(format!(
+                    "4b(2025 resource not-found data.uri): expected -32002 + uri={missing_uri}, got {rep:?}"
+                ));
+            }
+        }
+
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+        assert!(
+            failures.is_empty(),
+            "MCP 2026-07-28 conformance failures:\n{}",
+            failures.join("\n")
+        );
     }
 }
