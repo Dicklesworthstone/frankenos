@@ -79,6 +79,7 @@ INDEPENDENT_OTHER_DUE = (
     "lab13-oracle",
     "lab14-contracts",
     "agt14-eval",
+    "sta02-atlas",
     "lab05-binding",
     "lab05-kept-evidence",
     gate.GOV01_LANE,

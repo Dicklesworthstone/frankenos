@@ -25,6 +25,7 @@ on the memory profile.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
 import json
@@ -43,9 +44,10 @@ ROOT = Path(__file__).resolve().parent.parent
 CONSTELLATION_LOCK = ROOT / "constellation.lock"
 ATLASD = ROOT / "crates" / "services" / "atlasd"
 ORACLE_VERSION = "sta02-frankensqlite-qual-v2"
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
 
 sys.path.insert(0, str(ROOT / "scripts"))
-from check_constellation import check_linked_closure  # noqa: E402
+from check_constellation import C_BUILD_TOOLS, check_linked_closure  # noqa: E402
 
 Record = dict[str, Any]
 Rows = list[tuple[Any, ...]]
@@ -87,6 +89,10 @@ class UnknownCaseError(ValueError):
 
 class EngineMissingError(RuntimeError):
     """There is no `atlasd` to run, so nothing was checked."""
+
+
+class GraphMissingError(RuntimeError):
+    """Cargo could not say what it would build, so nothing was checked."""
 
 
 # --- The pin ------------------------------------------------------------------------------------
@@ -186,6 +192,69 @@ def admitted_closure() -> dict[str, Any]:
     if errors:
         raise ValueError("; ".join(f"{error['code']}: {error['message']}" for error in errors))
     return closure
+
+
+def judge_graph(metadata: dict[str, Any], commit: str) -> tuple[list[str], dict[str, Any]]:
+    """What is wrong with the packages that Cargo would build for `atlasd` on one target (`fos-y2bn3`).
+
+    The lock file lists what any target or feature could need. Only this graph has the features in force.
+    """
+    packages = {package["id"]: package for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    root = metadata["resolve"]["root"]
+    ways = {root: packages[root]["name"]}
+    built = [root]
+    problems = []
+    for one in built:
+        package, features = packages[one], nodes[one]["features"]
+        name, source = package["name"], package["source"] or "path"
+        if package["links"]:
+            problems.append(f"links the library {package['links']}: {ways[one]}")
+        if name.startswith("fsqlite") and not source.endswith(f"#{commit}"):
+            problems.append(f"another FrankenSQLite, {source}: {ways[one]}")
+        for dep in nodes[one]["deps"]:
+            if all(kind["kind"] == "dev" for kind in dep["dep_kinds"]):
+                continue
+            tool = packages[dep["pkg"]]["name"]
+            way = f"{ways[one]} -> {tool}"
+            # With `pure` the build script of BLAKE3 compiles nothing.
+            if tool in C_BUILD_TOOLS and not (name == "blake3" and "pure" in features):
+                problems.append(f"needs a C compiler: {way}")
+            if dep["pkg"] not in ways:
+                ways[dep["pkg"]] = way
+                built.append(dep["pkg"])
+    listed = sorted([packages[i]["name"], packages[i]["version"], packages[i]["source"], nodes[i]["features"]] for i in built)
+    return problems, {
+        "packages": len(built),
+        "sha256": hashlib.sha256(json.dumps(listed).encode()).hexdigest(),
+        "frankensqlite_features": {name: features for name, _, _, features in listed if name.startswith("fsqlite")},
+    }
+
+
+def resolved_graphs() -> dict[str, Any]:
+    """The graph for each target. Raises if one is refused, and names the way to each crate that is to blame."""
+    commit = load_frankensqlite_pin()["observed_commit"]
+
+    def graph(target: str) -> tuple[list[str], dict[str, Any]]:
+        command = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", target]
+        try:
+            done = subprocess.run(
+                [*command, "--manifest-path", str(ATLASD / "Cargo.toml")], capture_output=True, check=False, timeout=240
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise GraphMissingError(f"cargo metadata for {target}: {exc}") from exc
+        if done.returncode != 0:
+            why = done.stderr.decode("utf-8", errors="replace")[-600:]
+            if "because --locked was passed" in why:
+                raise ValueError(f"Cargo.lock does not fit the manifests: {why}")
+            raise GraphMissingError(f"cargo metadata for {target} ended with {done.returncode}: {why}")
+        return judge_graph(json.loads(done.stdout), commit)
+
+    with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
+        judged = dict(zip(TARGETS, pool.map(graph, TARGETS)))
+    if refused := [f"{target}: {problem}" for target, (problems, _) in judged.items() for problem in problems]:
+        raise ValueError("; ".join(refused))
+    return {target: summary for target, (_, summary) in judged.items()}
 
 
 def durable_ucr_check_verdict(ucr_state: str, consumer_linked_passed: bool = False) -> str:

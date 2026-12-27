@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
@@ -147,6 +149,40 @@ class Sta02UnitTests(unittest.TestCase):
                 self.assertEqual(seen[:2], (1, "failed"))
                 self.assertIn(reason, seen[2])
 
+    def test_the_graph_that_cargo_would_build_has_no_c_compiler(self) -> None:
+        """`fos-y2bn3`: a small graph like that of `atlasd`, and copies with one defect each."""
+        commit = "c" * 40
+
+        def judged(tool: str = "cc", user: str = "blake3", pure: bool = True, kind: str | None = "build",
+                   links: str | None = None, revision: str = commit) -> list[str]:
+            """`atlasd` uses FrankenSQLite, which uses BLAKE3 and `psm`. `user` has a build script that uses `tool`."""
+            uses: dict[str, list[str]] = {
+                "atlasd": ["fsqlite"], "fsqlite": ["blake3", "psm"], "blake3": [], "psm": [], tool: []}
+            uses[user].append(tool)
+            kinds = {name: [{"kind": kind if name == tool else None}] for name in uses}
+            problems, summary = sta02.judge_graph({
+                "packages": [
+                    {"id": name, "name": name, "version": "1.0.0", "links": links if name == "psm" else None,
+                     "source": f"git+https://host/{name}#{revision}" if name == "fsqlite" else None}
+                    for name in uses],
+                "resolve": {"root": "atlasd", "nodes": [
+                    {"id": name, "features": ["pure"] if pure and name == "blake3" else [],
+                     "deps": [{"pkg": dep, "dep_kinds": kinds[dep]} for dep in deps]}
+                    for name, deps in uses.items()]},
+            }, commit)
+            self.assertEqual(summary["packages"], 5 if kind != "dev" else 4)
+            return problems
+
+        self.assertEqual(judged(), [])
+        self.assertEqual(judged(user="psm", kind="dev"), [])
+        for tool in ("autotools", "bindgen", "cc", "cmake", "cxx-build", "nasm-rs", "pkg-config", "vcpkg"):
+            self.assertEqual(judged(tool, "psm"), [f"needs a C compiler: atlasd -> fsqlite -> psm -> {tool}"])
+        # `pure` only counts if it is in force, and only for BLAKE3.
+        self.assertEqual(judged(pure=False), ["needs a C compiler: atlasd -> fsqlite -> blake3 -> cc"])
+        self.assertEqual(judged(links="z"), ["links the library z: atlasd -> fsqlite -> psm"])
+        (other,) = judged(revision="d" * 40)
+        self.assertIn("another FrankenSQLite", other)
+
     @staticmethod
     def pinned() -> str:
         return sta02.load_frankensqlite_pin()["observed_commit"]
@@ -225,6 +261,22 @@ def attempt(run_id: str, canary: str, case_id: str, number: int) -> dict[str, An
 def run_e2e() -> int:
     run_id = f"sta02-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_STA02_{uuid.uuid4().hex[:10]}"
+    program = Path(os.environ.get("FOS_ATLASD", ""))
+    inputs = {
+        "tree": os.environ.get("FOS_SOURCE_TREE"),
+        "host": f"{platform.machine()} {platform.system()}",
+        # The file that was started. Nothing says that it was built from this tree.
+        "atlasd_sha256": hashlib.sha256(program.read_bytes()).hexdigest() if program.is_file() else None,
+        "cargo_lock_sha256": hashlib.sha256((sta02.ATLASD / "Cargo.lock").read_bytes()).hexdigest(),
+    }
+    try:
+        inputs["graphs"] = sta02.resolved_graphs()
+    except (sta02.GraphMissingError, ValueError) as exc:
+        # The qualification is withheld: no case runs.
+        verdict = "failed" if isinstance(exc, ValueError) else "did_not_run"
+        print(json.dumps({"run": run_id, "verdict": verdict, "first_divergence": str(exc), "expected": 2 * len(UNITS),
+                          "passed": 0, "did_not_run": 2 * len(UNITS), "inputs": inputs}, sort_keys=True))
+        return {"failed": 1, "did_not_run": 2}[verdict]
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(attempt, run_id, canary, case, n) for case in UNITS for n in (1, 2)]
         unknown = pool.submit(attempt, run_id, canary, "unknown-foreign-sta02-case", 1)
@@ -252,6 +304,7 @@ def run_e2e() -> int:
         "run": run_id,
         "target": "STA.02 G1 FrankenSQLite qualification",
         "oracle_version": sta02.ORACLE_VERSION,
+        "inputs": inputs,
         "frankensqlite_pin": sta02.load_frankensqlite_pin()["observed_commit"],
         "six_durable_verdicts": memory.get("six_durable_verdicts"),
         "memory_profile": memory.get("memory_profile"),
