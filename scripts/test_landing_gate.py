@@ -67,13 +67,14 @@ def source_graph(edges, optional=()):
     return dict(version=1, packages=packages, resolve=dict(nodes=nodes), workspace_members=["a"])
 
 
-def signed(command, body, worker="worker"):
-    """A Cargo log for `command` with a worker receipt over the fixture file set."""
+def signed(command, body, worker="worker", files=(("src", "hash", 42, False),)):
+    """A Cargo log for `command` with a worker receipt over `files`, or over the fixture file set."""
     cargo = " ".join(f"'{arg}'" if "=" in arg else arg for arg in command[command.index("--") + 1:])
     source = dict(schema="rch.source_content_receipt.v1", root_count=1, worker_id=worker,
                   command_exit_code=0, command_sha256=hashlib.sha256(cargo.encode()).hexdigest(),
-                  roots=[dict(is_primary=True, file_count=1, files=[
-                      dict(path="src", sha256="hash", byte_count=42, executable=False)])])
+                  roots=[dict(is_primary=True, file_count=len(files), files=[
+                      dict(path=path, sha256=digest, byte_count=size, executable=executable)
+                      for path, digest, size, executable in files])])
     source["receipt_root"] = hashlib.sha256(json.dumps(source, separators=(",", ":")).encode()).hexdigest()
     return f"{body}[RCH] remote {worker} (1.0s)\n[RCH] source content receipt: {json.dumps(source)}\n"
 

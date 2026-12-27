@@ -5,6 +5,9 @@
 #                 scripts/landing_gate.py, or non-comment Rust test code.
 #   - scheduled:  carries cadence_days, last_pass_commit, last_pass_date;
 #                 overdue scheduled scripts fail closed as did-not-run (exit 2).
+#                 `runs` lists the arguments of each run that gate_runs.py starts, one without any if it
+#                 is absent. `{efi:x86_64}` and its like stand for files that it builds first. The last pass
+#                 here does not say which arguments it had, so that job counts it for a script without `runs` only.
 #   - superseded: names an existing reachable/gated replacement (never deleted
 #                 without explicit owner permission).
 schema = 1
@@ -200,6 +203,7 @@ cadence_days = 14
 last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
 last_pass_date = "2026-12-21"
 reason = "AGT.14 G3 evaluation suite (5.6s); scheduled bi-weekly."
+runs = ["--unit --e2e --fos-bin {bin:crates/tools/nervec:nervec}"]
 
 [[scripts]]
 path = "scripts/test_audit_degraded_qemu.py"
@@ -209,6 +213,7 @@ cadence_days = 14
 last_pass_commit = "084f1eba2863b6497c141ca0839b8f2f9ee0eb02"
 last_pass_date = "2026-12-20"
 reason = "Dual-arch live QEMU audit-degraded harness; scheduled bi-weekly outside fast landing gate."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64}"]
 
 [[scripts]]
 path = "scripts/test_drv01_e2e.py"
@@ -282,6 +287,7 @@ cadence_days = 14
 last_pass_commit = "53a88abdea3753e50697e04b3d239f751ef379cc"
 last_pass_date = "2026-12-19"
 reason = "Dual-ISA QEMU + RCH frame allocator/slab E2E; scheduled bi-weekly alongside Frame lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --fuzz-bin {bin:crates/lab/fos-fuzz:fos-fuzz}"]
 
 [[scripts]]
 path = "scripts/test_frm05_e2e.py"
@@ -291,6 +297,7 @@ cadence_days = 14
 last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
 last_pass_date = "2026-12-21"
 reason = "Dual-ISA QEMU MMU/TLB shootdown E2E; scheduled bi-weekly alongside Frame lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --x86-stale-efi {efi:x86_64:lab-probe-no-invalidate} --arm-stale-efi {efi:aarch64:lab-probe-no-invalidate}"]
 
 [[scripts]]
 path = "scripts/test_frm06_e2e.py"
@@ -306,6 +313,7 @@ cadence_days = 14
 last_pass_commit = "49e6ca39f19952ffc7c832334badd817c23bb677"
 last_pass_date = "2026-12-22"
 reason = "Dual-ISA QEMU cross-CPU monotonic clock audit (fos-i1e28); scheduled bi-weekly alongside Frame SMP lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --skew-x86-efi {efi:x86_64:lab-clock-skew} --skew-arm-efi {efi:aarch64:lab-clock-skew} --unlocked-x86-efi {efi:x86_64:lab-clock-unlocked} --unlocked-arm-efi {efi:aarch64:lab-clock-unlocked}", "--kvm --x86-efi {efi:x86_64}"]
 
 [[scripts]]
 path = "scripts/test_frm07_e2e.py"
@@ -315,6 +323,7 @@ cadence_days = 14
 last_pass_commit = "d5946ca8152e393b1a236d0d2e190c4dc96a6393"
 last_pass_date = "2026-12-21"
 reason = "Dual-ISA QEMU SMP bring-up E2E; scheduled bi-weekly alongside Frame lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64}"]
 
 [[scripts]]
 path = "scripts/test_frm08_e2e.py"
@@ -324,6 +333,7 @@ cadence_days = 14
 last_pass_commit = "9d48f7d119b62449b416f12eb1e6f36e5806377b"
 last_pass_date = "2026-12-16"
 reason = "Dual-ISA QEMU context-switch/trap E2E; scheduled bi-weekly alongside Frame lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --x86-nmi-keep-ac-efi {efi:x86_64:lab-nmi-keep-ac} --x86-nmi-forget-efi {efi:x86_64:lab-nmi-forget-last}", "--kvm --x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --x86-nmi-keep-ac-efi {efi:x86_64:lab-nmi-keep-ac} --x86-nmi-forget-efi {efi:x86_64:lab-nmi-forget-last}"]
 
 [[scripts]]
 path = "scripts/test_frm09_e2e.py"
@@ -333,6 +343,7 @@ cadence_days = 14
 last_pass_commit = "31aad5ea04bff3b76cad8320d6b41c20be60a356"
 last_pass_date = "2026-12-22"
 reason = "FRM.09 IOMMU/DMA/IRTE/quarantine contract E2E; scheduled bi-weekly alongside Frame lanes (native QEMU IOMMU remains did-not-run)."
+runs = ["--test-bin {test:crates/frame/fos-frame-api:frm09_iommu}"]
 
 [[scripts]]
 path = "scripts/test_frm10_e2e.py"
@@ -342,6 +353,7 @@ cadence_days = 14
 last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
 last_pass_date = "2026-12-21"
 reason = "Dual-ISA QEMU ACPI/DTB/PCI/MSI E2E; scheduled bi-weekly alongside Frame lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64}"]
 
 [[scripts]]
 path = "scripts/test_frm11_e2e.py"
@@ -363,6 +375,7 @@ cadence_days = 14
 last_pass_commit = "8b3c5ff1fc03d62cf3b595be0c21c34b11212578"
 last_pass_date = "2026-12-22"
 reason = "FRM.12 VMX/SVM/Arm EL2 virtualization extensions contract E2E; scheduled bi-weekly alongside Frame lanes (nested QEMU remains did-not-run)."
+runs = ["--test-bin {test:crates/frame/fos-frame-api:frm12_virt}"]
 
 [[scripts]]
 path = "scripts/test_frm14_e2e.py"
@@ -372,6 +385,7 @@ cadence_days = 14
 last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
 last_pass_date = "2026-12-21"
 reason = "Dual-ISA QEMU shutdown/reboot/idle E2E; scheduled bi-weekly alongside Frame lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64}"]
 
 [[scripts]]
 path = "scripts/test_frm15_e2e.py"
@@ -381,6 +395,7 @@ cadence_days = 14
 last_pass_commit = "fc21b9ee44e7e4a0e2867c3fef1cf0b1d3a37354"
 last_pass_date = "2026-12-22"
 reason = "FRM.15 16 KiB granule and Apple Silicon platform contract E2E; scheduled bi-weekly alongside Frame lanes (bare-metal Apple Silicon remains did-not-run)."
+runs = ["--test-bin {test:crates/frame/fos-frame-api:frm15_granule16k}"]
 
 [[scripts]]
 path = "scripts/test_frm16_e2e.py"
@@ -390,6 +405,7 @@ cadence_days = 14
 last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
 last_pass_date = "2026-12-21"
 reason = "Dual-ISA QEMU component unwind/pivot E2E; scheduled bi-weekly alongside Frame lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --test-bin {test:crates/frame/fos-frame-api:frm16_unwind} --unwind-bin {test:crates/sys/fos-frame-unwind:user_unwind} --refine-bin {test:crates/lab/fos-refine:refine}"]
 
 [[scripts]]
 path = "scripts/test_frm17_e2e.py"
@@ -399,6 +415,7 @@ cadence_days = 14
 last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
 last_pass_date = "2026-12-21"
 reason = "Dual-ISA QEMU Frame seam conformance E2E; scheduled bi-weekly alongside Frame lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --sim-test-bin {test:crates/frame/fos-frame-api:frm05_frm17} --boot-test-bin {test:crates/frame/fos-boot:boot}"]
 
 [[scripts]]
 path = "scripts/test_frm18_e2e.py"
@@ -443,7 +460,8 @@ owner = "GOV.02"
 cadence_days = 14
 last_pass_commit = "55c71a51fad12c219b2b066e2c66be5d74a75e5e"
 last_pass_date = "2026-12-20"
-reason = "Full workspace rustc -Zunpretty=expanded placement build via RCH; scheduled bi-weekly."
+reason = "Placement controls, and a look at the live workspace; scheduled bi-weekly. The workspace has forbidden edges until fos-gmu0o.3 is done. Then `--live-may-fail` goes."
+runs = ["--live-may-fail --bin {bin:crates/tools/registry-check:registry-check}"]
 
 [[scripts]]
 path = "scripts/test_gov02_page_size_e2e.py"
@@ -453,6 +471,7 @@ cadence_days = 14
 last_pass_commit = "5bc626643f2f0bb18ae4dba0a571f420ba5b2627"
 last_pass_date = "2026-12-22"
 reason = "Plan §6.9 page-size literal lint above Frame + dual-granule (4 KiB and 16 KiB) Nucleus suite via RCH (fos-gmu0o.13); scheduled bi-weekly."
+runs = ["--run-rch --bin {bin:crates/tools/registry-check:registry-check}"]
 
 [[scripts]]
 path = "scripts/test_gov03_e2e.py"
@@ -649,6 +668,7 @@ cadence_days = 14
 last_pass_commit = "f4ce92a3375013951abd4c899959158a9d20e9d6"
 last_pass_date = "2026-12-19"
 reason = "Full BootInfo fuzz + QEMU integration campaign; scheduled bi-weekly."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --fuzz-bin {bin:crates/lab/fos-fuzz:fos-fuzz} --object-bin {bin:crates/nucleus/fos-nucleus-object:fos-nucleus-object}"]
 
 [[scripts]]
 path = "scripts/test_lab10_e2e.py"
@@ -758,6 +778,7 @@ cadence_days = 14
 last_pass_commit = "49e6ca39f19952ffc7c832334badd817c23bb677"
 last_pass_date = "2026-12-22"
 reason = "Dual-ISA QEMU lock-sharded per-CPU multicore scheduler verifier (fos-gmu0o.3.2); scheduled bi-weekly alongside Frame SMP lanes."
+runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64}"]
 
 [[scripts]]
 path = "scripts/test_nuc05_e2e.py"
@@ -871,6 +892,7 @@ cadence_days = 14
 last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
 last_pass_date = "2026-12-21"
 reason = "REL.03 G2 local DSR release pipeline bundle verifier (6.7s); scheduled bi-weekly."
+runs = ["--fos-image-bin {bin:crates/tools/fos-image:fos-image}"]
 
 [[scripts]]
 path = "scripts/test_rel05_e2e.py"
@@ -1006,6 +1028,7 @@ cadence_days = 7
 last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
 last_pass_date = "2026-12-21"
 reason = "STA.02 G1 readiness suite; scheduled weekly."
+runs = ["--unit --e2e --atlasd {bin:crates/services/atlasd:atlasd}"]
 
 [[scripts]]
 path = "scripts/test_sta03_e2e.py"

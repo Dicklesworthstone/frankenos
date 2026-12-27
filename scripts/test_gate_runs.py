@@ -8,12 +8,15 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 
 import gate_runs as job
@@ -151,6 +154,95 @@ class GateRuns(unittest.TestCase):
         self.assertEqual(tries("PP", "", "", ""), job.TRIES)
         self.assertEqual(tries("PP", "PF"), 1)
 
+    def test_every_scheduled_run_names_options_and_builds_that_exist(self):
+        """A script without its images ends as did-not-run, night after night, and one without a control's image passes."""
+        rows = tomllib.loads((HERE.parent / "registries/script_dispositions.toml").read_text())["scripts"]
+        features = tomllib.loads((HERE.parent / "crates/frame/fos-boot/Cargo.toml").read_text())["features"]
+        seen = set()
+        for row in rows:
+            source = (HERE.parent / row["path"]).read_text()
+            runs = row.get("runs", [""])
+            self.assertTrue(row["disposition"] == "scheduled" or "runs" not in row, row["path"])
+            self.assertTrue(runs, row["path"])
+            self.assertEqual(len(set(runs)), len(runs), row["path"])
+            for run_ in runs:
+                for word in shlex.split(run_):
+                    if word.startswith("--"):
+                        self.assertIn(f'"{word}"', source, row["path"])
+                # A control whose image is the healthy one shows nothing.
+                names = job.BUILT.findall(run_)
+                self.assertEqual(len(set(names)), len(names), row["path"])
+                for name in names:
+                    kind, what, *more = name.split(":")
+                    words, _ = job.recipe(name, gate.this_host(), gate.frame.efi_build)
+                    seen.add(kind)
+                    if kind == "efi":
+                        self.assertIn(what, ("x86_64", "aarch64"))
+                        self.assertLessEqual(set(more), set(features), row["path"])
+                        self.assertEqual(words.count("--features"), len(more))
+                    else:
+                        crate = HERE.parent / what
+                        source_of = f"tests/{more[0]}.rs" if kind == "test" else "src/main.rs"
+                        self.assertTrue((crate / source_of).is_file(), name)
+                        self.assertEqual(tomllib.loads((crate / "Cargo.toml").read_text())["package"]["name"]
+                                         if kind == "bin" else more[0], more[0])
+            # What a scheduled script takes as an image, some run of it gives.
+            if row["disposition"] == "scheduled" and Path(row["path"]).name.startswith("test_"):
+                for option in re.findall(r'add_argument\(\s*"(--(?:[\w-]+-)?(?:efi|bin))"', source):
+                    # This one is for a program from before a change.
+                    if option != "--compare-old-bin":
+                        self.assertTrue(any(option in shlex.split(run_) for run_ in runs), f"{row['path']} {option}")
+        self.assertEqual(seen, {"efi", "bin", "test"})
+
+
+# An rch that builds nothing. Its products say what they were built from, and `builds.json` how a build ends.
+SMALL_RCH = f'''#!{sys.executable}
+import json, os, pathlib, subprocess, sys, time
+sys.path.insert(0, {str(HERE)!r})
+import test_landing_gate as real
+told = pathlib.Path(os.environ["SMALL_GATE"]).parent
+words = sys.argv[1:]
+if "show" in words:
+    sys.exit(sys.stdout.buffer.write(real.NO_JOURNAL) and 1)
+cargo = words[words.index("--") + 1:]
+what = " ".join(cargo)
+with (told / "rch.txt").open("a") as f:
+    f.write(json.dumps(dict(words=words, at=os.getcwd(), pid=os.getpid(), only=os.environ["RCH_REQUIRE_REMOTE"])) + "\\n")
+orders = json.loads((told / "builds.json").read_text())
+how = next((how for part, how in orders.items() if part in what), 0)
+other = how == "other"
+if how == "hang":
+    time.sleep(600)
+if how in (0, "empty", "lost", "other"):
+    target = cargo[cargo.index("--target") + 1]
+    if "--release" in cargo:
+        file = "release/fos-boot.efi"
+    elif "--bin" in cargo:
+        file = "debug/" + cargo[-1]
+    else:
+        file = "debug/deps/" + cargo[-1] + "-0123456789abcdef"
+    file = pathlib.Path(os.environ["CARGO_TARGET_DIR"], target, file)
+    file.parent.mkdir(parents=True)
+    if how != "empty":
+        file.write_text(what)
+        file.with_suffix(".d").write_text("")
+    if how == "lost":
+        # Its file is there, but nobody knows whether the build had ended.
+        sys.stdout.buffer.write(real.broken_off(
+            "Ownership on worker remains uncertain and the command must not be replayed. "
+            f"Inspect build 7 with `rch jobs show {{real.ATTEMPT}}`: remote execution completion is unconfirmed"))
+        sys.exit(1)
+    how = 0
+if how == 0 and "--source-content-receipt" in words:
+    names = subprocess.check_output(["git", "ls-files"], text=True).split()
+    files = [(name, real.gate.sha(path), path.stat().st_size, bool(path.stat().st_mode & 0o111))
+             for name in names for path in [pathlib.Path(name)]]
+    # The other worker lacked a file.
+    sys.stderr.write(real.signed(words, "", files=files[other:]))
+sys.stdout.buffer.write(real.receipt("completed", how))
+sys.exit(how)
+'''
+
 
 class GateRunsOnARepository(unittest.TestCase):
     def setUp(self):
@@ -272,15 +364,18 @@ class GateRunsOnARepository(unittest.TestCase):
 
     def test_a_lost_worker_a_full_disk_and_a_timeout_are_no_verdict(self):
         order = self.at / "order.json"
+        began = time.monotonic()
         self.once(2)
+        # The gate that hangs must have started before it is stopped, on a busy machine too.
+        limit = str(2 + 3 * int(time.monotonic() - began))
         self.commits.append(self.commit(sum=4, more=1))
         self.assertIn("did not start", self.once(2, "--min-free-gib", "999999999"))
         self.assertEqual(self.judged(), [0])
         order.write_text(json.dumps({"lose": "unit"}))
         self.once(2)
         order.write_text(json.dumps({"hang": True}))
-        self.once(2, "--limit-s", "2")
-        self.assertIn("longer than 2 s", self.show(self.commits[1], 2)["why"])
+        self.once(2, "--limit-s", limit)
+        self.assertIn(f"longer than {limit} s", self.show(self.commits[1], 2)["why"])
         order.unlink()
         self.once(2)
         row = self.show(self.commits[1], 2)
@@ -307,8 +402,8 @@ class GateRunsOnARepository(unittest.TestCase):
         self.commits.append(self.commit(sum=4))
 
         def nightly(today, code):
-            ran = subprocess.run(self.command("nightly", "--today", today), env=self.env, capture_output=True, text=True,
-                                 timeout=120)
+            ran = subprocess.run(self.command("nightly", "--min-free-gib", "0", "--today", today), env=self.env,
+                                 capture_output=True, text=True, timeout=120)
             self.assertEqual(ran.returncode, code, ran.stdout + ran.stderr)
             kept = json.loads((self.at / f"state/nightly/{today}-{self.commits[-1][:12]}.json").read_text())
             self.assertEqual(kept["commit"], self.commits[-1])
@@ -328,6 +423,131 @@ class GateRunsOnARepository(unittest.TestCase):
         self.assertEqual(told["test_c"], (P, self.commits[-1], "2026-12-23", False))
         self.assertEqual(told["test_b"][0::3], (M, True))
         self.assertEqual(list((self.at / "exports").iterdir()), [])
+        # Without the space for a run nothing starts.
+        full = subprocess.run(self.command("nightly", "--min-free-gib", str(1 << 40)), env=self.env, capture_output=True,
+                              text=True, timeout=120)
+        self.assertEqual((full.returncode, full.stdout), (2, ""))
+        self.assertIn("did not start", full.stderr)
+
+    def scheduled(self, **runs):
+        """A commit with these scheduled scripts and an rch. Each script notes what it was given, and where it ran."""
+        rows = []
+        for name, words in runs.items():
+            (self.at / f"repo/scripts/{name}.py").write_text(
+                "import json, os, pathlib, subprocess, sys\n"
+                "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+                "read = [pathlib.Path(w).read_text() if w.startswith('/') else w for w in sys.argv[1:]]\n"
+                "with pathlib.Path(os.environ['SMALL_GATE']).with_name('ran.txt').open('a') as f:\n"
+                f"    f.write(json.dumps(['{name}', head, read]) + '\\n')\n")
+            rows.append(f'[[scripts]]\npath = "scripts/{name}.py"\ndisposition = "scheduled"\ncadence_days = 7\n'
+                        f'last_pass_commit = "{"a" * 40}"\nlast_pass_date = "2026-12-14"\n'
+                        + (f"runs = {json.dumps(words)}\n" if words else ""))
+        (self.at / "repo/registries").mkdir()
+        (self.at / "repo/registries/script_dispositions.toml").write_text("\n".join(rows))
+        (self.at / "bin").mkdir()
+        (self.at / "bin/rch").write_text(SMALL_RCH)
+        (self.at / "bin/rch").chmod(0o755)
+        self.env["PATH"] = f"{self.at / 'bin'}{os.pathsep}{self.env['PATH']}"
+        self.commits.append(self.commit(sum=4))
+
+    def lines(self, name):
+        path = self.at / name
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_a_scheduled_script_gets_what_its_runs_name_or_does_not_start(self):
+        self.scheduled(
+            test_one=["--efi {efi:x86_64}"], test_two=["--efi {efi:x86_64}", "--kvm --efi {efi:x86_64:lab-x}"],
+            test_three=["--bin {bin:crates/a:b}"], test_four=["--test {test:crates/a:c} --efi {efi:aarch64}"],
+            test_five=["--bin {bin:crates/a:d}"], test_six=["--bin {bin:crates/a:e}"])
+        (self.at / "builds.json").write_text(json.dumps(
+            {"lab-x": "lost", "--bin b": 101, "--bin d": "empty", "--bin e": "other"}))
+
+        def nightly(today, code):
+            ran = subprocess.run(self.command("nightly", "--min-free-gib", "0", "--today", today), env=self.env,
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(ran.returncode, code, ran.stdout + ran.stderr)
+            kept = json.loads((self.at / f"state/nightly/{today}-{self.commits[-1][:12]}.json").read_text())
+            return {(Path(row["script"]).stem, row["run"][:5]): row for row in kept["scripts"]}, ran.stdout
+
+        head = self.commits[-1]
+        rows, said = nightly("2026-12-22", 2)
+        self.assertEqual({key: row["ran"] for key, row in rows.items()}, {
+            ("test_one", "--efi"): P, ("test_two", "--efi"): P, ("test_two", "--kvm"): M, ("test_three", "--bin"): M,
+            ("test_four", "--tes"): P, ("test_five", "--bin"): M, ("test_six", "--bin"): M})
+        # A script whose file is not there says which build is to blame, and it is never started.
+        self.assertEqual(rows["test_two", "--kvm"]["why"],
+                         "efi:x86_64:lab-x: the build has no result: completion_unconfirmed")
+        self.assertEqual(rows["test_three", "--bin"]["why"], "bin:crates/a:b: the build failed with exit 101")
+        self.assertEqual(rows["test_five", "--bin"]["why"], "bin:crates/a:d: the build left 0 files")
+        self.assertEqual(rows["test_six", "--bin"]["why"], "bin:crates/a:e: the worker's receipt does not fit: "
+                                                           "worker source does not match exported snapshot")
+        self.assertIn("scripts/test_two.py --kvm --efi {efi:x86_64:lab-x}  did not run  efi:x86_64:lab-x: the build", said)
+        # The registry does not say with which arguments its pass was made.
+        for key in (("test_two", "--kvm"), ("test_three", "--bin")):
+            self.assertEqual((rows[key]["last_pass"], rows[key]["overdue"]), (None, True))
+        ran = self.lines("ran.txt")
+        self.assertEqual([row[:2] for row in ran], [[name, head] for name in ("test_one", "test_two", "test_four")])
+        self.assertIn("--target x86_64-unknown-uefi", ran[0][2][1])
+        self.assertNotIn("lab-x", ran[0][2][1])
+        self.assertEqual(ran[0][2], ran[1][2])
+        self.assertIn("--test c", ran[2][2][1])
+        self.assertIn("--target aarch64-unknown-uefi", ran[2][2][3])
+        # One build for each file, from this commit and only on the workers.
+        builds = self.lines("rch.txt")
+        self.assertEqual(len(builds), 7)
+        for build in builds:
+            self.assertEqual(build["words"][:2], ["exec", "--json"])
+            self.assertLessEqual({"--require-remote", "--clean-overlay", "--no-overlay"},
+                                 set(build["words"][:build["words"].index("--")]))
+            self.assertEqual(build["words"][build["words"].index("--base") + 1], head)
+            self.assertEqual((build["at"], build["only"]), (str(self.at / "repo"), "1"))
+        # The next night only what has not passed is due, and only that is built.
+        (self.at / "builds.json").write_text("{}")
+        rows, _ = nightly("2026-12-23", 0)
+        self.assertEqual({key for key, row in rows.items() if row["ran"] == P},
+                         {("test_two", "--kvm"), *((name, "--bin") for name in ("test_three", "test_five", "test_six"))})
+        self.assertEqual(rows["test_two", "--efi"]["last_pass"]["date"], "2026-12-22")
+        self.assertEqual(rows["test_two", "--kvm"]["last_pass"], dict(commit=head, date="2026-12-23"))
+        self.assertEqual(len(self.lines("rch.txt")), 11)
+        self.assertIn("--features lab-x", self.lines("ran.txt")[3][2][2])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(list((self.at / "exports").iterdir()), [])
+
+    def test_a_build_that_never_ends_costs_only_the_scripts_that_need_it(self):
+        self.scheduled(test_one=["--efi {efi:x86_64}"], test_two=["--efi {efi:aarch64}"])
+        (self.at / "builds.json").write_text(json.dumps({"x86_64": "hang"}))
+        ran = subprocess.run(self.command("nightly", "--min-free-gib", "0", "--today", "2026-12-22", "--limit-s", "30"),
+                             env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
+        self.assertRegex(ran.stdout, r"test_one\.py .*  did not run  efi:x86_64: the build had no answer after 30 s  ")
+        self.assertRegex(ran.stdout, r"test_two\.py .*  passed  ")
+        self.assertEqual([name for name, *_ in self.lines("ran.txt")], ["test_two"])
+
+    def test_a_pass_from_the_registry_counts_only_for_a_script_without_arguments(self):
+        self.scheduled(test_one=["--new"], test_two=[])
+        ran =subprocess.run(self.command("nightly", "--min-free-gib", "0", "--today", "2026-12-16"), env=self.env,
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertRegex(ran.stdout, r"test_one\.py --new  passed  last pass \w{12} 2026-12-16\n")
+        self.assertRegex(ran.stdout, r"test_two\.py  not due  last pass a{12} 2026-12-14\n")
+
+    def test_a_nightly_pass_that_is_stopped_ends_its_builds(self):
+        self.scheduled(test_one=["--efi {efi:x86_64}"])
+        (self.at / "builds.json").write_text(json.dumps({"x86_64": "hang"}))
+        pass_ = subprocess.Popen(self.command("nightly", "--min-free-gib", "0"), env=self.env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        until = time.monotonic() + 60
+        while not self.lines("rch.txt") and time.monotonic() < until:
+            time.sleep(0.05)
+        rch, = self.lines("rch.txt")
+        self.assertEqual(subprocess.run(["kill", "-0", str(rch["pid"])], capture_output=True).returncode, 0)
+        pass_.send_signal(signal.SIGTERM)
+        pass_.wait(60)
+        while not (gone := subprocess.run(["kill", "-0", str(rch["pid"])], capture_output=True).returncode) \
+                and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertEqual(gone, 1)
+        self.assertEqual(self.lines("ran.txt"), [])
 
     def test_a_job_that_is_stopped_or_killed_leaves_a_try_behind_and_no_second_gate(self):
         order = self.at / "order.json"

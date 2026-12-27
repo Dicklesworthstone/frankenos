@@ -287,8 +287,12 @@ def run_rch_nucleus_command(shell_cmd: str, timeout_s: int = 900) -> tuple[int |
     env["RCH_PRIORITY"] = "high"
     env["RCH_REQUIRE_REMOTE"] = "1"
     env["RCH_BUILD_SLOTS"] = "1"
-    log, rc, ended = gate.run_rch(["rch", "exec", "--require-remote", "--job", "--", "sh", "-c", shell_cmd],
-                                  timeout_s, env, ROOT)
+    try:
+        log, rc, ended = gate.run_rch(["rch", "exec", "--require-remote", "--job", "--", "sh", "-c", shell_cmd],
+                                      timeout_s, env, ROOT)
+    except subprocess.TimeoutExpired:
+        # The limit includes the time in the queue, so a busy fleet ends here.
+        return None, f"no answer from rch in {timeout_s} s", "none", "none"
     combined = log.strip()
     worker = ""
     job_id = ""

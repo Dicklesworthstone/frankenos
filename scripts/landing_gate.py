@@ -2482,8 +2482,8 @@ ISOLATED = {
 }
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 123),
-    "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 4),
-    "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 5),
+    "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 5),
+    "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 9),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 29),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -5936,12 +5936,19 @@ def unresolved(report):
             for row in report["receipts"] if (ended := row.get("offload")) and ended["end"] in OFFLOAD_UNCONFIRMED]
 
 
-def offload(name, command, manifest, paths, timeout, since=None):
+def this_host():
+    """The target triple of programs for this machine."""
+    arch = platform.machine().replace("arm64", "aarch64")
+    return arch + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
+
+
+def offload(name, command, manifest, paths, timeout, since=None, into=None):
     """Run one lane on the build workers. A refusal has started nothing, so it is asked again, up to OFFLOAD_TRIES.
 
     Only rch can say that nothing has started. Whatever else has no result stays as it is, and is not asked again.
-    `timeout` is for the command on its worker, and rch ends it there. The time in the queue does not count."""
-    env = build_environment(name, manifest)
+    `timeout` is for the command on its worker, and rch ends it there. The time in the queue does not count.
+    `into` is the folder for the products of a build that is no lane of the gate."""
+    env = build_environment(name, manifest) | ({"CARGO_TARGET_DIR": str(into)} if into else {})
     queue = int(env.setdefault("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS", str(OFFLOAD_QUEUE)))
     env.update(RCH_BUILD_TIMEOUT_SEC=str(timeout), RCH_TEST_TIMEOUT_SEC=str(timeout))
     asked = time.monotonic()
@@ -6430,8 +6437,7 @@ def main():
         lab02_target = report["manifest"]["lab02_target"]
     else:
         run = str(uuid.uuid4())
-        arch = platform.machine().replace("arm64", "aarch64")
-        lab02_target = arch + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
+        lab02_target = this_host()
     manifest = build_manifest(args.base, args.tree, args.mode, run, lab02_target, remote)
     if args.g1_invariants:
         g1_inv.attach(manifest)

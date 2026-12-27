@@ -7,13 +7,13 @@ the selected candidate independently against the actual zero-violation boundary
 with profile and expanded-code completeness checks.
 
 Prerequisites:
-  - Python 3.11+, offline Cargo metadata (for optional live-workspace observation)
+  - Python 3.11+, offline Cargo metadata (for the look at the live workspace)
   - Built `registry-check` binary (pass `--bin PATH`)
   - Optional: nightly `rustc` for live `-Zunpretty=expanded` post-expansion case
     (if unavailable, explicitly reports `rustc_unpretty_expanded_ran=false` — never fakes compiler execution).
 
 Invocation:
-  python3 -IB scripts/test_gov02_g1_placement.py --bin <path-to-registry-check> [--require-clean-live]
+  python3 -IB scripts/test_gov02_g1_placement.py --bin <path-to-registry-check> [--live-may-fail]
 """
 from __future__ import annotations
 
@@ -1709,7 +1709,8 @@ def observe_live_candidate(binary: Path, candidate_root: Path, profile: str, scr
         timeout=120,
     )
     inv_data = json.loads(inv_json.read_text(encoding="utf-8")) if inv_json.is_file() else {}
-    if gate_proc.returncode == 2 or inv_proc.returncode == 2:
+    # A checker that was killed or left no count has not looked either.
+    if not {gate_proc.returncode, inv_proc.returncode} <= {0, 1} or type(inv_data.get("violations_count")) is not int:
         verdict = "unavailable"
     elif (
         gate_proc.returncode == 0
@@ -1756,9 +1757,9 @@ def main() -> int:
     parser.add_argument("--candidate-root", type=Path, default=ROOT)
     parser.add_argument("--profile", choices=("all", "native", "hosted", "lab"), default="all")
     parser.add_argument(
-        "--require-clean-live",
+        "--live-may-fail",
         action="store_true",
-        help="Also require the live candidate workspace itself to pass with zero forbidden reachability",
+        help="Pass although the live workspace has forbidden edges, and only say how many",
     )
     parser.add_argument(
         "--skip-live-observation",
@@ -1795,9 +1796,11 @@ def main() -> int:
     live_obs = None
     live_gate_failed = False
     if not args.skip_live_observation:
-        live_obs = observe_live_candidate(binary, args.candidate_root.resolve(), args.profile, scratch)
-        if args.require_clean_live and live_obs["verdict"] != "passed":
-            live_gate_failed = True
+        try:
+            live_obs = observe_live_candidate(binary, args.candidate_root.resolve(), args.profile, scratch)
+        except subprocess.TimeoutExpired as error:
+            live_obs = {"verdict": "unavailable", "error": f"no answer in {error.timeout} s"}
+        live_gate_failed = live_obs["verdict"] == "failed" and not args.live_may_fail
 
     before_after_diff = None
     if args.old_binary is not None:
@@ -1867,9 +1870,11 @@ def main() -> int:
         (r for r in rows if r["case"] == "negative-pinned-presplit-988a1f0-control"),
         {},
     )
-    overall_ok = (not failed) and (not live_gate_failed)
+    # Nobody looked at the live workspace if cargo or the checker could not.
+    live_unrun = live_obs is not None and live_obs["verdict"] == "unavailable"
+    exit_code = 1 if failed or live_gate_failed else 2 if live_unrun else 0
     summary = {
-        "status": "passed" if overall_ok else "failed",
+        "status": ("passed", "failed", "did-not-run")[exit_code],
         "run": run_id,
         "embedding": "Static",
         "source_commit": git_head(args.candidate_root.resolve()),
@@ -1899,15 +1904,15 @@ def main() -> int:
         ),
         "before_after_comparison": before_after_diff,
         "live_candidate_observation": live_obs,
-        "require_clean_live": args.require_clean_live,
+        "live_may_fail": args.live_may_fail,
         "events_path": str(events_path),
         "repro_cmd": (
             f"python3 -IB scripts/test_gov02_g1_placement.py --bin {args.binary}"
-            + (" --require-clean-live" if args.require_clean_live else "")
+            + (" --live-may-fail" if args.live_may_fail else "")
         ),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if overall_ok else 1
+    return exit_code
 
 
 if __name__ == "__main__":

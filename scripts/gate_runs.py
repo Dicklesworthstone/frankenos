@@ -7,7 +7,8 @@
 dsr starts `once` and `nightly` from timers on the build host (checks in repos.d/frankenos.yaml, run by `dsr quality`).
 A pass of `once` runs the gate at most once: on the newest commit, or, when a lane is red there, on a commit in the
 middle of those that nobody tested, until the first red one is known. Then it files one bead. A newer commit always
-goes first. `nightly` runs the scripts of registries/script_dispositions.toml that are due, on the newest commit.
+goes first. `nightly` runs the scripts of registries/script_dispositions.toml that are due, on the newest commit. A row
+may name its `runs`, each as a line of arguments. `{efi:x86_64}` in one stands for a file that is built first (`recipe`).
 After a complete run of the newest commit `once` prints the command that renders the status page from its report.
 
 It never pushes, changes the checkout or deletes anything. Exit codes are those of the gate, for the newest commit or
@@ -15,12 +16,15 @@ the one asked for: 0 passed, 1 failed, 2 did not run. `nightly`: 1 if a script f
 run or is overdue.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -41,6 +45,10 @@ MACHINE = re.compile(r"No space left|timed out|Too many open files|Cannot alloca
 THE_GATE = "the gate itself"
 LANE = re.compile(rf"({PASS}|{FAIL}|{MISSING})  (\S.*)")
 COUNTS = re.compile(rf"{PASS}=(\d+)  {FAIL}=(\d+)  {MISSING}=(\d+)")
+# What a run in the registry of scripts wants built, as `recipe` reads it.
+BUILT = re.compile(r"\{([^{}]+)\}")
+# `nightly` calls this file with this word for its builds. One of them may take so long on its worker.
+BUILD, BUILD_LIMIT_S = "build", 1800
 
 
 def judged(code, output):
@@ -172,53 +180,88 @@ class Job:
         write(place / f"run-{number}.json", run)
         self.runs[commit].append(run)
 
-    def nightly(self, lock, today, limit_s):
-        """Run the scheduled scripts that are due, on an export of the newest commit, and list the last pass of each."""
+    def nightly(self, lock, today, limit_s, min_free_gib):
+        """Run the scheduled scripts that are due, on a copy of the newest commit, and list the last pass of each run."""
         commit = self.history[-1]
-        scratch = tempfile.TemporaryDirectory(prefix=f"frankenos-{self.tree[commit]}.", dir=os.getenv("BIG_SCRATCH"))
-        with scratch as export:
+        base = os.getenv("BIG_SCRATCH") or tempfile.gettempdir()
+        free = shutil.disk_usage(base).free >> 30
+        if free < min_free_gib:
+            print(f"did not start: {free} GiB free, and a run needs {min_free_gib}", file=sys.stderr)
+            return EXIT[MISSING]
+        with tempfile.TemporaryDirectory(prefix=f"frankenos-{self.tree[commit]}.", dir=base) as export:
             rows = self.scheduled(Path(export), commit, lock, today, limit_s)
         for row in rows:
-            late = "  overdue" if row["overdue"] else ""
-            print(f"{row['script']}  {row['ran']}  last pass {row['last_pass']['commit'][:12]} "
-                  f"{row['last_pass']['date']}{late}")
+            last = row["last_pass"]
+            print(*filter(None, [
+                " ".join([row["script"], *shlex.split(row["run"])]), row["ran"], row["why"],
+                f"last pass {last['commit'][:12]} {last['date']}" if last else "never passed here",
+                "overdue" if row["overdue"] else ""]), sep="  ")
         if any(row["ran"] == FAIL for row in rows):
             return EXIT[FAIL]
         lost = not rows or any(row["ran"] == MISSING or row["overdue"] for row in rows)
         return EXIT[MISSING if lost else PASS]
 
     def scheduled(self, export, commit, lock, today, limit_s):
-        packed = subprocess.run(["git", "-C", str(self.repo), "archive", commit], check=True, capture_output=True,
-                                timeout=600)
-        subprocess.run(["tar", "-xf", "-", "-C", str(export)], input=packed.stdout, check=True, timeout=600)
+        # A repository of its own, because some scripts ask git for the commit they run on. It borrows the objects, and
+        # nothing that a script does there reaches the checkout.
+        for words in (["clone", "--quiet", "--shared", "--no-checkout", str(self.repo), str(export)],
+                      ["-C", str(export), "checkout", "--quiet", "--detach", commit]):
+            subprocess.run(["git", *words], check=True, stdin=subprocess.DEVNULL, timeout=600)
         table = tomllib.loads((export / "registries/script_dispositions.toml").read_text())["scripts"]
         place, rows = self.state / "nightly" / f"{today}-{commit[:12]}", []
         place.mkdir(parents=True, exist_ok=True)
         for row in (row for row in table if row["disposition"] == "scheduled"):
             name = Path(row["path"]).stem
-            last = [dict(commit=row["last_pass_commit"], date=row["last_pass_date"])]
-            kept = self.state / "scripts" / f"{name}.json"
-            if kept.exists():
-                last.append(json.loads(kept.read_text()))
-            last = max(last, key=lambda each: each["date"])
-            due = datetime.date.fromisoformat(last["date"]) + datetime.timedelta(days=row["cadence_days"])
-            how = "not due"
-            # A library `check_x.py` passes when the script that uses it does. It has nothing to run by itself.
-            if name.startswith("test_") and due <= today:
-                log = place / f"{name}-{time.time_ns()}.txt"
-                code = watched([sys.executable, "-B", row["path"]], export, log, lock, limit_s)
-                how = {0: PASS, 2: MISSING, None: MISSING}.get(code, FAIL)
-                if how == PASS:
-                    last = dict(commit=commit, date=str(today))
-                    write(kept, last)
-            rows.append(dict(script=row["path"], ran=how, last_pass=last, overdue=today > due and how != PASS))
+            for run in row.get("runs") or [""]:
+                mark = "-" + hashlib.sha256(run.encode()).hexdigest()[:12] if run else ""
+                kept = self.state / "scripts" / f"{name}{mark}.json"
+                # The registry does not say with which arguments its last pass was made. Where a script takes some, only
+                # this job knows a pass.
+                last = [] if "runs" in row else [dict(commit=row["last_pass_commit"], date=row["last_pass_date"])]
+                if kept.exists():
+                    last.append(json.loads(kept.read_text()))
+                last = max(last, key=lambda each: each["date"], default=None)
+                due = last and datetime.date.fromisoformat(last["date"]) + datetime.timedelta(days=row["cadence_days"])
+                # A library `check_x.py` passes when the script that uses it does. It has nothing to run by itself.
+                goes = name.startswith("test_") and (not due or due <= today)
+                rows.append(dict(script=row["path"], run=run, ran=None if goes else "not due", why="", last_pass=last,
+                                 overdue=not due or today > due, kept=kept))
+        going = [row for row in rows if not row["ran"]]
+        built = self.build(export, commit, sorted({name for row in going for name in BUILT.findall(row["run"])}), place,
+                           lock, limit_s)
+        for row in going:
+            lacks = [f"{name}: {built[name]['why']}" for name in BUILT.findall(row["run"]) if not built[name]["file"]]
+            if lacks:
+                row.update(ran=MISSING, why="; ".join(dict.fromkeys(lacks)))
+                continue
+            words = [BUILT.sub(lambda name: built[name[1]]["file"], word) for word in shlex.split(row["run"])]
+            log = place / f"{Path(row['script']).stem}-{time.time_ns()}.txt"
+            code = watched([sys.executable, "-B", row["script"], *words], export, log, lock, limit_s)
+            row["ran"] = {0: PASS, 2: MISSING, None: MISSING}.get(code, FAIL)
+            if row["ran"] == PASS:
+                row.update(last_pass=dict(commit=commit, date=str(today)), overdue=False)
+                write(row["kept"], row["last_pass"])
         for row in rows:
+            del row["kept"]
             test = row["script"].replace("/check_", "/test_").replace(".py", "_e2e.py")
             user = next((each for each in rows if each["script"] == test), None)
             if row["ran"] == "not due" and user:
                 row.update(ran=f"with {test}", last_pass=user["last_pass"], overdue=user["overdue"])
         write(place.with_suffix(".json"), dict(commit=commit, tree=self.tree[commit], date=str(today), scripts=rows))
         return rows
+
+    def build(self, export, commit, names, place, lock, limit_s):
+        """Build what `names` stand for. For each its file, or why there is none.
+
+        A process of its own does it, so that a pass that is stopped ends its builds as it ends a script."""
+        if not names:
+            return {}
+        number = time.time_ns()
+        told, log = place / f"built-{number}.json", place / f"built-{number}.txt"
+        command = [sys.executable, "-B", str(Path(__file__).resolve()), BUILD, commit, str(export), str(told), *names]
+        code = watched(command, self.repo, log, lock, limit_s)
+        why = f"the build had no answer after {limit_s} s" if code is None else f"the builds broke off with exit {code}"
+        return {name: dict(file=None, why=why) for name in names} | (json.loads(told.read_text()) if told.exists() else {})
 
     def file_beads(self):
         """One bead for each commit that broke something, once nothing is left to test before it."""
@@ -271,6 +314,64 @@ class Job:
         return dict(commit=commit, tree=self.tree[commit], verdict=how, why=why, runs=runs)
 
 
+def recipe(name, host, efi_build):
+    """How to build what a run of a scheduled script names, and where it then lies: `efi:ARCH[:FEATURE]` is the boot
+    image, `bin:CRATE:NAME` a program for this machine and `test:CRATE:NAME` one of the crate's test programs."""
+    kind, what, *more = name.split(":")
+    if kind == "efi":
+        return [*efi_build(what), *(word for feature in more for word in ("--features", feature))], \
+            f"{what}-unknown-uefi/release/fos-boot.efi"
+    option, (file,) = {"bin": "--bin", "test": "--test"}[kind], more
+    words = ["zigbuild" if host.endswith("-darwin") else "build", "-j", "1", "--locked", "--target", host,
+             "--manifest-path", f"{what}/Cargo.toml", "--config", "unstable.build-dir-new-layout=false", option, file]
+    return words, f"{host}/debug/{file}" if kind == "bin" else f"{host}/debug/deps/{file}-{'[0-9a-f]' * 16}"
+
+
+def build(commit, export, told, *names):
+    """Build `names` from `commit` on the workers, into `export`, and write what came of each to `told`.
+
+    Only a build that rch says has ended by itself, with exit 0 and exactly one file, counts, and only if the worker's
+    receipt names the sources of this commit."""
+    # Only here: `once` has to judge a commit whose gate cannot even be imported.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import landing_gate as gate
+    remote = ["rch", "exec", "--require-remote", "--base", commit, "--clean-overlay", "--source-content-receipt",
+              "--no-overlay", "--", "cargo"]
+    paths = {name: Path(export) / name for name in git(export, "ls-files", "-z").split("\0") if name}
+    files = {name: [gate.sha(path), path.stat().st_size, bool(path.stat().st_mode & 0o111)]
+             for name, path in paths.items()}
+
+    def one(name):
+        words, file = recipe(name, gate.this_host(), gate.frame.efi_build)
+        into = Path(export) / ("target-" + re.sub(r"[^A-Za-z0-9_]+", "-", name))
+        try:
+            log, code, ended = gate.offload(name, remote + words, {}, [], BUILD_LIMIT_S, into=into)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return dict(file=None, why=f"no answer from rch: {str(error)[:200]}")
+        print(f"== {name}\n{log}", flush=True)
+        if ended["end"] != "completed":
+            return dict(file=None, why=f"the build has no result: {ended['end']}")
+        if code:
+            return dict(file=None, why=f"the build failed with exit {code}")
+        try:
+            if not gate.verify_source(log, remote + words, files):
+                return dict(file=None, why="the worker did not say what it built from")
+        except (ValueError, KeyError, TypeError) as error:
+            return dict(file=None, why=f"the worker's receipt does not fit: {error}")
+        found =[str(path) for path in into.glob(file) if path.is_file()]
+        return dict(file=found[0], why="") if len(found) == 1 else dict(
+            file=None, why=f"the build left {len(found)} files")
+
+    done = {}
+    with ThreadPoolExecutor(gate.OFFLOAD_AT_ONCE) as pool:
+        asked = {pool.submit(one, name): name for name in names}
+        for ended in as_completed(asked):
+            done[asked[ended]] = ended.result()
+            # After each one, so that a build that never ends does not take the others with it.
+            write(Path(told), done)
+    return 0
+
+
 def watched(command, where, log, lock, limit_s):
     """Run a command to its end, with its output in `log`. Its exit code, or None if it took too long.
 
@@ -318,6 +419,8 @@ def write(path, value):
 
 
 def main(argv=None):
+    if sys.argv[1:2] == [BUILD]:
+        return build(*sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["once", "nightly", "show"])
     parser.add_argument("rev", nargs="?", help="show: a commit or a tree. Without one, a line for each commit")
@@ -359,7 +462,8 @@ def main(argv=None):
             return 2
         job = Job(args)
         if args.what == "nightly":
-            return job.nightly(lock, args.today or datetime.datetime.now(datetime.UTC).date(), args.limit_s)
+            return job.nightly(lock, args.today or datetime.datetime.now(datetime.UTC).date(), args.limit_s,
+                               args.min_free_gib)
         commit = next_commit(job.history, job.runs)
         if commit:
             print(f"judging {commit}", flush=True)
