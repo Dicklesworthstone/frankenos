@@ -349,7 +349,11 @@ def scan_crate_unsafe_sites(root, pkg_dir):
         if path.is_symlink() or not local_file(root, path):
             symlink_defects.append(f"{path.relative_to(root).as_posix()}: symlink-escaped source file")
             continue
-        cleaned = strip_rust_comments_and_strings(path.read_text("utf-8"))
+        text = path.read_text("utf-8")
+        # The slow part is for the few files that have the word. A string right behind it takes its `b` or `r` away.
+        if not re.search(r"\bunsafe(?:\b|[br])", text):
+            continue
+        cleaned = strip_rust_comments_and_strings(text)
         for lineno, line in enumerate(cleaned.splitlines(), 1):
             if re.search(r"\bunsafe\b", line):
                 sites.append(f"{path.relative_to(root).as_posix()}:{lineno}")
