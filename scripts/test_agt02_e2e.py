@@ -716,6 +716,8 @@ def run_suite(run: Cases) -> None:
     mac_rev = _sign_session_mac(session_secret, "warden/Reviewer", session_a, epoch)
     all_secrets = (session_secret, mac_a, mac_b, mac_rev, k_acq, k_rev_ipc, k_rev_cli)
 
+    # The last case looks for this one too, and it runs without a compiler as well.
+    approval_token = ""
     ipc_driver = _compile_generated_ipc_driver(gen_dir, scratch)
     if ipc_driver is None:
         _record_custom(
@@ -739,7 +741,6 @@ def run_suite(run: Cases) -> None:
         first_div: str | None = None
         leaked = False
         obs_dispatches = -1
-        approval_token = ""
         try:
             srv1, sock1 = _start_durable_server(
                 run.binary,
