@@ -1441,6 +1441,7 @@ mod tests {
                 source: ProgramSource::Memory(&elf),
                 isa: TargetIsa::X86_64,
                 restart: None,
+                refused: None,
                 linux_personality: false,
                 services: Some(&mut io),
                 boot_entropy: None,

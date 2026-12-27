@@ -63,6 +63,7 @@ fn fos_7jp8h_a_closed_channel_gives_its_record_back() {
     let gone = |ipc: &mut IpcRuntime, end: EndpointRef| {
         let b = &mut AllocBudget::unlimited();
         let stale = ChannelError::StaleEndpoint;
+        assert_eq!(ipc.first_message(end), Err(stale));
         assert_eq!(ipc.channel_receive(end, b).err(), Some(stale));
         assert_eq!(ipc.reserve_send_permit(end, b), Err(stale));
         let sent = ipc.channel_send_one_way(None, end, b"old", &[], b);
@@ -87,9 +88,15 @@ fn fos_7jp8h_a_closed_channel_gives_its_record_back() {
         );
         // One message is read, one is not, and one permit outlives the channel.
         let text = [round as u8, 1];
+        assert_eq!(ipc.first_message(to), Ok(None));
         let sent = ipc.channel_send_one_way(Some(send), from, &text, &[], b);
         assert_eq!(sent, Ok(1));
-        let got = ipc.channel_receive(to, b).unwrap().unwrap();
+        // Who looks at it first can still refuse it. To take it then needs no memory.
+        for _ in 0..2 {
+            assert_eq!(ipc.first_message(to), Ok(Some((1, &text[..]))));
+        }
+        let none = &mut AllocBudget::fail_from(1);
+        let got = ipc.channel_receive(to, none).unwrap().unwrap();
         assert_eq!((got.payload.as_slice(), got.meta.seq), (&text[..], 1));
         assert_eq!(ipc.abort_send_permit(back), Ok(()));
         let sent = ipc.channel_send_one_way(None, from, &text, &[], b);
@@ -117,7 +124,10 @@ fn fos_7jp8h_a_closed_channel_gives_its_record_back() {
     assert_eq!(ipc.channel_census(), (2, 1));
     let got = ipc.channel_receive(to, b).unwrap().unwrap();
     assert_eq!(got.payload.as_slice(), b"last");
-    assert!(ipc.channel_receive(to, b).unwrap().is_none());
+    // Nothing more can come here, but a message can still come to an end with an open peer.
+    let ended = ChannelError::PeerClosed;
+    assert_eq!(ipc.first_message(to), Err(ended));
+    assert_eq!(ipc.channel_receive(to, b).err(), Some(ended));
     assert!(ipc.channel_receive(other.1, b).unwrap().is_none());
 }
 

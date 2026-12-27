@@ -369,6 +369,7 @@ def main() -> int:
                 "proc_lines": res["proc_lines"] if div is None else [],
                 "svc_lines": res["svc_lines"] if div is None else [],
                 "route_lines": res["route_lines"] if div is None else [],
+                "refused_lines": res["refused_lines"] if div is None else [],
                 "timer_lines": res["timer_lines"] if div is None else [],
                 "threads_lines": res["threads_lines"] if div is None else [],
                 "programs_lines": res["programs_lines"] if div is None else [],

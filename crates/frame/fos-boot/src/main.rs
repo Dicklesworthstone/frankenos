@@ -1815,8 +1815,12 @@ mod init_program {
         "mov eax, 15",
         "jne fos_x86_init_exit",
         "2:",
-        // 32 channels, one after the other. Each carries the first data word
-        // from one end to the other, and then both ends are closed.
+        // 32 channels, one after the other. The first data word goes from one
+        // end to the other, and the sending end goes with it. It is sent on in
+        // the same way, so that only this message names it when the other end
+        // closes. The last round has two calls that are refused, take nothing
+        // and print how many rounds there were: a send with the end where its
+        // message would wait, and a receive with too little room (fos-skwl8).
         "mov r12, [rip + fos_x86_init_gateway]",
         "test r12, r12",
         "jz 5f",
@@ -1830,36 +1834,47 @@ mod init_program {
         "mov eax, 16",
         "test rbx, rbx",
         "jz fos_x86_init_exit",
-        "mov rax, rbx",
-        "xor edx, edx",
-        "lea rdi, [rip + fos_x86_init_data]",
-        "mov esi, 8",
-        "xor r8d, r8d",
-        "lea rcx, [r12 + 240]", // channel_send
-        "call rcx",
+        "cmp r13d, 1",
+        "jne 6f",
+        "mov rdx, rbp",
+        "call fos_x86_init_send",
+        "cmp edx, 1", // INVALID_ARGUMENT
         "mov eax, 17",
+        "jne fos_x86_init_exit",
+        "6:",
+        "mov rdx, rbx",
+        "call fos_x86_init_send",
         "test rdx, rdx",
+        "mov eax, 17",
         "jnz fos_x86_init_exit",
-        "mov rax, rbp",
-        "lea rdx, [rip + fos_x86_init_rand]",
+        "cmp r13d, 1",
+        "jne 6f",
+        "mov edi, 7",
+        "call fos_x86_init_receive",
+        "cmp eax, 3", // BUFFER_TOO_SMALL
+        "mov eax, 18",
+        "jne fos_x86_init_exit",
+        "6:",
         "mov edi, 32",
-        "lea rcx, [r12 + 256]", // channel_receive
-        "call rcx",
+        "call fos_x86_init_receive",
         "cmp rax, 8",
         "mov eax, 18",
         "jne fos_x86_init_exit",
-        "mov rdx, [rip + fos_x86_init_rand]",
-        "cmp rdx, [rip + fos_x86_init_data]",
+        "mov rcx, [rip + fos_x86_init_rand]",
+        "cmp rcx, [rip + fos_x86_init_data]",
         "jne fos_x86_init_exit",
-        ".irp end,rbx,rbp",
-        "mov rax, \\end",
+        "mov rbx, rdx",
+        "call fos_x86_init_send",
+        "test rdx, rdx",
+        "mov eax, 17",
+        "jnz fos_x86_init_exit",
+        "mov rax, rbp",
         "xor edx, edx",
         "lea rcx, [r12 + 16]", // handle_close
         "call rcx",
         "test rax, rax",
         "mov eax, 19",
         "jnz fos_x86_init_exit",
-        ".endr",
         "dec r13d",
         "jnz 4b",
         "5:",
@@ -1979,6 +1994,21 @@ mod init_program {
         "dec ecx",
         "jnz 21b",
         "ret",
+        // Send the first data word through RBX, with the handle in RDX, which
+        // stays readable, writable and transferable.
+        "fos_x86_init_send:",
+        "mov rax, rbx",
+        "lea rdi, [rip + fos_x86_init_data]",
+        "mov esi, 8",
+        "mov r8d, 19",
+        "lea rcx, [r12 + 240]", // channel_send
+        "jmp rcx",
+        // Receive at RBP, at most EDI bytes.
+        "fos_x86_init_receive:",
+        "mov rax, rbp",
+        "lea rdx, [rip + fos_x86_init_rand]",
+        "lea rcx, [r12 + 256]", // channel_receive
+        "jmp rcx",
         "fos_x86_init_text_end:",
         ".balign 4096, 0",
         "fos_x86_init_data:",
@@ -2481,20 +2511,28 @@ mod init_program {
         "mov x22, x1",
         "mov x0, #16",
         "cbz x21, fos_arm_init_exit",
-        "mov x0, x21",
-        "mov x1, #0",
-        "adr x2, fos_arm_init_data",
-        "mov x3, #8",
-        "mov x4, #0",
-        "add x9, x19, #240", // channel_send
-        "blr x9",
+        "cmp x20, #1",
+        "b.ne 14f",
+        "mov x1, x22",
+        "bl fos_arm_init_send",
+        "cmp w1, #1", // INVALID_ARGUMENT
+        "mov x0, #17",
+        "b.ne fos_arm_init_exit",
+        "14:",
+        "mov x1, x21",
+        "bl fos_arm_init_send",
         "mov x0, #17",
         "cbnz x1, fos_arm_init_exit",
-        "mov x0, x22",
-        "adr x1, fos_arm_init_rand",
+        "cmp x20, #1",
+        "b.ne 14f",
+        "mov x2, #7",
+        "bl fos_arm_init_receive",
+        "cmp w0, #3", // BUFFER_TOO_SMALL
+        "mov x0, #18",
+        "b.ne fos_arm_init_exit",
+        "14:",
         "mov x2, #32",
-        "add x9, x19, #256", // channel_receive
-        "blr x9",
+        "bl fos_arm_init_receive",
         "cmp x0, #8",
         "mov x0, #18",
         "b.ne fos_arm_init_exit",
@@ -2502,15 +2540,17 @@ mod init_program {
         "ldr x11, fos_arm_init_data",
         "cmp x10, x11",
         "b.ne fos_arm_init_exit",
-        ".irp end,x21,x22",
-        "mov x0, \\end",
+        "mov x21, x1",
+        "bl fos_arm_init_send",
+        "mov x0, #17",
+        "cbnz x1, fos_arm_init_exit",
+        "mov x0, x22",
         "mov x1, #0",
         "add x9, x19, #16", // handle_close
         "blr x9",
         "cmp x0, #0",
         "mov x0, #19",
         "b.ne fos_arm_init_exit",
-        ".endr",
         "subs x20, x20, #1",
         "b.ne 12b",
         "13:",
@@ -2659,6 +2699,21 @@ mod init_program {
         "subs x1, x1, #1",
         "b.ne 21b",
         "ret",
+        // Send the first data word through X21, with the handle in X1, as on
+        // x86_64.
+        "fos_arm_init_send:",
+        "mov x0, x21",
+        "adr x2, fos_arm_init_data",
+        "mov x3, #8",
+        "mov x4, #19",
+        "add x16, x19, #240", // channel_send
+        "br x16",
+        // Receive at X22, at most X2 bytes.
+        "fos_arm_init_receive:",
+        "mov x0, x22",
+        "adr x1, fos_arm_init_rand",
+        "add x16, x19, #256", // channel_receive
+        "br x16",
         "fos_arm_init_text_end:",
         ".balign 4096, 0",
         "fos_arm_init_data:",
@@ -3246,6 +3301,7 @@ fn enter_nucleus(
             let mut audit = |line: &_, region| report_supervision(cfg.attempt(), line, region);
             let mut pair_audit = |line: &_, region| report_supervision(cfg.attempt(), line, region);
             let mut route = |event: &_| report_route(cfg.attempt(), event);
+            let mut refused = |refused: &_| report_refused(cfg.attempt(), refused);
             source.and_then(|source| {
                 let sinks: (
                     &mut fos_boot::nucleus::SupervisionSink<'_>,
@@ -3269,6 +3325,7 @@ fn enter_nucleus(
                     restart: cfg
                         .supervise_restart
                         .then_some(&mut audit as &mut fos_boot::nucleus::SupervisionSink<'_>),
+                    refused: Some(&mut refused),
                     linux_personality,
                     services: native_io.as_mut(),
                     boot_entropy: Some(boot_seed),
@@ -3327,6 +3384,29 @@ fn report_route(
     };
     let mut line = MarkerBuf::new();
     fos_boot::nucleus::write_route_line(&mut line, arch, attempt, event)?;
+    print(line.as_str());
+    Ok(())
+}
+
+/// Print a refused channel call that a handle went with (`fos-skwl8`).
+#[cfg(target_os = "uefi")]
+#[inline(never)]
+fn report_refused(
+    attempt: &str,
+    refused: &fos_boot::nucleus::RefusedCarry,
+) -> Result<(), &'static str> {
+    #[cfg(target_arch = "aarch64")]
+    use fos_frame_aarch64::{hw::pl011_write_str as print, markers::MarkerBuf};
+    #[cfg(target_arch = "x86_64")]
+    use fos_frame_x86_64::{hw::com1_write_str as print, markers::MarkerBuf};
+
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let mut line = MarkerBuf::new();
+    fos_boot::nucleus::write_refused_line(&mut line, arch, attempt, refused)?;
     print(line.as_str());
     Ok(())
 }

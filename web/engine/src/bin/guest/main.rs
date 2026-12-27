@@ -149,6 +149,7 @@ fn boot(disk: &mut Virtio, console: &mut Virtio, setup: &Setup) -> Result<(), Re
             source: ProgramSource::Volume(&pin),
             isa: TargetIsa::Aarch64,
             restart: None,
+            refused: None,
             linux_personality: true,
             services: Some(&mut io),
             boot_entropy: Some(&mut Some(seed)),

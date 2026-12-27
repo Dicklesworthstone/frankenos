@@ -8693,6 +8693,8 @@ pub struct LoadedProgram<'a, I: LoadedIo = NoLoadedIo> {
     /// `init`'s supervisor allows it (`fos-u1uu5`). The sink prints each of
     /// the supervisor's audit records, in order, as they are made.
     pub restart: Option<&'a mut SupervisionSink<'a>>,
+    /// Prints each channel call that was refused although a handle went with it.
+    pub refused: Option<&'a mut RefusedSink<'a>>,
     /// `personality=linux` (`fos-gmu0o.2` / `FOS-INV-11`): run unmodified
     /// Linux ELF64 user code with zero native gateway mapping and zero native
     /// handles, routing `SYSCALL`/`SVC #0` through the clean-room Linux ABI.
@@ -9298,6 +9300,43 @@ pub fn write_supervision_line(
     writeln!(out, " pool={pool} ok").map_err(|_| LINE)
 }
 
+/// A channel call of the loaded program that was refused although a handle went with it
+/// (`fos-skwl8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusedCarry {
+    pub region: RegionId,
+    /// How many channels the program has made so far.
+    pub made: u32,
+    pub call: &'static str,
+    /// The number of the [`AbiErr`] that the program gets.
+    pub error: u64,
+}
+
+/// Prints one of them.
+pub type RefusedSink<'a> = dyn FnMut(&RefusedCarry) -> Result<(), &'static str> + 'a;
+
+/// `FOS_IPC:refused arch=<isa> attempt=<id> region=<n> made=<n> call=<name> error=<n> ok`: never a
+/// byte of the message, nor the handle.
+pub fn write_refused_line(
+    out: &mut dyn Write,
+    arch: &str,
+    attempt: &str,
+    refused: &RefusedCarry,
+) -> Result<(), &'static str> {
+    let RefusedCarry {
+        region,
+        made,
+        call,
+        error,
+    } = refused;
+    writeln!(
+        out,
+        "FOS_IPC:refused arch={arch} attempt={attempt} region={region} made={made} call={call} \
+         error={error} ok"
+    )
+    .map_err(|_| "reason=loaded_line")
+}
+
 /// The loaded program's service ID, after the two `init_kernel_evidence` binds.
 const LOADED_SERVICE: u64 = 3;
 /// The restarts its manifest allows in one window.
@@ -9545,6 +9584,7 @@ fn run_loaded<I: LoadedIo>(
         source,
         isa,
         restart,
+        mut refused,
         linux_personality,
         mut services,
         boot_entropy,
@@ -9605,6 +9645,7 @@ fn run_loaded<I: LoadedIo>(
                 (rights, Some(supervisor)),
                 None,
                 services.as_deref_mut(),
+                refused.as_deref_mut(),
                 budget,
             )?
         };
@@ -9654,6 +9695,7 @@ fn run_loaded<I: LoadedIo>(
             supervised,
             dead,
             services,
+            refused,
             budget,
         )?
     };
@@ -9834,6 +9876,10 @@ struct LoadedIpcState {
     issued_service_handles: [Option<HandleValue>; 4],
     escrow_table: Option<TableId>,
     escrow_entries: [Option<EscrowEntry>; MAX_LOADED_ESCROW],
+    /// Whether the message that the last `channel_receive` found carries a handle.
+    carries: bool,
+    /// How many channels `channel_create` has made.
+    made: u32,
     subregions: [Option<RegionId>; MAX_LOADED_SUBREGIONS],
     subregions_closed: u64,
     /// The policy for what the network and block services do for this program. It is there from
@@ -9949,24 +9995,27 @@ fn release_carried(
     let table = table?;
     let named = end_named(sched, table, handle);
     let mut access = sched.process_access().ok()?;
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "only a handle that has been revoked on its way cannot be released"
-    )]
-    let _ = access.release_handle(table, handle, budget);
+    drop_handle(&mut access, table, handle, budget);
     let (object, end) = named?;
     unnamed(sched, object).then_some(end)
 }
 
-/// [`release_carried`], and close the end that nobody names any more.
-fn drop_carried(
-    sched: &mut Scheduler<'_>,
-    ipc: &mut LoadedIpcState,
-    handle: HandleValue,
-    budget: &mut AllocBudget,
-) {
-    if let Some(end) = release_carried(sched, ipc.escrow_table, handle, budget) {
-        end_closed(sched, ipc, end, budget);
+/// Whether `from` is the end `to`, or a message that waits at `from` carries an end that leads there.
+fn leads_to(sched: &Scheduler<'_>, ipc: &LoadedIpcState, from: usize, to: usize) -> bool {
+    let mut met = 1u16 << from;
+    loop {
+        let before = met;
+        for (at, _, handle, _, _) in ipc.escrow_entries.iter().flatten() {
+            if met & 1 << at != 0
+                && let Some(table) = ipc.escrow_table
+                && let Some((_, end)) = end_named(sched, table, *handle)
+            {
+                met |= 1 << end;
+            }
+        }
+        if met == before {
+            return met & 1 << to != 0;
+        }
     }
 }
 
@@ -10053,6 +10102,8 @@ fn ensure_loaded_ipc<'a>(
             issued_service_handles: [None; 4],
             escrow_table: None,
             escrow_entries: [None; MAX_LOADED_ESCROW],
+            carries: false,
+            made: 0,
             subregions: [None; MAX_LOADED_SUBREGIONS],
             subregions_closed: 0,
             warden: Vec::new(),
@@ -10337,6 +10388,7 @@ fn loaded_channel_create(
     };
     ipc.endpoints[idx_a] = Some(ep_a);
     ipc.endpoints[idx_b] = Some(ep_b);
+    ipc.made = ipc.made.saturating_add(1);
     (bits_a, bits_b)
 }
 
@@ -11012,13 +11064,14 @@ fn handle_service_send<I: LoadedIo>(
     answer.send(&mut ipc.channels, reply.as_slice(), budget);
 }
 
-/// Take a handle out of the program's table for the message that will carry it. It gets the rights
-/// that both the handle has and the program names.
+/// Take a handle out of the program's table for the message that will carry it to the end `to`. It
+/// gets the rights that both the handle has and the program names. An error leaves it where it is.
 #[inline(never)]
 fn escrow_handle(
     sched: &mut Scheduler<'_>,
     handles: UserHandles,
     ipc: &mut LoadedIpcState,
+    to: usize,
     (bits, rights): (u64, Rights),
     budget: &mut AllocBudget,
 ) -> Result<(usize, HandleValue, Rights), AbiErr> {
@@ -11033,6 +11086,12 @@ fn escrow_handle(
                 .authorize(&root.core, handles.table, handle, None, Rights::TRANSFER);
         found.map_err(map_obj_err)?.0.rights.intersect(rights)
     };
+    // Messages that carry each other in a circle would wait for ever.
+    if let Some((_, end)) = end_named(sched, handles.table, handle)
+        && leads_to(sched, ipc, end, to)
+    {
+        return Err(AbiErr::InvalidArgument);
+    }
     let mut access = sched.process_access().map_err(|_| AbiErr::BadState)?;
     let dst_table = match ipc.escrow_table {
         Some(table) => table,
@@ -11116,6 +11175,10 @@ fn loaded_channel_send<I: LoadedIo>(
     if xfer_bits != 0 && kind.is_some() {
         return Ok((0, abi_err_bits(AbiErr::InvalidArgument)));
     }
+    let message = match MsgPayload::try_from_slice(&buf, budget) {
+        Ok(message) => message,
+        Err(e) => return Ok((0, abi_err_bits(map_channel_err(e)))),
+    };
     let permit = match ipc.channels.reserve_send_permit(ep_ref, budget) {
         Ok(p) => p,
         Err(e) => return Ok((0, abi_err_bits(map_channel_err(e)))),
@@ -11137,7 +11200,7 @@ fn loaded_channel_send<I: LoadedIo>(
     let mut escrowed = None;
     if xfer_bits != 0 {
         let carried = (xfer_bits, Rights::from_bits(xfer_rights_bits));
-        match escrow_handle(sched, handles, ipc, carried, budget) {
+        match escrow_handle(sched, handles, ipc, ep_idx ^ 1, carried, budget) {
             Ok(taken) => escrowed = Some(taken),
             Err(e) => {
                 ipc.give_back(permit);
@@ -11145,23 +11208,9 @@ fn loaded_channel_send<I: LoadedIo>(
             }
         }
     }
-    let seq =
-        match ipc
-            .channels
-            .channel_send_one_way(Some(permit), ep_ref, &buf[..len], &[], budget)
-        {
-            Ok(seq) => seq,
-            Err(e) => {
-                ipc.give_back(permit);
-                if let Some((_, answer, _)) = service {
-                    ipc.give_back(answer.place);
-                }
-                if let Some((_, esc_hv, _)) = escrowed {
-                    drop_carried(sched, ipc, esc_hv, budget);
-                }
-                return Ok((0, abi_err_bits(map_channel_err(e))));
-            }
-        };
+    // The message has its memory and its place. So nothing refuses it now that the handle is gone.
+    let sent = (ipc.channels).channel_send_payload(Some(permit), ep_ref, message, &[], budget);
+    let seq = sent.map_err(|_| "reason=loaded_channel")?;
     if let Some((esc_slot, esc_hv, attenuated)) = escrowed {
         ipc.escrow_entries[esc_slot] = Some((ep_idx ^ 1, seq, esc_hv, attenuated, false));
     }
@@ -11211,30 +11260,17 @@ fn loaded_channel_receive(
     let Some(ep_ref) = ipc.endpoints.get(ep_idx).copied().flatten() else {
         return Ok((abi_err_bits(AbiErr::BadHandle), 0));
     };
-    let msg = match ipc.channels.channel_receive(ep_ref, budget) {
-        Ok(Some(msg)) => msg,
-        Ok(None) => {
-            let err = if ipc.closed.get(ep_idx ^ 1).copied().unwrap_or(false) {
-                AbiErr::PeerClosed
-            } else {
-                AbiErr::WouldBlock
-            };
-            return Ok((abi_err_bits(err), 0));
-        }
+    // The message stays where it is until nothing can refuse it any more.
+    let (seq, payload) = match ipc.channels.first_message(ep_ref) {
+        Ok(Some(first)) => first,
+        Ok(None) => return Ok((abi_err_bits(AbiErr::WouldBlock), 0)),
         Err(e) => return Ok((abi_err_bits(map_channel_err(e)), 0)),
     };
-    let payload = msg.payload.as_slice();
-    let take_escrow = |ipc: &mut LoadedIpcState| -> Option<(HandleValue, Rights, bool)> {
-        let pos = ipc.escrow_entries.iter().position(
-            |e| matches!(e, Some((idx, seq, _, _, _)) if *idx == ep_idx && *seq == msg.meta.seq),
-        )?;
-        let (_, _, hv, rights, record_dead) = ipc.escrow_entries[pos].take()?;
-        Some((hv, rights, record_dead))
-    };
-    if (payload.len() as u64) > max_len {
-        if let Some((esc_hv, _, _)) = take_escrow(ipc) {
-            drop_carried(sched, ipc, esc_hv, budget);
-        }
+    let mut entries = ipc.escrow_entries.iter_mut();
+    let carried = entries.find(|e| matches!(e, Some((to, nr, ..)) if (*to, *nr) == (ep_idx, seq)));
+    ipc.carries = carried.is_some();
+    let len = payload.len() as u64;
+    if len > max_len {
         return Ok((abi_err_bits(AbiErr::BufferTooSmall), 0));
     }
     if !payload.is_empty() {
@@ -11243,18 +11279,14 @@ fn loaded_channel_receive(
             src: payload,
         })? {
             LoadedStop::MemoryOk(n) if n == payload.len() => {}
-            LoadedStop::MemoryDenied => {
-                if let Some((esc_hv, _, _)) = take_escrow(ipc) {
-                    drop_carried(sched, ipc, esc_hv, budget);
-                }
-                return Ok((abi_err_bits(AbiErr::BadAddress), 0));
-            }
+            LoadedStop::MemoryDenied => return Ok((abi_err_bits(AbiErr::BadAddress), 0)),
             _ => return Err("reason=loaded_memory"),
         }
     }
     let mut recv_handle = 0u64;
-    if let (Some((esc_hv, attenuated, record_dead)), Some(esc_table)) =
-        (take_escrow(ipc), ipc.escrow_table)
+    if let Some(entry) = carried
+        && let (Some((_, _, handle, rights, record_dead)), Some(esc_table)) =
+            (*entry, ipc.escrow_table)
     {
         let Ok(mut access) = sched.process_access() else {
             return Ok((abi_err_bits(AbiErr::BadState), 0));
@@ -11262,32 +11294,35 @@ fn loaded_channel_receive(
         match access.transfer(
             TransferSpec {
                 src_table: esc_table,
-                handle: esc_hv,
+                handle,
                 dst_table: handles.table,
                 dst_region: handles.child,
-                mask: Some(attenuated),
+                mask: Some(rights),
             },
             budget,
         ) {
-            Ok(hv) => match encode_handle(hv) {
-                Ok(bits) => {
-                    if record_dead {
-                        ipc.record_issued_service_handle(hv);
-                    }
-                    recv_handle = bits;
+            Ok(moved) => {
+                *entry = None;
+                if record_dead {
+                    ipc.record_issued_service_handle(moved);
                 }
-                Err(e) => {
-                    drop_handle(&mut access, handles.table, hv, budget);
-                    return Ok((abi_err_bits(e), 0));
-                }
-            },
+                // The table ends before a slot or a generation needs more than 32 bits.
+                recv_handle = encode_handle(moved).map_err(|_| "reason=loaded_channel")?;
+            }
             Err(e) => {
-                drop_carried(sched, ipc, esc_hv, budget);
+                // Nobody can get a revoked one any more. The next call takes the message without it.
+                if e == ObjectError::Revoked {
+                    *entry = None;
+                    drop_handle(&mut access, esc_table, handle, budget);
+                }
                 return Ok((abi_err_bits(map_obj_err(e)), 0));
             }
         }
     }
-    Ok((payload.len() as u64, recv_handle))
+    let Ok(Some(_)) = ipc.channels.channel_receive(ep_ref, budget) else {
+        return Err("reason=loaded_channel");
+    };
+    Ok((len, recv_handle))
 }
 
 #[inline(never)]
@@ -11400,6 +11435,7 @@ fn run_instance<I: LoadedIo>(
     (rights, mut supervisor): (Rights, Option<&mut LoadedSupervisor<'_>>),
     dead: Option<DeadInstance>,
     mut services: Option<&mut I>,
+    mut refused: Option<&mut RefusedSink<'_>>,
     budget: &mut AllocBudget,
 ) -> Result<Instance, &'static str> {
     const REGION: &str = "reason=loaded_region";
@@ -11668,6 +11704,26 @@ fn run_instance<I: LoadedIo>(
             break Err("reason=loaded_gateway");
         }
         if let Some(reason) = sched_err {
+            break Err(reason);
+        }
+        let (carried, made) = ipc_box.first_mut().map_or((false, 0), |ipc| {
+            (core::mem::take(&mut ipc.carries), ipc.made)
+        });
+        let with_handle = match (id, pair_reply) {
+            (CHANNEL_SEND_ID, Some((_, status))) if mask != 0 => status,
+            (CHANNEL_RECEIVE_ID, Some((value, _))) if carried => value,
+            _ => 0,
+        };
+        // An error has a bit that no length and no other status has.
+        if with_handle >> 32 != 0
+            && let Some(refused) = refused.as_deref_mut()
+            && let Err(reason) = refused(&RefusedCarry {
+                region: child,
+                made,
+                call: expected_name,
+                error: with_handle & u64::from(u32::MAX),
+            })
+        {
             break Err(reason);
         }
         if id == THREAD_YIELD_ID
@@ -30520,6 +30576,9 @@ mod tests {
         let mut audit = |line: &SerialAuditLine, region: Option<RegionId>| {
             write_supervision_line(&mut *log.borrow_mut(), "x86_64", "a-1", line, region)
         };
+        let mut refused = |refused: &RefusedCarry| {
+            write_refused_line(&mut *log.borrow_mut(), "x86_64", "a-1", refused)
+        };
         let mut seen = std::vec::Vec::new();
         let mut marker = std::string::String::new();
         let mut visits = [0; 2];
@@ -30636,6 +30695,7 @@ mod tests {
                 source: ProgramSource::Memory(elf),
                 isa: TargetIsa::X86_64,
                 restart: restart.then_some(&mut audit as &mut SupervisionSink<'_>),
+                refused: Some(&mut refused),
                 linux_personality: false,
                 services,
                 boot_entropy: Some(&mut boot_seed),
@@ -31219,17 +31279,80 @@ mod tests {
         (call(CHANNEL_CREATE_ID, 4), Seen::Call(0, limit))
     }
 
-    /// Run a program that makes these calls and exits.
-    fn makes(calls: &Calls, io: Option<&mut SimLoadedIo>) {
+    /// `handle_duplicate` of an end of a channel, with all the rights that it has.
+    fn copies(end: u64, copy: u64) -> (LoadedStop, Seen) {
+        let rights = Rights::READ
+            .union(Rights::WRITE)
+            .union(Rights::DUPLICATE)
+            .union(Rights::TRANSFER)
+            .union(Rights::REVOKE);
+        let duplicate = call_mask(HANDLE_DUPLICATE_ID, end, rights.bits());
+        (duplicate, Seen::Call(copy, 0))
+    }
+
+    /// The same `channel_send` or `channel_receive`, but refused with `err`.
+    fn refuses((made, _): (LoadedStop, Seen), err: AbiErr) -> (LoadedStop, Seen) {
+        let err = abi_err_bits(err);
+        let hears = matches!(
+            made,
+            LoadedStop::Call {
+                id: CHANNEL_RECEIVE_ID,
+                ..
+            }
+        );
+        let seen = if hears {
+            Seen::Call(err, 0)
+        } else {
+            Seen::Call(0, err)
+        };
+        (made, seen)
+    }
+
+    /// Run a program that makes these calls and exits. Returns the call and the error of each line
+    /// that Frame prints of a refused call that a handle went with.
+    fn makes(calls: &Calls, io: Option<&mut SimLoadedIo>) -> std::vec::Vec<std::string::String> {
         let mut elf = three_segment_elf(62, 6);
         elf[0x2000..0x2008].copy_from_slice(b"OPEN:BLK");
         let mut script: std::vec::Vec<_> = calls.iter().map(|(call, _)| *call).collect();
         script.push(call(THREAD_EXIT_ID, 0));
-        let (result, seen, _) = boot_loaded_with_service(&elf, &script, None, false, io, None);
+        let ((result, seen, _), log) = boot_logged(&elf, &script, None, false, io, None);
         for (nth, (_, wanted)) in calls.iter().enumerate() {
             assert_eq!(seen.get(nth + 1), Some(wanted), "call {nth}");
         }
         assert_eq!(result, Ok(()));
+        let lines = log
+            .lines()
+            .filter(|line| line.starts_with("FOS_IPC:refused "));
+        // Each refused send says how many channels there were until then.
+        let mut made = 0;
+        let mut wanted = std::vec::Vec::new();
+        for (call, seen) in calls {
+            match (call, seen) {
+                (LoadedStop::Call { id, .. }, Seen::Call(end, _)) if *id == CHANNEL_CREATE_ID => {
+                    made += u32::from(*end != 0);
+                }
+                (LoadedStop::Call { id, mask, .. }, Seen::Call(_, error))
+                    if *id == CHANNEL_SEND_ID && *mask != 0 && *error != 0 =>
+                {
+                    wanted.push(std::format!(" made={made} call=channel_send "));
+                }
+                _ => {}
+            }
+        }
+        let sends = lines.clone().filter(|line| line.contains("channel_send"));
+        assert_eq!(sends.clone().count(), wanted.len());
+        for (line, wanted) in sends.zip(&wanted) {
+            assert!(line.contains(wanted.as_str()), "{line}, not{wanted}");
+        }
+        lines
+            .map(|line| {
+                let facts = line.split_once(" call=").and_then(|(_, facts)| {
+                    let (call, error) = facts.strip_suffix(" ok")?.split_once(" error=")?;
+                    Some(std::format!("{call} {error}"))
+                });
+                facts.unwrap_or_else(|| panic!("{line}"))
+            })
+            .collect()
     }
 
     /// A program has eight channels at a time and as many as it likes one after the other. Each has
@@ -31309,6 +31432,210 @@ mod tests {
         calls.push(hears(b, Err(AbiErr::WouldBlock)));
         calls.extend([closes(copy), hears(b, Err(AbiErr::PeerClosed))]);
         makes(&calls, None);
+    }
+
+    /// A refused `channel_send` or `channel_receive` takes nothing: not the handle, not the message
+    /// and no place in a queue. The same call succeeds once its cause is gone. Frame prints each one
+    /// that a handle goes with (`fos-skwl8`).
+    #[test]
+    fn fos_skwl8_a_refused_call_takes_nothing() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(|slot| nth_handle(slot, 1));
+        let [again, copy] = [nth_handle(3, 2), nth_handle(5, 1)];
+        let two = [opens(a, b), opens(c, d)];
+        let text = WINDOW.base + 2 * PAGE as u64;
+        let nothing = hears(b, Err(AbiErr::WouldBlock));
+
+        // The buffer is too short, may only be read, or is no memory of the program.
+        let takes = hears(b, Ok((8, again)));
+        let into = |at, len| {
+            let receive = call_args(CHANNEL_RECEIVE_ID, b, at, [len, 0, 0, 0]);
+            (receive, takes.1)
+        };
+        let mut calls = two.to_vec();
+        calls.push(sends(a, c));
+        calls.push(refuses(into(text + 64, 7), AbiErr::BufferTooSmall));
+        calls.push(refuses(into(WINDOW.base, 64), AbiErr::BadAddress));
+        calls.push(refuses(into(8, 64), AbiErr::BadAddress));
+        calls.extend([takes, nothing]);
+        // The handle works, and it is the last one of its end.
+        calls.extend([sends(d, 0), hears(again, Ok((8, 0))), closes(again)]);
+        calls.push(hears(d, Err(AbiErr::PeerClosed)));
+        // No line tells of a message without a handle.
+        calls.push(sends(a, 0));
+        calls.push(refuses(into(text + 64, 7), AbiErr::BufferTooSmall));
+        calls.push(hears(b, Ok((8, 0))));
+        let heard = [
+            "channel_receive 3",
+            "channel_receive 2",
+            "channel_receive 2",
+        ];
+        assert_eq!(makes(&calls, None), heard);
+
+        // The program's table is full.
+        let mut calls = two.to_vec();
+        calls.extend([sends(a, c), copies(a, again)]);
+        calls.extend((5..LOADED_ENTRIES).map(|slot| copies(a, nth_handle(slot, 1))));
+        calls.extend([refuses(takes, AbiErr::LimitExceeded); 2]);
+        let later = nth_handle(5, 2);
+        calls.extend([closes(copy), hears(b, Ok((8, later))), nothing]);
+        calls.extend([sends(d, 0), hears(later, Ok((8, 0)))]);
+        assert_eq!(makes(&calls, None), ["channel_receive 50"; 2]);
+
+        // What is sent is no memory of the program, too long, or finds no place.
+        let from = |at, len| {
+            let args = [at, len, Rights::READ.bits(), 0];
+            (call_args(CHANNEL_SEND_ID, a, c, args), Seen::Call(len, 0))
+        };
+        let too_long = MAX_LOADED_IO as u64 + 1;
+        let mut calls = two.to_vec();
+        calls.push(refuses(from(8, 8), AbiErr::BadAddress));
+        calls.push(refuses(from(text, too_long), AbiErr::BufferTooSmall));
+        calls.extend([sends(a, 0); 4]);
+        calls.push(refuses(sends(a, c), AbiErr::RingFull));
+        calls.extend([hears(b, Ok((8, 0))), sends(a, c)]);
+        calls.extend([hears(b, Ok((8, 0))); 3]);
+        calls.extend([takes, nothing]);
+        let sent = ["channel_send 2", "channel_send 3", "channel_send 51"];
+        assert_eq!(makes(&calls, None), sent);
+
+        // The handle may not be passed on, or nobody is there to get it.
+        let both = Rights::READ.union(Rights::WRITE).bits();
+        let mut calls = two.to_vec();
+        calls.push((call_mask(HANDLE_DUPLICATE_ID, c, both), Seen::Call(copy, 0)));
+        calls.extend([refuses(sends(a, copy), AbiErr::AccessDenied), nothing]);
+        calls.extend([closes(b), refuses(sends(a, c), AbiErr::PeerClosed)]);
+        for end in [c, copy] {
+            calls.extend([sends(end, 0), hears(d, Ok((8, 0)))]);
+        }
+        assert_eq!(makes(&calls, None), ["channel_send 18", "channel_send 82"]);
+
+        // It is revoked on its way: one call says so, and the next one takes the message.
+        let mut calls = two.to_vec();
+        calls.extend([copies(c, copy), sends(a, copy), revokes(c)]);
+        calls.push(refuses(takes, AbiErr::Revoked));
+        calls.extend([hears(b, Ok((8, 0))), nothing]);
+        assert_eq!(makes(&calls, None), ["channel_receive 19"]);
+        // Nobody asks for it: the message goes with its channel, and so does the handle.
+        let mut calls = two.to_vec();
+        calls.extend([copies(c, copy), sends(a, copy), revokes(c)]);
+        calls.extend([closes(b), closes(a)]);
+        calls.push(opens(nth_handle(1, 2), nth_handle(2, 2)));
+        assert!(makes(&calls, None).is_empty());
+
+        // As many handles as there can be are on their way.
+        let ends = |pair: u64| [2 * pair + 1, 2 * pair + 2].map(|slot| nth_handle(slot, 1));
+        let mut calls: Calls = (0..4)
+            .map(|pair| opens(ends(pair)[0], ends(pair)[1]))
+            .collect();
+        let [via, last] = ends(3);
+        let on_its_way = |number| nth_handle(9, number);
+        for number in 1..=MAX_LOADED_ESCROW as u64 {
+            let [to, _] = ends((number - 1) / 4);
+            let carried = on_its_way(number);
+            calls.extend([copies(via, carried), sends(to, carried)]);
+        }
+        let next = on_its_way(MAX_LOADED_ESCROW as u64 + 1);
+        calls.push(copies(via, next));
+        calls.extend([refuses(sends(via, next), AbiErr::LimitExceeded); 2]);
+        calls.push(hears(b, Ok((8, nth_handle(10, 1)))));
+        let there = on_its_way(MAX_LOADED_ESCROW as u64 + 2);
+        calls.extend([sends(via, next), hears(last, Ok((8, there)))]);
+        assert_eq!(makes(&calls, None), ["channel_send 50"; 2]);
+
+        let mut line = std::string::String::new();
+        let refused = RefusedCarry {
+            region: 7,
+            made: 9,
+            call: "channel_send",
+            error: 3,
+        };
+        let written = write_refused_line(&mut line, "aarch64", "a-2", &refused);
+        assert_eq!(written, Ok(()));
+        let wanted = "FOS_IPC:refused arch=aarch64 attempt=a-2 region=7 made=9 call=channel_send \
+                      error=3 ok\n";
+        assert_eq!(line, wanted);
+    }
+
+    /// Whichever allocation fails, a call that is refused for it can be made again, with the same
+    /// handle and the same message (`fos-skwl8`).
+    #[test]
+    fn fos_skwl8_a_lack_of_memory_takes_nothing() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(|slot| nth_handle(slot, 1));
+        let slots = [(3, 2), (5, 1), (6, 1), (7, 1), (8, 1)];
+        let entries = slots.map(|(slot, generation)| nth_handle(slot, generation));
+        let elf = three_segment_elf(62, 6);
+        let mut refused = [0; 2];
+        // With four more entries, the program's table has to grow for the handle that arrives.
+        for more in [0, 4] {
+            let mut calls = std::vec![opens(a, b), opens(c, d), sends(a, c)];
+            calls.push(refuses(sends(a, c), AbiErr::BadHandle));
+            calls.extend(entries[..more].iter().map(|entry| copies(a, *entry)));
+            let arrives = calls.len();
+            calls.push(hears(b, Ok((8, entries[more]))));
+            calls.push(hears(b, Err(AbiErr::WouldBlock)));
+            let mut script: std::vec::Vec<_> = calls.iter().map(|(call, _)| *call).collect();
+            script.push(call(THREAD_EXIT_ID, 0));
+            let whole: std::vec::Vec<_> = calls.iter().map(|(_, seen)| *seen).collect();
+            let run = |fail_at| {
+                let (_, seen, _) = boot_loaded_with_service::<NoLoadedIo>(
+                    &elf, &script, fail_at, false, None, None,
+                );
+                seen
+            };
+            assert_eq!(run(None)[1..=whole.len()], whole);
+            let before = refused;
+            let mut unnoticed = 0;
+            for nth in 1..2_000 {
+                let seen = run(Some(nth));
+                let heard = seen.get(1..=whole.len());
+                unnoticed = if heard == Some(&whole[..]) {
+                    unnoticed + 1
+                } else {
+                    0
+                };
+                if refused != before && unnoticed == 64 {
+                    break;
+                }
+                let Some(heard) = heard else {
+                    continue;
+                };
+                for (kind, at) in [2, arrives].into_iter().enumerate() {
+                    let (_, refusal) = refuses(calls[at], AbiErr::NoMemory);
+                    if heard[at] == refusal {
+                        let mut wanted = whole.clone();
+                        (wanted[at], wanted[at + 1]) = (refusal, whole[at]);
+                        assert_eq!(heard, wanted, "allocation {nth}");
+                        refused[kind] += 1;
+                    }
+                }
+            }
+            assert_eq!(unnoticed, 64);
+        }
+        // A send needs two copies of the message, a place in the queue, a permit and a place among
+        // the handles that are on their way.
+        assert!(refused[0] >= 10 && refused[1] >= 1, "{refused:?}");
+    }
+
+    /// Messages that carry each other's ends in a circle would keep their channels for ever. So the
+    /// last send of a circle is refused, and a program never runs out of channels (`fos-skwl8`).
+    #[test]
+    fn fos_skwl8_no_message_carries_its_own_way_out() {
+        let mut calls = Calls::new();
+        let circle = |sent| refuses(sent, AbiErr::InvalidArgument);
+        for round in 1..=12 {
+            let [a, b, c, d, e, f, copy] =
+                [1, 2, 3, 4, 5, 6, 7].map(|slot| nth_handle(slot, round));
+            calls.extend([opens(a, b), opens(c, d), opens(e, f), copies(b, copy)]);
+            // The message would wait at `b`. No refusal keeps one of the four places there.
+            calls.extend([circle(sends(a, b)); 5]);
+            calls.extend([circle(sends(a, copy)), closes(copy)]);
+            // Now `d` leads to `f`, and `b` to `d`.
+            calls.extend([sends(c, f), sends(a, d)]);
+            calls.extend([circle(sends(c, b)), circle(sends(e, b))]);
+            // With `b` goes all that nobody can reach any more, `a` too.
+            calls.extend([sends(e, a), closes(b), closes(c), closes(e)]);
+        }
+        assert_eq!(makes(&calls, None), ["channel_send 1"; 12 * 8]);
     }
 
     /// The kernel's end of a service goes with the program's, so a program can open services as often
@@ -36073,9 +36400,11 @@ mod tests {
             call_mask(HANDLE_DUPLICATE_ID, recv_h, Rights::READ.bits()),
             // Receive msg 2 into RX .text page -> W^X refuses with BadAddress!
             call_args(CHANNEL_RECEIVE_ID, ep_b, rx_va, [64, 0, 0, 0]),
-            // Revoking ep_a makes ep_a Revoked and causes ep_b receive -> PeerClosed!
+            // Revoking ep_a makes ep_a Revoked. The refused receive took nothing, so msg 2 is
+            // still there. ep_b gets it, and only the receive after that -> PeerClosed!
             call(HANDLE_REVOKE_ID, ep_a),
             call_args(CHANNEL_SEND_ID, ep_a, 0, [rw_va, 4, 0, 0]),
+            call_args(CHANNEL_RECEIVE_ID, ep_b, dst_va, [64, 0, 0, 0]),
             call_args(CHANNEL_RECEIVE_ID, ep_b, dst_va, [64, 0, 0, 0]),
             call(THREAD_YIELD_ID, 0),
             call(THREAD_EXIT_ID, 0),
@@ -36117,6 +36446,7 @@ mod tests {
                 Seen::Call(bad_addr, 0),
                 Seen::Call(0, 0),
                 Seen::Call(0, revoked),
+                Seen::Call(4, 0),
                 Seen::Call(peer_closed, 0),
                 Seen::Yield,
                 Seen::Retire,
@@ -36829,6 +37159,7 @@ mod tests {
                     source: ProgramSource::Memory(elf_bytes),
                     isa,
                     restart: restart.then_some(&mut audit as &mut SupervisionSink<'_>),
+                    refused: None,
                     linux_personality: true,
                     services,
                     boot_entropy: Some(&mut boot_seed),
@@ -46319,6 +46650,7 @@ mod tests {
                     source: ProgramSource::Memory(elf_bytes),
                     isa,
                     restart: restart.then_some(&mut audit as &mut SupervisionSink<'_>),
+                    refused: None,
                     linux_personality: true,
                     services: None,
                     boot_entropy: seed_opt,

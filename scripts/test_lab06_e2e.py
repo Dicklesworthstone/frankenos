@@ -1469,13 +1469,19 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertIsNotNone(x86.smp_divergence(x86.smp_observations(invalid.encode()),
                                                      "x86_64", "one", argv))
 
+        refused_good = [f"FOS_IPC:refused arch=x86_64 attempt=one region={region} made=32 call={call} error={error} ok"
+                        for region in (2, 3) for call, error in (("channel_send", 1), ("channel_receive", 3))]
+
         def judge(lines: list[str], inventory: tuple[str, ...] | None = expected,
                   disk: tuple | None = (sector, volume, part), qemu: list[str] | None = None,
                   console: bytes | None = console_file, acpi: list[str] | None = None,
                   topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None,
                   proc: list[str] | None = None, mode: str = "pass", svc: list[str] | None = None,
                   route: list[str] | None = None, timer: list[str] | None = None,
-                  threads: list[str] | None = None, programs: list[str] | None = None) -> str | None:
+                  threads: list[str] | None = None, programs: list[str] | None = None,
+                  refused: list[str] | None = None) -> str | None:
+            if refused is None:
+                refused = refused_good[:{"pass": 2, "restart": 4}.get(mode, 0)]
             if threads is None:
                 threads = [threads_good("x86_64", 12 if smp is smp_numa else 1)]
             if programs is None:
@@ -1484,7 +1490,7 @@ class Lab06UnitTests(unittest.TestCase):
                           programs_lines=programs,
                           timer_lines=timer_good if timer is None else timer,
                           svc_lines=(svc_good if mode in x86.SUPERVISED_MODES else []) if svc is None else svc,
-                          route_lines=[] if route is None else route,
+                          route_lines=[] if route is None else route, refused_lines=refused,
                           acpi_lines=acpi_good if acpi is None else acpi,
                           topology_lines=topo_good if topo is None else topo,
                           proc_lines=proc_good if proc is None else proc,
@@ -1701,6 +1707,30 @@ class Lab06UnitTests(unittest.TestCase):
             printed = console_file + drawn * (mode == "linux")
             self.assertEqual(judge(good, proc=proc, mode=mode, console=printed),
                              "loaded program line missing, repeated or different")
+        # fos-skwl8: each run of the native program reports its two refused calls, in a region of its own.
+        first, second = refused_good[:2]
+        for lines, mode, want in (
+            ([], "pass", "refused call 1 (channel_send) missing or different"),
+            ([second, first], "pass", "refused call 1 (channel_send) missing or different"),
+            ([first], "pass", "refused call 2 (channel_receive) missing or different"),
+            ([first, first], "pass", "refused call 2 (channel_receive) missing or different"),
+            ([first, refused_good[3]], "pass", "refused call 2 (channel_receive) missing or different"),
+            ([first.replace("error=1", "error=3"), second], "pass", "refused call 1 (channel_send) missing or different"),
+            ([first.replace("made=32", "made=1"), second], "pass", "refused call 1 (channel_send) missing or different"),
+            ([first, second.replace("made=32", "made=33")], "pass",
+             "refused call 2 (channel_receive) missing or different"),
+            ([first.replace("attempt=one", "attempt=old"), second], "pass",
+             "refused call 1 (channel_send) missing or different"),
+            ([first, second.replace(" ok", " fail")], "pass", "refused call 2 (channel_receive) missing or different"),
+            ([first, second, second], "pass", "extra refused call"),
+            (refused_good, "pass", "extra refused call"),
+            ([first, second], "restart", "refused call 3 (channel_send) missing or different"),
+            ([first, second] * 2, "restart", "restarted program kept its region"),
+            ([first, second], "linux", "extra refused call"),
+        ):
+            printed = dict(restart=([kill, *proc_good], console_file), linux=(linux, console_file + drawn))
+            proc, console = printed.get(mode, (proc_good, console_file))
+            self.assertEqual(judge(good, proc=proc, mode=mode, console=console, refused=lines), want, lines)
         # fos-u1uu5: its supervisor's eight records, in order, with the back-off between the two regions;
         # the judge names the first that differs. Any other boot reports none.
         def supervised(svc: list[str]) -> str | None:
@@ -2264,6 +2294,7 @@ class Lab06UnitTests(unittest.TestCase):
                           topology_lines=arm_topo, timer_lines=arm_timer if arch == "aarch64" else timer_good,
                           threads_lines=[threads_good(arch, 1)], programs_lines=[programs_good(arch, 1)],
                           proc_lines=[f"FOS_PROC:exit arch={arch} attempt=one {x86.LOADED_FACTS}"],
+                          refused_lines=[line.replace("arch=x86_64", f"arch={arch}") for line in refused_good[:2]],
                           console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line(arch, "one"))
             self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory, (sector, volume, part))
                              is None, verdict)
@@ -2272,6 +2303,7 @@ class Lab06UnitTests(unittest.TestCase):
                      acpi_lines=["FOS_ACPI:madt arch=aarch64 attempt=one at=none ok"],
                      judged=dict(verdict="passed", stages_passed=[]), argv=arm_argv, topology_lines=arm_topo,
                      proc_lines=[f"FOS_PROC:exit arch=aarch64 attempt=one {x86.LOADED_FACTS}"],
+                     refused_lines=[line.replace("arch=x86_64", "arch=aarch64") for line in refused_good[:2]],
                      console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line("aarch64", "one"))
         self.assertEqual(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                              (sector, volume, part)), "ACPI platform line on aarch64")

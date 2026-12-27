@@ -1542,6 +1542,34 @@ impl IpcRuntime {
         Ok((call_id, dispatch))
     }
 
+    /// The number and the bytes of the message that [`Self::channel_receive`] takes next. It
+    /// stays where it is, so that a caller can refuse it first. If it has no handles of its own,
+    /// taking it out after that allocates nothing and cannot fail. If no message waits, both
+    /// answer `None` as long as the peer can still send one, and `PeerClosed` when it has closed.
+    pub fn first_message(
+        &self,
+        receiver_ep: EndpointRef,
+    ) -> Result<Option<(u64, &[u8])>, ChannelError> {
+        let st = self.endpoint(receiver_ep)?;
+        if st.phase != EndpointPhase::Open {
+            return Err(ChannelError::PeerClosed);
+        }
+        self.ensure_not_fenced_tombstone(st.owner)?;
+        let Some(first) = st.queue.get(0) else {
+            let peer = self.endpoint(self.peer_endpoint_ref(receiver_ep)?)?;
+            if peer.phase != EndpointPhase::Open {
+                return Err(ChannelError::PeerClosed);
+            }
+            return Ok(None);
+        };
+        if first.meta.seq != st.next_recv_seq {
+            return Err(ChannelError::InvariantViolation(
+                "non-monotonic channel seq",
+            ));
+        }
+        Ok(Some((first.meta.seq, first.payload.as_slice())))
+    }
+
     /// Receive the next message on `receiver_ep`, installing transferred handles atomically.
     /// Installs handles BEFORE dequeuing or bumping `next_recv_seq` so OOM never drops a message!
     pub fn channel_receive(
@@ -1550,20 +1578,11 @@ impl IpcRuntime {
         budget: &mut AllocBudget,
     ) -> Result<Option<ReceivedMessage>, ChannelError> {
         let (owner_tid, expected_seq, first_handles_copy) = {
-            let st = self.endpoint(receiver_ep)?;
-            if st.phase != EndpointPhase::Open {
-                return Err(ChannelError::PeerClosed);
-            }
-            self.ensure_not_fenced_tombstone(st.owner)?;
-            if st.queue.is_empty() {
+            if self.first_message(receiver_ep)?.is_none() {
                 return Ok(None);
             }
+            let st = self.endpoint(receiver_ep)?;
             let first = &st.queue.as_slice()[0];
-            if first.meta.seq != st.next_recv_seq {
-                return Err(ChannelError::InvariantViolation(
-                    "non-monotonic channel seq",
-                ));
-            }
             let mut copy = FallibleVec::try_with_capacity(first.handles.len(), budget)
                 .map_err(|_| ChannelError::OutOfMemory)?;
             for &h in first.handles.as_slice() {

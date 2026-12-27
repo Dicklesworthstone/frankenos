@@ -1029,6 +1029,8 @@ def run_qemu_case(
                       if ln.lstrip(" \t").startswith("FOS_SVC:")],
         "route_lines": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                         if ln.lstrip(" \t").startswith("FOS_ROUTE:")],
+        "refused_lines": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                          if ln.lstrip(" \t").startswith("FOS_IPC:")],
         "timer_lines": deadline_lines(clean_out),
         "smp": smp_observations(raw_out),
         "threads_lines": threads_lines(clean_out),
@@ -1496,6 +1498,31 @@ def loaded_divergence(lines: list[str], arch: str, attempt: str, mode: str = "pa
     return None
 
 
+# fos-skwl8: in its first round of channels, the linked native program makes two calls that are refused
+# although a handle goes with them: a send that would carry the end where its message waits
+# (INVALID_ARGUMENT), and a receive with too little room (BUFFER_TOO_SMALL). It repeats the second.
+REFUSED_CALLS = (("channel_send", "1"), ("channel_receive", "3"))
+REFUSED_LINE = re.compile(r"FOS_IPC:refused arch=(\S+) attempt=(\S+) region=([1-9]\d*) made=(\d+) call=(\w+) "
+                          r"error=(\d+) ok")
+
+
+def refused_divergence(lines: list[str], arch: str, attempt: str, mode: str) -> str | None:
+    """Each run of that program reports its two refused calls, in a region of its own: one run in a
+    passing boot, two under `restart`. No other program makes such a call. Names the first line that
+    differs."""
+    runs = {"pass": 1, "restart": 2}.get(mode, 0)
+    rows = [REFUSED_LINE.fullmatch(line) for line in lines]
+    regions = [rows[n][3] if len(rows) > n and rows[n] else None for n in range(0, 2 * runs, 2)]
+    for n in range(2 * runs):
+        call, error = REFUSED_CALLS[n % 2]
+        if (n >= len(rows) or rows[n] is None
+                or rows[n].groups() != (arch, attempt, regions[n // 2], "32", call, error)):
+            return f"refused call {n + 1} ({call}) missing or different"
+    if len(rows) != 2 * runs:
+        return "extra refused call"
+    return None if len(set(regions)) == runs else "restarted program kept its region"
+
+
 # fos-u1uu5: init's supervisor decides that restart, and the guest prints each audit record it makes.
 # Logical time stands at the end of the fourth 4 ms worker slice until the back-off's interrupt.
 SUPERVISION = ("start", "ready", "fault", "closed", "grant", "restart", "ready", "stop")
@@ -1955,6 +1982,7 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
                        or acpi_divergence(res.get("acpi_lines", []), arch, attempt, argv)
                        or topology_divergence(res.get("topology_lines", []), arch, attempt, argv)
                        or loaded_divergence(res.get("proc_lines", []), arch, attempt, mode, res.get("program_facts"))
+                       or refused_divergence(res.get("refused_lines", []), arch, attempt, mode)
                        or (pair_divergence(res.get("svc_lines", []), res.get("route_lines", []), arch, attempt, mode)
                            if mode in PAIR_MODES else
                            supervision_divergence(res.get("svc_lines", []), arch, attempt, mode in SUPERVISED_MODES)
@@ -1975,6 +2003,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         return "supervision record in an unsupervised boot"
     if res.get("route_lines"):
         return "route event in a boot without a service"
+    if res.get("refused_lines"):
+        return "refused call in a boot that stops before it"
     if mode == "loaded":
         if len(required) != 2:
             return "invalid expectation"
@@ -2391,6 +2421,7 @@ def main() -> int:
                 "proc_lines": res["proc_lines"] if div is None else [],
                 "svc_lines": res["svc_lines"] if div is None else [],
                 "route_lines": res["route_lines"] if div is None else [],
+                "refused_lines": res["refused_lines"] if div is None else [],
                 "timer_lines": res["timer_lines"] if div is None else [],
                 "threads_lines": res["threads_lines"] if div is None else [],
                 "programs_lines": res["programs_lines"] if div is None else [],

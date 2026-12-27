@@ -656,11 +656,37 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   closes when no handle names it any more (`fos-7jp8h`). The messages that
   wait there go, with the handles that they carry, and that can close the
   end of another channel. The end of a service closes with the program's.
-  What a closed end has sent can still be read at the other one. With both
+  What a closed end has sent can still be read at the other one, and the next
+  receive there answers `PEER_CLOSED`. As long as the peer is open, a receive
+  that finds no message answers `WOULD_BLOCK`. With both
   ends closed the channel's place serves again, in the next generation, and
   nothing of the old channel works there. A program has `MAX_LOADED_CHANNELS`
   (8) at a time and gets `LIMIT_EXCEEDED` for one more. Before its first
   yield, the linked program makes, uses and closes 32, one after the other.
+  In each one it sends the sending end through the channel itself, receives it
+  and sends it once more. Then it closes the other end, and with that the
+  channel is gone.
+* A refused `channel_send` or `channel_receive` takes nothing (`fos-skwl8`). The
+  program still has the handle that it wanted to send, with all its rights.
+  The message stays the first one at its end, with the handle that it
+  carries. The same call succeeds once its cause is gone: with more memory, a
+  longer buffer, an address that the program may write, or a free entry in its
+  table. The bytes of the message may be in the buffer already. If the handle
+  was revoked on its way, one `channel_receive` answers `REVOKED`, and the
+  next one takes the message, with 0 for the handle. For each refused call that
+  a handle goes with, Frame prints `FOS_IPC:refused arch=<isa>
+  attempt=<attempt> region=<n> made=<n> call=<channel_send|channel_receive>
+  error=<n> ok`. `made` is how many channels the program has made until then, and
+  `error` is the number of the ABI error that it gets. The linked program has both
+  calls refused in its last round, so its lines show all 32 rounds.
+* A message can carry an end of a channel. While it waits, it may be the only
+  one that names this end. If messages could carry each other's ends in a
+  circle, nobody could ever read them, and no end of the circle would close.
+  So a send is refused with `INVALID_ARGUMENT` if the end that it carries leads
+  to the end where the message would wait: if it is that end, or if a message
+  that waits at it carries one that leads there. This holds even if the
+  program has another handle to one of them. So each end that no handle of the
+  program names, and no message that it can still reach, is closed.
 * At retirement Frame empties the program's table, restores its own block,
   flushes the TLB, then scrubs the window and checks it is zero. Nucleus cancels, drains,
   finalizes and closes the region, refunds it, and checks the tombstone: one
