@@ -1520,6 +1520,7 @@ pub struct HostedWitness {
     recovery_events: Vec<HostedRecoveryEvent>,
     recovered_torn_tail_bytes: u64,
     lost: BTreeMap<String, u64>,
+    doubtful_refusals: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1607,6 +1608,7 @@ impl HostedWitness {
                 recovery_events: Vec::new(),
                 recovered_torn_tail_bytes: 0,
                 lost: BTreeMap::new(),
+                doubtful_refusals: 0,
             };
             if !writable {
                 return Ok(log);
@@ -1855,6 +1857,7 @@ impl HostedWitness {
             recovery_events,
             recovered_torn_tail_bytes: torn_tail_bytes,
             lost: BTreeMap::new(),
+            doubtful_refusals: 0,
         })
     }
 
@@ -1929,8 +1932,10 @@ impl HostedWitness {
         let serving = self.serving.take();
         let taken = self.append(op_id, principal, WitnessKind::OpCommit, payload);
         self.serving = serving;
-        if taken.is_err() {
+        if let Err(e) = &taken {
             *self.lost.entry(method).or_default() += 1;
+            // The error is about this line. A gap that fails is `ChangesRefused`.
+            self.doubtful_refusals += u64::from(matches!(e, PlaneError::OutcomeUnknown(_)));
         }
         taken.is_ok()
     }
@@ -1938,6 +1943,11 @@ impl HostedWitness {
     /// How many refusals this log could not take, by method.
     pub(crate) fn lost(&self) -> &BTreeMap<String, u64> {
         &self.lost
+    }
+
+    /// How many of all refusals so far had a line that nobody could cut off at once.
+    pub(crate) fn doubtful_refusals(&self) -> u64 {
+        self.doubtful_refusals
     }
 
     /// Say in the log which refusals are missing from it. Until it takes that,

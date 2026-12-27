@@ -44,7 +44,7 @@ use crate::secrets::{
 use crate::session::{self, Caller, Introduced, MAX_APPROVAL_TTL_MS, Peer, Sessions};
 use crate::witness::{
     CutLine, HostedWitness, PlaneError, ProfileJail, REQUEST_DONE, Request, WitnessKind,
-    WitnessRecord, keep_cut, now_ms,
+    WitnessRecord, keep_cut, now_ms, request_in,
 };
 use crate::workflow::{
     EditKeyScope, ForkBranchRecord, LiveStores, Touched, WorkflowError, WorkspaceJail,
@@ -776,6 +776,27 @@ impl HostedState {
         logs.iter().flat_map(|log| log.lost().values()).sum()
     }
 
+    fn doubtful_refusals(&self) -> u64 {
+        let logs = [self.vault.witness(), self.identity.witness()];
+        logs.iter().map(|log| log.doubtful_refusals()).sum()
+    }
+
+    /// Why nobody can tell yet what became of this operation, or whether there is one.
+    /// Only the last line of a log can be uncertain. A power cut can remove it, or
+    /// leave one that this server has not taken in (`fos-a593e`).
+    fn doubt_about(&self, op_id: Option<&str>) -> Option<&str> {
+        self.logs().into_iter().find_map(|log| {
+            let why = log.unsettled()?;
+            let is_its_own = |op_id: &str| {
+                log.records().last().is_some_and(|last| {
+                    let begins = request_in(last);
+                    last.op_id == op_id || begins.is_some_and(|request| request.op_id == op_id)
+                })
+            };
+            op_id.is_none_or(is_its_own).then_some(why)
+        })
+    }
+
     /// The first change after this place in the log that has a beginning and no
     /// end. The request for an approval has no other end than its use.
     fn unfinished_since(&self, seq: u64) -> Option<&str> {
@@ -820,10 +841,29 @@ impl HostedState {
             ]);
             reply::set_meta(reply, "idempotency", key);
         }
-        if contract.name.starts_with("secret.") && !contract.repeats() {
-            reply::name_vault_queries(reply);
-        } else {
-            reply::name_status_query(reply, principal, &operation);
+        let evidence = reply.get("error").and_then(|e| e.get("evidence"));
+        let names_key = evidence.and_then(|e| e.get("key_id")).is_some();
+        match method {
+            Method::IdentityAuth | Method::IdentityBindAgent => {
+                reply::name_session_queries(reply, principal, &operation, contract.repeats());
+            }
+            // Without a key, the use of the approval is what nobody can tell.
+            Method::IdentityEnroll if names_key => reply::name_key_queries(
+                reply,
+                "`ok` means that the enrollment is in place, and UNKNOWN_KEY that nothing was enrolled",
+            ),
+            Method::IdentityDelegate if names_key => reply::name_key_queries(
+                reply,
+                "SELF_APPROVAL_FORBIDDEN means that the agent has this key, and UNKNOWN_KEY that it does not",
+            ),
+            Method::IdentityRevoke if names_key => reply::name_key_queries(
+                reply,
+                "KEY_REVOKED_AUTHORITATIVELY means that the key has ended, and `ok` or SELF_APPROVAL_FORBIDDEN that it still works",
+            ),
+            _ if contract.name.starts_with("secret.") && !contract.repeats() => {
+                reply::name_vault_queries(reply);
+            }
+            _ => reply::name_status_query(reply, principal, &operation),
         }
     }
 
@@ -1160,7 +1200,7 @@ impl HostedState {
         match ready {
             Ok(lock) => {
                 let before = self.witness.head_seq();
-                let lost = self.lost_refusals();
+                let (lost, doubtful) = (self.lost_refusals(), self.doubtful_refusals());
                 let mut outcome = self.dispatch_locked(
                     &lock,
                     surface,
@@ -1180,7 +1220,7 @@ impl HostedState {
                         reply::began(reply);
                     }
                     if self.lost_refusals() > lost {
-                        reply::unrecorded(reply);
+                        reply::unrecorded(reply, self.doubtful_refusals() > doubtful);
                     }
                     let op_id = open.unwrap_or(op_id);
                     self.sign_off(reply, principal, op_id, method);
@@ -1307,6 +1347,22 @@ impl HostedState {
                     ));
                 }
                 Some(receipt) => {
+                    // A power cut can still remove the line that has this answer.
+                    if let Some(why) = self.doubt_about(Some(op_id)) {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "OUTCOME_UNKNOWN",
+                            &format!(
+                                "the log has this operation, but its end is not certain, so nobody can tell yet whether it stays there. Nothing was done for this request: {why}"
+                            ),
+                            JsonValue::obj(vec![
+                                ("op_id", JsonValue::str_val(op_id)),
+                                ("effect_repeated", JsonValue::Bool(false)),
+                            ]),
+                        ));
+                    }
                     let mut out = match &receipt {
                         JsonValue::Object(m) => m.clone(),
                         _ => BTreeMap::new(),
@@ -1922,7 +1978,20 @@ impl HostedState {
                         ));
                     }
                 };
-                match self.operation_named(principal, target_op) {
+                let found = self.operation_named(principal, target_op);
+                if let Some(why) = self.doubt_about(found.as_ref().map(|op| &*op.op_id)) {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "REPORT_UNAVAILABLE",
+                        &format!(
+                            "nobody can tell yet, because the end of a log is not certain. Either the last known record there is about this operation, or no log has the operation. `fos doctor --json` says which log: {why}"
+                        ),
+                        JsonValue::Null,
+                    ));
+                }
+                match found {
                     Some(op) => {
                         if op.method == "workspace.edit" {
                             let target_path = op
@@ -8219,8 +8288,30 @@ impl HostedState {
             IdentityError::UntaggedDeclaredModel(_) => "UNTAGGED_DECLARED_MODEL",
             IdentityError::IncompleteAttribution(_) => "INCOMPLETE_ATTRIBUTION",
             IdentityError::Witness(_) => "WITNESS_ERROR",
+            IdentityError::OutcomeUnknown(_) => "OUTCOME_UNKNOWN",
         };
         (code, err.to_string())
+    }
+
+    /// A change of this key that was refused. If the log may have it all the same,
+    /// the refusal names the key, which shows later what became of it.
+    fn key_refusal(
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        key_id: &str,
+        err: IdentityError,
+    ) -> DispatchOutcome {
+        let evidence = match &err {
+            IdentityError::OutcomeUnknown(_) => {
+                JsonValue::obj(vec![("key_id", JsonValue::str_val(key_id))])
+            }
+            _ => JsonValue::Null,
+        };
+        let (code, msg) = Self::map_identity_err(err);
+        DispatchOutcome::Reply(Self::err_envelope(
+            request_id, posture, surface, code, &msg, evidence,
+        ))
     }
 
     fn handle_identity_enroll(
@@ -8299,17 +8390,7 @@ impl HostedState {
                     ]),
                 ))
             }
-            Err(err) => {
-                let (code, msg) = Self::map_identity_err(err);
-                DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    code,
-                    &msg,
-                    JsonValue::Null,
-                ))
-            }
+            Err(err) => Self::key_refusal(request_id, posture, surface, &approval_key_id, err),
         }
     }
 
@@ -8443,17 +8524,7 @@ impl HostedState {
                     ]),
                 ))
             }
-            Err(err) => {
-                let (code, msg) = Self::map_identity_err(err);
-                DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    code,
-                    &msg,
-                    JsonValue::Null,
-                ))
-            }
+            Err(err) => Self::key_refusal(request_id, posture, surface, new_key_id, err),
         }
     }
 
@@ -8498,17 +8569,7 @@ impl HostedState {
                     ("witness_anchor", JsonValue::str_val(&anchor)),
                 ]),
             )),
-            Err(err) => {
-                let (code, msg) = Self::map_identity_err(err);
-                DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    code,
-                    &msg,
-                    JsonValue::Null,
-                ))
-            }
+            Err(err) => Self::key_refusal(request_id, posture, surface, key_id, err),
         }
     }
 
@@ -12200,7 +12261,7 @@ mod approval_tests {
         ask_for(plane, id, nonce, ttl_ms, "config.commit", effect)
     }
 
-    fn ask_for(
+    pub(super) fn ask_for(
         plane: &mut Plane,
         id: &str,
         nonce: &str,
@@ -12243,7 +12304,12 @@ mod approval_tests {
         plane.call(asker(method), method, args)
     }
 
-    fn vote(plane: &mut Plane, who: &str, challenge: &JsonValue, approved: bool) -> String {
+    pub(super) fn vote(
+        plane: &mut Plane,
+        who: &str,
+        challenge: &JsonValue,
+        approved: bool,
+    ) -> String {
         let copy = |key| JsonValue::str_val(text(challenge, key));
         let args = vec![
             ("operation_id", copy("operation_id")),
@@ -12295,7 +12361,7 @@ mod approval_tests {
 
     /// What a caller is told. The approvals in memory have to be the ones that a
     /// restart would read from the log.
-    fn status(plane: &mut Plane, id: &str) -> &'static str {
+    pub(super) fn status(plane: &mut Plane, id: &str) -> &'static str {
         let args = vec![("operation_id", JsonValue::str_val(id))];
         let data = data(&plane.call("op", "approval.status", args));
         let replayed = ApprovalBroker::from_records(plane.state.witness.records()).unwrap();
@@ -13293,7 +13359,7 @@ mod approval_tests {
 /// (`fos-zckc7.15`). And no operation id stops the server (`fos-zckc7.16`).
 #[cfg(test)]
 mod recorded_tests {
-    use super::approval_tests::{introduce, words};
+    use super::approval_tests::{ask_for, introduce, status, vote, words};
     use super::lease_tests::{Plane, code, dice};
     use super::*;
     use crate::witness::DiskStep::{Cut, Sync, SyncDir, Write};
@@ -14897,6 +14963,253 @@ mod recorded_tests {
                 "{step:?}: {syncs} for {end} records"
             );
         }
+        plane.remove();
+    }
+
+    /// The log of the identities may have the record of a call, and nobody can cut it
+    /// off. The refusal says so, the approval stays used up, and what the refusal names
+    /// tells later what the log has. If the record is surely not there, nothing was
+    /// written, and the approval can be used (`fos-a593e`).
+    #[test]
+    fn fos_a593e_a_call_that_the_log_may_have_says_so() {
+        const LOG: &str = "identity-witness.log";
+        const HOUR_MS: i64 = 3_600_000;
+        let [unknown, agents, over] = [
+            "UNKNOWN_KEY",
+            "SELF_APPROVAL_FORBIDDEN",
+            "KEY_REVOKED_AUTHORITATIVELY",
+        ];
+        let delegate = [
+            ("delegator_key_id", "l"),
+            ("new_key_id", "k2"),
+            ("agent_principal", "bob"),
+            ("pubkey_fp", "f5"),
+        ];
+        let key_of = |id: &str| words(&[("key_id", id)]);
+        // The key that the refusal asks about, and the answers without and with the
+        // record. The two calls without a key start a session and need no approval.
+        let begun = "UnresolvedAfterDurableIntent";
+        let calls: [(&str, Args, Option<&str>, [&str; 2]); 5] = [
+            (
+                "identity.enroll",
+                words(&PEOPLE),
+                Some("a"),
+                [unknown, "ok"],
+            ),
+            (
+                "identity.delegate",
+                words(&delegate),
+                Some("k2"),
+                [unknown, agents],
+            ),
+            ("identity.revoke", key_of("k"), Some("k"), [agents, over]),
+            (
+                "identity.auth",
+                key_of("l"),
+                None,
+                ["no session", "a session"],
+            ),
+            ("identity.bind-agent", bind("m"), None, ["NotFound", begun]),
+        ];
+        let wrote = |reply: &JsonValue| {
+            let wrote = reply.get("error").and_then(|e| e.get("wrote")).cloned();
+            wrote.and_then(|w| w.as_str().map(str::to_owned)).unwrap()
+        };
+        // Do what the refusal says, as somebody who reads only its last command.
+        let answer = |plane: &mut Plane, command: &str| {
+            let words_of: Vec<&str> = command.split(' ').collect();
+            match words_of[..] {
+                ["fos", "identity", "may-approve", id] => {
+                    code(&plane.call(NET, "identity.may-approve", key_of(id))).to_owned()
+                }
+                ["fos", "op", "status", who, name] => {
+                    let shown = plane.call(who, "op.reconcile", vec![("op_id", text(name))]);
+                    let status = shown.get("data").and_then(|data| data.get("status"));
+                    let status = status.and_then(JsonValue::as_str);
+                    status.unwrap_or_else(|| code(&shown)).to_owned()
+                }
+                ["fos", "doctor", "--json"] => {
+                    data(&plane.call(NET, "plane.doctor", vec![]));
+                    let mut log = plane.state.identity.witness().records().iter();
+                    let session = text("identity.authenticate");
+                    match log.any(|r| r.payload.get("method") == Some(&session)) {
+                        true => "a session".to_owned(),
+                        false => "no session".to_owned(),
+                    }
+                }
+                _ => panic!("{command}"),
+            }
+        };
+        let mut replies = 0;
+        for (method, args, key, [without, with]) in calls {
+            let mut plane = Plane::new(&format!("doubt-{}", method.replace('.', "-")));
+            if method != "identity.enroll" {
+                with_secret_and_key(&mut plane);
+            }
+            let file = plane.root.join(LOG);
+            // The use of an approval has a record before that of the call.
+            let first = usize::from(key.is_some());
+            for id in ["one", "two"] {
+                let mut args = args.clone();
+                if key.is_some() {
+                    let asked = ask_for(&mut plane, id, id, HOUR_MS, method, args.clone());
+                    assert_eq!(vote(&mut plane, "bob", &data(&asked), true), "ok");
+                    args.push(("approval_op_id", text(id)));
+                }
+                let spent = |plane: &mut Plane, expected: &str, at: &str| {
+                    if key.is_some() {
+                        assert_eq!(status(plane, id), expected, "{method} {id}: {at}");
+                    }
+                };
+                for step in [Write, Sync] {
+                    fail_after(first, &[step]);
+                    let reply = plane.call(NET, method, args.clone());
+                    assert!(all_failed(), "{method}: {reply:?}");
+                    assert_eq!(code(&reply), "WITNESS_ERROR", "{method}: {reply:?}");
+                    assert_eq!(wrote(&reply), "none", "{method}: {reply:?}");
+                    spent(&mut plane, "ready", "surely not recorded");
+                    replies += 1;
+                }
+
+                let before = fs::read(&file).unwrap();
+                fail_after(first, &[Sync, Cut]);
+                let reply = plane.call(NET, method, args.clone());
+                assert!(all_failed(), "{method}: {reply:?}");
+                assert_eq!(code(&reply), "OUTCOME_UNKNOWN", "{method}: {reply:?}");
+                assert_eq!(wrote(&reply), "unknown", "{method}: {reply:?}");
+                replies += 1;
+                let error = reply.get("error").unwrap();
+                let fix = error.get("fix").and_then(JsonValue::as_array).unwrap();
+                let says = fix[fix.len() - 1].get("rationale").unwrap();
+                let says = says.as_str().unwrap();
+                let fix = fix.iter().map(|step| step.get("command").unwrap());
+                let fix: Vec<&str> = fix.map(|step| step.as_str().unwrap()).collect();
+                assert_eq!(fix[0], "fos doctor --json", "{method}");
+                let last = fix[fix.len() - 1];
+                // What the last query answers as long as nobody can tell.
+                let not_yet = match key {
+                    Some(key) => {
+                        assert_eq!(last, format!("fos identity may-approve {key}"));
+                        // It says what each of the two answers means.
+                        for meant in [without, with] {
+                            assert!(says.contains(meant), "{method}: {meant}: {says}");
+                        }
+                        Some("AUTHORITY_UNAVAILABLE")
+                    }
+                    None if method == "identity.auth" => None,
+                    None => {
+                        let status = format!("fos op status {NET} op_");
+                        assert!(last.starts_with(&status), "{fix:?}");
+                        Some("REPORT_UNAVAILABLE")
+                    }
+                };
+                let steps = 1 + usize::from(not_yet.is_some());
+                assert_eq!(fix.len(), steps, "{method}: {fix:?}");
+                let found = fs::read(&file).unwrap();
+                assert!(found.starts_with(&before) && found.len() > before.len());
+
+                // The disk still refuses, so nobody can tell yet.
+                fail(&[Cut]);
+                let doctor = data(&plane.call(NET, "plane.doctor", vec![]));
+                assert!(all_failed(), "{method}");
+                let logs = doctor.get("logs").and_then(|logs| logs.get("not_writable"));
+                let logs = logs.and_then(JsonValue::as_array).unwrap();
+                assert_eq!(logs.len(), 1, "{method}: {logs:?}");
+                assert_eq!(logs[0].get("store"), Some(&text(LOG)), "{method}");
+                if let Some(not_yet) = not_yet {
+                    fail(&[Cut]);
+                    assert_eq!(answer(&mut plane, last), not_yet, "{method}");
+                    assert!(all_failed(), "{method}");
+                }
+                assert_eq!(fs::read(&file).unwrap(), found, "{method}");
+
+                if id == "one" {
+                    // The same server can cut the record off, so nothing happened.
+                    assert_eq!(answer(&mut plane, last), without, "{method}");
+                    let now = fs::read(&file).unwrap();
+                    assert!(now.starts_with(&before) && !now.starts_with(&found));
+                    spent(&mut plane, "spent", "cut off later");
+                    continue;
+                }
+                // It stops before that. The next server finds the record, or not. As
+                // long as its disk does not take that line either, a power cut can
+                // still remove it. The other two logs are opened first. Then this one
+                // and the view fail, both at the start and at the next request.
+                if let Some(not_yet) = not_yet {
+                    fail_after(2, &[Write; 4]);
+                    plane.restart();
+                    assert_eq!(answer(&mut plane, last), not_yet, "{method}");
+                    assert!(all_failed(), "{method}");
+                }
+                plane.restart();
+                assert_eq!(answer(&mut plane, last), with, "{method}");
+                spent(&mut plane, "spent", "found by the next server");
+                fs::write(&file, &before).unwrap();
+                plane.restart();
+                assert_eq!(answer(&mut plane, last), without, "{method}");
+                spent(&mut plane, "spent", "not found by the next server");
+            }
+            data(&plane.call(NET, method, args));
+            plane.remove();
+        }
+        println!("IDENTITY_IN_DOUBT|calls=5|replies={replies}");
+        assert_eq!(replies, 5 * 2 * 3);
+
+        // A refusal stands, whatever became of its own record. While the log is in
+        // doubt, it takes no further line, so the second one is surely not there.
+        let mut plane = Plane::new("doubt-refusal");
+        with_secret_and_key(&mut plane);
+        for (steps, recorded, warned) in [
+            (&[Sync, Cut][..], JsonValue::Null, "REFUSAL_RECORD_UNKNOWN"),
+            (&[Cut], JsonValue::Bool(false), "REFUSAL_NOT_RECORDED"),
+        ] {
+            fail(steps);
+            let reply = plane.call(NET, "identity.auth", key_of("a"));
+            assert!(all_failed(), "{reply:?}");
+            assert_eq!(code(&reply), "KEY_ROLE_FORBIDDEN", "{reply:?}");
+            assert_eq!(wrote(&reply), "none", "{reply:?}");
+            let evidence = reply.get("error").and_then(|e| e.get("evidence"));
+            let found = evidence.and_then(|e| e.get("recorded"));
+            assert_eq!(found, Some(&recorded), "{reply:?}");
+            let warnings = reply.get("warnings").and_then(JsonValue::as_array).unwrap();
+            let codes = warnings.iter().filter_map(|warning| warning.get("code"));
+            assert!(codes.eq([&text(warned)]), "{reply:?}");
+        }
+        plane.remove();
+
+        // The record of a vote is also its answer. As long as a power cut can remove
+        // that line, neither the query nor the same request again confirms the vote.
+        let mut plane = Plane::new("doubt-vote");
+        with_secret_and_key(&mut plane);
+        let revoke = "identity.revoke";
+        let asked = ask_for(&mut plane, "o", "n", HOUR_MS, revoke, key_of("k"));
+        let asked = data(&asked);
+        let copy = |key| asked.get(key).unwrap().clone();
+        let ballot = vec![
+            ("operation_id", copy("operation_id")),
+            ("signed_challenge_digest", copy("canonical_digest")),
+            (
+                "presented_compensation_summary",
+                copy("compensation_summary"),
+            ),
+            ("presence_nonce", copy("presence_nonce")),
+            ("approved", JsonValue::Bool(true)),
+        ];
+        let query = format!("fos op status bob {}", reply::operation_ref("bob", "once"));
+        for refused in [&[Sync, Cut][..], &[Write]] {
+            fail(refused);
+            let reply = send(&mut plane, "bob", "once", "approval.vote", ballot.clone());
+            assert!(all_failed(), "{reply:?}");
+            assert_eq!(code(&reply), "OUTCOME_UNKNOWN", "{reply:?}");
+            assert_eq!(wrote(&reply), "unknown", "{reply:?}");
+        }
+        fail(&[Write]);
+        assert_eq!(answer(&mut plane, &query), "REPORT_UNAVAILABLE");
+        assert!(all_failed());
+        // Now the disk takes the line, and the vote counts once.
+        assert_eq!(answer(&mut plane, &query), "Committed");
+        let again = data(&send(&mut plane, "bob", "once", "approval.vote", ballot));
+        assert_eq!(again.get("replayed"), Some(&JsonValue::Bool(true)));
         plane.remove();
     }
 

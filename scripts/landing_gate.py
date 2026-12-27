@@ -1678,6 +1678,7 @@ ISOLATED = {
                 "bus::recorded_tests::fos_1hy83_dry_run_refuses_every_method_without_preview_and_touches_nothing",
                 "bus::recorded_tests::fos_hvqp0_1_a_change_refutes_a_certificate",
                 "bus::recorded_tests::fos_3uuir_a_repeated_request_acts_once",
+                "bus::recorded_tests::fos_a593e_a_call_that_the_log_may_have_says_so",
                 "bus::recorded_tests::fos_zckc7_20_no_effect_comes_before_its_record",
                 "bus::recorded_tests::fos_zckc7_23_a_restore_syncs_as_often_for_a_long_log",
                 "bus::recorded_tests::fos_hvqp0_1_what_no_record_explains_is_not_certified",

@@ -272,7 +272,10 @@ pub enum IdentityError {
     KeyRevokedAuthoritatively(String),
     DelegatedKeyRevokedBeforeBind(String),
     ConsoleRecoveryKeyForbiddenRemotely,
-    RecoveryEpochMismatch { expected: u64, observed: u64 },
+    RecoveryEpochMismatch {
+        expected: u64,
+        observed: u64,
+    },
     SelfApprovalForbidden,
     KeyRoleForbidden(String),
     AuthorityUnavailable(String),
@@ -280,11 +283,29 @@ pub enum IdentityError {
     UntaggedDeclaredModel(String),
     IncompleteAttribution(String),
     Witness(String),
+    /// The log may have the record of the call (`fos-a593e`).
+    OutcomeUnknown(String),
+}
+
+impl IdentityError {
+    /// Why a record failed, and whether the log can have it all the same.
+    fn not_recorded(e: PlaneError) -> Self {
+        match e {
+            PlaneError::OutcomeUnknown(why) => Self::OutcomeUnknown(why),
+            e => Self::Witness(e.to_string()),
+        }
+    }
 }
 
 impl fmt::Display for IdentityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::OutcomeUnknown(why) => write!(
+                f,
+                "this may or may not be recorded, ask what became of it before you retry: {why}"
+            ),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 
@@ -519,7 +540,10 @@ impl IdentityAuthority {
                         )));
                     }
                     if self.keys.contains_key(&key_id)
-                        || self.keys.values().any(|k| k.pubkey_fingerprint == pubkey_fp)
+                        || self
+                            .keys
+                            .values()
+                            .any(|k| k.pubkey_fingerprint == pubkey_fp)
                     {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness replay: duplicate delegated key `{key_id}` or fingerprint"
@@ -860,7 +884,7 @@ impl IdentityAuthority {
         let rec = self
             .witness
             .append(&op_id, actor, WitnessKind::OpCommit, JsonValue::obj(fields))
-            .map_err(|e| IdentityError::Witness(e.to_string()))?;
+            .map_err(IdentityError::not_recorded)?;
         self.next_op_seq = self.next_op_seq.saturating_add(1);
         Ok(rec.record_hash)
     }
@@ -1016,8 +1040,17 @@ impl IdentityAuthority {
 
     /// §22.10: Login key may NEVER grant itself approval authority, and a revoked
     /// approval key MUST be refused authoritatively!
+    ///
+    /// This is also how a caller learns what became of a change of this key whose
+    /// record the log may have. So nobody gets an answer before that is certain
+    /// (`fos-a593e`).
     pub fn may_approve(&mut self, key_id: &str) -> Result<(), IdentityError> {
         self.require_healthy()?;
+        if let Some(reason) = self.witness.unsettled() {
+            return Err(IdentityError::AuthorityUnavailable(format!(
+                "the end of the log is not certain, so this key may have changed: {reason}"
+            )));
+        }
         let key = self
             .keys
             .get(key_id)

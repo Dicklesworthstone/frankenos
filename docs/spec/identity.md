@@ -34,6 +34,20 @@
 * **Console recovery key offered remotely (`fos-6165`):** Fails closed (`ConsoleRecoveryKeyForbiddenRemotely`) over remote transport; permitted only on `LocalConsole` with matching epoch.
 * **Untagged declared model in response payload:** Rejected by `assert_no_untagged_declared_model` contract check.
 * **Login key attempting self-approval or enrollment replay:** Fails closed (`SelfApprovalForbidden`, `EnrollmentAlreadyConsumed`).
+* **The log may have the record of a call (`fos-a593e`):** The disk took the record of `identity.enroll`, `identity.delegate`, `identity.revoke`, `identity.auth` or `identity.bind-agent`, the sync failed, and the line could not be cut off again. The call fails with `OUTCOME_UNKNOWN`, `wrote` is `unknown`, and an approval of it stays used up. If the line could be cut off, nothing happened: the call fails with `WITNESS_ERROR`, `wrote` is `none`, and the approval can be used again.
+  * Each following request without `dry_run` tries again to cut the line off. Once that works, the call did not happen. If the server stops before that, the next server reads the log and shows what it says.
+  * `fix` first names `fos doctor --json`, which says whether the end of the log is certain. For a change of the keys it then names `fos identity may-approve KEY` and says how to read the answer. If that query refuses a key that exists, it leaves a record of the refusal, as always.
+
+    | Call | It happened | It did not happen |
+    |---|---|---|
+    | `identity.enroll` | `ok` | `UNKNOWN_KEY` |
+    | `identity.delegate` | `SELF_APPROVAL_FORBIDDEN`: an agent has this key | `UNKNOWN_KEY` |
+    | `identity.revoke` | `KEY_REVOKED_AUTHORITATIVELY` | `ok` or `SELF_APPROVAL_FORBIDDEN`: the key still works |
+
+  * As long as the end of the log is not certain, that query answers `AUTHORITY_UNAVAILABLE` for every key, also for one whose end a new server has read: a power cut can still remove that line.
+  * For `identity.bind-agent`, `fix` names `fos op status`. As long as the end of a log is not certain, it answers `REPORT_UNAVAILABLE` for the operation of the last record that the server knows there and for one that no log has. This holds for the operations of every method.
+  * No query shows a session of `identity.auth`. The log may keep one, but nobody was told its number, so the caller asks for a new one.
+  * If the record of a refusal is what the log may have, the refusal stands, and its reply has `recorded=null` in `evidence` and the warning `REFUSAL_RECORD_UNKNOWN`.
 
 ## Nerve interface
 

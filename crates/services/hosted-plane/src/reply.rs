@@ -557,8 +557,22 @@ pub(crate) fn add_to_message(reply: &mut JsonValue, more: &str) {
 }
 
 /// The refusal stands, but no log has it. Whoever reads the reply is the only one
-/// who knows about it until the log can say how many it lost (`fos-zckc7.7`).
-pub fn unrecorded(reply: &mut JsonValue) {
+/// who knows about it until the log can say how many it lost (`fos-zckc7.7`). With
+/// `doubt`, the log may have it, and nobody can tell yet (`fos-a593e`).
+pub fn unrecorded(reply: &mut JsonValue, doubt: bool) {
+    let (recorded, code, why) = if doubt {
+        (
+            JsonValue::Null,
+            "REFUSAL_RECORD_UNKNOWN",
+            "The log may have this refusal or not, because its end is not certain",
+        )
+    } else {
+        (
+            JsonValue::Bool(false),
+            "REFUSAL_NOT_RECORDED",
+            "This refusal is not in the log, because the log takes no records now",
+        )
+    };
     let JsonValue::Object(fields) = reply else {
         return;
     };
@@ -568,14 +582,10 @@ pub fn unrecorded(reply: &mut JsonValue) {
             *evidence = JsonValue::Object(BTreeMap::new());
         }
         if let JsonValue::Object(evidence) = evidence {
-            evidence.insert("recorded".into(), JsonValue::Bool(false));
+            evidence.insert("recorded".into(), recorded);
         }
     }
-    warn(
-        reply,
-        "REFUSAL_NOT_RECORDED",
-        "This refusal is not in the log, because the log takes no records now",
-    );
+    warn(reply, code, why);
 }
 
 /// Say what went wrong beside an answer that stands (Appendix D.1).
@@ -593,13 +603,23 @@ pub fn warn(reply: &mut JsonValue, code: &str, message: &str) {
 /// An unknown outcome names the question that settles it, never a repeat. The
 /// caller's own name goes into the command only when it needs no quoting.
 pub fn name_status_query(reply: &mut JsonValue, principal: &str, operation: &str) {
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b);
-    let nameable = !principal.starts_with('-') && principal.bytes().all(plain);
-    if nameable {
+    if let Some(query) = status_query(principal, operation) {
+        ask_instead(reply, vec![query]);
+    }
+}
+
+fn status_query(principal: &str, operation: &str) -> Option<JsonValue> {
+    needs_no_quotes(principal).then(|| {
         let line = format!("fos op status {principal} {operation}");
         let why = "Ask what became of this operation. Do not send it again";
-        ask_instead(reply, vec![command(&line, why)]);
-    }
+        command(&line, why)
+    })
+}
+
+fn needs_no_quotes(word: &str) -> bool {
+    // A shell reads `=` in a special way only at the front. Fingerprints have it, and `+`.
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._:@/-+=".contains(&b);
+    !word.starts_with(['-', '=']) && word.bytes().all(plain)
 }
 
 /// The same for a call of the vault whose name no log keeps, so nobody can ask for
@@ -611,6 +631,50 @@ pub fn name_vault_queries(reply: &mut JsonValue) {
         command("fos doctor --json", log),
         command("fos secret list", vault),
     ];
+    ask_instead(reply, queries);
+}
+
+const IDENTITY_LOG: &str =
+    "While `logs.not_writable` names identity-witness.log, nobody can tell yet";
+
+/// The same for a change of a key whose record the log of the identities may have
+/// (`fos-a593e`). The key that the refusal names shows what became of it, and
+/// `answers` says how to read that.
+pub fn name_key_queries(reply: &mut JsonValue, answers: &str) {
+    let evidence = reply.get("error").and_then(|error| error.get("evidence"));
+    let key = evidence.and_then(|evidence| evidence.get("key_id")?.as_str());
+    let queries = match key.filter(|key| needs_no_quotes(key)) {
+        Some(key) => {
+            let line = format!("fos identity may-approve {key}");
+            let why = format!("After that, {answers}. Do not send the call again before");
+            vec![
+                command("fos doctor --json", IDENTITY_LOG),
+                command(&line, &why),
+            ]
+        }
+        None => {
+            let why = format!(
+                "{IDENTITY_LOG}. After that, ask `fos identity may-approve` about the key of this call: {answers}"
+            );
+            vec![command("fos doctor --json", &why)]
+        }
+    };
+    ask_instead(reply, queries);
+}
+
+/// The same for a call that starts a session. The log keeps the name of only some of
+/// these (`named`). No query shows the session itself.
+pub fn name_session_queries(reply: &mut JsonValue, principal: &str, operation: &str, named: bool) {
+    let status = named.then(|| status_query(principal, operation)).flatten();
+    let queries = match status {
+        Some(status) => vec![command("fos doctor --json", IDENTITY_LOG), status],
+        None => {
+            let why = format!(
+                "{IDENTITY_LOG}. After that, ask for a new session: nobody was told the number of this one"
+            );
+            vec![command("fos doctor --json", &why)]
+        }
+    };
     ask_instead(reply, queries);
 }
 
@@ -713,6 +777,7 @@ mod tests {
         // Warnings. They have no class, because the answer stands.
         "RECEIPT_NOT_RECORDED",
         "REFUSAL_NOT_RECORDED",
+        "REFUSAL_RECORD_UNKNOWN",
         "REQUEST_NOT_COMPARED",
         "VAULT_CLOSED_NOT_RECORDED",
         // What the shadow run says about a reply of the old service.
@@ -925,5 +990,24 @@ mod tests {
         }
         assert_eq!(ask("LEASE_CONFLICT", "alice"), ["fos lease list"]);
         assert!(ask("IO_ERROR", "alice").is_empty());
+
+        // A key is named under the same rule, and only if the outcome is unknown.
+        let queries = |code, key| {
+            let evidence = JsonValue::obj(vec![("key_id", JsonValue::str_val(key))]);
+            let mut reply = refusal(JsonValue::obj(vec![]), code, "no", evidence);
+            name_key_queries(&mut reply, "that says it");
+            let fix = reply.get("error").and_then(|e| e.get("fix")).unwrap();
+            let fix = fix.as_array().unwrap();
+            let says = |step: &JsonValue| step.to_canonical_string().contains("that says it");
+            assert!(fix.last().is_none_or(says), "{fix:?}");
+            fix.len()
+        };
+        for plain in ["k-1", "SHA256:a/b+c="] {
+            assert_eq!(queries("OUTCOME_UNKNOWN", plain), 2, "{plain}");
+        }
+        for hostile in ["a b", "$(a)", "-k", "=k", "a\nb"] {
+            assert_eq!(queries("OUTCOME_UNKNOWN", hostile), 1, "{hostile}");
+        }
+        assert_eq!(queries("IO_ERROR", "k-1"), 0);
     }
 }
