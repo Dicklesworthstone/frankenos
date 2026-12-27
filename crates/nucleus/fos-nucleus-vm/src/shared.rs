@@ -2785,7 +2785,13 @@ impl<H: Hardware> VmCore<H> {
             len,
             alloc,
             &mut |hardware, frame, first, part| {
-                hardware.read(frame, first, &mut into[part]);
+                // `each_page` cuts `len`, so the part is there. An index could panic by its types,
+                // and that would count for the stack of every kernel thread.
+                let into = into.get_mut(part);
+                debug_assert!(into.is_some());
+                if let Some(into) = into {
+                    hardware.read(frame, first, into);
+                }
             },
         )
     }
@@ -2808,7 +2814,11 @@ impl<H: Hardware> VmCore<H> {
             len,
             alloc,
             &mut |hardware, frame, first, part| {
-                hardware.write(frame, first, &from[part]);
+                let from = from.get(part);
+                debug_assert!(from.is_some());
+                if let Some(from) = from {
+                    hardware.write(frame, first, from);
+                }
             },
         )
     }

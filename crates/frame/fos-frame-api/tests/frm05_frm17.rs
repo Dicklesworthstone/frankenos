@@ -1289,4 +1289,13 @@ fn fos_gmu0o_3_3_bytes_of_a_page_are_where_they_belong() {
             assert!(back[len..].iter().all(|&byte| byte == 0xEE));
         }
     }
+
+    // Nothing is behind the page, neither to write nor to read.
+    write_bytes(&page, PAGE - 9, &[7; 24]);
+    let mut back = [0xEE; 24];
+    read_bytes(&page, PAGE - 9, &mut back);
+    assert_eq!((&back[..9], &back[9..]), (&[7; 9][..], &[0xEE; 15][..]));
+    write_bytes(&page, PAGE + 3, &[9; 24]);
+    read_bytes(&page, PAGE + 3, &mut back);
+    assert_eq!((&back[..9], &back[9..]), (&[7; 9][..], &[0xEE; 15][..]));
 }

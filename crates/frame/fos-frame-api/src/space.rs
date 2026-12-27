@@ -4,7 +4,6 @@
 //! back to the pool while a processor can still reach it, even if that decision is wrong. The lab and
 //! both architectures run this code, each over its own [`Machine`].
 
-use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 
 use crate::mmu::Perm;
@@ -951,38 +950,58 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
     }
 }
 
-/// The words that hold `len` bytes from `at` on: for each the number, its first byte of them, and which
-/// of the bytes these are.
-fn parts(at: usize, len: usize) -> impl Iterator<Item = (usize, usize, Range<usize>)> {
-    let end = at + len;
-    (at / 8..end.div_ceil(8)).map(move |word| {
-        let (first, last) = (at.max(word * 8), end.min(word * 8 + 8));
-        (word, first % 8, first - at..last - at)
-    })
+/// So many of `len` bytes from `at` on are in a word that begins before them.
+fn head(at: usize, len: usize) -> usize {
+    len.min((8 - at % 8) % 8)
 }
 
-/// Read bytes. They need not all be from one moment.
+/// Read bytes. They need not all be from one moment. What would lie behind the page is not read.
+///
+/// Nothing here can panic. The core calls this through a pointer, and the way to a panic would count for
+/// the stack of every kernel thread.
 pub fn read_bytes(page: &Words, at: usize, into: &mut [u8]) {
-    for (word, first, bytes) in parts(at, into.len()) {
-        let from = page[word].load(Relaxed).to_le_bytes();
-        let into = &mut into[bytes];
-        into.copy_from_slice(&from[first..first + into.len()]);
+    let words = page.iter().skip(at / 8);
+    let mut words = words.map(|word| word.load(Relaxed).to_le_bytes());
+    let (first, rest) = into.split_at_mut(head(at, into.len()));
+    let (whole, last) = rest.as_chunks_mut();
+    for (into, from) in first.iter_mut().zip(words.by_ref().flatten().skip(at % 8)) {
+        *into = from;
+    }
+    for (into, from) in whole.iter_mut().zip(words.by_ref()) {
+        *into = from;
+    }
+    for (into, from) in last.iter_mut().zip(words.flatten()) {
+        *into = from;
     }
 }
 
-/// Write bytes, and leave the others in the same words to whoever changes them meanwhile.
+/// Write bytes, and leave the others in the same words to whoever changes them meanwhile. Nothing is
+/// written behind the page, and nothing here can panic.
 pub fn write_bytes(page: &Words, at: usize, from: &[u8]) {
-    for (word, first, bytes) in parts(at, from.len()) {
-        let from = &from[bytes];
+    let mut words = page.iter().skip(at / 8);
+    let (first, rest) = from.split_at(head(at, from.len()));
+    let (whole, last) = rest.as_chunks();
+    let part = |word: &AtomicU64, before: usize, from: &[u8]| {
         let (mut new, mut own) = ([0; 8], [0; 8]);
-        new[first..first + from.len()].copy_from_slice(from);
-        own[first..first + from.len()].fill(0xFF);
-        let (new, own) = (u64::from_le_bytes(new), u64::from_le_bytes(own));
-        if own == u64::MAX {
-            page[word].store(new, Relaxed);
-        } else {
-            page[word].update(Relaxed, Relaxed, |old| old & !own | new);
+        let places = new.iter_mut().zip(&mut own).skip(before);
+        for ((new, own), from) in places.zip(from) {
+            (*new, *own) = (*from, 0xFF);
         }
+        let (new, own) = (u64::from_le_bytes(new), u64::from_le_bytes(own));
+        word.update(Relaxed, Relaxed, |old| old & !own | new);
+    };
+    if !first.is_empty()
+        && let Some(word) = words.next()
+    {
+        part(word, at % 8, first);
+    }
+    for (from, word) in whole.iter().zip(words.by_ref()) {
+        word.store(u64::from_le_bytes(*from), Relaxed);
+    }
+    if !last.is_empty()
+        && let Some(word) = words.next()
+    {
+        part(word, 0, last);
     }
 }
 
