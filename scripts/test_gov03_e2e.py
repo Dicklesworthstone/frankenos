@@ -13,7 +13,7 @@ Invocation:
 Exit codes:
   0  every frozen case executed and matched expectations
   1  any case failed, leaked a canary, or mutated the repository lock
-  2  required files unavailable / incomplete run
+  2  required files unavailable, or the cases that ended are not exactly PLANNED_CASES
 """
 
 from __future__ import annotations
@@ -40,6 +40,46 @@ PLAN_FILE = ROOT / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_constellation as cc  # noqa: E402
+
+# The cases of the end-to-end run in their order, step 1 first. A run that drops, adds, doubles or
+# reorders one did not run.
+PLANNED_CASES = (
+    "clean-live-repo-check",
+    "ucr19-ledger-report",
+    "missing-plan-project-rejected",
+    "unclassified-candidate-project-rejected",
+    "missing-owner-or-role-rejected",
+    "removed-nested-crate-and-changed-alias-probe",
+    "removed-nested-crate-and-changed-alias-baseline-lock",
+    "sibling-checkout-path-dep-rejected",
+    "patch-crates-io-sibling-path-rejected",
+    "unlinked-admitted-commit-honesty-rejected",
+    "unproven-ucr-closure-rejected",
+    "mixed-image-duplicate-asupersync-only",
+    "mixed-image-external-raptorq-only",
+    "converged-image-control",
+    "unclassified-and-forbidden-c-instance",
+    "missing-lock-unavailable-exit-2",
+    "unproven-ucr-verification-rejected",
+    "linked-closure-second-asupersync",
+    "linked-closure-second-raptorq",
+    "linked-closure-other-revision",
+    "linked-closure-without-lock-file",
+    "linked-closure-c-compiler-through-stacker",
+    "linked-closure-blake3-not-pure",
+    "clean-fixture-repeat",
+)
+
+
+def plan_gap(ended: list[tuple[int, str]]) -> str | None:
+    """Says how the ended (step, case) pairs differ from PLANNED_CASES, or None if they do not."""
+    planned = list(enumerate(PLANNED_CASES, start=1))
+    if ended == planned:
+        return None
+    missing = [pair for pair in planned if pair not in ended]
+    foreign = [pair for pair in ended if pair not in planned]
+    twice = sorted({pair for pair in ended if ended.count(pair) > 1})
+    return f"{len(planned)} cases planned, {len(ended)} ended; missing {missing}, not planned {foreign}, twice {twice}"
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +280,19 @@ class Gov03UnitTests(unittest.TestCase):
             _, err_nan = cc._load_json_probe(nan_p, "candidate_inventory")
             self.assertIsNotNone(err_nan)
             self.assertEqual(err_nan["code"], "InvalidProbeJson")
+
+        # 5. Only a run of exactly the planned cases counts. Equal headline counts are not enough.
+        ended = list(enumerate(PLANNED_CASES, start=1))
+        self.assertIsNone(plan_gap(ended))
+        for changed in (
+            [],
+            ended[:-1],
+            ended + ended[-1:],
+            ended[:-1] + ended[:1],
+            ended[:-1] + [(len(ended), "another-case")],
+            [ended[1], ended[0], *ended[2:]],
+        ):
+            self.assertIsNotNone(plan_gap(changed), changed)
 
     def test_the_closures_linked_in_this_tree_hold(self) -> None:
         """The landing gate runs only these unit tests, so this one judges the tree's own lock files."""
@@ -1051,10 +1104,13 @@ def run_e2e_suite(events_path: Path | None) -> int:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
+    gap = plan_gap([(ev["step"], ev["case"]) for ev in events])
     summary = {
         "run": run_id,
         "tree": tree,
-        "status": "passed" if not failures else "failed",
+        "status": "failed" if failures else "did-not-run" if gap else "passed",
+        "plan_gap": gap,
+        "cases_planned": len(PLANNED_CASES),
         "cases_total": len(events),
         "cases_passed": len(events) - len(failures),
         "cases_failed": len(failures),
@@ -1064,7 +1120,7 @@ def run_e2e_suite(events_path: Path | None) -> int:
         "failures": failures,
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if not failures else 1
+    return 1 if failures else 2 if gap else 0
 
 
 def main(argv: list[str] | None = None) -> int:
