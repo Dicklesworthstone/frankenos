@@ -2876,7 +2876,7 @@ consumers = ["LAB.10"]
 issue_urls = ["https://github.com/Dicklesworthstone/asupersync/issues/98"]
 summary = "A kernel-profile annex to the formal semantics covering forced finalization, vector budgets and carve-time priority, so that the reference model and the formal models cite upstream rule names"
 fallback = "gate-blocked-unless-explicit-plan-fallback"
-producer_commit = "48af8f9ca3b7da32841d5606b4847377984ebae4"
+producer_commit = "d40eb08be2186ce1873e7bea71fda8ae56b1d1e3"
 producer_lock_sha256 = "6fffde5c326d1e26f0bcdcf4594e8f7cebe70b17b3dd582a7b5228e43df39bc3"
 producer_evidence = "fos-2wjgr closed: upstream rule names mapped to M1/M2 inputs and enforced in check_lab10; over-carve, priority increase attempt and expired drain replayed on fos-reference with seeded defects caught; G0 refusal (K9) distinguished from G1 forced retirement (NUC.20). Upstream crate-level runtime test tracked separately on asupersync-fos-ucr-21-vjz."
 
