@@ -188,6 +188,63 @@ impl FfsCoreVolume {
         ))
     }
 
+    /// The maximum regular-file size this volume allows (`blocks * 4096`).
+    pub fn max_file_bytes(&self) -> u64 {
+        u64::from(self.blocks) * (crate::device::BLOCK_SIZE as u64)
+    }
+
+    /// Stage a regular-file truncation to `len` bytes for one verdict.
+    /// Refuses directories, missing files, reserved names, and lengths above `max_file_bytes()`.
+    pub fn prepare_truncate(
+        &mut self,
+        cx: &Cx,
+        path: &str,
+        len: u64,
+    ) -> Result<Prepared, FfsdError> {
+        self.running()?;
+        let limit = self.max_file_bytes();
+        if len > limit {
+            return Err(FfsdError::Io(format!(
+                "{path}: truncate length {len} exceeds volume limit {limit}"
+            )));
+        }
+        let mut scope = self
+            .fs
+            .begin_publication_scope(cx, RequestOp::Write)
+            .map_err(|e| refusal(path, e))?;
+        let ino = match self.stage_truncate(cx, scope.request(), path, len) {
+            Ok(ino) => ino,
+            Err(refused) => {
+                self.fs
+                    .abandon_publication_scope(cx, scope)
+                    .map_err(|e| refusal(path, e))?;
+                return Err(refused);
+            }
+        };
+        self.requests += 1;
+        let key = PublicationKey {
+            request_id: self.requests,
+            slot_generation: 1,
+        };
+        let frozen = self
+            .fs
+            .prepare_publication(cx, scope, key, &[])
+            .map_err(|e| refusal(path, e))?;
+        Ok(Prepared {
+            frozen,
+            inodes: vec![ino],
+        })
+    }
+
+    /// Truncate an existing regular file to `len` bytes, publish it, and make it durable.
+    pub fn truncate(&mut self, path: &str, len: u64) -> Result<u32, FfsdError> {
+        let cx = self.request_cx();
+        let prepared = self.prepare_truncate(&cx, path, len)?;
+        let inodes = self.publish(prepared)?;
+        self.sync()?;
+        Ok(inodes[0])
+    }
+
     /// Stage `changes`, in order, for one verdict. If one of them fails, none is staged.
     pub fn prepare(&mut self, cx: &Cx, changes: &[Change<'_>]) -> Result<Prepared, FfsdError> {
         self.running()?;
@@ -266,6 +323,34 @@ impl FfsCoreVolume {
         let inodes = self.publish(prepared)?;
         self.sync()?;
         Ok(inodes[0])
+    }
+
+    fn stage_truncate(
+        &self,
+        cx: &Cx,
+        scope: &mut RequestScope,
+        path: &str,
+        len: u64,
+    ) -> Result<u32, FfsdError> {
+        let fs = &self.fs;
+        let refused = |e: FfsError| refusal(path, e);
+        let (dir, name) = place(path, |d, n| FsOps::lookup(fs, cx, scope, d, n))?;
+        let file = match FsOps::lookup(fs, cx, scope, dir, name) {
+            Ok(found) if found.kind == FileType::RegularFile => found,
+            Ok(found) if found.kind == FileType::Directory => {
+                return Err(refused(FfsError::IsDirectory));
+            }
+            Ok(_) => {
+                return Err(FfsdError::Io(format!("`{path}` is not a regular file")));
+            }
+            Err(e) => return Err(refused(e)),
+        };
+        let req = SetAttrRequest {
+            size: Some(len),
+            ..SetAttrRequest::default()
+        };
+        FsOps::setattr(fs, cx, scope, file.ino, &req).map_err(refused)?;
+        narrow("inode", file.ino.0)
     }
 
     fn stage(

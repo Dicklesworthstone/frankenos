@@ -100,3 +100,19 @@ allowed_receipt_states = [
     "Unknown",
     "NoEffect",
 ]
+
+[sto10_crash_corpus]
+description = "Frozen STO.10 G1 journaled ext4 crash-cut corpus (fos-iyxc, fos-zhab, fos-vt0q, plan §18.12)"
+workload_count = 4
+workload_names = [
+    "create_write_fsync_unsynced",
+    "rename_over_existing_and_cross_dir",
+    "truncate_shrink_extend_append",
+    "unlink_recreate_and_folders",
+]
+corpus_digest = "blake3:a15a31ac154841c101dd69a22e1dd11266e60e53f8f81212ce96a7e1b99f92a8"
+min_numbered_cuts = 100
+max_exhaustive_writes_per_group = 12
+large_group_sample_size = 32
+sample_seed = "0x5701000a"
+sampled_scope = "flush groups with >12 pending 4 KiB writes sample subsets deterministically; all numbered writes/flushes, all groups <=12 writes, all 7 inner 512 B sector tears, isolated write-kind drops, and replay-crash cuts run exhaustively"

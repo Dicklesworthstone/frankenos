@@ -1879,6 +1879,7 @@ ISOLATED = {
             "tests/sto07.rs": ("test", "sto07", "sto07"),
             "tests/sto08.rs": ("test", "sto08", "sto08"),
             "tests/sto10.rs": ("test", "sto10", "sto10"),
+            "tests/sto10_journal.rs": ("test", "sto10_journal", "sto10_journal"),
             "tests/sto14.rs": ("test", "sto14", "sto14"),
             "tests/sto15.rs": ("test", "sto15", "sto15"),
         },
@@ -1982,6 +1983,13 @@ ISOLATED = {
                 "failed_sync_stops_ext4_volume_reports_outcome_unknown_and_writes_nothing_at_shutdown",
                 "fsck_validate_matches_e2fsck_on_all_served_crash_cuts",
                 "fsck_validate_refuses_e2fsck_rejected_corruptions_and_accepts_linux_deleted_inodes",
+            ],
+            "sto10_journal": [
+                "fos_iyxc_truncate_works_and_refuses_dir_missing_and_over_limit",
+                "fos_iyxc_ffscore_open_replay_drop_1000_rss_stays_bounded",
+                "fos_iyxc_journaled_crash_campaign_w1_to_w4_with_tears_and_replay_cuts",
+                "fos_zhab_journaled_corpus_matches_frozen_spec_and_catches_tampering",
+                "fos_iyxc_seeded_mistakes_fail_for_their_own_reasons",
             ],
             "sto14": [
                 "fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced",

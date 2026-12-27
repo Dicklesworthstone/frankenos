@@ -46,6 +46,20 @@
   2. `fos-iyxc`: exhaustively cut after EVERY numbered write and flush (plus journal-data / marker / home-sector permutations); verify 100% of cuts satisfy all 6 crash-contract clauses; prove omitting a single cut fails coverage!
   3. `fos-8het`: simulate lost primary flush with same-device replica (must reject durability credit!) vs independent-device replica (must recover committed prefix cleanly!).
   4. `fos-vt0q`: two clean-fixture E2E attempts verify determinism, zero omitted cuts, and rejection of all negative controls.
+* **The journaled image (`crates/services/ffsd/tests/sto10_journal.rs`, `Hosted`).** The cases above cut the
+  older `Ext4JournalVolume`. This campaign cuts the disk below `FfsCoreVolume`, the volume that `ffsd` serves: an
+  ext4 image with a JBD2 journal.
+  1. **Corpus:** four workloads in `[sto10_crash_corpus]` of `registries/thresholds.toml`, with their digest and the
+     sampling limits. A workload that is missing or changed does not match the row.
+  2. **Cuts:** after every numbered write and flush. Between two flushes, writes may reach the disk in any
+     combination: all combinations up to 12 writes, and beyond that a sample whose size and seed the row fixes. One
+     write may be torn at each 512-byte sector. A second cut is made at each point while the journal is replayed.
+  3. **Judges:** `e2fsck -fn` and `debugfs` read each distinct recovered image, and what they see must equal what
+     `FfsCoreVolume` serves. The six clauses are checked against the operations that were issued and synced.
+     Without these two programs the campaign did not run, and the test fails.
+  4. **Replay:** `FOS_STO10_REPLAY=<workload>:<cut>` runs one cut. A name that selects no cut fails.
+  5. **Not covered:** extended attributes, preallocation, hard links, and a mount by a Linux kernel. Three of the
+     workloads sync after each operation, so only the first has several unsynced changes at a cut.
 
 ## Open questions
 
