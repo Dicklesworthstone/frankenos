@@ -4,7 +4,8 @@
 
 use fos_fuzz::each;
 use fos_fuzz::nuc03::{
-    Kind, Oracle, Outcome, Plant, Scene, Slip, Tally, churn, flood, hold, nap, race, roam,
+    Kind, Oracle, Outcome, Plant, Scene, Slip, Tally, churn, flood, hold, judge_answers, nap, race,
+    roam,
 };
 use fos_fuzz::nuc03_smp::{
     DEFAULT_SMP_CPU_COUNTS, DEFAULT_SMP_LAB_SEEDS, run_nuc03_smp_fault_controls,
@@ -87,7 +88,7 @@ fn sound(
 ) -> Tally {
     let mut total = Tally::default();
     for (seed, run) in each(0..seeds, campaign).into_iter().enumerate() {
-        let run = run.unwrap();
+        let run = run.unwrap_or_else(|error| panic!("{name} seed {seed}: {error}"));
         assert_eq!(run.first, None, "{name} seed {seed}: {:?}", run.tally);
         total.add(&run.tally);
         *total.counts.entry("completed seed").or_default() += 1;
@@ -320,7 +321,7 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
         let mut total = Tally::default();
         let runs = each(0..seeds, |seed| race(seed, scene, Slip::None));
         for (seed, run) in runs.into_iter().enumerate() {
-            let run = run.unwrap();
+            let run = run.unwrap_or_else(|error| panic!("{scene:?}, seed {seed}: {error}"));
             assert_eq!(run.fault, None, "{scene:?}, seed {seed}");
             total.add(&run.tally);
         }
@@ -349,9 +350,15 @@ fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
                 "region left half clean while its CPU sleeps",
             ]
         };
-        for class in ["switch", "thread that changes its CPU", "no free slot"]
-            .iter()
-            .chain(changes)
+        for class in [
+            "switch",
+            "thread that changes its CPU",
+            "no free slot",
+            "call that fits its thread",
+            "call beside another one for its thread",
+        ]
+        .iter()
+        .chain(changes)
         {
             let seen = total.counts.get(class).copied().unwrap_or(0);
             assert_ne!(seen, 0, "{scene:?}: no seed reached {class:?}");
@@ -368,7 +375,7 @@ fn fos_dej1_lab_holders_of_locks_do_not_wait_for_weaker_threads() {
     let mut total = Tally::default();
     let runs = each(0..192, |seed| race(seed, Scene::Holders, Slip::None));
     for (seed, run) in runs.into_iter().enumerate() {
-        let run = run.unwrap();
+        let run = run.unwrap_or_else(|error| panic!("seed {seed}: {error}"));
         assert_eq!(run.fault, None, "seed {seed}");
         total.add(&run.tally);
     }
@@ -379,9 +386,19 @@ fn fos_dej1_lab_holders_of_locks_do_not_wait_for_weaker_threads() {
 }
 
 /// Each rule of the observer has to find, by its own words, the mistake that was planted for it. In
-/// other seeds another rule can come first.
+/// other seeds another rule can come first. The rule for the calls about a thread also has to refuse
+/// each kind of wrong answer in histories that are written by hand.
 #[test]
 fn fos_8jmrg_lab_race_catches_each_planted_mistake() {
+    let mut refused = Vec::new();
+    for (answer, right_fits, wrong_refused) in judge_answers() {
+        assert!(right_fits, "{answer}: the right answer does not fit");
+        assert!(wrong_refused, "{answer}: the wrong answer is not refused");
+        refused.push(answer);
+    }
+    if let Ok(run) = std::env::var("FOS_NUC03_RUN") {
+        println!("wake {run} answers-refused {}", refused.join(" "));
+    }
     let planted = [
         (Scene::Mixed, Slip::Kick, "sleeps"),
         (Scene::Holders, Slip::Busy, "waits for the slot"),
@@ -394,10 +411,16 @@ fn fos_8jmrg_lab_race_catches_each_planted_mistake() {
         (Scene::Mixed, Slip::Help, "is not clean"),
         (Scene::Mixed, Slip::Unsaid, "left a second time"),
         (Scene::Mixed, Slip::Kept, "has generation"),
+        (Scene::Mixed, Slip::Unheard, "does not fit"),
+        (Scene::Mixed, Slip::Twice, "does not fit"),
         (Scene::Crowd, Slip::Clock, "waited"),
     ];
     for (scene, slip, words) in planted {
-        let run = |seed| race(seed, scene, slip).unwrap().fault;
+        let run = |seed| {
+            let run = race(seed, scene, slip);
+            run.unwrap_or_else(|error| panic!("{slip:?}, seed {seed}: {error}"))
+                .fault
+        };
         let found = (0..32)
             .find_map(|seed| Some((seed, run(seed).filter(|fault| fault.contains(words))?)))
             .unwrap_or_else(|| panic!("nobody found {slip:?}"));

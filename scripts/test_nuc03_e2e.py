@@ -147,20 +147,30 @@ CLEANUPS = {
     "AtOnce": "a thread waits", "Unpaid": "a thread waits",
     "Unhanded": "late", "TooEarly": "before it is clean",
 }
+# The count with which a thread reads its wakes or goes to sleep, and the one that the calls about it give.
+FITS = (r"(?P<thread>[0-9]+) does not fit at (?P<moment>[0-9]+): CPU (?P<cpu>[0-9]+) says "
+        r"(?:Reads\((?P<count>[0-9]+)\)|Blocks\((?P<blocks>[0-9]+), true\)|Blocks\((?P<refused>[0-9]+), false\)), "
+        r"expected \{Expected \{ life: Runs\([0-9]+\), wakes: (?P<wakes>[0-9]+), time: [A-Za-z]+ \}.*")
+# Each named field goes into the report: whose thread, slot, generation, region or time it was.
 RACES = {
-    "Kick": r"(?:[0-9]+ is ready while CPU [0-9]+|region [0-9]+(?: of CPU [0-9]+)? "
-            r"is not clean while (?:its )?CPU [0-9]+) sleeps[,.].*",
-    "Busy": r"[0-9]+ holds a lock and waits for the slot of [0-9]+\..*",
-    "Switched": r"CPU ([0-9]+) loads [0-9]+ while CPU ([0-9]+) has its registers",
-    "Seen": r"[0-9]+ sleeps and has [1-9][0-9]* letters\..*",
-    "Slot": r"([0-9]+) threads of group [0-9]+ run, cap Some\(([0-9]+)\)",
-    "Grant": r"granted and run \(([0-9]+), ([0-9]+)\), left or billed \(([0-9]+), ([0-9]+)\)",
-    "Mask": r"CPU [0-9]+ went for ([0-9]+) locks at once",
-    "Rest": r"region [0-9]+ is not clean while its CPU [0-9]+ sleeps\..*",
-    "Help": r"region [0-9]+ of CPU [0-9]+ is not clean, and no CPU that sleeps is called\..*",
-    "Clock": r"[0-9]+ waited [1-9][0-9]* dispatches",
-    "Unsaid": r"slot \([0-9]+, [0-9]+, [0-9]+\) is left a second time: Ok\([0-9]+\)",
-    "Kept": r"[0-9]+ has generation ([0-9]+) of slot [0-9]+, after ([0-9]+) of [0-9]+",
+    "Kick": r"(?:(?P<thread>[0-9]+) is ready|region (?P<region>[0-9]+) of CPU (?P<home>[0-9]+) is not clean) "
+            r"while CPU (?P<cpu>[0-9]+) sleeps[,.].*",
+    "Busy": r"(?P<holder>[0-9]+) holds a lock and waits for the slot of (?P<occupant>[0-9]+)\..*",
+    "Switched": r"CPU (?P<cpu>[0-9]+) loads (?P<thread>[0-9]+) while CPU (?P<owner>[0-9]+) has its registers",
+    "Seen": r"(?P<thread>[0-9]+) sleeps and has (?P<letters>[1-9][0-9]*) letters\..*",
+    "Slot": r"with (?P<thread>[0-9]+) in slot Some\(\((?P<slot>[0-9]+), (?P<generation>[0-9]+)\)\), "
+            r"(?P<run>[0-9]+) threads of group (?P<group>[0-9]+) run, cap Some\((?P<cap>[0-9]+)\)",
+    "Grant": r"granted and run \((?P<granted>[0-9]+), (?P<run>[0-9]+)\), "
+             r"left or billed \((?P<left>[0-9]+), (?P<billed>[0-9]+)\)",
+    "Mask": r"CPU (?P<cpu>[0-9]+) went for (?P<locks>[0-9]+) locks at once",
+    "Rest": r"region (?P<region>[0-9]+) of CPU (?P<home>[0-9]+) is not clean while CPU (?P<cpu>[0-9]+) sleeps\..*",
+    "Help": r"region (?P<region>[0-9]+) of CPU (?P<home>[0-9]+) is not clean, and no CPU that sleeps is called\..*",
+    "Clock": r"(?P<thread>[0-9]+) waited (?P<waited>[1-9][0-9]*) dispatches",
+    "Unsaid": r"slot \((?P<group>[0-9]+), (?P<slot>[0-9]+), (?P<generation>[0-9]+)\) of (?P<thread>[0-9]+) "
+              r"is left a second time: Ok\((?P<called>[0-9]+)\)",
+    "Kept": r"(?P<thread>[0-9]+) has generation (?P<generation>[0-9]+) of slot (?P<slot>[0-9]+), "
+            r"after (?P<after>[0-9]+) of (?P<last>[0-9]+)",
+    "Unheard": FITS, "Twice": FITS,
 }
 CONTROLS = {
     FINALIZERS[1]: set(STORMS), LAB[4]: JUDGES, LAB[6]: set(RACES),
@@ -266,7 +276,10 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
         "case": "concurrent-cpu-ports",
         "unit": "fos-8jmrg",
         "tests": SHARED,
-        "seeded_controls": (),
+        "seeded_controls": (
+            "said-before-saved", "switch-not-said", "one-slot-more", "SchedError::DuplicateId",
+            "SchedError::InvalidThread", "SchedError::OutOfMemory",
+        ),
         "expected": "unique thread and slot ownership across dispatch, blocking, register transfer and exit",
     },
     {
@@ -280,7 +293,7 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
         "case": "idle-cpus-ready-threads-and-free-slots",
         "unit": "fos-62ijz",
         "tests": IDLE,
-        "seeded_controls": (),
+        "seeded_controls": ("calls-unanswered", "call-unanswered"),
         "expected": "one call for each ready thread that an idle CPU may take, and none among CPUs without a slot",
     },
     {
@@ -358,6 +371,11 @@ OBSERVATIONS = {
         "double_queued": r"passed=false double_queue_violations=[1-9][0-9]*",
         "unlocked_shared_counter": r"passed=false work=16/16 counter=(?:[0-9]|1[0-5])",
     },
+    # Each kind of answer about a thread that is wrong once in a history written by hand.
+    LAB[6]: {"answers-refused": "unborn spawn-twice given one-cpu kept taken count count-elsewhere blocks-elsewhere "
+                                "blocks wake-seen asleep no-limit-asleep needs-no-inbox lives grant-in-time "
+                                "full-inbox exits ended grant-too-late ends-twice reaped-early gone no-limit "
+                                "spent-elsewhere throttled throttled-wake spent granted spent-twice beside"},
 }
 # Worked out by hand from docs/spec/sched.md. A list per scheduler has Scheduler first, SchedCore second.
 DEJ1, HTX4, GRU5, PRI2 = (
@@ -432,8 +450,81 @@ OBSERVATIONS |= {
     OWN_LOCKS: {
         # At every step of CPU 0 the other CPU took turns, and it never had to wait for a lock.
         "own-locks": r"\[{0}\] None".format(", ".join(
-            rf'\("{step}", [1-9][0-9]*\)' for step in ("spawn", "tick", "sleep and wake", "tick again", "exit"))),
+            rf'\("{step}", [1-9][0-9]*\)' for step in (
+                "spawn", "tick", "sleep and wake", "tick again", "exit", "steal", "reap", "balance"))),
+        # A thief holds the queue from which it takes. Only the CPU that is robbed waits for it.
+        "robbed": re.escape('Some("steal")'),
         "lock-in-common": re.escape('Some("spawn")'),
+        "two-queues": re.escape("LockOrder(LockContextRefused(RunQueue(1)))"),
+        "stale-timer": re.escape("Some(StaleHandle) Some(StaleHandle)"),
+    },
+    FROZEN_NUC03_TESTS[4]: {
+        f"{what}-{kind}": re.escape("Some(DuplicateTicketDebit)")
+        for what in ("closed-twice", "paid-twice") for kind in ("Whole", "Shared")
+    },
+    # CPUs are bits in a set of calls: 2 is CPU 1, 4 is CPU 2, 16 is CPU 4, 36 are CPUs 2 and 5.
+    SHARED[0]: {
+        # Six threads without a cap, four with one slot, six with two. Each writes its registers four times,
+        # and each pair passes a turn on eight times.
+        "registers": re.escape(str([[4] * 6, [4] * 4, [4] * 6])),
+        "turns": re.escape(str([[8] * 3, [8] * 2, [8] * 3])),
+        # Nobody is ready, in the table, in a slot or in the count of the group.
+        "left": re.escape(str([[0] * 4] * 3)),
+        # The group pays for what its threads ran, and every ns that was granted has come.
+        "time": re.escape(str([(0, 0)] * 3)),
+    },
+    SHARED[1]: {
+        "early-wake": re.escape("Ok(None) None"),
+        "switch-not-said": re.escape("Some(WrongState)"),
+        "looks-too-early": re.escape("[None, None, None, None]"),
+        "read": re.escape("[7, 7]"),
+        "said-before-saved": re.escape("Some(0)"),
+    },
+    # What the first CPU saw, and then what the second saw.
+    SHARED[2]: {
+        "claim-and-seat": re.escape("[(true, 0), (false, 1)]"),
+        "sleeps-then-woken": re.escape("(None, Ok(Some(0)))"),
+        "woken-then-sleeps": re.escape("(Ok(None), Some(1))"),
+        "leaves-then-wants": re.escape("(0, Some(2))"),
+        "wants-then-leaves": re.escape("(None, 2)"),
+    },
+    SHARED[3]: {
+        "one-slot": re.escape("[(Some(1), 0), (None, 0), (None, 0)]"),
+        "passed-on": re.escape("2 (Some(4), 4) (Some(3), 0)"),
+        "held-queue": re.escape("Some((None, Some(1))) Some(2)"),
+    },
+    SHARED[4]: {
+        "last-slot": re.escape(str([1] * 12)),
+        "one-slot-more": re.escape(str([2] * 12)),
+    },
+    # 54 threads go, and each time five others are there.
+    SHARED[5]: {"found-twice-gone": "270 270 54"},
+    SHARED[6]: {
+        "refused": re.escape("Some(OutOfMemory) Some(1)"),
+        "ran": re.escape(str([*range(2, 18)])),
+    },
+    IDLE[0]: {
+        "sleeps-then-called": re.escape("(None, 2)"),
+        "free-then-found": re.escape("(0, Some(1))"),
+    },
+    IDLE[1]: {
+        # As long as nobody answers: each thread that waits, and the first idle CPU of its node.
+        "calls-unanswered": re.escape("[(1, 1), (2, 5)]"),
+        "calls-answered": re.escape("[]"),
+        "two-nodes": re.escape("[36, 4]"),
+        "one-call": re.escape("[16, 16]"),
+        "leased": re.escape("[(Some(1), None, 0), (None, None, 0)]"),
+        "offer-without-memory": re.escape("2 Some(1)"),
+        "hidden-wake": re.escape("Some(1) Some(2)"),
+    },
+    IDLE[2]: {
+        # Two idle CPUs call each other at most once each. The free slot calls one of them, which has a thread.
+        "full-group": r"[0-2] None 1",
+        "free-slot": r"0 Some\(1\)|1 Some\(2\)",
+        "call-unanswered": re.escape("[(1, 2)]"),
+        "call-answered": re.escape("Some(1) []"),
+        # One of the two is called, it takes the thread, and then nothing waits.
+        "two-helpers": re.escape("1 Some(1) []"),
     },
 }
 # Reuse the independent Appendix C expectations for the same test subjects.
@@ -451,19 +542,19 @@ SEEDS = {
 }
 
 
-def expected_samples(test: str) -> set[str]:
-    keys = set(OBSERVATIONS.get(test, {})) | set(G1.get(test, {}))
-    keys.update(CONTROLS.get(test, ()))
-    keys.update(SEEDS.get(test, {}))
-    if test == FINALIZERS[0]:
-        keys.update(("cleanup", "cleanup-full"))
-    if test in (FINALIZERS[5], FINALIZERS[7]):
-        keys.update(("cpus-1", "cpus-4"))
-    return keys
+def expected_samples(test: str) -> dict[str, str]:
+    """What the test has to say: a pattern for each value, or in words what `planted` and `campaign` ask for."""
+    samples = OBSERVATIONS.get(test, {}) | G1.get(test, {})
+    samples |= {name: "the planted mistake is found by its own check" for name in sorted(CONTROLS.get(test, ()))}
+    samples |= {name: f"{seeds} seeds without a fault that reach each class"
+                for name, seeds in SEEDS.get(test, {}).items()}
+    floors = {FINALIZERS[0]: ("cleanup", "cleanup-full"), FINALIZERS[5]: ("cpus-1", "cpus-4"),
+              FINALIZERS[7]: ("cpus-1", "cpus-4")}
+    return samples | {name: "seeds without a fault, each count above its floor" for name in floors.get(test, ())}
 
 
 def planted(test: str, line: str) -> tuple[str, str] | None:
-    """Keep the seed and check that fired. Raw diagnostics never leave the runner."""
+    """Keep the seed, the check that fired and the numbers that it names. The line itself is not kept."""
     if test == FINALIZERS[6]:
         match = re.fullmatch(r"Simulated control ([A-Za-z]+): ([14]) CPUs, seed (1?[0-9]), (.+)", line)
         words = CLEANUPS.get(match[1]) if match else None
@@ -497,24 +588,36 @@ def planted(test: str, line: str) -> tuple[str, str] | None:
     if name not in RACES or int(seed) >= 32:
         return None
     fault = re.fullmatch(RACES[name], detail)
-    if not fault or any(len(field) > 20 for field in fault.groups()):
+    # `Unsaid` names CPUs as a set of up to 128 bits.
+    if not fault or any(len(field or "") > 39 for field in fault.groups()):
         return None
-    if name == "Grant":
-        # A lost refill may also strand a sleeper. Only the accounting
-        # oracle establishes that time actually went missing.
-        granted, ran, accounted, billed = map(int, fault.groups())
-        if granted <= accounted or ran != billed:
+    n = {field: int(number) for field, number in fault.groupdict().items() if number}
+    # A lost refill may also strand a sleeper. Only the accounting
+    # oracle establishes that time actually went missing.
+    if name == "Grant" and (n["granted"] <= n["left"] or n["run"] != n["billed"]):
+        return None
+    if name == "Mask" and n["locks"] <= 1:
+        return None
+    if name == "Slot" and n["run"] <= n["cap"]:
+        return None
+    if name == "Switched" and n["cpu"] == n["owner"]:
+        return None
+    if name == "Kept" and n["generation"] != n["after"] + 1:
+        return None
+    # The CPU of the region sleeps, and nobody has told it.
+    if name == "Rest" and n["home"] != n["cpu"]:
+        return None
+    # A wake that nobody told the scheduler leaves its count too low, and one too many too high. A thread that may
+    # not sleep although its count is right was woken once more than anybody says.
+    if name in ("Unheard", "Twice"):
+        if "refused" in n:
+            too_low, too_high = False, n["refused"] == n["wakes"]
+        else:
+            count = n.get("count", n.get("blocks"))
+            too_low, too_high = count < n["wakes"], count > n["wakes"]
+        if not (too_low if name == "Unheard" else too_high):
             return None
-        return name, f"seed {seed} missing {granted - accounted} ns"
-    if name == "Mask" and int(fault[1]) <= 1:
-        return None
-    if name == "Slot" and int(fault[1]) <= int(fault[2]):
-        return None
-    if name == "Switched" and int(fault[1]) == int(fault[2]):
-        return None
-    if name == "Kept" and int(fault[1]) != int(fault[2]) + 1:
-        return None
-    return name, f"seed {seed}"
+    return name, " ".join((f"seed {seed}", *(f"{field} {number}" for field, number in n.items())))
 
 
 def unique_tally(pairs: list[tuple[str, int]]) -> dict[str, int]:
@@ -589,7 +692,8 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
         if name == "roam":
             due.extend(("thread sent where its group runs", "thread sent where its group has none"))
     if test == LAB[5]:
-        due.extend(("thread that changes its CPU", "no free slot"))
+        due.extend(("thread that changes its CPU", "no free slot",
+                    "call that fits its thread", "call beside another one for its thread"))
         if name == "race, Mixed":
             due.extend((
                 "wake before the block", "call that goes straight on", "call that waits for a dispatch",
@@ -735,12 +839,11 @@ def list_binary_tests(bin_path: Path) -> tuple[int, list[str]]:
 
 def run_single_test(
     bin_path: Path, test_name: str, canary: str, run: str
-) -> tuple[int, str, str, int, bool]:
+) -> tuple[int, str, str]:
     env = os.environ.copy()
     env["FOS_NUC03_CANARY"] = canary
     env["FOS_NUC03_RUN"] = run
     env["FOS_G1_RUN"] = run
-    t0 = time.monotonic()
     proc = subprocess.run(
         [str(bin_path), "--exact", test_name, "--show-output"],
         cwd=str(ROOT),
@@ -749,11 +852,9 @@ def run_single_test(
         check=False,
         timeout=900 if test_name in LAB or test_name in FINALIZERS else 120,
     )
-    elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
-    leaked = canary in out or canary in err
-    return proc.returncode, out, err, elapsed_ms, leaked
+    return proc.returncode, out, err
 
 
 def parse_passed_one(stdout: str, test_name: str, total: int) -> bool:
@@ -776,6 +877,38 @@ def parse_passed_one(stdout: str, test_name: str, total: int) -> bool:
         and [line for line in lines if line.startswith("---- ")] in ([], [f"---- {test_name} stdout ----"])
         and re.fullmatch(summary, lines[-1]) is not None
     )
+
+
+def plain(text: str) -> str:
+    """Words of a test for the report: one line of printable ASCII, not long, and only the last part of a
+    path. A path with a blank in it keeps what stands between the blank and its next slash."""
+    text = re.sub(r"/(?:[^/\s'\"`]+/)+", ".../", re.sub(r"[^ -~]", " ", text))
+    return " ".join(text.split())[:400]
+
+
+def panicked(output: str) -> dict[str, Any]:
+    """What the first failing check says: its place, the two values that differ, and of a campaign the seed, the
+    oracle, the step and the CPU. Only for output without the canary."""
+    found = re.search(
+        r"^thread '[^'\n]*'(?: \([0-9]+\))? panicked at (?:[^\n]*/)?(\w+/\w+\.rs:[0-9]+):[0-9]+:\n"
+        r"(.*?)(?=^note: |^stack backtrace:|^thread '|^---- |^failures:|\Z)",
+        output, re.M | re.S,
+    )
+    if not found:
+        return {}
+    body = found[2]
+    words, _, values = body.partition("\n  left: ")
+    said: dict[str, Any] = {"at": found[1], "said": plain(words)}
+    if values:
+        left, _, right = values.partition("\n right: ")
+        said |= {"left": plain(left), "right": plain(right)}
+    if seed := re.search(r"\bseed ([0-9]{1,20})\b", words):
+        said["seed"] = int(seed[1])
+    if first := re.search(
+        r"\bDivergence \{ oracle: ([A-Za-z]+), step: ([0-9]{1,20}), cpu: ([0-9]{1,20}), detail: ", body,
+    ):
+        said |= {"oracle": first[1], "step": int(first[2]), "cpu": int(first[3])}
+    return said
 
 
 def zero_results(stdout: str, total: int) -> bool:
@@ -817,6 +950,46 @@ def check_program(path: Path | None, roster: tuple[str, ...]) -> dict[str, Any]:
     elif not check["missing"]:
         check["status"] = "passed"
     return check
+
+
+ATTEMPTS = (1, 2)
+
+
+def attempted(status: str, reason: str | None, **more: Any) -> dict[str, Any]:
+    """One test in one process: its result, why it is not a pass, and what the test said about that."""
+    return {"status": status, "reason": reason, "said": {}, "observations": {}, "elapsed_ms": 0, "leaked": False} | more
+
+
+def run_attempt(path: Path, test: str, total: int, canary: str, subject: str) -> dict[str, Any]:
+    begun = time.monotonic()
+    try:
+        rc, out, err = run_single_test(path, test, canary, subject)
+        finished = True
+    except (OSError, subprocess.TimeoutExpired) as error:
+        # TimeoutExpired retains partial output even if the test never
+        # returned a result. Keep a known leak or failure visible.
+        out, err = ((getattr(error, name, None) or b"").decode("utf-8", errors="replace")
+                    for name in ("stdout", "stderr"))
+        rc, finished = 0, False
+    more = {"elapsed_ms": int((time.monotonic() - begun) * 1000)}
+    if canary in out or canary in err:
+        # Nothing of this output goes into the report.
+        return attempted("failed", "redaction canary leaked", leaked=True, **more)
+    if not finished:
+        if f"test {test} ... FAILED" in out + err:
+            return attempted("failed", "failed before timeout", said=panicked(out), **more)
+        return attempted("did-not-run", "did not finish", **more)
+    more["observations"], why = observations(out, test, subject)
+    if why or rc or err:
+        ended = f"exit {rc}" if rc else "words on stderr" if err else None
+        return attempted("failed", ", ".join(filter(None, (ended, why))), said=panicked(out), **more)
+    if zero_results(out, total):
+        return attempted("did-not-run", "zero results", **more)
+    if not parse_passed_one(out, test, total):
+        return attempted("failed", "invalid libtest result", said=panicked(out), **more)
+    if missing := sorted(expected_samples(test).keys() - more["observations"].keys()):
+        return attempted("did-not-run", f"absent {missing[0]}", **more)
+    return attempted("passed", None, **more)
 
 
 def verdict(failed: bool, missing: bool, tree: str | None) -> tuple[str, int]:
@@ -862,78 +1035,22 @@ def evaluate(
     if lib_check not in ("passed", "skipped"):
         gaps.append(f"lib target listing {lib_check}")
 
-    test_results: dict[str, dict[str, Any]] = {}
+    # Both attempts of each test, in order.
+    runs: dict[str, list[dict[str, Any]]] = {}
     for test_name, program in owners.items():
-        check = checks[program]
         path = paths[program]
-        if path is None or test_name not in check["available"]:
-            test_results[test_name] = {
-                "ok": False,
-                "unrun": True,
-                "leaked": False,
-                "elapsed_ms": 0,
-                "divergence": f"missing test in binary: {test_name}",
-            }
+        if path is None or test_name not in checks[program]["available"]:
+            reason = f"missing test in binary: {test_name}"
+            runs[test_name] = [attempted("did-not-run", reason) for _ in ATTEMPTS]
             continue
-        expected = expected_samples(test_name)
-        failures, omitted, attempts = [], [], []
-        observed = []
         total = len(PROGRAMS[program])
-        elapsed = 0
-        leaked = False
-        for attempt in (1, 2):
-            subject = f"{run_id}-{attempt}"
-            try:
-                rc, out, err, ms, leak = run_single_test(path, test_name, canary, subject)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                # TimeoutExpired retains partial output even if the test never
-                # returned a result. Keep a known leak or failure visible.
-                partial = (getattr(error, "stdout", None) or b"") + (getattr(error, "stderr", None) or b"")
-                if canary.encode() in partial:
-                    leaked = True
-                    failures.append(f"{test_name} attempt {attempt} redaction canary leaked")
-                    attempts.append("failed")
-                elif f"test {test_name} ... FAILED".encode() in partial:
-                    failures.append(f"{test_name} attempt {attempt} failed before timeout")
-                    attempts.append("failed")
-                else:
-                    omitted.append(f"{test_name} attempt {attempt} did not finish")
-                    attempts.append("did-not-run")
-                observed.append(None)
-                continue
-            elapsed += ms
-            leaked |= leak
-            samples, why = observations(out, test_name, subject)
-            observed.append(samples)
-            problem = "redaction canary leaked" if leak else why
-            if rc or err:
-                problem = problem or f"exit {rc} or stderr"
-            if not problem and zero_results(out, total):
-                omitted.append(f"{test_name} attempt {attempt} zero results")
-                attempts.append("did-not-run")
-            elif problem or not parse_passed_one(out, test_name, total):
-                failures.append(f"{test_name} attempt {attempt} {problem or 'invalid libtest result'}")
-                attempts.append("failed")
-            elif missing := sorted(expected - samples.keys()):
-                omitted.append(f"{test_name} attempt {attempt} absent {missing[0]}")
-                attempts.append("did-not-run")
-            else:
-                attempts.append("passed")
-        first, second = observed
-        if first is not None and second is not None:
-            different = next((k for k in first if k in second and first[k] != second[k]), None)
-            if different is not None:
-                failures.append(f"{test_name} replay diverged at {different}")
-        divergence = next(iter(failures or omitted), None)
-        test_results[test_name] = {
-            "ok": divergence is None,
-            "unrun": bool(omitted and not failures),
-            "leaked": leaked,
-            "elapsed_ms": elapsed,
-            "divergence": divergence,
-            "attempts": attempts,
-            "observations": observed,
-        }
+        runs[test_name] = [run_attempt(path, test_name, total, canary, f"{run_id}-{n}") for n in ATTEMPTS]
+        first, second = runs[test_name]
+        before, after = first["observations"], second["observations"]
+        different = next((name for name in before if name in after and before[name] != after[name]), None)
+        if different is not None and second["status"] != "failed":
+            second["status"], second["reason"] = "failed", f"replay diverged at {different}"
+            second["said"] = {"left": after[different], "right": before[different]}
 
     for program, path in paths.items():
         check = checks[program]
@@ -946,57 +1063,58 @@ def evaluate(
         if changed:
             gaps.append(f"{program} changed between listing and replay")
             check["status"] = "failed"
+    target = f"{platform.machine()}-{platform.system().lower()}"
     events: list[dict[str, Any]] = []
-    for step, row in enumerate(FROZEN_ROWS, start=1):
-        unit_tests = list(row["tests"])
-        program = owners[unit_tests[0]]
+    cases: list[dict[str, Any]] = []
+    for row in FROZEN_ROWS:
+        program = owners[row["tests"][0]]
         check = checks[program]
-        sub = [test_results[t] for t in unit_tests]
-        any_unrun = any(r["unrun"] for r in sub) or check["fixture_sha256"] is None
-        any_leaked = any(r["leaked"] for r in sub)
-        any_failed = any((not r["unrun"]) and (not r["ok"] or r["leaked"]) for r in sub)
-        first_div = next(
-            (r["divergence"] for r in sub if (not r["unrun"]) and r["divergence"] is not None),
-            next((r["divergence"] for r in sub if r["divergence"] is not None), None),
-        )
-        if check["status"] == "failed":
-            any_failed = True
-            first_div = first_div or f"{program} invalid inventory or changed binary"
-        elif not check["fixture_sha256"]:
-            first_div = first_div or f"{program} missing fixture"
-        elapsed_ms = sum(r["elapsed_ms"] for r in sub)
-        row_status = "failed" if any_failed else ("did-not-run" if any_unrun else "passed")
-        replay_cmd = " && ".join(
-            f'FOS_NUC03_RUN={run_id}-{a} FOS_G1_RUN={run_id}-{a} '
-            f'"${program.upper()}_BIN" --exact {t} --show-output'
-            for t in unit_tests for a in (1, 2)
-        )
-        events.append({
-            "run": run_id,
-            "tree": tree,
-            "program": program,
-            "binary_sha256": check["binary_sha256"],
-            "attempts_expected": 2,
-            "attempts": {t: test_results[t].get("attempts", []) for t in unit_tests},
-            "step": step,
-            "case": row["case"],
-            "unit": row["unit"],
-            "unit_tests": unit_tests,
-            "seeded_controls": list(row["seeded_controls"]),
-            "evidence_class": "Simulated",
+        bound = {
+            "run": run_id, "case": row["case"], "unit": row["unit"], "tree": tree, "target": target,
+            "evidence_class": "Simulated", "program": program, "binary_sha256": check["binary_sha256"],
             "fixture_sha256": check["fixture_sha256"],
-            "observations": {t: test_results[t].get("observations", [])
-                             for t in unit_tests if expected_samples(t)},
+        }
+        # A step for each test of the case in each attempt, then the event that ends the case.
+        steps = [
+            bound | {
+                "event": "step", "attempt": attempt, "step": step, "test": test,
+                "expected": {"result": "passed", "observations": expected_samples(test)},
+                "observed": {"result": result["status"], "observations": result["observations"]},
+                "status": result["status"], "reason": result["reason"], "leaked_canary": result["leaked"],
+                "elapsed_ms": result["elapsed_ms"],
+                "first_divergence": None if result["status"] == "passed"
+                else {"attempt": attempt, "step": step, "test": test,
+                      "reason": result["reason"], "said": result["said"]},
+                "replay_cmd": f'FOS_NUC03_RUN={run_id}-{attempt} FOS_G1_RUN={run_id}-{attempt} '
+                              f'"${program.upper()}_BIN" --exact {test} --show-output',
+            }
+            for attempt in ATTEMPTS
+            for step, test in enumerate(row["tests"], start=1)
+            for result in (runs[test][attempt - 1],)
+        ]
+        # A failure says more about a case than something that did not run.
+        worst = next((s for status in ("failed", "did-not-run") for s in steps if s["status"] == status), None)
+        row_status, first_div = (worst["status"], worst["first_divergence"]) if worst else ("passed", None)
+        if check["status"] == "failed":
+            row_status = "failed"
+            first_div = first_div or {"reason": f"{program} invalid inventory or changed binary"}
+        elif not check["fixture_sha256"]:
+            row_status = row_status if row_status == "failed" else "did-not-run"
+            first_div = first_div or {"reason": f"{program} missing fixture"}
+        cases.append(bound | {
+            "event": "case",
+            "seeded_controls": list(row["seeded_controls"]),
             "expected": row["expected"],
-            "observed": f"{len(unit_tests)} tests passed in 2 attempts each, with every expected observation"
-            if row_status == "passed"
-            else (first_div or "unrun"),
+            "observed": {"steps": len(steps), "passed": sum(s["status"] == "passed" for s in steps),
+                         "observations": sum(len(s["observed"]["observations"]) for s in steps)},
             "status": row_status,
+            "reason": first_div and first_div["reason"],
             "first_divergence": first_div,
-            "leaked_canary": any_leaked,
-            "elapsed_ms": elapsed_ms,
-            "replay_cmd": replay_cmd,
+            "leaked_canary": any(s["leaked_canary"] for s in steps),
+            "elapsed_ms": sum(s["elapsed_ms"] for s in steps),
+            "replay_cmd": " && ".join(s["replay_cmd"] for s in steps),
         })
+        events += [*steps, cases[-1]]
 
     if events_out is not None:
         events_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1005,14 +1123,13 @@ def evaluate(
                 fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
     expected_cases = tuple(r["case"] for r in FROZEN_ROWS)
-    seen_cases = Counter(ev["case"] for ev in events)
+    seen_cases = Counter(ev["case"] for ev in cases)
     missing_cases = sorted(set(expected_cases) - set(seen_cases))
     unexpected_cases = sorted(set(seen_cases) - set(expected_cases))
     duplicate_cases = sorted(c for c, n in seen_cases.items() if n > 1)
 
-    passed = sum(1 for ev in events if ev["status"] == "passed")
-    failed = sum(1 for ev in events if ev["status"] == "failed")
-    unrun = sum(1 for ev in events if ev["status"] == "did-not-run")
+    passed, failed, unrun = (
+        sum(ev["status"] == status for ev in cases) for status in ("passed", "failed", "did-not-run"))
     missing_tests = sorted(t for c in checks.values() for t in c["missing"])
     duplicate_tests = sorted(t for c in checks.values() for t in c["duplicates"])
     unexpected_tests = sum(c["unexpected"] for c in checks.values())
@@ -1043,12 +1160,12 @@ def evaluate(
     summary = {
         "run": run_id,
         "tree": tree,
-        "target": f"{platform.machine()}-{platform.system().lower()}",
+        "target": target,
         "embedding": "Simulated",
         "evidence_class": "Simulated+Static",
         "programs": checks,
         "cases_expected": len(FROZEN_ROWS),
-        "cases_total": len(events),
+        "cases_total": len(cases),
         "cases_passed": passed,
         "cases_failed": failed,
         "cases_unrun": unrun,
@@ -1064,7 +1181,7 @@ def evaluate(
         "planted_faults_expected_per_run": sum(map(len, CONTROLS.values())),
         "planted_faults_replayed": sum(
             len(controls) for test, controls in CONTROLS.items()
-            if test_results[test]["ok"] and checks[owners[test]]["status"] == "passed"
+            if checks[owners[test]]["status"] == "passed" and all(r["status"] == "passed" for r in runs[test])
         ),
         "unsafe_hygiene": "clean" if not hygiene_errors else "failed",
         "hygiene_errors": hygiene_errors,
@@ -1114,16 +1231,77 @@ SAID = {
         "joins-the-sweep [Some((1, 11, 20)), Some((1, 11, 20))]", "holder-below [Some((0, 1, 10)), Some((0, 1, 10))]",
     ],
     OWN_LOCKS: [
-        'own-locks [("spawn", 3), ("tick", 7), ("sleep and wake", 12), ("tick again", 16), ("exit", 20)] None',
-        'lock-in-common Some("spawn")',
+        'own-locks [("spawn", 3), ("tick", 7), ("sleep and wake", 12), ("tick again", 16), ("exit", 20), '
+        '("steal", 24), ("reap", 25), ("balance", 30)] None',
+        'robbed Some("steal")', 'lock-in-common Some("spawn")',
+        "two-queues LockOrder(LockContextRefused(RunQueue(1)))", "stale-timer Some(StaleHandle) Some(StaleHandle)",
+    ],
+    FROZEN_NUC03_TESTS[4]: [
+        "closed-twice-Whole Some(DuplicateTicketDebit)", "paid-twice-Whole Some(DuplicateTicketDebit)",
+        "closed-twice-Shared Some(DuplicateTicketDebit)", "paid-twice-Shared Some(DuplicateTicketDebit)",
+    ],
+    SHARED[0]: [
+        "registers [[4, 4, 4, 4, 4, 4], [4, 4, 4, 4], [4, 4, 4, 4, 4, 4]]", "turns [[8, 8, 8], [8, 8], [8, 8, 8]]",
+        "left [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]", "time [(0, 0), (0, 0), (0, 0)]",
+    ],
+    SHARED[1]: [
+        "early-wake Ok(None) None", "switch-not-said Some(WrongState)", "looks-too-early [None, None, None, None]",
+        "read [7, 7]", "said-before-saved Some(0)",
+    ],
+    SHARED[2]: [
+        "claim-and-seat [(true, 0), (false, 1)]", "sleeps-then-woken (None, Ok(Some(0)))",
+        "woken-then-sleeps (Ok(None), Some(1))", "leaves-then-wants (0, Some(2))", "wants-then-leaves (None, 2)",
+    ],
+    SHARED[3]: [
+        "one-slot [(Some(1), 0), (None, 0), (None, 0)]", "passed-on 2 (Some(4), 4) (Some(3), 0)",
+        "held-queue Some((None, Some(1))) Some(2)",
+    ],
+    SHARED[4]: [
+        "last-slot [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]", "one-slot-more [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]",
+    ],
+    SHARED[5]: ["found-twice-gone 270 270 54"],
+    SHARED[6]: ["refused Some(OutOfMemory) Some(1)", "ran [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]"],
+    IDLE[0]: ["sleeps-then-called (None, 2)", "free-then-found (0, Some(1))"],
+    IDLE[1]: [
+        "calls-unanswered [(1, 1), (2, 5)]", "calls-answered []", "two-nodes [36, 4]", "one-call [16, 16]",
+        "leased [(Some(1), None, 0), (None, None, 0)]", "offer-without-memory 2 Some(1)", "hidden-wake Some(1) Some(2)",
+    ],
+    IDLE[2]: [
+        "full-group 1 None 1", "free-slot 1 Some(2)", "call-unanswered [(1, 2)]", "call-answered Some(1) []",
+        "two-helpers 1 Some(1) []",
+    ],
+    LAB[6]: [
+        "answers-refused unborn spawn-twice given one-cpu kept taken count count-elsewhere blocks-elsewhere "
+        "blocks wake-seen asleep no-limit-asleep needs-no-inbox lives grant-in-time full-inbox exits ended "
+        "grant-too-late ends-twice reaped-early gone no-limit spent-elsewhere throttled throttled-wake spent "
+        "granted spent-twice beside",
     ],
 }
+
+
+# What a campaign of the lab prints when its judge finds a fault, for the self-test.
+FAILED = """Simulated words before it
+
+thread 'main' (12345) panicked at crates/lab/fos-fuzz/tests/nuc03_smp_lab.rs:98:9:
+assertion `left == right` failed: churn of Whole seed 7: {}
+  left: Some(Divergence { oracle: Order, step: 41, cpu: 1, detail: "runs 1 before 3" })
+ right: None"""
 
 
 def make_mock_bin(path: Path, body: str) -> Path:
     fixture = f"""#!/usr/bin/env python3
 import os
-def report(t, omit=False, wrong=False):
+def refuse(t, said):
+    # What libtest prints for a test that fails.
+    print("running 1 test")
+    print("test", t, "... FAILED")
+    print("\\nfailures:\\n\\n----", t, "stdout ----")
+    print(said)
+    print("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace")
+    print("\\n\\nfailures:\\n   ", t)
+    print("\\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s")
+    raise SystemExit(101)
+def report(t, omit=False, wrong=False, other=False):
     print("running 1 test")
     print("test", t, "... ok")
     rows = []
@@ -1142,32 +1320,27 @@ def report(t, omit=False, wrong=False):
     if t == {SMP!r}:
         rows = ["dropped 1 3", "double 1", "counter true true"]
     rows += {SAID!r}.get(t, [])
+    if other:
+        rows = [row.replace("generations 1 2 3", "generations 4 5 6") for row in rows]
+    invariants = []
     if t == {FROZEN_NUC03_TESTS[4]!r}:
-        print("successes:")
-        print("----", t, "stdout ----")
         for cpu in ("Whole", "Shared"):
             for priority in (7, 6, 2):
                 times = "45499990,5000000,40499990" if priority == 2 else "8000006,5000000,3000006"
-                print("row=g1-observation", os.environ["FOS_G1_RUN"],
-                      f"cleanup-{{cpu}}-{{priority}} 10 0 {{times}},10,FinalizerOvercommitted")
-        print("successes:")
-        print("   ", t)
+                invariants.append(f"cleanup-{{cpu}}-{{priority}} 10 0 {{times}},10,FinalizerOvercommitted")
     if t == {FROZEN_NUC03_TESTS[7]!r}:
-        print("successes:")
-        print("----", t, "stdout ----")
-        for row in (
+        invariants = [
             "donation-cost 1 0 50,7,1500000,1500000",
             "donation 2 0 true,false,0,500000,1500000,true",
             "donation-throttle 3 3 Err(DonatedBudgetThrottled(50))",
-        ):
-            print("row=g1-observation", os.environ["FOS_G1_RUN"], row)
-        print("successes:")
-        print("   ", t)
-    if rows:
+        ]
+    if rows or invariants:
         print("successes:")
         print("----", t, "stdout ----")
         for row in rows:
             print("wake", os.environ["FOS_NUC03_RUN"], row)
+        for row in invariants:
+            print("row=g1-observation", os.environ["FOS_G1_RUN"], row)
         print("successes:")
         print("   ", t)
     print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {len(FROZEN_NUC03_TESTS) - 1} filtered out; finished in 0.01s")
@@ -1175,6 +1348,13 @@ def report(t, omit=False, wrong=False):
     path.write_text(fixture + body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
+
+
+def told(summary: dict[str, Any], test: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The steps of one test and the event that ends its case."""
+    steps = [e for e in summary["events"] if e["event"] == "step" and e["test"] == test]
+    end, = (e for e in summary["events"] if e["event"] == "case" and e["case"] == steps[0]["case"])
+    return steps, end
 
 
 def run_self_test() -> int:
@@ -1234,22 +1414,57 @@ print(len(tests), "tests, 0 benchmarks")
         assert observations(sample, SMP, "r")[1]
         assert not parse_passed_one(single, WAKE, 7)
         grant = "Simulated control Grant: seed 1, granted and run (101, 30), left or billed (100, 30)"
-        assert planted(LAB[6], grant) == ("Grant", "seed 1 missing 1 ns")
+        assert planted(LAB[6], grant) == ("Grant", "seed 1 granted 101 run 30 left 100 billed 30")
         assert not planted(LAB[6], grant.replace("101", "100"))
         assert not planted(LAB[6], grant.replace("seed 1", "seed 32"))
         assert not planted(LAB[6], grant.replace("100, 30", "100, 31"))
         assert not planted(LAB[6], "Simulated control Grant: seed 0, 12 is ready while CPU 1 sleeps")
-        assert not planted(LAB[6], "Simulated control Slot: seed 4, 2 threads of group 2 run, cap Some(2)")
+        slot = "Simulated control Slot: seed 0, with 12 in slot Some((0, 7)), 2 threads of group 2 run, cap Some(1)"
+        assert not planted(LAB[6], slot.replace("cap Some(1)", "cap Some(2)"))
         assert not planted(LAB[6], "Simulated control Mask: seed 3, CPU 0 went for 1 locks at once")
-        unsaid = "Simulated control Unsaid: seed 0, slot (2, 1, 7) is left a second time: Ok(0)"
-        assert planted(LAB[6], unsaid) == ("Unsaid", "seed 0")
+        unsaid = "Simulated control Unsaid: seed 0, slot (2, 1, 7) of 12 is left a second time: Ok(0)"
         assert not planted(LAB[6], unsaid.replace("Ok(0)", "Err(StaleSlotHandoff)"))
         kept = "Simulated control Kept: seed 0, 12 has generation 6 of slot 1, after 5 of 9"
-        assert planted(LAB[6], kept) == ("Kept", "seed 0")
+        unfit = ("12 does not fit at 90: CPU 1 says Reads(4), expected {Expected { life: Runs(1), wakes: 5, "
+                 "time: Unknown }, Expected { life: Runs(1), wakes: 6, time: Granted }}")
+        rest = "Simulated control Rest: seed 0, region 4 of CPU 2 is not clean while CPU 2 sleeps. {}"
+        # The report keeps whose thread, slot and generation it was, and none of the other words.
+        for line, said in (
+            (kept, "thread 12 generation 6 slot 1 after 5 last 9"),
+            (unsaid, "group 2 slot 1 generation 7 thread 12 called 0"),
+            ("Kick: seed 0, 12 is ready while CPU 1 sleeps, all asleep: true", "thread 12 cpu 1"),
+            ("Kick: seed 0, region 4 of CPU 1 is not clean while CPU 2 sleeps, all: false. {}",
+             "region 4 home 1 cpu 2"),
+            ("Busy: seed 0, 12 holds a lock and waits for the slot of 3. {}", "holder 12 occupant 3"),
+            ("Switched: seed 0, CPU 1 loads 12 while CPU 2 has its registers", "cpu 1 thread 12 owner 2"),
+            ("Seen: seed 0, 12 sleeps and has 2 letters. {}", "thread 12 letters 2"),
+            (slot, "thread 12 slot 0 generation 7 run 2 group 2 cap 1"),
+            ("Mask: seed 0, CPU 1 went for 2 locks at once", "cpu 1 locks 2"),
+            (rest, "region 4 home 2 cpu 2"),
+            ("Help: seed 0, region 4 of CPU 2 is not clean, and no CPU that sleeps is called. {}", "region 4 home 2"),
+            ("Clock: seed 0, 12 waited 700 dispatches", "thread 12 waited 700"),
+            (f"Unheard: seed 0, {unfit}", "thread 12 moment 90 cpu 1 count 4 wakes 5"),
+            (f"Unheard: seed 0, {unfit.replace('Reads(4)', 'Blocks(4, true)')}",
+             "thread 12 moment 90 cpu 1 blocks 4 wakes 5"),
+            (f"Twice: seed 0, {unfit.replace('Reads(4)', 'Reads(6)')}", "thread 12 moment 90 cpu 1 count 6 wakes 5"),
+            (f"Twice: seed 0, {unfit.replace('Reads(4)', 'Blocks(5, false)')}",
+             "thread 12 moment 90 cpu 1 refused 5 wakes 5"),
+        ):
+            line = "Simulated control " + line.removeprefix("Simulated control ")
+            assert planted(LAB[6], line) == (line.split()[2].rstrip(":"), f"seed 0 {said}"), line
         assert not planted(LAB[6], kept.replace("generation 6", "generation 7"))
         assert not planted(LAB[6], kept.replace("generation 6", "generation 5"))
+        assert not planted(LAB[6], rest.replace("while CPU 2", "while CPU 1"))
+        # These do not contradict the calls, or they contradict them in the other direction.
+        for name, call in (
+            ("Twice", "Reads(4)"), ("Twice", "Reads(5)"), ("Twice", "Blocks(4, true)"), ("Twice", "Blocks(4, false)"),
+            ("Twice", "Blocks(6, false)"), ("Unheard", "Reads(5)"), ("Unheard", "Reads(6)"), ("Unheard", "Given"),
+            ("Unheard", "Blocks(4, false)"), ("Unheard", "Blocks(5, false)"),
+        ):
+            line = f"Simulated control {name}: seed 0, {unfit.replace('Reads(4)', call)}"
+            assert not planted(LAB[6], line), line
         assert not planted(LAB[6], "Simulated control Switched: seed 1, CPU 2 loads 1 while CPU 2 has its registers")
-        assert not planted(LAB[6], "Simulated control Help: seed 2, region 4 is not clean while its CPU 2 sleeps. {}")
+        assert not planted(LAB[6], rest.replace("control Rest", "control Help"))
         assert not planted(FINALIZERS[1], "Simulated control Long: seed 0, above the ceiling by 5000000 tenths of a ns")
         wrong = "Simulated control Long: seed 1, late: 801 after 800"
         assert not planted(FINALIZERS[1], wrong)
@@ -1276,7 +1491,7 @@ print(len(tests), "tests, 0 benchmarks")
         assert not campaign(FINALIZERS[0], full.replace("901", "900"))
         assert not campaign(FINALIZERS[0], full.replace("901", "1001"))
         both = observations(f"---- {FINALIZERS[0]} stdout ----\n{clean}\n{full}\n", FINALIZERS[0], "r")
-        assert both[0].keys() == expected_samples(FINALIZERS[0]) and not both[1]
+        assert both[0].keys() == expected_samples(FINALIZERS[0]).keys() and not both[1]
         churn = 'Simulated churn of Shared: 96 seeds, {"completed seed": 96, "switch": 7}'
         assert campaign(LAB[2], churn)
         assert not campaign(LAB[2], churn.replace("96 seeds", "95 seeds"))
@@ -1287,6 +1502,7 @@ print(len(tests), "tests, 0 benchmarks")
         assert not campaign(LAB[2], churn[:-1])
         assert not campaign(LAB[2], churn.replace(": 7", ": -2"))
         # A wrong turn, share, generation or order of any unit is refused, and so is a missing one.
+        refused = {test: set() for test in SAID}
         for test, name, wrong in (
             (DEJ1, "order", ("[[13, 8,", "[[8, 13,")), (DEJ1, "wrong-lane", ("Some((4, 6, 7))", "None")),
             (DEJ1, "debt-Shared", ("25, 2, 26, 1", "25, 26, 2, 1")), (DEJ1, "debt-Whole", ("2, 26, 1", "26, 2, 1")),
@@ -1299,7 +1515,8 @@ print(len(tests), "tests, 0 benchmarks")
             (GRU5, "generations", ("1 2 3", "1 2 2")), (GRU5, "refused", ("Err(SlotBusy)", "Ok(())")),
             (GRU5, "taken", ("Some(2)", "None")), (GRU5, "siblings", ("(Some(2), 4)", "(Some(2), 2)")),
             (GRU5, "used-token", ("Err(StaleSlotHandoff) Err", "Ok(()) Err")),
-            (GRU5, "calls", ("(Some(2), 8)", "(Some(2), 6)")), (GRU5, "refused-calls", ("Err(WakePending)", "Ok(None)")),
+            (GRU5, "calls", ("(Some(2), 8)", "(Some(2), 6)")),
+            (GRU5, "refused-calls", ("Err(WakePending)", "Ok(None)")),
             (GRU5, "debts-after-a-call", ("16, 48]", "17, 48]")),
             (PRI2, "sweep", ("Some(12), Some(20)", "Some(20), Some(12)")), (PRI2, "storm", ("[1, 20,", "[20, 1,")),
             (PRI2, "storm-without-boost", ("12, 20, 21]]", "20, 12, 21]]")), (PRI2, "levels", ("3, 2]]", "2, 3]]")),
@@ -1307,18 +1524,55 @@ print(len(tests), "tests, 0 benchmarks")
             (PRI2, "storm-without-boost-wrong-turn", (", None]", ", Some((1, 11, 20))]")),
             (PRI2, "joins-the-sweep", ("Some((1, 11, 20)), ", "None, ")),
             (PRI2, "holder-below", ("(0, 1, 10))]", "(1, 1, 10))]")),
-            (OWN_LOCKS, "own-locks", ('("spawn", 3)', '("spawn", 0)')), (OWN_LOCKS, "own-locks", ("] None", '] Some("tick")')),
-            (OWN_LOCKS, "lock-in-common", ('Some("spawn")', "None")),
+            (OWN_LOCKS, "own-locks", ('("spawn", 3)', '("spawn", 0)')),
+            (OWN_LOCKS, "own-locks", ("] None", '] Some("tick")')), (OWN_LOCKS, "own-locks", (', ("reap", 25)', "")),
+            (OWN_LOCKS, "robbed", ('Some("steal")', "None")), (OWN_LOCKS, "lock-in-common", ('Some("spawn")', "None")),
+            (OWN_LOCKS, "two-queues", ("RunQueue(1)", "RunQueue(0)")),
+            (OWN_LOCKS, "stale-timer", (" Some(StaleHandle)", " None")),
+            *((FROZEN_NUC03_TESTS[4], f"{what}-{kind}", ("Some(DuplicateTicketDebit)", "None"))
+              for what in ("closed-twice", "paid-twice") for kind in ("Whole", "Shared")),
+            (SHARED[0], "registers", ("4, 4], [4, 4, 4, 4], [", "4, 3], [4, 4, 4, 4], [")),
+            (SHARED[0], "turns", ("[8, 8], [", "[8, 7], [")), (SHARED[0], "left", ("[[0, 0, 0,", "[[0, 0, 1,")),
+            (SHARED[0], "time", ("[(0, 0), ", "[(-5, 0), ")),
+            (SHARED[1], "early-wake", ("Ok(None) None", "Ok(None) Some(1)")),
+            (SHARED[1], "switch-not-said", ("Some(WrongState)", "None")),
+            (SHARED[1], "looks-too-early", ("None, None]", "Some(1), None]")), (SHARED[1], "read", ("7, 7", "7, 0")),
+            (SHARED[1], "said-before-saved", ("Some(0)", "Some(7)")),
+            (SHARED[2], "claim-and-seat", ("(true, 0)", "(false, 0)")),
+            (SHARED[2], "sleeps-then-woken", ("Some(0)", "None")),
+            (SHARED[2], "woken-then-sleeps", ("Some(1)", "None")),
+            (SHARED[2], "leaves-then-wants", ("Some(2)", "None")),
+            (SHARED[2], "wants-then-leaves", ("None, 2", "None, 0")),
+            (SHARED[3], "one-slot", ("(None, 0), (None", "(Some(2), 0), (None")),
+            (SHARED[3], "passed-on", ("(Some(4), 4)", "(Some(4), 0)")), (SHARED[3], "held-queue", ("Some(1)", "None")),
+            (SHARED[4], "last-slot", ("[1, 1", "[1, 2")), (SHARED[4], "one-slot-more", ("[2, 2", "[2, 1")),
+            (SHARED[5], "found-twice-gone", ("270 270", "270 269")),
+            (SHARED[6], "refused", ("Some(OutOfMemory) Some(1)", "None Some(1)")),
+            (SHARED[6], "ran", ("2, 3, 4", "2, 4")),
+            (IDLE[0], "sleeps-then-called", ("None, 2", "None, 0")), (IDLE[0], "free-then-found", ("Some(1)", "None")),
+            (IDLE[1], "calls-unanswered", ("(1, 1), (2, 5)", "(1, 1)")),
+            (IDLE[1], "calls-answered", ("[]", "[(1, 1)]")),
+            (IDLE[1], "two-nodes", ("[36, 4]", "[36, 36]")), (IDLE[1], "one-call", ("[16, 16]", "[16, 24]")),
+            (IDLE[1], "leased", ("(None, None, 0)", "(Some(2), None, 0)")),
+            (IDLE[1], "offer-without-memory", ("2 Some(1)", "0 Some(1)")),
+            (IDLE[1], "hidden-wake", ("Some(1) Some(2)", "None Some(2)")),
+            (IDLE[2], "full-group", ("1 None 1", "3 None 1")), (IDLE[2], "free-slot", ("1 Some(2)", "1 Some(1)")),
+            (IDLE[2], "call-unanswered", ("[(1, 2)]", "[]")), (IDLE[2], "call-answered", ("[]", "[(1, 2)]")),
+            (IDLE[2], "two-helpers", ("1 Some(1)", "2 Some(1)")),
+            (LAB[6], "answers-refused", (" spent-twice", "")),
         ):
             said = "".join(f"wake r {row}\n" for row in SAID[test])
             seen, error = observations(f"---- {test} stdout ----\n{said}", test, "r")
-            assert error is None and seen.keys() == expected_samples(test), (test, error)
+            assert error is None and seen.keys() == OBSERVATIONS[test].keys(), (test, error)
             row = next(row for row in SAID[test] if row.startswith(name + " "))
             assert wrong[0] in row, row
             bad = row.replace(*wrong)
             error = observations(f"---- {test} stdout ----\nwake r {bad}\n", test, "r")[1]
             assert error.startswith(f"wrong observation {name}: expected "), error
             assert f", saw {bad.removeprefix(name + ' ')}" in error, error
+            refused[test].add(name)
+        for test, names in refused.items():
+            assert names == OBSERVATIONS[test].keys(), (test, OBSERVATIONS[test].keys() - names)
         assert difference(re.escape("[1, 20, 10]"), "[1, 10, 20]") == (
             "expected [1, 20, 10], saw [1, 10, 20], first different at character 4")
         assert difference(r"Some\(0\) None 2", "Some(1) None 2") == (
@@ -1354,7 +1608,7 @@ print(len(tests), "tests, 0 benchmarks")
         assert not campaign(FINALIZERS[7], loop.replace("0 to 79", "0 to 9"))
         assert not campaign(FINALIZERS[7], loop.replace("beside: 501", "beside: 0"))
         assert not campaign(FINALIZERS[7], loop.replace("idle: 101", "idle: 101, idle: 101"))
-        for mode, expected in (("clean", 2), ("omitted", 2), ("undetected", 1)):
+        for mode, expected in (("clean", 2), ("omitted", 2), ("other", 1), ("undetected", 1)):
             binary = make_mock_bin(tmp / mode, f"""import sys
 tests = {list(FROZEN_NUC03_TESTS)!r}
 if "--list" in sys.argv:
@@ -1363,18 +1617,34 @@ if "--list" in sys.argv:
     sys.exit(0)
 t = sys.argv[sys.argv.index("--exact") + 1]
 second = os.environ["FOS_NUC03_RUN"].endswith("-2")
-report(t, omit=second and {mode == 'omitted'}, wrong=second and {mode == 'undetected'})
+report(t, omit=second and {mode == 'omitted'}, wrong=second and {mode == 'undetected'},
+       other=second and {mode == 'other'})
 """)
             rc, s = evaluate(binary)
             assert rc == expected, (mode, s)
             assert s["cases_passed"] == (11 if mode == "clean" else 10), (mode, s)
             assert s["cases_unrun"] == (7 if mode == "omitted" else 6), (mode, s)
-            outcome = {"clean": "passed", "omitted": "did-not-run", "undetected": "failed"}[mode]
-            assert s["events"][0]["attempts"][WAKE] == ["passed", outcome]
+            # One event for each test of a case in each attempt, in order, and one that ends the case.
+            assert [(e["case"], e.get("attempt"), e.get("step")) for e in s["events"]] == [
+                key for row in FROZEN_ROWS for key in (
+                    *((row["case"], attempt, step) for attempt in (1, 2) for step in range(1, len(row["tests"]) + 1)),
+                    (row["case"], None, None))
+            ], s["events"]
+            steps, end = told(s, GRU5 if mode == "other" else WAKE)
+            assert [e["status"] for e in steps] == ["passed", {
+                "clean": "passed", "omitted": "did-not-run", "other": "failed", "undetected": "failed"}[mode]]
+            assert end["status"] == steps[1]["status"] and end["first_divergence"] == steps[1]["first_divergence"], end
+            assert all(e["expected"]["observations"].keys() >= e["observed"]["observations"].keys()
+                       for e in steps), steps
             # A wrong value goes into the report, with the one that was expected.
-            first = s["events"][0]["first_divergence"]
-            assert mode != "undetected" or all(
-                part in first for part in ("wrong observation lost: ", "LostRunnableInstance", ", saw 2 Ok(())")), s
+            reason = steps[1]["reason"]
+            assert {
+                "clean": reason is None, "omitted": reason == "absent lost",
+                "other": reason == "replay diverged at generations"
+                and end["first_divergence"]["said"] == {"left": "4 5 6", "right": "1 2 3"},
+                "undetected": reason is not None and all(
+                    part in reason for part in ("wrong observation lost: ", "LostRunnableInstance", ", saw 2 Ok(())")),
+            }[mode], (mode, end)
         for tree, bound in ((None, False), ("a" * 40, True)):
             with mock.patch(f"{__name__}.source_tree", return_value=tree):
                 rc, s = evaluate(binary)
@@ -1422,14 +1692,41 @@ if "--list" in sys.argv:
     print(len(tests), "tests, 0 benchmarks")
     sys.exit(0)
 t = sys.argv[sys.argv.index("--exact") + 1]
-if t == "fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order":
-    print(f"test {{t}} ... FAILED\\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;")
-    sys.exit(101)
+if t == {DEJ1!r}:
+    refuse(t, {FAILED!r})
 report(t)
 """,
         )
         rc, s = evaluate(fail_bin)
         assert rc == 1 and s["status"] == "failed" and s["cases_failed"] == 1, s
+        # The first event of the failure names the check, the seed, the oracle, the step and the CPU.
+        steps, end = told(s, DEJ1)
+        first = end["first_divergence"]
+        assert first == steps[0]["first_divergence"] and (first["attempt"], first["reason"]) == (
+            1, "exit 101, wrong campaign or incomplete coverage in Simulated words before it"), first
+        assert first["said"] == {
+            "at": "tests/nuc03_smp_lab.rs:98", "said": "assertion `left == right` failed: churn of Whole seed 7: {}",
+            "left": 'Some(Divergence { oracle: Order, step: 41, cpu: 1, detail: "runs 1 before 3" })', "right": "None",
+            "seed": 7, "oracle": "Order", "step": 41, "cpu": 1,
+        }, first
+        assert panicked("thread 'x' panicked at tests/nuc03.rs:7:9:\nno \x1b[1mCPU\nis idle\n") == {
+            "at": "tests/nuc03.rs:7", "said": "no [1mCPU is idle"}
+        # An error that a campaign returns names its seed too. Of a path only the last part is kept.
+        stopped = "thread 'x' panicked at /root/w/fos-fuzz/tests/nuc03_smp_lab.rs:9:1:\nMixed, seed 11: no /Users/a/b\n"
+        assert panicked(stopped) == {
+            "at": "tests/nuc03_smp_lab.rs:9", "said": "Mixed, seed 11: no .../b", "seed": 11}
+        assert plain("src/a.rs 1/2 \"/x/y/z.rs\" ('/x/y')") == "src/a.rs 1/2 \".../z.rs\" ('.../y')"
+        assert plain("no./x/y/b.rs /x/a:b/c.rs H=/x/y") == "no..../b.rs .../c.rs H=.../y"
+        assert panicked("test x ... FAILED\n") == {}
+        # A test that never ends. What it said before that still counts.
+        for partial, status, reason in (
+            ("", "did-not-run", "did not finish"), (f"test {DEJ1} ... FAILED\n", "failed", "failed before timeout"),
+            ("a CANARY b", "failed", "redaction canary leaked"),
+        ):
+            late = subprocess.TimeoutExpired("nuc03", 120, output=partial.encode())
+            with mock.patch(f"{__name__}.run_single_test", side_effect=late):
+                got = run_attempt(fail_bin, DEJ1, 18, "CANARY", "r")
+            assert (got["status"], got["reason"], got["leaked"]) == (status, reason, "CANARY" in partial), got
 
         leak_bin = make_mock_bin(
             tmp / "mock_leak",
@@ -1440,14 +1737,22 @@ if "--list" in sys.argv:
     print(len(tests), "tests, 0 benchmarks")
     sys.exit(0)
 t = sys.argv[sys.argv.index("--exact") + 1]
-if t == "fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff":
-    print("LEAKED:", os.environ.get("FOS_NUC03_CANARY", ""))
+canary = os.environ["FOS_NUC03_CANARY"]
+if t == {GRU5!r}:
+    print("LEAKED:", canary)
+if t == {DEJ1!r}:
+    refuse(t, {FAILED!r}.replace("runs 1", "runs " + canary))
 report(t)
 """,
         )
         rc, s = evaluate(leak_bin)
         assert rc == 1 and s["status"] == "failed", s
-        assert any(e["leaked_canary"] for e in s["events"]), s
+        # Nothing of such a test is repeated, whether it passes or fails.
+        for test in (GRU5, DEJ1):
+            for event in (*told(s, test)[0], told(s, test)[1]):
+                assert event["leaked_canary"] and event["reason"] == "redaction canary leaked", event
+                assert event["first_divergence"]["said"] == {}, event
+        assert "CANARY_NUC03" not in json.dumps(s), s
 
         mixed_bin = make_mock_bin(
             tmp / "mock_mixed_fail_unrun",

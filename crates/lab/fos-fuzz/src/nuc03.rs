@@ -14,7 +14,9 @@
 //! something else than the judge was told.
 //!
 //! [`race`] lets several virtual CPUs into one [`SchedCore`] at the same time. An observer checks
-//! that no thread, wake, register, slot, ns or cleanup of a region gets lost. With a [`Slip`]
+//! that no thread, wake, register, slot, ns or cleanup of a region gets lost. At the end it takes
+//! the calls about each thread and looks for an order, one after the other, in which each takes
+//! effect between its begin and its end and every answer is the right one. With a [`Slip`]
 //! the caller of the scheduler makes a mistake, or the observer reads a wrong value, and the
 //! observer has to find it.
 //!
@@ -2710,6 +2712,10 @@ pub enum Slip {
     Unsaid,
     /// The observer reads a generation that is one too low for a new thread in a slot.
     Kept,
+    /// Some wakes of a thread that does not sleep yet count as sent, and the scheduler never hears of them.
+    Unheard,
+    /// The scheduler hears of some wakes twice, and the observer writes down one.
+    Twice,
 }
 
 /// What the threads of a race do.
@@ -2818,6 +2824,396 @@ impl Runner {
     }
 }
 
+/// What a thread does, as far as its callers can tell.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Life {
+    Unborn,
+    /// Ready, in an inbox or in a queue.
+    Awake,
+    Runs(CpuId),
+    Asleep,
+    /// Without CPU time until the next grant.
+    Short,
+    Ended,
+    Gone,
+}
+
+/// One call about a thread, with its answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Call {
+    Spawn,
+    Wake(Result<(), SchedError>),
+    Refill(Result<(), SchedError>),
+    /// The thread asks how often it was woken.
+    Reads(u64),
+    /// It wants to sleep, with that count. The answer `false` says that a wake has come since.
+    Blocks(u64, bool),
+    /// A dispatch gives it the CPU, leaves it there, or takes it away.
+    Given,
+    Kept,
+    Taken,
+    /// A dispatch finds that its CPU time is spent.
+    Spent,
+    Exits,
+    Reaped,
+}
+
+/// A call of this CPU, and between which two moments of the race it took effect.
+#[derive(Clone, Copy, Debug)]
+struct Said {
+    began: u64,
+    ended: u64,
+    cpu: CpuId,
+    call: Call,
+}
+
+/// What is known of a thread's own CPU time. Nobody counts it here.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Time {
+    /// It may have some.
+    Unknown,
+    /// A grant has come since it last blocked or had none, so it may go on.
+    Granted,
+    /// It has none until the next grant.
+    Nothing,
+}
+
+/// What a thread has to be now, and how often it was woken. The spawn is the first time.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Expected {
+    life: Life,
+    wakes: u64,
+    time: Time,
+}
+
+impl Expected {
+    /// What the call may leave behind, or nothing if its answer is wrong here. `policy` says what
+    /// happens to a thread whose CPU time is spent. A thread without one never gets there.
+    fn after(self, said: &Said, policy: Option<ExhaustionPolicy>) -> Vec<Self> {
+        use Life::{Asleep, Awake, Ended, Gone, Runs, Short, Unborn};
+        let here = self.life == Runs(said.cpu);
+        let becomes = |life| vec![Self { life, ..self }];
+        let has = |life, time| Self { life, time, ..self };
+        let woken = |life| Self {
+            life,
+            wakes: self.wakes + 1,
+            ..self
+        };
+        let dry = policy.map(|policy| match policy {
+            ExhaustionPolicy::Throttle => Short,
+            _ => Asleep,
+        });
+        match (said.call, self.life) {
+            (Call::Spawn, Unborn) => vec![woken(Awake)],
+            // Only the scheduler knows whether it has time left just now.
+            (Call::Wake(Ok(())), Asleep) if dry == Some(Short) => {
+                vec![woken(Awake), woken(Short)]
+            }
+            (Call::Wake(Ok(())), Asleep) if self.time != Time::Nothing => vec![woken(Awake)],
+            (Call::Wake(Ok(())), Awake | Runs(_) | Short) => vec![woken(self.life)],
+            (Call::Wake(Err(SchedError::InboxFull)), Asleep) => vec![self],
+            (Call::Wake(Err(SchedError::BudgetExhausted)), Asleep)
+                if dry == Some(Asleep) && self.time != Time::Granted =>
+            {
+                vec![has(Asleep, Time::Nothing)]
+            }
+            (Call::Refill(Ok(())), Short) => vec![has(Awake, Time::Granted)],
+            (Call::Refill(Ok(())), Awake | Runs(_) | Asleep) => {
+                vec![has(self.life, Time::Granted)]
+            }
+            (Call::Refill(Err(SchedError::InboxFull)), Awake | Runs(_) | Short)
+            | (Call::Wake(Err(SchedError::WrongState)), Ended)
+            | (Call::Refill(Err(SchedError::WrongState)), Ended)
+            | (Call::Wake(Err(SchedError::InvalidThread)), Gone)
+            | (Call::Refill(Err(SchedError::InvalidThread)), Gone) => vec![self],
+            (Call::Reads(count), _) if here && count == self.wakes => vec![self],
+            // It may have used up what it was granted before.
+            (Call::Blocks(count, true), _) if here && count == self.wakes => {
+                vec![has(Asleep, Time::Unknown)]
+            }
+            (Call::Blocks(count, false), _) if here && count != self.wakes => vec![self],
+            (Call::Given, Awake) => becomes(Runs(said.cpu)),
+            (Call::Kept, _) if here => vec![self],
+            (Call::Taken, _) if here => becomes(Awake),
+            // Only a grant that has come since the last time keeps it awake.
+            (Call::Spent, _) if here => {
+                let stops = dry.map(|dry| has(dry, Time::Nothing));
+                let goes_on = has(Awake, Time::Unknown);
+                let goes_on = stops
+                    .filter(|_| self.time == Time::Granted)
+                    .map(|_| goes_on);
+                stops.into_iter().chain(goes_on).collect()
+            }
+            (Call::Exits, _) if here => becomes(Ended),
+            (Call::Reaped, Ended) => becomes(Gone),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// All calls about one thread, whichever CPU they came from.
+#[derive(Default)]
+struct History {
+    policy: Option<ExhaustionPolicy>,
+    calls: Vec<Said>,
+}
+
+impl History {
+    /// Look for an order in which each call takes effect at one moment between its begin and its
+    /// end, and in which every answer is right. The result is how many calls had one of another
+    /// CPU beside them, or the first call that fits into no order, and when it ended.
+    fn judge(&self) -> Result<u64, (u64, String)> {
+        let mut moments: Vec<_> = (self.calls.iter().enumerate())
+            .flat_map(|(i, said)| [(said.began, i, false), (said.ended, i, true)])
+            .collect();
+        moments.sort_unstable();
+        let mut contested = 0;
+        // The calls that are under way. For each state that the thread can be in, those of them
+        // that have taken effect already.
+        let mut open: Vec<usize> = Vec::new();
+        let born = Expected {
+            life: Life::Unborn,
+            wakes: 0,
+            time: Time::Unknown,
+        };
+        let mut can_be = BTreeSet::from([(Vec::<usize>::new(), born)]);
+        for (moment, i, ends) in moments {
+            if !ends {
+                open.push(i);
+                continue;
+            }
+            let cpu = self.calls[i].cpu;
+            contested += u64::from(open.iter().any(|&j| self.calls[j].cpu != cpu));
+            let mut tried = can_be.clone();
+            let mut next: Vec<_> = can_be.iter().cloned().collect();
+            let mut fits = BTreeSet::new();
+            while let Some((mut done, state)) = next.pop() {
+                if let Some(at) = done.iter().position(|&j| j == i) {
+                    done.remove(at);
+                    fits.insert((done, state));
+                    continue;
+                }
+                for &j in open.iter().filter(|j| !done.contains(j)) {
+                    for state in state.after(&self.calls[j], self.policy) {
+                        let mut done = done.clone();
+                        done.push(j);
+                        done.sort_unstable();
+                        if tried.insert((done.clone(), state)) {
+                            next.push((done, state));
+                        }
+                    }
+                }
+            }
+            if fits.is_empty() {
+                let Said { cpu, call, .. } = &self.calls[i];
+                let expected: BTreeSet<_> = can_be.iter().map(|(_, state)| state).collect();
+                let detail = format!("at {moment}: CPU {cpu} says {call:?}, expected {expected:?}");
+                return Err((moment, detail));
+            }
+            open.retain(|&j| j != i);
+            can_be = fits;
+        }
+        Ok(contested)
+    }
+}
+
+/// Short histories of one thread, written by hand. Two of each name begin with the same calls, and then
+/// the last one is right once and wrong once. The result says whether the right one fits, and whether
+/// exactly the wrong one is refused.
+pub fn judge_answers() -> Vec<(&'static str, bool, bool)> {
+    use Call::{Blocks, Exits, Given, Kept, Reads, Reaped, Refill, Spawn, Spent, Taken, Wake};
+    use SchedError::{BudgetExhausted, InboxFull, InvalidThread, WrongState};
+    const WOKEN: Call = Wake(Ok(()));
+    const GRANTED: Call = Refill(Ok(()));
+    let cancel = Some(ExhaustionPolicy::Cancel);
+    let throttle = Some(ExhaustionPolicy::Throttle);
+    let runs = [(0, Spawn), (0, Given)];
+    let after = |more: &[(CpuId, Call)]| [&runs[..], more].concat();
+    let sleeps = after(&[(0, Blocks(1, true))]);
+    let ended = after(&[(0, Exits)]);
+    let spent = after(&[(0, Spent)]);
+    let rows = [
+        ("unborn", None, vec![], (0, Spawn), (0, Given)),
+        ("spawn-twice", None, after(&[]), (0, Kept), (1, Spawn)),
+        ("given", None, vec![(0, Spawn)], (1, Given), (1, Kept)),
+        ("one-cpu", None, after(&[]), (0, Kept), (1, Given)),
+        ("kept", None, after(&[]), (0, Kept), (1, Kept)),
+        ("taken", None, after(&[]), (0, Taken), (1, Taken)),
+        (
+            "count",
+            None,
+            after(&[(1, WOKEN)]),
+            (0, Reads(2)),
+            (0, Reads(1)),
+        ),
+        (
+            "count-elsewhere",
+            None,
+            after(&[]),
+            (0, Reads(1)),
+            (1, Reads(1)),
+        ),
+        (
+            "blocks-elsewhere",
+            None,
+            after(&[]),
+            (0, Blocks(1, true)),
+            (1, Blocks(1, true)),
+        ),
+        (
+            "blocks",
+            None,
+            after(&[]),
+            (0, Blocks(1, true)),
+            (0, Blocks(1, false)),
+        ),
+        (
+            "wake-seen",
+            None,
+            after(&[(1, WOKEN)]),
+            (0, Blocks(1, false)),
+            (0, Blocks(1, true)),
+        ),
+        ("asleep", None, sleeps.clone(), (1, WOKEN), (1, Given)),
+        (
+            "no-limit-asleep",
+            None,
+            sleeps.clone(),
+            (1, WOKEN),
+            (1, Wake(Err(BudgetExhausted))),
+        ),
+        (
+            "needs-no-inbox",
+            None,
+            after(&[]),
+            (1, WOKEN),
+            (1, Wake(Err(InboxFull))),
+        ),
+        (
+            "lives",
+            None,
+            after(&[]),
+            (1, WOKEN),
+            (1, Wake(Err(InvalidThread))),
+        ),
+        (
+            "grant-in-time",
+            cancel,
+            after(&[]),
+            (1, GRANTED),
+            (1, Refill(Err(WrongState))),
+        ),
+        (
+            "full-inbox",
+            None,
+            sleeps,
+            (1, Wake(Err(InboxFull))),
+            (1, Refill(Err(InboxFull))),
+        ),
+        ("exits", None, after(&[]), (0, Exits), (1, Exits)),
+        (
+            "ended",
+            None,
+            ended.clone(),
+            (1, Wake(Err(WrongState))),
+            (1, WOKEN),
+        ),
+        (
+            "grant-too-late",
+            None,
+            ended.clone(),
+            (1, Refill(Err(WrongState))),
+            (1, GRANTED),
+        ),
+        ("ends-twice", None, ended.clone(), (0, Reaped), (0, Exits)),
+        ("reaped-early", None, after(&[]), (0, Taken), (0, Reaped)),
+        (
+            "gone",
+            None,
+            [ended, vec![(0, Reaped)]].concat(),
+            (1, Wake(Err(InvalidThread))),
+            (1, Wake(Err(WrongState))),
+        ),
+        ("no-limit", None, after(&[]), (0, Kept), (0, Spent)),
+        (
+            "spent-elsewhere",
+            cancel,
+            after(&[]),
+            (0, Spent),
+            (1, Spent),
+        ),
+        (
+            "throttled",
+            throttle,
+            spent.clone(),
+            (1, GRANTED),
+            (1, Given),
+        ),
+        (
+            "throttled-wake",
+            throttle,
+            spent.clone(),
+            (1, WOKEN),
+            (1, Wake(Err(BudgetExhausted))),
+        ),
+        (
+            "spent",
+            cancel,
+            spent.clone(),
+            (1, Wake(Err(BudgetExhausted))),
+            (1, WOKEN),
+        ),
+        (
+            "granted",
+            cancel,
+            [spent, vec![(1, GRANTED)]].concat(),
+            (1, WOKEN),
+            (1, Wake(Err(BudgetExhausted))),
+        ),
+        (
+            "spent-twice",
+            cancel,
+            after(&[(1, GRANTED), (0, Spent), (0, Given), (0, Spent)]),
+            (1, Wake(Err(BudgetExhausted))),
+            (0, Given),
+        ),
+    ];
+    let judge = |policy, calls: Vec<(u64, u64, CpuId, Call)>| {
+        let calls = calls.into_iter().map(|(began, ended, cpu, call)| Said {
+            began,
+            ended,
+            cpu,
+            call,
+        });
+        let calls = calls.collect();
+        History { policy, calls }
+            .judge()
+            .map_err(|(moment, _)| moment)
+    };
+    let one_by_one = |mut calls: Vec<(CpuId, Call)>, last| {
+        calls.push(last);
+        let timed = (1..).zip(calls);
+        let timed = timed.map(|(n, (cpu, call))| (2 * n - 1, 2 * n, cpu, call));
+        timed.collect::<Vec<_>>()
+    };
+    let mut results = Vec::new();
+    for (name, policy, before, right, wrong) in rows {
+        let end = 2 * (before.len() as u64 + 1);
+        let fits = judge(policy, one_by_one(before.clone(), right)).is_ok();
+        let refused = judge(policy, one_by_one(before, wrong)) == Err(end);
+        results.push((name, fits, refused));
+    }
+    // CPU 0 wants to sleep and is told that a wake has come. That is right as long as the call that
+    // sends the wake may have begun before, and wrong if it began when CPU 0 had its answer.
+    let beside = |began, ended| {
+        let mut calls = one_by_one(vec![(0, Spawn)], (0, Given));
+        calls.extend([(6, 7, 0, Blocks(1, false)), (began, ended, 1, WOKEN)]);
+        judge(None, calls)
+    };
+    results.push(("beside", beside(5, 8) == Ok(1), beside(8, 9) == Err(7)));
+    results
+}
+
 /// A region whose cleanup has a place on a CPU, as the observer knows it.
 #[derive(Clone, Debug)]
 struct Dirt {
@@ -2875,6 +3271,10 @@ struct Account {
     regions: BTreeMap<usize, Dirt>,
     /// For each slot of a group, the last thread that ran in it and the generation that it had.
     tenures: BTreeMap<(u64, usize), (u64, u64)>,
+    /// What was asked about each thread, also about those that are gone.
+    histories: BTreeMap<u64, History>,
+    /// Begins and ends of calls so far.
+    moments: u64,
     next_region: usize,
     next_id: u64,
     /// Changes from outside that are still to come.
@@ -2926,6 +3326,36 @@ impl Account {
 
     fn dispatches(&self) -> Vec<u64> {
         self.cpus.iter().map(|cpu| cpu.dispatches).collect()
+    }
+
+    fn moment(&mut self) -> u64 {
+        self.moments += 1;
+        self.moments
+    }
+
+    /// Every call about a thread has to fit into one order of its calls. This looks at whole
+    /// histories, so it comes last, and only if nothing else is wrong.
+    fn judge_histories(&mut self) {
+        if self.fault.is_some() {
+            return;
+        }
+        let mut first: Option<(u64, String)> = None;
+        for (id, history) in &self.histories {
+            match history.judge() {
+                Ok(contested) => {
+                    let counts = &mut self.tally.counts;
+                    let calls = history.calls.len() as u64;
+                    *counts.entry("call that fits its thread").or_insert(0) += calls;
+                    let beside = "call beside another one for its thread";
+                    *counts.entry(beside).or_insert(0) += contested;
+                }
+                Err((moment, detail)) if first.as_ref().is_none_or(|(at, _)| moment < *at) => {
+                    first = Some((moment, format!("{id} does not fit {detail}")));
+                }
+                Err(_) => {}
+            }
+        }
+        self.fault = first.map(|(_, detail)| detail);
     }
 
     /// Whoever sent something to the thread has come back from the scheduler.
@@ -2988,7 +3418,7 @@ impl Account {
             return true;
         };
         let state = format!(
-            "region {id} is not clean while its CPU {} sleeps. {:?} {:?}",
+            "region {id} of CPU {0} is not clean while CPU {0} sleeps. {1:?} {2:?}",
             region.home, self.regions, self.cpus
         );
         self.blame(|| state);
@@ -3141,12 +3571,13 @@ struct Racer<'a> {
     rng: DetRng,
     /// Threads that still need a wake, and a refill before it if there is a grant.
     owed: Vec<(u64, u64)>,
-    /// The slot of a thread that has blocked, until its CPU says that it has left it.
-    leaves: Option<SlotRelinquishToken>,
+    /// The slot of a thread that has blocked, until its CPU says that it has left it, and the thread.
+    leaves: Option<(SlotRelinquishToken, u64)>,
     /// The last slot of which this CPU has said so.
-    left: Option<SlotRelinquishToken>,
-    /// A call has gone straight to the other thread, and this CPU has not loaded that yet.
-    goes_on: Option<TickOutcome>,
+    left: Option<(SlotRelinquishToken, u64)>,
+    /// A call has gone straight to the other thread, and this CPU has not loaded that yet. With
+    /// the moment at which it began.
+    goes_on: Option<(u64, TickOutcome)>,
 }
 
 impl Racer<'_> {
@@ -3184,6 +3615,23 @@ impl Racer<'_> {
         }
     }
 
+    /// A call begins now.
+    fn begins(&self) -> u64 {
+        self.race.account().moment()
+    }
+
+    /// The call about this thread that began then has come back with an answer.
+    fn said(&self, id: u64, began: u64, call: Call) {
+        let mut seen = self.race.account();
+        let said = Said {
+            began,
+            ended: seen.moment(),
+            cpu: self.at.cpu,
+            call,
+        };
+        seen.histories.entry(id).or_default().calls.push(said);
+    }
+
     fn owe(&mut self, id: u64, grant: u64) {
         self.owed.push((id, grant));
         self.race.account().owed += 1;
@@ -3208,7 +3656,21 @@ impl Racer<'_> {
     }
 
     fn wake(&mut self, id: u64) {
-        let got = self.race.core.wake(id, self.at);
+        let awake = |t: &Runner| !t.sleeps;
+        let unheard = self.race.slip == Slip::Unheard
+            && self.race.account().runners.get(&id).is_some_and(awake)
+            && self.below(4) == 0;
+        let began = self.begins();
+        let got = if unheard {
+            Ok(None)
+        } else {
+            self.race.core.wake(id, self.at)
+        };
+        self.said(id, began, Call::Wake(got.map(|_| ())));
+        if self.race.slip == Slip::Twice && got.is_ok() && self.below(4) == 0 {
+            let again = self.race.core.wake(id, self.at);
+            self.kick(again.ok().flatten().map_or(0, |cpu| 1 << cpu));
+        }
         if got == Err(SchedError::BudgetExhausted) {
             return self.owe(id, 1 + MS);
         }
@@ -3247,11 +3709,13 @@ impl Racer<'_> {
 
     fn grant(&mut self, id: u64, grant: u64) -> bool {
         let lost = self.race.slip == Slip::Grant && self.below(4) == 0;
+        let began = self.begins();
         let got = if lost {
             Ok(None)
         } else {
             self.race.core.refill(id, grant, self.at)
         };
+        self.said(id, began, Call::Refill(got.map(|_| ())));
         if got.is_ok() {
             self.race.account().granted += grant;
         }
@@ -3307,8 +3771,22 @@ impl Racer<'_> {
             sleeps: true,
             ..Runner::default()
         };
+        // Nobody runs for 2^40 ns in a race, so only a small budget can be spent.
+        let policy = match spec.budget {
+            BudgetMode::Own { exhaustion, .. } if budget < 1 << 40 => Some(exhaustion),
+            _ => None,
+        };
+        let history = History {
+            policy,
+            calls: Vec::new(),
+        };
         self.race.account().runners.insert(id, runner);
+        self.race.account().histories.insert(id, history);
+        let began = self.begins();
         let got = self.race.core.spawn(&spec, self.at);
+        if got.is_ok() {
+            self.said(id, began, Call::Spawn);
+        }
         if self.answered(id, "spawn", got) {
             let mut seen = self.race.account();
             seen.granted += budget;
@@ -3691,8 +4169,12 @@ impl Racer<'_> {
                 AllocBudget::unlimited()
             };
             let (core, at) = (&self.race.core, self.at);
+            let mut began = self.begins();
             let got = match self.goes_on.take() {
-                Some(outcome) => Ok(outcome),
+                Some((then, outcome)) => {
+                    began = then;
+                    Ok(outcome)
+                }
                 None if gives_up && port.current().is_some() => {
                     core.yield_current(port, now, &mut budget, at)
                 }
@@ -3768,6 +4250,15 @@ impl Racer<'_> {
                     format!("CPU {me} has the registers of {loaded:?} and is told to save {from:?}")
                 });
             }
+            // It went to sleep or ended before this dispatch, and that was its last call here.
+            let went = |id| left.is_some_and(|(gone, _)| gone == id);
+            if let Some(id) = spent.filter(|&id| !went(id)) {
+                self.said(id, began, Call::Spent);
+            }
+            if let Some(id) = to {
+                let stays = from == to && spent != to && !went(id);
+                self.said(id, began, if stays { Call::Kept } else { Call::Given });
+            }
             if from != to {
                 if self.race.slip == Slip::Switched {
                     self.switched(port);
@@ -3781,7 +4272,7 @@ impl Racer<'_> {
                 if let Some(id) = from {
                     let mut seen = self.race.account();
                     let now = seen.dispatches();
-                    let stopped = spent == Some(id) || left.is_some_and(|(gone, _)| gone == id);
+                    let stopped = spent == Some(id) || went(id);
                     if let Some(t) = seen.runners.get_mut(&id) {
                         t.on = None;
                         t.last = Some(me);
@@ -3794,6 +4285,9 @@ impl Racer<'_> {
                 }
                 if self.race.slip != Slip::Switched {
                     self.switched(port);
+                }
+                if let Some(id) = from.filter(|&id| spent != from && !went(id)) {
+                    self.said(id, began, Call::Taken);
                 }
                 self.pause("race_load");
                 if let Some(id) = to {
@@ -3882,6 +4376,10 @@ impl Racer<'_> {
                 self.pause("irq_spin_wait");
                 continue;
             };
+            let seat = port.current().and_then(|t| match t.state {
+                ThreadState::Running { slot, .. } => slot,
+                _ => None,
+            });
             {
                 let mut seen = self.race.account();
                 seen.cpus[me].inside = false;
@@ -3890,7 +4388,11 @@ impl Racer<'_> {
                 let cap = self.race.caps.iter().find(|(id, _)| *id == group);
                 let (cap, count) = (cap.and_then(|(_, cap)| *cap), seen.executing(group));
                 if cap.is_some_and(|cap| count > cap) {
-                    seen.blame(|| format!("{count} threads of group {group} run, cap {cap:?}"));
+                    seen.blame(|| {
+                        format!(
+                            "with {id} in slot {seat:?}, {count} threads of group {group} run, cap {cap:?}"
+                        )
+                    });
                 }
                 self.race.judge_holders(&mut seen);
             }
@@ -3941,8 +4443,12 @@ impl Racer<'_> {
         if ended {
             self.cpu(|cpu| cpu.executes = None);
             let now = self.now();
+            let began = self.begins();
             match self.race.core.exit(port, now, self.at) {
-                Ok(gone) if gone == id => return Some((id, true)),
+                Ok(gone) if gone == id => {
+                    self.said(id, began, Call::Exits);
+                    return Some((id, true));
+                }
                 got => self.blame(|| format!("exit of {id}: {got:?}")),
             }
             return None;
@@ -3959,8 +4465,12 @@ impl Racer<'_> {
         if early {
             self.linger("race_seen", 64);
         }
+        let began = self.begins();
         let wakes = match self.race.core.wakes_of(id, self.at) {
-            Ok(wakes) => wakes,
+            Ok(wakes) => {
+                self.said(id, began, Call::Reads(wakes));
+                wakes
+            }
             Err(error) => {
                 self.blame(|| format!("wakes of {id}: {error:?}"));
                 return None;
@@ -3986,17 +4496,23 @@ impl Racer<'_> {
             callee
         };
         let now = self.now();
+        let began = self.begins();
         let got = match callee {
             Some(to) => self.call(port, now, to, wakes).map(|()| (id, None)),
             None => self.race.core.block(port, now, wakes, keeps_slot, self.at),
         };
+        // `call` has another reason to go on when the wake of the other thread is refused, and
+        // says so itself.
+        if callee.is_none() && matches!(got, Ok(_) | Err(SchedError::WakePending)) {
+            self.said(id, began, Call::Blocks(wakes, got.is_ok()));
+        }
         match got {
             Ok((_, token)) => {
                 if self.race.slip != Slip::Slot {
                     self.pause("race_slot");
                     self.cpu(|cpu| cpu.executes = None);
                 }
-                self.leaves = token;
+                self.leaves = token.map(|token| (token, id));
                 // Otherwise the next dispatch comes first.
                 if self.race.slip == Slip::Slot || self.below(2) == 0 {
                     self.leave_slot("slot left in two steps");
@@ -4043,7 +4559,24 @@ impl Racer<'_> {
             AllocBudget::unlimited()
         };
         let core = &self.race.core;
+        let caller = port.current().map(|t| t.id);
+        let began = self.begins();
         let got = core.switch_to(port, now, to, wakes, &mut budget, self.at);
+        // What became of the other thread, and whether the caller sleeps now or has seen a wake.
+        // Without memory nothing has happened, and after any other refusal the caller goes on.
+        let (woken, sleeps) = match &got {
+            Ok(_) => (Some(Ok(())), Some(true)),
+            Err(SchedError::WakePending) => (Some(Ok(())), Some(false)),
+            Err(SchedError::OutOfMemory) => (None, None),
+            Err(error) => (Some(Err(*error)), None),
+        };
+        if let Some(woken) = woken {
+            self.said(to, began, Call::Wake(woken));
+        }
+        if let Some(id) = caller {
+            let sleeps = sleeps.map(|sleeps| Call::Blocks(wakes, sleeps));
+            self.said(id, began, sleeps.unwrap_or(Call::Kept));
+        }
         match got {
             Ok(next) => {
                 let mut seen = self.race.account();
@@ -4054,7 +4587,7 @@ impl Racer<'_> {
                     "call that waits for a dispatch"
                 });
                 drop(seen);
-                self.goes_on = next;
+                self.goes_on = next.map(|next| (began, next));
                 return Ok(());
             }
             Err(SchedError::WakePending) => self.race.account().became_ready(to),
@@ -4071,7 +4604,7 @@ impl Racer<'_> {
     }
 
     fn leave_slot(&mut self, how: &'static str) {
-        let Some(token) = self.leaves.take() else {
+        let Some((token, id)) = self.leaves.take() else {
             return;
         };
         if self.race.slip != Slip::Unsaid {
@@ -4080,19 +4613,19 @@ impl Racer<'_> {
                 Err(error) => self.blame(|| format!("{how}: {error:?}")),
             }
         }
-        self.left = Some(token);
+        self.left = Some((token, id));
         self.race.account().tally.hit(how);
     }
 
     /// The same is said once more, much later. Whoever has the slot by now, or is about to leave
     /// it, does not lose it because of that.
     fn leave_slot_again(&mut self) {
-        let Some(token) = self.left else {
+        let Some((token, id)) = self.left else {
             return;
         };
         let got = self.race.core.ack_slot_relinquish(token, self.at.cpu);
         if got != Err(SchedError::StaleSlotHandoff) {
-            self.blame(|| format!("slot {token:?} is left a second time: {got:?}"));
+            self.blame(|| format!("slot {token:?} of {id} is left a second time: {got:?}"));
         }
         self.race.account().tally.hit("slot left a second time");
     }
@@ -4132,7 +4665,11 @@ impl Racer<'_> {
     }
 
     fn reap(&mut self, id: u64) {
+        let began = self.begins();
         let got = self.race.core.reap(id, self.at);
+        if got.is_ok() {
+            self.said(id, began, Call::Reaped);
+        }
         let mut seen = self.race.account();
         match got {
             Ok(record) => {
@@ -4362,6 +4899,7 @@ pub fn race(seed: u64, scene: Scene, slip: Slip) -> Result<RaceOutcome, String> 
             format!("left behind: queue {queued}, cell {known}, slot {taken}, count {counted}")
         });
     }
+    seen.judge_histories();
     Ok(RaceOutcome {
         tally: seen.tally,
         fault: seen.fault,

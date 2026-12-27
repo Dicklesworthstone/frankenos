@@ -777,7 +777,8 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
 * `fos-8jmrg` under Miri: host threads act as CPUs on one `SchedCore`, with the
   reorderings that Rust allows. One test stops a CPU right after it has said that a
   thread's registers are saved. The CPU that runs the thread next must read what was
-  saved. It fails if that word is stored without `Release` ordering. Another test
+  saved. It fails if that word is stored without `Release` ordering, and in one round the CPU
+  gives its word before it saves anything, which the test must see. Another test
   lets two CPUs cross: one falls asleep while the other wakes a thread, or one waits
   for a slot while the other leaves it. Whoever comes second must see the first, and
   that fails without any one of the full fences between them. Without Miri these tests see no
@@ -787,7 +788,8 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   one at the queues and the one at the set of idle CPUs. In another a thread leaves the only slot
   of its group, and the interrupts that follow come in every order: in none may the slot
   stay free beside an idle CPU. In others two CPUs want the last slot
-  of a group and only one may get it, a CPU passes on a slot that it does not use, and
+  of a group and only one may get it, while both get one if there are two, a CPU passes on a
+  slot that it does not use, and
   a thread that goes hides no other in the table. At the end of every run the counts
   that divide the weights are back at zero.
 * `fos-8jmrg` race: two to four virtual CPUs are inside one `SchedCore` at once and
@@ -800,19 +802,34 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   granted ns is charged or left, that a ready thread waits a bounded
   number of dispatches in a crowd, that a closed region is not left waiting while its own
   CPU sleeps or while another one sleeps that may help, and that no CPU asks for two locks
-  at once. It makes no claim about a thread of a one-slot group while another one waits
+  at once. For each thread it writes down every spawn, wake, refill, dispatch, count read, sleep,
+  end and reap, with its answer, its CPU and the moments at which it began and ended, but not which
+  CPU a call wants to have interrupted. At the end
+  it looks for an order of these calls in which each takes effect between its two moments and
+  has the right answer for a thread that is awake, runs, sleeps, has no CPU time left or has
+  ended, and that was woken so many times. A thread that a dispatch stopped because its time was
+  spent goes on only after a grant, and after a grant a sleeper is not refused for want of time. How
+  much time a thread has is not counted here, only in the sum of all grants, so time that ends in the
+  call with which a thread goes to sleep is not noticed. If there is no such order, it names the first
+  call that does not fit, and what the thread could have been then. Of 31 pairs of short histories
+  written by hand it has to accept the right one and to refuse the wrong one. It makes no claim about a
+  thread of a
+  one-slot group while another one waits
   there that has to stay on its CPU (dispatch order, step 6). Each rule
   must catch a planted mistake: a lost interrupt, one that is lost only while
   the CPU runs a thread, a switch reported before
   the save, a wake count read too late, a slot left too early, a lost grant, a call under
   another lock, a region left half clean without a word to its CPU, a call for help that
   nobody hears, a slot left without saying so, a generation read one too low for a new
-  thread in a slot, a clock that stands still.
+  thread in a slot, a clock that stands still, a wake that the scheduler never hears of and one
+  that it hears twice. The order of the calls has to show the last two.
 * `fos-8jmrg`: at each lock that one CPU holds while it starts a thread, runs it, lets it
   sleep, wakes it, runs it again and ends it, another CPU wakes a thread of its own, runs it
-  and lets it sleep, and never waits for a lock. When it also asks for the lock of the other
-  thread, it has to wait, and the test must see that. Balancing and reaping are not in this
-  test.
+  and lets it sleep, and never waits for a lock. The same holds while the first CPU steals a
+  thread from a third one, takes out the thread that has ended and balances the groups. A thief
+  holds the queue from which it takes: if that is the queue of the second CPU, this one has to
+  wait then, and at no step before. When it also asks for the lock of the other
+  thread, it has to wait, and the test must see that.
 * `fos-lwt2`: groups open and close regions at random, all at once and one by one,
   beside threads that never stop. An observer keeps its own account of time and checks
   that each accepted cleanup ends in its window, that a refusal hits only the group that
