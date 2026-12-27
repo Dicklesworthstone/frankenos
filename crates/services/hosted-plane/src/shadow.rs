@@ -16,12 +16,12 @@ use crate::durable;
 use crate::json::{JsonValue, parse_json};
 use crate::reply;
 use crate::witness::{PlaneError, ProfileJail, now_ms};
-use crate::workflow::workspace_init;
+use crate::workflow::{WorkspaceLock, workspace_init};
 use depotd::blake3_hex;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -1650,26 +1650,29 @@ fn names_in(jail: &ProfileJail) -> Result<Vec<String>, PlaneError> {
     Ok(names)
 }
 
-/// One command at a time works in a profile. It removes the planes that a killed
-/// one left behind.
-fn only_one(jail: &ProfileJail) -> Result<File, PlaneError> {
+fn open_lock(jail: &ProfileJail) -> Result<File, PlaneError> {
     let path = jail.resolve_rel("shadow.lock")?;
     let mut options = OpenOptions::new();
     let options = options.create(true).truncate(false).write(true).mode(0o600);
-    let lock = options.open(&path).map_err(|e| io(&path, &e))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            let why = "another comparison works in this profile";
-            return Err(PlaneError::ProfileBusy(why.into()));
-        }
-        Err(TryLockError::Error(e)) => return Err(io(&path, &e)),
-    }
+    options.open(&path).map_err(|e| io(&path, &e))
+}
+
+fn only_one_on(jail: &ProfileJail, file: File) -> Result<WorkspaceLock, PlaneError> {
+    let lock = WorkspaceLock::take(file)?.ok_or_else(|| {
+        let why = "another comparison works in this profile";
+        PlaneError::ProfileBusy(why.into())
+    })?;
     let names = names_in(jail)?.into_iter();
     for left in names.filter(|name| name.starts_with(PLANES)) {
         durable::discard(&jail.resolve_rel(&left)?);
     }
     Ok(lock)
+}
+
+/// One command at a time works in a profile. It removes the planes that a killed
+/// one left behind.
+fn only_one(jail: &ProfileJail) -> Result<WorkspaceLock, PlaneError> {
+    only_one_on(jail, open_lock(jail)?)
 }
 
 /// The profile of a comparison. The sources belong to somebody else, so it must not
@@ -2877,6 +2880,23 @@ mod tests {
         fs::create_dir(&left).unwrap();
         drop(only_one(&jail).unwrap());
         assert!(!left.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Dropping the profile lock unlocks it explicitly so a child process between
+    /// `fork` and `exec` (modeled by `try_clone`) cannot keep the lock held.
+    #[test]
+    fn fos_lfrzt_2_dropped_lock_frees_even_with_cloned_descriptor() {
+        let (root, jail) = profile("shadow-fork-lock");
+        let file = open_lock(&jail).unwrap();
+        let child_copy = file.try_clone().unwrap();
+        let first = only_one_on(&jail, file).unwrap();
+        assert!(matches!(only_one(&jail), Err(PlaneError::ProfileBusy(_))));
+        drop(first);
+        let second = only_one(&jail).expect("dropped lock must unlock even with a cloned fd");
+        assert!(matches!(only_one(&jail), Err(PlaneError::ProfileBusy(_))));
+        drop(second);
+        drop(child_copy);
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -1675,7 +1675,7 @@ pub(crate) struct WorkspaceLock(File);
 
 impl WorkspaceLock {
     /// `None` when somebody else holds it.
-    fn take(file: File) -> Result<Option<Self>, PlaneError> {
+    pub(crate) fn take(file: File) -> Result<Option<Self>, PlaneError> {
         match file.try_lock() {
             Ok(()) => Ok(Some(Self(file))),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),

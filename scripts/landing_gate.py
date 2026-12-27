@@ -1747,6 +1747,7 @@ ISOLATED = {
                 "shadow::tests::fos_lfrzt_1_the_rule_of_the_service_is_fnmatch",
                 "shadow::tests::fos_lfrzt_1_times_and_decimals_of_others_are_read",
                 "shadow::tests::fos_lfrzt_2_a_comparison_that_sees_nothing_is_no_agreement",
+                "shadow::tests::fos_lfrzt_2_dropped_lock_frees_even_with_cloned_descriptor",
                 "shadow::tests::fos_lfrzt_2_each_day_that_is_over_is_recorded_once",
                 "shadow::tests::fos_lfrzt_2_it_stops_itself_and_loses_no_day",
                 "shadow::tests::fos_lfrzt_2_the_host_is_read_as_it_says",
