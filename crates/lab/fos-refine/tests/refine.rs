@@ -5,12 +5,13 @@
 use fos_refine::OBJECTS_V1_SEEDS;
 use fos_refine::sha256::{digest as sha256_digest, hex_encode};
 use fos_refine::{
-    Divergence, DivergenceKind, TransitionSample, aggregate_seed_records, hash_transition_trace,
-    minimal_objects_v1_divergence, minimize, minimize_divergence_preserving_cause,
-    objects_v1_schedule, run_cancel_severity_differential, run_close_with_held_guest_differential,
-    run_funded_guests_grace_differential, run_guest_transitions_differential,
-    run_hand_worked_and_seeded_faults, run_objects_v1_differential, run_objects_v1_seed,
-    run_objects_v1_seed_records, verify_reduced_or_retain_unminimized,
+    DifferentialPair, Divergence, DivergenceKind, TransitionSample, aggregate_seed_records, draw,
+    hash_transition_trace, minimal_objects_v1_divergence, minimize,
+    minimize_divergence_preserving_cause, objects_v1_schedule, run_cancel_severity_differential,
+    run_close_with_held_guest_differential, run_funded_guests_grace_differential,
+    run_guest_transitions_differential, run_hand_worked_and_seeded_faults,
+    run_objects_v1_differential, run_objects_v1_seed, run_objects_v1_seed_records,
+    verify_reduced_or_retain_unminimized,
 };
 
 #[cfg(miri)]
@@ -730,6 +731,148 @@ fn nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_an
 #[test]
 fn nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab04() {
     run_funded_guests_grace_differential().unwrap();
+}
+
+/// `fos-1zh46`: with the last handle a home has back what the object cost, in regions that pay for
+/// their end in advance too. Nucleus agrees with the reference after every step, whichever region
+/// had the last handle and however far the home was with its own end. The reference counts the
+/// handles anew each time. It knows neither pages nor consumers.
+#[test]
+fn fos_1zh46_a_home_has_back_what_an_object_cost_as_in_the_reference() {
+    use fos_reference::{Budget, Op, Phase, ROOT, Reply, Rights, Traffic};
+    let seeds = if cfg!(miri) { 1 } else { 128 };
+    let grant = |cpu, memory| Budget {
+        cost: 8,
+        cpu,
+        traffic: Traffic::ZERO,
+        memory_guarantee: memory,
+        memory_limit: memory,
+        priority_ceiling: 4,
+        deadline: u64::MAX,
+    };
+    // The home was so far when its object went, with a handle of its own or of another region.
+    let ways = [
+        (Phase::Open, false),
+        (Phase::Open, true),
+        (Phase::Draining, true),
+        (Phase::Finalizing, true),
+        (Phase::Closed, true),
+    ];
+    for (funded, page) in [(true, 4096), (true, 16384), (false, 4096), (false, 16384)] {
+        let mut seen = [0_u32; 5];
+        let mut most_made = 0;
+        for seed in 0..seeds {
+            let root = grant(512, 64);
+            let mut pair = DifferentialPair::with_budget(root, funded, page).unwrap();
+            let mut random = seed;
+            let mut below = |limit: usize| (draw(&mut random) % limit as u64) as usize;
+            let mut step = 0;
+            let mut run = |pair: &mut DifferentialPair, op| {
+                step += 1;
+                pair.step_checked(seed, step, op, false)
+                    .unwrap_or_else(|d| panic!("funded {funded}: {d:?}"))
+            };
+            // One region can pay for five objects with a handle each, and for its own end.
+            let child = Op::CarveBudget(
+                ROOT,
+                Budget {
+                    cost: 1,
+                    ..grant(11, 10)
+                },
+            );
+            let mut regions = [1, 2, 3];
+            for region in regions {
+                assert_eq!(run(&mut pair, child), Ok(Reply::Child(region)));
+            }
+            let mut handles = Vec::new();
+            let mut made = std::collections::BTreeMap::new();
+            // By chance alone a home hardly ever ends while only another region has a handle. So at
+            // times the walk leads there: the only handle moves, its home goes ahead until it is
+            // as far as in the case that came least often, and then the handle goes. Kept here are
+            // the home, how far it shall go, the steps it has for that and the handle.
+            let mut lent: Option<(usize, Phase, usize, fos_reference::Handle)> = None;
+            for _ in 0..400 {
+                let turn = below(3);
+                let region = regions[turn];
+                let handle = handles.get(below(handles.len().max(1))).copied();
+                let state = pair.reference.state();
+                let ahead = |region: usize| match state.accounts[region].phase {
+                    Phase::Open => Op::Cancel(region),
+                    Phase::Closing => Op::Drain(region),
+                    Phase::Draining => Op::Finalize(region),
+                    Phase::Finalizing => Op::Close(region),
+                    Phase::Closed => child,
+                };
+                let only = handle.filter(|handle: &fos_reference::Handle| {
+                    let object = state.entries[&handle.slot].object;
+                    let same = state
+                        .entries
+                        .values()
+                        .filter(|entry| entry.object == object);
+                    state.objects[object].home != region && same.count() == 1
+                });
+                let lends = lent.is_none() && below(24) == 0;
+                let op = match (below(20), handle) {
+                    _ if let Some((home, until, steps, handle)) = lent => {
+                        let phase = state.accounts[home].phase;
+                        let more = steps > 0 && phase != until && phase != Phase::Closed;
+                        lent = more.then(|| (home, until, steps - 1, handle));
+                        if more {
+                            ahead(home)
+                        } else {
+                            Op::Release(handle)
+                        }
+                    }
+                    _ if lends && let Some(handle) = only => Op::Transfer(handle, region),
+                    (0..=1, _) => ahead(region),
+                    (2..=6, _) | (_, None) => Op::Create(region, seed),
+                    (7, Some(handle)) => Op::Duplicate(handle, Rights::ALL),
+                    (8..=10, Some(handle)) => Op::Transfer(handle, region),
+                    (11, Some(handle)) => Op::Revoke(handle),
+                    (12, Some(handle)) => Op::Rehome(handle),
+                    (_, Some(handle)) => Op::Release(handle),
+                };
+                let before = pair.reference.state().clone();
+                let reply = run(&mut pair, op);
+                if let (true, Some(old), Ok(Reply::Handle(new))) = (lends, only, reply) {
+                    let object = before.entries[&old.slot].object;
+                    let rarest = (1..ways.len()).min_by_key(|&way| seen[way]).unwrap();
+                    lent = Some((before.objects[object].home, ways[rarest].0, 8, new));
+                }
+                match reply {
+                    Ok(Reply::Child(id)) => regions[turn] = id,
+                    Ok(Reply::Handle(handle)) => handles.push(handle),
+                    _ => {}
+                }
+                if let (Op::Create(home, _), Ok(_)) = (op, reply) {
+                    *made.entry(home).or_insert(0) += 1;
+                }
+                let after = pair.reference.state();
+                handles.retain(|h| {
+                    let entry = after.entries.get(&h.slot);
+                    entry.is_some_and(|entry| entry.generation == h.generation)
+                });
+                for (id, object) in before.objects.iter().enumerate() {
+                    let last = before.entries.values().find(|entry| entry.object == id);
+                    if let Some(last) = last
+                        && !after.entries.values().any(|entry| entry.object == id)
+                    {
+                        let phase = before.accounts[object.home].phase;
+                        let way = (phase, last.owner != object.home);
+                        if let Some(at) = ways.iter().position(|known| *known == way) {
+                            seen[at] += 1;
+                        }
+                    }
+                }
+            }
+            most_made = most_made.max(made.into_values().max().unwrap_or(0));
+        }
+        if !cfg!(miri) {
+            assert!(seen.iter().all(|times| *times > 9), "{ways:?}: {seen:?}");
+            // It could pay for ten if each one cost it a unit for good.
+            assert!(most_made > 10, "{most_made}");
+        }
+    }
 }
 
 #[test]

@@ -31388,6 +31388,13 @@ mod tests {
             ));
             calls.push(full());
         }
+        // With one end of each closed there is room for eight handles, and still for no channel.
+        calls.push(closes(nth_handle(0, 2)));
+        calls.extend([2, 4, 8, 10, 12, 14].map(|slot| closes(nth_handle(slot, 1))));
+        calls.extend([closes(nth_handle(6, 4)), full()]);
+        // The first one of them whose other end closes as well gives its place back.
+        calls.push(closes(nth_handle(9, 1)));
+        calls.extend([opens(nth_handle(0, 3), nth_handle(2, 2)), full()]);
         makes(&calls, None);
     }
 

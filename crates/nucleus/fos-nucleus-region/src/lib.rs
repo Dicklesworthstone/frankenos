@@ -2498,7 +2498,8 @@ impl RegionRuntime {
                 .objects
                 .objects()
                 .iter()
-                .filter(|o| o.home == id && !o.retired)
+                // Whom somebody can reach, and not what the refund has noted (`fos-1zh46`).
+                .filter(|o| o.home == id && (o.refcount != 0 || o.active_consumers != 0))
                 .map(|o| o.memory_charge())
                 .sum();
             let expected_consumers: u64 = self

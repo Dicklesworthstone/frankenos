@@ -35,7 +35,8 @@ fn grant(cost: u64, cpu: u64, memory_guarantee: u64) -> Budget {
 }
 
 /// The next channel takes the record of one with both ends closed. Nothing of the old one reaches
-/// it: no message, no place in a queue and no reference (`fos-7jp8h`).
+/// it: no message, no place in a queue, no permit and no reference, however many channels had the
+/// record since (`fos-7jp8h`).
 #[test]
 fn fos_7jp8h_a_closed_channel_gives_its_record_back() {
     use fos_nucleus_region::channel::{ChannelError, EndpointRef, IpcRuntime, ThreadConfig};
@@ -70,17 +71,35 @@ fn fos_7jp8h_a_closed_channel_gives_its_record_back() {
         assert_eq!(sent, Err(stale));
         assert_eq!(ipc.close_endpoint(end, false), Err(stale));
     };
-    let mut old = None;
+    let sends = |ipc: &mut IpcRuntime, permit, end| {
+        ipc.channel_send_one_way(
+            Some(permit),
+            end,
+            b"old",
+            &[],
+            &mut AllocBudget::unlimited(),
+        )
+    };
+    let used = ChannelError::PermitAlreadyUsed;
+    let mut old: Vec<([EndpointRef; 2], _)> = Vec::new();
     for round in 0..if cfg!(miri) { 40 } else { 10_000 } {
         let (from, to) = ipc.create_channel(one, two, PLACES, 16, 1, b).unwrap();
         assert_eq!(ipc.channel_census(), (1, 0), "round {round}");
         let [send, back, keep] = [(); PLACES].map(|()| ipc.reserve_send_permit(from, b).unwrap());
-        if let Some((ends, permit)) = old {
+        if let Some(&(ends, permit)) = old.last() {
             for end in ends {
                 gone(&mut ipc, end);
             }
+            // It is still good, but not for this channel, and its own one is gone.
+            assert_eq!(sends(&mut ipc, permit, from), Err(used));
+            assert_eq!(sends(&mut ipc, permit, to), Err(used));
+            let stale = Err(ChannelError::StaleEndpoint);
+            assert_eq!(sends(&mut ipc, permit, ends[0]), stale);
+            ipc.verify_invariants().unwrap();
             // Its place was in the old queue. The new one stays full.
             assert_eq!(ipc.abort_send_permit(permit), Ok(()));
+            assert_eq!(ipc.channel_census(), (1, 0));
+            ipc.verify_invariants().unwrap();
         }
         assert_eq!(
             ipc.reserve_send_permit(from, b),
@@ -91,6 +110,9 @@ fn fos_7jp8h_a_closed_channel_gives_its_record_back() {
         assert_eq!(ipc.first_message(to), Ok(None));
         let sent = ipc.channel_send_one_way(Some(send), from, &text, &[], b);
         assert_eq!(sent, Ok(1));
+        // A permit is good for one message.
+        assert_eq!(sends(&mut ipc, send, from), Err(used));
+        ipc.verify_invariants().unwrap();
         // Who looks at it first can still refuse it. To take it then needs no memory.
         for _ in 0..2 {
             assert_eq!(ipc.first_message(to), Ok(Some((1, &text[..]))));
@@ -112,7 +134,32 @@ fn fos_7jp8h_a_closed_channel_gives_its_record_back() {
         }
         assert_eq!(ipc.channel_census(), (1, 0), "round {round}");
         ipc.verify_invariants().unwrap();
-        old = Some(([from, to], keep));
+        old.push(([from, to], keep));
+    }
+
+    // Nothing of any round reaches the channel that has the record now. Its permits have the
+    // records of theirs.
+    let (from, to) = ipc.create_channel(one, two, PLACES, 16, 1, b).unwrap();
+    let (_, last) = old[old.len() - 1];
+    assert_eq!(ipc.abort_send_permit(last), Ok(()));
+    let now = [(); PLACES].map(|()| ipc.reserve_send_permit(from, b).unwrap());
+    for &(ends, permit) in &old {
+        for end in ends {
+            gone(&mut ipc, end);
+        }
+        for end in [from, to, ends[0]] {
+            assert_eq!(sends(&mut ipc, permit, end), Err(used));
+        }
+        assert_eq!(ipc.abort_send_permit(permit), Err(used));
+    }
+    assert_eq!(ipc.channel_census(), (1, 0));
+    ipc.verify_invariants().unwrap();
+    for permit in now {
+        sends(&mut ipc, permit, from).unwrap();
+    }
+    assert_eq!(ipc.channel_census(), (1, PLACES));
+    for end in [from, to] {
+        ipc.close_endpoint(end, false).unwrap();
     }
 
     // One open end keeps the record, and still gets what the other one has sent.

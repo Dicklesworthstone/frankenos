@@ -1023,6 +1023,7 @@ ISOLATED = {
                 "nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04",
                 "nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab04",
                 "nuc01_nuc02_objects_v1_differential_campaign_matches_reference_and_passes_lab04",
+                "fos_1zh46_a_home_has_back_what_an_object_cost_as_in_the_reference",
                 "fos_93u_minimizer_returns_a_one_minimal_failing_input",
                 "fos_8s40_close_with_held_guest_agrees_with_reference_at_both_granules",
                 "fos_we21_guest_transitions_agree_with_reference_and_forged_zeros_are_caught",

@@ -2563,6 +2563,28 @@ fn fos_1zh46_an_object_out_of_reach_costs_its_home_nothing() {
             assert_eq!(book(&ledger, home), before[0]);
         }
 
+        // The home ends when a consumer of the other region is all that is left. The end of the
+        // home revokes the object, for which nobody has a handle, and has it paid back once.
+        let (mut ledger, mut mgr, table, first, before) = make();
+        mgr.register_consumer(&mut ledger, used_by_peer(table, first), b)
+            .unwrap();
+        mgr.release(&mut ledger, table, first, b).unwrap();
+        assert_eq!(book(&ledger, home).memory_local, object);
+        ledger.set_phase(home, RegionPhase::Finalizing).unwrap();
+        let place = &mut CleanupPlace::Start;
+        let cleaned = mgr.clean_region(&mut ledger, home, place, all, b);
+        assert_eq!(cleaned, Ok(Cleanup::Retired));
+        assert!(mgr.objects()[0].revoked);
+        let settled = [home, peer].map(|r| book(&ledger, r));
+        assert_eq!(
+            (settled[0].memory_local, settled[0].cpu_spent),
+            (0, u64::from(funded))
+        );
+        assert_eq!(settled[1].memory_local, before[1].memory_local);
+        let ended = mgr.teardown_region_consumers(&mut ledger, peer, all, b);
+        assert_eq!(ended, Ok(0));
+        assert_eq!([home, peer].map(|r| book(&ledger, r)), settled);
+
         // The home ends first. It pays for the object while the other region has the handle.
         for closed in [false, true] {
             let (mut ledger, mut mgr, table, first, before) = make();

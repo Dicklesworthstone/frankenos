@@ -45,7 +45,8 @@ pub const OBJECTS_V1_STEPS: usize = 64;
 pub const TARGET_IDENTITY: &str = "fos-nucleus-object+fos-nucleus-region";
 pub const MAX_SEED_RECORDS_CLI: u64 = 256;
 
-fn draw(seed: &mut u64) -> u64 {
+/// The next number of the generator that makes the schedules of this crate.
+pub fn draw(seed: &mut u64) -> u64 {
     *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *seed;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

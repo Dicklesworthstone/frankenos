@@ -2829,7 +2829,40 @@ impl IpcRuntime {
             }
         }
 
-        // 4. Attribution completeness (`FOS-INV-19`): sum of attributed charges == total charged!
+        // 4. Places in the queues (`fos-7jp8h`). Both ends of a channel are in one generation. An
+        // end keeps a place for each permit of its peer that is not used, and what is kept fits in
+        // the queue beside the messages.
+        for (index, ch) in self.channels.as_slice().iter().enumerate() {
+            let generation = ch.ep_a.generation;
+            if generation != ch.ep_b.generation {
+                return Err(ChannelError::InvariantViolation(
+                    "two generations in one channel",
+                ));
+            }
+            for (ep, side) in [(&ch.ep_a, EndpointSide::B), (&ch.ep_b, EndpointSide::A)] {
+                let sender_ep = EndpointRef {
+                    channel: ChannelId(index),
+                    side,
+                    generation,
+                };
+                let permits = self.permits.as_slice().iter();
+                let kept = permits
+                    .filter(|permit| !permit.used && permit.sender_ep == sender_ep)
+                    .count();
+                if ep.reserved_permits != kept {
+                    return Err(ChannelError::InvariantViolation(
+                        "places kept for other permits than there are",
+                    ));
+                }
+                if ep.queue.len() + kept > ch.max_messages {
+                    return Err(ChannelError::InvariantViolation(
+                        "more messages and permits than places",
+                    ));
+                }
+            }
+        }
+
+        // 5. Attribution completeness (`FOS-INV-19`): sum of attributed charges == total charged!
         let mut sum_cost = 0u64;
         let mut sum_cpu = 0u64;
         for ch in self.charges.as_slice() {
