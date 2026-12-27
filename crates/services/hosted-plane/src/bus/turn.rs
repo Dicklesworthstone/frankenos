@@ -14,9 +14,9 @@
 #[cfg(test)]
 use super::thread;
 use super::{
-    Arc, AtomicBool, BTreeSet, Child, DispatchOutcome, Duration, GoOn, HostedServer, HostedState,
-    Instant, Introduced, JsonValue, MediationPosture, Method, Mutex, Ordering, PathBuf,
-    PoisonError, ProfileJail, RefCell, Request, SpentApproval, Touched, UnixStream, Way,
+    Arc, AtomicBool, BTreeSet, Caller, Child, DispatchOutcome, Duration, GoOn, HostedServer,
+    HostedState, Instant, Introduced, JsonValue, MediationPosture, Method, Mutex, Ordering,
+    PathBuf, PoisonError, ProfileJail, RefCell, Request, SpentApproval, Touched, UnixStream, Way,
     WorkflowError, Write, durable, end_child, fs, now_ms, parse_json, session,
 };
 use crate::reply;
@@ -556,6 +556,7 @@ pub(super) struct PendingRestart {
     pub(super) posture: MediationPosture,
     pub(super) surface: String,
     pub(super) op_id: String,
+    pub(super) caller: Caller,
     pub(super) principal: String,
     pub(super) before: u64,
     pub(super) lost: u64,

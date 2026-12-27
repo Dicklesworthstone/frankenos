@@ -7,7 +7,7 @@ use crate::json::{JsonValue, parse_json};
 use crate::session::Caller;
 use crate::witness::{
     DiskStep, GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
-    disk, is_request_done, request_in,
+    disk, is_request_done, parse_blake3_hex, request_in,
 };
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
@@ -308,12 +308,118 @@ pub fn workspace_path(path: &str) -> Result<String, &'static str> {
     Ok(parts.join("/"))
 }
 
+/// Provenance of a letter imported read-only from a foreign mail archive (`fos-u8ad`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedMailOrigin {
+    pub archive_kind: String,
+    pub project_slug: String,
+    pub archive_message_id: i64,
+    pub created: String,
+    pub path: String,
+    pub file_digest: String,
+    pub claimed_sender: String,
+    pub recipient_kind: String,
+    pub thread_id: Option<String>,
+    pub topic: Option<String>,
+    pub importance: String,
+    pub ack_required: bool,
+}
+
+impl ImportedMailOrigin {
+    fn from_json(v: &JsonValue) -> Result<Self, PlaneError> {
+        let Some(obj) = v.as_object() else {
+            return Err(PlaneError::ChainTampered(
+                "imported mail origin must be an object".into(),
+            ));
+        };
+        if obj.len() != 12 {
+            return Err(PlaneError::ChainTampered(format!(
+                "unexpected imported mail origin field count: {}",
+                obj.len()
+            )));
+        }
+        let opt_str = |key: &str| match v.get(key) {
+            Some(JsonValue::Null) => Ok(None),
+            Some(JsonValue::Str(s)) => Ok(Some(s.clone())),
+            _ => Err(PlaneError::ChainTampered(format!(
+                "invalid optional string field `imported.{key}`"
+            ))),
+        };
+        let archive_message_id = v
+            .get("archive_message_id")
+            .and_then(JsonValue::as_i64)
+            .filter(|&id| id >= 0)
+            .ok_or_else(|| {
+                PlaneError::ChainTampered(
+                    "missing or negative integer `imported.archive_message_id`".into(),
+                )
+            })?;
+        let created = req_str(v, "created")?;
+        if crate::shadow::micros(&created).is_none() {
+            return Err(PlaneError::ChainTampered(format!(
+                "invalid RFC 3339 UTC timestamp `imported.created`: `{created}`"
+            )));
+        }
+        let ack_required = v
+            .get("ack_required")
+            .and_then(JsonValue::as_bool)
+            .ok_or_else(|| {
+                PlaneError::ChainTampered("missing bool `imported.ack_required`".into())
+            })?;
+        Ok(Self {
+            archive_kind: req_str(v, "archive_kind")?,
+            project_slug: req_str(v, "project_slug")?,
+            archive_message_id,
+            created,
+            path: req_str(v, "path")?,
+            file_digest: req_str(v, "file_digest")?,
+            claimed_sender: req_str(v, "claimed_sender")?,
+            recipient_kind: req_str(v, "recipient_kind")?,
+            thread_id: opt_str("thread_id")?,
+            topic: opt_str("topic")?,
+            importance: req_str(v, "importance")?,
+            ack_required,
+        })
+    }
+
+    fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("archive_kind", JsonValue::str_val(&self.archive_kind)),
+            ("project_slug", JsonValue::str_val(&self.project_slug)),
+            (
+                "archive_message_id",
+                JsonValue::Int(self.archive_message_id),
+            ),
+            ("created", JsonValue::str_val(&self.created)),
+            ("path", JsonValue::str_val(&self.path)),
+            ("file_digest", JsonValue::str_val(&self.file_digest)),
+            ("claimed_sender", JsonValue::str_val(&self.claimed_sender)),
+            ("recipient_kind", JsonValue::str_val(&self.recipient_kind)),
+            (
+                "thread_id",
+                self.thread_id
+                    .as_deref()
+                    .map_or(JsonValue::Null, JsonValue::str_val),
+            ),
+            (
+                "topic",
+                self.topic
+                    .as_deref()
+                    .map_or(JsonValue::Null, JsonValue::str_val),
+            ),
+            ("importance", JsonValue::str_val(&self.importance)),
+            ("ack_required", JsonValue::Bool(self.ack_required)),
+        ])
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailProjection {
     pub message_id: String,
-    /// Position in this recipient's delivery history. Never use the sender's
-    /// acknowledgement or the global message number as an inbox cursor.
-    pub event_seq: u64,
+    /// Position in this recipient's live delivery history. Never use the sender's
+    /// acknowledgement or the global message number as an inbox cursor. `None` for
+    /// imported archive letters, which are history and never take an inbox number.
+    pub event_seq: Option<u64>,
     pub sender: String,
     pub recipient: String,
     pub idempotency_key: String,
@@ -321,6 +427,9 @@ pub struct MailProjection {
     pub body_digest: String,
     pub delivered_count: u64,
     pub acked: bool,
+    /// Origin metadata for letters imported from a foreign mail archive.
+    /// Omitted in `canonical_state_json` when `None`.
+    pub imported: Option<ImportedMailOrigin>,
 }
 
 /// The hosted mail method has one interface major and one live epoch. Only
@@ -386,6 +495,9 @@ impl MailAdmission {
     fn from_intent(rec: &WitnessRecord) -> Result<Self, PlaneError> {
         let key = req_str(&rec.payload, "idempotency_key")?;
         let recipient = req_str(&rec.payload, "recipient")?;
+        if recipient.is_empty() {
+            return Err(mail_fault(rec, "empty recipient"));
+        }
         if key.is_empty() || recipient.is_empty() {
             return Err(mail_fault(rec, "empty key or recipient"));
         }
@@ -444,16 +556,44 @@ impl MailIndex {
         Ok(())
     }
 
+    fn is_import_delivery(
+        &self,
+        rec: &WitnessRecord,
+        message_id: &str,
+        idempotency_key: &str,
+        has_origin: bool,
+    ) -> bool {
+        let Some(suffix) = message_id.strip_prefix("imp_mail_") else {
+            return false;
+        };
+        let valid_len = if has_origin {
+            suffix.len() == 32 && rec.principal == crate::migration::ARCHIVE_IMPORTER_PRINCIPAL
+        } else {
+            // Legacy `imp_mail_<16hex>` records from before real-archive import.
+            suffix.len() == 16
+        };
+        valid_len
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            && idempotency_key == message_id
+            && rec.op_id == format!("op-{message_id}")
+            && !self.by_operation.contains_key(&rec.op_id)
+    }
+
     fn check_delivery(&self, rec: &WitnessRecord, mail: &MailProjection) -> Result<(), PlaneError> {
         // HST.04 archives have stable import IDs and no live send operation.
-        if let Some(suffix) = mail.message_id.strip_prefix("imp_mail_")
-            && suffix.len() == 16
-            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-            && mail.idempotency_key == mail.message_id
-            && rec.op_id == format!("op-{}", mail.message_id)
-            && !self.by_operation.contains_key(&rec.op_id)
-        {
+        if self.is_import_delivery(
+            rec,
+            &mail.message_id,
+            &mail.idempotency_key,
+            mail.imported.is_some(),
+        ) {
             return Ok(());
+        }
+        if mail.imported.is_some() {
+            return Err(mail_fault(
+                rec,
+                "live delivery cannot carry imported origin",
+            ));
         }
         let admission = self
             .by_operation
@@ -521,6 +661,46 @@ impl OpProjection {
     }
 }
 
+use crate::migration::ARCHIVE_IMPORTER_PRINCIPAL;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptPrevious {
+    pub record_id: String,
+    pub bytes: u64,
+    pub file_digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptProjection {
+    pub record_id: String,
+    pub program: String,
+    pub session_id: String,
+    pub first_time: Option<String>,
+    pub last_time: Option<String>,
+    pub line_counts: BTreeMap<String, u64>,
+    pub bytes: u64,
+    pub file_digest: String,
+    pub posture: String,
+    pub previous: Option<TranscriptPrevious>,
+}
+
+/// Method name for bounded live swarm runs (`fos-cn2z0`), visible only to the owning
+/// principal and operators (`#59322`).
+const SWARM_RUN_METHOD: &str = "workspace.swarm.run";
+
+/// Single visibility classification shared by `can_read_record` and `VisibleSeqMap`
+/// (`FOS-INV-32`, `#59294`, `#59299`, `#59322`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordVisibility {
+    /// Visible to every caller.
+    Public,
+    /// Visible to operators only (`system/archive-importer` or imported archive mail).
+    OperatorOnly,
+    /// Visible to operators and the owning principal (`workspace.swarm.run`).
+    PrincipalOnly(String),
+    /// Visible to operators and the session owning the admitting `mail.send` op_id.
+    MailOp(String),
+}
 /// Strictly derived read catalogue rebuilt from `witness.log`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostedAtlas {
@@ -531,8 +711,67 @@ pub struct HostedAtlas {
     pub mail: BTreeMap<String, MailProjection>,
     pub mail_by_idem: BTreeMap<(String, String), String>,
     mail_index: MailIndex,
+    pub transcripts: BTreeMap<(String, String), TranscriptProjection>,
+    transcript_records: BTreeMap<String, (String, String, u64, String)>,
+    /// Maps each restricted Witness sequence (`1..=applied_seq`) to its
+    /// `RecordVisibility` rule; `Public` sequences are omitted.
+    seq_visibility: BTreeMap<u64, RecordVisibility>,
     pub depot_roots: BTreeMap<(String, String), DepotRootProjection>,
     pub operations: BTreeMap<String, OpProjection>,
+}
+
+/// Maps visible raw Witness sequences (`1..=applied_seq`) to dense per-reader
+/// positions (`1..=visible_count`) so hidden records leave no numbering gaps
+/// (`FOS-INV-32`, matching `atlasd`).
+#[derive(Clone, Debug)]
+pub(crate) struct VisibleSeqMap {
+    /// `None` when every sequence `1..=visible_count` is visible (identity map).
+    positions: Option<Vec<Option<u64>>>,
+    pub(crate) visible_count: u64,
+    pub(crate) omitted_any: bool,
+}
+
+impl VisibleSeqMap {
+    pub(crate) fn position(&self, raw_seq: u64) -> Option<u64> {
+        match &self.positions {
+            None => (1..=self.visible_count)
+                .contains(&raw_seq)
+                .then_some(raw_seq),
+            Some(map) => {
+                let idx = usize::try_from(raw_seq.checked_sub(1)?).ok()?;
+                map.get(idx).copied().flatten()
+            }
+        }
+    }
+
+    pub(crate) fn visible_at_or_before(&self, raw_seq: u64) -> u64 {
+        match &self.positions {
+            None => raw_seq.min(self.visible_count),
+            Some(map) => {
+                let end = usize::try_from(raw_seq).unwrap_or(map.len()).min(map.len());
+                map[..end].iter().rev().find_map(|p| *p).unwrap_or(0)
+            }
+        }
+    }
+
+    /// Inverse of `position` for a scoped caller's stored position (`0..=visible_count`):
+    /// `0` maps to raw `0`, `1..=visible_count` maps to the unique raw Witness sequence
+    /// at that visible position, and values above `visible_count` return `None`.
+    pub(crate) fn raw_seq_for_position(&self, scoped_pos: u64) -> Option<u64> {
+        if scoped_pos == 0 {
+            return Some(0);
+        }
+        if scoped_pos > self.visible_count {
+            return None;
+        }
+        match &self.positions {
+            None => Some(scoped_pos),
+            Some(map) => map
+                .iter()
+                .enumerate()
+                .find_map(|(idx, pos)| (*pos == Some(scoped_pos)).then_some((idx + 1) as u64)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -551,6 +790,9 @@ impl HostedAtlas {
             mail: BTreeMap::new(),
             mail_by_idem: BTreeMap::new(),
             mail_index: MailIndex::default(),
+            transcripts: BTreeMap::new(),
+            transcript_records: BTreeMap::new(),
+            seq_visibility: BTreeMap::new(),
             depot_roots: BTreeMap::new(),
             operations: BTreeMap::new(),
         }
@@ -622,6 +864,28 @@ impl HostedAtlas {
         Ok(())
     }
 
+    /// True when a transcript snapshot with this exact identity, byte length, and
+    /// digest is already recorded in Witness (whether it is the newest or an earlier snapshot).
+    pub(crate) fn has_transcript_version(
+        &self,
+        program: &str,
+        session_id: &str,
+        bytes: u64,
+        file_digest: &str,
+    ) -> bool {
+        let record_id = crate::migration::imported_transcript_record_id(
+            program,
+            session_id,
+            bytes,
+            file_digest,
+        );
+        self.transcript_records
+            .get(&record_id)
+            .is_some_and(|(p, sid, b, d)| {
+                p == program && sid == session_id && *b == bytes && d == file_digest
+            })
+    }
+
     pub(crate) fn lookup_mail(
         &self,
         caller: &Caller,
@@ -680,7 +944,18 @@ impl HostedAtlas {
 
     /// An operation that returned a replay has its own ID. Its authority
     /// still comes from the session that originally admitted the message.
+    /// Operators (`caller.operator`, i.e., `oper.sock` or in-process
+    /// `Caller::local`) retain the full log.
     pub(crate) fn can_read_operation(&self, caller: &Caller, operation: &OpProjection) -> bool {
+        if caller.operator {
+            return true;
+        }
+        if operation.principal == ARCHIVE_IMPORTER_PRINCIPAL {
+            return false;
+        }
+        if operation.method == SWARM_RUN_METHOD {
+            return caller.principal == operation.principal;
+        }
         if operation.method != "mail.send" {
             return true;
         }
@@ -695,22 +970,63 @@ impl HostedAtlas {
         admission.is_some_and(|a| a.owned_by(caller))
     }
 
-    /// Apply the same session check before selecting raw mail records for
-    /// workspace queries or session replay.
-    pub(crate) fn can_read_record(&self, caller: &Caller, rec: &WitnessRecord) -> bool {
+    /// Classify one Witness record under the single visibility rule shared by
+    /// `can_read_record` and `VisibleSeqMap`.
+    fn record_visibility(&self, rec: &WitnessRecord) -> RecordVisibility {
+        if rec.principal == ARCHIVE_IMPORTER_PRINCIPAL {
+            return RecordVisibility::OperatorOnly;
+        }
         match rec.kind {
             WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck => rec
                 .payload
                 .get("message_id")
                 .and_then(JsonValue::as_str)
-                .and_then(|id| self.admission_for_message(id))
-                .is_some_and(|a| a.owned_by(caller)),
-            _ if rec.payload.get("method").and_then(JsonValue::as_str) == Some("mail.send") => self
-                .operations
-                .get(&rec.op_id)
-                .is_some_and(|op| self.can_read_operation(caller, op)),
-            _ => true,
+                .and_then(|id| self.mail_index.allocated.get(id))
+                .cloned()
+                .map_or(RecordVisibility::OperatorOnly, RecordVisibility::MailOp),
+            _ => match rec.payload.get("method").and_then(JsonValue::as_str) {
+                Some("mail.send") => self
+                    .operations
+                    .get(&rec.op_id)
+                    .and_then(|op| {
+                        if self.mail_index.by_operation.contains_key(&op.op_id) {
+                            Some(op.op_id.clone())
+                        } else {
+                            op.receipt
+                                .as_ref()?
+                                .get("message_id")?
+                                .as_str()
+                                .and_then(|id| self.mail_index.allocated.get(id))
+                                .cloned()
+                        }
+                    })
+                    .map_or(RecordVisibility::OperatorOnly, RecordVisibility::MailOp),
+                Some(SWARM_RUN_METHOD) => RecordVisibility::PrincipalOnly(rec.principal.clone()),
+                _ => RecordVisibility::Public,
+            },
         }
+    }
+
+    fn is_visibility_allowed(&self, caller: &Caller, vis: &RecordVisibility) -> bool {
+        if caller.operator {
+            return true;
+        }
+        match vis {
+            RecordVisibility::Public => true,
+            RecordVisibility::OperatorOnly => false,
+            RecordVisibility::PrincipalOnly(owner) => caller.principal == *owner,
+            RecordVisibility::MailOp(op_id) => self
+                .mail_index
+                .by_operation
+                .get(op_id)
+                .is_some_and(|a| a.owned_by(caller)),
+        }
+    }
+
+    /// Apply the single visibility rule stored in `seq_visibility` before selecting
+    /// raw records for workspace queries or session replay.
+    pub(crate) fn can_read_record(&self, caller: &Caller, rec: &WitnessRecord) -> bool {
+        self.is_seq_visible(caller, rec.seq)
     }
 
     fn check_mail_intent(&self, rec: &WitnessRecord) -> Result<MailAdmission, PlaneError> {
@@ -737,27 +1053,50 @@ impl HostedAtlas {
             return Err(mail_fault(rec, "duplicate delivery"));
         }
         let recipient = req_str(&rec.payload, "recipient")?;
-        let event_seq = self
-            .mail_index
-            .delivered_to
-            .get(&recipient)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| mail_fault(rec, "recipient sequence exhausted"))?;
+        if recipient.is_empty() {
+            return Err(mail_fault(rec, "empty recipient"));
+        }
+        let idempotency_key = req_str(&rec.payload, "idempotency_key")?;
+        let imported = rec
+            .payload
+            .get("imported")
+            .map(ImportedMailOrigin::from_json)
+            .transpose()?;
+        let is_import = self.mail_index.is_import_delivery(
+            rec,
+            &message_id,
+            &idempotency_key,
+            imported.is_some(),
+        );
+        let event_seq = if is_import {
+            None
+        } else {
+            Some(
+                self.mail_index
+                    .delivered_to
+                    .get(&recipient)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| mail_fault(rec, "recipient sequence exhausted"))?,
+            )
+        };
         let mail = MailProjection {
             message_id: message_id.clone(),
             event_seq,
             sender: rec.principal.clone(),
             recipient: recipient.clone(),
-            idempotency_key: req_str(&rec.payload, "idempotency_key")?,
+            idempotency_key,
             subject: req_str(&rec.payload, "subject")?,
             body_digest: req_str(&rec.payload, "body_digest")?,
             delivered_count: 1,
             acked: false,
+            imported,
         };
         self.mail_index.check_delivery(rec, &mail)?;
-        self.mail_index.delivered_to.insert(recipient, event_seq);
+        if let Some(seq) = event_seq {
+            self.mail_index.delivered_to.insert(recipient, seq);
+        }
         if self.mail_index.by_operation.contains_key(&rec.op_id) {
             self.mail_by_idem.insert(
                 (rec.principal.clone(), mail.idempotency_key.clone()),
@@ -825,6 +1164,170 @@ impl HostedAtlas {
             .get_mut(&id)
             .ok_or_else(|| mail_fault(rec, "missing delivery"))?;
         mail.acked = true;
+        Ok(())
+    }
+
+    fn import_transcript(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let fault = |why: &str| {
+            PlaneError::ChainTampered(format!(
+                "transcript import record at seq {}: {why}",
+                rec.seq
+            ))
+        };
+        if rec.principal != crate::migration::ARCHIVE_IMPORTER_PRINCIPAL {
+            return Err(fault("must be written by system/archive-importer"));
+        }
+        let Some(obj) = rec.payload.as_object() else {
+            return Err(fault("payload must be an object"));
+        };
+        // Exact 11-key allowlist prevents prompt/answer/tool/folder text fields from sneaking in.
+        if obj.len() != 11 {
+            return Err(fault("unexpected payload field count"));
+        }
+        if req_str(&rec.payload, "event")? != crate::migration::TRANSCRIPT_IMPORT_EVENT {
+            return Err(fault("unexpected event name"));
+        }
+        let posture = req_str(&rec.payload, "posture")?;
+        if posture != "OBSERVE_ONLY" {
+            return Err(fault("posture must be OBSERVE_ONLY"));
+        }
+        let program = req_str(&rec.payload, "program")?;
+        if !matches!(program.as_str(), "claude-code" | "codex") {
+            return Err(fault("unsupported transcript program"));
+        }
+        let session_id = req_str(&rec.payload, "session_id")?;
+        if !crate::migration::is_valid_transcript_session_id(&session_id) {
+            return Err(fault("invalid transcript session_id"));
+        }
+        let bytes = rec
+            .payload
+            .get("bytes")
+            .and_then(nonneg_i64)
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| fault("bytes must be a positive integer"))?;
+        let file_digest = req_str(&rec.payload, "file_digest")?;
+        let _ = parse_blake3_hex(&file_digest)?;
+        let record_id = req_str(&rec.payload, "record_id")?;
+        let expected_id = crate::migration::imported_transcript_record_id(
+            &program,
+            &session_id,
+            bytes,
+            &file_digest,
+        );
+        if record_id != expected_id || rec.op_id != format!("op-{record_id}") {
+            return Err(fault("record_id or op_id does not match canonical digest"));
+        }
+        if self.transcript_records.contains_key(&record_id) {
+            return Err(fault("duplicate transcript record_id"));
+        }
+        let parse_opt_time = |key: &str| -> Result<Option<(u64, String)>, PlaneError> {
+            match rec.payload.get(key) {
+                Some(JsonValue::Null) => Ok(None),
+                Some(JsonValue::Str(s)) => {
+                    let us = crate::shadow::micros(s).ok_or_else(|| fault("invalid timestamp"))?;
+                    Ok(Some((us, s.clone())))
+                }
+                _ => Err(fault("timestamp field must be RFC 3339 string or null")),
+            }
+        };
+        let first = parse_opt_time("first_time")?;
+        let last = parse_opt_time("last_time")?;
+        if let (Some((f_us, _)), Some((l_us, _))) = (&first, &last)
+            && f_us > l_us
+        {
+            return Err(fault("first_time is after last_time"));
+        }
+        let Some(counts_obj) = rec
+            .payload
+            .get("line_counts")
+            .and_then(JsonValue::as_object)
+            .filter(|m| !m.is_empty())
+        else {
+            return Err(fault("line_counts must be a non-empty object"));
+        };
+        let mut line_counts = BTreeMap::new();
+        for (kind, count_val) in counts_obj {
+            if !crate::migration::is_valid_line_type(kind) {
+                return Err(fault("invalid line type key in line_counts"));
+            }
+            let count = nonneg_i64(count_val)
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| fault("line_counts values must be positive integers"))?;
+            line_counts.insert(kind.clone(), count);
+        }
+
+        let previous = match rec.payload.get("previous") {
+            Some(JsonValue::Null) => None,
+            Some(prev_val) => {
+                let Some(pobj) = prev_val.as_object() else {
+                    return Err(fault("previous must be an object or null"));
+                };
+                if pobj.len() != 3 {
+                    return Err(fault("previous must have exact 3 fields"));
+                }
+                let prev_id = req_str(prev_val, "record_id")?;
+                let prev_bytes = prev_val
+                    .get("bytes")
+                    .and_then(nonneg_i64)
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| fault("previous.bytes must be a positive integer"))?;
+                let prev_digest = req_str(prev_val, "file_digest")?;
+                let _ = parse_blake3_hex(&prev_digest)?;
+                Some(TranscriptPrevious {
+                    record_id: prev_id,
+                    bytes: prev_bytes,
+                    file_digest: prev_digest,
+                })
+            }
+            None => return Err(fault("missing previous field")),
+        };
+
+        let key = (program.clone(), session_id.clone());
+        match (self.transcripts.get(&key), &previous) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                return Err(fault("previous set without prior record for transcript"));
+            }
+            (Some(_), None) => {
+                return Err(fault("subsequent transcript record must name previous"));
+            }
+            (Some(prior), Some(prev)) => {
+                if prev.record_id != prior.record_id
+                    || prev.bytes != prior.bytes
+                    || prev.file_digest != prior.file_digest
+                    || bytes <= prior.bytes
+                {
+                    return Err(fault(
+                        "previous does not match prior record or bytes did not grow",
+                    ));
+                }
+            }
+        }
+
+        self.transcript_records.insert(
+            record_id.clone(),
+            (
+                program.clone(),
+                session_id.clone(),
+                bytes,
+                file_digest.clone(),
+            ),
+        );
+        self.transcripts.insert(
+            key,
+            TranscriptProjection {
+                record_id,
+                program,
+                session_id,
+                first_time: first.map(|(_, s)| s),
+                last_time: last.map(|(_, s)| s),
+                line_counts,
+                bytes,
+                file_digest,
+                posture,
+                previous,
+            },
+        );
         Ok(())
     }
 
@@ -910,6 +1413,12 @@ impl HostedAtlas {
                     op.execution_count = 1;
                     op.receipt = rec.payload.get("receipt").cloned();
                 }
+                if rec.kind == WitnessKind::SessionEvent
+                    && rec.payload.get("event").and_then(JsonValue::as_str)
+                        == Some(crate::migration::TRANSCRIPT_IMPORT_EVENT)
+                {
+                    self.import_transcript(rec)?;
+                }
                 self.record_session_seq(&rec.principal, rec.seq);
             }
             WitnessKind::MailIntent => {
@@ -982,6 +1491,10 @@ impl HostedAtlas {
                 self.record_session_seq(&rec.principal, rec.seq);
             }
         }
+        let vis = self.record_visibility(rec);
+        if vis != RecordVisibility::Public {
+            self.seq_visibility.insert(rec.seq, vis);
+        }
         self.applied_seq = rec.seq;
         self.witness_head_hash = rec.record_hash.clone();
         Ok(())
@@ -1018,6 +1531,58 @@ impl HostedAtlas {
             if sess.principal == principal {
                 sess.event_seqs.push(seq);
             }
+        }
+    }
+
+    pub(crate) fn is_seq_visible(&self, caller: &Caller, seq: u64) -> bool {
+        if seq == 0 || seq > self.applied_seq {
+            return false;
+        }
+        if caller.operator {
+            return true;
+        }
+        match self.seq_visibility.get(&seq) {
+            None => true,
+            Some(vis) => self.is_visibility_allowed(caller, vis),
+        }
+    }
+
+    /// Dense per-reader visible sequence positions (`1..=visible_count`), omitting
+    /// every record that `caller` is not authorized to read (`FOS-INV-32`).
+    pub(crate) fn visible_seq_map(&self, caller: &Caller) -> VisibleSeqMap {
+        if caller.operator {
+            return VisibleSeqMap {
+                positions: None,
+                visible_count: self.applied_seq,
+                omitted_any: false,
+            };
+        }
+        let any_hidden = self
+            .seq_visibility
+            .keys()
+            .any(|&seq| !self.is_seq_visible(caller, seq));
+        if !any_hidden {
+            return VisibleSeqMap {
+                positions: None,
+                visible_count: self.applied_seq,
+                omitted_any: false,
+            };
+        }
+        let len = usize::try_from(self.applied_seq).unwrap_or(0);
+        let mut positions = Vec::with_capacity(len);
+        let mut visible_count = 0u64;
+        for seq in 1..=self.applied_seq {
+            if self.is_seq_visible(caller, seq) {
+                visible_count += 1;
+                positions.push(Some(visible_count));
+            } else {
+                positions.push(None);
+            }
+        }
+        VisibleSeqMap {
+            positions: Some(positions),
+            visible_count,
+            omitted_any: visible_count < self.applied_seq,
         }
     }
 
@@ -1064,7 +1629,7 @@ impl HostedAtlas {
             .mail
             .values()
             .map(|m| {
-                JsonValue::obj(vec![
+                let mut fields = vec![
                     ("message_id", JsonValue::str_val(&m.message_id)),
                     ("sender", JsonValue::str_val(&m.sender)),
                     ("recipient", JsonValue::str_val(&m.recipient)),
@@ -1073,7 +1638,11 @@ impl HostedAtlas {
                     ("body_digest", JsonValue::str_val(&m.body_digest)),
                     ("delivered_count", JsonValue::Int(m.delivered_count as i64)),
                     ("acked", JsonValue::Bool(m.acked)),
-                ])
+                ];
+                if let Some(imported) = &m.imported {
+                    fields.push(("imported", imported.to_json()));
+                }
+                JsonValue::obj(fields)
             })
             .collect();
         let depot_roots: Vec<JsonValue> = self
@@ -1133,29 +1702,140 @@ impl HostedAtlas {
         JsonValue::Object(state)
     }
 
-    /// The cut digest still identifies the whole Witness prefix. A socket
-    /// caller can inspect only the mail admitted under its current session.
-    pub fn query_for(&self, caller: &Caller) -> JsonValue {
-        let mut view = self.to_query_json();
-        if let JsonValue::Object(fields) = &mut view {
-            if let Some(JsonValue::Array(rows)) = fields.get_mut("mail") {
-                rows.retain(|row| {
-                    row.get("message_id")
-                        .and_then(JsonValue::as_str)
-                        .and_then(|id| self.admission_for_message(id))
-                        .is_some_and(|a| a.owned_by(caller))
-                });
-            }
-            if let Some(JsonValue::Array(rows)) = fields.get_mut("operations") {
-                rows.retain(|row| {
-                    row.get("op_id")
-                        .and_then(JsonValue::as_str)
-                        .and_then(|op| self.operations.get(op))
-                        .is_some_and(|op| self.can_read_operation(caller, op))
-                });
-            }
+    /// Scoped Atlas projection for `caller`: keeps only mail and `mail.send` operations
+    /// admitted under `caller`'s session, densely renumbers all visible sequence fields
+    /// `1..=N`, computes `cut_digest` strictly from the visible state, and omits
+    /// `witness_head_hash` for non-operator views (`FOS-INV-32`). Operators
+    /// (`oper.sock` and in-process `Caller::local`) retain the whole view with
+    /// `witness_head_hash` and chain-bound `cut_digest`.
+    pub(crate) fn scoped_query_for(&self, caller: &Caller) -> (JsonValue, VisibleSeqMap) {
+        if caller.operator {
+            let seq_map = VisibleSeqMap {
+                positions: None,
+                visible_count: self.applied_seq,
+                omitted_any: false,
+            };
+            return (self.to_query_json(), seq_map);
         }
-        view
+        #[cfg(test)]
+        WHOLE_VIEWS.with(|n| n.set(n.get() + 1));
+        let seq_map = self.visible_seq_map(caller);
+
+        let sessions: Vec<JsonValue> = self
+            .sessions
+            .values()
+            .map(|s| {
+                JsonValue::obj(vec![
+                    ("session_id", JsonValue::str_val(&s.session_id)),
+                    ("principal", JsonValue::str_val(&s.principal)),
+                    ("alias", JsonValue::str_val(&s.alias)),
+                    ("zone_id", JsonValue::str_val(&s.zone_id)),
+                    ("posture", JsonValue::str_val(&s.posture)),
+                    (
+                        "event_seqs",
+                        JsonValue::Array(
+                            s.event_seqs
+                                .iter()
+                                .filter_map(|&n| seq_map.position(n))
+                                .map(|n| JsonValue::Int(n as i64))
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        let leases: Vec<JsonValue> = self
+            .leases
+            .all()
+            .map(|l| {
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val(&l.path)),
+                    ("lease_id", JsonValue::str_val(&l.lease_id)),
+                    ("holder", JsonValue::str_val(&l.holder)),
+                    ("fence_token", JsonValue::Int(l.fence_token as i64)),
+                    ("expires_at_ms", l.end_json()),
+                    ("conflicts", JsonValue::Int(l.conflicts as i64)),
+                ])
+            })
+            .collect();
+        let mail: Vec<JsonValue> = self
+            .mail
+            .values()
+            .filter(|m| {
+                self.admission_for_message(&m.message_id)
+                    .is_some_and(|a| a.owned_by(caller))
+            })
+            .map(|m| {
+                JsonValue::obj(vec![
+                    ("message_id", JsonValue::str_val(&m.message_id)),
+                    ("sender", JsonValue::str_val(&m.sender)),
+                    ("recipient", JsonValue::str_val(&m.recipient)),
+                    ("idempotency_key", JsonValue::str_val(&m.idempotency_key)),
+                    ("subject", JsonValue::str_val(&m.subject)),
+                    ("body_digest", JsonValue::str_val(&m.body_digest)),
+                    ("delivered_count", JsonValue::Int(m.delivered_count as i64)),
+                    ("acked", JsonValue::Bool(m.acked)),
+                ])
+            })
+            .collect();
+        let depot_roots: Vec<JsonValue> = self
+            .depot_roots
+            .values()
+            .map(|r| {
+                JsonValue::obj(vec![
+                    ("domain", JsonValue::str_val(&r.domain)),
+                    ("root_name", JsonValue::str_val(&r.root_name)),
+                    ("digest", JsonValue::str_val(&r.digest)),
+                    ("generation", JsonValue::Int(r.generation as i64)),
+                    ("owner", JsonValue::str_val(&r.owner)),
+                ])
+            })
+            .collect();
+        let operations: Vec<JsonValue> = self
+            .operations
+            .values()
+            .filter_map(|o| {
+                if !self.can_read_operation(caller, o) {
+                    return None;
+                }
+                let intent_seq = seq_map.position(o.intent_seq)?;
+                let commit_seq = match o.commit_seq {
+                    Some(n) => JsonValue::Int(seq_map.position(n)? as i64),
+                    None => JsonValue::Null,
+                };
+                Some(JsonValue::obj(vec![
+                    ("op_id", JsonValue::str_val(&o.op_id)),
+                    ("principal", JsonValue::str_val(&o.principal)),
+                    ("method", JsonValue::str_val(&o.method)),
+                    ("state", JsonValue::str_val(o.state.as_str())),
+                    ("intent_seq", JsonValue::Int(intent_seq as i64)),
+                    ("commit_seq", commit_seq),
+                    ("execution_count", JsonValue::Int(o.execution_count as i64)),
+                ]))
+            })
+            .collect();
+        let semantic = JsonValue::obj(vec![
+            ("applied_seq", JsonValue::Int(seq_map.visible_count as i64)),
+            ("sessions", JsonValue::Array(sessions)),
+            ("leases", JsonValue::Array(leases)),
+            ("mail", JsonValue::Array(mail)),
+            ("depot_roots", JsonValue::Array(depot_roots)),
+            ("operations", JsonValue::Array(operations)),
+        ]);
+        let digest = state_digest(&semantic);
+        let mut fields = match semantic {
+            JsonValue::Object(m) => m,
+            _ => BTreeMap::new(),
+        };
+        fields.insert("cut_digest".into(), JsonValue::str_val(digest));
+        (JsonValue::Object(fields), seq_map)
+    }
+
+    /// A caller sees only the mail admitted under its current session, with dense
+    /// visible sequence numbers, a digest over the visible state alone, and no raw
+    /// chain hash on scoped views (`FOS-INV-32`, matching `atlasd`).
+    pub fn query_for(&self, caller: &Caller) -> JsonValue {
+        self.scoped_query_for(caller).0
     }
 
     /// The digest of the whole view. It reads everything the view holds, so it is

@@ -25,6 +25,7 @@ use crate::durable::{self, Failure, GoOn};
 use crate::json::JsonValue;
 use crate::reply;
 use crate::secrets::SecretsVault;
+use crate::session::Caller;
 use crate::witness::{
     CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, now_ms,
     settle_journal,
@@ -2754,22 +2755,49 @@ pub fn workspace_lease_renew<'a>(
 pub fn workspace_lease_list<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
 ) -> Result<JsonValue, WorkflowError> {
-    let profile = profile.into();
+    workspace_lease_list_inner(profile.into(), None)
+}
+
+/// Caller-scoped active lease listing (`FOS-INV-32`): maps each lease's
+/// `acquired_seq` through `caller`'s dense visible sequence table so hidden
+/// mail records cannot be detected via sequence gaps in `workspace.lease.list`.
+pub(crate) fn workspace_lease_list_for<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
+    caller: &Caller,
+) -> Result<JsonValue, WorkflowError> {
+    workspace_lease_list_inner(profile.into(), Some(caller))
+}
+
+fn workspace_lease_list_inner(
+    profile: WorkspaceProfile<'_>,
+    caller: Option<&Caller>,
+) -> Result<JsonValue, WorkflowError> {
     let (_jail, records, _guard) = read_profile(profile)?;
     let proj = projection_of(profile, &records)?;
+    let seq_map = match caller {
+        Some(caller) if !caller.operator => {
+            let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
+            Some(atlas.visible_seq_map(caller))
+        }
+        _ => None,
+    };
     let leases: Vec<JsonValue> = proj
         .active_leases
         .live(profile.now())
-        .map(|l| {
-            JsonValue::obj(vec![
+        .filter_map(|l| {
+            let acquired_seq = match &seq_map {
+                Some(m) => m.position(l.acquired_seq)?,
+                None => l.acquired_seq,
+            };
+            Some(JsonValue::obj(vec![
                 ("path", reply::untrusted(&l.path, &l.holder)),
                 ("lease_id", JsonValue::str_val(&l.lease_id)),
                 ("holder", JsonValue::str_val(&l.holder)),
                 ("fence_token", JsonValue::Int(l.fence_token as i64)),
                 ("expires_at_ms", l.end_json()),
                 ("reason", reply::untrusted(&l.reason, &l.holder)),
-                ("acquired_seq", JsonValue::Int(l.acquired_seq as i64)),
-            ])
+                ("acquired_seq", JsonValue::Int(acquired_seq as i64)),
+            ]))
         })
         .collect();
     Ok(ok_envelope(
@@ -2782,6 +2810,10 @@ pub fn workspace_lease_list<'a>(
 }
 
 fn edit_receipt(edit: &CommittedEdit, atlas: &HostedAtlas) -> JsonValue {
+    edit_receipt_with_digest(edit, atlas.cut_digest())
+}
+
+fn edit_receipt_with_digest(edit: &CommittedEdit, atlas_cut_digest: String) -> JsonValue {
     ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -2805,7 +2837,7 @@ fn edit_receipt(edit: &CommittedEdit, atlas: &HostedAtlas) -> JsonValue {
             ("post_digest", JsonValue::str_val(&edit.post_digest)),
             ("bytes_written", JsonValue::Int(edit.bytes_written as i64)),
             ("witness_seq", JsonValue::Int(edit.commit_seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
+            ("atlas_cut_digest", JsonValue::str_val(atlas_cut_digest)),
             (
                 "idempotency_epoch",
                 JsonValue::Int(edit.idempotency_epoch as i64),
@@ -2856,13 +2888,53 @@ pub fn workspace_edit_status_scoped<'a>(
     session: Option<&str>,
     epoch: u64,
 ) -> Result<JsonValue, WorkflowError> {
+    workspace_edit_status_inner(
+        profile.into(),
+        workspace_root,
+        agent,
+        key,
+        session,
+        epoch,
+        None,
+    )
+}
+
+/// Caller-scoped read-only status lookup (`FOS-INV-32`): for non-operator callers,
+/// reports the same scoped `atlas_cut_digest` that `workspace.situation` gives.
+pub(crate) fn workspace_edit_status_for<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
+    workspace_root: &Path,
+    caller: &Caller,
+    key: &str,
+    session: Option<&str>,
+    epoch: u64,
+) -> Result<JsonValue, WorkflowError> {
+    workspace_edit_status_inner(
+        profile.into(),
+        workspace_root,
+        &caller.principal,
+        key,
+        session,
+        epoch,
+        Some(caller),
+    )
+}
+
+fn workspace_edit_status_inner(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    agent: &str,
+    key: &str,
+    session: Option<&str>,
+    epoch: u64,
+    caller: Option<&Caller>,
+) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
     validate_edit_key(key)?;
     if let Some(s) = session {
         validate_session_id(s)?;
     }
     let ws = WorkspaceJail::open(workspace_root)?;
-    let profile = profile.into();
     let Some(jail) =
         ProfileJail::open_existing_optional(profile.root).map_err(WorkflowError::from_plane)?
     else {
@@ -2887,7 +2959,18 @@ pub fn workspace_edit_status_scoped<'a>(
         .lookup_edit(agent, &commitment, None, profile.now())?
         .ok_or_else(|| edit_unknown(None))?;
     let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
-    Ok(edit_receipt(edit, &atlas))
+    let digest = match caller {
+        Some(caller) if !caller.operator => {
+            let (scoped_view, _) = atlas.scoped_query_for(caller);
+            scoped_view
+                .get("cut_digest")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned()
+        }
+        _ => atlas.cut_digest(),
+    };
+    Ok(edit_receipt_with_digest(edit, digest))
 }
 
 /// Monotonically advance the profile's authenticated idempotency epoch (`fos-zckc7.1`).
@@ -2944,22 +3027,60 @@ pub fn workspace_idem_compact<'a>(
     actor: &str,
     through_seq: u64,
 ) -> Result<JsonValue, WorkflowError> {
+    workspace_idem_compact_inner(profile.into(), workspace_root, actor, through_seq, None)
+}
+
+/// Caller-scoped idempotency compaction (`FOS-INV-32`): executes at the translated raw
+/// `through_seq` while formatting range refusals in `caller`'s scoped range.
+pub(crate) fn workspace_idem_compact_for<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
+    workspace_root: &Path,
+    caller: &Caller,
+    raw_through_seq: u64,
+    shown_through_seq: u64,
+) -> Result<JsonValue, WorkflowError> {
+    let scoped = (!caller.operator).then_some((caller, shown_through_seq));
+    workspace_idem_compact_inner(
+        profile.into(),
+        workspace_root,
+        &caller.principal,
+        raw_through_seq,
+        scoped,
+    )
+}
+
+fn workspace_idem_compact_inner(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    actor: &str,
+    through_seq: u64,
+    scoped: Option<(&Caller, u64)>,
+) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(actor)?;
     check_witness_u64(through_seq, "compact_through_seq")?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
+    let mut writer = WorkspaceWriter::new(profile, workspace_root);
     let profile = writer.profile;
     let (_, witness, _, _) = writer.stores()?;
     let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
     if through_seq < proj.compacted_through_seq || through_seq > witness.head_seq() {
-        return Err(WorkflowError::new(
-            "INVALID_INPUT",
+        let message = if let Some((caller, shown)) = scoped {
+            let atlas = view_of(profile, witness.records()).map_err(WorkflowError::from_plane)?;
+            let seq_map = atlas.visible_seq_map(caller);
+            let min = seq_map.visible_at_or_before(proj.compacted_through_seq);
+            let max = seq_map.visible_count;
+            format!("compact_through_seq {shown} outside valid range {min}..={max}")
+        } else {
             format!(
                 "compact_through_seq {through_seq} outside valid range {}..={}",
                 proj.compacted_through_seq,
                 witness.head_seq()
-            ),
+            )
+        };
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
+            message,
             JsonValue::Null,
         ));
     }
@@ -4178,21 +4299,52 @@ pub fn workspace_situation<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
 ) -> Result<JsonValue, WorkflowError> {
-    workspace_situation_with_confinement(profile, workspace_root, None)
+    workspace_situation_inner(profile.into(), workspace_root, None, None)
 }
 
-pub(crate) fn workspace_situation_with_confinement<'a>(
+/// Caller-scoped live situation report (`FOS-INV-32`): applies the same visibility rule
+/// and dense visible sequence numbering as `HostedAtlas::query_for`, omitting
+/// `witness_head_hash` on scoped views so hidden mail cannot be detected from sequence
+/// numbers or digests.
+pub(crate) fn workspace_situation_for<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
+    caller: &Caller,
+    confinement: Option<ConfinementReport>,
+) -> Result<JsonValue, WorkflowError> {
+    workspace_situation_inner(profile.into(), workspace_root, Some(caller), confinement)
+}
+
+fn workspace_situation_inner(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    caller: Option<&Caller>,
     confinement: Option<ConfinementReport>,
 ) -> Result<JsonValue, WorkflowError> {
     let ws = WorkspaceJail::open(workspace_root)?;
-    let profile = profile.into();
     let (_jail, records, _guard) = read_profile(profile)?;
     let proj = projection_of(profile, &records)?;
     proj.require_initialized(&ws)?;
     proj.verify_all_budgets_conserved()?;
     let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
+    let (visible_seq, atlas_cut_digest, witness_head_hash) = match caller {
+        Some(caller) => {
+            let (scoped_view, seq_map) = atlas.scoped_query_for(caller);
+            let scoped = !caller.operator || seq_map.omitted_any;
+            let digest = scoped_view
+                .get("cut_digest")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let head_hash = (!scoped).then(|| atlas.witness_head_hash.clone());
+            (seq_map.visible_count, digest, head_hash)
+        }
+        None => (
+            atlas.applied_seq,
+            atlas.cut_digest(),
+            Some(atlas.witness_head_hash.clone()),
+        ),
+    };
     let (tree_digest, file_count) = profile.tree_digest(&ws)?;
     let confinement = confinement
         .unwrap_or_else(|| probe_live_host_confinement(true, WorkerTargets::Running(&[]), None));
@@ -4248,59 +4400,57 @@ pub(crate) fn workspace_situation_with_confinement<'a>(
         })
         .collect();
     let matches_initial = proj.initial_tree_digest.as_deref() == Some(tree_digest.as_str());
+    let mut fields = vec![
+        (
+            "workspace_root",
+            JsonValue::str_val(ws.root().to_string_lossy().as_ref()),
+        ),
+        ("witness_head_seq", JsonValue::Int(visible_seq as i64)),
+        ("atlas_applied_seq", JsonValue::Int(visible_seq as i64)),
+        ("atlas_cut_digest", JsonValue::str_val(atlas_cut_digest)),
+        (
+            "registered_agents",
+            JsonValue::Int(proj.registered_agents.len() as i64),
+        ),
+        ("root_budget", root_budget),
+        ("child_budgets", JsonValue::Array(child_budgets)),
+        ("active_leases", JsonValue::Array(active_leases)),
+        (
+            "lease_conflicts",
+            JsonValue::Int(proj.lease_conflicts as i64),
+        ),
+        ("branches", JsonValue::Array(branches)),
+        (
+            "committed_edits_total",
+            JsonValue::Int(proj.edits.len() as i64),
+        ),
+        ("active_edits", JsonValue::Int(active_edits as i64)),
+        ("undone_edits", JsonValue::Int(undone_edits as i64)),
+        (
+            "refused_exfil_count",
+            JsonValue::Int(proj.refused_exfil_count as i64),
+        ),
+        ("workspace_tree_digest", JsonValue::str_val(&tree_digest)),
+        ("workspace_file_count", JsonValue::Int(file_count as i64)),
+        ("matches_initial_tree", JsonValue::Bool(matches_initial)),
+        ("confinement", confinement.to_json()),
+    ];
+    if let Some(head_hash) = witness_head_hash {
+        fields.push(("witness_head_hash", JsonValue::str_val(head_hash)));
+    }
     Ok(ok_envelope(
         confinement.achieved_level.as_str(),
-        JsonValue::obj(vec![
-            (
-                "workspace_root",
-                JsonValue::str_val(ws.root().to_string_lossy().as_ref()),
-            ),
-            ("witness_head_seq", JsonValue::Int(atlas.applied_seq as i64)),
-            (
-                "witness_head_hash",
-                JsonValue::str_val(&atlas.witness_head_hash),
-            ),
-            (
-                "atlas_applied_seq",
-                JsonValue::Int(atlas.applied_seq as i64),
-            ),
-            ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
-            (
-                "registered_agents",
-                JsonValue::Int(proj.registered_agents.len() as i64),
-            ),
-            ("root_budget", root_budget),
-            ("child_budgets", JsonValue::Array(child_budgets)),
-            ("active_leases", JsonValue::Array(active_leases)),
-            (
-                "lease_conflicts",
-                JsonValue::Int(proj.lease_conflicts as i64),
-            ),
-            ("branches", JsonValue::Array(branches)),
-            (
-                "committed_edits_total",
-                JsonValue::Int(proj.edits.len() as i64),
-            ),
-            ("active_edits", JsonValue::Int(active_edits as i64)),
-            ("undone_edits", JsonValue::Int(undone_edits as i64)),
-            (
-                "refused_exfil_count",
-                JsonValue::Int(proj.refused_exfil_count as i64),
-            ),
-            ("workspace_tree_digest", JsonValue::str_val(&tree_digest)),
-            ("workspace_file_count", JsonValue::Int(file_count as i64)),
-            ("matches_initial_tree", JsonValue::Bool(matches_initial)),
-            ("confinement", confinement.to_json()),
-        ]),
+        JsonValue::obj(fields),
     ))
 }
 
 /// The records of the log and the view of them, with optional filters (`kind`, `agent`, a part of the
-/// path). It writes nothing (`fos-j446s`). The caller is independent of the filter for an agent: it
-/// sees records of runs of a swarm only if they are its own.
+/// path). It writes nothing (`fos-j446s`). Applies the single caller visibility rule shared with
+/// `HostedAtlas::query_for` and `VisibleSeqMap` (`FOS-INV-32`), with dense visible sequence numbers
+/// and no raw Witness chain hashes on scoped views.
 pub(crate) fn query_workspace_records<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
-    viewer: &str,
+    caller: &Caller,
     kind_filter: Option<&str>,
     agent_filter: Option<&str>,
     path_substr: Option<&str>,
@@ -4308,12 +4458,11 @@ pub(crate) fn query_workspace_records<'a>(
     let profile = profile.into();
     let (_jail, records, _guard) = read_profile(profile)?;
     let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
+    let (atlas_view, seq_map) = atlas.scoped_query_for(caller);
+    let scoped = !caller.operator || seq_map.omitted_any;
     let matches: Vec<JsonValue> = records
         .iter()
-        .filter(|rec| {
-            viewer == rec.principal
-                || rec.payload.get("method").and_then(JsonValue::as_str) != Some(SWARM_RUN)
-        })
+        .filter(|rec| atlas.can_read_record(caller, rec))
         .filter(|rec| kind_filter.is_none_or(|k| rec.kind.as_str() == k))
         .filter(|rec| agent_filter.is_none_or(|a| rec.principal == a))
         .filter(|rec| {
@@ -4332,15 +4481,26 @@ pub(crate) fn query_workspace_records<'a>(
                 direct || receipt
             })
         })
-        .map(|rec| reply::mark_texts(rec.to_json(), &rec.principal))
+        .filter_map(|rec| {
+            let row = if scoped {
+                let dense_seq = seq_map.position(rec.seq)?;
+                JsonValue::obj(vec![
+                    ("seq", JsonValue::Int(dense_seq as i64)),
+                    ("op_id", JsonValue::str_val(&rec.op_id)),
+                    ("principal", JsonValue::str_val(&rec.principal)),
+                    ("kind", JsonValue::str_val(rec.kind.as_str())),
+                    ("payload", rec.payload.clone()),
+                ])
+            } else {
+                rec.to_json()
+            };
+            Some(reply::mark_texts(row, &rec.principal))
+        })
         .collect();
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
-            (
-                "atlas",
-                reply::mark_texts(atlas.to_query_json(), "hosted-plane"),
-            ),
+            ("atlas", reply::mark_texts(atlas_view, "hosted-plane")),
             ("matched_records", JsonValue::Int(matches.len() as i64)),
             ("records", JsonValue::Array(matches)),
         ]),

@@ -36,21 +36,37 @@ const WITNESS_FILE: &str = "witness.log";
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const WAIT_POLL: Duration = Duration::from_millis(10);
 
-/// Parsed read-your-writes anchor from `hosted-plane` `meta.anchor`
-/// (`w1_<seq>_blake3:<25 or 64 lowercase hex>`).
+/// What `--min-anchor` names from a `hosted-plane` reply, so that the answer reflects that write.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MinAnchor {
-    pub seq: usize,
-    pub hash: String,
+pub enum MinAnchor {
+    /// `meta.anchor` of a caller who sees the whole log
+    /// (`w1_<seq>_blake3:<25 or 64 lowercase hex>`).
+    Log { seq: usize, hash: String },
+    /// `meta.idempotency.key` (`op_<32 lowercase hex>`). A scoped caller gets no `meta.anchor`,
+    /// because it counts records that this caller may not see. The key names one operation of
+    /// the caller and says nothing about its place in the log.
+    Operation(String),
 }
 
 impl MinAnchor {
     pub fn parse(raw: &str) -> Result<Self, QueryError> {
         let bad = || {
             QueryError::Usage(format!(
-                "--min-anchor `{raw}` must match `w1_<seq>_blake3:<25 or 64 lowercase hex>`"
+                "--min-anchor `{raw}` must match `w1_<seq>_blake3:<25 or 64 lowercase hex>` \
+                 or `op_<32 lowercase hex>`"
             ))
         };
+        let is_hex = |text: &str| {
+            text.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if let Some(key) = raw.strip_prefix("op_") {
+            return if key.len() == 32 && is_hex(key) {
+                Ok(Self::Operation(raw.to_owned()))
+            } else {
+                Err(bad())
+            };
+        }
         let rest = raw.strip_prefix("w1_").ok_or_else(bad)?;
         let (seq_str, hash_str) = rest.split_once('_').ok_or_else(bad)?;
         if seq_str.is_empty()
@@ -61,18 +77,43 @@ impl MinAnchor {
         }
         let seq = seq_str.parse::<usize>().map_err(|_| bad())?;
         let hex = hash_str.strip_prefix("blake3:").ok_or_else(bad)?;
-        if !matches!(hex.len(), 25 | 64)
-            || !hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !matches!(hex.len(), 25 | 64) || !is_hex(hex) {
             return Err(bad());
         }
-        Ok(Self {
+        Ok(Self::Log {
             seq,
             hash: hash_str.to_owned(),
         })
     }
+}
+
+/// The hash of the record at `seq`, or of the empty log. `None` when the log is shorter.
+fn hash_at(records: &[WitnessRecord], seq: usize) -> Option<&str> {
+    match seq.checked_sub(1) {
+        None => Some(GENESIS_HASH),
+        Some(at) => records.get(at).map(|record| record.record_hash.as_str()),
+    }
+}
+
+/// Where the caller's own operation with this reference ended, if it has.
+fn end_of_operation(
+    full: &Store,
+    scope: &Scope,
+    reference: &str,
+) -> Result<Option<usize>, StoreError> {
+    let ended = full.query_params(
+        "SELECT op_id, commit_seq FROM operations \
+         WHERE principal = ?1 AND commit_seq IS NOT NULL AND valid_to_seq IS NULL",
+        &[scope.principal.as_str().into()],
+    )?;
+    Ok(ended.iter().find_map(|row| match row.as_slice() {
+        [SqliteValue::Text(op_id), SqliteValue::Integer(seq)]
+            if reply::operation_ref(&scope.principal, op_id) == reference =>
+        {
+            usize::try_from(*seq).ok()
+        }
+        _ => None,
+    }))
 }
 
 /// So many records go into one transaction while the copy is built.
@@ -662,8 +703,18 @@ fn load_records_unscoped(
     min_anchor: Option<&MinAnchor>,
     wait: Duration,
 ) -> Result<Vec<WitnessRecord>, QueryError> {
+    let anchor = match min_anchor {
+        None => None,
+        Some(MinAnchor::Log { seq, hash }) => Some((*seq, hash.as_str())),
+        Some(MinAnchor::Operation(_)) => {
+            return Err(QueryError::Usage(
+                "--min-anchor op_... names an operation of one principal, so it needs --as"
+                    .to_owned(),
+            ));
+        }
+    };
     let jail = open_profile_jail(profile)?;
-    let Some(anchor) = min_anchor else {
+    let Some((seq, hash)) = anchor else {
         return HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).map_err(|err| {
             if is_pending_publication(&err) {
                 QueryError::WriterPublishing
@@ -686,21 +737,16 @@ fn load_records_unscoped(
             }
             Err(err) => return Err(QueryError::Profile(err)),
         };
-        if records.len() >= anchor.seq {
-            let actual = if anchor.seq == 0 {
-                GENESIS_HASH
-            } else {
-                records[anchor.seq - 1].record_hash.as_str()
-            };
-            if !actual.starts_with(&anchor.hash) {
-                return Err(QueryError::AnchorDiverged { seq: anchor.seq });
+        if let Some(actual) = hash_at(&records, seq) {
+            if !actual.starts_with(hash) {
+                return Err(QueryError::AnchorDiverged { seq });
             }
             return Ok(records);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(QueryError::AnchorNotReached {
-                wanted: anchor.seq,
+                wanted: seq,
                 held: records.len(),
                 scoped: false,
             });
@@ -710,8 +756,9 @@ fn load_records_unscoped(
 }
 
 /// Load and assemble a scoped copy obeying `FOS-INV-32`: for any `--min-anchor` that does not
-/// match a record visible to `scope` (whether unreached, wrong hash, or a matching hidden record),
-/// wait the full `--wait` and return the identical `ANCHOR_NOT_REACHED` refusal.
+/// match a record visible to `scope` (whether unreached, wrong hash, or a matching hidden record)
+/// or an ended operation of its principal, wait the full `--wait` and return the identical
+/// `ANCHOR_NOT_REACHED` refusal.
 fn load_scoped_store(
     profile: &Path,
     scope: &Scope,
@@ -750,17 +797,23 @@ fn load_scoped_store(
         };
         if last_checked_len != Some(records.len()) {
             last_checked_len = Some(records.len());
-            let hash_matches = if anchor.seq == 0 {
-                GENESIS_HASH.starts_with(&anchor.hash)
-            } else {
-                records.len() >= anchor.seq
-                    && records[anchor.seq - 1]
-                        .record_hash
-                        .starts_with(&anchor.hash)
+            let found = match anchor {
+                MinAnchor::Log { seq, hash } => {
+                    let actual = hash_at(&records, *seq);
+                    if actual.is_some_and(|actual| actual.starts_with(hash.as_str())) {
+                        Some((project_records(&records)?, *seq))
+                    } else {
+                        None
+                    }
+                }
+                MinAnchor::Operation(reference) => {
+                    let full = project_records(&records)?;
+                    let end = end_of_operation(&full, scope, reference);
+                    end.map_err(QueryError::Store)?.map(|seq| (full, seq))
+                }
             };
-            if hash_matches {
-                let full = project_records(&records)?;
-                match hosted::assemble_scoped_with_cut(&full, scope, at, Some(anchor.seq)) {
+            if let Some((full, seq)) = found {
+                match hosted::assemble_scoped_with_cut(&full, scope, at, Some(seq)) {
                     Ok((store, cut_raw_seq)) => return Ok((records, store, cut_raw_seq)),
                     // A matching anchor on a hidden record is treated identically to an
                     // unreached/non-matching anchor (`FOS-INV-32`).
@@ -771,11 +824,7 @@ fn load_scoped_store(
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(QueryError::AnchorNotReached {
-                wanted: anchor.seq,
-                held: records.len(),
-                scoped: true,
-            });
+            return Err(map_assemble_error(AssembleError::AnchorHidden));
         }
         std::thread::sleep(WAIT_POLL.min(left));
     }
@@ -939,12 +988,11 @@ impl Question {
         }
         let scope = principal.map(|principal| Scope { principal, session });
         if scope.is_none()
-            && let (Some(at_seq), Some(anchor)) = (at, &min_anchor)
-            && at_seq < anchor.seq
+            && let (Some(at_seq), Some(MinAnchor::Log { seq, .. })) = (at, &min_anchor)
+            && at_seq < *seq
         {
             return Err(usage(format!(
-                "--at {at_seq} is before --min-anchor seq {}",
-                anchor.seq
+                "--at {at_seq} is before --min-anchor seq {seq}"
             )));
         }
         let profile = profile.ok_or_else(|| usage("no --profile".to_owned()))?;
@@ -2905,12 +2953,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(exit_code(&first), 0);
-        let real_anchor = first
-            .get("meta")
-            .and_then(|m| m.get("anchor"))
-            .and_then(JsonValue::as_str)
-            .expect("plane reply must carry meta.anchor")
-            .to_owned();
+        // The agent's own reply names no place in the log. The operator's does.
+        let anchor_in = |reply: &JsonValue| {
+            let anchor = reply.get("meta").and_then(|m| m.get("anchor"));
+            anchor.and_then(JsonValue::as_str).map(str::to_owned)
+        };
+        assert_eq!(anchor_in(&first), None, "{first:?}");
+        let mut operator = FosUnixClient::new(server.operator_socket().to_path_buf());
+        let nothing = || JsonValue::obj(vec![]);
+        let status = operator
+            .call("operator", true, "op-ma-0", "atlas.query", nothing())
+            .unwrap();
+        let real_anchor = anchor_in(&status).expect("an operator's reply carries meta.anchor");
         assert!(real_anchor.starts_with("w1_"), "{real_anchor}");
 
         let run = |extra: &[&str], sql: &str| {
@@ -2980,6 +3034,8 @@ mod tests {
             &["--min-anchor", "w2_1_blake3:0000000000000000000000000"],
             &["--min-anchor", "w1_01_blake3:0000000000000000000000000"],
             &["--min-anchor", "w1_1_blake3:0000"],
+            &["--min-anchor", "op_0123"],
+            &["--min-anchor", "op_0123456789ABCDEF0123456789ABCDEF"],
             &["--min-anchor", "w1_1_blake3:AAAAAAAAAAAAAAAAAAAAAAAAA"],
             &["--wait", "1"],
         ] {
@@ -2996,6 +3052,111 @@ mod tests {
 
         assert!(server.shutdown().unwrap());
         drop(fs::remove_dir_all(&dir));
+    }
+
+    /// An agent gets no place in the log, but it still has to be able to read its own write
+    /// (plan §20.5). It copies `meta.idempotency.key` of the write instead.
+    #[test]
+    fn min_anchor_takes_the_key_of_the_callers_own_operation() {
+        use hosted_plane::bus::{FosUnixClient, HostedServer};
+        use hosted_plane::witness::WitnessKind;
+
+        const ROOTS: &str =
+            "SELECT root_name FROM depot_roots WHERE valid_to_seq IS NULL ORDER BY root_name";
+        const ADA: &[&str] = &["--as", "agent:ada"];
+        let ask = |dir: &Path, scope: &[&str], key: &str, more: &[&str]| {
+            let mut args = vec!["--profile", dir.to_str().unwrap()];
+            args.extend(scope);
+            args.extend(["--min-anchor", key]);
+            args.extend(more);
+            args.push(ROOTS);
+            command(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
+        };
+        let roots = |reply: &JsonValue| {
+            assert_eq!(exit_code(reply), 0, "{reply:?}");
+            reply::to_wire(
+                reply
+                    .get("data")
+                    .and_then(|d| d.get("untrusted_rows"))
+                    .unwrap(),
+            )
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("atlasd-min-anchor-key-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let server = HostedServer::start(ProfileJail::open(&dir).unwrap()).unwrap();
+        let mut client = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut publish = |who: &str, op: &str, root: &str| {
+            let args = JsonValue::obj(vec![
+                ("domain", JsonValue::str_val("workspace")),
+                ("root_name", JsonValue::str_val(root)),
+                ("content", JsonValue::str_val(root)),
+            ]);
+            let reply = client.call(who, true, op, "depot.publish", args).unwrap();
+            assert_eq!(exit_code(&reply), 0, "{reply:?}");
+            let key = reply.get("meta").and_then(|m| m.get("idempotency"));
+            let key = key.and_then(|i| i.get("key")).and_then(JsonValue::as_str);
+            key.expect("a write names its operation").to_owned()
+        };
+        let ada = publish("agent:ada", "op-key-1", "r1");
+        let bob = publish("agent:bob", "op-key-2", "r2");
+        assert!(roots(&ask(&dir, ADA, &ada, &[])).contains("\"r1\""));
+
+        // Another's key, one that never was and a place past the end get one and the same answer.
+        let never = reply::operation_ref("agent:ada", "op-key-never");
+        let refused = reply::to_wire(&ask(&dir, ADA, &never, &[]));
+        assert!(refused.contains("ANCHOR_NOT_REACHED"), "{refused}");
+        for other in [bob.as_str(), "w1_999_blake3:0000000000000000000000000"] {
+            assert_eq!(
+                reply::to_wire(&ask(&dir, ADA, other, &[])),
+                refused,
+                "{other}"
+            );
+        }
+        // A cut before the write contradicts it, and a key without its principal means nothing.
+        assert_eq!(exit_code(&ask(&dir, ADA, &ada, &["--at", "1"])), 2);
+        assert_eq!(exit_code(&ask(&dir, &[], &ada, &[])), 2);
+
+        // A write that arrives during the wait is in the answer.
+        let later = reply::operation_ref("agent:ada", "op-key-3");
+        let waiting = std::thread::spawn({
+            let dir = dir.clone();
+            move || ask(&dir, ADA, &later, &["--wait", "30"])
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        publish("agent:ada", "op-key-3", "r3");
+        assert!(roots(&waiting.join().unwrap()).contains("\"r3\""));
+
+        // An operation that has begun and not ended is not a write yet.
+        let jail = ProfileJail::open(&dir).unwrap();
+        let records = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).unwrap();
+        let end = records
+            .iter()
+            .position(|r| r.op_id == "op-key-1" && r.kind == WitnessKind::OpCommit)
+            .unwrap();
+        assert!(records[..end].iter().any(|r| r.op_id == "op-key-1"));
+        let begun = write_log_profile("ma-key-begun", &records[..end]);
+        assert_eq!(reply::to_wire(&ask(&begun, ADA, &ada, &[])), refused);
+        let ended = write_log_profile("ma-key-ended", &records[..=end]);
+        assert!(roots(&ask(&ended, ADA, &ada, &[])).contains("\"r1\""));
+
+        // Mail that one session sent is hidden from the other sessions of its principal.
+        let (_, with_hidden) = build_visible_and_hidden_logs();
+        let mail = write_log_profile("ma-key-mail", &with_hidden);
+        let sent = reply::operation_ref("agent:ada", "op-hidden-ada-s2-1");
+        let as_session = |session: &str| {
+            let scope = ["--as", "agent:ada", "--session", session];
+            ask(&mail, &scope, &sent, &[])
+        };
+        roots(&as_session("s-ada-2"));
+        let hidden = as_session("s-ada-1");
+        assert_eq!(class_in(&hidden), Some(Class::Unavailable), "{hidden:?}");
+
+        assert!(server.shutdown().unwrap());
+        for dir in [dir, begun, ended, mail] {
+            drop(fs::remove_dir_all(dir));
+        }
     }
 
     #[test]

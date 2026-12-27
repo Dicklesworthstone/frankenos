@@ -132,6 +132,12 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         )
         .expect("register");
     assert_eq!(reg.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let alpha_session_id = reg
+        .get("data")
+        .and_then(|d| d.get("session_id"))
+        .and_then(JsonValue::as_str)
+        .expect("alpha session_id")
+        .to_string();
 
     let dep = fos
         .call(
@@ -148,15 +154,54 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         .expect("depot publish");
     assert_eq!(dep.get("ok").and_then(JsonValue::as_bool), Some(true));
 
-    let live_q = fos
+    let mut oper = FosUnixClient::new(server.operator_socket().to_path_buf());
+    oper.introduce("op-b327").expect("introduce operator");
+
+    let scoped_q = fos
         .call(
             "agent-alpha",
+            true,
+            "op-b327-qs",
+            "atlas.query",
+            JsonValue::obj(vec![]),
+        )
+        .expect("scoped atlas query");
+    assert!(
+        scoped_q
+            .get("data")
+            .and_then(|d| d.get("witness_head_hash"))
+            .is_none(),
+        "nerve.sock atlas.query must omit witness_head_hash: {scoped_q:?}"
+    );
+    let scoped_cut = scoped_q
+        .get("data")
+        .and_then(|d| d.get("cut_digest"))
+        .and_then(JsonValue::as_str)
+        .expect("scoped cut_digest")
+        .to_string();
+    let scoped_seq = scoped_q
+        .get("data")
+        .and_then(|d| d.get("applied_seq"))
+        .and_then(JsonValue::as_u64)
+        .expect("scoped applied_seq");
+
+    let live_q = oper
+        .call(
+            "op-b327",
             true,
             "op-b327-q",
             "atlas.query",
             JsonValue::obj(vec![]),
         )
-        .expect("atlas query");
+        .expect("operator atlas query");
+    assert!(
+        live_q
+            .get("data")
+            .and_then(|d| d.get("witness_head_hash"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|h| h.starts_with("blake3:")),
+        "oper.sock atlas.query must include witness_head_hash: {live_q:?}"
+    );
     let live_cut = live_q
         .get("data")
         .and_then(|d| d.get("cut_digest"))
@@ -168,8 +213,9 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         .and_then(|d| d.get("applied_seq"))
         .and_then(JsonValue::as_u64)
         .expect("live applied_seq");
-    // The session, and the publication with its intent and its receipt.
-    assert_eq!(live_seq, 4);
+    // The two sessions, and the publication with its intent and its receipt.
+    assert_eq!(live_seq, 5);
+    assert_eq!(scoped_seq, 5);
 
     // 3. Start with an EMPTY Atlas view and populated isolated Witness log -> recover exact cut!
     let clean = server.shutdown().expect("clean shutdown");
@@ -199,6 +245,20 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
     }
     assert_eq!(rebuilt.applied_seq, live_seq);
     assert_eq!(rebuilt.cut_digest(), live_cut);
+    let mut alpha_caller = hosted_plane::session::Caller::default();
+    alpha_caller.principal = "agent-alpha".into();
+    alpha_caller.session = Some(alpha_session_id);
+    let rebuilt_scoped = rebuilt.query_for(&alpha_caller);
+    assert_eq!(
+        rebuilt_scoped.get("cut_digest").and_then(JsonValue::as_str),
+        Some(scoped_cut.as_str())
+    );
+    assert_eq!(
+        rebuilt_scoped
+            .get("applied_seq")
+            .and_then(JsonValue::as_u64),
+        Some(scoped_seq)
+    );
     assert_eq!(rebuilt.depot_roots.len(), 1);
     assert!(same_bytes && log_intact);
 
@@ -689,7 +749,7 @@ fn fos_3a9uy_recipient_sequences_survive_a_lost_sender_ack_and_restart() {
     assert!(server.shutdown().unwrap());
     let unacked = view();
     let first = unacked.mail.values().next().unwrap();
-    assert_eq!(first.event_seq, 1);
+    assert_eq!(first.event_seq, Some(1));
     assert!(!first.acked);
 
     let server = HostedServer::start(jail.clone()).unwrap();
@@ -719,7 +779,7 @@ fn fos_3a9uy_recipient_sequences_survive_a_lost_sender_ack_and_restart() {
             .values()
             .find(|m| m.idempotency_key == key)
             .unwrap();
-        assert_eq!((&*m.recipient, m.event_seq), (recipient, seq));
+        assert_eq!((&*m.recipient, m.event_seq), (recipient, Some(seq)));
         assert_eq!(m.delivered_count, 1);
         assert!(m.acked);
     }
@@ -3215,6 +3275,57 @@ fn verify_operational_workspace_workflow() {
     let anew = plane.done("operator", "atlas.rebuild", no_args());
     assert_eq!(at(&anew, "cut_digest"), at(&now, "atlas_cut_digest"));
     assert_eq!(at(&anew, "matched_live_cut"), &JsonValue::Bool(true));
+    // Whole view against rebuilt whole view over oper.sock (`FOS-INV-15`, #59159).
+    let mut oper = FosUnixClient::new(plane.server.operator_socket().to_path_buf());
+    let op_q = oper
+        .call("op-wf", true, "op-wf-q", "atlas.query", no_args())
+        .unwrap();
+    assert_eq!(verdict(&op_q), "ok", "{op_q:?}");
+    assert!(
+        at(&op_q, "data.witness_head_hash")
+            .as_str()
+            .is_some_and(|h| h.starts_with("blake3:"))
+    );
+    let op_rebuild = oper
+        .call(
+            "op-wf",
+            true,
+            "op-wf-rb",
+            "atlas.rebuild",
+            JsonValue::obj(vec![("dry_run", JsonValue::Bool(true))]),
+        )
+        .unwrap();
+    assert_eq!(verdict(&op_rebuild), "ok", "{op_rebuild:?}");
+    assert_eq!(
+        at(&op_rebuild, "data.cut_digest"),
+        at(&op_q, "data.cut_digest")
+    );
+    assert_eq!(
+        at(&op_rebuild, "data.matched_live_cut"),
+        &JsonValue::Bool(true)
+    );
+    let jail = ProfileJail::open(&profile).unwrap();
+    let records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+    let rebuilt_whole = HostedAtlas::rebuild_from_records(&records).unwrap();
+    assert_eq!(
+        at(&op_q, "data.cut_digest").as_str(),
+        Some(rebuilt_whole.cut_digest().as_str())
+    );
+    let op_scoped = plane.done("operator", "atlas.query", no_args());
+    let mut nerve_caller = hosted_plane::session::Caller::default();
+    nerve_caller.principal = "operator".into();
+    nerve_caller.session = rebuilt_whole
+        .sessions
+        .values()
+        .find(|s| s.principal == "operator")
+        .map(|s| s.session_id.clone());
+    assert_eq!(
+        at(&op_scoped, "cut_digest").as_str(),
+        rebuilt_whole
+            .query_for(&nerve_caller)
+            .get("cut_digest")
+            .and_then(JsonValue::as_str)
+    );
 
     // An undo of everything waits for the leases (`fos-zckc7.12`). It leaves the
     // tree as it was, byte for byte.
@@ -5042,20 +5153,22 @@ mod fos_zckc7_27_tests {
         assert!(!atlas.mail.contains_key("msg_1"));
     }
 
-    /// Catches `migration::import_archive_read_only` appending a `MailDeliver` whose
+    /// Catches `migration::import_mail_archive` appending a `MailDeliver` whose
     /// deterministic `op-imp_mail_<hex>` collides with a live `mail.send` operation,
     /// which previously left an unapplicable record in Witness and bricked reopen.
     #[test]
     fn migration_import_colliding_op_id_refuses_before_append_and_reopens() {
         let dir = CleanupDir(temp_profile_dir("z27-mig"));
-        let jail = ProfileJail::open(&dir.0).unwrap();
+        let plane_root = dir.0.join("plane");
+        let archive_root = dir.0.join("archive");
+        let jail = ProfileJail::open(&plane_root).unwrap();
 
-        let body = "archive-body-1";
-        let body_digest = depotd::blake3_hex(body.as_bytes());
-        let stable_hash = depotd::blake3_hex(
-            format!("FOS-IMP-MAIL-V1\0m-900\0alice\0bob\0{body_digest}").as_bytes(),
+        let stable_id = hosted_plane::migration::imported_mail_stable_id(
+            hosted_plane::migration::MAIL_ARCHIVE_KIND,
+            "demo",
+            900,
+            "bob",
         );
-        let stable_id = format!("imp_mail_{}", &stable_hash[7..23]);
         let colliding_op = format!("op-{stable_id}");
 
         let server = HostedServer::start(jail.clone()).unwrap();
@@ -5073,13 +5186,40 @@ mod fos_zckc7_27_tests {
         assert!(server.shutdown().unwrap());
 
         let before = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
-        let fixture = dir.0.join("colliding_archive.jsonl");
-        let line = format!(
-            "{{\"kind\":\"mail\",\"legacy_id\":\"m-900\",\"sender\":\"alice\",\"recipient\":\"bob\",\"subject\":\"imp\",\"body\":\"{body}\"}}\n"
+        let msg_dir = archive_root.join("projects/demo/messages/2026/12");
+        fs::create_dir_all(&msg_dir).unwrap();
+        let letter = concat!(
+            "---json\n",
+            "{\n",
+            "  \"id\": 900,\n",
+            "  \"from\": \"alice\",\n",
+            "  \"to\": [\"bob\"],\n",
+            "  \"cc\": [],\n",
+            "  \"bcc\": [],\n",
+            "  \"subject\": \"imp\",\n",
+            "  \"created\": \"2026-12-22T04:16:18.268327Z\",\n",
+            "  \"thread_id\": null,\n",
+            "  \"topic\": null,\n",
+            "  \"project\": \"/srv/demo\",\n",
+            "  \"project_slug\": \"demo\",\n",
+            "  \"importance\": \"normal\",\n",
+            "  \"ack_required\": false,\n",
+            "  \"attachments\": []\n",
+            "}\n",
+            "---\n",
+            "archive-body-1\n"
         );
-        fs::write(&fixture, line.as_bytes()).unwrap();
+        fs::write(
+            msg_dir.join("2026-12-22T04-16-18Z__imp__900.md"),
+            letter.as_bytes(),
+        )
+        .unwrap();
 
-        let res = hosted_plane::migration::import_archive_read_only(&jail, &fixture);
+        let res = hosted_plane::migration::import_mail_archive(
+            &plane_root,
+            &archive_root,
+            &hosted_plane::migration::ImportOptions::default(),
+        );
         assert!(
             matches!(res, Err(PlaneError::OperationTaken(_))),
             "colliding import op_id must refuse before appending: {res:?}"

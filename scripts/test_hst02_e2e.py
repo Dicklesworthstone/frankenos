@@ -136,7 +136,7 @@ def passphrase(text=PASSPHRASE):
 REPO, PLANE = Path(__file__).resolve().parents[1], "crates/services/hosted-plane"
 PLANE_SOURCE = REPO / PLANE / "src/bus.rs"
 # All that the socket for people serves.
-FOR_PEOPLE = {"approval.list", "approval.status", "approval.vote", "session.end", "session.register"}
+FOR_PEOPLE = {"approval.list", "approval.status", "approval.vote", "atlas.query", "atlas.rebuild", "session.end", "session.register"}
 # A process at a terminal of its own, which this test did not start, because the first one ends at once.
 DETACHED = """
 import fcntl, os, termios, time
@@ -519,8 +519,15 @@ def shared_profile(binary, root, seed, steps):
             else:
                 seq = reply.get("data", {}).get("witness_seq", 0)
                 numbers.append(seq)
+                # Scoped callers receive dense positions over records visible to them (FOS-INV-32).
+                visible = [
+                    r for r in records
+                    if r["principal"] == who
+                    or not (r["kind"] in ("MailIntent", "MailDeliver", "MailAck")
+                            or r["payload"].get("method") == "mail.send")
+                ]
                 # A budget is carved from that of the operator, and the intent names who asked for it.
-                of = [r for r in records if 0 < seq <= len(records) and r["op_id"] == records[seq - 1]["op_id"]]
+                of = [r for r in visible if 0 < seq <= len(visible) and r["op_id"] == visible[seq - 1]["op_id"]]
                 right = who in {r["principal"] for r in of} | {r["payload"].get("of_request", {}).get("principal") for r in of}
                 lies += [] if right else [(who, seq)]
         check("every reply is in the log", not lies and len(set(numbers)) == len(numbers), lies[:3])
@@ -636,7 +643,7 @@ def growing_log(binary, root, seed, steps):
         return data["applied_seq"], data["cut_digest"], view.stat().st_ino
 
     def live():
-        data = plane.request("op", "live", "atlas.query")["data"]
+        data = read(plane.send(plane.frame("op", "live", "atlas.query", {}, "operator"), "oper.sock"))["data"]
         return data["applied_seq"], data["cut_digest"]
 
     try:
@@ -644,8 +651,9 @@ def growing_log(binary, root, seed, steps):
         # Whoever asks later is known by then, so that a request leaves one kind of trace.
         if not check("serves", plane.serve().get("ok")):
             return
-        callers = ["op"] + [f"{who}{n}" for who in ("ann", "bob", "eve") for n in range(20)]
-        check("everybody is known", all(plane.introduce(who) for who in callers))
+        callers = [f"{who}{n}" for who in ("ann", "bob", "eve") for n in range(20)]
+        op_ok = json.loads(plane.send(plane.introduction("op", "operator"), "oper.sock")).get("ok")
+        check("everybody is known", op_ok and all(plane.introduce(who) for who in callers))
         plane.kill()
         for when in ("before the kill", "after the kill"):
             if not check(f"serves {when}", plane.serve().get("ok")):
@@ -657,7 +665,7 @@ def growing_log(binary, root, seed, steps):
             check(f"the log goes on {when}", live()[0] >= first[0] + GROWTH, live())
             if when == "before the kill":
                 plane.kill()
-        rebuilt = plane.request("op", "rebuild", "atlas.rebuild")["data"]
+        rebuilt = read(plane.send(plane.frame("op", "rebuild", "atlas.rebuild", {}, "operator"), "oper.sock"))["data"]
         check("a rebuild gives the same view", rebuilt["matched_live_cut"], rebuilt)
         # Its receipt is the next record, and the only one that the saved view does not have.
         check("a rebuild saves it", saved()[:2] == (rebuilt["applied_seq"], rebuilt["cut_digest"])
@@ -714,10 +722,10 @@ def view_across_kills(binary, root, seed, steps):
                 seen.append(data)
 
     def rebuild(op, **fields):
-        return plane.request("bob", op, "atlas.rebuild", **fields)
+        return read(plane.send(plane.frame("op", op, "atlas.rebuild", fields, "operator"), "oper.sock"))
 
     def live():
-        data = plane.request("op", "live", "atlas.query")["data"]
+        data = read(plane.send(plane.frame("op", "live", "atlas.query", {}, "operator"), "oper.sock"))["data"]
         return data["applied_seq"], data["cut_digest"]
 
     def mail(n):
@@ -725,7 +733,8 @@ def view_across_kills(binary, root, seed, steps):
 
     try:
         plane.command("workspace-init", [], "--budget", "1000")
-        if not check("serve", plane.serve().get("ok") and all(plane.introduce(who) for who in ("op", "ann", "bob"))):
+        op_ok = plane.serve().get("ok") and json.loads(plane.send(plane.introduction("op", "operator"), "oper.sock")).get("ok")
+        if not check("serve", op_ok and all(plane.introduce(who) for who in ("ann", "bob"))):
             return
         check("a longer log", {mail(n) for n in range(VIEW_RECORDS)} == {"ok"})
 
@@ -784,8 +793,8 @@ def view_across_kills(binary, root, seed, steps):
 
         # The rebuild is done, and its reply never arrives.
         with socket.socket(socket.AF_UNIX) as conn:
-            conn.connect(str(plane.profile / "nerve.sock"))
-            conn.sendall(json.dumps(plane.frame("bob", "lost", "atlas.rebuild", {"through_seq": 1})).encode() + b"\n")
+            conn.connect(str(plane.profile / "oper.sock"))
+            conn.sendall(json.dumps(plane.frame("op", "lost", "atlas.rebuild", {"through_seq": 1}, "operator")).encode() + b"\n")
             until = time.monotonic() + 60
             while not any(r["op_id"] == "lost" for r in plane.chain()[0]) and time.monotonic() < until:
                 time.sleep(0.05)
@@ -2873,6 +2882,176 @@ def on_small_volume(binary, root, seed, steps):
             subprocess.run(command, check=False, capture_output=True, timeout=60)
 
 
+def hidden_mail_invisible_to_others(binary, root, seed, steps):
+    """What bob sees across every state-showing method does not depend on whether ann sent a letter to carol,
+    while ann sees her own letter and an operator on oper.sock still gets the whole view and every hash (FOS-INV-32)."""
+    import shutil
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    served = definitions()
+    seed_p, seed_w = root / "seed_p", root / "seed_w"
+    run_p, run_w = root / "run_p", root / "run_w"
+    run_w.mkdir()
+    (run_w / "note.txt").write_text("initial\n")
+
+    # Build one shared starting state at the exact run_p/run_w path so workspace paths and timestamps match.
+    setup = Plane(binary, run_p, run_w)
+    try:
+        setup.command("workspace-init", [], "--budget", "500")
+        if not check("seed serves", setup.serve().get("ok")):
+            return
+        op_ok = json.loads(setup.send(setup.introduction("op", "operator"), "oper.sock")).get("ok")
+        if not check("seed callers", op_ok and all(setup.introduce(w) for w in ("ann", "bob"))):
+            return
+        setup.request("bob", "seed-carve", "workspace.budget.carve", agent="bob", amount=50)
+        setup.request("bob", "seed-lease", "workspace.lease.acquire", path="note.txt", reason="work")
+        setup.request("bob", "seed-edit", "workspace.edit", path="note.txt", content="updated\n", idempotency_key="seed-e1")
+        seed_secrets = dict(setup.secrets)
+    finally:
+        setup.close()
+    shutil.copytree(run_p, seed_p, ignore=shutil.ignore_patterns("*.sock", ".s"))
+    shutil.copytree(run_w, seed_w)
+
+    state_calls = (
+        ("atlas.query", "atlas.query", {}),
+        ("atlas.rebuild.dry", "atlas.rebuild", {"dry_run": True}),
+        ("workspace.atlas", "workspace.atlas", {}),
+        ("workspace.atlas.mail", "workspace.atlas", {"kind": "MailDeliver"}),
+        ("workspace.atlas.ann", "workspace.atlas", {"agent": "ann"}),
+        ("workspace.situation", "workspace.situation", {}),
+        ("session.replay", "session.replay", {"name": "bob"}),
+        ("op.reconcile", "op.reconcile", {"op_id": "ann-mail-1"}),
+        ("workspace.lease.list", "workspace.lease.list", {}),
+        ("workspace.compare", "workspace.compare", {}),
+        ("approval.list", "approval.list", {}),
+        ("config.get", "config.get", {}),
+        ("exposure.status", "exposure.status", {}),
+        ("oci.list", "oci.list", {}),
+        ("service.list", "service.list", {}),
+        ("secret.list", "secret.list", {}),
+        ("crash.list", "crash.list", {}),
+        ("plane.confinement", "plane.confinement", {}),
+        ("atlas.rebuild", "atlas.rebuild", {}),
+    )
+    worlds, forms = {}, []
+    ann_views, op_views = {}, {}
+
+    for with_mail in (False, True):
+        shutil.rmtree(run_p)
+        shutil.rmtree(run_w)
+        shutil.copytree(seed_p, run_p)
+        shutil.copytree(seed_w, run_w)
+        plane = Plane(binary, run_p, run_w)
+        plane.secrets = dict(seed_secrets)
+        try:
+            if not check(f"serves mail={with_mail}", plane.serve().get("ok")):
+                return
+            if with_mail:
+                mail_fields = {
+                    "recipient": "carol",
+                    "idempotency_key": "k-ann-carol",
+                    "subject": "secret-ann-to-carol",
+                    "body": "confidential-body-42",
+                }
+                sent = plane.request("ann", "ann-mail-1", "mail.send", **mail_fields)
+                replayed = plane.request("ann", "ann-mail-1-replay", "mail.send", **mail_fields)
+                check("ann sends and replays letter to carol", sent.get("ok") and replayed.get("ok"), (sent, replayed))
+                ann_views["atlas.query"] = plane.request("ann", "ann-aq", "atlas.query")
+                ann_views["workspace.atlas"] = plane.request("ann", "ann-wa", "workspace.atlas")
+                ann_views["session.replay"] = plane.request("ann", "ann-sr", "session.replay", name="ann")
+                ann_views["op.reconcile"] = plane.request("ann", "ann-or", "op.reconcile", op_id="ann-mail-1")
+
+            # Visible deterministic write AFTER ann's hidden mail so dense sequence numbering
+            # is exercised on both sides of the hidden records.
+            res = plane.request("bob", "bob-after-res", "exposure.reserve", res_id="after", max_exposure=0)
+            check(f"bob reserves after mail={with_mail}", res.get("ok"), res)
+
+            seen = {}
+            for tag, method, fields in state_calls:
+                op = f"bob-{tag}"
+                raw = plane.send(plane.frame("bob", op, method, fields))
+                faults = form_faults(raw, op)
+                parsed = json.loads(raw)
+                if faults:
+                    forms.append((with_mail, tag, faults))
+                if parsed.get("ok") and not fields.get("dry_run"):
+                    defined = served[method]
+                    places = misfits(*without_repetition(parsed["data"], defined), defined["records"])
+                    if places:
+                        forms.append((with_mail, tag, places))
+                seen[tag] = parsed
+            worlds[with_mail] = seen
+
+            if with_mail:
+                for method in ("atlas.query", "atlas.rebuild"):
+                    op = f"op-{method}"
+                    raw = plane.send(plane.frame("op", op, method, {}, "operator"), "oper.sock")
+                    faults = form_faults(raw, op)
+                    parsed = json.loads(raw)
+                    if faults:
+                        forms.append(("op", method, faults))
+                    if parsed.get("ok"):
+                        defined = served[method]
+                        places = misfits(*without_repetition(parsed["data"], defined), defined["records"])
+                        if places:
+                            forms.append(("op", method, places))
+                    op_views[method] = parsed
+        finally:
+            plane.close()
+
+    check("every reply keeps the Appendix D and Nerve form", not forms, forms[:6])
+    diffs, leaks, bad_anchors = [], [], []
+    forbidden = ("carol", "secret-ann-to-carol", "confidential-body-42", "k-ann-carol",
+                 "ann-mail-1", "witness_head_hash", "prev_hash", "record_hash")
+    for tag, _, _ in state_calls:
+        a, b = worlds[False][tag], worlds[True][tag]
+        if a != b:
+            diffs.append((tag, a, b))
+        if b.get("meta", {}).get("anchor") != {"reason": "scoped view", "state": "Unknown"}:
+            bad_anchors.append((tag, b.get("meta", {}).get("anchor")))
+        wire = json.dumps(b, sort_keys=True)
+        for token in forbidden:
+            if tag == "op.reconcile" and token == "ann-mail-1":
+                if b.get("data", {}).get("status") != "NotFound":
+                    leaks.append((tag, b.get("data")))
+                continue
+            if token in wire:
+                leaks.append((tag, token))
+    check("bob gets the exact same reply with or without ann's letter", not diffs, diffs[:2])
+    check("bob's scoped replies carry Unknown(scoped view) anchor", not bad_anchors, bad_anchors[:4])
+    check("bob's replies leak no mail token or raw chain hash", not leaks, leaks[:6])
+
+    # Sender still sees her own mail across every view.
+    ann_ok = (
+        "secret-ann-to-carol" in json.dumps(ann_views["atlas.query"])
+        and "secret-ann-to-carol" in json.dumps(ann_views["workspace.atlas"])
+        and any(e.get("op_id") == "ann-mail-1" for e in ann_views["session.replay"].get("data", {}).get("events", []))
+        and ann_views["op.reconcile"].get("data", {}).get("status") == "Committed"
+    )
+    check("ann still sees her own letter", ann_ok, sorted(ann_views))
+
+    # Operator on oper.sock getting the whole view still gets every hash and real anchor.
+    op_aq, op_rb = op_views["atlas.query"], op_views["atlas.rebuild"]
+    bob_seq = int(worlds[True]["atlas.query"]["data"]["applied_seq"])
+    op_seq = int(op_aq["data"]["applied_seq"])
+    op_ok = (
+        op_aq.get("ok") and op_rb.get("ok")
+        and isinstance(op_aq["data"].get("witness_head_hash"), str)
+        and op_aq["data"]["witness_head_hash"].startswith("blake3:")
+        and isinstance(op_aq["meta"].get("anchor"), str)
+        and op_aq["meta"]["anchor"].startswith("w1_")
+        and isinstance(op_rb["meta"].get("anchor"), str)
+        and op_rb["meta"]["anchor"].startswith("w1_")
+        and op_seq > bob_seq
+        and "secret-ann-to-carol" in json.dumps(op_aq["data"])
+    )
+    check("operator on oper.sock still gets the whole view, every hash, and real anchor", op_ok, (bob_seq, op_seq, op_aq.get("meta")))
+    steps.append(("counts", True, {"state_methods": len(state_calls), "bob_seq": bob_seq, "op_seq": op_seq}))
+
+
 def main():
     parser = argparse.ArgumentParser(description="HST.02 G1 Hosted Service Plane E2E")
     parser.add_argument("--bin", help="Path to compiled hosted-plane binary")
@@ -3074,7 +3253,8 @@ def main():
                          ("fos-zckc7.3", approvals_across_kills), ("fos-zckc7.14", services_of_killed_servers),
                          ("fos-zckc7.15", settings_across_kills), ("fos-zckc7.16", few_operation_ids),
                          ("fos-zckc7.5", every_method), ("fos-hvqp0.1", certificates_across_kills),
-                         ("fos-9is0m.1", callers_and_sessions), ("fos-zckc7.4", requests_that_wait),
+                         ("fos-9is0m.1", callers_and_sessions), ("fos-9is0m.1", hidden_mail_invisible_to_others),
+                         ("fos-zckc7.4", requests_that_wait),
                          ("fos-j446s", view_across_kills),
                          ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume))
             with ThreadPoolExecutor(len(scenarios)) as pool:

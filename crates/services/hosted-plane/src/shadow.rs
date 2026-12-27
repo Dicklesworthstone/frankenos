@@ -410,19 +410,43 @@ impl Recording {
 // Reading what the service and its callers left behind.
 
 /// Microseconds since 1970 of a UTC time such as `2026-12-22T04:16:18.268327Z`.
-fn micros(text: &str) -> Option<u64> {
-    let numbers = |text: &str, by: char| -> Option<[i64; 3]> {
-        let parts = text.split(by).map(|part| part.parse().ok());
-        parts.collect::<Option<Vec<i64>>>()?.try_into().ok()
+pub(crate) fn micros(text: &str) -> Option<u64> {
+    let parse_fixed = |part: &str, width: usize| -> Option<i64> {
+        (part.len() == width && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse().ok())
+            .flatten()
     };
     let (date, time) = text.split_once('T')?;
     let time = time.strip_suffix('Z').or(time.strip_suffix("+00:00"))?;
     let (clock, part) = time.split_once('.').unwrap_or((time, "0"));
-    let [year, month, day] = numbers(date, '-')?;
-    let [hour, minute, second] = numbers(clock, ':')?;
+    let mut d = date.split('-');
+    let (year, month, day) = (
+        parse_fixed(d.next()?, 4)?,
+        parse_fixed(d.next()?, 2)?,
+        parse_fixed(d.next()?, 2)?,
+    );
+    if d.next().is_some() {
+        return None;
+    }
+    let mut c = clock.split(':');
+    let (hour, minute, second) = (
+        parse_fixed(c.next()?, 2)?,
+        parse_fixed(c.next()?, 2)?,
+        parse_fixed(c.next()?, 2)?,
+    );
+    if c.next().is_some() {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
     let in_range = (1970..10_000).contains(&year)
-        && (1..=12).contains(&month)
-        && (1..=31).contains(&day)
+        && (1..=max_day).contains(&day)
         && (0..24).contains(&hour)
         && (0..60).contains(&minute)
         && (0..=60).contains(&second);
@@ -444,7 +468,7 @@ fn micros(text: &str) -> Option<u64> {
 
 /// The plane's JSON has no decimals, and transcripts do. Nothing here needs one,
 /// so each becomes null.
-fn parse_foreign(text: &str) -> Option<JsonValue> {
+pub(crate) fn parse_foreign(text: &str) -> Option<JsonValue> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(|c: char| c == '"' || c == '-' || c.is_ascii_digit()) {
@@ -2875,7 +2899,14 @@ mod tests {
             ("1970-01-01T00:00:00Z", Some(0)),
             ("2000-03-01T00:00:00+00:00", Some(951_868_800_000_000)),
             ("2024-02-29T12:00:00.5Z", Some(1_709_208_000_500_000)),
+            ("2000-02-29T00:00:00Z", Some(951_782_400_000_000)),
             ("2026-12-22T08:16:18.268327Z", Some(1_797_927_378_268_327)),
+            ("2026-02-29T00:00:00Z", None),
+            ("2026-02-30T00:00:00Z", None),
+            ("2026-04-31T00:00:00Z", None),
+            ("2100-02-29T00:00:00Z", None),
+            ("2026-2-03T01:02:03Z", None),
+            ("+2026-02-03T01:02:03Z", None),
             ("2026-12-22T08:16:18", None),
             ("2026-12-22T08:16:18+01:00", None),
             ("2026-13-22T08:16:18Z", None),

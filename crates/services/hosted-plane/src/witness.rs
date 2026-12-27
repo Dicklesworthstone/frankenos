@@ -2298,17 +2298,7 @@ impl HostedWitness {
         let mut line = rec.to_json().to_canonical_string();
         line.push('\n');
         let not_recorded = |e: io::Error| PlaneError::Io(format!("not recorded: {e}"));
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&self.log_path)
-            .map_err(not_recorded)?;
-        let len = file.metadata().map_err(not_recorded)?.len();
-        if len != self.log_bytes {
-            return Err(PlaneError::ChainTampered(format!(
-                "not recorded: the log has {len} bytes, {} known. {TWO_WRITERS}",
-                self.log_bytes
-            )));
-        }
+        let mut file = self.open_for_append()?;
         ready(&rec)?;
         if let Err(e) = write_line(&mut file, line.as_bytes()) {
             // No sync has failed yet, so cutting back the torn write and syncing suffices.
@@ -2347,6 +2337,138 @@ impl HostedWitness {
         self.log_bytes += line.len() as u64;
         self.keep(rec.clone());
         Ok(rec)
+    }
+
+    fn open_for_append(&self) -> Result<File, PlaneError> {
+        let not_recorded = |e: io::Error| PlaneError::Io(format!("not recorded: {e}"));
+        let file = OpenOptions::new()
+            .append(true)
+            .open(&self.log_path)
+            .map_err(not_recorded)?;
+        let len = file.metadata().map_err(not_recorded)?.len();
+        if len != self.log_bytes {
+            return Err(PlaneError::ChainTampered(format!(
+                "not recorded: the log has {len} bytes, {} known. {TWO_WRITERS}",
+                self.log_bytes
+            )));
+        }
+        Ok(file)
+    }
+
+    /// Append a group of records with one write and one `sync_all`.
+    /// A power cut mid-write leaves a valid prefix of whole lines that `open`
+    /// settles cleanly; an in-process write/sync error truncates back to `log_bytes`.
+    pub(crate) fn append_batch(
+        &mut self,
+        entries: &[(String, String, WitnessKind, JsonValue)],
+    ) -> Result<Vec<WitnessRecord>, PlaneError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.mmr_enabled {
+            return self
+                .append_batch_sync_with_mmr(entries)
+                .map(|(recs, _)| recs);
+        }
+        self.require_settled()?;
+        let mut prepared = Vec::with_capacity(entries.len());
+        let mut owners = BTreeMap::new();
+        for (op_id, principal, kind, payload) in entries {
+            if op_id.is_empty()
+                || principal.is_empty()
+                || op_id.contains('\0')
+                || principal.contains('\0')
+            {
+                return Err(PlaneError::InvalidInput(
+                    "op_id and principal must be non-empty and NUL-free".into(),
+                ));
+            }
+            let payload = self.with_request(op_id, *kind, payload.clone());
+            self.require_own_operation(op_id, principal, *kind, &payload)?;
+            if is_operation(*kind) || is_request_done(*kind, &payload) {
+                let owner = (
+                    principal.as_str(),
+                    payload
+                        .get("method")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned),
+                );
+                if owners
+                    .insert(op_id.as_str(), owner.clone())
+                    .is_some_and(|prior| prior != owner)
+                {
+                    return Err(PlaneError::OperationTaken(
+                        "conflicting operation owners in witness batch".into(),
+                    ));
+                }
+            }
+            prepared.push((op_id, principal, *kind, payload));
+        }
+        self.admit_lost()?;
+
+        let mut next_seq = self.head_seq;
+        let mut prev_hash = self.head_hash.clone();
+        let mut new_records = Vec::with_capacity(prepared.len());
+        let mut wire_bytes = String::new();
+        for (op_id, principal, kind, payload) in prepared {
+            next_seq = next_seq
+                .checked_add(1)
+                .ok_or_else(|| PlaneError::ChainTampered("seq overflow".into()))?;
+            let record_hash =
+                WitnessRecord::compute_hash(next_seq, &prev_hash, op_id, principal, kind, &payload);
+            let rec = WitnessRecord {
+                seq: next_seq,
+                prev_hash: prev_hash.clone(),
+                op_id: op_id.clone(),
+                principal: principal.clone(),
+                kind,
+                payload,
+                record_hash: record_hash.clone(),
+            };
+            wire_bytes.push_str(&rec.to_json().to_canonical_string());
+            wire_bytes.push('\n');
+            prev_hash = record_hash;
+            new_records.push(rec);
+        }
+
+        let not_recorded = |e: io::Error| PlaneError::Io(format!("not recorded: {e}"));
+        let mut file = self.open_for_append()?;
+        if let Err(e) = write_line(&mut file, wire_bytes.as_bytes()) {
+            return Err(match cut_back(&file, self.log_bytes) {
+                Ok(()) => not_recorded(e),
+                Err(cut) => {
+                    let reason = format!("{e}. Cutting the line off failed too: {cut}");
+                    self.unsettled = Some(reason.clone());
+                    PlaneError::OutcomeUnknown(reason)
+                }
+            });
+        }
+        if let Err(e) = sync_file(&file) {
+            drop(file);
+            let mut last = String::new();
+            if let Some(prev) = self.records.last() {
+                last = prev.to_json().to_canonical_string();
+                last.push('\n');
+            }
+            return Err(
+                match settle_end(&self.log_path, self.log_bytes, last.as_bytes()) {
+                    Ok(()) => not_recorded(e),
+                    Err(cut) => {
+                        let reason =
+                            format!("{e}. Settling the end after sync failure failed too: {cut}");
+                        self.unsettled = Some(reason.clone());
+                        PlaneError::OutcomeUnknown(reason)
+                    }
+                },
+            );
+        }
+        self.head_seq = next_seq;
+        self.head_hash = prev_hash;
+        self.log_bytes += wire_bytes.len() as u64;
+        for rec in &new_records {
+            self.keep(rec.clone());
+        }
+        Ok(new_records)
     }
 
     fn keep(&mut self, rec: WitnessRecord) {

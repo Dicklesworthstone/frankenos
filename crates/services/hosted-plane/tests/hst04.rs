@@ -1,16 +1,18 @@
 //! `HST.04 G1` (`fos-lfrzt`: `fos-u8ad`, `fos-koil`, `fos-074o`):
-//! Read-only archive/transcript import with stable deduplicated identities, §23.7
+//! Read-only real mail archive import with stable deduplicated identities, §23.7
 //! compatibility aliases, and 14-day shadow comparison withholding credit on missing intervals.
 #![forbid(unsafe_code)]
 
-use hosted_plane::json::JsonValue;
+use hosted_plane::atlas::HostedAtlas;
+use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::migration::{
-    HST04_PROTECTED_SECRET, import_archive_read_only, resolve_compat_alias, run_hst04_integrated,
+    ARCHIVE_IMPORTER_PRINCIPAL, HST04_PROTECTED_SECRET, ImportOptions, MAIL_ARCHIVE_KIND,
+    import_mail_archive, imported_mail_stable_id, resolve_compat_alias, run_hst04_integrated,
 };
 use hosted_plane::shadow::{DAYS, Day, Verdict, judge};
-use hosted_plane::witness::ProfileJail;
+use hosted_plane::witness::{HostedWitness, ProfileJail};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,39 +33,155 @@ impl Drop for CleanupDir {
     }
 }
 
+struct RealLetter<'a> {
+    slug: &'a str,
+    rel_name: &'a str,
+    id: i64,
+    from: &'a str,
+    to: &'a [&'a str],
+    subject: &'a str,
+    created: &'a str,
+    body: &'a str,
+}
+
+fn write_real_letter(archive: &Path, letter: &RealLetter<'_>) -> PathBuf {
+    let dir = archive
+        .join("projects")
+        .join(letter.slug)
+        .join("messages")
+        .join("2026")
+        .join("12");
+    fs::create_dir_all(&dir).expect("create month dir");
+    let to_json = JsonValue::Array(letter.to.iter().map(|s| JsonValue::str_val(*s)).collect());
+    let header = JsonValue::obj(vec![
+        ("id", JsonValue::Int(letter.id)),
+        ("from", JsonValue::str_val(letter.from)),
+        ("to", to_json),
+        ("cc", JsonValue::Array(Vec::new())),
+        ("bcc", JsonValue::Array(Vec::new())),
+        ("subject", JsonValue::str_val(letter.subject)),
+        ("created", JsonValue::str_val(letter.created)),
+        ("thread_id", JsonValue::str_val("t-hst04")),
+        ("topic", JsonValue::Null),
+        ("project", JsonValue::str_val(format!("/srv/{}", letter.slug))),
+        ("project_slug", JsonValue::str_val(letter.slug)),
+        ("importance", JsonValue::str_val("normal")),
+        ("ack_required", JsonValue::Bool(true)),
+        ("attachments", JsonValue::Array(Vec::new())),
+    ]);
+    let raw = format!(
+        "---json\n{}\n---\n{}",
+        header.to_canonical_string(),
+        letter.body
+    );
+    let path = dir.join(letter.rel_name);
+    fs::write(&path, raw.as_bytes()).expect("write letter");
+    path
+}
+
 #[test]
 fn fos_u8ad_replay_readonly_archive_twice_preserves_bytes_and_avoids_duplicates() {
     let dir = CleanupDir(temp_dir("u8ad"));
-    let jail = ProfileJail::open(&dir.0).expect("jail");
-    let archive = jail.resolve_rel("archive.jsonl").expect("archive path");
-    let raw = format!(
-        concat!(
-            "{{\"kind\":\"session\",\"legacy_session_id\":\"s-1\",\"legacy_tool\":\"register_agent\",\"principal\":\"p1\",\"alias\":\"alpha\"}}\n",
-            "{{\"kind\":\"mail\",\"legacy_id\":\"m-1\",\"sender\":\"p1\",\"recipient\":\"p2\",\"subject\":\"hi\",\"body\":\"{}\"}}\n"
-        ),
-        HST04_PROTECTED_SECRET
+    let archive = dir.0.join("archive");
+    let profile = dir.0.join("plane");
+    let body = format!("body with {HST04_PROTECTED_SECRET}\n");
+    let letter = write_real_letter(
+        &archive,
+        &RealLetter {
+            slug: "demo",
+            rel_name: "2026-12-22T04-16-18Z__hi__1.md",
+            id: 1,
+            from: "p1",
+            to: &["p2", "p3"],
+            subject: "hi",
+            created: "2026-12-22T04:16:18.268327Z",
+            body: &body,
+        },
     );
-    fs::write(&archive, raw.as_bytes()).expect("write fixture");
+    let raw_before = fs::read(&letter).expect("read before");
 
-    let first = import_archive_read_only(&jail, &archive).expect("pass 1");
-    assert!(first.source_bytes_preserved);
-    assert_eq!(first.imported_new, 2);
-    assert_eq!(first.deduplicated, 0);
-    assert_eq!(first.stable_ids.len(), 2);
+    // CLI `--dry-run` returns the exact same report and writes nothing.
+    let bin = std::env::var("FOS_TEST_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
+    let dry_out = Command::new(&bin)
+        .args([
+            "import-archive",
+            "--profile",
+            profile.to_str().unwrap(),
+            "--archive",
+            archive.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run import-archive --dry-run");
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    assert!(
+        !profile.exists(),
+        "--dry-run must not create profile directory or empty log"
+    );
+    let dry_report = parse_json(String::from_utf8_lossy(&dry_out.stdout).trim()).expect("dry json");
 
-    // Replay the exact same read-only archive a second time -> ZERO duplicate imports!
-    let second = import_archive_read_only(&jail, &archive).expect("pass 2");
-    assert!(second.source_bytes_preserved);
-    assert_eq!(second.source_digest_before, first.source_digest_before);
-    assert_eq!(second.source_digest_after, first.source_digest_before);
-    assert_eq!(second.imported_new, 0);
-    assert_eq!(second.deduplicated, 2);
-    assert_eq!(second.stable_ids, first.stable_ids);
-    assert_eq!(second.atlas_cut_digest, first.atlas_cut_digest);
-    assert_eq!(second.atlas_applied_seq, first.atlas_applied_seq);
+    // Real CLI run imports the archive.
+    let pass1_out = Command::new(&bin)
+        .args([
+            "import-archive",
+            "--profile",
+            profile.to_str().unwrap(),
+            "--archive",
+            archive.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run import-archive pass 1");
+    assert!(
+        pass1_out.status.success(),
+        "pass 1 failed: {}",
+        String::from_utf8_lossy(&pass1_out.stderr)
+    );
+    let first = parse_json(String::from_utf8_lossy(&pass1_out.stdout).trim()).expect("pass1 json");
+    assert_eq!(dry_report, first);
+    assert_eq!(first.get("files_seen").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(first.get("letters").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(first.get("recipients").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(first.get("new").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(first.get("already_there").and_then(JsonValue::as_u64), Some(0));
 
-    // Source bytes on disk untouched bit-for-bit.
-    assert_eq!(fs::read_to_string(&archive).expect("read"), raw);
+    let jail = ProfileJail::open(&profile).expect("existing profile");
+    let log_bytes_1 = fs::read(jail.resolve_rel("witness.log").unwrap()).expect("read log 1");
+    let atlas_1 = HostedAtlas::rebuild_from_records(
+        &HostedWitness::verify_and_read_all(&jail, "witness.log").expect("verify 1"),
+    )
+    .expect("atlas 1");
+    let id_p2 = imported_mail_stable_id(MAIL_ARCHIVE_KIND, "demo", 1, "p2");
+    let id_p3 = imported_mail_stable_id(MAIL_ARCHIVE_KIND, "demo", 1, "p3");
+    assert_ne!(id_p2, id_p3);
+    assert_eq!(atlas_1.mail[&id_p2].sender, ARCHIVE_IMPORTER_PRINCIPAL);
+    assert_eq!(atlas_1.mail[&id_p2].event_seq, None);
+    assert_eq!(
+        atlas_1.mail[&id_p2].imported.as_ref().unwrap().claimed_sender,
+        "p1"
+    );
+
+    // Replay the exact same read-only archive a second time -> ZERO duplicates and byte-identical log!
+    let second = import_mail_archive(&profile, &archive, &ImportOptions::default()).expect("pass 2");
+    assert_eq!(second.get("new").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(second.get("already_there").and_then(JsonValue::as_u64), Some(2));
+    let log_bytes_2 = fs::read(jail.resolve_rel("witness.log").unwrap()).expect("read log 2");
+    assert_eq!(log_bytes_1, log_bytes_2, "second run must not touch witness.log");
+    let atlas_2 = HostedAtlas::rebuild_from_records(
+        &HostedWitness::verify_and_read_all(&jail, "witness.log").expect("verify 2"),
+    )
+    .expect("atlas 2");
+    assert_eq!(atlas_2.cut_digest(), atlas_1.cut_digest());
+    assert_eq!(atlas_2.applied_seq, atlas_1.applied_seq);
+
+    // Source bytes on disk untouched bit-for-bit, and protected secret never entered log or report.
+    assert_eq!(fs::read(&letter).expect("read after"), raw_before);
+    assert!(!String::from_utf8_lossy(&log_bytes_1).contains(HST04_PROTECTED_SECRET));
+    assert!(!first.to_canonical_string().contains(HST04_PROTECTED_SECRET));
 
     // §23.7 compatibility aliases resolve cleanly.
     assert_eq!(resolve_compat_alias("macro_start_session"), Some("session.start"));
@@ -73,34 +191,48 @@ fn fos_u8ad_replay_readonly_archive_twice_preserves_bytes_and_avoids_duplicates(
     assert_eq!(resolve_compat_alias("acquire_build_slot"), Some("slot.acquire"));
     assert_eq!(resolve_compat_alias("unknown_legacy_tool"), None);
 
-    // Regression: malformed trailing line or empty/NUL identity field MUST fail atomically
+    // Regression: malformed archive file or NUL identity field fails atomically
     // before appending ANY record to witness.log (zero partial imports).
     let atomic_dir = CleanupDir(temp_dir("u8ad-atomic"));
-    let atomic_jail = ProfileJail::open(&atomic_dir.0).expect("atomic jail");
-    let bad_archive = atomic_jail.resolve_rel("bad_archive.jsonl").expect("bad path");
-    fs::write(
+    let bad_archive = atomic_dir.0.join("bad-archive");
+    let atomic_profile = atomic_dir.0.join("plane");
+    write_real_letter(
         &bad_archive,
-        concat!(
-            "{\"kind\":\"mail\",\"legacy_id\":\"m-ok\",\"sender\":\"p1\",\"recipient\":\"p2\",\"subject\":\"ok\",\"body\":\"ok\"}\n",
-            "{\"kind\":\"session\",\"legacy_session_id\":\"s-bad\",\"legacy_tool\":\"unknown_tool\",\"principal\":\"p1\",\"alias\":\"a\"}\n"
-        ),
+        &RealLetter {
+            slug: "demo",
+            rel_name: "2026-12-22T04-16-18Z__ok__1.md",
+            id: 1,
+            from: "p1",
+            to: &["p2"],
+            subject: "ok",
+            created: "2026-12-22T04:16:18.000000Z",
+            body: "ok\n",
+        },
+    );
+    let bad_path = bad_archive.join("projects/demo/messages/2026/12/2026-12-22T04-17-00Z__bad__2.md");
+    fs::write(
+        &bad_path,
+        "---json\n{\"from\":\"p1\",\"to\":[\"p2\"]}\n---\nmissing required fields\n",
     )
-    .expect("write bad archive");
-    assert!(import_archive_read_only(&atomic_jail, &bad_archive).is_err());
+    .expect("write bad letter");
+    assert!(import_mail_archive(&atomic_profile, &bad_archive, &ImportOptions::default()).is_err());
     assert!(
-        hosted_plane::witness::HostedWitness::verify_and_read_all(&atomic_jail, "witness.log")
-            .expect("verify witness")
-            .is_empty(),
-        "malformed line 2 must not leave line 1 committed in witness.log"
+        !atomic_profile.exists(),
+        "malformed file 2 must not leave file 1 committed in witness.log"
     );
 
-    let nul_archive = atomic_jail.resolve_rel("nul_archive.jsonl").expect("nul path");
+    let nul_dir = CleanupDir(temp_dir("u8ad-nul"));
+    let nul_archive = nul_dir.0.join("nul-archive");
+    let nul_profile = nul_dir.0.join("plane");
+    let nul_path = nul_archive.join("projects/demo/messages/2026/12/2026-12-22T04-17-00Z__nul__3.md");
+    fs::create_dir_all(nul_path.parent().unwrap()).expect("mkdir");
     fs::write(
-        &nul_archive,
-        "{\"kind\":\"mail\",\"legacy_id\":\"m-nul\",\"sender\":\"p1\\u0000x\",\"recipient\":\"p2\",\"subject\":\"s\",\"body\":\"b\"}\n",
+        &nul_path,
+        "---json\n{\"id\":3,\"from\":\"p1\\u0000x\",\"to\":[\"p2\"],\"cc\":[],\"bcc\":[],\"subject\":\"s\",\"created\":\"2026-12-22T04:17:00.000000Z\",\"thread_id\":null,\"topic\":null,\"project\":\"/srv/demo\",\"project_slug\":\"demo\",\"importance\":\"normal\",\"ack_required\":false,\"attachments\":[]}\n---\nb\n",
     )
-    .expect("write nul archive");
-    assert!(import_archive_read_only(&atomic_jail, &nul_archive).is_err());
+    .expect("write nul letter");
+    assert!(import_mail_archive(&nul_profile, &nul_archive, &ImportOptions::default()).is_err());
+    assert!(!nul_profile.exists());
 }
 
 #[test]

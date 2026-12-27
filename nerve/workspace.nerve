@@ -57,7 +57,8 @@ record SituationReport {
   workspace_file_count: u64,
   matches_initial_tree: bool,
   witness_head_seq: u64,
-  witness_head_hash: Hash,
+  /// Absent on scoped replies that may withhold other sessions' mail.
+  witness_head_hash: Option<Hash>,
   atlas_applied_seq: u64,
   atlas_cut_digest: Hash,
   registered_agents: u64,
@@ -80,8 +81,10 @@ record WitnessRow {
   principal: PrincipalRef,
   kind: Name,
   payload: WitnessPayload,
-  prev_hash: Hash,
-  record_hash: Hash,
+  /// Absent on scoped replies that may withhold other sessions' mail.
+  prev_hash: Option<Hash>,
+  /// Absent on scoped replies that may withhold other sessions' mail.
+  record_hash: Option<Hash>,
 }
 
 record AtlasRoot {
@@ -133,7 +136,8 @@ record AtlasSession {
 
 record AtlasView {
   applied_seq: u64,
-  witness_head_hash: Hash,
+  /// Absent on scoped replies that may withhold other sessions' mail.
+  witness_head_hash: Option<Hash>,
   cut_digest: Hash,
   sessions: [AtlasSession],
   leases: [AtlasLease],

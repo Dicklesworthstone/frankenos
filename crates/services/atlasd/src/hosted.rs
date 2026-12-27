@@ -1914,11 +1914,6 @@ pub(crate) mod tests {
         ])
     }
 
-    fn mail_event_seq_json(seq: impl Into<Option<u64>>) -> JsonValue {
-        seq.into()
-            .map_or(JsonValue::Null, |n| JsonValue::Int(n as i64))
-    }
-
     /// The same parts of what the plane says without SQL.
     pub(crate) fn oracle(records: &[WitnessRecord]) -> JsonValue {
         let atlas = HostedAtlas::rebuild_from_records(records).unwrap();
@@ -1928,36 +1923,14 @@ pub(crate) mod tests {
         for name in ["applied_seq", "witness_head_hash", "cut_digest"] {
             assert!(all.remove(name).is_some(), "{name}");
         }
-        // Compare `mail.event_seq` too (`#59323`), compatible with both pre-`up4` (`u64`) and
-        // post-`up4` (`Option<u64>`) `MailProjection.event_seq`. Pre-`up4` `HostedAtlas` assigns
-        // legacy `imp_mail_*` a numeric `event_seq` that shifts later deliveries for the same
-        // recipient; post-`up4` gives imports `None`, so zero adjustment applies once `up4` joins.
-        let pre_up4_import_seqs: Vec<(&str, u64)> = atlas
-            .mail
-            .values()
-            .filter_map(|m| {
-                let seq: Option<u64> = m.event_seq.into();
-                (m.message_id.starts_with("imp_mail_") && seq.is_some())
-                    .then(|| (m.recipient.as_str(), seq.unwrap()))
-            })
-            .collect();
+        // The plane does not print a letter's place in its mailbox. An imported letter has none.
         let Some(JsonValue::Array(mail_rows)) = all.get_mut("mail") else {
             unreachable!()
         };
         for (row, mail) in mail_rows.iter_mut().zip(atlas.mail.values()) {
-            let ev_seq = if mail.message_id.starts_with("imp_mail_") {
-                JsonValue::Null
-            } else {
-                let raw: Option<u64> = mail.event_seq.into();
-                let adjusted = raw.map(|n| {
-                    let prior_imports = pre_up4_import_seqs
-                        .iter()
-                        .filter(|&&(rcpt, imp_n)| rcpt == mail.recipient && imp_n < n)
-                        .count() as u64;
-                    n - prior_imports
-                });
-                mail_event_seq_json(adjusted)
-            };
+            let ev_seq = mail
+                .event_seq
+                .map_or(JsonValue::Null, |n| JsonValue::Int(n as i64));
             *row = with(row.clone(), "event_seq", ev_seq);
         }
         // The plane does not print what a request was told.

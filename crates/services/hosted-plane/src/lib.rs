@@ -222,6 +222,12 @@ pub fn run_hst02_integrated(
         "session.register",
         JsonValue::obj(vec![("alias", JsonValue::str_val("alpha"))]),
     )?;
+    let alpha_session_id = reg_a
+        .get("data")
+        .and_then(|d| d.get("session_id"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
     let reg_a_posture = reg_a
         .get("meta")
         .and_then(|m| m.get("posture"))
@@ -535,10 +541,35 @@ pub fn run_hst02_integrated(
     );
 
     // --- Case fos-p7br: query Atlas + replay own session (verifying redaction of PROTECTED_SENTINEL) ---
-    let atlas_before = fos.call(
+    let mut oper = FosUnixClient::new(server.operator_socket().to_path_buf());
+    oper.introduce("op-admin")?;
+    let atlas_scoped = fos.call(
         "agent-alpha",
         true,
         "op-atlas-q1",
+        "atlas.query",
+        JsonValue::obj(vec![]),
+    )?;
+    let scoped_cut_before = atlas_scoped
+        .get("data")
+        .and_then(|d| d.get("cut_digest"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let scoped_seq_before = atlas_scoped
+        .get("data")
+        .and_then(|d| d.get("applied_seq"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let scoped_no_hash = atlas_scoped
+        .get("data")
+        .and_then(|d| d.get("witness_head_hash"))
+        .is_none();
+
+    let atlas_before = oper.call(
+        "op-admin",
+        true,
+        "op-oper-q1",
         "atlas.query",
         JsonValue::obj(vec![]),
     )?;
@@ -553,6 +584,11 @@ pub fn run_hst02_integrated(
         .and_then(|d| d.get("applied_seq"))
         .and_then(JsonValue::as_u64)
         .unwrap_or(0);
+    let whole_has_hash = atlas_before
+        .get("data")
+        .and_then(|d| d.get("witness_head_hash"))
+        .and_then(JsonValue::as_str)
+        .is_some_and(|h| h.starts_with("blake3:"));
 
     let replay_rpc = mcp.call_tool(
         "agent-alpha",
@@ -572,6 +608,7 @@ pub fn run_hst02_integrated(
         .and_then(JsonValue::as_u64)
         .unwrap_or(0);
     let redacted_ok = !replay_raw.contains(PROTECTED_SENTINEL)
+        && !atlas_scoped.to_canonical_string().contains(PROTECTED_SENTINEL)
         && !atlas_before.to_canonical_string().contains(PROTECTED_SENTINEL);
     push_step(
         &mut steps,
@@ -588,8 +625,30 @@ pub fn run_hst02_integrated(
     // --- Case fos-b327: empty Atlas view + populated isolated Witness log -> exact visible cut rebuild ---
     durable::replace(&jail.resolve_rel("atlas.view")?, b"", Some(0o600))?;
     let emptied = HostedAtlas::saved_seq(&jail, "atlas.view").is_none();
-    let rebuild_res = fos.call(
+    let scoped_rebuild_res = fos.call(
         "agent-alpha",
+        true,
+        "op-atlas-rebuild-scoped",
+        "atlas.rebuild",
+        JsonValue::obj(vec![("dry_run", JsonValue::Bool(true))]),
+    )?;
+    let scoped_rebuild_ok = scoped_rebuild_res
+        .get("data")
+        .and_then(|d| d.get("cut_digest"))
+        .and_then(JsonValue::as_str)
+        == Some(scoped_cut_before.as_str())
+        && scoped_rebuild_res
+            .get("data")
+            .and_then(|d| d.get("applied_seq"))
+            .and_then(JsonValue::as_u64)
+            == Some(scoped_seq_before)
+        && scoped_rebuild_res
+            .get("data")
+            .and_then(|d| d.get("matched_live_cut"))
+            .and_then(JsonValue::as_bool)
+            == Some(true);
+    let rebuild_res = oper.call(
+        "op-admin",
         true,
         "op-atlas-rebuild",
         "atlas.rebuild",
@@ -620,6 +679,9 @@ pub fn run_hst02_integrated(
         &format!("seq={seq_before},cut={cut_before}"),
         &format!("seq={seq_after},cut={cut_after},matched={matched_cut}"),
         emptied
+            && scoped_no_hash
+            && whole_has_hash
+            && scoped_rebuild_ok
             && matched_cut
             && cut_after == cut_before
             && seq_after == seq_before
@@ -633,7 +695,20 @@ pub fn run_hst02_integrated(
     let offline_atlas = HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view")?;
     let records = HostedWitness::verify_and_read_all(&jail, "witness.log")?;
     let same_cut = records.get(..seq_before as usize).map(HostedAtlas::rebuild_from_records);
-    let same_cut = same_cut.transpose()?.is_some_and(|atlas| atlas.cut_digest() == cut_before);
+    let alpha_caller = crate::session::Caller {
+        principal: "agent-alpha".into(),
+        session: Some(alpha_session_id),
+        ..crate::session::Caller::default()
+    };
+    let same_cut = same_cut.transpose()?.is_some_and(|atlas| {
+        let whole_ok = atlas.cut_digest() == cut_before;
+        let scoped_view = atlas.query_for(&alpha_caller);
+        let scoped_ok = scoped_view.get("cut_digest").and_then(JsonValue::as_str)
+            == Some(scoped_cut_before.as_str())
+            && scoped_view.get("applied_seq").and_then(JsonValue::as_u64)
+                == Some(scoped_seq_before);
+        whole_ok && scoped_ok
+    });
     let offline_match = same_cut && offline_atlas.applied_seq == seq_before.saturating_add(1);
     push_step(
         &mut steps,

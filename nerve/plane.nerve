@@ -26,7 +26,8 @@ record ReplayedEvent {
   seq: u64,
   op_id: Name,
   kind: Name,
-  record_hash: Hash,
+  /// Absent on scoped replies that may withhold other sessions' mail.
+  record_hash: Option<Hash>,
   protected_payload: WithheldPayload,
 }
 
@@ -171,7 +172,8 @@ record AtlasSession {
 
 record AtlasReport {
   applied_seq: u64,
-  witness_head_hash: Hash,
+  /// Absent on scoped replies that may withhold other sessions' mail.
+  witness_head_hash: Option<Hash>,
   cut_digest: Hash,
   sessions: [AtlasSession],
   leases: [AtlasLease],

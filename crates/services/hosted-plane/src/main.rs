@@ -15,7 +15,9 @@ use hosted_plane::doctor::run_rel05_integrated;
 use hosted_plane::graph::run_sta09_integrated;
 use hosted_plane::identity::run_sec08_integrated;
 use hosted_plane::json::{JsonValue, parse_json};
-use hosted_plane::migration::run_hst04_integrated;
+use hosted_plane::migration::{
+    ImportOptions, import_mail_archive, import_transcripts, run_hst04_integrated,
+};
 use hosted_plane::reply::{self, Class};
 use hosted_plane::secrets::run_sec05_integrated;
 use hosted_plane::shadow::{Host, MOST_DISK, Verdict, shadow_compare, shadow_daily, shadow_record};
@@ -39,11 +41,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-serve|vault-reseal|mcp-stdio|shadow-record|shadow-compare|shadow-daily> --profile <dir> ..."
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-serve|vault-reseal|mcp-stdio|import-archive|import-transcripts|shadow-record|shadow-compare|shadow-daily> --profile <dir> ..."
         );
         return ExitCode::from(2);
     };
     match cmd.as_str() {
+        "import-archive" => import_archive(rest),
+        "import-transcripts" => import_transcripts_cmd(rest),
         "shadow-record" | "shadow-compare" | "shadow-daily" => shadow(cmd, rest),
         "vault-reseal" => vault_reseal(rest),
         "mcp-stdio" => {
@@ -362,12 +366,9 @@ fn main() -> ExitCode {
             }
             // The standard input of a child process is its own. Every other descriptor that
             // this server got goes to each of them, and they could read a file again.
-            let goes_on = passphrase_file.as_deref().filter(|file| {
-                let path = Path::new(file);
-                let named = path.starts_with("/dev/fd") || path.starts_with("/proc");
-                let other = named && !path.ends_with("fd/0");
-                other && fs::metadata(path).is_ok_and(|open| !open.file_type().is_fifo())
-            });
+            let goes_on = passphrase_file
+                .as_deref()
+                .filter(|file| inherited_fd_file(file));
             if let Some(file) = goes_on {
                 eprintln!(
                     "--vault-passphrase-file: every process that the server starts could read `{file}` again. Name the file itself, or use a pipe or /dev/stdin"
@@ -630,6 +631,122 @@ fn main() -> ExitCode {
     }
 }
 
+fn import_archive(rest: &[String]) -> ExitCode {
+    let usage = "usage: hosted-plane import-archive --profile <dir> --archive <dir> [--project <slug>] [--dry-run] [--skip-unreadable]";
+    let mut profile: Option<PathBuf> = None;
+    let mut archive: Option<PathBuf> = None;
+    let mut options = ImportOptions::default();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--profile" => {
+                i += 1;
+                let Some(val) = rest.get(i) else {
+                    eprintln!("missing value for --profile\n{usage}");
+                    return ExitCode::from(2);
+                };
+                if profile.replace(PathBuf::from(val)).is_some() {
+                    eprintln!("duplicate --profile flag\n{usage}");
+                    return ExitCode::from(2);
+                }
+            }
+            "--archive" => {
+                i += 1;
+                let Some(val) = rest.get(i) else {
+                    eprintln!("missing value for --archive\n{usage}");
+                    return ExitCode::from(2);
+                };
+                if archive.replace(PathBuf::from(val)).is_some() {
+                    eprintln!("duplicate --archive flag\n{usage}");
+                    return ExitCode::from(2);
+                }
+            }
+            "--project" => {
+                i += 1;
+                let Some(val) = rest.get(i) else {
+                    eprintln!("missing value for --project\n{usage}");
+                    return ExitCode::from(2);
+                };
+                if options.project.replace(val.clone()).is_some() {
+                    eprintln!("duplicate --project flag\n{usage}");
+                    return ExitCode::from(2);
+                }
+            }
+            "--dry-run" => options.dry_run = true,
+            "--skip-unreadable" => options.skip_unreadable = true,
+            other => {
+                eprintln!("unknown import-archive flag `{other}`\n{usage}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let (Some(profile), Some(archive)) = (profile, archive) else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    match import_mail_archive(&profile, &archive, &options) {
+        Ok(report) => {
+            println!("{}", report.to_canonical_string());
+            ExitCode::SUCCESS
+        }
+        Err(e) => failed("import-archive", e),
+    }
+}
+
+fn import_transcripts_cmd(rest: &[String]) -> ExitCode {
+    let usage = "usage: hosted-plane import-transcripts --profile <dir> --transcripts <dir> [--transcripts <dir>]... [--dry-run] [--skip-unreadable]";
+    let mut profile: Option<PathBuf> = None;
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut options = ImportOptions::default();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--profile" => {
+                i += 1;
+                let Some(val) = rest.get(i) else {
+                    eprintln!("missing value for --profile\n{usage}");
+                    return ExitCode::from(2);
+                };
+                if profile.replace(PathBuf::from(val)).is_some() {
+                    eprintln!("duplicate --profile flag\n{usage}");
+                    return ExitCode::from(2);
+                }
+            }
+            "--transcripts" => {
+                i += 1;
+                let Some(val) = rest.get(i) else {
+                    eprintln!("missing value for --transcripts\n{usage}");
+                    return ExitCode::from(2);
+                };
+                sources.push(PathBuf::from(val));
+            }
+            "--dry-run" => options.dry_run = true,
+            "--skip-unreadable" => options.skip_unreadable = true,
+            other => {
+                eprintln!("unknown import-transcripts flag `{other}`\n{usage}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let Some(profile) = profile else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    if sources.is_empty() {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    }
+    match import_transcripts(&profile, &sources, &options) {
+        Ok(report) => {
+            println!("{}", report.to_canonical_string());
+            ExitCode::SUCCESS
+        }
+        Err(e) => failed("import-transcripts", e),
+    }
+}
+
 /// Exit 0 when the two weeks agree, 1 when something disagreed, and 2 when it is
 /// not enough yet or did not run.
 fn shadow(cmd: &str, rest: &[String]) -> ExitCode {
@@ -827,6 +944,50 @@ fn worker_io(doing: &str, sock: &Path, error: &io::Error) -> ExitCode {
     failed("service-worker", PlaneError::Io(what))
 }
 
+fn inherited_fd_file(file: &str) -> bool {
+    inherited_fd_file_in(file, &[Path::new("/dev/fd"), Path::new("/proc/self/fd")])
+}
+
+fn inherited_fd_file_in(file: &str, fd_dirs: &[&Path]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(target) = fs::metadata(file) else {
+        return false;
+    };
+    if target.file_type().is_fifo() {
+        return false;
+    }
+    let target_id = (target.dev(), target.ino());
+    for dir in fd_dirs {
+        if fs::metadata(dir.join("0")).is_ok_and(|stdin| (stdin.dev(), stdin.ino()) == target_id) {
+            return false;
+        }
+    }
+    let Some(entries) = fd_dirs.iter().find_map(|dir| fs::read_dir(dir).ok()) else {
+        // Fail closed (C8): if open descriptors cannot be inspected, refuse the file.
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(fd) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if fd < 3 {
+            continue;
+        }
+        match fs::metadata(entry.path()) {
+            Ok(meta) if !meta.file_type().is_fifo() && (meta.dev(), meta.ino()) == target_id => {
+                return true;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 fn emit_workflow_result(method: &str, res: Result<JsonValue, WorkflowError>) -> ExitCode {
     let env = match res {
         Ok(mut env) => {
@@ -839,7 +1000,6 @@ fn emit_workflow_result(method: &str, res: Result<JsonValue, WorkflowError>) -> 
     println!("{}", reply::to_wire(&env));
     ExitCode::from(reply::exit_code(&env))
 }
-
 fn workspace_serve_stopped_event(
     handled: u64,
     shutdown: Result<bool, PlaneError>,
@@ -870,6 +1030,9 @@ fn workspace_serve_stopped_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn workspace_serve_stopped_event_reports_reason_on_unclean_teardown() {
@@ -933,5 +1096,179 @@ mod tests {
             "{why}"
         );
         assert_eq!(err_reason.as_deref(), Some(why));
+    }
+
+    #[test]
+    fn vault_passphrase_file_rejects_dot_and_dotdot_fd_bypasses() {
+        let pid = std::process::id();
+        let path = PathBuf::from(format!("/tmp/fos-l6-fd-check-{pid}.txt"));
+        let hardlink = PathBuf::from(format!("/tmp/fos-l6-fd-hardlink-{pid}.txt"));
+        let closed = PathBuf::from(format!("/tmp/fos-l6-fd-closed-{pid}.txt"));
+        drop(fs::remove_file(&hardlink));
+        fs::write(&path, "passphrase\n").expect("write temp passphrase file");
+        fs::hard_link(&path, &hardlink).expect("create hard link");
+        fs::write(&closed, "passphrase\n").expect("write closed passphrase file");
+        let opened = File::open(&path).expect("open temp passphrase file");
+        let fd = opened.as_raw_fd();
+
+        for bypass in [
+            format!("/dev/fd/{fd}"),
+            format!("/dev/./fd/{fd}"),
+            format!("/dev/fd/../fd/{fd}"),
+            format!("/../dev/fd/{fd}"),
+            hardlink.to_string_lossy().into_owned(),
+        ] {
+            if fs::metadata(format!("/dev/fd/{fd}")).is_ok() {
+                assert!(
+                    inherited_fd_file(&bypass),
+                    "non-FIFO inherited descriptor path `{bypass}` must be refused"
+                );
+            }
+        }
+        if fs::metadata(format!("/proc/self/fd/{fd}")).is_ok() {
+            assert!(inherited_fd_file(&format!("/proc/./self/fd/{fd}")));
+            assert!(inherited_fd_file(&format!("/proc/self/../self/fd/{fd}")));
+        }
+
+        // Controls: /dev/stdin, /dev/fd/0, a real pipe on fd >= 3, and an ordinary closed file.
+        assert!(!inherited_fd_file("/dev/fd/0"));
+        assert!(!inherited_fd_file("/dev/./fd/0"));
+        assert!(!inherited_fd_file("/dev/stdin"));
+        assert!(!inherited_fd_file(&closed.to_string_lossy()));
+
+        let mut pipe_child = Command::new("/bin/sh")
+            .args(["-c", "printf 'pass\\n'; sleep 10"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn pipe producer");
+        let pipe_rd = pipe_child.stdout.take().expect("pipe stdout");
+        let pipe_fd = pipe_rd.as_raw_fd();
+        if fs::metadata(format!("/dev/fd/{pipe_fd}")).is_ok() {
+            assert!(
+                !inherited_fd_file(&format!("/dev/fd/{pipe_fd}")),
+                "pipe on /dev/fd/{pipe_fd} must remain allowed"
+            );
+        }
+        drop(pipe_rd);
+        drop(pipe_child.kill());
+        drop(pipe_child.wait());
+
+        // Once the open descriptor is closed, the ordinary file and its hard link are allowed.
+        drop(opened);
+        assert!(!inherited_fd_file(&path.to_string_lossy()));
+        assert!(!inherited_fd_file(&hardlink.to_string_lossy()));
+
+        fs::remove_file(&hardlink).expect("remove hardlink");
+        fs::remove_file(&path).expect("remove temp passphrase file");
+        fs::remove_file(&closed).expect("remove closed passphrase file");
+    }
+
+    #[test]
+    fn stranger_p5_inherited_fd_file_must_refuse_symlink_and_dev_fd_dotdot() {
+        let pid = std::process::id();
+        let path = PathBuf::from(format!("/tmp/fos-stranger-p5-fd-{pid}.txt"));
+        let link = PathBuf::from(format!("/tmp/fos-stranger-p5-fd-link-{pid}"));
+        drop(fs::remove_file(&link));
+        fs::write(&path, "passphrase\n").expect("write temp passphrase file");
+        let opened = File::open(&path).expect("open temp passphrase file");
+        let fd = opened.as_raw_fd();
+
+        // (a) Symlink pointing to /dev/fd/<fd>: File::open succeeds, inherited_fd_file must refuse.
+        let mut failures = Vec::new();
+        if fs::metadata(format!("/dev/fd/{fd}")).is_ok() {
+            std::os::unix::fs::symlink(format!("/dev/fd/{fd}"), &link).expect("symlink to fd");
+            assert!(File::open(&link).is_ok(), "symlink to /dev/fd/{fd} opens");
+            if !inherited_fd_file(&link.to_string_lossy()) {
+                failures.push(format!(
+                    "symlink `{}` -> /dev/fd/{fd} bypassed inherited_fd_file",
+                    link.display()
+                ));
+            }
+            drop(fs::remove_file(&link));
+        }
+
+        // (b) On Linux where /dev/fd -> /proc/self/fd, `/dev/fd/../../self/fd/<fd>` opens the
+        //     inherited fd through the kernel while lexical normalization yields `/self/fd/<fd>`.
+        let dotdot = format!("/dev/fd/../../self/fd/{fd}");
+        if File::open(&dotdot).is_ok() && !inherited_fd_file(&dotdot) {
+            failures.push(format!(
+                "Linux symlink-dotdot path `{dotdot}` opened inherited fd yet bypassed inherited_fd_file"
+            ));
+        }
+
+        drop(opened);
+        drop(fs::remove_file(&path));
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    #[test]
+    fn inherited_fd_file_fails_closed_when_fd_dir_unreadable_or_entry_errors() {
+        let pid = std::process::id();
+        let root = PathBuf::from(format!("/tmp/fos-l6-fd-fail-closed-{pid}"));
+        drop(fs::remove_dir_all(&root));
+        fs::create_dir_all(&root).expect("create temp dir");
+        let target = root.join("pass.txt");
+        fs::write(&target, "passphrase\n").expect("write target");
+        let target_str = target.to_string_lossy();
+
+        // 1. Neither fd directory can be listed -> refuse (fail closed).
+        let missing1 = root.join("no-dev-fd");
+        let missing2 = root.join("no-proc-fd");
+        assert!(
+            inherited_fd_file_in(&target_str, &[missing1.as_path(), missing2.as_path()]),
+            "unreadable/missing fd dirs must fail closed"
+        );
+
+        // 2. Entry >= 3 with NotFound (closed fd race) is skipped cleanly.
+        let fd_dir = root.join("fds");
+        fs::create_dir_all(&fd_dir).expect("create fake fd dir");
+        std::os::unix::fs::symlink(root.join("gone"), fd_dir.join("7")).expect("broken symlink");
+        assert!(
+            !inherited_fd_file_in(&target_str, &[fd_dir.as_path()]),
+            "NotFound entry (closed fd) must not refuse ordinary file"
+        );
+
+        // 3. Entry >= 3 whose metadata fails with non-NotFound (ELOOP symlink loop) -> refuse.
+        std::os::unix::fs::symlink(fd_dir.join("9"), fd_dir.join("8")).expect("loop link 8");
+        std::os::unix::fs::symlink(fd_dir.join("8"), fd_dir.join("9")).expect("loop link 9");
+        assert!(
+            inherited_fd_file_in(&target_str, &[fd_dir.as_path()]),
+            "non-NotFound metadata error on fd >= 3 must fail closed"
+        );
+
+        fs::remove_dir_all(&root).expect("cleanup temp dir");
+    }
+
+    /// Missing test M5: `inherited_fd_file` must refuse a relative path that resolves
+    /// to an inherited file descriptor (without changing process working directory).
+    #[test]
+    fn stranger_m5_inherited_fd_file_refuses_relative_path() {
+        let pid = std::process::id();
+        let path = PathBuf::from(format!("/tmp/fos-stranger-m5-fd-{pid}.txt"));
+        fs::write(&path, "passphrase\n").expect("write temp passphrase file");
+        let opened = File::open(&path).expect("open temp passphrase file");
+        let fd = opened.as_raw_fd();
+
+        let cwd = std::env::current_dir().expect("cwd");
+        let depth = cwd
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        let mut rel = PathBuf::new();
+        for _ in 0..depth {
+            rel.push("..");
+        }
+        rel.push("dev");
+        rel.push("fd");
+        rel.push(fd.to_string());
+        let rel_str = rel.to_string_lossy().into_owned();
+        assert!(!rel.is_absolute(), "expected relative path: {rel_str}");
+        assert!(
+            inherited_fd_file(&rel_str),
+            "relative path `{rel_str}` resolving to /dev/fd/{fd} must be refused"
+        );
+
+        drop(opened);
+        fs::remove_file(&path).expect("remove temp passphrase file");
     }
 }

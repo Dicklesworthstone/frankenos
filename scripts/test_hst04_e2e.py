@@ -480,6 +480,171 @@ def held_over(profile, names):
     return count
 
 
+def import_transcripts_e2e(binary, root, steps):
+    """Read-only transcript import (Claude Code + Codex), second run, growth, and refused wrong results."""
+    folder_marker = "secret-transcript-dir-4410"
+    sources = root / "sources"
+    claude_dir = sources / "claude" / folder_marker
+    codex_dir = sources / "codex" / "2026" / "12" / "22"
+    claude_dir.mkdir(parents=True)
+    codex_dir.mkdir(parents=True)
+
+    prompt_marker = f"{PROTECTED_SECRET}_PROMPT"
+    answer_marker = f"{PROTECTED_SECRET}_ANSWER"
+    tool_marker = f"{PROTECTED_SECRET}_TOOL"
+
+    claude_line1 = json.dumps({
+        "type": "user",
+        "sessionId": "e2e-claude-1",
+        "timestamp": "2026-12-22T04:16:18.268327Z",
+        "cwd": f"/srv/{folder_marker}",
+        "message": {"role": "user", "content": [{"type": "text", "text": prompt_marker}]},
+    }) + "\n"
+    claude_line2 = json.dumps({
+        "type": "assistant",
+        "sessionId": "e2e-claude-1",
+        "timestamp": "2026-12-22T04:17:00.000000Z",
+        "cost": 0.12,
+        "message": {"role": "assistant", "content": [{"type": "text", "text": answer_marker}]},
+    }) + "\n"
+    (claude_dir / "e2e-claude-1.jsonl").write_text(claude_line1 + claude_line2, encoding="utf-8")
+
+    codex_text = (
+        json.dumps({
+            "timestamp": "2026-12-22T05:00:00.100Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "e2e-codex-1",
+                "timestamp": "2026-12-22T05:00:00.100Z",
+                "cwd": f"/srv/{folder_marker}",
+                "originator": "codex_cli_rs",
+                "instructions": prompt_marker,
+            },
+        })
+        + "\n"
+        + json.dumps({
+            "timestamp": "2026-12-22T05:01:00.200Z",
+            "type": "event_msg",
+            "payload": {"type": "item_completed", "item": {"arguments": tool_marker}},
+        })
+        + "\n"
+    )
+    (codex_dir / "rollout-e2e-codex-1.jsonl").write_text(codex_text, encoding="utf-8")
+
+    for path in sorted(sources.rglob("*"), reverse=True):
+        path.chmod(0o555 if path.is_dir() else 0o444)
+    before = tree(sources)
+
+    def step(name, passed, seen):
+        steps.append((name, passed, seen))
+
+    def run_imp(profile, srcs, *extra):
+        argv = [binary, "import-transcripts", "--profile", profile]
+        for s in srcs:
+            argv += ["--transcripts", s]
+        argv += list(extra)
+        return run_plane(argv)
+
+    prof = root / "plane"
+    src_list = (sources / "claude", sources / "codex")
+    code_dry, dry_rep, dry_said = run_imp(prof, src_list, "--dry-run")
+    step(
+        "transcript dry-run writes nothing",
+        code_dry == 0 and not prof.exists() and dry_rep.get("new") == 2,
+        dry_rep or dry_said[:200],
+    )
+
+    code1, rep1, said1 = run_imp(prof, src_list)
+    step(
+        "first transcript import succeeds and matches dry-run",
+        code1 == 0 and rep1 == dry_rep and rep1.get("transcripts") == 2 and rep1.get("new") == 2,
+        rep1 or said1[:200],
+    )
+    step("transcript sources untouched", tree(sources) == before, len(before))
+
+    log_path = prof / "witness.log"
+    view_path = prof / "atlas.view"
+    log_bytes_1 = log_path.read_bytes()
+    combined = log_bytes_1.decode("utf-8") + view_path.read_text(encoding="utf-8") + said1
+    markers = (PROTECTED_SECRET, prompt_marker, answer_marker, tool_marker, folder_marker)
+    leaked = [m for m in markers if m in combined]
+    step("no prompt, answer, tool, or folder text in witness.log or report", not leaked, leaked)
+    # Negative control for the leak detector itself.
+    seeded_leak = combined + f" {prompt_marker}"
+    step("seeded prompt leak would be detected", any(m in seeded_leak for m in markers), "detected")
+
+    code2, rep2, said2 = run_imp(prof, src_list)
+    log_bytes_2 = log_path.read_bytes()
+    step(
+        "second transcript run writes nothing",
+        code2 == 0
+        and rep2.get("new") == 0
+        and rep2.get("grown") == 0
+        and rep2.get("already_there") == 2
+        and log_bytes_1 == log_bytes_2,
+        rep2 or said2[:200],
+    )
+
+    # Mutable copy: live growth chains onto previous record; changed beginning is refused.
+    mut_src = root / "mut-claude"
+    mut_src.mkdir()
+    mut_file = mut_src / "e2e-claude-1.jsonl"
+    mut_file.write_text(claude_line1 + claude_line2, encoding="utf-8")
+    claude_line3 = json.dumps({
+        "type": "user",
+        "sessionId": "e2e-claude-1",
+        "timestamp": "2026-12-22T04:18:00.000000Z",
+        "message": {"role": "user", "content": [{"type": "text", "text": f"{PROTECTED_SECRET}_GROW"}]},
+    }) + "\n"
+    mut_file.write_text(claude_line1 + claude_line2 + claude_line3, encoding="utf-8")
+    code_grow, rep_grow, said_grow = run_imp(prof, (mut_src,))
+    step(
+        "grown transcript with same beginning writes a chained record",
+        code_grow == 0 and rep_grow.get("new") == 1 and rep_grow.get("grown") == 1,
+        rep_grow or said_grow[:200],
+    )
+
+    # Wrong result 1: changed beginning of an already-imported transcript MUST be refused.
+    log_before_bad = log_path.read_bytes()
+    tampered_line1 = claude_line1.replace(prompt_marker, "TAMPERED_PREFIX")
+    mut_file.write_text(tampered_line1 + claude_line2 + claude_line3, encoding="utf-8")
+    code_bad, _, said_bad = run_imp(prof, (mut_src,))
+    step(
+        "changed transcript beginning is refused without writing",
+        code_bad != 0 and "OP_ID_CONFLICT" in said_bad and log_path.read_bytes() == log_before_bad,
+        (code_bad, said_bad[:200]),
+    )
+
+    # Wrong result 2: tampered principal on a transcript.import record MUST be refused on replay.
+    forged_prof = root / "forged-plane"
+    shutil.copytree(prof, forged_prof)
+    forged_log = forged_prof / "witness.log"
+    lines = [json.loads(line) for line in forged_log.read_text(encoding="utf-8").splitlines()]
+    lines[0]["principal"] = "Alice"
+    forged_log.write_text(
+        "".join(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n" for r in lines),
+        encoding="utf-8",
+    )
+    code_forged, _, said_forged = run_imp(forged_prof, src_list, "--dry-run")
+    step(
+        "tampered transcript record in witness.log is refused",
+        code_forged != 0,
+        (code_forged, said_forged[:200]),
+    )
+
+    # Wrong result 3: corrupt JSONL file in transcript source is refused without --skip-unreadable.
+    bad_src = root / "bad-src"
+    bad_src.mkdir()
+    (bad_src / "broken.jsonl").write_text('{"type":"user" BROKEN\n', encoding="utf-8")
+    bad_prof = root / "bad-plane"
+    code_corrupt, _, said_corrupt = run_imp(bad_prof, (bad_src,))
+    step(
+        "corrupt transcript file is refused without --skip-unreadable",
+        code_corrupt != 0 and not bad_prof.exists(),
+        (code_corrupt, said_corrupt[:200]),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="HST.04 G1 Hosted Migration & Shadow Comparison E2E")
     parser.add_argument("--bin", required=True, help="Path to compiled hosted-plane binary")
@@ -590,13 +755,17 @@ def main():
                     first_divergence = first_divergence or f"a{attempt}:missing_digest"
 
             steps = []
-            for bead, part in (("fos-lfrzt.1", shadow_leases), ("fos-lfrzt.2", shadow_daily)):
+            for bead, part in (
+                ("fos-u8ad", lambda b, r, _s, st: import_transcripts_e2e(b, r, st)),
+                ("fos-lfrzt.1", shadow_leases),
+                ("fos-lfrzt.2", shadow_daily),
+            ):
                 found = []
                 (root / "shadow" / bead).mkdir(parents=True)
                 try:
                     part(binary, root / "shadow" / bead, args.seed, found)
                 except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as e:
-                    found.append((f"{part.__name__} stopped", False, repr(e)))
+                    found.append((f"{bead} stopped", False, repr(e)))
                 steps += [(bead, *step) for step in found]
             for bead, name, passed, seen in steps:
                 expected_total += 1

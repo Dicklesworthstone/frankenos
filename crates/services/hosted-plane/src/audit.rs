@@ -440,6 +440,7 @@ fn said(rec: &WitnessRecord) -> Option<Said> {
         | "oci.import"
         | "request.done"
         | "session.end"
+        | "transcript.import"
         | "workspace.epoch.advance"
         | "workspace.idem.compact"
         | "workspace.init" => return Some(Said::Nothing),
@@ -507,7 +508,8 @@ impl AuditWitness {
     /// What the visible subset of a hosted plane log says about [`PLACES`].
     /// Records skipped by `visible` are omitted without creating a sequence gap,
     /// and `scope_gaps` records any subtree whose visibility is withheld so
-    /// non-use is never inferred from redaction (plan §22.12).
+    /// non-use is never inferred from redaction (plan §22.12). A skipped swarm run
+    /// adds such a gap for its caller.
     pub fn from_records_for(
         records: &[WitnessRecord],
         mut visible: impl FnMut(&WitnessRecord) -> bool,
@@ -525,10 +527,23 @@ impl AuditWitness {
         for rec in records {
             if visible(rec) {
                 audit.apply(rec);
-            } else if rec.seq == audit.applied_seq.saturating_add(1) {
-                audit.applied_seq = rec.seq;
-            } else {
-                audit.applied_seq = rec.seq;
+                continue;
+            }
+            // The agents of a hidden run change files under names of their own. Without
+            // the run nobody can tell on whose behalf, so nothing is certified for its caller.
+            if text(rec, "method") == Some(SWARM) {
+                let gap = AuditGap {
+                    principal: Some(rec.principal.clone()),
+                    subtree: "/".into(),
+                    why: "swarm_run_not_visible_to_this_caller".into(),
+                };
+                if !audit.scope_gaps.contains(&gap) {
+                    audit.scope_gaps.push(gap);
+                }
+            }
+            let follows = rec.seq == audit.applied_seq.saturating_add(1);
+            audit.applied_seq = rec.seq;
+            if !follows {
                 audit.unexplained.get_or_insert_with(|| AuditGap {
                     principal: None,
                     subtree: "/".into(),
@@ -1606,6 +1621,7 @@ mod tests {
             include_str!("atlas.rs"),
             include_str!("bus.rs"),
             include_str!("config.rs"),
+            include_str!("migration.rs"),
             include_str!("witness.rs"),
             include_str!("workflow.rs"),
         ];
