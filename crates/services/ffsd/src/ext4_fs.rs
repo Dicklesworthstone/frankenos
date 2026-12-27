@@ -124,6 +124,25 @@ struct Extent {
     phys_start: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DirInsertPlan {
+    ExistingBlock(u32),
+    GrowBlock {
+        new_blk: u32,
+        next_logical: u32,
+        new_size: u32,
+        new_blocks_512: u32,
+        merge_into_last: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DirLink {
+    child_ino: u32,
+    file_type: u8,
+    links_delta: u16,
+}
+
 #[derive(Clone, Debug)]
 struct InodeDisk {
     mode: u16,
@@ -236,7 +255,7 @@ impl InodeDisk {
             let entries = usize::from(get_u16(buf, eb + 2));
             let max_entries = usize::from(get_u16(buf, eb + 4));
             let depth = get_u16(buf, eb + 6);
-            if depth != 0 || entries > EXT4_MAX_INLINE_EXTENTS || entries > max_entries {
+            if depth != 0 || max_entries != EXT4_MAX_INLINE_EXTENTS || entries > max_entries {
                 return Err(FfsdError::CorruptSuperblock(format!(
                     "unsupported ext4 extent header depth={depth} entries={entries} max={max_entries}"
                 )));
@@ -307,6 +326,8 @@ pub struct Ext4Volume {
     last_written_blocks: Option<Vec<[u8; BLOCK_SIZE]>>,
     trace_recorder: Option<BlockTraceRecorder>,
     active_op: Option<(String, String, String, u64)>,
+    validated_for_write: bool,
+    stopped: Option<String>,
 }
 
 impl Ext4Volume {
@@ -329,6 +350,8 @@ impl Ext4Volume {
             last_written_blocks: None,
             trace_recorder: None,
             active_op: None,
+            validated_for_write: true,
+            stopped: None,
         };
         vol.initialize_fresh_ext4(volume_name)?;
         Ok(vol)
@@ -390,6 +413,55 @@ impl Ext4Volume {
             .map_err(|e| FfsdError::Io(e.to_string()))?;
         let mut vol = Self::open_bytes(&raw)?;
         vol.backing_path = Some(path.to_path_buf());
+        Ok(vol)
+    }
+
+    fn validate_for_write(&self) -> Result<(), FfsdError> {
+        match self.fsck_validate() {
+            Ok(report) if report.valid => Ok(()),
+            Ok(_) => Err(FfsdError::OracleViolation(
+                "refusing to open damaged ext4 volume for writing: fsck_validate reported invalid volume; run e2fsck on a copy before writing".into(),
+            )),
+            Err(fault) => Err(FfsdError::OracleViolation(format!(
+                "refusing to open damaged ext4 volume for writing ({fault}); run e2fsck on a copy before writing"
+            ))),
+        }
+    }
+
+    fn running(&self) -> Result<(), FfsdError> {
+        match &self.stopped {
+            Some(why) => Err(FfsdError::Stopped(why.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn stop(&mut self, why: String) -> FfsdError {
+        self.stopped = Some(why.clone());
+        FfsdError::Stopped(why)
+    }
+
+    fn ensure_validated_for_write(&mut self) -> Result<(), FfsdError> {
+        self.running()?;
+        if self.validated_for_write {
+            return Ok(());
+        }
+        self.validate_for_write()?;
+        self.validated_for_write = true;
+        Ok(())
+    }
+
+    /// Open an existing ext4 disk image for writing after running `fsck_validate()`.
+    /// Refuses damaged volumes before any write so live blocks or inodes are never reallocated.
+    pub fn open_file_for_write(path: &Path) -> Result<Self, FfsdError> {
+        let mut vol = Self::open_file(path)?;
+        vol.ensure_validated_for_write()?;
+        Ok(vol)
+    }
+
+    /// Mount an existing ext4 image buffer for writing after running `fsck_validate()`.
+    pub fn open_bytes_for_write(raw: &[u8]) -> Result<Self, FfsdError> {
+        let mut vol = Self::open_bytes(raw)?;
+        vol.ensure_validated_for_write()?;
         Ok(vol)
     }
 
@@ -470,6 +542,8 @@ impl Ext4Volume {
             last_written_blocks: None,
             trace_recorder: None,
             active_op: None,
+            validated_for_write: false,
+            stopped: None,
         })
     }
 
@@ -507,7 +581,13 @@ impl Ext4Volume {
         Ok(())
     }
 
-    pub fn set_active_op(&mut self, op_id: String, client_id: String, op_name: String, mount_gen: u64) {
+    pub fn set_active_op(
+        &mut self,
+        op_id: String,
+        client_id: String,
+        op_name: String,
+        mount_gen: u64,
+    ) {
         self.active_op = Some((op_id, client_id, op_name, mount_gen));
     }
 
@@ -552,7 +632,18 @@ impl Ext4Volume {
 
     /// Flush all modified blocks to the backing disk file and issue `sync_all()`.
     /// When an observer is attached, records every block write and flush boundary in order.
+    /// After a failed sync, marks the volume stopped so no further reads, writes, or syncs proceed.
     pub fn sync(&mut self) -> Result<(), FfsdError> {
+        self.running()?;
+        if let Err(err) = self.sync_inner() {
+            return Err(self.stop(format!(
+                "sync failed; volume stopped until reopened: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn sync_inner(&mut self) -> Result<(), FfsdError> {
         let dirty: Vec<u32> = self.dirty_blocks.iter().copied().collect();
         let explicit_fsync = self
             .active_op
@@ -587,10 +678,14 @@ impl Ext4Volume {
             return Ok(());
         }
 
-        let (op_id, client_id, op_name, mount_gen) = self
-            .active_op
-            .clone()
-            .unwrap_or_else(|| ("internal-sync".to_owned(), "internal".to_owned(), "sync".to_owned(), 1));
+        let (op_id, client_id, op_name, mount_gen) = self.active_op.clone().unwrap_or_else(|| {
+            (
+                "internal-sync".to_owned(),
+                "internal".to_owned(),
+                "sync".to_owned(),
+                1,
+            )
+        });
 
         // 1. Record every dirty block write boundary in deterministic ascending LBA order.
         for &blk_idx in &dirty {
@@ -907,10 +1002,9 @@ impl Ext4Volume {
         self.dirty_blocks.insert(BGDT_BLOCK);
     }
 
-    fn alloc_inode(&mut self) -> Result<u32, FfsdError> {
+    fn find_free_inode(&self) -> Result<u32, FfsdError> {
         for ino in EXT4_GOOD_OLD_FIRST_INO..=self.inode_count {
             if !self.get_bitmap_bit(INODE_BITMAP_BLOCK, ino - 1) {
-                self.set_bitmap_bit(INODE_BITMAP_BLOCK, ino - 1, true);
                 return Ok(ino);
             }
         }
@@ -931,36 +1025,28 @@ impl Ext4Volume {
         Ok(())
     }
 
-    fn rollback_allocated_inode(&mut self, ino: u32) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "only a number outside the table is refused, and `alloc_inode` gives out none"
-        )]
-        let _ = self.free_inode(ino);
-    }
-
-    fn alloc_blocks(&mut self, count: usize) -> Result<Vec<Extent>, FfsdError> {
+    fn find_free_blocks(
+        &self,
+        count: usize,
+        exclude: &BTreeSet<u32>,
+    ) -> Result<Vec<Extent>, FfsdError> {
         if count == 0 {
             return Ok(Vec::new());
         }
+        let is_free = |b: u32| !self.get_bitmap_bit(BLOCK_BITMAP_BLOCK, b) && !exclude.contains(&b);
         // Prefer a single contiguous run first so files stay compact in 1 extent
         // (bounded to `EXT4_MAX_INIT_EXTENT_LEN` so `ee_len` never sets the unwritten bit).
         if count <= usize::from(EXT4_MAX_INIT_EXTENT_LEN) {
             let mut run_start = None;
             let mut run_len = 0usize;
             for b in (FIRST_DATA_BLOCK_NUM + 1)..self.block_count {
-                if !self.get_bitmap_bit(BLOCK_BITMAP_BLOCK, b) {
+                if is_free(b) {
                     if run_start.is_none() {
                         run_start = Some(b);
                     }
                     run_len += 1;
                     if run_len == count {
                         let start = run_start.unwrap();
-                        for x in start..start + (count as u32) {
-                            self.set_bitmap_bit(BLOCK_BITMAP_BLOCK, x, true);
-                            self.blocks[x as usize].fill(0);
-                            self.dirty_blocks.insert(x);
-                        }
                         return Ok(vec![Extent {
                             logical_block: 0,
                             len: count as u16,
@@ -979,14 +1065,14 @@ impl Ext4Volume {
         let mut allocated = 0u32;
         let mut b = FIRST_DATA_BLOCK_NUM + 1;
         while b < self.block_count && (allocated as usize) < count {
-            if self.get_bitmap_bit(BLOCK_BITMAP_BLOCK, b) {
+            if !is_free(b) {
                 b += 1;
                 continue;
             }
             let start = b;
             let mut len = 0u16;
             while b < self.block_count
-                && !self.get_bitmap_bit(BLOCK_BITMAP_BLOCK, b)
+                && is_free(b)
                 && len < EXT4_MAX_INIT_EXTENT_LEN
                 && ((allocated as usize) + usize::from(len)) < count
             {
@@ -1008,6 +1094,11 @@ impl Ext4Volume {
         if (allocated as usize) < count {
             return Err(FfsdError::Io("ext4 out of free data blocks".into()));
         }
+        Ok(extents)
+    }
+
+    fn alloc_blocks(&mut self, count: usize) -> Result<Vec<Extent>, FfsdError> {
+        let extents = self.find_free_blocks(count, &BTreeSet::new())?;
         for ext in &extents {
             for off in 0..u32::from(ext.len) {
                 let x = ext.phys_start + off;
@@ -1068,7 +1159,16 @@ impl Ext4Volume {
         if !self.get_bitmap_bit(INODE_BITMAP_BLOCK, ino - 1) {
             return Err(FfsdError::Io(format!("inode {ino} is not allocated")));
         }
-        let inode = InodeDisk::decode(&self.blocks[blk as usize][off..off + EXT4_INODE_SIZE])?;
+        let raw = &self.blocks[blk as usize][off..off + EXT4_INODE_SIZE];
+        let mode = get_u16(raw, 0x00);
+        let dtime = get_u32(raw, 0x14);
+        let links_count = get_u16(raw, 0x1A);
+        if mode == 0 || dtime != 0 || links_count == 0 {
+            return Err(FfsdError::CorruptSuperblock(format!(
+                "inode {ino} is inactive or deleted (mode=0x{mode:04x}, dtime={dtime}, links_count={links_count})"
+            )));
+        }
+        let inode = InodeDisk::decode(raw)?;
         for ext in &inode.extents {
             let end = ext
                 .phys_start
@@ -1129,17 +1229,15 @@ impl Ext4Volume {
                             FfsdError::CorruptSuperblock("non-utf8 dir entry name".into())
                         })?
                         .to_string();
+                    if name.contains('/') || name.contains('\0') {
+                        return Err(FfsdError::CorruptSuperblock(format!(
+                            "illegal character in ext4_dir_entry_2 name `{name}`"
+                        )));
+                    }
                     let kind = match file_type {
                         EXT4_FT_DIR => EntryKind::Directory,
                         EXT4_FT_REG_FILE => EntryKind::File,
-                        _ => {
-                            let child = self.read_inode(ino)?;
-                            if child.is_dir() {
-                                EntryKind::Directory
-                            } else {
-                                EntryKind::File
-                            }
-                        }
+                        _ => EntryKind::Other,
                     };
                     entries.push(Ext4DirEntry { ino, kind, name });
                 }
@@ -1196,21 +1294,20 @@ impl Ext4Volume {
         Ok(None)
     }
 
-    fn insert_dir_entry(
-        &mut self,
+    fn plan_dir_insert(
+        &self,
         dir_ino: u32,
         name: &str,
-        child_ino: u32,
-        file_type: u8,
-    ) -> Result<(), FfsdError> {
+        exclude: &BTreeSet<u32>,
+    ) -> Result<DirInsertPlan, FfsdError> {
         validate_name(name)?;
         let need = aligned_rec_len(name.len());
-        let mut dir_inode = self.read_inode(dir_ino)?;
+        let dir_inode = self.read_inode(dir_ino)?;
         if !dir_inode.is_dir() {
             return Err(FfsdError::Io(format!("inode {dir_ino} is not a directory")));
         }
         for blk_num in dir_inode.phys_blocks() {
-            let blk = &mut self.blocks[blk_num as usize];
+            let blk = &self.blocks[blk_num as usize];
             let mut off = 0usize;
             while off < BLOCK_SIZE {
                 if off + 8 > BLOCK_SIZE {
@@ -1231,43 +1328,15 @@ impl Ext4Volume {
                         "invalid ext4_dir_entry_2 name_len".into(),
                     ));
                 }
-                if cur_ino == 0 && rec_len >= need {
-                    let rem = rec_len - need;
-                    let use_len = if rem >= 8 { need } else { rec_len };
-                    put_u32(blk, off, child_ino);
-                    put_u16(blk, off + 4, use_len as u16);
-                    blk[off + 6] = name.len() as u8;
-                    blk[off + 7] = file_type;
-                    blk[off + 8..off + 8 + name.len()].copy_from_slice(name.as_bytes());
-                    if rem >= 8 {
-                        let next_off = off + use_len;
-                        put_u32(blk, next_off, 0);
-                        put_u16(blk, next_off + 4, rem as u16);
-                        blk[next_off + 6] = 0;
-                        blk[next_off + 7] = 0;
-                    }
-                    self.dirty_blocks.insert(blk_num);
-                    return Ok(());
-                } else if cur_ino != 0 {
-                    let actual = aligned_rec_len(cur_name_len);
-                    if rec_len >= actual + need {
-                        let new_off = off + actual;
-                        let new_len = rec_len - actual;
-                        put_u16(blk, off + 4, actual as u16);
-                        put_u32(blk, new_off, child_ino);
-                        put_u16(blk, new_off + 4, new_len as u16);
-                        blk[new_off + 6] = name.len() as u8;
-                        blk[new_off + 7] = file_type;
-                        blk[new_off + 8..new_off + 8 + name.len()].copy_from_slice(name.as_bytes());
-                        self.dirty_blocks.insert(blk_num);
-                        return Ok(());
-                    }
+                if (cur_ino == 0 && rec_len >= need)
+                    || (cur_ino != 0 && rec_len >= aligned_rec_len(cur_name_len) + need)
+                {
+                    return Ok(DirInsertPlan::ExistingBlock(blk_num));
                 }
                 off += rec_len;
             }
         }
 
-        // Grow directory by 1 new 4 KiB block!
         if !dir_inode.size.is_multiple_of(BLOCK_SIZE as u32) {
             return Err(FfsdError::CorruptSuperblock(
                 "corrupt directory inode size not aligned to block size".into(),
@@ -1295,32 +1364,28 @@ impl Ext4Volume {
                 ));
             }
         }
-        let new_extents = self.alloc_blocks(1)?;
+        let new_extents = self.find_free_blocks(1, exclude)?;
         let new_blk = new_extents[0].phys_start;
-        if let Some(last) = dir_inode.extents.last_mut()
-            && last.logical_block.checked_add(u32::from(last.len)) == Some(next_logical)
-            && last.phys_start.checked_add(u32::from(last.len)) == Some(new_blk)
-            && last.len < EXT4_MAX_INIT_EXTENT_LEN
-        {
-            last.len += 1;
-        } else {
-            if dir_inode.extents.len() >= EXT4_MAX_INLINE_EXTENTS {
-                self.free_extents(&new_extents);
-                return Err(FfsdError::Io(
-                    "directory exceeded inline extent capacity".into(),
-                ));
-            }
-            dir_inode.extents.push(Extent {
-                logical_block: next_logical,
-                len: 1,
-                phys_start: new_blk,
-            });
+        let merge_into_last = dir_inode.extents.last().is_some_and(|last| {
+            last.logical_block.checked_add(u32::from(last.len)) == Some(next_logical)
+                && last.phys_start.checked_add(u32::from(last.len)) == Some(new_blk)
+                && last.len < EXT4_MAX_INIT_EXTENT_LEN
+        });
+        if !merge_into_last && dir_inode.extents.len() >= EXT4_MAX_INLINE_EXTENTS {
+            return Err(FfsdError::Io(
+                "directory exceeded inline extent capacity".into(),
+            ));
         }
-        dir_inode.size = new_size;
-        dir_inode.blocks_512 = new_blocks_512;
-        dir_inode.mtime = self.clock;
-        dir_inode.ctime = self.clock;
+        Ok(DirInsertPlan::GrowBlock {
+            new_blk,
+            next_logical,
+            new_size,
+            new_blocks_512,
+            merge_into_last,
+        })
+    }
 
+    fn stage_grown_dir_block(&mut self, new_blk: u32, child_ino: u32, name: &str, file_type: u8) {
         let blk = &mut self.blocks[new_blk as usize];
         blk.fill(0);
         put_u32(blk, 0, child_ino);
@@ -1329,7 +1394,139 @@ impl Ext4Volume {
         blk[7] = file_type;
         blk[8..8 + name.len()].copy_from_slice(name.as_bytes());
         self.dirty_blocks.insert(new_blk);
-        self.write_inode(dir_ino, &dir_inode)?;
+    }
+
+    fn insert_into_existing_dir_block(
+        &mut self,
+        blk_num: u32,
+        name: &str,
+        child_ino: u32,
+        file_type: u8,
+    ) -> Result<(), FfsdError> {
+        let need = aligned_rec_len(name.len());
+        let blk = &mut self.blocks[blk_num as usize];
+        let mut off = 0usize;
+        while off < BLOCK_SIZE {
+            if off + 8 > BLOCK_SIZE {
+                return Err(FfsdError::CorruptSuperblock(
+                    "truncated ext4_dir_entry_2 header".into(),
+                ));
+            }
+            let cur_ino = get_u32(blk, off);
+            let rec_len = usize::from(get_u16(blk, off + 4));
+            let cur_name_len = usize::from(blk[off + 6]);
+            if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > BLOCK_SIZE {
+                return Err(FfsdError::CorruptSuperblock(format!(
+                    "invalid ext4_dir_entry_2 rec_len={rec_len} at off={off}"
+                )));
+            }
+            if cur_ino != 0 && (cur_name_len == 0 || 8 + cur_name_len > rec_len) {
+                return Err(FfsdError::CorruptSuperblock(
+                    "invalid ext4_dir_entry_2 name_len".into(),
+                ));
+            }
+            if cur_ino == 0 && rec_len >= need {
+                let rem = rec_len - need;
+                let use_len = if rem >= 8 { need } else { rec_len };
+                put_u32(blk, off, child_ino);
+                put_u16(blk, off + 4, use_len as u16);
+                blk[off + 6] = name.len() as u8;
+                blk[off + 7] = file_type;
+                blk[off + 8..off + 8 + name.len()].copy_from_slice(name.as_bytes());
+                if rem >= 8 {
+                    let next_off = off + use_len;
+                    put_u32(blk, next_off, 0);
+                    put_u16(blk, next_off + 4, rem as u16);
+                    blk[next_off + 6] = 0;
+                    blk[next_off + 7] = 0;
+                }
+                self.dirty_blocks.insert(blk_num);
+                return Ok(());
+            } else if cur_ino != 0 {
+                let actual = aligned_rec_len(cur_name_len);
+                if rec_len >= actual + need {
+                    let new_off = off + actual;
+                    let new_len = rec_len - actual;
+                    put_u16(blk, off + 4, actual as u16);
+                    put_u32(blk, new_off, child_ino);
+                    put_u16(blk, new_off + 4, new_len as u16);
+                    blk[new_off + 6] = name.len() as u8;
+                    blk[new_off + 7] = file_type;
+                    blk[new_off + 8..new_off + 8 + name.len()].copy_from_slice(name.as_bytes());
+                    self.dirty_blocks.insert(blk_num);
+                    return Ok(());
+                }
+            }
+            off += rec_len;
+        }
+        Err(FfsdError::CorruptSuperblock(format!(
+            "planned directory block {blk_num} no longer has room for `{name}`"
+        )))
+    }
+
+    fn commit_dir_insert(
+        &mut self,
+        dir_ino: u32,
+        name: &str,
+        link: DirLink,
+        plan: &DirInsertPlan,
+    ) -> Result<(), FfsdError> {
+        match *plan {
+            DirInsertPlan::ExistingBlock(blk_num) => {
+                self.insert_into_existing_dir_block(blk_num, name, link.child_ino, link.file_type)?;
+                if link.links_delta > 0 {
+                    let mut dir_inode = self.read_inode(dir_ino)?;
+                    dir_inode.links_count = dir_inode.links_count.saturating_add(link.links_delta);
+                    dir_inode.mtime = self.clock;
+                    dir_inode.ctime = self.clock;
+                    self.write_inode(dir_ino, &dir_inode)?;
+                }
+            }
+            DirInsertPlan::GrowBlock {
+                new_blk,
+                next_logical,
+                new_size,
+                new_blocks_512,
+                merge_into_last,
+            } => {
+                self.set_bitmap_bit(BLOCK_BITMAP_BLOCK, new_blk, true);
+                let mut dir_inode = self.read_inode(dir_ino)?;
+                if merge_into_last {
+                    let last = dir_inode.extents.last_mut().ok_or_else(|| {
+                        FfsdError::CorruptSuperblock("missing directory extent to extend".into())
+                    })?;
+                    last.len += 1;
+                } else {
+                    dir_inode.extents.push(Extent {
+                        logical_block: next_logical,
+                        len: 1,
+                        phys_start: new_blk,
+                    });
+                }
+                dir_inode.size = new_size;
+                dir_inode.blocks_512 = new_blocks_512;
+                dir_inode.links_count = dir_inode.links_count.saturating_add(link.links_delta);
+                dir_inode.mtime = self.clock;
+                dir_inode.ctime = self.clock;
+                self.write_inode(dir_ino, &dir_inode)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reclaim_replaced_inode(
+        &mut self,
+        old_ino: u32,
+        mut old_inode: InodeDisk,
+    ) -> Result<(), FfsdError> {
+        if old_inode.links_count > 1 {
+            old_inode.links_count -= 1;
+            old_inode.ctime = self.clock;
+            self.write_inode(old_ino, &old_inode)?;
+        } else {
+            self.free_extents(&old_inode.extents);
+            self.free_inode(old_ino)?;
+        }
         Ok(())
     }
 
@@ -1411,23 +1608,34 @@ impl Ext4Volume {
         Ok((cur, leaf))
     }
 
-    /// Create a directory (parent must already exist).
+    /// Create a directory (parent must already exist), flushing the unreferenced child dir block
+    /// ahead of the inode, bitmaps, and parent directory entry so every mid-sync cut either hides
+    /// the name, exposes the complete new directory, or fails closed in `read_inode`.
     pub fn mkdir(&mut self, path: &str) -> Result<u32, FfsdError> {
+        self.ensure_validated_for_write()?;
         let (parent_ino, name) = self.resolve_parent(path)?;
         validate_name(name)?;
         if self.lookup_in_dir(parent_ino, name)?.is_some() {
             return Err(FfsdError::Io(format!("path already exists: {path}")));
         }
-        let new_ino = self.alloc_inode()?;
-        let data_extents = match self.alloc_blocks(1) {
-            Ok(e) => e,
-            Err(err) => {
-                self.rollback_allocated_inode(new_ino);
-                return Err(err);
-            }
-        };
+        let new_ino = self.find_free_inode()?;
+        let data_extents = self.find_free_blocks(1, &BTreeSet::new())?;
         let dir_blk = data_extents[0].phys_start;
+        let mut exclude = BTreeSet::new();
+        exclude.insert(dir_blk);
+        let insert_plan = self.plan_dir_insert(parent_ino, name, &exclude)?;
+
+        // Phase 1: durably stage the unreferenced child dir block and any grown parent dir block
+        // before writing the new inode or publishing bitmaps/links so the Phase-1 boundary never
+        // leaves an unattached active inode in the inode table.
         self.init_dir_block(dir_blk, new_ino, parent_ino);
+        if let DirInsertPlan::GrowBlock { new_blk, .. } = insert_plan {
+            self.stage_grown_dir_block(new_blk, new_ino, name, EXT4_FT_DIR);
+        }
+        self.sync()?;
+
+        // Phase 2: write the child inode, mark allocations, publish the parent directory entry,
+        // and update counters.
         let dir_inode = InodeDisk {
             mode: EXT4_MODE_DIR,
             uid: 0,
@@ -1440,19 +1648,21 @@ impl Ext4Volume {
             links_count: 2,
             blocks_512: (BLOCK_SIZE / 512) as u32,
             flags: EXT4_EXTENTS_FL,
-            extents: data_extents,
+            extents: data_extents.clone(),
         };
         self.write_inode(new_ino, &dir_inode)?;
-        if let Err(err) = self.insert_dir_entry(parent_ino, name, new_ino, EXT4_FT_DIR) {
-            self.free_extents(&dir_inode.extents);
-            self.rollback_allocated_inode(new_ino);
-            return Err(err);
-        }
-        let mut parent = self.read_inode(parent_ino)?;
-        parent.links_count = parent.links_count.saturating_add(1);
-        parent.mtime = self.clock;
-        parent.ctime = self.clock;
-        self.write_inode(parent_ino, &parent)?;
+        self.set_bitmap_bit(INODE_BITMAP_BLOCK, new_ino - 1, true);
+        self.set_extents_bitmap(&data_extents, true);
+        self.commit_dir_insert(
+            parent_ino,
+            name,
+            DirLink {
+                child_ino: new_ino,
+                file_type: EXT4_FT_DIR,
+                links_delta: 1,
+            },
+            &insert_plan,
+        )?;
         self.sync_counters(1);
         self.sync()?;
         Ok(new_ino)
@@ -1460,6 +1670,7 @@ impl Ext4Volume {
 
     /// Create a directory and all missing intermediate directories (`mkdir -p`).
     pub fn mkdir_p(&mut self, path: &str) -> Result<u32, FfsdError> {
+        self.ensure_validated_for_write()?;
         let comps = split_path(path)?;
         let mut cur = EXT4_ROOT_INO;
         let mut built = String::new();
@@ -1479,8 +1690,13 @@ impl Ext4Volume {
         Ok(cur)
     }
 
-    /// Create or atomically replace a regular file's bytes, syncing durably to disk.
+    /// Create or replace a regular file's bytes with ordered flushes so mid-sync cuts preserve
+    /// complete old or new contents (data blocks flushed before inode, bitmaps, and directory link
+    /// on create, with `read_inode` refusing inactive/deleted slots; copy-on-write data flushed
+    /// before inode switch and old-block scrub on overwrite; refuses with no-space before writing
+    /// when disjoint replacement blocks do not fit).
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<u32, FfsdError> {
+        self.ensure_validated_for_write()?;
         if data.len() > (self.block_count as usize) * BLOCK_SIZE {
             return Err(FfsdError::Io("file exceeds ext4 volume size".into()));
         }
@@ -1488,7 +1704,7 @@ impl Ext4Volume {
         validate_name(name)?;
         let blocks_needed = data.len().div_ceil(BLOCK_SIZE);
 
-        let ino = if let Some(existing) = self.lookup_in_dir(parent_ino, name)? {
+        if let Some(existing) = self.lookup_in_dir(parent_ino, name)? {
             if existing.kind != EntryKind::File {
                 return Err(FfsdError::Io(format!("`{path}` is a directory")));
             }
@@ -1505,75 +1721,58 @@ impl Ext4Volume {
                     existing.ino
                 )));
             }
-            let old_extents = std::mem::take(&mut inode.extents);
-            let old_blocks_count: usize = old_extents.iter().map(|e| usize::from(e.len)).sum();
-            let new_extents = match self.alloc_blocks(blocks_needed) {
-                Ok(exts) => {
-                    self.free_extents(&old_extents);
-                    exts
-                }
-                Err(err) => {
-                    // Check total capacity BEFORE temporarily releasing old bitmap bits
-                    // (without zeroing old data!) so ENOSPC or fragmentation failure leaves
-                    // the existing file bytes 100% intact!
-                    if blocks_needed > (self.count_free_blocks() as usize) + old_blocks_count {
-                        return Err(err);
-                    }
-                    // Save old blocks' bytes in case re-allocation overlaps them then fails.
-                    let mut saved_old: Vec<(u32, [u8; BLOCK_SIZE])> =
-                        Vec::with_capacity(old_blocks_count);
-                    for ext in &old_extents {
-                        for off in 0..u32::from(ext.len) {
-                            let b = ext.phys_start + off;
-                            saved_old.push((b, self.blocks[b as usize]));
-                        }
-                    }
-                    self.set_extents_bitmap(&old_extents, false);
-                    match self.alloc_blocks(blocks_needed) {
-                        Ok(exts) => {
-                            // Zero any previously owned blocks NOT reused by `exts`.
-                            let reused: BTreeSet<u32> = exts
-                                .iter()
-                                .flat_map(|ext| {
-                                    (0..u32::from(ext.len)).map(move |off| ext.phys_start + off)
-                                })
-                                .collect();
-                            for (b, _) in saved_old {
-                                if !reused.contains(&b) {
-                                    self.blocks[b as usize].fill(0);
-                                    self.dirty_blocks.insert(b);
-                                }
-                            }
-                            exts
-                        }
-                        Err(_) => {
-                            for (b, bytes) in saved_old {
-                                self.blocks[b as usize] = bytes;
-                                self.set_bitmap_bit(BLOCK_BITMAP_BLOCK, b, true);
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-            };
-            self.write_data_into_extents(&new_extents, data);
+            let old_extents = inode.extents.clone();
+            let new_extents = self.find_free_blocks(blocks_needed, &BTreeSet::new())?;
+
+            // Phase 1: write replacement data to disjoint free blocks before switching inode.
+            if !new_extents.is_empty() {
+                self.write_data_into_extents(&new_extents, data);
+                self.sync()?;
+            }
+
+            // Phase 2: switch inode to durable replacement extents and update bitmaps/counters
+            // while leaving old data blocks unzeroed until the switch is durable.
+            self.set_extents_bitmap(&old_extents, false);
+            self.set_extents_bitmap(&new_extents, true);
             inode.size = data.len() as u32;
             inode.blocks_512 = (blocks_needed * (BLOCK_SIZE / 512)) as u32;
             inode.mtime = self.clock;
             inode.ctime = self.clock;
             inode.extents = new_extents;
             self.write_inode(existing.ino, &inode)?;
-            existing.ino
+            self.sync_counters(0);
+            self.sync()?;
+
+            // Phase 3: scrub now-unreferenced old blocks after the inode switch is durable.
+            if !old_extents.is_empty() {
+                self.zero_extents_blocks(&old_extents);
+                self.sync()?;
+            }
+            Ok(existing.ino)
         } else {
-            let new_ino = self.alloc_inode()?;
-            let new_extents = match self.alloc_blocks(blocks_needed) {
-                Ok(e) => e,
-                Err(err) => {
-                    self.rollback_allocated_inode(new_ino);
-                    return Err(err);
+            let new_ino = self.find_free_inode()?;
+            let new_extents = self.find_free_blocks(blocks_needed, &BTreeSet::new())?;
+            let mut exclude = BTreeSet::new();
+            for ext in &new_extents {
+                for off in 0..u32::from(ext.len) {
+                    exclude.insert(ext.phys_start + off);
                 }
-            };
+            }
+            let insert_plan = self.plan_dir_insert(parent_ino, name, &exclude)?;
+
+            // Phase 1: durably write unreferenced file data and any grown parent directory block
+            // before writing the new inode or updating bitmaps/links so the Phase-1 boundary never
+            // leaves an unattached active inode in the inode table.
             self.write_data_into_extents(&new_extents, data);
+            if let DirInsertPlan::GrowBlock { new_blk, .. } = insert_plan {
+                self.stage_grown_dir_block(new_blk, new_ino, name, EXT4_FT_REG_FILE);
+            }
+            if !self.dirty_blocks.is_empty() {
+                self.sync()?;
+            }
+
+            // Phase 2: write the new inode, mark allocations, publish the parent directory entry,
+            // and update counters.
             let inode = InodeDisk {
                 mode: EXT4_MODE_FILE,
                 uid: 0,
@@ -1586,24 +1785,31 @@ impl Ext4Volume {
                 links_count: 1,
                 blocks_512: (blocks_needed * (BLOCK_SIZE / 512)) as u32,
                 flags: EXT4_EXTENTS_FL,
-                extents: new_extents,
+                extents: new_extents.clone(),
             };
             self.write_inode(new_ino, &inode)?;
-            if let Err(err) = self.insert_dir_entry(parent_ino, name, new_ino, EXT4_FT_REG_FILE) {
-                self.free_extents(&inode.extents);
-                self.rollback_allocated_inode(new_ino);
-                return Err(err);
-            }
-            new_ino
-        };
-        self.sync_counters(0);
-        self.sync()?;
-        Ok(ino)
+            self.set_bitmap_bit(INODE_BITMAP_BLOCK, new_ino - 1, true);
+            self.set_extents_bitmap(&new_extents, true);
+            self.commit_dir_insert(
+                parent_ino,
+                name,
+                DirLink {
+                    child_ino: new_ino,
+                    file_type: EXT4_FT_REG_FILE,
+                    links_delta: 0,
+                },
+                &insert_plan,
+            )?;
+            self.sync_counters(0);
+            self.sync()?;
+            Ok(new_ino)
+        }
     }
 
     /// Append bytes to an existing file (or create it if missing).
     /// Fails closed on corrupt/unreadable existing files instead of silently overwriting them.
     pub fn append_file(&mut self, path: &str, suffix: &[u8]) -> Result<u32, FfsdError> {
+        self.ensure_validated_for_write()?;
         let (parent_ino, name) = self.resolve_parent(path)?;
         validate_name(name)?;
         let mut buf = if self.lookup_in_dir(parent_ino, name)?.is_some() {
@@ -1635,6 +1841,7 @@ impl Ext4Volume {
 
     /// Read a regular file's exact bytes from its ext4 extent tree.
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, FfsdError> {
+        self.running()?;
         let ino = self.resolve_path(path)?;
         let inode = self.read_inode(ino)?;
         if !inode.is_reg() {
@@ -1669,6 +1876,7 @@ impl Ext4Volume {
 
     /// List entries of a directory (excluding `.` and `..`, sorted by name).
     pub fn list_dir(&self, path: &str) -> Result<Vec<Ext4DirEntry>, FfsdError> {
+        self.running()?;
         let ino = self.resolve_path(path)?;
         let mut entries: Vec<Ext4DirEntry> = self
             .read_dir_entries_from_inode(ino)?
@@ -1681,6 +1889,7 @@ impl Ext4Volume {
 
     /// Return inode metadata (`stat`) for a file or directory.
     pub fn stat(&self, path: &str) -> Result<Ext4Stat, FfsdError> {
+        self.running()?;
         let ino = self.resolve_path(path)?;
         let inode = self.read_inode(ino)?;
         let kind = if inode.is_dir() {
@@ -1699,8 +1908,10 @@ impl Ext4Volume {
         })
     }
 
-    /// Remove a regular file and reclaim its inode and data blocks.
+    /// Remove a regular file, flushing directory-entry detachment before reclaiming the inode
+    /// and data blocks so no mid-sync cut exposes a dangling name or zeroed payload.
     pub fn unlink(&mut self, path: &str) -> Result<(), FfsdError> {
+        self.ensure_validated_for_write()?;
         let (parent_ino, name) = self.resolve_parent(path)?;
         let Some(entry) = self.lookup_in_dir(parent_ino, name)? else {
             return Err(FfsdError::Io(format!("no such file: {path}")));
@@ -1714,29 +1925,28 @@ impl Ext4Volume {
                 entry.ino
             )));
         }
-        let mut inode = self.read_inode(entry.ino)?;
+        let inode = self.read_inode(entry.ino)?;
         if !inode.is_reg() {
             return Err(FfsdError::CorruptSuperblock(format!(
                 "`{path}` inode {} is not a regular file",
                 entry.ino
             )));
         }
+        // Phase 1: durably remove the directory entry while inode and data remain intact.
         let _ = self.remove_dir_entry(parent_ino, name)?;
-        if inode.links_count > 1 {
-            inode.links_count -= 1;
-            inode.ctime = self.clock;
-            self.write_inode(entry.ino, &inode)?;
-        } else {
-            self.free_extents(&inode.extents);
-            self.free_inode(entry.ino)?;
-        }
+        self.sync()?;
+
+        // Phase 2: reclaim now-unreferenced inode/extents and update counters.
+        self.reclaim_replaced_inode(entry.ino, inode)?;
         self.sync_counters(0);
         self.sync()?;
         Ok(())
     }
 
-    /// Remove an empty directory and reclaim its inode and directory blocks.
+    /// Remove an empty directory, flushing parent-entry detachment before reclaiming its inode
+    /// and directory blocks.
     pub fn rmdir(&mut self, path: &str) -> Result<(), FfsdError> {
+        self.ensure_validated_for_write()?;
         let (parent_ino, name) = self.resolve_parent(path)?;
         let Some(entry) = self.lookup_in_dir(parent_ino, name)? else {
             return Err(FfsdError::Io(format!("no such directory: {path}")));
@@ -1761,7 +1971,11 @@ impl Ext4Volume {
         if children.iter().any(|e| e.name != "." && e.name != "..") {
             return Err(FfsdError::Io(format!("directory not empty: {path}")));
         }
+        // Phase 1: durably detach the directory from its parent first.
         let _ = self.remove_dir_entry(parent_ino, name)?;
+        self.sync()?;
+
+        // Phase 2: reclaim directory blocks/inode and update parent link count & counters.
         self.free_extents(&inode.extents);
         self.free_inode(entry.ino)?;
         let mut parent = self.read_inode(parent_ino)?;
@@ -1772,8 +1986,11 @@ impl Ext4Volume {
         Ok(())
     }
 
-    /// Rename/move a file or directory atomically within the ext4 volume.
+    /// Rename/move a file or directory with ordered flushes so every mid-sync cut keeps at least
+    /// one of the old or new names readable with complete contents (link/retarget `dst` durably
+    /// before removing `src`, and reclaim any replaced destination only after `dst` points away).
     pub fn rename(&mut self, src: &str, dst: &str) -> Result<(), FfsdError> {
+        self.running()?;
         let (src_parent, src_name) = self.resolve_parent(src)?;
         let (dst_parent, dst_name) = self.resolve_parent(dst)?;
         validate_name(dst_name)?;
@@ -1786,7 +2003,7 @@ impl Ext4Volume {
                 src_entry.ino
             )));
         }
-        let src_inode = self.read_inode(src_entry.ino)?;
+        let mut src_inode = self.read_inode(src_entry.ino)?;
         if (src_entry.kind == EntryKind::Directory && !src_inode.is_dir())
             || (src_entry.kind == EntryKind::File && !src_inode.is_reg())
         {
@@ -1839,11 +2056,17 @@ impl Ext4Volume {
         } else {
             None
         };
-        let replaced_dst = if let Some(existing_dst) = self.lookup_in_dir(dst_parent, dst_name)? {
+        let (src_blk, _) = self
+            .find_dir_entry_offset(src_parent, src_name)?
+            .ok_or_else(|| FfsdError::CorruptSuperblock("missing source directory entry".into()))?;
+        let orig_src_links = src_inode.links_count;
+
+        if let Some(existing_dst) = self.lookup_in_dir(dst_parent, dst_name)? {
             if existing_dst.ino == src_entry.ino {
                 // POSIX rename(2): if old and new refer to the same inode, do nothing.
                 return Ok(());
             }
+            self.ensure_validated_for_write()?;
             if existing_dst.kind == EntryKind::Directory {
                 return Err(FfsdError::Io(format!(
                     "cannot overwrite existing directory `{dst}`"
@@ -1872,30 +2095,109 @@ impl Ext4Volume {
                 .ok_or_else(|| {
                     FfsdError::CorruptSuperblock("missing destination directory entry".into())
                 })?;
-            // Atomically retarget the existing directory entry in place so overwriting
-            // `dst` never requires removing and re-allocating directory space.
-            put_u32(&mut self.blocks[dst_blk as usize], dst_off, src_entry.ino);
-            self.dirty_blocks.insert(dst_blk);
-            Some((existing_dst.ino, old_inode))
-        } else {
-            // Insert destination entry BEFORE unlinking source so ENOSPC or extent-limit
-            // failure on growing `dst_parent` never orphans `src_entry.ino`!
-            self.insert_dir_entry(dst_parent, dst_name, src_entry.ino, file_type)?;
-            None
-        };
-        let _ = self.remove_dir_entry(src_parent, src_name)?;
-        if let Some((old_ino, mut old_inode)) = replaced_dst {
-            if old_inode.links_count > 1 {
-                old_inode.links_count -= 1;
-                old_inode.ctime = self.clock;
-                self.write_inode(old_ino, &old_inode)?;
+
+            if src_blk == dst_blk {
+                // Same 4 KiB directory block: retarget `dst` and drop `src` together in one
+                // single-block flush before reclaiming the replaced destination inode/extents.
+                put_u32(&mut self.blocks[dst_blk as usize], dst_off, src_entry.ino);
+                self.dirty_blocks.insert(dst_blk);
+                let _ = self.remove_dir_entry(src_parent, src_name)?;
+                self.sync()?;
+
+                self.reclaim_replaced_inode(existing_dst.ino, old_inode)?;
+                self.sync_counters(0);
+                self.sync()?;
             } else {
-                self.free_extents(&old_inode.extents);
-                self.free_inode(old_ino)?;
+                // Distinct directory blocks: bump source link count, retarget `dst` durably,
+                // then remove `src`, then drop the extra link count and reclaim `old_inode`.
+                src_inode.links_count = orig_src_links.saturating_add(1);
+                src_inode.ctime = self.clock;
+                self.write_inode(src_entry.ino, &src_inode)?;
+                self.sync()?;
+
+                put_u32(&mut self.blocks[dst_blk as usize], dst_off, src_entry.ino);
+                self.dirty_blocks.insert(dst_blk);
+                self.sync()?;
+
+                let _ = self.remove_dir_entry(src_parent, src_name)?;
+                self.sync()?;
+
+                src_inode.links_count = orig_src_links;
+                src_inode.ctime = self.clock;
+                self.write_inode(src_entry.ino, &src_inode)?;
+                self.reclaim_replaced_inode(existing_dst.ino, old_inode)?;
+                self.sync_counters(0);
+                self.sync()?;
             }
+            return Ok(());
+        }
+
+        // Pre-plan destination insertion before mutating any block so ENOSPC or extent-limit
+        // failure on growing `dst_parent` leaves the volume completely untouched.
+        self.ensure_validated_for_write()?;
+        let insert_plan = self.plan_dir_insert(dst_parent, dst_name, &BTreeSet::new())?;
+        let same_block_rename = src_parent == dst_parent
+            && matches!(insert_plan, DirInsertPlan::ExistingBlock(dst_blk) if dst_blk == src_blk);
+
+        if same_block_rename {
+            // Single-block rename within the same directory: insert `dst` and remove `src` inside
+            // the same 4 KiB block; counters only bump `s_wtime`.
+            self.commit_dir_insert(
+                dst_parent,
+                dst_name,
+                DirLink {
+                    child_ino: src_entry.ino,
+                    file_type,
+                    links_delta: 0,
+                },
+                &insert_plan,
+            )?;
+            let _ = self.remove_dir_entry(src_parent, src_name)?;
+            self.sync_counters(0);
+            self.sync()?;
+            return Ok(());
+        }
+
+        // Distinct directory blocks (cross-directory or multi-block same-directory):
+        // Phase 1: stage any grown destination directory block and (for regular files) bump
+        // `links_count` before adding the second directory entry.
+        if let DirInsertPlan::GrowBlock { new_blk, .. } = insert_plan {
+            self.stage_grown_dir_block(new_blk, src_entry.ino, dst_name, file_type);
+        }
+        if src_entry.kind == EntryKind::File {
+            src_inode.links_count = orig_src_links.saturating_add(1);
+            src_inode.ctime = self.clock;
+            self.write_inode(src_entry.ino, &src_inode)?;
+        }
+        if !self.dirty_blocks.is_empty() {
+            self.sync()?;
+        }
+
+        // Phase 2: durably publish the destination entry before removing the source entry.
+        self.commit_dir_insert(
+            dst_parent,
+            dst_name,
+            DirLink {
+                child_ino: src_entry.ino,
+                file_type,
+                links_delta: 0,
+            },
+            &insert_plan,
+        )?;
+        self.sync()?;
+
+        // Phase 3: durably remove the source entry now that destination is present on disk.
+        let _ = self.remove_dir_entry(src_parent, src_name)?;
+        self.sync()?;
+
+        // Phase 4: restore link count, update moved directory `..` / parent link counts, and
+        // flush final superblock/BGDT counters.
+        if src_entry.kind == EntryKind::File {
+            src_inode.links_count = orig_src_links;
+            src_inode.ctime = self.clock;
+            self.write_inode(src_entry.ino, &src_inode)?;
         }
         if let Some((dotdot_blk, dotdot_off)) = dotdot_loc {
-            // Update `..` entry at its true directory offset and adjust parent link counts!
             put_u32(
                 &mut self.blocks[dotdot_blk as usize],
                 dotdot_off,
@@ -1918,6 +2220,7 @@ impl Ext4Volume {
     /// bitmaps, zero double-allocated blocks, extent bounds, directory `.`/`..` links, and
     /// exact link/free counters!
     pub fn fsck_validate(&self) -> Result<Ext4FsckReport, FfsdError> {
+        self.running()?;
         let sb = &self.blocks[0][EXT4_SB_OFFSET..EXT4_SB_OFFSET + 1024];
         if get_u16(sb, 0x38) != EXT4_MAGIC {
             return Err(FfsdError::CorruptSuperblock("bad magic".into()));
@@ -1944,8 +2247,26 @@ impl Ext4Volume {
 
         // Walk reachable tree from root `/` (inode 2).
         let mut claimed_blocks: BTreeSet<u32> = (0..FIRST_DATA_BLOCK_NUM).collect();
-        if get_u32(sb, 0xE0) == EXT4_JOURNAL_INO {
-            claimed_blocks.extend(self.read_inode(EXT4_JOURNAL_INO)?.phys_blocks());
+        let has_journal = (get_u32(sb, 0x5C) & EXT4_FEATURE_COMPAT_HAS_JOURNAL) != 0;
+        let journal_inum = get_u32(sb, 0xE0);
+        if journal_inum != 0 && !has_journal {
+            return Err(FfsdError::OracleViolation(format!(
+                "superblock sets s_journal_inum={journal_inum} without EXT4_FEATURE_COMPAT_HAS_JOURNAL"
+            )));
+        }
+        if has_journal {
+            if journal_inum != EXT4_JOURNAL_INO {
+                return Err(FfsdError::OracleViolation(format!(
+                    "unsupported s_journal_inum={journal_inum}"
+                )));
+            }
+            let jinode = self.read_inode(EXT4_JOURNAL_INO)?;
+            if jinode.dtime != 0 {
+                return Err(FfsdError::OracleViolation(
+                    "journal inode has non-zero i_dtime".into(),
+                ));
+            }
+            claimed_blocks.extend(jinode.phys_blocks());
         }
         let mut claimed_inodes: BTreeSet<u32> = (1..EXT4_GOOD_OLD_FIRST_INO).collect();
         let mut expected_links: BTreeMap<u32, u16> = BTreeMap::new();
@@ -1966,6 +2287,12 @@ impl Ext4Volume {
             if !inode.is_dir() {
                 return Err(FfsdError::OracleViolation(format!(
                     "expected directory inode {dir_ino}"
+                )));
+            }
+            if inode.dtime != 0 {
+                return Err(FfsdError::OracleViolation(format!(
+                    "live directory inode {dir_ino} has non-zero i_dtime {}",
+                    inode.dtime
                 )));
             }
             let dir_pblocks = inode.phys_blocks();
@@ -2021,13 +2348,13 @@ impl Ext4Volume {
                     )));
                 }
                 if e.name == "." {
-                    if e.ino != dir_ino {
+                    if e.ino != dir_ino || e.kind != EntryKind::Directory {
                         return Err(FfsdError::OracleViolation("bad `.` target".into()));
                     }
                     saw_dot = true;
                     *expected_links.entry(dir_ino).or_insert(0) += 1;
                 } else if e.name == ".." {
-                    if e.ino != expected_parent {
+                    if e.ino != expected_parent || e.kind != EntryKind::Directory {
                         return Err(FfsdError::OracleViolation("bad `..` target".into()));
                     }
                     saw_dotdot = true;
@@ -2057,11 +2384,10 @@ impl Ext4Volume {
                             )));
                         }
                         EntryKind::File => {
-                            reachable_files += 1;
-                            if !claimed_inodes.insert(e.ino) {
+                            if e.ino < EXT4_GOOD_OLD_FIRST_INO {
                                 return Err(FfsdError::OracleViolation(format!(
-                                    "duplicate file inode reference {}",
-                                    e.ino
+                                    "file entry `{}` points to reserved inode {}",
+                                    e.name, e.ino
                                 )));
                             }
                             let finode = self.read_inode(e.ino)?;
@@ -2071,33 +2397,44 @@ impl Ext4Volume {
                                     e.ino
                                 )));
                             }
-                            let max_file_bytes = u64::from(self.block_count) * (BLOCK_SIZE as u64);
-                            if u64::from(finode.size) > max_file_bytes {
+                            if finode.dtime != 0 {
                                 return Err(FfsdError::OracleViolation(format!(
-                                    "file inode {} size {} exceeds volume capacity {}",
-                                    e.ino, finode.size, max_file_bytes
+                                    "live file inode {} has non-zero i_dtime {}",
+                                    e.ino, finode.dtime
                                 )));
                             }
-                            let pblocks = finode.phys_blocks();
-                            if u32::try_from(pblocks.len() * (BLOCK_SIZE / 512)).unwrap_or(u32::MAX)
-                                != finode.blocks_512
-                            {
-                                return Err(FfsdError::OracleViolation(format!(
-                                    "inode {} i_blocks_lo mismatch",
-                                    e.ino
-                                )));
-                            }
-                            for blk in pblocks {
-                                if blk <= FIRST_DATA_BLOCK_NUM || blk >= self.block_count {
+                            if claimed_inodes.insert(e.ino) {
+                                reachable_files += 1;
+                                let max_file_bytes =
+                                    u64::from(self.block_count) * (BLOCK_SIZE as u64);
+                                if u64::from(finode.size) > max_file_bytes {
                                     return Err(FfsdError::OracleViolation(format!(
-                                        "file inode {} references out-of-range block {blk}",
+                                        "file inode {} size {} exceeds volume capacity {}",
+                                        e.ino, finode.size, max_file_bytes
+                                    )));
+                                }
+                                let pblocks = finode.phys_blocks();
+                                if u32::try_from(pblocks.len() * (BLOCK_SIZE / 512))
+                                    .unwrap_or(u32::MAX)
+                                    != finode.blocks_512
+                                {
+                                    return Err(FfsdError::OracleViolation(format!(
+                                        "inode {} i_blocks_lo mismatch",
                                         e.ino
                                     )));
                                 }
-                                if !claimed_blocks.insert(blk) {
-                                    return Err(FfsdError::OracleViolation(format!(
-                                        "double-allocated data block {blk}"
-                                    )));
+                                for blk in pblocks {
+                                    if blk <= FIRST_DATA_BLOCK_NUM || blk >= self.block_count {
+                                        return Err(FfsdError::OracleViolation(format!(
+                                            "file inode {} references out-of-range block {blk}",
+                                            e.ino
+                                        )));
+                                    }
+                                    if !claimed_blocks.insert(blk) {
+                                        return Err(FfsdError::OracleViolation(format!(
+                                            "double-allocated data block {blk}"
+                                        )));
+                                    }
                                 }
                             }
                         }
@@ -2111,7 +2448,8 @@ impl Ext4Volume {
             }
         }
 
-        // Verify exact block bitmap match (zero leaked blocks, zero unallocated claimed blocks).
+        // Verify exact block bitmap match (zero leaked blocks, zero unallocated claimed blocks)
+        // and that padding bits beyond `block_count` remain set per ext4 convention.
         for b in 0..self.block_count {
             let bit = self.get_bitmap_bit(BLOCK_BITMAP_BLOCK, b);
             let claimed = claimed_blocks.contains(&b);
@@ -2121,13 +2459,39 @@ impl Ext4Volume {
                 )));
             }
         }
-        // Verify exact inode bitmap match & link counts!
+        for b in self.block_count..EXT4_BLOCKS_PER_GROUP {
+            if !self.get_bitmap_bit(BLOCK_BITMAP_BLOCK, b) {
+                return Err(FfsdError::OracleViolation(format!(
+                    "block bitmap padding bit {b} is clear"
+                )));
+            }
+        }
+        // Verify exact inode bitmap match, padding bits, unallocated inode table cleanliness,
+        // and link counts!
         for ino in 1..=self.inode_count {
             let bit = self.get_bitmap_bit(INODE_BITMAP_BLOCK, ino - 1);
             let claimed = claimed_inodes.contains(&ino);
             if bit != claimed {
                 return Err(FfsdError::OracleViolation(format!(
                     "inode bitmap mismatch at inode {ino}: bitmap={bit} reachable={claimed}"
+                )));
+            }
+            if !bit && ino >= EXT4_GOOD_OLD_FIRST_INO {
+                let (blk, off) = self.inode_location(ino)?;
+                let raw_ino = &self.blocks[blk as usize][off..off + EXT4_INODE_SIZE];
+                let raw_mode = get_u16(raw_ino, 0x00);
+                let raw_dtime = get_u32(raw_ino, 0x14);
+                if raw_mode != 0 && raw_dtime == 0 {
+                    return Err(FfsdError::OracleViolation(format!(
+                        "unallocated inode {ino} is active in inode table (mode=0x{raw_mode:04x}, dtime=0)"
+                    )));
+                }
+            }
+        }
+        for bit in self.inode_count..EXT4_BLOCKS_PER_GROUP {
+            if !self.get_bitmap_bit(INODE_BITMAP_BLOCK, bit) {
+                return Err(FfsdError::OracleViolation(format!(
+                    "inode bitmap padding bit {bit} is clear"
                 )));
             }
         }

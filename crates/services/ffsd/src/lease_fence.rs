@@ -130,8 +130,11 @@ impl std::fmt::Display for LeaseError {
 impl std::error::Error for LeaseError {}
 
 pub fn normalize_rel_path(raw: &str) -> Result<String, LeaseError> {
+    if raw.contains(['\0', '\t', '\n', '\r']) {
+        return Err(LeaseError::UnfenceablePath(raw.to_string()));
+    }
     let trimmed = raw.trim().trim_start_matches('/').trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty() {
         return Err(LeaseError::UnfenceablePath(raw.to_string()));
     }
     let mut parts = Vec::new();
@@ -1184,5 +1187,49 @@ impl PathLeaseFencer {
             state: None,
             internal_base_lock: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_rel_path_and_acquire_refuse_journal_delimiters_at_first_door() {
+        for bad in [
+            "src/a\tb.rs",
+            "src/a\nb.rs",
+            "src/a\rb.rs",
+            "\tsrc/a.rs",
+            "src/a.rs\n",
+            "src/a\0b.rs",
+        ] {
+            assert!(
+                matches!(normalize_rel_path(bad), Err(LeaseError::UnfenceablePath(_))),
+                "normalize_rel_path must refuse forbidden delimiter in `{bad:?}`"
+            );
+            let mut engine = PathLeaseFencer::new(1, 1);
+            assert!(
+                matches!(
+                    engine.acquire_lease("sess", "req", 1, 1, bad, 100),
+                    Err(LeaseError::UnfenceablePath(_))
+                ),
+                "acquire_lease must refuse `{bad:?}` before granting a lease"
+            );
+        }
+
+        // Valid relative paths still normalize cleanly and accept leases.
+        assert_eq!(normalize_rel_path("/src/./a.rs/").unwrap(), "src/a.rs");
+        let mut engine = PathLeaseFencer::new(1, 1);
+        let granted = engine
+            .acquire_lease("sess", "req-ok", 1, 1, "src/**", 100)
+            .expect("valid glob must be granted");
+        assert!(
+            matches!(
+                engine.accept_mapped_write(granted.token, 1, 1, "src/bad\tname.rs", b"x"),
+                Err(LeaseError::UnfenceablePath(_))
+            ),
+            "accept_mapped_write must refuse tab/newline paths before buffering for drain"
+        );
     }
 }

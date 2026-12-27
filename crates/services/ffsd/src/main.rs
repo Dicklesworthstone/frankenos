@@ -132,6 +132,14 @@ fn main() -> ExitCode {
                         };
                         opts.source_revision = rev.clone();
                     }
+                    "--max-clients" => {
+                        i += 1;
+                        let Some(n) = rest.get(i).and_then(|s| s.parse::<usize>().ok()) else {
+                            eprintln!("invalid --max-clients value");
+                            return ExitCode::from(2);
+                        };
+                        opts.max_concurrent_clients = n;
+                    }
                     other => {
                         eprintln!("unknown serve flag `{other}`");
                         return ExitCode::from(2);
@@ -141,7 +149,7 @@ fn main() -> ExitCode {
             }
             let (Some(img_path), Some(sock_path)) = (image, sock) else {
                 eprintln!(
-                    "usage: ffsd serve --image <path> --sock <path> [--mount-gen <N>] [--trace <path>] [--persistence-profile <honest|dishonest-drop-flush|skip-flush>] [--device-id <id>] [--source-revision <rev>]"
+                    "usage: ffsd serve --image <path> --sock <path> [--mount-gen <N>] [--trace <path>] [--persistence-profile <honest|dishonest-drop-flush|skip-flush>] [--device-id <id>] [--source-revision <rev>] [--max-clients <N>]"
                 );
                 return ExitCode::from(2);
             };
@@ -221,7 +229,7 @@ fn main() -> ExitCode {
                 eprintln!("missing directory path");
                 return ExitCode::from(2);
             };
-            let res = Ext4Volume::open_file(&path).and_then(|mut vol| {
+            let res = Ext4Volume::open_file_for_write(&path).and_then(|mut vol| {
                 if parents {
                     vol.mkdir_p(dir)
                 } else {
@@ -270,7 +278,7 @@ fn main() -> ExitCode {
             } else {
                 data.unwrap_or_default()
             };
-            match Ext4Volume::open_file(&path)
+            match Ext4Volume::open_file_for_write(&path)
                 .and_then(|mut vol| vol.write_file(&file_path, &payload))
             {
                 Ok(_) => ExitCode::SUCCESS,
@@ -361,7 +369,7 @@ fn main() -> ExitCode {
                 eprintln!("missing file path");
                 return ExitCode::from(2);
             };
-            match Ext4Volume::open_file(&path).and_then(|mut vol| vol.unlink(target)) {
+            match Ext4Volume::open_file_for_write(&path).and_then(|mut vol| vol.unlink(target)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("ext4-rm failed: {e}");
@@ -378,7 +386,7 @@ fn main() -> ExitCode {
                 eprintln!("missing dir path");
                 return ExitCode::from(2);
             };
-            match Ext4Volume::open_file(&path).and_then(|mut vol| vol.rmdir(target)) {
+            match Ext4Volume::open_file_for_write(&path).and_then(|mut vol| vol.rmdir(target)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("ext4-rmdir failed: {e}");
@@ -395,7 +403,9 @@ fn main() -> ExitCode {
                 eprintln!("usage: ffsd ext4-mv --image <path> <src> <dst>");
                 return ExitCode::from(2);
             }
-            match Ext4Volume::open_file(&path).and_then(|mut vol| vol.rename(&pos[0], &pos[1])) {
+            match Ext4Volume::open_file_for_write(&path)
+                .and_then(|mut vol| vol.rename(&pos[0], &pos[1]))
+            {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("ext4-mv failed: {e}");

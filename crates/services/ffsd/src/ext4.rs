@@ -629,11 +629,7 @@ impl<D: ByteDevice> FfsdServer<D> {
 
     /// `fos-x7yw` / `M20` / `FOS-INV-50`: Mount-generation-fenced abort ensuring a stale
     /// generation can NEVER spend or abort the replacement generation's decision slot.
-    pub fn abort_private_fenced(
-        &mut self,
-        mount_gen: u64,
-        op_id: &str,
-    ) -> Result<(), FfsdError> {
+    pub fn abort_private_fenced(&mut self, mount_gen: u64, op_id: &str) -> Result<(), FfsdError> {
         if mount_gen != self.mount_gen {
             return Err(FfsdError::StaleMountGeneration {
                 expected: self.mount_gen,
@@ -660,17 +656,38 @@ impl<D: ByteDevice> FfsdServer<D> {
         self.publish_private(op_id, sync_immediately)
     }
 
+    fn prune_committed_dirty_slots(&mut self) {
+        let next_uncommitted_lba = JOURNAL_START_LBA + (self.next_lsn.saturating_sub(1));
+        self.dirty_journal_slots
+            .retain(|_, &mut lba| lba >= next_uncommitted_lba);
+    }
+
+    fn scrub_uncommitted_journal_slots(&mut self) -> Result<(), FfsdError> {
+        self.prune_committed_dirty_slots();
+        if self.dirty_journal_slots.is_empty() {
+            return Ok(());
+        }
+        let zero = [0u8; BLOCK_SIZE];
+        for &lba in self.dirty_journal_slots.values() {
+            self.dev.write_block(lba, BlockRegion::JournalData, &zero)?;
+        }
+        Ok(())
+    }
+
     /// `fos-x7yw`: Abort a privately prepared mutation, releasing all staged reservations
     /// and leaving visible namespace completely untouched even if the preparer later resumes!
     pub fn abort_private(&mut self, op_id: &str) -> Result<(), FfsdError> {
-        // If an earlier publish_private wrote a commit block whose barrier failed and could
-        // not be scrubbed yet, scrub and sync it before allowing abort so it cannot resurrect.
+        // Drop any stale slot marker that was already overwritten by a later committed LSN,
+        // and scrub only uncommitted slots before allowing abort so a failed publish can
+        // neither resurrect nor erase a later committed transaction in the same slot.
+        self.prune_committed_dirty_slots();
         if let Some(slot_lba) = self.dirty_journal_slots.get(op_id).copied() {
             let zero = [0u8; BLOCK_SIZE];
             self.dev
                 .write_block(slot_lba, BlockRegion::JournalData, &zero)?;
             self.dev.sync()?;
-            self.dirty_journal_slots.remove(op_id);
+            self.dirty_journal_slots
+                .retain(|_, &mut lba| lba != slot_lba);
         }
         let tx = self
             .staged
@@ -727,6 +744,10 @@ impl<D: ByteDevice> FfsdServer<D> {
         let pending_blk = encode_journal_block(self.mount_gen, lsn, &tx.op_id, &tx.op, false)?;
         let commit_blk = encode_journal_block(self.mount_gen, lsn, &tx.op_id, &tx.op, true)?;
 
+        // Scrub any earlier failed uncommitted journal slots before syncing new commits so
+        // an older failed publish in another slot cannot ride along onto durable storage.
+        self.scrub_uncommitted_journal_slots()?;
+
         // Step 1: Write uncommitted journal data block (full-data mode).
         self.dev
             .write_block(slot_lba, BlockRegion::JournalData, &pending_blk)?;
@@ -740,7 +761,7 @@ impl<D: ByteDevice> FfsdServer<D> {
             if let Err(err) = self.dev.sync() {
                 // Scrub the unconfirmed commit block so a later abort/fsync/remount cannot
                 // resurrect this transaction; if the scrub cannot be persisted yet, track
-                // `slot_lba` so `abort_private` refuses until the scrub succeeds.
+                // `slot_lba` so later syncs or abort scrub it before flushing.
                 let zero = [0u8; BLOCK_SIZE];
                 let scrub_ok = self
                     .dev
@@ -748,14 +769,18 @@ impl<D: ByteDevice> FfsdServer<D> {
                     .and_then(|()| self.dev.sync())
                     .is_ok();
                 if scrub_ok {
-                    self.dirty_journal_slots.remove(op_id);
+                    self.dirty_journal_slots
+                        .retain(|_, &mut lba| lba != slot_lba);
                 } else {
                     self.dirty_journal_slots.insert(op_id.to_string(), slot_lba);
                 }
                 return Err(err);
             }
-            self.dirty_journal_slots.remove(op_id);
+            self.dirty_journal_slots.clear();
             self.durable_lsn = lsn;
+        } else {
+            self.dirty_journal_slots
+                .retain(|_, &mut lba| lba != slot_lba);
         }
 
         // Settle transaction state & live namespace right after commit barrier so a subsequent
@@ -768,17 +793,27 @@ impl<D: ByteDevice> FfsdServer<D> {
         self.next_lsn += 1;
         RecoveredState::apply_op(&mut self.files, &tx.op);
 
-        // Step 4: Write home-sector snapshot block.
+        // Step 4: Write home-sector snapshot block. Journal commit is already settled above;
+        // if the checkpoint write/sync fails, latch it for `fsync_root` instead of returning an
+        // error that contradicts an already-committed journal record.
         let ns_digest = RecoveredState::compute_namespace_digest(&self.files);
         let mut home_blk = [0u8; BLOCK_SIZE];
         let home_wire = format!("HOME\t{lsn}\t{ns_digest}\n");
         let hbytes = home_wire.as_bytes();
         home_blk[..hbytes.len().min(BLOCK_SIZE)]
             .copy_from_slice(&hbytes[..hbytes.len().min(BLOCK_SIZE)]);
-        self.dev
-            .write_block(HOME_NS_LBA, BlockRegion::HomeSector, &home_blk)?;
-        if sync_immediately {
-            self.dev.sync()?;
+        let home_res = self
+            .dev
+            .write_block(HOME_NS_LBA, BlockRegion::HomeSector, &home_blk)
+            .and_then(|()| {
+                if sync_immediately {
+                    self.dev.sync()
+                } else {
+                    Ok(())
+                }
+            });
+        if home_res.is_err() {
+            self.uncovered_errors.push((HOME_NS_LBA, lsn));
         }
         Ok(lsn)
     }
@@ -909,7 +944,9 @@ impl<D: ByteDevice> FfsdServer<D> {
     /// `fos-h3x2`: `fsync` flushes the device AND fails closed if ANY pre-cutoff page write
     /// failed without being recovered, even if later writes succeeded!
     pub fn fsync_root(&mut self) -> Result<u64, FfsdError> {
+        self.scrub_uncommitted_journal_slots()?;
         self.dev.sync()?;
+        self.dirty_journal_slots.clear();
         self.durable_lsn = self.durable_lsn.max(self.next_lsn.saturating_sub(1));
         if let Some((lba, page_version)) = self.uncovered_errors.first().copied() {
             return Err(FfsdError::UncoveredWriteError { lba, page_version });
@@ -920,6 +957,7 @@ impl<D: ByteDevice> FfsdServer<D> {
     /// `fos-gknz`: Drain all dirty pages under zero reclaimable RAM strictly through
     /// `ReservedDrainPool` with ZERO heap allocations and ZERO recursive reclaim!
     pub fn drain_dirty_zero_alloc(&mut self) -> Result<(usize, u64, u64), FfsdError> {
+        self.scrub_uncommitted_journal_slots()?;
         self.drain_pool.begin_drain()?;
         let mut drained = 0usize;
         let mut slot_idx = 0usize;
@@ -960,6 +998,7 @@ impl<D: ByteDevice> FfsdServer<D> {
         // Only mark pages clean AFTER every write and the device sync barrier succeed
         // (zero heap allocations).
         if outcome.is_ok() {
+            self.dirty_journal_slots.clear();
             for page in self.pages.values_mut() {
                 page.dirty = false;
             }
@@ -979,4 +1018,248 @@ pub fn cut_and_recover_sim(
     let img =
         SimByteDevice::materialize_cut(&empty, dev.history(), cut_seq, true, true, true, false)?;
     recover_ext4_image(&img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wrapper around `SimByteDevice` that can inject transient `sync()` and `write_block()`
+    /// failures (modeling full-disk / transient I/O errors between writes and barriers).
+    struct FaultyDevice {
+        inner: SimByteDevice,
+        fail_next_syncs: usize,
+        fail_writes_on: Option<(u64, usize)>,
+    }
+
+    impl FaultyDevice {
+        fn new(id: &str) -> Self {
+            Self {
+                inner: SimByteDevice::new(id),
+                fail_next_syncs: 0,
+                fail_writes_on: None,
+            }
+        }
+    }
+
+    impl ByteDevice for FaultyDevice {
+        fn device_id(&self) -> &str {
+            self.inner.device_id()
+        }
+
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+
+        fn read_block(&self, lba: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), FfsdError> {
+            self.inner.read_block(lba, out)
+        }
+
+        fn write_block(
+            &mut self,
+            lba: u64,
+            region: BlockRegion,
+            data: &[u8; BLOCK_SIZE],
+        ) -> Result<(), FfsdError> {
+            if let Some((target, ref mut rem)) = self.fail_writes_on
+                && target == lba
+                && *rem > 0
+            {
+                *rem -= 1;
+                return Err(FfsdError::Io(format!(
+                    "injected write failure on lba {lba}"
+                )));
+            }
+            self.inner.write_block(lba, region, data)
+        }
+
+        fn sync(&mut self) -> Result<(), FfsdError> {
+            if self.fail_next_syncs > 0 {
+                self.fail_next_syncs -= 1;
+                return Err(FfsdError::Io("injected transient sync failure".into()));
+            }
+            self.inner.sync()
+        }
+
+        fn snapshot_durable_bytes(&self) -> Result<Vec<u8>, FfsdError> {
+            self.inner.snapshot_durable_bytes()
+        }
+    }
+
+    #[test]
+    fn aborting_earlier_failed_tx_must_not_erase_later_committed_tx_in_same_slot() {
+        let mut srv = FfsdServer::format_and_mount(FaultyDevice::new("f-slot"), 1, 4).unwrap();
+        srv.open_activation("c1");
+        srv.prepare_private(
+            "c1",
+            1,
+            "op1",
+            JournalOp::CreateWrite {
+                name: "aborted.txt".into(),
+                content: b"SHOULD-ABORT".to_vec(),
+                synced: true,
+            },
+        )
+        .unwrap();
+        srv.prepare_private(
+            "c1",
+            1,
+            "op2",
+            JournalOp::CreateWrite {
+                name: "keep.txt".into(),
+                content: b"DURABLE-OP2".to_vec(),
+                synced: true,
+            },
+        )
+        .unwrap();
+
+        // Fail both the commit sync and the scrub sync for `op1`, leaving `op1` Pending with
+        // `slot_lba = 1` recorded in `dirty_journal_slots`.
+        srv.device_mut().fail_next_syncs = 2;
+        assert!(srv.publish_private("op1", true).is_err());
+        assert_eq!(srv.tx_decision("op1"), Some(DecisionSlot::Pending));
+
+        // Transient error clears; `op2` commits durably to LSN 1 (slot 1).
+        let lsn2 = srv.publish_private("op2", true).expect("op2 commits");
+        assert_eq!(lsn2, 1);
+
+        // Aborting earlier failed `op1` MUST NOT scrub slot 1 and erase committed `op2`!
+        srv.abort_private("op1").expect("abort op1");
+        let durable = srv.device().snapshot_durable_bytes().unwrap();
+        let recovered = recover_ext4_image(&durable).expect("recover after abort");
+        assert_eq!(
+            recovered.files.get("keep.txt").map(Vec::as_slice),
+            Some(b"DURABLE-OP2".as_slice()),
+            "aborting earlier failed op1 erased durably committed op2 from disk"
+        );
+        assert!(!recovered.files.contains_key("aborted.txt"));
+    }
+
+    #[test]
+    fn fsync_root_must_not_resurrect_unscrubbed_failed_publish_from_volatile_journal() {
+        struct FailThirdSlotWrite {
+            inner: SimByteDevice,
+            slot1_writes: usize,
+            fail_third_slot1_write: bool,
+            fail_next_syncs: usize,
+        }
+        impl ByteDevice for FailThirdSlotWrite {
+            fn device_id(&self) -> &str {
+                self.inner.device_id()
+            }
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            fn read_block(&self, lba: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), FfsdError> {
+                self.inner.read_block(lba, out)
+            }
+            fn write_block(
+                &mut self,
+                lba: u64,
+                region: BlockRegion,
+                data: &[u8; BLOCK_SIZE],
+            ) -> Result<(), FfsdError> {
+                if lba == JOURNAL_START_LBA {
+                    self.slot1_writes += 1;
+                    if self.fail_third_slot1_write && self.slot1_writes == 3 {
+                        return Err(FfsdError::Io("injected scrub write failure".into()));
+                    }
+                }
+                self.inner.write_block(lba, region, data)
+            }
+            fn sync(&mut self) -> Result<(), FfsdError> {
+                if self.fail_next_syncs > 0 {
+                    self.fail_next_syncs -= 1;
+                    return Err(FfsdError::Io("injected commit sync failure".into()));
+                }
+                self.inner.sync()
+            }
+            fn snapshot_durable_bytes(&self) -> Result<Vec<u8>, FfsdError> {
+                self.inner.snapshot_durable_bytes()
+            }
+        }
+
+        let dev = FailThirdSlotWrite {
+            inner: SimByteDevice::new("f-ghost"),
+            slot1_writes: 0,
+            fail_third_slot1_write: false,
+            fail_next_syncs: 0,
+        };
+        let mut srv2 = FfsdServer::format_and_mount(dev, 1, 4).unwrap();
+        srv2.open_activation("c1");
+        srv2.prepare_private(
+            "c1",
+            1,
+            "op1",
+            JournalOp::CreateWrite {
+                name: "phantom.txt".into(),
+                content: b"NEVER-COMMITTED".to_vec(),
+                synced: true,
+            },
+        )
+        .unwrap();
+
+        // Reset slot1 write counter after format_ext4_root; arm failures for Step 3 sync + scrub write.
+        srv2.device_mut().slot1_writes = 0;
+        srv2.device_mut().fail_next_syncs = 1;
+        srv2.device_mut().fail_third_slot1_write = true;
+
+        assert!(srv2.publish_private("op1", true).is_err());
+        assert_eq!(srv2.tx_decision("op1"), Some(DecisionSlot::Pending));
+        assert!(!srv2.files().contains_key("phantom.txt"));
+
+        // Transient error clears; caller runs fsync_root().
+        srv2.device_mut().fail_third_slot1_write = false;
+        let _ = srv2.fsync_root().expect("fsync_root after recovery");
+
+        let durable = srv2.device().snapshot_durable_bytes().unwrap();
+        let recovered = recover_ext4_image(&durable).expect("recover after fsync");
+        assert!(
+            !recovered.files.contains_key("phantom.txt"),
+            "fsync_root resurrected a failed Pending publish onto durable disk"
+        );
+    }
+
+    #[test]
+    fn publish_private_must_not_report_error_after_journal_commit_is_durable() {
+        let mut srv = FfsdServer::format_and_mount(FaultyDevice::new("f-home"), 1, 4).unwrap();
+        srv.open_activation("c1");
+        srv.prepare_private(
+            "c1",
+            1,
+            "op1",
+            JournalOp::CreateWrite {
+                name: "committed.txt".into(),
+                content: b"IN-JOURNAL".to_vec(),
+                synced: true,
+            },
+        )
+        .unwrap();
+
+        // Fail ONLY the post-commit home-sector checkpoint write (`HOME_NS_LBA`).
+        srv.device_mut().fail_writes_on = Some((HOME_NS_LBA, 1));
+        let res = srv.publish_private("op1", true);
+
+        // `op1` IS durably committed in the journal on disk and recovered on remount;
+        // returning Err would tell the client "failed" after durably committing!
+        let durable = srv.device().snapshot_durable_bytes().unwrap();
+        let recovered = recover_ext4_image(&durable).expect("recover");
+        assert_eq!(
+            recovered.files.get("committed.txt").map(Vec::as_slice),
+            Some(b"IN-JOURNAL".as_slice())
+        );
+        assert_eq!(
+            res,
+            Ok(1),
+            "publish_private must report Ok(lsn) once journal commit barrier succeeded durably"
+        );
+        // The uncovered home-sector write error is still latched for fsync_root().
+        assert!(matches!(
+            srv.fsync_root(),
+            Err(FfsdError::UncoveredWriteError {
+                lba: HOME_NS_LBA,
+                ..
+            })
+        ));
+    }
 }

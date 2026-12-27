@@ -109,7 +109,18 @@ pub fn validate_fat32_esp(img: &[u8]) -> Result<(), FormatError> {
     }
     let bps = u16::from_le_bytes([img[11], img[12]]);
     let spc = img[13];
-    if bps != 512 || spc == 0 || !spc.is_power_of_two() {
+    let reserved_sectors = u16::from_le_bytes([img[14], img[15]]);
+    let fat_copies = img[16];
+    let root_entries = u16::from_le_bytes([img[17], img[18]]);
+    let fat_size_16 = u16::from_le_bytes([img[22], img[23]]);
+    if bps != 512
+        || spc == 0
+        || !spc.is_power_of_two()
+        || reserved_sectors == 0
+        || fat_copies == 0
+        || root_entries != 0
+        || fat_size_16 != 0
+    {
         return Err(FormatError::InvalidFatVolume(
             "invalid FAT BPB geometry".into(),
         ));
@@ -238,15 +249,17 @@ impl DualEspController {
             if let Some(cut) = interrupt_at_chunk
                 && idx >= cut
             {
-                // Partial write hit inactive ESP only; active ESP & persistent
-                // boot order remain untouched! Clear any stale BootNext trial for `target`
-                // so a torn inactive ESP is never left armed for the next boot.
-                staged[..512].fill(0x00); // simulate torn FAT header on inactive ESP
-                *self.esp_bytes_mut(target) = staged;
-                if self.boot_next_trial == Some(target) {
-                    self.boot_next_trial = None;
+                // Cut before chunk 0 wrote zero bytes: leave inactive ESP and write count intact.
+                // After >=1 partial chunks, simulate torn FAT header on the inactive ESP only and
+                // clear any stale BootNext trial for `target` so a torn ESP is never left armed.
+                if idx > 0 {
+                    staged[..512].fill(0x00);
+                    *self.esp_bytes_mut(target) = staged;
+                    if self.boot_next_trial == Some(target) {
+                        self.boot_next_trial = None;
+                    }
+                    self.esp_write_count = self.esp_write_count.saturating_add(1);
                 }
-                self.esp_write_count = self.esp_write_count.saturating_add(1);
                 self.trace.push(AuthorityTraceEntry {
                     op: "fat_write_cut".into(),
                     target: target.name().into(),
@@ -432,6 +445,7 @@ pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Resul
             if !matches!(sectorsize, BTRFS_SECTOR_4K_BYTES | 16384)
                 || !nodesize.is_power_of_two()
                 || nodesize < sectorsize
+                || nodesize > BTRFS_MAX_NODE_BYTES
             {
                 return Err(FormatError::MalformedVolume {
                     format,
@@ -475,6 +489,8 @@ const NTFS_MAX_SECTOR_BYTES: u16 = 4096;
 const BTRFS_SUPERBLOCK_MIN_BYTES: usize = 4096;
 /// Standard 4 KiB Btrfs on-disk sector size in bytes.
 const BTRFS_SECTOR_4K_BYTES: u32 = 4096;
+/// Maximum valid Btrfs on-disk node size (64 KiB).
+const BTRFS_MAX_NODE_BYTES: u32 = 65_536;
 /// Fixed byte size of synthetic secondary-filesystem fixture images.
 const SECONDARY_FIXTURE_IMAGE_BYTES: usize = 4096;
 
@@ -654,4 +670,94 @@ pub fn run_sto15_integrated() -> Result<String, FfsdError> {
     Ok(format!(
         "{{\"suite\":\"sto15\",\"fos_peeo\":{fos_peeo_ok},\"fos_k44g\":{k44g_all_ok},\"esp_crash_cuts\":4,\"secondary_formats_verified\":3,\"all_passed\":{all_passed}}}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esp_cut_at_chunk_zero_must_not_corrupt_inactive_esp_or_bump_write_count() {
+        let mut ctrl = DualEspController::new();
+        let before_b = ctrl.esp_bytes(EspSlot::EspB).to_vec();
+        let new_b = make_valid_fat32_esp(b"FOS-ESP-B  ", b"STAGE0-STUB-V2-B");
+        let err = ctrl
+            .write_inactive_esp_stub(
+                FatWriteAuthority::DesignatedFirmwareUpdate {
+                    target_esp: EspSlot::EspB,
+                },
+                EspSlot::EspB,
+                &new_b,
+                4,
+                Some(0),
+            )
+            .expect_err("cut at chunk 0 must return EspWriteInterrupted");
+        assert_eq!(
+            err,
+            FormatError::EspWriteInterrupted {
+                written_chunks: 0,
+                total_chunks: 4,
+            }
+        );
+        assert_eq!(
+            ctrl.trace().last().expect("trace entry").bytes_written,
+            0,
+            "trace reports 0 bytes written"
+        );
+        assert_eq!(
+            ctrl.esp_write_count(),
+            0,
+            "cut before chunk 0 must not increment esp_write_count when 0 bytes were written"
+        );
+        assert_eq!(
+            ctrl.esp_bytes(EspSlot::EspB),
+            before_b.as_slice(),
+            "cut before chunk 0 corrupted inactive ESP despite reporting 0 bytes written"
+        );
+        assert!(validate_fat32_esp(ctrl.esp_bytes(EspSlot::EspB)).is_ok());
+    }
+
+    #[test]
+    fn validate_fat32_esp_and_btrfs_reject_hostile_geometry_fields() {
+        let base_fat = make_valid_fat32_esp(b"FOS-ESP-A  ", b"STUB");
+        assert!(validate_fat32_esp(&base_fat).is_ok());
+
+        // Hostile FAT32 with reserved_sectors = 0.
+        let mut zero_resv = base_fat.clone();
+        zero_resv[14..16].copy_from_slice(&0u16.to_le_bytes());
+        assert!(
+            validate_fat32_esp(&zero_resv).is_err(),
+            "FAT32 with reserved_sectors=0 must be rejected"
+        );
+
+        // Hostile FAT32 with fat_copies = 0.
+        let mut zero_fats = base_fat.clone();
+        zero_fats[16] = 0;
+        assert!(
+            validate_fat32_esp(&zero_fats).is_err(),
+            "FAT32 with fat_copies=0 must be rejected"
+        );
+
+        // Hostile FAT32 with non-zero root_entries or fat_size_16 (invalid for FAT32).
+        let mut nonzero_root = base_fat.clone();
+        nonzero_root[17..19].copy_from_slice(&512u16.to_le_bytes());
+        assert!(
+            validate_fat32_esp(&nonzero_root).is_err(),
+            "FAT32 with non-zero root_entries must be rejected"
+        );
+        let mut nonzero_fat16 = base_fat;
+        nonzero_fat16[22..24].copy_from_slice(&32u16.to_le_bytes());
+        assert!(
+            validate_fat32_esp(&nonzero_fat16).is_err(),
+            "FAT32 with non-zero fat_size_16 must be rejected"
+        );
+
+        // Hostile Btrfs with 2 GiB nodesize (power of two > 64 KiB spec cap).
+        let mut huge_btrfs = make_valid_btrfs_image();
+        huge_btrfs[0x94..0x98].copy_from_slice(&(1u32 << 31).to_le_bytes());
+        assert!(
+            validate_secondary_header(SecondaryFormat::Btrfs, &huge_btrfs).is_err(),
+            "Btrfs with nodesize > 64 KiB must be rejected"
+        );
+    }
 }

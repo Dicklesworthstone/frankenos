@@ -1960,10 +1960,13 @@ fn verify_recovery_credit_binding_and_negative_controls() {
     assert_eq!(j_single_claim.status, CheckStatus::Failed);
     assert!(!j_single_claim.served_campaign_credit);
     assert!(
-        j_single_claim
-            .rejections
-            .iter()
-            .any(|r| matches!(r, RejectionReason::UnprovenCutClaim { evidenced_cuts: 1, .. })),
+        j_single_claim.rejections.iter().any(|r| matches!(
+            r,
+            RejectionReason::UnprovenCutClaim {
+                evidenced_cuts: 1,
+                ..
+            }
+        )),
         "claiming 1..=N while showing 1 cut must fail closed: {j_single_claim:?}"
     );
 
@@ -2333,20 +2336,32 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     // (b) mkdir ID substituted for write
     let mut m_mkdir = b1.clone();
     m_mkdir.acknowledged_ops[0].op_id = "op-mk-etc".to_owned();
-    assert_eq!(evaluate_recovery_evidence(&m_mkdir).status, CheckStatus::Failed);
+    assert_eq!(
+        evaluate_recovery_evidence(&m_mkdir).status,
+        CheckStatus::Failed
+    );
     // (c) write & mv IDs swapped
     let mut m_swap = b1.clone();
     m_swap.acknowledged_ops[0].op_id = "op-mv-second".to_owned();
     m_swap.acknowledged_ops[2].op_id = "op-wr-hello".to_owned();
-    assert_eq!(evaluate_recovery_evidence(&m_swap).status, CheckStatus::Failed);
+    assert_eq!(
+        evaluate_recovery_evidence(&m_swap).status,
+        CheckStatus::Failed
+    );
     // (d) empty acks
     let mut m_empty = b1.clone();
     m_empty.acknowledged_ops.clear();
-    assert_eq!(evaluate_recovery_evidence(&m_empty).status, CheckStatus::Failed);
+    assert_eq!(
+        evaluate_recovery_evidence(&m_empty).status,
+        CheckStatus::Failed
+    );
     // (e) duplicate first ack
     let mut m_dup = b1.clone();
     m_dup.acknowledged_ops = vec![wr_hello.clone(), wr_hello.clone()];
-    assert_eq!(evaluate_recovery_evidence(&m_dup).status, CheckStatus::Failed);
+    assert_eq!(
+        evaluate_recovery_evidence(&m_dup).status,
+        CheckStatus::Failed
+    );
 
     // Also test ALL 5 mutations WITHOUT `independent_client_log` and WITHOUT `op_name`!
     let mut b1_nolog = b1.clone();
@@ -2382,7 +2397,11 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
         let mut t = b1_nolog.clone();
         t.acknowledged_ops = mut_acks;
         let jt = evaluate_recovery_evidence(&t);
-        assert_eq!(jt.status, CheckStatus::Failed, "no-log mutation must fail: {jt:?}");
+        assert_eq!(
+            jt.status,
+            CheckStatus::Failed,
+            "no-log mutation must fail: {jt:?}"
+        );
         assert!(!jt.served_campaign_credit);
     }
 
@@ -2409,7 +2428,11 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
 
     let mut b_inc = b1.clone();
     b_inc.asserted_receipt_digest = None;
-    b_inc.independent_client_log.as_mut().unwrap().workload_boundary_complete = false;
+    b_inc
+        .independent_client_log
+        .as_mut()
+        .unwrap()
+        .workload_boundary_complete = false;
     let j_inc = evaluate_recovery_evidence(&b_inc);
     assert_eq!(j_inc.status, CheckStatus::DidNotRun);
     assert!(j_inc.hosted_served_recovery_credit);
@@ -2417,7 +2440,10 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     // Definite contradiction + incomplete boundary MUST stay Failed!
     let mut b_inc_bad = b_inc.clone();
     b_inc_bad.acknowledged_ops[0].client_id = "foreign-client".to_owned();
-    assert_eq!(evaluate_recovery_evidence(&b_inc_bad).status, CheckStatus::Failed);
+    assert_eq!(
+        evaluate_recovery_evidence(&b_inc_bad).status,
+        CheckStatus::Failed
+    );
 
     // Bounded offline cap exceeded (`> 32` attempts) -> DidNotRun without silent truncation!
     let mut b_cap = b1.clone();
@@ -2465,7 +2491,13 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
         ))
         .contains("\"ok\":true")
     );
-    let evs_before_noop = srv2.volume().trace_recorder().unwrap().stream().events.len();
+    let evs_before_noop = srv2
+        .volume()
+        .trace_recorder()
+        .unwrap()
+        .stream()
+        .events
+        .len();
     // Exact retry -> replayed=true, ZERO event growth!
     let retry_resp = srv2.handle_line(&format!(
         "{{\"op\":\"write\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"op-shared\",\"path\":\"/a\",\"data_hex\":\"{}\"}}",
@@ -2473,7 +2505,12 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     ));
     assert!(retry_resp.contains("\"ok\":true") && retry_resp.contains("\"replayed\":true"));
     assert_eq!(
-        srv2.volume().trace_recorder().unwrap().stream().events.len(),
+        srv2.volume()
+            .trace_recorder()
+            .unwrap()
+            .stream()
+            .events
+            .len(),
         evs_before_noop
     );
     // Conflict on changed request -> IDEMPOTENCY_CONFLICT, ZERO event growth!
@@ -2483,7 +2520,12 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     ));
     assert!(conf_resp.contains("IDEMPOTENCY_CONFLICT"));
     assert_eq!(
-        srv2.volume().trace_recorder().unwrap().stream().events.len(),
+        srv2.volume()
+            .trace_recorder()
+            .unwrap()
+            .stream()
+            .events
+            .len(),
         evs_before_noop
     );
     // Stale mount_gen -> STALE_MOUNT_GEN, ZERO event growth!
@@ -2493,7 +2535,12 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     ));
     assert!(stale_resp.contains("STALE_MOUNT_GEN"), "{stale_resp}");
     assert_eq!(
-        srv2.volume().trace_recorder().unwrap().stream().events.len(),
+        srv2.volume()
+            .trace_recorder()
+            .unwrap()
+            .stream()
+            .events
+            .len(),
         evs_before_noop
     );
     // Final explicit fsync -> retained in historical ledger even though dirty blocks == 0!
@@ -2521,9 +2568,11 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     let b_wr = ClientAckRecord::file_write("op-shared", "b", 1, "/b", match_bytes.clone(), true);
     let mut a_retry = a_wr.clone();
     a_retry.outcome = ClientAttemptOutcome::ReplayedRetry;
-    let mut a_conf = ClientAckRecord::file_write("op-shared", "a", 1, "/a", b"other\n".to_vec(), false);
+    let mut a_conf =
+        ClientAckRecord::file_write("op-shared", "a", 1, "/a", b"other\n".to_vec(), false);
     a_conf.outcome = ClientAttemptOutcome::Conflict;
-    let mut a_stale = ClientAckRecord::file_write("op-stale", "a", 9, "/z", match_bytes.clone(), false);
+    let mut a_stale =
+        ClientAckRecord::file_write("op-stale", "a", 9, "/z", match_bytes.clone(), false);
     a_stale.outcome = ClientAttemptOutcome::StaleGeneration;
     let log2 = IndependentClientLog {
         source_revision: "rev-vptb5".to_owned(),
@@ -2627,8 +2676,10 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             ));
         }
         assert!(
-            s.handle_line("{\"op\":\"fsync\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"f1\"}")
-                .contains("\"ok\":true")
+            s.handle_line(
+                "{\"op\":\"fsync\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"f1\"}"
+            )
+            .contains("\"ok\":true")
         );
         let mut log_calls = calls.clone();
         log_calls.push(ClientAckRecord::fsync("f1", "a", 1));
@@ -2660,11 +2711,21 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     };
     let (b4a, d4a, c4a, s4a, r4a, l4a, calls4a) = run_4w(
         "4w-xyyx",
-        [("a", "x", "/a"), ("a", "y", "/b"), ("b", "y", "/a"), ("b", "x", "/b")],
+        [
+            ("a", "x", "/a"),
+            ("a", "y", "/b"),
+            ("b", "y", "/a"),
+            ("b", "x", "/b"),
+        ],
     );
     let (b4b, d4b, c4b, s4b, r4b, l4b, calls4b) = run_4w(
         "4w-yxxy",
-        [("a", "y", "/a"), ("a", "x", "/b"), ("b", "x", "/a"), ("b", "y", "/b")],
+        [
+            ("a", "y", "/a"),
+            ("a", "x", "/b"),
+            ("b", "x", "/a"),
+            ("b", "y", "/b"),
+        ],
     );
     let perms_a = all_perms(&calls4a);
     let perms_b = all_perms(&calls4b);
@@ -2695,7 +2756,10 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             replica: None,
             asserted_receipt_digest: None,
         };
-        assert_eq!(evaluate_recovery_evidence(&ba_ok).status, CheckStatus::Passed);
+        assert_eq!(
+            evaluate_recovery_evidence(&ba_ok).status,
+            CheckStatus::Passed
+        );
         let ba_cross = RecoveryEvidenceBundle {
             declared_source_revision: "rev-vptb5".to_owned(),
             declared_engine: BackendEngine::ServedExt4Fs,
@@ -2720,7 +2784,10 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             replica: None,
             asserted_receipt_digest: None,
         };
-        assert_eq!(evaluate_recovery_evidence(&ba_cross).status, CheckStatus::Failed);
+        assert_eq!(
+            evaluate_recovery_evidence(&ba_cross).status,
+            CheckStatus::Failed
+        );
     }
     for pb in &perms_b {
         let bb_ok = RecoveryEvidenceBundle {
@@ -2747,7 +2814,10 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             replica: None,
             asserted_receipt_digest: None,
         };
-        assert_eq!(evaluate_recovery_evidence(&bb_ok).status, CheckStatus::Passed);
+        assert_eq!(
+            evaluate_recovery_evidence(&bb_ok).status,
+            CheckStatus::Passed
+        );
         let bb_cross = RecoveryEvidenceBundle {
             declared_source_revision: "rev-vptb5".to_owned(),
             declared_engine: BackendEngine::ServedExt4Fs,
@@ -2772,7 +2842,10 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             replica: None,
             asserted_receipt_digest: None,
         };
-        assert_eq!(evaluate_recovery_evidence(&bb_cross).status, CheckStatus::Failed);
+        assert_eq!(
+            evaluate_recovery_evidence(&bb_cross).status,
+            CheckStatus::Failed
+        );
     }
 
     // =========================================================================
@@ -2799,7 +2872,13 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
         ))
         .contains("\"ok\":true")
     );
-    let cut_after_op1 = s_ow.volume().trace_recorder().unwrap().stream().events.len();
+    let cut_after_op1 = s_ow
+        .volume()
+        .trace_recorder()
+        .unwrap()
+        .stream()
+        .events
+        .len();
     assert!(
         s_ow.handle_line(&format!(
             "{{\"op\":\"write\",\"client_id\":\"b\",\"mount_gen\":1,\"op_id\":\"ow-2\",\"path\":\"/a\",\"data_hex\":\"{}\"}}",
@@ -2875,7 +2954,10 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
         replica: None,
         asserted_receipt_digest: None,
     };
-    assert_eq!(evaluate_recovery_evidence(&b_early_ok).status, CheckStatus::Passed);
+    assert_eq!(
+        evaluate_recovery_evidence(&b_early_ok).status,
+        CheckStatus::Passed
+    );
     let mut b_future = b_early_ok;
     b_future.acknowledged_ops = vec![c1.clone(), c2.clone()];
     let j_future = evaluate_recovery_evidence(&b_future);
@@ -2939,10 +3021,13 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     let j_drop = evaluate_recovery_evidence(&b_drop_hist);
     assert_eq!(j_drop.status, CheckStatus::Failed);
     assert!(
-        j_drop
-            .rejections
-            .iter()
-            .any(|r| matches!(r, RejectionReason::DroppedHistoricalEffect { expected: 4, observed: 3 })),
+        j_drop.rejections.iter().any(|r| matches!(
+            r,
+            RejectionReason::DroppedHistoricalEffect {
+                expected: 4,
+                observed: 3
+            }
+        )),
         "{j_drop:?}"
     );
 
@@ -2976,7 +3061,10 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     let r_unres = evaluate_concurrent_partial_order(&[ps1.clone(), ps2.clone()], &ns_two, None);
     assert_eq!(r_unres.status, CheckStatus::DidNotRun);
     assert!(r_unres.overlapping_same_path);
-    let wit = vec![("a".to_owned(), "s1".to_owned()), ("b".to_owned(), "s2".to_owned())];
+    let wit = vec![
+        ("a".to_owned(), "s1".to_owned()),
+        ("b".to_owned(), "s2".to_owned()),
+    ];
     let r_wit = evaluate_concurrent_partial_order(&[ps1, ps2], &ns_two, Some(&wit));
     assert_eq!(r_wit.status, CheckStatus::Passed);
 
@@ -3399,4 +3487,702 @@ fn ffsd_json_parser_linear_on_large_payload_and_decodes_surrogate_pairs() {
         rep_bad.contains("\"ok\":false"),
         "unpaired surrogate must fail closed: {rep_bad}"
     );
+}
+
+fn temp_sock(tag: &str) -> PathBuf {
+    let n = NEXT_IMG.fetch_add(1, Ordering::SeqCst);
+    PathBuf::from(format!("/tmp/ffsd-{}-{n}-{tag}.sock", std::process::id()))
+}
+
+fn wait_for_socket_ready(
+    sock_path: &std::path::Path,
+    server: &std::thread::ScopedJoinHandle<'_, Result<(), FfsdError>>,
+) {
+    let start = std::time::Instant::now();
+    while !sock_path.exists() {
+        assert!(
+            !server.is_finished(),
+            "ffsd server exited before publishing socket {}",
+            sock_path.display()
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "timed out waiting for socket {}",
+            sock_path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn fos_7tr81_silent_client_does_not_block_write_sync_or_bounded_shutdown() {
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::server::{
+        ServeOptions, SocketRequest, decode_hex, encode_hex, extract_json_string_field,
+        send_client_request, serve_unix_socket_with_options,
+    };
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::time::{Duration, Instant};
+
+    let img = CleanupFile(temp_img("silent-client"));
+    let sock = CleanupFile(temp_sock("silent"));
+    drop(Ext4Volume::create_file(&img.0, 64, "SILENT").expect("format ext4"));
+
+    let expected_bytes = b"silent-client-did-not-block\n";
+    std::thread::scope(|scope| {
+        let img_ref = &img.0;
+        let sock_ref = &sock.0;
+        let server = scope.spawn(move || {
+            serve_unix_socket_with_options(img_ref, sock_ref, ServeOptions::default_for_mount(1))
+        });
+        wait_for_socket_ready(sock_ref, &server);
+
+        let silent = UnixStream::connect(sock_ref).expect("connect silent client");
+        let body_res = catch_unwind(AssertUnwindSafe(|| {
+            // While `silent` stays open and sends zero bytes, a second client completes
+            // a write, an fsync, and a read far below the 30s SOCKET_IO_TIMEOUT.
+            let t_ops = Instant::now();
+            let wr = send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "write".to_owned(),
+                    client_id: "active-writer".to_owned(),
+                    mount_gen: Some(1),
+                    op_id: Some("op-w1".to_owned()),
+                    path: Some("/live.txt".to_owned()),
+                    data_hex: Some(encode_hex(expected_bytes)),
+                    ..SocketRequest::default()
+                },
+            )
+            .expect("write while silent peer connected");
+            assert!(wr.contains("\"ok\":true"), "write failed: {wr}");
+
+            let sy = send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "fsync".to_owned(),
+                    client_id: "active-writer".to_owned(),
+                    mount_gen: Some(1),
+                    ..SocketRequest::default()
+                },
+            )
+            .expect("fsync while silent peer connected");
+            assert!(
+                sy.contains("\"ok\":true") && sy.contains("\"valid\":true"),
+                "fsync failed: {sy}"
+            );
+
+            let cat = send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "cat".to_owned(),
+                    client_id: "active-writer".to_owned(),
+                    mount_gen: Some(1),
+                    path: Some("/live.txt".to_owned()),
+                    ..SocketRequest::default()
+                },
+            )
+            .expect("cat while silent peer connected");
+            let hex = extract_json_string_field(&cat, "data_hex").expect("data_hex");
+            assert_eq!(decode_hex(&hex).expect("decode hex"), expected_bytes);
+            assert!(
+                t_ops.elapsed() < Duration::from_secs(5),
+                "active client was delayed by silent peer: {:?}",
+                t_ops.elapsed()
+            );
+
+            // Shutdown while `silent` is STILL open and silent must finish within a short bound
+            // (well below the 30s SOCKET_IO_TIMEOUT) and join all server threads.
+            let t_sd = Instant::now();
+            let sd = send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "shutdown".to_owned(),
+                    client_id: "admin".to_owned(),
+                    mount_gen: Some(1),
+                    ..SocketRequest::default()
+                },
+            )
+            .expect("shutdown while silent peer connected");
+            assert!(sd.contains("\"ok\":true"), "shutdown failed: {sd}");
+            t_sd
+        }));
+
+        if body_res.is_err() {
+            let _ = send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "shutdown".to_owned(),
+                    client_id: "admin".to_owned(),
+                    mount_gen: Some(1),
+                    ..SocketRequest::default()
+                },
+            );
+        }
+        let srv_res = server.join().expect("join server thread");
+        let t_sd = match body_res {
+            Ok(t) => t,
+            Err(payload) => resume_unwind(payload),
+        };
+        srv_res.expect("serve returned clean Ok(())");
+        assert!(
+            t_sd.elapsed() < Duration::from_secs(5),
+            "shutdown with silent peer exceeded bound: {:?}",
+            t_sd.elapsed()
+        );
+
+        // Silent client sees SERVER_SHUTTING_DOWN, immediate EOF, or reset after server exit.
+        silent
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set silent read timeout");
+        let mut rdr = BufReader::new(silent);
+        let mut line = String::new();
+        match rdr.read_line(&mut line) {
+            Ok(0) => {}
+            Ok(_) => assert!(
+                line.contains("\"code\":\"SERVER_SHUTTING_DOWN\""),
+                "unexpected silent peer reply on shutdown: {line:?}"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("unexpected error reading silent peer on shutdown: {e}"),
+        }
+    });
+
+    let reopened = Ext4Volume::open_file(&img.0).expect("reopen after shutdown");
+    assert!(reopened.fsck_validate().expect("fsck").valid);
+    assert_eq!(
+        reopened.read_file("/live.txt").expect("read persisted"),
+        expected_bytes
+    );
+}
+
+#[test]
+fn fos_7tr81_over_limit_client_is_refused_and_slot_reclaimed() {
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::server::{
+        MAX_CONCURRENT_CLIENTS_LIMIT, ServeOptions, SocketRequest, send_client_request,
+        serve_unix_socket_with_options,
+    };
+    use std::os::unix::net::UnixStream;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::time::{Duration, Instant};
+
+    let img = CleanupFile(temp_img("over-limit"));
+    let sock = CleanupFile(temp_sock("limit"));
+    drop(Ext4Volume::create_file(&img.0, 64, "LIMIT").expect("format ext4"));
+
+    // Invalid configured bounds (0 and > MAX_CONCURRENT_CLIENTS_LIMIT) fail closed before bind.
+    let mut bad_zero = ServeOptions::default_for_mount(1);
+    bad_zero.max_concurrent_clients = 0;
+    assert!(serve_unix_socket_with_options(&img.0, &sock.0, bad_zero).is_err());
+    assert!(!sock.0.exists());
+
+    let mut bad_high = ServeOptions::default_for_mount(1);
+    bad_high.max_concurrent_clients = MAX_CONCURRENT_CLIENTS_LIMIT + 1;
+    assert!(serve_unix_socket_with_options(&img.0, &sock.0, bad_high).is_err());
+    assert!(!sock.0.exists());
+
+    let mut opts = ServeOptions::default_for_mount(1);
+    opts.max_concurrent_clients = 2;
+
+    std::thread::scope(|scope| {
+        let img_ref = &img.0;
+        let sock_ref = &sock.0;
+        let server = scope.spawn(move || serve_unix_socket_with_options(img_ref, sock_ref, opts));
+        wait_for_socket_ready(sock_ref, &server);
+
+        let silent1 = UnixStream::connect(sock_ref).expect("silent1");
+        let silent2 = UnixStream::connect(sock_ref).expect("silent2");
+        let mut holders = (Some(silent1), Some(silent2));
+
+        let body_res = catch_unwind(AssertUnwindSafe(|| {
+            // Both slots are occupied by silent1 and silent2 (enqueued in FIFO order before ping).
+            // A 3rd client MUST be immediately refused with SERVER_BUSY.
+            let t_refuse = Instant::now();
+            let busy = send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "ping".to_owned(),
+                    client_id: "third".to_owned(),
+                    mount_gen: Some(1),
+                    ..SocketRequest::default()
+                },
+            )
+            .expect("third client gets typed refusal");
+            assert!(
+                busy.contains("\"ok\":false") && busy.contains("\"code\":\"SERVER_BUSY\""),
+                "expected SERVER_BUSY over limit, got: {busy}"
+            );
+            assert!(
+                t_refuse.elapsed() < Duration::from_secs(5),
+                "over-limit refusal stalled: {:?}",
+                t_refuse.elapsed()
+            );
+
+            // Closing one silent peer releases its slot so a new client succeeds while silent2 remains open.
+            holders.0 = None;
+            let reclaim_deadline = Instant::now() + Duration::from_secs(3);
+            let mut reclaimed = false;
+            while Instant::now() < reclaim_deadline {
+                let rep = send_client_request(
+                    sock_ref,
+                    &SocketRequest {
+                        op: "ping".to_owned(),
+                        client_id: "reclaim".to_owned(),
+                        mount_gen: Some(1),
+                        ..SocketRequest::default()
+                    },
+                )
+                .expect("ping after slot release");
+                if rep.contains("\"ok\":true") {
+                    reclaimed = true;
+                    break;
+                }
+                assert!(
+                    rep.contains("\"code\":\"SERVER_BUSY\""),
+                    "unexpected reply while waiting for slot release: {rep}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(reclaimed, "freed client slot was not reclaimed");
+
+            // Shutdown succeeds via the freed slot even while silent2 stays connected and silent.
+            let t_sd = Instant::now();
+            let sd = send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "shutdown".to_owned(),
+                    client_id: "admin".to_owned(),
+                    mount_gen: Some(1),
+                    ..SocketRequest::default()
+                },
+            )
+            .expect("shutdown via freed slot");
+            assert!(sd.contains("\"ok\":true"), "shutdown failed: {sd}");
+            t_sd
+        }));
+
+        if body_res.is_err() {
+            holders.0 = None;
+            holders.1 = None;
+            for _ in 0..50 {
+                match send_client_request(
+                    sock_ref,
+                    &SocketRequest {
+                        op: "shutdown".to_owned(),
+                        client_id: "admin".to_owned(),
+                        mount_gen: Some(1),
+                        ..SocketRequest::default()
+                    },
+                ) {
+                    Ok(rep) if rep.contains("\"code\":\"SERVER_BUSY\"") => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let srv_res = server.join().expect("join server");
+        drop(holders);
+        let t_sd = match body_res {
+            Ok(t) => t,
+            Err(payload) => resume_unwind(payload),
+        };
+        srv_res.expect("serve returned clean Ok(())");
+        assert!(
+            t_sd.elapsed() < Duration::from_secs(5),
+            "shutdown with remaining silent peer exceeded bound: {:?}",
+            t_sd.elapsed()
+        );
+    });
+}
+
+#[test]
+fn fos_7tr81_two_concurrent_writers_to_same_file_yield_one_serial_result() {
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::server::{
+        ServeOptions, SocketRequest, decode_hex, encode_hex, extract_json_string_field,
+        send_client_request, serve_unix_socket_with_options,
+    };
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::Barrier;
+
+    let img = CleanupFile(temp_img("concurrent-writers"));
+    let sock = CleanupFile(temp_sock("race"));
+    drop(Ext4Volume::create_file(&img.0, 128, "SERIAL").expect("format ext4"));
+
+    // Two distinct multi-block (2 * 4 KiB) payloads so any torn or interleaved write is caught.
+    let payload_a = vec![b'A'; 8192];
+    let payload_b = vec![b'B'; 8192];
+    let hex_a = encode_hex(&payload_a);
+    let hex_b = encode_hex(&payload_b);
+
+    std::thread::scope(|scope| {
+        let img_ref = &img.0;
+        let sock_ref = &sock.0;
+        let server = scope.spawn(move || {
+            serve_unix_socket_with_options(img_ref, sock_ref, ServeOptions::default_for_mount(1))
+        });
+        wait_for_socket_ready(sock_ref, &server);
+
+        let body_res = catch_unwind(AssertUnwindSafe(|| {
+            for round in 0..8usize {
+                let barrier = Barrier::new(2);
+                let (res_a, res_b) = std::thread::scope(|pair| {
+                    let b_ref = &barrier;
+                    let hex_a_ref = &hex_a;
+                    let hex_b_ref = &hex_b;
+                    let t_a = pair.spawn(move || {
+                        b_ref.wait();
+                        send_client_request(
+                            sock_ref,
+                            &SocketRequest {
+                                op: "write".to_owned(),
+                                client_id: "writer-a".to_owned(),
+                                mount_gen: Some(1),
+                                op_id: Some(format!("a-{round}")),
+                                path: Some("/contested.bin".to_owned()),
+                                data_hex: Some(hex_a_ref.clone()),
+                                ..SocketRequest::default()
+                            },
+                        )
+                    });
+                    let t_b = pair.spawn(move || {
+                        b_ref.wait();
+                        send_client_request(
+                            sock_ref,
+                            &SocketRequest {
+                                op: "write".to_owned(),
+                                client_id: "writer-b".to_owned(),
+                                mount_gen: Some(1),
+                                op_id: Some(format!("b-{round}")),
+                                path: Some("/contested.bin".to_owned()),
+                                data_hex: Some(hex_b_ref.clone()),
+                                ..SocketRequest::default()
+                            },
+                        )
+                    });
+                    (t_a.join().expect("writer a"), t_b.join().expect("writer b"))
+                });
+                let rep_a = res_a.expect("writer-a reply");
+                let rep_b = res_b.expect("writer-b reply");
+                assert!(rep_a.contains("\"ok\":true"), "round {round} a: {rep_a}");
+                assert!(rep_b.contains("\"ok\":true"), "round {round} b: {rep_b}");
+
+                let cat = send_client_request(
+                    sock_ref,
+                    &SocketRequest {
+                        op: "cat".to_owned(),
+                        client_id: "reader".to_owned(),
+                        mount_gen: Some(1),
+                        path: Some("/contested.bin".to_owned()),
+                        ..SocketRequest::default()
+                    },
+                )
+                .expect("cat contested");
+                let hex = extract_json_string_field(&cat, "data_hex").expect("data_hex");
+                let observed = decode_hex(&hex).expect("decode hex");
+                assert!(
+                    observed == payload_a || observed == payload_b,
+                    "round {round} observed mixed/corrupt payload of len {}",
+                    observed.len()
+                );
+
+                let chk = send_client_request(
+                    sock_ref,
+                    &SocketRequest {
+                        op: "check".to_owned(),
+                        client_id: "reader".to_owned(),
+                        mount_gen: Some(1),
+                        ..SocketRequest::default()
+                    },
+                )
+                .expect("check");
+                assert!(chk.contains("\"valid\":true"), "round {round} check: {chk}");
+            }
+        }));
+
+        let sd = send_client_request(
+            sock_ref,
+            &SocketRequest {
+                op: "shutdown".to_owned(),
+                client_id: "admin".to_owned(),
+                mount_gen: Some(1),
+                ..SocketRequest::default()
+            },
+        );
+        let srv_res = server.join().expect("join server");
+        if let Err(payload) = body_res {
+            resume_unwind(payload);
+        }
+        assert!(sd.expect("shutdown").contains("\"ok\":true"));
+        srv_res.expect("serve returned clean Ok(())");
+    });
+
+    let reopened = Ext4Volume::open_file(&img.0).expect("reopen after concurrent writes");
+    assert!(reopened.fsck_validate().expect("fsck").valid);
+    let persisted = reopened
+        .read_file("/contested.bin")
+        .expect("read persisted");
+    assert!(persisted == payload_a || persisted == payload_b);
+}
+
+#[test]
+fn fos_7tr81_shutdown_is_bounded_with_slow_reader_on_large_reply() {
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::server::{
+        ServeOptions, SocketRequest, encode_request_json, send_client_request,
+        serve_unix_socket_with_options,
+    };
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let img = CleanupFile(temp_img("slow-reader-sd"));
+    let sock = CleanupFile(temp_sock("slowsd"));
+    let mut vol = Ext4Volume::create_file(&img.0, 512, "SLOWSD").expect("format ext4");
+    let big = vec![0xCDu8; 1024 * 1024];
+    vol.write_file("/big.bin", &big).expect("seed 1 MiB file");
+    drop(vol);
+
+    let stop_trickle = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let img_ref = &img.0;
+        let sock_ref = &sock.0;
+        let stop_trickle_ref = &stop_trickle;
+        let server = scope.spawn(move || {
+            serve_unix_socket_with_options(img_ref, sock_ref, ServeOptions::default_for_mount(1))
+        });
+        wait_for_socket_ready(sock_ref, &server);
+
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let slow_reader = scope.spawn(move || {
+            let mut stream = UnixStream::connect(sock_ref).expect("connect slow reader");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set timeout");
+            let req = encode_request_json(&SocketRequest {
+                op: "cat".to_owned(),
+                client_id: "slow-reader".to_owned(),
+                mount_gen: Some(1),
+                path: Some("/big.bin".to_owned()),
+                ..SocketRequest::default()
+            });
+            stream.write_all(req.as_bytes()).expect("write req");
+            stream.write_all(b"\n").expect("write nl");
+            stream.flush().expect("flush req");
+
+            let mut buf = [0u8; 4096];
+            let first = stream.read(&mut buf[..64]).expect("initial reply bytes");
+            assert!(first > 0, "expected reply to start streaming");
+            let mut total = first;
+            let _ = started_tx.send(());
+
+            loop {
+                if !stop_trickle_ref.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                    Err(e) => panic!("unexpected slow-reader read error: {e}"),
+                }
+            }
+            total
+        });
+
+        let body_res = catch_unwind(AssertUnwindSafe(|| {
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("slow reader began reading");
+            let t_sd = Instant::now();
+            let sd = send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "shutdown".to_owned(),
+                    client_id: "admin".to_owned(),
+                    mount_gen: Some(1),
+                    ..SocketRequest::default()
+                },
+            )
+            .expect("shutdown while slow reader trickles");
+            assert!(sd.contains("\"ok\":true"), "shutdown failed: {sd}");
+            t_sd
+        }));
+
+        if body_res.is_err() {
+            stop_trickle.store(true, Ordering::Release);
+            let _ = send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "shutdown".to_owned(),
+                    client_id: "admin".to_owned(),
+                    mount_gen: Some(1),
+                    ..SocketRequest::default()
+                },
+            );
+        }
+        let srv_res = server.join().expect("join server");
+        stop_trickle.store(true, Ordering::Release);
+        let received = slow_reader.join().expect("join slow reader");
+        let t_sd = match body_res {
+            Ok(t) => t,
+            Err(payload) => resume_unwind(payload),
+        };
+        srv_res.expect("serve returned clean Ok(())");
+        assert!(
+            t_sd.elapsed() < Duration::from_secs(5),
+            "shutdown with slow reader exceeded bound: {:?}",
+            t_sd.elapsed()
+        );
+        assert!(
+            received < big.len() * 2,
+            "slow reader should have been cut off before receiving full 2 MiB reply (got {received})"
+        );
+    });
+}
+
+#[test]
+fn fos_7tr81_over_limit_1mib_request_200_times_receives_server_busy() {
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::server::{
+        ServeOptions, SocketRequest, encode_hex, send_client_request,
+        serve_unix_socket_with_options,
+    };
+    use std::os::unix::net::UnixStream;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::time::Duration;
+
+    let img = CleanupFile(temp_img("busy-1mib"));
+    let sock = CleanupFile(temp_sock("busy1m"));
+    drop(Ext4Volume::create_file(&img.0, 64, "BUSY1M").expect("format ext4"));
+
+    let mut opts = ServeOptions::default_for_mount(1);
+    opts.max_concurrent_clients = 2;
+
+    // 1 MiB of file data (2 MiB hex wire frame, far exceeding kernel Unix socket buffers).
+    let large_req = SocketRequest {
+        op: "write".to_owned(),
+        client_id: "over-limit-1mib".to_owned(),
+        mount_gen: Some(1),
+        path: Some("/big.bin".to_owned()),
+        data_hex: Some(encode_hex(&vec![0x5Au8; 1024 * 1024])),
+        ..SocketRequest::default()
+    };
+
+    std::thread::scope(|scope| {
+        let img_ref = &img.0;
+        let sock_ref = &sock.0;
+        let server = scope.spawn(move || serve_unix_socket_with_options(img_ref, sock_ref, opts));
+        wait_for_socket_ready(sock_ref, &server);
+
+        let silent1 = UnixStream::connect(sock_ref).expect("silent1");
+        let silent2 = UnixStream::connect(sock_ref).expect("silent2");
+        let mut holders = (Some(silent1), Some(silent2));
+
+        let body_res = catch_unwind(AssertUnwindSafe(|| {
+            for iter in 0..200usize {
+                let rep = send_client_request(sock_ref, &large_req).unwrap_or_else(|e| {
+                    panic!("iter {iter}/200 lost SERVER_BUSY to connection error: {e}")
+                });
+                assert!(
+                    rep.contains("\"ok\":false") && rep.contains("\"code\":\"SERVER_BUSY\""),
+                    "iter {iter}/200 expected SERVER_BUSY, got: {rep}"
+                );
+            }
+        }));
+
+        holders.0 = None;
+        for _ in 0..100 {
+            match send_client_request(
+                sock_ref,
+                &SocketRequest {
+                    op: "shutdown".to_owned(),
+                    client_id: "admin".to_owned(),
+                    mount_gen: Some(1),
+                    ..SocketRequest::default()
+                },
+            ) {
+                Ok(rep) if rep.contains("\"code\":\"SERVER_BUSY\"") => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(rep) => {
+                    assert!(rep.contains("\"ok\":true"), "shutdown failed: {rep}");
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let srv_res = server.join().expect("join server");
+        drop(holders);
+        if let Err(payload) = body_res {
+            resume_unwind(payload);
+        }
+        srv_res.expect("serve returned clean Ok(())");
+    });
+}
+
+#[test]
+fn fos_7tr81_1000_sequential_pings_complete_without_accept_polling_delay() {
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::server::{
+        ServeOptions, SocketRequest, send_client_request, serve_unix_socket_with_options,
+    };
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::time::{Duration, Instant};
+
+    let img = CleanupFile(temp_img("seq-pings"));
+    let sock = CleanupFile(temp_sock("pings"));
+    drop(Ext4Volume::create_file(&img.0, 64, "PINGS").expect("format ext4"));
+
+    std::thread::scope(|scope| {
+        let img_ref = &img.0;
+        let sock_ref = &sock.0;
+        let server = scope.spawn(move || {
+            serve_unix_socket_with_options(img_ref, sock_ref, ServeOptions::default_for_mount(1))
+        });
+        wait_for_socket_ready(sock_ref, &server);
+
+        let body_res = catch_unwind(AssertUnwindSafe(|| {
+            let ping_req = SocketRequest {
+                op: "ping".to_owned(),
+                client_id: "pinger".to_owned(),
+                mount_gen: Some(1),
+                ..SocketRequest::default()
+            };
+            let t0 = Instant::now();
+            for iter in 0..1000usize {
+                let rep = send_client_request(sock_ref, &ping_req)
+                    .unwrap_or_else(|e| panic!("ping {iter} failed: {e}"));
+                assert!(rep.contains("\"ok\":true"), "ping {iter} bad reply: {rep}");
+            }
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "1000 sequential pings took {elapsed:?} (accept loop must block, not poll)"
+            );
+        }));
+
+        let sd = send_client_request(
+            sock_ref,
+            &SocketRequest {
+                op: "shutdown".to_owned(),
+                client_id: "admin".to_owned(),
+                mount_gen: Some(1),
+                ..SocketRequest::default()
+            },
+        );
+        let srv_res = server.join().expect("join server");
+        if let Err(payload) = body_res {
+            resume_unwind(payload);
+        }
+        assert!(sd.expect("shutdown").contains("\"ok\":true"));
+        srv_res.expect("serve returned clean Ok(())");
+    });
 }

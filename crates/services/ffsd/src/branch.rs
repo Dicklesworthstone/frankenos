@@ -197,6 +197,7 @@ pub struct MergeResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistedBranchImage {
     pub stack_generation: u64,
+    pub origin_base: BaseLayer,
     pub base: BaseLayer,
     pub next_v_ino: u64,
     pub origin_index: BTreeMap<u64, u64>,
@@ -212,6 +213,7 @@ pub struct PersistedBranchImage {
 
 #[derive(Clone, Debug)]
 pub struct BranchStack {
+    origin_base: BaseLayer,
     base: BaseLayer,
     next_v_ino: u64,
     /// Persistent origin map `lower_ino -> stable v_ino` (internal; excluded from visible `nlink`!).
@@ -244,6 +246,7 @@ impl BranchStack {
             next_v_ino += 1;
         }
         let mut stack = Self {
+            origin_base: base.clone(),
             base,
             next_v_ino,
             origin_index,
@@ -276,6 +279,7 @@ impl BranchStack {
             .filter_map(|n| n.data.as_ref().map(|d| d.len() as u64))
             .sum();
         let mut stack = Self {
+            origin_base: img.origin_base.clone(),
             base: img.base.clone(),
             next_v_ino: img.next_v_ino,
             origin_index: img.origin_index.clone(),
@@ -306,6 +310,7 @@ impl BranchStack {
     pub fn export_persisted(&self) -> PersistedBranchImage {
         PersistedBranchImage {
             stack_generation: self.stack_generation,
+            origin_base: self.origin_base.clone(),
             base: self.base.clone(),
             next_v_ino: self.next_v_ino,
             origin_index: self.origin_index.clone(),
@@ -1035,19 +1040,21 @@ impl BranchStack {
     }
 }
 
-/// Incremental 3-way merge of two branches over a shared frozen base (`fos-hfox`).
-pub fn three_way_merge(left: &BranchStack, right: &BranchStack) -> MergeResult {
-    let base_vis: BTreeMap<String, (u32, Vec<u8>)> = left
-        .base
-        .links
+fn base_visible_files(base: &BaseLayer) -> BTreeMap<String, (u32, Vec<u8>)> {
+    base.links
         .iter()
         .filter_map(|(p, lino)| {
-            left.base
-                .inodes
+            base.inodes
                 .get(lino)
                 .map(|n| (p.clone(), (n.mode, n.data.clone())))
         })
-        .collect();
+        .collect()
+}
+
+/// Incremental 3-way merge of two branches over a shared frozen base (`fos-hfox`).
+/// Preserves the original frozen base across compaction/remount and flags divergent
+/// paths as conflicts when the two branches do not share a common origin base.
+pub fn three_way_merge(left: &BranchStack, right: &BranchStack) -> MergeResult {
     let left_vis: BTreeMap<String, (u32, Vec<u8>)> = left
         .visible_namespace()
         .into_iter()
@@ -1059,12 +1066,48 @@ pub fn three_way_merge(left: &BranchStack, right: &BranchStack) -> MergeResult {
         .map(|(p, (_, m, d))| (p, (m, d)))
         .collect();
 
-    let mut changed: BTreeSet<String> = BTreeSet::new();
-    for d in left.incremental_diff() {
-        changed.insert(d.path);
+    if left.origin_base != right.origin_base {
+        let mut merged = BTreeMap::new();
+        let mut conflicts = Vec::new();
+        let all_paths: BTreeSet<&String> = left_vis.keys().chain(right_vis.keys()).collect();
+        for path in all_paths {
+            match (left_vis.get(path), right_vis.get(path)) {
+                (Some(lv), Some(rv)) if lv == rv => {
+                    merged.insert(path.clone(), lv.clone());
+                }
+                _ => {
+                    conflicts.push(MergeConflict {
+                        path: path.clone(),
+                        reason: "branches do not share a common frozen base",
+                    });
+                }
+            }
+        }
+        return MergeResult {
+            merged_files: merged,
+            clean_left_paths: Vec::new(),
+            clean_right_paths: Vec::new(),
+            conflicts,
+        };
     }
-    for d in right.incremental_diff() {
-        changed.insert(d.path);
+
+    let base_vis = base_visible_files(&left.origin_base);
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    if left.base == left.origin_base && right.base == right.origin_base {
+        for d in left.incremental_diff() {
+            changed.insert(d.path);
+        }
+        for d in right.incremental_diff() {
+            changed.insert(d.path);
+        }
+    } else {
+        for p in base_vis
+            .keys()
+            .chain(left_vis.keys())
+            .chain(right_vis.keys())
+        {
+            changed.insert(p.clone());
+        }
     }
 
     let mut merged = base_vis.clone();
@@ -1129,5 +1172,85 @@ pub fn three_way_merge(left: &BranchStack, right: &BranchStack) -> MergeResult {
         clean_left_paths: clean_left,
         clean_right_paths: clean_right,
         conflicts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_way_merge_preserves_compacted_edits_and_detects_conflicts_both_directions() {
+        let mut base = BaseLayer::new();
+        base.add_file("shared.txt", 1, 0o644, b"BASE");
+        base.add_file("keep.txt", 2, 0o644, b"BASE-KEEP");
+
+        let mut left = BranchStack::from_frozen_base(base.clone(), 1 << 20);
+        let mut right = BranchStack::from_frozen_base(base, 1 << 20);
+
+        left.create_file("a.txt", 0o644, b"LEFT-A")
+            .expect("left create a.txt");
+        left.write_at("shared.txt", 0, b"LEFT-SHARED")
+            .expect("left edit shared.txt");
+        left.unlink("keep.txt").expect("left delete keep.txt");
+
+        let compacted = left.compact(false).expect("compact left");
+        let left_remounted = BranchStack::remount_from_persisted(compacted, 1 << 20);
+
+        right
+            .write_at("shared.txt", 0, b"RIGHT-SHARED")
+            .expect("right edit shared.txt");
+        right
+            .create_file("b.txt", 0o644, b"RIGHT-B")
+            .expect("right create b.txt");
+
+        for (label, merged) in [
+            ("left-right", three_way_merge(&left_remounted, &right)),
+            ("right-left", three_way_merge(&right, &left_remounted)),
+        ] {
+            assert!(
+                merged.conflicts.iter().any(|c| c.path == "shared.txt"),
+                "{label}: compacted edit conflict on shared.txt was missed: {:?}",
+                merged.conflicts
+            );
+            assert_eq!(
+                merged.merged_files.get("a.txt").map(|(_, d)| d.as_slice()),
+                Some(b"LEFT-A".as_slice()),
+                "{label}: compacted file a.txt was silently dropped"
+            );
+            assert_eq!(
+                merged.merged_files.get("b.txt").map(|(_, d)| d.as_slice()),
+                Some(b"RIGHT-B".as_slice()),
+                "{label}: right file b.txt was silently dropped"
+            );
+            assert!(
+                !merged.merged_files.contains_key("keep.txt"),
+                "{label}: compacted deletion of keep.txt was silently resurrected"
+            );
+        }
+    }
+
+    #[test]
+    fn three_way_merge_flags_conflicts_across_unrelated_bases() {
+        let mut base1 = BaseLayer::new();
+        base1.add_file("both.txt", 1, 0o644, b"V1");
+        base1.add_file("only1.txt", 2, 0o644, b"ONE");
+
+        let mut base2 = BaseLayer::new();
+        base2.add_file("both.txt", 1, 0o644, b"V2");
+        base2.add_file("only2.txt", 2, 0o644, b"TWO");
+
+        let left = BranchStack::from_frozen_base(base1, 1 << 20);
+        let right = BranchStack::from_frozen_base(base2, 1 << 20);
+        let merged = three_way_merge(&left, &right);
+        let conflict_paths: BTreeSet<&str> =
+            merged.conflicts.iter().map(|c| c.path.as_str()).collect();
+        for p in ["both.txt", "only1.txt", "only2.txt"] {
+            assert!(
+                conflict_paths.contains(p),
+                "unrelated bases must conflict on `{p}`, got: {:?}",
+                merged.conflicts
+            );
+        }
     }
 }

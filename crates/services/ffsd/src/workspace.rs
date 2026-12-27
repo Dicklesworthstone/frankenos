@@ -962,3 +962,69 @@ pub fn run_agt07_integrated() -> Result<String, crate::device::FfsdError> {
         reg.target_head_digest()
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_base() -> BTreeMap<String, (u32, Vec<u8>)> {
+        let mut base = BTreeMap::new();
+        base.insert("src/lib.rs".into(), (0o644, b"pub fn orig() {}\n".to_vec()));
+        base
+    }
+
+    fn test_checks() -> BTreeSet<String> {
+        let mut checks = BTreeSet::new();
+        checks.insert("unit".to_string());
+        checks
+    }
+
+    #[test]
+    fn merge_queue_region_promotes_checked_proposal_after_author_closes_workspace() {
+        let mut reg = WorkspaceRegistry::new("repo/main", test_base(), "owner:main", test_checks());
+        reg.fork_workspace("ws-author", 10, 101, 65_536)
+            .expect("fork author workspace");
+        let checked_bytes = b"pub fn checked_by_queue() {}\n";
+        reg.workspace_mut("ws-author")
+            .expect("ws-author")
+            .branch
+            .write_at("src/lib.rs", 0, checked_bytes)
+            .expect("author edit");
+        reg.propose_merge("p-queue-1", "ws-author")
+            .expect("author propose");
+        reg.run_checks("p-queue-1", test_checks(), false)
+            .expect("checks pass");
+
+        // Author closes workspace (handing branch off for sealing) before the merge queue lands it.
+        reg.close_workspace_with_stalled_seal("ws-author", "seal-author-1", 64)
+            .expect("close author workspace");
+        let head_before = reg.target_head_digest().to_string();
+
+        // Region B (merge queue) without a live lease on `repo/main/**` is refused and head stays put.
+        let wrong_lease = reg
+            .fencer_mut()
+            .acquire_lease("s-other", "k-other", 20, 202, "other/target/**", 100)
+            .expect("wrong target lease");
+        let refused = reg
+            .promote_proposal("p-queue-1", wrong_lease.token, 20, 202, None)
+            .expect_err("merge queue without target lease must be refused");
+        assert!(
+            matches!(refused, WorkspaceError::LeaseFenceRefused(_)),
+            "expected LeaseFenceRefused, got: {refused:?}"
+        );
+        assert_eq!(reg.target_head_digest(), head_before);
+        assert_eq!(reg.target_files()["src/lib.rs"].1, b"pub fn orig() {}\n");
+
+        // Region B with a live lease on `repo/main/**` promotes the checked proposal cleanly.
+        let queue_lease = reg
+            .fencer_mut()
+            .acquire_lease("s-queue", "k-queue", 20, 202, "repo/main/**", 100)
+            .expect("queue lease");
+        let rec = reg
+            .promote_proposal("p-queue-1", queue_lease.token, 20, 202, None)
+            .expect("merge queue with target lease must promote checked proposal");
+        assert_ne!(rec.new_target_head, head_before);
+        assert_eq!(reg.target_head_digest(), rec.new_target_head);
+        assert_eq!(reg.target_files()["src/lib.rs"].1, checked_bytes);
+    }
+}

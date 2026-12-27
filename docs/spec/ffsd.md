@@ -50,6 +50,12 @@
   * A change larger than the journal takes in one transaction: refused before anything is staged for publication.
   * A published change that cannot be applied, or whose journal boundary fails: the outcome of that request is unknown. The volume stops: it refuses every further operation, also reads, until the image is opened again, because a restart may take back what a reader would see. The client reads its answer from the reopened image.
   * A name in the root that belongs to the library (`.ffs-publication`): absent from listings, and refused as a path.
+* **Local volume without a journal (`Ext4Volume`):** After a crash between flushes a volume without a journal can have wrong bitmaps or counters, and opening it for writing refuses it until it is repaired with `e2fsck`. Moving a directory to another parent keeps a name alive across its four flushes, and a crash mid-move leaves the volume refused until repaired. If a `sync` fails, that request answers `OUTCOME_UNKNOWN`; the volume stops and refuses every further read, write, check, and sync, also at `shutdown`, with `OUTCOME_UNKNOWN` without writing again, so the client reads its answer from the reopened image.
+* **Socket server (`ffsd serve`):** It serves up to `--max-clients` connections at a time (1 to 256, default 16) and runs their requests on the volume one after another. A connection carries one request. The whole request has to arrive within 30 seconds, otherwise the answer is `IO_TIMEOUT`.
+  * Every place is taken: `SERVER_BUSY`. The request did not run and may be sent again.
+  * The server is ending: `SERVER_SHUTTING_DOWN`. The request did not run.
+  * A field exceeds its length limit (`client_id` or `target_client` over 256 bytes, `op_id` over 512 bytes, `path`, `dst`, or `reason` over 4096 bytes): `BAD_REQUEST`. Nothing changed and the request did not run.
+  * A request panics: `OUTCOME_UNKNOWN`. The server then ends with an error, because its state in memory can no longer be trusted. The client reads its answer from the reopened image.
 
 ## Nerve interface
 
