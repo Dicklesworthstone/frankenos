@@ -234,13 +234,67 @@ pub fn verify_anchor(
     }
 }
 
-/// Deterministic allowance spend ledger replayed strictly from Witness `OpCommit` records (`fos-c42v`).
+/// Observed outcome of an unresolved allowance intent (`fos-c42v`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllowanceOutcome {
+    /// Confirmed actual consumption (`0` releases the reservation when the
+    /// effect did not run; `1..=intent_units` records partial or full spend).
+    Settled { actual_units: u64 },
+    /// Outcome could not be confirmed; reserved units stay counted as used.
+    Unknown,
+}
+
+/// Who attests the observed outcome when settling an unresolved allowance intent (`fos-c42v`).
+/// The spender itself may only confirm full consumption; reducing or releasing reserved
+/// units requires an independent operator or effect broker principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AllowanceSettler {
+    /// The spending principal itself; may only settle for the full reserved units.
+    Spender(String),
+    /// An independent operator principal authorized to attest observed consumption.
+    Operator(String),
+    /// An independent broker that carried out (or observed non-execution of) the effect.
+    Broker(String),
+}
+
+impl AllowanceSettler {
+    pub fn principal(&self) -> &str {
+        match self {
+            Self::Spender(p) | Self::Operator(p) | Self::Broker(p) => p,
+        }
+    }
+
+    pub fn role_str(&self) -> &'static str {
+        match self {
+            Self::Spender(_) => "spender",
+            Self::Operator(_) => "operator",
+            Self::Broker(_) => "broker",
+        }
+    }
+
+    fn may_reduce_reservation(&self, intent_principal: &str) -> bool {
+        match self {
+            Self::Spender(_) => false,
+            Self::Operator(p) | Self::Broker(p) => !p.is_empty() && p != intent_principal,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SettledRecord {
+    intent_principal: String,
+    settled_by: String,
+    settled_by_role: String,
+    units: u64,
+}
+
+/// Deterministic allowance spend ledger replayed strictly from Witness `OpIntent`/`OpCommit` records (`fos-c42v`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllowanceLedger {
     pub granted_units: u64,
     pub spent_units: u64,
     pub settled_ops: BTreeSet<String>,
-    settled_details: BTreeMap<String, (String, u64)>,
+    settled_details: BTreeMap<String, SettledRecord>,
     pending_intents: BTreeMap<String, (String, u64)>,
 }
 
@@ -249,11 +303,11 @@ impl AllowanceLedger {
         let mut spent = 0u64;
         let mut settled = BTreeSet::new();
         let mut settled_details = BTreeMap::new();
-        let mut pending_intents = BTreeMap::new();
+        let mut pending_intents: BTreeMap<String, (String, u64)> = BTreeMap::new();
         for rec in records {
-            if rec.payload.get("method").and_then(JsonValue::as_str) != Some("allowance.spend") {
+            let Some(method) = rec.payload.get("method").and_then(JsonValue::as_str) else {
                 continue;
-            }
+            };
             let Some(units) = rec
                 .payload
                 .get("allowance_units")
@@ -261,19 +315,113 @@ impl AllowanceLedger {
             else {
                 continue;
             };
-            if units == 0 {
-                continue;
-            }
-            match rec.kind {
-                WitnessKind::OpIntent if !settled.contains(&rec.op_id) => {
+            match (rec.kind, method) {
+                (WitnessKind::OpIntent, "allowance.spend")
+                    if units > 0 && !settled.contains(&rec.op_id) =>
+                {
                     pending_intents
                         .entry(rec.op_id.clone())
                         .or_insert_with(|| (rec.principal.clone(), units));
                 }
-                WitnessKind::OpCommit if settled.insert(rec.op_id.clone()) => {
+                (WitnessKind::OpCommit, "allowance.spend") if !settled.contains(&rec.op_id) => {
+                    if let Some((intent_principal, intent_units)) =
+                        pending_intents.get(&rec.op_id).cloned()
+                    {
+                        if intent_principal != rec.principal || units == 0 {
+                            continue;
+                        }
+                        let charged = units.max(intent_units);
+                        pending_intents.remove(&rec.op_id);
+                        settled.insert(rec.op_id.clone());
+                        spent = spent.saturating_add(charged);
+                        settled_details.insert(
+                            rec.op_id.clone(),
+                            SettledRecord {
+                                intent_principal,
+                                settled_by: rec.principal.clone(),
+                                settled_by_role: "spender".to_string(),
+                                units: charged,
+                            },
+                        );
+                    } else if units > 0
+                        && rec.payload.get("settled").and_then(JsonValue::as_bool) != Some(true)
+                    {
+                        settled.insert(rec.op_id.clone());
+                        spent = spent.saturating_add(units);
+                        settled_details.insert(
+                            rec.op_id.clone(),
+                            SettledRecord {
+                                intent_principal: rec.principal.clone(),
+                                settled_by: rec.principal.clone(),
+                                settled_by_role: "spender".to_string(),
+                                units,
+                            },
+                        );
+                    }
+                }
+                (WitnessKind::OpCommit, "allowance.settle") => {
+                    if rec.payload.get("settled").and_then(JsonValue::as_bool) != Some(true) {
+                        continue;
+                    }
+                    let Some(target_op_id) =
+                        rec.payload.get("target_op_id").and_then(JsonValue::as_str)
+                    else {
+                        continue;
+                    };
+                    if settled.contains(target_op_id) {
+                        continue;
+                    }
+                    let Some((intent_principal, intent_units)) =
+                        pending_intents.get(target_op_id).cloned()
+                    else {
+                        continue;
+                    };
+                    let Some(settled_by) =
+                        rec.payload.get("settled_by").and_then(JsonValue::as_str)
+                    else {
+                        continue;
+                    };
+                    let Some(role) = rec
+                        .payload
+                        .get("settled_by_role")
+                        .and_then(JsonValue::as_str)
+                    else {
+                        continue;
+                    };
+                    let Some(rec_intent_principal) = rec
+                        .payload
+                        .get("intent_principal")
+                        .and_then(JsonValue::as_str)
+                    else {
+                        continue;
+                    };
+                    if settled_by.is_empty()
+                        || settled_by != rec.principal
+                        || rec_intent_principal != intent_principal
+                        || units > intent_units
+                    {
+                        continue;
+                    }
+                    let authorized = match role {
+                        "spender" => rec.principal == intent_principal && units == intent_units,
+                        "operator" | "broker" => rec.principal != intent_principal,
+                        _ => false,
+                    };
+                    if !authorized {
+                        continue;
+                    }
+                    pending_intents.remove(target_op_id);
+                    settled.insert(target_op_id.to_string());
                     spent = spent.saturating_add(units);
-                    pending_intents.remove(&rec.op_id);
-                    settled_details.insert(rec.op_id.clone(), (rec.principal.clone(), units));
+                    settled_details.insert(
+                        target_op_id.to_string(),
+                        SettledRecord {
+                            intent_principal,
+                            settled_by: rec.principal.clone(),
+                            settled_by_role: role.to_string(),
+                            units,
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -287,8 +435,129 @@ impl AllowanceLedger {
         }
     }
 
+    pub fn pending_units(&self) -> u64 {
+        self.pending_intents
+            .values()
+            .fold(0u64, |acc, &(_, units)| acc.saturating_add(units))
+    }
+
     pub fn remaining(&self) -> u64 {
-        self.granted_units.saturating_sub(self.spent_units)
+        self.granted_units
+            .saturating_sub(self.spent_units.saturating_add(self.pending_units()))
+    }
+
+    /// Settle an unresolved `allowance.spend` intent with its observed outcome.
+    /// The spending principal (`AllowanceSettler::Spender`) may only settle for the
+    /// full reserved units. Settling for fewer units (including `0` to release an
+    /// unspent reservation) requires an independent `AllowanceSettler::Operator` or
+    /// `AllowanceSettler::Broker`, recorded on the commit and checked identically on
+    /// replay. `AllowanceOutcome::Unknown` leaves the reservation counted as used.
+    pub fn settle(
+        &mut self,
+        witness: &mut HostedWitness,
+        op_id: &str,
+        settler: &AllowanceSettler,
+        outcome: AllowanceOutcome,
+    ) -> Result<u64, PlaneError> {
+        if settler.principal().is_empty() {
+            return Err(PlaneError::InvalidInput(
+                "AllowanceInvalidSettler: settler principal must be non-empty".into(),
+            ));
+        }
+        if let Some(orig) = self.settled_details.get(op_id) {
+            return match outcome {
+                AllowanceOutcome::Settled { actual_units }
+                    if orig.settled_by == settler.principal()
+                        && orig.settled_by_role == settler.role_str()
+                        && orig.units == actual_units =>
+                {
+                    Ok(self.remaining())
+                }
+                _ => Err(PlaneError::InvalidInput(format!(
+                    "AllowanceOpIdConflict: op_id `{op_id}` already settled by `{}` ({}) for {} units",
+                    orig.settled_by, orig.settled_by_role, orig.units
+                ))),
+            };
+        }
+        let Some((intent_principal, intent_units)) = self.pending_intents.get(op_id).cloned()
+        else {
+            return Err(PlaneError::InvalidInput(format!(
+                "AllowanceUnknownIntent: no pending intent for op_id `{op_id}`"
+            )));
+        };
+        match settler {
+            AllowanceSettler::Spender(p) if p != &intent_principal => {
+                return Err(PlaneError::InvalidInput(format!(
+                    "AllowancePrincipalMismatch: pending intent `{op_id}` belongs to `{intent_principal}`, not `{p}`"
+                )));
+            }
+            AllowanceSettler::Operator(p) | AllowanceSettler::Broker(p)
+                if p == &intent_principal =>
+            {
+                return Err(PlaneError::InvalidInput(format!(
+                    "AllowanceSelfReleaseForbidden: `{p}` cannot settle its own pending intent `{op_id}` as {}",
+                    settler.role_str()
+                )));
+            }
+            _ => {}
+        }
+        match outcome {
+            AllowanceOutcome::Unknown => Ok(self.remaining()),
+            AllowanceOutcome::Settled { actual_units } => {
+                if actual_units > intent_units {
+                    return Err(PlaneError::InvalidInput(format!(
+                        "AllowanceSettlementExceedsIntent: op_id `{op_id}` actual_units {actual_units} exceeds reserved {intent_units}"
+                    )));
+                }
+                if actual_units < intent_units && !settler.may_reduce_reservation(&intent_principal)
+                {
+                    return Err(PlaneError::InvalidInput(format!(
+                        "AllowanceSelfReleaseForbidden: spender `{}` may only settle `{op_id}` for the full {intent_units} reserved units; settling for {actual_units} requires an independent operator or effect broker",
+                        settler.principal()
+                    )));
+                }
+                let units_i64 = u64_to_json_i64(actual_units, "allowance_units")?;
+                let next_spent = self
+                    .spent_units
+                    .checked_add(actual_units)
+                    .ok_or_else(|| PlaneError::InvalidInput("spent_units overflow".into()))?;
+                let _ = u64_to_json_i64(next_spent, "spent_units")?;
+                let effect_result = if actual_units == 0 {
+                    "allowance_released"
+                } else {
+                    "allowance_spent"
+                };
+                let settle_op_id = format!("allowance.settle:{op_id}");
+                witness.append(
+                    &settle_op_id,
+                    settler.principal(),
+                    WitnessKind::OpCommit,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("allowance.settle")),
+                        ("target_op_id", JsonValue::str_val(op_id)),
+                        ("allowance_units", JsonValue::Int(units_i64)),
+                        ("intent_principal", JsonValue::str_val(&intent_principal)),
+                        ("settled", JsonValue::Bool(true)),
+                        ("settled_by", JsonValue::str_val(settler.principal())),
+                        ("settled_by_role", JsonValue::str_val(settler.role_str())),
+                        ("effect_result", JsonValue::str_val(effect_result)),
+                    ]),
+                )?;
+                self.pending_intents.remove(op_id);
+                self.spent_units = next_spent;
+                self.settled_ops.insert(op_id.to_string());
+                self.settled_details.insert(
+                    op_id.to_string(),
+                    SettledRecord {
+                        intent_principal,
+                        settled_by: settler.principal().to_string(),
+                        settled_by_role: settler.role_str().to_string(),
+                        units: actual_units,
+                    },
+                );
+                Ok(self.remaining())
+            }
+        }
     }
 
     pub fn spend(
@@ -299,31 +568,78 @@ impl AllowanceLedger {
         units: u64,
         drop_reply: bool,
     ) -> Result<Option<u64>, PlaneError> {
-        if let Some((orig_principal, orig_units)) = self.settled_details.get(op_id) {
-            if orig_principal != principal || *orig_units != units {
+        if let Some(orig) = self.settled_details.get(op_id) {
+            if orig.intent_principal != principal || orig.units != units {
                 return Err(PlaneError::InvalidInput(format!(
                     "AllowanceOpIdConflict: op_id `{op_id}` already settled with different principal or units"
                 )));
             }
             return Ok(Some(self.remaining()));
         }
-        if self.pending_intents.contains_key(op_id) {
+        if let Some((pending_principal, pending_for_op)) = self.pending_intents.get(op_id) {
+            if pending_principal != principal {
+                return Err(PlaneError::InvalidInput(format!(
+                    "AllowanceOpIdConflict: op_id `{op_id}` already pending for another principal"
+                )));
+            }
             return Err(PlaneError::InvalidInput(format!(
-                "AllowanceIntentUnresolved: op_id `{op_id}` has an uncommitted intent"
+                "AllowanceIntentUnresolved: op_id `{op_id}` has an uncommitted intent holding {pending_for_op} pending_units; call settle with its observed outcome"
             )));
         }
-        if units == 0 || units > self.remaining() {
+        if units == 0 {
+            return Err(PlaneError::InvalidInput(
+                "AllowanceInvalidUnits: requested 0 units; spend must request at least 1 unit"
+                    .into(),
+            ));
+        }
+        if units > self.remaining() {
+            let pending = self.pending_units();
+            if pending > 0 {
+                let mut own_ops = Vec::new();
+                let mut other_count = 0usize;
+                let mut other_units = 0u64;
+                for (pending_op_id, (owner, held)) in &self.pending_intents {
+                    if owner == principal {
+                        own_ops.push(pending_op_id.as_str());
+                    } else {
+                        other_count += 1;
+                        other_units = other_units.saturating_add(*held);
+                    }
+                }
+                let detail = match (own_ops.is_empty(), other_count) {
+                    (false, 0) => format!(
+                        "held by pending_units={pending} in unresolved intent(s) [{}]",
+                        own_ops.join(", ")
+                    ),
+                    (false, n) => format!(
+                        "held by pending_units={pending} (own unresolved intent(s) [{}], plus {n} other pending operation(s) holding {other_units} units)",
+                        own_ops.join(", ")
+                    ),
+                    (true, n) => format!(
+                        "held by pending_units={pending} across {n} other pending operation(s)"
+                    ),
+                };
+                return Err(PlaneError::InvalidInput(format!(
+                    "AllowanceExhausted: requested {units}, remaining {}, {detail}",
+                    self.remaining(),
+                )));
+            }
             return Err(PlaneError::InvalidInput(format!(
                 "AllowanceExhausted: requested {units}, remaining {}",
                 self.remaining()
             )));
         }
         let units_i64 = u64_to_json_i64(units, "allowance_units")?;
+        let next_used = self
+            .spent_units
+            .checked_add(self.pending_units())
+            .and_then(|used| used.checked_add(units))
+            .ok_or_else(|| PlaneError::InvalidInput("spent_units overflow".into()))?;
+        let _ = u64_to_json_i64(next_used, "spent_units")?;
         let next_spent = self
             .spent_units
             .checked_add(units)
             .ok_or_else(|| PlaneError::InvalidInput("spent_units overflow".into()))?;
-        let _ = u64_to_json_i64(next_spent, "spent_units")?;
         witness.append(
             op_id,
             principal,
@@ -348,8 +664,15 @@ impl AllowanceLedger {
         self.pending_intents.remove(op_id);
         self.spent_units = next_spent;
         self.settled_ops.insert(op_id.to_string());
-        self.settled_details
-            .insert(op_id.to_string(), (principal.to_string(), units));
+        self.settled_details.insert(
+            op_id.to_string(),
+            SettledRecord {
+                intent_principal: principal.to_string(),
+                settled_by: principal.to_string(),
+                settled_by_role: "spender".to_string(),
+                units,
+            },
+        );
         if drop_reply {
             Ok(None)
         } else {
@@ -362,7 +685,20 @@ impl AllowanceLedger {
         JsonValue::obj(vec![
             ("granted_units", JsonValue::Int(self.granted_units as i64)),
             ("spent_units", JsonValue::Int(self.spent_units as i64)),
+            ("pending_units", JsonValue::Int(self.pending_units() as i64)),
             ("remaining_units", JsonValue::Int(self.remaining() as i64)),
+            ("settled_ops", JsonValue::Array(ops)),
+        ])
+    }
+
+    /// Pre-`pending_units` export layout so older verified exports still open cleanly.
+    fn to_legacy_json(&self) -> JsonValue {
+        let ops: Vec<JsonValue> = self.settled_ops.iter().map(JsonValue::str_val).collect();
+        let legacy_remaining = self.granted_units.saturating_sub(self.spent_units);
+        JsonValue::obj(vec![
+            ("granted_units", JsonValue::Int(self.granted_units as i64)),
+            ("spent_units", JsonValue::Int(self.spent_units as i64)),
+            ("remaining_units", JsonValue::Int(legacy_remaining as i64)),
             ("settled_ops", JsonValue::Array(ops)),
         ])
     }
@@ -621,7 +957,10 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
         ));
     }
     let replayed_allowance = AllowanceLedger::replay_from_records(&records, granted_units);
-    if replayed_allowance.spent_units > granted_units
+    let reserved_total = replayed_allowance
+        .spent_units
+        .checked_add(replayed_allowance.pending_units());
+    if reserved_total.is_none_or(|used| used > granted_units)
         || u64_to_json_i64(replayed_allowance.spent_units, "spent_units").is_err()
     {
         return Err(PlaneError::ChainTampered(
@@ -634,10 +973,25 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
             .to_canonical_string()
             .as_bytes(),
     );
+    let legacy_al_ok = components
+        .get("allowance_ledger")
+        .and_then(JsonValue::as_object)
+        .is_some_and(|obj| !obj.contains_key("pending_units"))
+        && ct_eq(
+            blake3_hex(
+                replayed_allowance
+                    .to_legacy_json()
+                    .to_canonical_string()
+                    .as_bytes(),
+            )
+            .as_bytes(),
+            verified_digests["allowance_ledger"].as_bytes(),
+        );
     if !ct_eq(
         replayed_al_digest.as_bytes(),
         verified_digests["allowance_ledger"].as_bytes(),
-    ) {
+    ) && !legacy_al_ok
+    {
         return Err(PlaneError::ChainTampered(
             "AllowanceLedgerReplayMismatch".into(),
         ));
@@ -851,4 +1205,332 @@ pub fn run_sta10_sta11_integrated(
         ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::witness::{DiskStep, settle_tests};
+
+    #[test]
+    fn fos_c42v_crash_between_intent_and_commit_reserves_allowance_across_restore() {
+        let root = std::env::temp_dir().join(format!("fos-anc-crash-{}", std::process::id()));
+        if root.exists() {
+            fs::remove_dir_all(&root).expect("clean prior dir");
+        }
+        let src_dir = root.join("src");
+        let restore_dir = root.join("restore");
+        let jail = ProfileJail::open(&src_dir).expect("jail");
+        let mut witness = HostedWitness::open(&jail, "witness.jsonl").expect("witness");
+        let mut ledger = AllowanceLedger::replay_from_records(witness.records(), 5);
+
+        // Fail the second write (OpCommit) after OpIntent is durably recorded on disk.
+        settle_tests::fail_after(1, &[DiskStep::Write]);
+        let crashed = ledger.spend(&mut witness, "op-crash", "agent:alpha", 5, false);
+        assert!(crashed.is_err(), "simulated disk failure on OpCommit");
+        assert!(settle_tests::all_failed());
+
+        // 1. Live ledger must conservatively hold the 5 pending units so a second
+        //    spend cannot double-spend past the 5-unit grant, and to_json reports why.
+        assert_eq!(ledger.pending_units(), 5);
+        assert_eq!(ledger.remaining(), 0, "pending intent must reserve units");
+        assert_eq!(
+            ledger
+                .to_json()
+                .get("pending_units")
+                .and_then(JsonValue::as_u64),
+            Some(5)
+        );
+        assert!(matches!(
+            ledger.spend(&mut witness, "op-second", "agent:alpha", 1, false),
+            Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceExhausted")
+        ));
+
+        // 2. Replaying from disk and restoring from export closure must preserve the
+        //    same conservative reservation and refuse a second spend.
+        let replayed = AllowanceLedger::replay_from_records(witness.records(), 5);
+        assert_eq!(replayed.remaining(), 0);
+        let exp = export_checkpoint_closure(&witness, witness.head_seq(), 5).expect("export");
+        let mut restored = restore_into_fresh_profile(&exp.canonical_bytes, &restore_dir)
+            .expect("restore with pending intent");
+        assert_eq!(restored.allowance.remaining(), 0);
+        assert!(matches!(
+            restored
+                .allowance
+                .spend(&mut restored.witness, "op-after-restore", "agent:alpha", 1, false),
+            Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceExhausted")
+        ));
+
+        // 3. An export whose committed + pending exposure exceeds granted_units must fail verify.
+        let overspent = export_checkpoint_closure(&witness, witness.head_seq(), 4).expect("export");
+        assert!(matches!(
+            verify_export_closure(&overspent.canonical_bytes),
+            Err(PlaneError::ChainTampered(ref m)) if m.contains("AllowanceLedgerOverspentOrOverflow")
+        ));
+
+        // 4. Older pre-`pending_units` export closures must still verify and open cleanly.
+        let legacy_al = replayed.to_legacy_json();
+        let legacy_al_digest = blake3_hex(legacy_al.to_canonical_string().as_bytes());
+        let mut parsed =
+            parse_json(std::str::from_utf8(&exp.canonical_bytes).expect("utf8")).expect("json");
+        if let JsonValue::Object(ref mut map) = parsed {
+            if let Some(JsonValue::Object(comps)) = map.get_mut("components") {
+                comps.insert("allowance_ledger".into(), legacy_al);
+            }
+            if let Some(JsonValue::Object(digs)) = map.get_mut("component_digests") {
+                digs.insert(
+                    "allowance_ledger".into(),
+                    JsonValue::str_val(&legacy_al_digest),
+                );
+            }
+            let comp_obj = map.get("component_digests").unwrap().to_canonical_string();
+            let new_closure = blake3_hex(
+                format!(
+                    "FOS-EXPORT-CLOSURE-V1\0{}\0{}\05\0{comp_obj}",
+                    exp.prefix_seq, exp.head_hash
+                )
+                .as_bytes(),
+            );
+            map.insert("closure_digest".into(), JsonValue::str_val(new_closure));
+        }
+        let legacy_bytes = parsed.to_canonical_string().into_bytes();
+        let verified_legacy =
+            verify_export_closure(&legacy_bytes).expect("legacy export closure must still open");
+        assert_eq!(verified_legacy.allowance.pending_units(), 5);
+        assert_eq!(verified_legacy.allowance.remaining(), 0);
+
+        fs::remove_dir_all(&root).expect("clean temp dir");
+    }
+
+    #[test]
+    fn fos_c42v_unresolved_allowance_names_pending_op_and_settles_on_replay() {
+        let root = std::env::temp_dir().join(format!("fos-anc-stuck-{}", std::process::id()));
+        if root.exists() {
+            fs::remove_dir_all(&root).expect("clean prior dir");
+        }
+        let src_dir = root.join("src");
+        let restore_dir = root.join("restore");
+        let jail = ProfileJail::open(&src_dir).expect("jail");
+        let mut witness = HostedWitness::open(&jail, "witness.jsonl").expect("witness");
+        let mut ledger = AllowanceLedger::replay_from_records(witness.records(), 5);
+
+        settle_tests::fail_after(1, &[DiskStep::Write]);
+        assert!(
+            ledger
+                .spend(&mut witness, "op-stuck", "agent:alpha", 5, false)
+                .is_err()
+        );
+        assert!(settle_tests::all_failed());
+
+        // 1. `units == 0` must fail with AllowanceInvalidUnits and NOT blame pending intents.
+        let zero_err = ledger
+            .spend(&mut witness, "op-zero", "agent:alpha", 0, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            zero_err.contains("AllowanceInvalidUnits")
+                && !zero_err.contains("pending_units")
+                && !zero_err.contains("op-stuck"),
+            "units == 0 must not blame pending intents: `{zero_err}`"
+        );
+
+        // 2. Refusal names caller's own pending op_id, while another caller sees only the
+        //    count of other pending operations and NEVER another principal's op_id.
+        let own_err = ledger
+            .spend(&mut witness, "op-next", "agent:alpha", 1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            own_err.contains("AllowanceExhausted")
+                && own_err.contains("pending_units=5")
+                && own_err.contains("op-stuck"),
+            "own AllowanceExhausted error must name pending_units and own holding op_id: `{own_err}`"
+        );
+        let other_err = ledger
+            .spend(&mut witness, "op-other", "agent:beta", 1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            other_err.contains("AllowanceExhausted")
+                && other_err.contains("1 other pending operation")
+                && !other_err.contains("op-stuck"),
+            "foreign caller must see count only, never another principal's op_id: `{other_err}`"
+        );
+
+        let spender_alpha = AllowanceSettler::Spender("agent:alpha".into());
+        let op_bob = AllowanceSettler::Operator("operator:bob".into());
+        let broker_warden = AllowanceSettler::Broker("broker:warden".into());
+
+        // 3. Settling with Unknown keeps the units counted as used live and on replay.
+        assert_eq!(
+            ledger
+                .settle(
+                    &mut witness,
+                    "op-stuck",
+                    &spender_alpha,
+                    AllowanceOutcome::Unknown
+                )
+                .expect("unknown outcome"),
+            0
+        );
+        assert_eq!(ledger.pending_units(), 5);
+        assert_eq!(
+            AllowanceLedger::replay_from_records(witness.records(), 5).remaining(),
+            0
+        );
+
+        // 4. Spender MUST NOT reduce or release its own reservation (nor pose as operator/broker),
+        //    and wrong spender or actual_units > intent_units must fail closed.
+        assert!(matches!(
+            ledger.settle(
+                &mut witness,
+                "op-stuck",
+                &spender_alpha,
+                AllowanceOutcome::Settled { actual_units: 0 }
+            ),
+            Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceSelfReleaseForbidden")
+        ));
+        assert!(matches!(
+            ledger.settle(
+                &mut witness,
+                "op-stuck",
+                &spender_alpha,
+                AllowanceOutcome::Settled { actual_units: 4 }
+            ),
+            Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceSelfReleaseForbidden")
+        ));
+        assert!(matches!(
+            ledger.settle(
+                &mut witness,
+                "op-stuck",
+                &AllowanceSettler::Operator("agent:alpha".into()),
+                AllowanceOutcome::Settled { actual_units: 0 }
+            ),
+            Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceSelfReleaseForbidden")
+        ));
+        assert!(matches!(
+            ledger.settle(
+                &mut witness,
+                "op-stuck",
+                &AllowanceSettler::Spender("agent:other".into()),
+                AllowanceOutcome::Settled { actual_units: 5 }
+            ),
+            Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowancePrincipalMismatch")
+        ));
+        assert!(matches!(
+            ledger.settle(
+                &mut witness,
+                "op-stuck",
+                &op_bob,
+                AllowanceOutcome::Settled { actual_units: 6 }
+            ),
+            Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceSettlementExceedsIntent")
+        ));
+
+        // 5. A forged self-release OpCommit in the Witness log MUST be ignored on replay
+        //    so reserved units stay conservatively held.
+        let mut forged_records = witness.records().to_vec();
+        forged_records.push(WitnessRecord {
+            seq: witness.head_seq() + 1,
+            prev_hash: String::new(),
+            op_id: "allowance.settle:op-stuck".into(),
+            principal: "agent:alpha".into(),
+            kind: WitnessKind::OpCommit,
+            payload: JsonValue::obj(vec![
+                ("method", JsonValue::str_val("allowance.settle")),
+                ("target_op_id", JsonValue::str_val("op-stuck")),
+                ("allowance_units", JsonValue::Int(0)),
+                ("intent_principal", JsonValue::str_val("agent:alpha")),
+                ("settled", JsonValue::Bool(true)),
+                ("settled_by", JsonValue::str_val("agent:alpha")),
+                ("settled_by_role", JsonValue::str_val("operator")),
+            ]),
+            record_hash: String::new(),
+        });
+        let forged_replay = AllowanceLedger::replay_from_records(&forged_records, 5);
+        assert_eq!(forged_replay.pending_units(), 5);
+        assert_eq!(forged_replay.remaining(), 0);
+
+        // 6. An independent operator settling with 0 actual units releases the reservation
+        //    both live and on replay.
+        assert_eq!(
+            ledger
+                .settle(
+                    &mut witness,
+                    "op-stuck",
+                    &op_bob,
+                    AllowanceOutcome::Settled { actual_units: 0 }
+                )
+                .expect("independent operator releases unspent intent"),
+            5
+        );
+        assert_eq!(ledger.pending_units(), 0);
+        assert_eq!(ledger.spent_units, 0);
+        assert_eq!(
+            AllowanceLedger::replay_from_records(witness.records(), 5),
+            ledger
+        );
+        // Reusing the released op_id for a fresh spend is refused as a conflict.
+        assert!(matches!(
+            ledger.spend(&mut witness, "op-stuck", "agent:alpha", 1, false),
+            Err(PlaneError::InvalidInput(ref m)) if m.contains("AllowanceOpIdConflict")
+        ));
+
+        // 7. Partial settlement by an independent effect broker (2 of 4 reserved units)
+        //    matches on replay and restore, while the spender itself may settle full units.
+        settle_tests::fail_after(1, &[DiskStep::Write]);
+        assert!(
+            ledger
+                .spend(&mut witness, "op-partial", "agent:alpha", 4, false)
+                .is_err()
+        );
+        assert!(settle_tests::all_failed());
+        assert_eq!(ledger.remaining(), 1);
+        assert_eq!(
+            ledger
+                .settle(
+                    &mut witness,
+                    "op-partial",
+                    &broker_warden,
+                    AllowanceOutcome::Settled { actual_units: 2 }
+                )
+                .expect("independent broker settles partial spend"),
+            3
+        );
+        assert_eq!(ledger.pending_units(), 0);
+        assert_eq!(ledger.spent_units, 2);
+
+        // Spender settling its own pending op for FULL reserved units (1 of 1) succeeds.
+        settle_tests::fail_after(1, &[DiskStep::Write]);
+        assert!(
+            ledger
+                .spend(&mut witness, "op-full-self", "agent:alpha", 1, false)
+                .is_err()
+        );
+        assert!(settle_tests::all_failed());
+        assert_eq!(
+            ledger
+                .settle(
+                    &mut witness,
+                    "op-full-self",
+                    &spender_alpha,
+                    AllowanceOutcome::Settled { actual_units: 1 }
+                )
+                .expect("spender may confirm full reserved units"),
+            2
+        );
+        assert_eq!(ledger.pending_units(), 0);
+        assert_eq!(ledger.spent_units, 3);
+        assert_eq!(
+            AllowanceLedger::replay_from_records(witness.records(), 5),
+            ledger
+        );
+        let exp = export_checkpoint_closure(&witness, witness.head_seq(), 5).expect("export");
+        let restored = restore_into_fresh_profile(&exp.canonical_bytes, &restore_dir)
+            .expect("restore settled allowance");
+        assert_eq!(restored.allowance, ledger);
+        assert_eq!(restored.allowance.remaining(), 2);
+
+        fs::remove_dir_all(&root).expect("clean temp dir");
+    }
 }

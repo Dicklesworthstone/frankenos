@@ -60,8 +60,14 @@ ready again. It is written only if the effect was refused and the log shows that
   `COOPERATIVE_GATE`, and only the native system can give more.
 - Restarts (`fos-zckc7.3`): a challenge, a vote and a use count once the log holds them, and never
   before. A new server reads the same approvals from the log. It judges every vote again, so a
-  record that this broker would not have written stops the start and never becomes an approval.
-  Expiry is a stored time. No approval counts on a clock that was set back to before its challenge.
+  record that no version could have written stops the start and never becomes an approval. An older
+  server could record a vote on a clock that was set back past the end of a challenge. Such a log
+  opens, and the vote gives no right.
+  Expiry is a stored time. No approval counts on a clock that was set back to before its challenge,
+  and once any later record in the log proves a time after a challenge's end, that challenge
+  has ended for good even if the clock steps back. Brand-new challenges issued after the clock
+  returns still work at once, and re-issuing a challenge with an earlier time than before clears
+  any prior votes.
 - One effect (`fos-zckc7.3`): the use is recorded before the effect begins. If the server dies in
   between, the approval stays used and its outcome is `UNKNOWN`. The effect is not repeated. A
   service that does not stop when asked leaves the approval used as well.
@@ -141,10 +147,15 @@ ready again. It is written only if the effect was refused and the log shows that
 writes control and direction characters of foreign texts as escapes. A challenge takes
 `effect_method` and `effect_args`, the arguments of that method as the text of a JSON object.
 `approval.status` states the effect, so a reviewer need not trust the words of the proposer. It
-gives the nonce on `oper.sock` only. Every `fos` command takes `--require-approval <operation>`, and
+gives the nonce on `oper.sock` only. `approval.list` returns active (unspent, unexpired, and not
+predating `issued_at_ms`) requests in short form (`operation_id`, `proposer_id`, `effect_method`,
+`effect_identity`, `expires_at_ms`, `admitted_count`, `ready_for_execution`, ordered by
+`(expires_at_ms, operation_id)` and capped at 50 entries with `total` and `truncated`), separating
+`waiting_for_decision` from `ready_to_use`; on `nerve.sock` a caller sees its own requests and only
+`others_count` for other principals, while `oper.sock` returns all active requests. Every `fos` command takes `--require-approval <operation>`, and
 every method that can ask takes `approval_op_id`. A dry run says in `needs_approval` whether the call
 would be refused without one. Hosted verification is driven by `hosted-plane sec06 --profile <dir>` and `scripts/test_sec06_e2e.py`. The served calls
-`approval.challenge`, `approval.vote` and `approval.status` are tested across kills of the server by
+`approval.challenge`, `approval.vote`, `approval.list` and `approval.status` are tested across kills of the server by
 `scripts/test_hst02_e2e.py`.
 
 ## Lab scenarios

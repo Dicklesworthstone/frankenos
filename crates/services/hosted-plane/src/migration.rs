@@ -211,6 +211,35 @@ pub fn import_archive_read_only(
     let mut seen_mail: BTreeSet<String> = atlas.mail.keys().cloned().collect();
     let mut seen_sessions: BTreeSet<String> = atlas.sessions.keys().cloned().collect();
 
+    // Validate every new mail delivery against Atlas BEFORE appending any record
+    // so a colliding `op_id` or exhausted recipient sequence never leaves a
+    // Witness record that Atlas refuses on reopen.
+    let mut planned_mail = seen_mail.clone();
+    let mut planned_recipient_seq: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    for entry in &parsed_entries {
+        if let ParsedArchiveEntry::Mail {
+            stable_id,
+            recipient,
+            ..
+        } = entry
+        {
+            if !planned_mail.insert(stable_id.clone()) {
+                continue;
+            }
+            let op_id = format!("op-{stable_id}");
+            atlas.can_import_mail(stable_id, &op_id, recipient)?;
+            let seq = planned_recipient_seq
+                .entry(recipient.clone())
+                .or_insert_with(|| atlas.recipient_delivery_count(recipient));
+            *seq = seq.checked_add(1).ok_or_else(|| {
+                PlaneError::InvalidInput(format!(
+                    "recipient `{recipient}` delivery sequence exhausted"
+                ))
+            })?;
+        }
+    }
+
     let mut imported_new = 0usize;
     let mut deduplicated = 0usize;
     let mut stable_ids = Vec::with_capacity(parsed_entries.len());

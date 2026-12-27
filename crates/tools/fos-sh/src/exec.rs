@@ -5700,6 +5700,48 @@ impl ShellState {
                         stderr.push_str(&refused);
                         code
                     }
+                    "list" => {
+                        if !aargs.is_empty() {
+                            stderr.push_str("usage: fos approval list [--json]\n");
+                            return 2;
+                        }
+                        match self.call_hosted_plane(
+                            "operator",
+                            "approval.list",
+                            JsonVal::obj(vec![]),
+                            want_json,
+                            stdout,
+                            stderr,
+                        ) {
+                            Ok(rep) => {
+                                if !want_json {
+                                    let num = |k: &str| {
+                                        rep.data
+                                            .get(k)
+                                            .and_then(|v| {
+                                                v.as_i64()
+                                                    .or_else(|| v.as_str()?.parse::<i64>().ok())
+                                            })
+                                            .unwrap_or(0)
+                                    };
+                                    let waiting = num("waiting_for_decision");
+                                    let ready = num("ready_to_use");
+                                    let total = num("total");
+                                    let others = num("others_count");
+                                    let truncated = rep
+                                        .data
+                                        .get("truncated")
+                                        .and_then(JsonVal::as_bool)
+                                        .unwrap_or(false);
+                                    stdout.push_str(&format!(
+                                        "approvals waiting={waiting} ready={ready} total={total} others={others} truncated={truncated}\n"
+                                    ));
+                                }
+                                0
+                            }
+                            Err(c) => c,
+                        }
+                    }
                     "status" => {
                         let Some(op_id) = aargs.first() else {
                             stderr.push_str("usage: fos approval status <op_id> [--json]\n");

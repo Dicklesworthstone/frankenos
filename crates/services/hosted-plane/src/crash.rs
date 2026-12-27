@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::durable;
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
 use fos_kernel_crypto::blake3 as kblake3;
@@ -15,11 +15,19 @@ use fos_kernel_crypto::crash_seal::{
 use fos_kernel_crypto::hpke::{N_ENC, N_PK, N_SK, N_T};
 use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
 use fos_kernel_crypto::x25519;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+
+pub const CRASH_PARTITION_FILE: &str = "crash_partition.sealed";
+pub const CRASH_STORE_FILE: &str = "crash_store.json";
+pub const MAX_RETAINED_CRASH_RECORDS: usize = 256;
+
+const CRASH_PERSIST_SCHEMA: i64 = 1;
+const CRASH_PARTITION_DOMAIN: &str = "fos-crash-partition-v1";
+const CRASH_STORE_DOMAIN: &str = "fos-crash-store-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ClearanceLevel {
@@ -51,6 +59,14 @@ impl BootSlot {
             Self::SlotB => "slot-b",
         }
     }
+
+    fn from_str_strict(s: &str) -> Result<Self, CrashError> {
+        match s {
+            "slot-a" => Ok(Self::SlotA),
+            "slot-b" => Ok(Self::SlotB),
+            _ => Err(CrashError::TamperedRecord),
+        }
+    }
 }
 
 /// Hosted processes have a wait status, never a guest boot slot.
@@ -67,6 +83,45 @@ impl CrashOrigin {
             Self::Boot(slot) if kind == CrashKind::CoreFault => slot.as_str().to_owned(),
             Self::Boot(slot) => format!("{}:{}", slot.as_str(), kind.as_str()),
             Self::Worker(status) => format!("worker-v1:{}:{}", kind.as_str(), status.into_raw()),
+        }
+    }
+
+    fn to_json(self) -> JsonValue {
+        match self {
+            Self::Boot(slot) => JsonValue::obj(vec![
+                ("type", JsonValue::str_val("boot")),
+                ("slot", JsonValue::str_val(slot.as_str())),
+            ]),
+            Self::Worker(status) => JsonValue::obj(vec![
+                ("type", JsonValue::str_val("worker")),
+                ("raw_status", JsonValue::Int(i64::from(status.into_raw()))),
+            ]),
+        }
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self, CrashError> {
+        let map = v.as_object().ok_or(CrashError::TamperedRecord)?;
+        let kind = map
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .ok_or(CrashError::TamperedRecord)?;
+        match kind {
+            "boot" if map.len() == 2 => {
+                let slot = map
+                    .get("slot")
+                    .and_then(JsonValue::as_str)
+                    .ok_or(CrashError::TamperedRecord)?;
+                Ok(Self::Boot(BootSlot::from_str_strict(slot)?))
+            }
+            "worker" if map.len() == 2 => {
+                let raw = map
+                    .get("raw_status")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or(CrashError::TamperedRecord)?;
+                Ok(Self::Worker(ExitStatus::from_raw(raw)))
+            }
+            _ => Err(CrashError::TamperedRecord),
         }
     }
 }
@@ -86,6 +141,15 @@ impl CrashKind {
             Self::CoreFault => "core_fault",
         }
     }
+
+    fn from_str_strict(s: &str) -> Result<Self, CrashError> {
+        match s {
+            "service_crash" => Ok(Self::ServiceCrash),
+            "component_fault" => Ok(Self::ComponentFault),
+            "core_fault" => Ok(Self::CoreFault),
+            _ => Err(CrashError::TamperedRecord),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +163,20 @@ pub enum CrashError {
     TamperedRecord,
     AlreadyHarvested(String),
     NotFound(String),
+    PrivatePayloadNotKept(String),
+    LegacyPartitionUnopenable,
+    HarvestHistoryFull(String),
+    OutcomeUnknown(String),
     Io(String),
+}
+
+impl CrashError {
+    fn from_durable(failure: durable::Failure) -> Self {
+        match failure {
+            durable::Failure::Unchanged(err) => Self::Io(err.to_string()),
+            durable::Failure::Unsettled(_) => Self::OutcomeUnknown(failure.to_string()),
+        }
+    }
 }
 
 impl std::fmt::Display for CrashError {
@@ -116,6 +193,16 @@ impl std::fmt::Display for CrashError {
             Self::TamperedRecord => write!(f, "sealed crash record MAC verification failed"),
             Self::AlreadyHarvested(id) => write!(f, "crash record `{id}` already harvested"),
             Self::NotFound(id) => write!(f, "crash record `{id}` not found"),
+            Self::PrivatePayloadNotKept(id) => write!(
+                f,
+                "private payload for crash `{id}` was not kept across restart; seal and harvest with a vault key before restart to retain private data"
+            ),
+            Self::LegacyPartitionUnopenable => write!(
+                f,
+                "crash_partition.sealed holds a core from an earlier version that can no longer be opened"
+            ),
+            Self::HarvestHistoryFull(msg) => write!(f, "crash harvest history is full: {msg}"),
+            Self::OutcomeUnknown(msg) => write!(f, "crash persistence outcome unknown: {msg}"),
             Self::Io(msg) => write!(f, "crash I/O error: {msg}"),
         }
     }
@@ -354,6 +441,108 @@ impl CrashRecord {
             fields.push(("private_payload", JsonValue::str_val(priv_data)));
         }
         JsonValue::obj(fields)
+    }
+
+    /// Serialize non-private crash metadata for `crash_store.json`.
+    /// `private_payload` is intentionally omitted so private data never reaches
+    /// disk in the clear (`docs/spec/crash-reporting.md`, `fos-644h7`).
+    fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("crash_id", JsonValue::str_val(&self.crash_id)),
+            ("kind", JsonValue::str_val(self.kind.as_str())),
+            ("component", JsonValue::str_val(&self.component)),
+            ("origin", self.origin.to_json()),
+            ("trap_or_signal", JsonValue::str_val(&self.trap_or_signal)),
+            (
+                "nested_fault_metadata_only",
+                JsonValue::Bool(self.nested_fault_metadata_only),
+            ),
+            ("region_id", JsonValue::from(self.region_id)),
+            (
+                "symbolized_frames",
+                JsonValue::Array(
+                    self.symbolized_frames
+                        .iter()
+                        .map(JsonValue::str_val)
+                        .collect(),
+                ),
+            ),
+            ("witness_seq", JsonValue::from(self.witness_seq)),
+            ("record_digest", JsonValue::str_val(&self.record_digest)),
+        ])
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self, CrashError> {
+        let map = v.as_object().ok_or(CrashError::TamperedRecord)?;
+        if map.len() != 10 {
+            return Err(CrashError::TamperedRecord);
+        }
+        let req_str = |key: &str| {
+            map.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .ok_or(CrashError::TamperedRecord)
+        };
+        let crash_id = req_str("crash_id")?;
+        if crash_id.is_empty() {
+            return Err(CrashError::TamperedRecord);
+        }
+        let kind = CrashKind::from_str_strict(&req_str("kind")?)?;
+        let component = req_str("component")?;
+        let origin = CrashOrigin::from_json(map.get("origin").ok_or(CrashError::TamperedRecord)?)?;
+        let trap_or_signal = req_str("trap_or_signal")?;
+        let nested_fault_metadata_only = map
+            .get("nested_fault_metadata_only")
+            .and_then(JsonValue::as_bool)
+            .ok_or(CrashError::TamperedRecord)?;
+        let region_id = map
+            .get("region_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or(CrashError::TamperedRecord)?;
+        let raw_frames = map
+            .get("symbolized_frames")
+            .and_then(JsonValue::as_array)
+            .ok_or(CrashError::TamperedRecord)?;
+        let mut symbolized_frames = Vec::with_capacity(raw_frames.len());
+        for frame in raw_frames {
+            let text = frame.as_str().ok_or(CrashError::TamperedRecord)?;
+            symbolized_frames.push(text.to_owned());
+        }
+        let witness_seq = map
+            .get("witness_seq")
+            .and_then(JsonValue::as_u64)
+            .ok_or(CrashError::TamperedRecord)?;
+        let record_digest = req_str("record_digest")?;
+        if nested_fault_metadata_only && !symbolized_frames.is_empty() {
+            return Err(CrashError::TamperedRecord);
+        }
+        let expected_digest = Self::compute_record_digest(
+            &crash_id,
+            kind,
+            &component,
+            origin,
+            &trap_or_signal,
+            region_id,
+            witness_seq,
+            &symbolized_frames,
+            nested_fault_metadata_only,
+        );
+        if !ct_eq(expected_digest.as_bytes(), record_digest.as_bytes()) {
+            return Err(CrashError::TamperedRecord);
+        }
+        Ok(Self {
+            crash_id,
+            kind,
+            component,
+            origin,
+            trap_or_signal,
+            nested_fault_metadata_only,
+            region_id,
+            symbolized_frames,
+            witness_seq,
+            private_payload: String::new(),
+            record_digest,
+        })
     }
 }
 
@@ -773,6 +962,66 @@ impl SealedCrashBlob {
         wipe_bytes(&mut outer_mac_key);
         res
     }
+
+    fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("crash_id", JsonValue::str_val(&self.crash_id)),
+            ("origin", self.origin.to_json()),
+            ("kind", JsonValue::str_val(self.kind.as_str())),
+            ("cpu_id", JsonValue::from(u64::from(self.cpu_id))),
+            (
+                "nested_fault_metadata_only",
+                JsonValue::Bool(self.nested_fault_metadata_only),
+            ),
+            ("nonce_hex", JsonValue::str_val(&self.nonce_hex)),
+            ("ciphertext_hex", JsonValue::str_val(&self.ciphertext_hex)),
+            ("mac_hex", JsonValue::str_val(&self.mac_hex)),
+        ])
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self, CrashError> {
+        let map = v.as_object().ok_or(CrashError::TamperedRecord)?;
+        if map.len() != 8 {
+            return Err(CrashError::TamperedRecord);
+        }
+        let req_str = |key: &str| {
+            map.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .ok_or(CrashError::TamperedRecord)
+        };
+        let crash_id = req_str("crash_id")?;
+        if crash_id.is_empty() {
+            return Err(CrashError::TamperedRecord);
+        }
+        let origin = CrashOrigin::from_json(map.get("origin").ok_or(CrashError::TamperedRecord)?)?;
+        let kind = CrashKind::from_str_strict(&req_str("kind")?)?;
+        let cpu_id = map
+            .get("cpu_id")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(CrashError::TamperedRecord)?;
+        let nested_fault_metadata_only = map
+            .get("nested_fault_metadata_only")
+            .and_then(JsonValue::as_bool)
+            .ok_or(CrashError::TamperedRecord)?;
+        let nonce_hex = req_str("nonce_hex")?;
+        let ciphertext_hex = req_str("ciphertext_hex")?;
+        let mac_hex = req_str("mac_hex")?;
+        let blob = Self {
+            crash_id,
+            origin,
+            kind,
+            cpu_id,
+            nested_fault_metadata_only,
+            nonce_hex,
+            ciphertext_hex,
+            mac_hex,
+        };
+        // Validate hex framing, envelope lengths, and payload bounds before accepting.
+        let _ = blob.reassemble_envelope()?;
+        Ok(blob)
+    }
 }
 
 /// Single-use per-CPU core-fault capture context (`fos-qzqix`).
@@ -830,16 +1079,661 @@ impl PerCpuCrashContext {
     }
 }
 
+fn framed_digest(domain: &str, payload_canonical: &str) -> String {
+    let mut buf = Vec::with_capacity(domain.len() + 1 + payload_canonical.len());
+    buf.extend_from_slice(domain.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(payload_canonical.as_bytes());
+    blake3_hex(&buf)
+}
+
+fn encode_framed_json(domain: &str, payload_key: &str, payload: JsonValue) -> Vec<u8> {
+    let canonical = payload.to_canonical_string();
+    let digest = framed_digest(domain, &canonical);
+    let mut line = JsonValue::obj(vec![
+        ("schema", JsonValue::Int(CRASH_PERSIST_SCHEMA)),
+        (payload_key, payload),
+        ("digest", JsonValue::str_val(digest)),
+    ])
+    .to_canonical_string();
+    line.push('\n');
+    line.into_bytes()
+}
+
+fn decode_framed_json(
+    bytes: &[u8],
+    domain: &str,
+    payload_key: &str,
+) -> Result<JsonValue, CrashError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| CrashError::TamperedRecord)?;
+    let line = text.strip_suffix('\n').ok_or(CrashError::TamperedRecord)?;
+    if line.is_empty() || line.ends_with('\r') || line.contains('\n') {
+        return Err(CrashError::TamperedRecord);
+    }
+    let root = parse_json(line).map_err(|_| CrashError::TamperedRecord)?;
+    if root.to_canonical_string() != line {
+        return Err(CrashError::TamperedRecord);
+    }
+    let map = root.as_object().ok_or(CrashError::TamperedRecord)?;
+    if map.len() != 3 {
+        return Err(CrashError::TamperedRecord);
+    }
+    if map.get("schema").and_then(JsonValue::as_i64) != Some(CRASH_PERSIST_SCHEMA) {
+        return Err(CrashError::TamperedRecord);
+    }
+    let stored_digest = map
+        .get("digest")
+        .and_then(JsonValue::as_str)
+        .ok_or(CrashError::TamperedRecord)?;
+    let payload = map.get(payload_key).ok_or(CrashError::TamperedRecord)?;
+    let expected = framed_digest(domain, &payload.to_canonical_string());
+    if !ct_eq(expected.as_bytes(), stored_digest.as_bytes()) {
+        return Err(CrashError::TamperedRecord);
+    }
+    Ok(payload.clone())
+}
+
+fn resolve_crash_path(jail: &ProfileJail, rel: &str) -> Result<PathBuf, CrashError> {
+    jail.resolve_rel(rel).map_err(|e| match e {
+        PlaneError::LivePathForbidden(_) => CrashError::TamperedRecord,
+        other => CrashError::Io(other.to_string()),
+    })
+}
+
+fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, CrashError> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CrashError::Io(e.to_string())),
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(CrashError::TamperedRecord);
+            }
+            fs::read(path)
+                .map(Some)
+                .map_err(|e| CrashError::Io(e.to_string()))
+        }
+    }
+}
+
+struct StoreSnapshot<'a> {
+    records: &'a BTreeMap<String, CrashRecord>,
+    record_order: &'a VecDeque<String>,
+    harvested_sealed: &'a BTreeMap<String, (BootSlot, SealedCrashBlob)>,
+    harvested_order: &'a VecDeque<String>,
+    harvested_ids: &'a BTreeSet<String>,
+    last_sealed_blob: Option<&'a SealedCrashBlob>,
+    evicted_records: u64,
+    evicted_harvested: u64,
+    evicted_harvest_floors: &'a BTreeMap<String, Vec<(u64, u64)>>,
+    max_seen_seq: u64,
+}
+
+fn encode_store_state(snap: &StoreSnapshot<'_>) -> Vec<u8> {
+    let records_json = JsonValue::Array(
+        snap.record_order
+            .iter()
+            .filter_map(|id| snap.records.get(id).map(CrashRecord::to_json))
+            .collect(),
+    );
+    let harvested_json = JsonValue::Array(
+        snap.harvested_order
+            .iter()
+            .filter_map(|id| {
+                snap.harvested_sealed.get(id).map(|(slot, blob)| {
+                    JsonValue::obj(vec![
+                        ("active_slot", JsonValue::str_val(slot.as_str())),
+                        ("blob", blob.to_json()),
+                    ])
+                })
+            })
+            .collect(),
+    );
+    let harvested_ids_json =
+        JsonValue::Array(snap.harvested_ids.iter().map(JsonValue::str_val).collect());
+    let last_json = snap
+        .last_sealed_blob
+        .map_or(JsonValue::Null, SealedCrashBlob::to_json);
+    let floors_json = JsonValue::Object(
+        snap.evicted_harvest_floors
+            .iter()
+            .map(|(prefix, ranges)| {
+                let encoded = JsonValue::Array(
+                    ranges
+                        .iter()
+                        .map(|&(lo, hi)| {
+                            JsonValue::Array(vec![JsonValue::from(lo), JsonValue::from(hi)])
+                        })
+                        .collect(),
+                );
+                (prefix.clone(), encoded)
+            })
+            .collect(),
+    );
+    let state = JsonValue::obj(vec![
+        ("records", records_json),
+        ("harvested", harvested_json),
+        ("harvested_ids", harvested_ids_json),
+        ("last_sealed_blob", last_json),
+        ("evicted_records", JsonValue::from(snap.evicted_records)),
+        ("evicted_harvested", JsonValue::from(snap.evicted_harvested)),
+        ("evicted_harvest_floors", floors_json),
+        ("max_seen_seq", JsonValue::from(snap.max_seen_seq)),
+    ]);
+    encode_framed_json(CRASH_STORE_DOMAIN, "state", state)
+}
+
+fn persist_store_bytes(jail: &ProfileJail, bytes: &[u8]) -> Result<(), CrashError> {
+    let path = resolve_crash_path(jail, CRASH_STORE_FILE)?;
+    durable::replace(&path, bytes, Some(0o600)).map_err(CrashError::from_durable)
+}
+
+const MAX_EVICTED_INTERVALS_PER_PREFIX: usize = 4096;
+const MAX_EVICTED_UNNUMBERED_IDS: usize = 4096;
+
+fn harvest_history_full_err(what: &str) -> CrashError {
+    CrashError::HarvestHistoryFull(format!(
+        "{what}; refusing to approximate harvested IDs. Existing sealed crashes stay intact and `crash.seal-core` stays available; inspect or export crashes with `crash.list` / `crash.open-harvest` and rotate to a fresh profile to reset evicted harvest history"
+    ))
+}
+
+fn evicted_floor_counts(floors: &BTreeMap<String, Vec<(u64, u64)>>) -> (usize, usize) {
+    let mut numbered = 0usize;
+    let mut unnumbered = 0usize;
+    for key in floors.keys() {
+        if key.starts_with("n:") {
+            numbered += 1;
+        } else if key.starts_with("u:") {
+            unnumbered += 1;
+        }
+    }
+    (numbered, unnumbered)
+}
+
+enum EvictedHarvestKey {
+    /// Numbered ID `<prefix>-<digits>` with width disambiguation so `crash-svc-0001`
+    /// and `crash-svc-1` never alias.
+    Numbered { key: String, seq: u64 },
+    /// Unnumbered ID tracked by exact literal key.
+    Literal { key: String },
+}
+
+impl EvictedHarvestKey {
+    fn key(&self) -> &str {
+        match self {
+            Self::Numbered { key, .. } | Self::Literal { key } => key,
+        }
+    }
+}
+
+fn crash_id_prefix_and_seq(id: &str) -> Option<(&str, u64)> {
+    let (prefix, suffix) = id.rsplit_once('-')?;
+    if prefix.is_empty() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((prefix, suffix.parse::<u64>().ok()?))
+}
+
+fn crash_id_seq(id: &str) -> Option<u64> {
+    crash_id_prefix_and_seq(id).map(|(_, seq)| seq)
+}
+
+fn evicted_harvest_key(id: &str) -> EvictedHarvestKey {
+    if let Some((prefix, suffix)) = id.rsplit_once('-')
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(seq) = suffix.parse::<u64>()
+    {
+        let width = if suffix.starts_with('0') && suffix.len() > 1 {
+            suffix.len()
+        } else {
+            0
+        };
+        return EvictedHarvestKey::Numbered {
+            key: format!("n:{prefix}#{width}"),
+            seq,
+        };
+    }
+    EvictedHarvestKey::Literal {
+        key: format!("u:{id}"),
+    }
+}
+
+fn ranges_contain(ranges: &[(u64, u64)], seq: u64) -> bool {
+    let idx = ranges.partition_point(|&(_, hi)| hi < seq);
+    ranges
+        .get(idx)
+        .is_some_and(|&(lo, hi)| lo <= seq && seq <= hi)
+}
+
+fn ranges_insert(ranges: &mut Vec<(u64, u64)>, seq: u64) -> Result<(), CrashError> {
+    let idx = ranges.partition_point(|&(_, hi)| hi.checked_add(1).is_some_and(|next| next < seq));
+    if let Some(&(lo, hi)) = ranges.get(idx) {
+        if lo <= seq && seq <= hi {
+            return Ok(());
+        }
+        if hi.checked_add(1) == Some(seq) {
+            ranges[idx].1 = seq;
+            if ranges
+                .get(idx + 1)
+                .is_some_and(|&(next_lo, _)| seq.checked_add(1) == Some(next_lo))
+            {
+                let next_hi = ranges[idx + 1].1;
+                ranges[idx].1 = next_hi;
+                ranges.remove(idx + 1);
+            }
+            return Ok(());
+        }
+        if seq.checked_add(1) == Some(lo) {
+            ranges[idx].0 = seq;
+            return Ok(());
+        }
+    }
+    if ranges.len() >= MAX_EVICTED_INTERVALS_PER_PREFIX {
+        return Err(harvest_history_full_err(
+            "evicted crash ID interval table reached 4096 disjoint intervals for this prefix",
+        ));
+    }
+    ranges.insert(idx, (seq, seq));
+    Ok(())
+}
+
+/// Exact format `main` wrote to `crash_partition.sealed` (`blob.ciphertext_hex`
+/// with no framing, no newline, and no metadata).
+fn is_legacy_raw_hex_partition(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len().is_multiple_of(2)
+        && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn push_bounded_local(
+    records: &mut BTreeMap<String, CrashRecord>,
+    record_order: &mut VecDeque<String>,
+    private_payload_not_kept: &mut BTreeSet<String>,
+    evicted_records: &mut u64,
+    max_seen_seq: &mut u64,
+    record: CrashRecord,
+) {
+    let id = record.crash_id.clone();
+    if let Some(seq) = crash_id_seq(&id) {
+        *max_seen_seq = (*max_seen_seq).max(seq);
+    }
+    let existed = records.insert(id.clone(), record).is_some();
+    private_payload_not_kept.remove(&id);
+    if existed {
+        record_order.retain(|existing| existing != &id);
+    }
+    record_order.push_back(id);
+    while record_order.len() > MAX_RETAINED_CRASH_RECORDS {
+        if let Some(oldest) = record_order.pop_front() {
+            records.remove(&oldest);
+            private_payload_not_kept.remove(&oldest);
+            *evicted_records = evicted_records.saturating_add(1);
+        }
+    }
+}
+
+fn is_already_harvested(
+    harvested_ids: &BTreeSet<String>,
+    evicted_harvest_floors: &BTreeMap<String, Vec<(u64, u64)>>,
+    crash_id: &str,
+) -> bool {
+    if harvested_ids.contains(crash_id) {
+        return true;
+    }
+    match evicted_harvest_key(crash_id) {
+        EvictedHarvestKey::Numbered { key, seq } => evicted_harvest_floors
+            .get(&key)
+            .is_some_and(|ranges| ranges_contain(ranges, seq)),
+        EvictedHarvestKey::Literal { key } => evicted_harvest_floors.contains_key(&key),
+    }
+}
+
+fn check_evicted_floor_capacity(
+    floors: &BTreeMap<String, Vec<(u64, u64)>>,
+    key: &EvictedHarvestKey,
+) -> Result<(), CrashError> {
+    if floors.contains_key(key.key()) {
+        return Ok(());
+    }
+    let (numbered, unnumbered) = evicted_floor_counts(floors);
+    match key {
+        EvictedHarvestKey::Numbered { .. } if numbered >= MAX_RETAINED_CRASH_RECORDS => Err(
+            harvest_history_full_err("evicted crash ID numbered prefix table reached 256 prefixes"),
+        ),
+        EvictedHarvestKey::Literal { .. } if unnumbered >= MAX_EVICTED_UNNUMBERED_IDS => Err(
+            harvest_history_full_err("evicted unnumbered crash ID table reached 4096 entries"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn push_bounded_harvest(
+    harvested_sealed: &mut BTreeMap<String, (BootSlot, SealedCrashBlob)>,
+    harvested_order: &mut VecDeque<String>,
+    harvested_ids: &mut BTreeSet<String>,
+    evicted_harvested: &mut u64,
+    evicted_harvest_floors: &mut BTreeMap<String, Vec<(u64, u64)>>,
+    active_slot: BootSlot,
+    blob: SealedCrashBlob,
+) -> Result<(), CrashError> {
+    let id = blob.crash_id.clone();
+    let incoming_key = evicted_harvest_key(&id);
+    check_evicted_floor_capacity(evicted_harvest_floors, &incoming_key)?;
+    let mut next_order = harvested_order.clone();
+    next_order.retain(|existing| existing != &id);
+    next_order.push_back(id.clone());
+    let mut next_floors = evicted_harvest_floors.clone();
+    let mut evicted = Vec::new();
+    while next_order.len() > MAX_RETAINED_CRASH_RECORDS {
+        if let Some(oldest) = next_order.pop_front() {
+            let key = evicted_harvest_key(&oldest);
+            check_evicted_floor_capacity(&next_floors, &key)?;
+            match key {
+                EvictedHarvestKey::Numbered { key, seq } => {
+                    ranges_insert(next_floors.entry(key).or_default(), seq)?;
+                }
+                EvictedHarvestKey::Literal { key } => {
+                    next_floors.entry(key).or_default();
+                }
+            }
+            evicted.push(oldest);
+        }
+    }
+    for oldest in evicted {
+        harvested_sealed.remove(&oldest);
+        harvested_ids.remove(&oldest);
+        *evicted_harvested = evicted_harvested.saturating_add(1);
+    }
+    harvested_ids.insert(id.clone());
+    harvested_sealed.insert(id, (active_slot, blob));
+    *harvested_order = next_order;
+    *evicted_harvest_floors = next_floors;
+    Ok(())
+}
+
+struct LoadedCrashState {
+    records: BTreeMap<String, CrashRecord>,
+    record_order: VecDeque<String>,
+    private_payload_not_kept: BTreeSet<String>,
+    pending_partition: Option<SealedCrashBlob>,
+    legacy_unopenable_partition: bool,
+    harvested_sealed: BTreeMap<String, (BootSlot, SealedCrashBlob)>,
+    harvested_order: VecDeque<String>,
+    harvested_ids: BTreeSet<String>,
+    last_sealed_blob: Option<SealedCrashBlob>,
+    evicted_records: u64,
+    evicted_harvested: u64,
+    evicted_harvest_floors: BTreeMap<String, Vec<(u64, u64)>>,
+    max_seen_seq: u64,
+}
+
+fn load_from_jail(jail: &ProfileJail) -> Result<LoadedCrashState, CrashError> {
+    let store_path = resolve_crash_path(jail, CRASH_STORE_FILE)?;
+    let part_path = resolve_crash_path(jail, CRASH_PARTITION_FILE)?;
+    let store_bytes = read_regular_file(&store_path)?;
+    let part_bytes = read_regular_file(&part_path)?;
+
+    let mut records = BTreeMap::new();
+    let mut record_order = VecDeque::new();
+    let mut private_payload_not_kept = BTreeSet::new();
+    let mut harvested_sealed = BTreeMap::new();
+    let mut harvested_order = VecDeque::new();
+    let mut harvested_ids = BTreeSet::new();
+    let mut last_sealed_blob = None;
+    let mut evicted_records = 0u64;
+    let mut evicted_harvested = 0u64;
+    let mut evicted_harvest_floors = BTreeMap::new();
+    let mut max_seen_seq = 0u64;
+
+    if let Some(bytes) = store_bytes {
+        let state_val = decode_framed_json(&bytes, CRASH_STORE_DOMAIN, "state")?;
+        let map = state_val.as_object().ok_or(CrashError::TamperedRecord)?;
+        if map.len() != 8 {
+            return Err(CrashError::TamperedRecord);
+        }
+        evicted_records = map
+            .get("evicted_records")
+            .and_then(JsonValue::as_u64)
+            .ok_or(CrashError::TamperedRecord)?;
+        evicted_harvested = map
+            .get("evicted_harvested")
+            .and_then(JsonValue::as_u64)
+            .ok_or(CrashError::TamperedRecord)?;
+        let raw_floors = map
+            .get("evicted_harvest_floors")
+            .and_then(JsonValue::as_object)
+            .ok_or(CrashError::TamperedRecord)?;
+        let mut numbered_floors = 0usize;
+        let mut unnumbered_floors = 0usize;
+        for (key, val) in raw_floors {
+            let arr = val.as_array().ok_or(CrashError::TamperedRecord)?;
+            if let Some(rest) = key.strip_prefix("n:") {
+                numbered_floors += 1;
+                if numbered_floors > MAX_RETAINED_CRASH_RECORDS {
+                    return Err(CrashError::TamperedRecord);
+                }
+                let (prefix, width_str) =
+                    rest.rsplit_once('#').ok_or(CrashError::TamperedRecord)?;
+                let width = width_str
+                    .parse::<usize>()
+                    .map_err(|_| CrashError::TamperedRecord)?;
+                if prefix.is_empty()
+                    || width == 1
+                    || width_str != width.to_string()
+                    || arr.is_empty()
+                    || arr.len() > MAX_EVICTED_INTERVALS_PER_PREFIX
+                {
+                    return Err(CrashError::TamperedRecord);
+                }
+                let mut ranges = Vec::with_capacity(arr.len());
+                let mut prev_hi: Option<u64> = None;
+                for pair in arr {
+                    let pair = pair.as_array().ok_or(CrashError::TamperedRecord)?;
+                    if pair.len() != 2 {
+                        return Err(CrashError::TamperedRecord);
+                    }
+                    let lo = pair[0].as_u64().ok_or(CrashError::TamperedRecord)?;
+                    let hi = pair[1].as_u64().ok_or(CrashError::TamperedRecord)?;
+                    if lo > hi {
+                        return Err(CrashError::TamperedRecord);
+                    }
+                    if let Some(prev) = prev_hi
+                        && !prev.checked_add(1).is_some_and(|next| next < lo)
+                    {
+                        return Err(CrashError::TamperedRecord);
+                    }
+                    prev_hi = Some(hi);
+                    max_seen_seq = max_seen_seq.max(hi);
+                    ranges.push((lo, hi));
+                }
+                evicted_harvest_floors.insert(key.clone(), ranges);
+            } else if let Some(lit) = key.strip_prefix("u:") {
+                unnumbered_floors += 1;
+                if unnumbered_floors > MAX_EVICTED_UNNUMBERED_IDS
+                    || lit.is_empty()
+                    || !arr.is_empty()
+                {
+                    return Err(CrashError::TamperedRecord);
+                }
+                evicted_harvest_floors.insert(key.clone(), Vec::new());
+            } else {
+                return Err(CrashError::TamperedRecord);
+            }
+        }
+        max_seen_seq = max_seen_seq.max(
+            map.get("max_seen_seq")
+                .and_then(JsonValue::as_u64)
+                .ok_or(CrashError::TamperedRecord)?,
+        );
+
+        let raw_records = map
+            .get("records")
+            .and_then(JsonValue::as_array)
+            .ok_or(CrashError::TamperedRecord)?;
+        if raw_records.len() > MAX_RETAINED_CRASH_RECORDS {
+            return Err(CrashError::TamperedRecord);
+        }
+        for item in raw_records {
+            let rec = CrashRecord::from_json(item)?;
+            let id = rec.crash_id.clone();
+            if let Some(seq) = crash_id_seq(&id) {
+                max_seen_seq = max_seen_seq.max(seq);
+            }
+            if !rec.nested_fault_metadata_only {
+                private_payload_not_kept.insert(id.clone());
+            }
+            if records.insert(id.clone(), rec).is_some() {
+                return Err(CrashError::TamperedRecord);
+            }
+            record_order.push_back(id);
+        }
+        let raw_harvested = map
+            .get("harvested")
+            .and_then(JsonValue::as_array)
+            .ok_or(CrashError::TamperedRecord)?;
+        if raw_harvested.len() > MAX_RETAINED_CRASH_RECORDS {
+            return Err(CrashError::TamperedRecord);
+        }
+        for item in raw_harvested {
+            let entry = item.as_object().ok_or(CrashError::TamperedRecord)?;
+            if entry.len() != 2 {
+                return Err(CrashError::TamperedRecord);
+            }
+            let slot_s = entry
+                .get("active_slot")
+                .and_then(JsonValue::as_str)
+                .ok_or(CrashError::TamperedRecord)?;
+            let slot = BootSlot::from_str_strict(slot_s)?;
+            let blob =
+                SealedCrashBlob::from_json(entry.get("blob").ok_or(CrashError::TamperedRecord)?)?;
+            let id = blob.crash_id.clone();
+            if let Some(seq) = crash_id_seq(&id) {
+                max_seen_seq = max_seen_seq.max(seq);
+            }
+            if harvested_sealed.insert(id.clone(), (slot, blob)).is_some() {
+                return Err(CrashError::TamperedRecord);
+            }
+            harvested_order.push_back(id);
+        }
+        let raw_ids = map
+            .get("harvested_ids")
+            .and_then(JsonValue::as_array)
+            .ok_or(CrashError::TamperedRecord)?;
+        if raw_ids.len() > MAX_RETAINED_CRASH_RECORDS {
+            return Err(CrashError::TamperedRecord);
+        }
+        for item in raw_ids {
+            let id = item.as_str().ok_or(CrashError::TamperedRecord)?;
+            if id.is_empty() || !harvested_ids.insert(id.to_owned()) {
+                return Err(CrashError::TamperedRecord);
+            }
+            if let Some(seq) = crash_id_seq(id) {
+                max_seen_seq = max_seen_seq.max(seq);
+            }
+        }
+        for id in harvested_sealed.keys() {
+            if !harvested_ids.contains(id) {
+                return Err(CrashError::TamperedRecord);
+            }
+        }
+        let raw_last = map
+            .get("last_sealed_blob")
+            .ok_or(CrashError::TamperedRecord)?;
+        if !matches!(raw_last, JsonValue::Null) {
+            let blob = SealedCrashBlob::from_json(raw_last)?;
+            if let Some(seq) = crash_id_seq(&blob.crash_id) {
+                max_seen_seq = max_seen_seq.max(seq);
+            }
+            last_sealed_blob = Some(blob);
+        }
+    }
+
+    let mut pending_partition = None;
+    let mut legacy_unopenable_partition = false;
+    if let Some(bytes) = part_bytes {
+        match decode_framed_json(&bytes, CRASH_PARTITION_DOMAIN, "blob") {
+            Ok(blob_val) => {
+                let blob = SealedCrashBlob::from_json(&blob_val)?;
+                if let Some(seq) = crash_id_seq(&blob.crash_id) {
+                    max_seen_seq = max_seen_seq.max(seq);
+                }
+                if is_already_harvested(&harvested_ids, &evicted_harvest_floors, &blob.crash_id) {
+                    // Crash between persisting `crash_store.json` and removing
+                    // `crash_partition.sealed`: keep harvest once-only and remove the
+                    // stale partition file so later rotations cannot resurrect it.
+                    if last_sealed_blob.is_none() {
+                        last_sealed_blob = Some(blob);
+                    }
+                    if let Err(failure) = durable::remove(&part_path) {
+                        return Err(CrashError::OutcomeUnknown(format!(
+                            "leftover already-harvested crash partition could not be removed: {failure}"
+                        )));
+                    }
+                } else {
+                    last_sealed_blob = Some(blob.clone());
+                    pending_partition = Some(blob);
+                }
+            }
+            Err(CrashError::TamperedRecord) if is_legacy_raw_hex_partition(&bytes) => {
+                // Leave legacy `main` raw-hex `crash_partition.sealed` untouched on disk
+                // and report it as an unopenable earlier-version core instead of damage.
+                legacy_unopenable_partition = true;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(LoadedCrashState {
+        records,
+        record_order,
+        private_payload_not_kept,
+        pending_partition,
+        legacy_unopenable_partition,
+        harvested_sealed,
+        harvested_order,
+        harvested_ids,
+        last_sealed_blob,
+        evicted_records,
+        evicted_harvested,
+        evicted_harvest_floors,
+        max_seen_seq,
+    })
+}
+
 /// Local-only crash store and fallback-boot harvester (`REL.06 G2`).
-/// Guarantees `external_egress_bytes == 0` across every operation.
+/// Guarantees `external_egress_bytes == 0` across every operation, retains at
+/// most `MAX_RETAINED_CRASH_RECORDS` newest records on disk, and never writes
+/// unsealed `private_payload` text to `crash_store.json`.
+///
+/// Once-only harvest promise: the newest `MAX_RETAINED_CRASH_RECORDS` (256)
+/// harvested `crash_id`s are tracked directly in `harvested_ids`. Once older
+/// harvests are evicted past 256, `evicted_harvest_floors` records the exact
+/// harvested IDs as sorted, coalesced inclusive sequence intervals per
+/// `(prefix, width)` key (and exact literal keys for unnumbered IDs), so an
+/// unharvested crash is never falsely marked `AlreadyHarvested` while every
+/// harvested crash stays rejected once-only across restarts.
 #[derive(Debug, Default)]
 pub struct LocalCrashStore {
     pub external_egress_bytes: u64,
     records: BTreeMap<String, CrashRecord>,
+    record_order: VecDeque<String>,
+    private_payload_not_kept: BTreeSet<String>,
     pending_partition: Option<SealedCrashBlob>,
+    legacy_unopenable_partition: bool,
+    last_seal_replaced_legacy: bool,
     harvested_sealed: BTreeMap<String, (BootSlot, SealedCrashBlob)>,
+    harvested_order: VecDeque<String>,
     harvested_ids: BTreeSet<String>,
+    last_sealed_blob: Option<SealedCrashBlob>,
+    evicted_records: u64,
+    evicted_harvested: u64,
+    evicted_harvest_floors: BTreeMap<String, Vec<(u64, u64)>>,
+    max_seen_seq: u64,
     vault_unlocked_key: Option<String>,
+    jail: Option<ProfileJail>,
+    dirty_local: bool,
+    integrity_error: Option<CrashError>,
 }
 
 impl LocalCrashStore {
@@ -847,8 +1741,242 @@ impl LocalCrashStore {
         Self::default()
     }
 
+    /// Open a durable local crash store inside `jail`, loading persisted crash
+    /// records and any unharvested sealed partition blob (`fos-644h7`).
+    /// The vault always starts locked after restart, and cut or tampered files
+    /// fail closed with `CrashError::TamperedRecord`.
+    pub fn open(jail: &ProfileJail) -> Result<Self, CrashError> {
+        let loaded = load_from_jail(jail)?;
+        Ok(Self {
+            external_egress_bytes: 0,
+            records: loaded.records,
+            record_order: loaded.record_order,
+            private_payload_not_kept: loaded.private_payload_not_kept,
+            pending_partition: loaded.pending_partition,
+            legacy_unopenable_partition: loaded.legacy_unopenable_partition,
+            last_seal_replaced_legacy: false,
+            harvested_sealed: loaded.harvested_sealed,
+            harvested_order: loaded.harvested_order,
+            harvested_ids: loaded.harvested_ids,
+            last_sealed_blob: loaded.last_sealed_blob,
+            evicted_records: loaded.evicted_records,
+            evicted_harvested: loaded.evicted_harvested,
+            evicted_harvest_floors: loaded.evicted_harvest_floors,
+            max_seen_seq: loaded.max_seen_seq,
+            vault_unlocked_key: None,
+            jail: Some(jail.clone()),
+            dirty_local: false,
+            integrity_error: None,
+        })
+    }
+
+    pub fn encode_partition_blob(blob: &SealedCrashBlob) -> Vec<u8> {
+        encode_framed_json(CRASH_PARTITION_DOMAIN, "blob", blob.to_json())
+    }
+
+    pub(crate) fn is_attached(&self) -> bool {
+        self.jail.is_some()
+    }
+
+    pub(crate) fn attach_jail(&mut self, jail: &ProfileJail) {
+        self.jail = Some(jail.clone());
+        self.lock_vault();
+        self.last_seal_replaced_legacy = false;
+        match load_from_jail(jail) {
+            Ok(loaded) => {
+                self.records = loaded.records;
+                self.record_order = loaded.record_order;
+                self.private_payload_not_kept = loaded.private_payload_not_kept;
+                self.pending_partition = loaded.pending_partition;
+                self.legacy_unopenable_partition = loaded.legacy_unopenable_partition;
+                self.harvested_sealed = loaded.harvested_sealed;
+                self.harvested_order = loaded.harvested_order;
+                self.harvested_ids = loaded.harvested_ids;
+                self.last_sealed_blob = loaded.last_sealed_blob;
+                self.evicted_records = loaded.evicted_records;
+                self.evicted_harvested = loaded.evicted_harvested;
+                self.evicted_harvest_floors = loaded.evicted_harvest_floors;
+                self.max_seen_seq = loaded.max_seen_seq;
+                self.dirty_local = false;
+                self.integrity_error = None;
+            }
+            Err(err) => {
+                self.records.clear();
+                self.record_order.clear();
+                self.private_payload_not_kept.clear();
+                self.pending_partition = None;
+                self.legacy_unopenable_partition = false;
+                self.harvested_sealed.clear();
+                self.harvested_order.clear();
+                self.harvested_ids.clear();
+                self.last_sealed_blob = None;
+                self.evicted_records = 0;
+                self.evicted_harvested = 0;
+                self.evicted_harvest_floors.clear();
+                self.max_seen_seq = 0;
+                self.dirty_local = false;
+                self.integrity_error = Some(err);
+            }
+        }
+    }
+
+    pub fn has_legacy_unopenable_partition(&self) -> bool {
+        self.legacy_unopenable_partition
+    }
+
+    pub fn last_seal_replaced_legacy(&self) -> bool {
+        self.last_seal_replaced_legacy
+    }
+
+    pub fn is_harvested(&self, crash_id: &str) -> bool {
+        is_already_harvested(&self.harvested_ids, &self.evicted_harvest_floors, crash_id)
+    }
+
+    pub(crate) fn check_healthy(&self) -> Result<(), CrashError> {
+        if let Some(ref err) = self.integrity_error {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_crash_seq(&self) -> u64 {
+        let mut next = self.max_seen_seq.saturating_add(1).max(1);
+        for id in self
+            .records
+            .keys()
+            .map(String::as_str)
+            .chain(self.harvested_ids.iter().map(String::as_str))
+            .chain(self.harvested_sealed.keys().map(String::as_str))
+            .chain(self.pending_partition.as_ref().map(|b| b.crash_id.as_str()))
+            .chain(self.last_sealed_blob.as_ref().map(|b| b.crash_id.as_str()))
+        {
+            if let Some(seq) = crash_id_seq(id) {
+                next = next.max(seq.saturating_add(1));
+            }
+        }
+        next
+    }
+
+    pub fn last_sealed_blob(&self) -> Option<&SealedCrashBlob> {
+        self.last_sealed_blob.as_ref()
+    }
+
+    pub fn evicted_record_count(&self) -> u64 {
+        self.evicted_records
+    }
+
+    pub fn evicted_harvested_count(&self) -> u64 {
+        self.evicted_harvested
+    }
+
+    pub fn is_private_payload_not_kept(&self, crash_id: &str) -> bool {
+        self.private_payload_not_kept.contains(crash_id)
+    }
+
+    pub fn persist(&mut self) -> Result<(), CrashError> {
+        self.check_healthy()?;
+        let Some(ref jail) = self.jail else {
+            return Ok(());
+        };
+        let bytes = encode_store_state(&StoreSnapshot {
+            records: &self.records,
+            record_order: &self.record_order,
+            harvested_sealed: &self.harvested_sealed,
+            harvested_order: &self.harvested_order,
+            harvested_ids: &self.harvested_ids,
+            last_sealed_blob: self.last_sealed_blob.as_ref(),
+            evicted_records: self.evicted_records,
+            evicted_harvested: self.evicted_harvested,
+            evicted_harvest_floors: &self.evicted_harvest_floors,
+            max_seen_seq: self.max_seen_seq,
+        });
+        persist_store_bytes(jail, &bytes)?;
+        self.dirty_local = false;
+        Ok(())
+    }
+
+    pub(crate) fn is_dirty_local(&self) -> bool {
+        self.dirty_local
+    }
+
+    pub(crate) fn flush_if_dirty(&mut self) -> Result<(), CrashError> {
+        self.check_healthy()?;
+        if self.dirty_local {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     pub fn store_local_crash(&mut self, record: CrashRecord) {
-        self.records.insert(record.crash_id.clone(), record);
+        if self.integrity_error.is_some() {
+            return;
+        }
+        push_bounded_local(
+            &mut self.records,
+            &mut self.record_order,
+            &mut self.private_payload_not_kept,
+            &mut self.evicted_records,
+            &mut self.max_seen_seq,
+            record,
+        );
+        self.dirty_local = true;
+    }
+
+    pub fn store_local_crash_durable(&mut self, record: CrashRecord) -> Result<(), CrashError> {
+        self.check_healthy()?;
+        let mut next_records = self.records.clone();
+        let mut next_order = self.record_order.clone();
+        let mut next_not_kept = self.private_payload_not_kept.clone();
+        let mut next_evicted = self.evicted_records;
+        let mut next_max_seq = self.max_seen_seq;
+        push_bounded_local(
+            &mut next_records,
+            &mut next_order,
+            &mut next_not_kept,
+            &mut next_evicted,
+            &mut next_max_seq,
+            record,
+        );
+        let persist_res = if let Some(ref jail) = self.jail {
+            let bytes = encode_store_state(&StoreSnapshot {
+                records: &next_records,
+                record_order: &next_order,
+                harvested_sealed: &self.harvested_sealed,
+                harvested_order: &self.harvested_order,
+                harvested_ids: &self.harvested_ids,
+                last_sealed_blob: self.last_sealed_blob.as_ref(),
+                evicted_records: next_evicted,
+                evicted_harvested: self.evicted_harvested,
+                evicted_harvest_floors: &self.evicted_harvest_floors,
+                max_seen_seq: next_max_seq,
+            });
+            persist_store_bytes(jail, &bytes)
+        } else {
+            Ok(())
+        };
+        match persist_res {
+            Ok(()) => {
+                self.records = next_records;
+                self.record_order = next_order;
+                self.private_payload_not_kept = next_not_kept;
+                self.evicted_records = next_evicted;
+                self.max_seen_seq = next_max_seq;
+                self.dirty_local = false;
+                Ok(())
+            }
+            Err(CrashError::OutcomeUnknown(msg)) => {
+                // `rename` already placed the new file on disk; only `sync_dir`
+                // failed. Keep memory aligned with disk and report unsettled.
+                self.records = next_records;
+                self.record_order = next_order;
+                self.private_payload_not_kept = next_not_kept;
+                self.evicted_records = next_evicted;
+                self.max_seen_seq = next_max_seq;
+                self.dirty_local = true;
+                Err(CrashError::OutcomeUnknown(msg))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn view_local_crash(
@@ -856,20 +1984,110 @@ impl LocalCrashStore {
         crash_id: &str,
         clearance: ClearanceLevel,
     ) -> Result<CrashView, CrashError> {
+        self.check_healthy()?;
         let rec = self
             .records
             .get(crash_id)
             .ok_or_else(|| CrashError::NotFound(crash_id.to_string()))?;
+        if clearance == ClearanceLevel::PrivateSecret
+            && self.private_payload_not_kept.contains(crash_id)
+        {
+            return Err(CrashError::PrivatePayloadNotKept(crash_id.to_string()));
+        }
         Ok(rec.view_for(clearance))
     }
 
     /// Write a sealed core-fault blob into the crash partition (e.g., from Slot B before reboot).
     pub fn write_partition_blob(&mut self, blob: SealedCrashBlob) {
+        if self.integrity_error.is_some() {
+            return;
+        }
+        if let Some(seq) = crash_id_seq(&blob.crash_id) {
+            self.max_seen_seq = self.max_seen_seq.max(seq);
+        }
+        self.last_sealed_blob = Some(blob.clone());
         self.pending_partition = Some(blob);
+    }
+
+    /// Durably persist any unsaved local records and write a framed sealed blob
+    /// to `crash_partition.sealed` via `durable::replace` (`0o600`).
+    pub fn write_partition_blob_durable(
+        &mut self,
+        blob: SealedCrashBlob,
+    ) -> Result<PathBuf, CrashError> {
+        self.check_healthy()?;
+        let Some(jail) = self.jail.clone() else {
+            return Err(CrashError::Io(
+                "crash store has no profile jail attached".into(),
+            ));
+        };
+        if self.dirty_local {
+            self.persist()?;
+        }
+        let part_path = resolve_crash_path(&jail, CRASH_PARTITION_FILE)?;
+        let encoded = Self::encode_partition_blob(&blob);
+        let replacing_legacy = self.legacy_unopenable_partition;
+        match durable::replace(&part_path, &encoded, Some(0o600)).map_err(CrashError::from_durable)
+        {
+            Ok(()) => {
+                if let Some(seq) = crash_id_seq(&blob.crash_id) {
+                    self.max_seen_seq = self.max_seen_seq.max(seq);
+                }
+                self.last_sealed_blob = Some(blob.clone());
+                self.pending_partition = Some(blob);
+                self.legacy_unopenable_partition = false;
+                self.last_seal_replaced_legacy = replacing_legacy;
+                Ok(part_path)
+            }
+            Err(CrashError::OutcomeUnknown(msg)) => {
+                // `rename` already placed `crash_partition.sealed` on disk; only
+                // `sync_dir` failed. Update memory to match disk and report unsettled.
+                if let Some(seq) = crash_id_seq(&blob.crash_id) {
+                    self.max_seen_seq = self.max_seen_seq.max(seq);
+                }
+                self.last_sealed_blob = Some(blob.clone());
+                self.pending_partition = Some(blob);
+                self.legacy_unopenable_partition = false;
+                self.last_seal_replaced_legacy = replacing_legacy;
+                Err(CrashError::OutcomeUnknown(msg))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) fn partition_pending(&self) -> bool {
         self.pending_partition.is_some()
+    }
+
+    /// Returns the crash ID in `crash_partition.sealed` if harvesting it would fail
+    /// because the evicted harvest history table is full. Used so a full harvest
+    /// history table never permanently blocks `crash.seal-core`.
+    pub(crate) fn pending_partition_blocked_by_full_history(&self) -> Option<&str> {
+        let blob = self.pending_partition.as_ref()?;
+        if is_already_harvested(
+            &self.harvested_ids,
+            &self.evicted_harvest_floors,
+            &blob.crash_id,
+        ) {
+            return None;
+        }
+        let mut sim_sealed = BTreeMap::new();
+        let mut sim_order = self.harvested_order.clone();
+        let mut sim_ids = self.harvested_ids.clone();
+        let mut sim_evicted = self.evicted_harvested;
+        let mut sim_floors = self.evicted_harvest_floors.clone();
+        match push_bounded_harvest(
+            &mut sim_sealed,
+            &mut sim_order,
+            &mut sim_ids,
+            &mut sim_evicted,
+            &mut sim_floors,
+            BootSlot::SlotA,
+            blob.clone(),
+        ) {
+            Err(CrashError::HarvestHistoryFull(_)) => Some(&blob.crash_id),
+            _ => None,
+        }
     }
 
     /// Harvest the sealed partition blob after rebooting into an eligible fallback slot
@@ -878,33 +2096,232 @@ impl LocalCrashStore {
         &mut self,
         active_slot: BootSlot,
     ) -> Result<String, CrashError> {
-        let Some(blob) = self.pending_partition.take() else {
+        self.check_healthy()?;
+        let Some(blob) = self.pending_partition.clone() else {
+            if self.legacy_unopenable_partition {
+                return Err(CrashError::LegacyPartitionUnopenable);
+            }
             return Err(CrashError::NotFound("crash partition empty".into()));
         };
-        if self.harvested_ids.contains(&blob.crash_id) {
+        if is_already_harvested(
+            &self.harvested_ids,
+            &self.evicted_harvest_floors,
+            &blob.crash_id,
+        ) {
             return Err(CrashError::AlreadyHarvested(blob.crash_id));
         }
         let id = blob.crash_id.clone();
-        self.harvested_ids.insert(id.clone());
-        self.harvested_sealed
-            .insert(id.clone(), (active_slot, blob));
-        Ok(id)
+        let mut next_ids = self.harvested_ids.clone();
+        let mut next_sealed = self.harvested_sealed.clone();
+        let mut next_order = self.harvested_order.clone();
+        let mut next_evicted = self.evicted_harvested;
+        let mut next_floors = self.evicted_harvest_floors.clone();
+        let next_max_seq =
+            crash_id_seq(&id).map_or(self.max_seen_seq, |seq| self.max_seen_seq.max(seq));
+        push_bounded_harvest(
+            &mut next_sealed,
+            &mut next_order,
+            &mut next_ids,
+            &mut next_evicted,
+            &mut next_floors,
+            active_slot,
+            blob.clone(),
+        )?;
+        if let Some(jail) = self.jail.clone() {
+            let bytes = encode_store_state(&StoreSnapshot {
+                records: &self.records,
+                record_order: &self.record_order,
+                harvested_sealed: &next_sealed,
+                harvested_order: &next_order,
+                harvested_ids: &next_ids,
+                last_sealed_blob: Some(&blob),
+                evicted_records: self.evicted_records,
+                evicted_harvested: next_evicted,
+                evicted_harvest_floors: &next_floors,
+                max_seen_seq: next_max_seq,
+            });
+            match persist_store_bytes(&jail, &bytes) {
+                Ok(()) => {
+                    self.pending_partition = None;
+                    self.harvested_ids = next_ids;
+                    self.harvested_sealed = next_sealed;
+                    self.harvested_order = next_order;
+                    self.evicted_harvested = next_evicted;
+                    self.evicted_harvest_floors = next_floors;
+                    self.max_seen_seq = next_max_seq;
+                    self.last_sealed_blob = Some(blob);
+                    self.dirty_local = false;
+                }
+                Err(CrashError::OutcomeUnknown(msg)) => {
+                    // `rename` already updated `crash_store.json`; sync memory to
+                    // prevent a second harvest, keep the partition file until
+                    // settled or reopened, and report unsettled to the caller.
+                    self.pending_partition = None;
+                    self.harvested_ids = next_ids;
+                    self.harvested_sealed = next_sealed;
+                    self.harvested_order = next_order;
+                    self.evicted_harvested = next_evicted;
+                    self.evicted_harvest_floors = next_floors;
+                    self.max_seen_seq = next_max_seq;
+                    self.last_sealed_blob = Some(blob);
+                    self.dirty_local = true;
+                    return Err(CrashError::OutcomeUnknown(msg));
+                }
+                Err(err) => return Err(err),
+            }
+
+            let part_path = resolve_crash_path(&jail, CRASH_PARTITION_FILE)?;
+            match fs::symlink_metadata(&part_path) {
+                Ok(meta) if meta.is_file() => {
+                    if let Err(failure) = durable::remove(&part_path) {
+                        return Err(CrashError::OutcomeUnknown(format!(
+                            "harvest `{id}` was saved, but removing sealed partition did not settle: {failure}"
+                        )));
+                    }
+                }
+                Ok(_) => {
+                    return Err(CrashError::OutcomeUnknown(format!(
+                        "harvest `{id}` was saved, but sealed partition path is not a regular file"
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(CrashError::OutcomeUnknown(format!(
+                        "harvest `{id}` was saved, but checking sealed partition failed: {e}"
+                    )));
+                }
+            }
+            Ok(id)
+        } else {
+            self.pending_partition = None;
+            self.harvested_ids = next_ids;
+            self.harvested_sealed = next_sealed;
+            self.harvested_order = next_order;
+            self.evicted_harvested = next_evicted;
+            self.evicted_harvest_floors = next_floors;
+            self.max_seen_seq = next_max_seq;
+            self.last_sealed_blob = Some(blob);
+            Ok(id)
+        }
     }
 
-    /// Re-submitting an already harvested blob (e.g., replay of partition bytes) is rejected once-only!
+    /// Re-submitting an already harvested blob (e.g., replay of partition bytes) is rejected
+    /// once-only for all retained IDs and for every evicted ID recorded in
+    /// `evicted_harvest_floors`.
     pub fn harvest_explicit_blob(
         &mut self,
         active_slot: BootSlot,
         blob: SealedCrashBlob,
     ) -> Result<String, CrashError> {
-        if self.harvested_ids.contains(&blob.crash_id) {
+        self.check_healthy()?;
+        if is_already_harvested(
+            &self.harvested_ids,
+            &self.evicted_harvest_floors,
+            &blob.crash_id,
+        ) {
             return Err(CrashError::AlreadyHarvested(blob.crash_id));
         }
         let id = blob.crash_id.clone();
-        self.harvested_ids.insert(id.clone());
-        self.harvested_sealed
-            .insert(id.clone(), (active_slot, blob));
-        Ok(id)
+        let mut next_ids = self.harvested_ids.clone();
+        let mut next_sealed = self.harvested_sealed.clone();
+        let mut next_order = self.harvested_order.clone();
+        let mut next_evicted = self.evicted_harvested;
+        let mut next_floors = self.evicted_harvest_floors.clone();
+        let next_max_seq =
+            crash_id_seq(&id).map_or(self.max_seen_seq, |seq| self.max_seen_seq.max(seq));
+        push_bounded_harvest(
+            &mut next_sealed,
+            &mut next_order,
+            &mut next_ids,
+            &mut next_evicted,
+            &mut next_floors,
+            active_slot,
+            blob.clone(),
+        )?;
+        if let Some(jail) = self.jail.clone() {
+            let bytes = encode_store_state(&StoreSnapshot {
+                records: &self.records,
+                record_order: &self.record_order,
+                harvested_sealed: &next_sealed,
+                harvested_order: &next_order,
+                harvested_ids: &next_ids,
+                last_sealed_blob: Some(&blob),
+                evicted_records: self.evicted_records,
+                evicted_harvested: next_evicted,
+                evicted_harvest_floors: &next_floors,
+                max_seen_seq: next_max_seq,
+            });
+            let matched_pending = self
+                .pending_partition
+                .as_ref()
+                .is_some_and(|pending| pending.crash_id == id);
+            match persist_store_bytes(&jail, &bytes) {
+                Ok(()) => {
+                    if matched_pending {
+                        self.pending_partition = None;
+                    }
+                    self.harvested_ids = next_ids;
+                    self.harvested_sealed = next_sealed;
+                    self.harvested_order = next_order;
+                    self.evicted_harvested = next_evicted;
+                    self.evicted_harvest_floors = next_floors;
+                    self.max_seen_seq = next_max_seq;
+                    self.last_sealed_blob = Some(blob);
+                    self.dirty_local = false;
+                }
+                Err(CrashError::OutcomeUnknown(msg)) => {
+                    if matched_pending {
+                        self.pending_partition = None;
+                    }
+                    self.harvested_ids = next_ids;
+                    self.harvested_sealed = next_sealed;
+                    self.harvested_order = next_order;
+                    self.evicted_harvested = next_evicted;
+                    self.evicted_harvest_floors = next_floors;
+                    self.max_seen_seq = next_max_seq;
+                    self.last_sealed_blob = Some(blob);
+                    self.dirty_local = true;
+                    return Err(CrashError::OutcomeUnknown(msg));
+                }
+                Err(err) => return Err(err),
+            }
+
+            if matched_pending {
+                let part_path = resolve_crash_path(&jail, CRASH_PARTITION_FILE)?;
+                match fs::symlink_metadata(&part_path) {
+                    Ok(meta) if meta.is_file() => {
+                        if let Err(failure) = durable::remove(&part_path) {
+                            return Err(CrashError::OutcomeUnknown(format!(
+                                "harvest `{id}` was saved, but removing sealed partition did not settle: {failure}"
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) | Err(_) => {
+                        return Err(CrashError::OutcomeUnknown(format!(
+                            "harvest `{id}` was saved, but sealed partition cleanup did not settle"
+                        )));
+                    }
+                }
+            }
+            Ok(id)
+        } else {
+            if self
+                .pending_partition
+                .as_ref()
+                .is_some_and(|pending| pending.crash_id == id)
+            {
+                self.pending_partition = None;
+            }
+            self.harvested_ids = next_ids;
+            self.harvested_sealed = next_sealed;
+            self.harvested_order = next_order;
+            self.evicted_harvested = next_evicted;
+            self.evicted_harvest_floors = next_floors;
+            self.max_seen_seq = next_max_seq;
+            self.last_sealed_blob = Some(blob);
+            Ok(id)
+        }
     }
 
     pub fn unlock_vault(&mut self, key: &str) {
@@ -932,6 +2349,7 @@ impl LocalCrashStore {
                 got: reader_clearance,
             });
         }
+        self.check_healthy()?;
         let (_, blob) = self
             .harvested_sealed
             .get(crash_id)
@@ -987,8 +2405,10 @@ pub fn run_rel06_integrated(
     let vault_key = "fos-local-vault-key-v1";
 
     let mut store = LocalCrashStore::new();
+    store.jail = Some(jail.clone());
 
     // 1. fos-644h7: crash a service/component carrying private data & verify clearance views
+    //    survive a restart via durable storage.
     let svc_crash = CrashRecord::capture(
         "crash-svc-001",
         CrashKind::ComponentFault,
@@ -1001,35 +2421,19 @@ pub fn run_rel06_integrated(
         &format!("private_session_token={canary}"),
         false,
     );
-    store.store_local_crash(svc_crash);
+    store
+        .store_local_crash_durable(svc_crash)
+        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
 
-    let pub_view = store
-        .view_local_crash("crash-svc-001", ClearanceLevel::Public)
-        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
-    let op_view = store
-        .view_local_crash("crash-svc-001", ClearanceLevel::Operator)
-        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
-    let priv_view = store
+    // Check live PrivateSecret access BEFORE restart, and confirm `crash_store.json`
+    // kept ZERO plaintext canary on disk!
+    let live_priv_view = store
         .view_local_crash("crash-svc-001", ClearanceLevel::PrivateSecret)
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
-
-    let pub_json = CrashRecord::view_to_json(&pub_view).to_canonical_string();
-    let op_json = CrashRecord::view_to_json(&op_view).to_canonical_string();
-    let fos_644h7 = pub_view.region_id.is_none()
-        && pub_view.symbolized_frames.is_none()
-        && pub_view.private_payload.is_none()
-        && !pub_json.contains(&canary)
-        && op_view.region_id == Some(77)
-        && op_view
-            .symbolized_frames
-            .as_ref()
-            .is_some_and(|f| f.len() == 2)
-        && op_view.private_payload.is_none()
-        && !op_json.contains(&canary)
-        && priv_view
-            .private_payload
-            .as_ref()
-            .is_some_and(|p| p.contains(&canary));
+    let store_path = jail.resolve_rel(CRASH_STORE_FILE)?;
+    let store_on_disk =
+        fs::read_to_string(&store_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+    let store_opaque = !store_on_disk.contains(&canary);
 
     // 2. fos-qzqix: core fault on Slot B -> sealed partition -> reboot Slot A -> harvest BEFORE unlock ->
     //               dedup second harvest -> refuse unauthorized reader -> unlock & decrypt -> tamper fail-closed!
@@ -1047,9 +2451,10 @@ pub fn run_rel06_integrated(
         false,
     );
     // Persist opaque sealed blob to isolated profile jail with 0o600 mode
-    // and confirm canary is NOT in ciphertext!
-    let part_path = jail.resolve_rel("crash_partition.sealed")?;
-    durable::replace(&part_path, blob.ciphertext_hex.as_bytes(), Some(0o600))?;
+    // and confirm canary is NOT in the on-disk partition file!
+    let part_path = store
+        .write_partition_blob_durable(blob.clone())
+        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
     let sealed_on_disk =
         fs::read_to_string(&part_path).map_err(|e| PlaneError::Io(e.to_string()))?;
     let sealed_opaque = !sealed_on_disk.contains(&canary);
@@ -1057,6 +2462,40 @@ pub fn run_rel06_integrated(
     let outer_verified_pre_unlock = blob
         .verify_outer(vault_key)
         .is_ok_and(|hdr| hdr.cpu_id == 0 && hdr.flags == 0);
+
+    // Simulate restart into fallback Slot A by reopening from disk.
+    let mut store =
+        LocalCrashStore::open(&jail).map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
+    let pub_view = store
+        .view_local_crash("crash-svc-001", ClearanceLevel::Public)
+        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
+    let op_view = store
+        .view_local_crash("crash-svc-001", ClearanceLevel::Operator)
+        .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
+    let priv_not_kept_after_restart = matches!(
+        store.view_local_crash("crash-svc-001", ClearanceLevel::PrivateSecret),
+        Err(CrashError::PrivatePayloadNotKept(_))
+    );
+
+    let pub_json = CrashRecord::view_to_json(&pub_view).to_canonical_string();
+    let op_json = CrashRecord::view_to_json(&op_view).to_canonical_string();
+    let fos_644h7 = store_opaque
+        && pub_view.region_id.is_none()
+        && pub_view.symbolized_frames.is_none()
+        && pub_view.private_payload.is_none()
+        && !pub_json.contains(&canary)
+        && op_view.region_id == Some(77)
+        && op_view
+            .symbolized_frames
+            .as_ref()
+            .is_some_and(|f| f.len() == 2)
+        && op_view.private_payload.is_none()
+        && !op_json.contains(&canary)
+        && live_priv_view
+            .private_payload
+            .as_ref()
+            .is_some_and(|p| p.contains(&canary))
+        && priv_not_kept_after_restart;
 
     // Nested-fault metadata-only control
     let nested_blob = cpu0.capture_core_fault(
@@ -1094,11 +2533,13 @@ pub fn run_rel06_integrated(
         && nested_view.private_payload.as_deref() == Some("")
         && nested_store.external_egress_bytes == 0;
 
-    store.write_partition_blob(blob.clone());
-    // Harvest on fallback Slot A BEFORE vault unlock
+    // Harvest on fallback Slot A BEFORE vault unlock using the persisted partition blob.
     let harvested_id = store
         .harvest_on_fallback_boot(BootSlot::SlotA)
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
+    // Reopen once more after harvest to confirm durable harvested state and locked vault.
+    let mut store =
+        LocalCrashStore::open(&jail).map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
     // Duplicate harvest must be rejected (recover once!)
     let dup_rejected = matches!(
         store.harvest_explicit_blob(BootSlot::SlotA, blob.clone()),
@@ -1154,6 +2595,7 @@ pub fn run_rel06_integrated(
         && nested_ok
         && harvested_id == "crash-core-002"
         && store.harvested_count() == 1
+        && !store.has_pending_partition()
         && dup_rejected
         && locked_refused
         && unauth_refused
@@ -1190,4 +2632,242 @@ pub fn run_rel06_integrated(
         ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
+}
+
+#[cfg(test)]
+mod unsettled_sync_tests {
+    use super::*;
+    use crate::witness::DiskStep;
+    use crate::witness::settle_tests::fail;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch_jail(tag: &str) -> (PathBuf, ProfileJail) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fos-crash-unsettled-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let jail = ProfileJail::open(&dir).unwrap();
+        (dir, jail)
+    }
+
+    fn sample_rec(id: &str, region: u64) -> CrashRecord {
+        CrashRecord::capture(
+            id,
+            CrashKind::ComponentFault,
+            "service.alpha",
+            CrashOrigin::Boot(BootSlot::SlotA),
+            "SIGSEGV",
+            region,
+            vec![],
+            region,
+            "secret-payload",
+            false,
+        )
+    }
+
+    #[test]
+    fn unsettled_sync_dir_must_not_desync_memory_from_disk() {
+        // 1. write_partition_blob_durable: file is on disk, memory claims partition is empty.
+        let (dir1, jail1) = scratch_jail("part");
+        let rec1 = sample_rec("crash-sync-0001", 1);
+        let blob1 = SealedCrashBlob::seal(&rec1, 0, "vault-key-1", "seed-1");
+        let mut store1 = LocalCrashStore::open(&jail1).unwrap();
+        fail(&[DiskStep::SyncDir]);
+        let res = store1.write_partition_blob_durable(blob1.clone());
+        fail(&[]);
+        assert!(matches!(res, Err(CrashError::OutcomeUnknown(_))));
+        assert!(jail1.resolve_rel(CRASH_PARTITION_FILE).unwrap().exists());
+        assert!(
+            LocalCrashStore::open(&jail1)
+                .unwrap()
+                .has_pending_partition()
+        );
+        assert!(
+            store1.has_pending_partition(),
+            "in-memory store claims partition is empty while crash_partition.sealed is on disk"
+        );
+        fs::remove_dir_all(&dir1).unwrap();
+
+        // 2. store_local_crash_durable: later write erases already-renamed rec1 from disk.
+        let (dir2, jail2) = scratch_jail("store");
+        let mut store2 = LocalCrashStore::open(&jail2).unwrap();
+        fail(&[DiskStep::SyncDir]);
+        let res = store2.store_local_crash_durable(sample_rec("crash-sync-0001", 1));
+        fail(&[]);
+        assert!(matches!(res, Err(CrashError::OutcomeUnknown(_))));
+        assert!(
+            LocalCrashStore::open(&jail2)
+                .unwrap()
+                .local_records()
+                .contains_key("crash-sync-0001")
+        );
+        store2
+            .store_local_crash_durable(sample_rec("crash-sync-0002", 2))
+            .unwrap();
+        let reopened2 = LocalCrashStore::open(&jail2).unwrap();
+        assert!(
+            reopened2.local_records().contains_key("crash-sync-0001"),
+            "already-renamed crash-sync-0001 was overwritten and lost by next store write"
+        );
+        fs::remove_dir_all(&dir2).unwrap();
+
+        // 3. harvest_on_fallback_boot: already-persisted harvest succeeds a second time.
+        let (dir3, jail3) = scratch_jail("harvest");
+        let mut store3 = LocalCrashStore::open(&jail3).unwrap();
+        store3.write_partition_blob_durable(blob1).unwrap();
+        fail(&[DiskStep::SyncDir]);
+        let res = store3.harvest_on_fallback_boot(BootSlot::SlotA);
+        fail(&[]);
+        assert!(matches!(res, Err(CrashError::OutcomeUnknown(_))));
+        assert!(
+            LocalCrashStore::open(&jail3)
+                .unwrap()
+                .harvested_ids()
+                .contains("crash-sync-0001")
+        );
+        let second = store3.harvest_on_fallback_boot(BootSlot::SlotA);
+        assert!(
+            second.is_err(),
+            "harvest succeeded a second time after already persisting to crash_store.json: {second:?}"
+        );
+        fs::remove_dir_all(&dir3).unwrap();
+    }
+
+    #[test]
+    fn fos_644h7_out_of_order_257_harvests_keep_exact_harvested_set() {
+        let (dir, jail) = scratch_jail("out-of-order-257");
+        let mut store = LocalCrashStore::open(&jail).unwrap();
+
+        // Two local service crashes exist; crash-svc-0001 is NOT harvested yet.
+        let rec1 = sample_rec("crash-svc-0001", 1);
+        let rec2 = sample_rec("crash-svc-0002", 2);
+        store.store_local_crash_durable(rec1.clone()).unwrap();
+        store.store_local_crash_durable(rec2.clone()).unwrap();
+
+        // Operator seals and harvests crash-svc-0002 FIRST, plus an unnumbered custom ID.
+        let blob2 = SealedCrashBlob::seal(&rec2, 0, "vault-key-1", "seed-2");
+        store.write_partition_blob_durable(blob2.clone()).unwrap();
+        store.harvest_on_fallback_boot(BootSlot::SlotA).unwrap();
+        let rec_custom = sample_rec("custom-unnumbered", 3);
+        let blob_custom = SealedCrashBlob::seal(&rec_custom, 0, "vault-key-1", "seed-custom");
+        store
+            .harvest_explicit_blob(BootSlot::SlotA, blob_custom.clone())
+            .unwrap();
+
+        // 257 core-fault harvests rotate both crash-svc-0002 and custom-unnumbered out of
+        // the 256-entry hot window into `evicted_harvest_floors`.
+        for i in 1..=(MAX_RETAINED_CRASH_RECORDS + 1) {
+            let id = format!("crash-core-{i:04}");
+            let rec = sample_rec(&id, (i as u64) + 10);
+            let blob = SealedCrashBlob::seal(&rec, 0, "vault-key-1", &format!("seed-core-{i}"));
+            store.harvest_explicit_blob(BootSlot::SlotA, blob).unwrap();
+        }
+
+        // crash-svc-0001 is STILL in local_records and was NEVER harvested.
+        assert!(store.local_records().contains_key("crash-svc-0001"));
+        assert!(
+            !store.is_harvested("crash-svc-0001"),
+            "evicting crash-svc-0002 falsely marked unharvested crash-svc-0001 as AlreadyHarvested!"
+        );
+        // Meanwhile crash-svc-0002 and custom-unnumbered MUST stay rejected once-only
+        // both live and after a restart!
+        assert!(store.is_harvested("crash-svc-0002"));
+        assert_eq!(
+            store.harvest_explicit_blob(BootSlot::SlotA, blob2.clone()),
+            Err(CrashError::AlreadyHarvested("crash-svc-0002".into()))
+        );
+        assert_eq!(
+            store.harvest_explicit_blob(BootSlot::SlotA, blob_custom.clone()),
+            Err(CrashError::AlreadyHarvested("custom-unnumbered".into()))
+        );
+
+        let mut reopened = LocalCrashStore::open(&jail).unwrap();
+        assert!(!reopened.is_harvested("crash-svc-0001"));
+        assert!(reopened.is_harvested("crash-svc-0002"));
+        assert_eq!(
+            reopened.harvest_explicit_blob(BootSlot::SlotA, blob2),
+            Err(CrashError::AlreadyHarvested("crash-svc-0002".into()))
+        );
+        assert_eq!(
+            reopened.harvest_explicit_blob(BootSlot::SlotA, blob_custom),
+            Err(CrashError::AlreadyHarvested("custom-unnumbered".into()))
+        );
+
+        let blob1 = SealedCrashBlob::seal(&rec1, 0, "vault-key-1", "seed-1");
+        let res = reopened.harvest_explicit_blob(BootSlot::SlotA, blob1);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            res.is_ok(),
+            "unharvested crash-svc-0001 must still be harvestable, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn fos_644h7_unnumbered_evictions_do_not_starve_numbered_prefixes_and_full_table_uses_dedicated_error()
+     {
+        let (dir, jail) = scratch_jail("separate-caps");
+        let mut store = LocalCrashStore::open(&jail).unwrap();
+
+        // 260 unnumbered harvests followed by 256 crash-svc harvests evict all 260
+        // unnumbered IDs under `u:` keys without consuming any of the 256 `n:` slots.
+        for i in 0..260usize {
+            let id = format!("custom-unnumbered-{i}-x");
+            let rec = sample_rec(&id, (i as u64) + 1);
+            let blob = SealedCrashBlob::seal(&rec, 0, "vault-key-1", &format!("seed-u-{i}"));
+            store.harvest_explicit_blob(BootSlot::SlotA, blob).unwrap();
+        }
+        for i in 1..=MAX_RETAINED_CRASH_RECORDS {
+            let id = format!("crash-svc-{i:04}");
+            let rec = sample_rec(&id, (i as u64) + 1000);
+            let blob = SealedCrashBlob::seal(&rec, 0, "vault-key-1", &format!("seed-s-{i}"));
+            store.harvest_explicit_blob(BootSlot::SlotA, blob).unwrap();
+        }
+        // Width rollover from 4-digit `crash-svc-0999` to 4+-digit `crash-svc-1000` works!
+        for n in [999u64, 1000u64] {
+            let id = format!("crash-svc-{n:04}");
+            let rec = sample_rec(&id, n + 2000);
+            let blob = SealedCrashBlob::seal(&rec, 0, "vault-key-1", &format!("seed-roll-{n}"));
+            store
+                .harvest_explicit_blob(BootSlot::SlotA, blob)
+                .expect("unnumbered evictions must not starve numbered prefixes or rollover");
+        }
+        let reopened = LocalCrashStore::open(&jail).expect("reopen with >256 u: + n: entries");
+        assert!(reopened.is_harvested("custom-unnumbered-0-x"));
+        assert!(reopened.is_harvested("crash-svc-1000"));
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Hitting the 256 numbered-prefix cap returns HarvestHistoryFull with recovery steps.
+        let (dir2, jail2) = scratch_jail("full-err");
+        let mut store2 = LocalCrashStore::open(&jail2).unwrap();
+        for i in 0..MAX_RETAINED_CRASH_RECORDS {
+            let id = format!("p{i:03}-0001");
+            let rec = sample_rec(&id, (i as u64) + 1);
+            let blob = SealedCrashBlob::seal(&rec, 0, "vault-key-1", &format!("seed-p-{i}"));
+            store2.harvest_explicit_blob(BootSlot::SlotA, blob).unwrap();
+        }
+        for i in 1..=MAX_RETAINED_CRASH_RECORDS {
+            let id = format!("crash-svc-{i:04}");
+            let rec = sample_rec(&id, (i as u64) + 1000);
+            let blob = SealedCrashBlob::seal(&rec, 0, "vault-key-1", &format!("seed-e-{i}"));
+            store2.harvest_explicit_blob(BootSlot::SlotA, blob).unwrap();
+        }
+        let rec_over = sample_rec("crash-svc-0257", 5000);
+        let blob_over = SealedCrashBlob::seal(&rec_over, 0, "vault-key-1", "seed-over");
+        let err = store2
+            .harvest_explicit_blob(BootSlot::SlotA, blob_over)
+            .unwrap_err();
+        assert!(
+            matches!(err, CrashError::HarvestHistoryFull(ref msg) if msg.contains("fresh profile")),
+            "full prefix table must return HarvestHistoryFull with recovery steps, got {err:?}"
+        );
+        fs::remove_dir_all(&dir2).unwrap();
+    }
 }

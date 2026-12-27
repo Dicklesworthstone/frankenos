@@ -52,7 +52,7 @@ fn repeatable_digest(records: &[WitnessRecord]) -> String {
         let mut payload = rec.payload.clone();
         if let (WitnessKind::SessionRegister, JsonValue::Object(fields)) = (rec.kind, &mut payload)
         {
-            for key in ["secret_digest", "expires_ms", "peer"] {
+            for key in ["secret_digest", "issued_at_ms", "expires_ms", "peer"] {
                 fields.remove(key);
             }
         }
@@ -129,11 +129,11 @@ pub fn run_hst02_integrated(
         "mcp_tools_list",
         "COOPERATIVE_GATE",
         "none",
-        // No workspace belongs to this server. It lists the five core tools that
+        // No workspace belongs to this server. It lists the six core tools that
         // need none, and the two that search and call all others.
-        "tools=7",
+        "tools=8",
         &format!("tools={tool_count}"),
-        tool_count == 7,
+        tool_count == 8,
     );
 
     // Register a sibling pending call on BOTH clients, then spoof its ID on the active call!

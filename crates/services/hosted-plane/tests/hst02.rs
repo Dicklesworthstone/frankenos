@@ -4848,3 +4848,1482 @@ fn fos_zckc7_10_the_log_matches_every_reply() {
     assert!(server.shutdown().unwrap());
     assert!(shared.serve().shutdown().unwrap());
 }
+
+mod fos_zckc7_27_tests {
+    use super::*;
+
+    fn cut_witness_after_mail_intent(
+        jail: &ProfileJail,
+        op_id: &str,
+    ) -> Vec<hosted_plane::witness::WitnessRecord> {
+        let all = HostedWitness::verify_and_read_all(jail, "witness.log").unwrap();
+        let intent = all
+            .iter()
+            .find(|r| r.op_id == op_id && r.kind == WitnessKind::MailIntent)
+            .expect("MailIntent record in witness.log");
+        assert_eq!(
+            intent.payload.get("message_id").and_then(JsonValue::as_str),
+            Some("msg_1")
+        );
+        let wpath = jail.resolve_rel("witness.log").unwrap();
+        let raw = fs::read(&wpath).unwrap();
+        let cut: Vec<u8> = raw
+            .split_inclusive(|b| *b == b'\n')
+            .take(intent.seq as usize)
+            .flatten()
+            .copied()
+            .collect();
+        fs::write(&wpath, &cut).unwrap();
+        let records = HostedWitness::verify_and_read_all(jail, "witness.log").unwrap();
+        assert_eq!(
+            records.last().map(|r| r.kind),
+            Some(WitnessKind::MailIntent)
+        );
+        records
+    }
+
+    /// Catches `advance_counters` counting only delivered mail: after a crash between
+    /// `MailIntent` and `MailDeliver`, the next send must allocate `msg_2` rather than
+    /// reusing `msg_1` and permanently locking the profile on reopen.
+    #[test]
+    fn mail_intent_cut_advances_number_and_profile_reopens() {
+        let dir = CleanupDir(temp_profile_dir("z27-num"));
+        let jail = ProfileJail::open(&dir.0).unwrap();
+        let server = HostedServer::start(jail.clone()).unwrap();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let first = text_args(&[
+            ("recipient", "bob"),
+            ("idempotency_key", "k1"),
+            ("subject", "s1"),
+            ("body", "first-body"),
+        ]);
+        let sent = fos
+            .call("alice", true, "op-first", "mail.send", first)
+            .unwrap();
+        assert_eq!(verdict(&sent), "ok");
+        assert!(server.shutdown().unwrap());
+
+        cut_witness_after_mail_intent(&jail, "op-first");
+
+        let server = HostedServer::start(jail.clone()).unwrap();
+        let second = text_args(&[
+            ("recipient", "bob"),
+            ("idempotency_key", "k2"),
+            ("subject", "s2"),
+            ("body", "second-body"),
+        ]);
+        let reply = fos
+            .call("alice", true, "op-second", "mail.send", second.clone())
+            .unwrap();
+        assert_eq!(verdict(&reply), "ok");
+        assert_eq!(at(&reply, "data.message_id").as_str(), Some("msg_2"));
+        assert_eq!(at(&reply, "data.delivered_count").as_u64(), Some(1));
+        assert_eq!(at(&reply, "data.replayed").as_bool(), Some(false));
+        assert!(server.shutdown().unwrap());
+
+        // Reopen once more and verify the profile loads cleanly and `k2` still resolves
+        // to its single first delivery.
+        let server = HostedServer::start(jail.clone()).unwrap();
+        let replay = fos
+            .call("alice", true, "op-second-retry", "mail.send", second)
+            .unwrap();
+        assert_eq!(verdict(&replay), "ok");
+        assert_eq!(at(&replay, "data.message_id").as_str(), Some("msg_2"));
+        assert_eq!(at(&replay, "data.delivered_count").as_u64(), Some(1));
+        assert_eq!(at(&replay, "data.replayed").as_bool(), Some(true));
+        assert!(server.shutdown().unwrap());
+
+        let records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+        let atlas = HostedAtlas::rebuild_from_records(&records).unwrap();
+        assert_eq!(atlas.mail.len(), 1);
+        assert!(atlas.mail.contains_key("msg_2"));
+        assert!(!atlas.mail.contains_key("msg_1"));
+    }
+
+    /// Catches `Method::MailSend` checking only `mail_by_idem` (delivered mail): after a
+    /// crash between `MailIntent` and `MailDeliver`, reusing the same key with a new
+    /// `op_id` must refuse before appending anything instead of writing a duplicate
+    /// admission that breaks every subsequent reopen.
+    #[test]
+    fn mail_intent_cut_same_key_new_op_refuses_before_append_and_reopens() {
+        let dir = CleanupDir(temp_profile_dir("z27-key"));
+        let jail = ProfileJail::open(&dir.0).unwrap();
+        let server = HostedServer::start(jail.clone()).unwrap();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let first = text_args(&[
+            ("recipient", "bob"),
+            ("idempotency_key", "idem-cut-k1"),
+            ("subject", "subj-cut-s1"),
+            ("body", "first-body"),
+        ]);
+        let sent = fos
+            .call("alice", true, "op-first", "mail.send", first.clone())
+            .unwrap();
+        assert_eq!(verdict(&sent), "ok");
+        assert!(server.shutdown().unwrap());
+
+        let cut_records = cut_witness_after_mail_intent(&jail, "op-first");
+
+        let server = HostedServer::start(jail.clone()).unwrap();
+        let same_key = fos
+            .call("alice", true, "op-new-same", "mail.send", first.clone())
+            .unwrap();
+        assert_eq!(verdict(&same_key), "UNRESOLVED_OP_REQUIRES_RECONCILE");
+        assert_eq!(hosted_plane::reply::exit_code(&same_key), 11);
+        assert_eq!(at(&same_key, "error.wrote").as_str(), Some("unknown"));
+        assert_eq!(at(&same_key, "error.retryable").as_bool(), Some(false));
+        assert_eq!(
+            at(&same_key, "error.evidence.op_id").as_str(),
+            Some("op-first")
+        );
+
+        let changed = text_args(&[
+            ("recipient", "bob"),
+            ("idempotency_key", "idem-cut-k1"),
+            ("subject", "subj-cut-s1"),
+            ("body", "different-body"),
+        ]);
+        let conflict = fos
+            .call("alice", true, "op-new-conflict", "mail.send", changed)
+            .unwrap();
+        assert_eq!(verdict(&conflict), "IDEM_CONFLICT");
+        assert_eq!(hosted_plane::reply::exit_code(&conflict), 4);
+        assert_eq!(at(&conflict, "error.wrote").as_str(), Some("none"));
+        let wire = conflict.to_canonical_string();
+        for hidden in ["msg_1", "idem-cut-k1", "bob", "subj-cut-s1", "first-body"] {
+            assert!(!wire.contains(hidden), "conflict disclosed {hidden}");
+        }
+
+        // Neither refusal appended a record to Witness.
+        assert_eq!(
+            HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap(),
+            cut_records
+        );
+        assert!(server.shutdown().unwrap());
+
+        // Reopen once more: profile opens cleanly, `k1` still leads to `op-first`,
+        // and no duplicate delivery occurred.
+        let server = HostedServer::start(jail.clone()).unwrap();
+        let again = fos
+            .call("alice", true, "op-after-reopen", "mail.send", first)
+            .unwrap();
+        assert_eq!(verdict(&again), "UNRESOLVED_OP_REQUIRES_RECONCILE");
+        assert_eq!(
+            at(&again, "error.evidence.op_id").as_str(),
+            Some("op-first")
+        );
+        let fresh = text_args(&[
+            ("recipient", "bob"),
+            ("idempotency_key", "k2"),
+            ("subject", "s2"),
+            ("body", "second-body"),
+        ]);
+        let ok = fos
+            .call("alice", true, "op-fresh", "mail.send", fresh)
+            .unwrap();
+        assert_eq!(verdict(&ok), "ok");
+        assert_eq!(at(&ok, "data.message_id").as_str(), Some("msg_2"));
+        assert!(server.shutdown().unwrap());
+
+        let records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+        let atlas = HostedAtlas::rebuild_from_records(&records).unwrap();
+        assert_eq!(atlas.mail.len(), 1);
+        assert!(atlas.mail.contains_key("msg_2"));
+        assert!(!atlas.mail.contains_key("msg_1"));
+    }
+
+    /// Catches `migration::import_archive_read_only` appending a `MailDeliver` whose
+    /// deterministic `op-imp_mail_<hex>` collides with a live `mail.send` operation,
+    /// which previously left an unapplicable record in Witness and bricked reopen.
+    #[test]
+    fn migration_import_colliding_op_id_refuses_before_append_and_reopens() {
+        let dir = CleanupDir(temp_profile_dir("z27-mig"));
+        let jail = ProfileJail::open(&dir.0).unwrap();
+
+        let body = "archive-body-1";
+        let body_digest = depotd::blake3_hex(body.as_bytes());
+        let stable_hash = depotd::blake3_hex(
+            format!("FOS-IMP-MAIL-V1\0m-900\0alice\0bob\0{body_digest}").as_bytes(),
+        );
+        let stable_id = format!("imp_mail_{}", &stable_hash[7..23]);
+        let colliding_op = format!("op-{stable_id}");
+
+        let server = HostedServer::start(jail.clone()).unwrap();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let live = text_args(&[
+            ("recipient", "bob"),
+            ("idempotency_key", "live-k1"),
+            ("subject", "live"),
+            ("body", "live-body"),
+        ]);
+        let sent = fos
+            .call("alice", true, &colliding_op, "mail.send", live)
+            .unwrap();
+        assert_eq!(verdict(&sent), "ok");
+        assert!(server.shutdown().unwrap());
+
+        let before = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+        let fixture = dir.0.join("colliding_archive.jsonl");
+        let line = format!(
+            "{{\"kind\":\"mail\",\"legacy_id\":\"m-900\",\"sender\":\"alice\",\"recipient\":\"bob\",\"subject\":\"imp\",\"body\":\"{body}\"}}\n"
+        );
+        fs::write(&fixture, line.as_bytes()).unwrap();
+
+        let res = hosted_plane::migration::import_archive_read_only(&jail, &fixture);
+        assert!(
+            matches!(res, Err(PlaneError::OperationTaken(_))),
+            "colliding import op_id must refuse before appending: {res:?}"
+        );
+        assert_eq!(
+            HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap(),
+            before
+        );
+
+        // Profile must still rebuild and reopen cleanly.
+        let atlas = HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view").unwrap();
+        assert_eq!(atlas.mail.len(), 1);
+        let server = HostedServer::start(jail).unwrap();
+        assert!(server.shutdown().unwrap());
+    }
+}
+
+mod fos_644h7_tests {
+    use super::*;
+    use hosted_plane::crash::{
+        CRASH_PARTITION_FILE, CRASH_STORE_FILE, CrashKind, CrashOrigin, CrashRecord,
+        LocalCrashStore, MAX_RETAINED_CRASH_RECORDS, SealedCrashBlob,
+    };
+
+    fn assert_canary_absent_in_profile(root: &Path, canary: &str) {
+        let mut dirs = vec![root.to_path_buf()];
+        let mut files_checked = 0usize;
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() {
+                    dirs.push(path);
+                } else if meta.is_file() {
+                    files_checked += 1;
+                    let bytes = fs::read(&path).unwrap();
+                    assert!(
+                        !bytes
+                            .windows(canary.len())
+                            .any(|window| window == canary.as_bytes()),
+                        "private canary `{canary}` leaked in plaintext file {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(files_checked > 0);
+    }
+
+    fn make_worker_record(crash_id: &str, region_id: u64, canary: &str) -> CrashRecord {
+        let status = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .expect("spawn exit-7 child");
+        assert_eq!(status.code(), Some(7));
+        CrashRecord::capture(
+            crash_id,
+            CrashKind::ComponentFault,
+            "service.worker_a",
+            CrashOrigin::Worker(status),
+            &status.to_string(),
+            region_id,
+            vec![],
+            99,
+            &format!("worker_pid=4242 secret={canary}"),
+            false,
+        )
+    }
+
+    fn call_approved(
+        profile: &Path,
+        fos: &mut FosUnixClient,
+        op: &str,
+        method: &str,
+        args: JsonValue,
+    ) -> JsonValue {
+        person::approved(profile, op, method, args, |op, method, args| {
+            fos.call("operator", true, op, method, args).unwrap()
+        })
+    }
+
+    /// Catches in-memory crash storage, plaintext private_payload leaks in `crash_store.json`,
+    /// and unread `crash_partition.sealed` in `HostedServer`: local metadata, pending sealed
+    /// partition blobs, harvested records, once-only harvest replay refusal, clearance tiers,
+    /// honest PrivateSecret refusal for unsealed post-restart records, and vault re-locking
+    /// all hold across server restarts.
+    #[test]
+    fn hosted_crash_records_and_sealed_partition_survive_server_restart() {
+        let dir = CleanupDir(temp_profile_dir("c644-rst"));
+        let profile = dir.0.join("p");
+        let ws = dir.0.join("w");
+        fs::create_dir(&ws).unwrap();
+        hosted_plane::workflow::workspace_init(&profile, &ws, 200, 20, 20).unwrap();
+        let jail = ProfileJail::open(&profile).unwrap();
+        let start = || HostedServer::serve_workspace(&profile, &ws, Some(PASSPHRASE)).unwrap();
+        let local_canary = "CANARY_HST02_LOCAL_990";
+        let sealed_canary = "CANARY_HST02_SEALED_991";
+        let vault_key = "vault-key-644h7-restart";
+
+        // Seed one unsealed local worker crash and one sealed worker crash before restart.
+        let local_rec = make_worker_record("crash-fault-0001", 41, local_canary);
+        let sealed_rec = make_worker_record("crash-fault-0002", 42, sealed_canary);
+        let sealed_blob =
+            SealedCrashBlob::try_seal(&sealed_rec, 0, vault_key, &sealed_rec.record_digest)
+                .expect("seal worker crash");
+        {
+            let mut store = LocalCrashStore::open(&jail).unwrap();
+            store.store_local_crash_durable(local_rec).unwrap();
+            store.store_local_crash_durable(sealed_rec).unwrap();
+            store.write_partition_blob_durable(sealed_blob).unwrap();
+        }
+
+        // Neither canary may appear in ANY file of the profile on disk.
+        assert_canary_absent_in_profile(&profile, local_canary);
+        assert_canary_absent_in_profile(&profile, sealed_canary);
+
+        let part_path = jail.resolve_rel(CRASH_PARTITION_FILE).unwrap();
+        assert!(part_path.exists());
+
+        // Boot #1 (after seal, before harvest): local records & pending partition survive restart.
+        {
+            let server = start();
+            let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+            let listed = fos
+                .call("operator", true, "op-c1-list", "crash.list", no_args())
+                .unwrap();
+            assert_eq!(verdict(&listed), "ok");
+            assert_eq!(at(&listed, "data.count").as_u64(), Some(2));
+            assert_eq!(at(&listed, "data.pending_partition").as_bool(), Some(true));
+            assert_eq!(at(&listed, "data.harvested_count").as_u64(), Some(0));
+            assert_eq!(at(&listed, "data.vault_unlocked").as_bool(), Some(false));
+            assert_eq!(at(&listed, "data.external_egress_bytes").as_u64(), Some(0));
+            assert!(!listed.to_canonical_string().contains(local_canary));
+            assert!(!listed.to_canonical_string().contains(sealed_canary));
+
+            let pub_view = call_approved(
+                &profile,
+                &mut fos,
+                "op-c1-view-pub",
+                "crash.view",
+                text_args(&[("crash_id", "crash-fault-0001"), ("clearance", "public")]),
+            );
+            assert_eq!(verdict(&pub_view), "ok");
+            assert!(at(&pub_view, "data").get("region_id").is_none());
+            assert!(at(&pub_view, "data").get("witness_seq").is_none());
+            assert!(at(&pub_view, "data").get("private_payload").is_none());
+            assert!(!pub_view.to_canonical_string().contains(local_canary));
+
+            let op_view = call_approved(
+                &profile,
+                &mut fos,
+                "op-c1-view-op",
+                "crash.view",
+                text_args(&[("crash_id", "crash-fault-0001"), ("clearance", "operator")]),
+            );
+            assert_eq!(verdict(&op_view), "ok");
+            assert_eq!(at(&op_view, "data.region_id").as_u64(), Some(41));
+            assert_eq!(at(&op_view, "data.witness_seq").as_u64(), Some(99));
+            assert_eq!(at(&op_view, "data.exit_code").as_i64(), Some(7));
+            assert_eq!(
+                at(&op_view, "data.backtrace_state").as_str(),
+                Some("unavailable")
+            );
+            assert!(at(&op_view, "data").get("private_payload").is_none());
+            assert!(!op_view.to_canonical_string().contains(local_canary));
+
+            let dup_seal = fos
+                .call(
+                    "operator",
+                    true,
+                    "op-c1-dup-seal",
+                    "crash.seal-core",
+                    text_args(&[("crash_id", "crash-fault-0002"), ("vault_key", vault_key)]),
+                )
+                .unwrap();
+            assert_eq!(verdict(&dup_seal), "CRASH_CONFLICT");
+            assert_eq!(hosted_plane::reply::exit_code(&dup_seal), 4);
+
+            let harvested = fos
+                .call(
+                    "operator",
+                    true,
+                    "op-c1-harvest",
+                    "crash.harvest",
+                    text_args(&[("active_slot", "slot-a")]),
+                )
+                .unwrap();
+            assert_eq!(verdict(&harvested), "ok");
+            assert_eq!(
+                at(&harvested, "data.crash_id").as_str(),
+                Some("crash-fault-0002")
+            );
+            assert_eq!(at(&harvested, "data.harvested_count").as_u64(), Some(1));
+            assert!(!part_path.exists());
+            assert!(server.shutdown().unwrap());
+        }
+
+        // Boot #2 (after harvest): harvested record survives, replay_last refuses, clearance
+        // gates hold before and after vault unlock, and unsealed PrivateSecret reports not-kept.
+        {
+            let server = start();
+            let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+            let listed = fos
+                .call("operator", true, "op-c2-list", "crash.list", no_args())
+                .unwrap();
+            assert_eq!(verdict(&listed), "ok");
+            assert_eq!(at(&listed, "data.count").as_u64(), Some(2));
+            assert_eq!(at(&listed, "data.pending_partition").as_bool(), Some(false));
+            assert_eq!(at(&listed, "data.harvested_count").as_u64(), Some(1));
+            assert_eq!(at(&listed, "data.vault_unlocked").as_bool(), Some(false));
+
+            let replay = fos
+                .call(
+                    "operator",
+                    true,
+                    "op-c2-replay",
+                    "crash.harvest",
+                    JsonValue::obj(vec![
+                        ("active_slot", JsonValue::str_val("slot-a")),
+                        ("replay_last", JsonValue::Bool(true)),
+                    ]),
+                )
+                .unwrap();
+            assert_eq!(verdict(&replay), "ALREADY_HARVESTED");
+            assert_eq!(hosted_plane::reply::exit_code(&replay), 4);
+
+            let pub_refused = call_approved(
+                &profile,
+                &mut fos,
+                "op-c2-open-pub-locked",
+                "crash.open-harvest",
+                text_args(&[("crash_id", "crash-fault-0002"), ("clearance", "public")]),
+            );
+            assert_eq!(verdict(&pub_refused), "UNAUTHORIZED_READER");
+            assert_eq!(hosted_plane::reply::exit_code(&pub_refused), 5);
+
+            let locked = call_approved(
+                &profile,
+                &mut fos,
+                "op-c2-open-op-locked",
+                "crash.open-harvest",
+                text_args(&[("crash_id", "crash-fault-0002"), ("clearance", "operator")]),
+            );
+            assert_eq!(verdict(&locked), "VAULT_LOCKED");
+            assert_eq!(hosted_plane::reply::exit_code(&locked), 5);
+
+            let unlocked = call_approved(
+                &profile,
+                &mut fos,
+                "op-c2-unlock",
+                "crash.unlock-vault",
+                text_args(&[("vault_key", vault_key)]),
+            );
+            assert_eq!(verdict(&unlocked), "ok");
+            assert_eq!(at(&unlocked, "data.vault_unlocked").as_bool(), Some(true));
+
+            let sec_unlocked = call_approved(
+                &profile,
+                &mut fos,
+                "op-c2-sec-unlock",
+                "secret.unlock",
+                text_args(&[("passphrase", PASSPHRASE)]),
+            );
+            assert_eq!(verdict(&sec_unlocked), "ok");
+
+            let pub_still_refused = call_approved(
+                &profile,
+                &mut fos,
+                "op-c2-open-pub-unlocked",
+                "crash.open-harvest",
+                text_args(&[("crash_id", "crash-fault-0002"), ("clearance", "public")]),
+            );
+            assert_eq!(verdict(&pub_still_refused), "UNAUTHORIZED_READER");
+            assert_eq!(hosted_plane::reply::exit_code(&pub_still_refused), 5);
+
+            let wrong_key = call_approved(
+                &profile,
+                &mut fos,
+                "op-c2-open-bad-key",
+                "crash.open-harvest",
+                text_args(&[
+                    ("crash_id", "crash-fault-0002"),
+                    ("clearance", "operator"),
+                    ("key", "wrong-vault-key"),
+                ]),
+            );
+            assert_eq!(verdict(&wrong_key), "WRONG_VAULT_KEY");
+            assert_eq!(hosted_plane::reply::exit_code(&wrong_key), 5);
+
+            let op_open = call_approved(
+                &profile,
+                &mut fos,
+                "op-c2-open-op",
+                "crash.open-harvest",
+                text_args(&[
+                    ("crash_id", "crash-fault-0002"),
+                    ("clearance", "operator"),
+                    ("key", vault_key),
+                ]),
+            );
+            assert_eq!(verdict(&op_open), "ok");
+            assert_eq!(at(&op_open, "data.region_id").as_u64(), Some(42));
+            assert_eq!(at(&op_open, "data.exit_code").as_i64(), Some(7));
+            assert!(at(&op_open, "data").get("private_payload").is_none());
+            assert!(!op_open.to_canonical_string().contains(sealed_canary));
+
+            let priv_open = call_approved(
+                &profile,
+                &mut fos,
+                "op-c2-open-priv",
+                "crash.open-harvest",
+                text_args(&[
+                    ("crash_id", "crash-fault-0002"),
+                    ("clearance", "private_secret"),
+                    ("key", vault_key),
+                ]),
+            );
+            assert_eq!(verdict(&priv_open), "ok");
+            assert!(
+                at(&priv_open, "data.private_payload")
+                    .as_str()
+                    .is_some_and(|p| p.contains(sealed_canary))
+            );
+
+            // Unsealed local record after restart: PrivateSecret reader is explicitly told the
+            // private payload was not kept across restart, rather than receiving "".
+            let priv_not_kept = call_approved(
+                &profile,
+                &mut fos,
+                "op-c2-view-unsealed-priv",
+                "crash.view",
+                text_args(&[
+                    ("crash_id", "crash-fault-0001"),
+                    ("clearance", "private_secret"),
+                ]),
+            );
+            assert_eq!(verdict(&priv_not_kept), "REPORT_UNAVAILABLE");
+            assert_eq!(hosted_plane::reply::exit_code(&priv_not_kept), 7);
+
+            // Sealing an already-restarted record without its private payload is also refused.
+            let seal_stripped = fos
+                .call(
+                    "operator",
+                    true,
+                    "op-c2-seal-stripped",
+                    "crash.seal-core",
+                    text_args(&[("crash_id", "crash-fault-0001"), ("vault_key", vault_key)]),
+                )
+                .unwrap();
+            assert_eq!(verdict(&seal_stripped), "REPORT_UNAVAILABLE");
+            assert_eq!(hosted_plane::reply::exit_code(&seal_stripped), 7);
+
+            assert!(server.shutdown().unwrap());
+        }
+
+        // Boot #3: vault is locked again after restart and disk still holds no plaintext canaries.
+        {
+            let server = start();
+            let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+            let listed = fos
+                .call("operator", true, "op-c3-list", "crash.list", no_args())
+                .unwrap();
+            assert_eq!(verdict(&listed), "ok");
+            assert_eq!(at(&listed, "data.vault_unlocked").as_bool(), Some(false));
+            let locked_again = call_approved(
+                &profile,
+                &mut fos,
+                "op-c3-open-locked",
+                "crash.open-harvest",
+                text_args(&[("crash_id", "crash-fault-0002"), ("clearance", "operator")]),
+            );
+            assert_eq!(verdict(&locked_again), "VAULT_LOCKED");
+            assert_eq!(hosted_plane::reply::exit_code(&locked_again), 5);
+            assert!(server.shutdown().unwrap());
+        }
+        assert_canary_absent_in_profile(&profile, local_canary);
+        assert_canary_absent_in_profile(&profile, sealed_canary);
+    }
+
+    /// Catches silent recovery or overwriting damaged crash files on restart when
+    /// `crash_partition.sealed` or `crash_store.json` is cut in the middle.
+    #[test]
+    fn hosted_cut_crash_files_fail_closed_on_restart() {
+        let vault_key = "vault-key-644h7-cut";
+
+        // Case A: `crash_partition.sealed` cut in the middle.
+        {
+            let dir = CleanupDir(temp_profile_dir("c644-cutp"));
+            let jail = ProfileJail::open(&dir.0).unwrap();
+            let rec = make_worker_record("crash-fault-0001", 42, "CANARY_CUT_PART_1");
+            let blob = SealedCrashBlob::try_seal(&rec, 0, vault_key, &rec.record_digest).unwrap();
+            {
+                let mut store = LocalCrashStore::open(&jail).unwrap();
+                store.store_local_crash_durable(rec).unwrap();
+                store.write_partition_blob_durable(blob).unwrap();
+            }
+
+            let part_path = jail.resolve_rel(CRASH_PARTITION_FILE).unwrap();
+            let raw = fs::read(&part_path).unwrap();
+            let cut = raw[..raw.len() / 2].to_vec();
+            fs::write(&part_path, &cut).unwrap();
+
+            let server = HostedServer::start(jail.clone()).unwrap();
+            let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+            let list = fos
+                .call("operator", true, "op-cutp-list", "crash.list", no_args())
+                .unwrap();
+            assert_eq!(verdict(&list), "TAMPERED_RECORD");
+            assert_eq!(hosted_plane::reply::exit_code(&list), 14);
+
+            let harvest = fos
+                .call(
+                    "operator",
+                    true,
+                    "op-cutp-harvest",
+                    "crash.harvest",
+                    text_args(&[("active_slot", "slot-a")]),
+                )
+                .unwrap();
+            assert_eq!(verdict(&harvest), "TAMPERED_RECORD");
+            assert_eq!(hosted_plane::reply::exit_code(&harvest), 14);
+
+            let pub_open = call_approved(
+                &dir.0,
+                &mut fos,
+                "op-cutp-open-pub",
+                "crash.open-harvest",
+                text_args(&[("crash_id", "crash-fault-0001"), ("clearance", "public")]),
+            );
+            assert_eq!(verdict(&pub_open), "UNAUTHORIZED_READER");
+            assert_eq!(hosted_plane::reply::exit_code(&pub_open), 5);
+
+            let op_open = call_approved(
+                &dir.0,
+                &mut fos,
+                "op-cutp-open-op",
+                "crash.open-harvest",
+                text_args(&[("crash_id", "crash-fault-0001"), ("clearance", "operator")]),
+            );
+            assert_eq!(verdict(&op_open), "TAMPERED_RECORD");
+            assert_eq!(hosted_plane::reply::exit_code(&op_open), 14);
+
+            // Damaged file must not be overwritten, and non-crash queries still succeed.
+            assert_eq!(fs::read(&part_path).unwrap(), cut);
+            let atlas = fos
+                .call("operator", true, "op-cutp-atlas", "atlas.query", no_args())
+                .unwrap();
+            assert_eq!(verdict(&atlas), "ok");
+            assert!(server.shutdown().unwrap());
+        }
+
+        // Case B: `crash_store.json` cut in the middle.
+        {
+            let dir = CleanupDir(temp_profile_dir("c644-cuts"));
+            let jail = ProfileJail::open(&dir.0).unwrap();
+            let rec = make_worker_record("crash-fault-0001", 42, "CANARY_CUT_STORE_2");
+            {
+                let mut store = LocalCrashStore::open(&jail).unwrap();
+                store.store_local_crash_durable(rec).unwrap();
+            }
+
+            let store_path = jail.resolve_rel(CRASH_STORE_FILE).unwrap();
+            let raw = fs::read(&store_path).unwrap();
+            let cut = raw[..raw.len() / 2].to_vec();
+            fs::write(&store_path, &cut).unwrap();
+
+            let server = HostedServer::start(jail.clone()).unwrap();
+            let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+            let list = fos
+                .call("operator", true, "op-cuts-list", "crash.list", no_args())
+                .unwrap();
+            assert_eq!(verdict(&list), "TAMPERED_RECORD");
+            assert_eq!(hosted_plane::reply::exit_code(&list), 14);
+
+            let view = call_approved(
+                &dir.0,
+                &mut fos,
+                "op-cuts-view",
+                "crash.view",
+                text_args(&[("crash_id", "crash-fault-0001"), ("clearance", "public")]),
+            );
+            assert_eq!(verdict(&view), "TAMPERED_RECORD");
+            assert_eq!(hosted_plane::reply::exit_code(&view), 14);
+
+            let pub_open = call_approved(
+                &dir.0,
+                &mut fos,
+                "op-cuts-open-pub",
+                "crash.open-harvest",
+                text_args(&[("crash_id", "crash-fault-0001"), ("clearance", "public")]),
+            );
+            assert_eq!(verdict(&pub_open), "UNAUTHORIZED_READER");
+            assert_eq!(hosted_plane::reply::exit_code(&pub_open), 5);
+
+            let op_open = call_approved(
+                &dir.0,
+                &mut fos,
+                "op-cuts-open-op",
+                "crash.open-harvest",
+                text_args(&[("crash_id", "crash-fault-0001"), ("clearance", "operator")]),
+            );
+            assert_eq!(verdict(&op_open), "TAMPERED_RECORD");
+            assert_eq!(hosted_plane::reply::exit_code(&op_open), 14);
+
+            assert_eq!(fs::read(&store_path).unwrap(), cut);
+            assert!(server.shutdown().unwrap());
+        }
+    }
+
+    /// Catches unbounded `crash_store.json` growth and unreported evictions on `crash.list`.
+    #[test]
+    fn hosted_crash_list_warns_when_records_evicted_past_256() {
+        let dir = CleanupDir(temp_profile_dir("c644-256"));
+        let jail = ProfileJail::open(&dir.0).unwrap();
+        let canary = "CANARY_HST02_EVICT_256";
+        let status = Command::new("sh")
+            .args(["-c", "exit 3"])
+            .status()
+            .expect("spawn exit-3 child");
+        {
+            let mut store = LocalCrashStore::open(&jail).unwrap();
+            for i in 1..=(MAX_RETAINED_CRASH_RECORDS + 4) {
+                store.store_local_crash(CrashRecord::capture(
+                    &format!("crash-fault-{i:04}"),
+                    CrashKind::ComponentFault,
+                    "service.flaky",
+                    CrashOrigin::Worker(status),
+                    &status.to_string(),
+                    i as u64,
+                    vec![],
+                    i as u64,
+                    &format!("worker_pid={i} secret={canary}"),
+                    false,
+                ));
+            }
+            store.persist().unwrap();
+        }
+        assert_canary_absent_in_profile(&dir.0, canary);
+
+        let server = HostedServer::start(jail).unwrap();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let listed = fos
+            .call("operator", true, "op-c256-list", "crash.list", no_args())
+            .unwrap();
+        assert_eq!(verdict(&listed), "ok");
+        assert_eq!(
+            at(&listed, "data.count").as_u64(),
+            Some(MAX_RETAINED_CRASH_RECORDS as u64)
+        );
+        let warnings = listed
+            .get("warnings")
+            .and_then(JsonValue::as_array)
+            .expect("warnings array");
+        assert!(
+            warnings.iter().any(|w| {
+                w.get("code").and_then(JsonValue::as_str) == Some("REPORT_UNAVAILABLE")
+                    && w.get("message")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|m| m.contains("evicted_records=4"))
+            }),
+            "expected eviction warning in crash.list: {warnings:?}"
+        );
+        assert!(server.shutdown().unwrap());
+    }
+
+    #[test]
+    fn hosted_cut_crash_store_refuses_crash_unlock_vault() {
+        let dir = CleanupDir(temp_profile_dir("c644-ulcut"));
+        let jail = ProfileJail::open(&dir.0).unwrap();
+        let rec = make_worker_record("crash-fault-0001", 42, "CANARY_UNLOCK_CUT");
+        {
+            let mut store = LocalCrashStore::open(&jail).unwrap();
+            store.store_local_crash_durable(rec).unwrap();
+        }
+
+        let store_path = jail.resolve_rel(CRASH_STORE_FILE).unwrap();
+        let raw = fs::read(&store_path).unwrap();
+        let cut = raw[..raw.len() / 2].to_vec();
+        fs::write(&store_path, &cut).unwrap();
+
+        let server = HostedServer::start(jail.clone()).unwrap();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+        let list = fos
+            .call("operator", true, "op-ulcut-list", "crash.list", no_args())
+            .unwrap();
+        assert_eq!(verdict(&list), "TAMPERED_RECORD");
+
+        let unlock = call_approved(
+            &dir.0,
+            &mut fos,
+            "op-ulcut-unlock",
+            "crash.unlock-vault",
+            text_args(&[("vault_key", "vault-key-cut")]),
+        );
+        assert_eq!(
+            verdict(&unlock),
+            "TAMPERED_RECORD",
+            "unlocking a tampered crash store must fail closed: {unlock:?}"
+        );
+        assert_eq!(hosted_plane::reply::exit_code(&unlock), 14);
+
+        let records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+        assert!(
+            !records.iter().any(|r| {
+                r.kind == WitnessKind::SessionEvent
+                    && r.payload.get("event").and_then(JsonValue::as_str)
+                        == Some("crash.vault_opened")
+            }),
+            "tampered crash store must not record crash.vault_opened in Witness"
+        );
+        assert_eq!(fs::read(&store_path).unwrap(), cut);
+        assert!(server.shutdown().unwrap());
+    }
+
+    #[test]
+    fn fos_3a9uy_second_session_of_same_principal_cannot_read_first_sessions_mail() {
+        let dir = CleanupDir(temp_profile_dir("mail-priv"));
+        let jail = ProfileJail::open(&dir.0).unwrap();
+        let s1_secret = format!("fos-session-{:064x}", 0x1111_u64);
+        let s2_secret = format!("fos-session-{:064x}", 0x2222_u64);
+
+        let s1_subject = "sess1-private-subject-9941";
+        let s1_recipient = "bob-private-rcpt-9941";
+        let s1_idem = "sess1-private-idem-9941";
+        let s1_body = "sess1-private-body-9941";
+        let s1_send_op = "op-mail-s1-send";
+        let s1_replay_op = "op-mail-s1-replay";
+
+        let s2_subject = "sess2-own-subject-8832";
+        let s2_recipient = "carol-own-rcpt-8832";
+        let s2_idem = "sess2-own-idem-8832";
+        let s2_body = "sess2-own-body-8832";
+        let s2_send_op = "op-mail-s2-send";
+        let missing_op = "op-does-not-exist-9941";
+
+        let call_with_session =
+            |sock: &Path, secret: &str, op_id: &str, method: &str, args: JsonValue| -> JsonValue {
+                let frame = JsonValue::obj(vec![
+                    ("request_id", JsonValue::str_val(format!("req-{op_id}"))),
+                    ("surface", JsonValue::str_val("fos")),
+                    ("principal", JsonValue::str_val("alice")),
+                    ("session", JsonValue::str_val(secret)),
+                    ("tool_participating", JsonValue::Bool(true)),
+                    ("op_id", JsonValue::str_val(op_id)),
+                    ("method", JsonValue::str_val(method)),
+                    ("args", args),
+                ]);
+                let mut stream = UnixStream::connect(sock).expect("connect nerve.sock");
+                stream
+                    .write_all(format!("{}\n", frame.to_canonical_string()).as_bytes())
+                    .expect("write frame");
+                stream.flush().expect("flush frame");
+                let mut line = String::new();
+                BufReader::new(stream)
+                    .read_line(&mut line)
+                    .expect("read reply");
+                parse_json(line.trim()).expect("parse json reply")
+            };
+
+        let assert_sees_own_mail = |sock: &Path,
+                                    secret: &str,
+                                    tag: &str,
+                                    msg_id: &str,
+                                    op_id: &str,
+                                    subject: &str,
+                                    recipient: &str,
+                                    idem: &str| {
+            let q = call_with_session(sock, secret, &format!("q-{tag}"), "atlas.query", no_args());
+            assert_eq!(verdict(&q), "ok", "{tag}: atlas.query");
+            let mail = q
+                .get("data")
+                .and_then(|d| d.get("mail"))
+                .and_then(JsonValue::as_array)
+                .expect("mail array");
+            fn epistemic_str(v: Option<&JsonValue>) -> Option<&str> {
+                let v = v?;
+                v.get("value")
+                    .and_then(|inner| inner.get("untrusted"))
+                    .unwrap_or(v)
+                    .as_str()
+            }
+            assert!(
+                mail.iter().any(|m| {
+                    m.get("message_id").and_then(JsonValue::as_str) == Some(msg_id)
+                        && epistemic_str(m.get("subject")) == Some(subject)
+                        && m.get("recipient").and_then(JsonValue::as_str) == Some(recipient)
+                        && epistemic_str(m.get("idempotency_key")) == Some(idem)
+                }),
+                "{tag}: session must see its own mail in atlas.query: {q:?}"
+            );
+            let ops = q
+                .get("data")
+                .and_then(|d| d.get("operations"))
+                .and_then(JsonValue::as_array)
+                .expect("operations array");
+            assert!(
+                ops.iter()
+                    .any(|o| o.get("op_id").and_then(JsonValue::as_str) == Some(op_id)),
+                "{tag}: session must see its own mail.send operation in atlas.query"
+            );
+
+            let r = call_with_session(
+                sock,
+                secret,
+                &format!("r-{tag}"),
+                "session.replay",
+                text_args(&[("name", "alice")]),
+            );
+            assert_eq!(verdict(&r), "ok", "{tag}: session.replay");
+            let events = r
+                .get("data")
+                .and_then(|d| d.get("events"))
+                .and_then(JsonValue::as_array)
+                .expect("replay events");
+            assert!(
+                events.iter().any(|e| {
+                    e.get("op_id").and_then(JsonValue::as_str) == Some(op_id)
+                        && e.get("kind").and_then(JsonValue::as_str) == Some("MailDeliver")
+                }),
+                "{tag}: session must see its own MailDeliver in session.replay"
+            );
+
+            let rec = call_with_session(
+                sock,
+                secret,
+                &format!("rec-{tag}"),
+                "op.reconcile",
+                text_args(&[("op_id", op_id)]),
+            );
+            assert_eq!(at(&rec, "data.status").as_str(), Some("Committed"), "{tag}");
+            assert_eq!(at(&rec, "data.receipt.message_id").as_str(), Some(msg_id));
+            assert_eq!(at(&rec, "data.receipt.recipient").as_str(), Some(recipient));
+        };
+
+        let assert_s2_sees_none_of_s1 = |sock: &Path, tag: &str, s1_msg_id: &str| {
+            // 1. atlas.query: s2 sees none of s1's mail or mail.send operations.
+            let q2 = call_with_session(
+                sock,
+                &s2_secret,
+                &format!("q2-{tag}"),
+                "atlas.query",
+                no_args(),
+            );
+            assert_eq!(verdict(&q2), "ok", "{tag}: s2 atlas.query");
+            let q2_wire = q2.to_canonical_string();
+            for hidden in [
+                s1_subject,
+                s1_recipient,
+                s1_idem,
+                s1_body,
+                s1_msg_id,
+                s1_send_op,
+                s1_replay_op,
+            ] {
+                assert!(
+                    !q2_wire.contains(hidden),
+                    "{tag}: s2 atlas.query disclosed `{hidden}`: {q2_wire}"
+                );
+            }
+
+            // 2. session.replay: s2 sees none of s1's mail records.
+            let r2 = call_with_session(
+                sock,
+                &s2_secret,
+                &format!("r2-{tag}"),
+                "session.replay",
+                text_args(&[("name", "alice")]),
+            );
+            assert_eq!(verdict(&r2), "ok", "{tag}: s2 session.replay");
+            let r2_events = r2
+                .get("data")
+                .and_then(|d| d.get("events"))
+                .and_then(JsonValue::as_array)
+                .expect("s2 replay events");
+            assert!(
+                !r2_events.iter().any(|e| {
+                    matches!(
+                        e.get("op_id").and_then(JsonValue::as_str),
+                        Some(id) if id == s1_send_op || id == s1_replay_op
+                    )
+                }),
+                "{tag}: s2 session.replay disclosed s1 mail records: {r2_events:?}"
+            );
+
+            // 3. op.reconcile: hidden mail ops answer identically to a nonexistent op.
+            let rec_missing = call_with_session(
+                sock,
+                &s2_secret,
+                &format!("rm-{tag}"),
+                "op.reconcile",
+                text_args(&[("op_id", missing_op)]),
+            );
+            let missing_data = rec_missing.get("data").unwrap().as_object().unwrap();
+            for hidden_op in [s1_send_op, s1_replay_op] {
+                let rec_hidden = call_with_session(
+                    sock,
+                    &s2_secret,
+                    &format!("rh-{hidden_op}-{tag}"),
+                    "op.reconcile",
+                    text_args(&[("op_id", hidden_op)]),
+                );
+                assert_eq!(verdict(&rec_hidden), verdict(&rec_missing));
+                let hidden_data = rec_hidden.get("data").unwrap().as_object().unwrap();
+                let mut norm_hidden = hidden_data.clone();
+                let mut norm_missing = missing_data.clone();
+                norm_hidden.remove("op_id");
+                norm_missing.remove("op_id");
+                assert_eq!(
+                    norm_hidden, norm_missing,
+                    "{tag}: hidden op `{hidden_op}` must answer identically to nonexistent op"
+                );
+                assert_eq!(
+                    hidden_data.get("status").and_then(JsonValue::as_str),
+                    Some("NotFound")
+                );
+            }
+
+            // 4. Reusing s1's `op_id` on `mail.send` must NOT return s1's receipt
+            //    (`bus.rs:867`/`bus.rs:1276`) or act as an argument oracle.
+            let steal = call_with_session(
+                sock,
+                &s2_secret,
+                s1_send_op,
+                "mail.send",
+                text_args(&[
+                    ("recipient", s1_recipient),
+                    ("idempotency_key", s1_idem),
+                    ("subject", s1_subject),
+                    ("body", s1_body),
+                ]),
+            );
+            assert_eq!(
+                verdict(&steal),
+                "OP_ID_CONFLICT",
+                "{tag}: s2 reusing s1 mail.send op_id must get OP_ID_CONFLICT, not s1 receipt: {steal:?}"
+            );
+            let steal_wire = steal.to_canonical_string();
+            for hidden in [s1_subject, s1_recipient, s1_idem, s1_body, s1_msg_id] {
+                assert!(
+                    !steal_wire.contains(hidden),
+                    "{tag}: s2 op_id conflict disclosed `{hidden}`: {steal_wire}"
+                );
+            }
+        };
+
+        // Boot 1: session 1 registers, sends & replays mail, and reads its own mail.
+        let s1_msg_id = {
+            let server = HostedServer::start(jail.clone()).unwrap();
+            let sock = server.nerve_socket().to_path_buf();
+            assert_eq!(
+                verdict(&call_with_session(
+                    &sock,
+                    &s1_secret,
+                    "reg-s1",
+                    "session.register",
+                    no_args(),
+                )),
+                "ok"
+            );
+            let send_args = text_args(&[
+                ("recipient", s1_recipient),
+                ("idempotency_key", s1_idem),
+                ("subject", s1_subject),
+                ("body", s1_body),
+            ]);
+            let sent = call_with_session(
+                &sock,
+                &s1_secret,
+                s1_send_op,
+                "mail.send",
+                send_args.clone(),
+            );
+            assert_eq!(verdict(&sent), "ok");
+            let s1_msg_id = at(&sent, "data.message_id")
+                .as_str()
+                .expect("s1 message_id")
+                .to_owned();
+            let replayed =
+                call_with_session(&sock, &s1_secret, s1_replay_op, "mail.send", send_args);
+            assert_eq!(verdict(&replayed), "ok");
+            assert_eq!(at(&replayed, "data.replayed").as_bool(), Some(true));
+
+            assert_sees_own_mail(
+                &sock,
+                &s1_secret,
+                "s1-live",
+                &s1_msg_id,
+                s1_send_op,
+                s1_subject,
+                s1_recipient,
+                s1_idem,
+            );
+            assert!(server.shutdown().unwrap());
+            s1_msg_id
+        };
+
+        // Boot 2: after restart, session 1 still sees all of its own mail; then session 1 ends
+        // and session 2 of the same principal registers, sends its own mail, sees all of its own,
+        // and sees nothing of session 1's mail in any of the three replies.
+        let s2_msg_id = {
+            let server = HostedServer::start(jail.clone()).unwrap();
+            let sock = server.nerve_socket().to_path_buf();
+            assert_sees_own_mail(
+                &sock,
+                &s1_secret,
+                "s1-restarted",
+                &s1_msg_id,
+                s1_send_op,
+                s1_subject,
+                s1_recipient,
+                s1_idem,
+            );
+            assert_eq!(
+                verdict(&call_with_session(
+                    &sock,
+                    &s1_secret,
+                    "end-s1",
+                    "session.end",
+                    no_args(),
+                )),
+                "ok"
+            );
+            assert_eq!(
+                verdict(&call_with_session(
+                    &sock,
+                    &s2_secret,
+                    "reg-s2",
+                    "session.register",
+                    no_args(),
+                )),
+                "ok"
+            );
+            let s2_sent = call_with_session(
+                &sock,
+                &s2_secret,
+                s2_send_op,
+                "mail.send",
+                text_args(&[
+                    ("recipient", s2_recipient),
+                    ("idempotency_key", s2_idem),
+                    ("subject", s2_subject),
+                    ("body", s2_body),
+                ]),
+            );
+            assert_eq!(verdict(&s2_sent), "ok");
+            let s2_msg_id = at(&s2_sent, "data.message_id")
+                .as_str()
+                .expect("s2 message_id")
+                .to_owned();
+
+            assert_s2_sees_none_of_s1(&sock, "live", &s1_msg_id);
+            assert_sees_own_mail(
+                &sock,
+                &s2_secret,
+                "s2-live",
+                &s2_msg_id,
+                s2_send_op,
+                s2_subject,
+                s2_recipient,
+                s2_idem,
+            );
+            assert!(server.shutdown().unwrap());
+            s2_msg_id
+        };
+
+        // Boot 3: after another restart, session 2 still sees nothing of session 1's mail
+        // and still sees all of its own.
+        let server = HostedServer::start(jail).unwrap();
+        let sock = server.nerve_socket().to_path_buf();
+        assert_s2_sees_none_of_s1(&sock, "restarted", &s1_msg_id);
+        assert_sees_own_mail(
+            &sock,
+            &s2_secret,
+            "s2-restarted",
+            &s2_msg_id,
+            s2_send_op,
+            s2_subject,
+            s2_recipient,
+            s2_idem,
+        );
+        assert!(server.shutdown().unwrap());
+    }
+
+    #[test]
+    fn hosted_legacy_main_crash_partition_opens_reports_unopenable_and_warns_on_replace() {
+        use hosted_plane::crash::{
+            BootSlot, CRASH_PARTITION_FILE, CrashKind, CrashOrigin, CrashRecord, LocalCrashStore,
+            SealedCrashBlob,
+        };
+
+        let dir = CleanupDir(temp_profile_dir("legacy-part"));
+        let jail = ProfileJail::open(&dir.0).unwrap();
+        let part_path = jail.resolve_rel(CRASH_PARTITION_FILE).unwrap();
+        let legacy_rec = CrashRecord::capture(
+            "crash-legacy-0001",
+            CrashKind::CoreFault,
+            "fos-nucleus-mm",
+            CrashOrigin::Boot(BootSlot::SlotB),
+            "PAGE_FAULT",
+            11,
+            vec![],
+            42,
+            "legacy-secret",
+            false,
+        );
+        let legacy_blob = SealedCrashBlob::seal(&legacy_rec, 0, "legacy-key", "legacy-seed");
+        // Exact format written by `main` (`bus.rs:7661`, `crash.rs:1051`): raw lowercase hex, no newline.
+        let legacy_bytes = legacy_blob.ciphertext_hex.as_bytes().to_vec();
+
+        // Seed one local worker crash and a `main`-format raw-hex `crash_partition.sealed`.
+        {
+            let mut store = LocalCrashStore::open(&jail).unwrap();
+            store
+                .store_local_crash_durable(make_worker_record(
+                    "crash-fault-0001",
+                    41,
+                    "worker-canary",
+                ))
+                .unwrap();
+        }
+        fs::write(&part_path, &legacy_bytes).unwrap();
+
+        // Boot: profile with `main`-format `crash_partition.sealed` must open cleanly (NOT TamperedRecord),
+        // leave the file untouched, and report the unopenable legacy core in crash.list and crash.harvest.
+        {
+            let server = HostedServer::start(jail.clone()).unwrap();
+            let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+            let listed = fos
+                .call("operator", true, "op-leg-l2", "crash.list", no_args())
+                .unwrap();
+            assert_eq!(
+                verdict(&listed),
+                "ok",
+                "legacy main crash_partition.sealed must not fail as damaged: {listed:?}"
+            );
+            assert_eq!(
+                at(&listed, "data.count").as_u64(),
+                Some(1),
+                "existing local crash records must remain readable"
+            );
+            assert_eq!(at(&listed, "data.pending_partition").as_bool(), Some(false));
+            let warnings = listed
+                .get("warnings")
+                .and_then(JsonValue::as_array)
+                .expect("warnings array");
+            assert!(
+                warnings.iter().any(|w| {
+                    w.to_canonical_string()
+                        .to_ascii_lowercase()
+                        .contains("earlier version")
+                }),
+                "crash.list must report unopenable legacy partition: {listed:?}"
+            );
+            assert_eq!(
+                fs::read(&part_path).unwrap(),
+                legacy_bytes,
+                "opening must leave legacy crash_partition.sealed untouched on disk"
+            );
+
+            // crash.harvest must NOT say damaged or empty — must report unopenable earlier-version core.
+            let harvested = fos
+                .call(
+                    "operator",
+                    true,
+                    "op-leg-h",
+                    "crash.harvest",
+                    text_args(&[("active_slot", "slot-a")]),
+                )
+                .unwrap();
+            assert_eq!(
+                verdict(&harvested),
+                "REPORT_UNAVAILABLE",
+                "harvest must report legacy unopenable core, not damaged or empty: {harvested:?}"
+            );
+            assert!(
+                harvested
+                    .to_canonical_string()
+                    .to_ascii_lowercase()
+                    .contains("earlier version"),
+                "harvest message must explain earlier-version core: {harvested:?}"
+            );
+            assert!(server.shutdown().unwrap());
+        }
+
+        // Negative controls: files that are neither framed JSON nor plain lowercase hex stay TamperedRecord.
+        let bad_cases: [(&str, Vec<u8>); 5] = [
+            ("empty", b"".to_vec()),
+            ("odd-hex", b"abc".to_vec()),
+            ("upper-hex", b"DEADBEEF".to_vec()),
+            (
+                "hex-with-newline",
+                format!("{}\n", legacy_blob.ciphertext_hex).into_bytes(),
+            ),
+            ("cut-json", b"{\"blob\":".to_vec()),
+        ];
+        for (label, bytes) in bad_cases {
+            fs::write(&part_path, &bytes).unwrap();
+            let server = HostedServer::start(jail.clone()).unwrap();
+            let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+            let listed = fos
+                .call(
+                    "operator",
+                    true,
+                    &format!("op-bad-{label}"),
+                    "crash.list",
+                    no_args(),
+                )
+                .unwrap();
+            assert_eq!(
+                verdict(&listed),
+                "TAMPERED_RECORD",
+                "malformed partition `{label}` must still fail closed: {listed:?}"
+            );
+            assert!(server.shutdown().unwrap());
+        }
+    }
+
+    #[test]
+    fn fos_approval_list_two_agents_and_operator_over_real_sockets_across_restart() {
+        let dir = CleanupDir(temp_profile_dir("appr-list"));
+        let jail = ProfileJail::open(&dir.0).unwrap();
+
+        let assert_views = |server: &HostedServer, tag: &str| {
+            let mut agent = FosUnixClient::new(server.nerve_socket().to_path_buf());
+            let mut oper = FosUnixClient::new(server.operator_socket().to_path_buf());
+
+            let ann_list = agent
+                .call(
+                    "ann",
+                    true,
+                    &format!("al-ann-{tag}"),
+                    "approval.list",
+                    no_args(),
+                )
+                .unwrap();
+            assert_eq!(verdict(&ann_list), "ok", "{tag}: ann approval.list");
+            assert_eq!(at(&ann_list, "data.total").as_u64(), Some(1), "{tag}");
+            assert_eq!(
+                at(&ann_list, "data.waiting_for_decision").as_u64(),
+                Some(1),
+                "{tag}"
+            );
+            assert_eq!(
+                at(&ann_list, "data.ready_to_use").as_u64(),
+                Some(0),
+                "{tag}"
+            );
+            assert_eq!(
+                at(&ann_list, "data.others_count").as_u64(),
+                Some(1),
+                "{tag}"
+            );
+            let ann_wire = ann_list.to_canonical_string();
+            assert!(ann_wire.contains("op-al-ann"), "{tag}: {ann_wire}");
+            assert!(!ann_wire.contains("op-al-bob"), "{tag}: {ann_wire}");
+            assert!(!ann_wire.contains("\"bob\""), "{tag}: {ann_wire}");
+
+            let bob_list = agent
+                .call(
+                    "bob",
+                    true,
+                    &format!("al-bob-{tag}"),
+                    "approval.list",
+                    no_args(),
+                )
+                .unwrap();
+            assert_eq!(verdict(&bob_list), "ok", "{tag}: bob approval.list");
+            assert_eq!(at(&bob_list, "data.total").as_u64(), Some(1), "{tag}");
+            assert_eq!(
+                at(&bob_list, "data.others_count").as_u64(),
+                Some(1),
+                "{tag}"
+            );
+            let bob_wire = bob_list.to_canonical_string();
+            assert!(bob_wire.contains("op-al-bob"), "{tag}: {bob_wire}");
+            assert!(!bob_wire.contains("op-al-ann"), "{tag}: {bob_wire}");
+            assert!(!bob_wire.contains("\"ann\""), "{tag}: {bob_wire}");
+
+            let op_list = oper
+                .call(
+                    "op",
+                    true,
+                    &format!("al-op-{tag}"),
+                    "approval.list",
+                    no_args(),
+                )
+                .unwrap();
+            assert_eq!(
+                verdict(&op_list),
+                "ok",
+                "{tag}: op approval.list on oper.sock"
+            );
+            assert_eq!(at(&op_list, "data.total").as_u64(), Some(2), "{tag}");
+            assert_eq!(at(&op_list, "data.others_count").as_u64(), Some(0), "{tag}");
+            let entries = op_list
+                .get("data")
+                .and_then(|d| d.get("entries"))
+                .and_then(JsonValue::as_array)
+                .expect("op entries");
+            assert_eq!(entries.len(), 2, "{tag}");
+            let ids: Vec<&str> = entries
+                .iter()
+                .map(|e| e.get("operation_id").and_then(JsonValue::as_str).unwrap())
+                .collect();
+            assert_eq!(ids, vec!["op-al-ann", "op-al-bob"], "{tag}");
+            assert_eq!(
+                entries[0].get("proposer_id").and_then(JsonValue::as_str),
+                Some("ann")
+            );
+            assert_eq!(
+                entries[1].get("proposer_id").and_then(JsonValue::as_str),
+                Some("bob")
+            );
+        };
+
+        {
+            let server = HostedServer::start(jail.clone()).unwrap();
+            let mut agent = FosUnixClient::new(server.nerve_socket().to_path_buf());
+            let eff = JsonValue::obj(vec![("vault_key", JsonValue::str_val("vault-key-e2e"))])
+                .to_canonical_string();
+            for (who, op, nonce, ttl) in [
+                ("ann", "op-al-ann", "n-al-ann", 3_600_000i64),
+                ("bob", "op-al-bob", "n-al-bob", 3_660_000i64),
+            ] {
+                let ch = agent
+                    .call(
+                        who,
+                        true,
+                        op,
+                        "approval.challenge",
+                        JsonValue::obj(vec![
+                            ("operation_id", JsonValue::str_val(op)),
+                            ("effect_method", JsonValue::str_val("crash.unlock-vault")),
+                            ("effect_args", JsonValue::str_val(&eff)),
+                            ("compensation_summary", JsonValue::str_val("undo")),
+                            ("presence_nonce", JsonValue::str_val(nonce)),
+                            ("ttl_ms", JsonValue::Int(ttl)),
+                        ]),
+                    )
+                    .unwrap();
+                assert_eq!(verdict(&ch), "ok", "{who}: {ch:?}");
+            }
+            assert_views(&server, "live");
+            assert!(server.shutdown().unwrap());
+        }
+
+        let server = HostedServer::start(jail).unwrap();
+        assert_views(&server, "restarted");
+        assert!(server.shutdown().unwrap());
+    }
+}

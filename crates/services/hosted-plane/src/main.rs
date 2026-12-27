@@ -424,13 +424,10 @@ fn main() -> ExitCode {
                 thread::sleep(Duration::from_millis(10));
             }
             let handled = server.handled_requests();
-            let clean = server.shutdown().unwrap_or(false);
-            let done = JsonValue::obj(vec![
-                ("ok", JsonValue::Bool(clean)),
-                ("event", JsonValue::str_val("workspace.serve.stopped")),
-                ("handled_requests", JsonValue::Int(handled as i64)),
-                ("clean_teardown", JsonValue::Bool(clean)),
-            ]);
+            let (done, reason) = workspace_serve_stopped_event(handled, server.shutdown());
+            if let Some(reason) = reason {
+                eprintln!("workspace-serve did not end cleanly: {reason}");
+            }
             println!("{}", done.to_canonical_string());
             judged(&done, "clean_teardown", Class::Internal)
         }
@@ -834,4 +831,81 @@ fn emit_workflow_result(method: &str, res: Result<JsonValue, WorkflowError>) -> 
     };
     println!("{}", reply::to_wire(&env));
     ExitCode::from(reply::exit_code(&env))
+}
+
+fn workspace_serve_stopped_event(
+    handled: u64,
+    shutdown: Result<bool, PlaneError>,
+) -> (JsonValue, Option<String>) {
+    let (clean, reason) = match shutdown {
+        Ok(true) => (true, None),
+        Ok(false) => (
+            false,
+            Some("socket file remained on disk after teardown".to_string()),
+        ),
+        Err(err) => (false, Some(err.to_string())),
+    };
+    let mut fields = vec![
+        ("ok", JsonValue::Bool(clean)),
+        ("event", JsonValue::str_val("workspace.serve.stopped")),
+        ("handled_requests", JsonValue::Int(handled as i64)),
+        ("clean_teardown", JsonValue::Bool(clean)),
+    ];
+    if let Some(ref why) = reason {
+        fields.push(("reason", JsonValue::str_val(why)));
+    }
+    (JsonValue::obj(fields), reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_serve_stopped_event_reports_reason_on_unclean_teardown() {
+        let (ok_ev, ok_reason) = workspace_serve_stopped_event(3, Ok(true));
+        assert_eq!(ok_ev.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            ok_ev.get("clean_teardown").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert!(ok_ev.get("reason").is_none());
+        assert!(ok_reason.is_none());
+
+        let (leftover_ev, leftover_reason) = workspace_serve_stopped_event(2, Ok(false));
+        assert_eq!(
+            leftover_ev
+                .get("clean_teardown")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert!(
+            leftover_ev
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains("socket"))
+        );
+        assert!(leftover_reason.is_some());
+
+        let (err_ev, err_reason) = workspace_serve_stopped_event(
+            5,
+            Err(PlaneError::Io(
+                "local crash metadata could not be saved: disk full".into(),
+            )),
+        );
+        assert_eq!(err_ev.get("ok").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            err_ev.get("clean_teardown").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let why = err_ev
+            .get("reason")
+            .and_then(JsonValue::as_str)
+            .expect("reason in stopped event");
+        assert!(
+            why.contains("local crash metadata could not be saved"),
+            "{why}"
+        );
+        assert_eq!(err_reason.as_deref(), Some(why));
+    }
 }

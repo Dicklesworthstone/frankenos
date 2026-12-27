@@ -97,6 +97,32 @@ pub struct LeaseTable {
     last_token: u64,
 }
 
+/// Supported schema version for authority-bearing hosted Witness records (`docs/spec/atlas.md`).
+pub const HOSTED_SCHEMA_VER: i64 = 1;
+
+/// Single shared list of never-skippable authority-bearing `WitnessKind`s (`docs/spec/atlas.md`).
+/// Consulted by both `HostedAtlas::apply` and `atlasd::hosted::project` so unknown `schema_ver`
+/// values are refused identically on both sides while non-authority `SessionEvent` records are not.
+pub const AUTHORITY_WITNESS_KINDS: [WitnessKind; 9] = [
+    WitnessKind::SessionRegister,
+    WitnessKind::DepotPublish,
+    WitnessKind::LeaseAcquire,
+    WitnessKind::LeaseConflict,
+    WitnessKind::MailIntent,
+    WitnessKind::MailDeliver,
+    WitnessKind::MailAck,
+    WitnessKind::OpIntent,
+    WitnessKind::OpCommit,
+];
+
+pub fn is_authority_kind(kind: WitnessKind) -> bool {
+    AUTHORITY_WITNESS_KINDS.contains(&kind)
+}
+
+fn nonneg_i64(value: &JsonValue) -> Option<u64> {
+    value.as_i64().and_then(|n| u64::try_from(n).ok())
+}
+
 impl LeaseTable {
     /// The lease on exactly this path, also if its time is over.
     pub fn on(&self, path: &str) -> Option<&Lease> {
@@ -190,12 +216,12 @@ impl LeaseTable {
         let fence_token = rec
             .payload
             .get("fence_token")
-            .and_then(JsonValue::as_u64)
+            .and_then(nonneg_i64)
             .ok_or_else(|| PlaneError::ChainTampered("missing fence_token".into()))?;
         let expires_at_ms = match rec.payload.get("expires_at_ms") {
             None | Some(JsonValue::Null) => None,
             Some(end) => Some(
-                end.as_u64()
+                nonneg_i64(end)
                     .ok_or_else(|| PlaneError::ChainTampered("invalid expires_at_ms".into()))?,
             ),
         };
@@ -558,6 +584,44 @@ impl HostedAtlas {
         self.mail_index.last_number.checked_add(1)
     }
 
+    pub(crate) fn recipient_delivery_count(&self, recipient: &str) -> u64 {
+        self.mail_index
+            .delivered_to
+            .get(recipient)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Check whether an `HST.04` read-only archive mail delivery will be accepted
+    /// by `apply(WitnessKind::MailDeliver)` before appending it to Witness.
+    pub(crate) fn can_import_mail(
+        &self,
+        stable_id: &str,
+        op_id: &str,
+        recipient: &str,
+    ) -> Result<(), PlaneError> {
+        if self.mail.contains_key(stable_id) {
+            return Err(PlaneError::InvalidInput(format!(
+                "archive message `{stable_id}` already exists"
+            )));
+        }
+        if self.mail_index.by_operation.contains_key(op_id) {
+            return Err(PlaneError::OperationTaken(format!(
+                "archive import op_id `{op_id}` collides with an existing mail operation"
+            )));
+        }
+        if self
+            .recipient_delivery_count(recipient)
+            .checked_add(1)
+            .is_none()
+        {
+            return Err(PlaneError::InvalidInput(format!(
+                "recipient `{recipient}` delivery sequence exhausted"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn lookup_mail(
         &self,
         caller: &Caller,
@@ -784,6 +848,17 @@ impl HostedAtlas {
         // Verify canonical record integrity & hash binding even when `apply` is invoked directly
         // without passing through `HostedWitness::verify_and_read_all`.
         let _ = WitnessRecord::from_json(&rec.to_json())?;
+        // Refuse unknown `schema_ver` on never-skippable authority records before mutating state.
+        if is_authority_kind(rec.kind)
+            && let Some(ver) = rec.payload.get("schema_ver")
+            && ver.as_i64() != Some(HOSTED_SCHEMA_VER)
+        {
+            return Err(PlaneError::ChainTampered(format!(
+                "unsupported schema_ver on authority record {} at seq {}",
+                rec.kind.as_str(),
+                rec.seq
+            )));
+        }
         match rec.kind {
             WitnessKind::SessionRegister => {
                 let session_id = req_str(&rec.payload, "session_id")?;
@@ -809,7 +884,7 @@ impl HostedAtlas {
                 let generation = rec
                     .payload
                     .get("generation")
-                    .and_then(JsonValue::as_u64)
+                    .and_then(nonneg_i64)
                     .ok_or_else(|| PlaneError::ChainTampered("missing depot generation".into()))?;
                 self.depot_roots.insert(
                     (domain.clone(), root_name.clone()),
@@ -1060,7 +1135,7 @@ impl HostedAtlas {
 
     /// The cut digest still identifies the whole Witness prefix. A socket
     /// caller can inspect only the mail admitted under its current session.
-    pub(crate) fn query_for(&self, caller: &Caller) -> JsonValue {
+    pub fn query_for(&self, caller: &Caller) -> JsonValue {
         let mut view = self.to_query_json();
         if let JsonValue::Object(fields) = &mut view {
             if let Some(JsonValue::Array(rows)) = fields.get_mut("mail") {

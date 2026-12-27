@@ -260,6 +260,7 @@ const CODES: &[(Class, &[&str])] = &[
             "BUDGET_ERROR",
             "BUDGET_EXCEEDED",
             "CREDENTIAL_REF_EXHAUSTED",
+            "HARVEST_HISTORY_FULL",
             "INSUFFICIENT_AVAILABLE_BUDGET",
             "RESPONSE_TOO_LARGE",
             "USAGE_EXCEEDS_MAX_EXPOSURE",

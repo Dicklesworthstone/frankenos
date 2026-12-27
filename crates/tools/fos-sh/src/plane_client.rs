@@ -493,9 +493,10 @@ pub fn exit_for_class(class: &str) -> i32 {
 
 /// The methods that change nothing. After any other one a lost reply leaves
 /// open what happened.
-const READS: [&str; 27] = [
+const READS: [&str; 28] = [
     "anchor.as-of",
     "anchor.verify",
+    "approval.list",
     "approval.status",
     "audit.cert.non-use",
     "audit.cert.use",

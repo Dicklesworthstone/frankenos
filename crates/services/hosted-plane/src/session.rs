@@ -278,11 +278,15 @@ pub struct Session {
     pub principal: String,
     pub spawner: Option<String>,
     pub operator: bool,
+    pub issued_ms: Option<u64>,
     pub expires_ms: u64,
     /// What `kept_of` left of the process that introduced it and of those above, or
     /// nothing if the system did not say.
     pub processes: Vec<Process>,
     pub ended: bool,
+    /// A later record in the Witness log proved a time at or after `expires_ms`,
+    /// so setting the clock back cannot bring this session back to life.
+    pub expired_for_good: bool,
 }
 
 impl Session {
@@ -301,12 +305,74 @@ impl Session {
     }
 }
 
+/// Server-observed clock time proven by a Witness record, if the record carries
+/// one explicitly. Never computed from a future expiry time.
+pub(crate) fn proven_time_ms(rec: &WitnessRecord) -> Option<u64> {
+    let field = |key: &str| rec.payload.get(key);
+    let method = field("method").and_then(JsonValue::as_str);
+    match (rec.kind, method) {
+        (WitnessKind::SessionRegister, _)
+            if field("secret_digest").and_then(JsonValue::as_str).is_some() =>
+        {
+            field("issued_at_ms").and_then(JsonValue::as_u64)
+        }
+        (WitnessKind::OpIntent, Some("approval.challenge")) => {
+            field("issued_at_ms").and_then(JsonValue::as_u64)
+        }
+        (WitnessKind::OpCommit, Some("approval.vote")) => {
+            field("cast_at_ms").and_then(JsonValue::as_u64)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+struct StepCounter(u64);
+
+#[cfg(test)]
+impl StepCounter {
+    fn bump(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+
+    fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for StepCounter {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+impl Eq for StepCounter {}
+
 /// All sessions with a secret, as the log gives them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sessions {
     by_id: BTreeMap<String, Session>,
+    /// Earlier holders of a `session_id` that a legacy `main` log reused,
+    /// kept under a private key so parent chains stay acyclic and lifetime /
+    /// independence checks still see the real spawner.
+    archived: BTreeMap<String, Session>,
     by_digest: BTreeMap<String, String>,
+    digest_by_id: BTreeMap<String, String>,
+    /// Unexpired sessions ordered by `(expires_ms, key)` so each session is
+    /// retired at most once when proven expired (`O(N log N)`).
+    unexpired_by_end: BTreeSet<(u64, String)>,
+    /// Non-ended sessions indexed by `(principal, operator)` so superseding and
+    /// `held_by` touch only that principal's bucket instead of scanning all sessions.
+    unended_by_principal: BTreeMap<(String, bool), BTreeSet<String>>,
+    /// Direct children of each session key (`spawner -> child keys`) so legacy
+    /// `session_id` reuse updates only its children.
+    children_of: BTreeMap<String, Vec<String>>,
     applied_seq: u64,
+    #[cfg(test)]
+    replay_steps: StepCounter,
 }
 
 fn refuse(code: &'static str, message: &str) -> WorkflowError {
@@ -326,7 +392,55 @@ impl Sessions {
         self.applied_seq
     }
 
+    #[cfg(test)]
+    pub(crate) fn replay_steps(&self) -> u64 {
+        self.replay_steps.get()
+    }
+
+    fn lookup(&self, id: &str) -> Option<&Session> {
+        self.by_id.get(id).or_else(|| self.archived.get(id))
+    }
+
+    fn lookup_mut(&mut self, id: &str) -> Option<&mut Session> {
+        self.by_id.get_mut(id).or_else(|| self.archived.get_mut(id))
+    }
+
+    fn all_sessions(&self) -> impl Iterator<Item = (&str, &Session)> {
+        self.by_id
+            .iter()
+            .chain(self.archived.iter())
+            .map(|(id, s)| (id.as_str(), s))
+    }
+
+    fn remove_unended_index(&mut self, principal: &str, operator: bool, key: &str) {
+        let bucket_key = (principal.to_owned(), operator);
+        if let Some(set) = self.unended_by_principal.get_mut(&bucket_key) {
+            set.remove(key);
+            if set.is_empty() {
+                self.unended_by_principal.remove(&bucket_key);
+            }
+        }
+    }
+
+    fn expire_through(&mut self, proven_ms: u64) {
+        while let Some(&(expires_ms, _)) = self.unexpired_by_end.first() {
+            if expires_ms > proven_ms {
+                break;
+            }
+            let Some((_, key)) = self.unexpired_by_end.pop_first() else {
+                break;
+            };
+            #[cfg(test)]
+            self.replay_steps.bump();
+            if let Some(session) = self.lookup_mut(&key) {
+                session.expired_for_good = true;
+            }
+        }
+    }
+
     pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        #[cfg(test)]
+        self.replay_steps.bump();
         let damaged = |what: &str| {
             PlaneError::ChainTampered(format!("the session at seq {} has no {what}", rec.seq))
         };
@@ -334,26 +448,170 @@ impl Sessions {
         // A record without a digest only names an agent. Nobody can use it.
         if let (WitnessKind::SessionRegister, Some(digest)) = (rec.kind, text("secret_digest")) {
             let id = text("session_id").ok_or_else(|| damaged("number"))?;
-            let expires = rec.payload.get("expires_ms").and_then(JsonValue::as_u64);
+            if self.by_digest.contains_key(digest) {
+                return Err(PlaneError::ChainTampered(format!(
+                    "duplicate session secret digest at seq {}",
+                    rec.seq
+                )));
+            }
+            // Look up `spawner` before entering the new session: on older `main`
+            // servers `next_session_seq` could reuse the spawner's own `session_id`
+            // after a failed write and restart, in which case the parent is the
+            // earlier holder of `id` in `self.by_id`.
+            let mut spawner = text("spawner").map(String::from);
+            if let Some(parent) = spawner.as_deref()
+                && !self.by_id.contains_key(parent)
+            {
+                return Err(PlaneError::ChainTampered(format!(
+                    "unknown or cyclic spawner `{parent}` for session `{id}` at seq {}",
+                    rec.seq
+                )));
+            }
+            let operator = text("channel") == Some("operator");
+            let mut expires_ms = rec
+                .payload
+                .get("expires_ms")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| damaged("end"))?;
+            // Only read `issued_at_ms` when the record states it; never compute it
+            // from `expires_ms` (which would use a parent's start for a clamped child).
+            let issued_ms = match rec.payload.get("issued_at_ms") {
+                None | Some(JsonValue::Null) => None,
+                Some(val) => {
+                    let start = val.as_u64().ok_or_else(|| damaged("start"))?;
+                    if start > expires_ms {
+                        return Err(PlaneError::ChainTampered(format!(
+                            "session `{id}` starts after its end at seq {}",
+                            rec.seq
+                        )));
+                    }
+                    Some(start)
+                }
+            };
+            if let Some(proven_ms) = issued_ms {
+                self.expire_through(proven_ms);
+            }
             let peer = rec.payload.get("peer");
             let processes = peer.and_then(|peer| peer.get("processes")?.as_array());
             let processes = processes.into_iter().flatten();
+            // Older `main` servers sized `next_session_seq` from `atlas.sessions.len() + 1`,
+            // which could reuse a `session_id` after a failed write and restart. Archive the
+            // earlier holder under a private key, drop its secret so old credentials cannot
+            // hijack the new session, end its pre-existing children, and if the new session
+            // was spawned by the earlier holder, link it to that archived parent.
+            if let Some(old) = self.by_id.remove(id) {
+                let archived_key = format!("\0reused:{id}:{}", rec.seq);
+                if let Some(old_digest) = self.digest_by_id.remove(id) {
+                    self.by_digest.remove(&old_digest);
+                }
+                if !old.expired_for_good {
+                    self.unexpired_by_end
+                        .remove(&(old.expires_ms, id.to_owned()));
+                    self.unexpired_by_end
+                        .insert((old.expires_ms, archived_key.clone()));
+                }
+                if !old.ended
+                    && let Some(set) = self
+                        .unended_by_principal
+                        .get_mut(&(old.principal.clone(), old.operator))
+                    && set.remove(id)
+                {
+                    set.insert(archived_key.clone());
+                }
+                if let Some(ref old_parent) = old.spawner
+                    && let Some(sibs) = self.children_of.get_mut(old_parent)
+                {
+                    for sib in sibs {
+                        if sib == id {
+                            *sib = archived_key.clone();
+                        }
+                    }
+                }
+                if let Some(children) = self.children_of.remove(id) {
+                    for child_key in &children {
+                        #[cfg(test)]
+                        self.replay_steps.bump();
+                        let end_info = if let Some(child) = self.lookup_mut(child_key) {
+                            child.spawner = Some(archived_key.clone());
+                            if !child.ended {
+                                child.ended = true;
+                                Some((child.principal.clone(), child.operator))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((p, op)) = end_info {
+                            self.remove_unended_index(&p, op, child_key);
+                        }
+                    }
+                    self.children_of.insert(archived_key.clone(), children);
+                }
+                self.archived.insert(archived_key.clone(), old);
+                if spawner.as_deref() == Some(id) {
+                    spawner = Some(archived_key);
+                }
+            }
+            let mut ancestor_expired = false;
+            if let Some(parent) = spawner.as_deref() {
+                for ancestor in self.line(parent) {
+                    expires_ms = expires_ms.min(ancestor.expires_ms);
+                    ancestor_expired |= ancestor.expired_for_good;
+                }
+            }
+            // A name has at most one live session per channel, so any earlier
+            // session of the same principal and channel is superseded for good.
+            if let Some(priors) = self
+                .unended_by_principal
+                .remove(&(rec.principal.clone(), operator))
+            {
+                for prior_key in priors {
+                    #[cfg(test)]
+                    self.replay_steps.bump();
+                    if let Some(prior) = self.lookup_mut(&prior_key) {
+                        prior.ended = true;
+                    }
+                }
+            }
             let session = Session {
                 principal: rec.principal.clone(),
-                spawner: text("spawner").map(String::from),
-                operator: text("channel") == Some("operator"),
-                expires_ms: expires.ok_or_else(|| damaged("end"))?,
+                spawner: spawner.clone(),
+                operator,
+                issued_ms,
+                expires_ms,
                 processes: processes.filter_map(Process::from_json).collect(),
                 ended: false,
+                expired_for_good: ancestor_expired,
             };
+            if !ancestor_expired {
+                self.unexpired_by_end.insert((expires_ms, id.to_owned()));
+            }
+            self.unended_by_principal
+                .entry((rec.principal.clone(), operator))
+                .or_default()
+                .insert(id.to_owned());
+            if let Some(parent) = spawner {
+                self.children_of
+                    .entry(parent)
+                    .or_default()
+                    .push(id.to_owned());
+            }
             self.by_digest.insert(digest.to_owned(), id.to_owned());
+            self.digest_by_id.insert(id.to_owned(), digest.to_owned());
             self.by_id.insert(id.to_owned(), session);
+        } else if let Some(proven_ms) = proven_time_ms(rec) {
+            self.expire_through(proven_ms);
         }
         if rec.kind == WitnessKind::SessionEvent
             && text("event") == Some(END)
-            && let Some(session) = text("session_id").and_then(|id| self.by_id.get_mut(id))
+            && let Some(id) = text("session_id")
+            && let Some(session) = self.by_id.get_mut(id)
+            && !session.ended
         {
             session.ended = true;
+            let (p, op) = (session.principal.clone(), session.operator);
+            self.remove_unended_index(&p, op, id);
         }
         self.applied_seq = rec.seq;
         Ok(())
@@ -361,16 +619,18 @@ impl Sessions {
 
     /// This session and those that started it, the nearest first.
     fn line<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Session> {
-        let mut next = self.by_id.get(id);
+        let mut next = self.lookup(id);
         std::iter::from_fn(move || {
             let session = next?;
             let spawner = session.spawner.as_deref();
-            next = spawner.and_then(|id| self.by_id.get(id));
+            next = spawner.and_then(|id| self.lookup(id));
             Some(session)
         })
     }
 
-    /// A session lasts no longer than the one that started it.
+    /// A session lasts no longer than the one that started it, never revives once
+    /// a later log record proves time reached its end, and never counts on a clock
+    /// set back to before it was issued.
     fn alive(&self, id: &str, now_ms: u64) -> Result<(), WorkflowError> {
         if self.line(id).any(|session| session.ended) {
             return Err(refuse(
@@ -378,7 +638,11 @@ impl Sessions {
                 "this session has ended. Introduce a new secret with `session.register`",
             ));
         }
-        if self.line(id).any(|session| session.expires_ms <= now_ms) {
+        if self.line(id).any(|session| {
+            session.expired_for_good
+                || session.issued_ms.is_some_and(|start| now_ms < start)
+                || session.expires_ms <= now_ms
+        }) {
             return Err(refuse(
                 "SESSION_EXPIRED",
                 "this session has expired. Introduce a new secret with `session.register`",
@@ -398,19 +662,20 @@ impl Sessions {
         operator: bool,
         now_ms: u64,
     ) -> Option<(&str, &Session)> {
-        let mut sessions = self.by_id.iter();
-        let held = sessions.find(|(id, session)| {
-            session.principal == principal
-                && session.operator == operator
-                && self.alive(id, now_ms).is_ok()
-        });
-        held.map(|(id, session)| (id.as_str(), session))
+        let keys = self
+            .unended_by_principal
+            .get(&(principal.to_owned(), operator))?;
+        keys.iter().find_map(|id| {
+            let session = self.by_id.get(id)?;
+            self.alive(id, now_ms).ok()?;
+            Some((id.as_str(), session))
+        })
     }
 
     /// Whether the first of these started the second, or both are the same.
     pub fn started(&self, first: &str, second: &str) -> bool {
         let mut line = std::iter::successors(Some(second), |id| {
-            self.by_id.get(*id).and_then(|s| s.spawner.as_deref())
+            self.lookup(id).and_then(|s| s.spawner.as_deref())
         });
         line.any(|id| id == first)
     }
@@ -509,6 +774,7 @@ impl Sessions {
         Ok(Introduced::New {
             digest,
             started_by,
+            issued_ms: now_ms,
             expires_ms,
         })
     }
@@ -529,8 +795,8 @@ impl Sessions {
             );
         }
         let mut agents = self
-            .by_id
-            .values()
+            .all_sessions()
+            .map(|(_, session)| session)
             .filter(|session| !session.operator && session.counts(now_ms) && session.by_an_agent());
         let here = agents.find(|session| meet(&session.processes, line, look))?;
         let name = &here.principal;
@@ -565,19 +831,25 @@ impl Sessions {
         now_ms: u64,
         look: Look<'_>,
     ) -> Option<String> {
-        let own = self.by_id.iter().filter(|(_, s)| s.principal == proposer);
-        let mut started = own.clone().filter(|(id, _)| {
+        let own: Vec<(&str, &Session)> = self
+            .all_sessions()
+            .filter(|(_, s)| s.principal == proposer)
+            .collect();
+        let started = own.iter().any(|(id, _)| {
             let session = reviewer.session.as_deref();
             session.is_some_and(|session| self.started(id, session))
         });
-        if started.next().is_some() {
+        if started {
             return Some("a session of the proposer started the reviewer's".into());
         }
         // Without a session, the owner of this process speaks for the reviewer.
         let introduced = self.by_id.get(reviewer.session.as_deref()?);
         let introduced = introduced.map_or(&[][..], |session| &session.processes);
-        let own = own.filter(|(_, session)| session.counts(now_ms));
-        let own: Vec<&[Process]> = own.map(|(_, s)| s.processes.as_slice()).collect();
+        let own: Vec<&[Process]> = own
+            .into_iter()
+            .filter(|(_, session)| session.counts(now_ms))
+            .map(|(_, s)| s.processes.as_slice())
+            .collect();
         if own.iter().any(|processes| processes.is_empty()) {
             return Some("the system did not say which process the proposer is".into());
         }
@@ -608,6 +880,7 @@ pub(crate) enum Introduced<'a> {
     New {
         digest: &'a str,
         started_by: Option<&'a str>,
+        issued_ms: u64,
         expires_ms: u64,
     },
 }
@@ -630,12 +903,14 @@ fn fields_of(
     let Introduced::New {
         digest,
         started_by,
+        issued_ms,
         expires_ms,
     } = new
     else {
         return Vec::new();
     };
     let channel = if caller.operator { "operator" } else { "agent" };
+    let issued = i64::try_from(*issued_ms).unwrap_or(i64::MAX);
     let expires = i64::try_from(*expires_ms).unwrap_or(i64::MAX);
     let uid = caller.peer.uid;
     let processes = kept.map_or(JsonValue::Null, |processes| {
@@ -648,6 +923,7 @@ fn fields_of(
             started_by.map_or(JsonValue::Null, JsonValue::str_val),
         ),
         ("channel", JsonValue::str_val(channel)),
+        ("issued_at_ms", JsonValue::Int(issued)),
         ("expires_ms", JsonValue::Int(expires)),
         (
             "peer",
@@ -781,6 +1057,7 @@ mod tests {
     #[derive(Default)]
     struct Log {
         sessions: Sessions,
+        records: Vec<WitnessRecord>,
         seq: u64,
     }
 
@@ -797,20 +1074,22 @@ mod tests {
                 record_hash: String::new(),
             };
             self.sessions.apply(&rec).unwrap();
+            self.records.push(rec);
         }
 
-        fn introduce(
+        fn introduce_at(
             &mut self,
             principal: &str,
             own: u8,
             spawner: Option<u8>,
             (operator, processes): (bool, &[Process]),
+            at: u64,
         ) -> Result<String, &'static str> {
             let mut frame = vec![("session", JsonValue::str_val(secret(own)))];
             frame.extend(spawner.map(|n| ("spawner", JsonValue::str_val(secret(n)))));
             let caller = newcomer(&JsonValue::obj(frame), principal, operator, Peer::default());
             let caller = caller.map_err(|e| e.code)?;
-            let new = self.sessions.introduced(&caller, NOW).map_err(|e| e.code)?;
+            let new = self.sessions.introduced(&caller, at).map_err(|e| e.code)?;
             if let Introduced::Known(id) = new {
                 return Ok(id.to_owned());
             }
@@ -823,6 +1102,16 @@ mod tests {
                 JsonValue::obj(fields),
             );
             Ok(id)
+        }
+
+        fn introduce(
+            &mut self,
+            principal: &str,
+            own: u8,
+            spawner: Option<u8>,
+            (operator, processes): (bool, &[Process]),
+        ) -> Result<String, &'static str> {
+            self.introduce_at(principal, own, spawner, (operator, processes), NOW)
         }
 
         fn end(&mut self, id: &str) {
@@ -1193,5 +1482,491 @@ mod tests {
         for text in ["", SECRET, &around[..60], &around.replace('a', "A")] {
             assert!(!shows_secret(text.as_bytes()), "{text}");
         }
+    }
+
+    #[test]
+    fn fos_9is0m_1_backward_clock_and_tampered_records_do_not_revive_sessions() {
+        // 1. A clock step backwards must never revive an expired session, neither when
+        //    its name was taken by a new session nor when another session proved time passed.
+        let mut log = Log::default();
+        let s1 = log.introduce_at("ann", 1, None, AGENT, NOW).unwrap();
+        let after_exp = NOW + LIFETIME_MS + 1_000;
+        let stepped_back = NOW + LIFETIME_MS - 1_000;
+
+        // Before its own creation time, a session must not count.
+        assert_eq!(
+            log.refused(Some(&secret(1)), "ann", false, NOW - 1),
+            "SESSION_EXPIRED"
+        );
+
+        // Once ann's name is taken by a new session after expiry, the superseded
+        // session must never revive on a backward clock step.
+        let mut log2 = Log::default();
+        log2.introduce_at("ann", 1, None, AGENT, NOW).unwrap();
+        log2.introduce_at("ann", 2, None, AGENT, after_exp).unwrap();
+        assert_eq!(
+            log2.refused(Some(&secret(1)), "ann", false, stepped_back),
+            "SESSION_ENDED"
+        );
+
+        // 2. Duplicate secret_digest and unknown/cyclic spawner must be refused
+        //    as ChainTampered during replay.
+        let dup_digest = WitnessRecord {
+            seq: log.seq + 1,
+            prev_hash: String::new(),
+            op_id: "dup-digest".into(),
+            principal: "eve".into(),
+            kind: WitnessKind::SessionRegister,
+            payload: JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_dup_digest")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(1)))),
+                ("channel", JsonValue::str_val("agent")),
+                (
+                    "expires_ms",
+                    JsonValue::Int((after_exp + LIFETIME_MS) as i64),
+                ),
+            ]),
+            record_hash: String::new(),
+        };
+        assert!(matches!(
+            log.sessions.apply(&dup_digest),
+            Err(PlaneError::ChainTampered(_))
+        ));
+
+        let self_cycle = WitnessRecord {
+            seq: log.seq + 1,
+            prev_hash: String::new(),
+            op_id: "self-cycle".into(),
+            principal: "eve".into(),
+            kind: WitnessKind::SessionRegister,
+            payload: JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_cycle")),
+                ("spawner", JsonValue::str_val("sess_cycle")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(10)))),
+                ("channel", JsonValue::str_val("agent")),
+                (
+                    "expires_ms",
+                    JsonValue::Int((after_exp + LIFETIME_MS) as i64),
+                ),
+            ]),
+            record_hash: String::new(),
+        };
+        assert!(matches!(
+            log.sessions.apply(&self_cycle),
+            Err(PlaneError::ChainTampered(_))
+        ));
+
+        // 3. Legacy duplicate session_id (possible before max-id counter fix) must
+        //    still open safely while revoking the previous secret and ending its children.
+        let child_id = log.introduce_at("kid", 11, Some(1), AGENT, NOW).unwrap();
+        assert_eq!(log.refused(Some(&secret(11)), "kid", false, NOW), "ok");
+        log.end(&s1);
+        let legacy_dup_id = WitnessRecord {
+            seq: log.seq + 1,
+            prev_hash: String::new(),
+            op_id: "legacy-dup-id".into(),
+            principal: "carol".into(),
+            kind: WitnessKind::SessionRegister,
+            payload: JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val(&s1)),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(9)))),
+                ("channel", JsonValue::str_val("agent")),
+                (
+                    "expires_ms",
+                    JsonValue::Int((after_exp + LIFETIME_MS) as i64),
+                ),
+            ]),
+            record_hash: String::new(),
+        };
+        log.sessions
+            .apply(&legacy_dup_id)
+            .expect("legacy duplicate session_id must open safely");
+        assert_eq!(
+            log.refused(Some(&secret(1)), "ann", false, after_exp),
+            "SESSION_UNKNOWN"
+        );
+        assert_eq!(
+            log.refused(Some(&secret(1)), "carol", false, after_exp),
+            "SESSION_UNKNOWN"
+        );
+        assert!(log.sessions.get(&child_id).is_some_and(|c| c.ended));
+        assert_eq!(
+            log.refused(Some(&secret(9)), "carol", false, after_exp),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn fos_9is0m_1_clock_jump_ahead_and_correction_does_not_lock_out_new_sessions() {
+        let mut log = Log::default();
+        let future = NOW + 30 * LIFETIME_MS;
+        log.introduce_at("ann", 1, None, AGENT, future).unwrap();
+        // Clock is corrected back to NOW: a brand-new session must still work.
+        log.introduce_at("bob", 2, None, AGENT, NOW).unwrap();
+        assert_eq!(log.refused(Some(&secret(2)), "bob", false, NOW), "ok");
+    }
+
+    #[test]
+    fn fos_9is0m_1_later_log_time_ends_expired_session_across_backward_clock() {
+        let mut log = Log::default();
+        log.introduce_at("ann", 1, None, AGENT, NOW).unwrap();
+        // Pin exact recorded timestamps on the Witness record and across reopen/replay.
+        assert_eq!(
+            log.records[0]
+                .payload
+                .get("issued_at_ms")
+                .and_then(JsonValue::as_u64),
+            Some(NOW)
+        );
+        assert_eq!(
+            log.records[0]
+                .payload
+                .get("expires_ms")
+                .and_then(JsonValue::as_u64),
+            Some(NOW + LIFETIME_MS)
+        );
+        let replayed = Sessions::from_records(&log.records).unwrap();
+        assert_eq!(
+            replayed
+                .caller(Some(&secret(1)), "ann", false, Peer::default(), NOW - 1)
+                .unwrap_err()
+                .code,
+            "SESSION_EXPIRED"
+        );
+        assert!(
+            replayed
+                .caller(Some(&secret(1)), "ann", false, Peer::default(), NOW)
+                .is_ok()
+        );
+        let after_exp = NOW + LIFETIME_MS + 1_000;
+        let stepped_back = NOW + LIFETIME_MS - 1_000;
+
+        // `ann`'s session is expired, and `bob` registers a session at `after_exp`,
+        // proving in the log that time passed `ann`'s expiry.
+        assert_eq!(
+            log.refused(Some(&secret(1)), "ann", false, after_exp),
+            "SESSION_EXPIRED"
+        );
+        log.introduce_at("bob", 2, None, AGENT, after_exp).unwrap();
+
+        // Setting the clock back by 2 seconds must not bring `ann`'s expired session back to life
+        // (both live and after replaying from the log).
+        let res = log.refused(Some(&secret(1)), "ann", false, stepped_back);
+        assert_ne!(
+            res, "ok",
+            "clock set back by 2s revived ann's expired session after bob proved time passed expiry"
+        );
+        assert_eq!(res, "SESSION_EXPIRED");
+        let replayed_after = Sessions::from_records(&log.records).unwrap();
+        assert_eq!(
+            replayed_after
+                .caller(
+                    Some(&secret(1)),
+                    "ann",
+                    false,
+                    Peer::default(),
+                    stepped_back
+                )
+                .unwrap_err()
+                .code,
+            "SESSION_EXPIRED"
+        );
+
+        // Brand-new sessions introduced after the clock returns must work at once.
+        log.introduce_at("carol", 3, None, AGENT, stepped_back)
+            .unwrap();
+        assert_eq!(
+            log.refused(Some(&secret(3)), "carol", false, stepped_back),
+            "ok"
+        );
+
+        // A child session carries its own recorded start time (not computed from its clamped
+        // parent expiry), so stepping the clock back before the child's start rejects the child.
+        let child_start = stepped_back + LIFETIME_MS / 2;
+        log.introduce_at("kid", 4, Some(3), AGENT, child_start)
+            .unwrap();
+        assert_eq!(
+            log.refused(Some(&secret(4)), "kid", false, child_start - 1),
+            "SESSION_EXPIRED"
+        );
+        assert_eq!(
+            log.refused(Some(&secret(3)), "carol", false, child_start - 1),
+            "ok"
+        );
+
+        // An approval record proving time at or after a session's expiry also ends it for good.
+        let carol_exp = stepped_back + LIFETIME_MS;
+        log.add(
+            "carol",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("approval.challenge")),
+                ("issued_at_ms", JsonValue::Int(carol_exp as i64)),
+            ]),
+        );
+        assert_eq!(
+            log.refused(Some(&secret(3)), "carol", false, carol_exp - 1_000),
+            "SESSION_EXPIRED"
+        );
+        assert_eq!(
+            log.refused(Some(&secret(4)), "kid", false, carol_exp - 1_000),
+            "SESSION_EXPIRED"
+        );
+    }
+
+    #[test]
+    fn fos_9is0m_1_legacy_reused_self_spawner_opens_without_cycle_or_longer_life() {
+        // Legacy records written by `main`'s `handle_session_register` when `next_session_seq`
+        // reused the spawner's own `session_id` after a failed write and restart.
+        let alice_end = NOW + LIFETIME_MS;
+        let r1 = WitnessRecord {
+            seq: 1,
+            prev_hash: String::new(),
+            op_id: "op-alice".into(),
+            principal: "alice".into(),
+            kind: WitnessKind::SessionRegister,
+            payload: JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_2")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(1)))),
+                ("channel", JsonValue::str_val("agent")),
+                ("expires_ms", JsonValue::Int(alice_end as i64)),
+            ]),
+            record_hash: String::new(),
+        };
+        let r2 = WitnessRecord {
+            seq: 2,
+            prev_hash: String::new(),
+            op_id: "op-bob".into(),
+            principal: "bob".into(),
+            kind: WitnessKind::SessionRegister,
+            payload: JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_2")),
+                ("spawner", JsonValue::str_val("sess_2")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(2)))),
+                ("channel", JsonValue::str_val("agent")),
+                // Even if the child record claims a longer lifetime, it must not outlive alice.
+                ("expires_ms", JsonValue::Int((NOW + 2 * LIFETIME_MS) as i64)),
+            ]),
+            record_hash: String::new(),
+        };
+        let mut sessions = Sessions::from_records(&[r1, r2])
+            .expect("valid main log from next_session_seq reuse on spawner must open");
+
+        // Legacy records without `issued_at_ms` must not fabricate a start time from `expires_ms`.
+        let bob_sess = sessions.get("sess_2").expect("bob session");
+        assert_eq!(bob_sess.issued_ms, None);
+        assert_eq!(bob_sess.expires_ms, alice_end);
+
+        // `bob` is spawned by `alice` (not by itself), `alice`'s displaced secret cannot
+        // authenticate as either principal, and `bob` cannot outlive `alice`.
+        let bob = sessions
+            .caller(Some(&secret(2)), "bob", false, Peer::default(), NOW)
+            .expect("bob live while alice live");
+        assert_eq!(bob.spawners, vec!["alice"]);
+        assert_eq!(
+            sessions
+                .caller(Some(&secret(1)), "alice", false, Peer::default(), NOW)
+                .unwrap_err()
+                .code,
+            "SESSION_UNKNOWN"
+        );
+        assert_eq!(
+            sessions
+                .caller(Some(&secret(1)), "bob", false, Peer::default(), NOW)
+                .unwrap_err()
+                .code,
+            "SESSION_UNKNOWN"
+        );
+        assert_eq!(
+            sessions
+                .caller(Some(&secret(2)), "bob", false, Peer::default(), alice_end)
+                .unwrap_err()
+                .code,
+            "SESSION_EXPIRED"
+        );
+
+        // `bob` cannot count as an independent reviewer of `alice`.
+        let silent = |_: u32| -> Found { Err(io::Error::other("silent")) };
+        let dep = sessions.dependence("alice", &bob, NOW, &silent);
+        assert_eq!(
+            dep.as_deref(),
+            Some("a session of the proposer started the reviewer's")
+        );
+
+        // Superseding `alice` with a new session ends archived `alice` and therefore ends `bob`.
+        let r3 = WitnessRecord {
+            seq: 3,
+            prev_hash: String::new(),
+            op_id: "op-alice-new".into(),
+            principal: "alice".into(),
+            kind: WitnessKind::SessionRegister,
+            payload: JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_3")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(3)))),
+                ("channel", JsonValue::str_val("agent")),
+                ("issued_at_ms", JsonValue::Int((NOW + 1_000) as i64)),
+                ("expires_ms", JsonValue::Int((alice_end + 1_000) as i64)),
+            ]),
+            record_hash: String::new(),
+        };
+        sessions.apply(&r3).expect("alice registers fresh session");
+        assert_eq!(
+            sessions
+                .caller(Some(&secret(2)), "bob", false, Peer::default(), NOW + 1_000)
+                .unwrap_err()
+                .code,
+            "SESSION_ENDED"
+        );
+    }
+
+    #[test]
+    fn fos_9is0m_1_main_clock_setback_child_session_opens_without_rights() {
+        // Record fields written by `main` (no `issued_at_ms` on SessionRegister):
+        // 1. alice registers sess_1 valid through 20_000.
+        // 2. an approval challenge proves time reached 30_000 (past sess_1's end).
+        // 3. clock goes back to 15_000 on `main`, and alice spawns child bob (`sess_2`).
+        let r1 = WitnessRecord {
+            seq: 1,
+            prev_hash: String::new(),
+            op_id: "op-alice".into(),
+            principal: "alice".into(),
+            kind: WitnessKind::SessionRegister,
+            payload: JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_1")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(1)))),
+                ("spawner", JsonValue::Null),
+                ("channel", JsonValue::str_val("agent")),
+                ("expires_ms", JsonValue::Int(20_000)),
+                (
+                    "peer",
+                    JsonValue::obj(vec![
+                        ("uid", JsonValue::Null),
+                        ("processes", JsonValue::Array(vec![])),
+                    ]),
+                ),
+                ("alias", JsonValue::str_val("alice")),
+                ("zone_id", JsonValue::str_val("hosted_zone_1")),
+                ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+            ]),
+            record_hash: String::new(),
+        };
+        let r2 = WitnessRecord {
+            seq: 2,
+            prev_hash: String::new(),
+            op_id: "op-ch".into(),
+            principal: "carol".into(),
+            kind: WitnessKind::OpIntent,
+            payload: JsonValue::obj(vec![
+                ("method", JsonValue::str_val("approval.challenge")),
+                ("operation_id", JsonValue::str_val("op-2")),
+                ("issued_at_ms", JsonValue::Int(30_000)),
+                ("expires_at_ms", JsonValue::Int(90_000)),
+            ]),
+            record_hash: String::new(),
+        };
+        let r3 = WitnessRecord {
+            seq: 3,
+            prev_hash: String::new(),
+            op_id: "op-bob".into(),
+            principal: "bob".into(),
+            kind: WitnessKind::SessionRegister,
+            payload: JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_2")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(2)))),
+                ("spawner", JsonValue::str_val("sess_1")),
+                ("channel", JsonValue::str_val("agent")),
+                ("expires_ms", JsonValue::Int(20_000)),
+                (
+                    "peer",
+                    JsonValue::obj(vec![
+                        ("uid", JsonValue::Null),
+                        ("processes", JsonValue::Array(vec![])),
+                    ]),
+                ),
+                ("alias", JsonValue::str_val("bob")),
+                ("zone_id", JsonValue::str_val("hosted_zone_2")),
+                ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+            ]),
+            record_hash: String::new(),
+        };
+        let sessions = Sessions::from_records(&[r1, r2, r3])
+            .expect("main clock-setback child session log must open");
+        assert_eq!(
+            sessions
+                .caller(Some(&secret(1)), "alice", false, Peer::default(), 15_000)
+                .unwrap_err()
+                .code,
+            "SESSION_EXPIRED"
+        );
+        assert_eq!(
+            sessions
+                .caller(Some(&secret(2)), "bob", false, Peer::default(), 15_000)
+                .unwrap_err()
+                .code,
+            "SESSION_EXPIRED"
+        );
+        assert!(sessions.held_by("bob", false, 15_000).is_none());
+    }
+
+    #[test]
+    fn fos_9is0m_1_replay_20000_sessions_and_20000_challenges_is_linear_in_steps() {
+        const COUNT: u64 = 20_000;
+        let mut sessions = Sessions::default();
+        let mut seq = 0u64;
+        for i in 0..COUNT {
+            let t = 1_000 + i * 1_000;
+            let principal = format!("agent-{}", i % 100);
+            seq += 1;
+            let srec = WitnessRecord {
+                seq,
+                prev_hash: String::new(),
+                op_id: format!("op-s-{i}"),
+                principal,
+                kind: WitnessKind::SessionRegister,
+                payload: JsonValue::obj(vec![
+                    ("session_id", JsonValue::str_val(format!("sess_{i}"))),
+                    ("secret_digest", JsonValue::str_val(format!("dig-{i}"))),
+                    ("channel", JsonValue::str_val("agent")),
+                    ("issued_at_ms", JsonValue::Int(t as i64)),
+                    ("expires_ms", JsonValue::Int((t + 500) as i64)),
+                ]),
+                record_hash: String::new(),
+            };
+            sessions.apply(&srec).expect("apply session");
+
+            seq += 1;
+            let crec = WitnessRecord {
+                seq,
+                prev_hash: String::new(),
+                op_id: format!("op-c-{i}"),
+                principal: "alice".into(),
+                kind: WitnessKind::OpIntent,
+                payload: JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("approval.challenge")),
+                    ("operation_id", JsonValue::str_val(format!("ch-{i}"))),
+                    ("issued_at_ms", JsonValue::Int((t + 600) as i64)),
+                    ("expires_at_ms", JsonValue::Int((t + 60_600) as i64)),
+                ]),
+                record_hash: String::new(),
+            };
+            sessions.apply(&crec).expect("apply challenge");
+        }
+        assert!(
+            sessions
+                .get("sess_0")
+                .is_some_and(|s| s.expired_for_good && s.ended)
+        );
+        assert!(
+            sessions
+                .get("sess_19999")
+                .is_some_and(|s| s.expired_for_good && !s.ended)
+        );
+        // 40,000 applies + 20,000 expiry pops + 19,900 superseding pops = 79,900 steps
+        // (quadratic scan was ~8e8).
+        assert!(
+            sessions.replay_steps() <= 120_000,
+            "replay step count must stay linear (got {})",
+            sessions.replay_steps()
+        );
     }
 }

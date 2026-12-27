@@ -94,12 +94,28 @@ const MCP_SOCK: &str = "mcp.sock";
 /// For people who approve what others ask for (`fos-9is0m.1`).
 const OPERATOR_SOCK: &str = "oper.sock";
 /// All that the operator's socket serves.
-const FOR_OPERATORS: [Method; 4] = [
+const FOR_OPERATORS: [Method; 5] = [
+    Method::ApprovalList,
     Method::ApprovalStatus,
     Method::ApprovalVote,
     Method::SessionEnd,
     Method::SessionRegister,
 ];
+
+/// Maximum entries returned by `approval.list` before setting `truncated`.
+const MAX_APPROVAL_LIST_ENTRIES: usize = 50;
+
+/// Shared summary fields computed once for both `approval.status` and `approval.list`.
+struct ApprovalSummary<'a> {
+    operation_id: &'a str,
+    proposer_id: &'a str,
+    effect_method: Option<&'a str>,
+    effect_identity: &'a str,
+    expires_at_ms: u64,
+    admitted_count: usize,
+    ready_for_execution: bool,
+    consumed: bool,
+}
 
 /// All that a request asks for. An approval is what lets it, so the same request
 /// can come with one and without. Everyone can read the log and try out which short
@@ -520,8 +536,24 @@ impl HostedState {
     fn advance_counters(&mut self) {
         let after = |count: usize| (count as u64).saturating_add(1);
         let atlas = &self.atlas;
-        self.next_session_seq = self.next_session_seq.max(after(atlas.sessions.len()));
-        self.next_mail_seq = self.next_mail_seq.max(after(atlas.mail.len()));
+        let max_sess_num = atlas
+            .sessions
+            .keys()
+            .filter_map(|id| id.strip_prefix("sess_")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        self.next_session_seq = self
+            .next_session_seq
+            .max(after(atlas.sessions.len()))
+            .max(max_sess_num.saturating_add(1));
+        if let Some(next_mail) = atlas.next_mail_number() {
+            self.next_mail_seq = self.next_mail_seq.max(next_mail);
+        }
+        if !self.crashes.is_attached() {
+            self.crashes.attach_jail(&self.jail);
+            self.last_sealed_blob = self.crashes.last_sealed_blob().cloned();
+        }
+        self.next_crash_seq = self.next_crash_seq.max(self.crashes.next_crash_seq());
     }
 
     /// Catch up with other processes. The caller holds the profile lock, so the
@@ -1299,7 +1331,10 @@ impl HostedState {
         if let Some(request) = &request
             && let Some(existing) = self.operation(op_id)
         {
-            if existing.principal != principal || existing.method != name {
+            if existing.principal != principal
+                || existing.method != name
+                || !self.atlas.can_read_operation(caller, &existing)
+            {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
@@ -1751,68 +1786,133 @@ impl HostedState {
                     .unwrap_or("")
                     .to_string();
                 let body_digest = blake3_hex(body.as_bytes());
+                let content_digest = crate::atlas::mail_content_digest(&subject, &body_digest);
 
-                // Idempotent retry check keyed by `(principal, idempotency_key)` (`fos-p7br`)!
-                let idem_key = (principal.to_string(), idem.clone());
-                if let Some(existing_id) = self.atlas.mail_by_idem.get(&idem_key).cloned()
-                    && let Some(msg) = self.atlas.mail.get(&existing_id).cloned()
-                {
-                    if msg.recipient != recipient
-                        || msg.subject != subject
-                        || msg.body_digest != body_digest
-                    {
+                // Check admitted state before appending anything, including unfinished
+                // sends that crashed before delivery (`fos-zckc7.27`).
+                match self.atlas.lookup_mail(
+                    caller,
+                    &idem,
+                    Some((recipient.as_str(), content_digest.as_str())),
+                ) {
+                    crate::atlas::MailLookup::Committed(msg) => {
+                        let msg = msg.clone();
+                        if let Err(e) = self.record_and_apply(
+                            op_id,
+                            principal,
+                            WitnessKind::MailAck,
+                            JsonValue::obj(vec![(
+                                "message_id",
+                                JsonValue::str_val(&msg.message_id),
+                            )]),
+                        ) {
+                            return DispatchOutcome::Reply(Self::record_error(
+                                request_id, posture, surface, &e,
+                            ));
+                        }
+                        return DispatchOutcome::Reply(Self::ok_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            JsonValue::obj(vec![
+                                ("message_id", JsonValue::str_val(&msg.message_id)),
+                                ("sender", JsonValue::str_val(&msg.sender)),
+                                ("recipient", JsonValue::str_val(&msg.recipient)),
+                                ("idempotency_key", JsonValue::str_val(&msg.idempotency_key)),
+                                ("body_digest", JsonValue::str_val(&msg.body_digest)),
+                                (
+                                    "delivered_count",
+                                    JsonValue::Int(msg.delivered_count as i64),
+                                ),
+                                ("replayed", JsonValue::Bool(true)),
+                                ("acked", JsonValue::Bool(true)),
+                            ]),
+                        ));
+                    }
+                    crate::atlas::MailLookup::Unresolved(op) => {
+                        let existing_op = op.op_id.clone();
+                        let status = op.state.as_str();
+                        let intent_seq = op.intent_seq;
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "UNRESOLVED_OP_REQUIRES_RECONCILE",
+                            "mail send already has a durable Witness intent; reconcile by op_id before retrying",
+                            JsonValue::obj(vec![
+                                ("op_id", JsonValue::str_val(existing_op)),
+                                ("status", JsonValue::str_val(status)),
+                                ("intent_seq", JsonValue::Int(intent_seq as i64)),
+                                ("effect_repeated", JsonValue::Bool(false)),
+                            ]),
+                        ));
+                    }
+                    crate::atlas::MailLookup::Conflict => {
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
                             surface,
                             "IDEM_CONFLICT",
-                            "idempotency_key already bound to a different recipient, subject, or body",
-                            JsonValue::obj(vec![
-                                ("idempotency_key", JsonValue::str_val(&idem)),
-                                ("message_id", JsonValue::str_val(&msg.message_id)),
-                            ]),
+                            "idempotency key already bound to a different mail request",
+                            JsonValue::Null,
                         ));
                     }
-                    if let Err(e) = self.record_and_apply(
-                        op_id,
-                        principal,
-                        WitnessKind::MailAck,
-                        JsonValue::obj(vec![("message_id", JsonValue::str_val(&msg.message_id))]),
-                    ) {
-                        return DispatchOutcome::Reply(Self::record_error(
-                            request_id, posture, surface, &e,
+                    crate::atlas::MailLookup::Withheld => {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "PERMISSION_DENIED",
+                            "mail admission for this key cannot be disclosed or reused",
+                            JsonValue::Null,
                         ));
                     }
-                    return DispatchOutcome::Reply(Self::ok_envelope(
+                    crate::atlas::MailLookup::Unused => {}
+                }
+
+                if let Some(session) = &caller.session
+                    && self
+                        .atlas
+                        .sessions
+                        .get(session)
+                        .is_none_or(|s| s.principal != principal)
+                {
+                    return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
                         surface,
-                        JsonValue::obj(vec![
-                            ("message_id", JsonValue::str_val(&msg.message_id)),
-                            ("sender", JsonValue::str_val(&msg.sender)),
-                            ("recipient", JsonValue::str_val(&msg.recipient)),
-                            ("idempotency_key", JsonValue::str_val(&msg.idempotency_key)),
-                            ("body_digest", JsonValue::str_val(&msg.body_digest)),
-                            (
-                                "delivered_count",
-                                JsonValue::Int(msg.delivered_count as i64),
-                            ),
-                            ("replayed", JsonValue::Bool(true)),
-                            ("acked", JsonValue::Bool(true)),
-                        ]),
+                        "SESSION_MISMATCH",
+                        "this session does not belong to the sender",
+                        JsonValue::Null,
                     ));
                 }
+                let Some(next_mail) = self.atlas.next_mail_number() else {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_INPUT",
+                        "no message number is left above those in the log",
+                        JsonValue::Null,
+                    ));
+                };
+                let next_mail = self.next_mail_seq.max(next_mail);
 
                 // Durable Witness OpIntent BEFORE side effects (`FOS-INV-16`, `fos-go0s`)!
+                let mut intent = vec![
+                    ("method", JsonValue::str_val("mail.send")),
+                    ("recipient", JsonValue::str_val(&recipient)),
+                    ("idempotency_key", JsonValue::str_val(&idem)),
+                    ("mail_content_digest", JsonValue::str_val(&content_digest)),
+                ];
+                if let Some(session) = &caller.session {
+                    intent.push(("sender_session", JsonValue::str_val(session)));
+                }
                 if let Err(e) = self.record_and_apply(
                     op_id,
                     principal,
                     WitnessKind::OpIntent,
-                    JsonValue::obj(vec![
-                        ("method", JsonValue::str_val("mail.send")),
-                        ("recipient", JsonValue::str_val(&recipient)),
-                        ("idempotency_key", JsonValue::str_val(&idem)),
-                    ]),
+                    JsonValue::obj(intent),
                 ) {
                     return DispatchOutcome::Reply(Self::record_error(
                         request_id, posture, surface, &e,
@@ -1823,8 +1923,8 @@ impl HostedState {
                     return DispatchOutcome::DropConnection;
                 }
 
-                let message_id = format!("msg_{}", self.next_mail_seq);
-                self.next_mail_seq = self.next_mail_seq.saturating_add(1);
+                let message_id = format!("msg_{next_mail}");
+                self.next_mail_seq = next_mail.saturating_add(1);
                 if let Err(e) = self.record_and_apply(
                     op_id,
                     principal,
@@ -1913,7 +2013,7 @@ impl HostedState {
                 request_id,
                 posture,
                 surface,
-                reply::mark_texts(self.atlas.to_query_json(), "hosted-plane"),
+                reply::mark_texts(self.atlas.query_for(caller), "hosted-plane"),
             )),
             Method::AtlasRebuild => match self.rebuild_view(args) {
                 Ok(report) => {
@@ -1937,7 +2037,7 @@ impl HostedState {
                     .witness
                     .records()
                     .iter()
-                    .filter(|r| r.principal == principal)
+                    .filter(|r| r.principal == principal && self.atlas.can_read_record(caller, r))
                     .map(|r| {
                         let protected_payload = JsonValue::obj(vec![
                             ("state", JsonValue::str_val("Withheld")),
@@ -1978,7 +2078,10 @@ impl HostedState {
                         ));
                     }
                 };
-                let found = self.operation_named(principal, target_op);
+                // What the caller may not read is answered like what does not exist.
+                let found = self
+                    .operation_named(principal, target_op)
+                    .filter(|op| self.atlas.can_read_operation(caller, op));
                 if let Some(why) = self.doubt_about(found.as_ref().map(|op| &*op.op_id)) {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
@@ -2123,6 +2226,7 @@ impl HostedState {
             Method::ApprovalVote => {
                 self.handle_approval_vote(request_id, posture, surface, op_id, caller, args)
             }
+            Method::ApprovalList => self.handle_approval_list(request_id, posture, surface, caller),
             Method::ApprovalStatus => {
                 self.handle_approval_status(request_id, posture, surface, caller, args)
             }
@@ -3549,7 +3653,23 @@ impl HostedState {
         }
     }
 
-    fn reap_if_exited(&mut self, name: &str) {
+    fn flush_dirty_crashes(&mut self) -> Option<String> {
+        if !self.crashes.is_dirty_local() {
+            return None;
+        }
+        match self.crashes.flush_if_dirty() {
+            Ok(()) => None,
+            Err(err) => Some(format!("local crash metadata could not be saved: {err}")),
+        }
+    }
+
+    fn warn_crash_flush(reply: &mut JsonValue, warning: Option<String>) {
+        if let Some(msg) = warning {
+            reply::warn(reply, "REPORT_UNAVAILABLE", &msg);
+        }
+    }
+
+    fn reap_one_exited_no_flush(&mut self, name: &str) {
         let Some(svc) = self.services.get_mut(name) else {
             return;
         };
@@ -3582,11 +3702,21 @@ impl HostedState {
         );
     }
 
-    fn reap_all_exited(&mut self) {
+    fn reap_if_exited(&mut self, name: &str) -> Option<String> {
+        self.reap_one_exited_no_flush(name);
+        self.flush_dirty_crashes()
+    }
+
+    fn reap_all_exited_in_memory(&mut self) {
         let names: Vec<String> = self.services.keys().cloned().collect();
         for n in names {
-            self.reap_if_exited(&n);
+            self.reap_one_exited_no_flush(&n);
         }
+    }
+
+    fn reap_all_exited(&mut self) -> Option<String> {
+        self.reap_all_exited_in_memory();
+        self.flush_dirty_crashes()
     }
 
     /// Kill & reap an active service child process (zero zombies) and permanently revoke
@@ -3597,7 +3727,7 @@ impl HostedState {
         next_state: &str,
         fault: bool,
     ) -> std::io::Result<RetiredService> {
-        self.reap_if_exited(name);
+        self.reap_one_exited_no_flush(name);
         if let Some(child) = self
             .services
             .get_mut(name)
@@ -3814,7 +3944,7 @@ impl HostedState {
         posture: MediationPosture,
         surface: &str,
     ) -> DispatchOutcome {
-        self.reap_all_exited();
+        let crash_warn = self.reap_all_exited();
         let mut items = Vec::with_capacity(self.services.len());
         for svc in self.services.values() {
             items.push(JsonValue::obj(vec![
@@ -3832,7 +3962,7 @@ impl HostedState {
                 ("token_active", JsonValue::Bool(svc.active_token.is_some())),
             ]));
         }
-        DispatchOutcome::Reply(Self::ok_envelope(
+        let mut reply = Self::ok_envelope(
             request_id,
             posture,
             surface,
@@ -3844,7 +3974,9 @@ impl HostedState {
                 ),
                 ("services", JsonValue::Array(items)),
             ]),
-        ))
+        );
+        Self::warn_crash_flush(&mut reply, crash_warn);
+        DispatchOutcome::Reply(reply)
     }
 
     fn handle_service_status(
@@ -3868,18 +4000,20 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        self.reap_if_exited(name);
+        let crash_warn = self.reap_if_exited(name);
         let Some(svc) = self.services.get(name) else {
-            return DispatchOutcome::Reply(Self::err_envelope(
+            let mut reply = Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "SERVICE_NOT_FOUND",
                 &format!("unknown supervised service `{name}`"),
                 JsonValue::Null,
-            ));
+            );
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         };
-        DispatchOutcome::Reply(Self::ok_envelope(
+        let mut reply = Self::ok_envelope(
             request_id,
             posture,
             surface,
@@ -3900,7 +4034,9 @@ impl HostedState {
                     JsonValue::Int(self.revoked_service_tokens.len() as i64),
                 ),
             ]),
-        ))
+        );
+        Self::warn_crash_flush(&mut reply, crash_warn);
+        DispatchOutcome::Reply(reply)
     }
 
     fn handle_service_token(
@@ -3924,19 +4060,21 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        self.reap_if_exited(name);
+        let crash_warn = self.reap_if_exited(name);
         let Some(svc) = self.services.get(name) else {
-            return DispatchOutcome::Reply(Self::err_envelope(
+            let mut reply = Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "SERVICE_NOT_FOUND",
                 &format!("unknown supervised service `{name}`"),
                 JsonValue::Null,
-            ));
+            );
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         };
         let Some(ref tok) = svc.active_token else {
-            return DispatchOutcome::Reply(Self::err_envelope(
+            let mut reply = Self::err_envelope(
                 request_id,
                 posture,
                 surface,
@@ -3946,9 +4084,11 @@ impl HostedState {
                     svc.state
                 ),
                 JsonValue::Null,
-            ));
+            );
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         };
-        DispatchOutcome::Reply(Self::ok_envelope(
+        let mut reply = Self::ok_envelope(
             request_id,
             posture,
             surface,
@@ -3961,7 +4101,9 @@ impl HostedState {
                 ),
                 ("token", JsonValue::str_val(tok)),
             ]),
-        ))
+        );
+        Self::warn_crash_flush(&mut reply, crash_warn);
+        DispatchOutcome::Reply(reply)
     }
 
     fn handle_service_start(
@@ -3987,16 +4129,18 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        self.reap_if_exited(name);
+        let crash_warn = self.reap_if_exited(name);
         if self.services.get(name).is_some_and(|s| s.child.is_some()) {
-            return DispatchOutcome::Reply(Self::err_envelope(
+            let mut reply = Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "SERVICE_ALREADY_RUNNING",
                 &format!("service `{name}` is already running"),
                 JsonValue::Null,
-            ));
+            );
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         }
         let prev_gen = self.services.get(name).map_or(0, |s| s.generation);
         let prev_restarts = self.services.get(name).map_or(0, |s| s.restarts);
@@ -4019,21 +4163,25 @@ impl HostedState {
                 ("generation", JsonValue::Int(i64::from(generation))),
             ]),
         ) {
-            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
+            let mut reply = Self::record_error(request_id, posture, surface, &e);
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         }
 
         let (child, pid, svc_sock, token_digest) =
             match self.spawn_service_worker(name, region_id, generation, &token) {
                 Ok(v) => v,
                 Err(msg) => {
-                    return DispatchOutcome::Reply(Self::err_envelope(
+                    let mut reply = Self::err_envelope(
                         request_id,
                         posture,
                         surface,
                         "SERVICE_SPAWN_ERROR",
                         &msg,
                         JsonValue::Null,
-                    ));
+                    );
+                    Self::warn_crash_flush(&mut reply, crash_warn);
+                    return DispatchOutcome::Reply(reply);
                 }
             };
         let sock_str = svc_sock.to_string_lossy().to_string();
@@ -4076,7 +4224,7 @@ impl HostedState {
             ("token_digest", JsonValue::str_val(&token_digest)),
             ("ping_ok", JsonValue::Bool(true)),
         ]);
-        match self.record_and_apply(
+        let mut reply = match self.record_and_apply(
             op_id,
             principal,
             WitnessKind::OpCommit,
@@ -4085,7 +4233,7 @@ impl HostedState {
                 ("receipt", receipt),
             ]),
         ) {
-            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
+            Ok(seq) => Self::ok_envelope(
                 request_id,
                 posture,
                 surface,
@@ -4100,9 +4248,11 @@ impl HostedState {
                     ("ping_ok", JsonValue::Bool(true)),
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
-            )),
-            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
-        }
+            ),
+            Err(e) => Self::record_error(request_id, posture, surface, &e),
+        };
+        Self::warn_crash_flush(&mut reply, crash_warn);
+        DispatchOutcome::Reply(reply)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4204,29 +4354,45 @@ impl HostedState {
                 ("receipt", receipt),
             ]),
         ) {
-            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
-                request_id,
-                posture,
-                surface,
-                JsonValue::obj(vec![
-                    ("name", JsonValue::str_val(name)),
-                    ("action", JsonValue::str_val(action)),
-                    (
-                        "old_pid",
-                        old_pid.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
-                    ),
-                    ("reaped", JsonValue::Bool(true)),
-                    ("retired_region", JsonValue::Int(old_region as i64)),
-                    (
-                        "retired_token",
-                        retired_tok
-                            .as_deref()
-                            .map_or(JsonValue::Null, JsonValue::str_val),
-                    ),
-                    ("witness_seq", JsonValue::Int(seq as i64)),
-                ]),
-            )),
-            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
+            Ok(seq) => {
+                let mut reply = Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::str_val(name)),
+                        ("action", JsonValue::str_val(action)),
+                        (
+                            "old_pid",
+                            old_pid.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+                        ),
+                        ("reaped", JsonValue::Bool(true)),
+                        ("retired_region", JsonValue::Int(old_region as i64)),
+                        (
+                            "retired_token",
+                            retired_tok
+                                .as_deref()
+                                .map_or(JsonValue::Null, JsonValue::str_val),
+                        ),
+                        ("witness_seq", JsonValue::Int(seq as i64)),
+                    ]),
+                );
+                // Persist any newly recorded worker exit durably and warn if it
+                // could not be written to disk.
+                if let Err(err) = self.crashes.flush_if_dirty() {
+                    let msg = format!(
+                        "service {action} was committed, but local crash metadata could not be saved: {err}"
+                    );
+                    reply::warn(&mut reply, "REPORT_UNAVAILABLE", &msg);
+                }
+                DispatchOutcome::Reply(reply)
+            }
+            Err(e) => {
+                let crash_warn = self.flush_dirty_crashes();
+                let mut reply = Self::record_error(request_id, posture, surface, &e);
+                Self::warn_crash_flush(&mut reply, crash_warn);
+                DispatchOutcome::Reply(reply)
+            }
         }
     }
 
@@ -4315,14 +4481,17 @@ impl HostedState {
                     if let Some(svc) = self.services.get_mut(name) {
                         svc.state = "stopped".into();
                     }
-                    return DispatchOutcome::Reply(Self::err_envelope(
+                    let crash_warn = self.flush_dirty_crashes();
+                    let mut reply = Self::err_envelope(
                         request_id,
                         posture,
                         surface,
                         "SERVICE_SPAWN_ERROR",
                         &msg,
                         JsonValue::Null,
-                    ));
+                    );
+                    Self::warn_crash_flush(&mut reply, crash_warn);
+                    return DispatchOutcome::Reply(reply);
                 }
             };
         self.services.insert(
@@ -4367,7 +4536,8 @@ impl HostedState {
             ("token_digest", JsonValue::str_val(&token_digest)),
             ("ping_ok", JsonValue::Bool(true)),
         ]);
-        match self.record_and_apply(
+        let crash_warn = self.flush_dirty_crashes();
+        let mut reply = match self.record_and_apply(
             op_id,
             principal,
             WitnessKind::OpCommit,
@@ -4376,7 +4546,7 @@ impl HostedState {
                 ("receipt", receipt),
             ]),
         ) {
-            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
+            Ok(seq) => Self::ok_envelope(
                 request_id,
                 posture,
                 surface,
@@ -4402,9 +4572,11 @@ impl HostedState {
                     ("ping_ok", JsonValue::Bool(true)),
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
-            )),
-            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
-        }
+            ),
+            Err(e) => Self::record_error(request_id, posture, surface, &e),
+        };
+        Self::warn_crash_flush(&mut reply, crash_warn);
+        DispatchOutcome::Reply(reply)
     }
 
     fn handle_service_ping(
@@ -4428,26 +4600,30 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        self.reap_if_exited(name);
+        let crash_warn = self.reap_if_exited(name);
         let Some(svc) = self.services.get(name) else {
-            return DispatchOutcome::Reply(Self::err_envelope(
+            let mut reply = Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "SERVICE_NOT_FOUND",
                 &format!("unknown supervised service `{name}`"),
                 JsonValue::Null,
-            ));
+            );
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         };
         let (Some(pid), Some(sock)) = (svc.pid, svc.svc_sock.as_deref()) else {
-            return DispatchOutcome::Reply(Self::err_envelope(
+            let mut reply = Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "SERVICE_NOT_RUNNING",
                 &format!("service `{name}` is not running (state={})", svc.state),
                 JsonValue::Null,
-            ));
+            );
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         };
         let ready = self.ready.as_ref().and_then(|ready| ready.pong.as_ref());
         let said = match ready.filter(|pong| pong.region == svc.region_id) {
@@ -4465,29 +4641,35 @@ impl HostedState {
             }
         };
         match said {
-            Ok(token_digest) => DispatchOutcome::Reply(Self::ok_envelope(
-                request_id,
-                posture,
-                surface,
-                JsonValue::obj(vec![
-                    ("name", JsonValue::str_val(&svc.name)),
-                    ("pid", JsonValue::Int(i64::from(pid))),
-                    ("region_id", JsonValue::Int(svc.region_id as i64)),
-                    ("generation", JsonValue::Int(i64::from(svc.generation))),
-                    ("token_digest", JsonValue::str_val(&token_digest)),
-                    ("pong", JsonValue::Bool(true)),
-                ]),
-            )),
+            Ok(token_digest) => {
+                let mut reply = Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::str_val(&svc.name)),
+                        ("pid", JsonValue::Int(i64::from(pid))),
+                        ("region_id", JsonValue::Int(svc.region_id as i64)),
+                        ("generation", JsonValue::Int(i64::from(svc.generation))),
+                        ("token_digest", JsonValue::str_val(&token_digest)),
+                        ("pong", JsonValue::Bool(true)),
+                    ]),
+                );
+                Self::warn_crash_flush(&mut reply, crash_warn);
+                DispatchOutcome::Reply(reply)
+            }
             Err(msg) => {
-                self.reap_if_exited(name);
-                DispatchOutcome::Reply(Self::err_envelope(
+                let crash_warn = self.reap_if_exited(name).or(crash_warn);
+                let mut reply = Self::err_envelope(
                     request_id,
                     posture,
                     surface,
                     "SERVICE_DEAD",
                     &msg,
                     JsonValue::Null,
-                ))
+                );
+                Self::warn_crash_flush(&mut reply, crash_warn);
+                DispatchOutcome::Reply(reply)
             }
         }
     }
@@ -4528,24 +4710,26 @@ impl HostedState {
             ));
         };
         // Check real OS process liveness BEFORE authorizing! If externally killed, auto-revoke!
-        self.reap_if_exited(name);
+        let crash_warn = self.reap_if_exited(name);
         if self.revoked_service_tokens.contains(token) {
-            return DispatchOutcome::Reply(Self::err_envelope(
+            let mut reply = Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "REVOKED_AUTHORITY",
                 &format!("authority token for `{name}` was revoked"),
                 JsonValue::obj(vec![("name", JsonValue::str_val(name))]),
-            ));
+            );
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         }
-        match self.services.get(name) {
+        let mut reply = match self.services.get(name) {
             Some(svc)
                 if svc.state == "ready"
                     && svc.pid.is_some()
                     && svc.active_token.as_deref() == Some(token) =>
             {
-                DispatchOutcome::Reply(Self::ok_envelope(
+                Self::ok_envelope(
                     request_id,
                     posture,
                     surface,
@@ -4560,17 +4744,19 @@ impl HostedState {
                         ("region_id", JsonValue::Int(svc.region_id as i64)),
                         ("generation", JsonValue::Int(i64::from(svc.generation))),
                     ]),
-                ))
+                )
             }
-            _ => DispatchOutcome::Reply(Self::err_envelope(
+            _ => Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "DENIED",
                 &format!("token not authorized for live service `{name}`"),
                 JsonValue::obj(vec![("name", JsonValue::str_val(name))]),
-            )),
-        }
+            ),
+        };
+        Self::warn_crash_flush(&mut reply, crash_warn);
+        DispatchOutcome::Reply(reply)
     }
 
     /// What this request would do now, worked out without doing any of it. What
@@ -4975,6 +5161,14 @@ impl HostedState {
         &self,
         approval_op_id: &str,
     ) -> Result<&Effect, (&'static str, String)> {
+        self.check_approval_ready_at(approval_op_id, now_ms())
+    }
+
+    fn check_approval_ready_at(
+        &self,
+        approval_op_id: &str,
+        now: u64,
+    ) -> Result<&Effect, (&'static str, String)> {
         // An effect that needs an approval waits until every log is whole again.
         let logs = [self.vault.witness(), self.identity.witness()];
         if logs
@@ -4992,7 +5186,7 @@ impl HostedState {
                 format!("approval operation `{approval_op_id}` was already consumed"),
             ));
         }
-        if self.approvals.admitted_count_at(approval_op_id, now_ms()) == 0 {
+        if self.approvals.admitted_count_at(approval_op_id, now) == 0 {
             return Err((
                 "APPROVAL_REQUIRED",
                 format!(
@@ -5008,6 +5202,24 @@ impl HostedState {
                     "approval `{approval_op_id}` is from before approvals were bound to an effect. Ask for it again"
                 ),
             )
+        })
+    }
+
+    /// Single source for all approval summary fields shared by `approval.status` and `approval.list`.
+    fn approval_summary(&self, operation_id: &str, now: u64) -> Option<ApprovalSummary<'_>> {
+        let ch = self.approvals.challenge(operation_id)?;
+        let admitted_count = self.approvals.admitted_count_at(operation_id, now);
+        let consumed = self.approvals.spend(operation_id).is_some();
+        let ready_for_execution = self.check_approval_ready_at(operation_id, now).is_ok();
+        Some(ApprovalSummary {
+            operation_id: &ch.operation_id,
+            proposer_id: &ch.proposer_id,
+            effect_method: ch.effect.as_ref().map(|e| e.method.as_str()),
+            effect_identity: &ch.effect_identity,
+            expires_at_ms: ch.expires_at_ms,
+            admitted_count,
+            ready_for_execution,
+            consumed,
         })
     }
 
@@ -5573,6 +5785,99 @@ impl HostedState {
         }
     }
 
+    fn mark_approval_entry(entry: JsonValue, proposer_id: &str) -> JsonValue {
+        reply::mark_texts(entry, proposer_id)
+    }
+
+    fn approval_list_entry_json(summary: &ApprovalSummary<'_>) -> JsonValue {
+        let entry = JsonValue::obj(vec![
+            ("operation_id", JsonValue::str_val(summary.operation_id)),
+            ("proposer_id", JsonValue::str_val(summary.proposer_id)),
+            (
+                "effect_method",
+                summary
+                    .effect_method
+                    .map_or(JsonValue::Null, JsonValue::str_val),
+            ),
+            (
+                "effect_identity",
+                JsonValue::str_val(summary.effect_identity),
+            ),
+            (
+                "expires_at_ms",
+                JsonValue::Int(summary.expires_at_ms as i64),
+            ),
+            (
+                "admitted_count",
+                JsonValue::Int(summary.admitted_count as i64),
+            ),
+            (
+                "ready_for_execution",
+                JsonValue::Bool(summary.ready_for_execution),
+            ),
+        ]);
+        Self::mark_approval_entry(entry, summary.proposer_id)
+    }
+
+    fn approval_list_data(&self, caller: &Caller, now: u64) -> JsonValue {
+        let mut visible = Vec::new();
+        let mut others_count = 0u64;
+        for ch in self.approvals.challenges() {
+            // A request counts for nothing before `issued_at_ms` (`approvals.md:64`),
+            // after expiry, or once a later log record proved expiry; used approvals are excluded.
+            if self.approvals.is_expired(&ch.operation_id, now) {
+                continue;
+            }
+            let Some(summary) = self.approval_summary(&ch.operation_id, now) else {
+                continue;
+            };
+            if summary.consumed {
+                continue;
+            }
+            if caller.operator || summary.proposer_id == caller.principal {
+                visible.push(summary);
+            } else {
+                others_count = others_count.saturating_add(1);
+            }
+        }
+        visible.sort_by(|a, b| {
+            a.expires_at_ms
+                .cmp(&b.expires_at_ms)
+                .then_with(|| a.operation_id.cmp(b.operation_id))
+        });
+        let total = visible.len() as u64;
+        let ready_to_use = visible.iter().filter(|s| s.ready_for_execution).count() as u64;
+        let waiting_for_decision = total.saturating_sub(ready_to_use);
+        let truncated = visible.len() > MAX_APPROVAL_LIST_ENTRIES;
+        let entries: Vec<JsonValue> = visible
+            .iter()
+            .take(MAX_APPROVAL_LIST_ENTRIES)
+            .map(Self::approval_list_entry_json)
+            .collect();
+        JsonValue::obj(vec![
+            (
+                "waiting_for_decision",
+                JsonValue::Int(waiting_for_decision as i64),
+            ),
+            ("ready_to_use", JsonValue::Int(ready_to_use as i64)),
+            ("total", JsonValue::Int(total as i64)),
+            ("truncated", JsonValue::Bool(truncated)),
+            ("others_count", JsonValue::Int(others_count as i64)),
+            ("entries", JsonValue::Array(entries)),
+        ])
+    }
+
+    fn handle_approval_list(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        caller: &Caller,
+    ) -> DispatchOutcome {
+        let data = self.approval_list_data(caller, now_ms());
+        DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, data))
+    }
+
     fn handle_approval_status(
         &self,
         request_id: &str,
@@ -5595,33 +5900,54 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let admitted_count = self.approvals.admitted_count_at(operation_id, now_ms());
-        let consumed = self.approvals.spend(operation_id).is_some();
+        let now = now_ms();
+        let summary = self.approval_summary(operation_id, now);
         // Null means that the log holds no such request. Only who can vote is told
         // the nonce.
-        let expires_at_ms = self.approvals.expires_at_ms(operation_id);
         let challenge = self.approvals.challenge(operation_id);
         let term = |of: fn(&ApprovalChallenge) -> &String| {
             challenge.map_or(JsonValue::Null, |ch| JsonValue::str_val(of(ch)))
         };
         let effect = challenge.and_then(|ch| ch.effect.as_ref());
-        let proposer = challenge.map_or("hosted-plane", |ch| &ch.proposer_id);
+        let proposer = summary.as_ref().map_or("hosted-plane", |s| s.proposer_id);
+        let consumed = summary.as_ref().map_or_else(
+            || self.approvals.spend(operation_id).is_some(),
+            |s| s.consumed,
+        );
         let mut status = vec![
-            ("operation_id", JsonValue::str_val(operation_id)),
+            (
+                "operation_id",
+                JsonValue::str_val(summary.as_ref().map_or(operation_id, |s| s.operation_id)),
+            ),
             (
                 "expires_at_ms",
-                expires_at_ms.map_or(JsonValue::Null, |ms| JsonValue::Int(ms as i64)),
+                summary
+                    .as_ref()
+                    .map_or(JsonValue::Null, |s| JsonValue::Int(s.expires_at_ms as i64)),
             ),
-            ("admitted_count", JsonValue::Int(admitted_count as i64)),
+            (
+                "admitted_count",
+                JsonValue::Int(summary.as_ref().map_or(0, |s| s.admitted_count) as i64),
+            ),
             ("consumed", JsonValue::Bool(consumed)),
             ("spent", self.spend_json(operation_id)),
             (
                 "ready_for_execution",
-                JsonValue::Bool(self.check_approval_ready(operation_id).is_ok()),
+                JsonValue::Bool(summary.as_ref().is_some_and(|s| s.ready_for_execution)),
             ),
-            ("proposer_id", term(|ch| &ch.proposer_id)),
+            (
+                "proposer_id",
+                summary
+                    .as_ref()
+                    .map_or(JsonValue::Null, |s| JsonValue::str_val(s.proposer_id)),
+            ),
             ("effect", effect.map_or(JsonValue::Null, Effect::to_json)),
-            ("effect_identity", term(|ch| &ch.effect_identity)),
+            (
+                "effect_identity",
+                summary
+                    .as_ref()
+                    .map_or(JsonValue::Null, |s| JsonValue::str_val(s.effect_identity)),
+            ),
             ("compensation_summary", term(|ch| &ch.compensation_summary)),
             ("canonical_digest", term(|ch| &ch.canonical_digest)),
         ];
@@ -7477,6 +7803,11 @@ impl HostedState {
             CrashError::TamperedRecord => "TAMPERED_RECORD",
             CrashError::AlreadyHarvested(_) => "ALREADY_HARVESTED",
             CrashError::NotFound(_) => "CRASH_NOT_FOUND",
+            CrashError::PrivatePayloadNotKept(_) | CrashError::LegacyPartitionUnopenable => {
+                "REPORT_UNAVAILABLE"
+            }
+            CrashError::HarvestHistoryFull(_) => "HARVEST_HISTORY_FULL",
+            CrashError::OutcomeUnknown(_) => "OUTCOME_UNKNOWN",
             CrashError::Io(_) => "IO_ERROR",
         };
         (code, err.to_string())
@@ -7488,7 +7819,14 @@ impl HostedState {
         posture: MediationPosture,
         surface: &str,
     ) -> DispatchOutcome {
-        self.reap_all_exited();
+        let crash_warn = self.reap_all_exited();
+        if let Err(err) = self.crashes.check_healthy() {
+            let (code, msg) = Self::map_crash_err(err);
+            let mut reply =
+                Self::err_envelope(request_id, posture, surface, code, &msg, JsonValue::Null);
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
+        }
         let items: Vec<JsonValue> = self
             .crashes
             .local_records()
@@ -7501,7 +7839,7 @@ impl HostedState {
             .iter()
             .map(JsonValue::str_val)
             .collect();
-        DispatchOutcome::Reply(Self::ok_envelope(
+        let mut reply = Self::ok_envelope(
             request_id,
             posture,
             surface,
@@ -7526,7 +7864,25 @@ impl HostedState {
                 ("crashes", JsonValue::Array(items)),
                 ("harvested_ids", JsonValue::Array(harvested)),
             ]),
-        ))
+        );
+        Self::warn_crash_flush(&mut reply, crash_warn);
+        let evicted_local = self.crashes.evicted_record_count();
+        let evicted_harvested = self.crashes.evicted_harvested_count();
+        if evicted_local > 0 || evicted_harvested > 0 {
+            let msg = format!(
+                "older crash records were removed to retain the newest {}: evicted_records={evicted_local}, evicted_harvested={evicted_harvested}",
+                crate::crash::MAX_RETAINED_CRASH_RECORDS
+            );
+            reply::warn(&mut reply, "REPORT_UNAVAILABLE", &msg);
+        }
+        if self.crashes.has_legacy_unopenable_partition() {
+            reply::warn(
+                &mut reply,
+                "REPORT_UNAVAILABLE",
+                "crash_partition.sealed holds a core from an earlier version that can no longer be opened",
+            );
+        }
+        DispatchOutcome::Reply(reply)
     }
 
     fn handle_crash_view(
@@ -7537,57 +7893,72 @@ impl HostedState {
         principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
-        self.reap_all_exited();
+        let crash_warn = self.reap_all_exited();
         let Some(crash_id) = args
             .get("crash_id")
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
         else {
-            return DispatchOutcome::Reply(Self::err_envelope(
+            let mut reply = Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "INVALID_ARGUMENT",
                 "missing `crash_id`",
                 JsonValue::Null,
-            ));
+            );
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         };
         let clearance_s = match args.get("clearance") {
             None | Some(JsonValue::Null) => "public",
             Some(v) => match v.as_str() {
                 Some(s) => s,
                 None => {
-                    return DispatchOutcome::Reply(Self::err_envelope(
+                    let mut reply = Self::err_envelope(
                         request_id,
                         posture,
                         surface,
                         "INVALID_ARGUMENT",
                         "invalid `clearance` (public|operator|private_secret)",
                         JsonValue::Null,
-                    ));
+                    );
+                    Self::warn_crash_flush(&mut reply, crash_warn);
+                    return DispatchOutcome::Reply(reply);
                 }
             },
         };
         let Some(clearance) = Self::parse_clearance(clearance_s) else {
-            return DispatchOutcome::Reply(Self::err_envelope(
+            let mut reply = Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "INVALID_ARGUMENT",
                 "invalid `clearance` (public|operator|private_secret)",
                 JsonValue::Null,
-            ));
+            );
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
         };
+        if let Err(err) = self.crashes.check_healthy() {
+            let (code, msg) = Self::map_crash_err(err);
+            let mut reply =
+                Self::err_envelope(request_id, posture, surface, code, &msg, JsonValue::Null);
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
+        }
         let view_res = if clearance == ClearanceLevel::PrivateSecret {
             if !self.crashes.vault_is_unlocked() {
-                return DispatchOutcome::Reply(Self::err_envelope(
+                let mut reply = Self::err_envelope(
                     request_id,
                     posture,
                     surface,
                     "VAULT_LOCKED",
                     "vault must be unlocked before reading private_secret crash clearance",
                     JsonValue::Null,
-                ));
+                );
+                Self::warn_crash_flush(&mut reply, crash_warn);
+                return DispatchOutcome::Reply(reply);
             }
             if self.crashes.harvested_ids().contains(crash_id) {
                 // Cryptographically verify the unlocked crash vault key against the sealed
@@ -7604,39 +7975,36 @@ impl HostedState {
                     operator_id: principal.to_string(),
                 };
                 if self.vault.list_metadata(&op_role).is_err() {
-                    return DispatchOutcome::Reply(Self::err_envelope(
+                    let mut reply = Self::err_envelope(
                         request_id,
                         posture,
                         surface,
                         "VAULT_LOCKED",
                         "operator secrets vault must be unlocked before reading unsealed private_secret crash payloads",
                         JsonValue::Null,
-                    ));
+                    );
+                    Self::warn_crash_flush(&mut reply, crash_warn);
+                    return DispatchOutcome::Reply(reply);
                 }
                 self.crashes.view_local_crash(crash_id, clearance)
             }
         } else {
             self.crashes.view_local_crash(crash_id, clearance)
         };
-        match view_res {
-            Ok(view) => DispatchOutcome::Reply(Self::ok_envelope(
+        let mut reply = match view_res {
+            Ok(view) => Self::ok_envelope(
                 request_id,
                 posture,
                 surface,
                 CrashRecord::view_to_json(&view),
-            )),
+            ),
             Err(err) => {
                 let (code, msg) = Self::map_crash_err(err);
-                DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    code,
-                    &msg,
-                    JsonValue::Null,
-                ))
+                Self::err_envelope(request_id, posture, surface, code, &msg, JsonValue::Null)
             }
-        }
+        };
+        Self::warn_crash_flush(&mut reply, crash_warn);
+        DispatchOutcome::Reply(reply)
     }
 
     fn handle_crash_seal_core(
@@ -7674,6 +8042,17 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
+        if let Err(err) = self.crashes.check_healthy() {
+            let (code, msg) = Self::map_crash_err(err);
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                code,
+                &msg,
+                JsonValue::Null,
+            ));
+        }
         let Some(record) = self
             .crashes
             .local_records()
@@ -7689,13 +8068,31 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        if self.crashes.harvested_ids().contains(crash_id) || self.crashes.partition_pending() {
+        let blocked_pending = self
+            .crashes
+            .pending_partition_blocked_by_full_history()
+            .map(str::to_owned);
+        if self.crashes.is_harvested(crash_id)
+            || (self.crashes.partition_pending() && blocked_pending.is_none())
+        {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "CRASH_CONFLICT",
                 "record already harvested or partition awaiting harvest",
+                JsonValue::Null,
+            ));
+        }
+        if self.crashes.is_private_payload_not_kept(crash_id) {
+            let (code, msg) =
+                Self::map_crash_err(CrashError::PrivatePayloadNotKept(crash_id.to_string()));
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                code,
+                &msg,
                 JsonValue::Null,
             ));
         }
@@ -7715,39 +8112,29 @@ impl HostedState {
                 ));
             }
         };
-        let part_path = match self.jail.resolve_rel("crash_partition.sealed") {
-            Ok(p) => p,
-            Err(e) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "IO_ERROR",
-                    &e.to_string(),
-                    JsonValue::Null,
-                ));
-            }
-        };
-        let sealed = blob.ciphertext_hex.as_bytes();
-        if let Err(e) = durable::replace(&part_path, sealed, Some(0o600)) {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                e.code(),
-                &format!("write sealed crash partition: {e}"),
-                JsonValue::Null,
-            ));
-        }
+        let encoded_partition = LocalCrashStore::encode_partition_blob(&blob);
         let plaintext_absent = record.private_payload.is_empty()
-            || !blob.ciphertext_hex.contains(&record.private_payload);
+            || !String::from_utf8_lossy(&encoded_partition).contains(&record.private_payload);
         let digest = record.record_digest.clone();
         let mac_hex = blob.mac_hex.clone();
         let ct_bytes = blob.ciphertext_hex.len() / 2;
         let meta_only = blob.nested_fault_metadata_only;
-        self.last_sealed_blob = Some(blob.clone());
-        self.crashes.write_partition_blob(blob);
-        DispatchOutcome::Reply(Self::ok_envelope(
+        let part_path = match self.crashes.write_partition_blob_durable(blob.clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                let (code, msg) = Self::map_crash_err(err);
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    code,
+                    &msg,
+                    JsonValue::Null,
+                ));
+            }
+        };
+        self.last_sealed_blob = Some(blob);
+        let mut reply = Self::ok_envelope(
             request_id,
             posture,
             surface,
@@ -7770,7 +8157,24 @@ impl HostedState {
                     JsonValue::Int(self.crashes.external_egress_bytes as i64),
                 ),
             ]),
-        ))
+        );
+        if self.crashes.last_seal_replaced_legacy() {
+            reply::warn(
+                &mut reply,
+                "REPORT_UNAVAILABLE",
+                "replaced an unopenable crash_partition.sealed core from an earlier version",
+            );
+        }
+        if let Some(replaced_id) = blocked_pending {
+            reply::warn(
+                &mut reply,
+                "HARVEST_HISTORY_FULL",
+                &format!(
+                    "replaced unharvestable pending partition `{replaced_id}` because evicted harvest history is full; inspect crashes with `crash.list` / `crash.open-harvest` and rotate to a fresh profile to harvest again"
+                ),
+            );
+        }
+        DispatchOutcome::Reply(reply)
     }
 
     fn handle_crash_harvest(
@@ -7822,6 +8226,17 @@ impl HostedState {
                 }
             },
         };
+        if let Err(err) = self.crashes.check_healthy() {
+            let (code, msg) = Self::map_crash_err(err);
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                code,
+                &msg,
+                JsonValue::Null,
+            ));
+        }
         let res = if replay_last {
             match self.last_sealed_blob.clone() {
                 Some(blob) => self.crashes.harvest_explicit_blob(active_slot, blob),
@@ -7831,23 +8246,26 @@ impl HostedState {
             self.crashes.harvest_on_fallback_boot(active_slot)
         };
         match res {
-            Ok(harvested_id) => DispatchOutcome::Reply(Self::ok_envelope(
-                request_id,
-                posture,
-                surface,
-                JsonValue::obj(vec![
-                    ("crash_id", JsonValue::str_val(&harvested_id)),
-                    ("active_slot", JsonValue::str_val(active_slot.as_str())),
-                    (
-                        "harvested_count",
-                        JsonValue::Int(self.crashes.harvested_count() as i64),
-                    ),
-                    (
-                        "external_egress_bytes",
-                        JsonValue::Int(self.crashes.external_egress_bytes as i64),
-                    ),
-                ]),
-            )),
+            Ok(harvested_id) => {
+                self.last_sealed_blob = self.crashes.last_sealed_blob().cloned();
+                DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("crash_id", JsonValue::str_val(&harvested_id)),
+                        ("active_slot", JsonValue::str_val(active_slot.as_str())),
+                        (
+                            "harvested_count",
+                            JsonValue::Int(self.crashes.harvested_count() as i64),
+                        ),
+                        (
+                            "external_egress_bytes",
+                            JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                        ),
+                    ]),
+                ))
+            }
             Err(err) => {
                 let (code, msg) = Self::map_crash_err(err);
                 DispatchOutcome::Reply(Self::err_envelope(
@@ -7926,6 +8344,17 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
+        if let Err(err) = self.crashes.check_healthy() {
+            let (code, msg) = Self::map_crash_err(err);
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                code,
+                &msg,
+                JsonValue::Null,
+            ));
+        }
         // The log says who opens it before anybody can read what is in it (DEC-66).
         let opened = JsonValue::obj(vec![("event", JsonValue::str_val("crash.vault_opened"))]);
         if let Err(e) = self.record_and_apply(op_id, principal, kind, opened) {
@@ -9999,28 +10428,51 @@ impl HostedServer {
         end_listener(&self.nerve_sock, self.nerve_thread.take());
         end_listener(&self.mcp_sock, self.mcp_thread.take());
         end_listener(&self.operator_sock, self.operator_thread.take());
+        let mut crash_flush_err: Option<String> = None;
         if let Ok(mut guard) = self.state.lock() {
+            match lock_stores(&guard.jail) {
+                Ok(_lock) => {
+                    crash_flush_err = guard.reap_all_exited();
+                    if guard.refresh().is_ok() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a command that writes right now saves the view itself"
+                        )]
+                        let _ = guard.save_view();
+                    }
+                }
+                Err(err) => {
+                    guard.reap_all_exited_in_memory();
+                    if guard.crashes.is_dirty_local() {
+                        crash_flush_err = Some(format!(
+                            "local crash metadata could not be saved during shutdown: {err}"
+                        ));
+                    }
+                }
+            }
             guard.reap_all_services();
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a command that writes right now saves the view itself"
-            )]
-            let _ = lock_stores(&guard.jail).and_then(|_lock| {
-                guard.refresh()?;
-                guard.save_view()
-            });
         }
         let socks = [&self.nerve_sock, &self.mcp_sock, &self.operator_sock];
+        let mut remove_err = None;
         for sock in socks {
-            if fs::symlink_metadata(sock).is_ok_and(|meta| meta.file_type().is_socket()) {
-                durable::remove(sock)?;
+            if fs::symlink_metadata(sock).is_ok_and(|meta| meta.file_type().is_socket())
+                && let Err(e) = durable::remove(sock)
+                && remove_err.is_none()
+            {
+                remove_err = Some(e);
             }
         }
-        // The sockets are gone, so the next server may bind its own.
+        // Always release `server.lock` even if unlinking one socket failed.
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .serving = None;
+        if let Some(e) = remove_err {
+            return Err(e.into());
+        }
+        if let Some(msg) = crash_flush_err {
+            return Err(PlaneError::Io(msg));
+        }
         Ok(!socks.iter().any(|sock| sock.exists()))
     }
 }
@@ -12501,6 +12953,12 @@ mod approval_tests {
         let again = send(&mut plane, method, promote(), "pr");
         assert_eq!(spent_by(&again).1, "COMMITTED");
         assert_eq!(status(&mut plane, "ap"), "ready");
+        // Now actually use `ap` after its earlier spend+return cycle and restart.
+        data(&commit(&mut plane, "ap", &first));
+        assert_eq!(status(&mut plane, "ap"), "spent");
+        plane.restart();
+        assert_eq!(status(&mut plane, "ap"), "spent");
+        assert_eq!(effects(&plane), 1);
         plane.remove();
     }
 
@@ -13353,6 +13811,299 @@ mod approval_tests {
         println!("6 seeds, {STEPS} steps each: {counts:?}");
         assert_eq!(counts.len(), 11, "every outcome has to occur: {counts:?}");
     }
+
+    #[test]
+    fn fos_approval_list_five_states_matches_status_and_survives_restart() {
+        let mut plane = Plane::new("approval-list-5");
+        let h = head(&plane);
+
+        // 1. Waiting (no votes).
+        let ch_wait = data(&ask(&mut plane, "op-wait", "n-wait", HOUR_MS));
+        // 2. Voted, but not enough (denied vote -> admitted_count 0, ready false).
+        let ch_deny = data(&ask(&mut plane, "op-deny", "n-deny", HOUR_MS + 1_000));
+        assert_eq!(vote(&mut plane, "bob", &ch_deny, false), "ok");
+        // 3. Ready (admitted vote -> ready_for_execution true).
+        let ch_ready = data(&ask(&mut plane, "op-ready", "n-ready", HOUR_MS + 2_000));
+        assert_eq!(vote(&mut plane, "bob", &ch_ready, true), "ok");
+        // 4. Used (approved and spent).
+        let ch_used = data(&ask(&mut plane, "op-used", "n-used", HOUR_MS + 3_000));
+        assert_eq!(vote(&mut plane, "bob", &ch_used, true), "ok");
+        data(&commit(&mut plane, "op-used", &h));
+        // 5. Expired (short TTL that has already passed).
+        let _ch_exp = data(&ask(&mut plane, "op-exp", "n-exp", 1));
+        std::thread::sleep(Duration::from_millis(15));
+
+        let check_all = |plane: &mut Plane, label: &str| {
+            let list = data(&plane.call("op", "approval.list", vec![]));
+            assert_eq!(
+                list.get("waiting_for_decision").and_then(JsonValue::as_u64),
+                Some(2),
+                "{label}: waiting_for_decision: {list:?}"
+            );
+            assert_eq!(
+                list.get("ready_to_use").and_then(JsonValue::as_u64),
+                Some(1),
+                "{label}: ready_to_use: {list:?}"
+            );
+            assert_eq!(
+                list.get("total").and_then(JsonValue::as_u64),
+                Some(3),
+                "{label}: total: {list:?}"
+            );
+            assert_eq!(
+                list.get("truncated").and_then(JsonValue::as_bool),
+                Some(false),
+                "{label}: truncated"
+            );
+            assert_eq!(
+                list.get("others_count").and_then(JsonValue::as_u64),
+                Some(0),
+                "{label}: others_count"
+            );
+            let entries = list
+                .get("entries")
+                .and_then(JsonValue::as_array)
+                .expect("entries");
+            let ids: Vec<&str> = entries
+                .iter()
+                .map(|e| e.get("operation_id").and_then(JsonValue::as_str).unwrap())
+                .collect();
+            assert_eq!(ids, vec!["op-wait", "op-deny", "op-ready"], "{label}");
+
+            // Every shared field equals `approval.status`, and no bulky/sensitive fields leak.
+            for entry in entries {
+                let id = entry
+                    .get("operation_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap();
+                let st = data(&plane.call(
+                    "op",
+                    "approval.status",
+                    vec![("operation_id", JsonValue::str_val(id))],
+                ));
+                assert_eq!(
+                    entry.get("operation_id"),
+                    st.get("operation_id"),
+                    "{label} {id}"
+                );
+                assert_eq!(
+                    entry.get("proposer_id"),
+                    st.get("proposer_id"),
+                    "{label} {id}"
+                );
+                assert_eq!(
+                    entry.get("effect_method"),
+                    st.get("effect").and_then(|e| e.get("method")),
+                    "{label} {id}"
+                );
+                assert_eq!(
+                    entry.get("effect_identity"),
+                    st.get("effect_identity"),
+                    "{label} {id}"
+                );
+                assert_eq!(
+                    entry.get("expires_at_ms"),
+                    st.get("expires_at_ms"),
+                    "{label} {id}"
+                );
+                assert_eq!(
+                    entry.get("admitted_count"),
+                    st.get("admitted_count"),
+                    "{label} {id}"
+                );
+                assert_eq!(
+                    entry.get("ready_for_execution"),
+                    st.get("ready_for_execution"),
+                    "{label} {id}"
+                );
+                for forbidden in ["effect", "compensation_summary", "presence_nonce", "files"] {
+                    assert!(
+                        entry.get(forbidden).is_none(),
+                        "{label}: short form must omit `{forbidden}`: {entry:?}"
+                    );
+                }
+            }
+
+            // Clock before `issued_at_ms` counts for nothing (`approvals.md:64`).
+            let before_issued = ch_wait
+                .get("expires_at_ms")
+                .and_then(JsonValue::as_u64)
+                .unwrap()
+                .saturating_sub(HOUR_MS as u64)
+                .saturating_sub(1);
+            let early = plane
+                .state
+                .approval_list_data(&Caller::local("op"), before_issued);
+            assert_eq!(early.get("total").and_then(JsonValue::as_u64), Some(0));
+            assert_eq!(
+                early
+                    .get("entries")
+                    .and_then(JsonValue::as_array)
+                    .map(<[_]>::len),
+                Some(0)
+            );
+        };
+
+        check_all(&mut plane, "live");
+        plane.restart();
+        check_all(&mut plane, "restarted");
+        plane.remove();
+    }
+
+    #[test]
+    fn fos_approval_list_agent_vs_operator_visibility() {
+        let mut plane = Plane::new("approval-list-vis");
+        let eff = JsonValue::obj(vec![("vault_key", JsonValue::str_val("vault-key-vis"))])
+            .to_canonical_string();
+        let mut args = |who: &str, id: &str, nonce: &str| {
+            let req = vec![
+                ("operation_id", JsonValue::str_val(id)),
+                ("effect_method", JsonValue::str_val("crash.unlock-vault")),
+                ("effect_args", JsonValue::str_val(&eff)),
+                ("compensation_summary", JsonValue::str_val("undo")),
+                ("presence_nonce", JsonValue::str_val(nonce)),
+                ("ttl_ms", JsonValue::Int(HOUR_MS)),
+            ];
+            data(&plane.call(who, "approval.challenge", req))
+        };
+        let _a = args("ann", "op-ann", "n-ann");
+        let _b = args("bob", "op-bob", "n-bob");
+
+        let call_as = |plane: &mut Plane, who: &str, operator: bool| -> JsonValue {
+            let caller = Caller {
+                operator,
+                ..Caller::local(who)
+            };
+            let DispatchOutcome::Reply(rep) = plane.state.dispatch_method(
+                "fos",
+                "r",
+                &caller,
+                true,
+                &format!("list-{who}-{operator}"),
+                "approval.list",
+                &JsonValue::obj(vec![]),
+            ) else {
+                panic!("no reply");
+            };
+            data(&rep)
+        };
+
+        let ann = call_as(&mut plane, "ann", false);
+        assert_eq!(ann.get("total").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(ann.get("others_count").and_then(JsonValue::as_u64), Some(1));
+        assert!(!ann.to_canonical_string().contains("op-bob"));
+        assert!(!ann.to_canonical_string().contains("\"bob\""));
+
+        let bob = call_as(&mut plane, "bob", false);
+        assert_eq!(bob.get("total").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(bob.get("others_count").and_then(JsonValue::as_u64), Some(1));
+        assert!(!bob.to_canonical_string().contains("op-ann"));
+        assert!(!bob.to_canonical_string().contains("\"ann\""));
+
+        let op = call_as(&mut plane, "op", true);
+        assert_eq!(op.get("total").and_then(JsonValue::as_u64), Some(2));
+        assert_eq!(op.get("others_count").and_then(JsonValue::as_u64), Some(0));
+        let proposers: Vec<&str> = op
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .map(|e| e.get("proposer_id").and_then(JsonValue::as_str).unwrap())
+            .collect();
+        assert!(proposers.contains(&"ann") && proposers.contains(&"bob"));
+        plane.remove();
+    }
+
+    #[test]
+    fn fos_approval_list_marks_each_entry_with_its_own_proposer() {
+        // Verifies `mark_approval_entry` attributes free-text fields per entry to that
+        // entry's own proposer rather than a single shared author.
+        let ann = HostedState::mark_approval_entry(
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("op-ann")),
+                ("proposer_id", JsonValue::str_val("ann")),
+                ("reason", JsonValue::str_val("ann text")),
+            ]),
+            "ann",
+        );
+        let bob = HostedState::mark_approval_entry(
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("op-bob")),
+                ("proposer_id", JsonValue::str_val("bob")),
+                ("reason", JsonValue::str_val("bob text")),
+            ]),
+            "bob",
+        );
+        let origin = |entry: &JsonValue| {
+            entry
+                .get("reason")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.get("origin"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(origin(&ann).as_deref(), Some("ann"));
+        assert_eq!(origin(&bob).as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn fos_approval_list_caps_at_50_ordered_with_truncated_marker() {
+        let mut plane = Plane::new("approval-list-51");
+        // Insert 51 active requests with reverse TTLs so ordering by (expires_at_ms, operation_id)
+        // is verified rather than insertion order.
+        for i in 1..=51i64 {
+            let id = format!("op-cap-{i:02}");
+            let nonce = format!("n-cap-{i:02}");
+            let ttl = HOUR_MS + (52 - i) * 10_000;
+            data(&ask(&mut plane, &id, &nonce, ttl));
+        }
+        let list = data(&plane.call("op", "approval.list", vec![]));
+        assert_eq!(list.get("total").and_then(JsonValue::as_u64), Some(51));
+        assert_eq!(
+            list.get("waiting_for_decision").and_then(JsonValue::as_u64),
+            Some(51)
+        );
+        assert_eq!(
+            list.get("ready_to_use").and_then(JsonValue::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            list.get("truncated").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let entries = list
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .expect("entries");
+        assert_eq!(entries.len(), 50);
+        // Earliest expiry (`op-cap-51`) comes first; latest (`op-cap-01`) is omitted.
+        assert_eq!(
+            entries[0].get("operation_id").and_then(JsonValue::as_str),
+            Some("op-cap-51")
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.get("operation_id").and_then(JsonValue::as_str) != Some("op-cap-01"))
+        );
+        let mut prev = (0u64, "");
+        for entry in entries {
+            let exp = entry
+                .get("expires_at_ms")
+                .and_then(JsonValue::as_u64)
+                .unwrap();
+            let id = entry
+                .get("operation_id")
+                .and_then(JsonValue::as_str)
+                .unwrap();
+            assert!(
+                (exp, id) >= prev,
+                "entries must be sorted by (expires_at_ms, operation_id)"
+            );
+            prev = (exp, id);
+        }
+        plane.remove();
+    }
 }
 
 /// What the server confirms comes from the log, so the next server knows it too
@@ -14192,7 +14943,7 @@ mod recorded_tests {
     /// Two callers use the same few ids for every kind of request.
     #[test]
     fn fos_zckc7_16_no_operation_id_stops_the_server() {
-        const STEPS: u64 = 1000;
+        const STEPS: u64 = 1500;
         // These take the id of the request into the log.
         const BY_ID: [&str; 14] = [
             "audit.record",
@@ -14508,7 +15259,7 @@ mod recorded_tests {
             }
         }
         assert!(previewed.contains(&"workspace.edit"));
-        assert_eq!((previewed.len(), refused_count), (25, 64), "{previewed:?}");
+        assert_eq!((previewed.len(), refused_count), (25, 65), "{previewed:?}");
 
         // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
         let bad_type = plane.call(
@@ -15213,6 +15964,66 @@ mod recorded_tests {
         plane.remove();
     }
 
+    /// Another session of the sender may not read a message. It gets the answer for an
+    /// operation that does not exist, also while nobody can tell how a log ends.
+    #[test]
+    fn fos_3a9uy_a_message_of_another_session_looks_like_no_message() {
+        let mut plane = Plane::new("doubt-mail");
+        let mail = |key: &str| {
+            JsonValue::obj(words(&[
+                ("recipient", "bob"),
+                ("subject", "s"),
+                ("body", "b"),
+                ("idempotency_key", key),
+            ]))
+        };
+        let send = |plane: &mut Plane, who: &Caller, key: &str| {
+            data(&plane.call_as(who, "mail.send", &mail(key)));
+            plane.state.witness.records().last().unwrap().op_id.clone()
+        };
+        // All that tells one answer from another, without the name that was asked for.
+        let ask = |plane: &mut Plane, who: &Caller, id: &str| {
+            let id = JsonValue::obj(words(&[("op_id", id)]));
+            let reply = plane.call_as(who, "op.reconcile", &id);
+            let of =
+                |part: &str, key: &str| reply.get(part).and_then(|part| part.get(key)).cloned();
+            let [status, message] = [of("data", "status"), of("error", "message")];
+            (code(&reply).to_owned(), status, message)
+        };
+        let done = ("ok".to_owned(), Some(text("Committed")), None);
+        let nothing = ("ok".to_owned(), Some(text("NotFound")), None);
+
+        // `ann` has one session at a time.
+        let first = introduce(&mut plane, "ann", "d1");
+        let other = send(&mut plane, &first, "k");
+        assert_eq!(ask(&mut plane, &first, &other), done);
+        data(&plane.call_as(&first, "session.end", &JsonValue::obj(vec![])));
+        let second = introduce(&mut plane, "ann", "d2");
+        let own = send(&mut plane, &second, "l");
+        assert_eq!(ask(&mut plane, &second, &own), done);
+        for id in [&other, "no-such-operation"] {
+            assert_eq!(ask(&mut plane, &second, id), nothing, "{id}");
+        }
+
+        // The next message is in doubt: the disk refuses its record and the cut.
+        fail(&[Sync, Cut]);
+        let reply = plane.call_as(&Caller::local("eve"), "mail.send", &mail("k"));
+        assert!(all_failed(), "{reply:?}");
+        assert_eq!(code(&reply), "OUTCOME_UNKNOWN", "{reply:?}");
+        // It also refuses that line each time the server wants to make sure of it.
+        let mut in_doubt = |id: &str| {
+            fail(&[Write]);
+            let answer = ask(&mut plane, &second, id);
+            assert!(all_failed(), "{id}: {answer:?}");
+            answer
+        };
+        assert_eq!(in_doubt(&own), done);
+        let unknown = in_doubt("no-such-operation");
+        assert_eq!(unknown.0, "REPORT_UNAVAILABLE", "{unknown:?}");
+        assert_eq!(in_doubt(&other), unknown);
+        plane.remove();
+    }
+
     /// The disk fails at each record of a request in turn. Once the log has anything
     /// of the request, the same one never does it a second time (`fos-3uuir`).
     #[test]
@@ -15481,6 +16292,466 @@ mod recorded_tests {
         assert_eq!(why, format!("record_without_a_rule:witness_seq={new}"));
         plane.remove();
     }
+
+    #[test]
+    fn fos_644h7_crash_and_service_reads_warn_when_crash_flush_fails() {
+        let mut plane = Plane::new("crash-list-flush");
+        let spawn_exited = |code_val: i32| -> (Child, u32) {
+            let child = Command::new("sh")
+                .args(["-c", &format!("exit {code_val}")])
+                .spawn()
+                .expect("spawn exiting worker");
+            let pid = child.id();
+            thread::sleep(Duration::from_millis(50));
+            (child, pid)
+        };
+        let has_report_warning = |reply: &JsonValue| -> bool {
+            reply
+                .get("warnings")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|ws| {
+                    ws.iter().any(|w| {
+                        w.get("code").and_then(JsonValue::as_str) == Some("REPORT_UNAVAILABLE")
+                    })
+                })
+        };
+
+        // 1. Write failure during `crash.list` must surface a `REPORT_UNAVAILABLE` warning,
+        //    and a follow-up `crash.view` while the disk is still failing must warn too.
+        let (child, pid) = spawn_exited(7);
+        plane.state.services.insert(
+            "alpha".into(),
+            LiveService {
+                name: "alpha".into(),
+                started_by: "operator".into(),
+                state: "ready".into(),
+                region_id: 11,
+                generation: 1,
+                restarts: 0,
+                pid: Some(pid),
+                svc_sock: None,
+                active_token: None,
+                child: Some(child),
+            },
+        );
+        fail(&[Write, Write]);
+        let list_before = plane.call("operator", "crash.list", vec![]);
+        let crash_id = data(&list_before)
+            .get("crashes")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("crash_id"))
+            .and_then(JsonValue::as_str)
+            .expect("crash_id")
+            .to_owned();
+        let view_while_failing = plane.call(
+            "operator",
+            "crash.view",
+            vec![("crash_id", JsonValue::str_val(&crash_id))],
+        );
+        fail(&[]);
+        assert_eq!(code(&list_before), "ok", "{list_before:?}");
+        let count_before = data(&list_before)
+            .get("crashes")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len)
+            .unwrap_or(0);
+        let warnings_before = list_before
+            .get("warnings")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len)
+            .unwrap_or(0);
+        assert_eq!(count_before, 1, "crash.list reported the crash");
+        assert!(
+            has_report_warning(&list_before),
+            "crash.list must warn with REPORT_UNAVAILABLE when crash flush fails: {list_before:?}"
+        );
+        assert!(
+            has_report_warning(&view_while_failing),
+            "crash.view must warn with REPORT_UNAVAILABLE while crash metadata remains unsaved: {view_while_failing:?}"
+        );
+
+        // Restart while the flush had failed loses the unsaved record, which the warning disclosed.
+        plane.restart();
+        let list_after = plane.call("operator", "crash.list", vec![]);
+        let count_after = data(&list_after)
+            .get("crashes")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len)
+            .unwrap_or(0);
+        assert!(
+            count_after == 1 || warnings_before > 0,
+            "crash.list confirmed 1 crash with {warnings_before} warnings after silently dropping flush error, and restart lost it (count_after={count_after})"
+        );
+
+        // 2. A `service.status` call reaping an exited worker during a Write failure must also
+        //    emit `REPORT_UNAVAILABLE`, and once disk recovers the next read flushes cleanly.
+        let (child2, pid2) = spawn_exited(9);
+        plane.state.services.insert(
+            "beta".into(),
+            LiveService {
+                name: "beta".into(),
+                started_by: "operator".into(),
+                state: "ready".into(),
+                region_id: 12,
+                generation: 1,
+                restarts: 0,
+                pid: Some(pid2),
+                svc_sock: None,
+                active_token: None,
+                child: Some(child2),
+            },
+        );
+        fail(&[Write]);
+        let status_rep = plane.call(
+            "operator",
+            "service.status",
+            vec![("name", JsonValue::str_val("beta"))],
+        );
+        fail(&[]);
+        assert_eq!(code(&status_rep), "ok", "{status_rep:?}");
+        assert!(
+            has_report_warning(&status_rep),
+            "service.status must warn with REPORT_UNAVAILABLE when crash flush fails: {status_rep:?}"
+        );
+        let healed_list = plane.call("operator", "crash.list", vec![]);
+        assert!(!has_report_warning(&healed_list), "{healed_list:?}");
+        plane.restart();
+        let after_heal = plane.call("operator", "crash.list", vec![]);
+        assert_eq!(
+            data(&after_heal)
+                .get("crashes")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(1),
+            "flushed crash must survive restart"
+        );
+        plane.remove();
+
+        // 3. `HostedServer::shutdown` must return Err instead of silently dropping a crash flush failure.
+        let root = std::env::temp_dir().join(format!(
+            "fos-shutdown-crash-flush-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let jail = ProfileJail::open(&root).expect("jail");
+        let server = HostedServer::start(jail).expect("start server");
+        let (child3, pid3) = spawn_exited(5);
+        server.state().lock().unwrap().services.insert(
+            "gamma".into(),
+            LiveService {
+                name: "gamma".into(),
+                started_by: "operator".into(),
+                state: "ready".into(),
+                region_id: 13,
+                generation: 1,
+                restarts: 0,
+                pid: Some(pid3),
+                svc_sock: None,
+                active_token: None,
+                child: Some(child3),
+            },
+        );
+        let nerve_sock = server.nerve_socket().to_path_buf();
+        fail(&[Write]);
+        let shut = server.shutdown();
+        fail(&[]);
+        assert!(
+            matches!(shut, Err(PlaneError::Io(ref msg)) if msg.contains("local crash metadata could not be saved")),
+            "HostedServer::shutdown must surface crash flush error, got {shut:?}"
+        );
+        assert!(
+            !nerve_sock.exists(),
+            "shutdown must still unlink sockets even when crash flush fails"
+        );
+        fs::remove_dir_all(&root).expect("clean shutdown test dir");
+
+        // 4. `HostedServer::shutdown` must still unlink remaining sockets and release
+        //    `server.lock` when unlinking an earlier socket fails.
+        let root2 = std::env::temp_dir().join(format!(
+            "fos-shutdown-unlink-err-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let jail2 = ProfileJail::open(&root2).expect("jail2");
+        let server2 = HostedServer::start(jail2.clone()).expect("start server2");
+        let nerve_sock2 = server2.nerve_socket().to_path_buf();
+        let mcp_sock2 = server2.mcp_socket().to_path_buf();
+        let oper_sock2 = server2.operator_socket().to_path_buf();
+        // Skip the `save_view()` rename during shutdown so the failure hits the first
+        // socket's `durable::remove(sock)` call.
+        crate::witness::settle_tests::fail_after(1, &[crate::witness::DiskStep::Rename]);
+        let shut2 = server2.shutdown();
+        fail(&[]);
+        assert!(shut2.is_err(), "simulated unlink failure must return Err");
+        assert!(
+            nerve_sock2.exists(),
+            "first socket unlink should be the step that failed"
+        );
+        assert!(
+            !mcp_sock2.exists() && !oper_sock2.exists(),
+            "shutdown must continue unlinking remaining sockets after an earlier unlink error"
+        );
+        fs::remove_file(&nerve_sock2).expect("remove leftover first socket");
+        // Re-starting proves `server.lock` was released despite the unlink error.
+        let restarted = HostedServer::start(jail2)
+            .expect("next server must start after shutdown released server.lock");
+        assert!(restarted.shutdown().expect("clean restart shutdown"));
+        fs::remove_dir_all(&root2).expect("clean shutdown unlink test dir");
+    }
+
+    #[test]
+    fn fos_644h7_full_harvest_table_returns_harvest_history_full_and_never_blocks_seal_core() {
+        let mut plane = Plane::new("full-harvest-seal-core");
+        // Fill all 256 numbered prefix slots in `evicted_harvest_floors`.
+        for i in 0..crate::crash::MAX_RETAINED_CRASH_RECORDS {
+            let rec = CrashRecord::capture(
+                &format!("p{i:03}-0001"),
+                CrashKind::CoreFault,
+                "fos-nucleus-mm",
+                CrashOrigin::Boot(BootSlot::SlotB),
+                "PAGE_FAULT",
+                (i as u64) + 1,
+                vec![],
+                (i as u64) + 1,
+                "secret",
+                false,
+            );
+            let blob =
+                crate::crash::SealedCrashBlob::seal(&rec, 0, "vault-key-1", &format!("seed-p-{i}"));
+            plane
+                .state
+                .crashes
+                .harvest_explicit_blob(BootSlot::SlotA, blob)
+                .unwrap();
+        }
+        for i in 1..=crate::crash::MAX_RETAINED_CRASH_RECORDS {
+            let rec = CrashRecord::capture(
+                &format!("crash-svc-{i:04}"),
+                CrashKind::CoreFault,
+                "fos-nucleus-mm",
+                CrashOrigin::Boot(BootSlot::SlotB),
+                "PAGE_FAULT",
+                (i as u64) + 1000,
+                vec![],
+                (i as u64) + 1000,
+                "secret",
+                false,
+            );
+            let blob =
+                crate::crash::SealedCrashBlob::seal(&rec, 0, "vault-key-1", &format!("seed-s-{i}"));
+            plane
+                .state
+                .crashes
+                .harvest_explicit_blob(BootSlot::SlotA, blob)
+                .unwrap();
+        }
+
+        // Record two local worker crashes past seq 256.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .unwrap();
+        plane
+            .state
+            .crashes
+            .store_local_crash_durable(CrashRecord::worker(
+                "crash-svc-0257",
+                CrashKind::ServiceCrash,
+                "service.one",
+                status,
+                1,
+                1,
+                "diag-1",
+            ))
+            .unwrap();
+        plane
+            .state
+            .crashes
+            .store_local_crash_durable(CrashRecord::worker(
+                "crash-svc-0258",
+                CrashKind::ServiceCrash,
+                "service.two",
+                status,
+                2,
+                2,
+                "diag-2",
+            ))
+            .unwrap();
+
+        // 1. Sealing the first crash succeeds even when the harvest table is full.
+        let seal1 = plane.call(
+            "operator",
+            "crash.seal-core",
+            vec![
+                ("crash_id", JsonValue::str_val("crash-svc-0257")),
+                ("vault_key", JsonValue::str_val("vault-key-1")),
+            ],
+        );
+        assert_eq!(code(&seal1), "ok", "{seal1:?}");
+
+        // 2. Harvesting returns dedicated code `HARVEST_HISTORY_FULL` with recovery instructions.
+        let harv = plane.call(
+            "operator",
+            "crash.harvest",
+            vec![("active_slot", JsonValue::str_val("slot-a"))],
+        );
+        assert_eq!(code(&harv), "HARVEST_HISTORY_FULL", "{harv:?}");
+        let msg = harv
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(
+            msg.contains("fresh profile") && msg.contains("crash.list"),
+            "HARVEST_HISTORY_FULL message must tell operator what to do: {msg}"
+        );
+
+        // 3. A subsequent `crash.seal-core` is NEVER wedged by the full harvest table.
+        let seal2 = plane.call(
+            "operator",
+            "crash.seal-core",
+            vec![
+                ("crash_id", JsonValue::str_val("crash-svc-0258")),
+                ("vault_key", JsonValue::str_val("vault-key-1")),
+            ],
+        );
+        assert_eq!(code(&seal2), "ok", "{seal2:?}");
+        let has_warn = seal2
+            .get("warnings")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|w| {
+                w.iter().any(|item| {
+                    item.get("code").and_then(JsonValue::as_str) == Some("HARVEST_HISTORY_FULL")
+                })
+            });
+        assert!(
+            has_warn,
+            "replacing unharvestable pending partition must emit HARVEST_HISTORY_FULL warning: {seal2:?}"
+        );
+        plane.remove();
+    }
+
+    #[test]
+    fn fos_9is0m_1_session_register_records_issued_at_ms_and_replays_boundaries() {
+        let mut plane = Plane::new("session-issued-at");
+        let secret = format!("fos-session-{}", "1a".repeat(32));
+        let frame = JsonValue::obj(vec![("session", JsonValue::str_val(&secret))]);
+        let newcomer = session::newcomer(&frame, "alice", false, Peer::default()).unwrap();
+
+        let before = now_ms();
+        let rep = plane.call_as(&newcomer, "session.register", &JsonValue::obj(vec![]));
+        let after = now_ms();
+        assert_eq!(code(&rep), "ok", "{rep:?}");
+        let session_id = data(&rep)
+            .get("session_id")
+            .and_then(JsonValue::as_str)
+            .expect("session_id in reply")
+            .to_owned();
+
+        // 1. Read the `SessionRegister` record back from the log and pin `issued_at_ms` & `expires_ms`.
+        let reg = plane
+            .state
+            .witness
+            .records()
+            .iter()
+            .find(|r| {
+                r.kind == WitnessKind::SessionRegister
+                    && r.payload.get("session_id").and_then(JsonValue::as_str)
+                        == Some(session_id.as_str())
+            })
+            .expect("SessionRegister record in witness log");
+        let issued = reg
+            .payload
+            .get("issued_at_ms")
+            .and_then(JsonValue::as_u64)
+            .expect("issued_at_ms recorded in SessionRegister");
+        let expires = reg
+            .payload
+            .get("expires_ms")
+            .and_then(JsonValue::as_u64)
+            .expect("expires_ms recorded in SessionRegister");
+        assert!(
+            (before..=after).contains(&issued),
+            "issued_at_ms {issued} outside [{before}, {after}]"
+        );
+        assert_eq!(expires, issued + session::LIFETIME_MS);
+
+        // 2. Reopen the plane and verify validity at `issued - 1`, `issued`, and `expires`.
+        plane.restart();
+        assert_eq!(
+            plane
+                .state
+                .sessions
+                .caller(Some(&secret), "alice", false, Peer::default(), issued - 1)
+                .unwrap_err()
+                .code,
+            "SESSION_EXPIRED"
+        );
+        assert!(
+            plane
+                .state
+                .sessions
+                .caller(Some(&secret), "alice", false, Peer::default(), issued)
+                .is_ok()
+        );
+        assert_eq!(
+            plane
+                .state
+                .sessions
+                .caller(Some(&secret), "alice", false, Peer::default(), expires)
+                .unwrap_err()
+                .code,
+            "SESSION_EXPIRED"
+        );
+
+        // 3. A legacy `main` SessionRegister record without `issued_at_ms` still opens on
+        //    reopen and invents no start time from `expires_ms`.
+        let legacy_secret = format!("fos-session-{}", "2b".repeat(32));
+        let legacy_digest =
+            depotd::blake3_hex(format!("fos-session-digest-v1\0{legacy_secret}").as_bytes());
+        let legacy_expires = issued + session::LIFETIME_MS;
+        plane
+            .state
+            .witness
+            .append(
+                "op-legacy-sess",
+                "bob",
+                WitnessKind::SessionRegister,
+                JsonValue::obj(vec![
+                    ("session_id", JsonValue::str_val("sess_legacy")),
+                    ("alias", JsonValue::str_val("bob")),
+                    ("zone_id", JsonValue::str_val("hosted_zone_legacy")),
+                    ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                    ("secret_digest", JsonValue::str_val(&legacy_digest)),
+                    ("channel", JsonValue::str_val("agent")),
+                    ("expires_ms", JsonValue::Int(legacy_expires as i64)),
+                ]),
+            )
+            .expect("append legacy session record");
+        plane.restart();
+        let legacy = plane
+            .state
+            .sessions
+            .get("sess_legacy")
+            .expect("legacy session opened");
+        assert_eq!(legacy.issued_ms, None);
+        assert!(
+            plane
+                .state
+                .sessions
+                .caller(Some(&legacy_secret), "bob", false, Peer::default(), 0)
+                .is_ok(),
+            "legacy session without issued_at_ms must not invent a start time from expires_ms"
+        );
+        plane.remove();
+    }
 }
 
 #[cfg(test)]
@@ -15578,10 +16849,10 @@ mod supervised_exit_tests {
                     start.elapsed() < Duration::from_secs(3600),
                     "{name} not reaped"
                 );
-                state.reap_if_exited(&name);
+                assert_eq!(state.reap_if_exited(&name), None);
                 thread::yield_now();
             }
-            state.reap_if_exited(&name);
+            assert_eq!(state.reap_if_exited(&name), None);
             assert!(state.revoked_service_tokens.contains(&name));
             let records = state.crashes.local_records();
             assert_eq!(records.len(), index + 1);
@@ -15608,5 +16879,233 @@ mod supervised_exit_tests {
             );
             assert!(view.get("private_payload").is_none());
         }
+    }
+
+    #[test]
+    fn spontaneous_worker_crash_survives_clean_server_shutdown() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let root = PathBuf::from(format!(
+            "/tmp/fos-l3-c1-{}-{}",
+            std::process::id(),
+            unique.subsec_nanos()
+        ));
+        if root.exists() {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        fs::create_dir_all(&root).unwrap();
+        let jail = ProfileJail::open(&root).unwrap();
+
+        // Boot 1: supervised worker exits spontaneously with code 7.
+        let server = HostedServer::start(jail.clone()).unwrap();
+        let child = Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap();
+        let pid = child.id();
+        server.state().lock().unwrap().services.insert(
+            "worker-a".into(),
+            LiveService {
+                name: "worker-a".into(),
+                started_by: "operator".into(),
+                state: "ready".into(),
+                region_id: 17,
+                generation: 1,
+                restarts: 0,
+                pid: Some(pid),
+                svc_sock: None,
+                active_token: None,
+                child: Some(child),
+            },
+        );
+
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tries = 0u64;
+        let mut observed_id = None;
+        while Instant::now() < deadline {
+            tries += 1;
+            let listed = fos
+                .call(
+                    "operator",
+                    true,
+                    &format!("op-list-boot1-{tries}"),
+                    "crash.list",
+                    JsonValue::obj(vec![]),
+                )
+                .unwrap();
+            if listed
+                .get("data")
+                .and_then(|d| d.get("count"))
+                .and_then(JsonValue::as_u64)
+                == Some(1)
+            {
+                observed_id = listed
+                    .get("data")
+                    .and_then(|d| d.get("crashes"))
+                    .and_then(JsonValue::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("crash_id"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(observed_id.as_deref(), Some("crash-svc-0001"));
+
+        // Cleanly shut down, then reopen the same profile.
+        assert!(server.shutdown().unwrap());
+
+        let server = HostedServer::start(jail).unwrap();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let listed = fos
+            .call(
+                "operator",
+                true,
+                "op-list-boot2",
+                "crash.list",
+                JsonValue::obj(vec![]),
+            )
+            .unwrap();
+        assert_eq!(
+            listed
+                .get("data")
+                .and_then(|d| d.get("count"))
+                .and_then(JsonValue::as_u64),
+            Some(1),
+            "spontaneous ServiceCrash vanished across clean shutdown: {listed:?}"
+        );
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn legacy_main_partition_replaced_by_crash_seal_core_warns_caller() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "fos-bus-legacy-seal-{}-{nanos}",
+            std::process::id()
+        ));
+        if root.exists() {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        fs::create_dir_all(&root).unwrap();
+        let jail = ProfileJail::open(&root).unwrap();
+        let part_path = jail
+            .resolve_rel(crate::crash::CRASH_PARTITION_FILE)
+            .unwrap();
+        let legacy_rec = CrashRecord::capture(
+            "crash-old-0001",
+            CrashKind::CoreFault,
+            "fos-nucleus-mm",
+            CrashOrigin::Boot(BootSlot::SlotB),
+            "PAGE_FAULT",
+            3,
+            vec![],
+            9,
+            "secret",
+            false,
+        );
+        let legacy_blob = SealedCrashBlob::seal(&legacy_rec, 0, "k-old", "seed-old");
+        let legacy_bytes = legacy_blob.ciphertext_hex.as_bytes().to_vec();
+        fs::write(&part_path, &legacy_bytes).unwrap();
+
+        let server = HostedServer::start(jail).unwrap();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 9"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived worker");
+        let pid = child.id();
+        server.state().lock().unwrap().services.insert(
+            "worker-leg".into(),
+            LiveService {
+                name: "worker-leg".into(),
+                started_by: "operator".into(),
+                state: "ready".into(),
+                region_id: 21,
+                generation: 1,
+                restarts: 0,
+                pid: Some(pid),
+                svc_sock: None,
+                active_token: None,
+                child: Some(child),
+            },
+        );
+
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tries = 0u64;
+        let mut cid = None;
+        while Instant::now() < deadline {
+            tries += 1;
+            let listed = fos
+                .call(
+                    "operator",
+                    true,
+                    &format!("op-leg-poll-{tries}"),
+                    "crash.list",
+                    JsonValue::obj(vec![]),
+                )
+                .unwrap();
+            if listed
+                .get("data")
+                .and_then(|d| d.get("count"))
+                .and_then(JsonValue::as_u64)
+                == Some(1)
+            {
+                cid = listed
+                    .get("data")
+                    .and_then(|d| d.get("crashes"))
+                    .and_then(JsonValue::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("crash_id"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let cid = cid.expect("worker exit recorded");
+        let sealed = fos
+            .call(
+                "operator",
+                true,
+                "op-leg-seal",
+                "crash.seal-core",
+                JsonValue::obj(vec![
+                    ("crash_id", JsonValue::str_val(&cid)),
+                    ("vault_key", JsonValue::str_val("vault-key-new")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(sealed.get("ok").and_then(JsonValue::as_bool), Some(true));
+        let warnings = sealed
+            .get("warnings")
+            .and_then(JsonValue::as_array)
+            .expect("warnings");
+        assert!(
+            warnings.iter().any(|w| {
+                let s = w.to_canonical_string().to_ascii_lowercase();
+                s.contains("earlier version") && s.contains("replaced")
+            }),
+            "crash.seal-core must report replacing an earlier-version core: {sealed:?}"
+        );
+        assert_ne!(fs::read(&part_path).unwrap(), legacy_bytes);
+
+        let harvested = fos
+            .call(
+                "operator",
+                true,
+                "op-leg-harv",
+                "crash.harvest",
+                JsonValue::obj(vec![("active_slot", JsonValue::str_val("slot-a"))]),
+            )
+            .unwrap();
+        assert_eq!(harvested.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -3209,6 +3209,7 @@ def main() -> int:
                 own = fos_at("approve", asks, "fos approval vote op-e2e-2 --reviewer op-carol")
                 unsure = fos_at("maybe", vote)
                 early = run_fos(fos_bin, nerve_sock, "fos approval status op-e2e-1")
+                listed = run_fos(fos_bin, nerve_sock, "fos approval list --json")
                 # What others wrote cannot move the cursor of the person or reorder the line.
                 hostile = send_nerve_rpc(nerve_sock, {
                     "request_id": "hostile", "surface": "fos", "principal": "alice", "tool_participating": True,
@@ -3231,6 +3232,11 @@ def main() -> int:
                     errors.append(f"an agent approved its own request: {own!r}")
                 if unsure["code"] != 5 or "NOT_DECIDED" not in unsure["seen"] or "consumed=false ready=false" not in early.stdout:
                     errors.append(f"no decision counted as one: {unsure!r} {early.stdout!r}")
+                listed_doc = json.loads(listed.stdout) if listed.returncode == 0 and listed.stdout.strip() else {}
+                if listed.returncode != 0 or listed_doc.get("ok") is not True or not any(
+                    e.get("operation_id") == "op-e2e-1" for e in (listed_doc.get("data") or {}).get("entries") or []
+                ):
+                    errors.append(f"fos approval list did not show op-e2e-1: {listed.stdout!r} {listed.stderr!r}")
                 if hostile.get("ok") is not True or denied["code"] != 0 or "approved=false" not in denied["seen"]:
                     errors.append(f"denial failed: {hostile!r} {denied!r}")
                 if "\x1b" in denied["seen"] or "\u202e" in denied["seen"] or "\\u{202e}" not in denied["seen"]:

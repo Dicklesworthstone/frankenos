@@ -332,6 +332,25 @@ record ApprovalReport {
   expires_at_ms: u64,
 }
 
+record ApprovalListEntry {
+  operation_id: Name,
+  proposer_id: PrincipalRef,
+  effect_method: Option<Name>,
+  effect_identity: Name,
+  expires_at_ms: u64,
+  admitted_count: u64,
+  ready_for_execution: bool,
+}
+
+record ApprovalListReport {
+  waiting_for_decision: u64,
+  ready_to_use: u64,
+  total: u64,
+  truncated: bool,
+  others_count: u64,
+  entries: [ApprovalListEntry],
+}
+
 record VaultReport {
   unlocked: bool,
   operator_id: PrincipalRef,
@@ -782,6 +801,12 @@ service Approval {
   method status(operation_id: Name) -> ApprovalReport {
     effect R0;
     errors NotFound, InvalidArgument;
+    tier core;
+  }
+
+  /// Active approval requests waiting for a decision or ready to use.
+  method list() -> ApprovalListReport {
+    effect R0;
     tier core;
   }
 }

@@ -412,6 +412,7 @@ fn said(rec: &WitnessRecord) -> Option<Said> {
         | REPORT
         | SWARM
         | "workspace.promote"
+        | "allowance.settle"
         | "allowance.spend"
         | "anchor.capture"
         | "approval.challenge"
@@ -537,7 +538,7 @@ impl AuditWitness {
                         why: format!("no_recorded_outcome:witness_seq={}", rec.seq),
                     }));
                 }
-                self.open.insert(operation, gaps);
+                self.open.entry(operation).or_default().extend(gaps);
             }
             Some(Said::Changed(places)) => {
                 let handle = text(rec, "lease_id").unwrap_or(&rec.op_id);
@@ -1198,8 +1199,14 @@ impl AuditVerifier for WitnessAuditVerifier {
         }
         let open = checkpoint.gaps.iter().find(|gap| {
             let who = gap.principal.as_ref();
-            who.is_none_or(|who| allowed_principals.contains(who))
-                && subtrees_overlap(&gap.subtree, &protected)
+            if !who.is_none_or(|who| allowed_principals.contains(who)) {
+                return false;
+            }
+            match normalize_absolute_subtree(&gap.subtree) {
+                Some(subtree) => subtrees_overlap(&subtree, &protected),
+                // An un-normalizable gap subtree fails closed rather than certifying non-use.
+                None => true,
+            }
         });
         if let Some(gap) = open {
             return CertificateVerdict::Withheld(gap.why.clone());
@@ -1633,5 +1640,76 @@ mod tests {
             .create_checkpoint()
             .gaps;
         assert_eq!(gaps[0].why, "record_without_a_rule:witness_seq=2");
+    }
+
+    #[test]
+    fn fos_audit_unnormalized_gap_and_repeated_intent_must_withhold_non_use() {
+        // 1. An unnormalized gap subtree (`/ws/a/../secret`) must overlap `/ws/secret`
+        //    and withhold non-use instead of returning Verified.
+        let mut witness = AuditWitness::new();
+        witness.append(
+            "alice",
+            None,
+            "h-1",
+            "/ws/unrelated",
+            None,
+            AuditEffectKind::ReadSubtree,
+        );
+        let mut cp = witness.create_checkpoint();
+        cp.gaps.push(AuditGap {
+            principal: Some("alice".into()),
+            subtree: "/ws/a/../secret".into(),
+            why: "unnormalized_open_intent".into(),
+        });
+        cp.checkpoint_digest = cp.compute_digest();
+        let cert = witness.build_non_use_certificate("alice", "/ws/secret");
+        let verifier = WitnessAuditVerifier;
+        assert!(
+            matches!(
+                verifier.verify_non_use(&cert, &cp),
+                CertificateVerdict::Withheld(_)
+            ),
+            "unnormalized gap subtree `/ws/a/../secret` must withhold non-use for `/ws/secret`"
+        );
+
+        // 2. A second OpIntent with the same (op_id, method) on a different path must
+        //    not overwrite the earlier open gap on `/workspace/secret`.
+        let mut intent1 = record(1, WitnessKind::OpIntent, "workspace.edit");
+        intent1.op_id = "op-dup".into();
+        intent1.principal = "alice".into();
+        intent1.payload = JsonValue::obj(vec![
+            ("method", JsonValue::str_val("workspace.edit")),
+            ("path", JsonValue::str_val("secret/file.txt")),
+        ]);
+        let mut intent2 = record(2, WitnessKind::OpIntent, "workspace.edit");
+        intent2.op_id = "op-dup".into();
+        intent2.principal = "alice".into();
+        intent2.payload = JsonValue::obj(vec![
+            ("method", JsonValue::str_val("workspace.edit")),
+            ("path", JsonValue::str_val("other/file.txt")),
+        ]);
+        let w2 = AuditWitness::from_records(&[intent1, intent2]);
+        let cp2 = w2.create_checkpoint();
+        let cert2 = w2.build_non_use_certificate("alice", "/workspace/secret");
+        assert!(
+            matches!(
+                verifier.verify_non_use(&cert2, &cp2),
+                CertificateVerdict::Withheld(_)
+            ),
+            "second OpIntent with same (op_id, method) must not erase earlier open gap"
+        );
+
+        // 3. An un-normalizable gap subtree must fail closed as Withheld too.
+        let mut cp3 = witness.create_checkpoint();
+        cp3.gaps.push(AuditGap {
+            principal: Some("alice".into()),
+            subtree: "relative/not-absolute".into(),
+            why: "malformed_gap_path".into(),
+        });
+        cp3.checkpoint_digest = cp3.compute_digest();
+        assert!(matches!(
+            verifier.verify_non_use(&cert, &cp3),
+            CertificateVerdict::Withheld(_)
+        ));
     }
 }
